@@ -49,6 +49,8 @@ JavaScript and TypeScript plugins require Bun on PATH and explicit paths in `AGE
 
 The admin page supports passphrase and WebAuthn passkey sign-in. Passkeys require a named host, HTTPS or localhost, a browser with WebAuthn JSON support and an authenticator with the PRF extension. Keep the vault passphrase available for recovery. The Docker suite uses the reference software authenticator and checks that Bun can decrypt a Rust-created passkey record. Physical devices and browser UI flows have not been tested.
 
+The Revolut comparison runs the Bun client and Rust response mapping on the same fixtures. It checks JSON data, text views, CSV escaping and payment summaries. The mock API tests distinguish transfers between owned accounts from drafts for counterparties, and exercise receipt downloads without contacting a bank.
+
 Drive batches move files and create shortcuts using multipart requests. The client matches responses by content ID, retries individual transient failures and checks shortcut parents locally. A dry run performs metadata lookups only.
 
 ### Service setup
@@ -63,7 +65,7 @@ Drive batches move files and create shortcuts using multipart requests. The clie
 
 - Third-party session plugins, some profile reauthentication and status checks, and parts of the admin UI remain incomplete. Some interactive flows require explicit flags.
 - Slack canvas Markdown conversion and message enrichment are partial. Falco uses a simplified text PDF when UBL has no embedded PDF.
-- Some Falco, Revolut and Kite text views print JSON. Spotify text formatting, library labels and player error messages need further comparison. Some validation and error paths differ from Bun.
+- Some Falco and Kite text views print JSON. Spotify text formatting, library labels and player error messages need further comparison. Some validation and error paths differ from Bun.
 
 Keep production credentials and vaults out of this development environment.
 

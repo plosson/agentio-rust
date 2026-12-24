@@ -148,34 +148,29 @@ pub(super) fn map(op: &str, v: &Value) -> Value {
         }
     }
 }
-fn row(fields: &[&str]) {
-    println!(
-        "{}",
-        fields
-            .iter()
-            .map(|s| if s.contains(['"', ',', '\n']) {
+fn row(fields: &[&str]) -> String {
+    fields
+        .iter()
+        .map(|s| {
+            if s.contains(['"', ',', '\n']) {
                 format!("\"{}\"", s.replace('"', "\"\""))
             } else {
                 s.to_string()
-            })
-            .collect::<Vec<_>>()
-            .join(",")
-    )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
-pub(super) fn csv(op: &str, rows: &[Value]) {
-    let amount = |v: &Value| {
-        v["amount"]
-            .as_f64()
-            .map(|n| format!("{n:.2}"))
-            .unwrap_or_default()
-    };
+pub(super) fn csv(op: &str, rows: &[Value]) -> String {
+    let mut lines = vec![];
+    let amount = |v: &Value| v["amount"].as_f64().map(display::fixed).unwrap_or_default();
     if op == "transactions" {
-        println!(
-            "date,transaction_id,leg_id,type,state,amount,currency,description,merchant,reference,account_id,counterparty_id"
+        lines.push(
+            "date,transaction_id,leg_id,type,state,amount,currency,description,merchant,reference,account_id,counterparty_id".into()
         );
         for t in rows {
             for l in items(t, "legs") {
-                row(&[
+                lines.push(row(&[
                     t["completedAt"].as_str().unwrap_or(text(t, "createdAt")),
                     text(t, "id"),
                     text(l, "legId"),
@@ -188,16 +183,16 @@ pub(super) fn csv(op: &str, rows: &[Value]) {
                     text(t, "reference"),
                     text(l, "accountId"),
                     text(l, "counterpartyId"),
-                ])
+                ]))
             }
         }
     } else {
-        println!(
-            "date,expense_id,state,amount,currency,merchant,category,description,spender,transaction_id,receipt_count,receipt_ids"
+        lines.push(
+            "date,expense_id,state,amount,currency,merchant,category,description,spender,transaction_id,receipt_count,receipt_ids".into()
         );
         for v in rows {
             let ids = items(v, "receiptIds");
-            row(&[
+            lines.push(row(&[
                 v["expenseDate"].as_str().unwrap_or(text(v, "completedAt")),
                 text(v, "id"),
                 text(v, "state"),
@@ -213,9 +208,64 @@ pub(super) fn csv(op: &str, rows: &[Value]) {
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>()
                     .join(" "),
-            ])
+            ]))
         }
     }
+    lines.join("\n")
+}
+fn filename(header: &str) -> Option<String> {
+    let mut plain = None;
+    for field in header.split(';') {
+        let Some((key, value)) = field.trim().split_once('=') else {
+            continue;
+        };
+        let encoded = key.trim().eq_ignore_ascii_case("filename*");
+        let value = value.trim().trim_matches('"');
+        let decoded;
+        let name = if encoded {
+            let Some(data) = value.splitn(3, '\'').nth(2) else {
+                continue;
+            };
+            if data.match_indices('%').any(|(i, _)| {
+                !data
+                    .as_bytes()
+                    .get(i + 1..i + 3)
+                    .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit))
+            }) {
+                continue;
+            }
+            let Ok(s) = percent_encoding::percent_decode_str(data).decode_utf8() else {
+                continue;
+            };
+            decoded = s;
+            decoded.as_ref()
+        } else if key.trim().eq_ignore_ascii_case("filename") {
+            value
+        } else {
+            continue;
+        };
+        let tail = name.rsplit(['/', '\\']).next().unwrap_or_default();
+        if matches!(tail, "" | "." | "..") || tail.contains(char::is_control) {
+            continue;
+        }
+        if encoded {
+            return Some(tail.to_string());
+        }
+        plain.get_or_insert_with(|| tail.to_string());
+    }
+    plain
+}
+fn size(bytes: u64) -> String {
+    let mut n = bytes as f64;
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB"] {
+        if n < 1024.0 {
+            break;
+        }
+        unit = next;
+        n /= 1024.;
+    }
+    format!("{} {unit}", (n * 10.).round() / 10.)
 }
 fn download(
     api: &Api,
@@ -226,6 +276,7 @@ fn download(
 ) -> Result<std::path::PathBuf> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
+        .http_status_as_error(false)
         .timeout_global(Some(std::time::Duration::from_secs(60)))
         .build()
         .into();
@@ -237,19 +288,25 @@ fn download(
     );
     let mut r = agent
         .get(url)
+        .header("Accept", "*/*")
         .header("Authorization", format!("Bearer {}", api.token))
         .call()
-        .map_err(|_| Error("API_ERROR", "Receipt download failed".into()))?;
-    if !r.status().is_success() {
-        return Err(malformed());
-    }
+        .map_err(|_| Error("NETWORK_ERROR", "Could not reach the Revolut API".into()))?;
+    check_status(&mut r, true)?;
     let header = |k: &str| {
         r.headers()
             .get(k)
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
     };
-    let ext = match header("content-type").split(';').next().unwrap_or_default() {
+    let ext = match header("content-type")
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "application/pdf" => "pdf",
         "image/jpeg" | "image/jpg" => "jpg",
         "image/png" => "png",
@@ -260,16 +317,7 @@ fn download(
         "image/tiff" => "tiff",
         _ => "bin",
     };
-    let mut name = header("content-disposition")
-        .split(';')
-        .filter_map(|s| s.trim().strip_prefix("filename="))
-        .map(|s| s.trim_matches('"'))
-        .find(|s| {
-            !matches!(*s, "" | "." | "..")
-                && !s.contains(['/', '\\'])
-                && !s.contains(char::is_control)
-        })
-        .map(String::from)
+    let mut name = filename(header("content-disposition"))
         .unwrap_or_else(|| format!("{}.{ext}", enc(receipt)));
     if bulk {
         name = format!("{}-{name}", enc(expense))
@@ -302,6 +350,22 @@ fn download(
     Err(config("Too many duplicate receipt filenames"))
 }
 pub(super) fn receipts(api: &Api, a: &Args, rows: &[Value], dir: &str, bulk: bool) -> Result<()> {
+    let total = rows
+        .iter()
+        .map(|row| {
+            items(row, "receiptIds")
+                .iter()
+                .filter(|r| a.get("receipt").is_none_or(|id| *r == id))
+                .count()
+        })
+        .sum::<usize>();
+    if bulk && total == 0 {
+        eprintln!("No receipts to download");
+        return Ok(());
+    }
+    if !bulk && total > 1 {
+        println!("Downloading {total} receipt(s)...\n")
+    }
     let mut count = 0;
     let mut failed = 0;
     for row in rows {
@@ -313,24 +377,110 @@ pub(super) fn receipts(api: &Api, a: &Args, rows: &[Value], dir: &str, bulk: boo
                 Ok(path) => {
                     count += 1;
                     if !bulk {
-                        println!("{}", path.display())
+                        let bytes = std::fs::metadata(&path)?.len();
+                        println!(
+                            "Downloaded: {}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        );
+                        println!(
+                            "  Path: {}",
+                            path.strip_prefix(".").unwrap_or(&path).display()
+                        );
+                        println!("  Size: {}", size(bytes));
+                        if total > 1 {
+                            println!()
+                        }
                     }
                 }
                 Err(e) if bulk => {
                     failed += 1;
-                    eprintln!("Failed to download receipt {rid}: {}", e.1)
+                    eprintln!(
+                        "Failed to download receipt {rid} of expense {}: {}",
+                        text(row, "id"),
+                        e.1
+                    )
                 }
                 Err(e) => return Err(e),
             }
         }
     }
     if bulk {
-        eprintln!("Downloaded {count} receipt(s) to {dir}, {failed} failed")
+        let suffix = if failed > 0 {
+            format!(", {failed} failed")
+        } else {
+            String::new()
+        };
+        eprintln!("Downloaded {count} receipt(s) to {dir}{suffix}")
     } else if count == 0 {
-        if a.has("receipt") {
-            return Err(Error("NOT_FOUND", "Receipt not found".into()));
+        if let Some(rid) = a.get("receipt") {
+            let id = a.arg(0)?;
+            return Err(Error(
+                "NOT_FOUND",
+                format!(
+                    "Expense {id} has no receipt \"{rid}\"\nSuggestion: Run: agentio revolut expense {id}"
+                ),
+            ));
         }
         println!("No receipts found")
     }
     Ok(())
+}
+
+#[test]
+fn receipt_names_and_errors() {
+    use tiny_http::{Header, Response, Server};
+    assert_eq!(
+        filename("attachment; filename=backup; FILENAME*=UTF-8''%2Ftmp%2FBill%201.pdf").as_deref(),
+        Some("Bill 1.pdf")
+    );
+    assert_eq!(
+        filename(r#"filename="..\other\ok.jpg"; filename*=UTF-8''%zz"#).as_deref(),
+        Some("ok.jpg")
+    );
+    assert!(filename("filename*=UTF-8''%2e%2e").is_none());
+    assert!(filename("filename*=UTF-8''%00bad").is_none());
+    assert_eq!(size(1536), "1.5 KB");
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let worker = std::thread::spawn(move || {
+        for code in [200, 200, 403, 401] {
+            let req = server
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            if code != 401 {
+                assert_eq!(req.url(), "/expenses/exp/receipts/r/content")
+            }
+            req.respond(
+                Response::from_string("fixture")
+                    .with_status_code(code)
+                    .with_header(
+                        Header::from_bytes(
+                            "Content-Disposition",
+                            "attachment; filename=../file.jpg",
+                        )
+                        .unwrap(),
+                    ),
+            )
+            .unwrap()
+        }
+    });
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().to_str().unwrap();
+    let api = Api {
+        base: &base,
+        token: "fixture",
+    };
+    for name in ["file.jpg", "file-2.jpg"] {
+        let file = download(&api, "exp", "r", path, false).unwrap();
+        assert_eq!(file, d.path().join(name));
+        assert_eq!(std::fs::read(file).unwrap(), b"fixture");
+    }
+    let err = download(&api, "exp", "r", path, false).unwrap_err();
+    assert_eq!(err.0, "PERMISSION_DENIED");
+    assert!(err.1.contains("read access to expenses"));
+    let err = api.get("/accounts").unwrap_err();
+    assert_eq!(err.0, "AUTH_FAILED");
+    assert!(err.1.contains("re-authorise"));
+    worker.join().unwrap()
 }

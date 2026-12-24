@@ -7,6 +7,7 @@ use crate::{
 use serde_json::{Value, json};
 mod auth;
 pub use auth::{refresh, setup, signin};
+mod display;
 mod output;
 mod writes;
 fn base(c: &Value) -> Result<&'static str> {
@@ -29,6 +30,36 @@ fn segment(s: &str) -> Result<String> {
     }
     Ok(enc(s))
 }
+fn check_status(res: &mut ureq::http::Response<ureq::Body>, receipt: bool) -> Result<()> {
+    let status = res.status().as_u16();
+    if res.status().is_success() {
+        return Ok(());
+    }
+    let code = match status {
+        401 => "AUTH_FAILED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        429 => "RATE_LIMITED",
+        _ => "API_ERROR",
+    };
+    let hint = match status {
+        401 => "\nSuggestion: Run: agentio revolut profile add to re-authorise",
+        403 if receipt => {
+            "\nSuggestion: The Revolut API app needs read access to expenses; check its permissions in the Revolut Business app"
+        }
+        _ => "",
+    };
+    let body = res
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_string()
+        .unwrap_or_default();
+    Err(Error(
+        code,
+        format!("Revolut API error ({status}): {body}{hint}"),
+    ))
+}
 impl<'a> Api<'a> {
     fn from(c: &'a Value) -> Result<Self> {
         let token = text(c, "accessToken");
@@ -41,7 +72,16 @@ impl<'a> Api<'a> {
         })
     }
     fn call(&self, m: &str, p: &str, b: Value) -> Result<Value> {
-        services::request(m, &format!("{}{p}", self.base), Some(self.token), b)
+        let mut res = services::request_raw(m, &format!("{}{p}", self.base), Some(self.token), b)?;
+        check_status(&mut res, false)?;
+        if res.status() == 204 {
+            return Ok(Value::Null);
+        }
+        res.body_mut()
+            .with_config()
+            .limit(32 * 1024 * 1024)
+            .read_json()
+            .map_err(|_| malformed())
     }
     fn get(&self, p: &str) -> Result<Value> {
         self.call("GET", p, Value::Null)
@@ -138,7 +178,14 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
             format!("/{root}/{}", segment(a.arg(0)?)?)
         }
         _ => {
-            ctx.writable(op)?;
+            ctx.writable(match op {
+                "pay" => "move money",
+                "counterparties add" => "add a counterparty",
+                "counterparties delete" => "delete a counterparty",
+                "drafts delete" => "delete a payment draft",
+                "links cancel" => "cancel a payout link",
+                _ => op,
+            })?;
             return writes::execute(api, a, op);
         }
     };
@@ -181,16 +228,16 @@ pub fn run(ctx: &Context) -> Result<()> {
     }
     if !v.is_null() {
         if a.get("format") == Some("csv") && matches!(op, "expenses" | "transactions") {
-            output::csv(op, v.as_array().unwrap())
-        } else if a.get("format") != Some("json") && op == "accounts" {
-            for row in v.as_array().unwrap() {
+            println!("{}", output::csv(op, v.as_array().unwrap()))
+        } else if a.get("format") != Some("json") {
+            if op != "pay" {
                 println!(
-                    "{} ({})  {} {}  {}",
-                    text(row, "name"),
-                    text(row, "id"),
-                    row["balance"],
-                    text(row, "currency"),
-                    text(row, "state")
+                    "{}",
+                    display::render(
+                        op,
+                        &v,
+                        a.pos.first().map(String::as_str).unwrap_or_default()
+                    )
                 )
             }
         } else {
@@ -292,4 +339,51 @@ fn transfer_and_draft_are_distinct() {
     assert_eq!(v[0]["spender"], "Demo");
     assert_eq!(v[0]["amount"], 2);
     worker.join().unwrap()
+}
+
+#[test]
+#[ignore = "runs in Docker dev with the reference source and Bun"]
+fn compare_bun() {
+    let output = std::process::Command::new("bun")
+        .arg("tests/revolut.ts")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let oracle: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(items(&oracle, "cases").len(), 17);
+    for case in items(&oracle, "cases") {
+        let op = text(case, "op");
+        let raw = &case["raw"];
+        let rows = match op {
+            "expenses" => raw["expenses"].as_array(),
+            "drafts list" => raw["payment_orders"].as_array(),
+            _ => raw.as_array(),
+        };
+        let mapped = if let Some(rows) = rows {
+            rows.iter().map(|row| output::map(op, row)).collect()
+        } else {
+            output::map(op, raw)
+        };
+        assert_eq!(mapped, case["data"], "JSON {op}");
+        assert_eq!(
+            display::render(op, &mapped, "draft"),
+            text(case, "text"),
+            "text {op}"
+        );
+        if let Some(csv) = case["csv"].as_str() {
+            assert_eq!(output::csv(op, mapped.as_array().unwrap()), csv, "CSV {op}");
+        }
+    }
+    assert_eq!(
+        display::payment(&oracle["transfer"], "summary", true),
+        text(&oracle, "transferText")
+    );
+    assert_eq!(
+        display::payment(&json!({"id":"d"}), "summary", false),
+        text(&oracle, "draftText")
+    );
 }

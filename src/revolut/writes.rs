@@ -26,59 +26,83 @@ fn required<'a>(a: &'a Args, k: &str) -> Result<&'a str> {
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| invalid(format!("Missing --{k}")))
 }
+fn describe(v: &Value) -> String {
+    if text(v, "name").is_empty() {
+        text(v, "id").into()
+    } else {
+        format!(r#""{}""#, text(v, "name"))
+    }
+}
 fn pay(api: &Api, a: &Args) -> Result<Value> {
     let from = required(a, "from")?;
     let to = required(a, "to")?;
-    let amount = required(a, "amount")?
+    let raw_amount = required(a, "amount")?;
+    let amount = raw_amount
+        .trim()
         .parse::<f64>()
         .ok()
         .filter(|n| n.is_finite() && *n > 0.)
-        .ok_or_else(|| invalid("--amount must be positive"))?;
+        .ok_or_else(|| {
+            invalid(format!(
+                r#"--amount must be a positive number, got "{raw_amount}""#
+            ))
+        })?;
     let currency = required(a, "currency")?.trim().to_uppercase();
     if let Some(date) = a.get("on") {
-        chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-            .map_err(|_| invalid("--on must be YYYY-MM-DD"))?;
+        if date.len() != 10 || chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
+            return Err(invalid(format!(
+                r#"--on must be a date as YYYY-MM-DD, got "{date}""#
+            )));
+        }
     }
     let charge = a.get("charge-bearer").map(|s| s.trim().to_lowercase());
     if charge
         .as_deref()
         .is_some_and(|s| !matches!(s, "shared" | "debtor"))
     {
-        return Err(invalid("Expected shared or debtor"));
+        return Err(invalid(format!(
+            "Unknown charge bearer \"{}\"\nSuggestion: Use shared (SHA, fees split) or debtor (OUR, you pay all fees)",
+            a.get("charge-bearer").unwrap_or_default()
+        )));
     }
     let raw = api.get("/accounts")?;
     let accounts = raw.as_array().ok_or_else(malformed)?;
     let source = accounts
         .iter()
         .find(|x| x["id"] == from)
-        .ok_or_else(|| Error("NOT_FOUND", "Unknown source account".into()))?;
+        .ok_or_else(|| Error("NOT_FOUND", format!("--from \"{from}\" is not one of your accounts\nSuggestion: Run: agentio revolut accounts")))?;
     if let Some(target) = accounts.iter().find(|x| x["id"] == to) {
-        if [
-            "to-account",
-            "to-card",
-            "reason-code",
-            "title",
-            "charge-bearer",
-            "on",
-        ]
-        .iter()
-        .any(|k| a.has(k))
-        {
+        if a.has("to-account") || a.has("to-card") {
             return Err(invalid(
-                "Draft options cannot be used for immediate transfers",
+                "--to-account and --to-card only apply to counterparty payments",
             ));
         }
-        if source["currency"] != currency || target["currency"] != currency {
-            return Err(invalid("Both accounts must hold the transfer currency"));
+        if charge.is_some() || a.has("reason-code") {
+            return Err(invalid(
+                "--charge-bearer and --reason-code only apply to counterparty payments",
+            ));
         }
-        if !confirm(
-            a,
-            format!(
-                "Move {amount} {currency} from {} ({from}) to {} ({to}) immediately",
-                text(source, "name"),
-                text(target, "name")
-            ),
-        )? {
+        if a.has("on") || a.has("title") {
+            return Err(invalid(format!(
+                "--on and --title only apply to counterparty payments\nSuggestion: \"{to}\" is your own account, so the money moves immediately and there is no draft to schedule or name"
+            )));
+        }
+        if source["currency"] != currency || target["currency"] != currency {
+            return Err(invalid(format!(
+                "Moving money between your own accounts needs a single currency: {} holds {}, {} holds {}, and --currency is {currency}\nSuggestion: Exchange the funds in the Revolut Business app first",
+                describe(source),
+                text(source, "currency"),
+                describe(target),
+                text(target, "currency")
+            )));
+        }
+        let summary = format!(
+            "Move {} {currency} from {} to {} (your own account)",
+            display::fixed(amount),
+            describe(source),
+            describe(target)
+        );
+        if !confirm(a, summary.clone())? {
             return Ok(Value::Null);
         }
         let rid = a
@@ -95,9 +119,14 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
                 format!("{msg}. Check the transaction status before retrying. Request ID {rid}"),
             )
         })?;
-        return Ok(output::map("transfer", &v));
+        let result = output::map("transfer", &v);
+        if a.get("format") != Some("json") {
+            println!("{}", display::payment(&result, &summary, true))
+        }
+        return Ok(result);
     }
-    let reference = required(a, "reference")?;
+    let reference =
+        required(a, "reference").map_err(|_| invalid("A payment draft requires --reference"))?;
     let cp = api.get(&format!("/counterparty/{}", segment(to)?))?;
     if cp["id"] != to {
         return Err(malformed());
@@ -121,7 +150,21 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
         b["schedule_for"] = json!(s)
     }
     let v = api.call("POST", "/payment-drafts", b)?;
-    Ok(json!({"id":v["id"].as_str().ok_or_else(malformed)?}))
+    let result = json!({"id":v["id"].as_str().ok_or_else(malformed)?});
+    if a.get("format") != Some("json") {
+        let when = a
+            .get("on")
+            .map(|d| format!(", scheduled for {d}"))
+            .unwrap_or_default();
+        let summary = format!(
+            "Drafted {} {currency} to {}{when}, from {}",
+            display::fixed(amount),
+            text(&cp, "name"),
+            describe(source)
+        );
+        println!("{}", display::payment(&result, &summary, false))
+    }
+    Ok(result)
 }
 pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     if op == "pay" {
@@ -135,6 +178,11 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             "company-name bank-country currency iban bic account-no sort-code routing-number email phone",
         );
         if !b["company_name"].is_string() {
+            if required(a, "first-name").is_err() || required(a, "last-name").is_err() {
+                return Err(invalid(
+                    "A counterparty needs a name\nSuggestion: Pass --company-name, or both --first-name and --last-name",
+                ));
+            }
             b["individual_name"] =
                 json!({"first_name":required(a,"first-name")?,"last_name":required(a,"last-name")?})
         }
@@ -156,16 +204,20 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         let msg = match op {
             "links cancel" => format!(
                 "Cancel the {} {} payout link to {}",
-                v["amount"],
+                display::fixed(v["amount"].as_f64().ok_or_else(malformed)?),
                 text(&v, "currency"),
                 text(&v, "counterparty_name")
             ),
             "drafts delete" => format!(
-                "Delete payment draft {} ({id}, {} payments)",
-                text(&v, "title"),
+                "Delete payment draft {} ({} payment(s))",
+                if text(&v, "title").is_empty() {
+                    id.to_string()
+                } else {
+                    format!(r#""{}""#, text(&v, "title"))
+                },
                 items(&v, "payments").len()
             ),
-            _ => format!("Delete counterparty {} ({id})", text(&v, "name")),
+            _ => format!(r#"Delete counterparty "{}" ({id})"#, text(&v, "name")),
         };
         if !confirm(a, msg)? {
             return Ok(Value::Null);
@@ -173,10 +225,17 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     }
     if op == "links cancel" {
         api.call("POST", &format!("{path}/cancel"), Value::Null)?;
-        println!("Cancelled payout link {id}")
+        println!("Cancelled payout link: {id}")
     } else {
         api.call("DELETE", &path, Value::Null)?;
-        println!("Deleted {id}")
+        println!(
+            "Deleted {}: {id}",
+            if op == "drafts delete" {
+                "payment draft"
+            } else {
+                "counterparty"
+            }
+        )
     }
     Ok(Value::Null)
 }

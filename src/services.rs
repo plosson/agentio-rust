@@ -23,32 +23,7 @@ pub fn request_meta(
     token: Option<&str>,
     body: Value,
 ) -> Result<(u16, ureq::http::HeaderMap, Value)> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(60)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    macro_rules! auth {
-        ($req:expr) => {{
-            let req = $req.header("Accept", "application/json");
-            if let Some(token) = token {
-                req.header("Authorization", format!("Bearer {token}"))
-            } else {
-                req
-            }
-        }};
-    }
-    let mut res = match method {
-        "GET" => auth!(agent.get(url)).call(),
-        "PUT" => auth!(agent.put(url)).send_json(body),
-        "POST" if body.is_null() => auth!(agent.post(url)).send_empty(),
-        "POST" => auth!(agent.post(url)).send_json(body),
-        "PATCH" => auth!(agent.patch(url)).send_json(body),
-        "DELETE" => auth!(agent.delete(url)).call(),
-        _ => return Err(invalid("Unsupported HTTP method")),
-    }
-    .map_err(|_| Error("NETWORK_ERROR", "Service request failed".into()))?;
+    let mut res = request_raw(method, url, token, body)?;
     let status = res.status().as_u16();
     let raw = res
         .body_mut()
@@ -357,4 +332,38 @@ pub fn validate(id: &str, c: &Value) -> Result<String> {
         return Err(config("Invalid Graphiti health response"));
     }
     Ok(base.into())
+}
+
+pub(crate) fn request_raw(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: Value,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(60)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    macro_rules! auth {
+        ($req:expr) => {{
+            let req = $req.header("Accept", "application/json");
+            if let Some(token) = token {
+                req.header("Authorization", format!("Bearer {token}"))
+            } else {
+                req
+            }
+        }};
+    }
+    match method {
+        "GET" => auth!(agent.get(url)).call(),
+        "PUT" => auth!(agent.put(url)).send_json(body),
+        "POST" if body.is_null() => auth!(agent.post(url)).send_empty(),
+        "POST" => auth!(agent.post(url)).send_json(body),
+        "PATCH" => auth!(agent.patch(url)).send_json(body),
+        "DELETE" => auth!(agent.delete(url)).call(),
+        _ => return Err(invalid("Unsupported HTTP method")),
+    }
+    .map_err(|_| Error("NETWORK_ERROR", "Service request failed".into()))
 }
