@@ -150,6 +150,36 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     } else {
         &a.path[0]
     };
+    if svc == "gchat" {
+        let method = match a.get("chat-method") {
+            Some(method) => method.to_owned(),
+            None => prompt("Profile type (oauth or webhook)", false)?,
+        };
+        match method.as_str() {
+            "webhook" => {
+                let url = prompt("Webhook URL", true)?;
+                if !url.starts_with("https://chat.googleapis.com/") {
+                    return Err(invalid("Not a Google Chat webhook URL"));
+                }
+                services::request(
+                    "POST",
+                    &url,
+                    None,
+                    json!({"text":"Test message from agentio"}),
+                )?;
+                crate::profiles::add(
+                    store,
+                    a,
+                    svc,
+                    "webhook",
+                    json!({"type":"webhook","webhookUrl":url}),
+                )?;
+                return Ok(());
+            }
+            "oauth" | "" => (),
+            _ => return Err(invalid("Expected oauth or webhook")),
+        }
+    }
     let scopes = match svc {
         "gtasks" => "tasks",
         "gmail" => "gmail.readonly gmail.send gmail.compose gmail.modify gmail.settings.basic",
@@ -175,48 +205,23 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
         .map(|s| format!("https://www.googleapis.com/auth/{s}"))
         .collect::<Vec<_>>()
         .join(" ");
-    let listener = tiny_http::Server::http("127.0.0.1:0").map_err(|e| config(e.to_string()))?;
-    let redirect = format!("http://{}/", listener.server_addr());
-    let state = crate::crypto::random_key();
-    let url = query(
+    let (code, redirect) = crate::oauth::authorize(
+        "Google",
+        a.has("no-browser"),
+        0,
         "https://accounts.google.com/o/oauth2/v2/auth",
-        &[
+        vec![
             ("response_type", "code".into()),
             ("client_id", client_id),
-            ("redirect_uri", redirect.clone()),
             ("access_type", "offline".into()),
             ("prompt", "consent".into()),
             ("scope", scopes),
-            ("state", state.clone()),
         ],
-    );
-    eprintln!("Open this Google authorization URL in a browser:\n{url}");
-    let req = listener
-        .recv_timeout(Duration::from_secs(300))?
-        .ok_or_else(|| Error("AUTH_FAILED", "Google sign-in timed out".into()))?;
-    let mut params = std::collections::HashMap::new();
-    for pair in req.url().split_once('?').map_or("", |(_, q)| q).split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            params.insert(
-                k.to_owned(),
-                percent_encoding::percent_decode_str(v)
-                    .decode_utf8_lossy()
-                    .to_string(),
-            );
-        }
-    }
-    if params.get("state") != Some(&state) || !params.contains_key("code") {
-        let _ =
-            req.respond(tiny_http::Response::from_string("Sign-in failed").with_status_code(400));
-        return Err(Error("AUTH_FAILED", "Google sign-in failed".into()));
-    }
-    let _ = req.respond(tiny_http::Response::from_string(
-        "Return to the agentio terminal.",
-    ));
+    )?;
     let tokens = exchange(&[
         ("grant_type", "authorization_code"),
         ("redirect_uri", &redirect),
-        ("code", &params["code"]),
+        ("code", &code),
     ])?;
     let info = services::request(
         "GET",

@@ -65,6 +65,7 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     setting("AGENTIO_ATLASSIAN_CLIENT_SECRET")?;
     let (code, redirect) = crate::oauth::authorize(
         svc,
+        a.has("no-browser"),
         9999,
         "https://auth.atlassian.com/authorize",
         vec![

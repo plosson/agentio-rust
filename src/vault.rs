@@ -193,7 +193,7 @@ pub fn export(data: &Value, mut args: &[&str]) -> Option<i32> {
 }
 
 /// Only the host can read the entire vault. GitHub receives the portable
-/// configuration, excluding hub API keys and administrative state.
+/// configuration and credentials, as in the Bun export helper.
 pub fn github_export(data: &Value) -> crate::cli::Result<(Zeroizing<String>, String)> {
     let export = json!({"version":1,"config":data["config"],"credentials":data["credentials"]});
     let key = Zeroizing::new(crypto::random_key());

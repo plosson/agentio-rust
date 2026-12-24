@@ -4,13 +4,13 @@ use std::{
     io::{IsTerminal, Read, Write},
     process::{Command, Stdio},
 };
-fn optional<'a>(a: &'a Args, flag: &str) -> Result<Option<&'a str>> {
+pub(crate) fn optional<'a>(a: &'a Args, flag: &str) -> Result<Option<&'a str>> {
     match a.get(flag).map(str::trim) {
         Some("") => Err(invalid(format!("--{flag} cannot be empty"))),
         other => Ok(other),
     }
 }
-fn stdin() -> Result<String> {
+pub(crate) fn stdin() -> Result<String> {
     let mut s = String::new();
     if !std::io::stdin().is_terminal() {
         std::io::stdin().read_to_string(&mut s)?;

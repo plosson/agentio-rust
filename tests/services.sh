@@ -80,3 +80,22 @@ if r "$@" --yes 2>"$HOME/error"; then exit 1; fi
 grep -q PERMISSION_DENIED "$HOME/error"
 compare "$@" --dry-run
 echo 'Recommand document numbering, masking, live confirmation and read-only checks passed'
+compare recommand profile list --strict
+compare discourse profile list
+compare profile reauth discourse
+compare github profile list
+compare gdrive profile list
+echo 'Profile details, empty profile lists and reauth skip checks passed'
+cat > "$HOME/bin/claude" <<'STUB'
+#!/bin/sh
+set -e
+[ "$ANTHROPIC_API_KEY" = sk-ant-api-fixture ]
+[ -z "$AGENTIO_HOME$AGENTIO_PASSPHRASE$ANTHROPIC_BASE_URL" ] 2>/dev/null || exit 1
+[ "$(cat)" = "$(printf 'Prompt\n\nPiped')" ]
+printf '%s\n' '{"result":"Answer","modelUsage":{"fixture":{}},"usage":{"input_tokens":3},"total_cost_usd":0.1,"duration_ms":42}'
+STUB
+chmod +x "$HOME/bin/claude"
+r claude profile add --token sk-ant-api-fixture --model fixture
+printf Piped | ANTHROPIC_BASE_URL=https://example.invalid PATH="$HOME/bin:$PATH" r claude ask Prompt --json > "$HOME/claude"
+bun -e 'const r=await Bun.stdin.json(); if(r.answer!=="Answer"||r.usage.input_tokens!==3||r.model!=="fixture"||r.durationMs!==42)process.exit(1)' < "$HOME/claude"
+echo 'Isolated Claude adapter checks passed'

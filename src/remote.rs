@@ -175,28 +175,12 @@ impl Hub {
                 vault::profiles(&data, &cat["services"], a.pos.first().map(String::as_str))
                     .ok_or_else(|| invalid("Unknown service"))?
             ),
-            [svc, "profile", "list"] => {
-                let mut names = data["config"]["profiles"][svc]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|p| {
-                        format!(
-                            "{}{}",
-                            vault::name(p).unwrap_or_default(),
-                            if p["readOnly"] == true {
-                                " [read-only]"
-                            } else {
-                                ""
-                            }
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                names.sort();
-                for name in names {
-                    println!("{name}");
-                }
-            }
+            [svc, "profile", "list"] => crate::profiles::list(
+                svc,
+                a,
+                crate::google::items(&data["config"]["profiles"], svc),
+                |id| Ok(self.credentials(svc, id, a)?["credentials"].clone()),
+            )?,
             [svc, "profile", "add"] if manage => plugins::configure(
                 &mut RemoteTarget {
                     hub: &self,
@@ -213,6 +197,24 @@ impl Hub {
                 a,
                 a.arg(0)?,
             )?,
+            ["profile", "reauth"] if manage => {
+                let svc = a.arg(0)?;
+                let id = crate::profiles::renewal_name(&data, a)?;
+                let path = route(svc, &id);
+                let old = self.request(
+                    "POST",
+                    &format!("{path}/credentials?refresh=false"),
+                    json!({"command":"profile reauth"}),
+                )?;
+                if let Some(creds) = crate::profiles::renew(a, &id, &old["credentials"])? {
+                    self.request(
+                        "PUT",
+                        &path,
+                        json!({"credentials":creds,"replaceOnly":true}),
+                    )?;
+                    eprintln!("  Done ({id})");
+                }
+            }
             ["profile", op @ ("remove" | "rename")] if manage => {
                 let svc = a.arg(0)?;
                 let id = a.arg(1)?;

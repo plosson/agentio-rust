@@ -113,6 +113,8 @@ remote secrets profile remove --profile edited
 if r secrets get NEW --profile edited; then exit 1; fi
 echo 'Hub management checks passed'
 remote notes profile add --url "$base" --api-key test-key --profile remote-lab --read-only
+remote notes profile list --strict >"$HOME/remote-list"
+grep -Fq "remote-lab [read-only] - $base" "$HOME/remote-list"
 remote notes folders --profile remote-lab --json > "$HOME/remote-notes"
 r notes folders --profile remote-lab --json > "$HOME/local-notes"
 diff -u "$HOME/local-notes" "$HOME/remote-notes"

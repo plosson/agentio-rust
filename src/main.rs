@@ -1,5 +1,6 @@
 mod ask;
 mod atlassian;
+mod claude;
 mod cli;
 #[cfg(feature = "upstream-plugins")]
 mod compat;
@@ -231,6 +232,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
             );
             Ok(())
         }
+        ["profile", "reauth"] => profiles::renew_local(store, &a),
         ["profile", "add"] => plugins::setup(&mut store, &a, a.arg(0)?),
         ["profile", op] => profiles::run(&mut store, &a, a.arg(0)?, op, true),
         [svc, "profile", "add"] => plugins::setup(&mut store, &a, svc),

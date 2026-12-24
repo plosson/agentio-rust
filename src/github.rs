@@ -30,6 +30,7 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     let secret = setting("AGENTIO_GITHUB_CLIENT_SECRET")?;
     let (code, redirect) = crate::oauth::authorize(
         "GitHub",
+        a.has("no-browser"),
         0,
         "https://github.com/login/oauth/authorize",
         vec![("client_id", id.clone()), ("scope", "repo".into())],

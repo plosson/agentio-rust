@@ -108,6 +108,14 @@ impl Plugin {
     }
 }
 pub static REGISTRY: &[Plugin] = &[
+    Plugin {
+        id: "claude",
+        setup: Some(crate::claude::setup),
+        handler: crate::claude::run,
+        refresh: Some(crate::claude::refresh),
+        validate: crate::claude::validate,
+        private_fields: &["refreshToken"],
+    },
     Plugin::new(
         "github",
         Some(crate::github::setup),
@@ -278,7 +286,7 @@ pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
         store.data["credentials"][svc][&id] = updated;
         store.save()?;
     }
-    let credentials = &backend.data()["credentials"][svc][&id];
+    let credentials = backend.data()["credentials"][svc][&id].clone();
     if !credentials.is_object() {
         return Err(Error("NOT_FOUND", "No credentials stored".into()));
     }
@@ -286,7 +294,7 @@ pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
         args: a,
         service: svc,
         profile: &id,
-        credentials,
+        credentials: &credentials,
         read_only,
     };
     if svc == "github" && ctx.op() == "install" {
@@ -297,7 +305,10 @@ pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
             ));
         };
         let (key, encrypted) = vault::github_export(&store.data)?;
+        drop(backend);
         return crate::github::install(&ctx, &key, &encrypted);
     }
+    // Network calls and long-running commands must not hold the vault writer lock.
+    drop(backend);
     (plugin.handler)(&ctx)
 }

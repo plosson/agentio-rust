@@ -1,6 +1,7 @@
 use crate::{cli::*, google::query};
 pub fn authorize(
     svc: &str,
+    manual: bool,
     port: u16,
     base: &str,
     mut params: Vec<(&str, String)>,
@@ -11,25 +12,69 @@ pub fn authorize(
         .server_addr()
         .to_ip()
         .ok_or_else(|| config("Missing callback address"))?;
-    let redirect = format!("http://localhost:{}/callback", addr.port());
+    let redirect = if svc == "Google" {
+        format!("http://{addr}/")
+    } else {
+        format!("http://localhost:{}/callback", addr.port())
+    };
     let state = crate::crypto::random_key();
     params.push(("redirect_uri", redirect.clone()));
     params.push(("state", state.clone()));
     let auth = query(base, &params);
     eprintln!("Open this URL to authorize {svc}:\n{auth}");
+    if manual {
+        let raw = prompt("Paste the redirect URL", true)?;
+        return Ok((callback(&raw, &redirect, &state)?, redirect));
+    }
     let req = listener
         .recv_timeout(std::time::Duration::from_secs(300))?
         .ok_or_else(|| Error("AUTH_FAILED", "Sign-in timed out".into()))?;
-    let (path, params) = req.url().split_once('?').unwrap_or_default();
-    let p = url::form_urlencoded::parse(params.as_bytes())
-        .into_owned()
-        .collect::<std::collections::HashMap<_, _>>();
-    if path != "/callback" || p.get("state") != Some(&state) || !p.contains_key("code") {
+    let origin = url::Url::parse(&redirect)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    let code = callback(&format!("{origin}{}", req.url()), &redirect, &state);
+    if code.is_err() {
         req.respond(tiny_http::Response::from_string("Sign-in failed").with_status_code(400))?;
-        return Err(Error("AUTH_FAILED", "Invalid OAuth callback".into()));
+    } else {
+        req.respond(tiny_http::Response::from_string(
+            "Return to Agentio to finish signing in.",
+        ))?;
     }
-    req.respond(tiny_http::Response::from_string(
-        "Return to Agentio to finish signing in.",
-    ))?;
-    Ok((p["code"].clone(), redirect))
+    Ok((code?, redirect))
+}
+fn callback(raw: &str, redirect: &str, state: &str) -> Result<String> {
+    let bad = || Error("AUTH_FAILED", "Invalid OAuth callback".into());
+    let url = url::Url::parse(raw).map_err(|_| bad())?;
+    if raw.split_once('?').map(|s| s.0) != Some(redirect) {
+        return Err(bad());
+    }
+    let mut code = None;
+    let mut valid = false;
+    for (k, v) in url.query_pairs() {
+        match k.as_ref() {
+            "state" if !valid && v == state => valid = true,
+            "code" if code.is_none() && !v.is_empty() => code = Some(v.into_owned()),
+            "error" | "code" | "state" => return Err(bad()),
+            _ => (),
+        }
+    }
+    code.filter(|_| valid).ok_or_else(bad)
+}
+#[test]
+fn validate_redirect() {
+    let redirect = "http://localhost:9000/callback";
+    for suffix in [
+        "?code=a",
+        "?state=bad&code=x",
+        "?state=ok&state=ok&code=x",
+        "/more?state=ok&code=y",
+        "?state=ok&code=x&error=denied",
+    ] {
+        assert!(callback(&format!("{redirect}{suffix}"), redirect, "ok").is_err())
+    }
+    assert_eq!(
+        callback(&format!("{redirect}?code=a%2Bb&state=ok"), redirect, "ok").unwrap(),
+        "a+b"
+    )
 }
