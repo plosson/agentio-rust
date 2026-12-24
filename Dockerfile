@@ -20,7 +20,17 @@ COPY catalog.json ./
 COPY src src
 RUN cargo build --release --locked
 
+# Separate binary because the WhatsApp SDK and SQLx use incompatible SQLite ABIs.
+FROM rust:1-slim AS session
+WORKDIR /work/session
+RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev pkg-config && rm -rf /var/lib/apt/lists/*
+COPY session/Cargo.* ./
+RUN mkdir src && echo 'fn main(){}' > src/main.rs && cargo build --locked --release -j 4 && cargo clean -p agentio-session --release && rm src/main.rs
+COPY session/src src
+RUN cargo build --locked --release --offline -j 4
+
 FROM build AS dev
+COPY --from=session /work/session/target/release/agentio-session /work/rust/target/release/agentio-session
 COPY --from=reference /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=reference /work /work
 COPY tests tests
@@ -37,6 +47,7 @@ WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/agentio"]
 
 FROM debian:trixie-slim AS standalone
+COPY --from=session /work/session/target/release/agentio-session /usr/local/bin/agentio-session
 COPY --from=build /work/rust/target/release/agentio /usr/local/bin/agentio
 ENV HOME=/tmp/home AGENTIO_HOME=/tmp/home/config
 WORKDIR /workspace

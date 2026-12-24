@@ -170,6 +170,7 @@ impl Hub {
         }
         let manage = listing["canManageProfiles"] == true;
         match path.as_slice() {
+            ["status"] => return crate::status::remote(&self, home, &data, manage, a, cat),
             ["profile", "list"] => println!(
                 "{}",
                 vault::profiles(&data, &cat["services"], a.pos.first().map(String::as_str))

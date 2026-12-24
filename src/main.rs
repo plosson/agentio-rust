@@ -39,6 +39,7 @@ use cli::*;
 mod catalog;
 mod crypto;
 mod vault;
+mod whatsapp;
 
 use std::{
     env, fs,
@@ -62,6 +63,13 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
     if matches!(args, ["--version" | "-V"]) {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    if matches!(args, ["reauth"] | ["reauth", "--all"]) {
+        let home = config_dir().ok_or_else(|| config("Missing HOME"))?;
+        if remote::Hub::from_home(&home)?.is_some() {
+            return Err(config("Manage reauthentication on the hub"));
+        }
+        return status::reauth(home, args.len() == 2, cat);
     }
     if let Some(&cmd) = args.first()
         && !cmd.starts_with('-')
@@ -150,6 +158,13 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         args
     };
     let a = Args::parse(cat, args)?;
+    if a.path.first().is_some_and(|s| s == "whatsapp")
+        && (a.path.get(1).is_none_or(|s| s != "profile")
+            || a.path.get(2).is_some_and(|s| s == "add"))
+        || a.path == ["profile", "add"] && a.pos.first().is_some_and(|s| s == "whatsapp")
+    {
+        return whatsapp::run(&home, &a);
+    }
     if a.path == ["login"] {
         return login::run(&home, &a, cat);
     }

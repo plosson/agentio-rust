@@ -4,3 +4,5 @@
 !src/**
 !tests/**
 !catalog.json
+!session/Cargo.*
+!session/src/**

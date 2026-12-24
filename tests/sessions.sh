@@ -1,0 +1,84 @@
+#!/bin/sh
+set -eu
+[ -f /.dockerenv ] || exit 1
+export HOME="$(mktemp -d)" NODE_ENV=test AGENTIO_NO_AUTO_UPDATE=1
+export AGENTIO_HOME="$HOME/config" AGENTIO_PASSPHRASE='docker session fixture'
+worker="$PWD/target/release/agentio-session"
+(
+  mkdir "$HOME/offline"
+  cd "$HOME/offline"
+  init() { printf '{"key":"%064d","offline":true}\n' "$1"; }
+  { init 1; echo '{"op":"contacts"}'; } | timeout 15 "$worker" >out
+  grep -q '"result":\[\]' out
+  for db in messages.db device.db; do
+    test -s "$db"
+    ! head -c 16 "$db" | grep -q SQLite
+  done
+  if init 2 | timeout 15 "$worker" 2>err; then exit 1; else [ $? = 1 ]; fi
+  { init 1; echo '{"op":"conversations","params":{}}'; } | timeout 15 "$worker" >out
+  grep -q '"result":\[\]' out
+)
+echo 'Encrypted session storage checks passed'
+# Use a synthetic peer for deterministic pairing, permissions and media.
+cp target/release/agentio "$HOME/agentio"
+cat > "$HOME/agentio-session" <<'STUB'
+#!/usr/local/bin/bun
+import {createInterface} from 'node:readline';
+import assert from 'node:assert/strict';
+let fresh=true;
+for await(const line of createInterface({input:process.stdin})) {
+ const {op,key,params,readOnly}=JSON.parse(line);
+ if(!op){assert.match(key,/^[a-f0-9]{64}$/);assert(!process.env.AGENTIO_PASSPHRASE);continue}
+ let result;
+ switch(op){
+ case 'status':result=fresh?{state:'pairing',code:'ABCD1234'}:{state:'connected',account:'+12345678'};fresh=false;break;
+ case 'read':assert.equal(params.receipts,!readOnly);result={chat:{id:'demo'},messages:[{id:'one',text:'hello',at:10,fromMe:false,sender:'sample',media:{type:'image',mimetype:'image/png'}}],receiptsSent:readOnly?0:1};break;
+ case 'send':assert.equal(readOnly,false);assert.equal(params.text,'fixture');result={id:'two',to:params.to,timestamp:22};break;
+ case 'contacts':result=[{jid:'demo',source:'push',name:'Demo'}];break;
+ case 'conversations':result=[{id:'demo',name:'Demo',unread:2}];break;
+ case 'media':result={id:'one',at:10,media:{type:'image',mimetype:'image/png'},bytes:'Zml4dHVyZQ=='};break;
+ default:process.exit(1)
+ }
+ console.log(JSON.stringify({result}));
+}
+STUB
+chmod 700 "$HOME/agentio-session"
+r() { "$HOME/agentio" "$@"; }
+r vault init --no-migrate
+"$HOME/agentio" daemon start --host 127.0.0.1 --port 0 --json > "$HOME/listener" &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+for i in $(seq 1 100); do [ -s "$HOME/listener" ] && break; sleep .1; done
+url=$(bun -e 'console.log(JSON.parse(await Bun.stdin.text()).url)' < "$HOME/listener")
+test "$(stat -c %a "$AGENTIO_HOME/daemon.json")" = 600
+r whatsapp profile add --profile demo --phone +12345678 --json > "$HOME/pair"
+grep -q ABCD-1234 "$HOME/pair"
+grep -q paired "$HOME/pair"
+r whatsapp status > "$HOME/output"
+grep -q "Session: open" "$HOME/output"
+r whatsapp send demo fixture > "$HOME/output"
+grep -q two "$HOME/output"
+r whatsapp conversations > "$HOME/output"
+grep -q '2 unread' "$HOME/output"
+r whatsapp read demo --download-media "$HOME/images" > "$HOME/output"
+grep -q hello "$HOME/output"
+test "$(cat "$HOME/images/1970-01-01_00-00-10_one.png")" = fixture
+echo original > "$HOME/exists"
+if r whatsapp download demo one --out "$HOME/exists"; then exit 1; fi
+test "$(cat "$HOME/exists")" = original
+token=$(r key create reader --profiles whatsapp/demo --url "$url" --read-only)
+remote() { AGENTIO_HOME="$HOME/client" AGENTIO_TOKEN="$token" r "$@"; }
+remote whatsapp contacts > "$HOME/output"
+grep -q Demo "$HOME/output"
+remote whatsapp read demo > "$HOME/output"
+grep -q hello "$HOME/output"
+if remote whatsapp send demo fixture; then exit 1; fi
+TOKEN="$token" URL="$url" bun -e '
+for(const p of ["profiles/whatsapp/demo/credentials","sessions/whatsapp/demo/send","sessions/whatsapp/demo/pair"]){
+const r=await fetch(process.env.URL+"/v1/"+p,{method:"POST",headers:{authorization:"Bearer "+process.env.TOKEN},body:"{}"});
+if(r.status!==403)throw Error(p+" "+r.status)
+}'
+echo 'Session pairing, media and scoped hub checks passed'
+r status --json > "$HOME/local.json"
+remote status --json > "$HOME/remote.json"
+bun -e 'for(const k of ["local","remote"]){const v=await Bun.file(process.env.HOME+"/"+k+".json").json();const row=v.services.whatsapp[0];if(row.info!=="+12345678"||row.status!=="ok"||(k==="remote"&&(!row.readOnly||!v.hub)))throw Error("Invalid status")}'

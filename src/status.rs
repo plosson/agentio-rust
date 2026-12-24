@@ -39,9 +39,44 @@ pub fn doctor(home: &Path, path: Option<&str>) -> Result<()> {
 }
 
 pub fn run(store: &mut Store, a: &Args, cat: &Value) -> Result<()> {
-    let mut report =
-        json!({"version":env!("CARGO_PKG_VERSION"),"configDir":store.home,"services":{}});
+    let report = local(store, a, cat)?;
+    render(&report, a)
+}
+fn local(store: &mut Store, a: &Args, cat: &Value) -> Result<Value> {
+    let home = store.home.clone();
     let data = store.data["config"]["profiles"].clone();
+    let report = json!({"version":env!("CARGO_PKG_VERSION"),"configDir":home,"services":{}});
+    collect(report, &data, &home, a, cat, Some(store), None)
+}
+pub fn remote(
+    hub: &crate::remote::Hub,
+    home: &Path,
+    data: &Value,
+    manage: bool,
+    a: &Args,
+    cat: &Value,
+) -> Result<()> {
+    let report = json!({"version":env!("CARGO_PKG_VERSION"),"hub":hub.url,"canManageProfiles":manage,"services":{}});
+    let report = collect(
+        report,
+        &data["config"]["profiles"],
+        home,
+        a,
+        cat,
+        None,
+        Some(hub),
+    )?;
+    render(&report, a)
+}
+fn collect(
+    mut report: Value,
+    data: &Value,
+    home: &Path,
+    a: &Args,
+    cat: &Value,
+    mut store: Option<&mut Store>,
+    hub: Option<&crate::remote::Hub>,
+) -> Result<Value> {
     let profiles = data
         .as_object()
         .ok_or_else(|| config("Malformed profiles"))?;
@@ -53,42 +88,53 @@ pub fn run(store: &mut Store, a: &Args, cat: &Value) -> Result<()> {
             s.as_str(),
         )
     });
-    let mut sw = 0;
-    let mut pw = 0;
     for id in ids {
         for entry in profiles[id].as_array().into_iter().flatten() {
             let name = vault::name(entry).ok_or_else(|| config("Malformed profile"))?;
-            sw = sw.max(id.chars().count());
-            pw = pw.max(name.chars().count());
             let mut row = json!({"profile":name});
             for k in ["readOnly", "description"] {
                 if let Some(v) = entry.get(k) {
                     row[k] = v.clone();
                 }
             }
-            let c = &store.data["credentials"][id][name];
-            if c.is_null() {
-                row["status"] = "no-creds".into();
+            let missing = store.as_ref().map_or_else(
+                || entry["hasCredentials"] == false,
+                |st| st.data["credentials"][id][name].is_null(),
+            );
+            if missing {
+                row["status"] = "no-creds".into()
             } else if a.has("no-test") {
-                row["status"] = "skipped".into();
-            } else if id == "secrets" {
-                let n = c["values"]
-                    .as_object()
-                    .map_or(0, |m| m.values().filter(|v| v.is_string()).count());
-                row["status"] = "ok".into();
-                row["info"] = format!("{n} secret{}", if n == 1 { "" } else { "s" }).into();
-            } else if let Some(plugin) = crate::plugins::lookup(id) {
-                let mut check = || -> Result<String> {
-                    if let Some(refresh) = plugin.refresh
-                        && let Some(updated) =
-                            refresh(&store.data["credentials"][id][name], 300_000)?
-                    {
-                        store.data["credentials"][id][name] = updated;
-                        store.save()?;
+                row["status"] = "skipped".into()
+            } else {
+                let check = (|| -> Result<String> {
+                    if id == "whatsapp" {
+                        return crate::whatsapp::health(home, name);
                     }
-                    (plugin.validate)(id, &store.data["credentials"][id][name])
-                };
-                match check() {
+                    let plugin = crate::plugins::lookup(id);
+                    let c = if let Some(hub) = hub {
+                        hub.credentials(id, name, a)?["credentials"].clone()
+                    } else {
+                        let st = store.as_deref_mut().unwrap();
+                        if let Some(refresh) = plugin.and_then(|p| p.refresh)
+                            && let Some(updated) =
+                                refresh(&st.data["credentials"][id][name], 300_000)?
+                        {
+                            st.data["credentials"][id][name] = updated;
+                            st.save()?;
+                        }
+                        st.data["credentials"][id][name].clone()
+                    };
+                    if id == "secrets" {
+                        let n = c["values"]
+                            .as_object()
+                            .map_or(0, |m| m.values().filter(|v| v.is_string()).count());
+                        return Ok(format!("{n} secret{}", if n == 1 { "" } else { "s" }));
+                    }
+                    let plugin = plugin
+                        .ok_or_else(|| config("plugin is not installed in this agentio build"))?;
+                    (plugin.validate)(id, &c)
+                })();
+                match check {
                     Ok(info) => {
                         row["status"] = "ok".into();
                         if !info.is_empty() {
@@ -97,11 +143,9 @@ pub fn run(store: &mut Store, a: &Args, cat: &Value) -> Result<()> {
                     }
                     Err(e) => {
                         row["status"] = "invalid".into();
-                        row["error"] = e.1.into();
+                        row["error"] = e.1.into()
                     }
                 }
-            } else {
-                row["status"] = "skipped".into();
             }
             report["services"]
                 .as_object_mut()
@@ -113,15 +157,33 @@ pub fn run(store: &mut Store, a: &Args, cat: &Value) -> Result<()> {
                 .push(row);
         }
     }
+    Ok(report)
+}
+fn render(report: &Value, a: &Args) -> Result<()> {
+    let services = report["services"].as_object().unwrap();
+    let sw = services
+        .keys()
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(0);
+    let pw = services
+        .values()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|v| v["profile"].as_str())
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(0);
     if a.has("json") {
         println!("{report:#}");
         return Ok(());
     }
-    println!(
-        "agentio v{}\nConfig: {}\n",
-        env!("CARGO_PKG_VERSION"),
-        store.home.display()
-    );
+    println!("agentio v{}", env!("CARGO_PKG_VERSION"));
+    if let Some(url) = report["hub"].as_str() {
+        println!("Hub: {url}\n")
+    } else {
+        println!("Config: {}\n", crate::google::text(report, "configDir"))
+    }
     if sw == 0 {
         println!("No profiles configured.\nRun: agentio <service> profile add");
     }
@@ -149,5 +211,50 @@ pub fn run(store: &mut Store, a: &Args, cat: &Value) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+pub fn reauth(home: std::path::PathBuf, all: bool, cat: &Value) -> Result<()> {
+    eprintln!("Checking profile credentials...\n");
+    let a = Args::default();
+    let report = local(&mut Store::open(home.clone(), &a)?, &a, cat)?;
+    let mut found = false;
+    for (svc, rows) in report["services"].as_object().unwrap() {
+        for row in rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| matches!(r["status"].as_str(), Some("invalid" | "no-creds")))
+        {
+            found = true;
+            let name = crate::google::text(row, "profile");
+            if !all
+                && matches!(
+                    prompt(&format!("Re-authenticate {svc} / {name}? [Y/n]"), false)?
+                        .to_lowercase()
+                        .as_str(),
+                    "n" | "no"
+                )
+            {
+                continue;
+            }
+            let args = Args {
+                path: vec!["profile".into(), "reauth".into()],
+                pos: vec![svc.to_owned(), name.to_owned()],
+                ..Args::default()
+            };
+            if let Err(e) = crate::profiles::renew_local(Store::open(home.clone(), &args)?, &args) {
+                eprintln!("  Failed to reauth {svc} / {name}: {}", e.1)
+            }
+        }
+    }
+    println!(
+        "{}",
+        if found {
+            "\nDone."
+        } else {
+            "All profiles are valid."
+        }
+    );
     Ok(())
 }

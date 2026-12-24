@@ -1,4 +1,5 @@
 mod admin;
+mod sessions;
 use crate::{cli::*, vault};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde_json::{Value, json};
@@ -62,6 +63,7 @@ fn list(data: &Value, key: &Value) -> Value {
 }
 struct State {
     admin: admin::Admin,
+    sessions: sessions::Sessions,
     started: Instant,
     data: Option<Value>,
     limits: HashMap<String, (Instant, u64)>,
@@ -97,7 +99,14 @@ impl State {
         let Some(data) = &self.data else {
             return (423, json!({"error":"Vault locked"}));
         };
-        let Some(key) = authenticate(req, data) else {
+        let local = json!({"id":"local","allowedProfiles":"*","canManageProfiles":true,"requestsPerMinute":null});
+        let owner = (path.starts_with("/v1/sessions/") || path == "/v1/profiles")
+            && self.sessions.local(req);
+        let Some(key) = (if owner {
+            Some(&local)
+        } else {
+            authenticate(req, data)
+        }) else {
             return (401, json!({"error":"Unauthorized"}));
         };
         let limit = key
@@ -114,6 +123,28 @@ impl State {
             return (429, json!({"error":"Rate limited"}));
         }
         counter.1 += 1;
+        if path.starts_with("/v1/sessions/") {
+            return match self
+                .sessions
+                .route(home, req, path, data, key, self.admin.password())
+            {
+                Ok((status, v)) => {
+                    if v["state"] == "paired" {
+                        self.admin.dirty = true
+                    }
+                    (status, v)
+                }
+                Err(Error(code, msg)) => (
+                    match code {
+                        "PERMISSION_DENIED" => 403,
+                        "PROFILE_NOT_FOUND" | "NOT_FOUND" => 404,
+                        "INVALID_PARAMS" => 400,
+                        _ => 502,
+                    },
+                    json!({"error":msg,"code":code}),
+                ),
+            };
+        }
         if path == "/v1/profiles" && method == "GET" {
             return (200, list(data, key));
         }
@@ -305,6 +336,7 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args) -> Result<()> {
         started: Instant::now(),
         data: load(),
         admin: admin::Admin::new(home, unlocked),
+        sessions: sessions::Sessions::new(),
         limits: HashMap::new(),
     };
     if unlocked && state.data.is_none() {
@@ -314,7 +346,7 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args) -> Result<()> {
     let mut modified = stamp();
     crate::store::private(
         &record,
-        json!({"pid":std::process::id(),"url":url})
+        json!({"pid":std::process::id(),"url":url,"token":state.sessions.token})
             .to_string()
             .as_bytes(),
         false,
@@ -327,16 +359,11 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args) -> Result<()> {
     } else {
         println!("Daemon API listening on {addr}");
     }
-    for mut req in server.incoming_requests() {
-        if req.method().as_str() == "GET"
-            && matches!(req.url().split('?').next(), Some("/ui" | "/ui/"))
-        {
-            let page=Response::from_string(include_str!("daemon/index.html"))
-                .with_header(Header::from_bytes("Content-Type","text/html; charset=utf-8").unwrap())
-                .with_header(Header::from_bytes("Content-Security-Policy","default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'").unwrap());
-            let _ = req.respond(page);
-            continue;
-        }
+    state.sessions.reconcile(home, state.data.as_ref());
+    loop {
+        let request = server
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|e| config(e.to_string()))?;
         let current = stamp();
         if current != modified || current.is_none() {
             state.data = state.admin.password().and_then(|pw| {
@@ -349,7 +376,50 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args) -> Result<()> {
             }
             modified = current;
         }
+        state.sessions.reconcile(home, state.data.as_ref());
+        let Some(mut req) = request else { continue };
+
+        if req.method().as_str() == "GET"
+            && matches!(req.url().split('?').next(), Some("/ui" | "/ui/"))
+        {
+            let page=Response::from_string(include_str!("daemon/index.html"))
+                .with_header(Header::from_bytes("Content-Type","text/html; charset=utf-8").unwrap())
+                .with_header(Header::from_bytes("Content-Security-Policy","default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'").unwrap());
+            let _ = req.respond(page);
+            continue;
+        }
         let (code, body) = state.respond(home, &mut req);
+        if state.data.is_none() {
+            state.sessions.reconcile(home, None)
+        }
+        if code == 200
+            && req.url().starts_with("/v1/sessions/whatsapp/")
+            && req.url().ends_with("/media")
+            && let Some(encoded) = body["bytes"].as_str()
+        {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| config("Invalid media"))?;
+            let name = crate::whatsapp::filename(&body);
+            let mime = body["media"]["mimetype"]
+                .as_str()
+                .unwrap_or("application/octet-stream");
+            let mut r = Response::from_data(bytes)
+                .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+            if !mime.contains(['\r', '\n'])
+                && let Ok(h) = Header::from_bytes("Content-Type", mime)
+            {
+                r.add_header(h)
+            }
+            if let Ok(h) = Header::from_bytes(
+                "Content-Disposition",
+                format!("attachment; filename*=UTF-8''{}", crate::google::enc(&name)),
+            ) {
+                r.add_header(h)
+            }
+            let _ = req.respond(r);
+            continue;
+        }
         if req.method().as_str() == "POST"
             && req
                 .url()
@@ -403,7 +473,6 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args) -> Result<()> {
         }
         let _ = req.respond(response);
     }
-    Ok(())
 }
 
 fn manages(k: &Value) -> bool {
@@ -438,7 +507,10 @@ fn write_profile(
     };
     let id = decode_name(id)?;
     let svc = decode_name(svc)?;
-    if svc != "secrets" && crate::plugins::lookup(&svc).is_none() {
+    if svc != "secrets"
+        && !(svc == "whatsapp" && method != "PUT")
+        && crate::plugins::lookup(&svc).is_none()
+    {
         return Err(invalid("Unknown service"));
     }
     // Open under the write lock and authenticate again against the current
