@@ -7,6 +7,8 @@ use crate::{
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 mod canvas;
+mod display;
+mod http;
 mod social;
 const DOC: &str = "/api/artifacts";
 const WS: &str = "/api/workspaces";
@@ -25,7 +27,7 @@ impl<'a> Api<'a> {
         Ok(Self { base, token })
     }
     fn call(&self, m: &str, p: &str, b: Value) -> Result<Value> {
-        services::request(m, &format!("{}{p}", self.base), Some(self.token), b)
+        Ok(self.checked(m, p, b)?.data)
     }
     fn get(&self, p: &str) -> Result<Value> {
         self.call("GET", p, Value::Null)
@@ -59,15 +61,42 @@ pub fn signin(a: &Args, url: &str) -> Result<Value> {
         format!("https://{u}")
     };
     let origin = crate::keys::origin(&base)?;
-    let path = format!("{base}/api/auth/device");
-    let start = services::request("POST", &path, None, json!({"label":"agentio"}))?;
+    let api = Api {
+        base: &base,
+        token: "",
+    };
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_owned())
+        })
+        .unwrap_or_default();
+    let label = format!("agentio on {host}")
+        .chars()
+        .take(80)
+        .collect::<String>();
+    let challenge = api.raw("POST", "/api/auth/device", json!({"label":label}))?;
+    if challenge.status != 200 {
+        return Err(api.error(&challenge));
+    }
+    let start = challenge.data;
     let verify = text(&start, "verificationUrl");
-    if crate::keys::origin(verify)? != origin
-        || text(&start, "deviceCode").is_empty()
+    if text(&start, "deviceCode").is_empty()
         || text(&start, "userCode").is_empty()
+        || !start["expiresInSeconds"].is_u64()
+        || !start["verificationUrl"].is_string()
     {
-        return Err(config(
-            "Invalid Kite sign-in challenge or verification origin",
+        return Err(Error("API_ERROR","Kite answered the sign-in request with something unexpected\nSuggestion: Check that the profile URL points at a Kite server".into()));
+    }
+    if crate::keys::origin(verify).ok().as_deref() != Some(&origin) {
+        return Err(Error(
+            "API_ERROR",
+            format!(
+                "Kite sent a sign-in page on another site ({verify}); refusing to open it\nSuggestion: Check the profile URL"
+            ),
         ));
     }
     if a.has("json") {
@@ -89,27 +118,48 @@ pub fn signin(a: &Args, url: &str) -> Result<Value> {
     let limit = Duration::from_secs(start["expiresInSeconds"].as_u64().unwrap_or(0));
     let mut delay = Duration::from_secs(start["intervalSeconds"].as_u64().unwrap_or(2).max(1));
     let mut failures = 0;
-    while start_time.elapsed().saturating_add(delay) < limit {
+    let expired = || {
+        Error("AUTH_FAILED","The sign-in code expired before it was approved.\nSuggestion: Run agentio kite profile add again.".into())
+    };
+    while start_time.elapsed().saturating_add(delay) <= limit {
         std::thread::sleep(delay);
-        match services::request(
+        if start_time.elapsed() > limit {
+            return Err(expired());
+        }
+        let res = match api.raw(
             "POST",
-            &format!("{path}/token"),
-            None,
+            "/api/auth/device/token",
             json!({"deviceCode":start["deviceCode"]}),
         ) {
-            Err(Error("RATE_LIMITED", _)) => delay = delay.saturating_mul(2),
-            Err(Error("NETWORK_ERROR", _)) if failures < 3 => failures += 1,
-            Err(e) => return Err(e),
-            Ok(v) if v["state"] == "pending" => failures = 0,
-            Ok(v) => {
-                let mut c =
-                    json!({"baseUrl":base,"token":v["token"],"expiresAt":text(&v,"expiresAt")});
-                c["email"] = json!(validate("kite", &c)?);
-                return Ok(c);
+            Err(_) if failures < 3 => {
+                failures += 1;
+                continue;
             }
+            Err(e) => return Err(e),
+            Ok(r) if r.status >= 500 && failures < 3 => {
+                failures += 1;
+                continue;
+            }
+            Ok(r) => r,
+        };
+        failures = 0;
+        let v = &res.data;
+        match (res.status,text(v,"state")){
+            (202,"pending")=>continue,
+            (429,_)=>delay=delay.saturating_mul(2),
+            (200,"approved")=>{
+                if text(v,"token").is_empty(){return Err(Error("API_ERROR","Kite approved the sign-in but sent no token\nSuggestion: Run agentio kite profile add again.".into()))}
+                let mut c=json!({"baseUrl":base,"token":v["token"],"expiresAt":text(v,"expiresAt")});
+                c["email"]=json!(validate("kite",&c)?);
+                return Ok(c)
+            }
+            (403,"denied")=>return Err(Error("AUTH_FAILED","Sign-in was refused in the browser.".into())),
+            (410,"expired")=>return Err(expired()),
+            (401,_)=>return Err(Error("AUTH_FAILED","Kite no longer knows this sign-in code; it may have been used already.\nSuggestion: Run agentio kite profile add again.".into())),
+            _=>return Err(api.error(&res))
         }
     }
-    Err(Error("AUTH_FAILED", "Kite sign-in expired".into()))
+    Err(expired())
 }
 fn id(s: &str) -> Result<String> {
     let s = s.trim();
@@ -120,7 +170,9 @@ fn id(s: &str) -> Result<String> {
     {
         Ok(s.into())
     } else {
-        Err(invalid("Expected a document id (art_…)"))
+        Err(invalid(format!(
+            "Expected a document id (art_…), got: {s}\nSuggestion: Run: agentio kite get <link> --json to learn its id"
+        )))
     }
 }
 fn reference(s: &str) -> Result<String> {
@@ -135,7 +187,9 @@ fn reference(s: &str) -> Result<String> {
     }
     .trim_end_matches('/');
     if matches!(slug, "" | "." | "..") || slug.contains('/') {
-        return Err(invalid("Invalid Kite link"));
+        return Err(invalid(format!(
+            "Not a Kite document id or link: {s}\nSuggestion: Pass an id (art_…) or a link like https://kite.example.com/a/<slug>"
+        )));
     }
     Ok(format!("{DOC}/by-slug/{}", enc(slug)))
 }
@@ -149,10 +203,12 @@ fn pick(v: &Value, keys: &str) -> Value {
     out
 }
 fn doc(v: &Value) -> Value {
-    let mut d = pick(v, "id url title type version");
+    let mut d = pick(v, "id url title");
     for k in ["description", "summary", "summaryVersion"] {
         d[k] = v[k].clone()
     }
+    d["type"] = v["type"].clone();
+    d["version"] = v["version"].clone();
     d["updated"] = v["updatedAt"].clone();
     d
 }
@@ -161,7 +217,9 @@ fn description(a: &Args) -> Result<Value> {
     for k in ["description", "summary", "title"] {
         if let Some(s) = a.get(k) {
             if k == "title" && s.trim().is_empty() {
-                return Err(invalid("The title is empty"));
+                return Err(invalid(
+                    "The title is empty\nSuggestion: Leave out --title to keep the current one",
+                ));
             }
             b[k] = json!(s)
         }
@@ -175,10 +233,10 @@ fn description(a: &Args) -> Result<Value> {
     Ok(b)
 }
 fn number(s: &str) -> Result<u64> {
-    s.parse::<u64>()
+    s.trim().parse::<u64>()
         .ok()
-        .filter(|v| (1..=9007199254740991).contains(v))
-        .ok_or_else(|| invalid("Invalid version number"))
+        .filter(|v| s.trim().bytes().all(|b|b.is_ascii_digit())&&(1..=9007199254740991).contains(v))
+        .ok_or_else(|| invalid(format!("Not a version number: \"{s}\"\nSuggestion: Use a whole number from 1 up; see: agentio kite versions <id>")))
 }
 fn workspaces(api: &Api) -> Result<Vec<Value>> {
     Ok(items(&api.get(WS)?, "workspaces")
@@ -234,9 +292,20 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
             {
                 "md" | "markdown" => "markdown",
                 "htm" | "html" => "html",
-                _ => return Err(invalid("Kite publishes Markdown and HTML only")),
+                _ =>
+                    return Err(invalid(format!(
+                        "Kite publishes Markdown and HTML only: {file}\nSuggestion: Use a file ending in .md, .markdown, .html or .htm"
+                    ))),
             });
-            b["content"] = json!(std::fs::read_to_string(file)?);
+            let meta =
+                std::fs::metadata(file).map_err(|_| invalid(format!("File not found: {file}")))?;
+            if meta.is_dir() {
+                return Err(invalid(format!("{file} is a directory, not a file")));
+            }
+            b["content"] = json!(
+                std::fs::read_to_string(file)
+                    .map_err(|_| invalid(format!("Cannot read {file}")))?
+            );
             if let Some(key) = a.get("id") {
                 let p = format!("{DOC}/{}", id(key)?);
                 let v = api.get(&p)?;
@@ -248,7 +317,9 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
                 Ok(doc(&api.call("PUT", &p, b)?))
             } else {
                 if b["description"].is_null() || b["summary"].is_null() {
-                    return Err(invalid("A new document needs a description and a summary"));
+                    return Err(invalid(
+                        "A new document needs a description and a summary\nSuggestion: Pass --description \"<one line>\" and --summary \"<up to 10 lines>\" (or --summary-file <file>)",
+                    ));
                 }
                 Ok(doc(&api.call("POST", DOC, b)?))
             }
@@ -258,9 +329,15 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
                 api.get(&reference(a.arg(0)?)?)?
             } else {
                 let n = number(a.arg(1)?)?;
-                api.get(&format!("{DOC}/{}/versions/{n}", api.id(a.arg(0)?)?))?
+                api.get(&format!(
+                    "{DOC}/{}/versions/{n}?record=false",
+                    api.id(a.arg(0)?)?
+                ))?
             };
             let mut d = doc(&v);
+            if !a.has("out") {
+                d["content"] = json!(text(&v, "content"))
+            }
             if op != "get" {
                 d["currentVersion"] = v["currentVersion"].clone();
                 d["current"] = v["isCurrent"].clone()
@@ -268,8 +345,6 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
             if let Some(f) = a.get("out") {
                 std::fs::write(f, text(&v, "content"))?;
                 d["file"] = json!(std::path::absolute(f)?)
-            } else {
-                d["content"] = json!(text(&v, "content"))
             }
             Ok(d)
         }
@@ -283,12 +358,13 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
                 }
                 list.push(d)
             }
-            let mut out = json!({"documents":list});
             if op == "organize" {
-                out["workspaces"] = json!(workspaces(api)?);
-                out["instructions"] = json!(include_str!("organize.txt").trim())
+                Ok(
+                    json!({"workspaces":workspaces(api)?,"documents":list,"instructions":include_str!("organize.txt").trim()}),
+                )
+            } else {
+                Ok(json!({"documents":list}))
             }
-            Ok(out)
         }
         "workspaces list" => Ok(json!({"workspaces":workspaces(api)?})),
         "workspaces create" => {
@@ -317,7 +393,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
                 &format!("{DOC}/{key}/workspace"),
                 json!({"workspaceId":w["id"]}),
             )?;
-            Ok(json!({"id":key,"workspace":w["id"]}))
+            Ok(json!({"id":key,"workspace":w[if a.has("json"){"id"}else{"name"}]}))
         }
         "delete" => {
             if !a.has("confirm") {
@@ -336,29 +412,12 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
 }
 pub fn run(ctx: &Context) -> Result<()> {
     let v = execute(ctx, &Api::from(ctx.credentials)?)?;
-    if !ctx.args.has("json") && v.get("updated").is_some() && v.get("title").is_some() {
-        println!(
-            "{} ({}, version {})",
-            text(&v, "title"),
-            text(&v, "type"),
-            v["version"]
-        );
-        if !text(&v, "description").is_empty() {
-            println!("  {}", text(&v, "description"))
-        }
-        println!(
-            "  ID: {}\n  URL: {}\n  Updated: {}",
-            text(&v, "id"),
-            text(&v, "url"),
-            text(&v, "updated")
-        );
-        if v.get("file").is_some() {
-            println!("  Written to: {}", text(&v, "file"))
-        } else if v.get("content").is_some() {
-            println!("---\n{}", text(&v, "content"))
-        }
-    } else {
+    if ctx.args.has("json") {
         println!("{v:#}")
+    } else {
+        for line in display::render(&ctx.op(), &v) {
+            println!("{line}")
+        }
     }
     Ok(())
 }
@@ -384,6 +443,20 @@ mod tests {
                     "/api/artifacts/art_A/versions",
                     200,
                     json!({"versions":[{"version":4,"isCurrent":true}]}),
+                    Value::Null,
+                ),
+                (
+                    "GET",
+                    "/api/artifacts/art_A/versions/2?record=false",
+                    200,
+                    json!({"id":"art_A","version":2,"content":"before","currentVersion":4,"isCurrent":false}),
+                    Value::Null,
+                ),
+                (
+                    "GET",
+                    "/api/artifacts/art_A/versions/3?record=false",
+                    200,
+                    json!({"id":"art_A","type":"canvas","version":3,"content":"{\"nodes\":[],\"edges\":[]}","currentVersion":4,"isCurrent":false}),
                     Value::Null,
                 ),
                 (
@@ -487,6 +560,14 @@ mod tests {
         assert_eq!(
             run("kite versions art_A", true).unwrap()["versions"][0]["current"],
             true
+        );
+        assert_eq!(
+            run("kite versions get art_A 2", true).unwrap()["content"],
+            "before"
+        );
+        assert_eq!(
+            run("kite canvas versions get art_A 3", true).unwrap()["nodes"],
+            json!([])
         );
         assert_eq!(
             run("kite share add art_A a@example.test", false).unwrap()["notified"],

@@ -231,12 +231,9 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 } else {
                     ""
                 };
-                let (_, headers, mut v) = services::request_meta(
-                    "GET",
-                    &format!("{}{p}{strict}", api.base),
-                    Some(api.token),
-                    Value::Null,
-                )?;
+                let response = api.checked("GET", &format!("{p}{strict}"), Value::Null)?;
+                let headers = response.headers;
+                let mut v = response.data;
                 let version = v["kite"]["version"]
                     .as_u64()
                     .or_else(|| {
@@ -258,7 +255,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 (v, json!({"id":id,"version":version}))
             } else {
                 let n = number(a.arg(1)?)?;
-                let v = api.get(&format!("{path}/versions/{n}"))?;
+                let v = api.get(&format!("{path}/versions/{n}?record=false"))?;
                 if v["type"] != "canvas" {
                     return Err(invalid("This version is not a canvas"));
                 }
@@ -286,6 +283,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             }
             if let Some(f) = a.get("out") {
                 std::fs::write(f, format!("{data:#}\n"))?;
+                meta = pick(&meta, "id version currentVersion");
                 meta["file"] = json!(std::path::absolute(f)?)
             } else {
                 data.as_object_mut()
@@ -308,9 +306,11 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 body["dryRun"] = json!(true)
             }
             let v = api.call("POST", &format!("{p}/ops"), body)?;
-            Ok(
-                json!({"id":id,"version":v["version"],"ids":v.get("ids").cloned().unwrap_or(json!({})),"touched":v.get("touched").cloned().unwrap_or(json!([])),"dryRun":a.has("dry-run")}),
-            )
+            let mut result = json!({"id":id,"version":v["version"],"ids":v.get("ids").cloned().unwrap_or(json!({})),"touched":v.get("touched").cloned().unwrap_or(json!([])),"dryRun":a.has("dry-run")});
+            if !a.has("json") && a.has("dry-run") {
+                result["operationCount"] = ops.len().into()
+            }
+            Ok(result)
         }
     }
 }
@@ -352,15 +352,19 @@ fn image(api: &Api, a: &Args, id: &str, p: &str) -> Result<Value> {
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
+        .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .into();
     let mut res = agent
         .get(query(&format!("{}{p}/image", api.base), &q))
         .header("Authorization", format!("Bearer {}", api.token))
-        .header("Accept", mime)
+        .header("Accept", format!("{mime}, application/json"))
         .call()
         .map_err(|_| Error("API_ERROR", "Canvas image request failed".into()))?;
+    if !res.status().is_success() {
+        return Err(api.error(&api.response(&mut res)?));
+    }
     let header = |k: &str| {
         res.headers()
             .get(k)

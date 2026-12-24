@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 docker build -f Dockerfile --target session -t agentio-session .
 docker run --network none --rm agentio-session cargo test --release --offline --locked
 docker build -f Dockerfile --target dev -t agentio-rust-dev .
-docker run --network none --rm agentio-rust-dev sh -ec 'cargo test --release --offline --locked; cargo test --release --offline --locked revolut::compare_bun -- --ignored; sh tests/browser.sh; sh tests/parity.sh'
+docker run --network none --rm agentio-rust-dev sh -ec 'cargo test --release --offline --locked; cargo test --release --offline --locked compare_bun -- --ignored; bun tests/kite-cli.ts; sh tests/browser.sh; sh tests/parity.sh'
 docker run --network none --rm agentio-rust-dev bun tests/migration.ts
 docker run --network none --rm agentio-rust-dev sh tests/terminal.sh
 docker run --network none --rm agentio-rust-dev bun tests/errors.ts

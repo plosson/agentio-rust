@@ -1,23 +1,43 @@
 use super::*;
-fn duration(s: &str) -> Result<String> {
-    let s = s.trim().to_ascii_lowercase();
+fn duration(input: &str) -> Result<String> {
+    let s = input.trim().to_ascii_lowercase();
     if matches!(s.as_str(), "never" | "forever" | "none") {
         return Ok("forever".into());
     }
+    let refuse = || {
+        invalid(format!(
+            "Not a duration: \"{input}\"\nSuggestion: Use hours or days, like 12h or 30d, or forever"
+        ))
+    };
     let (n, unit) = s.split_at(s.bytes().take_while(u8::is_ascii_digit).count());
-    let n = n.parse::<u32>().map_err(|_| invalid("Invalid duration"))?;
-    match unit.trim() {
-        "d" | "days" | "day" if (1..=3650).contains(&n) => Ok(format!("{n}d")),
-        "h" | "hr" | "hrs" | "hour" | "hours" if (1..=87600).contains(&n) => Ok(format!("{n}h")),
-        _ => Err(invalid("Invalid expiry duration")),
+    let (suffix, max) = match unit.trim() {
+        "d" | "days" | "day" => ("d", 3650),
+        "h" | "hr" | "hrs" | "hour" | "hours" => ("h", 87600),
+        _ => return Err(refuse()),
+    };
+    if n.is_empty() {
+        return Err(refuse());
     }
+    let n = n.parse::<u32>().unwrap_or(u32::MAX);
+    if n == 0 {
+        return Err(refuse());
+    }
+    if n > max {
+        return Err(invalid(format!(
+            "Duration too long: \"{input}\"\nSuggestion: The longest expiry is 10 years; use forever for none"
+        )));
+    }
+    Ok(format!("{n}{suffix}"))
 }
 fn comment(c: &Value) -> Value {
     json!({"author":c["author"]["email"],"body":c["body"],"createdAt":c["createdAt"]})
 }
 fn thread(v: &Value) -> Value {
-    let mut t = pick(v, "id status anchor anchorLost anchorDrifted mentions");
+    let mut t = pick(v, "id status anchor anchorLost anchorDrifted");
     t["comments"] = items(v, "comments").iter().map(comment).collect();
+    if let Some(m) = v.get("mentions") {
+        t["mentions"] = m.clone()
+    }
     t
 }
 pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
@@ -25,7 +45,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     let body = || {
         a.get("body")
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| invalid("The comment text is empty"))
+            .ok_or_else(|| invalid("The comment text is empty\nSuggestion: Pass it with --body"))
     };
     if matches!(
         op,
@@ -35,13 +55,14 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             || key.contains(['/', '?', '#'])
             || key.contains(char::is_whitespace)
         {
-            return Err(invalid("Invalid thread id"));
+            return Err(invalid(format!(
+                "Not a comment thread id: {key}\nSuggestion: Thread ids look like thr_… (see: agentio kite comments list)"
+            )));
         }
         let p = format!("/api/comments/threads/{}", enc(key));
         if op == "comments reply" {
             let v = api.call("POST", &format!("{p}/replies"), json!({"body":body()?}))?;
-            let mut r = comment(&v);
-            r["id"] = v["id"].clone();
+            let mut r = json!({"id":v["id"],"author":v["author"]["email"],"body":v["body"],"createdAt":v["createdAt"]});
             if let Some(m) = v.get("mentions") {
                 r["mentions"] = m.clone()
             }
@@ -58,7 +79,9 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         let mut q = vec![];
         if let Some(s) = a.get("status") {
             if !matches!(s, "open" | "resolved") {
-                return Err(invalid("Invalid comment status"));
+                return Err(invalid(format!(
+                    "--status must be open or resolved, not \"{s}\""
+                )));
             }
             q.push(("status", s.into()))
         }
@@ -66,7 +89,9 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             if chrono::DateTime::parse_from_rfc3339(s).is_err()
                 && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_err()
             {
-                return Err(invalid("Invalid timestamp"));
+                return Err(invalid(format!(
+                    "--since is not a timestamp: \"{s}\"\nSuggestion: Use ISO 8601, like 2026-01-31T09:00:00Z"
+                )));
             }
             q.push(("since", s.into()))
         }
@@ -76,7 +101,9 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     if op == "comments add" {
         let mut b = json!({"body":body()?});
         if a.has("heading") && !a.has("snippet") {
-            return Err(invalid("--heading needs --snippet"));
+            return Err(invalid(
+                "--heading needs --snippet\nSuggestion: The heading only narrows where the snippet is searched",
+            ));
         }
         for (k, f) in [
             ("heading", "headingId"),
@@ -120,19 +147,17 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             if op == "share remove" {
                 api.call("DELETE", &format!("{p}/{path}/{}", enc(s)), Value::Null)?
             } else {
-                let (status, _, v) = services::request_meta(
-                    "POST",
-                    &format!("{}{p}/{path}", api.base),
-                    Some(api.token),
-                    json!({(kind):s}),
-                )?;
-                notified = Some(status == 201 && kind == "email");
-                v
+                let res = api.checked("POST", &format!("{p}/{path}"), json!({(kind):s}))?;
+                notified = Some(res.status == 201 && kind == "email");
+                res.data
             }
         }
         _ => return Err(invalid("Unknown Kite operation")),
     };
-    let mut d = json!({"id":v["artifactId"],"isPublic":v["isPublic"],"expiresAt":v["expiresAt"],"people":items(&v,"people").iter().map(|x|pick(x,"email pending")).collect::<Vec<_>>(),"domains":items(&v,"domains").iter().map(|x|&x["domain"]).collect::<Vec<_>>()});
+    let mut d = json!({"id":v["artifactId"],"isPublic":v["isPublic"],"people":items(&v,"people").iter().map(|x|pick(x,"email pending")).collect::<Vec<_>>(),"domains":items(&v,"domains").iter().map(|x|&x["domain"]).collect::<Vec<_>>()});
+    if let Some(expires) = v.get("expiresAt") {
+        d["expiresAt"] = expires.clone()
+    }
     if let Some(n) = notified {
         d["notified"] = json!(n)
     }
@@ -166,8 +191,7 @@ pub(super) fn history(api: &Api, a: &Args, op: &str) -> Result<Value> {
     let key = api.id(a.arg(0)?)?;
     if op != "views" {
         let v = api.get(&format!("{DOC}/{key}/versions"))?;
-        let mut out = pick(&v, "url currentVersion retentionDays");
-        out["id"] = json!(key);
+        let mut out = json!({"id":v.get("artifactId").cloned().unwrap_or(json!(key)),"url":v["url"],"currentVersion":v["currentVersion"],"retentionDays":v["retentionDays"]});
         out["versions"] = items(&v, "versions")
             .iter()
             .map(|x| {
