@@ -5,86 +5,174 @@ use crate::{
     profiles,
 };
 use serde_json::{Value, json};
-fn get(c: &Value, path: &str) -> Result<Value> {
-    let base = text(c, "baseUrl").trim_end_matches('/');
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut response = agent
-        .get(format!("{base}{path}"))
-        .header("Api-Key", text(c, "apiKey"))
-        .header("Api-Username", text(c, "username"))
-        .header("Content-Type", "application/json")
-        .call()
-        .map_err(|_| Error("NETWORK_ERROR", "Cannot reach forum".into()))?;
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(Error(
-            match status {
+use std::collections::HashMap;
+
+struct Client<'a> {
+    agent: ureq::Agent,
+    base: &'a str,
+    key: &'a str,
+    username: &'a str,
+}
+impl<'a> Client<'a> {
+    fn new(c: &'a Value) -> Self {
+        let base = text(c, "baseUrl");
+        Self {
+            agent: ureq::Agent::config_builder()
+                .max_redirects(0)
+                .timeout_global(Some(std::time::Duration::from_secs(30)))
+                .http_status_as_error(false)
+                .build()
+                .into(),
+            base: base.strip_suffix('/').unwrap_or(base),
+            key: text(c, "apiKey"),
+            username: text(c, "username"),
+        }
+    }
+    fn get(&self, path: &str) -> Result<Value> {
+        let mut res = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Api-Key", self.key)
+            .header("Api-Username", self.username)
+            .header("Content-Type", "application/json")
+            .call()
+            .map_err(|_| {
+                Error(
+                    "NETWORK_ERROR",
+                    "Failed to connect to Discourse: Request failed".into(),
+                )
+            })?;
+        let status = res.status().as_u16();
+        if !res.status().is_success() {
+            let raw = res
+                .body_mut()
+                .with_config()
+                .limit(1024 * 1024)
+                .read_to_string()
+                .unwrap_or_default();
+            let fallback = || format!("Discourse API error: {status}");
+            let mut message = match serde_json::from_str::<Value>(&raw) {
+                Ok(data) => data["errors"]
+                    .as_array()
+                    .map(|errors| {
+                        errors
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_else(fallback),
+                Err(_) if !raw.is_empty() => raw,
+                _ => fallback(),
+            };
+            if !self.key.is_empty() {
+                message = message.replace(self.key, "[redacted]")
+            }
+            let code = match status {
                 401 => "AUTH_FAILED",
                 403 => "PERMISSION_DENIED",
                 404 => "NOT_FOUND",
                 429 => "RATE_LIMITED",
                 _ => "API_ERROR",
-            },
-            format!("Discourse returned HTTP {status}"),
-        ));
-    }
-    response
-        .body_mut()
-        .read_json()
-        .map_err(|_| config("Invalid Discourse response"))
-}
-pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
-    let ask = |label: &str| -> Result<String> {
-        let value = crate::cli::prompt(label, label == "API key")?;
-        if value.trim().is_empty() {
-            return Err(invalid(format!("Missing {label}")));
+            };
+            return Err(Error(code, message));
         }
-        Ok(value.trim().into())
-    };
-    let url = ask("Forum URL")?;
-    let key = ask("API key")?;
-    let user = ask("Username")?;
-    let c = json!({"baseUrl":url.trim_end_matches('/'),"apiKey":key,"username":user});
-    get(&c, "/categories.json")?;
+        res.body_mut()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_json()
+            .map_err(|_| {
+                Error(
+                    "NETWORK_ERROR",
+                    "Failed to connect to Discourse: Invalid JSON response".into(),
+                )
+            })
+    }
+    fn categories(&self) -> Result<Vec<Value>> {
+        let mut data = self.get("/categories.json")?;
+        match data
+            .pointer_mut("/category_list/categories")
+            .map(Value::take)
+        {
+            Some(Value::Array(rows)) => Ok(rows),
+            _ => Err(Error("API_ERROR", "Invalid Discourse category list".into())),
+        }
+    }
+}
 
+pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+    eprintln!("For example https://meta.discourse.org");
+    let base = server_answer("Forum URL", &prompt("? Forum URL", false)?)?;
+    eprintln!("Create an API key");
+    eprintln!("  1. Go to your Discourse admin panel");
+    eprintln!("     {base}/admin/api/keys");
+    eprintln!("  2. Click \"New API Key\"");
+    eprintln!("  3. Description: \"agentio CLI\"");
+    eprintln!("  4. User Level: Choose your user or \"All Users\" for admin access");
+    eprintln!("  5. Scope: \"Read\" (or \"Read, Write\" if you plan to create topics later)");
+    eprintln!("  6. Click \"Save\" and copy the API key");
+    let key = prompt("? API key", true)?;
+    if key.is_empty() {
+        return Err(invalid("API key is required"));
+    }
+    eprintln!("The user the API key acts as");
+    let user = prompt("? Username", false)?;
+    if user.is_empty() {
+        return Err(invalid("Username is required"));
+    }
+    eprintln!("Validating credentials...");
+    let c = json!({"baseUrl":base,"apiKey":key,"username":user});
+    Client::new(&c).categories().map_err(|e|match e.0{
+        "AUTH_FAILED"=>Error("AUTH_FAILED","Invalid API key or username. Please check your credentials.\nSuggestion: Make sure the API key is active and the username matches".into()),
+        "NETWORK_ERROR"=>Error("NETWORK_ERROR",format!("Cannot connect to {base}\nSuggestion: Check the URL and your network connection")),
+        _=>e,
+    })?;
+    eprintln!("Connected to {base}\nAuthenticated as {user}");
     profiles::add(
         store,
         a,
         "discourse",
         &user,
         c,
-        Some(r#"Test with: agentio discourse list"#),
+        Some("Test with: agentio discourse list"),
     )?;
     Ok(())
 }
-fn strip(s: &str, space: bool) -> String {
-    let mut tag = false;
+fn strip(mut s: &str, space: bool) -> String {
     let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '<' => tag = true,
-            '>' if tag => {
-                tag = false;
-                if space {
-                    out.push(' ')
-                }
-            }
-            _ if !tag => out.push(c),
-            _ => (),
+    while let Some((before, rest)) = s.split_once('<') {
+        let Some((_, tail)) = rest.split_once('>') else {
+            break;
+        };
+        out.push_str(before);
+        if space {
+            out.push(' ')
         }
+        s = tail;
     }
+    out.push_str(s);
     if space {
-        out.split_whitespace().collect::<Vec<_>>().join(" ")
+        out.split(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
     } else {
         out
     }
 }
-fn topic(t: &Value, categories: &[Value], index: Option<usize>) {
+pub fn topic_id(a: &Args) -> Result<String> {
+    let id = decimal_prefix(a.arg(0)?);
+    if id == "NaN" {
+        return Err(invalid("Topic ID must be a number"));
+    }
+    Ok(id)
+}
+fn names(rows: &[Value]) -> HashMap<i64, &str> {
+    rows.iter()
+        .filter_map(|row| Some((row["id"].as_i64()?, text(row, "name"))))
+        .collect()
+}
+fn topic(t: &Value, categories: &HashMap<i64, &str>, index: Option<usize>) {
     let flags = ["pinned", "closed", "archived"]
         .into_iter()
         .filter(|k| t[*k] == true)
@@ -107,8 +195,12 @@ fn topic(t: &Value, categories: &[Value], index: Option<usize>) {
         );
         ""
     };
-    if let Some(c) = categories.iter().find(|c| c["id"] == t["category_id"]) {
-        println!("{pad}Category: {}", text(c, "name"))
+    if let Some(name) = t["category_id"]
+        .as_i64()
+        .and_then(|id| categories.get(&id))
+        .filter(|n| !n.is_empty())
+    {
+        println!("{pad}Category: {name}")
     }
     println!(
         "{pad}Posts: {} | Replies: {} | Views: {} | Likes: {}\n{pad}Created: {}",
@@ -142,23 +234,22 @@ fn topic(t: &Value, categories: &[Value], index: Option<usize>) {
     }
 }
 pub fn run(ctx: &Context) -> Result<()> {
-    let c = ctx.credentials;
+    let client = Client::new(ctx.credentials);
     let a = ctx.args;
-    let v = get(c, "/categories.json")?;
-    let categories = items(&v["category_list"], "categories");
     match ctx.op().as_str() {
         "categories" => {
+            let categories = client.categories()?;
             if categories.is_empty() {
                 println!("No categories found")
             } else {
                 println!("Categories ({})\n", categories.len())
             }
-            for cat in categories {
+            for cat in &categories {
                 println!(
                     "[{}] {}{}\n    Slug: {}\n    Topics: {} | Posts: {}",
                     cat["id"],
                     text(cat, "name"),
-                    if cat["parent_category_id"].as_i64().is_some_and(|n| n > 0) {
+                    if cat["parent_category_id"].as_i64().is_some_and(|n| n != 0) {
                         " (subcategory)"
                     } else {
                         ""
@@ -172,20 +263,27 @@ pub fn run(ctx: &Context) -> Result<()> {
                 if !desc.is_empty() {
                     println!(
                         "    > {}{}",
-                        desc.chars().take(100).collect::<String>(),
-                        if raw.chars().count() > 100 { "..." } else { "" }
+                        String::from_utf16_lossy(
+                            &desc.encode_utf16().take(100).collect::<Vec<_>>()
+                        ),
+                        if raw.encode_utf16().count() > 100 {
+                            "..."
+                        } else {
+                            ""
+                        }
                     )
                 }
                 println!()
             }
         }
         "list" => {
-            let mut path = if let Some(filter) = a.get("category") {
+            let mut categories = Vec::new();
+            let mut path = if let Some(filter) = a.get("category").filter(|s| !s.is_empty()) {
+                categories = client.categories()?;
+                let lower = filter.to_lowercase();
                 let cat = categories
                     .iter()
-                    .find(|cat| {
-                        cat["slug"] == filter || text(cat, "name").eq_ignore_ascii_case(filter)
-                    })
+                    .find(|cat| cat["slug"] == filter || text(cat, "name").to_lowercase() == lower)
                     .ok_or_else(|| {
                         Error("NOT_FOUND", format!("Category \"{filter}\" not found"))
                     })?;
@@ -193,13 +291,15 @@ pub fn run(ctx: &Context) -> Result<()> {
             } else {
                 "/latest.json".into()
             };
-            if let Some(n) = a.get("page") {
-                let page = n.parse::<u32>().map_err(|_| invalid("Invalid page"))?;
-                if page > 0 {
-                    path.push_str(&format!("?page={page}"))
-                }
+            let page = decimal_prefix(a.get("page").unwrap_or("0"));
+            if page != "NaN" && page != "0" && !page.starts_with('-') {
+                path.push_str(&format!("?page={page}"));
             }
-            let data = get(c, &path)?;
+            let data = client.get(&path)?;
+            if categories.is_empty() {
+                categories = client.categories()?
+            }
+            let categories = names(&categories);
             let topics = items(&data["topic_list"], "topics");
             if topics.is_empty() {
                 println!("No topics found")
@@ -207,15 +307,13 @@ pub fn run(ctx: &Context) -> Result<()> {
                 println!("Topics ({})\n", topics.len())
             }
             for (i, t) in topics.iter().enumerate() {
-                topic(t, categories, Some(i))
+                topic(t, &categories, Some(i))
             }
         }
         "get" => {
-            let id = a
-                .arg(0)?
-                .parse::<u64>()
-                .map_err(|_| invalid("Expected topic ID"))?;
-            topic(&get(c, &format!("/t/{id}.json"))?, categories, None)
+            let id = topic_id(a)?;
+            let data = client.get(&format!("/t/{id}.json"))?;
+            topic(&data, &names(&client.categories()?), None)
         }
         _ => return Err(invalid("Unknown forum operation")),
     }
@@ -223,6 +321,7 @@ pub fn run(ctx: &Context) -> Result<()> {
 }
 
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    get(c, "/categories.json")?;
-    Ok(text(c, "baseUrl").into())
+    let client = Client::new(c);
+    client.categories()?;
+    Ok(client.base.into())
 }

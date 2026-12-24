@@ -31,12 +31,7 @@ fn ask(spec: &Value) -> Result<String> {
         return Err(invalid("An answer is required"));
     }
     match text(spec, "kind") {
-        "url" => {
-            if !s.contains("://") {
-                s = format!("https://{s}")
-            }
-            crate::keys::origin(&s)?;
-        }
+        "url" => return server_answer(text(spec, "label"), &s),
         "email" if !s.contains('@') => return Err(invalid("Invalid email")),
         "choice" if !choices.iter().any(|c| c["value"] == s) => {
             return Err(invalid("Invalid choice"));

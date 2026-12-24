@@ -177,7 +177,7 @@ fn limit(a: &Args) -> Result<usize> {
 
 // Projects uses parseInt, unlike the strict issue and user search limits.
 fn project_path(input: &str) -> String {
-    let n = list_limit(input);
+    let n = decimal_prefix(input);
     match n.as_str() {
         "NaN" | "0" => "/project/search".into(),
         _ => format!("/project/search?maxResults={n}"),

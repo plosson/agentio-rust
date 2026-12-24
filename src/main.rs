@@ -220,6 +220,9 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
             {
                 github::repository(&a)?;
             }
+            Some("discourse") if a.path == ["discourse", "get"] => {
+                discourse::topic_id(&a)?;
+            }
             Some("jira" | "confluence") => atlassian::prepare(&mut a)?,
             Some("gchat") => google::chat::prepare(&mut a)?,
             Some("gmail") => google::gmail::prepare(&mut a)?,

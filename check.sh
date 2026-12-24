@@ -9,6 +9,7 @@ docker run --rm --network none agentio-rust-dev bun tests/whatsapp-history.ts |
 docker run --network none --rm agentio-rust-dev sh -ec 'cargo test --release --offline --locked; cargo test --release --offline --locked compare_bun -- --ignored; bun tests/kite-cli.ts; sh tests/browser.sh; sh tests/parity.sh'
 docker run --network none --rm agentio-rust-dev bun tests/spotify-cli.ts
 docker run --network none --rm agentio-rust-dev bun tests/atlassian-cli.ts
+docker run --network none --rm agentio-rust-dev bun tests/discourse.ts
 docker run --network none --rm agentio-rust-dev bun tests/migration.ts
 docker run --network none --rm agentio-rust-dev sh tests/terminal.sh
 docker run --network none --rm agentio-rust-dev bun tests/errors.ts

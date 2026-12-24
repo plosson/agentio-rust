@@ -1,0 +1,106 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync} from "node:fs";
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/discourse-");
+Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",
+  AGENTIO_PASSPHRASE:"synthetic forum test phrase",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
+const rust=["./target/release/agentio"],bun=["bun","../src/index.ts"];
+const key="synthetic-key",username="sample";
+const category={id:3,name:"Équipe",slug:"team",description:"<p>Welcome!</p>",topic_count:9,post_count:45};
+const categories=[category,
+  {...category,id:4,name:"Extra",slug:"extra",parent_category_id:3,description:"🌳".repeat(51)},
+  {...category,id:5,name:"Empty",description:null},
+  {...category,id:6,name:"Markup",description:"<b></b>"},
+  {...category,id:7,name:"Text",description:"unclosed < arrow"}];
+const topic={id:7,title:"Topic",slug:"topic",posts_count:2,reply_count:1,views:17,like_count:8,
+  category_id:3,created_at:"2026-03-01",last_posted_at:"2026-03-02",pinned:true,closed:true,archived:true};
+const posts=[{post_number:1,username:"p1",display_username:"First",created_at:"today",like_count:4,reply_count:1,
+  cooked:"<p> A <b>short</b>   post <br> &amp; text</p>",raw:"ignored"},
+  {post_number:2,username:"p2",created_at:"now",like_count:0,reply_count:0,cooked:"<p>2</p> x < y"}];
+let mode="",count=0;
+const calls:any[]=[];
+const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
+  const u=new URL(req.url);
+  assert.equal(req.headers.get("api-key"),key);
+  assert.equal(req.headers.get("api-username"),username);
+  calls.push([req.method,u.pathname+u.search,req.headers.get("content-type")]);
+  const path=u.pathname.replace(/^\/forum/,"");
+  if(mode==="plain")return new Response("Forum error",{status:500});
+  if(mode==="blank")return new Response("",{status:404});
+  if(mode==="unknown")return Response.json({message:"invalid"},{status:400});
+  if(mode==="redact")return Response.json({errors:["Bad "+key]},{status:403});
+  if(mode==="malformed")return new Response("not JSON");
+  if(Number(mode)||(mode==="categories-denied"&&path==="/categories.json"))
+    return Response.json({errors:["Denied","Another problem"]},{status:Number(mode)||403});
+  if(path==="/categories.json")return Response.json({category_list:{categories:mode==="empty"?[]:categories}});
+  if(path==="/latest.json"||path==="/c/team/3/l/latest.json")return Response.json({topic_list:{topics:mode==="empty"?[]:[topic,
+    {...topic,id:8,category_id:20,pinned:false,closed:false,archived:false,last_posted_at:topic.created_at}]}});
+  if(path.startsWith("/t/"))return Response.json({...topic,post_stream:{posts:mode==="empty"?[]:posts}});
+  return new Response("unexpected path",{status:404});
+}});
+const base=server.url.origin+"/forum";
+async function run(client:string[],args:string[],input=""){
+  calls.length=0;
+  const child=Bun.spawn([...client,...args],{env:process.env,stdin:input?Buffer.from(input):"ignore",
+    stdout:"pipe",stderr:"pipe",timeout:12000});
+  const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  assert(!out.includes(key)&&!err.includes(key),"credential exposed");
+  return {code,out,err,requests:calls.splice(0)};
+}
+assert.equal((await run(rust,["vault","init","--no-migrate"])).code,0);
+const {discourseProfileAdd}=await import("../../src/plugins/discourse/commands");
+const {checkAnswer}=await import("../../src/plugins/setup-inputs");
+const {loadVault}=await import("../../src/vault/vault");
+async function setup(url:string,scenario="",apiKey=key,user=username){
+  mode=scenario;
+  const answers=[url,apiKey,user],messages:string[]=[];
+  let i=0,expected="",result;
+  calls.length=0;
+  try{
+    result=await discourseProfileAdd({},{ask:async spec=>checkAnswer(spec,answers[i++]),log:s=>messages.push(s)} as any);
+  }catch(e){if(!e.code)throw e;expected="Error ["+e.code+"]: "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
+  const requests=calls.splice(0);
+  const actual=await run(rust,["discourse","profile","add","--read-only"],answers.join("\n")+"\n");
+  assert.deepEqual(actual.requests,requests);
+  for(const s of messages)assert(actual.err.includes(s),s);
+  const data=await loadVault();
+  if(expected){
+    assert.notEqual(actual.code,0);
+    assert(actual.err.endsWith(expected),JSON.stringify({actual,expected}));
+    assert(!data.credentials.discourse?.[username]);
+  }else{
+    assert.equal(actual.code,0,actual.err);
+    assert.deepEqual(data.credentials.discourse[username],result.credentials);
+    assert.equal(actual.out,'Profile "'+result.suggestedProfileName+'" configured!\n'+result.info+'\nAccess: read-only\n');
+  }
+  count++;
+}
+for(const input of ["","ftp://invalid.test","https://u:pass@example.org","http://bad host","http://"])await setup(input);
+await setup("Forum.Example.org:443/path///?q=a#part","","");
+await setup(base,"",key,"");
+for(const scenario of ["401","403","404","429","plain","malformed"])await setup(base,scenario);
+await setup("  "+base+"///?ignored#anchor  ",""," "+key+" "," "+username+" ");
+async function compare(args:string[],scenario=""){
+  mode=scenario;
+  const expected=await run(bun,args);
+  const actual=await run(rust,args);
+  assert.deepEqual(actual,expected,args.join(" ")+" "+scenario+" "+JSON.stringify({actual,expected}));
+  count++;
+  return actual;
+}
+for(const args of [["discourse","profile","list"],["profile","list","discourse"],["status","--json"]])await compare(args);
+for(const args of [["categories"],["list"],["get","7"]]){
+  for(const scenario of ["","empty","categories-denied","401","403","404","429","500","plain","unknown","blank"]){
+    await compare(["discourse",...args],scenario);
+  }
+}
+for(const filter of ["team","éQUIPE","Équipe","TEAM","missing",""])await compare(["discourse","list","--category",filter,"--page","2"]);
+for(const value of ["0","-2","3abc"," 02 ","1.5","+4","bad","01","9007199254740993"]){
+  await compare(["discourse","list","--page",value]);
+  await compare(["discourse","get",value]);
+}
+mode="redact";
+const redacted=await run(rust,["discourse","categories"]);
+assert(redacted.err.includes("Bad [redacted]"));
+server.stop(true);
+console.log("Matched "+count+" Discourse setup, credential, request, output and error cases");

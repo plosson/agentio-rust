@@ -147,7 +147,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
             println!("{prefix}Link: {site}/wiki{s}")
         }
     };
-    let limit = list_limit(
+    let limit = decimal_prefix(
         a.get("limit")
             .unwrap_or(if op == "spaces" { "50" } else { "25" }),
     );

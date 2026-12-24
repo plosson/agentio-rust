@@ -20,6 +20,8 @@ assert.equal(run(['vault','init','--no-migrate']).status,0);
 for(const cmd of [
  'confluence get 123 --format invalid','confluence create --title Demo','confluence create --title Demo --space ENG',
  'confluence update 123','confluence comment 123','confluence create --space ENG',
+ 'discourse get -2','discourse get -1.5','discourse get -.5','discourse get -1e+4','discourse get -1E4','discourse get -1.',
+ 'gchat send --json -2','slack canvases share doc --to user -3','kite canvas update doc --unset field -4',
  'jira search --limit +1','jira search --limit 0 --json','jira search --fields ,','jira get A-1 --fields , --json',
  'jira users search query --limit 1.5','jira comment A-1','jira users search query --limit 0 --json',
  'github install invalid','github uninstall /repo','github install owner/','github uninstall a/b/c',
@@ -64,7 +66,7 @@ for(const cmd of [
  'gsheets batch work --file missing --requests-json []','gslides batch work --requests-json {}',
  'gsheets batch work --requests-json []','gslides export work',
  'gscript put work Code','gscript put work Code --source x --from missing','gscript push','gscript push --id work',
- 'gsheets list','gslides list','gscript list','gtasks lists list','jira projects','confluence spaces','discourse list',
+ 'gsheets list','gslides list','gscript list','gtasks lists list','jira projects','confluence spaces','discourse list','discourse get abc','discourse get 0x','discourse get +abc --profile missing',
  'dropbox list','revolut accounts','falco peppol list','spotify account --json','kite views --json','memory episodes --json',
  'picsi account --json','metube list --json','higgsfield list --json','elastic info --json','recommand whoami --json'
 ])compare(cmd);

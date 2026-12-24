@@ -67,6 +67,8 @@ The public `/install.md` guide and `/mcp` discovery endpoint work while the vaul
 
 Implemented service handlers include ChatGPT, Claude, Confluence, Discourse, Dropbox, Elastic, Falco, GitHub, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Higgsfield, Jev, Jira, Kite, Memory, MeTube, Notes, Pagerio, Picsi, Recommand, Revolut, RSS, Secrets, Slack, Spotify, SQL and WhatsApp. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
 
+Discourse profile setup accepts a forum hostname or an HTTP(S) URL. It assumes HTTPS when the scheme is omitted and keeps the forum path for sites served under a prefix. It validates the API key and username against the categories endpoint before saving the profile. A category filter accepts an exact slug or a case-insensitive category name.
+
 Confluence uses the v2 API for spaces, pages and footer comments, and the v1 API for CQL search. Page and comment writes accept plain text and escape it for Confluence storage. `confluence update` reads the current version and status before writing. It keeps the title unless you supply `--title` and reports version conflicts without retrying the write. When the requested view or document format is unavailable, `confluence get` uses the storage body if present.
 
 Jira search follows continuation tokens up to `--limit` and accepts `--limit all`. Truncated results include a token for `--page-token`. Issue comments and changelogs are read separately in pages of 100. Jira retries HTTP 429 and 503 up to four times, respecting `Retry-After` up to 30 seconds. For writes, a lost connection leaves the outcome uncertain and does not trigger an automatic retry.

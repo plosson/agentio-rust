@@ -16,6 +16,31 @@ impl From<std::io::Error> for Error {
     }
 }
 
+// Commander accepts negative decimals and lowercase scientific notation in
+// argument positions, including optional and variadic option values. No built-in
+// command reserves a single digit as a short option.
+fn looks_like_option(word: &str) -> bool {
+    let Some(number) = word.strip_prefix('-') else {
+        return false;
+    };
+    if number.is_empty() {
+        return false;
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    let mantissa = if let Some((m, e)) = number.split_once('e') {
+        if !digits(e.strip_prefix(['+', '-']).unwrap_or(e)) {
+            return true;
+        }
+        m
+    } else {
+        number
+    };
+    if let Some((whole, fraction)) = mantissa.split_once('.') {
+        return !(whole.is_empty() || digits(whole)) || !digits(fraction);
+    }
+    !digits(mantissa)
+}
+
 #[derive(Default)]
 pub struct Args {
     pub path: Vec<String>,
@@ -74,10 +99,7 @@ impl Args {
                 args.pos.extend(rest.iter().map(|s| s.to_string()));
                 break;
             }
-            if !word.starts_with('-')
-                || word == "-"
-                || (path == "agentio kite canvas move" && word.parse::<f64>().is_ok())
-            {
+            if !looks_like_option(word) {
                 args.pos.push(word.into());
                 continue;
             }
@@ -98,7 +120,7 @@ impl Args {
             } else if let Some(v) = inline {
                 values.push(v.to_string());
             } else if opt["takesValue"] == "optional"
-                && rest.first().is_none_or(|v| v.starts_with('-'))
+                && rest.first().is_none_or(|v| looks_like_option(v))
             {
                 values.push("true".into());
             } else {
@@ -112,7 +134,7 @@ impl Args {
                 values.push(v.to_string());
                 if opt["variadic"] == true {
                     while let Some((v, tail)) =
-                        rest.split_first().filter(|(s, _)| !s.starts_with('-'))
+                        rest.split_first().filter(|(s, _)| !looks_like_option(s))
                     {
                         values.push(v.to_string());
                         rest = tail;
@@ -287,3 +309,106 @@ fn unknown_option(word: &str, options: &[Value]) -> Error {
 
 mod choice;
 pub use choice::select;
+
+/// String form of JavaScript parseInt(input, 10), used for legacy command
+/// options that accept a numeric prefix and send the result to an API.
+pub fn decimal_prefix(input: &str) -> String {
+    let s = input.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+    if len == 0 {
+        return "NaN".into();
+    }
+    let n = digits[..len].parse::<f64>().unwrap_or(f64::INFINITY);
+    let sign = if s.starts_with('-') && n != 0.0 {
+        "-"
+    } else {
+        ""
+    };
+    if !n.is_finite() {
+        format!("{sign}Infinity")
+    } else if n >= 1e21 {
+        format!("{sign}{n:e}").replace('e', "e+")
+    } else {
+        format!("{sign}{n}")
+    }
+}
+
+/// Normalize a server URL supplied to a plugin's URL question.
+pub fn server_answer(label: &str, input: &str) -> Result<String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err(invalid(format!("{label} is required")));
+    }
+    let has_scheme = s.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(&c))
+    });
+    let raw = if has_scheme {
+        s.to_owned()
+    } else {
+        format!("https://{s}")
+    };
+    let bad = || invalid(format!("{label} must be an http or https address"));
+    let url = url::Url::parse(&raw).map_err(|_| bad())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(bad());
+    }
+    Ok(format!(
+        "{}{}",
+        url.origin().ascii_serialization(),
+        url.path().trim_end_matches('/')
+    ))
+}
+
+#[test]
+fn negative_arguments() {
+    for s in ["-3", "-.2", "-5.0", "-4e8", "-1.2e-2", "-1e+3", "-", "text"] {
+        assert!(!looks_like_option(s), "{s}")
+    }
+    for s in [
+        "--",
+        "--profile",
+        "-1.",
+        "-.",
+        "-e",
+        "-1E3",
+        "-1e",
+        "-1e+",
+        "--1",
+        "-Infinity",
+    ] {
+        assert!(looks_like_option(s), "{s}")
+    }
+}
+
+#[test]
+fn server_inputs() {
+    for (input, stored) in [
+        (
+            "Example.org:443/forum///?ignore#anchor",
+            "https://example.org/forum",
+        ),
+        ("http://[::1]:4321/foo/../forum", "http://[::1]:4321/forum"),
+        (" HTTPS://EXAMPLE.ORG/ ", "https://example.org"),
+    ] {
+        assert_eq!(server_answer("Forum URL", input).unwrap(), stored)
+    }
+    for input in [
+        "",
+        "ftp://invalid.test",
+        "https://user:pass@example.org",
+        "http://bad host",
+    ] {
+        assert_eq!(
+            server_answer("Forum URL", input).unwrap_err().0,
+            "INVALID_PARAMS"
+        )
+    }
+}

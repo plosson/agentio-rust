@@ -62,21 +62,6 @@ fn piped(missing: &str) -> Result<String> {
     Err(invalid(missing))
 }
 
-// Confluence lists and Jira projects pass the base-ten parseInt result to the API.
-fn list_limit(input: &str) -> String {
-    let s = input.trim_start();
-    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
-    if len == 0 {
-        return "NaN".into();
-    }
-    let n = digits[..len].trim_start_matches('0');
-    if n.is_empty() {
-        return "0".into();
-    }
-    let sign = if s.starts_with('-') { "-" } else { "" };
-    format!("{sign}{n}")
-}
 fn adf(v: &Value) -> String {
     fn inner(n: &Value) -> String {
         match text(n, "type") {
