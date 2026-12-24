@@ -1,0 +1,128 @@
+use super::*;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+pub fn normalize(jid: &str) -> Option<String> {
+    let (user, server) = jid.split_once('@')?;
+    let user = user.split(':').next()?;
+    let server = if server == "c.us" {
+        "s.whatsapp.net"
+    } else {
+        server
+    };
+    let jid = format!("{user}@{server}");
+    valid_jid(&jid).then_some(jid)
+}
+pub fn fold(name: &str) -> String {
+    name.nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+pub fn contacts(mut rows: Vec<Value>, query: &str) -> Vec<Value> {
+    let needle = fold(query);
+    rows.retain(|v| fold(s(v, "name")).contains(&needle));
+    rows.sort_by_cached_key(|v| (fold(s(v, "name")), s(v, "jid").to_string()));
+    rows
+}
+
+#[derive(Debug)]
+pub struct RecipientError(pub &'static str, pub String);
+impl std::fmt::Display for RecipientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+impl std::error::Error for RecipientError {}
+pub struct Recipient {
+    pub jid: String,
+    pub name: Option<String>,
+    pub number: bool,
+}
+fn describe(row: &Value) -> String {
+    format!(
+        "{} ({}, {})",
+        s(row, "name"),
+        row["phone"].as_str().unwrap_or(s(row, "jid")),
+        s(row, "source")
+    )
+}
+pub fn target(input: &str, rows: &[Value]) -> Result<Recipient, RecipientError> {
+    let invalid = |msg| RecipientError("INVALID_PARAMS", msg);
+    let text = input.trim();
+    if text.is_empty() {
+        return Err(invalid("A recipient is required\nSuggestion: Use a phone number such as +33612345678, a JID, or a known name".into()));
+    }
+    if text.contains('@') {
+        let jid=normalize(text).ok_or_else(||invalid(format!("\"{input}\" is not a WhatsApp JID\nSuggestion: A JID ends in @s.whatsapp.net, @g.us or @lid")))?;
+        return Ok(Recipient {
+            jid,
+            name: None,
+            number: false,
+        });
+    }
+    let rest = text.strip_prefix('+').unwrap_or(text);
+    if !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_whitespace() || "().-".contains(c))
+    {
+        let digits = rest
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>();
+        if digits.starts_with('0') || !(7..=15).contains(&digits.len()) {
+            return Err(invalid(format!(
+                "\"{input}\" is not a phone number in international format\nSuggestion: Include the country code, for example +33612345678"
+            )));
+        }
+        return Ok(Recipient {
+            jid: format!("{digits}@s.whatsapp.net"),
+            name: None,
+            number: true,
+        });
+    }
+    let needle = fold(text);
+    let exact: Vec<_> = rows
+        .iter()
+        .filter(|v| fold(s(v, "name")) == needle)
+        .collect();
+    if let Some(first) = exact.first() {
+        let jid = s(first, "jid");
+        if exact.iter().any(|r| s(r, "jid") != jid) {
+            let found = exact
+                .into_iter()
+                .map(describe)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(invalid(format!(
+                "\"{text}\" matches several chats: {found}\nSuggestion: Use the phone number or the JID of the one you mean"
+            )));
+        }
+        return Ok(Recipient {
+            jid: jid.into(),
+            name: Some(s(first, "name").into()),
+            number: false,
+        });
+    }
+    let partial = rows
+        .iter()
+        .filter(|v| fold(s(v, "name")).contains(&needle))
+        .take(5)
+        .map(describe)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let hint = if partial.is_empty() {
+        String::new()
+    } else {
+        format!(". Close ones: {partial}")
+    };
+    Err(RecipientError(
+        "NOT_FOUND",
+        format!(
+            "No known WhatsApp name is \"{text}\"{hint}\nSuggestion: Use the phone number, for example +33612345678, or run `agentio whatsapp contacts` to see the names known"
+        ),
+    ))
+}

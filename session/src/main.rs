@@ -1,8 +1,10 @@
 //! One daemon-owned session. The first stdin frame supplies the encryption key.
 //! Subsequent frames carry requests. Protocol state never travels back to the CLI.
 mod archive;
+mod identity;
 use archive::{Archive, Failure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use identity::{RecipientError, target};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncBufReadExt;
@@ -22,47 +24,6 @@ fn valid_jid(j: &str) -> bool {
 }
 fn phone(j: &str) -> Option<String> {
     j.strip_suffix("@s.whatsapp.net").map(|s| format!("+{s}"))
-}
-fn target(input: &str, contacts: &[Value]) -> Result<String, Failure> {
-    let input = input.trim();
-    if valid_jid(input) {
-        return Ok(input.to_owned());
-    }
-    if input
-        .trim_start_matches('+')
-        .chars()
-        .all(|c| c.is_ascii_digit() || " ().-".contains(c))
-    {
-        let digits = input
-            .chars()
-            .filter(char::is_ascii_digit)
-            .collect::<String>();
-        if digits.starts_with('0') || !(7..=15).contains(&digits.len()) {
-            return Err("Invalid international phone number".into());
-        }
-        return Ok(format!("{digits}@s.whatsapp.net"));
-    }
-    if input.is_empty() || input.contains('@') {
-        return Err("Invalid recipient".into());
-    }
-    let needle = input.to_lowercase();
-    for exact in [true, false] {
-        let mut hits = contacts.iter().filter(|v| {
-            let n = s(v, "name").to_lowercase();
-            if exact {
-                n == needle
-            } else {
-                n.contains(&needle)
-            }
-        });
-        if let Some(v) = hits.next() {
-            if hits.next().is_some() {
-                return Err("Ambiguous name. Use the chat ID".into());
-            }
-            return Ok(s(v, "jid").into());
-        }
-    }
-    Err("Unknown recipient".into())
 }
 fn media_info(msg: &wa::Message) -> Value {
     let m = msg.get_base_message();
@@ -94,17 +55,34 @@ async fn download(client: &Client, msg: &wa::Message) -> Result<Vec<u8>, Failure
 type Db = Arc<Mutex<Archive>>;
 type State = Arc<Mutex<Value>>;
 fn history(db: &mut Archive, h: &wa::HistorySync) -> Result<(), Failure> {
+    for mapping in &h.phone_number_to_lid_mappings {
+        if let (Some(lid), Some(pn)) = (&mapping.lid_jid, &mapping.pn_jid) {
+            db.associate(lid, pn)?;
+        }
+    }
     for p in &h.pushnames {
         if let (Some(j), Some(n)) = (&p.id, &p.pushname) {
-            db.name(j, n, "push")?
+            db.name(j, n, "self")?
         }
     }
     for chat in &h.conversations {
-        if !valid_jid(&chat.id) {
+        db.associate(
+            chat.lid_jid.as_deref().unwrap_or(&chat.id),
+            chat.pn_jid.as_deref().unwrap_or(&chat.id),
+        )?;
+        if identity::normalize(&chat.id).is_none() {
             continue;
         }
         if let Some(n) = &chat.name {
-            db.name(&chat.id, n, "chat")?
+            db.name(
+                &chat.id,
+                n,
+                if chat.id.ends_with("@g.us") {
+                    "group"
+                } else {
+                    "chat"
+                },
+            )?
         }
         let mut unread = chat.unread_count.unwrap_or_default();
         for item in &chat.messages {
@@ -115,7 +93,14 @@ fn history(db: &mut Archive, h: &wa::HistorySync) -> Result<(), Failure> {
                 continue;
             };
             let me = k.from_me.unwrap_or_default();
-            let sender = k.participant.as_deref().unwrap_or(&chat.id);
+            let sender = if me {
+                "me"
+            } else {
+                k.participant.as_deref().unwrap_or(&chat.id)
+            };
+            if !me && let Some(n) = &w.push_name {
+                db.name(sender, n, "self")?
+            }
             db.add(&chat.id,json!({"id":k.id,"at":w.message_timestamp,"fromMe":me,"sender":sender,"senderName":w.push_name}),msg,!me&&unread>0)?;
             if !me {
                 unread = unread.saturating_sub(1)
@@ -143,26 +128,31 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
     }
     let contacts = db.lock().unwrap().contacts()?;
     if op == "contacts" {
-        let q = s(p, "query").to_lowercase();
-        return Ok(contacts
-            .into_iter()
-            .filter(|v| s(v, "name").to_lowercase().contains(&q) || s(v, "jid").contains(&q))
-            .collect());
+        return Ok(json!(identity::contacts(contacts, s(p, "query"))));
     }
     let raw = s(p, if op == "send" { "to" } else { "chat" });
-    let id = target(raw, &contacts)?;
+    let recipient = target(raw, &contacts)?;
+    let id = db.lock().unwrap().canonical(&recipient.jid)?;
     let jid = id.parse::<Jid>().map_err(|_| "Invalid JID")?;
-    let chat = db.lock().unwrap().summary(&id)?;
+
     match op {
         "send" => {
+            let chat = db.lock().unwrap().summary(&id)?;
             let body = s(p, "text");
+            if body.encode_utf16().count() > 65536 {
+                return Err(RecipientError(
+                    "INVALID_PARAMS",
+                    "A message is at most 65536 characters".into(),
+                )
+                .into());
+            }
             if r["readOnly"] != false || body.trim().is_empty() {
                 return Err("Cannot send".into());
             }
             if !client.is_logged_in() {
                 return Err("Not connected".into());
             }
-            if !raw.contains('@')
+            if recipient.number
                 && phone(&id).is_some()
                 && !client
                     .contacts()
@@ -171,7 +161,7 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
                     .iter()
                     .any(|v| v.is_registered)
             {
-                return Err("Number not registered".into());
+                return Err(RecipientError("NOT_FOUND",format!("{} is not on WhatsApp\nSuggestion: Check the number, including its country code",phone(&id).unwrap())).into());
             }
             let msg = wa::Message::text(body.to_owned());
             let sent = client.send_message(jid, msg.clone()).await?;
@@ -183,7 +173,11 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
                 &msg,
                 false,
             );
-            Ok(json!({"id":key,"to":id,"toName":chat["name"],"timestamp":at}))
+            let mut result = json!({"id":key,"to":id,"timestamp":at});
+            if let Some(name) = recipient.name.as_deref().or(chat["name"].as_str()) {
+                result["toName"] = json!(name)
+            }
+            Ok(result)
         }
         "read" => {
             let (msgs, pending) = db.lock().unwrap().messages(&id, limit("last"))?;
@@ -206,6 +200,7 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
                     count += ids.len()
                 }
             }
+            let chat = db.lock().unwrap().read_summary(&id)?;
             Ok(json!({"chat":chat,"messages":msgs,"receiptsSent":count}))
         }
         "media" => {
@@ -217,6 +212,33 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
         }
         _ => Err("Unknown session operation".into()),
     }
+}
+fn store_event(db: &mut Archive, event: &Event) -> Result<(), Failure> {
+    match event {
+        Event::HistorySync(sync) => {
+            if let Some(h) = sync.get() {
+                history(db, h)?
+            }
+        }
+        Event::ContactUpdate(update) => {
+            let jid = update.jid.to_non_ad_string();
+            let a = &update.action;
+            let pn = a.pn_jid.as_deref().unwrap_or(&jid);
+            let lid = a.lid_jid.as_deref().unwrap_or(&jid);
+            db.associate(lid, pn)?;
+            if let Some(n) = a
+                .full_name
+                .as_ref()
+                .filter(|n| !n.trim().is_empty())
+                .or(a.first_name.as_ref())
+            {
+                db.name(pn, n, "contact")?;
+            }
+        }
+        Event::ContactRemoved(update) => db.remove_contact(&update.jid.to_non_ad_string())?,
+        _ => {}
+    }
+    Ok(())
 }
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Failure> {
@@ -245,11 +267,19 @@ let art=qrcode::QrCode::new(&value).ok().map(|q|q.render::<qrcode::render::unico
 if let Ok(groups)=client.groups().list_participating().await{let mut db=db.lock().unwrap();for g in groups{if let Some(name)=g.subject{let _=db.name(&g.id.to_non_ad_string(),&name,"group");}}}
 }})
 .on_logged_out(move |_|{let state=offline.clone();async move{*state.lock().unwrap()=json!({"state":"logged_out"})}})
-.on_event_for(&[EventKind::HistorySync],move |event,_|{let db=hist.clone();async move{if let Event::HistorySync(sync)=event.as_ref()&&let Some(h)=sync.get(){let _=history(&mut db.lock().unwrap(),h);}}});
+.on_event_for(&[EventKind::HistorySync,EventKind::ContactUpdate,EventKind::ContactRemoved],move |event,_|{
+    let db=hist.clone();
+    async move{
+        let mut archive=db.lock().unwrap();
+        if store_event(&mut archive,event.as_ref()).is_err(){eprintln!("WhatsApp contact or history sync could not be saved");}
+    }
+});
     let incoming = db.clone();
     builder=builder.on_message(move|ctx|{let db=incoming.clone();async move{
 let from=&ctx.info.source;let chat=from.chat.to_non_ad_string();let sender=from.sender.to_non_ad_string();let mut db=db.lock().unwrap();
-if !from.is_from_me{let _=db.name(&sender,&ctx.info.push_name,"push");}
+if let Some(alt)=&from.sender_alt{let _=db.associate(&sender,&alt.to_non_ad_string());}
+if from.is_from_me && !from.is_group && let Some(alt)=&from.recipient_alt{let _=db.associate(&chat,&alt.to_non_ad_string());}
+if !from.is_from_me{let _=db.name(&sender,&ctx.info.push_name,"self");}
 let _=db.add(&chat,json!({"id":ctx.info.id.to_string(),"at":ctx.info.timestamp.as_secs(),"fromMe":from.is_from_me,"sender":sender,"senderName":ctx.info.push_name.as_str()}),&ctx.message,!from.is_from_me);
 }});
     if let Some(phone) = init_frame["phone"].as_str() {
@@ -272,6 +302,10 @@ let _=db.add(&chat,json!({"id":ctx.info.id.to_string(),"at":ctx.info.timestamp.a
         .await
         {
             Ok(Ok(v)) => json!({"result":v}),
+            Ok(Err(e)) if e.is::<RecipientError>() => {
+                let err = e.downcast_ref::<RecipientError>().unwrap();
+                json!({"code":err.0,"error":err.1})
+            }
             Ok(Err(e)) => {
                 json!({"error":match e.to_string().as_str(){"Unknown recipient"=>"Unknown recipient","Ambiguous name. Use the chat ID"=>"Ambiguous name. Use the chat ID","Not connected"=>"Not connected",_=>"WhatsApp session request failed"}})
             }
@@ -287,14 +321,14 @@ fn encrypted_archive() {
     let key = "ab".repeat(32);
     let mut archive = Archive::open(&key).unwrap();
     let id = "12345678@s.whatsapp.net";
-    archive.name(id, "Fixture", "push").unwrap();
+    archive.name(id, "Fixture", "self").unwrap();
     archive
         .name("22222222@s.whatsapp.net", "Fixture B", "chat")
         .unwrap();
     let names = archive.contacts().unwrap();
-    assert_eq!(target("Fixture", &names).unwrap(), id);
+    assert_eq!(target("Fixture", &names).unwrap().jid, id);
     assert!(target("Fix", &names).is_err());
-    assert_eq!(target("+12 345 678", &names).unwrap(), id);
+    assert_eq!(target("+12 345 678", &names).unwrap().jid, id);
     for (key, at) in [("two", 2), ("one", 1), ("two", 2)] {
         archive
             .add(

@@ -19,6 +19,7 @@ worker="$PWD/target/release/agentio-session"
   grep -q '"result":\[\]' out
 )
 echo 'Encrypted session storage checks passed'
+timeout 20 bun tests/whatsapp-identity.ts
 # Use a synthetic peer for deterministic pairing, permissions and media.
 cp target/release/agentio "$HOME/agentio"
 cat > "$HOME/agentio-session" <<'STUB'
@@ -29,6 +30,9 @@ let fresh=true,phone;
 for await(const line of createInterface({input:process.stdin})) {
  const {op,key,params,readOnly}=JSON.parse(line);
  if(!op){phone=JSON.parse(line).phone;assert.match(key,/^[a-f0-9]{64}$/);assert(!process.env.AGENTIO_PASSPHRASE);continue}
+ if(op==="read" && params.chat==="unknown"){
+   console.log(JSON.stringify({code:"NOT_FOUND",error:"No known WhatsApp name"}));continue;
+ }
  let result;
  switch(op){
  case 'status':result=phone==='+12345670'?{state:'expired'}:fresh||phone==='+12345671'?{state:'pairing',code:'ABCD1234'}:{state:'connected',account:'+12345678'};fresh=false;break;
@@ -76,6 +80,8 @@ token=$(r key create reader --profiles whatsapp/demo --url "$url" --read-only)
 remote() { AGENTIO_HOME="$HOME/client" AGENTIO_TOKEN="$token" r "$@"; }
 remote whatsapp contacts > "$HOME/output"
 grep -q Demo "$HOME/output"
+if remote whatsapp read unknown 2>"$HOME/unknown";then exit 1;fi
+grep -Fq 'Error [NOT_FOUND]: No known WhatsApp name' "$HOME/unknown"
 remote whatsapp read demo > "$HOME/output"
 grep -q hello "$HOME/output"
 if remote whatsapp send demo fixture; then exit 1; fi

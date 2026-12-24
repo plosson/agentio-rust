@@ -13,3 +13,4 @@ whatsapp-rust-sqlite-storage = { version = "0.9", default-features = false }
 libsqlite3-sys = { version = "0.40", features = ["bundled-sqlcipher"] }
 diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
+unicode-normalization = "0.1"

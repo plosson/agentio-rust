@@ -166,7 +166,12 @@ impl Worker {
 fn parse_reply(line: &str) -> Result<Value> {
     let mut v: Value = serde_json::from_str(line).map_err(|_| down())?;
     if let Some(e) = v["error"].as_str() {
-        return Err(Error("API_ERROR", e.into()));
+        let code = match text(&v, "code") {
+            "NOT_FOUND" => "NOT_FOUND",
+            "INVALID_PARAMS" => "INVALID_PARAMS",
+            _ => "API_ERROR",
+        };
+        return Err(Error(code, e.into()));
     }
     v.get_mut("result").map(Value::take).ok_or_else(down)
 }
@@ -210,10 +215,11 @@ impl Job {
                 Ok(v) if self.command.op == "status" => (200, status(&v, self.command.ro)),
                 Ok(v) => (200, v),
                 Err(Error(code, msg)) => (
-                    if code == "PERMISSION_DENIED" {
-                        403
-                    } else {
-                        502
+                    match code {
+                        "PERMISSION_DENIED" => 403,
+                        "NOT_FOUND" => 404,
+                        "INVALID_PARAMS" => 400,
+                        _ => 502,
                     },
                     json!({"error":msg,"code":code}),
                 ),
