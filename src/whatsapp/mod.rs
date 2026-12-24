@@ -107,6 +107,7 @@ impl Client {
                     404 if v["code"] == "PROFILE_NOT_FOUND" => "PROFILE_NOT_FOUND",
                     404 => "NOT_FOUND",
                     423 => "VAULT_LOCKED",
+                    503 if v["code"] == "VAULT_LOCKED" => "VAULT_LOCKED",
                     429 => "RATE_LIMITED",
                     _ => "API_ERROR",
                 },

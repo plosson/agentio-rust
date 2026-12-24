@@ -262,14 +262,7 @@ fn collect(
     let profiles = data
         .as_object()
         .ok_or_else(|| config("Malformed profiles"))?;
-    let order = cat["services"].as_array().unwrap();
-    let mut ids = profiles.keys().collect::<Vec<_>>();
-    ids.sort_by_key(|s| {
-        (
-            order.iter().position(|v| v == *s).unwrap_or(usize::MAX),
-            s.as_str(),
-        )
-    });
+    let ids = vault::service_order(profiles, &cat["services"]);
     let output = (a.path == ["status"] && !a.has("json"))
         .then(|| TextOutput::new(&report, profiles, !a.has("no-test")));
     let mut index = 0;
@@ -517,7 +510,7 @@ pub fn dashboard(
         let p = crate::google::items(&store.data["config"]["profiles"], id)
             .iter()
             .find(|p| vault::name(p) == Some(name))
-            .ok_or_else(|| Error("NOT_FOUND", "No such profile".into()))?;
+            .ok_or_else(|| crate::profiles::missing(id, name))?;
         json!({(id):[p]})
     } else {
         store.data["config"]["profiles"].clone()

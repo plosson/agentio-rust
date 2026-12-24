@@ -21,6 +21,21 @@ use std::{
 use subtle::ConstantTimeEq;
 use tiny_http::{Header, Request, Response, Server};
 
+fn token_proof(token: &str) -> Option<(String, String)> {
+    let mut parts = token.trim().split('.');
+    if parts.next()? != "agio1" {
+        return None;
+    }
+    let meta: Value = serde_json::from_slice(&B64.decode(parts.next()?).ok()?).ok()?;
+    let secret = parts.next()?;
+    if parts.next().is_some() || secret.is_empty() || meta["v"] != 1 || !meta["url"].is_string() {
+        return None;
+    }
+    Some((
+        meta["kid"].as_str()?.to_owned(),
+        format!("{:x}", Sha256::digest(secret.as_bytes())),
+    ))
+}
 fn authenticate<'a>(request: &Request, data: &'a Value) -> Option<&'a Value> {
     let auth = request
         .headers()
@@ -28,22 +43,11 @@ fn authenticate<'a>(request: &Request, data: &'a Value) -> Option<&'a Value> {
         .find(|h| h.field.equiv("Authorization"))?
         .value
         .as_str();
-    let parts = auth
-        .strip_prefix("Bearer agio1.")?
-        .split('.')
-        .collect::<Vec<_>>();
-    let [meta, secret] = parts.as_slice() else {
-        return None;
-    };
-    let meta: Value = serde_json::from_slice(&B64.decode(meta).ok()?).ok()?;
-    if meta["v"] != 1 || !meta["url"].is_string() || !meta["kid"].is_string() || secret.is_empty() {
-        return None;
-    }
+    let (id, hash) = token_proof(auth.strip_prefix("Bearer ")?)?;
     let k = data["config"]["apiKeys"]
         .as_array()?
         .iter()
-        .find(|v| v["id"] == meta["kid"])?;
-    let hash = format!("{:x}", Sha256::digest(secret.as_bytes()));
+        .find(|v| v["id"] == id)?;
     bool::from(hash.as_bytes().ct_eq(k["secretHash"].as_str()?.as_bytes())).then_some(k)
 }
 fn touch_due(key: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
@@ -70,6 +74,7 @@ fn touch_key(
             .as_array_mut()
             .and_then(|keys| keys.iter_mut().find(|k| k["id"] == id))
             .ok_or_else(revoked)?;
+        crate::keys::normalize(entry);
         entry["lastUsedAt"] = now
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
             .into();
@@ -84,9 +89,14 @@ fn allowed(key: &Value, svc: &str, id: &str) -> bool {
             .as_array()
             .is_some_and(|s| s.iter().any(|r| r == &format!("{svc}/{id}")))
 }
-fn list(data: &Value, key: &Value) -> Value {
+fn list(data: &Value, key: &Value, order: &Value) -> Value {
     let mut profiles = vec![];
-    for (svc, entries) in data["config"]["profiles"].as_object().into_iter().flatten() {
+    let services = data["config"]["profiles"]
+        .as_object()
+        .map(|p| vault::service_order(p, order))
+        .unwrap_or_default();
+    for svc in services {
+        let entries = &data["config"]["profiles"][svc];
         for e in entries.as_array().into_iter().flatten() {
             let Some(id) = vault::name(e) else { continue };
             if !allowed(key, svc, id) {
@@ -101,6 +111,24 @@ fn list(data: &Value, key: &Value) -> Value {
     }
     let services = definitions::visible(data, &profiles);
     json!({"profiles":profiles,"services":services,"canManageProfiles":manages(key)})
+}
+fn error_response(Error(code, detail): Error) -> (u16, Value) {
+    let status = match code {
+        "AUTH_FAILED" => 401,
+        "AUTH_EXPIRED" | "TOKEN_EXPIRED" => 409,
+        "PERMISSION_DENIED" | "READ_ONLY_PROFILE" | "PREMIUM_REQUIRED" => 403,
+        "NOT_FOUND" | "PROFILE_NOT_FOUND" | "NO_ACTIVE_DEVICE" => 404,
+        "RATE_LIMITED" | "QUOTA_EXCEEDED" => 429,
+        "VAULT_LOCKED" => 503,
+        "INVALID_PARAMS" => 400,
+        _ => 500,
+    };
+    let body = if let Some((message, suggestion)) = detail.split_once("\nSuggestion: ") {
+        json!({"error":message,"code":code,"suggestion":suggestion})
+    } else {
+        json!({"error":detail,"code":code})
+    };
+    (status, body)
 }
 struct State {
     json: bool,
@@ -127,22 +155,7 @@ impl State {
                 &mut self.sessions,
             ) {
                 Ok(result) => result,
-                Err(Error(code, msg)) => (
-                    match code {
-                        "AUTH_FAILED" => 401,
-                        "PERMISSION_DENIED" => 403,
-                        "NOT_FOUND" | "PROFILE_NOT_FOUND" => 404,
-                        "RATE_LIMITED" => 429,
-                        "VAULT_LOCKED" => 423,
-                        "INVALID_PARAMS" => 400,
-                        _ => 500,
-                    },
-                    if let Some((message, suggestion)) = msg.split_once("\nSuggestion: ") {
-                        json!({"error":message,"code":code,"suggestion":suggestion})
-                    } else {
-                        json!({"error":msg,"code":code})
-                    },
-                ),
+                Err(e) => error_response(e),
             };
         }
         if path == "/health" && method == "GET" {
@@ -152,7 +165,7 @@ impl State {
             );
         }
         let Some(data) = &self.data else {
-            return (423, json!({"error":"Vault locked","code":"VAULT_LOCKED"}));
+            return error_response(Error("VAULT_LOCKED", "Vault is locked on the hub".into()));
         };
         let local = json!({"id":"local","name":"local owner","allowedProfiles":"*","canManageProfiles":true,"requestsPerMinute":120});
         let owner = (path.starts_with("/v1/sessions/")
@@ -221,13 +234,13 @@ impl State {
             return definitions::route(home, req, id, data, key, self.admin.password(), self.json);
         }
         if path == "/v1/profiles" && method == "GET" {
-            return (200, list(data, key));
+            return (200, list(data, key, &self.extensions["services"]));
         }
         if let ["", "v1", "profiles", svc, id] = path.split('/').collect::<Vec<_>>().as_slice()
             && matches!(method, "PUT" | "PATCH" | "DELETE")
         {
             if !manages(key) {
-                return (403, json!({"error":"Managing profiles is not permitted"}));
+                return error_response(Error("PERMISSION_DENIED","This token may not manage profiles\nSuggestion: Ask the hub owner to allow this key to manage profiles".into()));
             }
             let action = match method {
                 "PUT" => "save",
@@ -248,15 +261,7 @@ impl State {
             }
             return match result {
                 Ok(result) => result,
-                Err(Error(code, message)) => (
-                    match code {
-                        "PERMISSION_DENIED" => 403,
-                        "PROFILE_NOT_FOUND" => 404,
-                        "INVALID_PARAMS" => 400,
-                        _ => 500,
-                    },
-                    json!({"code":code,"error":message}),
-                ),
+                Err(e) => error_response(e),
             };
         }
         let segments = path.split('/').collect::<Vec<_>>();
@@ -791,7 +796,7 @@ fn write_profile(
             }
             for k in ["readOnly", "replaceOnly"] {
                 if body.get(k).is_some_and(|v| !v.is_boolean()) {
-                    return Err(invalid(format!("{k} must be a boolean")));
+                    return Err(invalid(format!("{k} must be true or false")));
                 }
             }
             if index.is_none() && body["replaceOnly"] == true {

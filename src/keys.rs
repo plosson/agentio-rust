@@ -59,46 +59,224 @@ pub fn scope(key: &Value) -> String {
     }
     s
 }
-fn allowed(data: &Value, a: &Args) -> Result<Option<Value>> {
-    if a.has("all") && a.has("profiles") {
+const DEFAULT_RATE: u64 = 120;
+const MAX_RATE: u64 = 100_000;
+
+pub fn validate_name(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 64)
+        .ok_or_else(|| invalid("A key needs a name of 1 to 64 characters"))
+}
+pub fn flag(field: &str, value: &Value) -> Result<bool> {
+    value
+        .as_bool()
+        .ok_or_else(|| invalid(format!("{field} must be true or false")))
+}
+fn validate_rate(value: &Value) -> Result<Value> {
+    if value.is_null() || value.as_f64() == Some(0.) {
+        return Ok(Value::Null);
+    }
+    let n=value.as_f64().filter(|n|n.fract()==0. && (1.0..=MAX_RATE as f64).contains(n))
+        .ok_or_else(||invalid(format!("requestsPerMinute must be a whole number from 1 to {MAX_RATE}, or null for unlimited")))?;
+    Ok(json!(n as u64))
+}
+pub fn hub_url(input: &str) -> Result<String> {
+    let parsed = url::Url::parse(input)
+        .map_err(|_| invalid("The hub URL must be absolute, e.g. https://vault.example.com"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(invalid("The hub URL must use http or https"));
+    }
+    Ok(parsed.origin().ascii_serialization())
+}
+fn validate_scope(data: &Value, scope: &Value) -> Result<Value> {
+    if scope == "*" {
+        return Ok(scope.clone());
+    }
+    let refs = scope
+        .as_array()
+        .filter(|r| !r.is_empty() && r.iter().all(Value::is_string))
+        .ok_or_else(|| {
+            invalid("allowedProfiles must be \"*\" or a non-empty list of service/name")
+        })?;
+    let mut unknown = vec![];
+    let mut unique = vec![];
+    for pair in refs.iter().filter_map(Value::as_str) {
+        if !pair.split_once('/').is_some_and(|(svc, id)| {
+            crate::google::items(&data["config"]["profiles"], svc)
+                .iter()
+                .any(|e| name(e) == Some(id))
+        }) {
+            unknown.push(pair);
+        } else if !unique.contains(&pair) {
+            unique.push(pair);
+        }
+    }
+    if !unknown.is_empty() {
+        let suffix = if unknown.len() == 1 { "" } else { "s" };
+        return Err(invalid(format!(
+            "Unknown profile{suffix}: {}\nSuggestion: Use service/name pairs from `agentio profile list`",
+            unknown.join(", ")
+        )));
+    }
+    Ok(json!(unique))
+}
+pub fn normalize(key: &mut Value) {
+    if let Some(fields) = key.as_object_mut()
+        && let Some(old) = fields.remove("canAddProfiles")
+    {
+        fields.entry("canManageProfiles").or_insert(old);
+    }
+}
+/// Never expose the stored secret hash. Older vaults carry a previous
+/// spelling for the management grant and may omit the rate entirely.
+pub fn view(key: &Value) -> Value {
+    let mut out = key.clone();
+    normalize(&mut out);
+    if let Some(fields) = out.as_object_mut() {
+        fields.remove("secretHash");
+        fields.entry("canManageProfiles").or_insert(false.into());
+        let rate = fields
+            .entry("requestsPerMinute")
+            .or_insert(DEFAULT_RATE.into());
+        if rate.as_f64() == Some(0.) {
+            *rate = Value::Null;
+        }
+    }
+    out
+}
+fn records(data: &mut Value) -> Result<&mut Vec<Value>> {
+    let keys = &mut data["config"]["apiKeys"];
+    if keys.is_null() {
+        *keys = json!([]);
+    }
+    keys.as_array_mut()
+        .ok_or_else(|| config("Invalid API key store"))
+}
+fn index(data: &Value, id: &str) -> Result<usize> {
+    crate::google::items(&data["config"], "apiKeys")
+        .iter()
+        .position(|k| k["id"] == id)
+        .ok_or_else(|| {
+            Error(
+                "NOT_FOUND",
+                format!("No key with id {id}\nSuggestion: Run: agentio key list"),
+            )
+        })
+}
+fn apply_flags(key: &mut Value, body: &Value, creating: bool) -> Result<()> {
+    for field in ["readOnly", "canManageProfiles"] {
+        if let Some(v) = body.get(field)
+            && !(creating && v.is_null())
+        {
+            key[field] = flag(field, v)?.into();
+        }
+    }
+    if let Some(rate) = body.get("requestsPerMinute") {
+        key["requestsPerMinute"] = validate_rate(rate)?;
+    }
+    Ok(())
+}
+/// Replace only a key whose proof was checked under this same vault lock.
+pub fn create(data: &mut Value, body: &Value, replaces: Option<&str>) -> Result<Value> {
+    let name = validate_name(&body["name"])?;
+    let mut key = json!({"name":name,"readOnly":false,"canManageProfiles":false,"createdAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
+    apply_flags(&mut key, body, true)?;
+    let url = hub_url(body["url"].as_str().unwrap_or_default())?;
+    key["allowedProfiles"] = validate_scope(data, &body["allowedProfiles"])?;
+    let keys = records(data)?;
+    loop {
+        let id = random::<6>();
+        if !id.starts_with('-') && !keys.iter().any(|k| k["id"] == id) {
+            key["id"] = id.into();
+            break;
+        }
+    }
+    let token = issue(&mut key, &url);
+    let public = view(&key);
+    if let Some(old) = replaces {
+        keys.retain(|k| k["id"] != old);
+    }
+    keys.push(key);
+    Ok(json!({"key":public,"token":token}))
+}
+pub fn update(data: &mut Value, id: &str, body: &Value) -> Result<Value> {
+    let i = index(data, id)?;
+    let mut key = data["config"]["apiKeys"][i].clone();
+    normalize(&mut key);
+    if let Some(n) = body.get("name") {
+        key["name"] = validate_name(n)?.into();
+    }
+    if let Some(scope) = body.get("allowedProfiles") {
+        key["allowedProfiles"] = validate_scope(data, scope)?;
+    }
+    apply_flags(&mut key, body, false)?;
+    let out = view(&key);
+    records(data)?[i] = key;
+    Ok(out)
+}
+pub fn rotate(data: &mut Value, id: &str, body: &Value) -> Result<Value> {
+    let url = hub_url(body["url"].as_str().unwrap_or_default())?;
+    let i = index(data, id)?;
+    let key = &mut records(data)?[i];
+    normalize(key);
+    let token = issue(key, &url);
+    Ok(json!({"key":view(key),"token":token}))
+}
+pub fn revoke(data: &mut Value, id: &str) -> Result<()> {
+    let i = index(data, id)?;
+    records(data)?.remove(i);
+    Ok(())
+}
+fn input(a: &Args) -> Result<Value> {
+    let mut body = json!({});
+    if let Some(n) = a.get("name") {
+        body["name"] = n.into();
+    }
+    let profiles = a.get("profiles").filter(|s| !s.is_empty());
+    if a.has("all") && profiles.is_some() {
         return Err(invalid("--all and --profiles are mutually exclusive"));
     }
     if a.has("all") {
-        return Ok(Some(json!("*")));
+        body["allowedProfiles"] = "*".into();
+    } else if let Some(s) = profiles {
+        body["allowedProfiles"] = json!(
+            s.split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>()
+        );
     }
-    let Some(list) = a.get("profiles") else {
-        return Ok(None);
-    };
-    let mut refs = vec![];
-    for pair in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let (svc, p) = pair
-            .split_once('/')
-            .ok_or_else(|| invalid("Expected service/name"))?;
-        if !data["config"]["profiles"][svc]
-            .as_array()
-            .is_some_and(|ps| ps.iter().any(|e| name(e) == Some(p)))
-        {
-            return Err(invalid(format!("Unknown profile: {pair}")));
+    for (flag, field) in [
+        ("read-only", "readOnly"),
+        ("can-manage-profiles", "canManageProfiles"),
+    ] {
+        if a.has(flag) {
+            body[field] = true.into();
         }
-        if !refs.contains(&pair) {
-            refs.push(pair);
+        if a.has(&format!("no-{flag}")) {
+            body[field] = false.into();
         }
     }
-    if refs.is_empty() {
-        return Err(invalid("Choose a scope"));
+    if let Some(rate) = a.get("requests-per-minute") {
+        body["requestsPerMinute"] = match rate.trim().to_ascii_lowercase().as_str() {
+            "unlimited" | "none" => Value::Null,
+            s if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) => {
+                json!(s.parse::<u64>().unwrap_or(u64::MAX))
+            }
+            _ => {
+                return Err(invalid(format!(
+                    "Invalid --requests-per-minute: {rate}\nSuggestion: Use a whole number, or \"unlimited\""
+                )));
+            }
+        };
     }
-    Ok(Some(json!(refs)))
+    Ok(body)
 }
 pub fn run(store: &mut Store, a: &Args, op: &str) -> Result<()> {
-    let selected = allowed(&store.data, a)?;
-    let config = &mut store.data["config"];
-    if config["apiKeys"].is_null() {
-        config["apiKeys"] = json!([]);
-    }
-    let keys = config["apiKeys"]
-        .as_array_mut()
-        .ok_or_else(|| invalid("Invalid API key store"))?;
     if op == "list" {
+        let keys = crate::google::items(&store.data["config"], "apiKeys");
         if keys.is_empty() {
             println!(
                 "No API keys. Create one with: agentio key create <name> --url <hub-url> --all"
@@ -109,95 +287,70 @@ pub fn run(store: &mut Store, a: &Args, op: &str) -> Result<()> {
                 .as_str()
                 .map(|t| format!("last used {t}"))
                 .unwrap_or("never used".into());
+            let field = |k: &str| key[k].as_str().unwrap_or_default();
             println!(
                 "{}  {}  agio1.…{}  {}  created {}  {used}",
-                key["id"].as_str().unwrap_or(""),
-                key["name"].as_str().unwrap_or(""),
-                key["hint"].as_str().unwrap_or(""),
+                field("id"),
+                field("name"),
+                field("hint"),
                 scope(key),
-                key["createdAt"].as_str().unwrap_or("")
+                field("createdAt")
             );
         }
         return Ok(());
     }
     let arg = a.arg(0)?;
-    let index = if op == "create" {
-        if selected.is_none() {
-            return Err(invalid("Choose a scope"));
-        }
-        let id = loop {
-            let k = random::<6>();
-            if !k.starts_with('-') && !keys.iter().any(|v| v["id"] == k) {
-                break k;
+    let mut body = input(a)?;
+    if let Some(url) = a.get("url") {
+        body["url"] = url.into();
+    }
+    let result = match op {
+        "create" => {
+            if body.get("allowedProfiles").is_none() {
+                return Err(invalid(
+                    "Choose a scope\nSuggestion: Pass --all or --profiles <service/name,...>",
+                ));
             }
-        };
-        keys.push(json!({"id":id,"name":arg.trim(),"readOnly":false,"canManageProfiles":false,"createdAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)}));
-        keys.len() - 1
-    } else {
-        keys.iter()
-            .position(|k| k["id"] == arg)
-            .ok_or_else(|| Error("NOT_FOUND", format!("Unknown key: {arg}")))?
+            body["name"] = arg.into();
+            create(&mut store.data, &body, None)?
+        }
+        "update" => {
+            if body == json!({}) {
+                return Err(invalid(
+                    "Nothing to update\nSuggestion: Pass at least one option; see --help",
+                ));
+            }
+            let updated = update(&mut store.data, arg, &body)?;
+            store.save()?;
+            println!(
+                "Updated \"{}\" ({arg}): {}",
+                updated["name"].as_str().unwrap_or_default(),
+                scope(&updated)
+            );
+            return Ok(());
+        }
+        "rotate" => rotate(&mut store.data, arg, &body)?,
+        "revoke" => {
+            revoke(&mut store.data, arg)?;
+            store.save()?;
+            println!("Revoked {arg}");
+            return Ok(());
+        }
+        _ => return Err(invalid("Unknown key operation")),
     };
-    if op == "revoke" {
-        keys.remove(index);
-        store.save()?;
-        println!("Revoked {arg}");
-        return Ok(());
-    }
-    let k = &mut keys[index];
-    if let Some(scope) = selected {
-        k["allowedProfiles"] = scope;
-    }
-    if let Some(name) = a.get("name") {
-        k["name"] = name.trim().into();
-    }
-    if k["name"] == "" {
-        return Err(invalid("Name is required"));
-    }
-    for (flag, field) in [
-        ("read-only", "readOnly"),
-        ("can-manage-profiles", "canManageProfiles"),
-    ] {
-        if a.has(flag) {
-            k[field] = true.into();
-        }
-        if a.has(&format!("no-{flag}")) {
-            k[field] = false.into();
-        }
-    }
-    if let Some(rate) = a.get("requests-per-minute") {
-        k["requestsPerMinute"] = match rate.trim().to_ascii_lowercase().as_str() {
-            "unlimited" | "none" | "0" => Value::Null,
-            s => json!(
-                s.parse::<u32>()
-                    .ok()
-                    .filter(|n| (1..=100000).contains(n))
-                    .ok_or_else(|| invalid("Invalid --requests-per-minute"))?
-            ),
-        };
-    }
-    let label = format!(
-        "\"{}\" ({})",
-        k["name"].as_str().unwrap_or(""),
-        k["id"].as_str().unwrap_or("")
-    );
-    let access = scope(k);
-    if op == "update" {
-        store.save()?;
-        println!("Updated {label}: {access}");
-        return Ok(());
-    }
-    let url = origin(a.get("url").ok_or_else(|| invalid("Missing --url"))?)?;
-    let token = issue(k, &url);
     store.save()?;
+    let key = &result["key"];
     eprintln!(
-        "Key {label}, {access}\nThis token is shown once. Set it on the agent machine as AGENTIO_TOKEN."
+        "Key \"{}\" ({}), {}\nThis token is shown once. Set it on the agent machine as AGENTIO_TOKEN.",
+        key["name"].as_str().unwrap_or_default(),
+        key["id"].as_str().unwrap_or_default(),
+        scope(key)
     );
-    println!("{token}");
+    println!("{}", result["token"].as_str().unwrap_or_default());
     Ok(())
 }
 
-pub fn issue(k: &mut Value, url: &str) -> String {
+fn issue(k: &mut Value, url: &str) -> String {
     let secret = random::<32>();
     k["secretHash"] = format!("{:x}", Sha256::digest(secret.as_bytes())).into();
     k["hint"] = secret[secret.len() - 4..].into();

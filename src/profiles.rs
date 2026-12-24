@@ -32,7 +32,7 @@ pub fn resolve<'a>(data: &'a Value, svc: &str, a: &Args) -> Result<&'a Value> {
         ))),
     }
 }
-fn missing(svc: &str, id: &str) -> Error {
+pub fn missing(svc: &str, id: &str) -> Error {
     Error(
         "PROFILE_NOT_FOUND",
         format!("No {svc} profile \"{id}\"\nSuggestion: Run: agentio {svc} profile list"),

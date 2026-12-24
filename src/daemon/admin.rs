@@ -35,42 +35,54 @@ fn read(req: &mut Request) -> Result<Value> {
     if bytes.len() > 65536 {
         return Err(invalid("Request too large"));
     }
-    serde_json::from_slice::<Value>(&bytes)
-        .ok()
-        .filter(Value::is_object)
-        .ok_or_else(|| invalid("Expected JSON object"))
-}
-fn name(v: &Value) -> Result<&str> {
-    v.as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
-        .ok_or_else(|| invalid("Invalid name"))
-}
-fn view(key: &Value) -> Value {
-    let mut k = key.clone();
-    if let Some(obj) = k.as_object_mut() {
-        obj.remove("secretHash");
+    let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid("Body must be JSON"))?;
+    if !body.is_object() {
+        return Err(invalid("Body must be a JSON object"));
     }
-    k["canManageProfiles"] = manages(key).into();
-    k
+    Ok(body)
 }
-fn proof(token: &str) -> Option<(String, String)> {
-    let mut parts = token.split('.');
-    if parts.next()? != "agio1" {
-        return None;
+fn unknown_code() -> Error {
+    Error(
+        "NOT_FOUND",
+        "Unknown or expired login code\nSuggestion: Run `agentio login` again to get a new one"
+            .into(),
+    )
+}
+fn normalize_code(code: &str) -> String {
+    let code = percent_encoding::percent_decode_str(code).decode_utf8_lossy();
+    let mut raw = code
+        .to_ascii_uppercase()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>();
+    if raw.len() == 8 {
+        raw.insert(4, '-');
     }
-    let meta: Value = serde_json::from_slice(&B64.decode(parts.next()?).ok()?).ok()?;
-    Some((
-        meta["kid"].as_str()?.into(),
-        format!("{:x}", Sha256::digest(parts.next()?.as_bytes())),
-    ))
+    raw
+}
+impl Pending {
+    fn describe(&self, data: &Value) -> Value {
+        let mut view = self.view.clone();
+        if let Some(old) = lookup(data, &self.proof) {
+            if self.default_name {
+                view["name"] = old["name"].clone();
+            }
+            view["replaces"] = old;
+        }
+        view
+    }
 }
 fn lookup(data: &Value, proof: &Option<(String, String)>) -> Option<Value> {
     let (id, hash) = proof.as_ref()?;
     data["config"]["apiKeys"]
         .as_array()?
         .iter()
-        .find(|k| k["id"] == *id && k["secretHash"] == *hash)
+        .find(|k| {
+            k["id"] == *id
+                && k["secretHash"]
+                    .as_str()
+                    .is_some_and(|s| bool::from(s.as_bytes().ct_eq(hash.as_bytes())))
+        })
         .map(|k| json!({"id":id,"name":k["name"],"createdAt":k["createdAt"]}))
 }
 fn user_code() -> String {
@@ -84,47 +96,6 @@ fn user_code() -> String {
         s.push(alphabet[OsRng.next_u32() as usize % alphabet.len()] as char)
     }
     s
-}
-fn patch(k: &mut Value, body: &Value, data: &Value) -> Result<()> {
-    if let Some(n) = body.get("name") {
-        k["name"] = name(n)?.into()
-    }
-    if let Some(scope) = body.get("allowedProfiles") {
-        if scope != "*" {
-            let refs = scope
-                .as_array()
-                .filter(|a| !a.is_empty())
-                .ok_or_else(|| invalid("Select profiles"))?;
-            for r in refs {
-                let (svc, id) = r
-                    .as_str()
-                    .and_then(|s| s.split_once('/'))
-                    .ok_or_else(|| invalid("Invalid profile"))?;
-                if !data["config"]["profiles"][svc]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|e| vault::name(e) == Some(id)))
-                {
-                    return Err(invalid("Unknown profile"));
-                }
-            }
-        }
-        k["allowedProfiles"] = scope.clone();
-    }
-    for field in ["readOnly", "canManageProfiles"] {
-        if let Some(v) = body.get(field) {
-            k[field] = v
-                .as_bool()
-                .ok_or_else(|| invalid("Expected boolean"))?
-                .into()
-        }
-    }
-    if let Some(rate) = body.get("requestsPerMinute") {
-        if !rate.is_null() && !rate.as_u64().is_some_and(|n| (1..=100000).contains(&n)) {
-            return Err(invalid("Invalid rate limit"));
-        }
-        k["requestsPerMinute"] = rate.clone()
-    }
-    Ok(())
 }
 impl Admin {
     pub fn new(home: &Path, unlocked: bool) -> Self {
@@ -156,14 +127,8 @@ impl Admin {
         self.resident = None;
         self.passkeys = passkeys::Passkeys::default();
         self.sessions.clear();
-        self.requests.clear()
     }
-    fn device(
-        &mut self,
-        req: &mut Request,
-        path: &str,
-        data: &Option<Value>,
-    ) -> Result<(u16, Value)> {
+    fn device(&mut self, req: &mut Request, path: &str) -> Result<(u16, Value)> {
         if req.method().as_str() != "POST" {
             return Ok((405, json!({})));
         }
@@ -175,17 +140,24 @@ impl Admin {
         let input = read(req)?;
         if path.ends_with("/token") {
             let code = input["deviceCode"].as_str().unwrap_or("");
-            let r = self
-                .requests
-                .get(code)
-                .ok_or_else(|| Error("NOT_FOUND", "Unknown device code".into()))?;
+            let r = self.requests.get(code).ok_or_else(unknown_code)?;
             if r.answer["status"] == "pending" {
                 return Ok((200, r.answer.clone()));
             }
             return Ok((200, self.requests.remove(code).unwrap().answer));
         }
+        let machine = keys::validate_name(&input["name"])?;
+        let scopes = input.get("scopes").map(login::device_scopes).transpose()?;
+        let default_name = input
+            .get("nameIsDefault")
+            .map(|v| keys::flag("nameIsDefault", v))
+            .transpose()?
+            .unwrap_or(false);
         if self.requests.len() >= 100 {
-            return Err(Error("RATE_LIMITED", "Too many pending requests".into()));
+            return Err(Error(
+                "RATE_LIMITED",
+                "Too many logins waiting for approval, try again in a few minutes".into(),
+            ));
         }
         let mut code = user_code();
         while self.requests.values().any(|r| r.view["userCode"] == code) {
@@ -196,22 +168,13 @@ impl Admin {
         let iso = |t: chrono::DateTime<chrono::Utc>| {
             t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
         };
-        let mut view = json!({"name":name(&input["name"])?,"userCode":code,"from":super::limits::client(req),"createdAt":iso(now),"expiresAt":iso(now+chrono::Duration::minutes(10))});
+        let mut view = json!({"name":machine,"userCode":code,"from":super::limits::client(req),"createdAt":iso(now),"expiresAt":iso(now+chrono::Duration::minutes(10))});
         let mut out = json!({"userCode":code,"deviceCode":device,"expiresIn":600,"interval":3});
-        if let Some(v) = input.get("scopes") {
-            let scopes: Vec<String> =
-                serde_json::from_value(v.clone()).map_err(|_| invalid("Invalid scopes"))?;
-            out["scopes"] = json!(login::scopes(&scopes)?);
+        if let Some(scopes) = scopes {
+            out["scopes"] = json!(scopes);
             view["scopes"] = out["scopes"].clone();
         }
-        let proof = input["replaces"].as_str().and_then(proof);
-        let default_name = input["nameIsDefault"] == true;
-        if let Some(old) = data.as_ref().and_then(|d| lookup(d, &proof)) {
-            if default_name {
-                view["name"] = old["name"].clone()
-            }
-            view["replaces"] = old
-        }
+        let proof = input["replaces"].as_str().and_then(super::token_proof);
         self.requests.insert(
             device,
             Pending {
@@ -222,7 +185,7 @@ impl Admin {
                 default_name,
             },
         );
-        Ok((200, out))
+        Ok((201, out))
     }
     pub fn handle(
         &mut self,
@@ -238,13 +201,16 @@ impl Admin {
         self.requests
             .retain(|_, p| p.started.elapsed().as_secs() < 600);
         if path.starts_with("/v1/") {
-            return self.device(req, path, data);
+            return self.device(req, path);
         }
         let method = req.method().as_str().to_string();
         let secure = header(req, "X-Forwarded-Proto") == "https";
         if method != "GET" {
             if matches!(header(req, "Sec-Fetch-Site"), "same-site" | "cross-site") {
-                return Err(Error("PERMISSION_DENIED", "Cross-origin request".into()));
+                return Err(Error(
+                    "PERMISSION_DENIED",
+                    "The hub accepts changes only from its own page".into(),
+                ));
             }
             if method == "POST"
                 && !header(req, "Content-Type")
@@ -254,7 +220,9 @@ impl Admin {
                     .trim()
                     .eq_ignore_ascii_case("application/json")
             {
-                return Err(invalid("Send the body as JSON"));
+                return Err(invalid(
+                    "Send the body as JSON, with Content-Type: application/json",
+                ));
             }
         }
         let sid = header(req, "Cookie")
@@ -402,20 +370,30 @@ impl Admin {
         if method == "GET" {
             match path {
                 "/ui/api/authorize" => {
+                    let mut pending = self
+                        .requests
+                        .values()
+                        .filter(|r| r.answer["status"] == "pending")
+                        .collect::<Vec<_>>();
+                    pending.sort_by_key(|r| r.started);
                     return Ok((
                         200,
-                        json!({"requests":self.requests.values().filter(|r|r.answer["status"]=="pending").map(|r|&r.view).collect::<Vec<_>>()}),
+                        json!({"requests":pending.iter().map(|r|r.describe(current)).collect::<Vec<_>>()}),
                     ));
                 }
                 "/ui/api/keys" => {
                     return Ok((
                         200,
-                        json!({"keys":current["config"]["apiKeys"].as_array().into_iter().flatten().map(view).collect::<Vec<_>>()}),
+                        json!({"keys":current["config"]["apiKeys"].as_array().into_iter().flatten().map(keys::view).collect::<Vec<_>>()}),
                     ));
                 }
                 "/ui/api/profiles" => {
-                    let mut profiles =
-                        list(current, &json!({"allowedProfiles":"*"}))["profiles"].take();
+                    let mut profiles = list(
+                        current,
+                        &json!({"allowedProfiles":"*"}),
+                        &cat["services"],
+                    )["profiles"]
+                        .take();
                     for entry in profiles.as_array_mut().unwrap() {
                         entry.as_object_mut().unwrap().remove("hasCredentials");
                     }
@@ -473,26 +451,24 @@ impl Admin {
         }
         let mut decision = None;
         if let Some(code) = path.strip_prefix("/ui/api/authorize/") {
+            let code = normalize_code(code);
             let request = self
                 .requests
                 .values_mut()
-                .find(|p| {
-                    p.view["userCode"] == code.to_ascii_uppercase()
-                        && p.answer["status"] == "pending"
-                })
-                .ok_or_else(|| Error("NOT_FOUND", "Unknown code".into()))?;
+                .find(|p| p.view["userCode"] == code && p.answer["status"] == "pending")
+                .ok_or_else(unknown_code)?;
             if method == "GET" {
-                return Ok((200, request.view.clone()));
+                return Ok((200, request.describe(current)));
             }
             if method != "POST" {
-                return Ok((405, json!({})));
+                return Err(Error("NOT_FOUND", "Not found".into()));
             }
             decision = Some(request)
         } else if !(path == "/ui/api/keys" && method == "POST"
             || path.starts_with("/ui/api/keys/")
                 && matches!(method.as_str(), "POST" | "PATCH" | "DELETE"))
         {
-            return Ok((404, json!({"error":"Not found"})));
+            return Err(Error("NOT_FOUND", "Not found".into()));
         }
         let mut body = if method == "DELETE" {
             json!({})
@@ -510,16 +486,11 @@ impl Admin {
             &Args::default(),
             self.resident.as_ref().map(|s| s.as_str()),
         )?;
-        let mut keys = store.data["config"]["apiKeys"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
         let mut replaced = Value::Null;
         if let Some(r) = &decision {
             let old = lookup(&store.data, &r.proof);
             if let Some(old) = &old {
                 replaced = old["id"].clone();
-                keys.retain(|k| k["id"] != replaced)
             }
             if let Some(scopes) = r.view["scopes"].as_array() {
                 let name = if r.default_name && old.is_some() {
@@ -530,43 +501,27 @@ impl Admin {
                 body = json!({"url":body["url"],"name":name,"allowedProfiles":"*","readOnly":!scopes.iter().any(|s|s=="profiles:write"),"canManageProfiles":scopes.iter().any(|s|s=="profiles:manage")});
             }
         }
-        let mut status = 201;
-        let mut out = json!({});
-        if let Some(s) = path.strip_prefix("/ui/api/keys/") {
+        let (status, mut out) = if let Some(s) = path.strip_prefix("/ui/api/keys/") {
             let id = s.strip_suffix("/rotate").unwrap_or(s);
-            let i = keys
-                .iter()
-                .position(|k| k["id"] == id)
-                .ok_or_else(|| Error("NOT_FOUND", "Unknown key".into()))?;
-            status = 200;
-            match method.as_str() {
-                "DELETE" if s == id => {
-                    keys.remove(i);
-                    status = 204
+            if id.contains('/') || id.is_empty() {
+                return Err(Error("NOT_FOUND", "Not found".into()));
+            }
+            let decoded = percent_encoding::percent_decode_str(id).decode_utf8_lossy();
+            match (method.as_str(), s != id) {
+                ("DELETE", false) => {
+                    keys::revoke(&mut store.data, &decoded)?;
+                    (204, Value::Null)
                 }
-                "PATCH" if s == id => {
-                    patch(&mut keys[i], &body, &store.data)?;
-                    out["key"] = view(&keys[i])
-                }
-                "POST" if s != id => {
-                    out["token"] =
-                        keys::issue(&mut keys[i], &keys::origin(name(&body["url"])?)?).into();
-                    out["key"] = view(&keys[i])
-                }
-                _ => return Ok((405, json!({}))),
+                ("PATCH", false) => (200, keys::update(&mut store.data, &decoded, &body)?),
+                ("POST", true) => (200, keys::rotate(&mut store.data, &decoded, &body)?),
+                _ => return Err(Error("NOT_FOUND", "Not found".into())),
             }
         } else {
-            let url = keys::origin(name(&body["url"])?)?;
-            let mut k = json!({"id":keys::random::<6>(),"name":name(&body["name"])?,"readOnly":false,"canManageProfiles":false,"createdAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
-            patch(&mut k, &body, &store.data)?;
-            if k["allowedProfiles"].is_null() {
-                return Err(invalid("Select profiles"));
-            }
-            let token = keys::issue(&mut k, &url);
-            out = json!({"key":view(&k),"token":token});
-            keys.push(k)
-        }
-        store.data["config"]["apiKeys"] = Value::Array(keys);
+            (
+                201,
+                keys::create(&mut store.data, &body, replaced.as_str())?,
+            )
+        };
         store.save()?;
         self.dirty = true;
         if let Some(r) = decision {

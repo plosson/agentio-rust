@@ -1,4 +1,4 @@
-use crate::{cli::*, keys, remote::Hub, services, store};
+use crate::{cli::*, keys, remote::Hub, store};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -7,12 +7,38 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+fn scope_error(message: impl std::fmt::Display) -> Error {
+    invalid(format!(
+        "{message}\nSuggestion: Known scopes: profiles:read, profiles:write, profiles:manage"
+    ))
+}
+pub fn device_scopes(value: &Value) -> Result<Vec<&'static str>> {
+    let values: Vec<String> = serde_json::from_value(value.clone())
+        .map_err(|_| scope_error("scopes must be a non-empty list of scope names"))?;
+    scopes(&values)
+}
 pub fn scopes(input: &[String]) -> Result<Vec<&'static str>> {
     let known = ["profiles:read", "profiles:write", "profiles:manage"];
-    if input.is_empty() || input.len() > 16 || input.iter().any(|s| !known.contains(&s.as_str())) {
-        return Err(invalid(
-            "Expected 1 to 16 scopes: profiles:read, profiles:write, profiles:manage",
+    if input.is_empty() {
+        return Err(scope_error(
+            "scopes must be a non-empty list of scope names",
         ));
+    }
+    if input.len() > 16 {
+        return Err(scope_error("scopes may list at most 16 entries"));
+    }
+    let mut unknown = vec![];
+    for s in input {
+        if !known.contains(&s.as_str()) && !unknown.contains(&s.as_str()) {
+            unknown.push(s.as_str());
+        }
+    }
+    if !unknown.is_empty() {
+        let suffix = if unknown.len() > 1 { "s" } else { "" };
+        return Err(scope_error(format!(
+            "Unknown scope{suffix}: {}",
+            unknown.join(", ")
+        )));
     }
     Ok(known
         .into_iter()
@@ -25,35 +51,42 @@ pub fn run(home: &Path, a: &Args, cat: &Value) -> Result<()> {
             "AGENTIO_TOKEN is set, so a stored login would be ignored\nSuggestion: Unset AGENTIO_TOKEN first, or keep using it",
         ));
     }
+    let requested = a.flags.get("scope").map(|v| scopes(v)).transpose()?;
     let input = a.arg(0)?;
     let url = if input.contains("://") {
-        keys::origin(input)?
+        keys::hub_url(input)?
     } else {
-        keys::origin(&format!("https://{input}"))?
+        keys::hub_url(&format!("https://{input}"))?
     };
     let name = a.get("name").map(str::trim).filter(|s| !s.is_empty());
     let host = env::var("HOSTNAME")
         .or_else(|_| std::fs::read_to_string("/etc/hostname"))
         .unwrap_or_else(|_| "agentio".into());
     let mut body = json!({"name":name.unwrap_or(host.trim()),"nameIsDefault":name.is_none()});
-    if let Some(requested) = a.flags.get("scope") {
-        body["scopes"] = json!(scopes(requested)?)
+    if let Some(requested) = requested {
+        body["scopes"] = json!(requested)
     }
     if let Ok(Some(current)) = Hub::from_home(home)
         && current.url == url
     {
         body["replaces"] = current.token.as_str().into()
     }
-    let post =
-        |path: &str, body| services::request("POST", &format!("{url}/v1/device{path}"), None, body);
-    let unsupported = || config(format!("{url} does not offer device login"));
+    let post = |path: &str, body| crate::remote::device_request(&url, path, body);
+    let unsupported = || {
+        config(format!(
+            "{url} does not offer device login\nSuggestion: Is this the hub URL, and is the hub up to date?"
+        ))
+    };
     let start = match post("", body.clone()) {
         Err(Error("NOT_FOUND" | "AUTH_FAILED", _)) => return Err(unsupported()),
         res => res?,
     };
+    if !start["userCode"].is_string() || !start["deviceCode"].is_string() {
+        return Err(unsupported());
+    }
     if body["scopes"].is_array() && start["scopes"] != body["scopes"] {
         return Err(config(format!(
-            "The hub at {url} does not support access requests"
+            "The hub at {url} does not support access requests\nSuggestion: Update the hub to agentio 3.14 or later"
         )));
     }
     let code = start["userCode"]

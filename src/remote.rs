@@ -53,15 +53,10 @@ impl Hub {
         Ok(Self { url, token, source })
     }
     pub(crate) fn request(&self, method: &str, path: &str, body: Value) -> Result<Value> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(15)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let agent = hub_agent();
         let url = format!("{}{path}", self.url);
         let auth = format!("Bearer {}", *self.token);
-        let mut res = match method {
+        let res = match method {
             "GET" => agent.get(url).header("Authorization", auth).call(),
             "DELETE" => agent.delete(url).header("Authorization", auth).call(),
             "PATCH" => agent
@@ -81,78 +76,8 @@ impl Hub {
                 .send_empty(),
             _ => return Err(invalid("Invalid hub method")),
         }
-        .map_err(|_| {
-            Error(
-                "NETWORK_ERROR",
-                format!("Cannot reach the vault hub at {}", self.url),
-            )
-        })?;
-        let status = res.status().as_u16();
-        let answer = res.body_mut().read_json::<Value>().unwrap_or(Value::Null);
-        if !(200..300).contains(&status) {
-            const CODES: &[&str] = &[
-                "AUTH_FAILED",
-                "AUTH_EXPIRED",
-                "TOKEN_EXPIRED",
-                "PROFILE_NOT_FOUND",
-                "INVALID_PARAMS",
-                "API_ERROR",
-                "NETWORK_ERROR",
-                "PERMISSION_DENIED",
-                "READ_ONLY_PROFILE",
-                "PREMIUM_REQUIRED",
-                "NO_ACTIVE_DEVICE",
-                "RATE_LIMITED",
-                "QUOTA_EXCEEDED",
-                "NOT_FOUND",
-                "CONFIG_ERROR",
-                "VAULT_NOT_CONFIGURED",
-                "VAULT_LOCKED",
-                "VAULT_CORRUPT",
-            ];
-            let code = CODES
-                .iter()
-                .copied()
-                .find(|s| answer["code"] == *s)
-                .unwrap_or(match status {
-                    401 => "AUTH_FAILED",
-                    403 => "PERMISSION_DENIED",
-                    404 => "NOT_FOUND",
-                    423 => "VAULT_LOCKED",
-                    429 => "RATE_LIMITED",
-                    _ => "API_ERROR",
-                });
-            let detail = answer["error"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("HTTP {status}"));
-            return Err(match code {
-                "AUTH_FAILED" => Error(
-                    code,
-                    format!(
-                        "The vault hub rejected this token: {detail}\nSuggestion: Get a new token from the hub admin UI, or `agentio key create` on the hub host"
-                    ),
-                ),
-                "TOKEN_EXPIRED" => Error(
-                    code,
-                    format!(
-                        "Re-authentication is needed on the vault host: {detail}\nSuggestion: Reauth the profile on the hub host, then retry"
-                    ),
-                ),
-                "VAULT_LOCKED" => config(format!(
-                    "The vault is locked on the hub\nSuggestion: Unlock it at {}/ui",
-                    self.url
-                )),
-                _ => Error(
-                    code,
-                    match answer["suggestion"].as_str() {
-                        Some(s) => format!("{detail}\nSuggestion: {s}"),
-                        None => detail,
-                    },
-                ),
-            });
-        }
-        Ok(answer)
+        .map_err(|_| unreachable_hub(&self.url))?;
+        hub_response(&self.url, method, path, res)
     }
     pub fn credentials(&self, svc: &str, id: &str, a: &Args) -> Result<Value> {
         self.request(
@@ -468,4 +393,123 @@ impl crate::profiles::Target for RemoteTarget<'_> {
         eprintln!("Stored on the vault hub at {}", self.hub.url);
         Ok(())
     }
+}
+
+fn hub_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+fn unreachable_hub(base: &str) -> Error {
+    Error(
+        "NETWORK_ERROR",
+        format!(
+            "Cannot reach the vault hub at {base}\nSuggestion: Check the network, and that the hub daemon is running"
+        ),
+    )
+}
+/// Device authentication has no bearer yet, but uses the same response
+/// contract as authenticated requests, including typed hub failures.
+pub fn device_request(base: &str, suffix: &str, body: Value) -> Result<Value> {
+    let path = format!("/v1/device{suffix}");
+    let res = hub_agent()
+        .post(format!("{base}{path}"))
+        .send_json(body)
+        .map_err(|_| unreachable_hub(base))?;
+    hub_response(base, "POST", &path, res)
+}
+fn hub_response(
+    base: &str,
+    method: &str,
+    path: &str,
+    mut res: ureq::http::Response<ureq::Body>,
+) -> Result<Value> {
+    let status = res.status().as_u16();
+    let answer = res.body_mut().read_json::<Value>().unwrap_or(Value::Null);
+    if !(200..300).contains(&status) {
+        const CODES: &[&str] = &[
+            "AUTH_FAILED",
+            "AUTH_EXPIRED",
+            "TOKEN_EXPIRED",
+            "PROFILE_NOT_FOUND",
+            "INVALID_PARAMS",
+            "API_ERROR",
+            "NETWORK_ERROR",
+            "PERMISSION_DENIED",
+            "READ_ONLY_PROFILE",
+            "PREMIUM_REQUIRED",
+            "NO_ACTIVE_DEVICE",
+            "RATE_LIMITED",
+            "QUOTA_EXCEEDED",
+            "NOT_FOUND",
+            "CONFIG_ERROR",
+            "VAULT_NOT_CONFIGURED",
+            "VAULT_LOCKED",
+            "VAULT_CORRUPT",
+        ];
+        let code = CODES
+            .iter()
+            .copied()
+            .find(|s| answer["code"] == *s)
+            .unwrap_or(match status {
+                401 => "AUTH_FAILED",
+                403 => "PERMISSION_DENIED",
+                404 => "NOT_FOUND",
+                429 => "RATE_LIMITED",
+                _ => "API_ERROR",
+            });
+        let detail = answer["error"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        if code == "NOT_FOUND"
+            && path.starts_with("/v1/services/")
+            && (method == "PUT" || (method == "DELETE" && detail == "Not found"))
+        {
+            return Err(config(format!(
+                "The vault hub at {base} cannot change MCP servers from another machine\nSuggestion: Update the hub, or run the command on the hub host"
+            )));
+        }
+        if code == "NOT_FOUND"
+            && method == "PUT"
+            && let Some((service, name)) = path
+                .strip_prefix("/v1/profiles/")
+                .and_then(|v| v.split_once('/'))
+            && !name.contains('/')
+        {
+            let service = percent_encoding::percent_decode_str(service).decode_utf8_lossy();
+            return Err(config(format!(
+                "The vault hub at {base} does not know the service \"{service}\"\nSuggestion: The hub is running an older agentio. Update it, or unset the hub token to store this profile in the local vault."
+            )));
+        }
+        return Err(match code {
+            "AUTH_FAILED" => Error(
+                code,
+                format!(
+                    "The vault hub rejected this token: {detail}\nSuggestion: Get a new token from the hub admin UI, or `agentio key create` on the hub host"
+                ),
+            ),
+            "TOKEN_EXPIRED" => Error(
+                code,
+                format!(
+                    "Re-authentication is needed on the vault host: {detail}\nSuggestion: Reauth the profile on the hub host, then retry"
+                ),
+            ),
+            "VAULT_LOCKED" => config(format!(
+                "The vault is locked on the hub\nSuggestion: Unlock it at {}/ui",
+                base
+            )),
+            _ => Error(
+                code,
+                match answer["suggestion"].as_str() {
+                    Some(s) => format!("{detail}\nSuggestion: {s}"),
+                    None => detail,
+                },
+            ),
+        });
+    }
+    Ok(answer)
 }

@@ -21,6 +21,8 @@ docker run --network none --rm agentio-rust-dev bun tests/reauth.ts
 docker run --network none --rm agentio-rust-dev bun tests/profiles.ts
 docker run --network none --rm agentio-rust-dev sh tests/sessions.sh
 docker run --network none --rm agentio-rust-dev bun tests/device.ts
+docker run --network none --rm agentio-rust-dev bun tests/hub-keys.ts
+docker run --network none --rm agentio-rust-dev bun tests/login-errors.ts
 docker run --network none --rm agentio-rust-dev bun tests/limits.ts
 docker build --target ui-test -t agentio-ui-test .
 docker run --network none --rm agentio-ui-test

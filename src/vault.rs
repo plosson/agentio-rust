@@ -55,8 +55,10 @@ pub fn status(path: Option<&str>, data: Option<&Value>, json: bool) -> Option<i3
     Some(0)
 }
 
-pub fn profiles(data: &Value, order: &Value, filter: Option<&str>) -> Option<String> {
-    let profiles = data["config"]["profiles"].as_object()?;
+pub fn service_order<'a>(
+    profiles: &'a serde_json::Map<String, Value>,
+    order: &Value,
+) -> Vec<&'a String> {
     let mut ids: Vec<_> = profiles.keys().collect();
     ids.sort_by_key(|id| {
         (
@@ -69,6 +71,11 @@ pub fn profiles(data: &Value, order: &Value, filter: Option<&str>) -> Option<Str
             id.as_str(),
         )
     });
+    ids
+}
+pub fn profiles(data: &Value, order: &Value, filter: Option<&str>) -> Option<String> {
+    let profiles = data["config"]["profiles"].as_object()?;
+    let ids = service_order(profiles, order);
     let mut lines = vec![];
     for id in ids {
         if filter.is_some_and(|s| s != id) {

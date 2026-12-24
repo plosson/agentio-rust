@@ -65,19 +65,28 @@ pub(super) fn profile(
         }
         return Ok((200, json!({"service":svc,"name":to})));
     }
+    let description = body
+        .get("description")
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| invalid("description must be a string"))
+        })
+        .transpose()?;
+    let read_only = if description.is_none() || body.get("readOnly").is_some() {
+        Some(crate::keys::flag("readOnly", &body["readOnly"])?)
+    } else {
+        None
+    };
+    let description = description.map(crate::profiles::description).transpose()?;
     let p = store.data["config"]["profiles"][svc]
         .as_array_mut()
         .and_then(|v| v.iter_mut().find(|p| vault::name(p) == Some(id)))
-        .ok_or_else(|| Error("NOT_FOUND", "Profile not found".into()))?;
+        .ok_or_else(|| crate::profiles::missing(svc, id))?;
     if p.is_string() {
         *p = json!({"name":id})
     }
     let mut response = json!({"service":svc,"name":id});
-    if let Some(description) = body.get("description") {
-        let d = description
-            .as_str()
-            .ok_or_else(|| invalid("description must be a string"))?;
-        let d = crate::profiles::description(d)?;
+    if let Some(d) = description {
         if d.is_empty() {
             p.as_object_mut().unwrap().remove("description");
         } else {
@@ -85,10 +94,7 @@ pub(super) fn profile(
         }
         response["description"] = d.into()
     }
-    if body.get("description").is_none() || body.get("readOnly").is_some() {
-        let flag = body["readOnly"]
-            .as_bool()
-            .ok_or_else(|| invalid("readOnly must be a boolean"))?;
+    if let Some(flag) = read_only {
         if flag {
             p["readOnly"] = true.into()
         } else {

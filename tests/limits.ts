@@ -38,7 +38,7 @@ try {
   await check("/v1/profiles","192.0.2.1",429,undefined,key);
   for(let n=0;n<40;n++) await check("/v1/device/token","192.0.2.1",404,{deviceCode:"absent"});
   await check("/v1/device","::ffff:192.0.2.1",429,{name:"device"});
-  await check("/v1/device","192.0.2.2",200,{name:"device"});
+  await check("/v1/device","192.0.2.2",201,{name:"device"});
   const passphrase=env.AGENTIO_PASSPHRASE;
   await check("/ui/api/unlock","192.0.2.4",200,{passphrase});
   for (const ip of ["192.0.2.1","192.0.2.2"]) {

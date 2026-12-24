@@ -148,6 +148,12 @@ impl Args {
                     "read-only" => {
                         args.flags.remove("no-read-only");
                     }
+                    "can-manage-profiles" => {
+                        args.flags.remove("no-can-manage-profiles");
+                    }
+                    "no-can-manage-profiles" => {
+                        args.flags.remove("can-manage-profiles");
+                    }
                     "no-read-only" => {
                         args.flags.remove("read-only");
                     }

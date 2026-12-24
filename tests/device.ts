@@ -91,7 +91,7 @@ try{
  assert.notEqual(await stored(),old);
  await call('/v1/profiles',undefined,401,headers);
  assert.equal((await call('/ui/api/keys')).keys.length,1);
- const d=await call('/v1/device',{name:'one shot'});
+ const d=await call('/v1/device',{name:'one shot'},201);
  await call('/ui/api/authorize/'+d.userCode,{approve:false},204);
  await call('/v1/device/token',{deviceCode:d.deviceCode});
  await call('/v1/device/token',{deviceCode:d.deviceCode},404);
