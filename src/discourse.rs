@@ -40,9 +40,7 @@ fn get(c: &Value, path: &str) -> Result<Value> {
 }
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     let ask = |label: &str| -> Result<String> {
-        eprint!("{label}: ");
-        let mut value = String::new();
-        std::io::stdin().read_line(&mut value)?;
+        let value = crate::cli::prompt(label, label == "API key")?;
         if value.trim().is_empty() {
             return Err(invalid(format!("Missing {label}")));
         }

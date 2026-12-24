@@ -109,6 +109,18 @@ impl Plugin {
 }
 pub static REGISTRY: &[Plugin] = &[
     Plugin::new(
+        "github",
+        Some(crate::github::setup),
+        crate::github::uninstall,
+        crate::github::validate,
+    ),
+    Plugin::new(
+        "recommand",
+        Some(crate::recommand::setup),
+        crate::recommand::run,
+        crate::recommand::validate,
+    ),
+    Plugin::new(
         "higgsfield",
         Some(crate::higgsfield::setup),
         crate::higgsfield::run,
@@ -270,11 +282,22 @@ pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
     if !credentials.is_object() {
         return Err(Error("NOT_FOUND", "No credentials stored".into()));
     }
-    (plugin.handler)(&Context {
+    let ctx = Context {
         args: a,
         service: svc,
         profile: &id,
         credentials,
         read_only,
-    })
+    };
+    if svc == "github" && ctx.op() == "install" {
+        ctx.writable("install secrets")?;
+        let Backend::Local(store) = &backend else {
+            return Err(config(
+                "Installing GitHub Actions secrets requires a local vault",
+            ));
+        };
+        let (key, encrypted) = vault::github_export(&store.data)?;
+        return crate::github::install(&ctx, &key, &encrypted);
+    }
+    (plugin.handler)(&ctx)
 }

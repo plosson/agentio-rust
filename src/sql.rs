@@ -222,9 +222,7 @@ async fn execute(
     }
 }
 fn ask(prompt: &str) -> Result<String> {
-    eprint!("{prompt}: ");
-    let mut value = String::new();
-    std::io::stdin().read_line(&mut value)?;
+    let value = crate::cli::prompt(prompt, matches!(prompt, "Connection URL" | "Password"))?;
     Ok(value.trim().into())
 }
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {

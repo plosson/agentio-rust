@@ -63,39 +63,21 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     };
     let id = setting("AGENTIO_ATLASSIAN_CLIENT_ID")?;
     setting("AGENTIO_ATLASSIAN_CLIENT_SECRET")?;
-    let redirect = "http://localhost:9999/callback";
-    let listener = tiny_http::Server::http("127.0.0.1:9999").map_err(|e| config(e.to_string()))?;
-    let state = crate::crypto::random_key();
-    let auth = query(
+    let (code, redirect) = crate::oauth::authorize(
+        svc,
+        9999,
         "https://auth.atlassian.com/authorize",
-        &[
+        vec![
             ("audience", "api.atlassian.com".into()),
             ("client_id", id),
             ("scope", scopes.into()),
-            ("redirect_uri", redirect.into()),
-            ("state", state.clone()),
             ("response_type", "code".into()),
             ("prompt", "consent".into()),
         ],
-    );
-    eprintln!("Open this URL to authorize {svc}:\n{auth}");
-    let req = listener
-        .recv_timeout(std::time::Duration::from_secs(300))?
-        .ok_or_else(|| Error("AUTH_FAILED", "Sign-in timed out".into()))?;
-    let (path, params) = req.url().split_once('?').unwrap_or_default();
-    let p = url::form_urlencoded::parse(params.as_bytes())
-        .into_owned()
-        .collect::<std::collections::HashMap<_, _>>();
-    if path != "/callback" || p.get("state") != Some(&state) || !p.contains_key("code") {
-        req.respond(tiny_http::Response::from_string("Sign-in failed").with_status_code(400))?;
-        return Err(Error("AUTH_FAILED", "Invalid Atlassian callback".into()));
-    }
-    req.respond(tiny_http::Response::from_string(
-        "Return to Agentio to finish signing in.",
-    ))?;
+    )?;
     let mut c = exchange(
         json!({}),
-        json!({"grant_type":"authorization_code","code":p["code"],"redirect_uri":redirect}),
+        json!({"grant_type":"authorization_code","code":code,"redirect_uri":redirect}),
     )?;
     let sites = services::request(
         "GET",

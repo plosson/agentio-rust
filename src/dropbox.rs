@@ -70,9 +70,7 @@ pub fn refresh(c: &Value, buffer: i64) -> Result<Option<Value>> {
 }
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     let ask = |label: &str| -> Result<String> {
-        eprint!("{label}: ");
-        let mut v = String::new();
-        std::io::stdin().read_line(&mut v)?;
+        let v = crate::cli::prompt(label, true)?;
         if v.trim().is_empty() {
             return Err(invalid(format!("{label} required")));
         }

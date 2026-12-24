@@ -1,0 +1,316 @@
+use super::*;
+use std::io::Write;
+pub(super) fn number(v: &Value) -> Option<&str> {
+    ["invoiceNumber", "creditNoteNumber", "id"]
+        .iter()
+        .find_map(|k| v[*k].as_str().filter(|s| !s.is_empty()))
+}
+fn next(s: &str) -> Option<String> {
+    let end = s.rfind(|c: char| c.is_ascii_digit())? + 1;
+    let start = s[..end]
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .len();
+    let mut digits = s.as_bytes()[start..end].to_vec();
+    let mut carry = true;
+    for d in digits.iter_mut().rev() {
+        if *d == b'9' {
+            *d = b'0'
+        } else {
+            *d += 1;
+            carry = false;
+            break;
+        }
+    }
+    if carry {
+        digits.insert(0, b'1')
+    }
+    Some(format!(
+        "{}{}{}",
+        &s[..start],
+        String::from_utf8(digits).unwrap(),
+        &s[end..]
+    ))
+}
+pub(super) fn date(s: &str) -> Result<&str> {
+    let s = s.trim();
+    if s.len() != 10 || chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_err() {
+        return Err(invalid("Expected a date in YYYY-MM-DD format"));
+    }
+    Ok(s)
+}
+fn all(api: &Api, mut params: Vec<(&str, String)>, progress: bool) -> Result<Vec<Value>> {
+    let mut rows = vec![];
+    for page in 1u64.. {
+        params.push(("page", page.to_string()));
+        params.push(("limit", "200".into()));
+        let v = api.get(&query("documents", &params))?;
+        params.pop();
+        params.pop();
+        let p = &v["pagination"];
+        let total = p["totalPages"]
+            .as_u64()
+            .ok_or_else(|| config("Invalid pagination"))?;
+        rows.extend_from_slice(items(&v, "documents"));
+        if progress {
+            eprintln!("  [page {page}/{total}] {} of {}", rows.len(), p["total"])
+        }
+        if page >= total {
+            return Ok(rows);
+        }
+        if items(&v, "documents").is_empty() {
+            return Err(config("Empty intermediate page"));
+        }
+    }
+    unreachable!()
+}
+fn latest(api: &Api, a: &Args, op: &str) -> Result<()> {
+    let id = api.company(a)?;
+    let kind = match a.get("type").unwrap_or("invoice") {
+        "invoice" => "invoice",
+        "credit-note" => "creditNote",
+        _ => return Err(invalid("--type must be invoice or credit-note")),
+    };
+    let list = all(
+        api,
+        vec![
+            ("companyId", id.clone()),
+            ("direction", "outgoing".into()),
+            ("type", kind.into()),
+            ("excludeAttachments", "true".into()),
+        ],
+        false,
+    )?;
+    let last = list
+        .iter()
+        .rev()
+        .max_by_key(|r| chrono::DateTime::parse_from_rfc3339(text(r, "createdAt")).ok());
+    let num = last.and_then(|r| number(&r["parsed"]));
+    let doc=last.map(|r|json!({"id":r["id"],"number":num,"createdAt":r["createdAt"],"receiverId":r["receiverId"],"deliveryStatus":r["deliveryStatus"]}));
+    let next = num.and_then(next);
+    if op == "last" {
+        if doc.is_none() && !a.has("json") {
+            println!("No outgoing document of this type yet.")
+        } else {
+            print(a, json!({"document":doc}))
+        }
+    } else if a.has("json") {
+        print(
+            a,
+            json!({"companyId":id,"type":kind,"last":doc,"nextNumber":next}),
+        )
+    } else {
+        let r =
+            last.ok_or_else(|| Error("NOT_FOUND", "No outgoing document of this type yet".into()))?;
+        let next = next.ok_or_else(|| {
+            Error(
+                "NOT_FOUND",
+                "The last number has no digits to count on".into(),
+            )
+        })?;
+        eprintln!("Last: {} ({})", num.unwrap(), text(r, "createdAt"));
+        println!("{next}")
+    }
+    Ok(())
+}
+fn list(api: &Api, a: &Args, inbox: bool) -> Result<()> {
+    let mut params = vec![];
+    if a.has("company") {
+        params.push(("companyId", api.company(a)?))
+    }
+    let result = if inbox {
+        let v = api.get(&query("inbox", &params))?;
+        json!({"documents":items(&v,"documents")})
+    } else {
+        for (flag, k) in [
+            ("direction", "direction"),
+            ("type", "type"),
+            ("unread", "isUnread"),
+            ("delivery-status", "deliveryStatus"),
+            ("label", "labelId"),
+            ("from", "from"),
+            ("to", "to"),
+            ("search", "search"),
+        ] {
+            for s in a.flags.get(flag).into_iter().flatten() {
+                if flag == "direction" && !matches!(s.as_str(), "incoming" | "outgoing")
+                    || flag == "delivery-status"
+                        && !matches!(s.as_str(), "pending" | "delivered" | "failed")
+                {
+                    return Err(invalid(format!("Invalid --{flag}")));
+                }
+                if matches!(flag, "from" | "to") {
+                    date(s)?;
+                }
+                params.push((k, s.clone()))
+            }
+        }
+        params.push(("excludeAttachments", "true".into()));
+        if a.has("all") {
+            json!({"documents":all(api,params,true)?})
+        } else {
+            paging(a, &mut params)?;
+            api.get(&query("documents", &params))?
+        }
+    };
+    let rows = items(&result, "documents");
+    if inbox && rows.len() > 200 {
+        eprintln!(
+            "{} unread documents: mark the processed ones read, or page with documents list --unread",
+            rows.len()
+        )
+    }
+    if a.has("json") {
+        print(a, result);
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!("No documents.")
+    }
+    for r in rows {
+        let get = |k: &str| r[k].as_str().unwrap_or("-");
+        println!(
+            "{}",
+            [
+                get("id"),
+                get("createdAt").get(..10).unwrap_or(get("createdAt")),
+                get("direction"),
+                get("type"),
+                number(&r["parsed"]).unwrap_or("-"),
+                get(if r["direction"] == "incoming" {
+                    "senderId"
+                } else {
+                    "receiverId"
+                }),
+                get("deliveryStatus"),
+                if r["readAt"].is_null() {
+                    "unread"
+                } else {
+                    "read"
+                }
+            ]
+            .join("  ")
+        )
+    }
+    if let Some(p) = result.get("pagination") {
+        eprintln!(
+            "Page {} of {} ({} documents)",
+            p["page"], p["totalPages"], p["total"]
+        )
+    }
+    Ok(())
+}
+pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
+    let a = ctx.args;
+    if matches!(op, "last" | "next-number") {
+        return latest(api, a, op);
+    }
+    if matches!(op, "list" | "inbox") {
+        return list(api, a, op == "inbox");
+    }
+    let id = a.arg(0)?;
+    let path = format!("documents/{}", segment(id)?);
+    let v = match op {
+        "get" => {
+            let d = api.get(&path)?["document"].clone();
+            if a.has("xml") {
+                let xml = d["xml"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                    Error("NOT_FOUND", format!("Document {id} has no stored XML"))
+                })?;
+                print!("{xml}");
+                if !xml.ends_with('\n') {
+                    println!()
+                }
+                return Ok(());
+            }
+            d
+        }
+        "mark-read" => {
+            writable(
+                ctx,
+                &format!(
+                    "mark {} document(s) {}",
+                    a.pos.len(),
+                    if a.has("unread") { "unread" } else { "read" }
+                ),
+            )?;
+            let read = !a.has("unread");
+            for id in a
+                .pos
+                .iter()
+                .map(|s| segment(s))
+                .collect::<Result<Vec<_>>>()?
+            {
+                api.call(
+                    "POST",
+                    &format!("documents/{id}/mark-as-read"),
+                    json!({"read":read}),
+                )?;
+            }
+            json!({"marked":a.pos,"read":read})
+        }
+        "label" | "unlabel" => {
+            writable(ctx, &format!("{op} document {id}"))?;
+            api.call(
+                if op == "label" { "POST" } else { "DELETE" },
+                &format!("{path}/labels/{}", segment(a.arg(1)?)?),
+                Value::Null,
+            )?
+        }
+        "delete" => {
+            writable(ctx, &format!("delete document {id}"))?;
+            api.confirm(a, "delete a document")?;
+            api.call("DELETE", &path, Value::Null)?
+        }
+        "download" | "render" => {
+            let (suffix, ext, mime) = if op == "download" {
+                let pdf = match a.get("pdf").unwrap_or("never") {
+                    s @ ("always" | "never") => s,
+                    "when-missing" => "when_no_pdf_attachment",
+                    _ => return Err(invalid("Invalid --pdf")),
+                };
+                (
+                    format!("download-package?generatePdf={pdf}"),
+                    "zip",
+                    "application/zip",
+                )
+            } else {
+                match a.get("as").unwrap_or("pdf") {
+                    "pdf" => ("render/pdf".into(), "pdf", "application/pdf"),
+                    "html" => ("render/html".into(), "html", "text/html"),
+                    _ => return Err(invalid("Invalid --as")),
+                }
+            };
+            let bytes = api.send(
+                "GET",
+                &format!("v1/{path}/{suffix}"),
+                Value::Null,
+                None,
+                mime,
+            )?;
+            let default = format!(
+                "{}.{ext}",
+                Path::new(id)
+                    .file_name()
+                    .ok_or_else(|| invalid("Invalid name"))?
+                    .to_string_lossy()
+            );
+            let out = a.get("out").unwrap_or(&default);
+            if out == "-" {
+                std::io::stdout().write_all(&bytes)?
+            } else {
+                std::fs::write(out, &bytes)?;
+                eprintln!("Wrote {out} ({} bytes)", bytes.len())
+            }
+            return Ok(());
+        }
+        _ => return Err(invalid("Unknown document command")),
+    };
+    print(a, v);
+    Ok(())
+}
+#[test]
+fn numbering() {
+    assert_eq!(next("INV-2025-009a").as_deref(), Some("INV-2025-010a"));
+    assert_eq!(next("帳99").as_deref(), Some("帳100"));
+    assert!(next("none").is_none())
+}

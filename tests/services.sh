@@ -60,3 +60,23 @@ r metube delete new
 r metube clear --done --failed
 [ "$(r metube list --json)" = '[]' ]
 echo 'MeTube queue, status, safe copy and removal checks passed'
+r recommand profile add --url "$base" --api-key key_demo --api-secret secret_demo --profile fixture
+compare recommand whoami --json
+compare recommand companies list
+compare recommand companies identifiers list c_1
+compare recommand documents list --all --json
+compare recommand documents next-number
+compare recommand webhooks list
+compare recommand peppol verify 0208:00001 --business-card --json
+set -- recommand send invoice --number INV-100 --to 0208:00001 --buyer-name Example --buyer-street Road --buyer-city City --buyer-postal-code 1000 --buyer-country be --line 'name=Work, December,price=420.00,vat=21' --email-to fixture@example.com
+compare "$@" --dry-run
+if r "$@" 2>"$HOME/error"; then exit 1; fi
+grep -q 'without --yes' "$HOME/error"
+if r recommand documents delete d_1 2>"$HOME/error"; then exit 1; fi
+grep -q 'without --yes' "$HOME/error"
+compare "$@" --yes --json
+r recommand profile update --profile fixture --read-only
+if r "$@" --yes 2>"$HOME/error"; then exit 1; fi
+grep -q PERMISSION_DENIED "$HOME/error"
+compare "$@" --dry-run
+echo 'Recommand document numbering, masking, live confirmation and read-only checks passed'

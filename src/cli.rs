@@ -136,3 +136,27 @@ impl Args {
         Ok(args)
     }
 }
+
+/// Retain scriptable stdin while hiding interactive credentials from the terminal.
+pub fn prompt(label: &str, secret: bool) -> Result<String> {
+    use std::io::IsTerminal;
+    let mut value = String::new();
+    if secret && std::io::stdin().is_terminal() {
+        value = rpassword::prompt_password(format!("{label}: "))?;
+    } else {
+        eprint!("{label}: ");
+        std::io::stdin().read_line(&mut value)?;
+    }
+    Ok(value.trim().to_owned())
+}
+pub fn answer(a: &Args, key: &str, label: &str, secret: bool) -> Result<String> {
+    let v = if let Some(s) = a.get(key) {
+        s.trim().to_owned()
+    } else {
+        prompt(label, secret)?
+    };
+    if v.is_empty() {
+        return Err(invalid(format!("{label} required")));
+    }
+    Ok(v)
+}

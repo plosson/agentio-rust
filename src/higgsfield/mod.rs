@@ -20,7 +20,7 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
     }
 }
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    let key = a.get("key").unwrap_or_default().trim();
+    let key = answer(a, "key", "API key", true)?;
     if key.contains(char::is_whitespace)
         || !key
             .split_once(':')

@@ -6,6 +6,25 @@ const server = Bun.serve({
   async fetch(req) {
     const url = new URL(req.url);
     const path = url.pathname;
+    if(path.startsWith('/api/')){
+      if(req.headers.get('authorization')!=='Basic '+btoa('key_demo:secret_demo'))return new Response('',{status:401});
+      const ok=(data={})=>Response.json({success:true,...data});
+      if(path==='/api/core/auth/verify')return ok();
+      if(path==='/api/v1/playgrounds/current')return new Response('{}',{status:404});
+      if(path==='/api/v1/companies')return ok({companies:[{id:'c_1',name:'Demo',vatNumber:'BE01',isVerified:true,isSmpRecipient:false}]});
+      if(path==='/api/v1/companies/c_1/identifiers')return ok({identifiers:[{scheme:'0208',identifier:'00001'}]});
+      if(path==='/api/v1/webhooks')return ok({webhooks:[{id:'a',secret:'must-be-masked'}]});
+      if(path==='/api/v1/documents')return ok({documents:[{id:'d_1',createdAt:'2026-02-01T10:00:00Z',direction:'outgoing',type:'invoice',parsed:{invoiceNumber:'INV-099a'},receiverId:'0208:00001',deliveryStatus:'delivered'}],pagination:{page:1,totalPages:1,total:1}});
+      if(path==='/api/v1/verify')return ok(await req.json());
+      if(path==='/api/v1/c_1/generate'||path==='/api/v1/c_1/send'){
+        const data=await req.json();
+        if(path.endsWith('/send')&&req.headers.get('idempotency-key')!=='"agentio:c_1:invoice:INV-100"')return new Response('{}',{status:400});
+        if(data.document.lines[0].netPriceAmount!=='420.00'||data.document.buyer.postalZone!=='1000'||data.recipient!=='0208:00001')return new Response('{}',{status:400});
+        if(path.endsWith('/generate')&&data.email)return new Response('{}',{status:400});
+        return ok({xml:'<Fixture/>'});
+      }
+      return new Response('{}',{status:404});
+    }
     if(path.startsWith('/media/')){
       if(req.headers.get('authorization')!=='Basic '+btoa('user:test'))return new Response('',{status:401});
       if(path==='/media/version')return Response.json({version:'1','yt-dlp':'1'});

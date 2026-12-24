@@ -155,9 +155,7 @@ fn ident(id: &str, prefixes: &str) -> bool {
 }
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     let ask = |prompt: &str| -> Result<String> {
-        eprint!("{prompt}: ");
-        let mut v = String::new();
-        std::io::stdin().read_line(&mut v)?;
+        let v = crate::cli::prompt(prompt, matches!(prompt, "Slack user token" | "Webhook URL"))?;
         Ok(v.trim().into())
     };
     let (cred, default) = if a.has("token") || ask("Profile type (token or webhook)")? == "token" {
