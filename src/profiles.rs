@@ -14,23 +14,28 @@ pub fn resolve<'a>(data: &'a Value, svc: &str, a: &Args) -> Result<&'a Value> {
         return entries
             .iter()
             .find(|p| name(p) == Some(id))
-            .ok_or_else(|| missing(svc, id));
+            .ok_or_else(|| Error("PROFILE_NOT_FOUND",format!("Profile \"{id}\" not found for {svc}\nSuggestion: Run: agentio {svc} profile add")));
     }
     match entries {
         [p] => Ok(p),
         [] => Err(Error(
             "PROFILE_NOT_FOUND",
-            format!("No {svc} profiles configured.\nSuggestion: Run: agentio {svc} profile add"),
+            format!("No {svc} profile configured\nSuggestion: Run: agentio {svc} profile add"),
         )),
         _ => Err(invalid(format!(
-            "Multiple {svc} profiles configured. Specify --profile"
+            "Multiple {svc} profiles exist: {}.\nSuggestion: Use --profile <name> to pick one.",
+            entries
+                .iter()
+                .filter_map(name)
+                .collect::<Vec<_>>()
+                .join(", ")
         ))),
     }
 }
 fn missing(svc: &str, id: &str) -> Error {
     Error(
         "PROFILE_NOT_FOUND",
-        format!("Profile \"{id}\" not found for {svc}"),
+        format!("No {svc} profile \"{id}\"\nSuggestion: Run: agentio {svc} profile list"),
     )
 }
 
@@ -492,7 +497,21 @@ pub fn renewal_name(data: &Value, a: &Args) -> Result<String> {
     if let Some(id) = a.pos.get(1) {
         args.flags.insert("profile".into(), vec![id.clone()]);
     }
-    name(resolve(data, svc, &args)?)
+    let selected = resolve(data, svc, &args).map_err(|e| {
+        if e.0 != "PROFILE_NOT_FOUND" {
+            return e;
+        }
+        let message = if let Some(id) = a.pos.get(1) {
+            format!("Profile \"{id}\" not found for {svc}")
+        } else {
+            format!("No profiles configured for {svc}")
+        };
+        Error(
+            "PROFILE_NOT_FOUND",
+            format!("{message}\nSuggestion: Add one with: agentio profile add {svc}"),
+        )
+    })?;
+    name(selected)
         .map(str::to_owned)
         .ok_or_else(|| config("Malformed profile"))
 }

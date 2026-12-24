@@ -87,12 +87,12 @@ impl Args {
             let opt = options
                 .iter()
                 .find(|o| o["long"] == key || o["short"] == key)
-                .ok_or_else(|| invalid(format!("Unknown option '{key}'")))?;
+                .ok_or_else(|| unknown_option(word, options))?;
             let name = opt["long"].as_str().unwrap_or(key).trim_start_matches('-');
             let mut values = vec![];
             if opt["takesValue"].is_null() {
                 if inline.is_some() {
-                    return Err(invalid(format!("{key} takes no value")));
+                    return Err(unknown_option(word, options));
                 }
                 values.push("true".into());
             } else if let Some(v) = inline {
@@ -102,9 +102,12 @@ impl Args {
             {
                 values.push("true".into());
             } else {
-                let (v, tail) = rest
-                    .split_first()
-                    .ok_or_else(|| invalid(format!("{key} requires a value")))?;
+                let (v, tail) = rest.split_first().ok_or_else(|| {
+                    syntax(format!(
+                        "option '{}' argument missing",
+                        opt["flags"].as_str().unwrap_or(key)
+                    ))
+                })?;
                 rest = tail;
                 values.push(v.to_string());
                 if opt["variadic"] == true {
@@ -117,9 +120,17 @@ impl Args {
                 }
             }
             if let Some(choices) = opt["choices"].as_array()
-                && values.iter().any(|v| !choices.iter().any(|c| c == v))
+                && let Some(value) = values.iter().find(|v| !choices.iter().any(|c| c == *v))
             {
-                return Err(invalid(format!("Invalid choice for {key}")));
+                return Err(syntax(format!(
+                    "option '{}' argument '{value}' is invalid. Allowed choices are {}.",
+                    opt["flags"].as_str().unwrap_or(key),
+                    choices
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
             }
             args.flags.entry(name.into()).or_default().extend(values);
         }
@@ -128,17 +139,26 @@ impl Args {
                 && let Some(long) = opt["long"].as_str()
                 && !args.has(long.trim_start_matches('-'))
             {
-                return Err(invalid(format!("Required option {long} missing")));
+                return Err(syntax(format!(
+                    "required option '{}' not specified",
+                    opt["flags"].as_str().unwrap_or(long)
+                )));
             }
         }
         let details = cat["syntax"][&path].as_array().unwrap();
         if args.pos.len() > details.len() && !details.iter().any(|d| d["variadic"] == true) {
-            return Err(invalid("Too many arguments"));
+            return Err(syntax(format!(
+                "too many arguments for '{}'. Expected {} argument{} but got {}.",
+                args.path.last().unwrap(),
+                details.len(),
+                if details.len() == 1 { "" } else { "s" },
+                args.pos.len()
+            )));
         }
         for (i, d) in details.iter().enumerate() {
             if d["required"] == true && args.pos.len() <= i {
-                return Err(invalid(format!(
-                    "Missing required argument '{}'",
+                return Err(syntax(format!(
+                    "missing required argument '{}'",
                     d["name"].as_str().unwrap()
                 )));
             }
@@ -169,4 +189,64 @@ pub fn answer(a: &Args, key: &str, label: &str, secret: bool) -> Result<String> 
         return Err(invalid(format!("{label} required")));
     }
     Ok(v)
+}
+
+fn syntax(message: String) -> Error {
+    Error("CLI_SYNTAX", message)
+}
+
+// Commander suggests the closest long options within three edits, including transpositions.
+fn unknown_option(word: &str, options: &[Value]) -> Error {
+    let mut message = format!("unknown option '{word}'");
+    let Some(source) = word.strip_prefix("--") else {
+        return syntax(message);
+    };
+    let mut best = 3;
+    let mut hits = std::collections::BTreeSet::new();
+    for name in options
+        .iter()
+        .filter_map(|o| o["long"].as_str())
+        .chain(["--help"])
+    {
+        let Some(target) = name.strip_prefix("--") else {
+            continue;
+        };
+        if target.len() <= 1 || target.len().abs_diff(source.len()) > best || target.len() > 128 {
+            continue;
+        }
+        let mut prev = (0..=target.len()).collect::<Vec<_>>();
+        let mut older = prev.clone();
+        let mut row = prev.clone();
+        for (i, a) in source.bytes().enumerate() {
+            row[0] = i + 1;
+            for (j, b) in target.bytes().enumerate() {
+                row[j + 1] = (prev[j + 1] + 1)
+                    .min(row[j] + 1)
+                    .min(prev[j] + usize::from(a != b));
+                if i > 0 && j > 0 && a == target.as_bytes()[j - 1] && b == source.as_bytes()[i - 1]
+                {
+                    row[j + 1] = row[j + 1].min(older[j - 1] + 1)
+                }
+            }
+            std::mem::swap(&mut older, &mut prev);
+            std::mem::swap(&mut prev, &mut row);
+        }
+        let distance = prev[target.len()];
+        if distance > best || distance * 5 >= 3 * target.len().max(source.len()) {
+            continue;
+        }
+        if distance < best {
+            hits.clear();
+            best = distance;
+        }
+        hits.insert(name);
+    }
+    if !hits.is_empty() {
+        let prefix = if hits.len() > 1 { "one of " } else { "" };
+        message.push_str(&format!(
+            "\n(Did you mean {prefix}{}?)",
+            hits.into_iter().collect::<Vec<_>>().join(", ")
+        ))
+    }
+    syntax(message)
 }

@@ -220,9 +220,13 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
     if a.path.first().is_some_and(|s| s == "whatsapp")
         && (a.path.get(1).is_none_or(|s| s != "profile")
             || a.path.get(2).is_some_and(|s| s == "add"))
-        || a.path == ["profile", "add"] && a.pos.first().is_some_and(|s| s == "whatsapp")
     {
         return whatsapp::run(&home, &a);
+    }
+    if a.path == ["profile", "add"] && a.pos.first().is_some_and(|s| s == "whatsapp") {
+        return Err(invalid(
+            "whatsapp profiles are added by pairing\nSuggestion: Run: agentio whatsapp profile add",
+        ));
     }
     if a.path == ["login"] {
         return login::run(&home, &a, cat);
@@ -345,6 +349,10 @@ fn main() {
     compat::dispatch(&args);
     let mut cat = catalog::load();
     if let Err(Error(code, message)) = run(&mut cat, &args) {
+        if code == "CLI_SYNTAX" {
+            eprintln!("error: {message}");
+            std::process::exit(1)
+        }
         let structured = Args::parse(&cat, &args).ok().is_some_and(|a| {
             a.has("json")
                 && cat["docs"]["commands"].as_array().unwrap().iter().any(|c| {
