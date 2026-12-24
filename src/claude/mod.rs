@@ -63,12 +63,15 @@ fn exchange(mut c: Value, body: Value) -> Result<Value> {
         .into();
     Ok(c)
 }
-pub fn sign_in(c: Value) -> Result<Value> {
+pub fn sign_in(c: Value, manual: bool) -> Result<Value> {
     let verifier = crate::keys::random::<48>();
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let state = crate::keys::random::<32>();
     let auth=query("https://claude.com/cai/oauth/authorize",&[("code","true".into()),("client_id",CLIENT.into()),("response_type","code".into()),("redirect_uri",CALLBACK.into()),("scope","user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins".into()),("code_challenge",challenge),("code_challenge_method","S256".into()),("state",state.clone())]);
     eprintln!("Open this address to sign in to Claude:\n{auth}");
+    if !manual {
+        crate::oauth::launch_browser(&auth);
+    }
     let reply = prompt("Code shown after signing in", true)?;
     let (code, returned) = reply
         .split_once('#')
@@ -109,7 +112,7 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         return Err(invalid("--token requires --method paste"));
     }
     let mut c = match method.as_str() {
-        "account" => sign_in(json!({}))?,
+        "account" => sign_in(json!({}), a.has("no-browser"))?,
         "setupToken" | "paste" => {
             if method == "setupToken" {
                 let status = Command::new("claude")

@@ -249,7 +249,13 @@ impl Hub {
                     json!({"command":"profile reauth"}),
                 )?;
                 let renewed = if cat["external"][svc].is_object() {
-                    crate::external::reauth(cat, svc, &id, &old["credentials"])?
+                    crate::external::reauth(
+                        cat,
+                        svc,
+                        &id,
+                        &old["credentials"],
+                        a.has("no-browser"),
+                    )?
                 } else {
                     crate::profiles::renew(a, &id, &old["credentials"])?
                 };

@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+mod oauth;
 mod schema;
 fn ask(spec: &Value) -> Result<String> {
     let choices = items(spec, "choices");
@@ -59,9 +60,27 @@ fn invoke(path: &Path, mut input: Value) -> Result<Value> {
     let result = (|| -> Result<Value> {
         let mut stdin = child.stdin.take().unwrap();
         writeln!(stdin, "{input}")?;
+        let mut pending = None;
         for line in BufReader::new(child.stdout.take().unwrap()).lines() {
             let v: Value =
                 serde_json::from_str(&line?).map_err(|_| config("Invalid plugin response"))?;
+            if let Some(spec) = v.get("oauthReserve") {
+                if pending.is_some() || !matches!(text(&input, "action"), "setup" | "reauth") {
+                    return Err(invalid("Unexpected OAuth setup request"));
+                }
+                let flow = oauth::Pending::reserve(spec)?;
+                writeln!(stdin, "{}", json!({"redirectUri":flow.redirect}))?;
+                pending = Some(flow);
+                continue;
+            }
+            if let Some(auth) = v["oauthAuthorize"].as_str() {
+                let flow = pending
+                    .take()
+                    .ok_or_else(|| invalid("OAuth callback was not reserved"))?;
+                let answer = flow.finish(auth, input["options"]["noBrowser"] == true)?;
+                writeln!(stdin, "{answer}")?;
+                continue;
+            }
             if let Some(spec) = v.get("ask") {
                 writeln!(stdin, "{}", json!({"answer":ask(spec)?}))?;
                 continue;
@@ -214,14 +233,20 @@ fn plugin<'a>(cat: &'a Value, id: &str) -> (&'a Path, &'a Value) {
     let p = &cat["external"][id];
     (Path::new(text(p, "file")), &p["spec"])
 }
-pub fn reauth(cat: &Value, id: &str, profile: &str, c: &Value) -> Result<Option<Value>> {
+pub fn reauth(
+    cat: &Value,
+    id: &str,
+    profile: &str,
+    c: &Value,
+    manual: bool,
+) -> Result<Option<Value>> {
     let (path, spec) = plugin(cat, id);
     if spec["profile"]["reauth"] != true {
         return Ok(None);
     }
     let result = invoke(
         path,
-        json!({"action":"reauth","credentials":c,"profile":profile}),
+        json!({"action":"reauth","credentials":c,"profile":profile,"options":{"noBrowser":manual}}),
     )?;
     if !result.is_object() {
         return Err(config("Invalid replacement credentials"));

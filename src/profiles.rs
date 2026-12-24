@@ -521,7 +521,7 @@ pub fn renew(a: &Args, id: &str, existing: &Value) -> Result<Option<Value>> {
         return crate::falco::signin(existing).map(Some);
     }
     if svc == "revolut" {
-        return crate::revolut::signin(existing).map(Some);
+        return crate::revolut::signin(existing, Some(id), a.has("no-browser")).map(Some);
     }
     if svc == "picsi" {
         return crate::picsi::signin(a).map(Some);
@@ -549,7 +549,7 @@ pub fn renew(a: &Args, id: &str, existing: &Value) -> Result<Option<Value>> {
         if existing.is_object() && existing["kind"] != "account" {
             return Err(invalid("Only a Claude account sign-in can be renewed"));
         }
-        return crate::claude::sign_in(existing.clone()).map(Some);
+        return crate::claude::sign_in(existing.clone(), a.has("no-browser")).map(Some);
     }
     if !matches!(
         svc,
@@ -630,7 +630,7 @@ pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     let result = if mcp.is_object() {
         Some(crate::mcp::renew(svc, &id, &mcp, &existing, a)?)
     } else if cat["external"][svc].is_object() {
-        crate::external::reauth(cat, svc, &id, &existing)?
+        crate::external::reauth(cat, svc, &id, &existing, a.has("no-browser"))?
     } else {
         renew(a, &id, &existing)?
     };

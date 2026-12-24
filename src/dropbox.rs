@@ -84,6 +84,9 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let url=query("https://www.dropbox.com/oauth2/authorize",&[("client_id",app.clone()),("response_type","code".into()),("token_access_type","offline".into()),("code_challenge",challenge),("code_challenge_method","S256".into()),("scope","account_info.read files.metadata.read files.content.read files.content.write sharing.read sharing.write".into())]);
     eprintln!("Authorize Dropbox at {url}");
+    if !a.has("no-browser") {
+        crate::oauth::launch_browser(&url);
+    }
     let code = ask("Authorization code")?;
     let mut c = tokens(
         json!({"appKey":app}),

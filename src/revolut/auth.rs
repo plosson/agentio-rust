@@ -110,7 +110,20 @@ pub fn refresh(c: &Value, buffer: i64) -> Result<Option<Value>> {
     }
     exchange(c, None).map(Some)
 }
-pub fn signin(c: &Value) -> Result<Value> {
+pub fn signin(c: &Value, renew: Option<&str>, manual: bool) -> Result<Value> {
+    if let Some(id) = renew {
+        if !c.is_object() {
+            return Err(Error(
+                "AUTH_FAILED",
+                "Revolut client configuration is missing".into(),
+            ));
+        }
+        if text(c, "privateKey").is_empty() {
+            return Err(invalid(format!(
+                "revolut cannot be signed in again from this machine yet\nSuggestion: Run on the hub: agentio profile reauth revolut {id}"
+            )));
+        }
+    }
     base(c)?;
     if text(c, "privateKey").is_empty() {
         return Err(invalid("Renew Revolut on the vault host"));
@@ -128,27 +141,41 @@ pub fn signin(c: &Value) -> Result<Value> {
             ("response_type", "code".into()),
         ],
     );
-    eprintln!("\nAuthorise the app in your browser:\n  {url}\n");
-    eprintln!(
-        "After approving, the browser is redirected to {} with a \"code\" parameter.",
-        text(c, "redirectUri")
-    );
-    eprintln!("That page does not need to load - copy the address bar contents.\n");
-    eprintln!("The code expires about two minutes after it is issued.\n");
-    crate::oauth::launch_browser(&url);
+    if let Some(id) = renew {
+        eprintln!("\nRe-authenticating revolut / {id}...\n  {url}\n");
+    } else {
+        eprintln!("\nAuthorise the app in your browser:\n  {url}\n");
+        eprintln!(
+            "After approving, the browser is redirected to {} with a \"code\" parameter.",
+            text(c, "redirectUri")
+        );
+        eprintln!("That page does not need to load - copy the address bar contents.\n");
+        eprintln!("The code expires about two minutes after it is issued.\n");
+    }
+    if !manual {
+        crate::oauth::launch_browser(&url);
+    }
     let code = authorization_code(&prompt(
         "? Paste the redirect URL (or just the code)",
         true,
     )?)?;
-    eprintln!("\nExchanging the authorisation code...");
+    if renew.is_none() {
+        eprintln!("\nExchanging the authorisation code...");
+    }
     let c = exchange(c, Some(&code))?;
-    eprintln!("Validating access...");
+    if renew.is_none() {
+        eprintln!("Validating access...");
+    }
     let info = validate("revolut", &c)
         .map_err(|e| Error("AUTH_FAILED", format!("Could not read accounts: {}", e.1)))?;
-    eprintln!(
-        "\nConnected to Revolut {}\n{info}\n",
-        text(&c, "environment")
-    );
+    if renew.is_some() {
+        eprintln!("  Done ({info})")
+    } else {
+        eprintln!(
+            "\nConnected to Revolut {}\n{info}\n",
+            text(&c, "environment")
+        );
+    }
     Ok(c)
 }
 fn authorization_code(input: &str) -> Result<String> {
@@ -205,7 +232,7 @@ pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         )));
     }
     assertion(&c)?;
-    profiles::add(t, a, "revolut", env, signin(&c)?)?;
+    profiles::add(t, a, "revolut", env, signin(&c, None, a.has("no-browser"))?)?;
     Ok(())
 }
 #[test]

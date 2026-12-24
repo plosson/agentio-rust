@@ -25,13 +25,24 @@ try {
     fetch,log:console.error,fail,signal:new AbortController().signal,
     ask, prompt:(label,options)=>ask({label,kind:options?.secret?"secret":"text",required:false}),
     confirm:async label=>/^(y|yes)$/i.test(await ask({label,required:false})),
-    openUrl:url=>{console.error(url);return false},
+    openUrl(raw) {
+      if (request.options?.noBrowser) return false;
+      try {
+        const url = new URL(raw);
+        if (!["http:","https:"].includes(url.protocol) || url.username || url.password) return false;
+        const opener = Bun.which(process.platform==="darwin"?"open":"xdg-open");
+        if (!opener) return false;
+        const env = Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith("AGENTIO_")));
+        Bun.spawn([opener,url.href],{stdin:"ignore",stdout:"ignore",stderr:"ignore",env}).unref();
+        return true;
+      } catch { return false; }
+    },
     async oauth(opts) {
-      const redirectUri="http://"+(opts.host??"localhost")+":"+(opts.port??8765)+(opts.path??"/callback");
-      console.error(opts.authorizationUrl(redirectUri));
-      const redirect=new URL(await ask({label:"Paste the redirect URL",kind:"secret"}));
-      if(redirect.origin+redirect.pathname!==redirectUri || (opts.expectedState!==undefined && redirect.searchParams.get("state")!==opts.expectedState) || !redirect.searchParams.get("code"))fail("AUTH_FAILED","Invalid authorization redirect");
-      return {...Object.fromEntries(redirect.searchParams),redirectUri};
+      const {serviceName,expectedState,host,port,path}=opts;
+      send({oauthReserve:{serviceName,expectedState,host,port,path}});
+      const {redirectUri}=await receive();
+      send({oauthAuthorize:String(opts.authorizationUrl(redirectUri))});
+      return await receive();
     },
     runInTerminal:args=>new Promise((resolve,reject)=>{
       const child=spawn(args[0],args.slice(1),{stdio:["ignore",2,2]});

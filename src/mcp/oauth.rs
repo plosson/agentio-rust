@@ -317,19 +317,13 @@ pub fn signin(url: &str, a: &Args, c: &mut Value, header: &str, existing: &Value
         }
         Ok(code)
     };
-    let code = if a.has("no-browser") {
-        callback(&prompt("Paste the redirect URL", true)?)?
-    } else {
-        let req = listener
-            .recv_timeout(Duration::from_secs(300))?
-            .ok_or_else(|| auth("Sign-in timed out"))?;
-        let result = callback(&format!("http://localhost:{port}{}", req.url()));
-        req.respond(
-            tiny_http::Response::from_string("Return to Agentio")
-                .with_status_code(if result.is_ok() { 200 } else { 400 }),
-        )?;
-        result?
-    };
+    let code = crate::oauth::wait(
+        &listener,
+        &redirect,
+        authorize.as_str(),
+        a.has("no-browser"),
+        callback,
+    )?;
     for (k, v) in client.as_object().unwrap() {
         if !v.is_null() {
             c[k] = v.clone()

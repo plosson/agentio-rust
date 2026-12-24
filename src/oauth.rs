@@ -64,11 +64,35 @@ pub fn authorize(
     params.push(("state", state.clone()));
     let auth = query(base, &params);
     eprintln!("Open this URL to authorize {svc}:\n{auth}");
-    if manual {
-        let raw = prompt("Paste the redirect URL", true)?;
-        return Ok((callback(&raw, &redirect, &state)?, redirect));
+    let code = wait(&listener, &redirect, &auth, manual, |raw| {
+        if !raw.starts_with("http://") && !raw.starts_with("https://") {
+            return Ok(raw.to_owned());
+        }
+        callback(raw, &redirect, &state)
+    })?;
+    Ok((code, redirect))
+}
+
+/// Poll stdin only while waiting for the callback. A detached blocking reader
+/// could consume the next prompt's answer after a browser has completed login.
+pub(crate) fn wait<T>(
+    listener: &tiny_http::Server,
+    redirect: &str,
+    auth: &str,
+    manual: bool,
+    parse: impl FnOnce(&str) -> Result<T>,
+) -> Result<T> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use std::io::BufRead;
+    if !manual {
+        launch_browser(auth);
     }
-    launch_browser(&auth);
+    eprintln!(
+        "Waiting for the browser to come back.\nOn a remote machine, paste the redirect URL here."
+    );
+    let input = std::io::stdin();
+    let mut reading = true;
+    let mut pasted = Vec::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     let expected = url::Url::parse(&redirect).map_err(|_| config("Invalid callback address"))?;
     let origin = expected.origin().ascii_serialization();
@@ -78,13 +102,54 @@ pub fn authorize(
         if remaining.is_zero() {
             return Err(timeout());
         }
-        let req = listener.recv_timeout(remaining)?.ok_or_else(timeout)?;
+        if reading {
+            let mut fds = [PollFd::new(&input, PollFlags::IN)];
+            let ready = poll(
+                &mut fds,
+                Some(&Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                }),
+            )
+            .map_err(std::io::Error::from)?;
+            if ready > 0 {
+                let mut stdin = input.lock();
+                let bytes = stdin.fill_buf()?;
+                let end = bytes.iter().position(|b| *b == b'\n');
+                let n = end.map_or(bytes.len(), |i| i + 1);
+                pasted.extend_from_slice(&bytes[..n]);
+                stdin.consume(n);
+                if pasted.len() > 64 * 1024 {
+                    return Err(invalid("Redirect URL too long"));
+                }
+                if n == 0 {
+                    reading = false
+                }
+                if end.is_some() || !reading && !pasted.is_empty() {
+                    let raw = std::str::from_utf8(&pasted)
+                        .map_err(|_| invalid("Invalid redirect URL"))?
+                        .trim();
+                    if raw.is_empty() {
+                        return Err(invalid("An authorization code is required"));
+                    }
+                    return parse(raw);
+                }
+            }
+        }
+        let delay = if reading {
+            remaining.min(std::time::Duration::from_millis(100))
+        } else {
+            remaining
+        };
+        let Some(req) = listener.recv_timeout(delay)? else {
+            continue;
+        };
         if req.url().split('?').next() == Some(expected.path()) && req.method().as_str() == "GET" {
             break req;
         }
         let _ = req.respond(tiny_http::Response::from_string("Not found").with_status_code(404));
     };
-    let code = callback(&format!("{origin}{}", req.url()), &redirect, &state);
+    let code = parse(&format!("{origin}{}", req.url()));
     let (status, html) = match &code {
         Ok(_) => (
             200,
@@ -108,7 +173,7 @@ pub fn authorize(
             .with_status_code(status)
             .with_header(tiny_http::Header::from_bytes("Content-Type", "text/html").unwrap()),
     )?;
-    Ok((code?, redirect))
+    code
 }
 pub(crate) fn callback(raw: &str, redirect: &str, state: &str) -> Result<String> {
     let bad = || Error("AUTH_FAILED", "Invalid OAuth callback".into());
