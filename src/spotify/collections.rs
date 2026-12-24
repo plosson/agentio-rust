@@ -1,18 +1,19 @@
 use super::*;
+fn paging(a: &Args) -> Result<(Option<usize>, usize)> {
+    let limit = a
+        .get("limit")
+        .map(|s| page_number(s, "--limit", false))
+        .transpose()?;
+    let offset = page_number(a.get("offset").unwrap_or("0"), "--offset", true)?;
+    Ok((limit, offset))
+}
 fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Value>, usize)> {
     let max = if k == "entry" { 100 } else { 50 };
+    let (requested, mut offset) = if all { (None, 0) } else { paging(a)? };
     let limit = if all || a.has("all") {
         10000
     } else {
-        a.get("limit")
-            .map(|s| page_number(s, "--limit", false))
-            .transpose()?
-            .unwrap_or(max)
-    };
-    let mut offset = if all {
-        0
-    } else {
-        page_number(a.get("offset").unwrap_or("0"), "--offset", true)?
+        requested.unwrap_or(max)
     };
     let mut rows = vec![];
     let mut total = 0;
@@ -64,24 +65,29 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
                 ("entry", _) => {
                     let t = item.get("track").unwrap_or(&item["item"]);
                     let episode = t["type"] == "episode";
-                    let mut row = json!({"track":null,"episode":null});
+                    let mut row = json!({});
                     let kind = if episode { "episode" } else { "track" };
-                    row[kind] = map(t, kind);
+
                     for (key, val) in [
                         ("addedAt", item.get("added_at")),
                         ("addedById", item.pointer("/added_by/id")),
-                        ("uri", t.get("uri")),
                     ] {
                         if let Some(val) = val {
                             row[key] = val.clone()
                         }
+                    }
+                    row["track"] = Value::Null;
+                    row["episode"] = Value::Null;
+                    row[kind] = map(t, kind);
+                    if let Some(uri) = t.get("uri") {
+                        row["uri"] = uri.clone()
                     }
                     row
                 }
                 ("track", _) if path.starts_with("/albums/") => {
                     let mut track = map(item, "track");
                     if let Some(fields) = track.as_object_mut() {
-                        fields.remove("album");
+                        fields.shift_remove("album");
                     }
                     track
                 }
@@ -151,21 +157,16 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
         .unwrap_or("track")
         .split(',')
         .map(str::trim)
+        .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
-    if types.iter().any(|k| !valid_type(k) || *k == "chapter") {
-        return Err(invalid("Invalid search type"));
-    }
-    let mut offset = page_number(a.get("offset").unwrap_or("0"), "--offset", true)?;
-    let mut left = page_number(a.get("limit").unwrap_or("10"), "--limit", false)?.min(50);
+    let (limit, mut offset) = paging(a)?;
+    let mut left = limit.unwrap_or(10).min(50);
     if offset > 1000 - left {
         return Err(invalid(
             "Spotify search offset + limit cannot exceed 1000\nSuggestion: Use a smaller --offset or --limit",
         ));
     }
-    let mut groups = types
-        .iter()
-        .map(|k| json!({"type":k,"items":[]}))
-        .collect::<Vec<_>>();
+    let mut collected = std::collections::HashMap::<&str, Vec<Value>>::new();
     while left > 0 {
         let n = left.min(10);
         let mut params = vec![
@@ -174,18 +175,21 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
             ("limit", n.to_string()),
             ("offset", offset.to_string()),
         ];
-        if let Some(m) = a.get("market") {
+        if let Some(m) = a.get("market").filter(|s| !s.is_empty()) {
             params.push(("market", m.into()))
         }
         let v = api.get(&query("/search", &params))?;
         let mut got = 0;
-        for (k, g) in types.iter().zip(&mut groups) {
+        for &k in &types {
             let rows = items(&v[format!("{k}s")], "items");
             got = got.max(rows.len());
-            g["items"]
-                .as_array_mut()
-                .unwrap()
-                .extend(rows.iter().map(|v| map(v, k)));
+            collected.entry(k).or_default().extend(rows.iter().map(|v| {
+                if valid_type(k) && k != "chapter" {
+                    map(v, k)
+                } else {
+                    v.clone()
+                }
+            }));
         }
         if got < n {
             break;
@@ -193,11 +197,18 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
         offset += n;
         left -= n
     }
+    let groups = types
+        .iter()
+        .map(|k| json!({"type":k,"items":collected[k]}))
+        .collect::<Vec<_>>();
     if a.has("json") {
         println!("{:#}", json!({"query":q,"results":groups}))
     } else {
         for mut g in groups {
             let k = text(&g, "type").to_owned();
+            if !valid_type(&k) || k == "chapter" {
+                continue;
+            }
             g["title"] = format!("{}{}s", k[..1].to_uppercase(), &k[1..]).into();
             g["total"] = items(&g, "items").len().into();
             render(a, &k, &g)
@@ -206,21 +217,31 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
     Ok(())
 }
 fn playlist_id(api: &Api, input: &str) -> Result<Value> {
-    if let Ok((k, id)) = reference(input, &["playlist"])
-        && k == "playlist"
-    {
-        match api.get(&format!("/playlists/{id}")) {
+    let structured = ["spotify:", "http://", "https://"]
+        .iter()
+        .any(|prefix| input.starts_with(prefix));
+    let name = input.trim();
+    let bare = (14..=128).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric());
+    let stub = |id: &str| json!({"id":id,"name":id,"uri":format!("spotify:playlist:{id}")});
+    if structured || bare {
+        let (_, id) = reference(input, &["playlist"])?;
+        match api.get(&format!("/playlists/{}", enc(&id))) {
             Ok(v) => return Ok(map(&v, "playlist")),
-            Err(e) if input.contains(':') || e.0 != "NOT_FOUND" => return Err(e),
-            _ => (),
+            Err(_) if structured => return Ok(stub(&id)),
+            Err(_) => (),
         }
     }
     let (rows, _) = page(api, &Args::default(), "/me/playlists", "playlist", true)?;
+    if bare {
+        return Ok(rows
+            .into_iter()
+            .find(|row| row["id"] == name)
+            .unwrap_or_else(|| stub(name)));
+    }
     let matches = rows
         .into_iter()
         .filter(|v| fold(text(v, "name")) == fold(input.trim()))
         .collect::<Vec<_>>();
-    let name = input.trim();
     match matches.len() {
         0 => Err(invalid(format!(
             "No playlist matches \"{name}\"\nSuggestion: Run: agentio spotify playlist list"
@@ -239,19 +260,30 @@ fn playlist_id(api: &Api, input: &str) -> Result<Value> {
     }
 }
 fn library_change(api: &Api, op: &str, uris: &[String]) -> Result<()> {
+    let mut flags = Vec::new();
     for chunk in uris.chunks(40) {
         let params = [("uris", chunk.join(","))];
         if op == "contains" {
             let v = api.get(&query("/me/library/contains", &params))?;
-            for (i, u) in chunk.iter().enumerate() {
-                println!("{}  {u}", if v[i] == true { "yes" } else { "no" })
-            }
+            flags.extend(v.as_array().into_iter().flatten().map(|f| f == true));
         } else {
             api.call(
                 if op == "save" { "PUT" } else { "DELETE" },
                 &query("/me/library", &params),
                 Value::Null,
             )?;
+        }
+    }
+    if op == "contains" {
+        for (i, uri) in uris.iter().enumerate() {
+            println!(
+                "{}  {uri}",
+                if flags.get(i) == Some(&true) {
+                    "yes"
+                } else {
+                    "no"
+                }
+            )
         }
     }
     Ok(())
@@ -273,10 +305,11 @@ fn library_page(api: &Api, a: &Args, k: &str, all: bool) -> Result<Value> {
         format!("/me/{k}")
     };
     let (rows, total) = page(api, a, &path, k.trim_end_matches('s'), all)?;
-    let mut v = json!({"total":total,"items":rows});
-    if !title.is_empty() {
-        v["title"] = title.into()
-    }
+    let v = if title.is_empty() {
+        json!({"total":total,"items":rows})
+    } else {
+        json!({"title":title,"total":total,"items":rows})
+    };
     Ok(v)
 }
 pub(super) fn library(ctx: &Context, api: &Api) -> Result<()> {
@@ -284,6 +317,7 @@ pub(super) fn library(ctx: &Context, api: &Api) -> Result<()> {
     let op = a.path[2].as_str();
     match op {
         "list" => {
+            paging(a)?;
             let kind = a.get("type").unwrap_or("tracks");
             let view = if kind == "tracks" {
                 "saved"
@@ -357,6 +391,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
     let op = a.path[2].as_str();
     if matches!(op, "list" | "find") {
         let me = if op == "list" {
+            paging(a)?;
             api.get("/me")?
         } else {
             eprintln!("Fetching playlists…");
@@ -382,11 +417,11 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         );
         return Ok(());
     }
-    if !matches!(op, "items" | "get" | "export") && !(op == "cover" && !a.has("set")) {
+    if !matches!(op, "items" | "get" | "export" | "cover") {
         writable(ctx)?
     }
     if op == "create" {
-        let v=api.call("POST","/me/playlists",json!({"name":a.arg(0)?,"description":a.get("description").unwrap_or(""),"public":a.has("public")&&!a.has("collaborative"),"collaborative":a.has("collaborative")}))?;
+        let v=api.required("POST","/me/playlists",json!({"name":a.arg(0)?,"description":a.get("description").unwrap_or(""),"public":a.has("public")&&!a.has("collaborative"),"collaborative":a.has("collaborative")}))?;
         println!("Created {}  {}", text(&v, "name"), text(&v, "uri"));
         return Ok(());
     }
@@ -445,17 +480,11 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                 }
             }
             for (on, off) in [("public", "private"), ("collaborative", "no-collaborative")] {
-                if a.has(on) && a.has(off) {
-                    return Err(invalid("Conflicting playlist options"));
-                }
                 if a.has(on) || a.has(off) {
-                    body[on] = a.has(on).into()
+                    body[on] = (!a.has(off)).into()
                 }
             }
-            if body == json!({}) {
-                return Err(invalid("Nothing to update"));
-            }
-            api.call("PUT", &path, body)?;
+            api.required("PUT", &path, body)?;
             println!("Updated {uri}")
         }
         "delete" => {
@@ -467,6 +496,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         "cover" => {
             let route = format!("{path}/images");
             if let Some(file) = a.get("set") {
+                writable(ctx)?;
                 let data = std::fs::read(file)?;
                 if data.len() > 256 * 1024 {
                     return Err(invalid("Cover JPEG must be at most 256 KB"));
@@ -521,7 +551,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             if let Some(s) = a.get("snapshot") {
                 body["snapshot_id"] = s.into()
             }
-            let v = api.call("PUT", &entries, body)?;
+            let v = api.required("PUT", &entries, body)?;
             println!("Reordered. snapshot_id={}", text(&v, "snapshot_id"))
         }
         "add" | "replace" | "remove" | "dedupe" => {
@@ -584,7 +614,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                         b,
                     )
                 };
-                snapshot = text(&api.call(method, &entries, body)?, "snapshot_id").to_owned();
+                snapshot = text(&api.required(method, &entries, body)?, "snapshot_id").to_owned();
             }
             println!(
                 "{} {} {}(s). snapshot_id={snapshot}",

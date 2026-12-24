@@ -1,0 +1,212 @@
+import {mock} from "bun:test";
+import {strict as assert} from "node:assert";
+import {existsSync,writeFileSync,mkdtempSync} from "node:fs";
+import {Command} from "commander";
+assert(existsSync("/.dockerenv"));
+
+let mode="", stdin="", readOnly=false;
+const credentials=()=>({accessToken:"fixture-bearer",userId:"owner",readOnly,authorizedAt:"2026-01-01T00:00:00.000Z",scopes:[]});
+mock.module("../../src/utils/client-factory",()=>({createClientGetter:({createClient})=>async()=>({client:createClient(credentials()),profile:"demo"})}));
+mock.module("../../src/utils/stdin",()=>({readStdin:async()=>stdin.trim()||null,confirm:async()=>false}));
+mock.module("../../src/utils/profile-commands",()=>({createProfileCommands:cmd=>cmd.command("profile")}));
+mock.module("../../src/plugins/profile-host",()=>({addProfileWithSetup:()=>{throw Error("unexpected profile setup")}}));
+mock.module("../../src/utils/command-tree",()=>({addExamples:cmd=>cmd,getExamples:()=>undefined}));
+const errors=await import("../../src/utils/errors");
+mock.module("../../src/utils/errors",()=>({...errors,handleError:e=>{throw e}}));
+const {registerSpotifyCommands}=await import("../../src/plugins/spotify/commands");
+
+const calls:any[]=[];
+const devices=[
+  {id:"speaker",name:"Café",type:"Speaker",is_active:true,volume_percent:36},
+  {id:"other",name:"Office",type:"Computer",is_restricted:true},
+  {id:"phone1",name:"Phone",type:"Smartphone"},
+  {id:"phone2",name:"Phone",type:"Smartphone"},
+  {id:null,name:"Unknown",type:"TV"}
+];
+const item=(type:string,id:string)=>({type,id,name:"Test "+id,uri:"spotify:"+type+":"+id});
+const track={...item("track","song"),artists:[item("artist","artist")],album:item("album","album"),duration_ms:230001,explicit:true,track_number:4,disc_number:1,is_local:false};
+const episode={...item("episode","pod"),show:item("show","show"),description:"Test",duration_ms:720000,release_date:"2026-01-01",resume_point:{fully_played:false,resume_position_ms:12345}};
+const context={type:"album",uri:"spotify:album:album"};
+const playlist={...item("playlist","mix"),name:"Été",owner:{id:"owner",display_name:"User"},items:{total:4},snapshot_id:"s1",description:"Road trip",public:true,collaborative:false,images:[]};
+const catalog:any={track,episode,playlist,album:{...track.album,release_date:"2025",artists:track.artists,images:[],total_tracks:9,album_type:"album"},
+  artist:{...track.artists[0],genres:["pop"],images:[]},show:{...episode.show,description:"Show",publisher:"Pub",total_episodes:2,images:[]},
+  audiobook:{...item("audiobook","book"),authors:[{name:"A"}],narrators:[{name:"N"}],description:"Book",total_chapters:2},
+  chapter:{...item("chapter","chapter"),chapter_number:2,duration_ms:320000,description:"Chapter"}};
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const u=new URL(req.url);
+  const path=u.pathname.slice(3);
+  const raw=await req.text();
+  calls.push({path,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(path.endsWith("/images")?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
+  const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
+  if(path==="/me/player/devices"){
+    if(mode==="device-failure" || (mode==="failed-recheck" && calls.length>1))return fail(401,"expired");
+    return Response.json({devices:mode==="none"?[]:devices});
+  }
+  if(mode==="premium")return fail(403,"PREMIUM_REQUIRED");
+  if(mode==="quota")return fail(429,"QUOTA_EXCEEDED");
+  if(mode==="throttle" || (mode==="retry" && calls.length<4))return fail(429,"throttle");
+  if(mode==="forbidden")return fail(403,"denied");
+  if(mode==="inactive"||mode==="none"||mode==="failed-recheck")return fail(404,"NO_ACTIVE_DEVICE");
+  if(mode==="empty")return new Response(null,{status:204});
+  if(path==="/me")return Response.json({id:"owner",display_name:"User",uri:"spotify:user:owner",external_urls:{spotify:"https://open.spotify.com/user/owner"}});
+  if(path==="/search"){
+    const types=u.searchParams.get("type")!.split(",");
+    if(types.includes("invalid"))return fail(400,"bad type");
+    const count=mode==="pages"?Number(u.searchParams.get("limit")):1;
+    return Response.json(Object.fromEntries(types.map(k=>[k+"s",{items:catalog[k]?Array(count).fill(catalog[k]):[]}])));
+  }
+  if(path==="/me/library/contains"){
+    if(mode==="fail-later" && calls.length===2)return fail(500,"late failure");
+    return Response.json(u.searchParams.get("uris")!.split(",").map((_,i)=>i%2===0));
+  }
+  if(path==="/me/library")return new Response(null,{status:204});
+  if(path==="/me/following"){
+    const next=u.searchParams.has("after");
+    return Response.json({artists:{items:[next?item("artist","extra"):catalog.artist],cursors:next?{}:{after:"cursor"}}});
+  }
+  if(path==="/me/playlists"){
+    if(req.method==="POST")return Response.json({...playlist,...JSON.parse(raw)});
+    return Response.json({items:[playlist,{...playlist,id:"other",name:"Shared",uri:"spotify:playlist:other",collaborative:true,owner:{id:"other"}}],total:2});
+  }
+  if(path.startsWith("/playlists/")){
+    if(path.endsWith("/items")){
+      if(mode==="no-items")return fail(403,"not owner");
+      if(req.method!=="GET")return Response.json({snapshot_id:"snapshot"+calls.length});
+      return Response.json({items:[track,episode,null,track].map(track=>({track,added_at:"2026",added_by:{id:"owner"}})),total:4});
+    }
+    if(path.endsWith("/images"))return Response.json([{width:64,height:64,url:"https://example.org/cover"}]);
+    if(path.endsWith("/missing"))return fail(404,"missing");
+    if(req.method==="PUT" && mode==="updated")return new Response(null,{status:204});
+    return Response.json(playlist);
+  }
+  const parts=path.split("/");
+  if(parts.length===3 && parts[1]!=="me" && catalog[parts[1].slice(0,-1)])return Response.json(catalog[parts[1].slice(0,-1)]);
+  const typeName=parts.at(-1)!.slice(0,-1);
+  if(catalog[typeName]){
+    const data=catalog[typeName];
+    const row=parts.length===3 && parts[1]==="me"?{added_at:"2026",[typeName]:data}:data;
+    return Response.json({items:[row],total:4});
+  }
+  if(path==="/me/player" && req.method==="GET"){
+    if(mode==="ad")return Response.json({currently_playing_type:"ad",item:null});
+    return Response.json({is_playing:true,device:devices[0],shuffle_state:true,repeat_state:"track",progress_ms:3000,context,item:mode==="episode"?episode:track,currently_playing_type:mode||"track"});
+  }
+  if(path==="/me/player/queue" && req.method==="GET")return Response.json({currently_playing:episode,queue:[track,null,episode]});
+  if(path==="/me/player/recently-played")return Response.json({items:[{track,context,played_at:"2026-01-01T00:00:00Z"}]});
+  return new Response(null,{status:204});
+}});
+const originalFetch=globalThis.fetch;
+globalThis.fetch=((input,init)=>{
+  const u=new URL(String(input));
+  assert.equal(u.origin,"https://api.spotify.com");
+  return originalFetch(server.url.origin+u.pathname+u.search,init);
+}) as typeof fetch;
+let count=0, failures=0;
+async function check(argv:string[],scenario="",input="",ro=false){
+  mode=scenario; stdin=input; readOnly=ro;
+  const args=["spotify",...argv];
+  const program=new Command();
+  registerSpotifyCommands(program);
+  const log=console.log,error=console.error,write=process.stdout.write;
+  let expected="",diagnostics="";
+  console.log=(s="")=>{expected+=s+"\n"};
+  console.error=(s="")=>{diagnostics+=s+"\n"};
+  process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
+  try{await program.parseAsync(args,{from:"user"})}
+  catch(e){if(!e.code)throw e;diagnostics+=e.code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
+  finally{console.log=log;console.error=error;process.stdout.write=write}
+  const reference=calls.splice(0);
+  const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","spotify::comparison::fixture","--ignored","--nocapture"],{
+    env:{...process.env,SPOTIFY_CASE:JSON.stringify(args),SPOTIFY_FIXTURE:server.url.origin+"/v1",...(ro?{SPOTIFY_READ_ONLY:"1"}:{})},
+    stdout:"pipe",stderr:"pipe",stdin:input?Buffer.from(input):"ignore"
+  });
+  const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  const actual=out.split("BEGIN OUTPUT\n")[1]?.split("END OUTPUT")[0];
+  try{
+    assert.equal(code,0,err);
+    assert.deepEqual(calls.splice(0),reference);
+    assert.equal(err,diagnostics);
+    assert.equal(actual,expected);
+  }catch(e){
+    failures++;
+    console.error("FAILED",args.join(" ").slice(0,84),scenario,e.message.slice(0,375));
+  }
+  count++;
+}
+try{
+  for(const flags of [[],["--json"],["--uris-only"]]){
+    for(const mode of ["","episode","ad","empty"])await check(["player","status",...flags],mode);
+    for(const mode of ["","none"])await check(["player","devices",...flags],mode);
+    await check(["player","queue",...flags]);
+    await check(["history","--limit","55","--after","2025-01-01","--before","2026-01-01T00:00:00Z",...flags]);
+  }
+  const actions=[
+    ["play"],["pause"],["next"],["previous"],["volume","0"],["volume","100"],["volume","25.5"],
+    ["seek","1:3"],["seek","75000"],["shuffle","on"],["shuffle","off"],["repeat","track"],["repeat","context"],["repeat","off"],
+    ["play","spotify:track:song","https://open.spotify.com/intl-fr/episode/pod?si=demo","--position","0:42"],
+    ["play","--context","spotify:playlist:list","--offset","3","--device","cafe"],
+    ["play","--context","spotify:album:demo","--offset","spotify:track:song"],
+    ["queue","add","spotify:episode:demo","spotify:track:demo","--device","phone1"],
+    ["transfer","Office"],["transfer","other","--play"]
+  ];
+  for(const action of actions){
+    await check(["player",...action]);
+    await check(["player",...action],"","",true);
+  }
+  for(const name of ["Phone","Unknown","absent"," café ","speaker",""]){
+    for(const op of ["pause","play"])await check(["player",op,"--device",name]);
+    await check(["player","transfer",name]);
+  }
+  for(const scenario of ["premium","inactive","none","failed-recheck","forbidden","device-failure","throttle","quota","retry"])await check(["player","pause"],scenario);
+  for(const action of [["play","--position","bad"],["play","--offset","0"],["play","bad","--device","absent"],["play","--context","spotify:track:id"],
+    ["queue","add","bad"],["queue","add","spotify:album:abc"],["seek","bad"],["volume","101"],["shuffle","yes"],["repeat","all"]])await check(["player",...action]);
+  for(const input of ["","spotify:track:abc\n\nspotify:episode:xyz\n"]){
+    await check(["player","queue","add","-"],"",input);
+    await check(["player","play","-"],"",input);
+  }
+  const list="spotify:playlist:mix",song="spotify:track:song";
+  for(const flags of [[],["--json"],["--uris-only"]]){
+    await check(["account",...flags]);
+    for(const k of Object.keys(catalog))await check(["get",catalog[k].uri,...flags]);
+    for(const k of ["tracks","albums","shows","episodes","artists","playlists","audiobooks"])await check(["library","list","--type",k,...flags]);
+    for(const args of [
+      ["search","Song name","--type","track,album,playlist,artist,episode,show,audiobook","--market","BE"],
+      ["album","tracks",catalog.album.uri],["artist","albums",catalog.artist.uri,"--include","album,single"],
+      ["show","episodes",catalog.show.uri],["audiobook","chapters",catalog.audiobook.uri],
+      ["top","tracks","--range","short"],["top","artists","--range","LONG_TERM","--offset","1"],
+      ["playlist","list"],["playlist","list","--owned"],["playlist","find","trip"],["playlist","get","ete"],
+      ["playlist","items",list],["library","search","Test"],["library","search","song","--in-playlists"]
+    ])await check([...args,...flags]);
+  }
+  for(const args of [
+    ["search","Demo","--type","invalid"],["search","Music","--type","track, ,album","--json"],
+    ["search","test","--type","track,track","--json"],["search","test","--limit","1x","--offset","0.1"],
+    ["playlist","get","absent"],["playlist","get","spotify:track:id"],["playlist","get","spotify:playlist:missing"],
+    ["playlist","export",list],["playlist","export",list,"--format","csv"],["playlist","export",list,"--format","m3u"],
+    ["playlist","cover",list],["playlist","list","--collaborative"],["playlist","list","--limit","0"],
+    ["library","list","--all","--limit","0"],["library","list","--offset","2x"]
+  ])await check(args);
+  await check(["search","Song","--limit","24","--json"],"pages");
+  await check(["playlist","items",list],"no-items");
+  await check(["playlist","update",list,"--name","New"],"updated");
+  const dir=mkdtempSync("/tmp/sp-test-"),cover=dir+"/cover.jpg";
+  writeFileSync(cover,Buffer.from([1,2,3]));
+  for(const args of [
+    ["create","Mix"],["create","Mix","--public","--collaborative","--description","test"],
+    ["update",list],["update",list,"--name","Test","--public","--private"],
+    ["update",list,"--no-collaborative"],["update",list,"--collaborative","--public"],
+    ["add",list,song,"--skip-duplicates"],["add",list,song,"--position","2"],
+    ["remove",list,song,"--snapshot","s1"],["reorder",list,"--from","3","--to","1","--snapshot","s1"],
+    ["replace",list,song,"--yes"],["dedupe",list,"--dry-run"],["dedupe",list],["delete",list,"--yes"],
+    ["cover",list,"--set",cover]
+  ]){
+    await check(["playlist",...args]);
+    await check(["playlist",...args],"","",true);
+  }
+  const batch=Array.from({length:105},(_,i)=>"spotify:track:t"+i);
+  for(const op of ["save","remove","contains"])await check(["library",op,...batch]);
+  await check(["library","contains",...batch],"fail-later");
+  for(const op of ["add","remove","replace"])await check(["playlist",op,list,...batch,...(op==="replace"?["--yes"]:[])]);
+  assert.equal(failures,0);
+  console.log("Matched "+count+" Spotify command cases against Bun");
+}finally{server.stop(true)}

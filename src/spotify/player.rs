@@ -38,7 +38,7 @@ pub(super) fn history(api: &Api, a: &Args) -> Result<()> {
             .to_string(),
     )];
     for k in ["after", "before"] {
-        if let Some(s) = a.get(k) {
+        if let Some(s) = a.get(k).filter(|s| !s.is_empty()) {
             params.push((k, time(s)?.to_string()))
         }
     }
@@ -70,7 +70,7 @@ fn playable(v: &Value) -> Value {
     )
 }
 fn resolve<'a>(rows: &'a [Value], given: Option<&str>) -> Result<Option<&'a Value>> {
-    let Some(name) = given else {
+    let Some(name) = given.filter(|s| !s.is_empty()) else {
         return Ok(rows.iter().find(|r| r["is_active"] == true));
     };
     let name = name.trim();
@@ -127,20 +127,28 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
     let op = ctx.op();
     if op == "player status" {
-        let v = api.get("/me/player")?;
+        let v = api.call("GET", "/me/player", Value::Null)?;
         let mut out = if v.is_null() {
             json!({"playing":false})
         } else {
-            json!({"isPlaying":v["is_playing"]==true,"progressMs":v["progress_ms"],"shuffleState":v["shuffle_state"]==true,"repeatState":v["repeat_state"].as_str().unwrap_or("off"),"item":playable(&v["item"])})
+            json!({"isPlaying":v["is_playing"]==true,"progressMs":v["progress_ms"],"shuffleState":v["shuffle_state"]==true,"repeatState":v["repeat_state"].as_str().unwrap_or("off")})
         };
-        if let Some(t) = v.get("currently_playing_type") {
-            out["currentlyPlayingType"] = t.clone()
-        }
         if v["device"].is_object() {
             out["device"] = device(&v["device"])
         }
         if v["context"].is_object() {
-            out["context"] = json!({"type":v["context"]["type"],"uri":v["context"]["uri"]})
+            out["context"] = json!({});
+            for key in ["type", "uri"] {
+                if let Some(value) = v["context"].get(key) {
+                    out["context"][key] = value.clone()
+                }
+            }
+        }
+        if !v.is_null() {
+            out["item"] = playable(&v["item"])
+        }
+        if let Some(t) = v.get("currently_playing_type") {
+            out["currentlyPlayingType"] = t.clone()
         }
         render(a, "status", &out);
         return Ok(());
@@ -171,6 +179,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         return Ok(());
     }
     writable(ctx)?;
+    let mut queue = vec![];
     let mut params = vec![];
     let mut data = Value::Null;
     let mut method = "PUT";
@@ -181,7 +190,8 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
     };
     let action = a.path[2].as_str();
     match action {
-        "transfer" | "queue" => (),
+        "transfer" => (),
+        "queue" => queue = uris(&a.pos, &["track", "episode"])?,
         "pause" => (),
         "next" | "previous" => method = "POST",
         "volume" => {
@@ -214,28 +224,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
             params.insert(0, ("state", s.into()));
             msg = format!("Repeat {s}")
         }
-        "play" => {
-            if !a.pos.is_empty() {
-                data["uris"] = json!(uris(&a.pos, &["track", "episode"])?)
-            }
-            if let Some(s) = a.get("context") {
-                let (k, id) = reference(s, &["album", "playlist", "artist", "show"])?;
-                data["context_uri"] = format!("spotify:{k}:{id}").into()
-            }
-            if let Some(s) = a.get("offset") {
-                data["offset"] = if s.bytes().all(|b| b.is_ascii_digit()) {
-                    json!({"position":page_number(s,"--offset",false)?-1})
-                } else {
-                    let (k, id) = reference(s, &[])?;
-                    json!({"uri":format!("spotify:{k}:{id}")})
-                }
-            }
-            if let Some(s) = a.get("position") {
-                data["position_ms"] = millis(s)
-                    .map_err(|_| invalid(format!("Invalid --position: {s}")))?
-                    .into()
-            }
-        }
+        "play" => (),
         _ => return Err(invalid("Invalid Spotify player command")),
     }
     let devices = api.get("/me/player/devices")?;
@@ -249,8 +238,10 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
             a.get("device")
         },
     )?;
-    let id = target.and_then(|d| d["id"].as_str());
-    if action == "play" && a.has("device") && id.is_none() {
+    let id = target
+        .and_then(|d| d["id"].as_str())
+        .filter(|s| !s.is_empty());
+    if action == "play" && a.get("device").is_some_and(|s| !s.is_empty()) && id.is_none() {
         return Err(Error(
             "NO_ACTIVE_DEVICE",
             "Resolved device has no ID".into(),
@@ -260,6 +251,28 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         params.push(("device_id", s.to_string()))
     }
     match action {
+        "play" => {
+            if !a.pos.is_empty() {
+                data["uris"] = json!(uris(&a.pos, &["track", "episode"])?)
+            }
+            if let Some(s) = a.get("context").filter(|s| !s.is_empty()) {
+                let (k, id) = reference(s, &["album", "playlist", "artist", "show"])?;
+                data["context_uri"] = format!("spotify:{k}:{id}").into()
+            }
+            if let Some(s) = a.get("offset").filter(|s| !s.is_empty()) {
+                data["offset"] = if s.bytes().all(|b| b.is_ascii_digit()) {
+                    json!({"position":page_number(s,"--offset",false)?-1})
+                } else {
+                    let (k, id) = reference(s, &[])?;
+                    json!({"uri":format!("spotify:{k}:{id}")})
+                }
+            }
+            if let Some(s) = a.get("position").filter(|s| !s.is_empty()) {
+                data["position_ms"] = millis(s)
+                    .map_err(|_| invalid(format!("Invalid --position: {s}")))?
+                    .into()
+            }
+        }
         "transfer" => {
             if id.is_none() {
                 return Err(invalid("Device has no ID"));
@@ -276,9 +289,8 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
             return Ok(());
         }
         "queue" => {
-            let list = uris(&a.pos, &["track", "episode"])?;
-            let count = list.len();
-            for uri in list {
+            let count = queue.len();
+            for uri in queue {
                 params.insert(0, ("uri", uri));
                 control("POST", &query("/me/player/queue", &params), Value::Null)?;
                 params.remove(0);

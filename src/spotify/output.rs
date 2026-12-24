@@ -352,7 +352,9 @@ pub(super) fn render(a: &Args, kind: &str, v: &Value) {
         if a.path.get(1).is_some_and(|s| s == "search") || text(v, "title") == "Followed artists" {
             0
         } else {
-            a.get("offset").and_then(|s| s.parse().ok()).unwrap_or(0)
+            a.get("offset")
+                .and_then(|s| page_number(s, "--offset", true).ok())
+                .unwrap_or(0)
         };
     for line in lines(kind, v, offset, a.has("uris-only")) {
         println!("{line}")

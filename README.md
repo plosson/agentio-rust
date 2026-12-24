@@ -119,7 +119,9 @@ Google Drive setup defaults to read-only OAuth access. Use `--full` for write ac
 
 Drive batches move files and create shortcuts using multipart requests. The client matches responses by content ID, retries individual transient failures and checks shortcut parents locally. A dry run performs metadata lookups only.
 
-Spotify library search matches names without regard to accents or case. It checks album names, playlist descriptions and, with `--in-playlists`, items in owned and collaborative playlists. Docker fixtures compare account, catalog, library, history, device and queue output against Bun in both text and URI-only modes. Tests use synthetic metadata, isolated vaults and a loopback API.
+Spotify sign-in uses PKCE. With `--no-browser`, paste the redirect address or code without opening a listening port. Refresh preserves the original 182-day authorization period and keeps the previous refresh token when Spotify omits a replacement.
+
+Spotify library search matches names without regard to accents or case. It checks album names, playlist descriptions and, with `--in-playlists`, items in owned and collaborative playlists. Docker fixtures compare API calls, text, JSON, URI lists and errors against Bun across account, catalog, playlist, library, history and playback commands. They also cover batch failures, rate limits and authorization expiry. Tests use synthetic metadata, isolated vaults and a loopback API.
 
 ### Service setup
 

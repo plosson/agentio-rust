@@ -1,3 +1,6 @@
+mod auth;
+pub(crate) use auth::expiry;
+pub use auth::{refresh, renew, setup, validate};
 mod collections;
 mod errors;
 mod output;
@@ -25,8 +28,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 const BASE: &str = "https://api.spotify.com/v1";
-const READ: &str = "user-read-private user-library-read user-follow-read playlist-read-private playlist-read-collaborative user-top-read user-read-recently-played user-read-playback-state user-read-currently-playing user-read-playback-position";
-const WRITE: &str = "user-library-modify user-follow-modify playlist-modify-public playlist-modify-private ugc-image-upload user-modify-playback-state";
 fn http() -> ureq::Agent {
     ureq::Agent::config_builder()
         .max_redirects(0)
@@ -34,144 +35,6 @@ fn http() -> ureq::Agent {
         .http_status_as_error(false)
         .build()
         .into()
-}
-fn tokens(mut c: Value, fields: &[(&str, &str)]) -> Result<Value> {
-    let mut res = http()
-        .post("https://accounts.spotify.com/api/token")
-        .send_form(fields.iter().copied())
-        .map_err(|_| Error("NETWORK_ERROR", "Cannot connect to Spotify".into()))?;
-    if !res.status().is_success() {
-        return Err(Error(
-            "AUTH_EXPIRED",
-            "Spotify sign-in expired. Sign in again.".into(),
-        ));
-    }
-    let v: Value = res
-        .body_mut()
-        .read_json()
-        .map_err(|_| config("Invalid Spotify token response"))?;
-    if text(&v, "access_token").is_empty() {
-        return Err(config("Missing Spotify access token"));
-    }
-    c["accessToken"] = v["access_token"].clone();
-    if v["refresh_token"].is_string() {
-        c["refreshToken"] = v["refresh_token"].clone()
-    }
-    if text(&c, "refreshToken").is_empty() {
-        return Err(config("Missing Spotify refresh token"));
-    }
-    c["expiryDate"] =
-        (Utc::now().timestamp_millis() + v["expires_in"].as_i64().unwrap_or(3600) * 1000).into();
-    if let Some(s) = v["scope"].as_str() {
-        c["scopes"] = json!(s.split_whitespace().collect::<Vec<_>>())
-    }
-    Ok(c)
-}
-pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
-    if text(c, "clientId").is_empty()
-        || text(c, "refreshToken").is_empty()
-        || !policy.due(c["expiryDate"].as_i64(), true)
-    {
-        return Ok(None);
-    }
-    tokens(
-        c.clone(),
-        &[
-            ("grant_type", "refresh_token"),
-            ("client_id", text(c, "clientId")),
-            ("refresh_token", text(c, "refreshToken")),
-        ],
-    )
-    .map(Some)
-}
-pub fn signin(client: &str, ro: bool, manual: bool) -> Result<Value> {
-    let scope = if ro {
-        READ.into()
-    } else {
-        format!("{READ} {WRITE}")
-    };
-    let verifier = crate::keys::random::<48>();
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let (code, redirect) = crate::oauth::authorize(
-        "Spotify",
-        manual,
-        3010,
-        "https://accounts.spotify.com/authorize",
-        vec![
-            ("client_id", client.into()),
-            ("response_type", "code".into()),
-            ("scope", scope),
-            ("code_challenge", challenge),
-            ("code_challenge_method", "S256".into()),
-        ],
-    )?;
-    let mut c = tokens(
-        json!({"clientId":client,"readOnly":ro,"scopes":[],"authorizedAt":Utc::now().to_rfc3339_opts(SecondsFormat::Millis,true)}),
-        &[
-            ("grant_type", "authorization_code"),
-            ("code", &code),
-            ("client_id", client),
-            ("code_verifier", &verifier),
-            ("redirect_uri", &redirect),
-        ],
-    )?;
-    let user = Api::new(&c).get("/me")?;
-    c["userId"] = user["id"].clone();
-    c["displayName"] = user["display_name"]
-        .as_str()
-        .unwrap_or(text(&user, "id"))
-        .into();
-    Ok(c)
-}
-pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
-    let client = text(c, "clientId");
-    if client.is_empty() {
-        return Err(Error("AUTH_FAILED","Spotify client ID is missing\nSuggestion: Re-add the profile: agentio spotify profile add".into()));
-    }
-    eprintln!("\nRe-authenticating spotify / {id}...");
-    let mut next = signin(client, c["readOnly"] == true, a.has("no-browser"))?;
-    if next["scopes"].as_array().is_some_and(Vec::is_empty) && c["scopes"].is_array() {
-        next["scopes"] = c["scopes"].clone();
-    }
-    eprintln!("  Done ({})", text(&next, "displayName"));
-    Ok(profiles::merge_renewal(c, next))
-}
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    let id = answer(a, "client-id", "Spotify client ID", false)?;
-    let c = signin(&id, a.has("read-only"), a.has("no-browser"))?;
-    let name = text(&c, "userId").to_owned();
-    let info = format!(
-        "Account: {} ({name})\nSign-in expires: {}\nTest with: agentio spotify account",
-        text(&c, "displayName"),
-        expiry(&c)?.to_rfc3339_opts(SecondsFormat::Millis, true)
-    );
-    profiles::add(store, a, "spotify", &name, c, Some(&info))?;
-    Ok(())
-}
-pub(crate) fn expiry(c: &Value) -> Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(text(c, "authorizedAt"))
-        .ok()
-        .and_then(|d| d.with_timezone(&Utc).checked_add_days(Days::new(182)))
-        .ok_or_else(|| config("Invalid Spotify sign-in date"))
-}
-pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let expires = expiry(c)?;
-    let days = expires.signed_duration_since(Utc::now());
-    if days.num_seconds() <= 0 {
-        return Err(Error("AUTH_EXPIRED", "Spotify sign-in expired".into()));
-    }
-    let v = Api::new(c).get("/me")?;
-    let mut name = v["display_name"]
-        .as_str()
-        .unwrap_or(text(&v, "id"))
-        .to_owned();
-    if days.num_days() < 14 {
-        name.push_str(&format!(
-            " ⚠ sign-in expires {}",
-            expires.to_rfc3339_opts(SecondsFormat::Millis, true)
-        ))
-    }
-    Ok(name)
 }
 struct Api<'a> {
     base: &'a str,
@@ -185,11 +48,14 @@ impl Api<'_> {
         }
     }
     fn get(&self, path: &str) -> Result<Value> {
-        let data = self.call("GET", path, Value::Null)?;
-        if data.is_null() && path != "/me/player" {
+        self.required("GET", path, Value::Null)
+    }
+    fn required(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
+        let data = self.call(method, path, payload)?;
+        if data.is_null() {
             return Err(Error(
                 "API_ERROR",
-                format!("Spotify returned an empty response for GET {path}"),
+                format!("Spotify returned an empty response for {method} {path}"),
             ));
         }
         Ok(data)
@@ -201,6 +67,15 @@ impl Api<'_> {
         macro_rules! req {
             ($r:expr) => {
                 $r.header("Authorization", &auth)
+                    .header("Accept", "application/json")
+                    .header(
+                        "Content-Type",
+                        if method == "COVER" {
+                            "image/jpeg"
+                        } else {
+                            "application/json"
+                        },
+                    )
             };
         }
         let mut attempts = 0;
@@ -211,9 +86,7 @@ impl Api<'_> {
                 "POST" => req!(client.post(&url)).send_json(&data),
                 "PUT" if data.is_null() => req!(client.put(&url)).send_empty(),
                 "PUT" => req!(client.put(&url)).send_json(&data),
-                "COVER" => req!(client.put(&url))
-                    .header("Content-Type", "image/jpeg")
-                    .send(data.as_str().unwrap_or_default()),
+                "COVER" => req!(client.put(&url)).send(data.as_str().unwrap_or_default()),
                 "DELETE" if data.is_null() => req!(client.delete(&url)).call(),
                 "DELETE" => req!(client.delete(&url)).force_send_body().send_json(&data),
                 _ => return Err(invalid("Unknown Spotify method")),
@@ -379,57 +252,51 @@ fn map(v: &Value, k: &str) -> Value {
     }
     let mut out = metadata(v);
     let keys = match k {
-        "track" => "explicit track_number disc_number is_local",
+        "track" => "duration_ms artists album explicit track_number disc_number is_local",
         "artist" => "genres images",
-        "album" => "release_date total_tracks images album_type",
-        "playlist" => "description public collaborative snapshot_id images",
+        "album" => "artists release_date total_tracks images album_type",
+        "playlist" => {
+            "description public collaborative owner_id owner_name snapshot_id total_items images"
+        }
         "show" => "publisher description total_episodes images",
-        "episode" => "description release_date",
+        "episode" => "description duration_ms release_date show resume_point",
         "audiobook" => "authors narrators description total_chapters images",
-        "chapter" => "chapter_number description",
+        "chapter" => "chapter_number duration_ms description",
         _ => "",
     };
     for key in keys.split_whitespace() {
-        if let Some(val) = v
-            .get(key)
-            .filter(|v| !(k == "playlist" && key == "description" && v.is_null()))
-        {
+        let field = match key {
+            "duration_ms" => Some(json!(v[key].as_u64().unwrap_or(0))),
+            "artists" => Some(Value::Array(items(v, key).iter().map(metadata).collect())),
+            "album" | "show" => v.get(key).filter(|v| v.is_object()).map(metadata),
+            "owner_id" => v["owner"].get("id").cloned(),
+            "owner_name" => v["owner"].get("display_name").cloned(),
+            "total_items" => v["tracks"]
+                .get("total")
+                .filter(|v| !v.is_null())
+                .or_else(|| v["items"].get("total"))
+                .cloned(),
+            "resume_point" => v.get(key).filter(|v| v.is_object()).map(|point| {
+                let mut value = json!({});
+                if let Some(full) = point.get("fully_played") {
+                    value["fullyPlayed"] = full.clone()
+                }
+                if let Some(ms) = point.get("resume_position_ms") {
+                    value["resumePositionMs"] = ms.clone()
+                }
+                value
+            }),
+            "description" if k == "playlist" && v[key].is_null() => None,
+            _ => v.get(key).cloned(),
+        };
+        if let Some(val) = field {
             let mut parts = key.split('_');
             let mut camel = parts.next().unwrap().to_owned();
             for p in parts {
                 camel.push_str(&p[..1].to_uppercase());
                 camel.push_str(&p[1..])
             }
-            out[camel] = val.clone()
-        }
-    }
-    if matches!(k, "track" | "episode" | "chapter") {
-        out["durationMs"] = v["duration_ms"].as_u64().unwrap_or(0).into()
-    }
-    if matches!(k, "track" | "album") {
-        out["artists"] = Value::Array(items(v, "artists").iter().map(metadata).collect())
-    }
-    for key in ["album", "show"] {
-        if v[key].is_object() {
-            out[key] = metadata(&v[key])
-        }
-    }
-    if k == "episode" && v["resume_point"].is_object() {
-        out["resumePoint"] = json!({"fullyPlayed":v["resume_point"]["fully_played"],"resumePositionMs":v["resume_point"]["resume_position_ms"]})
-    }
-    if k == "playlist" {
-        for (key, ptr) in [
-            ("ownerId", "/owner/id"),
-            ("ownerName", "/owner/display_name"),
-            ("totalItems", "/items/total"),
-            ("totalItems", "/tracks/total"),
-        ] {
-            if let Some(x) = v
-                .pointer(ptr)
-                .filter(|x| key != "totalItems" || !x.is_null())
-            {
-                out[key] = x.clone()
-            }
+            out[camel] = val
         }
     }
     out
@@ -441,7 +308,17 @@ fn number(s: &str, zero: bool) -> Result<usize> {
         .ok_or_else(|| invalid(format!("Invalid number: {s}")))
 }
 fn page_number(value: &str, flag: &str, zero: bool) -> Result<usize> {
-    number(value.trim(), zero).map_err(|_| {
+    let raw = value.trim_start();
+    let sign = usize::from(raw.starts_with(['+', '-']));
+    let digits = raw[sign..].bytes().take_while(u8::is_ascii_digit).count();
+    let prefix = &raw[..sign + digits];
+    let prefix = if prefix.starts_with('-') && digits > 0 && prefix[1..].bytes().all(|b| b == b'0')
+    {
+        "0"
+    } else {
+        prefix
+    };
+    number(prefix, zero).map_err(|_| {
         invalid(format!(
             "{flag} must be a {} number",
             if zero { "non-negative" } else { "positive" }
@@ -482,10 +359,22 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
     let (kind, result) = match a.path[1].as_str() {
         "account" => {
             let v = api.get("/me")?;
-            let mut out = json!({"id":v["id"],"displayName":v["display_name"].as_str().filter(|s|!s.is_empty()).unwrap_or(text(&v,"id")),"uri":v["uri"],"scopes":c["scopes"],"readOnly":c["readOnly"],"authorizedAt":c["authorizedAt"],"signInExpiresAt":expiry(c)?.to_rfc3339_opts(SecondsFormat::Millis,true)});
+            let mut out = json!({
+                "id":v["id"],
+                "displayName":v["display_name"].as_str().filter(|s|!s.is_empty()).unwrap_or(text(&v,"id")),
+                "uri":v["uri"],
+            });
             if let Some(url) = v.pointer("/external_urls/spotify") {
                 out["url"] = url.clone()
             }
+            for key in ["scopes", "readOnly", "authorizedAt"] {
+                if let Some(value) = c.get(key) {
+                    out[key] = value.clone()
+                }
+            }
+            out["signInExpiresAt"] = expiry(c)?
+                .to_rfc3339_opts(SecondsFormat::Millis, true)
+                .into();
             ("account".to_owned(), out)
         }
         "get" => {
@@ -586,4 +475,52 @@ fn catalog_and_batches() {
         }
     }
     worker.join().unwrap()
+}
+
+#[cfg(test)]
+mod comparison {
+    use super::*;
+    #[test]
+    #[ignore = "Docker fixture subprocess with loopback Spotify API"]
+    fn fixture() {
+        let argv: Vec<String> =
+            serde_json::from_str(&std::env::var("SPOTIFY_CASE").unwrap()).unwrap();
+        let args = Args::parse(
+            &crate::catalog::load(),
+            &argv.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let base = std::env::var("SPOTIFY_FIXTURE").unwrap();
+        assert!(base.starts_with("http://127.0.0.1:"));
+        let c = json!({"accessToken":"fixture-bearer","userId":"owner","readOnly":std::env::var_os("SPOTIFY_READ_ONLY").is_some(),"authorizedAt":"2026-01-01T00:00:00.000Z","scopes":[]});
+        let ctx = Context {
+            remote: false,
+            args: &args,
+            service: "spotify",
+            profile: "demo",
+            read_only: false,
+            credentials: &c,
+        };
+        println!("BEGIN OUTPUT");
+        if let Err(Error(code, msg)) = execute(
+            &ctx,
+            &Api {
+                base: &base,
+                token: text(&c, "accessToken"),
+            },
+        ) {
+            eprintln!("{code}: {msg}");
+        }
+        println!("END OUTPUT");
+    }
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_spotify_commands() {
+        let status = std::process::Command::new("bun")
+            .arg("tests/spotify-commands.ts")
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 }

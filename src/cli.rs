@@ -148,6 +148,12 @@ impl Args {
                     "read-only" => {
                         args.flags.remove("no-read-only");
                     }
+                    "collaborative" => {
+                        args.flags.remove("no-collaborative");
+                    }
+                    "no-collaborative" => {
+                        args.flags.remove("collaborative");
+                    }
                     "can-manage-profiles" => {
                         args.flags.remove("no-can-manage-profiles");
                     }

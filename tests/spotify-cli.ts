@@ -49,3 +49,47 @@ for(const c of [...cases,...denied]) {
 }
 assert.equal(failed,0);
 console.log("Matched "+(cases.length+denied.length)+" Spotify validation and read-only failures with Bun");
+
+await saveProfile("spotify","expired",{
+  clientId:"test", accessToken:"synthetic", refreshToken:"synthetic-refresh",
+  expiryDate:1,authorizedAt:"2020-01-01T00:00:00.000Z",
+  userId:"test",displayName:"User",readOnly:false,scopes:[]
+});
+for(const flags of [[],["--json"]]){
+  const args=["spotify","account","--profile","expired",...flags];
+  const expected=run(bun,args);
+  assert.notEqual(expected[0],0);
+  assert.deepEqual(run(rust,args),expected);
+}
+const occupied=Bun.serve({hostname:"127.0.0.1",port:3010,fetch(){return new Response(null,{status:500})}});
+function manual(client:string[],flags:string[],redirect:string){
+  const child=Bun.spawnSync([...client,"spotify","profile","add","--no-browser",...flags],{
+    env:process.env,stdin:Buffer.from(redirect+"\n"),timeout:10000
+  });
+  const err=child.stderr.toString();
+  const address=err.match(/https:\/\/accounts\.spotify\.com\/authorize\?\S+/)?.[0];
+  const params=address?Object.fromEntries(new URL(address).searchParams):{};
+  if(address){
+    assert.equal(params.redirect_uri,"http://127.0.0.1:3010/callback");
+    assert.equal(params.code_challenge_method,"S256");
+    assert.match(params.code_challenge,/^[\w-]{43}$/);
+    assert(params.state.length>=20);
+    assert(!params.code_verifier);
+    delete params.state;
+    delete params.code_challenge;
+  }
+  assert.notEqual(child.exitCode,0);
+  return {status:child.exitCode,out:child.stdout.toString(),err:address?err.replace(address,"<url>"):err,params};
+}
+try{
+  for(const [args,redirect] of [
+    [["--client-id"," "],""],
+    [["--client-id","demo","--read-only"],"http://127.0.0.1:3010/callback?error=denied&error_description=cancelled"],
+    [["--client-id","demo"],"http://127.0.0.1:3010/callback?state=bad&code=x"],
+    [["--client-id","demo"],"https://["]
+  ] as const){
+    const expected=manual(bun,[...args],redirect);
+    assert.deepEqual(manual(rust,[...args],redirect),expected);
+  }
+  console.log("Matched Spotify sign-in expiry and manual authorization with port 3010 occupied");
+}finally{occupied.stop(true)}
