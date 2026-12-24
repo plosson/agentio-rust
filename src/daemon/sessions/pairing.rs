@@ -127,7 +127,7 @@ impl Pending {
         }
         Ok(store.data)
     }
-    fn discard(self, home: &Path) {
+    pub(super) fn discard(self, home: &Path) {
         let dir = home
             .join("sessions")
             .join(SERVICE)

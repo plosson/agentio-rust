@@ -155,7 +155,10 @@ impl State {
             return (423, json!({"error":"Vault locked","code":"VAULT_LOCKED"}));
         };
         let local = json!({"id":"local","name":"local owner","allowedProfiles":"*","canManageProfiles":true,"requestsPerMinute":120});
-        let owner = (path.starts_with("/v1/sessions/") || path == "/v1/profiles")
+        let owner = (path.starts_with("/v1/sessions/")
+            || path == "/v1/profiles"
+            || (matches!(method, "PATCH" | "DELETE")
+                && path.starts_with("/v1/profiles/whatsapp/")))
             && self.sessions.local(req);
         let Some(key) = (if owner {
             Some(&local)
@@ -231,7 +234,15 @@ impl State {
                 "PATCH" => "rename",
                 _ => "delete",
             };
-            let result = write_profile(home, req, svc, id, self.admin.password(), &self.extensions);
+            let result = write_profile(
+                home,
+                req,
+                svc,
+                id,
+                self.admin.password(),
+                &self.extensions,
+                &mut self.sessions,
+            );
             if let (Ok(service), Ok(name)) = (decode_name(svc), decode_name(id)) {
                 Audit::new(self.json, key, action, &service, &name).finish(&result);
             }
@@ -683,6 +694,7 @@ fn write_profile(
     id: &str,
     pw: Option<&str>,
     extensions: &Value,
+    sessions: &mut sessions::Sessions,
 ) -> Result<(u16, Value)> {
     use std::io::Read;
     let method = req.method().as_str().to_owned();
@@ -701,6 +713,11 @@ fn write_profile(
     // Open under the write lock and authenticate again against the current
     // key. A cached grant cannot survive revocation or a concurrent rename.
     let mut store = crate::store::Store::open_with(home.to_owned(), &Args::default(), pw)?;
+    if svc == "whatsapp" && method == "PUT" {
+        return Err(invalid(format!(
+            "whatsapp profiles are added by pairing\nSuggestion: Run: agentio whatsapp profile add --profile {id}"
+        )));
+    }
     if !(method == "DELETE"
         && !crate::google::items(&store.data["config"]["profiles"], &svc).is_empty())
         && svc != "secrets"
@@ -711,14 +728,22 @@ fn write_profile(
     {
         return Err(invalid("Unknown service"));
     }
-    let key = authenticate(req, &store.data)
-        .filter(|k| manages(k))
-        .ok_or_else(|| {
-            Error(
-                "PERMISSION_DENIED",
-                "Managing profiles is not permitted".into(),
-            )
-        })?;
+    let owner = json!({"id":"local","allowedProfiles":"*","canManageProfiles":true});
+    let key = if svc == "whatsapp"
+        && matches!(method.as_str(), "PATCH" | "DELETE")
+        && sessions.local(req)
+    {
+        &owner
+    } else {
+        authenticate(req, &store.data)
+            .filter(|k| manages(k))
+            .ok_or_else(|| {
+                Error(
+                    "PERMISSION_DENIED",
+                    "Managing profiles is not permitted".into(),
+                )
+            })?
+    };
     let kid = key["id"].clone();
     let profiles = &store.data["config"]["profiles"][&svc];
     let index = profiles
@@ -732,6 +757,22 @@ fn write_profile(
             ),
         ));
     }
+    if svc == "whatsapp" {
+        let to = if method == "PATCH" {
+            Some(
+                body["name"]
+                    .as_str()
+                    .ok_or_else(|| invalid("name must be a string"))?,
+            )
+        } else {
+            None
+        };
+        sessions.edit_profile(&mut store, &id, to)?;
+        return Ok(match to {
+            Some(name) => (200, json!({"service":svc,"name":name})),
+            None => (204, Value::Null),
+        });
+    }
     let response = match method.as_str() {
         "DELETE" => {
             crate::profiles::mutate_name(&mut store.data, &svc, &id, None)?;
@@ -740,13 +781,13 @@ fn write_profile(
         "PATCH" => {
             let to = body["name"]
                 .as_str()
-                .ok_or_else(|| invalid("Missing name"))?;
+                .ok_or_else(|| invalid("name must be a string"))?;
             crate::profiles::mutate_name(&mut store.data, &svc, &id, Some(to))?;
             (200, json!({"service":svc,"name":to}))
         }
         "PUT" => {
             if body["credentials"].as_object().is_none_or(|m| m.is_empty()) {
-                return Err(invalid("Credentials must be a non-empty object"));
+                return Err(invalid("credentials must be a non-empty object"));
             }
             for k in ["readOnly", "replaceOnly"] {
                 if body.get(k).is_some_and(|v| !v.is_boolean()) {

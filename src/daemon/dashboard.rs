@@ -37,23 +37,32 @@ pub(super) fn services(data: &Value, extensions: &Value) -> Value {
     json!({"services":out})
 }
 pub(super) fn profile(
+    sessions: &mut sessions::Sessions,
     store: &mut Store,
     svc: &str,
     id: &str,
     body: Option<Value>,
 ) -> Result<(u16, Value)> {
     let Some(body) = body else {
-        crate::profiles::mutate_name(&mut store.data, svc, id, None)?;
-        store.save()?;
+        if svc == "whatsapp" {
+            sessions.edit_profile(store, id, None)?;
+        } else {
+            crate::profiles::mutate_name(&mut store.data, svc, id, None)?;
+            store.save()?;
+        }
         return Ok((204, Value::Null));
     };
     if let Some(to) = body.get("name") {
         let to = to
             .as_str()
             .ok_or_else(|| invalid("name must be a string"))?;
-        crate::profiles::mutate_name(&mut store.data, svc, id, Some(to))?;
-        store.save()?;
-        crate::usage::rename(&store.path, svc, id, to);
+        if svc == "whatsapp" {
+            sessions.edit_profile(store, id, Some(to))?;
+        } else {
+            crate::profiles::mutate_name(&mut store.data, svc, id, Some(to))?;
+            store.save()?;
+            crate::usage::rename(&store.path, svc, id, to);
+        }
         return Ok((200, json!({"service":svc,"name":to})));
     }
     let p = store.data["config"]["profiles"][svc]

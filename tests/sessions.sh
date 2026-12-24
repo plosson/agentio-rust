@@ -47,6 +47,7 @@ for await(const line of createInterface({input:process.stdin})) {
  }
  let result;
  switch(op){
+ case 'logout':await Bun.write('/tmp/logged-out',process.cwd());result=null;break;
  case 'status':result=phone==='+12345670'?{state:'expired'}:fresh||phone==='+12345671'?{state:'pairing',code:'ABCD1234'}:{state:'connected',account:'+12345678'};fresh=false;break;
  case 'read':assert.equal(params.receipts,!readOnly);result={chat:{id:'demo'},messages:[{id:'one',text:'hello',at:10,fromMe:false,sender:'sample',media:{type:'image',mimetype:'image/png'}}],receiptsSent:readOnly?0:1};break;
  case 'send':if(params.text==='queued')await Bun.write('/tmp/unauthorized','sent');assert.equal(readOnly,false);assert.equal(params.text,'fixture');result={id:'two',to:params.to,timestamp:22};break;
@@ -67,6 +68,8 @@ STUB
 chmod 700 "$HOME/agentio-session"
 r() { "$HOME/agentio" "$@"; }
 r vault init --no-migrate
+if r whatsapp profile remove --profile absent 2>"$HOME/missing";then exit 1;fi
+grep -Fq 'The agentio daemon is not running' "$HOME/missing"
 "$HOME/agentio" daemon start --host 127.0.0.1 --port 0 --json > "$HOME/listener" 2>"$HOME/audit" &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
@@ -118,6 +121,8 @@ bun -e 'for(const k of ["local","remote"]){const v=await Bun.file(process.env.HO
 r whatsapp profile add --profile second --phone +12345678 --json > "$HOME/second"
 export MANAGER="$(r key create manager --profiles whatsapp/demo --url "$url" --can-manage-profiles)"
 timeout 70 bun tests/pairing.ts
+export MANAGER="$(r key create editor --profiles whatsapp/background --url "$url" --can-manage-profiles)"
+timeout 30 bun tests/session-edit.ts
 export WRITER="$(r key create writer --profiles whatsapp/demo --url "$url")"
 timeout 35 bun tests/session-queue.ts
 grep -Fq 'action=session.send key=local (local owner) profile=whatsapp/demo outcome=ok' "$HOME/audit"

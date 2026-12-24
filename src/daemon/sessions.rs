@@ -320,6 +320,65 @@ impl Sessions {
     pub fn local(&self, req: &Request) -> bool {
         local_token(req, &self.token)
     }
+    /// The vault edit commits first. A rename keeps the same random storage
+    /// ID so reconciliation can reopen it without moving any database files.
+    pub(super) fn edit_profile(
+        &mut self,
+        store: &mut Store,
+        id: &str,
+        to: Option<&str>,
+    ) -> Result<()> {
+        let old = store.data["credentials"][SERVICE][id]["sessionId"]
+            .as_str()
+            .map(str::to_owned);
+        crate::profiles::mutate_name(&mut store.data, SERVICE, id, to)?;
+        store.save()?;
+        if to == Some(id) {
+            return Ok(());
+        }
+        self.outcomes.remove(id);
+        if let Some(pairing) = self.pending.remove(id) {
+            pairing.discard(&store.home);
+        }
+        let worker = self.active.remove(id);
+        if let Some(new_name) = to {
+            drop(worker);
+            crate::usage::rename(&store.path, SERVICE, id, new_name);
+            self.reconcile(&store.home, Some(&store.data));
+            return Ok(());
+        }
+        // Never log out or unlink a store still referenced by another
+        // profile, including old imports with duplicated credentials.
+        let Some(old) = old.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            return Ok(());
+        };
+        if store.data["credentials"][SERVICE]
+            .as_object()
+            .is_none_or(|entries| entries.values().any(|v| v["sessionId"] == old))
+        {
+            return Ok(());
+        }
+        if let Some(worker) = worker
+            && worker.storage == old
+        {
+            // Bounded best effort. Never submit queued user operations after deletion.
+            if worker.start("logout", &Value::Null, false).is_ok() {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                for _ in 0..=usize::from(worker.running.is_some()) {
+                    if worker
+                        .answers
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(store.home.join("sessions").join(SERVICE).join(old));
+        Ok(())
+    }
     pub fn shutdown(&mut self, home: &Path) {
         self.clear_pairings(home);
         // Closing the command channels delivers EOF to the worker, which

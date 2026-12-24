@@ -463,8 +463,10 @@ impl Admin {
                             &mut |name| sessions.health(name),
                         )?,
                     )),
-                    ("PATCH", []) => dashboard::profile(&mut store, &svc, &id, Some(read(req)?)),
-                    ("DELETE", []) => dashboard::profile(&mut store, &svc, &id, None),
+                    ("PATCH", []) => {
+                        dashboard::profile(sessions, &mut store, &svc, &id, Some(read(req)?))
+                    }
+                    ("DELETE", []) => dashboard::profile(sessions, &mut store, &svc, &id, None),
                     _ => Err(Error("NOT_FOUND", "Not found".into())),
                 };
             }

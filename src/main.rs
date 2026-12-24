@@ -260,6 +260,29 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         }
         return hub.run(&home, cat, &a);
     }
+    // A session profile owns a live worker. Only the daemon can safely
+    // rename it or log it out and remove its encrypted store.
+    let command = a.path.iter().map(String::as_str).collect::<Vec<_>>();
+    match command.as_slice() {
+        ["profile", "rename"] if a.arg(0)? == "whatsapp" => {
+            return whatsapp::edit_profile(&home, a.arg(1)?, Some(a.arg(2)?));
+        }
+        ["profile", "remove"] if a.arg(0)? == "whatsapp" => {
+            return whatsapp::edit_profile(&home, a.arg(1)?, None);
+        }
+        ["whatsapp", "profile", op @ ("rename" | "remove")] => {
+            let id = a
+                .get("profile")
+                .ok_or_else(|| invalid("Missing --profile"))?;
+            let to = if *op == "rename" {
+                Some(a.get("to").ok_or_else(|| invalid("Missing --to"))?)
+            } else {
+                None
+            };
+            return whatsapp::edit_profile(&home, id, to);
+        }
+        _ => (),
+    }
     if a.path == ["usage"]
         && let Some(path) = path
     {
@@ -309,10 +332,9 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         return rss::run(&a, &a.path[1]);
     }
     let mut store = store::Store::open(home, &a)?;
-    let path = a.path.iter().map(String::as_str).collect::<Vec<_>>();
     let mcp_ids = profiles::local_mcp(&store.data);
     profiles::check_service(cat, &store.data, &a, &mcp_ids)?;
-    match path.as_slice() {
+    match command.as_slice() {
         ["profile", "add"] if mcp_ids.contains(&a.arg(0)?) => {
             mcp::add_profile(&mut mcp::Backend::Local(&mut store), &a, a.arg(0)?)
         }

@@ -133,6 +133,11 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
     let op = s(r, "op");
     let p = &r["params"];
     let limit = |k: &str| p[k].as_u64().unwrap_or(20).clamp(1, 500) as usize;
+    if op == "logout" {
+        // Only the supervisor can send this private worker operation.
+        let _ = client.logout().await;
+        return Ok(Value::Null);
+    }
     if op == "status" {
         let mut v = state.lock().unwrap().clone();
         if v["state"] == "connected" && !client.is_socket_connected() {

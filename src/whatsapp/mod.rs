@@ -91,6 +91,7 @@ impl Client {
         let mut r = match method {
             "GET" => agent.get(url).header("Authorization", auth).call(),
             "POST" => agent.post(url).header("Authorization", auth).send_json(b),
+            "PATCH" => agent.patch(url).header("Authorization", auth).send_json(b),
             "DELETE" => agent.delete(url).header("Authorization", auth).call(),
             _ => return Err(invalid("Invalid daemon request")),
         }
@@ -103,6 +104,7 @@ impl Client {
                     400 => "INVALID_PARAMS",
                     401 => "AUTH_FAILED",
                     403 => "PERMISSION_DENIED",
+                    404 if v["code"] == "PROFILE_NOT_FOUND" => "PROFILE_NOT_FOUND",
                     404 => "NOT_FOUND",
                     423 => "VAULT_LOCKED",
                     429 => "RATE_LIMITED",
@@ -265,6 +267,18 @@ impl Client {
             format!("{message}\nSuggestion: {suggestion}"),
         ))
     }
+}
+pub fn edit_profile(home: &Path, id: &str, to: Option<&str>) -> Result<()> {
+    let client = Client::new(home)?;
+    let path = format!("/v1/profiles/whatsapp/{}", enc(id));
+    if let Some(to) = to {
+        client.request("PATCH", &path, json!({"name":to}))?;
+        println!("Renamed profile \"{id}\" to \"{to}\"");
+    } else {
+        client.request("DELETE", &path, Value::Null)?;
+        println!("Removed profile \"{id}\"");
+    }
+    Ok(())
 }
 pub fn run(home: &Path, a: &Args) -> Result<()> {
     if a.path.last().is_some_and(|s| s == "add") {
