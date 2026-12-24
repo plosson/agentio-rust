@@ -25,7 +25,14 @@ visit(program, []);
 const commands = collectCommands(program, 'agentio');
 const plugins = Object.fromEntries(program.commands.map(cmd => {
   const plugin = findServicePlugin(cmd.name());
-  return [cmd.name(), { title: plugin?.displayName, description: plugin?.description }];
+  return [cmd.name(), { title: plugin?.displayName, description: plugin?.description,
+    admin: plugin ? {
+      displayName: plugin.displayName,
+      color: plugin.brand?.color && /^#[0-9a-f]{6}$/i.test(plugin.brand.color) ? plugin.brand.color : undefined,
+      addable: Boolean(plugin.profile || ('session' in plugin && plugin.session)),
+      session: 'session' in plugin && Boolean(plugin.session),
+      reauth: Boolean(plugin.profile?.reauthenticate),
+    } : undefined }];
 }));
 await Bun.write(process.argv[2]!, JSON.stringify({
   docs: JSON.parse(renderDocs(program, { format: 'json' })), help, syntax, plugins, services: ALL_SERVICES,

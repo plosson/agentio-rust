@@ -1,4 +1,5 @@
 mod admin;
+mod dashboard;
 mod definitions;
 mod sessions;
 use crate::{cli::*, vault};
@@ -76,13 +77,16 @@ impl State {
         let path = raw.split('?').next().unwrap_or("");
         let method = req.method().as_str();
         if path.starts_with("/ui/api/") || path == "/v1/device" || path == "/v1/device/token" {
-            return match self.admin.handle(home, req, path, &mut self.data) {
+            return match self
+                .admin
+                .handle(home, req, path, &mut self.data, &mut self.sessions)
+            {
                 Ok(result) => result,
                 Err(Error(code, msg)) => (
                     match code {
                         "AUTH_FAILED" => 401,
                         "PERMISSION_DENIED" => 403,
-                        "NOT_FOUND" => 404,
+                        "NOT_FOUND" | "PROFILE_NOT_FOUND" => 404,
                         "RATE_LIMITED" => 429,
                         "VAULT_LOCKED" => 423,
                         "INVALID_PARAMS" => 400,

@@ -133,7 +133,7 @@ fn local(store: &mut Store, a: &Args, cat: &Value) -> Result<Value> {
     let home = store.home.clone();
     let data = store.data["config"]["profiles"].clone();
     let report = json!({"version":env!("CARGO_PKG_VERSION"),"configDir":home,"services":{}});
-    collect(report, &data, &home, a, cat, Some(store), None)
+    collect(report, &data, &home, a, cat, Some(store), None, None)
 }
 pub fn remote(
     hub: &crate::remote::Hub,
@@ -152,6 +152,7 @@ pub fn remote(
         cat,
         None,
         Some(hub),
+        None,
     )?;
     render(&report, a)
 }
@@ -163,6 +164,7 @@ fn collect(
     cat: &Value,
     mut store: Option<&mut Store>,
     hub: Option<&crate::remote::Hub>,
+    mut session: Option<&mut dyn FnMut(&str) -> Result<String>>,
 ) -> Result<Value> {
     let profiles = data
         .as_object()
@@ -195,6 +197,9 @@ fn collect(
             } else {
                 let check = (|| -> Result<String> {
                     if id == "whatsapp" {
+                        if let Some(check) = session.as_mut() {
+                            return check(name);
+                        }
                         return crate::whatsapp::health(home, name);
                     }
                     let plugin = crate::plugins::lookup(id);
@@ -363,4 +368,41 @@ pub fn reauth(home: std::path::PathBuf, all: bool, cat: &Value) -> Result<()> {
         }
     );
     Ok(())
+}
+
+pub fn dashboard(
+    store: &mut Store,
+    test: bool,
+    only: Option<(&str, &str)>,
+    session: &mut dyn FnMut(&str) -> Result<String>,
+) -> Result<Value> {
+    let mut a = Args::default();
+    if !test {
+        a.flags.insert("no-test".into(), vec![]);
+    }
+    let home = store.home.clone();
+    let data = if let Some((id, name)) = only {
+        let p = crate::google::items(&store.data["config"]["profiles"], id)
+            .iter()
+            .find(|p| vault::name(p) == Some(name))
+            .ok_or_else(|| Error("NOT_FOUND", "No such profile".into()))?;
+        json!({(id):[p]})
+    } else {
+        store.data["config"]["profiles"].clone()
+    };
+    let report = collect(
+        json!({"version":env!("CARGO_PKG_VERSION"),"services":{}}),
+        &data,
+        &home,
+        &a,
+        &crate::catalog::load(),
+        Some(store),
+        None,
+        Some(session),
+    )?;
+    Ok(if let Some((id, _)) = only {
+        report["services"][id][0].clone()
+    } else {
+        report
+    })
 }

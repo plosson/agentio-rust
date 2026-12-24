@@ -15,22 +15,43 @@ run('vault','init','--no-migrate');
 run('secrets','profile','add','--profile','example');
 const daemon=spawn(cli,['daemon','start','--host','127.0.0.1','--port','0','--json'],{env:{...env,AGENTIO_PASSPHRASE:''}});
 const lines=createInterface({input:daemon.stdout});
-const timeout=setTimeout(()=>{daemon.kill();process.exit(1)},45000);
+const timeout=setTimeout(()=>{daemon.kill();process.exit(1)},90000);
 try{
  const {url,locked}=JSON.parse((await once(lines,'line'))[0]);
  assert(locked);
  let cookie='';
- async function call(path:string,body?:object,status=200,headers:Record<string,string>={}){
-   const r=await fetch(url+path,{method:body?'POST':'GET',body:body?JSON.stringify(body):undefined,headers:{cookie,'content-type':'application/json',...headers}});
+ async function call(path:string,body?:object,status=200,headers:Record<string,string>={},method=body?'POST':'GET'){
+   const r=await fetch(url+path,{method,body:body?JSON.stringify(body):undefined,headers:{cookie,'content-type':'application/json',...headers}});
    assert.equal(r.status,status,path);
    if(r.headers.has('set-cookie'))cookie=r.headers.get('set-cookie')!.split(';')[0];
    return status===204?null:await r.json()
  }
- await call('/ui/api/keys',undefined,401);
+ for(const endpoint of ['keys','profiles','services','status','usage'])await call('/ui/api/'+endpoint,undefined,401);
  await call('/ui/api/unlock',{passphrase:'wrong'},401);
  await call('/ui/api/unlock',{passphrase:env.AGENTIO_PASSPHRASE});
  assert(cookie);
  assert(!(await call('/health')).locked);
+ const services=(await call('/ui/api/services')).services;
+ assert.equal(services.secrets.addable,true);
+ assert.equal(services.whatsapp.session,true);
+ const report=await call('/ui/api/status?test=false');
+ assert.equal(report.services.secrets[0].status,'skipped');
+ const profile='/ui/api/profiles/secrets/example';
+ assert.equal((await call(profile+'/status')).info,'0 secrets');
+ await call(profile,{name:'temp'},403,{'sec-fetch-site':'cross-site'},'PATCH');
+ await call(profile,{description:' Test ',readOnly:true},200,{},'PATCH');
+ const saved=(await call('/ui/api/profiles')).profiles[0];
+ assert.equal(saved.description,'Test');
+ assert(saved.readOnly);
+ await call(profile,{name:'another'},200,{},'PATCH');
+ await call(profile+'/status',undefined,404);
+ await call('/ui/api/profiles/secrets/another',{name:'example'},200,{},'PATCH');
+ const testKey=await call('/ui/api/keys',{url,name:'temp',allowedProfiles:['secrets/example'],readOnly:true},201);
+ const keyPath='/ui/api/keys/'+testKey.key.id;
+ assert(!testKey.key.secretHash);
+ const next=await call(keyPath+'/rotate',{url});
+ assert.notEqual(testKey.token,next.token);
+ await call(keyPath,undefined,204,{},'DELETE');
  const stored=()=>Bun.file(client.AGENTIO_HOME+'/token').text();
  async function login(approve:boolean,replace:boolean){
    const p=spawn(cli,['login',url,'--json','--scope','profiles:read','--scope','profiles:read'],{env:client});
@@ -66,8 +87,17 @@ try{
  await call('/ui/api/authorize/'+d.userCode,{approve:false},204);
  await call('/v1/device/token',{deviceCode:d.deviceCode});
  await call('/v1/device/token',{deviceCode:d.deviceCode},404);
+ const key=(await stored()).trim();
+ await call('/v1/profiles/secrets/example/credentials',{},200,{authorization:'Bearer '+key,'X-Agentio-Command':'secrets list'});
+ const usage=await call('/ui/api/usage');
+ assert.equal(usage.daily[0].service,'secrets');
+ assert.equal(usage.profiles[0].group,'secrets/example');
+ assert.equal(usage.commands[0].group,'secrets list');
+ assert(usage.machines[0].keyId);
+ await call(profile,undefined,204,{},'DELETE');
+ assert.equal((await call('/ui/api/profiles')).profiles.length,0);
  await call('/ui/api/lock',{},204);
  assert((await call('/health')).locked);
- await call('/ui/api/keys',undefined,401);
+ for(const endpoint of ['keys','profiles','services','status','usage'])await call('/ui/api/'+endpoint,undefined,401);
  console.log('Device approval, denial, replacement, replay and lock checks passed');
 }finally{clearTimeout(timeout);daemon.kill()}

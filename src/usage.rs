@@ -230,3 +230,24 @@ pub fn report(path: &Path, a: &Args) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn dashboard(path: &Path) -> Result<Value> {
+    let file = path.with_file_name("usage.db");
+    let mut out = json!({"daily":[],"machines":[],"profiles":query(path,"profile",30)?,"commands":query(path,"command",30)?});
+    if !file.exists() {
+        return Ok(out);
+    }
+    let since = chrono::Utc::now().timestamp_millis() - 30 * DAY;
+    crate::sql::block(async {
+        let mut db = open(&file).await?;
+        let days=sqlx::query_as::<_,(String,String,i64)>("SELECT strftime('%Y-%m-%d', ts / 1000, 'unixepoch'),service,count(*) FROM events WHERE ts>=? GROUP BY 1,2 ORDER BY 1 ASC,3 DESC,2 ASC").bind(since).fetch_all(&mut db).await.map_err(error)?;
+        out["daily"] = Value::Array(
+            days.into_iter()
+                .map(|(day, service, count)| json!({"day":day,"service":service,"count":count}))
+                .collect(),
+        );
+        let rows=sqlx::query_as::<_,(String,String,String,i64,i64,i64)>("SELECT host,key_id,(SELECT n.key_name FROM events n WHERE n.key_id=events.key_id ORDER BY n.ts DESC LIMIT 1) AS label,count(*),sum(outcome <> 'ok'),max(ts) FROM events WHERE ts>=? GROUP BY host,key_id ORDER BY 4 DESC,host,label,key_id").bind(since).fetch_all(&mut db).await.map_err(error)?;
+        out["machines"]=Value::Array(rows.into_iter().map(|(host,id,name,count,failures,last)|json!({"group":format!("{host} · {name}"),"host":host,"keyId":id,"keyName":name,"count":count,"failures":failures,"lastSeen":last})).collect());
+        Ok(out)
+    })
+}

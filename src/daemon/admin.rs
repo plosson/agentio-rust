@@ -208,6 +208,7 @@ impl Admin {
         req: &mut Request,
         path: &str,
         data: &mut Option<Value>,
+        sessions: &mut sessions::Sessions,
     ) -> Result<(u16, Value)> {
         self.sessions.retain(|_, t| t.elapsed().as_secs() < 3600);
         self.requests
@@ -297,15 +298,56 @@ impl Admin {
                     ));
                 }
                 "/ui/api/profiles" => {
+                    let mut profiles =
+                        list(current, &json!({"allowedProfiles":"*"}))["profiles"].take();
+                    for entry in profiles.as_array_mut().unwrap() {
+                        entry.as_object_mut().unwrap().remove("hasCredentials");
+                    }
+                    return Ok((200, json!({"profiles":profiles})));
+                }
+                "/ui/api/services" => return Ok((200, dashboard::services(current))),
+                "/ui/api/usage" => {
+                    let path = fs::read_to_string(home.join("vault.path"))?;
+                    return Ok((200, crate::usage::dashboard(Path::new(path.trim()))?));
+                }
+                "/ui/api/status" => {
+                    let test = !req
+                        .url()
+                        .split_once('?')
+                        .is_some_and(|(_, q)| q.split('&').any(|kv| kv == "test=false"));
+                    let mut st =
+                        Store::open_with(home.to_owned(), &Args::default(), self.password())?;
                     return Ok((
                         200,
-                        list(
-                            current,
-                            &json!({"allowedProfiles":"*","canManageProfiles":true}),
-                        ),
+                        crate::status::dashboard(&mut st, test, None, &mut |id| {
+                            sessions.health(id)
+                        })?,
                     ));
                 }
                 _ => (),
+            }
+        }
+        if let Some(rest) = path.strip_prefix("/ui/api/profiles/") {
+            let fields = rest.split('/').collect::<Vec<_>>();
+            if let [svc, id, tail @ ..] = fields.as_slice() {
+                let svc = decode_name(svc)?;
+                let id = decode_name(id)?;
+                let mut store =
+                    Store::open_with(home.to_owned(), &Args::default(), self.password())?;
+                return match (method.as_str(), tail) {
+                    ("GET", ["status"]) => Ok((
+                        200,
+                        crate::status::dashboard(
+                            &mut store,
+                            true,
+                            Some((&svc, &id)),
+                            &mut |name| sessions.health(name),
+                        )?,
+                    )),
+                    ("PATCH", []) => dashboard::profile(&mut store, &svc, &id, Some(read(req)?)),
+                    ("DELETE", []) => dashboard::profile(&mut store, &svc, &id, None),
+                    _ => Err(Error("NOT_FOUND", "Not found".into())),
+                };
             }
         }
         let mut decision = None;

@@ -128,6 +128,18 @@ impl Sessions {
                     .is_some_and(|s| bool::from(s.as_bytes().ct_eq(self.token.as_bytes())))
         })
     }
+    pub fn health(&mut self, id: &str) -> Result<String> {
+        let worker = self
+            .active
+            .get_mut(id)
+            .ok_or_else(|| config("session needs_pairing"))?;
+        let v = worker.call("status", &Value::Null, true)?;
+        if matches!(text(&v, "state"), "open" | "connected") {
+            Ok(text(&v, "account").into())
+        } else {
+            Err(config(format!("session {}", text(&v, "state"))))
+        }
+    }
     pub fn reconcile(&mut self, home: &Path, data: Option<&Value>) {
         self.active.retain(|id, w| {
             data.is_some_and(|d| d["credentials"][SERVICE][id]["sessionId"] == w.storage)
