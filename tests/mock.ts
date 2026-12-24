@@ -1,9 +1,29 @@
 let deleted = new Set<string>();
+const media = {id:'sample',url:'fixture:1',download_type:'video',filename:'clips/a b.txt',size:1024,status:'finished',title:'Example'};
+const history = {queue:[{...media,id:'new',url:'job',status:'downloading',percent:48.57}],pending:[],done:[media,{...media,id:'bad',url:'bad',status:'error',msg:'problem'}]};
 const server = Bun.serve({
   hostname: '127.0.0.1', port: 0,
   async fetch(req) {
     const url = new URL(req.url);
     const path = url.pathname;
+    if(path.startsWith('/media/')){
+      if(req.headers.get('authorization')!=='Basic '+btoa('user:test'))return new Response('',{status:401});
+      if(path==='/media/version')return Response.json({version:'1','yt-dlp':'1'});
+      if(path==='/media/history')return Response.json(history);
+      if(path==='/media/download/clips/a%20b.txt')return new Response('synthetic file');
+      if(path==='/media/add'){
+        const data=await req.json();
+        if(data.format!=='any'||data.quality!=='best'||!data.auto_start)return new Response('',{status:400});
+        history.done.push({...media,url:data.url,id:'created'});
+        return Response.json({status:'ok'});
+      }
+      if(path==='/media/delete'){
+        const data=await req.json();
+        if(!data.delete_files||!['done','queue'].includes(data.where))return new Response('',{status:400});
+        history[data.where]=history[data.where].filter(x=>!data.ids.includes(x.url));
+        return Response.json({status:'ok'});
+      }
+    }
     if(path==='/p/abcdefghijklmnop'){
       const raw=await req.text();
       if(raw==='{')return new Response('',{status:400});

@@ -12,6 +12,7 @@ mod keys;
 mod login;
 mod mcp;
 mod memory;
+mod metube;
 mod pagerio;
 mod plugins;
 mod profiles;

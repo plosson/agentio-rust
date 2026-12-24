@@ -41,3 +41,21 @@ r chatgpt profile add --api-key synthetic --model fixture
 printf Piped | OPENAI_BASE_URL=https://example.invalid PATH="$HOME/bin:$PATH" r chatgpt ask Prompt --json > "$HOME/answer"
 bun -e 'const r=await Bun.stdin.json(); if(r.answer!=="Fixture answer"||r.usage.input_tokens!==3||r.model!=="fixture")process.exit(1)' < "$HOME/answer"
 echo 'Isolated Codex adapter checks passed'
+r metube profile add --url "$base/media/" --username user --password test
+compare metube list
+compare metube list --json
+compare metube status new
+compare metube status sample --json
+compare metube list --done --failed --json
+mkdir "$HOME/files"
+printf original > "$HOME/files/a b.txt"
+if r metube fetch sample -o "$HOME/files/a b.txt"; then exit 1; fi
+compare metube status sample
+r metube fetch sample -o "$HOME/files"
+[ "$(cat "$HOME/files/a b.txt")" = original ]
+[ "$(cat "$HOME/files/a b (1).txt")" = 'synthetic file' ]
+r metube get 'fixture:new' --no-wait --json | grep created
+r metube delete new
+r metube clear --done --failed
+[ "$(r metube list --json)" = '[]' ]
+echo 'MeTube queue, status, safe copy and removal checks passed'
