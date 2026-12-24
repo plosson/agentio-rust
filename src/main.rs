@@ -85,11 +85,17 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         && cmd != "help"
         && cat["help"].get(cmd).is_none()
         && let Some(home) = config_dir()
-        && home.join("vault.path").exists()
-        && !present("AGENTIO_TOKEN")
-        && !home.join("token").exists()
     {
-        return mcp::dynamic(store::Store::open(home, &Args::default())?, cat, args);
+        if let Some(hub) = remote::Hub::from_home(&home)? {
+            return mcp::dynamic(mcp::Backend::remote(hub, &home, Some(cmd), cat)?, cat, args);
+        }
+        if home.join("vault.path").exists() {
+            return mcp::dynamic(
+                mcp::Backend::Local(&mut store::Store::open(home, &Args::default())?),
+                cat,
+                args,
+            );
+        }
     }
     if matches!(args, [] | [.., "--help" | "-h"] | ["help", ..]) {
         let path = match args {
@@ -195,6 +201,13 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         return google::gmail::dry_run(&a);
     }
     if let Some(hub) = remote::Hub::from_home(&home)? {
+        if a.path[0] == "mcp" {
+            return mcp::manage(
+                &mut mcp::Backend::remote(hub, &home, a.pos.first().map(String::as_str), cat)?,
+                &a,
+                cat,
+            );
+        }
         if a.path[0] == "rss" {
             return rss::run(&a, &a.path[1]);
         }
@@ -242,7 +255,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
     let mut store = store::Store::open(home, &a)?;
     let path = a.path.iter().map(String::as_str).collect::<Vec<_>>();
     match path.as_slice() {
-        ["mcp", _] => mcp::manage(&mut store, &a, cat),
+        ["mcp", _] => mcp::manage(&mut mcp::Backend::Local(&mut store), &a, cat),
         ["usage"] => usage::report(&store.path, &a),
         ["status"] => status::run(&mut store, &a, cat),
         ["vault", "init" | "set" | "passphrase" | "import"] => Ok(()),

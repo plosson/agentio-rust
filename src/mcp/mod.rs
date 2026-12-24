@@ -1,3 +1,7 @@
+mod backend;
+pub use backend::Backend;
+mod definition;
+pub use definition::verify;
 mod flags;
 mod transport;
 use crate::{
@@ -11,7 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use transport::Transport;
-fn command_name(s: &str) -> bool {
+pub fn command_name(s: &str) -> bool {
     (2..=32).contains(&s.len())
         && s.as_bytes()[0].is_ascii_lowercase()
         && s.bytes()
@@ -71,7 +75,11 @@ fn catalog(
             slug = format!("{base}-{n}");
             n += 1
         }
-        if slug.len() > 64 || !slug.as_bytes()[0].is_ascii_lowercase() || name.len() > 256 {
+        if slug.is_empty()
+            || slug.len() > 64
+            || !slug.as_bytes()[0].is_ascii_lowercase()
+            || name.len() > 256
+        {
             return Err(invalid("Invalid MCP tool name"));
         }
         let read = tool["annotations"]["readOnlyHint"] == true;
@@ -118,7 +126,8 @@ fn catalog(
     }
     Ok(entry)
 }
-fn add(store: &mut Store, a: &Args, cmd: &str, url: &str) -> Result<()> {
+fn add(store: &mut Backend, a: &Args, cmd: &str, url: &str) -> Result<()> {
+    store.writable()?;
     if ["scope", "auth-server", "client-secret", "client-id"]
         .iter()
         .any(|k| a.has(k))
@@ -157,16 +166,16 @@ fn add(store: &mut Store, a: &Args, cmd: &str, url: &str) -> Result<()> {
         url,
         &cred,
         a.get("profile").unwrap_or("default"),
-        &store.data["config"]["mcp"][cmd],
+        &store.data()["config"]["mcp"][cmd],
         true,
     )?;
-    store.data["config"]["mcp"][cmd] = entry;
+    store.define(cmd, entry)?;
     profiles::add(store, a, cmd, "default", cred)?;
     println!("Try: agentio {cmd} tools");
     Ok(())
 }
-pub fn manage(store: &mut Store, a: &Args, cat: &Value) -> Result<()> {
-    let defs = &store.data["config"]["mcp"];
+pub fn manage(store: &mut Backend, a: &Args, cat: &Value) -> Result<()> {
+    let defs = &store.data()["config"]["mcp"];
     if a.path[1] == "list" {
         let mut rows = vec![];
         for (cmd, def) in defs.as_object().into_iter().flatten() {
@@ -176,7 +185,7 @@ pub fn manage(store: &mut Store, a: &Args, cat: &Value) -> Result<()> {
                     format!("{} {}", text(era, "kind"), text(era, "protocolVersion")).into()
             }
             row["tools"] = items(&def["catalog"], "tools").len().into();
-            row["profiles"] = items(&store.data["config"]["profiles"], cmd).len().into();
+            row["profiles"] = items(&store.data()["config"]["profiles"], cmd).len().into();
             row["fetchedAt"] = def["catalog"]["fetchedAt"].clone();
             rows.push(row);
         }
@@ -199,14 +208,10 @@ pub fn manage(store: &mut Store, a: &Args, cat: &Value) -> Result<()> {
     }
     let cmd = a.arg(0)?;
     if a.path[1] == "remove" {
-        if !items(&store.data["config"]["profiles"], cmd).is_empty() {
+        if !items(&store.data()["config"]["profiles"], cmd).is_empty() {
             return Err(invalid("Remove all profiles before removing this command"));
         }
-        store.data["config"]["mcp"]
-            .as_object_mut()
-            .and_then(|d| d.remove(cmd))
-            .ok_or_else(|| Error("NOT_FOUND", "Unknown MCP command".into()))?;
-        store.save()?;
+        store.remove(cmd)?;
         println!("Removed {cmd}");
         return Ok(());
     }
@@ -269,9 +274,9 @@ fn diff(old: &[Value], next: &[Value]) -> Value {
     }
     d
 }
-pub fn dynamic(mut store: Store, cat: &Value, raw: &[&str]) -> Result<()> {
+pub fn dynamic(mut store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
     let cmd = raw[0];
-    let def = &store.data["config"]["mcp"][cmd];
+    let def = &store.data()["config"]["mcp"][cmd];
     if !def.is_object() {
         return Err(invalid("Unknown command. Run agentio --help"));
     }
@@ -306,17 +311,23 @@ pub fn dynamic(mut store: Store, cat: &Value, raw: &[&str]) -> Result<()> {
         v[0] = "secrets";
         let mut a = Args::parse(cat, &v)?;
         a.path[0] = cmd.into();
-        return profiles::run(&mut store, &a, cmd, action, false);
+        return match store {
+            Backend::Local(st) => profiles::run(st, &a, cmd, action, false),
+            Backend::Hub { hub, home, .. } => hub.run(home, cat, &a),
+        };
     }
     let tool = tools
         .iter()
         .find(|t| t["slug"] == op)
         .unwrap_or(&Value::Null);
     let (a, args) = flags::parse(cmd, tool, raw)?;
-    let entry = profiles::resolve(&store.data, cmd, &a)?;
+    let entry = profiles::resolve(store.data(), cmd, &a)?;
     let profile = vault::name(entry).ok_or_else(|| config("Malformed MCP profile"))?;
-    crate::usage::local(&store, cmd, profile, &a);
-    let cred = &store.data["credentials"][cmd][profile];
+    if op == "refresh" {
+        store.writable()?;
+    }
+    let (credentials, read_only) = store.creds(cmd, profile, &a)?;
+    let cred = &credentials;
     if op == "tools" {
         let mut rows = vec![];
         for t in tools {
@@ -344,8 +355,10 @@ pub fn dynamic(mut store: Store, cat: &Value, raw: &[&str]) -> Result<()> {
     if op == "refresh" {
         let next = catalog(cmd, url, cred, profile, def, a.has("accept-changes"))?;
         let delta = diff(tools, items(&next["catalog"], "tools"));
-        store.data["config"]["mcp"][cmd] = next;
-        store.save()?;
+        store.define(cmd, next)?;
+        if let Backend::Local(st) = store {
+            st.save()?;
+        }
         if a.has("json") {
             println!("{delta:#}")
         } else {
@@ -376,7 +389,7 @@ pub fn dynamic(mut store: Store, cat: &Value, raw: &[&str]) -> Result<()> {
         .iter()
         .find(|v| v["slug"] == name || v["name"] == name)
         .ok_or_else(|| Error("NOT_FOUND", format!("Unknown tool {name}")))?;
-    if entry["readOnly"] == true && !readable(tool, cred) {
+    if (read_only || entry["readOnly"] == true) && !readable(tool, cred) {
         return Err(Error(
             "PERMISSION_DENIED",
             format!("Cannot call {name}: profile is read-only"),

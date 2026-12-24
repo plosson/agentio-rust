@@ -1,3 +1,6 @@
+import { once } from "node:events";
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 import { strict as assert } from "node:assert";
 import { mkdtempSync } from "node:fs";
 if (!await Bun.file('/.dockerenv').exists()) throw Error('Run only in Docker');
@@ -25,8 +28,8 @@ const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
  }
  return new Response(null,{status:400})
 }});
-async function run(args:string[],expected=0,bun=false){
- const proc=Bun.spawn([...(bun?['bun','../src/index.ts']:['./target/release/agentio']),...args],{env,stdin:'ignore',stdout:'pipe',stderr:'pipe'});
+async function run(args:string[],expected=0,bun=false,context=env){
+ const proc=Bun.spawn([...(bun?['bun','../src/index.ts']:['./target/release/agentio']),...args],{env:context,stdin:'ignore',stdout:'pipe',stderr:'pipe'});
  const [status,out,err]=await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()]);
  assert.equal(status,expected,args.join(' ')+' '+err+' '+out);return out.trim()
 }
@@ -49,5 +52,37 @@ try{
   await run(['mcp','remove',cmd]);
  }
  assert.equal(calls,4);assert(closed>0);
+ changed=false;
+ await run(['mcp','add','hidden',String(server.url)+'modern','--bearer','fixture']);
+ const daemon=spawn('./target/release/agentio',['daemon','start','--host','127.0.0.1','--port','0','--json'],{env});
+ const lines=createInterface({input:daemon.stdout});
+ const timer=setTimeout(()=>daemon.kill(),60000);
+ try{
+  const {url}=JSON.parse((await once(lines,'line'))[0]);
+  const token=await run(['key','create','manager','--profiles','hidden/default','--url',url,'--can-manage-profiles']);
+  const remote=(args:string[],expected=0,key=token,bun=false)=>run(args,expected,bun,{...env,AGENTIO_HOME:dir+'/client',AGENTIO_TOKEN:key});
+  await remote(['mcp','add','shared',String(server.url)+'modern','--bearer','fixture']);
+  const reader=await run(['key','create','reader','--profiles','shared/default','--read-only','--url',url]);
+  const list=['mcp','list','--json'];
+  assert.deepEqual(JSON.parse(await remote(list,0,reader)).map(v=>v.cmd),['shared']);
+  assert.deepEqual(JSON.parse(await remote(list,0,reader)),JSON.parse(await remote(list,0,reader,true)));
+  const get=(id,key)=>fetch(url+'/v1/services/'+id,{headers:{authorization:'Bearer '+key}});
+  assert.equal((await get('hidden',reader)).status,404);
+  const old=await (await get('shared',token)).json();
+  assert.equal(old.kind,'mcp');
+  assert.equal(JSON.stringify(old).includes('Bearer fixture'),false);
+  assert.deepEqual(JSON.parse(await remote(['shared','get-note','--note-id','9','--json'],0,reader)),{noteId:9});
+  await remote(['shared','write-note'],2,reader);
+  await remote(['shared','refresh'],2,reader);
+  await remote(['shared','refresh']);
+  const put=body=>fetch(url+'/v1/services/shared',{method:'PUT',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(body)});
+  assert.equal((await put({...old,ifHash:old.hash})).status,400);
+  const latest=await (await get('shared',token)).json();
+  assert.equal((await put({...latest,ifHash:latest.hash,definition:{...latest.definition,credentials:{token:'hidden'}}})).status,400);
+  await remote(['shared','profile','remove','--profile','default']);
+  await remote(['mcp','remove','shared']);
+  assert.deepEqual(JSON.parse(await remote(list,0,reader)),[]);
+  console.log('Scoped remote MCP discovery, tool policies and concurrent update checks passed');
+ }finally{clearTimeout(timer);daemon.kill();lines.close()}
  console.log('MCP catalog interoperability, legacy and modern transport, argument and held-access checks passed');
 }finally{server.stop(true)}

@@ -45,7 +45,7 @@ impl Hub {
         let url = keys::origin(meta["url"].as_str().ok_or_else(malformed)?)?;
         Ok(Self { url, token, source })
     }
-    fn request(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+    pub(crate) fn request(&self, method: &str, path: &str, body: Value) -> Result<Value> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(15)))

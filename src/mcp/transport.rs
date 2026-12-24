@@ -15,20 +15,7 @@ pub struct Transport<'a> {
 }
 impl<'a> Transport<'a> {
     pub fn connect(url: &'a str, creds: &'a Value, legacy: bool) -> Result<Self> {
-        let uri = url
-            .parse::<ureq::http::Uri>()
-            .map_err(|_| invalid("Invalid MCP URL"))?;
-        if uri.authority().is_none_or(|a| a.as_str().contains('@'))
-            || !matches!(
-                (uri.scheme_str(), uri.host()),
-                (Some("https"), Some(_))
-                    | (Some("http"), Some("localhost" | "127.0.0.1" | "[::1]"))
-            )
-        {
-            return Err(invalid(
-                "MCP servers must use https (http only for localhost)",
-            ));
-        }
+        validate_url(url)?;
         let mut t = Self {
             url,
             creds,
@@ -197,4 +184,21 @@ impl Drop for Transport<'_> {
             let _ = req.call();
         }
     }
+}
+
+pub(super) fn validate_url(url: &str) -> Result<()> {
+    let uri = url
+        .parse::<ureq::http::Uri>()
+        .map_err(|_| invalid("Invalid MCP URL"))?;
+    if uri.authority().is_none_or(|a| a.as_str().contains('@'))
+        || !matches!(
+            (uri.scheme_str(), uri.host()),
+            (Some("https"), Some(_)) | (Some("http"), Some("localhost" | "127.0.0.1" | "[::1]"))
+        )
+    {
+        return Err(invalid(
+            "MCP servers must use https (http only for localhost)",
+        ));
+    }
+    Ok(())
 }

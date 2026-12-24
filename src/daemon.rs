@@ -1,4 +1,5 @@
 mod admin;
+mod definitions;
 mod sessions;
 use crate::{cli::*, vault};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -59,7 +60,8 @@ fn list(data: &Value, key: &Value) -> Value {
             profiles.push(item);
         }
     }
-    json!({"profiles":profiles,"services":[],"canManageProfiles":manages(key)})
+    let services = definitions::visible(data, &profiles);
+    json!({"profiles":profiles,"services":services,"canManageProfiles":manages(key)})
 }
 struct State {
     admin: admin::Admin,
@@ -145,6 +147,9 @@ impl State {
                 ),
             };
         }
+        if let Some(id) = path.strip_prefix("/v1/services/") {
+            return definitions::route(home, req, id, data, key, self.admin.password());
+        }
         if path == "/v1/profiles" && method == "GET" {
             return (200, list(data, key));
         }
@@ -174,7 +179,10 @@ impl State {
             let svc = percent_encoding::percent_decode_str(svc).decode_utf8_lossy();
             let id = percent_encoding::percent_decode_str(id).decode_utf8_lossy();
             // OAuth refresh tokens and daemon sessions must never leave the vault.
-            if (svc != "secrets" && crate::plugins::lookup(&svc).is_none())
+            if (svc != "secrets"
+                && (svc == "whatsapp"
+                    || (crate::plugins::lookup(&svc).is_none()
+                        && !data["config"]["mcp"][svc.as_ref()].is_object())))
                 || !allowed(key, &svc, &id)
             {
                 return (403, json!({"error":"Access denied"}));
@@ -252,7 +260,16 @@ impl State {
                 }
                 let credentials = crate::plugins::lookup(&svc)
                     .map(|p| p.public_credentials(credentials))
-                    .unwrap_or_else(|| credentials.clone());
+                    .unwrap_or_else(|| {
+                        let mut result = credentials.clone();
+                        if svc != "secrets"
+                            && let Some(obj) = result.as_object_mut()
+                        {
+                            obj.remove("refreshToken");
+                            obj.remove("clientSecret");
+                        }
+                        result
+                    });
                 return (
                     200,
                     json!({"service":svc,"name":id,"readOnly":key["readOnly"]==true||e["readOnly"]==true,"refreshed":false,"credentials":credentials}),
@@ -507,15 +524,16 @@ fn write_profile(
     };
     let id = decode_name(id)?;
     let svc = decode_name(svc)?;
+    // Open under the write lock and authenticate again against the current
+    // key. A cached grant cannot survive revocation or a concurrent rename.
+    let mut store = crate::store::Store::open_with(home.to_owned(), &Args::default(), pw)?;
     if svc != "secrets"
         && !(svc == "whatsapp" && method != "PUT")
+        && !store.data["config"]["mcp"][&svc].is_object()
         && crate::plugins::lookup(&svc).is_none()
     {
         return Err(invalid("Unknown service"));
     }
-    // Open under the write lock and authenticate again against the current
-    // key. A cached grant cannot survive revocation or a concurrent rename.
-    let mut store = crate::store::Store::open_with(home.to_owned(), &Args::default(), pw)?;
     let key = authenticate(req, &store.data)
         .filter(|k| manages(k))
         .ok_or_else(|| {
