@@ -38,7 +38,9 @@ The optional `compatibility` Docker target builds a **hybrid** image with the `u
 
 - The WhatsApp CLI talks to the session daemon on the local machine or a remote hub. The daemon issues a private local bearer token on startup, supervises a Rust worker per linked device and stops workers when the vault locks. Each worker uses the unofficial `whatsapp-rust` client and encrypted databases below the configuration directory. Keep the matching vault and session files together. A vault export alone cannot restore the database. Existing Baileys sessions require pairing again.
 
-### Hub credential maintenance
+### Profile status and hub credential maintenance
+
+`agentio status` prints each profile as soon as its check finishes. An interactive terminal shows progress on stderr. Use `--no-test` to skip validation or `--json` for one complete report. Both options suppress the progress indicator.
 
 The daemon checks idle credentials on unlock, then waits 168 hours after each pass by default. Set `AGENTIO_KEEPALIVE_HOURS=0` to disable these checks or choose an interval from 1 to 336 hours. Positive values are clamped to this range. Invalid or negative values use the default. Keepalive checks one profile at a time and only refreshes stale credentials. A request for that profile waits for the exchange to finish. The daemon checks the original credentials and service definition before writing a replacement. Locking stops the pass and prevents late results from being saved.
 

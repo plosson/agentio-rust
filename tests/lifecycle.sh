@@ -16,6 +16,10 @@ export default {
     async reauthenticate(c,p){return {name:p,count:10,secret:"replacement"}},
     async validate({credentials:c}){
       trace(c,"validate");
+      if(c.name==="stale" && await Bun.file(process.env.HOME+"/pause").exists()){
+        await Bun.write(process.env.HOME+"/waiting","1");
+        for(let i=0;i<200 && await Bun.file(process.env.HOME+"/pause").exists();i++)await Bun.sleep(50);
+      }
       if(c.count>=10 || (["idle","slow"].includes(c.name)&&c.count===1) || (c.name==="retry" && c.count>0) || (c.name==="stale" && c.count>=2)) return {valid:true,info:"healthy "+c.count};
       if(c.name==="interactive")return {valid:false,error:"re-authenticate first"};
       return {valid:false,error:"denied",info:"attempt "+c.count};
@@ -68,4 +72,22 @@ assert.equal(actual.find(x=>x.profile==="failure").error,"refresh token rejected
 '
 r rotating inspect --profile retry --json | grep -q '"count": 1'
 echo "Bun and Rust matched validation order, forced refresh, persistence, failed refresh and no-test behavior"
+seed
+b status > "$HOME/bun-text"
+seed
+touch "$HOME/pause"
+r status > "$HOME/stream" 2> "$HOME/stderr" &
+status_pid=$!
+for i in $(seq 1 200); do
+  [ -f "$HOME/waiting" ] && break
+  sleep .05
+done
+test -f "$HOME/waiting"
+grep -q 'retry .*healthy 1' "$HOME/stream"
+! grep -q 'stale ' "$HOME/stream" || exit 1
+rm "$HOME/pause"
+wait "$status_pid"
+test ! -s "$HOME/stderr"
+diff -u "$HOME/bun-text" "$HOME/stream"
+echo "Status output matched Bun and streamed the first result before the next validation completed"
 bun tests/keepalive.ts

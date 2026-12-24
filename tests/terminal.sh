@@ -9,6 +9,13 @@ r secrets profile add --profile first
 r secrets set TOKEN keep --profile first
 r secrets profile add --profile second
 r secrets set TOKEN omit --profile second
+script -qec './target/release/agentio status' /dev/null > "$HOME/progress"
+grep -q 'checking secrets first (1/2)' "$HOME/progress"
+grep -q 'checking secrets second (2/2)' "$HOME/progress"
+for mode in --no-test --json; do
+  script -qec "./target/release/agentio status $mode" /dev/null > "$HOME/quiet"
+  if grep -q 'checking secrets' "$HOME/quiet"; then exit 1; fi
+done
 printf '1\n' | script -qec './target/release/agentio vault export --file "$HOME/selection.enc"' /dev/null > "$HOME/transcript"
 key=$(tr -d '\r' < "$HOME/transcript" | sed -n 's/^AGENTIO_KEY=//p')
 test "$(stat -c '%a' "$HOME/selection.enc")" = 600

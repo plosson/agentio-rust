@@ -1,6 +1,6 @@
 use crate::{cli::*, store::Store, vault};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{io::IsTerminal, path::Path, sync::mpsc, thread, time::Duration};
 
 pub fn doctor(home: &Path, path: Option<&str>) -> Result<()> {
     let path = path.filter(|p| Path::new(p).is_file());
@@ -128,7 +128,10 @@ pub fn cli_checks(profiles: &Value) {
 
 pub fn run(store: &mut Store, a: &Args, cat: &Value) -> Result<()> {
     let report = local(store, a, cat)?;
-    render(&report, a)
+    if a.has("json") {
+        println!("{report:#}");
+    }
+    Ok(())
 }
 fn local(store: &mut Store, a: &Args, cat: &Value) -> Result<Value> {
     let home = store.home.clone();
@@ -144,7 +147,11 @@ pub fn remote(
     a: &Args,
     cat: &Value,
 ) -> Result<()> {
-    render(&remote_report(hub, home, data, manage, a, cat)?, a)
+    let report = remote_report(hub, home, data, manage, a, cat)?;
+    if a.has("json") {
+        println!("{report:#}");
+    }
+    Ok(())
 }
 pub fn remote_report(
     hub: &crate::remote::Hub,
@@ -263,9 +270,17 @@ fn collect(
             s.as_str(),
         )
     });
+    let output = (a.path == ["status"] && !a.has("json"))
+        .then(|| TextOutput::new(&report, profiles, !a.has("no-test")));
+    let mut index = 0;
     for id in ids {
         for entry in profiles[id].as_array().into_iter().flatten() {
             let name = vault::name(entry).ok_or_else(|| config("Malformed profile"))?;
+            index += 1;
+            let progress = output
+                .as_ref()
+                .filter(|o| o.progress)
+                .map(|o| Spinner::start(format!("{id} {name} ({index}/{})", o.total)));
             let mut row = json!({"profile":name});
             for k in ["readOnly", "description"] {
                 if let Some(v) = entry.get(k) {
@@ -319,6 +334,10 @@ fn collect(
                     }
                 }
             }
+            drop(progress);
+            if let Some(output) = &output {
+                output.print(id, &row);
+            }
             report["services"]
                 .as_object_mut()
                 .unwrap()
@@ -331,59 +350,98 @@ fn collect(
     }
     Ok(report)
 }
-fn render(report: &Value, a: &Args) -> Result<()> {
-    let services = report["services"].as_object().unwrap();
-    let sw = services
-        .keys()
-        .map(|s| s.chars().count())
-        .max()
-        .unwrap_or(0);
-    let pw = services
-        .values()
-        .filter_map(Value::as_array)
-        .flatten()
-        .filter_map(|v| v["profile"].as_str())
-        .map(|s| s.chars().count())
-        .max()
-        .unwrap_or(0);
-    if a.has("json") {
-        println!("{report:#}");
-        return Ok(());
+// Dropping the guard also clears the progress line on early validation errors.
+struct Spinner(mpsc::Sender<()>, Option<thread::JoinHandle<()>>);
+impl Spinner {
+    fn start(label: String) -> Self {
+        let (stop, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            for frame in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".chars().cycle() {
+                eprint!("\r\x1b[K  {frame} checking {label}");
+                if !matches!(
+                    receiver.recv_timeout(Duration::from_millis(80)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
+            }
+            eprint!("\r\x1b[K");
+        });
+        Self(stop, Some(worker))
     }
-    println!("agentio v{}", env!("CARGO_PKG_VERSION"));
-    if let Some(url) = report["hub"].as_str() {
-        println!("Hub: {url}\n")
-    } else {
-        println!("Config: {}\n", crate::google::text(report, "configDir"))
-    }
-    if sw == 0 {
-        println!("No profiles configured.\nRun: agentio <service> profile add");
-    }
-    let pw = pw + 5;
-    for (id, rows) in report["services"].as_object().unwrap() {
-        for row in rows.as_array().unwrap() {
-            let label = format!(
-                "{}{}",
-                row["profile"].as_str().unwrap(),
-                if row["readOnly"] == true { " [RO]" } else { "" }
-            );
-            let (mark, info) = match row["status"].as_str() {
-                Some("ok") => ("ok", row["info"].as_str().unwrap_or("")),
-                Some("invalid") => ("ERR", row["error"].as_str().unwrap_or("")),
-                Some("no-creds") => ("ERR", "no credentials"),
-                _ => ("-", ""),
-            };
-            let desc = row["description"]
-                .as_str()
-                .map(|d| format!(" — {d}"))
-                .unwrap_or_default();
-            println!(
-                "{}",
-                format!("{id:sw$}  {label:pw$}  {mark:3}  {info}{desc}").trim_end()
-            );
+}
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+        if let Some(worker) = self.1.take() {
+            let _ = worker.join();
         }
     }
-    Ok(())
+}
+
+struct TextOutput {
+    service_width: usize,
+    profile_width: usize,
+    total: usize,
+    progress: bool,
+}
+impl TextOutput {
+    fn new(report: &Value, profiles: &serde_json::Map<String, Value>, test: bool) -> Self {
+        println!("agentio v{}", env!("CARGO_PKG_VERSION"));
+        if let Some(url) = report["hub"].as_str() {
+            println!("Hub: {url}\n")
+        } else {
+            println!("Config: {}\n", crate::google::text(report, "configDir"))
+        }
+        let mut output = Self {
+            service_width: 0,
+            profile_width: 0,
+            total: 0,
+            progress: test && std::io::stderr().is_terminal(),
+        };
+        for (service, entries) in profiles {
+            for name in entries
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(vault::name)
+            {
+                output.total += 1;
+                output.service_width = output.service_width.max(service.encode_utf16().count());
+                output.profile_width = output.profile_width.max(name.encode_utf16().count() + 5);
+            }
+        }
+        if output.total == 0 {
+            println!("No profiles configured.\nRun: agentio <service> profile add");
+        }
+        output
+    }
+    fn print(&self, id: &str, row: &Value) {
+        let label = format!(
+            "{}{}",
+            row["profile"].as_str().unwrap(),
+            if row["readOnly"] == true { " [RO]" } else { "" }
+        );
+        let (mark, info) = match row["status"].as_str() {
+            Some("ok") => ("ok", row["info"].as_str().unwrap_or("")),
+            Some("invalid") => ("ERR", row["error"].as_str().unwrap_or("")),
+            Some("no-creds") => ("ERR", "no credentials"),
+            _ => ("-", ""),
+        };
+        let desc = row["description"]
+            .as_str()
+            .map(|d| format!(" — {d}"))
+            .unwrap_or_default();
+        let sw = self.service_width.saturating_sub(id.encode_utf16().count()) + 2;
+        let pw = self
+            .profile_width
+            .saturating_sub(label.encode_utf16().count())
+            + 2;
+        println!(
+            "{}",
+            format!("{id}{:sw$}{label}{:pw$}{mark:3}  {info}{desc}", "", "").trim_end()
+        );
+    }
 }
 
 pub fn reauth(home: std::path::PathBuf, all: bool, cat: &Value) -> Result<()> {
