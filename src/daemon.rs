@@ -2,6 +2,7 @@ mod admin;
 mod dashboard;
 mod definitions;
 mod keepalive;
+mod limits;
 mod passkeys;
 mod sessions;
 mod web;
@@ -105,7 +106,8 @@ struct State {
     sessions: sessions::Sessions,
     started: Instant,
     data: Option<Value>,
-    limits: HashMap<String, (Instant, u64)>,
+    limits: limits::Limits,
+    bad_tokens: limits::Limits,
 }
 impl State {
     fn respond(&mut self, home: &Path, req: &mut Request) -> (u16, Value) {
@@ -132,7 +134,11 @@ impl State {
                         "INVALID_PARAMS" => 400,
                         _ => 500,
                     },
-                    json!({"error":msg,"code":code}),
+                    if let Some((message, suggestion)) = msg.split_once("\nSuggestion: ") {
+                        json!({"error":message,"code":code,"suggestion":suggestion})
+                    } else {
+                        json!({"error":msg,"code":code})
+                    },
                 ),
             };
         }
@@ -153,22 +159,29 @@ impl State {
         } else {
             authenticate(req, data)
         }) else {
-            return (401, json!({"error":"Unauthorized"}));
+            if !self.bad_tokens.allow(&limits::client(req), 5) {
+                return (
+                    429,
+                    json!({"code":"RATE_LIMITED","error":"Too many attempts, try again in a minute"}),
+                );
+            }
+            return (
+                401,
+                json!({"code":"AUTH_FAILED","error":"Invalid or missing token","suggestion":"Set AGENTIO_TOKEN to a token from the hub"}),
+            );
         };
         let limit = key
             .get("requestsPerMinute")
             .map_or(120, |v| v.as_u64().unwrap_or_default());
-        let counter = self
+        if !self
             .limits
-            .entry(key["id"].as_str().unwrap_or_default().into())
-            .or_insert((Instant::now(), 0));
-        if counter.0.elapsed() >= Duration::from_secs(60) {
-            *counter = (Instant::now(), 0);
+            .allow(key["id"].as_str().unwrap_or_default(), limit)
+        {
+            return (
+                429,
+                json!({"code":"RATE_LIMITED","error":format!("More than {limit} requests a minute for this key, try again in a minute")}),
+            );
         }
-        if limit > 0 && counter.1 >= limit {
-            return (429, json!({"error":"Rate limited"}));
-        }
-        counter.1 += 1;
         let now = chrono::Utc::now();
         let (data, key) = if !owner && touch_due(key, now) {
             let updated = match touch_key(home, req, self.admin.password(), now) {
@@ -442,7 +455,8 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
         data: load(),
         admin: admin::Admin::new(home, unlocked),
         sessions: sessions::Sessions::new(),
-        limits: HashMap::new(),
+        limits: Default::default(),
+        bad_tokens: Default::default(),
     };
     if unlocked && state.data.is_none() {
         return Err(Error("AUTH_FAILED", "Cannot unlock vault".into()));

@@ -15,7 +15,10 @@ pub(super) struct Admin {
     resident: Option<Zeroizing<String>>,
     sessions: HashMap<String, Instant>,
     requests: HashMap<String, Pending>,
-    attempts: Vec<Instant>,
+    attempts: super::limits::Limits,
+    failures: super::limits::Limits,
+    options: super::limits::Limits,
+    devices: super::limits::Limits,
     pub cookie: Option<String>,
     pub dirty: bool,
 }
@@ -137,13 +140,9 @@ impl Admin {
     pub fn password(&self) -> Option<&str> {
         self.resident.as_ref().map(|s| s.as_str())
     }
-    fn limit(&mut self) -> Result<()> {
-        self.attempts.retain(|t| t.elapsed().as_secs() < 60);
-        if self.attempts.len() >= 5 {
-            return Err(Error("RATE_LIMITED", "Try again later".into()));
-        }
-        self.attempts.push(Instant::now());
-        Ok(())
+    fn limit(&mut self, req: &Request) -> Result<()> {
+        self.attempts
+            .check(req, 5, "Too many attempts, try again in a minute")
     }
     fn signed_in(&mut self, secure: bool) {
         let token = keys::random::<32>();
@@ -168,6 +167,11 @@ impl Admin {
         if req.method().as_str() != "POST" {
             return Ok((405, json!({})));
         }
+        self.devices.check(
+            req,
+            40,
+            "Too many login requests from this address, slow down",
+        )?;
         let input = read(req)?;
         if path.ends_with("/token") {
             let code = input["deviceCode"].as_str().unwrap_or("");
@@ -192,7 +196,7 @@ impl Admin {
         let iso = |t: chrono::DateTime<chrono::Utc>| {
             t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
         };
-        let mut view = json!({"name":name(&input["name"])?,"userCode":code,"from":req.remote_addr().map(|a|a.ip().to_string()),"createdAt":iso(now),"expiresAt":iso(now+chrono::Duration::minutes(10))});
+        let mut view = json!({"name":name(&input["name"])?,"userCode":code,"from":super::limits::client(req),"createdAt":iso(now),"expiresAt":iso(now+chrono::Duration::minutes(10))});
         let mut out = json!({"userCode":code,"deviceCode":device,"expiresIn":600,"interval":3});
         if let Some(v) = input.get("scopes") {
             let scopes: Vec<String> =
@@ -271,13 +275,15 @@ impl Admin {
             ));
         }
         if path == "/ui/api/unlock" && method == "POST" {
-            self.limit()?;
+            self.limit(req)?;
             let input = read(req)?;
             let pw = input["passphrase"]
                 .as_str()
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| invalid("passphrase is required"))?;
-            let store = Store::open_with(home.to_owned(), &Args::default(), Some(pw))?;
+            let store = self
+                .failures
+                .verify(|| Store::open_with(home.to_owned(), &Args::default(), Some(pw)))?;
             *data = Some(store.data);
             self.resident = Some(Zeroizing::new(pw.into()));
             self.signed_in(secure);
@@ -294,8 +300,15 @@ impl Admin {
             if !public && !auth {
                 return Err(Error("AUTH_FAILED", "Unauthorized".into()));
             }
+            if method == "POST" && op == "/unlock/options" {
+                self.options
+                    .check(req, 30, "Too many sign-in requests, try again in a minute")?;
+            }
+            if method == "POST" && op == "/register/options" {
+                passkeys::core(&origin)?;
+            }
             if method == "POST" && matches!(op, "/unlock" | "/handoff" | "/register/options") {
-                self.limit()?
+                self.limit(req)?
             }
             let input = if matches!(method.as_str(), "POST" | "PUT") {
                 read(req)?
@@ -345,6 +358,19 @@ impl Admin {
             if method == "POST"
                 && let Some(step) = op.strip_prefix("/register/")
             {
+                if step == "options" {
+                    let name = input["name"].as_str().unwrap_or("").trim();
+                    if name.is_empty() || name.encode_utf16().count() > 64 {
+                        return Err(invalid("name must be 1 to 64 characters"));
+                    }
+                    let password = input["passphrase"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| invalid("passphrase is required"))?;
+                    self.failures.verify(|| {
+                        Store::open_with(home.to_owned(), &Args::default(), Some(password))
+                    })?;
+                }
                 let pw = self
                     .resident
                     .as_ref()

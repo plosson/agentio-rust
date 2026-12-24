@@ -102,7 +102,7 @@ pub(super) struct Passkeys {
     authentication: Entries<AuthenticationState>,
     handoff: Entries<Vec<u8>>,
 }
-fn core(origin: &str) -> Result<WebauthnCore> {
+pub(super) fn core(origin: &str) -> Result<WebauthnCore> {
     let url = url::Url::parse(origin).map_err(|_| invalid("Invalid host"))?;
     let Some(url::Host::Domain(host)) = url.host() else {
         return Err(invalid("Passkeys do not work on an IP address"));
@@ -243,18 +243,6 @@ impl Passkeys {
         let mut k = match step {
             "options" => {
                 let name = text(body, "name").trim();
-                if name.is_empty() || name.chars().count() > 64 {
-                    return Err(invalid("Passkey name must be 1 to 64 characters"));
-                }
-                let passphrase = text(body, "passphrase");
-                if passphrase.is_empty() {
-                    return Err(invalid("Passphrase is required"));
-                }
-                crate::store::Store::open_with(
-                    home.to_owned(),
-                    &Args::default(),
-                    Some(passphrase),
-                )?;
                 let user = decode(text(&file, "userHandle"))?;
                 let exclude = items(&file, "passkeys")
                     .iter()
