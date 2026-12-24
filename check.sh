@@ -11,6 +11,7 @@ docker run --network none --rm agentio-rust-dev sh tests/plugins.sh
 docker run --network none --rm agentio-rust-dev sh tests/sessions.sh
 docker run --network none --rm agentio-rust-dev bun tests/device.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp.ts
+docker run --network none --rm agentio-rust-dev bun tests/mcp-oauth.ts
 docker run --network none --rm agentio-rust-dev bun tests/help.ts
 docker build -f Dockerfile --target standalone -t agentio-rust .
 docker build -f Dockerfile --target compatibility -t agentio-rust-compat .

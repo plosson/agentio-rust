@@ -1,3 +1,5 @@
+mod oauth;
+pub use oauth::refresh;
 mod backend;
 pub use backend::Backend;
 mod definition;
@@ -128,14 +130,6 @@ fn catalog(
 }
 fn add(store: &mut Backend, a: &Args, cmd: &str, url: &str) -> Result<()> {
     store.writable()?;
-    if ["scope", "auth-server", "client-secret", "client-id"]
-        .iter()
-        .any(|k| a.has(k))
-    {
-        return Err(config(
-            "MCP OAuth registration is not available in this build",
-        ));
-    }
     let mut cred = json!({"v":1,"auth":"none","headers":{}});
     if let Some(headers) = a.flags.get("header") {
         for raw in headers {
@@ -161,6 +155,7 @@ fn add(store: &mut Backend, a: &Args, cmd: &str, url: &str) -> Result<()> {
     if let Some(tools) = a.flags.get("allow-tool") {
         cred["allowTools"] = json!(tools)
     }
+    authorize(url, a, &mut cred, &Value::Null)?;
     let entry = catalog(
         cmd,
         url,
@@ -276,7 +271,8 @@ fn diff(old: &[Value], next: &[Value]) -> Value {
 }
 pub fn dynamic(mut store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
     let cmd = raw[0];
-    let def = &store.data()["config"]["mcp"][cmd];
+    let definition = store.data()["config"]["mcp"][cmd].clone();
+    let def = &definition;
     if !def.is_object() {
         return Err(invalid("Unknown command. Run agentio --help"));
     }
@@ -321,8 +317,8 @@ pub fn dynamic(mut store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
         .find(|t| t["slug"] == op)
         .unwrap_or(&Value::Null);
     let (a, args) = flags::parse(cmd, tool, raw)?;
-    let entry = profiles::resolve(store.data(), cmd, &a)?;
-    let profile = vault::name(entry).ok_or_else(|| config("Malformed MCP profile"))?;
+    let entry = profiles::resolve(store.data(), cmd, &a)?.clone();
+    let profile = vault::name(&entry).ok_or_else(|| config("Malformed MCP profile"))?;
     if op == "refresh" {
         store.writable()?;
     }
@@ -408,4 +404,38 @@ pub fn dynamic(mut store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
         println!("{}", render(&result))
     }
     Ok(())
+}
+
+fn authorize(url: &str, a: &Args, cred: &mut Value, existing: &Value) -> Result<()> {
+    if !a.has("bearer") {
+        let mut probe = cred.clone();
+        probe["_probe"] = true.into();
+        match Transport::connect(url, &probe, false) {
+            Err(Error("MCP_CHALLENGE", header)) => oauth::signin(url, a, cred, &header, existing)?,
+            Err(e) => return Err(e),
+            Ok(_) => (),
+        }
+    }
+    Ok(())
+}
+pub fn validate(cmd: &str, profile: &str, def: &Value, c: &Value) -> Result<String> {
+    verify(def)?;
+    let v = catalog(cmd, text(def, "url"), c, profile, def, false)?;
+    Ok(format!("{} tools", items(&v["catalog"], "tools").len()))
+}
+pub fn renew(cmd: &str, profile: &str, def: &Value, c: &Value, a: &Args) -> Result<Value> {
+    verify(def)?;
+    let mut next = json!({"v":1,"auth":"none","headers":{}});
+    if c["headers"].is_object() {
+        next["headers"] = c["headers"].clone();
+    }
+    if next["headers"].as_object().is_some_and(|o| !o.is_empty()) {
+        next["auth"] = "headers".into();
+    }
+    if c["allowTools"].is_array() {
+        next["allowTools"] = c["allowTools"].clone();
+    }
+    authorize(text(def, "url"), a, &mut next, c)?;
+    validate(cmd, profile, def, &next)?;
+    Ok(next)
 }

@@ -202,7 +202,11 @@ fn collect(
                         hub.credentials(id, name, a)?["credentials"].clone()
                     } else {
                         let st = store.as_deref_mut().unwrap();
-                        if let Some(refresh) = plugin.and_then(|p| p.refresh)
+                        let mut lifecycle = plugin.and_then(|p| p.refresh);
+                        if plugin.is_none() && st.data["config"]["mcp"][id].is_object() {
+                            lifecycle = Some(crate::mcp::refresh)
+                        }
+                        if let Some(refresh) = lifecycle
                             && let Some(updated) =
                                 refresh(&st.data["credentials"][id][name], 300_000)?
                         {
@@ -219,6 +223,16 @@ fn collect(
                     }
                     if cat["external"].get(id).is_some() {
                         return crate::external::check(cat, id, name, &c);
+                    }
+                    if plugin.is_none() && crate::mcp::command_name(id) {
+                        let def = if let Some(hub) = hub {
+                            hub.request("GET",&format!("/v1/services/{id}"),Value::Null)?["definition"].clone()
+                        } else {
+                            store.as_ref().unwrap().data["config"]["mcp"][id].clone()
+                        };
+                        if def.is_object() {
+                            return crate::mcp::validate(id, name, &def, &c);
+                        }
                     }
                     let plugin = plugin
                         .ok_or_else(|| config("plugin is not installed in this agentio build"))?;

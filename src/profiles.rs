@@ -606,8 +606,11 @@ pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     let home = store.home.clone();
     let path = store.path.clone();
     let existing = store.data["credentials"][svc][&id].clone();
+    let mcp = store.data["config"]["mcp"][svc].clone();
     drop(store);
-    let result = if cat["external"][svc].is_object() {
+    let result = if mcp.is_object() {
+        Some(crate::mcp::renew(svc, &id, &mcp, &existing, a)?)
+    } else if cat["external"][svc].is_object() {
         crate::external::reauth(cat, svc, &id, &existing)?
     } else {
         renew(a, &id, &existing)?
@@ -617,6 +620,7 @@ pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     };
     let mut store = Store::open(home, a)?;
     if path != store.path
+        || store.data["config"]["mcp"][svc] != mcp
         || existing != store.data["credentials"][svc][&id]
         || !crate::google::items(&store.data["config"]["profiles"], svc)
             .iter()

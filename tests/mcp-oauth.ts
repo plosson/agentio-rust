@@ -1,0 +1,106 @@
+import { strict as assert } from "node:assert";
+import { mkdtempSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import { once } from "node:events";
+if(!await Bun.file('/.dockerenv').exists())throw Error('Docker only');
+const home=mkdtempSync('/tmp/oauth-');
+const env={...process.env,HOME:home,AGENTIO_HOME:home+'/config',AGENTIO_PASSPHRASE:'docker oauth fixture passphrase'};
+const cli='./target/release/agentio';
+let challenge='',redirect='',rotations=0,exchanges=0;
+const fixture=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
+ const {origin,pathname}=new URL(req.url);
+ switch(pathname){
+ case '/resource':return Response.json({resource:origin+'/mcp',authorization_servers:[origin]});
+ case '/.well-known/oauth-authorization-server':
+ return Response.json({issuer:origin,authorization_endpoint:origin+'/consent',token_endpoint:origin+'/token',registration_endpoint:origin+'/register',code_challenge_methods_supported:['S256'],authorization_response_iss_parameter_supported:true});
+ case '/register':{
+  const client=await req.json();
+  assert.equal(client.application_type,'native');
+  redirect=client.redirect_uris[0];
+  return Response.json({client_id:'client',client_secret:'fixture'});
+ }
+ case '/token':{
+  assert.equal(req.headers.get('authorization'),'Basic '+btoa('client:fixture'));
+  const params=new URLSearchParams(await req.text());
+  assert.equal(params.get('resource'),origin+'/mcp');
+  if(params.get('grant_type')==='authorization_code'){
+   exchanges++;
+   assert.equal(params.get('code'),'test-code');
+   assert.equal(params.get('redirect_uri'),redirect);
+   assert.equal(createHash('sha256').update(params.get('code_verifier')!).digest('base64url'),challenge);
+  }else{
+   assert.equal(params.get('grant_type'),'refresh_token');
+   assert.equal(params.get('refresh_token'),'rotate'+rotations);
+   rotations++;
+  }
+  return Response.json({token_type:'Bearer',access_token:'access'+rotations,refresh_token:'rotate'+rotations,expires_in:rotations>=2?3600:2});
+ }
+ case '/mcp':{
+  if(req.headers.get('authorization')!=='Bearer access'+rotations)return new Response(null,{status:401,headers:{'WWW-Authenticate':'Bearer resource_metadata="'+origin+'/resource", scope="read notes"'}});
+  const {id,method}=await req.json();
+  const result=method==='server/discover'?{serverInfo:{name:'Example'}}:method==='tools/list'?{tools:[{name:'read',inputSchema:{type:'object'},annotations:{readOnlyHint:true}}]}:{content:[{type:'text',text:'ok'}]};
+  return Response.json({jsonrpc:'2.0',id,result});
+ }
+ default:return new Response(null,{status:404});
+ }
+}});
+async function run(...args:string[]){
+ const child=Bun.spawn([cli,...args],{env,stdin:'ignore',stdout:'pipe',stderr:'pipe'});
+ const [status,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+ assert.equal(status,0,err);return out.trim()
+}
+async function signin(valid:boolean){
+ const proc=spawn(cli,['mcp','add','secure',String(fixture.url)+'mcp'],{env});
+ const timer=setTimeout(()=>proc.kill(),20000);
+ const lines=createInterface({input:proc.stderr});
+ const done=once(proc,'exit');
+ try{
+  let saw=false;
+  for await(const line of lines){
+   if(!line.startsWith('http://'))continue;
+   saw=true;
+   const url=new URL(line),q=url.searchParams;
+   assert.equal(q.get('scope'),'read notes');
+   assert.equal(q.get('client_id'),'client');
+   assert.equal(q.get('redirect_uri'),redirect);
+   assert.equal(q.get('code_challenge_method'),'S256');
+   challenge=q.get('code_challenge')!;
+   const reply=new URL(redirect);
+   reply.hostname='127.0.0.1';
+   reply.search=new URLSearchParams({code:'test-code',state:q.get('state')!,iss:valid?url.origin:'https://invalid.example'}).toString();
+   assert.equal((await fetch(reply)).status,valid?200:400);
+  }
+  assert(saw);
+  const [status]=await done;
+  if(valid)assert.equal(status,0);else assert.notEqual(status,0);
+ }finally{clearTimeout(timer);proc.kill()}
+}
+try{
+ await run('vault','init','--no-migrate');
+ await signin(false);
+ assert.equal(exchanges,0);
+ await signin(true);
+ assert.equal(exchanges,1);
+ assert.equal(await run('secure','read'),'ok');
+ assert.equal(rotations,1);
+ const daemon=spawn(cli,['daemon','start','--host','127.0.0.1','--port','0','--json'],{env});
+ const lines=createInterface({input:daemon.stdout});
+ try{
+  const {url}=JSON.parse((await once(lines,'line'))[0]);
+  const key=await run('key','create','test','--url',url,'--profiles','secure/default');
+  for(let i=0;i<2;i++){
+   const response=await fetch(url+'/v1/profiles/secure/default/credentials',{method:'POST',headers:{Authorization:'Bearer '+key}});
+   assert.equal(response.status,200);
+   const {credentials}=await response.json();
+   assert.equal(credentials.accessToken,'access2');
+   assert.equal(credentials.clientSecret,undefined);
+   assert.equal(credentials.refreshToken,undefined);
+  }
+  assert.equal(rotations,2);
+   const report=JSON.parse(await run('status','--json'));
+   assert.equal(report.services.secure[0].info,'1 tools');
+ }finally{daemon.kill();lines.close()}
+ console.log('MCP OAuth discovery, registration, issuer, PKCE, refresh and hub redaction checks passed');
+}finally{fixture.stop(true)}

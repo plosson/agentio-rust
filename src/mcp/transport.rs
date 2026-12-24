@@ -105,6 +105,14 @@ impl<'a> Transport<'a> {
             .map_err(|_| Error("NETWORK_ERROR", "Cannot connect to MCP server".into()))?;
         let status = response.status().as_u16();
         if matches!(status, 401 | 403) {
+            if self.creds["_probe"] == true && (status == 401 || self.creds["auth"] == "none") {
+                let header = response
+                    .headers()
+                    .get("www-authenticate")
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or_default();
+                return Err(Error("MCP_CHALLENGE", header.into()));
+            }
             return Err(Error(
                 if status == 401 {
                     "AUTH_EXPIRED"

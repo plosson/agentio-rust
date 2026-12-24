@@ -45,7 +45,7 @@ pub fn authorize(
     }
     Ok((code?, redirect))
 }
-fn callback(raw: &str, redirect: &str, state: &str) -> Result<String> {
+pub(crate) fn callback(raw: &str, redirect: &str, state: &str) -> Result<String> {
     let bad = || Error("AUTH_FAILED", "Invalid OAuth callback".into());
     let url = url::Url::parse(raw).map_err(|_| bad())?;
     if raw.split_once('?').map(|s| s.0) != Some(redirect) {

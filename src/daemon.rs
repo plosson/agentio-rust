@@ -199,9 +199,11 @@ impl State {
                 let refresh = !raw
                     .split_once('?')
                     .is_some_and(|(_, q)| q.split('&').any(|kv| kv == "refresh=false"));
-                if refresh
-                    && let Some(update) = crate::plugins::lookup(&svc).and_then(|p| p.refresh)
-                {
+                let mut lifecycle = crate::plugins::lookup(&svc).and_then(|p| p.refresh);
+                if lifecycle.is_none() && data["config"]["mcp"][svc.as_ref()].is_object() {
+                    lifecycle = Some(crate::mcp::refresh)
+                }
+                if refresh && let Some(update) = lifecycle {
                     match update(credentials, 600_000) {
                         Ok(Some(updated)) => {
                             // The exchange happens outside the vault lock. Check the key and
@@ -234,9 +236,7 @@ impl State {
                                     json!({"error":"Credentials changed during refresh"}),
                                 );
                             }
-                            let public = crate::plugins::lookup(&svc)
-                                .unwrap()
-                                .public_credentials(&updated);
+                            let public = public_credentials(&svc, &updated);
                             store.data["credentials"][svc.as_ref()][id.as_ref()] = updated;
                             if store.save().is_err() {
                                 return (
@@ -258,18 +258,7 @@ impl State {
                         Ok(None) => (),
                     }
                 }
-                let credentials = crate::plugins::lookup(&svc)
-                    .map(|p| p.public_credentials(credentials))
-                    .unwrap_or_else(|| {
-                        let mut result = credentials.clone();
-                        if svc != "secrets"
-                            && let Some(obj) = result.as_object_mut()
-                        {
-                            obj.remove("refreshToken");
-                            obj.remove("clientSecret");
-                        }
-                        result
-                    });
+                let credentials = public_credentials(&svc, credentials);
                 return (
                     200,
                     json!({"service":svc,"name":id,"readOnly":key["readOnly"]==true||e["readOnly"]==true,"refreshed":false,"credentials":credentials}),
@@ -628,4 +617,19 @@ fn write_profile(
         crate::usage::rename(&store.path, &svc, &id, to)
     }
     Ok(response)
+}
+
+fn public_credentials(svc: &str, credentials: &Value) -> Value {
+    crate::plugins::lookup(svc)
+        .map(|p| p.public_credentials(credentials))
+        .unwrap_or_else(|| {
+            let mut result = credentials.clone();
+            if svc != "secrets"
+                && let Some(obj) = result.as_object_mut()
+            {
+                obj.remove("refreshToken");
+                obj.remove("clientSecret");
+            }
+            result
+        })
 }

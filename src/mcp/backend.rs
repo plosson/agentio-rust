@@ -106,9 +106,13 @@ impl<'a> Backend<'a> {
         }
         Ok(())
     }
-    pub fn creds(&self, cmd: &str, profile: &str, a: &Args) -> Result<(Value, bool)> {
+    pub fn creds(&mut self, cmd: &str, profile: &str, a: &Args) -> Result<(Value, bool)> {
         match self {
             Self::Local(store) => {
+                if let Some(fresh) = refresh(&store.data["credentials"][cmd][profile], 300_000)? {
+                    store.data["credentials"][cmd][profile] = fresh;
+                    store.save()?;
+                }
                 crate::usage::local(store, cmd, profile, a);
                 Ok((store.data["credentials"][cmd][profile].clone(), false))
             }
