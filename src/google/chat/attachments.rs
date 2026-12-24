@@ -1,23 +1,5 @@
 use super::*;
-fn safe(raw: &str) -> String {
-    let s = raw
-        .chars()
-        .map(|c| {
-            if c.is_control() || "/\\:*?\"<>|".contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .take(130)
-        .collect::<String>();
-    let s = s.trim().trim_matches('.');
-    if s.is_empty() {
-        "attachment".into()
-    } else {
-        s.into()
-    }
-}
+use crate::attachment::{safe, unique};
 fn path(raw: &str) -> Result<String> {
     if raw.split('/').any(|s| matches!(s, "." | ".." | "")) {
         return Err(invalid("Invalid resource name"));
@@ -73,7 +55,7 @@ pub(super) fn one(api: &Client, a: &Args) -> Result<()> {
     let mut dest = a
         .get("out")
         .map(String::from)
-        .unwrap_or_else(|| safe(text(&f, "contentName")));
+        .unwrap_or_else(|| safe(text(&f, "contentName"), false));
     let n = fetch(api, &f, &mut dest, !a.has("out"))?;
     println!("Saved: {dest}\nBytes: {n}");
     opt(&f, "contentType", "Type");
@@ -115,24 +97,11 @@ pub(super) fn export(api: &Client, a: &Args, rows: &[Value], as_json: bool) -> R
             let date = text(m, "createTime").get(..10).unwrap_or("unknown-date");
             let base = format!(
                 "{}_{}_{}",
-                safe(date),
-                safe(who)
-                    .chars()
-                    .take(60)
-                    .collect::<String>()
-                    .replace(' ', "-"),
-                safe(name)
+                safe(date, false),
+                safe(who, true),
+                safe(name, false)
             );
-            let mut filename = base.clone();
-            let mut i = 2;
-            while !used.insert(filename.clone()) {
-                filename = if let Some((stem, ext)) = base.rsplit_once('.') {
-                    format!("{stem} ({i}).{ext}")
-                } else {
-                    format!("{base} ({i})")
-                };
-                i += 1
-            }
+            let filename = unique(&base, &mut used);
             let mut target = dir.join(filename).to_string_lossy().to_string();
             let mut entry = json!({"messageName":m["name"],"createTime":m["createTime"],"sender":who,"attachmentName":f["name"],"contentName":name,"contentType":text(f,"contentType"),"source":f["source"].as_str().unwrap_or(if f["driveDataRef"].is_object(){"DRIVE_FILE"}else{"UPLOADED_CONTENT"}),"status":"planned"});
             if let Some(email) = m["sender"]["email"].as_str() {

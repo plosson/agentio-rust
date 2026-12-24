@@ -66,6 +66,8 @@ The public `/install.md` guide and `/mcp` discovery endpoint work while the vaul
 
 Implemented service handlers include ChatGPT, Claude, Confluence, Discourse, Dropbox, Elastic, Falco, GitHub, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Higgsfield, Jev, Jira, Kite, Memory, MeTube, Notes, Pagerio, Picsi, Recommand, Revolut, RSS, Secrets, Slack, Spotify, SQL and WhatsApp. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
 
+Gmail label and archive operations accept IDs from arguments or stdin. Use `--dry-run` to check a batch without contacting Gmail. A failed chunk does not stop later chunks. Partial failures in a batch or a multi-item draft or filter deletion return exit code 5. Gmail downloads sanitize filenames and resolve duplicates within a message without regard to case. **Existing files at the resulting paths are replaced.** All attachment requests finish before any files are written.
+
 The Docker suite compares Google Sheets and Slides requests, terminal output and exported file bytes with the Bun client. Fixtures include quoted sheet names, range formatting, resizing, slide titles, speaker notes and read-only profiles.
 
 Apps Script supports project creation, metadata, listing, deletion and file transfer. `gscript delete` previews the target. **With `--force` it calls Drive's permanent delete API.** A pull checks the destination's `.clasp.json` before replacing a different project. A push requires `appsscript.json` and replaces the remote file set. The Rust client skips symbolic links when collecting files and writes downloaded files directly inside the selected directory.

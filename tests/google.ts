@@ -24,7 +24,7 @@ mock.module("../../src/utils/command-tree",()=>({addExamples:cmd=>cmd}));
 
 export function redirect(url:string,resources:any[]){
   for(const resource of resources){
-    for(const name of ["list","get","getContent","updateContent","insert","patch","delete","query","move","clear","export","batchUpdate","create","update","copy","append"]){
+    for(const name of ["list","get","getContent","updateContent","modify","batchModify","insert","patch","delete","query","move","clear","export","batchUpdate","create","update","copy","append"]){
       const original=resource[name]?.bind(resource);
       if(original) resource[name]=(params,options={})=>original(params,{...options,rootUrl:url,headers:{Authorization:"Bearer "+token},retry:false});
     }
@@ -44,12 +44,16 @@ export async function compareGoogle(
   const write=process.stdout.write;
   if(argv[0]==="gscript" && argv[1]==="get")process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
   const log=console.log, error=console.error;
+  const exit=process.exit;
+  const stopped=Symbol();
+  let expectedCode=0;
+  if(argv[0]==="gmail")process.exit=((code:number)=>{expectedCode=code;throw stopped;}) as typeof exit;
   console.error=(s="")=>{expectedErr+=s+"\n"};
   console.log=(s="")=>{expected+=s+"\n"};
   try {await program.parseAsync(argv,{from:"user"});}
-  catch(e) {if(!e.code)throw e; expected=e.code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";}
-  finally {process.stdout.write=write;console.log=log;console.error=error;}
-  const output=argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
+  catch(e) {if(e!==stopped){if(!e.code)throw e; expected+=e.code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";}}
+  finally {process.exit=exit;process.stdout.write=write;console.log=log;console.error=error;}
+  const output=argv[1]!=="attachment" && argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
   const bytes=output && existsSync(output)?readFileSync(output):undefined;
   if(output && bytes)unlinkSync(output);
   options.resetFiles?.();
@@ -60,17 +64,19 @@ export async function compareGoogle(
     stdout:"pipe",stderr:"pipe",stdin:stdin?Buffer.from(stdin):"ignore"
   });
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-  assert.equal(code,0,err);
+  assert.equal(code,expectedCode,argv.join(" ")+err);
   if(output)assert.deepEqual(existsSync(output)?readFileSync(output):undefined,bytes);
   const actual=out.split("BEGIN OUTPUT\n")[1]?.split("END OUTPUT")[0];
   // Bun starts three independent inspections concurrently before a Docs upload.
   // Compare that group as a set, while keeping any media write in its original position.
   function ordered(rows:any[]) {
+    if(argv[0]==="gmail" && argv[1]==="filters" && ["get","list"].includes(argv[2]))return [...rows].sort((a,b)=>a.path.localeCompare(b.path));
     if(argv[0]!=="gdocs" || argv[1]!=="update")return rows;
     const upload=rows.findIndex(r=>r.path.startsWith("/upload/"));
     const split=upload<0?rows.length:upload;
     return [...rows.slice(0,split).sort((a,b)=>a.path.localeCompare(b.path)),...rows.slice(split)];
   }
-  try {assert.deepEqual(ordered(calls),ordered(reference)); assert.equal(actual,expected);assert.equal(err,expectedErr);}
+  const timing=(s:string)=>argv[0]==="gmail"?s.replace(/(\] chunk .*? in )\d+ms/g,"$1<duration>ms"):s;
+  try {assert.deepEqual(ordered(calls),ordered(reference)); assert.equal(actual,expected);assert.equal(timing(err),timing(expectedErr));}
   catch(e){console.error(argv);throw e;}
 }

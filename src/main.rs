@@ -1,5 +1,6 @@
 mod ask;
 mod atlassian;
+mod attachment;
 mod claude;
 mod cli;
 #[cfg(feature = "upstream-plugins")]
@@ -216,6 +217,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
     if remote || path.is_some_and(|p| Path::new(p).exists()) {
         match a.path.first().map(String::as_str) {
             Some("gdocs" | "gsheets" | "gslides" | "gscript") => google::files::prepare(&mut a)?,
+            Some("gmail") => google::gmail::prepare(&mut a)?,
             Some("gcal") => google::calendar::validate(&a)?,
             Some("gtasks") => google::tasks::validate(&a)?,
             _ => (),
@@ -360,6 +362,9 @@ fn main() {
     compat::dispatch(&args);
     let mut cat = catalog::load();
     if let Err(Error(code, message)) = run(&mut cat, &args) {
+        if code == "MAIL_PARTIAL_FAILURE" {
+            std::process::exit(5)
+        }
         if code == "PARTIAL_FAILURE" && message.is_empty() {
             std::process::exit(1)
         }

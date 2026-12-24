@@ -72,12 +72,22 @@ impl<'a> Client<'a> {
         Ok(Self { base, token })
     }
     fn request(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
+        self.request_with_status(method, path, payload)
+            .map_err(|(_, err)| err)
+    }
+    fn request_with_status(
+        &self,
+        method: &str,
+        path: &str,
+        payload: Value,
+    ) -> std::result::Result<Value, (u16, Error)> {
         let mut response = services::request_raw(
             method,
             &format!("{}{path}", self.base),
             Some(self.token),
             payload,
-        )?;
+        )
+        .map_err(|e| (0, e))?;
         let status = response.status();
         if status.as_u16() == 204 {
             return Ok(Value::Null);
@@ -93,16 +103,24 @@ impl<'a> Client<'a> {
                 .and_then(|v| v["error"]["message"].as_str().map(String::from))
                 .filter(|s| !s.is_empty() && !s.contains(self.token))
                 .unwrap_or_else(|| format!("Service returned HTTP {}", status.as_u16()));
-            return Err(Error(
-                if status.as_u16() == 404 {
-                    "NOT_FOUND"
-                } else {
-                    "API_ERROR"
-                },
-                message,
+            return Err((
+                status.as_u16(),
+                Error(
+                    if status.as_u16() == 404 {
+                        "NOT_FOUND"
+                    } else {
+                        "API_ERROR"
+                    },
+                    message,
+                ),
             ));
         }
-        data.map_err(|_| Error("API_ERROR", "Invalid JSON response".into()))
+        data.map_err(|_| {
+            (
+                status.as_u16(),
+                Error("API_ERROR", "Invalid JSON response".into()),
+            )
+        })
     }
     pub fn call(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
         services::request(
@@ -619,7 +637,7 @@ mod wire_tests {
                 (
                     "POST",
                     "/messages/id/modify",
-                    json!({"addLabelIds":["L1"],"removeLabelIds":[]}),
+                    json!({"addLabelIds":["L1"]}),
                     json!({}),
                 ),
             ],
@@ -739,6 +757,12 @@ mod comparison {
         )
         .unwrap();
         println!("BEGIN OUTPUT");
+        if args.path[0] == "gmail"
+            && let Err(Error(code, msg)) = gmail::prepare(&mut args)
+        {
+            println!("{code}: {msg}\nEND OUTPUT");
+            return;
+        }
         if matches!(
             args.path[0].as_str(),
             "gdocs" | "gslides" | "gsheets" | "gscript"
@@ -769,10 +793,20 @@ mod comparison {
                 );
                 files::execute(&ctx, &client, &Client::new(&ctx, &drive).unwrap())
             }
+            "gmail" => {
+                if args.has("dry-run") {
+                    gmail::dry_run(&args)
+                } else {
+                    gmail::execute(&ctx, &client)
+                }
+            }
             "gcal" => calendar::validate(&args).and_then(|_| calendar::execute(&ctx, &client)),
             "gtasks" => tasks::validate(&args).and_then(|_| tasks::execute(&ctx, &client)),
             _ => panic!("unsupported Google fixture"),
         };
+        if let Err(Error("MAIL_PARTIAL_FAILURE", _)) = &result {
+            std::process::exit(5);
+        }
         if let Err(Error(code, msg)) = result {
             println!("{code}: {msg}");
         }
@@ -791,6 +825,11 @@ mod comparison {
     #[ignore = "Docker with the Bun reference"]
     fn compare_bun_calendar() {
         compare("tests/calendar.ts")
+    }
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_gmail() {
+        compare("tests/gmail.ts")
     }
     #[test]
     #[ignore = "Docker with the Bun reference"]

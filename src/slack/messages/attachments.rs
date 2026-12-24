@@ -1,6 +1,6 @@
 use super::*;
+use crate::attachment::{safe, unique};
 use std::path::{Path, PathBuf};
-use unicode_normalization::UnicodeNormalization;
 
 pub(super) fn file(f: &Value) -> Value {
     let name = [text(f, "name"), text(f, "title")]
@@ -26,45 +26,6 @@ pub(super) fn file(f: &Value) -> Value {
     v
 }
 
-fn safe(raw: &str, sender: bool) -> String {
-    let cleaned = raw
-        .nfc()
-        .filter(|c| !c.is_ascii_control())
-        .map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c })
-        .collect::<String>();
-    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let name = cleaned.trim_start_matches('.').trim_end_matches([' ', '.']);
-    if name.is_empty() {
-        return if sender { "unknown" } else { "attachment" }.into();
-    }
-    let limit = if sender { 60 } else { 120 };
-    let mut name = if name.encode_utf16().count() > limit {
-        let ext = name
-            .rfind('.')
-            .map(|i| &name[i..])
-            .filter(|s| s.encode_utf16().count() <= 10)
-            .unwrap_or("");
-        let mut budget = limit - ext.encode_utf16().count();
-        let stem = name
-            .chars()
-            .take_while(|c| {
-                if let Some(left) = budget.checked_sub(c.len_utf16()) {
-                    budget = left;
-                    true
-                } else {
-                    false
-                }
-            })
-            .collect::<String>();
-        format!("{}{ext}", stem.trim_end())
-    } else {
-        name.to_owned()
-    };
-    if sender {
-        name = name.replace(' ', "-")
-    }
-    name
-}
 fn destination(out: Option<&str>, name: &str) -> Result<PathBuf> {
     let dir = Path::new(out.unwrap_or("."));
     if let Some(s) = out {
@@ -191,16 +152,7 @@ pub(super) fn export(api: &Api, a: &Args, data: &Value) -> Result<bool> {
                     safe(sender, true),
                     safe(text(f, "name"), false)
                 );
-                let mut name = base.clone();
-                let mut n = 2;
-                while !used.insert(name.to_lowercase()) {
-                    name = if let Some((stem, ext)) = base.rsplit_once('.') {
-                        format!("{stem} ({n}).{ext}")
-                    } else {
-                        format!("{base} ({n})")
-                    };
-                    n += 1
-                }
+                let name = unique(&base, &mut used);
                 let path = absolute.join(name);
                 let mut e = json!({"conversationId":c["id"],"conversation":c["name"],"messageTs":m["ts"],"time":time,"fileId":f["id"],"name":f["name"],"savedPath":path,"status":"planned"});
                 for k in ["user", "userName", "realName", "permalink"] {

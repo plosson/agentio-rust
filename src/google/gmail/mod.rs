@@ -1,9 +1,12 @@
 use super::*;
+use crate::attachment::{safe, unique};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as URL64},
 };
+use std::collections::HashSet;
 use std::{fs, io::IsTerminal, path::Path};
+mod batch;
 mod compose;
 mod labels;
 const BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -12,7 +15,7 @@ fn header<'a>(message: &'a Value, name: &str) -> &'a str {
     items(&message["payload"], "headers")
         .iter()
         .rev()
-        .find(|h| text(h, "name").eq_ignore_ascii_case(name))
+        .find(|h| text(h, "name").eq_ignore_ascii_case(name) && !text(h, "value").is_empty())
         .map(|h| text(h, "value"))
         .unwrap_or("")
 }
@@ -24,14 +27,14 @@ fn decode(s: &str) -> Result<Vec<u8>> {
 }
 fn part<'a>(p: &'a Value, mime: &str) -> Option<&'a str> {
     if p["mimeType"] == mime
-        && let Some(s) = p["body"]["data"].as_str()
+        && let Some(s) = p["body"]["data"].as_str().filter(|s| !s.is_empty())
     {
         return Some(s);
     }
     items(p, "parts").iter().find_map(|child| part(child, mime))
 }
 fn attachments<'a>(p: &'a Value, out: &mut Vec<&'a Value>) {
-    if !text(p, "filename").is_empty() && p["body"]["attachmentId"].is_string() {
+    if !text(p, "filename").is_empty() && !text(&p["body"], "attachmentId").is_empty() {
         out.push(p);
     }
     for child in items(p, "parts") {
@@ -57,18 +60,38 @@ fn labels(m: &Value) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+fn addresses(m: &Value, k: &str) -> String {
+    header(m, k)
+        .split(',')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn mail_error(Error(code, msg): Error, id: Option<&str>, operation: &str) -> Error {
+    if code == "NOT_FOUND"
+        && let Some(id) = id
+    {
+        return Error("NOT_FOUND", format!("Message not found: {id}"));
+    }
+    Error("API_ERROR", format!("{operation}: {msg}"))
+}
+fn fetch(client: &Client, path: &str, id: Option<&str>) -> Result<Value> {
+    client
+        .request("GET", path, Value::Null)
+        .map_err(|e| mail_error(e, id, "Gmail API error"))
+}
+
 fn list(client: &Client, a: &Args) -> Result<()> {
-    let limit = a
-        .get("limit")
-        .unwrap_or("10")
-        .parse::<usize>()
-        .map_err(|_| invalid("Invalid limit"))?
-        .min(10000);
+    let limit = a.get("limit").map_or(10, |v| {
+        decimal(v).unwrap_or_default().clamp(0, 10000) as usize
+    });
     let mut q = a.get("query").unwrap_or("").to_string();
     for label in a.flags.get("label").into_iter().flatten() {
         q.push_str(&format!(" label:{label}"));
     }
     let mut page = String::new();
+    let mut seen = HashSet::new();
     let mut rows = vec![];
     let mut total = 0;
     while rows.len() < limit {
@@ -79,22 +102,31 @@ fn list(client: &Client, a: &Args) -> Result<()> {
         if !page.is_empty() {
             params.push(("pageToken", page.clone()));
         }
-        let data = client.get(&query("/messages", &params))?;
+        let data = fetch(client, &query("/messages", &params), None)?;
         if total == 0 {
             total = data["resultSizeEstimate"].as_u64().unwrap_or_default();
         }
         rows.extend(
             items(&data, "messages")
                 .iter()
-                .filter(|v| v["id"].is_string() && v["threadId"].is_string())
+                .filter(|v| !text(v, "id").is_empty() && !text(v, "threadId").is_empty())
                 .take(limit - rows.len())
                 .cloned(),
         );
         let next = text(&data, "nextPageToken");
-        if next.is_empty() || next == page {
+        if next.is_empty() || !seen.insert(next.to_owned()) {
             break;
         }
         page = next.into();
+    }
+    if limit <= 100 {
+        for m in &mut rows {
+            let path = format!(
+                "/messages/{}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date",
+                enc(text(m, "id"))
+            );
+            *m = fetch(client, &path, None)?;
+        }
     }
     if a.has("ids-only") {
         for m in rows {
@@ -106,20 +138,28 @@ fn list(client: &Client, a: &Args) -> Result<()> {
         total = rows.len() as u64;
     }
     println!("Messages ({} of ~{total})\n", rows.len());
-    for (i, mut m) in rows.into_iter().enumerate() {
-        if limit <= 100 {
-            m=client.get(&format!("/messages/{}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date",enc(text(&m,"id"))))?;
-        }
+    for (i, m) in rows.into_iter().enumerate() {
         println!(
             "[{}] {} | thread:{}",
             i + 1,
             text(&m, "id"),
             text(&m, "threadId")
         );
+        if limit > 100 {
+            println!();
+            continue;
+        }
         for k in ["From", "To", "Date", "Subject"] {
             let v = header(&m, k);
             if !v.is_empty() {
-                println!("    {k}: {v}");
+                println!(
+                    "    {k}: {}",
+                    if k == "To" {
+                        addresses(&m, k)
+                    } else {
+                        v.into()
+                    }
+                );
             } else if k == "Subject" && limit <= 100 {
                 println!("    Subject: (no subject)");
             }
@@ -136,47 +176,55 @@ fn list(client: &Client, a: &Args) -> Result<()> {
     Ok(())
 }
 fn download(client: &Client, a: &Args, parts: &[&Value]) -> Result<()> {
-    if parts.is_empty() {
+    let id = a.arg(0)?;
+    let wanted = a.get("name").filter(|s| !s.is_empty());
+    let mut selected = Vec::new();
+    let mut any = false;
+    // Finish fetching the whole batch before creating output files.
+    for p in parts {
+        let path = format!(
+            "/messages/{}/attachments/{}",
+            enc(id),
+            enc(text(&p["body"], "attachmentId"))
+        );
+        let data = fetch(client, &path, Some(id))?;
+        let encoded = text(&data, "data");
+        if encoded.is_empty() {
+            continue;
+        }
+        any = true;
+        let file = text(p, "filename");
+        if wanted.is_none_or(|name| name == file) {
+            selected.push((file, decode(encoded)?));
+        }
+    }
+    if !any {
         println!("No attachments found");
         return Ok(());
     }
-    let dir = Path::new(a.get("output").unwrap_or("."));
-    let selected = parts
-        .iter()
-        .filter(|p| a.get("name").is_none_or(|s| s == text(p, "filename")))
-        .collect::<Vec<_>>();
     if selected.is_empty() {
-        return Err(Error("NOT_FOUND", "Attachment not found".into()));
+        return Err(Error(
+            "NOT_FOUND",
+            format!("Attachment not found: {}", wanted.unwrap_or_default()),
+        ));
     }
-    if selected.len() > 1 {
+    let dir = std::path::absolute(a.get("output").unwrap_or("."))?;
+    let multiple = selected.len() > 1;
+    if multiple {
         println!("Downloading {} attachment(s)...\n", selected.len());
     }
-    fs::create_dir_all(dir)?;
-    for p in selected {
-        let file = text(p, "filename");
-        let safe = file
-            .rsplit(['/', '\\'])
-            .next()
-            .filter(|s| !matches!(*s, "." | ".." | ""))
-            .unwrap_or("attachment");
-        let data = client.get(&format!(
-            "/messages/{}/attachments/{}",
-            enc(a.arg(0)?),
-            enc(text(&p["body"], "attachmentId"))
-        ))?;
-        let bytes = decode(text(&data, "data"))?;
-        let mut dest = dir.join(safe);
-        let mut i = 2;
-        while dest.symlink_metadata().is_ok() {
-            dest = dir.join(format!("{i}-{safe}"));
-            i += 1;
-        }
-        crate::store::private(&dest, &bytes, true)?;
+    let mut used = HashSet::new();
+    for (file, bytes) in selected {
+        let dest = dir.join(unique(&safe(file, false), &mut used));
+        crate::store::private(&dest, &bytes, false)?;
         println!(
             "Downloaded: {file}\n  Path: {}\n  Size: {}",
             dest.display(),
             size(bytes.len())
         );
+        if multiple {
+            println!();
+        }
     }
     Ok(())
 }
@@ -234,11 +282,15 @@ fn get(client: &Client, a: &Args, op: &str) -> Result<()> {
         a.get("format").unwrap_or("text")
     };
     let raw = format == "raw";
-    let m = client.get(&format!(
-        "/messages/{}?format={}",
-        enc(a.arg(0)?),
-        if raw { "raw" } else { "full" }
-    ))?;
+    let m = fetch(
+        client,
+        &format!(
+            "/messages/{}?format={}",
+            enc(a.arg(0)?),
+            if raw { "raw" } else { "full" }
+        ),
+        Some(a.arg(0)?),
+    )?;
     let mut parts = vec![];
     attachments(&m["payload"], &mut parts);
     if op == "attachment" {
@@ -271,7 +323,7 @@ fn get(client: &Client, a: &Args, op: &str) -> Result<()> {
         for k in ["To", "CC"] {
             let v = header(&m, k);
             if !v.is_empty() {
-                println!("{k}: {v}");
+                println!("{k}: {}", addresses(&m, k));
             }
         }
         let subject = header(&m, "Subject");
@@ -304,6 +356,37 @@ fn get(client: &Client, a: &Args, op: &str) -> Result<()> {
     println!("{body}");
     Ok(())
 }
+pub fn prepare(a: &mut Args) -> Result<()> {
+    if a.path == ["gmail", "filters", "create"] {
+        labels::criteria(a)?;
+    }
+    if a.path == ["gmail", "archive"] || a.path == ["gmail", "label"] {
+        let archive = a.path[1] == "archive";
+        if !archive && !a.has("apply") && !a.has("remove") {
+            return Err(invalid("Specify at least one --apply or --remove"));
+        }
+        if a.pos.is_empty() && !std::io::stdin().is_terminal() {
+            a.pos = std::io::read_to_string(std::io::stdin())?
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+        }
+        if a.pos.is_empty() {
+            let what = if archive { "message IDs" } else { "IDs" };
+            return Err(invalid(format!(
+                "No {what} provided\nSuggestion: Pass IDs as args or pipe via stdin"
+            )));
+        }
+    }
+    if a.path == ["gmail", "mark"] {
+        match (a.has("read"), a.has("unread")) {
+            (true, true) => return Err(invalid("Cannot specify both --read and --unread")),
+            (false, false) => return Err(invalid("Specify --read or --unread")),
+            _ => (),
+        }
+    }
+    Ok(())
+}
 pub fn run(ctx: &Context) -> Result<()> {
     let client = Client::new(ctx, BASE)?;
     execute(ctx, &client)
@@ -322,37 +405,43 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             | "filters list"
             | "filters get"
     ) {
-        ctx.writable(&op)?;
+        ctx.writable(match op.as_str() {
+            "send" => "send email",
+            "draft" if !a.pos.is_empty() => "update draft",
+            "draft" => "create draft",
+            "draft delete" => "delete draft",
+            "mark" => "mark email",
+            "archive" => "archive email",
+            "label" => "modify labels",
+            "labels create" => "create label",
+            "labels rename" => "rename label",
+            "labels delete" => "delete label",
+            "filters create" => "create filter",
+            "filters delete" => "delete filter",
+            other => other,
+        })?;
     }
     match op.as_str() {
         "get" | "attachment" | "export" => get(client, a, &op),
         "list" | "search" => list(client, a),
         "mark" => {
-            if a.has("read") == a.has("unread") {
-                return Err(invalid("Specify --read or --unread"));
-            }
             let key = if a.has("read") {
                 "removeLabelIds"
             } else {
                 "addLabelIds"
             };
             for id in &a.pos {
-                client.call(
-                    "POST",
-                    &format!("/messages/{}/modify", enc(id)),
-                    json!({(key):["UNREAD"]}),
-                )?;
+                client
+                    .request(
+                        "POST",
+                        &format!("/messages/{}/modify", enc(id)),
+                        json!({(key):["UNREAD"]}),
+                    )
+                    .map_err(|e| mail_error(e, Some(id), "Failed to update message"))?;
                 println!(
                     "Marked {id} as {}",
                     if a.has("read") { "read" } else { "unread" }
                 );
-            }
-            Ok(())
-        }
-        "draft delete" => {
-            for id in &a.pos {
-                client.call("DELETE", &format!("/drafts/{}", enc(id)), Value::Null)?;
-                println!("Deleted draft: {id}");
             }
             Ok(())
         }
@@ -361,5 +450,5 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
     }
 }
 pub fn dry_run(a: &Args) -> Result<()> {
-    labels::batch(None, a, &a.path[1])
+    batch::run(None, a, &a.path[1])
 }
