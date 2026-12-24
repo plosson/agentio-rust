@@ -67,6 +67,8 @@ The public `/install.md` guide and `/mcp` discovery endpoint work while the vaul
 
 Implemented service handlers include ChatGPT, Claude, Confluence, Discourse, Dropbox, Elastic, Falco, GitHub, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Higgsfield, Jev, Jira, Kite, Memory, MeTube, Notes, Pagerio, Picsi, Recommand, Revolut, RSS, Secrets, Slack, Spotify, SQL and WhatsApp. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
 
+Dropbox setup uses an app key and the code Dropbox displays after browser authorization. Uploads through 150 MiB use one request. Larger uploads use 8 MiB chunks and a separate commit. Folder downloads produce ZIP archives. `dropbox delete` asks for confirmation unless you pass `--force`. Docker comparisons cover all 11 file and account commands, read-only profiles, OAuth exchange and refresh.
+
 Google Chat refreshes the workspace directory after 24 hours. An incremental refresh applies additions, changes and deletions. If the sync token is rejected, the client fetches the complete directory. The private cache is scoped to the signed-in email address. Use `gchat directory refresh` to force a full sync.
 
 `gchat attachments` reads one page at a time and downloads up to four files concurrently. The JSON and CSV manifests preserve message order and include individual failures. A partial export returns exit code 1. Use `--dry-run` to write the manifests without downloading files. An OAuth profile needs Drive read access for Drive attachments. Webhook profiles can only send messages.

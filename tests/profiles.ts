@@ -53,6 +53,7 @@ function compare(command:string|string[],mode="local"){
   return actual;
 }
 try{
+  compare(["dropbox","profile","add","--app-key"," "]);
   for(const cmd of [
     "profile list notes","profile list rss","profile add nonexistent","profile rename unknown abc def",
     "profile remove unknown demo","profile list retired","profile rename retired old new",

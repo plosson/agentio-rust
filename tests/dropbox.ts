@@ -1,0 +1,160 @@
+import {mock} from "bun:test";
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync,writeFileSync,truncateSync,readFileSync,unlinkSync} from "node:fs";
+import {Command} from "commander";
+assert(existsSync("/.dockerenv"));
+
+let mode="", stdin="", diagnostics="", readOnly=false, remote=false;
+const credentials={accessToken:"fixture-bearer",refreshToken:"fixture-refresh",appKey:"demo",accountId:"owner",email:"user@example.org"};
+mock.module("../../src/utils/client-factory",()=>({createClientGetter:({createClient})=>async()=>({client:createClient(credentials),profile:"demo"})}));
+mock.module("../../src/utils/stdin",()=>({confirm:async question=>{
+  diagnostics+=question+" (y/n): ";
+  return ["y","yes"].includes(stdin.trim().toLowerCase());
+}}));
+mock.module("../../src/utils/profile-commands",()=>({createProfileCommands:cmd=>cmd.command("profile")}));
+mock.module("../../src/plugins/profile-host",()=>({addProfileWithSetup:()=>{throw Error("unexpected setup")}}));
+mock.module("../../src/utils/command-tree",()=>({addExamples:cmd=>cmd,getExamples:()=>undefined}));
+mock.module("../../src/config/config-manager",()=>({isProfileReadOnly:async()=>readOnly}));
+mock.module("../../src/auth/remote",()=>({isRemoteMode:()=>remote}));
+const errors=await import("../../src/utils/errors");
+mock.module("../../src/utils/errors",()=>({...errors,handleError:e=>{throw e}}));
+const {registerDropboxCommands}=await import("../../src/plugins/dropbox/commands");
+const oauth=await import("../../src/plugins/dropbox/oauth");
+
+const calls:any[]=[];
+const file={".tag":"file",name:"fixture.bin",id:"id:5",path_display:"/Folder/fixture.bin",size:2050,rev:"rev1",server_modified:"2026-03-01T10:00:00Z",content_hash:"hash"};
+const folder={".tag":"folder",name:"Folder",path_lower:"/folder"};
+const deleted={".tag":"deleted",name:"old",path_lower:"/old"};
+const server=Bun.serve({hostname:"127.0.0.1",port:0,maxRequestBodySize:200*1024*1024,async fetch(req){
+  const path=new URL(req.url).pathname;
+  const auth=req.headers.get("authorization");
+  if(path==="/oauth2/token"){
+    calls.push([path,req.method,auth,Object.fromEntries(new URLSearchParams(await req.text()))]);
+    if(Number(mode))return new Response("denied",{status:Number(mode)});
+    if(mode==="invalid")return new Response("not JSON");
+    return Response.json({access_token:"new-access",refresh_token:mode==="missing"?undefined:"fresh",expires_in:14400,account_id:"replacement"});
+  }
+  if(path.startsWith("/content/")){
+    const bytes=await req.arrayBuffer();
+    calls.push([path,req.method,auth,JSON.parse(req.headers.get("Dropbox-API-Arg")!),bytes.byteLength,Bun.hash(bytes).toString()]);
+    if(mode==="download-error")return new Response("missing",{status:404});
+    if(path.includes("/download"))return new Response(new Uint8Array([0,10,255,194,0]));
+    if(path.endsWith("/start"))return Response.json({session_id:"session"});
+    if(path.endsWith("/append_v2"))return new Response("");
+    return Response.json(mode==="minimal"?{}:file);
+  }
+  calls.push([path,req.method,auth,await req.json()]);
+  if(Number(mode))return new Response("  denied  ",{status:Number(mode)});
+  if(mode.startsWith("err-"))return Response.json({error_summary:mode.slice(4)+"/..."},{status:409});
+  const metadata=mode==="folder"?folder:file;
+  switch(path.split("/").pop()){
+    case "get_current_account":return Response.json({name:{display_name:"Test User"},account_id:"owner",email:credentials.email,email_verified:true,country:"BE",account_type:{".tag":"basic"}});
+    case "get_metadata":return Response.json(metadata);
+    case "list_folder":return Response.json({entries:[file,deleted],cursor:"next",has_more:true});
+    case "continue":return Response.json({entries:[folder,{name:"other"}],has_more:mode==="repeat",cursor:"next"});
+    case "search_v2":return Response.json({matches:[{metadata:{metadata:file}},{metadata:{}},{metadata:{metadata:folder}}]});
+    case "get_temporary_link":return Response.json({link:"https://example.org/temp",metadata});
+    case "create_shared_link_with_settings":
+      if(mode)return Response.json({error_summary:"shared_link_already_exists/..."},{status:409});
+      return Response.json({url:"https://example.org/link"});
+    case "list_shared_links":return Response.json({links:mode==="empty"?[]:[{url:"https://example.org/old"}]});
+    default:return Response.json({metadata});
+  }
+}});
+const originalFetch=globalThis.fetch;
+globalThis.fetch=((input,init)=>{
+  const u=new URL(String(input));
+  assert(["content.dropboxapi.com","api.dropboxapi.com"].includes(u.hostname));
+  const prefix=u.hostname==="content.dropboxapi.com"?"/content":u.pathname==="/oauth2/token"?"":"/rpc";
+  return originalFetch(server.url.origin+prefix+u.pathname,init);
+}) as typeof fetch;
+let count=0, failures=0;
+function download(path?:string){
+  if(!path||!existsSync(path))return;
+  const bytes=readFileSync(path);
+  unlinkSync(path);
+  return bytes;
+}
+async function check(argv:string[],scenario="",input="",ro=false,hub=false,output?:string){
+  mode=scenario; stdin=input; readOnly=ro; remote=hub; diagnostics="";
+  const token=["initial","refresh"].includes(argv[0]);
+  const args=token||argv[0]==="authorize"?argv:["dropbox",...argv];
+  const program=new Command();
+  registerDropboxCommands(program);
+  const log=console.log,error=console.error;
+  let expected="";
+  console.log=(s="")=>{expected+=s+"\n"};
+  console.error=(s="")=>{diagnostics+=s+"\n"};
+  try{
+    if(argv[0]==="authorize")expected=oauth.buildAuthorizeUrl("demo key","challenge")+"\n";
+    else if(argv[0]==="initial"){
+      const {expiresIn,...data}=await oauth.exchangeCodeForTokens("fixture-code","demo","fixture-verifier");
+      expected=JSON.stringify({...data,appKey:"demo",expiryDate:expiresIn});
+    }else if(argv[0]==="refresh"){
+      const {accessToken,expiresIn}=await oauth.refreshDropboxToken("demo","fixture-refresh");
+      expected=JSON.stringify({...credentials,accessToken,expiryDate:expiresIn});
+    }else await program.parseAsync(args,{from:"user"});
+  }catch(e){if(!e.code)throw e;diagnostics+=e.code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
+  finally{console.log=log;console.error=error}
+  const reference=calls.splice(0),bytes=download(output);
+  const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","dropbox::comparison::fixture","--ignored","--nocapture"],{
+    env:{...process.env,DROPBOX_ARGS:JSON.stringify(args),DROPBOX_FIXTURE:server.url.origin,...(ro?{DROPBOX_READ_ONLY:"1"}:{}),...(hub?{DROPBOX_REMOTE:"1"}:{})},
+    stdout:"pipe",stderr:"pipe",stdin:input?Buffer.from(input):"ignore"
+  });
+  const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  const actual=out.split("BEGIN OUTPUT\n")[1]?.split("END OUTPUT")[0];
+  const requests=calls.splice(0),received=download(output);
+  try{
+    assert.equal(code,0,err);
+    assert.deepEqual(requests,reference);
+    assert.deepEqual(received,bytes);
+    assert.equal(err,diagnostics);
+    if(token&&expected)assert.deepEqual(JSON.parse(actual!),JSON.parse(expected));
+    else assert.equal(actual,expected);
+  }catch(e){
+    failures++;
+    console.error("FAILED",args.join(" "),scenario,e.message.slice(0,480));
+  }
+  count++;
+}
+const dir=mkdtempSync("/tmp/dbx-"),local=dir+"/input",dest=dir+"/out";
+writeFileSync(local,new Uint8Array([0,1,255,16]));
+await check(["authorize"]);
+await check(["account"]);
+for(const path of ["/","."," x/y/ ","id:x/","ns:123/","rev:x/","café/🌲"])await check(["get",path]);
+await check(["get","Folder"],"folder");
+await check(["list"]);
+await check(["list","x","--recursive","--folders","--limit","1"]);
+await check(["list","--limit","3000"],"repeat");
+await check(["search","--query","test","--path","folder","--filename-only","--limit","1200"]);
+for(const n of ["0","-1","no","1foo","1.2"]){
+  await check(["list","--limit",n]);
+  await check(["search","--query","test","--limit",n]);
+}
+await check(["download","/"]);
+await check(["download","file"],"","",false,false,"fixture.bin");
+await check(["download","folder"],"folder","",false,false,"Folder.zip");
+for(const scenario of ["","folder","download-error"])await check(["download","café/🌲","--output",dest],scenario,"",false,false,dest);
+await check(["put",local]);
+await check(["put",local,"--path","folder/","--overwrite"],"minimal");
+await check(["put",local,"--path","café/🌲"]);
+await check(["put",dir]);
+await check(["put",dir+"/missing"]);
+for(const mb of [8,150]){
+  truncateSync(local,mb*1024*1024+1);
+  await check(["put",local,"--path","large","--overwrite"]);
+  if(mb===150)truncateSync(local,4);
+}
+for(const args of [["move","from","to"],["copy","from","to"],["mkdir","path"],["delete","path","--force"],["link","path"],["put",local]]){
+  await check(args);
+  await check(args,"","",true);
+  await check(args,"","",true,true);
+}
+for(const answer of ["yes\n","n\n"])for(const kind of ["folder",""])await check(["delete","path"],kind,answer);
+await check(["link","file","--temporary"],"","",true);
+for(const scenario of ["existing","empty"])await check(["link","path"],scenario);
+for(const scenario of ["400","401","403","404","429","500","err-path/not_found","err-malformed_path","err-conflict","err-no_write_permission","err-insufficient_space"])await check(["get","file"],scenario);
+for(const op of ["initial","refresh"])for(const scenario of ["","missing","invalid","400","401","403","429","500"])await check([op],scenario);
+server.stop(true);
+assert.equal(failures,0);
+console.log("Matched "+count+" Dropbox operations, transfers and OAuth exchanges");
