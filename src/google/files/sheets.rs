@@ -1,11 +1,42 @@
 use super::*;
 mod format;
+use workspace::Kind::Spreadsheet;
+
+pub(super) fn validate(a: &Args) -> Result<()> {
+    if matches!(a.path.get(1).map(String::as_str), Some("update" | "append")) {
+        if let Some(raw) = a.get("values-json").filter(|s| !s.is_empty()) {
+            let v: Value = serde_json::from_str(raw)
+                .map_err(|e| invalid(format!("Invalid JSON values: {e}")))?;
+            if !v.is_array() {
+                return Err(invalid("Invalid JSON values: JSON must be a 2D array"));
+            }
+        } else if a.pos.len() < 3 {
+            return Err(invalid(
+                "No values provided\nSuggestion: Provide values as args or via --values-json",
+            ));
+        }
+    }
+    Ok(())
+}
+fn nonempty<'a>(v: &'a Value, k: &str, fallback: &'a str) -> &'a str {
+    v[k].as_str().filter(|s| !s.is_empty()).unwrap_or(fallback)
+}
+fn count(v: &Value, k: &str) -> u64 {
+    v[k].as_u64().unwrap_or_default()
+}
+
 pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
     let a = ctx.args;
     let op = ctx.op();
+    match op.as_str() {
+        "update" | "append" | "clear" => ctx.writable(&format!("{op} values"))?,
+        "resize" | "format" => ctx.writable(&format!("{op} range"))?,
+        "create" => ctx.writable("create spreadsheet")?,
+        _ => (),
+    }
     if op == "create" {
         let mut body = json!({"properties":{"title":a.arg(0)?}});
-        if let Some(titles) = a.get("sheets") {
+        if let Some(titles) = a.get("sheets").filter(|s| !s.is_empty()) {
             body["sheets"] = Value::Array(
                 titles
                     .split(',')
@@ -13,33 +44,40 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
                     .collect(),
             );
         }
-        let v = api.call("POST", "", body)?;
-        created(
-            ctx.service,
+        let v = Spreadsheet.request(api, "POST", "", body, "create spreadsheet")?;
+        Spreadsheet.created(
             text(&v, "spreadsheetId"),
-            text(&v["properties"], "title"),
+            nonempty(&v["properties"], "title", a.arg(0)?),
+            text(&v, "spreadsheetUrl"),
         );
         return Ok(());
     }
     if op == "metadata" {
-        let v = api.get(path)?;
+        let v = Spreadsheet.request(api, "GET", path, Value::Null, "get metadata")?;
         println!(
             "ID: {}\nTitle: {}",
             text(&v, "spreadsheetId"),
-            text(&v["properties"], "title")
+            nonempty(&v["properties"], "title", "Untitled")
         );
         opt(&v["properties"], "locale", "Locale");
         opt(&v["properties"], "timeZone", "TimeZone");
-        println!("URL: {}\n\nSheets:", text(&v, "spreadsheetUrl"));
+        println!(
+            "URL: {}\n\nSheets:",
+            nonempty(
+                &v,
+                "spreadsheetUrl",
+                &Spreadsheet.url(path.trim_start_matches('/'))
+            )
+        );
         for s in items(&v, "sheets") {
             let p = &s["properties"];
             let g = &p["gridProperties"];
             println!(
                 "  [{}] {} ({} rows x {} cols)",
-                p["sheetId"],
-                text(p, "title"),
-                g["rowCount"],
-                g["columnCount"]
+                count(p, "sheetId"),
+                nonempty(p, "title", "Untitled"),
+                count(g, "rowCount"),
+                count(g, "columnCount")
             )
         }
         return Ok(());
@@ -58,13 +96,19 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
                     params.push((param, v.into()))
                 }
             }
-            let v = api.get(&query(&values, &params))?;
+            let v = Spreadsheet.request(
+                api,
+                "GET",
+                &query(&values, &params),
+                Value::Null,
+                "get values",
+            )?;
             let rows = items(&v, "values");
             if rows.is_empty() {
                 println!("No data found");
                 return Ok(());
             }
-            println!("Range: {}\n", v["range"].as_str().unwrap_or(&range));
+            println!("Range: {}\n", nonempty(&v, "range", &range));
             for row in rows {
                 let cells = row
                     .as_array()
@@ -80,11 +124,17 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
             }
         }
         "clear" => {
-            let v = api.call("POST", &format!("{values}:clear"), json!({}))?;
-            println!("Cleared {}", text(&v, "clearedRange"))
+            let v = Spreadsheet.request(
+                api,
+                "POST",
+                &format!("{values}:clear"),
+                Value::Null,
+                "clear values",
+            )?;
+            println!("Cleared {}", nonempty(&v, "clearedRange", &range))
         }
         "append" | "update" => {
-            let rows = if let Some(raw) = a.get("values-json") {
+            let rows = if let Some(raw) = a.get("values-json").filter(|s| !s.is_empty()) {
                 parse(raw)?
             } else if a.pos.len() > 2 {
                 let raw = a.pos[2..].join(" ");
@@ -96,16 +146,13 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
             } else {
                 return Err(invalid("No values provided"));
             };
-            if !rows
-                .as_array()
-                .is_some_and(|r| r.iter().all(Value::is_array))
-            {
-                return Err(invalid("JSON must be a 2D array"));
-            }
             let append = op == "append";
             params.push((
                 "valueInputOption",
-                a.get("input").unwrap_or("USER_ENTERED").into(),
+                a.get("input")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("USER_ENTERED")
+                    .into(),
             ));
             if let Some(ins) = a.get("insert") {
                 params.push(("insertDataOption", ins.into()))
@@ -115,15 +162,21 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
             } else {
                 ("PUT", values, "Updated")
             };
-            let v = api.call(method, &query(&url, &params), json!({"values":rows}))?;
+            let v = Spreadsheet.request(
+                api,
+                method,
+                &query(&url, &params),
+                json!({"values":rows}),
+                &format!("{op} values"),
+            )?;
             let res = if append { &v["updates"] } else { &v };
             println!(
                 "{label} {} cells {} {}\n  Rows: {}\n  Columns: {}",
-                res["updatedCells"],
+                count(res, "updatedCells"),
                 if append { "to" } else { "in" },
-                text(res, "updatedRange"),
-                res["updatedRows"],
-                res["updatedColumns"]
+                nonempty(res, "updatedRange", &range),
+                count(res, "updatedRows"),
+                count(res, "updatedColumns")
             );
         }
         _ => return Err(invalid("Unknown Sheets command")),

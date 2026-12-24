@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::HashSet;
-use ureq::http::Response;
+use workspace::Kind::Document;
 
 pub fn prepare(a: &mut Args) -> Result<()> {
     let file = a.get("file").filter(|p| !p.is_empty());
@@ -35,86 +35,9 @@ pub fn prepare(a: &mut Args) -> Result<()> {
         Some("structure") if a.get("tab").is_some_and(|s| !s.is_empty()) && a.has("all-tabs") => {
             return Err(invalid("--tab and --all-tabs are mutually exclusive"));
         }
-        Some("batch") => {
-            let source = match (a.get("requests-json").filter(|v| !v.is_empty()), file) {
-                (None, None) => return Err(invalid("Provide --requests-json or --file")),
-                (Some(_), Some(_)) => {
-                    return Err(invalid("--requests-json and --file are mutually exclusive"));
-                }
-                (Some(json), None) => json.to_owned(),
-                (None, Some(path)) => fs::read_to_string(path)?,
-            };
-            if !parse(&source)?.is_array() {
-                return Err(invalid("Input must be a JSON array of Request objects"));
-            }
-            a.flags.insert("requests-json".into(), vec![source]);
-        }
         _ => (),
     }
     Ok(())
-}
-
-type Reply = Response<ureq::Body>;
-fn checked(mut reply: Reply, op: &str, token: &str) -> Result<Reply> {
-    let status = reply.status().as_u16();
-    if (200..300).contains(&status) {
-        return Ok(reply);
-    }
-    let error = reply
-        .body_mut()
-        .with_config()
-        .limit(1024 * 1024)
-        .read_json::<Value>()
-        .unwrap_or_default();
-    if op == "check write access to document" {
-        let refusal = match error["error"]["errors"][0]["reason"].as_str() {
-            Some("appNotAuthorizedToFile") => Some(concat!(
-                "agentio may not write this document: the profile was signed in with the older drive.file scope",
-                "\nSuggestion: Run: agentio profile reauth gdocs <profile>"
-            )),
-            Some("insufficientFilePermissions") => {
-                Some("You do not have edit access to this document")
-            }
-            _ => None,
-        };
-        if let Some(message) = refusal {
-            return Err(Error("PERMISSION_DENIED", message.into()));
-        }
-    }
-    let (code, message) = match status {
-        401 => ("AUTH_FAILED", "OAuth token expired or invalid"),
-        403 => (
-            "PERMISSION_DENIED",
-            "Insufficient permissions to access this document",
-        ),
-        404 => ("NOT_FOUND", "Document not found"),
-        429 => (
-            "RATE_LIMITED",
-            "Rate limit exceeded, please try again later",
-        ),
-        _ => (
-            "API_ERROR",
-            error["error"]["message"]
-                .as_str()
-                .filter(|s| !s.is_empty() && !s.contains(token))
-                .unwrap_or("Google API error"),
-        ),
-    };
-    Err(Error(code, format!("Failed to {op}: {message}")))
-}
-fn request(client: &Client, method: &str, path: &str, payload: Value, op: &str) -> Result<Value> {
-    let reply = services::request_raw(
-        method,
-        &format!("{}{path}", client.base),
-        Some(client.token),
-        payload,
-    )?;
-    checked(reply, op, client.token)?
-        .body_mut()
-        .with_config()
-        .limit(32 * 1024 * 1024)
-        .read_json()
-        .map_err(|_| config("Invalid Google response"))
 }
 
 fn flatten<'a>(tabs: &'a [Value], depth: usize, out: &mut Vec<(usize, &'a Value)>) {
@@ -147,7 +70,7 @@ fn suggestions<'a>(v: &'a Value, ids: &mut HashSet<&'a str>) {
 }
 fn check_replace(api: &Client, drive: &Client, file: &str, force: bool) -> Result<()> {
     // Drive can apply media even on a failed upload. Always probe with metadata alone.
-    request(
+    Document.request(
         drive,
         "PATCH",
         &format!("/files/{file}?fields=id"),
@@ -158,7 +81,7 @@ fn check_replace(api: &Client, drive: &Client, file: &str, force: bool) -> Resul
         return Ok(());
     }
     let inspect = "inspect document before update";
-    let doc = request(
+    let doc = Document.request(
         api,
         "GET",
         &format!("/{file}?includeTabsContent=true&suggestionsViewMode=SUGGESTIONS_INLINE"),
@@ -187,7 +110,7 @@ fn check_replace(api: &Client, drive: &Client, file: &str, force: bool) -> Resul
         ("fields", "nextPageToken,comments(resolved)".into()),
     ];
     loop {
-        let v = request(
+        let v = Document.request(
             drive,
             "GET",
             &query(&format!("/files/{file}/comments"), &params),
@@ -223,58 +146,6 @@ fn check_replace(api: &Client, drive: &Client, file: &str, force: bool) -> Resul
     Ok(())
 }
 
-fn link(file: &Value) -> String {
-    file["webViewLink"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| format!("https://docs.google.com/document/d/{}", text(file, "id")))
-}
-fn list_docs(a: &Args, drive: &Client) -> Result<()> {
-    let mut q = "mimeType='application/vnd.google-apps.document' and trashed=false".to_owned();
-    if let Some(filter) = a.get("query").filter(|s| !s.is_empty()) {
-        q.push_str(&format!(" and {filter}"));
-    }
-    let path = query(
-        "/files",
-        &[
-            ("q", q),
-            ("pageSize", limit(a, 10, 100)),
-            (
-                "fields",
-                "files(id,name,owners,createdTime,modifiedTime,webViewLink)".into(),
-            ),
-            ("orderBy", "modifiedTime desc".into()),
-        ],
-    );
-    let data = request(drive, "GET", &path, Value::Null, "list documents")?;
-    let docs = items(&data, "files");
-    if docs.is_empty() {
-        println!("No documents found");
-        return Ok(());
-    }
-    println!("Documents ({})\n", docs.len());
-    for (i, f) in docs.iter().enumerate() {
-        let name = f["name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Untitled");
-        println!("[{}] {name}\n    ID: {}", i + 1, text(f, "id"));
-        let owner = &f["owners"][0];
-        opt(
-            owner,
-            if text(owner, "displayName").is_empty() {
-                "emailAddress"
-            } else {
-                "displayName"
-            },
-            "    Owner",
-        );
-        opt(f, "modifiedTime", "    Modified");
-        println!("    Link: {}\n", link(f));
-    }
-    Ok(())
-}
 fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
     let create = file.is_empty();
     let content = a
@@ -329,7 +200,8 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
         .send(body.as_slice())
         .map_err(|_| Error("API_ERROR", "Google upload failed".into()))?;
     let op = if create { "create" } else { "update" };
-    let data: Value = checked(reply, &format!("{op} document"), drive.token)?
+    let data: Value = Document
+        .checked(reply, &format!("{op} document"), drive.token)?
         .body_mut()
         .read_json()
         .map_err(|_| config("Invalid Google response"))?;
@@ -340,7 +212,7 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
     println!(
         "Document {op}d\nID: {}\nTitle: {name}\nLink: {}",
         text(&data, "id"),
-        link(&data)
+        Document.link(&data)
     );
     Ok(())
 }
@@ -348,33 +220,13 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
 pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()> {
     let a = ctx.args;
     let op = ctx.op();
-    if op == "list" {
-        return list_docs(a, drive);
-    }
     match op.as_str() {
         "create" | "update" => ctx.writable(&format!("{op} document"))?,
-        "batch" => ctx.writable("execute batch update")?,
         _ => (),
     }
     let file = if op == "create" { "" } else { id(a.arg(0)?)? };
     match op.as_str() {
         "create" | "update" => write_doc(a, api, drive, file)?,
-        "batch" => {
-            let requests = parse(a.get("requests-json").unwrap_or_default())?;
-            if requests.as_array().is_none_or(Vec::is_empty) {
-                return Err(invalid("requests must be a non-empty array"));
-            }
-            let data = request(
-                api,
-                "POST",
-                &format!("/{file}:batchUpdate"),
-                json!({"requests":requests}),
-                "execute batch update",
-            )?;
-            let replies = items(&data, "replies");
-            eprintln!("Batch update applied to {file} ({} replies)", replies.len());
-            println!("{:#}", json!({"documentId":file,"replies":replies}));
-        }
         "get" => {
             let format = a.get("format").unwrap_or("markdown").to_ascii_lowercase();
             let output = a.get("output").filter(|s| !s.is_empty());
@@ -394,7 +246,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
             );
             let reply = services::request_raw("GET", &url, Some(drive.token), Value::Null)?;
             let mut response =
-                checked(reply, &format!("export document as {format}"), drive.token)?;
+                Document.checked(reply, &format!("export document as {format}"), drive.token)?;
             let mut reader = response.body_mut().as_reader();
             if let Some(path) = output {
                 save_download(&mut reader, path)?;
@@ -412,7 +264,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
             } else {
                 "get document structure"
             };
-            let doc = request(
+            let doc = Document.request(
                 api,
                 "GET",
                 &format!("/{file}?includeTabsContent={include}"),

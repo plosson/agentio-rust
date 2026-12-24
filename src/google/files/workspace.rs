@@ -1,0 +1,274 @@
+//! Operations shared by the Google Workspace editors and Drive.
+use super::*;
+use ureq::http::Response;
+
+pub fn prepare(a: &mut Args) -> Result<()> {
+    if a.path.get(1).is_some_and(|s| s == "batch") {
+        let file = a.get("file").filter(|p| !p.is_empty());
+        let source = match (a.get("requests-json").filter(|v| !v.is_empty()), file) {
+            (None, None) => return Err(invalid("Provide --requests-json or --file")),
+            (Some(_), Some(_)) => {
+                return Err(invalid("--requests-json and --file are mutually exclusive"));
+            }
+            (Some(json), None) => json.to_owned(),
+            (None, Some(path)) => fs::read_to_string(path)?,
+        };
+        if !parse(&source)?.is_array() {
+            return Err(invalid("Input must be a JSON array of Request objects"));
+        }
+        a.flags.insert("requests-json".into(), vec![source]);
+    } else if a.path[0] == "gdocs" {
+        docs::prepare(a)?;
+    } else if a.path[0] == "gsheets" {
+        sheets::validate(a)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Document,
+    Presentation,
+    Spreadsheet,
+}
+
+type Reply = Response<ureq::Body>;
+impl Kind {
+    pub(super) fn checked(self, mut reply: Reply, op: &str, token: &str) -> Result<Reply> {
+        let status = reply.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(reply);
+        }
+        let error = reply
+            .body_mut()
+            .with_config()
+            .limit(1024 * 1024)
+            .read_json::<Value>()
+            .unwrap_or_default();
+        if self == Kind::Document && op == "check write access to document" {
+            let refusal = match error["error"]["errors"][0]["reason"].as_str() {
+                Some("appNotAuthorizedToFile") => Some(concat!(
+                    "agentio may not write this document: the profile was signed in with the older drive.file scope",
+                    "\nSuggestion: Run: agentio profile reauth gdocs <profile>"
+                )),
+                Some("insufficientFilePermissions") => {
+                    Some("You do not have edit access to this document")
+                }
+                _ => None,
+            };
+            if let Some(message) = refusal {
+                return Err(Error("PERMISSION_DENIED", message.into()));
+            }
+        }
+        let denied = format!("Insufficient permissions to access this {}", self.noun());
+        let missing = format!("{} not found", self.label());
+        let (code, message) = match status {
+            401 => ("AUTH_FAILED", "OAuth token expired or invalid"),
+            403 => ("PERMISSION_DENIED", denied.as_str()),
+            404 => ("NOT_FOUND", missing.as_str()),
+            429 => (
+                "RATE_LIMITED",
+                "Rate limit exceeded, please try again later",
+            ),
+            _ => (
+                "API_ERROR",
+                error["error"]["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && !s.contains(token))
+                    .unwrap_or("Google API error"),
+            ),
+        };
+        Err(Error(code, format!("Failed to {op}: {message}")))
+    }
+    pub(super) fn request(
+        self,
+        client: &Client,
+        method: &str,
+        path: &str,
+        payload: Value,
+        op: &str,
+    ) -> Result<Value> {
+        let reply = services::request_raw(
+            method,
+            &format!("{}{path}", client.base),
+            Some(client.token),
+            payload,
+        )?;
+        self.checked(reply, op, client.token)?
+            .body_mut()
+            .with_config()
+            .limit(32 * 1024 * 1024)
+            .read_json()
+            .map_err(|_| config("Invalid Google response"))
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Document => "document",
+            Self::Presentation => "presentation",
+            Self::Spreadsheet => "spreadsheet",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Document => "Document",
+            Self::Presentation => "Presentation",
+            Self::Spreadsheet => "Spreadsheet",
+        }
+    }
+    pub(super) fn url(self, id: &str) -> String {
+        let path = if self == Self::Spreadsheet {
+            "spreadsheets"
+        } else {
+            self.noun()
+        };
+        format!("https://docs.google.com/{path}/d/{id}")
+    }
+    pub(super) fn link(self, file: &Value) -> String {
+        file["webViewLink"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| self.url(text(file, "id")))
+    }
+    pub(super) fn list(self, a: &Args, drive: &Client) -> Result<()> {
+        let kind = self.noun();
+        let mut q = format!("mimeType='application/vnd.google-apps.{kind}' and trashed=false");
+        if let Some(filter) = a.get("query").filter(|s| !s.is_empty()) {
+            q.push_str(&format!(" and {filter}"));
+        }
+        let path = query(
+            "/files",
+            &[
+                ("q", q),
+                ("pageSize", limit(a, 10, 100)),
+                (
+                    "fields",
+                    "files(id,name,owners,createdTime,modifiedTime,webViewLink)".into(),
+                ),
+                ("orderBy", "modifiedTime desc".into()),
+            ],
+        );
+        let data = self.request(drive, "GET", &path, Value::Null, &format!("list {kind}s"))?;
+        let docs = items(&data, "files");
+        if docs.is_empty() {
+            println!("No {kind}s found");
+            return Ok(());
+        }
+        println!("{}s ({})\n", self.label(), docs.len());
+        for (i, f) in docs.iter().enumerate() {
+            let name = f["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Untitled");
+            println!("[{}] {name}\n    ID: {}", i + 1, text(f, "id"));
+            let owner = &f["owners"][0];
+            opt(
+                owner,
+                if text(owner, "displayName").is_empty() {
+                    "emailAddress"
+                } else {
+                    "displayName"
+                },
+                "    Owner",
+            );
+            opt(f, "modifiedTime", "    Modified");
+            println!("    Link: {}\n", self.link(f));
+        }
+        Ok(())
+    }
+
+    pub(super) fn created(self, id: &str, title: &str, url: &str) {
+        let url = if url.is_empty() {
+            self.url(id)
+        } else {
+            url.into()
+        };
+        println!(
+            "{} created\nID: {id}\nTitle: {title}\nURL: {url}",
+            self.label()
+        );
+    }
+
+    pub(super) fn copy(self, ctx: &Context, drive: &Client, file: &str) -> Result<()> {
+        let a = ctx.args;
+        ctx.writable(&format!("copy {}", self.noun()))?;
+        let title = a.arg(1)?;
+        let mut fields = json!({"name":title});
+        if let Some(parent) = a.get("parent").filter(|s| !s.is_empty()) {
+            fields["parents"] = json!([id(parent)?]);
+        }
+        let res = self.request(
+            drive,
+            "POST",
+            &format!("/files/{file}/copy?fields=id,name,webViewLink"),
+            fields,
+            &format!("copy {}", self.noun()),
+        )?;
+        self.created(
+            text(&res, "id"),
+            res["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(title),
+            text(&res, "webViewLink"),
+        );
+        Ok(())
+    }
+
+    pub(super) fn batch(self, ctx: &Context, api: &Client, file: &str) -> Result<()> {
+        ctx.writable("execute batch update")?;
+        let requests = parse(ctx.args.get("requests-json").unwrap_or_default())?;
+        if requests.as_array().is_none_or(Vec::is_empty) {
+            return Err(invalid("requests must be a non-empty array"));
+        }
+        let data = self.request(
+            api,
+            "POST",
+            &format!("/{file}:batchUpdate"),
+            json!({"requests":requests}),
+            "execute batch update",
+        )?;
+        let replies = items(&data, "replies");
+        if self == Self::Document {
+            eprintln!("Batch update applied to {file} ({} replies)", replies.len());
+            println!("{:#}", json!({"documentId":file,"replies":replies}));
+        } else {
+            println!(
+                "Batch update applied to {file}\n  Replies: {}",
+                replies.len()
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn export(self, a: &Args, drive: &Client, file: &str) -> Result<()> {
+        let (default, allowed, hint) = match self {
+            Self::Presentation => ("pptx", &["pptx", "pdf", "odp"][..], "Use pptx, pdf, or odp"),
+            Self::Spreadsheet => (
+                "xlsx",
+                &["xlsx", "pdf", "csv", "ods", "tsv"][..],
+                "Use xlsx, pdf, csv, ods, or tsv",
+            ),
+            Self::Document => return Err(invalid("Use gdocs get")),
+        };
+        let fmt = a.get("format").unwrap_or(default).to_ascii_lowercase();
+        if !allowed.contains(&fmt.as_str()) {
+            return Err(invalid(format!(
+                "Unknown format: {fmt}\nSuggestion: {hint}"
+            )));
+        }
+        let output = a
+            .get("output")
+            .ok_or_else(|| invalid("Output file required"))?;
+        let url = query(
+            &format!("{}/files/{file}/export", drive.base),
+            &[("mimeType", mime(&fmt)?.into())],
+        );
+        let reply = services::request_raw("GET", &url, Some(drive.token), Value::Null)?;
+        let mut response = self.checked(reply, &format!("export {}", self.noun()), drive.token)?;
+        let size = save_download(&mut response.body_mut().as_reader(), output)?;
+        println!("Exported to {output}\n  Format: {fmt}\n  Size: {size} bytes");
+        Ok(())
+    }
+}

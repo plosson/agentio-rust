@@ -40,6 +40,9 @@ for(const cmd of [
  'gdocs update work --force','gdocs update work --content X --file not-read','gdocs create --title Demo',
  'gdocs batch work','gdocs batch work --requests-json {}','gdocs batch work --requests-json []',
  'gdocs structure work --tab child --all-tabs','gdocs batch work --requests-json [] --file not-read',
+ 'gsheets append work A1','gsheets update work A1 --values-json {}','gslides batch work',
+ 'gsheets batch work --file missing --requests-json []','gslides batch work --requests-json {}',
+ 'gsheets batch work --requests-json []','gslides export work',
  'gsheets list','gslides list','gscript list','gtasks lists list','jira projects','confluence spaces','discourse list',
  'dropbox list','revolut accounts','falco peppol list','spotify account --json','kite views --json','memory episodes --json',
  'picsi account --json','metube list --json','higgsfield list --json','elastic info --json','recommand whoami --json'

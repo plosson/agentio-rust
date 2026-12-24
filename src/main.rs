@@ -215,7 +215,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
     }
     if remote || path.is_some_and(|p| Path::new(p).exists()) {
         match a.path.first().map(String::as_str) {
-            Some("gdocs") => google::files::prepare_docs(&mut a)?,
+            Some("gdocs" | "gsheets" | "gslides") => google::files::prepare(&mut a)?,
             Some("gcal") => google::calendar::validate(&a)?,
             Some("gtasks") => google::tasks::validate(&a)?,
             _ => (),

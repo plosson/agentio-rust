@@ -495,7 +495,7 @@ mod wire_tests {
             vec![
                 (
                     "GET",
-                    "/sample?fields=sheets.properties",
+                    "/sample",
                     Value::Null,
                     json!({"sheets":[{"properties":{"title":"First","sheetId":0}},{"properties":{"title":"Tab 2","sheetId":42}}]}),
                 ),
@@ -739,8 +739,8 @@ mod comparison {
         )
         .unwrap();
         println!("BEGIN OUTPUT");
-        if args.path[0] == "gdocs"
-            && let Err(Error(code, msg)) = files::prepare_docs(&mut args)
+        if matches!(args.path[0].as_str(), "gdocs" | "gslides" | "gsheets")
+            && let Err(Error(code, msg)) = files::prepare(&mut args)
         {
             println!("{code}: {msg}\nEND OUTPUT");
             return;
@@ -757,8 +757,14 @@ mod comparison {
         assert!(base.starts_with("http://127.0.0.1:"));
         let client = Client::new(&ctx, &base).unwrap();
         let result = match ctx.service {
-            "gdocs" => {
-                let drive = base.replace("/v1/documents", "/drive/v3");
+            "gdocs" | "gslides" | "gsheets" => {
+                let drive = format!(
+                    "{}/drive/v3",
+                    url::Url::parse(&base)
+                        .unwrap()
+                        .origin()
+                        .ascii_serialization()
+                );
                 files::execute(&ctx, &client, &Client::new(&ctx, &drive).unwrap())
             }
             "gcal" => calendar::validate(&args).and_then(|_| calendar::execute(&ctx, &client)),
@@ -783,6 +789,11 @@ mod comparison {
     #[ignore = "Docker with the Bun reference"]
     fn compare_bun_calendar() {
         compare("tests/calendar.ts")
+    }
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_workspace() {
+        compare("tests/workspace.ts")
     }
     #[test]
     #[ignore = "Docker with the Bun reference"]

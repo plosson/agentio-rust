@@ -5,7 +5,8 @@ use std::{
     io::{self, IsTerminal, Read},
 };
 mod docs;
-pub use docs::prepare as prepare_docs;
+mod workspace;
+pub use workspace::prepare;
 mod script;
 mod sheets;
 mod slides;
@@ -42,13 +43,9 @@ fn id(raw: &str) -> Result<&str> {
     }
     Ok(s)
 }
-fn list(ctx: &Context, drive: &Client) -> Result<()> {
-    let a = ctx.args;
-    let (kind, label) = match ctx.service {
-        "gsheets" => ("spreadsheet", "Spreadsheets"),
-        "gslides" => ("presentation", "Presentations"),
-        _ => ("script", "Script projects"),
-    };
+fn list_scripts(a: &Args, drive: &Client) -> Result<()> {
+    let label = "Script projects";
+    let kind = "script";
     let mut q = format!("mimeType='application/vnd.google-apps.{kind}' and trashed=false");
     if let Some(s) = a.get("query") {
         q.push_str(&format!(" and {s}"))
@@ -58,7 +55,7 @@ fn list(ctx: &Context, drive: &Client) -> Result<()> {
     }
     let limit = a
         .get("limit")
-        .unwrap_or(if kind == "script" { "25" } else { "10" })
+        .unwrap_or("25")
         .parse::<usize>()
         .map_err(|_| invalid("Invalid limit"))?
         .clamp(1, 100);
@@ -82,19 +79,11 @@ fn list(ctx: &Context, drive: &Client) -> Result<()> {
     println!("{label} ({})\n", rows.len());
     for (i, f) in rows.iter().enumerate() {
         print!("[{}] {}", i + 1, text(f, "name"));
-        if kind == "script"
-            && let Some(p) = f["parents"][0].as_str()
-        {
+        if let Some(p) = f["parents"][0].as_str() {
             print!("  [bound to {p}]")
         }
         println!("\n    ID: {}", text(f, "id"));
-        if kind != "script" {
-            opt(&f["owners"][0], "displayName", "    Owner")
-        }
         opt(f, "modifiedTime", "    Modified");
-        if kind != "script" {
-            opt(f, "webViewLink", "    Link")
-        }
         println!();
     }
     Ok(())
@@ -128,29 +117,6 @@ fn transfer() -> ureq::Agent {
         .timeout_global(Some(Duration::from_secs(120)))
         .build()
         .into()
-}
-fn export(ctx: &Context, drive: &Client, file: &str) -> Result<()> {
-    let a = ctx.args;
-    let default = match ctx.service {
-        "gslides" => "pptx",
-        "gsheets" => "xlsx",
-        _ => "markdown",
-    };
-    let fmt = a.get("format").unwrap_or(default).to_lowercase();
-    let output = a.get("output");
-    if output.is_none() && fmt != "markdown" {
-        return Err(invalid("Output file required"));
-    }
-    let path = query(
-        &format!("/files/{file}/export"),
-        &[("mimeType", mime(&fmt)?.into())],
-    );
-    let size = download(drive, &path, output)?;
-    if let Some(path) = output {
-        println!("Exported to {path}");
-        println!("  Format: {fmt}\n  Size: {size} bytes")
-    }
-    Ok(())
 }
 pub(super) fn download(drive: &Client, path: &str, output: Option<&str>) -> Result<u64> {
     let mut res = transfer()
@@ -192,70 +158,37 @@ pub fn run(ctx: &Context) -> Result<()> {
 pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()> {
     let a = ctx.args;
     let op = ctx.op();
-    if ctx.service == "gdrive" {
-        return drive::execute(ctx, drive);
-    }
-    if ctx.service == "gdocs" {
-        return docs::execute(ctx, api, drive);
-    }
-    if !matches!(
-        op.as_str(),
-        "get" | "list" | "metadata" | "structure" | "tabs" | "export" | "pull"
-    ) {
-        ctx.writable(&op)?
-    }
+    use workspace::Kind;
+    let kind = match ctx.service {
+        "gdrive" => return drive::execute(ctx, drive),
+        "gscript" => {
+            if op == "list" {
+                return list_scripts(a, drive);
+            }
+            if !matches!(op.as_str(), "get" | "metadata" | "pull") {
+                ctx.writable(&op)?;
+            }
+            return script::execute(ctx, api, drive);
+        }
+        "gdocs" => Kind::Document,
+        "gslides" => Kind::Presentation,
+        "gsheets" => Kind::Spreadsheet,
+        _ => return Err(invalid("Unknown Google service")),
+    };
     if op == "list" {
-        return list(ctx, drive);
-    }
-    if ctx.service == "gscript" {
-        return script::execute(ctx, api, drive);
+        return kind.list(a, drive);
     }
     let file = if op == "create" { "" } else { id(a.arg(0)?)? };
-    let path = format!("/{file}");
     match op.as_str() {
-        "batch" => {
-            let requests = parse(&input(a, "requests-json", "file")?)?;
-            if requests.as_array().is_none_or(Vec::is_empty) {
-                return Err(invalid("Expected a non-empty array of requests"));
-            }
-            let v = api.call(
-                "POST",
-                &format!("{path}:batchUpdate"),
-                json!({"requests":requests}),
-            )?;
-            let replies = items(&v, "replies");
-            println!(
-                "Batch update applied to {file}\n  Replies: {}",
-                replies.len()
-            );
-        }
-        "copy" => {
-            let mut fields = json!({"name":a.arg(1)?});
-            if let Some(p) = a.get("parent") {
-                fields["parents"] = json!([id(p)?])
-            }
-            let res = drive.call(
-                "POST",
-                &format!("/files/{file}/copy?fields=id,name,webViewLink"),
-                fields,
-            )?;
-            created(ctx.service, text(&res, "id"), text(&res, "name"));
-        }
-        "export" => return export(ctx, drive, file),
-        _ if ctx.service == "gsheets" => return sheets::execute(ctx, api, &path),
-        _ => return slides::execute(ctx, api, &path),
+        "batch" => kind.batch(ctx, api, file),
+        "copy" => kind.copy(ctx, drive, file),
+        "export" => kind.export(a, drive, file),
+        _ => match kind {
+            Kind::Document => docs::execute(ctx, api, drive),
+            Kind::Presentation => slides::execute(ctx, api, &format!("/{file}")),
+            Kind::Spreadsheet => sheets::execute(ctx, api, &format!("/{file}")),
+        },
     }
-    Ok(())
-}
-fn created(svc: &str, id: &str, title: &str) {
-    let (label, path) = if svc == "gsheets" {
-        ("Spreadsheet", "spreadsheets")
-    } else {
-        ("Presentation", "presentation")
-    };
-    println!(
-        "{label} created\nID: {id}\nTitle: {title}\nURL: https://docs.google.com/{path}/d/{id}/edit"
-    );
 }
 fn upload(drive: &Client, file: &str, metadata: Value, kind: &str, data: &[u8]) -> Result<Value> {
     let base = drive.base.replace("/drive/v3", "/upload/drive/v3");

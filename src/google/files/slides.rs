@@ -1,4 +1,5 @@
 use super::*;
+use workspace::Kind::Presentation;
 fn content(el: &Value) -> String {
     items(&el["shape"]["text"], "textElements")
         .iter()
@@ -8,27 +9,61 @@ fn content(el: &Value) -> String {
         .into()
 }
 fn placeholder<'a>(page: &'a Value, kinds: &[&str]) -> Option<&'a Value> {
-    items(page, "pageElements")
-        .iter()
-        .find(|e| kinds.contains(&text(&e["shape"]["placeholder"], "type")))
+    items(page, "pageElements").iter().find(|e| {
+        e["shape"]["text"].is_object() && kinds.contains(&text(&e["shape"]["placeholder"], "type"))
+    })
 }
 pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
     let a = ctx.args;
     if ctx.op() == "create" {
-        let v = api.call("POST", "", json!({"title":a.arg(0)?}))?;
-        created(ctx.service, text(&v, "presentationId"), text(&v, "title"));
+        ctx.writable("create presentation")?;
+        let title = a.arg(0)?;
+        let v = Presentation.request(
+            api,
+            "POST",
+            "",
+            json!({"title":title}),
+            "create presentation",
+        )?;
+        Presentation.created(
+            text(&v, "presentationId"),
+            v["title"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(title),
+            "",
+        );
         return Ok(());
     }
-    let v = api.get(path)?;
+    let action = if ctx.op() == "metadata" {
+        "get presentation metadata"
+    } else {
+        "get slide content"
+    };
+    let v = Presentation.request(api, "GET", path, Value::Null, action)?;
     let slides = items(&v, "slides");
     let id = text(&v, "presentationId");
     if ctx.op() == "metadata" {
         println!(
-            "ID: {id}\nTitle: {}\nURL: https://docs.google.com/presentation/d/{id}/edit\nSlides: {}",
-            text(&v, "title"),
+            "ID: {id}\nTitle: {}\nURL: https://docs.google.com/presentation/d/{id}\nSlides: {}",
+            v["title"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Untitled"),
             slides.len()
         );
-        let dim = |k: &str| v["pageSize"][k]["magnitude"].as_f64().map(|n| n / 914400.);
+        let dim = |k: &str| {
+            v["pageSize"][k]["magnitude"].as_f64().map(|n| {
+                let inches = n / 914400.;
+                // JS toFixed rounds exact halfway cases away from zero. At two
+                // decimal places these are precisely the odd eighths of an inch.
+                if (inches * 4.).fract().abs() == 0.5 {
+                    (inches * 100.).round() / 100.
+                } else {
+                    inches
+                }
+            })
+        };
         if let (Some(w), Some(h)) = (dim("width"), dim("height")) {
             println!("Dimensions: {w:.2}\" × {h:.2}\"")
         }
@@ -44,15 +79,18 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
             println!("  [{i}] {}{title}", text(s, "objectId"));
         }
     } else {
-        let index = a
-            .get("slide")
-            .map(|s| {
-                s.parse::<usize>()
-                    .ok()
-                    .filter(|n| *n < slides.len())
-                    .ok_or_else(|| invalid("Slide index out of range"))
-            })
-            .transpose()?;
+        let index = if let Some(raw) = a.get("slide") {
+            let n = decimal(raw).ok_or_else(|| invalid("Invalid slide index"))?;
+            let last = slides.len() as i64 - 1;
+            if n < 0 || n > last {
+                return Err(invalid(format!(
+                    "Slide index {n} out of range (0–{last})\nSuggestion: Use --slide 0 to {last}"
+                )));
+            }
+            Some(n as usize)
+        } else {
+            None
+        };
         if slides.is_empty() {
             println!("No slides found")
         }
@@ -71,9 +109,11 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
             } else {
                 println!("{}", lines.join("\n"))
             }
-            if let Some(notes) = placeholder(&s["slideProperties"]["notesPage"], &["BODY"])
+            if let Some(notes) = items(&s["slideProperties"]["notesPage"], "pageElements")
+                .iter()
+                .filter(|el| el["shape"]["placeholder"]["type"] == "BODY")
                 .map(content)
-                .filter(|s| !s.is_empty())
+                .find(|s| !s.is_empty())
             {
                 println!("\nNotes:\n{notes}")
             }

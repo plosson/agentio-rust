@@ -1,6 +1,6 @@
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
-import {readFileSync,unlinkSync} from "node:fs";
+import {existsSync,readFileSync,unlinkSync} from "node:fs";
 import {Command} from "commander";
 
 if(!await Bun.file("/.dockerenv").exists()) throw Error("Docker only");
@@ -24,7 +24,7 @@ mock.module("../../src/utils/command-tree",()=>({addExamples:cmd=>cmd}));
 
 export function redirect(url:string,resources:any[]){
   for(const resource of resources){
-    for(const name of ["list","get","insert","patch","delete","query","move","clear","export","batchUpdate","create","update"]){
+    for(const name of ["list","get","insert","patch","delete","query","move","clear","export","batchUpdate","create","update","copy","append"]){
       const original=resource[name]?.bind(resource);
       if(original) resource[name]=(params,options={})=>original(params,{...options,rootUrl:url,headers:{Authorization:"Bearer "+token},retry:false});
     }
@@ -48,8 +48,8 @@ export async function compareGoogle(
   catch(e) {if(!e.code)throw e; expected=e.code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";}
   finally {console.log=log;console.error=error;}
   const output=argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
-  const bytes=output?readFileSync(output):undefined;
-  if(output)unlinkSync(output);
+  const bytes=output && existsSync(output)?readFileSync(output):undefined;
+  if(output && bytes)unlinkSync(output);
   const reference=calls.splice(0);
   assert.equal(reference.length===0,readOnly || !!options.invalid,argv.join(" ")+" "+expected);
   const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","google::comparison::fixture","--ignored","--nocapture"],{
@@ -58,7 +58,7 @@ export async function compareGoogle(
   });
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   assert.equal(code,0,err);
-  if(output)assert.deepEqual(readFileSync(output),bytes);
+  if(output)assert.deepEqual(existsSync(output)?readFileSync(output):undefined,bytes);
   const actual=out.split("BEGIN OUTPUT\n")[1]?.split("END OUTPUT")[0];
   // Bun starts three independent inspections concurrently before a Docs upload.
   // Compare that group as a set, while keeping any media write in its original position.
