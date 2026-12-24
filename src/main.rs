@@ -178,9 +178,6 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
     }
     update::maybe(&home, &a);
     if external {
-        if remote {
-            return Err(config("External plugins currently require a local vault"));
-        }
         return external::run(cat, home, &a);
     }
     if a.path.first().is_some_and(|s| s == "whatsapp")
@@ -217,7 +214,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         return status::doctor(&home, path);
     }
     if a.path[0] == "daemon" {
-        return daemon::run(&home, path, &a);
+        return daemon::run(&home, path, &a, cat);
     }
     if a.path == ["vault", "status"] {
         let data = path.and_then(|p| vault::read(&home, p));
@@ -286,6 +283,9 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
             Ok(())
         }
         ["profile", "reauth"] => profiles::renew_local(store, &a, cat),
+        ["profile", "add"] if cat["external"][a.arg(0)?].is_object() => {
+            external::setup(cat, a.arg(0)?, &mut store, &a)
+        }
         ["profile", "add"] => plugins::setup(&mut store, &a, a.arg(0)?),
         ["profile", op] => profiles::run(&mut store, &a, a.arg(0)?, op, true),
         [svc, "profile", "add"] => plugins::setup(&mut store, &a, svc),

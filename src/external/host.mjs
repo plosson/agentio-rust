@@ -50,7 +50,7 @@ try {
     case "reauth":result=await profile.reauthenticate(context.credentials,context.profile,context);break;
     case "refresh":{
       const r=profile.refresh, c=context.credentials;
-      if(r?.applies(c)&&r.isStale(c,Date.now(),300000))result=await r.run(c);
+      if(r?.applies(c)&&r.isStale(c,Date.now(),request.buffer??300000))result=await r.run(c);
       break;
     }
     case "run":{

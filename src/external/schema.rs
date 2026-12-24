@@ -71,7 +71,12 @@ pub(super) fn validate(p: &Value) -> Result<()> {
         if profile["setup"] != true || profile["validate"] != true {
             return Err(invalid("Invalid profile contract"));
         }
-        if profile.get("refresh").is_some() && items(profile, "refresh").is_empty() {
+        if profile.get("refresh").is_some()
+            && (items(profile, "refresh").is_empty()
+                || items(profile, "refresh")
+                    .iter()
+                    .any(|f| f.as_str().is_none_or(|s| s.trim().is_empty())))
+        {
             return Err(invalid("Refresh requires secret fields"));
         }
         options(profile, "addOptions", true)?;

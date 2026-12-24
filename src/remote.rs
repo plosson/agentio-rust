@@ -201,6 +201,28 @@ impl Hub {
                 crate::google::items(&data["config"]["profiles"], svc),
                 |id| Ok(self.credentials(svc, id, a)?["credentials"].clone()),
             )?,
+            [svc, "profile", "add"] if manage && cat["external"][svc].is_object() => {
+                crate::external::setup(
+                    cat,
+                    svc,
+                    &mut RemoteTarget {
+                        hub: &self,
+                        data: &mut data,
+                    },
+                    a,
+                )?
+            }
+            ["profile", "add"] if manage && cat["external"][a.arg(0)?].is_object() => {
+                crate::external::setup(
+                    cat,
+                    a.arg(0)?,
+                    &mut RemoteTarget {
+                        hub: &self,
+                        data: &mut data,
+                    },
+                    a,
+                )?
+            }
             [svc, "profile", "add"] if manage => plugins::configure(
                 &mut RemoteTarget {
                     hub: &self,
@@ -226,7 +248,12 @@ impl Hub {
                     &format!("{path}/credentials?refresh=false"),
                     json!({"command":"profile reauth"}),
                 )?;
-                if let Some(creds) = crate::profiles::renew(a, &id, &old["credentials"])? {
+                let renewed = if cat["external"][svc].is_object() {
+                    crate::external::reauth(cat, svc, &id, &old["credentials"])?
+                } else {
+                    crate::profiles::renew(a, &id, &old["credentials"])?
+                };
+                if let Some(creds) = renewed {
                     self.request(
                         "PUT",
                         &path,
@@ -265,6 +292,18 @@ impl Hub {
                     self.request("DELETE", &route(svc, id), Value::Null)?;
                     println!("Removed profile \"{id}\"");
                 }
+            }
+            [svc, ..] if cat["external"][svc].is_object() => {
+                let entry = crate::profiles::resolve(&data, svc, a)?;
+                let profile = vault::name(entry).ok_or_else(|| config("Malformed profile"))?;
+                let answer = self.credentials(svc, profile, a)?;
+                return crate::external::execute(
+                    cat,
+                    a,
+                    profile,
+                    answer["credentials"].clone(),
+                    entry["readOnly"] == true || answer["readOnly"] != false,
+                );
             }
             _ => return plugins::dispatch(plugins::Backend::Remote(self, data), a),
         }

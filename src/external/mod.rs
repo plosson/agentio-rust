@@ -239,65 +239,93 @@ pub fn check(cat: &Value, id: &str, profile: &str, c: &Value) -> Result<String> 
     }
     Ok(text(&v, "info").into())
 }
+pub fn refresh(cat: &Value, id: &str, c: &Value, buffer: i64) -> Result<Option<Value>> {
+    let (path, spec) = plugin(cat, id);
+    if !spec["profile"]["refresh"].is_array() {
+        return Ok(None);
+    }
+    let result = invoke(
+        path,
+        json!({"action":"refresh","credentials":c,"buffer":buffer}),
+    )?;
+    if result.is_null() {
+        return Ok(None);
+    }
+    if !result.is_object() {
+        return Err(config("Invalid refreshed credentials"));
+    }
+    Ok(Some(result))
+}
+pub fn setup(cat: &Value, id: &str, st: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+    let (file, spec) = plugin(cat, id);
+    if !spec["profile"].is_object() {
+        return Err(invalid("This plugin does not use profiles"));
+    }
+    let mut opts = options(a, cat);
+    opts["noBrowser"] = json!(a.has("no-browser"));
+    let r = invoke(file, json!({"action":"setup","options":opts}))?;
+    if !r["credentials"].is_object() {
+        return Err(config("Invalid setup credentials"));
+    }
+    profiles::add(
+        st,
+        a,
+        id,
+        text(&r, "suggestedProfileName"),
+        r["credentials"].clone(),
+    )?;
+    Ok(())
+}
 pub fn run(cat: &Value, home: PathBuf, a: &Args) -> Result<()> {
+    let id = &a.path[0];
+    if !cat["external"][id]["spec"]["profile"].is_object() {
+        return execute(cat, a, "", json!({}), false);
+    }
+    if let Some(hub) = crate::remote::Hub::from_home(&home)? {
+        return hub.run(&home, cat, a);
+    }
+    let mut st = Store::open(home, a)?;
+    if a.path[1] == "profile" {
+        if a.path[2] == "add" {
+            return setup(cat, id, &mut st, a);
+        }
+        return profiles::run(&mut st, a, id, &a.path[2], false);
+    }
+    let entry = profiles::resolve(&st.data, id, a)?;
+    let ro = entry["readOnly"] == true;
+    let profile = vault::name(entry)
+        .ok_or_else(|| config("Malformed profile"))?
+        .to_owned();
+    if let Some(fresh) = refresh(cat, id, &st.data["credentials"][id][&profile], 300000)? {
+        st.data["credentials"][id][&profile] = fresh;
+        st.save()?;
+    }
+    crate::usage::local(&st, id, &profile, a);
+    let credentials = st.data["credentials"][id][&profile].clone();
+    drop(st);
+    execute(cat, a, &profile, credentials, ro)
+}
+pub fn execute(
+    cat: &Value,
+    a: &Args,
+    profile: &str,
+    credentials: Value,
+    read_only: bool,
+) -> Result<()> {
     let id = &a.path[0];
     let (file, spec) = plugin(cat, id);
     let op = a.path[1..].join(" ");
-    let mut opts = options(a, cat);
-    let mut credentials = json!({});
-    let mut profile = String::new();
-    let mut store = None;
-    if spec["profile"].is_object() {
-        let mut st = Store::open(home, a)?;
-        if op == "profile add" {
-            opts["noBrowser"] = json!(a.has("no-browser"));
-            let r = invoke(file, json!({"action":"setup","options":opts}))?;
-            if !r["credentials"].is_object() {
-                return Err(config("Invalid setup credentials"));
-            }
-            profiles::add(
-                &mut st,
-                a,
-                id,
-                text(&r, "suggestedProfileName"),
-                r["credentials"].clone(),
-            )?;
-            return Ok(());
-        }
-        if let Some(action) = op.strip_prefix("profile ") {
-            return profiles::run(&mut st, a, id, action, false);
-        }
-        let entry = profiles::resolve(&st.data, id, a)?;
-        profile = vault::name(entry)
-            .ok_or_else(|| config("Malformed profile"))?
-            .into();
-        if entry["readOnly"] == true
-            && items(spec, "commands")
-                .iter()
-                .any(|c| c["path"] == op && c["access"] == "write")
-        {
-            return Err(Error("PERMISSION_DENIED", "Profile is read-only".into()));
-        }
-        credentials = st.data["credentials"][id][&profile].clone();
-        if !credentials.is_object() {
-            return Err(config("Missing plugin credentials"));
-        }
-        if spec["profile"]["refresh"].is_array() {
-            let fresh = invoke(file, json!({"action":"refresh","credentials":credentials}))?;
-            if fresh.is_object() {
-                st.data["credentials"][id][&profile] = fresh.clone();
-                st.save()?;
-                credentials = fresh
-            }
-        }
-        crate::usage::local(&st, id, &profile, a);
-        store = Some(st)
+    let opts = options(a, cat);
+    if !credentials.is_object() {
+        return Err(config("Missing plugin credentials"));
     }
-    drop(store);
     let cmd = items(spec, "commands")
         .iter()
         .find(|v| v["path"] == op)
         .ok_or_else(|| invalid("Unknown plugin command"))?;
+    if read_only && cmd["access"] == "write" {
+        return Err(Error("PERMISSION_DENIED", "Profile is read-only".into()));
+    }
     let mut args = json!({});
     for (i, d) in items(cmd, "arguments").iter().enumerate() {
         if d["variadic"] == true {

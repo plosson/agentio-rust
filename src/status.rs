@@ -16,6 +16,7 @@ pub fn doctor(home: &Path, path: Option<&str>) -> Result<()> {
             path: vec!["daemon".into(), "status".into()],
             ..Args::default()
         },
+        &Value::Null,
     )?;
     let Some(data) = path.and_then(|p| vault::read(home, p)) else {
         println!("✗ Profiles           — cannot read config");
@@ -207,6 +208,17 @@ fn collect(
                         hub.credentials(id, name, a)?["credentials"].clone()
                     } else {
                         let st = store.as_deref_mut().unwrap();
+                        if cat["external"][id].is_object()
+                            && let Some(fresh) = crate::external::refresh(
+                                cat,
+                                id,
+                                &st.data["credentials"][id][name],
+                                300000,
+                            )?
+                        {
+                            st.data["credentials"][id][name] = fresh;
+                            st.save()?;
+                        }
                         let mut lifecycle = plugin.and_then(|p| p.refresh);
                         if plugin.is_none() && st.data["config"]["mcp"][id].is_object() {
                             lifecycle = Some(crate::mcp::refresh)

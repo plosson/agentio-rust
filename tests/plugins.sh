@@ -49,3 +49,39 @@ r profile reauth fixture demo
 r status --json > "$HOME/status"
 grep -q '"info": "renewed demo"' "$HOME/status"
 echo 'External plugin validation, credential, input and permission checks passed'
+cat > "$HOME/plugins/rotating.ts" <<'PLUGIN'
+export default {
+  apiVersion:1,id:"rotating",displayName:"Rotating",description:"Hub fixture",
+  profile:{
+    async setup(){return {credentials:{access:"old",privateKey:"synthetic"},suggestedProfileName:"remote"}},
+    async validate(ctx){return {valid:ctx.credentials.access==="fresh",info:"rotated"}},
+    refresh:{
+      secretFields:["privateKey"],
+      applies:()=>true,
+      isStale:(c,now,buffer)=>buffer===600000&&c.access==="old",
+      async run(c){if(!c.privateKey)throw Error("Missing secret");return {...c,access:"fresh"}}
+    }
+  },
+  commands:[{
+    path:"inspect",description:"Inspect",examples:["agentio rotating inspect"],
+    async run(_,ctx){return {access:ctx.credentials.access,redacted:ctx.credentials.privateKey===undefined}}
+  }]
+}
+PLUGIN
+./target/release/agentio daemon start --host 127.0.0.1 --port 0 --json > "$HOME/listener" &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+for i in $(seq 1 100); do [ -s "$HOME/listener" ] && break; sleep .1; done
+url=$(bun -e 'console.log(JSON.parse(await Bun.stdin.text()).url)' < "$HOME/listener")
+token=$(r key create manager --profiles fixture/demo --url "$url" --can-manage-profiles)
+remote() { AGENTIO_HOME="$HOME/remote" AGENTIO_TOKEN="$token" r "$@"; }
+remote rotating profile add
+remote rotating inspect --json > "$HOME/inspect"
+grep -q '"access": "fresh"' "$HOME/inspect"
+grep -q '"redacted": true' "$HOME/inspect"
+if remote fixture write 2>"$HOME/err"; then exit 1; fi
+grep -q PERMISSION_DENIED "$HOME/err"
+remote status --json > "$HOME/status"
+grep -q '"info": "rotated"' "$HOME/status"
+remote rotating profile remove --profile remote
+echo 'Remote external plugin setup, refresh, redaction and read-only checks passed'

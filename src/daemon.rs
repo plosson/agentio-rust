@@ -66,6 +66,7 @@ fn list(data: &Value, key: &Value) -> Value {
     json!({"profiles":profiles,"services":services,"canManageProfiles":manages(key)})
 }
 struct State {
+    extensions: Value,
     admin: admin::Admin,
     sessions: sessions::Sessions,
     started: Instant,
@@ -164,7 +165,8 @@ impl State {
             if !manages(key) {
                 return (403, json!({"error":"Managing profiles is not permitted"}));
             }
-            return match write_profile(home, req, svc, id, self.admin.password()) {
+            return match write_profile(home, req, svc, id, self.admin.password(), &self.extensions)
+            {
                 Ok(result) => result,
                 Err(Error(code, message)) => (
                     match code {
@@ -183,10 +185,12 @@ impl State {
         {
             let svc = percent_encoding::percent_decode_str(svc).decode_utf8_lossy();
             let id = percent_encoding::percent_decode_str(id).decode_utf8_lossy();
+            let external = self.extensions["external"][svc.as_ref()]["spec"]["profile"].is_object();
             // OAuth refresh tokens and daemon sessions must never leave the vault.
             if (svc != "secrets"
                 && (svc == "whatsapp"
                     || (crate::plugins::lookup(&svc).is_none()
+                        && !external
                         && !data["config"]["mcp"][svc.as_ref()].is_object())))
                 || !allowed(key, &svc, &id)
             {
@@ -208,8 +212,15 @@ impl State {
                 if lifecycle.is_none() && data["config"]["mcp"][svc.as_ref()].is_object() {
                     lifecycle = Some(crate::mcp::refresh)
                 }
-                if refresh && let Some(update) = lifecycle {
-                    match update(credentials, 600_000) {
+                if refresh {
+                    let result = if external {
+                        crate::external::refresh(&self.extensions, &svc, credentials, 600000)
+                    } else if let Some(update) = lifecycle {
+                        update(credentials, 600000)
+                    } else {
+                        Ok(None)
+                    };
+                    match result {
                         Ok(Some(updated)) => {
                             // The exchange happens outside the vault lock. Check the key and
                             // original credentials again before committing the new token.
@@ -241,7 +252,7 @@ impl State {
                                     json!({"error":"Credentials changed during refresh"}),
                                 );
                             }
-                            let public = public_credentials(&svc, &updated);
+                            let public = public_credentials(&self.extensions, &svc, &updated);
                             store.data["credentials"][svc.as_ref()][id.as_ref()] = updated;
                             if store.save().is_err() {
                                 return (
@@ -263,7 +274,7 @@ impl State {
                         Ok(None) => (),
                     }
                 }
-                let credentials = public_credentials(&svc, credentials);
+                let credentials = public_credentials(&self.extensions, &svc, credentials);
                 return (
                     200,
                     json!({"service":svc,"name":id,"readOnly":key["readOnly"]==true||e["readOnly"]==true,"refreshed":false,"credentials":credentials}),
@@ -273,7 +284,7 @@ impl State {
         (404, json!({"error":"Not found"}))
     }
 }
-pub fn run(home: &Path, path: Option<&str>, a: &Args) -> Result<()> {
+pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()> {
     let record = home.join("daemon.json");
     if a.path[1] == "status" {
         let rec = fs::read(&record)
@@ -344,6 +355,7 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args) -> Result<()> {
         }
     };
     let mut state = State {
+        extensions: json!({"external":cat["external"]}),
         started: Instant::now(),
         data: load(),
         admin: admin::Admin::new(home, unlocked),
@@ -509,6 +521,7 @@ fn write_profile(
     svc: &str,
     id: &str,
     pw: Option<&str>,
+    extensions: &Value,
 ) -> Result<(u16, Value)> {
     use std::io::Read;
     let method = req.method().as_str().to_owned();
@@ -529,6 +542,7 @@ fn write_profile(
     let mut store = crate::store::Store::open_with(home.to_owned(), &Args::default(), pw)?;
     if svc != "secrets"
         && !(svc == "whatsapp" && method != "PUT")
+        && !extensions["external"][&svc]["spec"]["profile"].is_object()
         && !store.data["config"]["mcp"][&svc].is_object()
         && crate::plugins::lookup(&svc).is_none()
     {
@@ -630,7 +644,7 @@ fn write_profile(
     Ok(response)
 }
 
-fn public_credentials(svc: &str, credentials: &Value) -> Value {
+fn public_credentials(extensions: &Value, svc: &str, credentials: &Value) -> Value {
     crate::plugins::lookup(svc)
         .map(|p| p.public_credentials(credentials))
         .unwrap_or_else(|| {
@@ -638,6 +652,13 @@ fn public_credentials(svc: &str, credentials: &Value) -> Value {
             if svc != "secrets"
                 && let Some(obj) = result.as_object_mut()
             {
+                for field in
+                    crate::google::items(&extensions["external"][svc]["spec"]["profile"], "refresh")
+                        .iter()
+                        .filter_map(Value::as_str)
+                {
+                    obj.remove(field);
+                }
                 obj.remove("refreshToken");
                 obj.remove("clientSecret");
             }
