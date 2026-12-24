@@ -354,6 +354,7 @@ mod tests {
         });
         let args = Args::parse(&crate::catalog::load(), argv).unwrap();
         let ctx = Context {
+            remote: false,
             args: &args,
             service: "slack",
             profile: "demo",

@@ -551,6 +551,7 @@ fn guarded_writes_and_complete_files() {
         )
         .unwrap();
         let ctx = Context {
+            remote: false,
             args: &args,
             credentials: &Value::Null,
             service: "claude",

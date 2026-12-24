@@ -2,22 +2,6 @@ use super::*;
 use chrono::{Days, Local, SecondsFormat};
 use std::io::IsTerminal;
 
-// Commander passes strings through to JavaScript's parseInt(value, 10).
-fn decimal(value: &str) -> Option<i64> {
-    let v = value.trim_start();
-    let sign = usize::from(v.starts_with(['+', '-']));
-    let digits = v[sign..].bytes().take_while(u8::is_ascii_digit).count();
-    v[..sign + digits].parse().ok()
-}
-
-fn limit(a: &Args, default: i64) -> String {
-    match a.get("limit") {
-        None => default.to_string(),
-        Some(s) => decimal(s)
-            .map(|n| n.min(250).to_string())
-            .unwrap_or_else(|| "NaN".into()),
-    }
-}
 fn reminders(a: &Args) -> Result<Vec<Value>> {
     let mut list = Vec::new();
     for spec in a.flags.get("reminder").into_iter().flatten() {
@@ -272,41 +256,9 @@ struct CalendarApi<'a> {
     event_id: Option<&'a str>,
 }
 impl CalendarApi<'_> {
-    fn request(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
-        let mut response = services::request_raw(
-            method,
-            &format!("{}{path}", self.client.base),
-            Some(self.client.token),
-            payload,
-        )?;
-        let status = response.status();
-        if status.as_u16() == 204 {
-            return Ok(Value::Null);
-        }
-        let data = response
-            .body_mut()
-            .with_config()
-            .limit(32 * 1024 * 1024)
-            .read_json::<Value>();
-        if !status.is_success() {
-            let message = data
-                .ok()
-                .and_then(|v| v["error"]["message"].as_str().map(String::from))
-                .filter(|s| !s.is_empty() && !s.contains(self.client.token))
-                .unwrap_or_else(|| format!("Service returned HTTP {}", status.as_u16()));
-            return Err(Error(
-                if status.as_u16() == 404 {
-                    "NOT_FOUND"
-                } else {
-                    "API_ERROR"
-                },
-                message,
-            ));
-        }
-        data.map_err(|_| Error("API_ERROR", "Invalid JSON response".into()))
-    }
     fn call(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
-        self.request(method, path, payload)
+        self.client
+            .request(method, path, payload)
             .map_err(|Error(code, msg)| {
                 if code == "NOT_FOUND"
                     && let Some(id) = self.event_id
@@ -331,18 +283,20 @@ impl CalendarApi<'_> {
 fn calendar_zone(client: &CalendarApi, calendar: &str, id: &str) -> Result<String> {
     const HINT: &str = "\nSuggestion: Pass --timezone <IANA name>, e.g. --timezone Europe/Brussels";
     let read = |path: &str, field: &str| -> Result<Option<String>> {
-        let data = client
-            .request("GET", path, Value::Null)
-            .map_err(|Error(code, msg)| {
-                if code == "NOT_FOUND" {
-                    Error("NOT_FOUND", format!("Calendar not found: {id}"))
-                } else {
-                    Error(
-                        "API_ERROR",
-                        format!("Could not read the time zone of calendar {id}: {msg}{HINT}"),
-                    )
-                }
-            })?;
+        let data =
+            client
+                .client
+                .request("GET", path, Value::Null)
+                .map_err(|Error(code, msg)| {
+                    if code == "NOT_FOUND" {
+                        Error("NOT_FOUND", format!("Calendar not found: {id}"))
+                    } else {
+                        Error(
+                            "API_ERROR",
+                            format!("Could not read the time zone of calendar {id}: {msg}{HINT}"),
+                        )
+                    }
+                })?;
         Ok(data[field]
             .as_str()
             .filter(|v| !v.is_empty())
@@ -503,7 +457,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
         "calendars" => print_list(
             &client.get(&format!(
                 "/users/me/calendarList?maxResults={}",
-                limit(a, 100)
+                limit(a, 100, 250)
             ))?,
             true,
         ),
@@ -513,7 +467,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             params.extend([
                 ("singleEvents", "true".into()),
                 ("orderBy", "startTime".into()),
-                ("maxResults", limit(a, if search { 25 } else { 10 })),
+                ("maxResults", limit(a, if search { 25 } else { 10 }, 250)),
             ]);
             if let Some(v) = start {
                 params.push(("timeMin", v));
@@ -625,47 +579,4 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
         _ => return Err(invalid("Unknown Calendar operation")),
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    #[ignore = "Docker fixture subprocess for the Calendar comparison"]
-    fn fixture() {
-        let Ok(input) = std::env::var("GCAL_CASE") else {
-            return;
-        };
-        let args: Vec<String> = serde_json::from_str(&input).unwrap();
-        let args = Args::parse(
-            &crate::catalog::load(),
-            &args.iter().map(String::as_str).collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let ctx = Context {
-            args: &args,
-            service: "gcal",
-            profile: "demo",
-            read_only: false,
-            credentials: &json!({"access_token":"synthetic-calendar-token"}),
-        };
-        let base = std::env::var("GCAL_FIXTURE").unwrap();
-        assert!(base.starts_with("http://127.0.0.1:"));
-        let client = Client::new(&ctx, &base).unwrap();
-        println!("BEGIN OUTPUT");
-        if let Err(Error(code, msg)) = validate(&args).and_then(|_| execute(&ctx, &client)) {
-            println!("{code}: {msg}");
-        }
-        println!("END OUTPUT");
-    }
-    #[test]
-    #[ignore = "Docker with the Bun reference"]
-    fn compare_bun_calendar() {
-        let status = std::process::Command::new("bun")
-            .arg("tests/calendar.ts")
-            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
 }

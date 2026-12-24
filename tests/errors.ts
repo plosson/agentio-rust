@@ -35,6 +35,8 @@ for(const cmd of [
  'gcal create --summary Demo --from start --to end --reminder sms:10 --timezone Invalid/Zone',
  'gcal create --summary Demo --from start --to end --timezone Europe/Imaginary',
  'gcal create --summary Demo --from start --to end --timezone UTC',
+ 'gtasks move demo task','gtasks update demo task --status invalid','gtasks lists','gtasks lists --limit 4',
+ 'gtasks add demo','gtasks lists create','gtasks move demo task --parent parent',
  'gsheets list','gslides list','gscript list','gtasks lists list','jira projects','confluence spaces','discourse list',
  'dropbox list','revolut accounts','falco peppol list','spotify account --json','kite views --json','memory episodes --json',
  'picsi account --json','metube list --json','higgsfield list --json','elastic info --json','recommand whoami --json'

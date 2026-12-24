@@ -8,6 +8,22 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+// Commander passes strings through to JavaScript's parseInt(value, 10).
+fn decimal(value: &str) -> Option<i64> {
+    let v = value.trim_start();
+    let sign = usize::from(v.starts_with(['+', '-']));
+    let digits = v[sign..].bytes().take_while(u8::is_ascii_digit).count();
+    v[..sign + digits].parse().ok()
+}
+
+fn limit(a: &Args, default: i64, cap: i64) -> String {
+    match a.get("limit") {
+        None => default.to_string(),
+        Some(s) => decimal(s)
+            .map(|n| n.min(cap).to_string())
+            .unwrap_or_else(|| "NaN".into()),
+    }
+}
 pub fn enc(s: &str) -> String {
     const ESC: &AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-')
@@ -54,6 +70,39 @@ impl<'a> Client<'a> {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Error("AUTH_FAILED", "Missing Google access token".into()))?;
         Ok(Self { base, token })
+    }
+    fn request(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
+        let mut response = services::request_raw(
+            method,
+            &format!("{}{path}", self.base),
+            Some(self.token),
+            payload,
+        )?;
+        let status = response.status();
+        if status.as_u16() == 204 {
+            return Ok(Value::Null);
+        }
+        let data = response
+            .body_mut()
+            .with_config()
+            .limit(32 * 1024 * 1024)
+            .read_json::<Value>();
+        if !status.is_success() {
+            let message = data
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().map(String::from))
+                .filter(|s| !s.is_empty() && !s.contains(self.token))
+                .unwrap_or_else(|| format!("Service returned HTTP {}", status.as_u16()));
+            return Err(Error(
+                if status.as_u16() == 404 {
+                    "NOT_FOUND"
+                } else {
+                    "API_ERROR"
+                },
+                message,
+            ));
+        }
+        data.map_err(|_| Error("API_ERROR", "Invalid JSON response".into()))
     }
     pub fn call(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
         services::request(
@@ -311,6 +360,7 @@ mod wire_tests {
         let a = Args::parse(&crate::catalog::load(), argv).unwrap();
         let credentials = json!({"access_token":"fixture"});
         let ctx = Context {
+            remote: false,
             args: &a,
             service: argv[0],
             credentials: &credentials,
@@ -614,6 +664,7 @@ mod wire_tests {
             let public = plugin.public_credentials(&raw);
             assert_eq!(public, json!({"access_token":"fixture"}));
             let ctx = Context {
+                remote: false,
                 args: &a,
                 service: argv[0],
                 credentials: &public,
@@ -670,4 +721,62 @@ pub fn validate(id: &str, c: &Value) -> Result<String> {
         _ => text(c, "email"),
     }
     .to_owned())
+}
+
+#[cfg(test)]
+mod comparison {
+    use super::*;
+    #[test]
+    #[ignore = "Docker fixture subprocess for Google command comparisons"]
+    fn fixture() {
+        let Ok(input) = std::env::var("GOOGLE_CASE") else {
+            return;
+        };
+        let args: Vec<String> = serde_json::from_str(&input).unwrap();
+        let args = Args::parse(
+            &crate::catalog::load(),
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let ctx = Context {
+            remote: false,
+            args: &args,
+            service: &args.path[0],
+            profile: "demo",
+            read_only: std::env::var_os("GOOGLE_READ_ONLY").is_some(),
+            credentials: &json!({"access_token":"synthetic-google-token"}),
+        };
+        let base = std::env::var("GOOGLE_FIXTURE").unwrap();
+        assert!(base.starts_with("http://127.0.0.1:"));
+        let client = Client::new(&ctx, &base).unwrap();
+        println!("BEGIN OUTPUT");
+        let result = match ctx.service {
+            "gcal" => calendar::validate(&args).and_then(|_| calendar::execute(&ctx, &client)),
+            "gtasks" => tasks::validate(&args).and_then(|_| tasks::execute(&ctx, &client)),
+            _ => panic!("unsupported Google fixture"),
+        };
+        if let Err(Error(code, msg)) = result {
+            println!("{code}: {msg}");
+        }
+        println!("END OUTPUT");
+    }
+    fn compare(script: &str) {
+        let status = std::process::Command::new("bun")
+            .arg(script)
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_calendar() {
+        compare("tests/calendar.ts")
+    }
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_tasks() {
+        compare("tests/tasks.ts")
+    }
 }

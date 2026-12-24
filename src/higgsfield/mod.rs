@@ -450,6 +450,7 @@ fn retry_and_history() {
     ] {
         let args = Args::parse(&crate::catalog::load(), &argv).unwrap();
         let ctx = Context {
+            remote: false,
             args: &args,
             service: "higgsfield",
             profile: "demo",

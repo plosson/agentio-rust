@@ -209,23 +209,16 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
             "No vault configured\nSuggestion: Run: agentio vault init".into(),
         ));
     }
-    let expanded;
-    let args = if let ["gtasks", "lists", tail @ ..] = args
-        && tail.first().is_none_or(|s| s.starts_with('-'))
-    {
-        expanded = [&["gtasks", "lists", "list"][..], tail].concat();
-        &expanded[..]
-    } else {
-        args
-    };
     let mut a = Args::parse(cat, args)?;
     if a.path == ["claude", "ask"] || a.path == ["chatgpt", "ask"] {
         ask::prepare(&mut a)?
     }
-    if a.path.first().is_some_and(|s| s == "gcal")
-        && (remote || path.is_some_and(|p| Path::new(p).exists()))
-    {
-        google::calendar::validate(&a)?;
+    if remote || path.is_some_and(|p| Path::new(p).exists()) {
+        match a.path.first().map(String::as_str) {
+            Some("gcal") => google::calendar::validate(&a)?,
+            Some("gtasks") => google::tasks::validate(&a)?,
+            _ => (),
+        }
     }
     if a.path == ["update"] {
         return update::run(&a);

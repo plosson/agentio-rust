@@ -544,6 +544,7 @@ mod tests {
             let a = Args::parse(&catalog, &s.split_whitespace().collect::<Vec<_>>())?;
             execute(
                 &Context {
+                    remote: false,
                     args: &a,
                     service: "kite",
                     profile: "demo",
@@ -591,6 +592,7 @@ mod tests {
         .unwrap();
         execute(
             &Context {
+                remote: false,
                 args: &a,
                 service: "kite",
                 profile: "demo",

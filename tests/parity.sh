@@ -104,7 +104,13 @@ AGENTIO_HOME="$HOME/remote" AGENTIO_TOKEN="$token" compare doctor
 [ "$(remote secrets get SAMPLE)" = fixture ]
 [ "$(remote profile list)" = "$(printf 'secrets:\n  renamed [read-only]')" ]
 if remote secrets get OTHER --profile hidden; then exit 1; fi
-if remote secrets set SAMPLE forbidden; then exit 1; fi
+compare_denied() {
+  if remote "$@" >"$HOME/r" 2>"$HOME/re"; then exit 1; else test "$?" = 2; fi
+  if AGENTIO_HOME="$HOME/remote" AGENTIO_TOKEN="$token" ts "$@" >"$HOME/b" 2>"$HOME/be"; then exit 1; else test "$?" = 2; fi
+  diff -u "$HOME/b" "$HOME/r"
+  diff -u "$HOME/be" "$HOME/re"
+}
+compare_denied secrets set SAMPLE forbidden
 r key revoke "$id"
 if remote secrets get SAMPLE; then exit 1; else [ $? = 2 ]; fi
 if remote doctor; then exit 1; else [ $? = 1 ]; fi
@@ -151,7 +157,7 @@ grep -Fq "remote-lab [read-only] - $base" "$HOME/remote-list"
 remote notes folders --profile remote-lab --json > "$HOME/remote-notes"
 r notes folders --profile remote-lab --json > "$HOME/local-notes"
 diff -u "$HOME/local-notes" "$HOME/remote-notes"
-if remote notes create --profile remote-lab --title blocked --body blocked; then exit 1; else [ $? = 2 ]; fi
+compare_denied notes create --profile remote-lab --title blocked --body blocked
 remote profile rename notes remote-lab remote-renamed
 r usage --by profile --json | grep -q 'notes/remote-renamed'
 r usage --by key --json | grep -q 'manager'

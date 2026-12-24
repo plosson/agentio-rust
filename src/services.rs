@@ -306,8 +306,8 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
     let op = operation.as_str();
     let c = ctx.credentials;
     let svc = ctx.service;
-    if matches!(op, "create" | "update" | "delete" | "send") {
-        ctx.writable(op)?;
+    if svc == "notes" && matches!(op, "create" | "update" | "delete") {
+        ctx.writable(&format!("{op} a note"))?;
     }
     match (svc, op) {
         ("notes", _) => notes(a, op, c),

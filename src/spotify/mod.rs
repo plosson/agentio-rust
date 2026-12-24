@@ -554,6 +554,7 @@ fn catalog_and_batches() {
     ] {
         let a = Args::parse(&crate::catalog::load(), &args).unwrap();
         let mut ctx = Context {
+            remote: false,
             args: &a,
             service: "spotify",
             profile: "demo",

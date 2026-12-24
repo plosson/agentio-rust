@@ -382,6 +382,7 @@ fn bun_draft_parity() {
         }
         let a = Args::parse(&cat, &args).unwrap();
         let ctx = Context {
+            remote: false,
             args: &a,
             credentials: &Value::Null,
             profile: "demo",

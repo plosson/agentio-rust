@@ -304,6 +304,7 @@ fn transfer_and_draft_are_distinct() {
         let a = Args::parse(&cat, &s.split_whitespace().collect::<Vec<_>>())?;
         execute(
             &Context {
+                remote: false,
                 args: &a,
                 service: "revolut",
                 profile: "demo",

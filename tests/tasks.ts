@@ -1,0 +1,72 @@
+import {mock} from "bun:test";
+import {tasks} from "@googleapis/tasks";
+import {redirect,compareGoogle} from "./google";
+
+const sdk=tasks({version:"v1"});
+const calls:unknown[]=[];
+const date="2026-03-26T14:30:00+01:00";
+const task={
+  id:"abc",title:"Book room",status:"completed",updated:date,due:date,completed:date,
+  notes:"Things to check\n"+"📝".repeat(34),parent:"parent",webViewLink:"https://fixture.invalid/task"
+};
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const u=new URL(req.url);
+  const path=u.pathname;
+  const text=await req.text();
+  const body=text?JSON.parse(text):null;
+  calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  if(path.includes("/missing"))return Response.json({error:{message:"not found"}},{status:404});
+  if(path.includes("/blocked"))return Response.json({error:{message:"Tasks inaccessible"}},{status:403});
+  if(req.method==="DELETE" || path.endsWith("/clear"))return new Response(null,{status:204});
+  if(path.endsWith("/@me/lists")){
+    if(body)return Response.json({id:"created",title:body.title});
+    return Response.json({items:[{id:"work",title:"Work",updated:date},{id:"home",title:"Home"}],nextPageToken:"more"});
+  }
+  if(path.endsWith("/empty/tasks"))return Response.json({});
+  if(path.endsWith("/tasks") && req.method==="GET")return Response.json({items:[task,{id:"blank",due:""}],nextPageToken:"more"});
+  if(path.endsWith("/blank"))return Response.json({id:"blank"});
+  return Response.json({...task,...body,parent:u.searchParams.get("parent")||task.parent});
+}});
+const url=server.url.origin;
+redirect(url,[sdk.tasklists,sdk.tasks]);
+mock.module("@googleapis/tasks",()=>({tasks:()=>sdk}));
+const {registerGTasksCommands}=await import("../../src/plugins/google/gtasks/commands");
+let count=0;
+async function check(args:string[],options={}){
+  await compareGoogle(registerGTasksCommands,["gtasks",...args],url+"/tasks/v1",calls,options);
+  count++;
+}
+try{
+  for(const args of [
+    ["lists"],["lists","--limit","3"],["lists","list","--limit","105"],
+    ["list","work"],["list","empty"],["list","@default","--show-hidden","--no-show-completed","--due-min",date,"--due-max",date],
+    ["list","work","--limit","7x","--no-show-completed","--show-completed"],
+    ["get","work","abc"],["get","work","blank"],
+    ["get","work","missing"],["get","work","blocked"],["list","missing"],["list","blocked"],
+  ])await check(args);
+  for(const args of [
+    ["lists","create","New work"],["lists","delete","work"],
+    ["add","work","--title","New","--due","2026-03-26","--notes","line","--parent","parent","--previous","a/b"],
+    ["update","work","abc","--title","New","--status","needsAction","--notes","","--due",""],
+    ["move","work","abc","--parent","team","--previous","before"],
+    ["done","work","abc"],["undo","work","abc"],["clear","work"],["delete","work","abc"]
+  ]){
+    await check(args);
+    await check(args,{readOnly:true});
+  }
+  for(const id of ["missing","blocked"]){
+    for(const args of [
+      ["lists","delete",id],["add",id,"--title","Test"],["clear",id],
+      ["move","work",id,"--previous","before"],["delete","work",id],
+      ["update","work",id,"--title","New"],["done","work",id],["undo","work",id]
+    ])await check(args);
+  }
+  await check(["move","work","abc","--previous","prev","--parent",""]);
+  await check(["move","work","abc"],{invalid:true});
+  await check(["update","work","abc","--status","started"],{invalid:true});
+  const stdin="  notes from stdin\nline two\n";
+  await check(["add","work","--title","Title","--due",date,"--notes",""],{stdin});
+  await check(["update","work","abc"],{stdin});
+  await check(["update","work","abc","--notes",""],{stdin});
+  console.log("Matched "+count+" Google Tasks cases against Bun");
+} finally {server.stop(true);}

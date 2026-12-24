@@ -58,7 +58,7 @@ impl Args {
         }
         if matches!(
             path.as_str(),
-            "agentio kite versions" | "agentio kite canvas versions"
+            "agentio kite versions" | "agentio kite canvas versions" | "agentio gtasks lists"
         ) {
             path.push_str(" list");
             args.path.push("list".into());
@@ -131,6 +131,17 @@ impl Args {
                         .collect::<Vec<_>>()
                         .join(", ")
                 )));
+            }
+            if path == "agentio gtasks list" {
+                match name {
+                    "show-completed" => {
+                        args.flags.remove("no-show-completed");
+                    }
+                    "no-show-completed" => {
+                        args.flags.remove("show-completed");
+                    }
+                    _ => (),
+                }
             }
             args.flags.entry(name.into()).or_default().extend(values);
         }

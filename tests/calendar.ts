@@ -1,11 +1,10 @@
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
-import {Command} from "commander";
+import {redirect,compareGoogle} from "./google";
 import {calendar} from "@googleapis/calendar";
 
 if(!await Bun.file("/.dockerenv").exists()) throw Error("Docker only");
 const sdk = calendar({version:"v3"});
-const token="synthetic-calendar-token";
 const start="2026-03-26T14:30:00+01:00", end="2026-03-26T15:00:00+01:00";
 const event={
   id:"abc",summary:"Planning",description:"Agenda",location:"Room 3",colorId:"4",
@@ -16,7 +15,7 @@ const event={
   conferenceData:{entryPoints:[{entryPointType:"video",uri:"https://fixture.invalid/video"}]},
   htmlLink:"https://fixture.invalid/event",hangoutLink:"https://fixture.invalid/meet"
 };
-let calls:unknown[]=[];
+const calls:unknown[]=[];
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=decodeURIComponent(u.pathname);
@@ -42,23 +41,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   return Response.json(event);
 }});
 const url=server.url.origin;
-// Keep Google's actual request builder and send every resource method to the fixture.
-for(const resource of [sdk.calendarList,sdk.events,sdk.calendars,sdk.settings,sdk.freebusy]){
-  for(const name of ["list","get","insert","patch","delete","query"]){
-    const original=resource[name]?.bind(resource);
-    if(original) resource[name]=(params)=>original(params,{rootUrl:url,headers:{Authorization:"Bearer "+token},retry:false});
-  }
-}
+redirect(url,[sdk.calendarList,sdk.events,sdk.calendars,sdk.settings,sdk.freebusy]);
 mock.module("@googleapis/calendar",()=>({calendar:()=>sdk}));
-mock.module("../../src/plugins/google/profile-tokens",()=>({getValidTokens:async()=>({tokens:{access_token:token},profile:"demo"})}));
-mock.module("../../src/utils/read-only",()=>({enforceWriteAccess:async()=>{}}));
-const errors=await import("../../src/utils/errors");
-mock.module("../../src/utils/errors",()=>({...errors,handleError:(e)=>{throw e}}));
-mock.module("../../src/utils/profile-commands",()=>({createProfileCommands:(cmd)=>cmd.command("profile")}));
-mock.module("../../src/plugins/profile-host",()=>({addProfileWithSetup:()=>{throw Error("unexpected profile setup")}}));
-mock.module("../../src/plugins/google/shared",()=>({googleSnakeSetup:()=>()=>{}}));
-mock.module("../../src/plugins/google/token-manager",()=>({createGoogleAuth:()=>({})}));
-mock.module("../../src/utils/command-tree",()=>({addExamples:cmd=>cmd}));
 const {registerGCalCommands}=await import("../../src/plugins/google/gcal/commands");
 const cases=[
   ["calendars","--limit","500"],
@@ -101,27 +85,7 @@ const cases=[
 ];
 try {
   for(const args of cases){
-    const program=new Command();
-    registerGCalCommands(program);
-    const argv=["gcal",...args];
-    calls=[];
-    let expected="";
-    const log=console.log;
-    console.log=(s="")=>{expected+=s+"\n"};
-    try {await program.parseAsync(argv,{from:"user"});}
-    catch(e) {if(!e.code)throw e; expected=e.code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";}
-    finally {console.log=log;}
-    const reference=calls;
-    assert(reference.length>0,argv.join(" ")+" "+expected);
-    calls=[];
-    const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","google::calendar::tests::fixture","--ignored","--nocapture"],{
-      env:{...process.env,GCAL_CASE:JSON.stringify(argv),GCAL_FIXTURE:url+"/calendar/v3"},stdout:"pipe",stderr:"pipe",stdin:"ignore"
-    });
-    const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-    assert.equal(code,0,err);
-    const actual=out.split("BEGIN OUTPUT\n")[1]?.split("END OUTPUT")[0];
-    try {assert.deepEqual(calls,reference); assert.equal(actual,expected);}
-    catch(e){console.error(argv);throw e;}
+    await compareGoogle(registerGCalCommands,["gcal",...args],url+"/calendar/v3",calls);
   }
   console.log("Matched "+cases.length+" Google Calendar requests and outputs against Bun");
 } finally {server.stop(true);}

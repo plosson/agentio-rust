@@ -1,6 +1,60 @@
 use super::*;
 use std::io::IsTerminal;
 
+pub fn validate(a: &Args) -> Result<()> {
+    match a.path.get(1).map(String::as_str) {
+        Some("move")
+            if ["parent", "previous"]
+                .iter()
+                .all(|k| a.get(k).is_none_or(str::is_empty)) =>
+        {
+            Err(invalid(
+                "At least one of --parent or --previous is required",
+            ))
+        }
+        Some("update")
+            if let Some(status) = a.get("status")
+                && !matches!(status, "" | "completed" | "needsAction") =>
+        {
+            Err(invalid(format!(
+                "Invalid status: {status}\nSuggestion: Use: needsAction or completed"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn api_error(op: &str, a: &Args, Error(code, message): Error) -> Error {
+    if code == "NOT_FOUND" {
+        match op {
+            "lists delete" | "add" | "list" | "clear" => {
+                return Error("NOT_FOUND", format!("Task list not found: {}", a.pos[0]));
+            }
+            "get" | "update" | "done" | "undo" | "move" | "delete" => {
+                return Error("NOT_FOUND", format!("Task not found: {}", a.pos[1]));
+            }
+            _ => (),
+        }
+    }
+    let prefix = match op {
+        "add" => "Failed to create task",
+        "update" | "done" | "undo" => "Failed to update task",
+        "delete" => "Failed to delete task",
+        "move" => "Failed to move task",
+        "clear" => "Failed to clear completed tasks",
+        "lists create" => "Failed to create task list",
+        "lists delete" => "Failed to delete task list",
+        _ => "Tasks API error",
+    };
+    Error("API_ERROR", format!("{prefix}: {message}"))
+}
+fn task_status(task: &Value) -> &str {
+    task["status"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("needsAction")
+}
+
 pub fn run(ctx: &Context) -> Result<()> {
     let client = Client::new(ctx, "https://tasks.googleapis.com/tasks/v1")?;
     execute(ctx, &client)
@@ -9,12 +63,24 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
     let a = ctx.args;
     let operation = ctx.op();
     let op = operation.as_str();
-    if !matches!(op, "lists list" | "list" | "get") {
-        ctx.writable(op)?;
+    match op {
+        "lists list" | "list" | "get" => (),
+        "lists create" => ctx.writable("create task list")?,
+        "lists delete" => ctx.writable("delete task list")?,
+        "add" => ctx.writable("create task")?,
+        "update" => ctx.writable("update task")?,
+        "done" => ctx.writable("complete task")?,
+        "undo" => ctx.writable("uncomplete task")?,
+        "delete" => ctx.writable("delete task")?,
+        "clear" => ctx.writable("clear tasks")?,
+        "move" => ctx.writable("move task")?,
+        _ => return Err(invalid("Unknown Google Tasks command")),
     }
     let lists = op.starts_with("lists ");
     let mut path = if lists {
         "/users/@me/lists".to_owned()
+    } else if op == "clear" {
+        format!("/lists/{}/clear", enc(a.arg(0)?))
     } else {
         format!("/lists/{}/tasks", enc(a.arg(0)?))
     };
@@ -25,13 +91,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
     let mut body = json!({});
     let method = match op {
         "list" | "lists list" => {
-            let limit = a
-                .get("limit")
-                .unwrap_or(if lists { "100" } else { "20" })
-                .parse::<usize>()
-                .map_err(|_| invalid("Invalid limit"))?
-                .min(100);
-            params.push(("maxResults", limit.to_string()));
+            params.push(("maxResults", limit(a, if lists { 100 } else { 20 }, 100)));
             if !lists {
                 params.extend([
                     ("showCompleted", (!a.has("no-show-completed")).to_string()),
@@ -39,7 +99,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                     ("showDeleted", "false".into()),
                 ]);
                 for (key, f) in [("due-min", "dueMin"), ("due-max", "dueMax")] {
-                    if let Some(v) = a.get(key) {
+                    if let Some(v) = a.get(key).filter(|v| !v.is_empty()) {
                         params.push((f, v.into()));
                     }
                 }
@@ -57,7 +117,6 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
         "get" => "GET",
         "delete" => "DELETE",
         "clear" => {
-            path.push_str("/clear");
             body = Value::Null;
             "POST"
         }
@@ -81,12 +140,9 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                     body[field] = v.into();
                 }
             }
-            if let Some(s) = a.get("status")
-                && !matches!(s, "completed" | "needsAction")
+            if (!a.has("notes") || (op == "add" && a.get("notes") == Some("")))
+                && !std::io::stdin().is_terminal()
             {
-                return Err(invalid("Invalid status"));
-            }
-            if !a.has("notes") && !std::io::stdin().is_terminal() {
                 let notes = std::io::read_to_string(std::io::stdin())?;
                 if !notes.trim().is_empty() {
                     body["notes"] = notes.trim().into();
@@ -110,14 +166,16 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
         _ => return Err(invalid("Unknown Google Tasks command")),
     };
     for key in ["parent", "previous"] {
-        if let Some(v) = a.get(key) {
+        if let Some(v) = a.get(key).filter(|v| !v.is_empty()) {
             params.push((key, v.to_string()));
         }
     }
-    let data = client.call(method, &query(&path, &params), body)?;
+    let data = client
+        .request(method, &query(&path, &params), body)
+        .map_err(|e| api_error(op, a, e))?;
     let id = text(&data, "id");
     let title = text(&data, "title");
-    let status = text(&data, "status");
+    let status = task_status(&data);
     match op {
         "lists list" | "list" => {
             let rows = items(&data, "items");
@@ -149,6 +207,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 } else {
                     let due = t["due"]
                         .as_str()
+                        .filter(|s| !s.is_empty())
                         .map(|d| format!(" (due: {})", d.split('T').next().unwrap()))
                         .unwrap_or_default();
                     println!(
@@ -161,13 +220,15 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                         },
                         text(t, "title"),
                         text(t, "id"),
-                        text(t, "status")
+                        task_status(t)
                     );
                     if let Some(notes) = t["notes"].as_str().filter(|s| !s.is_empty()) {
                         println!(
                             "    > {}{}",
-                            notes.chars().take(60).collect::<String>(),
-                            if notes.chars().count() > 60 {
+                            String::from_utf16_lossy(
+                                &notes.encode_utf16().take(60).collect::<Vec<_>>()
+                            ),
+                            if notes.encode_utf16().count() > 60 {
                                 "..."
                             } else {
                                 ""
@@ -177,7 +238,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 }
                 println!();
             }
-            if data["nextPageToken"].is_string() {
+            if !text(&data, "nextPageToken").is_empty() {
                 println!("(more results available)");
             }
         }

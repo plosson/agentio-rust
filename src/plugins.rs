@@ -29,17 +29,25 @@ pub struct Context<'a> {
     pub profile: &'a str,
     pub credentials: &'a Value,
     pub read_only: bool,
+    pub remote: bool,
+}
+fn read_only_error(service: &str, profile: &str, op: &str, remote: bool) -> Error {
+    let suggestion = if remote {
+        "The profile or the key is read-only on the vault hub; change it there".to_string()
+    } else {
+        format!(
+            "To modify this profile's access: agentio {service} profile update --profile {profile} --no-read-only"
+        )
+    };
+    Error(
+        "PERMISSION_DENIED",
+        format!("Cannot {op}: profile \"{profile}\" is read-only\nSuggestion: {suggestion}"),
+    )
 }
 impl Context<'_> {
     pub fn writable(&self, op: &str) -> Result<()> {
         if self.read_only {
-            return Err(Error(
-                "PERMISSION_DENIED",
-                format!(
-                    "Cannot {op}: profile \"{}\" is read-only\nSuggestion: To modify this profile's access: agentio {} profile update --profile {} --no-read-only",
-                    self.profile, self.service, self.profile
-                ),
-            ));
+            return Err(read_only_error(self.service, self.profile, op, self.remote));
         }
         Ok(())
     }
@@ -298,19 +306,18 @@ pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
         }
         data["credentials"][svc][&id] = response["credentials"].clone();
     }
+    let remote = matches!(&backend, Backend::Remote(..));
     if svc == "secrets" {
-        if read_only && matches!(a.path[1].as_str(), "set" | "unset" | "import") {
-            return Err(Error(
-                "PERMISSION_DENIED",
-                format!(
-                    "Cannot {}: profile \"{id}\" is read-only\nSuggestion: To modify this profile's access: agentio secrets profile update --profile {id} --no-read-only",
-                    match a.path[1].as_str() {
-                        "set" => "set a secret",
-                        "import" => "import secrets",
-                        _ => "remove a secret",
-                    }
-                ),
-            ));
+        if read_only {
+            let action = match a.path[1].as_str() {
+                "set" => Some("set a secret"),
+                "import" => Some("import secrets"),
+                "unset" => Some("remove a secret"),
+                _ => None,
+            };
+            if let Some(action) = action {
+                return Err(read_only_error(svc, &id, action, remote));
+            }
         }
         return secrets::run(backend, a, &a.path[1]);
     }
@@ -329,6 +336,7 @@ pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
         return Err(Error("NOT_FOUND", "No credentials stored".into()));
     }
     let ctx = Context {
+        remote,
         args: a,
         service: svc,
         profile: &id,

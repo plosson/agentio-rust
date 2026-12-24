@@ -357,6 +357,7 @@ mod tests {
         .unwrap();
         let result = execute(
             &Context {
+                remote: false,
                 service: "falco",
                 args: &a,
                 profile: "demo",

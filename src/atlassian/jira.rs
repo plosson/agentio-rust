@@ -333,6 +333,7 @@ fn mapping_and_pagination() {
     )
     .unwrap();
     let ctx = Context {
+        remote: false,
         args: &a,
         service: "jira",
         credentials: &json!({"accessToken":"fixture"}),

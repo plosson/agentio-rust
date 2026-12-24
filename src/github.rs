@@ -189,6 +189,7 @@ fn actions_secret_lifecycle() {
     )
     .unwrap();
     let mut ctx = Context {
+        remote: false,
         args: &args,
         service: "github",
         profile: "local",
