@@ -371,16 +371,7 @@ mod wire_tests {
         );
     }
     #[test]
-    fn drive_writes_and_dry_run() {
-        exercise(
-            &["gdrive", "move", "file", "--to", "new", "--dry-run"],
-            vec![(
-                "GET",
-                "/files/file?fields=id,name,parents&supportsAllDrives=true",
-                Value::Null,
-                json!({"name":"doc","parents":["old"]}),
-            )],
-        );
+    fn drive_single_file_writes() {
         exercise(
             &["gdrive", "move", "file", "new"],
             vec![

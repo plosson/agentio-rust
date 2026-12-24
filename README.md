@@ -49,7 +49,23 @@ JavaScript and TypeScript plugins require Bun on PATH and explicit paths in `AGE
 
 The admin page supports passphrase and WebAuthn passkey sign-in. Passkeys require a named host, HTTPS or localhost, a browser with WebAuthn JSON support and an authenticator with the PRF extension. Keep the vault passphrase available for recovery. The Docker suite uses the reference software authenticator and checks that Bun can decrypt a Rust-created passkey record. Physical devices and browser UI flows have not been tested.
 
-Other gaps include third-party session plugins, some profile reauthentication and status checks, and parts of the admin UI. Atlassian sign-in requires `AGENTIO_ATLASSIAN_CLIENT_ID` and `AGENTIO_ATLASSIAN_CLIENT_SECRET`. GitHub uses `AGENTIO_GITHUB_CLIENT_ID` and `AGENTIO_GITHUB_CLIENT_SECRET`. GitHub Actions installation requires a local vault and exports its complete config and credentials. Google sign-in requires `AGENTIO_GOOGLE_CLIENT_ID` and `AGENTIO_GOOGLE_CLIENT_SECRET`. Claude prompts require a separate Claude CLI. ChatGPT requires a separate Codex CLI, with API key setup or an existing token profile. Some interactive flows require explicit flags. Drive batch operations currently make individual API calls. Slack canvas Markdown conversion and message enrichment are partial. Falco uses a simplified text PDF when UBL has no embedded PDF. Some Falco text views print JSON. Revolut sign-in requires opening the consent link manually. Several Revolut text views currently print JSON. Picsi requires an existing session token. Kite device sign-in prints the approval link for manual opening. Several Kite text views currently print JSON. Spotify text formatting, library labels and player error messages need further comparison. Some output, validation and error paths differ from Bun. Keep production credentials and vaults out of this development environment.
+Drive batches move files and create shortcuts using multipart requests. The client matches responses by content ID, retries individual transient failures and checks shortcut parents locally. A dry run performs metadata lookups only.
+
+### Service setup
+
+- Atlassian requires `AGENTIO_ATLASSIAN_CLIENT_ID` and `AGENTIO_ATLASSIAN_CLIENT_SECRET`.
+- Google requires `AGENTIO_GOOGLE_CLIENT_ID` and `AGENTIO_GOOGLE_CLIENT_SECRET`.
+- GitHub uses `AGENTIO_GITHUB_CLIENT_ID` and `AGENTIO_GITHUB_CLIENT_SECRET`. GitHub Actions installation requires a local vault and exports its complete config and credentials.
+- Claude prompts require a separate Claude CLI. ChatGPT requires a separate Codex CLI with API key setup or an existing token profile.
+- Picsi requires an existing session token. Open the approval links for Kite and Revolut manually.
+
+### Remaining differences
+
+- Third-party session plugins, some profile reauthentication and status checks, and parts of the admin UI remain incomplete. Some interactive flows require explicit flags.
+- Slack canvas Markdown conversion and message enrichment are partial. Falco uses a simplified text PDF when UBL has no embedded PDF.
+- Some Falco, Revolut and Kite text views print JSON. Spotify text formatting, library labels and player error messages need further comparison. Some validation and error paths differ from Bun.
+
+Keep production credentials and vaults out of this development environment.
 
 ## Verification
 
