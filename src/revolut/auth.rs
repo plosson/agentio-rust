@@ -120,45 +120,70 @@ pub fn signin(c: &Value) -> Result<Value> {
     } else {
         ""
     };
-    eprintln!(
-        "Approve access at {}",
-        query(
-            &format!("https://{prefix}business.revolut.com/app-confirm"),
-            &[
-                ("client_id", text(c, "clientId").into()),
-                ("redirect_uri", text(c, "redirectUri").into()),
-                ("response_type", "code".into())
-            ]
-        )
+    let url = query(
+        &format!("https://{prefix}business.revolut.com/app-confirm"),
+        &[
+            ("client_id", text(c, "clientId").into()),
+            ("redirect_uri", text(c, "redirectUri").into()),
+            ("response_type", "code".into()),
+        ],
     );
-    let mut code = prompt("Paste the redirect URL or code", true)?;
-    if code.starts_with("https://") || code.starts_with("http://") {
-        let u = url::Url::parse(&code).map_err(|_| invalid("Invalid redirect URL"))?;
-        if u.query_pairs().any(|(k, _)| k == "error") {
-            return Err(Error("AUTH_FAILED", "Revolut denied authorization".into()));
-        }
-        code = u
-            .query_pairs()
-            .find(|(k, _)| k == "code")
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_default()
-    }
-    if code.is_empty() {
-        return Err(invalid("Missing authorization code"));
-    }
+    eprintln!("\nAuthorise the app in your browser:\n  {url}\n");
+    eprintln!(
+        "After approving, the browser is redirected to {} with a \"code\" parameter.",
+        text(c, "redirectUri")
+    );
+    eprintln!("That page does not need to load - copy the address bar contents.\n");
+    eprintln!("The code expires about two minutes after it is issued.\n");
+    crate::oauth::launch_browser(&url);
+    let code = authorization_code(&prompt(
+        "? Paste the redirect URL (or just the code)",
+        true,
+    )?)?;
+    eprintln!("\nExchanging the authorisation code...");
     let c = exchange(c, Some(&code))?;
-    validate("revolut", &c)?;
+    eprintln!("Validating access...");
+    let info = validate("revolut", &c)
+        .map_err(|e| Error("AUTH_FAILED", format!("Could not read accounts: {}", e.1)))?;
+    eprintln!(
+        "\nConnected to Revolut {}\n{info}\n",
+        text(&c, "environment")
+    );
     Ok(c)
 }
+fn authorization_code(input: &str) -> Result<String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err(invalid("Authorisation code is required"));
+    }
+    if !s.starts_with("http://") && !s.starts_with("https://") {
+        return Ok(s.into());
+    }
+    let u = url::Url::parse(s).map_err(|_| invalid("Could not parse the pasted redirect URL"))?;
+    if let Some((_, error)) = u.query_pairs().find(|(k, v)| k == "error" && !v.is_empty()) {
+        return Err(Error(
+            "AUTH_FAILED",
+            format!("Revolut denied the authorisation: {error}"),
+        ));
+    }
+    u.query_pairs().find(|(k,v)|k=="code"&&!v.is_empty()).map(|(_,code)|code.into_owned()).ok_or_else(||invalid("No \"code\" parameter found in the pasted redirect URL\nSuggestion: Copy the full URL from the browser address bar after approving access"))
+}
 pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+    eprintln!("\nRevolut Business Setup\n");
+    eprintln!("Prerequisite: in the Revolut Business app, go to Settings > APIs > Business API,");
+    eprintln!("upload your X.509 public certificate, and register an OAuth redirect URI.\n");
     let env = match a.get("environment") {
         Some(s) => s.to_owned(),
-        None => prompt("Environment [production]", false)?,
+        None => prompt("? Environment (production/sandbox) [production]", false)?,
     };
-    let env = if env.is_empty() {
-        "production"
-    } else {
-        env.trim()
+    let env = match env.trim().to_ascii_lowercase().as_str() {
+        "" | "prod" | "production" => "production",
+        "sandbox" => "sandbox",
+        _ => {
+            return Err(invalid(format!(
+                "Unknown environment \"{env}\"\nSuggestion: Use production or sandbox"
+            )));
+        }
     };
     let mut c = json!({"environment":env});
     base(&c)?;
@@ -173,6 +198,12 @@ pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     };
     c["privateKey"] = json!(std::fs::read_to_string(path)?);
     c["redirectUri"] = json!(answer(a, "redirect-uri", "OAuth redirect URI", false)?);
+    if url::Url::parse(text(&c, "redirectUri")).is_err() {
+        return Err(invalid(format!(
+            "Redirect URI \"{}\" is not a valid URL\nSuggestion: Use the full URI registered with Revolut, e.g. https://example.com/callback",
+            text(&c, "redirectUri")
+        )));
+    }
     assertion(&c)?;
     profiles::add(t, a, "revolut", env, signin(&c)?)?;
     Ok(())
@@ -225,4 +256,22 @@ fn signed_client_assertion() {
             .status
             .success()
     );
+}
+
+#[test]
+fn pasted_code_or_redirect() {
+    assert_eq!(authorization_code(" code ").unwrap(), "code");
+    assert_eq!(
+        authorization_code("https://example.test/?code=a%2Bb").unwrap(),
+        "a+b"
+    );
+    assert_eq!(
+        authorization_code("https://example.test/?code=x&error=denied")
+            .unwrap_err()
+            .0,
+        "AUTH_FAILED"
+    );
+    for input in ["", "http://", "https://example.test/"] {
+        assert_eq!(authorization_code(input).unwrap_err().0, "INVALID_PARAMS")
+    }
 }

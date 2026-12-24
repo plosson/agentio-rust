@@ -77,10 +77,14 @@ pub fn signin(a: &Args, url: &str) -> Result<Value> {
         )
     } else {
         eprintln!(
-            "Open {verify} and check the code {}",
+            "\nTo sign in to Kite, open:\n  {verify}\nand check that it shows the code {}.\n",
             text(&start, "userCode")
         )
     }
+    if !a.has("no-browser") {
+        crate::oauth::launch_browser(verify);
+    }
+    eprintln!("Waiting for approval…");
     let start_time = Instant::now();
     let limit = Duration::from_secs(start["expiresInSeconds"].as_u64().unwrap_or(0));
     let mut delay = Duration::from_secs(start["intervalSeconds"].as_u64().unwrap_or(2).max(1));

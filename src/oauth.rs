@@ -1,4 +1,44 @@
 use crate::{cli::*, google::query};
+/// The printed URL remains usable on a headless machine. Never pass a URL
+/// through a shell or open a local file supplied by an authorization server.
+pub(crate) fn launch_browser(raw: &str) -> bool {
+    use std::process::{Command, Stdio};
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut cmd = Command::new(opener);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("AGENTIO_") {
+            cmd.env_remove(key);
+        }
+    }
+    let Ok(mut child) = cmd
+        .arg(url.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    true
+}
+
 pub fn authorize(
     svc: &str,
     manual: bool,
@@ -28,21 +68,46 @@ pub fn authorize(
         let raw = prompt("Paste the redirect URL", true)?;
         return Ok((callback(&raw, &redirect, &state)?, redirect));
     }
-    let req = listener
-        .recv_timeout(std::time::Duration::from_secs(300))?
-        .ok_or_else(|| Error("AUTH_FAILED", "Sign-in timed out".into()))?;
-    let origin = url::Url::parse(&redirect)
-        .unwrap()
-        .origin()
-        .ascii_serialization();
+    launch_browser(&auth);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let expected = url::Url::parse(&redirect).map_err(|_| config("Invalid callback address"))?;
+    let origin = expected.origin().ascii_serialization();
+    let req = loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let timeout = || Error("AUTH_FAILED", "OAuth flow timed out after 5 minutes".into());
+        if remaining.is_zero() {
+            return Err(timeout());
+        }
+        let req = listener.recv_timeout(remaining)?.ok_or_else(timeout)?;
+        if req.url().split('?').next() == Some(expected.path()) && req.method().as_str() == "GET" {
+            break req;
+        }
+        let _ = req.respond(tiny_http::Response::from_string("Not found").with_status_code(404));
+    };
     let code = callback(&format!("{origin}{}", req.url()), &redirect, &state);
-    if code.is_err() {
-        req.respond(tiny_http::Response::from_string("Sign-in failed").with_status_code(400))?;
-    } else {
-        req.respond(tiny_http::Response::from_string(
-            "Return to Agentio to finish signing in.",
-        ))?;
-    }
+    let (status, html) = match &code {
+        Ok(_) => (
+            200,
+            "<html><body><h1>Authorization Successful!</h1><p>You can close this window and return to the terminal.</p></body></html>",
+        ),
+        Err(Error(_, msg)) if msg.starts_with("OAuth state") => (
+            400,
+            "<html><body><h1>State Mismatch</h1><p>You can close this window.</p></body></html>",
+        ),
+        Err(Error(_, msg)) if msg.starts_with("Missing authorization") => (
+            400,
+            "<html><body><h1>Missing Authorization Code</h1><p>You can close this window.</p></body></html>",
+        ),
+        _ => (
+            400,
+            "<html><body><h1>Authorization Failed</h1><p>You can close this window.</p></body></html>",
+        ),
+    };
+    req.respond(
+        tiny_http::Response::from_string(html)
+            .with_status_code(status)
+            .with_header(tiny_http::Header::from_bytes("Content-Type", "text/html").unwrap()),
+    )?;
     Ok((code?, redirect))
 }
 pub(crate) fn callback(raw: &str, redirect: &str, state: &str) -> Result<String> {
@@ -61,7 +126,18 @@ pub(crate) fn callback(raw: &str, redirect: &str, state: &str) -> Result<String>
             _ => (),
         }
     }
-    code.filter(|_| valid).ok_or_else(bad)
+    if !valid {
+        return Err(Error(
+            "AUTH_FAILED",
+            "OAuth state mismatch - possible CSRF attack".into(),
+        ));
+    }
+    code.ok_or_else(|| {
+        Error(
+            "AUTH_FAILED",
+            "Missing authorization code in OAuth callback".into(),
+        )
+    })
 }
 #[test]
 fn validate_redirect() {
@@ -79,4 +155,24 @@ fn validate_redirect() {
         callback(&format!("{redirect}?code=a%2Bb&state=ok"), redirect, "ok").unwrap(),
         "a+b"
     )
+}
+
+#[test]
+#[ignore = "Docker dev image with a fake browser on PATH"]
+fn compare_browser() {
+    assert!(!launch_browser("file:///example"));
+    assert!(!launch_browser("https://user:pass@example.test"));
+    assert!(!launch_browser("javascript:void(0)"));
+    for svc in ["Google", "Spotify", "GitHub"] {
+        let (code, redirect) = authorize(
+            svc,
+            false,
+            0,
+            "https://example.test/authorize",
+            vec![("client_id", "demo".into())],
+        )
+        .unwrap();
+        assert_eq!(code, "fixture+code");
+        assert!(redirect.ends_with(if svc == "Google" { "/" } else { "/callback" }));
+    }
 }

@@ -59,7 +59,7 @@ Drive batches move files and create shortcuts using multipart requests. The clie
 - Google requires `AGENTIO_GOOGLE_CLIENT_ID` and `AGENTIO_GOOGLE_CLIENT_SECRET`.
 - GitHub uses `AGENTIO_GITHUB_CLIENT_ID` and `AGENTIO_GITHUB_CLIENT_SECRET`. GitHub Actions installation requires a local vault and exports its complete config and credentials.
 - Claude prompts require a separate Claude CLI. ChatGPT requires a separate Codex CLI with API key setup or an existing token profile.
-- Picsi requires an existing session token. Open the approval links for Kite and Revolut manually.
+- Picsi requires an existing session token. Browser sign-in tries the desktop opener on macOS and Linux and prints the URL for headless use.
 
 ### Remaining differences
 

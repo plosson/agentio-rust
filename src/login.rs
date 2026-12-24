@@ -78,22 +78,8 @@ pub fn run(home: &Path, a: &Args, cat: &Value) -> Result<()> {
             "Your code: {code}\nApprove it at {verify} within {} minutes.",
             (expires + 30) / 60
         );
-        if !a.has("no-browser") {
-            use std::process::{Command, Stdio};
-            let open = if cfg!(target_os = "macos") {
-                "open"
-            } else {
-                "xdg-open"
-            };
-            if Command::new(open)
-                .arg(&verify)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-            {
-                eprintln!("Opened it in your browser.")
-            }
+        if !a.has("no-browser") && crate::oauth::launch_browser(&verify) {
+            eprintln!("Opened it in your browser.")
         }
         eprintln!("Waiting for approval…")
     }
