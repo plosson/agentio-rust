@@ -345,6 +345,9 @@ fn main() {
     compat::dispatch(&args);
     let mut cat = catalog::load();
     if let Err(Error(code, message)) = run(&mut cat, &args) {
+        if code == "PARTIAL_FAILURE" && message.is_empty() {
+            std::process::exit(1)
+        }
         if code == "CLI_SYNTAX" {
             eprintln!("error: {message}");
             std::process::exit(1)

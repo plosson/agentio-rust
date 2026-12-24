@@ -55,6 +55,8 @@ Falco checks the invoice register before falling back to the Peppol inbox for pa
 
 The Revolut comparison runs the Bun client and Rust response mapping on the same fixtures. It checks JSON data, text views, CSV escaping and payment summaries. The mock API tests distinguish transfers between owned accounts from drafts for counterparties, and exercise receipt downloads without contacting a bank.
 
+Slack message collection combines conversation history and search, groups replies under older threads, and resolves authors even with `--raw`. A directory cache scoped to the workspace and account stores names only. Attachment export refreshes missing file links, downloads up to four files concurrently and writes JSON and CSV manifests in message order. The Docker suite replays the Bun client's Web API calls through a loopback server and compares both output modes and dry-run manifests.
+
 Slack canvas reads parse only the canvas HTML, omit repeated title headings and report content that cannot round-trip through Markdown. The Docker suite compares the upstream fixture and edge cases for lists, mentions, code, tables, files and layout warnings.
 
 Drive batches move files and create shortcuts using multipart requests. The client matches responses by content ID, retries individual transient failures and checks shortcut parents locally. A dry run performs metadata lookups only.
@@ -70,7 +72,7 @@ Drive batches move files and create shortcuts using multipart requests. The clie
 ### Remaining differences
 
 - Third-party session plugins, some profile reauthentication and status checks, and parts of the admin UI remain incomplete. Some interactive flows require explicit flags.
-- Slack message enrichment is partial. Falco uses a simplified text PDF when UBL has no embedded PDF.
+- Slack live downloads and workspace-specific scope errors remain unverified. Falco uses a simplified text PDF when UBL has no embedded PDF.
 - Spotify text formatting, library labels and player error messages need further comparison. Some validation and error paths differ from Bun.
 
 Keep production credentials and vaults out of this development environment.

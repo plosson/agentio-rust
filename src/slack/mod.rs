@@ -85,6 +85,41 @@ impl<'a> Api<'a> {
                 return Ok(v);
             }
             let msg = text(&v, "error");
+            if matches!(
+                method,
+                "conversations.history" | "conversations.replies" | "search.messages"
+            ) {
+                match msg {
+                    "thread_not_found" => {
+                        return Err(Error(
+                            "SLACK_GONE",
+                            "The thread is gone, perhaps deleted".into(),
+                        ));
+                    }
+                    "channel_not_found" => {
+                        return Err(Error(
+                            "SLACK_GONE",
+                            "No channel with this id is visible to you".into(),
+                        ));
+                    }
+                    "not_in_channel" => {
+                        return Err(Error(
+                            "SLACK_NOT_MEMBER",
+                            "You must be a member of the channel to do this".into(),
+                        ));
+                    }
+                    "missing_scope" => {
+                        return Err(Error(
+                            "SLACK_SCOPE",
+                            format!(
+                                "The Slack token lacks the {} scope for {method}",
+                                v["needed"].as_str().unwrap_or("unknown")
+                            ),
+                        ));
+                    }
+                    _ => (),
+                }
+            }
             let code = match msg {
                 "invalid_auth" | "not_authed" | "token_revoked" | "token_expired" => "AUTH_FAILED",
                 "missing_scope" | "not_allowed_token_type" | "not_in_channel" => {
@@ -117,7 +152,7 @@ impl<'a> Api<'a> {
             params["cursor"] = next.into()
         }
     }
-    fn download(&self, url: &str) -> Result<Vec<u8>> {
+    fn download_response(&self, url: &str) -> Result<ureq::http::Response<ureq::Body>> {
         let uri = url
             .parse::<ureq::http::Uri>()
             .map_err(|_| invalid("Invalid file URL"))?;
@@ -128,7 +163,7 @@ impl<'a> Api<'a> {
         {
             return Err(invalid("Unexpected Slack file host"));
         }
-        let mut r = self
+        let r = self
             .agent
             .get(url)
             .header("Authorization", format!("Bearer {}", self.token))
@@ -140,7 +175,11 @@ impl<'a> Api<'a> {
                 format!("Slack download failed ({})", r.status()),
             ));
         }
-        r.body_mut()
+        Ok(r)
+    }
+    fn download(&self, url: &str) -> Result<Vec<u8>> {
+        self.download_response(url)?
+            .body_mut()
             .with_config()
             .limit(512 * 1024 * 1024)
             .read_to_vec()

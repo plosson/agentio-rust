@@ -1,7 +1,7 @@
 use super::*;
 use std::io::IsTerminal;
 pub(super) fn file_id(raw: &str) -> Result<String> {
-    if ident(raw, "F") {
+    if raw.len() >= 7 && ident(raw, "F") {
         return Ok(raw.into());
     }
     let url = url::Url::parse(raw).map_err(|_| invalid("Expected a Slack file ID or URL"))?;
@@ -14,7 +14,7 @@ pub(super) fn file_id(raw: &str) -> Result<String> {
     }
     url.path()
         .split(['/', '-'])
-        .find(|s| ident(s, "F"))
+        .find(|s| s.len() >= 7 && ident(s, "F"))
         .map(String::from)
         .ok_or_else(|| invalid("Invalid file URL"))
 }

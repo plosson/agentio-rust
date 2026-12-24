@@ -1,0 +1,215 @@
+use super::*;
+use sha2::{Digest, Sha256};
+
+fn referenced(m: &Value, ids: &mut HashSet<String>) {
+    if let Some(id) = m["user"].as_str() {
+        ids.insert(id.into());
+    }
+    for tag in text(m, "text").split("<@").skip(1) {
+        if let Some((id, _)) = tag.split_once(['|', '>'])
+            && ident(id, "UW")
+        {
+            ids.insert(id.into());
+        }
+    }
+    if m["parent"].is_object() {
+        referenced(&m["parent"], ids)
+    }
+    for reply in items(m, "replies") {
+        referenced(reply, ids)
+    }
+}
+
+fn directory(api: &Api, auth: &Value, rows: &[Value]) -> Result<Value> {
+    let scope = format!("{}:{}", text(auth, "team_id"), text(auth, "user_id"));
+    let hash = format!("{:x}", Sha256::digest(scope));
+    let path = crate::config_dir()
+        .ok_or_else(|| config("Cannot locate Slack directory cache"))?
+        .join("cache/slack")
+        .join(&hash[..24])
+        .join("directory.json");
+    let now = Utc::now();
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(data) = serde_json::from_slice::<Value>(&bytes)
+        && let Ok(then) = DateTime::parse_from_rfc3339(text(&data, "fetchedAt"))
+        && let Some(users) = data["users"].as_object()
+    {
+        let age = now.signed_duration_since(then);
+        if age < chrono::Duration::days(1) {
+            let mut ids = HashSet::new();
+            for row in rows {
+                referenced(row, &mut ids);
+                for m in items(row, "messages") {
+                    referenced(m, &mut ids)
+                }
+            }
+            if age < chrono::Duration::hours(1) || ids.iter().all(|id| users.contains_key(id)) {
+                return Ok(data["users"].clone());
+            }
+        }
+    }
+    let mut users = json!({});
+    for u in api.users()? {
+        let mut entry = json!({"name":u["name"]});
+        for k in ["realName", "displayName"] {
+            if let Some(v) = u[k].as_str().filter(|s| !s.is_empty()) {
+                entry[k] = v.into()
+            }
+        }
+        users[text(&u, "id")] = entry;
+    }
+    crate::store::private(
+        &path,
+        &serde_json::to_vec(&json!({"fetchedAt":iso(now),"users":users})).unwrap(),
+        false,
+    )?;
+    Ok(users)
+}
+
+fn name<'a>(users: &'a Value, id: &'a str) -> &'a str {
+    ["displayName", "realName", "name"]
+        .into_iter()
+        .map(|k| text(&users[id], k))
+        .find(|s| !s.is_empty())
+        .unwrap_or(id)
+}
+fn bare(url: &str) -> &str {
+    let s = url
+        .split_once(':')
+        .filter(|(scheme, _)| {
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(&c))
+        })
+        .map(|(_, tail)| tail.strip_prefix("//").unwrap_or(tail))
+        .unwrap_or(url);
+    s.strip_suffix('/').unwrap_or(s)
+}
+fn markup(raw: &str, users: &Value, channels: &Value) -> String {
+    let mut out = String::new();
+    let mut tail = raw;
+    while let Some((prefix, rest)) = tail.split_once('<') {
+        out.push_str(prefix);
+        let Some((tag, end)) = rest.split_once('>') else {
+            out.push('<');
+            tail = rest;
+            break;
+        };
+        if let Some((extra, _)) = tag.rsplit_once('<') {
+            out.push('<');
+            out.push_str(extra);
+            tail = &rest[extra.len()..];
+            continue;
+        }
+        tail = end;
+        let (target, label) = tag.split_once('|').unwrap_or((tag, ""));
+        if let Some(id) = target.strip_prefix('@') {
+            out.push('@');
+            out.push_str(name(users, id));
+        } else if let Some(id) = target.strip_prefix('#') {
+            out.push('#');
+            out.push_str(if label.is_empty() {
+                channels[id].as_str().unwrap_or(id)
+            } else {
+                label
+            });
+        } else if let Some(cmd) = target.strip_prefix('!') {
+            if !matches!(cmd, "here" | "channel" | "everyone") && !label.is_empty() {
+                out.push_str(label)
+            } else {
+                out.push('@');
+                out.push_str(
+                    cmd.strip_prefix("subteam^")
+                        .unwrap_or_else(|| cmd.split('^').next().unwrap()),
+                )
+            }
+        } else if label.is_empty() || bare(target) == bare(label) {
+            out.push_str(target.strip_prefix("mailto:").unwrap_or(target))
+        } else {
+            out.push_str(&format!("{label} ({target})"))
+        }
+    }
+    out.push_str(tail);
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+struct Names<'a> {
+    users: Value,
+    channels: Value,
+    team: &'a str,
+    raw: bool,
+}
+impl Names<'_> {
+    fn fix(&self, m: &mut Value, id: &str, parent: bool) {
+        if let Some(user) = m["user"].as_str() {
+            let entry = &self.users[user];
+            m["userName"] = name(&self.users, user).into();
+            for k in ["realName", "displayName"] {
+                if let Some(v) = entry.get(k) {
+                    m[k] = v.clone()
+                }
+            }
+        } else if !parent {
+            m["userName"] = m["botName"].as_str().unwrap_or("unknown").into()
+        }
+        if !self.raw
+            && let Some(t) = m["text"].as_str()
+        {
+            m["text"] = markup(t, &self.users, &self.channels).into()
+        }
+        if !self.team.is_empty() {
+            let ts = text(m, "ts");
+            let mut link = format!(
+                "{}/archives/{id}/p{}",
+                self.team.trim_end_matches('/'),
+                ts.replacen('.', "", 1)
+            );
+            if let Some(thread) = m["threadTs"].as_str().filter(|t| *t != ts) {
+                link.push_str(&format!("?thread_ts={thread}&cid={id}"))
+            }
+            m["permalink"] = link.into();
+        }
+        if m["parent"].is_object() {
+            self.fix(&mut m["parent"], id, true)
+        }
+        if let Some(replies) = m.get_mut("replies").and_then(Value::as_array_mut) {
+            for reply in replies {
+                self.fix(reply, id, false)
+            }
+        }
+    }
+}
+pub(super) fn enrich(api: &Api, rows: &mut [Value], raw: bool) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let auth = api.call("auth.test", json!({}))?;
+    let users = directory(api, &auth, rows)?;
+    let mut channels = json!({});
+    for row in rows.iter() {
+        if matches!(text(row, "type"), "channel" | "private") {
+            channels[text(row, "id")] = row["name"].clone()
+        }
+    }
+    let names = Names {
+        users,
+        channels,
+        team: text(&auth, "url"),
+        raw,
+    };
+    for row in rows {
+        if row["type"] == "dm"
+            && let Some(user) = row["user"].as_str()
+        {
+            row["name"] = name(&names.users, user).into()
+        }
+        let id = text(row, "id").to_owned();
+        for m in row["messages"].as_array_mut().unwrap() {
+            names.fix(m, &id, false)
+        }
+    }
+    Ok(())
+}
