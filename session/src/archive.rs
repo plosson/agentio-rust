@@ -3,7 +3,7 @@ use diesel::{
     Connection,
     prelude::*,
     sql_query,
-    sql_types::{BigInt, Binary, Integer, Text},
+    sql_types::{BigInt, Binary, Integer, Nullable, Text},
 };
 use std::collections::BTreeMap;
 #[derive(QueryableByName)]
@@ -37,6 +37,25 @@ pub fn init(conn: &mut SqliteConnection, key: &str) -> Result<(), Failure> {
     sql_query("SELECT count(*) FROM sqlite_master").execute(conn)?;
     Ok(())
 }
+// Keep the newest 100, with insertion order breaking ties as in Bun.
+fn trim_history(db: &mut SqliteConnection, chat: &str) -> Result<(), Failure> {
+    sql_query(
+        "DELETE FROM messages WHERE rowid IN
+        (SELECT rowid FROM messages WHERE chat=? ORDER BY at DESC,rowid DESC LIMIT -1 OFFSET 100)",
+    )
+    .bind::<Text, _>(chat)
+    .execute(db)?;
+    Ok(())
+}
+
+#[derive(QueryableByName, Default)]
+pub struct ReadSnapshot {
+    #[diesel(sql_type=BigInt)]
+    unread: i64,
+    #[diesel(sql_type=BigInt)]
+    epoch: i64,
+}
+
 pub struct Archive {
     db: SqliteConnection,
 }
@@ -44,7 +63,7 @@ impl Archive {
     pub fn open(key: &str) -> Result<Self, Failure> {
         Self::open_file("messages.db", key)
     }
-    fn open_file(path: &str, key: &str) -> Result<Self, Failure> {
+    pub(super) fn open_file(path: &str, key: &str) -> Result<Self, Failure> {
         let mut db = SqliteConnection::establish(path)?;
         init(&mut db, key)?;
         sql_query("CREATE TABLE IF NOT EXISTS messages(chat TEXT,id TEXT,at INTEGER,unread INTEGER,data TEXT,raw BLOB,PRIMARY KEY(chat,id))").execute(&mut db)?;
@@ -53,6 +72,22 @@ impl Archive {
         db.transaction::<_,Failure,_>(|db|{
             sql_query("CREATE TABLE IF NOT EXISTS aliases(lid TEXT PRIMARY KEY,pn TEXT NOT NULL)").execute(db)?;
             sql_query("CREATE TABLE IF NOT EXISTS labels(jid TEXT,source TEXT,name TEXT NOT NULL,PRIMARY KEY(jid,source))").execute(db)?;
+            if sql_query("SELECT name AS data FROM sqlite_master WHERE type='table' AND name='chats'")
+                .get_result::<Row>(db).optional()?.is_none(){
+                sql_query("CREATE TABLE chats(chat TEXT PRIMARY KEY, unread INTEGER NOT NULL DEFAULT 0,
+                    at INTEGER, preview TEXT, epoch INTEGER NOT NULL DEFAULT 0)").execute(db)?;
+                // Capture all legacy unread flags before applying the message limit.
+                sql_query("INSERT INTO chats(chat,unread,at,preview)
+                    SELECT chat,sum(unread),max(at),
+                    (SELECT substr(json_extract(m.data,'$.text'),1,101) FROM messages m
+                     WHERE m.chat=old.chat ORDER BY at DESC,rowid DESC LIMIT 1)
+                    FROM messages old GROUP BY chat").execute(db)?;
+                sql_query("INSERT OR IGNORE INTO chats(chat) SELECT jid FROM labels WHERE source='group'").execute(db)?;
+                sql_query("DELETE FROM messages WHERE rowid IN
+                    (SELECT rowid FROM (SELECT rowid,row_number() OVER
+                    (PARTITION BY chat ORDER BY at DESC,rowid DESC) AS position FROM messages)
+                    WHERE position>100)").execute(db)?;
+            }
             // Older archives retained only the last name seen for each recipient.
             if sql_query("SELECT name AS data FROM sqlite_master WHERE type='table' AND name='names'").get_result::<Row>(db).optional()?.is_some(){
                 sql_query("INSERT OR IGNORE INTO labels SELECT jid,CASE json_extract(data,'$.source') WHEN 'push' THEN 'self' WHEN 'chat' THEN CASE WHEN jid LIKE '%@g.us' THEN 'group' ELSE 'chat' END ELSE json_extract(data,'$.source') END,json_extract(data,'$.name') FROM names").execute(db)?;
@@ -89,10 +124,20 @@ impl Archive {
             sql_query("INSERT OR REPLACE INTO aliases VALUES (?,?)").bind::<Text,_>(&lid).bind::<Text,_>(&pn).execute(db)?;
             sql_query("INSERT OR IGNORE INTO labels SELECT ?,source,name FROM labels WHERE jid=?").bind::<Text,_>(&pn).bind::<Text,_>(&lid).execute(db)?;
             sql_query("DELETE FROM labels WHERE jid=?").bind::<Text,_>(&lid).execute(db)?;
-            // Keep the original participant for group receipts. A duplicate sync must
-            // not resurrect a message that was already marked as read.
+            sql_query("INSERT INTO chats(chat,unread,at,preview)
+                SELECT ?,unread,at,preview FROM chats WHERE chat=?
+                ON CONFLICT(chat) DO UPDATE SET unread=chats.unread+excluded.unread,
+                    epoch=chats.epoch+1,
+                    preview=CASE WHEN coalesce(excluded.at,0)>=coalesce(chats.at,0)
+                        THEN coalesce(excluded.preview,chats.preview) ELSE chats.preview END,
+                    at=CASE WHEN coalesce(excluded.at,0)>=coalesce(chats.at,0)
+                        THEN coalesce(excluded.at,chats.at) ELSE chats.at END")
+                .bind::<Text,_>(&pn).bind::<Text,_>(&lid).execute(db)?;
+            sql_query("DELETE FROM chats WHERE chat=?").bind::<Text,_>(&lid).execute(db)?;
+            // Keep the original participant for group receipts.
             sql_query("UPDATE OR IGNORE messages SET chat=? WHERE chat=?").bind::<Text,_>(&pn).bind::<Text,_>(&lid).execute(db)?;
             sql_query("DELETE FROM messages WHERE chat=?").bind::<Text,_>(&lid).execute(db)?;
+            trim_history(db,&pn)?;
             sql_query("UPDATE messages SET data=json_set(data,'$.sender',?) WHERE chat=? AND json_extract(data,'$.sender')=?").bind::<Text,_>(&pn).bind::<Text,_>(&pn).bind::<Text,_>(&lid).execute(db)?;
             Ok(())
         })
@@ -121,7 +166,7 @@ impl Archive {
         chat: &str,
         mut info: Value,
         msg: &wa::Message,
-        unread: bool,
+        live: bool,
     ) -> Result<(), Failure> {
         let chat = self.canonical(chat)?;
         if !valid_jid(&chat) || s(&info, "id").is_empty() {
@@ -153,15 +198,28 @@ impl Archive {
         } else {
             protobuf_codec::message_to_vec(msg)
         };
-        sql_query("INSERT OR IGNORE INTO messages VALUES (?,?,?,?,?,?)")
-            .bind::<Text, _>(chat)
-            .bind::<Text, _>(s(&info, "id"))
-            .bind::<BigInt, _>(info["at"].as_i64().unwrap_or_default())
-            .bind::<Integer, _>(i32::from(unread))
-            .bind::<Text, _>(info.to_string())
-            .bind::<Binary, _>(raw)
-            .execute(&mut self.db)?;
-        Ok(())
+        let at = info["at"]
+            .as_i64()
+            .unwrap_or_else(|| whatsapp_rust::time::now_secs() as i64);
+        info["at"] = json!(at);
+        let outgoing = live && info["fromMe"] == true;
+        let incoming = live && !outgoing;
+        self.db.transaction::<_,Failure,_>(|db|{
+            sql_query("INSERT OR REPLACE INTO messages(chat,id,at,unread,data,raw) VALUES (?,?,?,0,?,?)")
+                .bind::<Text,_>(&chat).bind::<Text,_>(s(&info,"id"))
+                .bind::<BigInt,_>(at).bind::<Text,_>(info.to_string()).bind::<Binary,_>(raw).execute(db)?;
+            trim_history(db,&chat)?;
+            sql_query("INSERT INTO chats(chat,unread,at,preview) VALUES (?,?,?,?)
+                ON CONFLICT(chat) DO UPDATE SET
+                unread=CASE WHEN ?5 THEN 0 ELSE chats.unread+excluded.unread END,
+                epoch=chats.epoch+?5,
+                at=max(coalesce(chats.at,0),excluded.at),
+                preview=CASE WHEN excluded.at>=coalesce(chats.at,0) THEN excluded.preview ELSE chats.preview END")
+                .bind::<Text,_>(&chat).bind::<Integer,_>(i32::from(incoming))
+                .bind::<BigInt,_>(at).bind::<Text,_>(s(&info,"text").chars().take(101).collect::<String>())
+                .bind::<Integer,_>(i32::from(outgoing)).execute(db)?;
+            Ok(())
+        })
     }
     pub fn contacts(&mut self) -> Result<Vec<Value>, Failure> {
         let mut rows = vec![];
@@ -182,27 +240,55 @@ impl Archive {
         }
         Ok(d)
     }
+    // History can include an unread count and timestamp without a message body.
+    // A missing count leaves the previous value alone, including on group sync.
+    pub fn sync_chat(
+        &mut self,
+        raw: &str,
+        unread: Option<u32>,
+        at: Option<u64>,
+    ) -> Result<(), Failure> {
+        let chat = self.canonical(raw)?;
+        if !valid_jid(&chat) {
+            return Ok(());
+        }
+        let at = at.and_then(|n| i64::try_from(n).ok()).filter(|n| *n > 0);
+        sql_query(
+            "INSERT INTO chats(chat,unread,at) VALUES (?1,coalesce(?2,0),?3)
+            ON CONFLICT(chat) DO UPDATE SET
+                unread=coalesce(?2,chats.unread),
+                epoch=chats.epoch+(?2 IS NOT NULL),
+                at=CASE WHEN ?3>coalesce(chats.at,0) THEN ?3 ELSE chats.at END",
+        )
+        .bind::<Text, _>(chat)
+        .bind::<Nullable<BigInt>, _>(unread.map(i64::from))
+        .bind::<Nullable<BigInt>, _>(at)
+        .execute(&mut self.db)?;
+        Ok(())
+    }
     pub fn read_summary(&mut self, chat: &str) -> Result<Value, Failure> {
         let mut item = self.summary(chat)?;
-        let row=sql_query("SELECT json_object('unread',coalesce(sum(unread),0),'at',max(at),'text',json_extract(data,'$.text')) AS data FROM messages WHERE chat=?").bind::<Text,_>(chat).get_result::<Row>(&mut self.db)?;
-        let v: Value = serde_json::from_str(&row.data)?;
-        fill_summary(&mut item, &v);
+        item["unread"] = json!(0);
+        if let Some(row)=sql_query("SELECT json_object('unread',unread,'at',at,'text',preview) AS data FROM chats WHERE chat=?")
+            .bind::<Text,_>(chat).get_result::<Row>(&mut self.db).optional()?{
+            fill_summary(&mut item,&serde_json::from_str(&row.data)?);
+        }
         Ok(item)
     }
     pub fn conversations(&mut self, unread: bool, limit: usize) -> Result<Value, Failure> {
-        let rows=sql_query("SELECT json_object('chat',chat,'unread',sum(unread),'at',max(at),'text',json_extract(data,'$.text')) AS data FROM messages GROUP BY chat ORDER BY max(at) DESC,chat").load::<Row>(&mut self.db)?;
+        let rows = sql_query(
+            "SELECT json_object('chat',chat,'unread',unread,'at',at,'text',preview) AS data
+            FROM chats WHERE (?=0 OR unread>0) ORDER BY at DESC,chat LIMIT ?",
+        )
+        .bind::<Integer, _>(i32::from(unread))
+        .bind::<Integer, _>(limit as i32)
+        .load::<Row>(&mut self.db)?;
         let mut out = vec![];
         for row in rows {
             let v: Value = serde_json::from_str(&row.data)?;
-            if unread && v["unread"] == 0 {
-                continue;
-            }
             let mut item = self.summary(s(&v, "chat"))?;
             fill_summary(&mut item, &v);
             out.push(item);
-            if out.len() >= limit {
-                break;
-            }
         }
         Ok(json!(out))
     }
@@ -211,12 +297,16 @@ impl Archive {
         chat: &str,
         last: usize,
     ) -> Result<(Vec<Value>, BTreeMap<String, Vec<String>>), Failure> {
-        let rows=sql_query("SELECT json_set(data,'$.unread',unread) as data FROM messages WHERE chat=? ORDER BY at DESC,rowid DESC LIMIT ?").bind::<Text,_>(chat).bind::<Integer,_>(last as i32).load::<Row>(&mut self.db)?;
+        let rows =
+            sql_query("SELECT data FROM messages WHERE chat=? ORDER BY at DESC,rowid DESC LIMIT ?")
+                .bind::<Text, _>(chat)
+                .bind::<Integer, _>(last as i32)
+                .load::<Row>(&mut self.db)?;
         let mut msgs = vec![];
         let mut pending = BTreeMap::<String, Vec<String>>::new();
         for row in rows.into_iter().rev() {
             let mut v: Value = serde_json::from_str(&row.data)?;
-            if v["unread"] == 1 {
+            if v["fromMe"] != true {
                 pending
                     .entry(
                         v["participant"]
@@ -227,20 +317,27 @@ impl Archive {
                     .or_default()
                     .push(s(&v, "id").to_string())
             }
-            v.as_object_mut().unwrap().remove("unread");
             v.as_object_mut().unwrap().remove("participant");
             v["sender"] = json!(self.canonical(s(&v, "sender"))?);
             msgs.push(v)
         }
         Ok((msgs, pending))
     }
-    pub fn read(&mut self, chat: &str, ids: &[String]) -> Result<(), Failure> {
-        for id in ids {
-            sql_query("UPDATE messages SET unread=0 WHERE chat=? AND id=?")
-                .bind::<Text, _>(chat)
-                .bind::<Text, _>(id)
-                .execute(&mut self.db)?;
-        }
+    pub fn snapshot(&mut self, chat: &str) -> Result<ReadSnapshot, Failure> {
+        Ok(sql_query("SELECT unread,epoch FROM chats WHERE chat=?")
+            .bind::<Text, _>(chat)
+            .get_result::<ReadSnapshot>(&mut self.db)
+            .optional()?
+            .unwrap_or_default())
+    }
+    pub fn read(&mut self, chat: &str, snapshot: ReadSnapshot) -> Result<(), Failure> {
+        // Receipts run without holding the archive mutex. Keep newer notifications
+        // and any intervening absolute count supplied by a linked device.
+        sql_query("UPDATE chats SET unread=max(0,unread-?),epoch=epoch+1 WHERE chat=? AND epoch=?")
+            .bind::<BigInt, _>(snapshot.unread)
+            .bind::<Text, _>(chat)
+            .bind::<BigInt, _>(snapshot.epoch)
+            .execute(&mut self.db)?;
         Ok(())
     }
     pub fn media(&mut self, chat: &str, id: &str) -> Result<(wa::Message, Value), Failure> {
@@ -261,8 +358,10 @@ impl Archive {
 
 fn fill_summary(item: &mut Value, v: &Value) {
     item["unread"] = v["unread"].clone();
-    if let Some(text) = v["text"].as_str() {
+    if !v["at"].is_null() {
         item["lastMessageAt"] = v["at"].clone();
+    }
+    if let Some(text) = v["text"].as_str() {
         item["lastMessage"] = if text.encode_utf16().count() > 100 {
             let units = text.encode_utf16().take(99).collect::<Vec<_>>();
             json!(format!("{}…", String::from_utf16_lossy(&units)))
@@ -309,7 +408,7 @@ fn encrypted_identity_merge() -> Result<(), Failure> {
     mapping.lid_jid = Some("700:3@lid".into());
     mapping.pn_jid = Some("32400111222@c.us".into());
     sync.phone_number_to_lid_mappings.push(mapping);
-    history(&mut db, &sync)?;
+    history(&mut db, &sync, "me")?;
     db.associate(pn, lid)?;
     drop(db);
     let mut db = Archive::open_file(path, &key)?;
@@ -330,7 +429,8 @@ fn encrypted_identity_merge() -> Result<(), Failure> {
     let (messages, refs) = db.messages(pn, 10)?;
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0]["sender"], pn);
-    assert_eq!(refs[pn], ["a"]);
+    assert_eq!(refs[pn], ["a", "b"]);
+    assert_eq!(db.read_summary(pn)?["unread"], 2);
     let (messages, refs) = db.messages(group, 10)?;
     assert_eq!(messages[0]["sender"], pn);
     assert!(messages[0].get("participant").is_none());
@@ -344,5 +444,49 @@ fn encrypted_identity_merge() -> Result<(), Failure> {
     ));
     db.remove_contact(lid)?;
     assert_eq!(db.contacts()?.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn legacy_unread_survives_retention() -> Result<(), Failure> {
+    let file = "legacy-history.db";
+    let key = "ef".repeat(32);
+    let chat = "12345678@s.whatsapp.net";
+    let mut legacy = SqliteConnection::establish(file)?;
+    init(&mut legacy, &key)?;
+    sql_query("CREATE TABLE messages(chat TEXT,id TEXT,at INTEGER,unread INTEGER,data TEXT,raw BLOB,PRIMARY KEY(chat,id))").execute(&mut legacy)?;
+    sql_query("WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<135)
+        INSERT INTO messages SELECT ?1,i,i,1,json_object('at',i,'id',cast(i as text),'sender',?1,'text','body '||i),X'' FROM seq")
+        .bind::<Text,_>(chat).execute(&mut legacy)?;
+    drop(legacy);
+    let mut archive = Archive::open_file(file, &key)?;
+    let summary = archive.read_summary(chat)?;
+    assert_eq!(summary["unread"], 135);
+    assert_eq!(summary["lastMessage"], "body 135");
+    let (items, _) = archive.messages(chat, 500)?;
+    assert_eq!(items.len(), 100);
+    assert_eq!(items[0]["id"], "36");
+    for i in 136..=145 {
+        archive.add(
+            "111@lid",
+            json!({"id":i.to_string(),"at":i,"sender":"111@lid","fromMe":false}),
+            &wa::Message::text("linked"),
+            true,
+        )?;
+    }
+    archive.associate("111@lid", chat)?;
+    drop(archive);
+    let mut archive = Archive::open_file(file, &key)?;
+    let (items, _) = archive.messages(chat, 500)?;
+    assert_eq!(items.len(), 100);
+    assert_eq!(items[0]["id"], "46");
+    let summary = archive.read_summary(chat)?;
+    assert_eq!(summary["unread"], 145);
+    assert_eq!(summary["lastMessage"], "linked");
+    let snapshot = archive.snapshot(chat)?;
+    archive.read(chat, snapshot)?;
+    drop(archive);
+    let mut archive = Archive::open_file(file, &key)?;
+    assert_eq!(archive.read_summary(chat)?["unread"], 0);
     Ok(())
 }

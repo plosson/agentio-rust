@@ -1,6 +1,8 @@
 //! One daemon-owned session. The first stdin frame supplies the encryption key.
 //! Subsequent frames carry requests. Protocol state never travels back to the CLI.
 mod archive;
+#[cfg(test)]
+mod history_tests;
 mod identity;
 use archive::{Archive, Failure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -54,7 +56,7 @@ async fn download(client: &Client, msg: &wa::Message) -> Result<Vec<u8>, Failure
 }
 type Db = Arc<Mutex<Archive>>;
 type State = Arc<Mutex<Value>>;
-fn history(db: &mut Archive, h: &wa::HistorySync) -> Result<(), Failure> {
+fn history(db: &mut Archive, h: &wa::HistorySync, own: &str) -> Result<(), Failure> {
     for mapping in &h.phone_number_to_lid_mappings {
         if let (Some(lid), Some(pn)) = (&mapping.lid_jid, &mapping.pn_jid) {
             db.associate(lid, pn)?;
@@ -84,7 +86,11 @@ fn history(db: &mut Archive, h: &wa::HistorySync) -> Result<(), Failure> {
                 },
             )?
         }
-        let mut unread = chat.unread_count.unwrap_or_default();
+        db.sync_chat(
+            &chat.id,
+            chat.unread_count,
+            chat.conversation_timestamp.or(chat.last_msg_timestamp),
+        )?;
         for item in &chat.messages {
             let Some(w) = item.message.as_option() else {
                 continue;
@@ -94,20 +100,43 @@ fn history(db: &mut Archive, h: &wa::HistorySync) -> Result<(), Failure> {
             };
             let me = k.from_me.unwrap_or_default();
             let sender = if me {
-                "me"
+                own
             } else {
                 k.participant.as_deref().unwrap_or(&chat.id)
             };
             if !me && let Some(n) = &w.push_name {
                 db.name(sender, n, "self")?
             }
-            db.add(&chat.id,json!({"id":k.id,"at":w.message_timestamp,"fromMe":me,"sender":sender,"senderName":w.push_name}),msg,!me&&unread>0)?;
-            if !me {
-                unread = unread.saturating_sub(1)
-            }
+            db.add(&chat.id,json!({"id":k.id,"at":w.message_timestamp,"fromMe":me,"sender":sender,"senderName":w.push_name}),msg,false)?;
         }
     }
     Ok(())
+}
+async fn read_chat(
+    db: &Db,
+    id: &str,
+    last: usize,
+    writable: bool,
+    receipts: bool,
+    online: bool,
+    mut send: impl AsyncFnMut(Option<&str>, &[String]) -> Result<(), Failure>,
+) -> Result<Value, Failure> {
+    let (messages, pending, snapshot) = {
+        let mut archive = db.lock().unwrap();
+        let (messages, pending) = archive.messages(id, last)?;
+        (messages, pending, archive.snapshot(id)?)
+    };
+    let mut count = 0;
+    if writable && receipts && online && !pending.is_empty() {
+        for (sender, ids) in pending {
+            let participant = (id.ends_with("@g.us") && sender != id).then_some(sender.as_str());
+            send(participant, &ids).await?;
+            count += ids.len();
+        }
+        db.lock().unwrap().read(id, snapshot)?;
+    }
+    let chat = db.lock().unwrap().read_summary(id)?;
+    Ok(json!({"chat":chat,"messages":messages,"receiptsSent":count}))
 }
 async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Result<Value, Failure> {
     let op = s(r, "op");
@@ -169,9 +198,9 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
             let key = sent.message_id.to_string();
             let _ = db.lock().unwrap().add(
                 &id,
-                json!({"id":key,"at":at,"fromMe":true,"sender":"me"}),
+                json!({"id":key,"at":at,"fromMe":true,"sender":client.pn().map(|j|j.to_non_ad_string()).unwrap_or_else(||"me".into())}),
                 &msg,
-                false,
+                true,
             );
             let mut result = json!({"id":key,"to":id,"timestamp":at});
             if let Some(name) = recipient.name.as_deref().or(chat["name"].as_str()) {
@@ -180,15 +209,18 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
             Ok(result)
         }
         "read" => {
-            let (msgs, pending) = db.lock().unwrap().messages(&id, limit("last"))?;
-            let mut count = 0;
-            if r["readOnly"] == false && p["receipts"] == true && client.is_logged_in() {
-                for (sender, ids) in pending {
-                    let sender = if id.ends_with("@g.us") {
-                        Some(sender.parse::<Jid>().map_err(|_| "Invalid sender")?)
-                    } else {
-                        None
-                    };
+            read_chat(
+                db,
+                &id,
+                limit("last"),
+                r["readOnly"] == false,
+                p["receipts"] != false,
+                client.is_logged_in() && client.is_socket_connected(),
+                async |sender, ids| {
+                    let sender = sender
+                        .map(|s: &str| s.parse::<Jid>())
+                        .transpose()
+                        .map_err(|_| "Invalid sender")?;
                     client
                         .mark_as_read(
                             &jid,
@@ -196,12 +228,10 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
                             &ids.iter().map(String::as_str).collect::<Vec<_>>(),
                         )
                         .await?;
-                    db.lock().unwrap().read(&id, &ids)?;
-                    count += ids.len()
-                }
-            }
-            let chat = db.lock().unwrap().read_summary(&id)?;
-            Ok(json!({"chat":chat,"messages":msgs,"receiptsSent":count}))
+                    Ok(())
+                },
+            )
+            .await
         }
         "media" => {
             let (msg, info) = db.lock().unwrap().media(&id, s(p, "id"))?;
@@ -213,11 +243,16 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
         _ => Err("Unknown session operation".into()),
     }
 }
-fn store_event(db: &mut Archive, event: &Event) -> Result<(), Failure> {
+fn store_event(db: &mut Archive, event: &Event, own: &str) -> Result<(), Failure> {
     match event {
         Event::HistorySync(sync) => {
             if let Some(h) = sync.get() {
-                history(db, h)?
+                history(db, h, own)?
+            }
+        }
+        Event::MarkChatAsReadUpdate(update) => {
+            if update.action.read == Some(true) {
+                db.sync_chat(&update.jid.to_non_ad_string(), Some(0), None)?;
             }
         }
         Event::ContactUpdate(update) => {
@@ -264,14 +299,15 @@ let art=qrcode::QrCode::new(&value).ok().map(|q|q.render::<qrcode::render::unico
 .on_pair_code(move |value,_|{let state=code.clone();async move{*state.lock().unwrap()=json!({"state":"pairing","code":value})}})
 .on_connected(move |client|{let state=online.clone();let db=live.clone();async move{
 *state.lock().unwrap()=json!({"state":"connected","account":client.pn().map(|j|format!("+{}",j.user))});
-if let Ok(groups)=client.groups().list_participating().await{let mut db=db.lock().unwrap();for g in groups{if let Some(name)=g.subject{let _=db.name(&g.id.to_non_ad_string(),&name,"group");}}}
+if let Ok(groups)=client.groups().list_participating().await{let mut db=db.lock().unwrap();for g in groups{if let Some(name)=g.subject{let id=g.id.to_non_ad_string();let _=db.name(&id,&name,"group");let _=db.sync_chat(&id,None,None);}}}
 }})
 .on_logged_out(move |_|{let state=offline.clone();async move{*state.lock().unwrap()=json!({"state":"logged_out"})}})
-.on_event_for(&[EventKind::HistorySync,EventKind::ContactUpdate,EventKind::ContactRemoved],move |event,_|{
+.on_event_for(&[EventKind::HistorySync,EventKind::MarkChatAsReadUpdate,EventKind::ContactUpdate,EventKind::ContactRemoved],move |event,client|{
     let db=hist.clone();
     async move{
         let mut archive=db.lock().unwrap();
-        if store_event(&mut archive,event.as_ref()).is_err(){eprintln!("WhatsApp contact or history sync could not be saved");}
+        let own=client.pn().map(|j|j.to_non_ad_string());
+        if store_event(&mut archive,event.as_ref(),own.as_deref().unwrap_or("me")).is_err(){eprintln!("WhatsApp contact or history sync could not be saved");}
     }
 });
     let incoming = db.clone();
@@ -280,7 +316,7 @@ let from=&ctx.info.source;let chat=from.chat.to_non_ad_string();let sender=from.
 if let Some(alt)=&from.sender_alt{let _=db.associate(&sender,&alt.to_non_ad_string());}
 if from.is_from_me && !from.is_group && let Some(alt)=&from.recipient_alt{let _=db.associate(&chat,&alt.to_non_ad_string());}
 if !from.is_from_me{let _=db.name(&sender,&ctx.info.push_name,"self");}
-let _=db.add(&chat,json!({"id":ctx.info.id.to_string(),"at":ctx.info.timestamp.as_secs(),"fromMe":from.is_from_me,"sender":sender,"senderName":ctx.info.push_name.as_str()}),&ctx.message,!from.is_from_me);
+let _=db.add(&chat,json!({"id":ctx.info.id.to_string(),"at":ctx.info.timestamp.as_secs(),"fromMe":from.is_from_me,"sender":sender,"senderName":ctx.info.push_name.as_str()}),&ctx.message,true);
 }});
     if let Some(phone) = init_frame["phone"].as_str() {
         builder = builder.with_pair_code(PairCodeOptions {
@@ -339,11 +375,13 @@ fn encrypted_archive() {
             )
             .unwrap();
     }
-    assert_eq!(archive.conversations(true, 2).unwrap()[0]["unread"], 2);
+    assert_eq!(archive.conversations(true, 2).unwrap()[0]["unread"], 3);
     drop(archive);
     let mut db = Archive::open(&key).unwrap();
     let (msgs, refs) = db.messages(id, 20).unwrap();
     assert_eq!(msgs[0]["id"], "one");
-    db.read(id, &refs[id]).unwrap();
+    assert_eq!(refs[id], ["one", "two"]);
+    let snapshot = db.snapshot(id).unwrap();
+    db.read(id, snapshot).unwrap();
     assert_eq!(db.conversations(true, 2).unwrap(), json!([]));
 }

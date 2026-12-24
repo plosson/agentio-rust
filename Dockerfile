@@ -34,6 +34,7 @@ COPY --from=session /work/session/target/release/agentio-session /work/rust/targ
 COPY --from=reference /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=reference /work /work
 COPY --from=upstream /tests/helpers/authenticator.ts /work/tests/helpers/authenticator.ts
+COPY --from=upstream /tests/helpers/fake-baileys.ts /work/tests/helpers/fake-baileys.ts
 COPY --from=upstream /tests/plugins/slack/fixtures/canvas.html /work/tests/plugins/slack/fixtures/canvas.html
 COPY tests tests
 
