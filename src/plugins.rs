@@ -108,6 +108,14 @@ impl Plugin {
     }
 }
 pub static REGISTRY: &[Plugin] = &[
+    Plugin {
+        id: "revolut",
+        setup: Some(crate::revolut::setup),
+        handler: crate::revolut::run,
+        validate: crate::revolut::validate,
+        refresh: Some(crate::revolut::refresh),
+        private_fields: &["refreshToken", "privateKey"],
+    },
     Plugin::new(
         "picsi",
         Some(crate::picsi::setup),

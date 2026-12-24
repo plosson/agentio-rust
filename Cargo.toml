@@ -14,6 +14,7 @@ tiny_http = "0.12"
 subtle = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 sha2 = "0.10"
+ring = "0.17"
 chrono = "0.4"
 ureq = {version="3", features=["json"]}
 roxmltree = "0.21"

@@ -24,6 +24,7 @@ mod plugins;
 mod profiles;
 mod recommand;
 mod remote;
+mod revolut;
 mod rss;
 mod secrets;
 mod services;

@@ -53,6 +53,7 @@ dependencies = [
  "crypto_box",
  "percent-encoding",
  "pulldown-cmark",
+ "ring",
  "roxmltree",
  "rpassword",
  "scrypt",
