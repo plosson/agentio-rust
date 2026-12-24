@@ -109,6 +109,12 @@ impl Plugin {
 }
 pub static REGISTRY: &[Plugin] = &[
     Plugin::new(
+        "picsi",
+        Some(crate::picsi::setup),
+        crate::picsi::run,
+        crate::picsi::validate,
+    ),
+    Plugin::new(
         "kite",
         Some(crate::kite::setup),
         crate::kite::run,

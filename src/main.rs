@@ -19,6 +19,7 @@ mod memory;
 mod metube;
 mod oauth;
 mod pagerio;
+mod picsi;
 mod plugins;
 mod profiles;
 mod recommand;
