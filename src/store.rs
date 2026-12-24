@@ -249,11 +249,7 @@ impl Store {
         Ok(store)
     }
     fn remember(&self) -> Result<()> {
-        private(
-            &self.home.join("vault.passphrase"),
-            self.pw.as_bytes(),
-            false,
-        )
+        crate::passphrase::save(&self.home, Some(&self.pw))
     }
     fn write(&self, new: bool) -> Result<()> {
         let plain = Zeroizing::new(

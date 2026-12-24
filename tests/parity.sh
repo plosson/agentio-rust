@@ -12,6 +12,18 @@ compare() {
   diff -u "$HOME/b" "$HOME/r"
   diff -u "$HOME/be" "$HOME/re"
 }
+(
+  export AGENTIO_HOME="$HOME/memory" AGENTIO_PASSPHRASE_STORE="memory:$HOME/provider.json"
+  r vault init --no-migrate
+  unset AGENTIO_PASSPHRASE
+  test ! -f "$AGENTIO_HOME/vault.passphrase"
+  compare vault status --json
+  r secrets profile add --profile demo
+  ts secrets set SAMPLE fixture
+  test "$(r secrets get SAMPLE)" = fixture
+  r vault reset --force
+  test "$(cat "$HOME/provider.json")" = '{}'
+)
 diff -q catalog.json ../catalog.json
 compare --version
 compare --help

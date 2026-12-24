@@ -7,29 +7,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub fn stored_password(home: &Path) -> Option<Zeroizing<String>> {
-    let pw = env::var("AGENTIO_PASSPHRASE")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            if let Ok(store) = env::var("AGENTIO_PASSPHRASE_STORE")
-                && let Some(file) = store.strip_prefix("memory:")
-            {
-                return Some(
-                    serde_json::from_slice::<Value>(&fs::read(file).ok()?).ok()?["vault"]
-                        .as_str()?
-                        .into(),
-                );
-            }
-            let s = fs::read_to_string(home.join("vault.passphrase")).ok()?;
-            Some(s.strip_suffix('\n').unwrap_or(&s).to_string())
-        })?;
-    let pw = Zeroizing::new(pw);
-    if pw.is_empty() {
-        return None;
-    }
-    Some(pw)
-}
+pub use crate::passphrase::get as stored_password;
 pub fn read(home: &Path, path: &str) -> Option<Value> {
     let pw = stored_password(home)?;
     let plain = crypto::decrypt(fs::read_to_string(path).ok()?.trim(), &pw)?;

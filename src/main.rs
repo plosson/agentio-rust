@@ -21,6 +21,7 @@ mod memory;
 mod metube;
 mod oauth;
 mod pagerio;
+mod passphrase;
 mod picsi;
 mod plugins;
 mod profiles;
@@ -220,15 +221,16 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         if !a.has("force") {
             return Err(invalid("Pass --force to confirm reset"));
         }
-        for p in path.map(Path::new).into_iter().chain([
-            pointer.as_path(),
-            &home.join("vault.passphrase"),
-            &home.join("passkeys.json"),
-        ]) {
+        for p in path
+            .map(Path::new)
+            .into_iter()
+            .chain([pointer.as_path(), &home.join("passkeys.json")])
+        {
             if p.exists() {
                 fs::remove_file(p)?;
             }
         }
+        passphrase::save(&home, None)?;
         println!("Vault reset. Run `agentio vault init` to start fresh.");
         return Ok(());
     }
