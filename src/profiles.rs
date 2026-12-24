@@ -498,6 +498,15 @@ pub fn renewal_name(data: &Value, a: &Args) -> Result<String> {
 }
 pub fn renew(a: &Args, id: &str, existing: &Value) -> Result<Option<Value>> {
     let svc = a.arg(0)?;
+    if svc == "kite" {
+        return crate::kite::signin(
+            a,
+            existing["baseUrl"]
+                .as_str()
+                .ok_or_else(|| config("Missing Kite URL"))?,
+        )
+        .map(Some);
+    }
     if svc == "spotify" {
         return crate::spotify::signin(
             existing["clientId"]

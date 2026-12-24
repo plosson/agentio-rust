@@ -15,6 +15,14 @@ pub fn input(file: &str) -> Result<String> {
     Ok(s)
 }
 pub fn request(method: &str, url: &str, token: Option<&str>, body: Value) -> Result<Value> {
+    request_meta(method, url, token, body).map(|(_, _, v)| v)
+}
+pub fn request_meta(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: Value,
+) -> Result<(u16, ureq::http::HeaderMap, Value)> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(60)))
@@ -59,9 +67,11 @@ pub fn request(method: &str, url: &str, token: Option<&str>, body: Value) -> Res
         return Err(Error(code, format!("Service returned HTTP {status}")));
     }
     if raw.trim() == "ok" || raw.is_empty() {
-        return Ok(json!({"ok":true}));
+        return Ok((status, res.headers().clone(), json!({"ok":true})));
     }
-    serde_json::from_str(&raw).map_err(|_| Error("API_ERROR", "Invalid JSON response".into()))
+    serde_json::from_str(&raw)
+        .map(|v| (status, res.headers().clone(), v))
+        .map_err(|_| Error("API_ERROR", "Invalid JSON response".into()))
 }
 
 pub fn setup_notes(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {

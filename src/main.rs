@@ -12,6 +12,7 @@ mod github;
 mod google;
 mod higgsfield;
 mod keys;
+mod kite;
 mod login;
 mod mcp;
 mod memory;

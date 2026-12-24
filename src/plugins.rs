@@ -108,6 +108,12 @@ impl Plugin {
     }
 }
 pub static REGISTRY: &[Plugin] = &[
+    Plugin::new(
+        "kite",
+        Some(crate::kite::setup),
+        crate::kite::run,
+        crate::kite::validate,
+    ),
     Plugin {
         id: "spotify",
         setup: Some(crate::spotify::setup),

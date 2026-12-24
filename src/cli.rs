@@ -56,6 +56,13 @@ impl Args {
             args.path.push(part.to_string());
             rest = tail;
         }
+        if matches!(
+            path.as_str(),
+            "agentio kite versions" | "agentio kite canvas versions"
+        ) {
+            path.push_str(" list");
+            args.path.push("list".into());
+        }
         let cmd = cmds
             .iter()
             .find(|c| c["command"] == path)
@@ -67,7 +74,10 @@ impl Args {
                 args.pos.extend(rest.iter().map(|s| s.to_string()));
                 break;
             }
-            if !word.starts_with('-') || word == "-" {
+            if !word.starts_with('-')
+                || word == "-"
+                || (path == "agentio kite canvas move" && word.parse::<f64>().is_ok())
+            {
                 args.pos.push(word.into());
                 continue;
             }
