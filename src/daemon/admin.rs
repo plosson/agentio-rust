@@ -11,6 +11,7 @@ struct Pending {
 }
 #[derive(Default)]
 pub(super) struct Admin {
+    passkeys: passkeys::Passkeys,
     resident: Option<Zeroizing<String>>,
     sessions: HashMap<String, Instant>,
     requests: HashMap<String, Pending>,
@@ -136,8 +137,25 @@ impl Admin {
     pub fn password(&self) -> Option<&str> {
         self.resident.as_ref().map(|s| s.as_str())
     }
+    fn limit(&mut self) -> Result<()> {
+        self.attempts.retain(|t| t.elapsed().as_secs() < 60);
+        if self.attempts.len() >= 5 {
+            return Err(Error("RATE_LIMITED", "Try again later".into()));
+        }
+        self.attempts.push(Instant::now());
+        Ok(())
+    }
+    fn signed_in(&mut self, secure: bool) {
+        let token = keys::random::<32>();
+        self.cookie = Some(format!(
+            "agentio_session={token}; HttpOnly; SameSite=Strict; Path=/ui{}",
+            if secure { "; Secure" } else { "" }
+        ));
+        self.sessions.insert(token, Instant::now());
+    }
     pub fn lock(&mut self) {
         self.resident = None;
+        self.passkeys = passkeys::Passkeys::default();
         self.sessions.clear();
         self.requests.clear()
     }
@@ -242,15 +260,11 @@ impl Admin {
         if path == "/ui/api/session" && method == "GET" {
             return Ok((
                 200,
-                json!({"authenticated":auth,"locked":data.is_none(),"passkeys":false}),
+                json!({"authenticated":auth,"locked":data.is_none(),"passkeys":passkeys::enabled(home)}),
             ));
         }
         if path == "/ui/api/unlock" && method == "POST" {
-            self.attempts.retain(|t| t.elapsed().as_secs() < 60);
-            if self.attempts.len() >= 5 {
-                return Err(Error("RATE_LIMITED", "Try again later".into()));
-            }
-            self.attempts.push(Instant::now());
+            self.limit()?;
             let input = read(req)?;
             let pw = input["passphrase"]
                 .as_str()
@@ -259,13 +273,82 @@ impl Admin {
             let store = Store::open_with(home.to_owned(), &Args::default(), Some(pw))?;
             *data = Some(store.data);
             self.resident = Some(Zeroizing::new(pw.into()));
-            let token = keys::random::<32>();
-            self.cookie = Some(format!(
-                "agentio_session={token}; HttpOnly; SameSite=Strict; Path=/ui{}",
-                if secure { "; Secure" } else { "" }
-            ));
-            self.sessions.insert(token, Instant::now());
+            self.signed_in(secure);
             return Ok((200, json!({"ok":true})));
+        }
+        if let Some(op) = path.strip_prefix("/ui/api/passkeys") {
+            let origin = keys::origin(&format!(
+                "{}://{}",
+                if secure { "https" } else { "http" },
+                header(req, "Host")
+            ))?;
+            let public =
+                method == "POST" && matches!(op, "/unlock/options" | "/unlock" | "/handoff");
+            if !public && !auth {
+                return Err(Error("AUTH_FAILED", "Unauthorized".into()));
+            }
+            if method == "POST" && matches!(op, "/unlock" | "/handoff" | "/register/options") {
+                self.limit()?
+            }
+            let input = if matches!(method.as_str(), "POST" | "PUT") {
+                read(req)?
+            } else {
+                Value::Null
+            };
+            if public {
+                match op {
+                    "/unlock/options" => return Ok((200, self.passkeys.options(home, &origin)?)),
+                    "/handoff" => {
+                        self.passkeys.redeem(&input)?;
+                        if data.is_none() {
+                            return Err(Error("VAULT_LOCKED", "Vault locked".into()));
+                        }
+                    }
+                    _ => {
+                        let challenge = if let Some(h) = input.get("handoff") {
+                            Some(
+                                B64.decode(h["challenge"].as_str().unwrap_or_default())
+                                    .ok()
+                                    .filter(|b| b.len() == 32)
+                                    .ok_or_else(|| invalid("Invalid handoff challenge"))?,
+                            )
+                        } else {
+                            None
+                        };
+                        let pw = self.passkeys.unlock(
+                            home,
+                            &origin,
+                            &input["response"],
+                            self.resident.as_deref().map(String::as_str),
+                        )?;
+                        let store = Store::open_with(home.to_owned(), &Args::default(), Some(&pw))?;
+                        *data = Some(store.data);
+                        self.resident = Some(pw);
+                        if let Some(challenge) = challenge {
+                            return Ok((200, self.passkeys.mint(challenge)?));
+                        }
+                    }
+                }
+                self.signed_in(secure);
+                return Ok((200, json!({"ok":true})));
+            }
+            let current = data
+                .as_ref()
+                .ok_or_else(|| Error("VAULT_LOCKED", "Vault locked".into()))?;
+            if method == "POST"
+                && let Some(step) = op.strip_prefix("/register/")
+            {
+                let pw = self
+                    .resident
+                    .as_ref()
+                    .ok_or_else(|| config("Missing passphrase"))?;
+                return Ok((
+                    200,
+                    self.passkeys
+                        .register(home, &origin, &sid, step, &input, pw)?,
+                ));
+            }
+            return passkeys::manage(home, &origin, &method, op, current, &input);
         }
         if !auth {
             return Err(Error("AUTH_FAILED", "Unauthorized".into()));

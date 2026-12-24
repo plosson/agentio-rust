@@ -8,6 +8,7 @@ table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,t
 <header><h1>Agentio vault</h1><section id="controls" hidden><button id="refresh">Refresh</button><button id="logout">Sign out</button><button id="lock">Lock vault</button></section></header>
 <p id="msg" role="alert"></p>
 <form id="signin" hidden><label for="pw">Vault passphrase</label><input id="pw" type="password" autocomplete="current-password" required><button class="primary">Unlock</button></form>
+<button id="passkey" hidden>Unlock with a passkey</button>
 <main hidden><h2>Login requests</h2><div id="requests"></div><h2>Access keys</h2>
 <details id="create"><summary>Create a key</summary>
 <form id="newkey">
@@ -20,6 +21,16 @@ table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,t
 </form></details>
 <article id="issued" hidden>Copy this token now. It will only be shown once.<code id="token"></code><button id="dismiss">Hide token</button></article>
 <div id="keys"></div><h2>Profiles</h2><div id="profiles"></div>
+<h2>Passkeys</h2>
+<p id="support"></p>
+<div id="passkeys"></div>
+<form id="register" hidden>
+<input name="name" aria-label="Passkey name" maxlength="64" required placeholder="Passkey name">
+<input name="passphrase" aria-label="Confirm vault passphrase" type="password" placeholder="Vault passphrase" autocomplete="current-password" required>
+<button class="primary">Add a passkey</button>
+</form>
+<h2>Restart notifications</h2>
+<form id="notify"><select name="profile" aria-label="Pagerio profile"></select><button>Save</button><button type="button" id="testpage">Send a test</button></form>
 <h2>Usage · Last 30 days</h2>
 <select id="group" aria-label="Group usage"><option value="profiles">Profiles</option><option value="commands">Commands</option><option value="machines">Machines</option><option value="daily">Daily by service</option></select>
 <div id="usage"></div></main>
@@ -77,17 +88,77 @@ function profileCard(p,services){
  button('Remove','danger',()=>{if(confirm('Remove '+p.service+' / '+p.name+' and its stored credentials?'))return api(path,null,'DELETE')}))
  card.append(row);return card
 }
+const passkeySupport=window.isSecureContext && window.PublicKeyCredential?.parseCreationOptionsFromJSON && window.PublicKeyCredential?.parseRequestOptionsFromJSON && window.PublicKeyCredential.prototype.toJSON
+function from64(value){
+ const base=value.replaceAll('-','+').replaceAll('_','/')
+ return Uint8Array.from(atob(base),c=>c.charCodeAt(0))
+}
+function to64(value){
+ return btoa(String.fromCharCode(...new Uint8Array(value))).replaceAll('+','-').replaceAll('/','_').replaceAll('=','')
+}
+async function credential(options,create=false){
+ const {extensions,...base}=options
+ const publicKey=create?PublicKeyCredential.parseCreationOptionsFromJSON(base):PublicKeyCredential.parseRequestOptionsFromJSON(base)
+ const prf=extensions.prf
+ publicKey.extensions={prf:prf.eval?{eval:{first:from64(prf.eval.first)}}:{evalByCredential:Object.fromEntries(Object.entries(prf.evalByCredential).map(([id,input])=>[id,{first:from64(input.first)}]))}}
+ const key=await (create?navigator.credentials.create({publicKey}):navigator.credentials.get({publicKey}))
+ const result=key.toJSON()
+ const output=key.getClientExtensionResults().prf?.results?.first
+ if(output){
+  result.clientExtensionResults??={}
+  result.clientExtensionResults.prf={results:{first:to64(output)}}
+ }else if(!create)throw Error('This passkey requires PRF support from your password manager.')
+ return result
+}
+$('#passkey').onclick=()=>action(async()=>{
+ const options=await api('passkeys/unlock/options',{})
+ await api('passkeys/unlock',{response:await credential(options)})
+})
+$('#register').onsubmit=e=>{
+ e.preventDefault()
+ const values=Object.fromEntries(new FormData(e.currentTarget))
+ e.currentTarget.reset()
+ action(async()=>{
+  const options=await api('passkeys/register/options',values)
+  values.passphrase=''
+  const result=await api('passkeys/register/verify',{response:await credential(options,true)})
+  if(result.options)await api('passkeys/register/finish',{response:await credential(result.options)})
+ })
+}
+$('#notify').onsubmit=e=>{
+ e.preventDefault()
+ const profile=new FormData(e.currentTarget).get('profile')||null
+ action(()=>api('passkeys/notify',{profile},'PUT'))
+}
+$('#testpage').onclick=()=>action(()=>api('passkeys/notify/test',{}))
 async function render(){
  const state=await api('session')
+ $('#passkey').hidden=state.authenticated||!state.passkeys||!passkeySupport
  $('#signin').hidden=state.authenticated
  $('main').hidden=$('#controls').hidden=!state.authenticated
  if(!state.authenticated){
   issued('')
-  for(const id of ['keys','profiles','scopes','usage','requests'])$('#'+id).replaceChildren()
+  for(const id of ['keys','profiles','scopes','usage','requests','passkeys'])$('#'+id).replaceChildren()
+  $('#notify select').replaceChildren()
+  $('#register').reset()
   $('#group').onchange=null
   return
  }
  const [pending,keys,profiles,metadata,usage]=await Promise.all(['authorize','keys','profiles','services','usage'].map(p=>api(p)))
+ const credentials=await api('passkeys').catch(e=>{ $('#msg').textContent=e.message; return {passkeys:[]} })
+ $('#support').textContent=passkeySupport?'Your password manager must support the PRF extension.':'Use a compatible browser on HTTPS or localhost to register a passkey.'
+ $('#register').hidden=!passkeySupport
+ $('#passkeys').replaceChildren(...credentials.passkeys.map(p=>{
+  const card=node('article','')
+  card.append(node('strong',p.name),node('p',p.lastUsedAt?'Last used '+new Date(p.lastUsedAt).toLocaleString():'Never used'),
+    button('Remove','danger',()=>{if(confirm('Remove '+p.name+'?'))return api('passkeys/'+encodeURIComponent(p.id),null,'DELETE')}))
+  return card
+ }))
+ const notify=$('#notify select')
+ notify.replaceChildren(new Option('Notifications off',''))
+ for(const p of profiles.profiles.filter(p=>p.service==='pagerio'))notify.add(new Option(p.name,p.name))
+ notify.value=credentials.notify?.profile||''
+ $('#testpage').disabled=!credentials.notify
  const code=new URLSearchParams(location.hash.slice(1)).get('authorize')
  const list=$('#requests');list.replaceChildren()
  if(!pending.requests.length)list.append(node('p','No pending requests.'))

@@ -1,0 +1,417 @@
+mod storage;
+use super::*;
+use crate::{
+    google::{items, text},
+    keys::random,
+};
+use serde_cbor_2::Value as Cbor;
+use storage::{load, save, wrap};
+use webauthn_rs_core::{
+    WebauthnCore,
+    proto::{
+        AuthenticationState, COSEKey, Credential, CredentialV3, RegistrationState,
+        UserVerificationPolicy,
+    },
+};
+use zeroize::Zeroizing;
+
+fn fail() -> Error {
+    Error("AUTH_FAILED", "Passkey verification failed".into())
+}
+fn decode(s: &str) -> Result<Vec<u8>> {
+    B64.decode(s).map_err(|_| fail())
+}
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+fn public(k: &Value) -> Value {
+    json!({"id":k["id"],"name":k["name"],"createdAt":k["createdAt"],"lastUsedAt":k["lastUsedAt"]})
+}
+fn output(res: &Value) -> Result<Zeroizing<Vec<u8>>> {
+    let first = text(&res["clientExtensionResults"]["prf"]["results"], "first");
+    let v = Zeroizing::new(decode(first)?);
+    if v.len() != 32 {
+        return Err(invalid("Passkey requires the PRF extension"));
+    }
+    Ok(v)
+}
+fn credential(k: &Value) -> Result<Credential> {
+    let raw: Cbor = serde_cbor_2::from_slice(&decode(text(k, "publicKey"))?).map_err(|_| fail())?;
+    let key = COSEKey::try_from(&raw).map_err(|_| fail())?;
+    let mut c: Credential = CredentialV3 {
+        cred_id: decode(text(k, "id"))?,
+        cred: key,
+        counter: k["counter"].as_u64().ok_or_else(fail)? as u32,
+        verified: true,
+        registration_policy: UserVerificationPolicy::Required,
+    }
+    .into();
+    c.transports = serde_json::from_value(k["transports"].clone()).ok();
+    c.backup_eligible = k["backupEligible"] == true;
+    Ok(c)
+}
+// Preserve the verified credential's COSE public key for the Bun vault format.
+fn public_key(res: &Value, c: &Credential) -> Result<String> {
+    let blob = decode(text(&res["response"], "attestationObject"))?;
+    let Cbor::Map(map) = serde_cbor_2::from_slice(&blob).map_err(|_| fail())? else {
+        return Err(fail());
+    };
+    let Some(Cbor::Bytes(data)) = map.get(&Cbor::Text("authData".into())) else {
+        return Err(fail());
+    };
+    let key = data.get(55 + c.cred_id.len()..).ok_or_else(fail)?;
+    let raw: Cbor = serde_cbor_2::from_reader(key).map_err(|_| fail())?;
+    let parsed = COSEKey::try_from(&raw).map_err(|_| fail())?;
+    if parsed != c.cred {
+        return Err(fail());
+    }
+    Ok(B64.encode(serde_cbor_2::to_vec(&raw).map_err(|_| fail())?))
+}
+struct Pending<T> {
+    expires: Instant,
+    origin: String,
+    value: T,
+}
+type Entries<T> = HashMap<String, Pending<T>>;
+fn put<T>(map: &mut Entries<T>, id: String, origin: &str, value: T, seconds: u64) -> Result<()> {
+    let now = Instant::now();
+    map.retain(|_, entry| entry.expires > now);
+    if map.len() >= 1000 {
+        return Err(Error("RATE_LIMITED", "Too many passkey challenges".into()));
+    }
+    map.insert(
+        id,
+        Pending {
+            expires: now + Duration::from_secs(seconds),
+            origin: origin.into(),
+            value,
+        },
+    );
+    Ok(())
+}
+fn take<T>(map: &mut Entries<T>, id: &str, origin: &str) -> Result<T> {
+    map.remove(id)
+        .filter(|e| e.expires > Instant::now() && e.origin == origin)
+        .map(|e| e.value)
+        .ok_or_else(fail)
+}
+#[derive(Default)]
+pub(super) struct Passkeys {
+    registration: Entries<(RegistrationState, Value)>,
+    pending: Entries<(AuthenticationState, Value)>,
+    authentication: Entries<AuthenticationState>,
+    handoff: Entries<Vec<u8>>,
+}
+fn core(origin: &str) -> Result<WebauthnCore> {
+    let url = url::Url::parse(origin).map_err(|_| invalid("Invalid host"))?;
+    let Some(url::Host::Domain(host)) = url.host() else {
+        return Err(invalid("Passkeys do not work on an IP address"));
+    };
+    if url.origin().ascii_serialization() != origin || !matches!(url.scheme(), "http" | "https") {
+        return Err(invalid("Passkeys need a plain host name"));
+    }
+    Ok(WebauthnCore::new_unsafe_experts_only(
+        "agentio",
+        host,
+        vec![url.clone()],
+        Duration::from_secs(120),
+        Some(false),
+        Some(false),
+    ))
+}
+fn assertion_options(origin: &str, keys: &[Value]) -> Result<(Value, AuthenticationState)> {
+    if keys.is_empty() {
+        return Err(Error("NOT_FOUND", "No passkey is registered".into()));
+    }
+    let rp = core(origin)?;
+    let creds = keys.iter().map(credential).collect::<Result<Vec<_>>>()?;
+    let builder = rp
+        .new_challenge_authenticate_builder(creds, Some(UserVerificationPolicy::Required))
+        .map_err(|_| fail())?
+        .allow_backup_eligible_upgrade(true);
+    let (opts, state) = rp
+        .generate_challenge_authenticate(builder)
+        .map_err(|_| fail())?;
+    Ok((json!(opts)["publicKey"].take(), state))
+}
+fn client(res: &Value, origin: &str) -> Result<String> {
+    if res["type"] != "public-key" || res["id"] != res["rawId"] {
+        return Err(fail());
+    }
+    let raw = decode(text(&res["response"], "clientDataJSON"))?;
+    let data: Value = serde_json::from_slice(&raw).map_err(|_| fail())?;
+    if data["origin"] != origin || data["crossOrigin"] == true {
+        return Err(fail());
+    }
+    Ok(text(&data, "challenge").into())
+}
+fn verify(origin: &str, res: &Value, state: &AuthenticationState, item: &mut Value) -> Result<()> {
+    let response = serde_json::from_value(res.clone()).map_err(|_| fail())?;
+    let result = core(origin)?
+        .authenticate_credential(&response, state)
+        .map_err(|_| fail())?;
+    let counter = result.counter();
+    let old = item["counter"].as_u64().ok_or_else(fail)?;
+    if !result.user_verified()
+        || item["id"] != B64.encode(result.cred_id())
+        || ((counter != 0 || old != 0) && u64::from(counter) <= old)
+    {
+        return Err(fail());
+    }
+    item["counter"] = counter.into();
+    item["backupEligible"] = result.backup_eligible().into();
+    Ok(())
+}
+pub(super) fn enabled(home: &Path) -> bool {
+    load(home).is_ok_and(|f| !items(&f, "passkeys").is_empty())
+}
+impl Passkeys {
+    pub fn options(&mut self, home: &Path, origin: &str) -> Result<Value> {
+        let file = load(home)?;
+        let keys = items(&file, "passkeys");
+        let (mut opts, state) = assertion_options(origin, keys)?;
+        let mut salts = json!({});
+        for k in keys {
+            salts[text(k, "id")] = json!({"first":k["prfSalt"]})
+        }
+        opts["extensions"] = json!({"prf":{"evalByCredential":salts}});
+        put(
+            &mut self.authentication,
+            text(&opts, "challenge").into(),
+            origin,
+            state,
+            120,
+        )?;
+        Ok(opts)
+    }
+    pub fn unlock(
+        &mut self,
+        home: &Path,
+        origin: &str,
+        res: &Value,
+        resident: Option<&str>,
+    ) -> Result<Zeroizing<String>> {
+        let challenge = client(res, origin)?;
+        let state = take(&mut self.authentication, &challenge, origin)?;
+        let mut file = load(home)?;
+        let item = file["passkeys"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|k| k["id"] == res["id"])
+            .ok_or_else(fail)?;
+        verify(origin, res, &state, item)?;
+        let prf = output(res)?;
+        let mut pw = storage::unwrap(item, &prf)?;
+        if let Some(current) = resident
+            && current != pw.as_str()
+        {
+            item["wrapped"] = wrap(current, &prf, text(item, "prfSalt"))?.into();
+            pw = Zeroizing::new(current.into());
+        }
+        item["lastUsedAt"] = now().into();
+        save(home, &file)?;
+        Ok(pw)
+    }
+    pub fn mint(&mut self, challenge: Vec<u8>) -> Result<Value> {
+        let code = random::<32>();
+        put(&mut self.handoff, code.clone(), "", challenge, 60)?;
+        Ok(json!({"code":code}))
+    }
+    pub fn redeem(&mut self, body: &Value) -> Result<()> {
+        let challenge = take(&mut self.handoff, text(body, "code"), "")?;
+        let verifier = body["verifier"].as_str().ok_or_else(fail)?;
+        if !bool::from(challenge.ct_eq(&Sha256::digest(verifier))) {
+            return Err(fail());
+        }
+        Ok(())
+    }
+}
+impl Passkeys {
+    pub fn register(
+        &mut self,
+        home: &Path,
+        origin: &str,
+        sid: &str,
+        step: &str,
+        body: &Value,
+        pw: &str,
+    ) -> Result<Value> {
+        let rp = core(origin)?;
+        let mut file = load(home)?;
+        let res = &body["response"];
+        let mut k = match step {
+            "options" => {
+                let name = text(body, "name").trim();
+                if name.is_empty() || name.chars().count() > 64 {
+                    return Err(invalid("Passkey name must be 1 to 64 characters"));
+                }
+                let passphrase = text(body, "passphrase");
+                if passphrase.is_empty() {
+                    return Err(invalid("Passphrase is required"));
+                }
+                crate::store::Store::open_with(
+                    home.to_owned(),
+                    &Args::default(),
+                    Some(passphrase),
+                )?;
+                let user = decode(text(&file, "userHandle"))?;
+                let exclude = items(&file, "passkeys")
+                    .iter()
+                    .map(|p| decode(text(p, "id")))
+                    .collect::<Result<Vec<_>>>()?;
+                let builder = rp
+                    .new_challenge_register_builder(&user, "owner", "agentio owner")
+                    .map_err(|_| fail())?
+                    .user_verification_policy(UserVerificationPolicy::Required)
+                    .require_resident_key(true)
+                    .exclude_credentials(Some(exclude));
+                let (opts, state) = rp
+                    .generate_challenge_register(builder)
+                    .map_err(|_| fail())?;
+                let mut opts = json!(opts)["publicKey"].take();
+                let salt = random::<32>();
+                opts["extensions"] = json!({"prf":{"eval":{"first":salt}}});
+                let init = json!({"name":name,"prfSalt":salt,"userHandle":file["userHandle"],"vaultPath":file["vaultPath"]});
+                self.pending.remove(sid);
+                put(
+                    &mut self.registration,
+                    sid.into(),
+                    origin,
+                    (state, init),
+                    300,
+                )?;
+                return Ok(opts);
+            }
+            "verify" => {
+                let (state, mut k) = take(&mut self.registration, sid, origin)?;
+                client(res, origin)?;
+                let response = serde_json::from_value(res.clone()).map_err(|_| fail())?;
+                let c = rp
+                    .register_credential(&response, &state, None)
+                    .map_err(|_| fail())?;
+                if !c.user_verified || res["id"] != B64.encode(&c.cred_id) {
+                    return Err(fail());
+                }
+                k["id"] = res["id"].clone();
+                k["publicKey"] = public_key(res, &c)?.into();
+                k["transports"] = json!(c.transports.unwrap_or_default());
+                k["counter"] = c.counter.into();
+                k["backupEligible"] = c.backup_eligible.into();
+                let results = &res["clientExtensionResults"]["prf"];
+                if results
+                    .get("results")
+                    .is_none_or(|v| v.is_object() && v.get("first").is_none())
+                {
+                    let (mut opts, state) = assertion_options(origin, std::slice::from_ref(&k))?;
+                    opts["extensions"] = json!({"prf":{"eval":{"first":k["prfSalt"]}}});
+                    put(&mut self.pending, sid.into(), origin, (state, k), 300)?;
+                    return Ok(json!({"options":opts}));
+                }
+                k
+            }
+            "finish" => {
+                let (state, mut k) = take(&mut self.pending, sid, origin)?;
+                client(res, origin)?;
+                verify(origin, res, &state, &mut k)?;
+                k
+            }
+            _ => return Err(Error("NOT_FOUND", "Unknown passkey operation".into())),
+        };
+        if k["vaultPath"] != file["vaultPath"]
+            || items(&file, "passkeys").iter().any(|v| v["id"] == k["id"])
+        {
+            return Err(invalid("Vault changed or passkey already registered"));
+        }
+        if items(&file, "passkeys").is_empty() {
+            file["userHandle"] = k["userHandle"].clone()
+        } else if k["userHandle"] != file["userHandle"] {
+            return Err(fail());
+        }
+        k.as_object_mut().unwrap().remove("userHandle");
+        k.as_object_mut().unwrap().remove("vaultPath");
+        k["createdAt"] = now().into();
+        k["lastUsedAt"] = Value::Null;
+        k["wrapped"] = wrap(pw, &output(res)?, text(&k, "prfSalt"))?.into();
+        let response = json!({"passkey":public(&k)});
+        file["passkeys"].as_array_mut().unwrap().push(k);
+        save(home, &file)?;
+        Ok(response)
+    }
+}
+pub(super) fn page(home: &Path, test: bool) -> Result<()> {
+    let target = &load(home)?["notify"];
+    if target.is_null() {
+        return Err(Error("NOT_FOUND", "No restart notification is set".into()));
+    }
+    let (title, message) = if test {
+        (
+            "agentio test",
+            "Pages like this arrive when the hub restarts locked.",
+        )
+    } else {
+        (
+            "agentio locked",
+            "The hub restarted and needs to be unlocked.",
+        )
+    };
+    crate::pagerio::post(
+        text(target, "url"),
+        Some(json!({"title":title,"message":message,"url":format!("{}/ui",text(target,"hubUrl"))})),
+        None,
+    )?;
+    Ok(())
+}
+pub(super) fn manage(
+    home: &Path,
+    origin: &str,
+    method: &str,
+    op: &str,
+    data: &Value,
+    body: &Value,
+) -> Result<(u16, Value)> {
+    let mut file = load(home)?;
+    match (method, op) {
+        ("GET", "") => {
+            let keys = items(&file, "passkeys")
+                .iter()
+                .map(public)
+                .collect::<Vec<_>>();
+            let notify = if file["notify"].is_object() {
+                json!({"profile":file["notify"]["profile"]})
+            } else {
+                Value::Null
+            };
+            return Ok((200, json!({"passkeys":keys,"notify":notify})));
+        }
+        ("PUT", "/notify") => {
+            file["notify"] = match body.get("profile") {
+                Some(Value::Null) => Value::Null,
+                Some(Value::String(id)) => {
+                    let url = data["credentials"]["pagerio"][id]["url"]
+                        .as_str()
+                        .ok_or_else(|| Error("NOT_FOUND", "Unknown Pagerio profile".into()))?;
+                    crate::pagerio::validate_url(url)?;
+                    json!({"url":url,"profile":id,"hubUrl":origin})
+                }
+                _ => return Err(invalid("Expected a profile or null")),
+            }
+        }
+        ("POST", "/notify/test") => {
+            page(home, true)?;
+            return Ok((204, Value::Null));
+        }
+        ("DELETE", path) => {
+            let id = path.strip_prefix('/').ok_or_else(fail)?;
+            let keys = file["passkeys"].as_array_mut().unwrap();
+            let index = keys
+                .iter()
+                .position(|k| k["id"] == id)
+                .ok_or_else(|| Error("NOT_FOUND", "Unknown passkey".into()))?;
+            keys.remove(index);
+        }
+        _ => return Err(Error("NOT_FOUND", "Unknown passkey action".into())),
+    }
+    save(home, &file)?;
+    Ok((204, Value::Null))
+}

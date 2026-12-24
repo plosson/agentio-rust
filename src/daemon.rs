@@ -1,6 +1,7 @@
 mod admin;
 mod dashboard;
 mod definitions;
+mod passkeys;
 mod sessions;
 use crate::{cli::*, vault};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -351,6 +352,12 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args) -> Result<()> {
     };
     if unlocked && state.data.is_none() {
         return Err(Error("AUTH_FAILED", "Cannot unlock vault".into()));
+    }
+    if !unlocked && home.join("passkeys.json").exists() {
+        let dir = home.to_owned();
+        std::thread::spawn(move || {
+            let _ = passkeys::page(&dir, false);
+        });
     }
     let stamp = || fs::metadata(path).and_then(|m| m.modified()).ok();
     let mut modified = stamp();

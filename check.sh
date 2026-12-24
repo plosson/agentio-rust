@@ -10,6 +10,7 @@ docker run --network none --rm agentio-rust-dev sh tests/services.sh
 docker run --network none --rm agentio-rust-dev sh tests/plugins.sh
 docker run --network none --rm agentio-rust-dev sh tests/sessions.sh
 docker run --network none --rm agentio-rust-dev bun tests/device.ts
+docker run --network none --rm agentio-rust-dev bun tests/passkeys.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp-oauth.ts
 docker run --network none --rm agentio-rust-dev bun tests/help.ts

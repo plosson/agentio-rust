@@ -1,7 +1,7 @@
 use crate::{cli::*, plugins::Context, profiles};
 use serde_json::{Value, json};
 use std::time::Duration;
-fn post(url: &str, input: Option<Value>, key: Option<&str>) -> Result<Value> {
+pub(crate) fn validate_url(url: &str) -> Result<()> {
     let uri = url
         .parse::<ureq::http::Uri>()
         .map_err(|_| invalid("Invalid pager URL"))?;
@@ -19,6 +19,10 @@ fn post(url: &str, input: Option<Value>, key: Option<&str>) -> Result<Value> {
     {
         return Err(invalid("Invalid pager URL"));
     }
+    Ok(())
+}
+pub(crate) fn post(url: &str, input: Option<Value>, key: Option<&str>) -> Result<Value> {
+    validate_url(url)?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(30)))

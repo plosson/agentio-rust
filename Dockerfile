@@ -33,6 +33,7 @@ FROM build AS dev
 COPY --from=session /work/session/target/release/agentio-session /work/rust/target/release/agentio-session
 COPY --from=reference /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=reference /work /work
+COPY --from=upstream /tests/helpers/authenticator.ts /work/tests/helpers/authenticator.ts
 COPY tests tests
 
 FROM build AS compatibility-build
