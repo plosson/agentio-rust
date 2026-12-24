@@ -74,7 +74,16 @@ pub(crate) fn post(url: &str, input: Option<Value>, key: Option<&str>) -> Result
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     let url = a.get("url").ok_or_else(|| invalid("Missing --url"))?.trim();
     post(url, None, None)?;
-    profiles::add(store, a, "pagerio", "default", json!({"url":url}))?;
+    let parsed = url::Url::parse(url).map_err(|_| invalid("Invalid pager URL"))?;
+    let host = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
+    profiles::add(
+        store,
+        a,
+        "pagerio",
+        "default",
+        json!({"url":url}),
+        Some(&format!("Connected to Pocket Pager at {host}")),
+    )?;
     Ok(())
 }
 pub fn run(ctx: &Context) -> Result<()> {

@@ -291,6 +291,7 @@ pub fn setup(cat: &Value, id: &str, st: &mut dyn profiles::Target, a: &Args) -> 
         id,
         text(&r, "suggestedProfileName"),
         r["credentials"].clone(),
+        r["info"].as_str(),
     )?;
     Ok(())
 }

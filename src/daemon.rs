@@ -701,7 +701,9 @@ fn write_profile(
     // Open under the write lock and authenticate again against the current
     // key. A cached grant cannot survive revocation or a concurrent rename.
     let mut store = crate::store::Store::open_with(home.to_owned(), &Args::default(), pw)?;
-    if svc != "secrets"
+    if !(method == "DELETE"
+        && !crate::google::items(&store.data["config"]["profiles"], &svc).is_empty())
+        && svc != "secrets"
         && !(svc == "whatsapp" && method != "PUT")
         && !extensions["external"][&svc]["spec"]["profile"].is_object()
         && !store.data["config"]["mcp"][&svc].is_object()
@@ -723,7 +725,12 @@ fn write_profile(
         .as_array()
         .and_then(|v| v.iter().position(|e| vault::name(e) == Some(&id)));
     if index.is_some() && !allowed(key, &svc, &id) {
-        return Err(Error("PERMISSION_DENIED", "Access denied".into()));
+        return Err(Error(
+            "PERMISSION_DENIED",
+            format!(
+                "This token is not allowed to use {svc}/{id}\nSuggestion: Ask the hub owner to widen this key, or choose a name it already covers"
+            ),
+        ));
     }
     let response = match method.as_str() {
         "DELETE" => {
@@ -749,7 +756,9 @@ fn write_profile(
             if index.is_none() && body["replaceOnly"] == true {
                 return Err(Error(
                     "PROFILE_NOT_FOUND",
-                    "Profile no longer exists".into(),
+                    format!(
+                        "Profile \"{id}\" no longer exists for {svc}\nSuggestion: Add it again with: agentio {svc} profile add"
+                    ),
                 ));
             }
             let list = &mut store.data["config"]["profiles"][&svc];

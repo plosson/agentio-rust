@@ -62,7 +62,7 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
     )
     .map(Some)
 }
-pub fn signin(existing: &Value) -> Result<Value> {
+fn signin(existing: &Value) -> Result<(Value, String)> {
     let email = if existing.is_object() {
         text(existing, "userEmail").to_owned()
     } else {
@@ -118,7 +118,15 @@ pub fn signin(existing: &Value) -> Result<Value> {
     c["organizationId"] = org["id"].clone();
     c["organizationName"] = org["name"].clone();
     Api::from(&c)?;
-    Ok(c)
+    let info = format!(
+        "{} {} <{}>\nOrganization: {} ({})",
+        text(&me, "firstName"),
+        text(&me, "lastName"),
+        text(&me, "email"),
+        text(org, "name"),
+        text(org, "id")
+    );
+    Ok((c, info))
 }
 pub fn renew(_: &Args, id: &str, c: &Value) -> Result<Value> {
     if c.is_null() {
@@ -133,7 +141,7 @@ pub fn renew(_: &Args, id: &str, c: &Value) -> Result<Value> {
         "\nRe-authenticating falco / {id} ({})",
         text(c, "userEmail")
     );
-    let next = signin(c)?;
+    let (next, _) = signin(c)?;
     if let Some(old) = c["refreshToken"]
         .as_str()
         .filter(|s| !s.is_empty() && *s != text(&next, "refreshToken"))
@@ -150,7 +158,7 @@ pub fn renew(_: &Args, id: &str, c: &Value) -> Result<Value> {
     Ok(next)
 }
 pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    let c = signin(&Value::Null)?;
+    let (c, info) = signin(&Value::Null)?;
     let mut name = text(&c, "organizationName")
         .to_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -165,6 +173,7 @@ pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         "falco",
         if name.is_empty() { "falco" } else { name },
         c,
+        Some(&info),
     )?;
     Ok(())
 }

@@ -30,7 +30,15 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     }
     let c = json!({"key":key});
     validate("higgsfield", &c)?;
-    profiles::add(store, a, "higgsfield", "default", c)?;
+
+    profiles::add(
+        store,
+        a,
+        "higgsfield",
+        "default",
+        c,
+        Some(r#"Higgsfield accepted the API key"#),
+    )?;
     Ok(())
 }
 fn expand(file: &str) -> Result<PathBuf> {

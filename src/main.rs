@@ -221,6 +221,13 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         return update::run(&a);
     }
     update::maybe(&home, &a);
+    if !remote
+        && a.path.last().is_some_and(|op| op == "add")
+        && a.path.contains(&"profile".to_string())
+        && let Some(d) = a.get("description")
+    {
+        profiles::description(d)?;
+    }
     if external {
         return external::run(cat, home, &a);
     }
@@ -229,11 +236,6 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
             || a.path.get(2).is_some_and(|s| s == "add"))
     {
         return whatsapp::run(&home, &a);
-    }
-    if a.path == ["profile", "add"] && a.pos.first().is_some_and(|s| s == "whatsapp") {
-        return Err(invalid(
-            "whatsapp profiles are added by pairing\nSuggestion: Run: agentio whatsapp profile add",
-        ));
     }
     if a.path == ["login"] {
         return login::run(&home, &a, cat);
@@ -308,7 +310,12 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
     }
     let mut store = store::Store::open(home, &a)?;
     let path = a.path.iter().map(String::as_str).collect::<Vec<_>>();
+    let mcp_ids = profiles::local_mcp(&store.data);
+    profiles::check_service(cat, &store.data, &a, &mcp_ids)?;
     match path.as_slice() {
+        ["profile", "add"] if mcp_ids.contains(&a.arg(0)?) => {
+            mcp::add_profile(&mut mcp::Backend::Local(&mut store), &a, a.arg(0)?)
+        }
         ["mcp", _] => mcp::manage(&mut mcp::Backend::Local(&mut store), &a, cat),
         ["status"] => status::run(&mut store, &a, cat),
         ["vault", "init" | "set" | "passphrase" | "import"] => Ok(()),
@@ -341,9 +348,9 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         ["profile", "add"] if cat["external"][a.arg(0)?].is_object() => {
             external::setup(cat, a.arg(0)?, &mut store, &a)
         }
-        ["profile", "add"] => plugins::setup(&mut store, &a, a.arg(0)?),
+        ["profile", "add"] => plugins::configure(&mut store, &a, a.arg(0)?),
         ["profile", op] => profiles::run(&mut store, &a, a.arg(0)?, op, true),
-        [svc, "profile", "add"] => plugins::setup(&mut store, &a, svc),
+        [svc, "profile", "add"] => plugins::configure(&mut store, &a, svc),
         [svc, "profile", op] => profiles::run(&mut store, &a, svc, op, false),
         ["key", op] => keys::run(&mut store, &a, op),
         _ => plugins::dispatch(plugins::Backend::Local(store), &a),

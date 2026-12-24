@@ -52,12 +52,14 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Error("AUTH_FAILED", "GitHub sign-in failed".into()))?;
     let u = user(&json!({"accessToken":access}))?;
+
     profiles::add(
         store,
         a,
         "github",
         text(&u, "login"),
         json!({"accessToken":access,"username":u["login"],"email":u["email"]}),
+        Some(r#"Install secrets: agentio github install owner/repo"#),
     )?;
     Ok(())
 }

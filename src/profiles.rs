@@ -57,46 +57,25 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
     let entries = profiles
         .as_array_mut()
         .ok_or_else(|| config("Malformed profile list"))?;
-    if action == "add" && svc == "secrets" {
-        let mut id = a.get("profile").unwrap_or("default").to_owned();
-        if a.get("profile").is_none() {
-            let base = if a.has("read-only") {
-                "default-readonly"
-            } else {
-                "default"
-            };
-            let mut n = 2;
-            if entries.iter().any(|e| name(e) == Some(&id)) {
-                id = base.into();
-            }
-            while entries.iter().any(|e| name(e) == Some(&id)) {
-                id = format!("{base}-{n}");
-                n += 1;
-            }
-        }
-        validate(&id)?;
-        if entries.iter().any(|e| name(e) == Some(&id)) {
-            return Err(invalid("Invalid or existing profile name"));
-        }
-        let mut entry = json!({"name":id});
-        if a.has("read-only") {
-            entry["readOnly"] = true.into();
-        }
-        if let Some(d) = a.get("description").filter(|d| !d.trim().is_empty()) {
-            entry["description"] = description(d)?.into();
-        }
-        entries.push(entry);
-        data["credentials"][svc][&id] = json!({"values":{}});
-        store.save()?;
-        eprintln!("Profile \"{id}\" configured!\nAdd secrets with: agentio secrets set <KEY>");
-        return Ok(());
-    }
     let id = if global {
         a.arg(1)?
     } else {
         a.get("profile")
             .ok_or_else(|| invalid("Missing --profile"))?
     };
+    if action == "update" && !a.has("read-only") && !a.has("no-read-only") && !a.has("description")
+    {
+        return Err(invalid(
+            "No update specified\nSuggestion: Use --read-only, --no-read-only or --description",
+        ));
+    }
+    if action == "rename" {
+        validate(if global {
+            a.arg(2)?
+        } else {
+            a.get("to").ok_or_else(|| invalid("Missing --to"))?
+        })?;
+    }
     let index = entries
         .iter()
         .position(|p| name(p) == Some(id))
@@ -135,9 +114,6 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
                     "Profile \"{id}\" description {}",
                     if d.is_empty() { "cleared" } else { "set" }
                 ));
-            }
-            if lines.is_empty() {
-                return Err(invalid("No update specified"));
             }
         }
         "remove" => {
@@ -215,6 +191,7 @@ pub fn add(
     svc: &str,
     derived: &str,
     credentials: Value,
+    info: Option<&str>,
 ) -> Result<String> {
     let list = &mut store.data_mut()["config"]["profiles"][svc];
     if list.is_null() {
@@ -223,29 +200,51 @@ pub fn add(
     let entries = list
         .as_array_mut()
         .ok_or_else(|| config("Invalid profile list"))?;
-    let id = if let Some(id) = a.get("profile") {
+    let id = if let Some(id) = a.get("profile").filter(|id| !id.is_empty()) {
         validate(id)?;
-        if entries.iter().any(|e| name(e) == Some(id)) {
-            return Err(invalid("Profile exists"));
-        }
         id.to_owned()
     } else {
         available_name(derived, a.has("read-only"), |id| {
             entries.iter().any(|e| name(e) == Some(id))
         })?
     };
-    let mut e = json!({"name":id});
+    // Explicit names replace credentials. Omitted metadata stays with the
+    // profile, including restrictions set by the owner on another machine.
+    let index = entries
+        .iter()
+        .position(|e| name(e) == Some(&id))
+        .unwrap_or_else(|| {
+            entries.push(json!({"name":id}));
+            entries.len() - 1
+        });
+    let entry = &mut entries[index];
+    if entry.is_string() {
+        *entry = json!({"name":id});
+    }
+    let fields = entry
+        .as_object_mut()
+        .ok_or_else(|| config("Malformed profile"))?;
     if a.has("read-only") {
-        e["readOnly"] = true.into();
+        fields.insert("readOnly".into(), true.into());
     }
-    if let Some(desc) = a.get("description").filter(|s| !s.trim().is_empty()) {
-        e["description"] = description(desc)?.into();
+    if let Some(d) = a.get("description") {
+        let d = description(d)?;
+        if d.is_empty() {
+            fields.remove("description");
+        } else {
+            fields.insert("description".into(), d.into());
+        }
     }
-    entries.push(e);
     store.data_mut()["credentials"][svc][&id] = credentials;
     store.persist(svc, &id, a.has("read-only"))?;
     if !a.has("renewal") {
-        eprintln!("Profile \"{id}\" configured!");
+        println!("Profile \"{id}\" configured!");
+        if let Some(info) = info.filter(|s| !s.is_empty()) {
+            println!("{info}");
+        }
+        if a.has("read-only") {
+            println!("Access: read-only");
+        }
     }
     Ok(id)
 }
@@ -285,7 +284,9 @@ pub fn validate(id: &str) -> Result<()> {
                 | "__lookupSetter__"
         )
     {
-        return Err(invalid(format!("Invalid profile name \"{id}\"")));
+        return Err(invalid(format!(
+            "Invalid profile name \"{id}\"\nSuggestion: A name cannot be empty, contain \"/\", or be a reserved word such as \"constructor\""
+        )));
     }
     Ok(())
 }
@@ -311,7 +312,9 @@ pub fn mutate_name(data: &mut Value, svc: &str, id: &str, to: Option<&str>) -> R
         return Ok(());
     }
     if entries.iter().any(|e| name(e) == Some(to)) {
-        return Err(invalid("Profile already exists"));
+        return Err(invalid(format!(
+            "Profile {svc}/{to} already exists\nSuggestion: Choose another name"
+        )));
     }
     let p = &mut entries[index];
     if p.is_string() {
@@ -543,6 +546,58 @@ pub fn renewal_name(data: &Value, a: &Args) -> Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| config("Malformed profile"))
 }
+/// Global profile commands share the registered service list. Orphaned
+/// profiles remain listable and removable after a plugin is uninstalled.
+pub fn check_service(cat: &Value, data: &Value, a: &Args, mcp_ids: &[&str]) -> Result<()> {
+    if a.path.first().map(String::as_str) != Some("profile") {
+        return Ok(());
+    }
+    let Some(svc) = a.pos.first().map(String::as_str) else {
+        return Ok(());
+    };
+    if matches!(a.path[1].as_str(), "list" | "remove")
+        && !crate::google::items(&data["config"]["profiles"], svc).is_empty()
+    {
+        return Ok(());
+    }
+    let mut known: Vec<&str> = cat["plugins"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, p)| p["admin"]["addable"] == true || p["admin"]["session"] == true)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    known.extend(
+        cat["external"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, p)| p["spec"]["profile"].is_object())
+            .map(|(id, _)| id.as_str()),
+    );
+    known.extend_from_slice(mcp_ids);
+    if !known.contains(&svc) {
+        return Err(invalid(format!(
+            "Unknown service: \"{svc}\"\nSuggestion: Known services: {}",
+            known.join(", ")
+        )));
+    }
+    if a.path[1] == "add" && cat["plugins"][svc]["admin"]["session"] == true {
+        return Err(invalid(format!(
+            "{svc} profiles are added by pairing\nSuggestion: Run: agentio {svc} profile add"
+        )));
+    }
+    Ok(())
+}
+pub fn local_mcp(data: &Value) -> Vec<&str> {
+    data["config"]["mcp"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| v.is_object())
+        .map(|(k, _)| k.as_str())
+        .collect()
+}
 pub enum RenewalHook {
     Native(crate::plugins::Reauthenticate),
     External,
@@ -556,28 +611,6 @@ impl RenewalHook {
         mcp_ids: &[&str],
     ) -> Result<Option<(Self, String)>> {
         let svc = a.arg(0)?;
-        let mut known: Vec<&str> = cat["plugins"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(_, p)| p["admin"]["addable"] == true || p["admin"]["session"] == true)
-            .map(|(id, _)| id.as_str())
-            .collect();
-        known.extend(
-            cat["external"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(_, p)| p["spec"]["profile"].is_object())
-                .map(|(id, _)| id.as_str()),
-        );
-        known.extend_from_slice(mcp_ids);
-        if !known.contains(&svc) && a.path != ["reauth"] {
-            return Err(invalid(format!(
-                "Unknown service: \"{svc}\"\nSuggestion: Known services: {}",
-                known.join(", ")
-            )));
-        }
         let id = renewal_name(data, a)?;
         let hook = if mcp_ids.contains(&svc) {
             Self::Mcp
@@ -647,13 +680,7 @@ pub fn merge_renewal(existing: &Value, mut replacement: Value) -> Value {
 }
 pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     let svc = a.arg(0)?;
-    let ids: Vec<_> = store.data["config"]["mcp"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(_, v)| v.is_object())
-        .map(|(k, _)| k.as_str())
-        .collect();
+    let ids = local_mcp(&store.data);
     let Some((hook, id)) = RenewalHook::select(cat, &store.data, a, &ids)? else {
         return Ok(());
     };

@@ -281,15 +281,16 @@ pub static REGISTRY: &[Plugin] = &[
 pub fn lookup(id: &str) -> Option<&'static Plugin> {
     REGISTRY.iter().find(|p| p.id == id)
 }
-pub fn setup(store: &mut Store, a: &Args, svc: &str) -> Result<()> {
-    if svc == "secrets" {
-        return profiles::run(store, a, svc, "add", false);
-    }
-    configure(store, a, svc)
-}
 pub fn configure(store: &mut dyn profiles::Target, a: &Args, svc: &str) -> Result<()> {
     if svc == "secrets" {
-        profiles::add(store, a, svc, "default", serde_json::json!({"values":{}}))?;
+        profiles::add(
+            store,
+            a,
+            svc,
+            "default",
+            serde_json::json!({"values":{}}),
+            Some("Add secrets with: agentio secrets set <KEY>"),
+        )?;
         return Ok(());
     }
     let f = lookup(svc).and_then(|p| p.setup).ok_or_else(|| {

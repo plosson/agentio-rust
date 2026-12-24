@@ -111,6 +111,7 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     c["cloudId"] = site["id"].clone();
     c["siteUrl"] = site["url"].clone();
     let url = url::Url::parse(text(site, "url")).map_err(|_| config("Invalid site URL"))?;
+
     profiles::add(
         store,
         a,
@@ -118,6 +119,11 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         url.host_str()
             .ok_or_else(|| config("Invalid site hostname"))?,
         c,
+        Some(if svc == "jira" {
+            "Test with: agentio jira projects"
+        } else {
+            "Test with: agentio confluence spaces"
+        }),
     )?;
     Ok(())
 }

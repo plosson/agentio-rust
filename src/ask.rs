@@ -51,7 +51,11 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
         json!("Hello there"),
         json!({"type":"noul","instructions":"Is this a greeting?"}),
     )?;
-    profiles::add(store, a, "jev", "default", c)?;
+    let info = c["model"]
+        .as_str()
+        .map(|m| format!("Connected to Jev ({m})"))
+        .unwrap_or_else(|| "Connected to Jev".into());
+    profiles::add(store, a, "jev", "default", c, Some(&info))?;
     Ok(())
 }
 fn jev(c: &Value, model: Option<&str>, state: Value, q: Value) -> Result<Value> {

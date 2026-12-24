@@ -123,17 +123,17 @@ base=$(cat "$HOME/mock")
 compare rss info "$base/blog"
 compare rss get "$base/news.xml" article1
 compare rss articles "$base/news.xml"
-r notes profile add --url "$base" --api-key test-key --profile lab
+compare notes profile add --url "$base" --api-key test-key --profile lab
 compare notes folders --json
 compare notes list
 compare notes get x-coredata://one --format text
 compare notes create --title New --body '&' --format text --json
-r elastic profile add --es-url "$base" --es-api-key test-key --read-only
+compare elastic profile add --es-url "$base" --es-api-key test-key --read-only --profile default
 compare elastic search 'logs-*' --query 'status:error' --sort 'time:desc' --size 3 --json
 compare elastic health
 if r elastic index logs --body '{}'; then exit 1; else [ $? = 2 ]; fi
 echo 'Loopback RSS, Notes and Elastic checks passed'
-printf %s test-key | r memory profile add --url "$base" --token-stdin --group work --profile lab
+AGENTIO_MEMORY_TOKEN=test-key compare memory profile add --url "$base" --group work --profile lab
 compare memory episodes --json
 compare memory search Alex --json
 compare memory entity Alex --json

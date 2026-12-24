@@ -218,8 +218,14 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     } else if a.has("password") {
         return Err(invalid("--password needs --username"));
     }
-    Api(&c).json("version", Value::Null)?;
+    let version = Api(&c).json("version", Value::Null)?;
     Api(&c).history()?;
+    let info = format!(
+        "Connected to MeTube {} (yt-dlp {}) at {}",
+        text(&version, "version"),
+        text(&version, "yt-dlp"),
+        &url[url::Position::BeforeHost..url::Position::AfterPort]
+    );
     profiles::add(
         store,
         a,
@@ -230,6 +236,7 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
             .next()
             .unwrap(),
         c,
+        Some(&info),
     )?;
     Ok(())
 }

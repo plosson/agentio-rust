@@ -51,7 +51,15 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     let user = ask("Username")?;
     let c = json!({"baseUrl":url.trim_end_matches('/'),"apiKey":key,"username":user});
     get(&c, "/categories.json")?;
-    profiles::add(store, a, "discourse", &user, c)?;
+
+    profiles::add(
+        store,
+        a,
+        "discourse",
+        &user,
+        c,
+        Some(r#"Test with: agentio discourse list"#),
+    )?;
     Ok(())
 }
 fn strip(s: &str, space: bool) -> String {

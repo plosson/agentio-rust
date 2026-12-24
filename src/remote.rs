@@ -171,16 +171,17 @@ impl Hub {
         self.request("PUT", &route("secrets", id), body)?;
         Ok(())
     }
-    fn renew(&self, cat: &Value, data: &Value, listing: &Value, a: &Args) -> Result<()> {
+    fn renew(
+        &self,
+        cat: &Value,
+        data: &Value,
+        listing: &Value,
+        a: &Args,
+        ids: &[&str],
+    ) -> Result<()> {
         let svc = a.arg(0)?;
         let services = crate::google::items(listing, "services");
-        let ids: Vec<_> = services
-            .iter()
-            .filter(|d| d["kind"] == "mcp")
-            .filter_map(|d| d["id"].as_str())
-            .filter(|s| crate::mcp::command_name(s) && cat["help"].get(*s).is_none())
-            .collect();
-        let Some((hook, id)) = crate::profiles::RenewalHook::select(cat, data, a, &ids)? else {
+        let Some((hook, id)) = crate::profiles::RenewalHook::select(cat, data, a, ids)? else {
             return Ok(());
         };
         let path = route(svc, &id);
@@ -287,7 +288,56 @@ impl Hub {
                 .push(p.clone());
         }
         let manage = listing["canManageProfiles"] == true;
+        let services = crate::google::items(&listing, "services");
+        let ids: Vec<_> = services
+            .iter()
+            .filter(|d| d["kind"] == "mcp")
+            .filter_map(|d| d["id"].as_str())
+            .filter(|s| crate::mcp::command_name(s) && cat["help"].get(*s).is_none())
+            .collect();
+        if matches!(path.as_slice(), [_, "profile", "update"]) {
+            return Err(self.local_only("profile update"));
+        }
+        if matches!(
+            path.as_slice(),
+            ["profile", "add" | "remove" | "rename" | "reauth"]
+                | [_, "profile", "add" | "remove" | "rename"]
+        ) {
+            if !manage {
+                if listing.get("canManageProfiles").is_none() {
+                    return Err(config(format!(
+                        "The vault hub at {} does not support managing profiles from an agent\nSuggestion: Update the hub to agentio 2.5 or later",
+                        self.url
+                    )));
+                }
+                return Err(Error(
+                    "PERMISSION_DENIED",
+                    format!(
+                        "This token may not manage profiles on the vault hub at {}\nSuggestion: Ask the hub owner to allow this key to manage profiles",
+                        self.url
+                    ),
+                ));
+            }
+        }
+        crate::profiles::check_service(cat, &data, a, &ids)?;
+        if matches!(path.as_slice(), ["profile", "add"] | [_, "profile", "add"])
+            && a.has("description")
+        {
+            return Err(config(format!(
+                "Setting a profile description is not available in remote mode\nSuggestion: This machine uses the vault hub at {}. Manage profiles and keys there.",
+                self.url
+            )));
+        }
         match path.as_slice() {
+            ["profile", "add"] if ids.contains(&a.arg(0)?) => {
+                let cmd = a.arg(0)?;
+                return crate::mcp::add_profile(
+                    &mut crate::mcp::Backend::remote(self, home, Some(cmd), cat)?,
+                    a,
+                    cmd,
+                );
+            }
+
             ["doctor"] => {
                 let n = crate::google::items(&listing, "profiles").len();
                 let rights = if manage { ", can manage profiles" } else { "" };
@@ -348,12 +398,13 @@ impl Hub {
                 a,
                 a.arg(0)?,
             )?,
-            ["profile", "reauth"] if manage => return self.renew(cat, &data, &listing, a),
+            ["profile", "reauth"] if manage => return self.renew(cat, &data, &listing, a, &ids),
             ["profile", op @ ("remove" | "rename")] if manage => {
                 let svc = a.arg(0)?;
                 let id = a.arg(1)?;
                 if *op == "rename" {
                     let to = a.arg(2)?;
+                    crate::profiles::validate(to)?;
                     self.request("PATCH", &route(svc, id), json!({"name":to}))?;
                     println!("Renamed profile \"{id}\" to \"{to}\"");
                 } else {
@@ -361,27 +412,13 @@ impl Hub {
                     println!("Removed profile \"{id}\"");
                 }
             }
-            ["profile", _] | [_, "profile", _] if !manage => {
-                if listing.get("canManageProfiles").is_none() {
-                    return Err(config(format!(
-                        "The vault hub at {} does not support managing profiles from an agent\nSuggestion: Update the hub to agentio 2.5 or later",
-                        self.url
-                    )));
-                }
-                return Err(Error(
-                    "PERMISSION_DENIED",
-                    format!(
-                        "This token may not manage profiles on the vault hub at {}\nSuggestion: Ask the hub owner to allow this key to manage profiles",
-                        self.url
-                    ),
-                ));
-            }
             [svc, "profile", op @ ("rename" | "remove")] if manage => {
                 let id = a
                     .get("profile")
                     .ok_or_else(|| invalid("Missing --profile"))?;
                 if *op == "rename" {
                     let to = a.get("to").ok_or_else(|| invalid("Missing --to"))?;
+                    crate::profiles::validate(to)?;
                     self.request("PATCH", &route(svc, id), json!({"name":to}))?;
                     println!("Renamed profile \"{id}\" to \"{to}\"");
                 } else {
@@ -423,11 +460,12 @@ impl crate::profiles::Target for RemoteTarget<'_> {
         self.data
     }
     fn persist(&mut self, svc: &str, id: &str, ro: bool) -> Result<()> {
-        self.hub.request(
-            "PUT",
-            &route(svc, id),
-            json!({"credentials":self.data["credentials"][svc][id],"readOnly":ro}),
-        )?;
+        let mut body = json!({"credentials":self.data["credentials"][svc][id]});
+        if ro {
+            body["readOnly"] = true.into();
+        }
+        self.hub.request("PUT", &route(svc, id), body)?;
+        eprintln!("Stored on the vault hub at {}", self.hub.url);
         Ok(())
     }
 }

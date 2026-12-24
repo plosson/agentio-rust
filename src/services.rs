@@ -63,7 +63,7 @@ pub fn setup_notes(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<
     if health["platform"] != "darwin" {
         return Err(config("Notes requires a macOS server"));
     }
-    let _folders = request("GET", &format!("{base}/v1/folders"), Some(key), Value::Null)?;
+    let folders = request("GET", &format!("{base}/v1/folders"), Some(key), Value::Null);
     let uri = base
         .parse::<ureq::http::Uri>()
         .map_err(|_| invalid("Invalid URL"))?;
@@ -73,12 +73,34 @@ pub fn setup_notes(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<
     } else {
         host.split('.').next().unwrap_or(host)
     };
+    let mut info = format!(
+        "Connected to {} (apple-notes-api {})",
+        uri.authority().unwrap(),
+        health["version"].as_str().unwrap_or("undefined")
+    );
+    match folders {
+        Ok(v) => {
+            let n = crate::google::items(&v, "folders").len();
+            info.push_str(&format!(", {n} folder{}", if n == 1 { "" } else { "s" }));
+        }
+        Err(e) if e.0 == "AUTH_FAILED" => return Err(e),
+        Err(e) => {
+            eprintln!(
+                "Warning: the API key works, but Notes.app did not answer: {}",
+                e.1
+            );
+            eprintln!(
+                "Check the Mac (Automation permission for Notes, or a busy Notes.app), then run: agentio notes folders"
+            );
+        }
+    }
     crate::profiles::add(
         store,
         a,
         "notes",
         default,
         json!({"baseUrl":base,"apiKey":key}),
+        Some(&info),
     )?;
     Ok(())
 }

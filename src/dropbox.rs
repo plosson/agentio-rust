@@ -107,7 +107,12 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     c["accountId"] = info["account_id"].clone();
     c["email"] = info["email"].clone();
     c["name"] = info["name"]["display_name"].clone();
-    profiles::add(store, a, "dropbox", text(&info, "email"), c)?;
+    let summary = format!(
+        "Account: {} <{}>\nTest with: agentio dropbox list",
+        text(&c, "name"),
+        text(&c, "email")
+    );
+    profiles::add(store, a, "dropbox", text(&info, "email"), c, Some(&summary))?;
     Ok(())
 }
 fn normalize(raw: &str) -> String {

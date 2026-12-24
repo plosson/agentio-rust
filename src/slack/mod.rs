@@ -229,7 +229,16 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
             },
         )
     };
-    profiles::add(store, a, "slack", &default, cred)?;
+    let info = if cred["type"] == "webhook" {
+        String::from("Test with: agentio slack send \"Hello from agentio\"")
+    } else {
+        format!(
+            "Signed in as {} in {}. Test with: agentio slack users list",
+            text(&cred, "userName"),
+            text(&cred, "teamName")
+        )
+    };
+    profiles::add(store, a, "slack", &default, cred, Some(&info))?;
     Ok(())
 }
 fn send(ctx: &Context, api: &Api) -> Result<()> {

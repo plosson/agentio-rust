@@ -106,6 +106,7 @@ fn send(
 }
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     let mut credentials = json!({});
+    let mut labels = Vec::new();
     for (flag, k, path) in [
         ("es", "elasticsearch", "/_security/_authenticate"),
         ("kibana", "kibana", "/api/status"),
@@ -124,11 +125,26 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
             .ok_or_else(|| invalid("Missing API key"))?;
         credentials[k] = json!({"url":url,"apiKey":key});
         send(&credentials[k], k == "kibana", "GET", path, None)?;
+        let label = match k {
+            "elasticsearch" => "Elasticsearch",
+            "kibana" => "Kibana",
+            _ => "Elastic Cloud",
+        };
+        labels.push(label);
+        eprintln!("{label} answers at {url}");
     }
     if credentials == json!({}) {
         return Err(invalid("Provide at least one endpoint"));
     }
-    crate::profiles::add(store, a, "elastic", "default", credentials)?;
+
+    crate::profiles::add(
+        store,
+        a,
+        "elastic",
+        "default",
+        credentials,
+        Some(&format!("Elastic profile saved: {}", labels.join(", "))),
+    )?;
     Ok(())
 }
 fn object(raw: &str) -> Result<Value> {

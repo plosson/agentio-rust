@@ -57,11 +57,6 @@ pub fn status(path: Option<&str>, data: Option<&Value>, json: bool) -> Option<i3
 
 pub fn profiles(data: &Value, order: &Value, filter: Option<&str>) -> Option<String> {
     let profiles = data["config"]["profiles"].as_object()?;
-    if let Some(id) = filter
-        && !profiles.contains_key(id)
-    {
-        return None;
-    }
     let mut ids: Vec<_> = profiles.keys().collect();
     ids.sort_by_key(|id| {
         (

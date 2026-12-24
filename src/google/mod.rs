@@ -266,12 +266,14 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
                         ),
                     ));
                 }
+
                 crate::profiles::add(
                     store,
                     a,
                     svc,
                     "webhook",
                     json!({"type":"webhook","webhookUrl":url}),
+                    Some("Webhook profile\nTest with: agentio gchat send \"Hello from agentio\""),
                 )?;
                 return Ok(());
             }
@@ -351,7 +353,28 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
         }
         .into()
     }
-    crate::profiles::add(store, a, svc, email, credentials)?;
+    let summary = match svc {
+        "gchat" => {
+            format!("OAuth profile ({email})\nTest with: agentio gchat send \"Hello from agentio\"")
+        }
+        "gdrive" => format!(
+            "Email: {email}\nAPI Access: {}\nTest with: agentio gdrive list",
+            if credentials["accessLevel"] == "full" {
+                "Full (read & write)"
+            } else {
+                "Read-only"
+            }
+        ),
+        _ => format!(
+            "Email: {email}\nTest with: agentio {svc} {}",
+            if matches!(svc, "gmail" | "gcal" | "gtasks") {
+                "--help"
+            } else {
+                "list"
+            }
+        ),
+    };
+    crate::profiles::add(store, a, svc, email, credentials, Some(&summary))?;
     Ok(())
 }
 

@@ -122,7 +122,30 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     if let Some(g) = a.get("group") {
         creds["defaultGroup"] = group(g)?.into();
     }
-    crate::profiles::add(store, a, "memory", default, creds)?;
+    let mut info = format!("Connected to Graphiti at {}", uri.authority().unwrap());
+    if let Some(g) = creds["defaultGroup"].as_str() {
+        match (Client {
+            base,
+            token: &token,
+        })
+        .episodes(g, 1)
+        {
+            Ok(episodes) => info.push_str(&format!(
+                ", default group {g}{}",
+                if episodes.is_empty() {
+                    " (empty so far)"
+                } else {
+                    ""
+                }
+            )),
+            Err(e) if e.0 == "AUTH_FAILED" => return Err(e),
+            Err(e) => eprintln!(
+                "Warning: the server answers, but listing group {g} failed: {}",
+                e.1
+            ),
+        }
+    }
+    crate::profiles::add(store, a, "memory", default, creds, Some(&info))?;
     Ok(())
 }
 struct Client<'a> {

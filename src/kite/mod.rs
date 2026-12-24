@@ -62,7 +62,16 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
 pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     let url = answer(a, "url", "Kite URL", false)?;
     let c = signin(a, &url)?;
-    profiles::add(t, a, "kite", text(&c, "email"), c.clone())?;
+    let parsed = url::Url::parse(text(&c, "baseUrl")).map_err(|_| invalid("Invalid Kite URL"))?;
+    let host = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
+    profiles::add(
+        t,
+        a,
+        "kite",
+        text(&c, "email"),
+        c.clone(),
+        Some(&format!("Signed in to {host} as {}", text(&c, "email"))),
+    )?;
     Ok(())
 }
 pub fn signin(a: &Args, url: &str) -> Result<Value> {

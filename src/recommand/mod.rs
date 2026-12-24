@@ -237,6 +237,7 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("-");
+
     profiles::add(
         store,
         a,
@@ -247,6 +248,7 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
             &slug[..slug.len().min(40)]
         },
         c,
+        Some(&format!("Recommand profile saved ({env})")),
     )?;
     Ok(())
 }

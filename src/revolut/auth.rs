@@ -228,7 +228,15 @@ pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         )));
     }
     assertion(&c)?;
-    profiles::add(t, a, "revolut", env, signin(&c, None, a.has("no-browser"))?)?;
+
+    profiles::add(
+        t,
+        a,
+        "revolut",
+        env,
+        signin(&c, None, a.has("no-browser"))?,
+        Some(r#"Test with: agentio revolut accounts"#),
+    )?;
     Ok(())
 }
 #[test]

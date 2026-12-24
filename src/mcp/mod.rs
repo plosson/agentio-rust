@@ -164,10 +164,26 @@ fn add(store: &mut Backend, a: &Args, cmd: &str, url: &str) -> Result<()> {
         &store.data()["config"]["mcp"][cmd],
         true,
     )?;
+    let tools = items(&entry["catalog"], "tools");
+    let reads = tools.iter().filter(|t| readable(t, &cred)).count();
+    let info = format!(
+        "{}: {} tools ({reads} read), {} protocol {}, auth {}",
+        text(&entry, "displayName"),
+        tools.len(),
+        text(&entry["era"], "kind"),
+        text(&entry["era"], "protocolVersion"),
+        text(&cred, "auth")
+    );
     store.define(cmd, entry)?;
-    profiles::add(store, a, cmd, "default", cred)?;
-    println!("Try: agentio {cmd} tools");
+    profiles::add(store, a, cmd, "default", cred, Some(&info))?;
     Ok(())
+}
+pub fn add_profile(store: &mut Backend, a: &Args, cmd: &str) -> Result<()> {
+    let url = text(&store.data()["config"]["mcp"][cmd], "url").to_owned();
+    if url.is_empty() {
+        return Err(config("Missing MCP server URL"));
+    }
+    add(store, a, cmd, &url)
 }
 pub fn manage(store: &mut Backend, a: &Args, cat: &Value) -> Result<()> {
     let defs = &store.data()["config"]["mcp"];
@@ -210,10 +226,22 @@ pub fn manage(store: &mut Backend, a: &Args, cat: &Value) -> Result<()> {
         println!("Removed {cmd}");
         return Ok(());
     }
-    if !command_name(cmd) || cat["help"].get(cmd).is_some() || defs.get(cmd).is_some() {
-        return Err(invalid("Invalid or already registered command name"));
+    if defs.get(cmd).is_some() {
+        return Err(invalid(format!(
+            "{cmd} already exists\nSuggestion: Add a profile to it: agentio {cmd} profile add --profile <name>"
+        )));
     }
-    add(store, a, cmd, a.arg(1)?)
+    if cat["help"].get(cmd).is_some() {
+        return Err(invalid(format!(
+            "\"{cmd}\" is already an agentio command\nSuggestion: Pick another name"
+        )));
+    }
+    if !command_name(cmd) {
+        return Err(invalid("Invalid command name"));
+    }
+    add(store, a, cmd, a.arg(1)?)?;
+    println!("Try: agentio {cmd} tools");
+    Ok(())
 }
 fn readable(tool: &Value, c: &Value) -> bool {
     (tool["access"] == "read" && tool["held"] != true)

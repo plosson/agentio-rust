@@ -141,11 +141,16 @@ impl Target for Backend<'_> {
         match self {
             Self::Local(s) => s.save(),
             Self::Hub { hub, data, .. } => {
+                let mut body = json!({"credentials":data["credentials"][service][name]});
+                if ro {
+                    body["readOnly"] = true.into();
+                }
                 hub.request(
                     "PUT",
                     &format!("/v1/profiles/{service}/{}", crate::google::enc(name)),
-                    json!({"readOnly":ro,"credentials":data["credentials"][service][name]}),
+                    body,
                 )?;
+                eprintln!("Stored on the vault hub at {}", hub.url);
                 Ok(())
             }
         }

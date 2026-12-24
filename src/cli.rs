@@ -143,6 +143,17 @@ impl Args {
                     _ => (),
                 }
             }
+            if args.path.last().is_some_and(|op| op == "update") {
+                match name {
+                    "read-only" => {
+                        args.flags.remove("no-read-only");
+                    }
+                    "no-read-only" => {
+                        args.flags.remove("read-only");
+                    }
+                    _ => (),
+                }
+            }
             args.flags.entry(name.into()).or_default().extend(values);
         }
         for opt in options {

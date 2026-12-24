@@ -306,7 +306,7 @@ fn settings(a: &Args) -> Result<Value> {
         json!({"active":1,"apisource":8,"cx":pct(x)?,"cy":pct(y)?,"dax":!a.has("no-dax"),"opt":!a.has("no-optimize"),"hl":a.has("fix-hairline"),"eyes":a.has("fix-eyes"),"ears":a.has("fix-ears"),"m":a.has("retain-mouth"),"fo":a.has("fix-occlusion"),"ch":a.has("fix-jawline"),"shapify":a.has("shapify"),"shapifyVal":intensity}),
     )
 }
-pub fn signin(a: &Args) -> Result<Value> {
+fn authenticate(a: &Args) -> Result<(Value, String)> {
     let token = match a.get("token") {
         Some(s) if s != "true" => s.trim().to_owned(),
         _ => prompt("Picsi session token", true)?,
@@ -316,21 +316,28 @@ pub fn signin(a: &Args) -> Result<Value> {
     if !text(&v, "email").is_empty() {
         c["email"] = v["email"].clone()
     }
-    Ok(c)
+    Ok((c, account_info(&v)))
+}
+pub fn signin(a: &Args) -> Result<Value> {
+    Ok(authenticate(a)?.0)
 }
 pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    profiles::add(t, a, "picsi", "default", signin(a)?)?;
+    let (c, info) = authenticate(a)?;
+    profiles::add(t, a, "picsi", "default", c, Some(&info))?;
     Ok(())
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     let v = Client::new(text(c, "token"))?.account()?;
-    Ok(format!(
+    Ok(account_info(&v))
+}
+fn account_info(v: &Value) -> String {
+    format!(
         "{} ({}), {}/{} credits",
-        text(&v, "name"),
-        text(&v, "plan"),
+        text(v, "name"),
+        text(v, "plan"),
         v["creditsRemaining"],
         v["creditsTotal"]
-    ))
+    )
 }
 pub fn run(ctx: &Context) -> Result<()> {
     let client = Client::new(text(ctx.credentials, "token"))?;

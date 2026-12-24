@@ -149,7 +149,26 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     if let Some(model) = a.get("model").filter(|s| !s.trim().is_empty()) {
         c["model"] = model.trim().into()
     }
-    profiles::add(store, a, "claude", "default", c)?;
+    let info = if c["kind"] == "account" {
+        let who = c["email"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|e| format!(" as {e}"))
+            .unwrap_or_default();
+        format!(
+            "Signed in to Claude{who}; prompts and artifacts use this sign-in, and agentio refreshes it"
+        )
+    } else {
+        format!(
+            "Claude {} saved; prompts run through the claude CLI",
+            if c["kind"] == "oauth" {
+                "subscription token"
+            } else {
+                "API key"
+            }
+        )
+    };
+    profiles::add(store, a, "claude", "default", c, Some(&info))?;
     Ok(())
 }
 pub fn run(ctx: &Context) -> Result<()> {

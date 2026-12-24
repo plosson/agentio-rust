@@ -226,8 +226,16 @@ pub(crate) fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
             .unwrap_or_default();
         (c, format!("Signed in to ChatGPT{who}"))
     };
-    profiles::add(store, a, "chatgpt", "default", c)?;
-    println!("{summary}; prompts run through codex");
+
+    profiles::add(
+        store,
+        a,
+        "chatgpt",
+        "default",
+        c,
+        Some(&format!("{summary}; prompts run through codex")),
+    )?;
+
     Ok(())
 }
 

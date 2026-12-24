@@ -274,12 +274,14 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
         .unwrap_or_else(|_| "database".into());
     block(execute(&url, "SELECT 1", a.has("read-only"), 1))
         .map_err(|_| Error("AUTH_FAILED", format!("Failed to connect to {display}")))?;
+
     profiles::add(
         store,
         a,
         "sql",
         &display.replace('/', "-"),
         json!({"url":url,"displayName":display}),
+        Some(r#"Test with: agentio sql query "SELECT 1""#),
     )?;
     Ok(())
 }

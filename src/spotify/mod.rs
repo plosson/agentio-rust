@@ -140,7 +140,12 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     let id = answer(a, "client-id", "Spotify client ID", false)?;
     let c = signin(&id, a.has("read-only"), a.has("no-browser"))?;
     let name = text(&c, "userId").to_owned();
-    profiles::add(store, a, "spotify", &name, c)?;
+    let info = format!(
+        "Account: {} ({name})\nSign-in expires: {}\nTest with: agentio spotify account",
+        text(&c, "displayName"),
+        expiry(&c)?.to_rfc3339_opts(SecondsFormat::Millis, true)
+    );
+    profiles::add(store, a, "spotify", &name, c, Some(&info))?;
     Ok(())
 }
 pub(crate) fn expiry(c: &Value) -> Result<DateTime<Utc>> {
