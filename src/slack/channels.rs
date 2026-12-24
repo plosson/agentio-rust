@@ -47,7 +47,7 @@ fn channel(v: &Value) -> Value {
     c
 }
 impl Api<'_> {
-    fn users(&self) -> Result<Vec<Value>> {
+    pub(super) fn users(&self) -> Result<Vec<Value>> {
         Ok(self
             .pages("users.list", "members", json!({}))?
             .iter()

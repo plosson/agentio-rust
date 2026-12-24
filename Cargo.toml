@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+scraper = { version = "0.24", default-features = false }
 webauthn-rs-core = "0.6.3"
 serde_cbor_2 = "0.13"
 hkdf = "0.12"

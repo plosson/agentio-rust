@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 mod canvases;
 mod channels;
+mod markdown;
 mod messages;
 const BASE: &str = "https://slack.com/api";
 struct Api<'a> {
@@ -362,6 +363,29 @@ mod tests {
         );
     }
     #[test]
+    fn canvas_bulk_owners() {
+        exercise(
+            &["slack", "canvases", "list", "--json"],
+            vec![
+                (
+                    "files.list",
+                    json!({"types":"canvas","page":"1"}),
+                    json!({"ok":true,"paging":{"pages":2},"files":[{"filetype":"quip","user":"U01","updated":1},{"filetype":"quip","user":"U02","updated":5}]}),
+                ),
+                (
+                    "files.list",
+                    json!({"types":"canvas","page":"2"}),
+                    json!({"ok":true,"files":[{"filetype":"quip","user":"U03","updated":3}]}),
+                ),
+                (
+                    "users.list",
+                    json!({}),
+                    json!({"ok":true,"members":[{"id":"U01","name":"one","deleted":true},{"id":"U02","profile":{"display_name":"Two"}}]}),
+                ),
+            ],
+        );
+    }
+    #[test]
     fn channel_and_canvas() {
         exercise(
             &[
@@ -387,17 +411,17 @@ mod tests {
             ],
         );
         exercise(
-            &["slack", "canvases", "rename", "F01", "Runbook"],
+            &["slack", "canvases", "rename", "F000001", "Runbook"],
             vec![
                 (
                     "canvases.edit",
-                    json!({"canvas_id":"F01","changes":r#"[{"operation":"rename","title_content":{"type":"markdown","markdown":"Runbook"}}]"#}),
+                    json!({"canvas_id":"F000001","changes":r#"[{"operation":"rename","title_content":{"type":"markdown","markdown":"Runbook"}}]"#}),
                     json!({"ok":true}),
                 ),
                 (
                     "files.info",
-                    json!({"file":"F01"}),
-                    json!({"ok":true,"file":{"id":"F01","title":"Runbook","filetype":"quip"}}),
+                    json!({"file":"F000001"}),
+                    json!({"ok":true,"file":{"id":"F000001","title":"Runbook","filetype":"quip"}}),
                 ),
             ],
         );
