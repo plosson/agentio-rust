@@ -7,10 +7,14 @@ use crate::{
     store::Store,
 };
 use std::{
+    collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
     os::unix::fs::DirBuilderExt,
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{Receiver, channel},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        mpsc::{Receiver, Sender, TryRecvError, channel},
+    },
 };
 const SERVICE: &str = "whatsapp";
 fn denied() -> Error {
@@ -21,14 +25,22 @@ fn down() -> Error {
 }
 struct Worker {
     child: Child,
-    input: ChildStdin,
-    answers: Receiver<String>,
+    input: Sender<Value>,
+    answers: Receiver<Result<Value>>,
+    running: Option<(Job, Instant)>,
+    queue: VecDeque<Job>,
     storage: String,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some((job, _)) = self.running.take() {
+            job.finish(Err(denied()))
+        }
+        for job in self.queue.drain(..) {
+            job.finish(Err(denied()))
+        }
     }
 }
 impl Worker {
@@ -56,48 +68,204 @@ impl Worker {
             .spawn()
             .map_err(|_| down())?;
         let output = child.stdout.take().unwrap();
+        let init = json!({"key":secret,"phone":phone,"offline":cfg!(test)});
+        let mut stdin = child.stdin.take().unwrap();
+        let (input, commands) = channel::<Value>();
         let (tx, answers) = channel();
+        // One request per JSON line, with no request IDs. Only this thread
+        // owns the pipes. The daemon retains the child so lock can stop it.
         std::thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(|r| r.ok()) {
-                if tx.send(line).is_err() {
+            if writeln!(stdin, "{init}").is_err() {
+                return;
+            }
+            let mut replies = BufReader::new(output).lines();
+            for cmd in commands {
+                if writeln!(stdin, "{cmd}").is_err() {
+                    break;
+                }
+                let Some(Ok(line)) = replies.next() else {
+                    break;
+                };
+                if tx.send(parse_reply(&line)).is_err() {
                     break;
                 }
             }
         });
-        let mut w = Self {
-            input: child.stdin.take().unwrap(),
+        Ok(Self {
+            input,
             child,
             answers,
             storage: storage.into(),
-        };
-        writeln!(
-            w.input,
-            "{}",
-            json!({"key":secret,"phone":phone,"offline":cfg!(test)})
-        )
-        .map_err(|_| down())?;
-        Ok(w)
+            running: None,
+            queue: VecDeque::new(),
+        })
     }
-    fn call(&mut self, op: &str, params: &Value, ro: bool) -> Result<Value> {
-        writeln!(
-            self.input,
-            "{}",
-            json!({"op":op,"params":params,"readOnly":ro})
-        )
-        .map_err(|_| down())?;
-        let line = self
-            .answers
-            .recv_timeout(Duration::from_secs(if op == "media" { 255 } else { 55 }))
+    fn start(&self, op: &str, params: &Value, ro: bool) -> Result<()> {
+        self.input
+            .send(json!({"op":op,"params":params,"readOnly":ro}))
+            .map_err(|_| down())
+    }
+    fn probe(&mut self) -> Result<Value> {
+        if self.running.is_some() || !self.queue.is_empty() {
+            return Err(config("session busy"));
+        }
+        self.start("status", &Value::Null, true)?;
+        self.answers
+            .recv_timeout(Duration::from_secs(2))
             .map_err(|_| {
                 let _ = self.child.kill();
                 down()
-            })?;
-        let mut v: Value = serde_json::from_str(&line).map_err(|_| down())?;
-        if let Some(e) = v["error"].as_str() {
-            return Err(Error("API_ERROR", e.into()));
-        }
-        Ok(v["result"].take())
+            })?
     }
+
+    fn poll(&mut self, id: &str, data: &Value, token: &str) {
+        while self
+            .queue
+            .front()
+            .is_some_and(|job| Instant::now() >= job.command.deadline)
+        {
+            self.queue.pop_front().unwrap().finish(Err(down()));
+        }
+        if let Some((job, deadline)) = self.running.take() {
+            let result = match self.answers.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) if Instant::now() < deadline => {
+                    self.running = Some((job, deadline));
+                    return;
+                }
+                Err(_) => {
+                    let _ = self.child.kill();
+                    job.finish(Err(down()));
+                    return;
+                }
+            };
+            let result = if job.authorized(id, data, token) {
+                result
+            } else {
+                Err(denied())
+            };
+            job.finish(result);
+        }
+        while let Some(job) = self.queue.pop_front() {
+            if !job.authorized(id, data, token) {
+                job.finish(Err(denied()));
+                continue;
+            }
+            let cmd = &job.command;
+            if Instant::now() >= cmd.deadline || self.start(&cmd.op, &cmd.params, cmd.ro).is_err() {
+                job.finish(Err(down()));
+                continue;
+            }
+            let deadline = cmd.deadline;
+            self.running = Some((job, deadline));
+            break;
+        }
+    }
+}
+
+fn parse_reply(line: &str) -> Result<Value> {
+    let mut v: Value = serde_json::from_str(line).map_err(|_| down())?;
+    if let Some(e) = v["error"].as_str() {
+        return Err(Error("API_ERROR", e.into()));
+    }
+    v.get_mut("result").map(Value::take).ok_or_else(down)
+}
+
+struct Operation {
+    op: String,
+    params: Value,
+    ro: bool,
+    deadline: Instant,
+}
+struct Job {
+    req: Request,
+    command: Operation,
+    // Limit outstanding requests including network writes to slow clients.
+    permit: Arc<()>,
+}
+impl Job {
+    fn authorized(&self, id: &str, data: &Value, token: &str) -> bool {
+        let Some(entry) = items(&data["config"]["profiles"], SERVICE)
+            .iter()
+            .find(|p| vault::name(p) == Some(id))
+        else {
+            return false;
+        };
+        let writable = entry["readOnly"] != true;
+        if local_token(&self.req, token) {
+            return self.command.ro || writable;
+        }
+        authenticate(&self.req, data).is_some_and(|k| {
+            allowed(k, SERVICE, id) && (self.command.ro || writable && k["readOnly"] != true)
+        })
+    }
+    fn finish(self, result: Result<Value>) {
+        std::thread::spawn(move || {
+            let _permit = self.permit;
+            let response = match result {
+                Ok(v) if self.command.op == "media" => {
+                    let _ = send_media(self.req, v);
+                    return;
+                }
+                Ok(v) if self.command.op == "status" => (200, status(&v, self.command.ro)),
+                Ok(v) => (200, v),
+                Err(Error(code, msg)) => (
+                    if code == "PERMISSION_DENIED" {
+                        403
+                    } else {
+                        502
+                    },
+                    json!({"error":msg,"code":code}),
+                ),
+            };
+            let _ = self.req.respond(json_response(response.0, response.1));
+        });
+    }
+}
+fn status(v: &Value, ro: bool) -> Value {
+    let state = match text(v, "state") {
+        "connected" => "open",
+        "reconnecting" => "connecting",
+        "pairing" | "logged_out" => "needs_pairing",
+        other => other,
+    };
+    json!({"state":state,"account":v["account"],"readOnly":ro})
+}
+fn json_response(code: u16, v: Value) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_string(v.to_string())
+        .with_status_code(code)
+        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+}
+fn send_media(req: Request, body: Value) -> std::io::Result<()> {
+    let Some(bytes) = body["bytes"].as_str().and_then(|encoded| {
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .ok()
+    }) else {
+        return req.respond(json_response(
+            502,
+            json!({"error":"Invalid media","code":"API_ERROR"}),
+        ));
+    };
+    let name = crate::whatsapp::filename(&body);
+    let mime = body["media"]["mimetype"]
+        .as_str()
+        .unwrap_or("application/octet-stream");
+    let mut r = Response::from_data(bytes)
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    if !mime.contains(['\r', '\n'])
+        && let Ok(h) = Header::from_bytes("Content-Type", mime)
+    {
+        r.add_header(h)
+    }
+    if let Ok(h) = Header::from_bytes(
+        "Content-Disposition",
+        format!("attachment; filename*=UTF-8''{}", crate::google::enc(&name)),
+    ) {
+        r.add_header(h)
+    }
+    req.respond(r)
 }
 struct Pending {
     owner: String,
@@ -106,7 +274,18 @@ struct Pending {
     creds: Value,
     read_only: Option<bool>,
 }
+fn local_token(req: &Request, token: &str) -> bool {
+    req.headers().iter().any(|h| {
+        h.field.equiv("Authorization")
+            && h.value
+                .as_str()
+                .strip_prefix("Bearer ")
+                .is_some_and(|s| bool::from(s.as_bytes().ct_eq(token.as_bytes())))
+    })
+}
 pub struct Sessions {
+    permits: Arc<()>,
+    next: Option<(String, Operation)>,
     pub token: String,
     active: HashMap<String, Worker>,
     pending: HashMap<String, Pending>,
@@ -115,25 +294,50 @@ impl Sessions {
     pub fn new() -> Self {
         Self {
             token: random_key(),
+            permits: Arc::new(()),
+            next: None,
             active: HashMap::new(),
             pending: HashMap::new(),
         }
     }
     pub fn local(&self, req: &Request) -> bool {
-        req.headers().iter().any(|h| {
-            h.field.equiv("Authorization")
-                && h.value
-                    .as_str()
-                    .strip_prefix("Bearer ")
-                    .is_some_and(|s| bool::from(s.as_bytes().ct_eq(self.token.as_bytes())))
-        })
+        local_token(req, &self.token)
+    }
+    pub fn interval(&self) -> Duration {
+        if self
+            .active
+            .values()
+            .any(|w| w.running.is_some() || !w.queue.is_empty())
+        {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_secs(2)
+        }
+    }
+    pub fn poll(&mut self, data: Option<&Value>) {
+        if let Some(data) = data {
+            for (id, w) in &mut self.active {
+                w.poll(id, data, &self.token)
+            }
+        }
+    }
+    pub fn deferred(&self) -> bool {
+        self.next.is_some()
+    }
+    pub fn submit(&mut self, req: Request) {
+        let (id, command) = self.next.take().unwrap();
+        self.active.get_mut(&id).unwrap().queue.push_back(Job {
+            req,
+            command,
+            permit: self.permits.clone(),
+        });
     }
     pub fn health(&mut self, id: &str) -> Result<String> {
         let worker = self
             .active
             .get_mut(id)
             .ok_or_else(|| config("session needs_pairing"))?;
-        let v = worker.call("status", &Value::Null, true)?;
+        let v = worker.probe()?;
         if matches!(text(&v, "state"), "open" | "connected") {
             Ok(text(&v, "account").into())
         } else {
@@ -228,6 +432,7 @@ impl Sessions {
                 }
                 let creds = json!({"sessionId":random_key(),"sessionKey":random_key()});
                 let worker = Worker::spawn(home, &creds, phone.as_deref())?;
+                worker.start("status", &Value::Null, true)?;
                 self.pending.insert(
                     id,
                     Pending {
@@ -254,8 +459,13 @@ impl Sessions {
             let Some(p) = self.pending.get_mut(&id) else {
                 return Ok((200, json!({"state":"expired"})));
             };
-            let v = p.worker.call("status", &Value::Null, true)?;
+            let v = match p.worker.answers.try_recv() {
+                Ok(reply) => reply?,
+                Err(TryRecvError::Empty) => return Ok((200, json!({"state":"waiting"}))),
+                Err(TryRecvError::Disconnected) => return Err(down()),
+            };
             if v["state"] != "connected" {
+                p.worker.start("status", &Value::Null, true)?;
                 if v["state"] == "logged_out" {
                     return Ok((200, json!({"state":"error","message":"Phone disconnected"})));
                 }
@@ -316,21 +526,10 @@ impl Sessions {
             entry.ok_or_else(|| Error("PROFILE_NOT_FOUND", "No such session profile".into()))?;
         let ro = entry["readOnly"] == true || key["readOnly"] == true;
         if op == "status" && method == "GET" {
-            let mut v = if let Some(w) = self.active.get_mut(&id) {
-                w.call(op, &b, ro)?
-            } else {
-                json!({"state":"needs_pairing"})
-            };
-            let state = match text(&v, "state") {
-                "connected" => "open",
-                "reconnecting" => "connecting",
-                "pairing" | "logged_out" => "needs_pairing",
-                other => other,
-            };
-            v = json!({"state":state,"account":v["account"],"readOnly":ro});
-            return Ok((200, v));
-        }
-        if method != "POST"
+            if !self.active.contains_key(&id) {
+                return Ok((200, status(&json!({"state":"needs_pairing"}), ro)));
+            }
+        } else if method != "POST"
             || !matches!(op, "contacts" | "conversations" | "send" | "media" | "read")
         {
             return Err(invalid("Unknown session operation"));
@@ -342,6 +541,19 @@ impl Sessions {
             b["receipts"] = json!(false)
         }
         let worker = self.active.get_mut(&id).ok_or_else(down)?;
-        Ok((200, worker.call(op, &b, ro)?))
+        if worker.queue.len() >= 16 || Arc::strong_count(&self.permits) > 32 {
+            return Ok((429, json!({"error":"Session busy","code":"RATE_LIMITED"})));
+        }
+        self.next = Some((
+            id,
+            Operation {
+                op: op.into(),
+                params: b,
+                ro,
+                deadline: Instant::now()
+                    + Duration::from_secs(if op == "media" { 255 } else { 55 }),
+            },
+        ));
+        Ok((202, Value::Null))
     }
 }

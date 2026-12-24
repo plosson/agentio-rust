@@ -33,10 +33,16 @@ for await(const line of createInterface({input:process.stdin})) {
  switch(op){
  case 'status':result=fresh?{state:'pairing',code:'ABCD1234'}:{state:'connected',account:'+12345678'};fresh=false;break;
  case 'read':assert.equal(params.receipts,!readOnly);result={chat:{id:'demo'},messages:[{id:'one',text:'hello',at:10,fromMe:false,sender:'sample',media:{type:'image',mimetype:'image/png'}}],receiptsSent:readOnly?0:1};break;
- case 'send':assert.equal(readOnly,false);assert.equal(params.text,'fixture');result={id:'two',to:params.to,timestamp:22};break;
+ case 'send':if(params.text==='queued')await Bun.write('/tmp/unauthorized','sent');assert.equal(readOnly,false);assert.equal(params.text,'fixture');result={id:'two',to:params.to,timestamp:22};break;
  case 'contacts':result=[{jid:'demo',source:'push',name:'Demo'}];break;
  case 'conversations':result=[{id:'demo',name:'Demo',unread:2}];break;
- case 'media':result={id:'one',at:10,media:{type:'image',mimetype:'image/png'},bytes:'Zml4dHVyZQ=='};break;
+ case 'media':
+   if(params.id==='bad'){result={bytes:'!!!'};break}
+   if(params.id==='hold'||params.id==='lock'){
+     await Bun.write('/tmp/'+params.id,'started');
+     while(!await Bun.file('/tmp/'+params.id+'.release').exists())await Bun.sleep(20);
+   }
+   result={id:'one',at:10,media:{type:'image',mimetype:'image/png'},bytes:'Zml4dHVyZQ=='};break;
  default:process.exit(1)
  }
  console.log(JSON.stringify({result}));
@@ -82,3 +88,6 @@ echo 'Session pairing, media and scoped hub checks passed'
 r status --json > "$HOME/local.json"
 remote status --json > "$HOME/remote.json"
 bun -e 'for(const k of ["local","remote"]){const v=await Bun.file(process.env.HOME+"/"+k+".json").json();const row=v.services.whatsapp[0];if(row.info!=="+12345678"||row.status!=="ok"||(k==="remote"&&(!row.readOnly||!v.hub)))throw Error("Invalid status")}'
+r whatsapp profile add --profile second --phone +12345678 --json > "$HOME/second"
+export WRITER="$(r key create writer --profiles whatsapp/demo --url "$url")"
+timeout 35 bun tests/session-queue.ts

@@ -391,7 +391,7 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
     state.sessions.reconcile(home, state.data.as_ref());
     loop {
         let request = server
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(state.sessions.interval())
             .map_err(|e| config(e.to_string()))?;
         let current = stamp();
         if current != modified || current.is_none() {
@@ -406,6 +406,7 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
             modified = current;
         }
         state.sessions.reconcile(home, state.data.as_ref());
+        state.sessions.poll(state.data.as_ref());
         let Some(mut req) = request else { continue };
 
         if req.method().as_str() == "GET"
@@ -418,36 +419,12 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
             continue;
         }
         let (code, body) = state.respond(home, &mut req);
+        if state.sessions.deferred() {
+            state.sessions.submit(req);
+            continue;
+        }
         if state.data.is_none() {
             state.sessions.reconcile(home, None)
-        }
-        if code == 200
-            && req.url().starts_with("/v1/sessions/whatsapp/")
-            && req.url().ends_with("/media")
-            && let Some(encoded) = body["bytes"].as_str()
-        {
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .map_err(|_| config("Invalid media"))?;
-            let name = crate::whatsapp::filename(&body);
-            let mime = body["media"]["mimetype"]
-                .as_str()
-                .unwrap_or("application/octet-stream");
-            let mut r = Response::from_data(bytes)
-                .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
-            if !mime.contains(['\r', '\n'])
-                && let Ok(h) = Header::from_bytes("Content-Type", mime)
-            {
-                r.add_header(h)
-            }
-            if let Ok(h) = Header::from_bytes(
-                "Content-Disposition",
-                format!("attachment; filename*=UTF-8''{}", crate::google::enc(&name)),
-            ) {
-                r.add_header(h)
-            }
-            let _ = req.respond(r);
-            continue;
         }
         if req.method().as_str() == "POST"
             && req
