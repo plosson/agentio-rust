@@ -9,124 +9,11 @@ use crate::{
 use serde_json::{Value, json};
 use std::io::IsTerminal;
 
-fn setting(k: &str) -> Result<String> {
-    std::env::var(k)
-        .ok()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| config(format!("Set {k} for Atlassian OAuth")))
-}
-fn exchange(mut c: Value, mut grant: Value) -> Result<Value> {
-    grant["client_id"] = setting("AGENTIO_ATLASSIAN_CLIENT_ID")?.into();
-    grant["client_secret"] = setting("AGENTIO_ATLASSIAN_CLIENT_SECRET")?.into();
-    let v = services::request(
-        "POST",
-        "https://auth.atlassian.com/oauth/token",
-        None,
-        grant,
-    )?;
-    if text(&v, "access_token").is_empty() {
-        return Err(Error("AUTH_FAILED", "Missing Atlassian token".into()));
-    }
-    c["accessToken"] = v["access_token"].clone();
-    if !text(&v, "refresh_token").is_empty() {
-        c["refreshToken"] = v["refresh_token"].clone()
-    }
-    c["expiryDate"] = (chrono::Utc::now().timestamp_millis()
-        + v["expires_in"].as_i64().unwrap_or(3600) * 1000)
-        .into();
-    Ok(c)
-}
-pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
-    if !policy.due(c["expiryDate"].as_i64(), false) || text(c, "refreshToken").is_empty() {
-        return Ok(None);
-    }
-    exchange(
-        c.clone(),
-        json!({"grant_type":"refresh_token","refresh_token":c["refreshToken"]}),
-    )
-    .map(Some)
-}
-pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
-    eprintln!("\nRe-authenticating {} / {id}...", a.arg(0)?);
-    let next = profiles::renew_via_setup(a, id, &[])?;
-    eprintln!("  Done ({})", text(&next, "siteUrl"));
-    Ok(profiles::merge_renewal(c, next))
-}
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    let svc = if a.path[0] == "profile" {
-        a.arg(0)?
-    } else {
-        &a.path[0]
-    };
-    let scopes = if svc == "jira" {
-        "read:jira-work write:jira-work read:me offline_access"
-    } else {
-        "read:page:confluence write:page:confluence read:space:confluence read:comment:confluence write:comment:confluence search:confluence read:me offline_access"
-    };
-    let id = setting("AGENTIO_ATLASSIAN_CLIENT_ID")?;
-    setting("AGENTIO_ATLASSIAN_CLIENT_SECRET")?;
-    let (code, redirect) = crate::oauth::authorize(
-        svc,
-        a.has("no-browser"),
-        9999,
-        "https://auth.atlassian.com/authorize",
-        vec![
-            ("audience", "api.atlassian.com".into()),
-            ("client_id", id),
-            ("scope", scopes.into()),
-            ("response_type", "code".into()),
-            ("prompt", "consent".into()),
-        ],
-    )?;
-    let mut c = exchange(
-        json!({}),
-        json!({"grant_type":"authorization_code","code":code,"redirect_uri":redirect}),
-    )?;
-    let sites = services::request(
-        "GET",
-        "https://api.atlassian.com/oauth/token/accessible-resources",
-        c["accessToken"].as_str(),
-        Value::Null,
-    )?;
-    let sites = sites
-        .as_array()
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| config(format!("No accessible {svc} sites found")))?;
-    let site = if sites.len() == 1 {
-        &sites[0]
-    } else {
-        for (i, s) in sites.iter().enumerate() {
-            eprintln!("{}. {} ({})", i + 1, text(s, "name"), text(s, "url"))
-        }
-        eprintln!("Choose a site by number");
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
-        line.trim()
-            .parse::<usize>()
-            .ok()
-            .and_then(|i| i.checked_sub(1))
-            .and_then(|i| sites.get(i))
-            .ok_or_else(|| invalid("Invalid site selection"))?
-    };
-    c["cloudId"] = site["id"].clone();
-    c["siteUrl"] = site["url"].clone();
-    let url = url::Url::parse(text(site, "url")).map_err(|_| config("Invalid site URL"))?;
+mod auth;
+pub use auth::{refresh, renew, setup};
+#[cfg(test)]
+mod comparison;
 
-    profiles::add(
-        store,
-        a,
-        svc,
-        url.host_str()
-            .ok_or_else(|| config("Invalid site hostname"))?,
-        c,
-        Some(if svc == "jira" {
-            "Test with: agentio jira projects"
-        } else {
-            "Test with: agentio confluence spaces"
-        }),
-    )?;
-    Ok(())
-}
 pub fn run(ctx: &Context) -> Result<()> {
     let cloud = text(ctx.credentials, "cloudId");
     if matches!(cloud, "" | "." | "..") {
@@ -303,34 +190,45 @@ mod tests {
 }
 
 pub fn validate(id: &str, c: &Value) -> Result<String> {
-    let root = format!(
-        "https://api.atlassian.com/ex/{id}/{}",
-        enc(text(c, "cloudId"))
-    );
+    validate_at("https://api.atlassian.com", id, c)
+}
+
+fn validate_at(base: &str, id: &str, c: &Value) -> Result<String> {
+    let root = format!("{base}/ex/{id}/{}", enc(text(c, "cloudId")));
     let get = |path: &str| {
-        services::request(
+        services::request_raw(
             "GET",
             &format!("{root}{path}"),
             c["accessToken"].as_str(),
             Value::Null,
         )
     };
-    if id == "jira" {
-        match get("/rest/api/3/myself") {
-            Ok(v) => {
-                if let Some(s) = ["displayName", "emailAddress"]
-                    .iter()
-                    .find_map(|k| v[*k].as_str().filter(|s| !s.is_empty()))
-                {
-                    return Ok(s.into());
-                }
-            }
-            Err(_) => {
-                get("/rest/api/3/project/search?maxResults=1")?;
-            }
+    let response = if id == "jira" {
+        let mut me = get("/rest/api/3/myself")?;
+        if me.status().is_success() {
+            let v: Value = me
+                .body_mut()
+                .with_config()
+                .limit(4 * 1024 * 1024)
+                .read_json()
+                .map_err(|_| Error("API_ERROR", "Invalid Jira user response".into()))?;
+            return Ok(["displayName", "emailAddress"]
+                .iter()
+                .map(|k| text(&v, k))
+                .find(|v| !v.is_empty())
+                .unwrap_or_else(|| text(c, "siteUrl"))
+                .to_owned());
         }
+        // Older tokens lack read:me. Only an HTTP failure triggers this fallback.
+        get("/rest/api/3/project/search?maxResults=1")?
     } else {
-        get("/wiki/api/v2/spaces?limit=1")?;
+        get("/wiki/api/v2/spaces?limit=1")?
+    };
+    if !response.status().is_success() {
+        return Err(Error(
+            "API_ERROR",
+            format!("API returned {}", response.status().as_u16()),
+        ));
     }
     Ok(text(c, "siteUrl").into())
 }

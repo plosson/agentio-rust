@@ -1,0 +1,74 @@
+use super::*;
+use crate::lifecycle::Refresh;
+struct Target(Value);
+impl profiles::Target for Target {
+    fn data_mut(&mut self) -> &mut Value {
+        &mut self.0
+    }
+    fn persist(&mut self, _: &str, _: &str, _: bool) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn invoke() -> Result<Value> {
+    let base = std::env::var("ATL_BASE").unwrap();
+    assert!(base.starts_with("http://127.0.0.1:"));
+    let svc = std::env::var("ATL_SERVICE").unwrap();
+    let op = std::env::var("ATL_OP").unwrap();
+    let c: Value = serde_json::from_str(&std::env::var("ATL_INPUT").unwrap()).unwrap();
+    let token = format!("{base}/oauth/token");
+    match op.as_str() {
+        "setup" => {
+            let mut store = Target(json!({}));
+            let args = Args::parse(
+                &crate::catalog::load(),
+                &["profile", "add", &svc, "--no-browser"],
+            )?;
+            auth::setup_at(
+                &mut store,
+                &args,
+                &token,
+                &format!("{base}/oauth/token/accessible-resources"),
+            )?;
+            let profile = text(&store.0["config"]["profiles"][&svc][0], "name").to_owned();
+            Ok(store.0["credentials"][&svc][profile].take())
+        }
+        "validate" => Ok(match validate_at(&base, &svc, &c) {
+            Ok(info) => json!({"valid":true,"info":info}),
+            Err(err) => json!({"valid":false,"error":err.1}),
+        }),
+        _ => {
+            let policy = match op.as_str() {
+                "local" => Refresh::Local,
+                "hub" => Refresh::Hub,
+                _ => Refresh::Forced,
+            };
+            Ok(auth::refresh_at(&token, &c, policy)?.unwrap_or(Value::Null))
+        }
+    }
+}
+#[test]
+#[ignore = "Docker subprocess with loopback Atlassian API"]
+fn fixture() {
+    let result = match invoke() {
+        Ok(mut data) => {
+            if let Some(expiry) = data["expiryDate"].as_i64() {
+                data["expiryDate"] =
+                    ((expiry - chrono::Utc::now().timestamp_millis() + 500) / 1000).into();
+            }
+            data
+        }
+        Err(Error(code, detail)) => json!({"error":code,"detail":detail}),
+    };
+    println!("RESULT {result}");
+}
+#[test]
+#[ignore = "Docker with pinned Bun reference"]
+fn compare_bun_atlassian_auth() {
+    let status = std::process::Command::new("bun")
+        .arg("tests/atlassian-auth.ts")
+        .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success())
+}

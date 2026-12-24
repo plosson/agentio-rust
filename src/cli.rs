@@ -284,3 +284,6 @@ fn unknown_option(word: &str, options: &[Value]) -> Error {
     }
     syntax(message)
 }
+
+mod choice;
+pub use choice::select;

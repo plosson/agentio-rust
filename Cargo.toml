@@ -12,7 +12,7 @@ serde_cbor_2 = "0.13"
 hkdf = "0.12"
 crypto_box = { version = "0.9", features = ["seal"] }
 rpassword = "7"
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", features = ["event", "termios"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql", "sqlite", "chrono", "json", "uuid","bigdecimal"] }
 url = "2"

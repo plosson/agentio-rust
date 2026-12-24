@@ -420,6 +420,8 @@ fn main() {
                 out["suggestion"] = s.into();
             }
             println!("{out}");
+        } else if code == "UNKNOWN_ERROR" {
+            eprintln!("Error: {message}");
         } else {
             eprintln!("Error [{code}]: {message}");
         }

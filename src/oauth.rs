@@ -47,7 +47,13 @@ pub fn authorize(
     mut params: Vec<(&str, String)>,
 ) -> Result<(String, String)> {
     let listener =
-        tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| config(e.to_string()))?;
+        tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| {
+            if e.downcast_ref::<std::io::Error>().is_some_and(|io|io.kind()==std::io::ErrorKind::AddrInUse) {
+                let host=if svc=="Spotify"{"127.0.0.1"}else{"localhost"};
+                return config(format!("{svc} sign-in needs port {port} on {host}, and another program is using it\nSuggestion: Stop the program using {host}:{port}, then try again"))
+            }
+            config(e.to_string())
+        })?;
     let addr = listener
         .server_addr()
         .to_ip()
@@ -65,12 +71,21 @@ pub fn authorize(
     params.push(("redirect_uri", redirect.clone()));
     params.push(("state", state.clone()));
     let auth = query(base, &params);
-    eprintln!("Open this URL to authorize {svc}:\n{auth}");
-    let code = wait(&listener, &redirect, &auth, manual, |raw| {
-        if !raw.starts_with("http://") && !raw.starts_with("https://") {
-            return Ok(raw.to_owned());
+    if manual {
+        eprintln!("\nOpen this URL in a browser on any machine to authorize {svc}:\n\n  {auth}\n");
+    } else {
+        eprintln!("\nOpening browser for {svc} authorization...");
+        eprintln!("If the browser doesn't open, visit:\n{auth}\n");
+        if !launch_browser(&auth) {
+            eprintln!("No browser could be opened on this machine.\n");
         }
-        callback(raw, &redirect, &state)
+    }
+    eprintln!(
+        "Waiting for the browser to come back.\nOn a remote machine the redirect lands on this host and your browser cannot\nreach it - approve access anyway, then paste the address bar contents here.\n"
+    );
+    eprint!("? Redirect URL (or code): ");
+    let code = receive(&listener, &redirect, |raw, pasted| {
+        parse_redirect(svc, raw, &redirect, &state, pasted)
     })?;
     Ok((code, redirect))
 }
@@ -84,14 +99,22 @@ pub(crate) fn wait<T>(
     manual: bool,
     parse: impl FnOnce(&str) -> Result<T>,
 ) -> Result<T> {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use std::io::BufRead;
     if !manual {
         launch_browser(auth);
     }
     eprintln!(
         "Waiting for the browser to come back.\nOn a remote machine, paste the redirect URL here."
     );
+    receive(listener, redirect, |raw, _| parse(raw))
+}
+
+fn receive<T>(
+    listener: &tiny_http::Server,
+    redirect: &str,
+    parse: impl FnOnce(&str, bool) -> Result<T>,
+) -> Result<T> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use std::io::BufRead;
     let input = std::io::stdin();
     let mut reading = true;
     let mut pasted = Vec::new();
@@ -134,7 +157,7 @@ pub(crate) fn wait<T>(
                     if raw.is_empty() {
                         return Err(invalid("An authorization code is required"));
                     }
-                    return parse(raw);
+                    return parse(raw, true);
                 }
             }
         }
@@ -151,11 +174,15 @@ pub(crate) fn wait<T>(
         }
         let _ = req.respond(tiny_http::Response::from_string("Not found").with_status_code(404));
     };
-    let code = parse(&format!("{origin}{}", req.url()));
+    let code = parse(&format!("{origin}{}", req.url()), false);
     let (status, html) = match &code {
         Ok(_) => (
             200,
             "<html><body><h1>Authorization Successful!</h1><p>You can close this window and return to the terminal.</p></body></html>",
+        ),
+        Err(Error(_, msg)) if msg.contains(" OAuth error: ") => (
+            200,
+            "<html><body><h1>Authorization Failed</h1><p>You can close this window.</p></body></html>",
         ),
         Err(Error(_, msg)) if msg.starts_with("OAuth state") => (
             400,
@@ -176,6 +203,50 @@ pub(crate) fn wait<T>(
             .with_header(tiny_http::Header::from_bytes("Content-Type", "text/html").unwrap()),
     )?;
     code
+}
+pub(crate) fn parse_redirect(
+    svc: &str,
+    raw: &str,
+    redirect: &str,
+    state: &str,
+    pasted: bool,
+) -> Result<String> {
+    if !raw.starts_with("http://") && !raw.starts_with("https://") {
+        return Ok(raw.to_owned());
+    }
+    let url=url::Url::parse(raw).map_err(|_|invalid("Could not parse the pasted redirect URL\nSuggestion: Copy the whole address bar, starting with http://"))?;
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(err) = param("error") {
+        let detail = param("error_description")
+            .map(|v| format!(" - {v}"))
+            .unwrap_or_default();
+        let reason = if pasted {
+            "denied the authorization"
+        } else {
+            "OAuth error"
+        };
+        return Err(Error(
+            "AUTH_FAILED",
+            format!("{svc} {reason}: {err}{detail}"),
+        ));
+    }
+    if param("state").as_deref() != Some(state) {
+        return Err(Error(
+            "AUTH_FAILED",
+            "OAuth state mismatch - possible CSRF attack".into(),
+        ));
+    }
+    if pasted && param("code").is_none() {
+        return Err(invalid(
+            "No \"code\" parameter found in the pasted redirect URL\nSuggestion: Copy the full URL from the browser address bar after approving access",
+        ));
+    }
+    callback(raw, redirect, state)
 }
 pub(crate) fn callback(raw: &str, redirect: &str, state: &str) -> Result<String> {
     let bad = || Error("AUTH_FAILED", "Invalid OAuth callback".into());

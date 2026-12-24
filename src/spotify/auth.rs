@@ -142,32 +142,10 @@ fn manual_authorization(mut params: Vec<(&str, String)>) -> Result<(String, Stri
             "Address the browser was sent to (or just the code) is required",
         ));
     }
-    if raw.starts_with("http://") || raw.starts_with("https://") {
-        let parsed=url::Url::parse(&raw).map_err(|_|invalid("Could not parse the pasted redirect URL\nSuggestion: Copy the whole address bar, starting with http://"))?;
-        let param = |name: &str| {
-            parsed
-                .query_pairs()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.into_owned())
-        };
-        if let Some(err) = param("error") {
-            let detail = param("error_description")
-                .map(|v| format!(" - {v}"))
-                .unwrap_or_default();
-            return Err(Error(
-                "AUTH_FAILED",
-                format!("Spotify denied the authorization: {err}{detail}"),
-            ));
-        }
-        if param("state").as_deref() != Some(&state) {
-            return Err(Error(
-                "AUTH_FAILED",
-                "OAuth state mismatch - possible CSRF attack".into(),
-            ));
-        }
-        return Ok((crate::oauth::callback(&raw, &redirect, &state)?, redirect));
-    }
-    Ok((raw, redirect))
+    Ok((
+        crate::oauth::parse_redirect("Spotify", &raw, &redirect, &state, true)?,
+        redirect,
+    ))
 }
 fn signin(client: &str, ro: bool, manual: bool, validate_setup: bool) -> Result<Value> {
     let scope = if ro {

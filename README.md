@@ -129,7 +129,7 @@ Spotify library search matches names without regard to accents or case. It check
 
 ### Service setup
 
-- Atlassian requires `AGENTIO_ATLASSIAN_CLIENT_ID` and `AGENTIO_ATLASSIAN_CLIENT_SECRET`.
+- Jira and Confluence use `AGENTIO_ATLASSIAN_CLIENT_ID` and `AGENTIO_ATLASSIAN_CLIENT_SECRET`. Register `http://localhost:9999/callback` for the Atlassian app. Run `agentio profile add jira --no-browser` or `agentio profile add confluence --no-browser` to paste the redirect address. Port 9999 must be available even when pasting. If several sites are available, use an interactive terminal to select one with the arrow keys and Enter.
 - Google requires `AGENTIO_GOOGLE_CLIENT_ID` and `AGENTIO_GOOGLE_CLIENT_SECRET`.
 - GitHub uses `AGENTIO_GITHUB_CLIENT_ID` and `AGENTIO_GITHUB_CLIENT_SECRET`. GitHub Actions installation requires a local vault and exports its complete config and credentials.
 - Claude prompts require a separate Claude CLI. ChatGPT requires a separate Codex CLI for prompts. The Rust client supports API keys and ChatGPT account sign-in, using PKCE and a localhost callback on port 1455. It refreshes account credentials in the vault and gives Codex an isolated temporary home without the refresh token. The Docker suite uses synthetic token exchanges and a simulated Codex executable.
