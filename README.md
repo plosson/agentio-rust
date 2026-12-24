@@ -48,6 +48,14 @@ In JSON mode the daemon writes operational logs to stderr and emits `listening` 
 
 Use `agentio profile reauth <service> [name]` for one profile or `agentio reauth --all` for invalid profiles. A remote operator needs permission to manage profiles. Renewal reads the old credentials without attempting a refresh and replaces only an existing profile. For dynamically registered MCP clients, remote renewal obtains a new registration because the hub retains the old client secret.
 
+### Browser administration and connecting machines
+
+The hub redirects `/` to `/ui`. Its Rust HTTP handlers embed the original MIT-licensed browser interface, styles and icons from the pinned Agentio version. The browser runs ordinary JavaScript. The checked-in `src/daemon/ui/model.js` is the upstream browser model with TypeScript types and exports removed. The standalone daemon requires no JavaScript runtime. Each response authorizes the embedded script and stylesheet with a fresh nonce.
+
+The dashboard lists profiles, machines, pending sign-ins and usage. It shows public account details and service links after sign-in. Browser sessions expire after 30 idle minutes. Signing out ends the current session. Locking the vault ends all sessions. The Docker suite opens the interface in headless Chromium and exercises a profile check and edit, scoped machine approval, navigation and locking.
+
+The public `/install.md` guide and `/mcp` discovery endpoint work while the vault is locked. The endpoint exposes a single read-only `install_agentio` tool. It returns instructions for installing the Rust CLI with Cargo and connecting to this hub. It does not install software or grant access. A user still needs to approve the machine. Stored MCP definitions and profile credentials are excluded from public discovery. The Cargo command installs the client. A hub hosting WhatsApp also needs the separate session worker.
+
 ## Native scope
 
 Implemented service handlers include ChatGPT, Claude, Confluence, Discourse, Dropbox, Elastic, Falco, GitHub, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Higgsfield, Jev, Jira, Kite, Memory, MeTube, Notes, Pagerio, Picsi, Recommand, Revolut, RSS, Secrets, Slack, Spotify, SQL and WhatsApp. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
@@ -66,7 +74,7 @@ JavaScript and TypeScript plugins require Bun on PATH and explicit paths in `AGE
 
 `agentio update` checks GitHub releases for this Rust repository. Installation requires both `agentio-<platform>` and `agentio-session-<platform>` with SHA-256 digests. Both files are verified before installation. Source and container builds skip unattended updates. Distribution builds compiled with `AGENTIO_RELEASE_BUILD=1` check daily for same-major upgrades unless disabled with `AGENTIO_NO_AUTO_UPDATE=1`. No release is required to build from source.
 
-The admin page supports passphrase and WebAuthn passkey sign-in. Passkeys require a named host, HTTPS or localhost, a browser with WebAuthn JSON support and an authenticator with the PRF extension. Keep the vault passphrase available for recovery. The Docker suite uses the reference software authenticator and checks that Bun can decrypt a Rust-created passkey record. Physical devices and browser UI flows have not been tested.
+The admin page supports passphrase and WebAuthn passkey sign-in. Passkeys require a named host, HTTPS or localhost, a browser with WebAuthn JSON support and an authenticator with the PRF extension. Keep the vault passphrase available for recovery. The Docker suite uses the reference software authenticator and checks that Bun can decrypt a Rust-created passkey record. Physical passkeys and browser-based passkey registration remain unverified.
 
 Kite uses a device sign-in flow and checks the verification URL against the configured server. History reads request `record=false` for documents and canvases. Tests compare document, workspace, sharing, comment, history and readership output with the Bun formatters. A local HTTP fixture also checks CLI output and error handling against Bun.
 
@@ -107,7 +115,7 @@ Keep production credentials and vaults out of this development environment.
 ./tests/servers.sh
 ```
 
-The first script builds a Docker development image, runs Rust tests offline, compares representative commands and vault operations with Bun, exercises local mock APIs, and checks all help pages. It also builds and smoke-tests both runtime images. Tests run with Docker networking disabled and disposable home directories. The build downloads toolchains and dependencies. The second script uses the development image to exercise PostgreSQL 17 and MySQL 8.4 on a separate internal Docker network with no published ports. It removes the database containers and their anonymous volumes on exit.
+The first script builds Docker development and Chromium test images, runs Rust tests offline, compares representative commands and vault operations with Bun, exercises local mock APIs, and checks all help pages. It also builds and smoke-tests both runtime images. Tests run with Docker networking disabled and disposable home directories. The build downloads toolchains and dependencies. The second script uses the development image to exercise PostgreSQL 17 and MySQL 8.4 on a separate internal Docker network with no published ports. It removes the database containers and their anonymous volumes on exit.
 
 To refresh the metadata after an upstream change, regenerate it from the reference Docker stage and rerun the test suite.
 

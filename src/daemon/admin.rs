@@ -19,7 +19,7 @@ pub(super) struct Admin {
     pub cookie: Option<String>,
     pub dirty: bool,
 }
-fn header<'a>(req: &'a Request, k: &'static str) -> &'a str {
+pub(super) fn header<'a>(req: &'a Request, k: &'static str) -> &'a str {
     req.headers()
         .iter()
         .find(|h| h.field.equiv(k))
@@ -229,7 +229,8 @@ impl Admin {
         data: &mut Option<Value>,
         sessions: &mut sessions::Sessions,
     ) -> Result<(u16, Value)> {
-        self.sessions.retain(|_, t| t.elapsed().as_secs() < 3600);
+        self.sessions
+            .retain(|_, t| t.elapsed() <= Duration::from_secs(30 * 60));
         self.requests
             .retain(|_, p| p.started.elapsed().as_secs() < 600);
         if path.starts_with("/v1/") {
@@ -257,7 +258,12 @@ impl Admin {
             .find_map(|p| p.trim().strip_prefix("agentio_session="))
             .unwrap_or("")
             .to_string();
-        let auth = self.sessions.contains_key(&sid);
+        let auth = if let Some(last_seen) = self.sessions.get_mut(&sid) {
+            *last_seen = Instant::now();
+            true
+        } else {
+            false
+        };
         if path == "/ui/api/session" && method == "GET" {
             return Ok((
                 200,
@@ -402,12 +408,12 @@ impl Admin {
                     let mut st =
                         Store::open_with(home.to_owned(), &Args::default(), self.password())?;
                     self.dirty |= test;
-                    return Ok((
-                        200,
+                    let mut report =
                         crate::status::dashboard(cat, &mut st, test, None, &mut |id| {
                             sessions.health(id)
-                        })?,
-                    ));
+                        })?;
+                    dashboard::describe(&mut report, &st.data, cat);
+                    return Ok((200, report));
                 }
                 _ => (),
             }

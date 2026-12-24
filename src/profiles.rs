@@ -82,8 +82,8 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
         if a.has("read-only") {
             entry["readOnly"] = true.into();
         }
-        if let Some(d) = a.get("description") {
-            entry["description"] = d.trim().into();
+        if let Some(d) = a.get("description").filter(|d| !d.trim().is_empty()) {
+            entry["description"] = description(d)?.into();
         }
         entries.push(entry);
         data["credentials"][svc][&id] = json!({"values":{}});
@@ -125,7 +125,7 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
                 ));
             }
             if let Some(d) = a.get("description") {
-                let d = d.trim();
+                let d = description(d)?;
                 if d.is_empty() {
                     p.as_object_mut().unwrap().remove("description");
                 } else {
@@ -239,7 +239,7 @@ pub fn add(
         e["readOnly"] = true.into();
     }
     if let Some(desc) = a.get("description").filter(|s| !s.trim().is_empty()) {
-        e["description"] = desc.trim().into();
+        e["description"] = description(desc)?.into();
     }
     entries.push(e);
     store.data_mut()["credentials"][svc][&id] = credentials;
@@ -248,6 +248,22 @@ pub fn add(
         eprintln!("Profile \"{id}\" configured!");
     }
     Ok(id)
+}
+
+pub fn description(raw: &str) -> Result<&str> {
+    let d = raw.trim();
+    if d.bytes().any(|b| b.is_ascii_control()) {
+        return Err(invalid(
+            "A profile description must be a single line\nSuggestion: Remove line breaks and tabs",
+        ));
+    }
+    let n = d.encode_utf16().count();
+    if n > 300 {
+        return Err(invalid(format!(
+            "A profile description is limited to 300 characters (got {n})\nSuggestion: Shorten it"
+        )));
+    }
+    Ok(d)
 }
 
 pub fn validate(id: &str) -> Result<()> {

@@ -4,6 +4,7 @@ mod definitions;
 mod keepalive;
 mod passkeys;
 mod sessions;
+mod web;
 use crate::{cli::*, vault};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde_json::{Value, json};
@@ -531,12 +532,7 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
             }
             continue;
         }
-        if req.method().as_str() == "GET"
-            && matches!(req.url().split('?').next(), Some("/ui" | "/ui/"))
-        {
-            let page=Response::from_string(include_str!("daemon/index.html"))
-                .with_header(Header::from_bytes("Content-Type","text/html; charset=utf-8").unwrap())
-                .with_header(Header::from_bytes("Content-Security-Policy","default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'").unwrap());
+        if let Some(page) = web::route(&mut req, &state.extensions) {
             let _ = req.respond(page);
             continue;
         }

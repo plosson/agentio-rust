@@ -1,0 +1,65 @@
+import assert from "node:assert/strict";
+import {handleMcp} from "../../src/daemon/mcp";
+
+export async function checkPublicHub(url:string) {
+  const root=await fetch(url,{redirect:"manual"});
+  assert.equal(root.status,302);
+  assert.equal(root.headers.get("location"),"/ui");
+  const nonce=async()=>{
+    const page=await fetch(url+"/ui/");
+    assert.equal(page.headers.get("cache-control"),"no-store");
+    assert.equal(page.headers.get("x-frame-options"),"DENY");
+    const policy=page.headers.get("content-security-policy")!;
+    assert(!policy.includes("unsafe-inline"));
+    const value=policy.match(/script-src 'nonce-([^']+)'/)![1];
+    const html=await page.text();
+    assert(html.includes('<script nonce="'+value+'">'));
+    assert(html.includes('<style nonce="'+value+'">'));
+    assert(!html.includes("__PLUGIN_METADATA__"));
+    assert(!html.includes("docker fixture password"));
+    return value;
+  };
+  assert.notEqual(await nonce(),await nonce());
+  for(const [path,type] of [["/ui/icon.svg?v=3","image/svg+xml"],["/ui/icon.png","image/png"],["/favicon.ico","image/png"]]){
+    const response=await fetch(url+path);
+    assert.equal(response.headers.get("content-type"),type);
+    assert((await response.arrayBuffer()).byteLength>1000);
+  }
+  const guide=await (await fetch(url+"/install.md")).text();
+  assert(guide.includes("agentio login "+url));
+  assert(guide.includes("plosson/agentio-rust.git"));
+  assert(!guide.includes("docker fixture password"));
+  const forwarded=await (await fetch(url+"/install.md",{headers:{"X-Forwarded-Proto":"https"}})).text();
+  assert(forwarded.includes("agentio login https://"));
+  const endpoint=url+"/mcp";
+  const rpc=(method:string,params:any={},id:any=1)=>JSON.stringify({jsonrpc:"2.0",id,method,params});
+  for(const body of ["{","[]","null","{}",'{"jsonrpc":"2.0","result":{}}',
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}',rpc("ping"),rpc("ping",[]),rpc("ping",{},null),
+    rpc("tools/list",{},"call"),rpc("unknown"),rpc("tools/call",{name:"no"}),rpc("tools/call",{name:{}}),
+    rpc("tools/call",{name:"install_agentio"}),rpc("initialize",{protocolVersion:"2025-03-26"}),rpc("initialize"),"a".repeat(65537)]){
+    const init={method:"POST",body,headers:{"Content-Type":"application/json"}};
+    const ref=await handleMcp(new Request(endpoint,init),"3.61.1");
+    const response=await fetch(endpoint,init);
+    assert.equal(response.status,ref.status,body.slice(0,120));
+    if(ref.status===202){assert.equal(await response.text(),"");continue}
+    const expected=await ref.json(),actual=await response.json();
+    if(expected.result?.instructions){
+      assert(actual.result.instructions.includes("install_agentio"));
+      assert(actual.result.instructions.includes("gmail (Gmail)"));
+      assert(!actual.result.instructions.includes("example"));
+      assert(actual.result.instructions.length<=4096);
+      delete actual.result.instructions;
+      delete expected.result.instructions;
+    }
+    if(expected.result?.content){
+      assert.equal(actual.result.content[0].text,guide);
+      expected.result.content[0].text=guide;
+    }
+    assert.deepEqual(actual,expected);
+  }
+  const get=await fetch(endpoint);
+  assert.equal(get.status,405);
+  assert.equal(get.headers.get("allow"),"POST");
+  assert.equal((await fetch(endpoint,{method:"POST",headers:{origin:"https://other.invalid"},body:rpc("tools/list")})).status,403);
+  console.log("Public UI, per-request nonce, icons, install guide and 17 MCP cases passed");
+}

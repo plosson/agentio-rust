@@ -1,3 +1,4 @@
+import {checkPublicHub} from "./public-hub";
 import { strict as assert } from "node:assert";
 import { mkdtempSync, statSync } from "node:fs";
 import { once } from "node:events";
@@ -20,6 +21,7 @@ const timeout=setTimeout(()=>{daemon.kill();process.exit(1)},90000);
 try{
  const {url,locked}=JSON.parse((await once(lines,'line'))[0]);
  assert(locked);
+ await checkPublicHub(url);
  let cookie='';
  async function call(path:string,body?:object,status=200,headers:Record<string,string>={},method=body?'POST':'GET'){
    const r=await fetch(url+path,{method,body:body?JSON.stringify(body):undefined,headers:{cookie,'content-type':'application/json',...headers}});
@@ -37,10 +39,15 @@ try{
  assert.equal(services.whatsapp.session,true);
  const report=await call('/ui/api/status?test=false');
  assert.equal(report.services.secrets[0].status,'skipped');
+ assert.equal(report.services.secrets[0].account,'0 secrets');
  const profile='/ui/api/profiles/secrets/example';
  assert.equal((await call(profile+'/status')).info,'0 secrets');
  await call(profile,{name:'temp'},403,{'sec-fetch-site':'cross-site'},'PATCH');
  await call(profile,{description:' Test ',readOnly:true},200,{},'PATCH');
+ for(const description of ["bad\nline","two\tcolumns","😀".repeat(151)]) {
+   const rejected=await call(profile,{description,readOnly:false},400,{},'PATCH');
+   assert.equal(rejected.code,"INVALID_PARAMS");
+ }
  const saved=(await call('/ui/api/profiles')).profiles[0];
  assert.equal(saved.description,'Test');
  assert(saved.readOnly);

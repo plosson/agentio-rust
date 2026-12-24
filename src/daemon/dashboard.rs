@@ -67,8 +67,8 @@ pub(super) fn profile(
     if let Some(description) = body.get("description") {
         let d = description
             .as_str()
-            .ok_or_else(|| invalid("description must be a string"))?
-            .trim();
+            .ok_or_else(|| invalid("description must be a string"))?;
+        let d = crate::profiles::description(d)?;
         if d.is_empty() {
             p.as_object_mut().unwrap().remove("description");
         } else {
@@ -89,4 +89,180 @@ pub(super) fn profile(
     }
     store.save()?;
     Ok((200, response))
+}
+
+// Browser-visible details are an allowlist, independent of validation and of
+// the credentials returned to an authenticated machine.
+fn link(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    if raw.encode_utf16().count() > 400 {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    (matches!(parsed.scheme(), "http" | "https")
+        && parsed.username().is_empty()
+        && parsed.password().is_none())
+    .then_some(raw)
+}
+fn details(id: &str, c: &Value, brand: &str) -> Value {
+    use crate::google::text;
+    let field = |key| text(c, key);
+    let joined = |a: &str, b: &str, sep: &str| {
+        [a, b]
+            .into_iter()
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join(sep)
+    };
+    let mut own = String::new();
+    let account = if c.is_object() {
+        match id {
+            "gmail" | "gdrive" | "gdocs" | "gsheets" | "gslides" | "gscript" | "gtasks"
+            | "gcal" | "gchat" => field("email").into(),
+            "chatgpt" => joined(
+                if c["kind"] == "apiKey" {
+                    "API key"
+                } else {
+                    field("email")
+                },
+                field("model"),
+                " · ",
+            ),
+            "claude" => joined(
+                match field("kind") {
+                    "account" => c["email"].as_str().unwrap_or("Claude account"),
+                    "oauth" => "subscription",
+                    _ => "API key",
+                },
+                field("model"),
+                " · ",
+            ),
+            "jira" | "confluence" => {
+                own = field("siteUrl").into();
+                String::new()
+            }
+            "discourse" | "kite" | "notes" | "memory" => {
+                own = field("baseUrl").into();
+                match id {
+                    "discourse" => field("username").into(),
+                    "kite" => field("email").into(),
+                    _ => String::new(),
+                }
+            }
+            "metube" => {
+                own = field("url").into();
+                field("username").into()
+            }
+            "github" => {
+                let name = field("username");
+                if !name.is_empty() {
+                    own = format!("https://github.com/{}", crate::google::enc(name))
+                }
+                name.into()
+            }
+            "dropbox" => c["email"].as_str().unwrap_or(field("name")).into(),
+            "picsi" => if field("email").is_empty() {
+                field("name")
+            } else {
+                field("email")
+            }
+            .into(),
+            "spotify" => c["displayName"].as_str().unwrap_or(field("userId")).into(),
+            "sql" => field("displayName").into(),
+            "jev" => field("model").into(),
+            "recommand" => joined(field("environment"), field("teamName"), " · "),
+            "falco" => joined(field("userEmail"), field("organizationName"), " · "),
+            "slack" if c["type"] == "token" => joined(field("userName"), field("teamName"), " @ "),
+            "slack" => field("channelName").into(),
+            "elastic" => {
+                own = c["elasticsearch"]["url"]
+                    .as_str()
+                    .unwrap_or(text(&c["kibana"], "url"))
+                    .into();
+                c.as_object()
+                    .unwrap()
+                    .keys()
+                    .filter(|k| matches!(k.as_str(), "elasticsearch" | "kibana" | "cloud"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            }
+            "secrets" => {
+                let n = c["values"].as_object().map_or(0, |values| {
+                    values.values().filter(|v| v.is_string()).count()
+                });
+                format!("{n} secret{}", if n == 1 { "" } else { "s" })
+            }
+            "higgsfield" => {
+                if let Some((id, _)) = field("key").split_once(':') {
+                    format!(
+                        "key {}{}",
+                        id.chars().take(8).collect::<String>(),
+                        if id.chars().count() > 8 { "…" } else { "" }
+                    )
+                } else {
+                    String::new()
+                }
+            }
+            _ => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    let mut out = json!({});
+    let account = account.trim();
+    if !account.is_empty() && account.encode_utf16().count() <= 200 {
+        out["account"] = account.into()
+    }
+    if let Some(url) = link(&own) {
+        out["url"] = url.into()
+    } else if let Some(url) = link(brand) {
+        out["url"] = url.into();
+        out["serviceUrl"] = true.into()
+    }
+    out
+}
+
+pub(super) fn describe(report: &mut Value, data: &Value, extensions: &Value) {
+    let cat = crate::catalog::load();
+    for (id, rows) in report["services"].as_object_mut().unwrap() {
+        let brand = cat["plugins"][id]["brandUrl"]
+            .as_str()
+            .or_else(|| extensions["external"][id]["spec"]["brand"]["url"].as_str())
+            .unwrap_or_default();
+        for row in rows.as_array_mut().unwrap() {
+            let name = crate::google::text(row, "profile");
+            let display = details(id, &data["credentials"][id][name], brand);
+            row.as_object_mut()
+                .unwrap()
+                .extend(display.as_object().unwrap().clone());
+        }
+    }
+}
+
+#[test]
+#[ignore = "uses the pinned Bun source in the Docker development image"]
+fn compare_bun_profile_details() {
+    let result = std::process::Command::new("bun")
+        .arg("tests/admin-details.ts")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let fixtures: Vec<Value> = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(fixtures.len() >= 68);
+    let cat = crate::catalog::load();
+    for row in fixtures {
+        let id = row["service"].as_str().unwrap();
+        let actual = details(
+            id,
+            &row["credentials"],
+            crate::google::text(&cat["plugins"][id], "brandUrl"),
+        );
+        assert!(!actual.to_string().contains("PRIVATE"));
+        assert_eq!(actual, row["expected"], "{id}");
+    }
 }

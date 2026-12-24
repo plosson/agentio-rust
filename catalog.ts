@@ -26,6 +26,7 @@ const commands = collectCommands(program, 'agentio');
 const plugins = Object.fromEntries(program.commands.map(cmd => {
   const plugin = findServicePlugin(cmd.name());
   return [cmd.name(), { title: plugin?.displayName, description: plugin?.description,
+    brandUrl: plugin?.brand && "url" in plugin.brand ? plugin.brand.url : undefined,
     admin: plugin ? {
       displayName: plugin.displayName,
       color: plugin.brand?.color && /^#[0-9a-f]{6}$/i.test(plugin.brand.color) ? plugin.brand.color : undefined,

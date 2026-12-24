@@ -18,6 +18,8 @@ docker run --network none --rm agentio-rust-dev sh tests/plugins.sh
 docker run --network none --rm agentio-rust-dev sh tests/lifecycle.sh
 docker run --network none --rm agentio-rust-dev sh tests/sessions.sh
 docker run --network none --rm agentio-rust-dev bun tests/device.ts
+docker build --target ui-test -t agentio-ui-test .
+docker run --network none --rm agentio-ui-test
 docker run --network none --rm agentio-rust-dev bun tests/passkeys.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp-oauth.ts

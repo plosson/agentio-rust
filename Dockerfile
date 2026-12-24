@@ -38,6 +38,15 @@ COPY --from=upstream /tests/helpers/fake-baileys.ts /work/tests/helpers/fake-bai
 COPY --from=upstream /tests/plugins/slack/fixtures/canvas.html /work/tests/plugins/slack/fixtures/canvas.html
 COPY tests tests
 
+# Browser integration tests run offline with disposable daemon and browser profiles.
+FROM debian:trixie-slim AS ui-browser
+RUN apt-get update && apt-get install -y --no-install-recommends chromium chromium-driver python3-selenium && rm -rf /var/lib/apt/lists/*
+
+FROM ui-browser AS ui-test
+COPY --from=build /work/rust/target/release/agentio /usr/local/bin/agentio
+COPY tests/dashboard.py /work/dashboard.py
+CMD ["python3", "/work/dashboard.py"]
+
 FROM build AS compatibility-build
 RUN cargo build --release --locked --offline --features upstream-plugins
 
