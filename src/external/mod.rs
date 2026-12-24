@@ -234,17 +234,8 @@ fn plugin<'a>(cat: &'a Value, id: &str) -> (&'a Path, &'a Value) {
     let p = &cat["external"][id];
     (Path::new(text(p, "file")), &p["spec"])
 }
-pub fn reauth(
-    cat: &Value,
-    id: &str,
-    profile: &str,
-    c: &Value,
-    manual: bool,
-) -> Result<Option<Value>> {
-    let (path, spec) = plugin(cat, id);
-    if spec["profile"]["reauth"] != true {
-        return Ok(None);
-    }
+pub fn reauth(cat: &Value, id: &str, profile: &str, c: &Value, manual: bool) -> Result<Value> {
+    let (path, _) = plugin(cat, id);
     let result = invoke(
         path,
         json!({"action":"reauth","credentials":c,"profile":profile,"options":{"noBrowser":manual}}),
@@ -252,7 +243,7 @@ pub fn reauth(
     if !result.is_object() {
         return Err(config("Invalid replacement credentials"));
     }
-    Ok(Some(result))
+    Ok(result)
 }
 pub fn check(cat: &Value, id: &str, profile: &str, c: &Value) -> Result<Value> {
     let (path, _) = plugin(cat, id);

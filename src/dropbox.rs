@@ -64,6 +64,16 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
     )
     .map(Some)
 }
+pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
+    let key = text(c, "appKey");
+    if key.is_empty() {
+        return Err(Error("AUTH_FAILED", "Dropbox app key is missing".into()));
+    }
+    eprintln!("\nRe-authenticating dropbox / {id}...");
+    let next = profiles::renew_via_setup(a, id, &[("app-key", key)])?;
+    eprintln!("  Done ({})", text(&next, "email"));
+    Ok(profiles::merge_renewal(c, next))
+}
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     let ask = |label: &str| -> Result<String> {
         let v = crate::cli::prompt(label, true)?;

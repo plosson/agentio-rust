@@ -6,7 +6,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 mod auth;
-pub use auth::{refresh, setup, signin};
+pub use auth::{refresh, renew, setup};
 mod customers;
 mod files;
 mod invoices;

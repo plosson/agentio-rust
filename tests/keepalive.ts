@@ -92,7 +92,7 @@ await run("",true,async({url,call,unlock,logs})=>{
   assert.equal(rows.find(r=>r.profile==="expired").error,"refresh token rejected, re-authenticate");
   assert.equal(rows.find(r=>r.profile==="missing").status,"no-creds");
   assert(!events().includes("interactive refresh"));
-  assert(remote("reauth","--all").includes("Done."));
+  for(const name of ["interactive","missing","expired"])remote("profile","reauth","rotating",name);
   const renewed=JSON.parse(remote("status","--json")).services.rotating;
   assert(renewed.find(r=>r.profile==="interactive").readOnly);
   assert.equal(renewed.find(r=>r.profile==="interactive").info,"healthy 10");

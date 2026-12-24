@@ -123,6 +123,19 @@ pub fn signin(client: &str, ro: bool, manual: bool) -> Result<Value> {
         .into();
     Ok(c)
 }
+pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
+    let client = text(c, "clientId");
+    if client.is_empty() {
+        return Err(Error("AUTH_FAILED","Spotify client ID is missing\nSuggestion: Re-add the profile: agentio spotify profile add".into()));
+    }
+    eprintln!("\nRe-authenticating spotify / {id}...");
+    let mut next = signin(client, c["readOnly"] == true, a.has("no-browser"))?;
+    if next["scopes"].as_array().is_some_and(Vec::is_empty) && c["scopes"].is_array() {
+        next["scopes"] = c["scopes"].clone();
+    }
+    eprintln!("  Done ({})", text(&next, "displayName"));
+    Ok(profiles::merge_renewal(c, next))
+}
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     let id = answer(a, "client-id", "Spotify client ID", false)?;
     let c = signin(&id, a.has("read-only"), a.has("no-browser"))?;

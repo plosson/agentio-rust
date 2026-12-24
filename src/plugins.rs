@@ -59,16 +59,22 @@ impl Context<'_> {
 type Setup = fn(&mut dyn profiles::Target, &Args) -> Result<()>;
 type Validate = fn(&str, &Value) -> Result<String>;
 type Handler = fn(&Context<'_>) -> Result<()>;
+pub type Reauthenticate = fn(&Args, &str, &Value) -> Result<Value>;
 pub struct Plugin {
     pub id: &'static str,
     setup: Option<Setup>,
     handler: Handler,
     pub validate: Validate,
+    pub reauthenticate: Option<Reauthenticate>,
     pub refresh: Option<fn(&Value, crate::lifecycle::Refresh) -> Result<Option<Value>>>,
     /// Credentials returned to a scoped agent must omit refresh material.
     pub private_fields: &'static [&'static str],
 }
 impl Plugin {
+    const fn with_renewal(mut self, renew: Reauthenticate) -> Self {
+        self.reauthenticate = Some(renew);
+        self
+    }
     const fn atlassian(id: &'static str) -> Self {
         Self {
             id,
@@ -76,6 +82,7 @@ impl Plugin {
             validate: crate::atlassian::validate,
             handler: crate::atlassian::run,
             refresh: Some(crate::atlassian::refresh),
+            reauthenticate: Some(crate::atlassian::renew),
             private_fields: &["refreshToken"],
         }
     }
@@ -92,6 +99,7 @@ impl Plugin {
             validate,
             handler,
             refresh: None,
+            reauthenticate: None,
             private_fields: &[],
         }
     }
@@ -103,6 +111,7 @@ impl Plugin {
             validate: crate::google::validate,
             private_fields: &["refreshToken", "refresh_token"],
             refresh: Some(crate::google::refresh),
+            reauthenticate: Some(crate::google::renew),
         }
     }
     pub fn public_credentials(&self, credentials: &Value) -> Value {
@@ -122,6 +131,7 @@ pub static REGISTRY: &[Plugin] = &[
         handler: crate::falco::run,
         validate: crate::falco::validate,
         refresh: Some(crate::falco::refresh),
+        reauthenticate: Some(crate::falco::renew),
         private_fields: &["refreshToken"],
     },
     Plugin {
@@ -130,6 +140,7 @@ pub static REGISTRY: &[Plugin] = &[
         handler: crate::revolut::run,
         validate: crate::revolut::validate,
         refresh: Some(crate::revolut::refresh),
+        reauthenticate: Some(|a, id, c| crate::revolut::signin(c, Some(id), a.has("no-browser"))),
         private_fields: &["refreshToken", "privateKey"],
     },
     Plugin::new(
@@ -137,18 +148,21 @@ pub static REGISTRY: &[Plugin] = &[
         Some(crate::picsi::setup),
         crate::picsi::run,
         crate::picsi::validate,
-    ),
+    )
+    .with_renewal(|a, _, _| crate::picsi::signin(a)),
     Plugin::new(
         "kite",
         Some(crate::kite::setup),
         crate::kite::run,
         crate::kite::validate,
-    ),
+    )
+    .with_renewal(crate::kite::renew),
     Plugin {
         id: "spotify",
         setup: Some(crate::spotify::setup),
         handler: crate::spotify::run,
         refresh: Some(crate::spotify::refresh),
+        reauthenticate: Some(crate::spotify::renew),
         validate: crate::spotify::validate,
         private_fields: &["refreshToken"],
     },
@@ -157,6 +171,7 @@ pub static REGISTRY: &[Plugin] = &[
         setup: Some(crate::claude::setup),
         handler: crate::claude::run,
         refresh: Some(crate::claude::refresh),
+        reauthenticate: Some(crate::claude::renew),
         validate: crate::claude::validate,
         private_fields: &["refreshToken"],
     },
@@ -165,7 +180,8 @@ pub static REGISTRY: &[Plugin] = &[
         Some(crate::github::setup),
         crate::github::uninstall,
         crate::github::validate,
-    ),
+    )
+    .with_renewal(crate::github::renew),
     Plugin::new(
         "recommand",
         Some(crate::recommand::setup),
@@ -186,6 +202,7 @@ pub static REGISTRY: &[Plugin] = &[
         validate: crate::dropbox::validate,
         handler: crate::dropbox::run,
         refresh: Some(crate::dropbox::refresh),
+        reauthenticate: Some(crate::dropbox::renew),
         private_fields: &["refreshToken"],
     },
     Plugin {
@@ -194,6 +211,7 @@ pub static REGISTRY: &[Plugin] = &[
         validate: crate::ask::validate,
         handler: crate::ask::chatgpt,
         refresh: Some(crate::ask::chatgpt::refresh),
+        reauthenticate: Some(crate::ask::chatgpt::renew),
         private_fields: &["refreshToken"],
     },
     Plugin::new(
@@ -357,4 +375,15 @@ pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
     // Network calls and long-running commands must not hold the vault writer lock.
     drop(backend);
     (plugin.handler)(&ctx)
+}
+
+#[test]
+fn renewal_hooks_match_registered_service_capabilities() {
+    for (id, p) in crate::catalog::load()["plugins"].as_object().unwrap() {
+        assert_eq!(
+            lookup(id).and_then(|p| p.reauthenticate).is_some(),
+            p["admin"]["reauth"] == true,
+            "{id}"
+        );
+    }
 }

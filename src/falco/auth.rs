@@ -77,7 +77,7 @@ pub fn signin(existing: &Value) -> Result<Value> {
         let mut res=http().post(format!("{AUTH}/login")).send_json(json!({"userName":email,"password":password.as_str(),"twoFaCode":code,"brand":"falco","impersonate":null,"scopes":["myhorus","billing","falco","oclaf"]})).map_err(|_|Error("NETWORK_ERROR","Could not contact Falco".into()))?;
         let v: Value = res.body_mut().read_json().map_err(|_| malformed())?;
         if res.status().is_success() {
-            break credentials(json!({}), &v)?;
+            break credentials(existing.clone(), &v)?;
         }
         if v["error"] == "two_factor_required" && code.is_none() {
             code = Some(prompt("Two-factor code", true)?)
@@ -119,6 +119,35 @@ pub fn signin(existing: &Value) -> Result<Value> {
     c["organizationName"] = org["name"].clone();
     Api::from(&c)?;
     Ok(c)
+}
+pub fn renew(_: &Args, id: &str, c: &Value) -> Result<Value> {
+    if c.is_null() {
+        return Err(Error(
+            "AUTH_FAILED",
+            format!(
+                "Profile \"{id}\" has no stored Falco credentials\nSuggestion: Run: agentio falco profile add --profile {id}"
+            ),
+        ));
+    }
+    eprintln!(
+        "\nRe-authenticating falco / {id} ({})",
+        text(c, "userEmail")
+    );
+    let next = signin(c)?;
+    if let Some(old) = c["refreshToken"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != text(&next, "refreshToken"))
+    {
+        let _ = http()
+            .post(format!("{AUTH}/revoke-refresh-token"))
+            .send_json(json!({"RefreshToken":old}));
+    }
+    eprintln!(
+        "  Done ({} — {})",
+        text(&next, "userEmail"),
+        text(&next, "organizationName")
+    );
+    Ok(next)
 }
 pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     let c = signin(&Value::Null)?;

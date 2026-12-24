@@ -212,6 +212,30 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
     let updated = exchange(&[("grant_type", "refresh_token"), ("refresh_token", token)])?;
     Ok(Some(merge_tokens(c.clone(), &updated, camel)))
 }
+pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
+    let svc = a.arg(0)?;
+    if svc == "gchat" && c["type"] == "webhook" {
+        eprintln!("\nRenewing gchat / {id}: a webhook is replaced by a new URL.");
+        return crate::profiles::renew_via_setup(a, id, &[("chat-method", "webhook")]);
+    }
+    let opts: &[(&str, &str)] = match svc {
+        "gchat" => &[("chat-method", "oauth")],
+        "gdrive" if c["accessLevel"] != "full" => &[("readonly", "true")],
+        _ => &[],
+    };
+    eprintln!("\nRe-authenticating {svc} / {id}...");
+    let next = crate::profiles::renew_via_setup(a, id, opts)?;
+    if svc == "gdrive" {
+        eprintln!(
+            "  Done ({}, {})",
+            text(&next, "email"),
+            text(&next, "accessLevel")
+        );
+    } else {
+        eprintln!("  Done ({})", text(&next, "email"));
+    }
+    Ok(crate::profiles::merge_renewal(c, next))
+}
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     let svc = if a.path[0] == "profile" {
         a.arg(0)?

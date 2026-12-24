@@ -543,66 +543,76 @@ pub fn renewal_name(data: &Value, a: &Args) -> Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| config("Malformed profile"))
 }
-pub fn renew(a: &Args, id: &str, existing: &Value) -> Result<Option<Value>> {
-    let svc = a.arg(0)?;
-    if svc == "chatgpt" {
-        return crate::ask::chatgpt::renew(a, id, existing).map(Some);
-    }
-    if svc == "falco" {
-        return crate::falco::signin(existing).map(Some);
-    }
-    if svc == "revolut" {
-        return crate::revolut::signin(existing, Some(id), a.has("no-browser")).map(Some);
-    }
-    if svc == "picsi" {
-        return crate::picsi::signin(a).map(Some);
-    }
-    if svc == "kite" {
-        return crate::kite::signin(
-            a,
-            existing["baseUrl"]
-                .as_str()
-                .ok_or_else(|| config("Missing Kite URL"))?,
-        )
-        .map(Some);
-    }
-    if svc == "spotify" {
-        return crate::spotify::signin(
-            existing["clientId"]
-                .as_str()
-                .ok_or_else(|| config("Missing Spotify client ID"))?,
-            existing["readOnly"] == true,
-            a.has("no-browser"),
-        )
-        .map(Some);
-    }
-    if svc == "claude" {
-        if existing.is_object() && existing["kind"] != "account" {
-            return Err(invalid("Only a Claude account sign-in can be renewed"));
-        }
-        return crate::claude::sign_in(existing.clone(), a.has("no-browser")).map(Some);
-    }
-    if !matches!(
-        svc,
-        "gmail"
-            | "gdrive"
-            | "gdocs"
-            | "gsheets"
-            | "gscript"
-            | "gslides"
-            | "gcal"
-            | "gtasks"
-            | "gchat"
-            | "github"
-            | "dropbox"
-            | "jira"
-            | "confluence"
-    ) {
-        eprintln!(
-            "\nSkipping {svc} / {id}: no automatic reauthentication is registered. Run 'agentio {svc} profile add --profile {id}' to update."
+pub enum RenewalHook {
+    Native(crate::plugins::Reauthenticate),
+    External,
+    Mcp,
+}
+impl RenewalHook {
+    pub fn select(
+        cat: &Value,
+        data: &Value,
+        a: &Args,
+        mcp_ids: &[&str],
+    ) -> Result<Option<(Self, String)>> {
+        let svc = a.arg(0)?;
+        let mut known: Vec<&str> = cat["plugins"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, p)| p["admin"]["addable"] == true || p["admin"]["session"] == true)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        known.extend(
+            cat["external"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, p)| p["spec"]["profile"].is_object())
+                .map(|(id, _)| id.as_str()),
         );
-        return Ok(None);
+        known.extend_from_slice(mcp_ids);
+        if !known.contains(&svc) && a.path != ["reauth"] {
+            return Err(invalid(format!(
+                "Unknown service: \"{svc}\"\nSuggestion: Known services: {}",
+                known.join(", ")
+            )));
+        }
+        let id = renewal_name(data, a)?;
+        let hook = if mcp_ids.contains(&svc) {
+            Self::Mcp
+        } else if cat["external"][svc]["spec"]["profile"]["reauth"] == true {
+            Self::External
+        } else if let Some(h) = crate::plugins::lookup(svc).and_then(|p| p.reauthenticate) {
+            Self::Native(h)
+        } else {
+            eprintln!(
+                "\nSkipping {svc} / {id}: no automatic reauthentication is registered. Run 'agentio {svc} profile add --profile {id}' to update."
+            );
+            return Ok(None);
+        };
+        Ok(Some((hook, id)))
     }
+    pub fn run(
+        self,
+        cat: &Value,
+        a: &Args,
+        id: &str,
+        existing: &Value,
+        mcp: &Value,
+    ) -> Result<Value> {
+        let svc = a.arg(0)?;
+        match self {
+            Self::Native(hook) => hook(a, id, existing),
+            Self::External => crate::external::reauth(cat, svc, id, existing, a.has("no-browser")),
+            Self::Mcp => crate::mcp::renew(svc, id, mcp, existing, a),
+        }
+    }
+}
+
+/// Capture setup in memory. Only the caller may replace the original profile.
+pub fn renew_via_setup(a: &Args, id: &str, options: &[(&str, &str)]) -> Result<Value> {
+    let svc = a.arg(0)?;
     let mut args = Args {
         path: vec![svc.into(), "profile".into(), "add".into()],
         ..Args::default()
@@ -615,59 +625,44 @@ pub fn renew(a: &Args, id: &str, existing: &Value) -> Result<Option<Value>> {
     if a.has("no-browser") {
         flag("no-browser", "true")
     }
-    if svc == "dropbox" {
-        flag(
-            "app-key",
-            existing["appKey"]
-                .as_str()
-                .ok_or_else(|| Error("AUTH_FAILED", "Dropbox app key is missing".into()))?,
-        )
+    for &(k, v) in options {
+        flag(k, v);
     }
-    if svc == "gdrive" && existing["accessLevel"] != "full" {
-        flag("readonly", "true")
-    }
-    if svc == "gchat" {
-        flag(
-            "chat-method",
-            if existing["type"] == "webhook" {
-                "webhook"
-            } else {
-                "oauth"
-            },
-        )
-    }
-    eprintln!("\nRe-authenticating {svc} / {id}...");
     let mut target = Renewal(json!({}));
     crate::plugins::configure(&mut target, &args, svc)?;
-    let mut replacement = target.0["credentials"][svc][id].take();
-    let new = replacement
-        .as_object_mut()
-        .ok_or_else(|| config("Sign-in returned no credentials"))?;
-    if let Some(old) = existing.as_object() {
+    let replacement = target.0["credentials"][svc][id].take();
+    if !replacement.is_object() {
+        return Err(config("Sign-in returned no credentials"));
+    }
+    Ok(replacement)
+}
+
+pub fn merge_renewal(existing: &Value, mut replacement: Value) -> Value {
+    if let (Some(new), Some(old)) = (replacement.as_object_mut(), existing.as_object()) {
         for (k, v) in old {
             new.entry(k).or_insert_with(|| v.clone());
         }
     }
-    Ok(Some(replacement))
+    replacement
 }
 pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     let svc = a.arg(0)?;
-    let id = renewal_name(&store.data, a)?;
+    let ids: Vec<_> = store.data["config"]["mcp"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| v.is_object())
+        .map(|(k, _)| k.as_str())
+        .collect();
+    let Some((hook, id)) = RenewalHook::select(cat, &store.data, a, &ids)? else {
+        return Ok(());
+    };
     let home = store.home.clone();
     let path = store.path.clone();
     let existing = store.data["credentials"][svc][&id].clone();
     let mcp = store.data["config"]["mcp"][svc].clone();
     drop(store);
-    let result = if mcp.is_object() {
-        Some(crate::mcp::renew(svc, &id, &mcp, &existing, a)?)
-    } else if cat["external"][svc].is_object() {
-        crate::external::reauth(cat, svc, &id, &existing, a.has("no-browser"))?
-    } else {
-        renew(a, &id, &existing)?
-    };
-    let Some(replacement) = result else {
-        return Ok(());
-    };
+    let replacement = hook.run(cat, a, &id, &existing, &mcp)?;
     let mut store = Store::open(home, a)?;
     if !crate::google::items(&store.data["config"]["profiles"], svc)
         .iter()
@@ -686,6 +681,6 @@ pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     }
     store.data["credentials"][svc][&id] = replacement;
     store.save()?;
-    eprintln!("  Done ({id})");
+
     Ok(())
 }

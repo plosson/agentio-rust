@@ -47,6 +47,18 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
         .map(String::from)
         .ok_or_else(|| config("Missing Kite account email"))
 }
+pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
+    let url = text(c, "baseUrl");
+    if url.is_empty() {
+        return Err(config(format!(
+            "Kite profile \"{id}\" has no URL\nSuggestion: Run: agentio kite profile add --profile {id} --url <url>"
+        )));
+    }
+    eprintln!("\nRe-authenticating kite / {id}...");
+    let next = signin(a, url)?;
+    eprintln!("  Done ({})", text(&next, "email"));
+    Ok(next)
+}
 pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     let url = answer(a, "url", "Kite URL", false)?;
     let c = signin(a, &url)?;

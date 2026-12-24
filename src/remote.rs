@@ -11,6 +11,13 @@ pub struct Hub {
     source: &'static str,
 }
 impl Hub {
+    pub fn local_only(&self, command: &str) -> Error {
+        config(format!(
+            "`agentio {command}` is not available in remote mode\nSuggestion: This machine uses the vault hub at {}. Manage profiles and keys there.",
+            self.url
+        ))
+    }
+
     pub fn from_home(home: &Path) -> Result<Option<Self>> {
         let (source, token) = if let Ok(t) = env::var("AGENTIO_TOKEN")
             && !t.trim().is_empty()
@@ -165,21 +172,21 @@ impl Hub {
         Ok(())
     }
     fn renew(&self, cat: &Value, data: &Value, listing: &Value, a: &Args) -> Result<()> {
-        if listing["canManageProfiles"] != true {
-            return Err(Error(
-                "PERMISSION_DENIED",
-                "Managing profiles is not permitted".into(),
-            ));
-        }
         let svc = a.arg(0)?;
-        let id = crate::profiles::renewal_name(data, a)?;
+        let services = crate::google::items(listing, "services");
+        let ids: Vec<_> = services
+            .iter()
+            .filter(|d| d["kind"] == "mcp")
+            .filter_map(|d| d["id"].as_str())
+            .filter(|s| crate::mcp::command_name(s) && cat["help"].get(*s).is_none())
+            .collect();
+        let Some((hook, id)) = crate::profiles::RenewalHook::select(cat, data, a, &ids)? else {
+            return Ok(());
+        };
         let path = route(svc, &id);
-        let definition = crate::google::items(listing, "services").iter().find(|d| {
-            d["kind"] == "mcp"
-                && d["id"] == svc
-                && crate::mcp::command_name(svc)
-                && cat["help"].get(svc).is_none()
-        });
+        let definition = services
+            .iter()
+            .find(|d| d["kind"] == "mcp" && d["id"] == svc && ids.contains(&svc));
         let load_definition = |expected: &Value| -> Result<Value> {
             let current = self.request("GET", &format!("/v1/services/{svc}"), Value::Null)?;
             if current["kind"] != "mcp"
@@ -202,31 +209,24 @@ impl Hub {
             Err(Error("NOT_FOUND", s)) if s.starts_with("No credentials stored") => Value::Null,
             Err(e) => return Err(e),
         };
-        let existing = &old["credentials"];
-        let renewed = if let Some(def) = def {
-            // The hub withholds client secrets. A prior dynamic registration
-            // may be confidential even if its redacted copy looks public.
-            let mut context = existing.clone();
-            if context["clientRegistration"] == "dcr" && context["clientSecret"].is_null() {
-                context.as_object_mut().unwrap().remove("clientId");
-            }
-            Some(crate::mcp::renew(svc, &id, &def, &context, a)?)
-        } else if cat["external"][svc].is_object() {
-            crate::external::reauth(cat, svc, &id, existing, a.has("no-browser"))?
-        } else {
-            crate::profiles::renew(a, &id, existing)?
-        };
-        if let Some(creds) = renewed {
-            if let Some(expected) = definition {
-                load_definition(expected)?;
-            }
-            self.request(
-                "PUT",
-                &path,
-                json!({"credentials":creds,"replaceOnly":true}),
-            )?;
-            eprintln!("  Done ({id})");
+        let mut context = old["credentials"].clone();
+        // A redacted dynamic registration may require a new client secret.
+        if def.is_some()
+            && context["clientRegistration"] == "dcr"
+            && context["clientSecret"].is_null()
+        {
+            context.as_object_mut().unwrap().remove("clientId");
         }
+        let creds = hook.run(cat, a, &id, &context, def.as_ref().unwrap_or(&Value::Null))?;
+        if let Some(expected) = definition {
+            load_definition(expected)?;
+        }
+        self.request(
+            "PUT",
+            &path,
+            json!({"credentials":creds,"replaceOnly":true}),
+        )?;
+        eprintln!("Stored on the vault hub at {}", self.url);
         Ok(())
     }
     pub fn run(self, home: &Path, cat: &Value, a: &Args) -> Result<()> {
@@ -257,10 +257,7 @@ impl Hub {
             return Ok(());
         }
         if matches!(path[0], "vault" | "daemon" | "key" | "usage") {
-            return Err(config(format!(
-                "This machine uses the vault hub at {}. Manage profiles and keys there.",
-                self.url
-            )));
+            return Err(self.local_only(&path.join(" ")));
         }
         let listing = match self.request("GET", "/v1/profiles", Value::Null) {
             Err(e) if path == ["doctor"] => {
@@ -351,13 +348,7 @@ impl Hub {
                 a,
                 a.arg(0)?,
             )?,
-            ["profile", "reauth"] => return self.renew(cat, &data, &listing, a),
-            ["reauth"] => {
-                let report = crate::status::remote_report(&self, home, &data, manage, a, cat)?;
-                return crate::status::renew_invalid(&report, a.has("all"), |args| {
-                    self.renew(cat, &data, &listing, args)
-                });
-            }
+            ["profile", "reauth"] if manage => return self.renew(cat, &data, &listing, a),
             ["profile", op @ ("remove" | "rename")] if manage => {
                 let svc = a.arg(0)?;
                 let id = a.arg(1)?;
@@ -371,9 +362,18 @@ impl Hub {
                 }
             }
             ["profile", _] | [_, "profile", _] if !manage => {
+                if listing.get("canManageProfiles").is_none() {
+                    return Err(config(format!(
+                        "The vault hub at {} does not support managing profiles from an agent\nSuggestion: Update the hub to agentio 2.5 or later",
+                        self.url
+                    )));
+                }
                 return Err(Error(
                     "PERMISSION_DENIED",
-                    "Managing profiles is not permitted".into(),
+                    format!(
+                        "This token may not manage profiles on the vault hub at {}\nSuggestion: Ask the hub owner to allow this key to manage profiles",
+                        self.url
+                    ),
                 ));
             }
             [svc, "profile", op @ ("rename" | "remove")] if manage => {

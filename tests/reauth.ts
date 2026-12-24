@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { spawn } from 'node:child_process';
+assert(existsSync('/.dockerenv'));
+const home = mkdtempSync('/tmp/renew-');
+Object.assign(process.env, {
+  HOME:home, AGENTIO_HOME:home+'/config', AGENTIO_PASSPHRASE:'disposable renewal fixture',
+  AGENTIO_NO_AUTO_UPDATE:'1', NODE_ENV:'test',
+});
+const rust='./target/release/agentio';
+function run(args:string[],reference=false,token='') {
+  const cmd=reference?['bun','../src/index.ts']:[rust];
+  const env=token?{...process.env, AGENTIO_HOME:home+'/client',AGENTIO_TOKEN:token}:process.env;
+  const r=Bun.spawnSync([...cmd,...args],{env,stdin:'ignore',timeout:10000});
+  return {status:r.exitCode,out:r.stdout.toString(),err:r.stderr.toString()};
+}
+function ok(...args:string[]) {
+  const r=run(args);
+  assert.equal(r.status,0,r.err);
+  return r.out.trim();
+}
+ok('vault','init','--no-migrate');
+const {updateVault,loadVault,clearVaultCache}=await import('../../src/vault/vault');
+// Bulk renewal runs on the owner machine. A missing credential for a
+// service without a renewal hook should give setup instructions and continue.
+await updateVault(v=>{v.config.profiles.notes=[{name:'missing'}]});
+const bulk=['reauth','--all'];
+const reference=run(bulk,true);
+assert.match(reference.err,/Skipping notes/);
+assert.deepEqual(run(bulk),reference);
+const creds={
+  claude:{key:{kind:'apiKey'},setup:{kind:'setupToken'}},
+  chatgpt:{key:{kind:'apiKey'}}, notes:{demo:{}}, kite:{demo:{}},
+  revolut:{demo:{},missing:null}, falco:{missing:null}, spotify:{demo:{}}, dropbox:{demo:{}},
+};
+await updateVault(v=>{
+  for(const [service,profiles] of Object.entries(creds)){
+    v.config.profiles[service]=Object.keys(profiles).map(name=>({name}));
+    v.credentials[service]=Object.fromEntries(Object.entries(profiles).filter(([,c])=>c!==null));
+  }
+});
+let comparisons=1;
+function compare(s:string,token=''){
+  const args=['profile','reauth',...s.split(' '),'--no-browser'];
+  const actual=run(args,false,token), expected=run(args,true,token);
+  assert.deepEqual(actual,expected,s+' '+JSON.stringify({actual,expected}));
+  comparisons++;
+}
+compare('unknown');
+compare('rss');
+for(const [service,profiles] of Object.entries(creds))
+  for(const name of Object.keys(profiles))compare(service+' '+name);
+const plugins=home+'/plugins';
+mkdirSync(plugins);
+process.env.AGENTIO_PLUGIN_PATHS=plugins;
+writeFileSync(plugins+'/renewable.ts',`
+import {existsSync,writeFileSync} from "node:fs";
+export default {
+  apiVersion:1,id:"renewable",displayName:"Renewable",description:"Renewal fixture",
+  profile:{
+    async setup(){return {credentials:{},suggestedProfileName:"demo"}},
+    async validate(){return {valid:true}},    async reauthenticate(c,p,ctx){
+      if(p==="race"){
+        writeFileSync(process.env.HOME+"/waiting","1");
+        while(!existsSync(process.env.HOME+"/resume"))await Bun.sleep(20);
+      }
+      return {wasMissing:c===null, old:c?.value, name:p, privateKey:"new"};
+    },
+    refresh:{secretFields:["privateKey"],applies:()=>true,isStale:()=>true,
+      async run(){throw Error("Refresh must not run during renewal")}}
+  },
+  commands:[{path:"show",description:"Show",examples:["agentio renewable show"],async run(){return {}}}]
+}`);
+const meta={name:'remote',readOnly:true,description:'keep this'};
+await updateVault(v=>{
+  v.config.profiles.renewable=[meta,{name:'missing'},{name:'race'}];
+  v.credentials.renewable={remote:{value:'initial',privateKey:'old'},race:{value:'initial'}};
+});
+ok('profile','reauth','renewable','missing','--no-browser');
+async function snapshot(){
+  clearVaultCache();
+  return loadVault();
+}
+assert.deepEqual((await snapshot()).credentials.renewable.missing,{wasMissing:true,name:'missing',privateKey:'new'});
+const race=Bun.spawn([rust,'profile','reauth','renewable','race'],{env:{...process.env},stderr:'pipe'});
+try {
+  for(let i=0;i<200 && !existsSync(home+'/waiting');i++)await Bun.sleep(25);
+  if(!existsSync(home+'/waiting')){race.kill();throw Error(await new Response(race.stderr).text())}
+  await updateVault(v=>{v.credentials.renewable.race={value:'concurrent'}});
+}finally{writeFileSync(home+'/resume','1')}
+assert.notEqual(await race.exited,0);
+assert.match(await new Response(race.stderr).text(),/Profile changed during sign-in/);
+assert.deepEqual((await snapshot()).credentials.renewable.race,{value:'concurrent'});
+const hub=spawn(rust,['daemon','start','--host','127.0.0.1','--port','0','--json'],{
+  env:{...process.env,AGENTIO_KEEPALIVE_HOURS:'0'}
+});
+const lines=createInterface({input:hub.stdout});
+const timer=setTimeout(()=>hub.kill(),60000);
+try{
+  const {url}=JSON.parse((await once(lines,'line'))[0]);
+  const reader=ok('key','create','reader','--profiles','notes/demo','--url',url);
+  compare('notes demo',reader);
+  const manager=ok('key','create','manager','--profiles','renewable/remote,notes/demo','--url',url,'--can-manage-profiles');
+  compare('notes demo',manager);
+  for(const args of [['reauth','--all'],['key','list'],['usage'],['vault','init']]){
+    const expected=run(args,true,manager);
+    assert.match(expected.err,/not available in remote mode/);
+    assert.deepEqual(run(args,false,manager),expected);
+    comparisons++;
+  }
+  const result=run(['profile','reauth','renewable','remote','--no-browser'],false,manager);
+  assert.equal(result.status,0,result.err);
+  assert.equal(result.err.trim(),'Stored on the vault hub at '+url);
+  const v=await snapshot();
+  assert.deepEqual(v.config.profiles.renewable[0],meta);
+  assert.deepEqual(v.credentials.renewable.remote,{wasMissing:false,old:'initial',name:'remote',privateKey:'new'});
+}finally{
+  clearTimeout(timer);
+  hub.kill();
+}
+console.log(comparisons+' Bun renewal comparisons, credential replacement, metadata and concurrent update checks passed');

@@ -19,6 +19,12 @@ fn user(c: &Value) -> Result<Value> {
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     Ok(text(&user(c)?, "login").into())
 }
+pub fn renew(a: &Args, id: &str, _: &Value) -> Result<Value> {
+    eprintln!("\nRe-authenticating github / {id}...");
+    let next = profiles::renew_via_setup(a, id, &[])?;
+    eprintln!("  Done ({})", text(&next, "username"));
+    Ok(next)
+}
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     let setting = |k: &str| {
         std::env::var(k)

@@ -58,7 +58,7 @@ try {
       break;
     case "setup":result=await profile.setup(request.options,context);break;
     case "validate":result=await profile.validate(context);break;
-    case "reauth":result=await profile.reauthenticate(context.credentials,context.profile,context);break;
+    case "reauth":result=await profile.reauthenticate(request.credentials ?? null,context.profile,context);break;
     case "refresh":{
       const r=profile.refresh, c=context.credentials;
       if(r?.applies(c)&&(request.force||r.isStale(c,Date.now(),request.buffer??300000)))result=await r.run(c);

@@ -97,17 +97,10 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
     let external = external::register(cat, args)?;
     if matches!(args, ["reauth"] | ["reauth", "--all"]) {
         let home = config_dir().ok_or_else(|| config("Missing HOME"))?;
-        eprintln!("Checking profile credentials...\n");
         if let Some(hub) = remote::Hub::from_home(&home)? {
-            let mut a = Args {
-                path: vec!["reauth".into()],
-                ..Args::default()
-            };
-            if args.len() == 2 {
-                a.flags.insert("all".into(), vec![]);
-            }
-            return hub.run(&home, cat, &a);
+            return Err(hub.local_only("reauth"));
         }
+        eprintln!("Checking profile credentials...\n");
         return status::reauth(home, args.len() == 2, cat);
     }
     if let Some(&cmd) = args.first()

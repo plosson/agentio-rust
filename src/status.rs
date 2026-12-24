@@ -153,7 +153,7 @@ pub fn remote(
     }
     Ok(())
 }
-pub fn remote_report(
+fn remote_report(
     hub: &crate::remote::Hub,
     home: &Path,
     data: &Value,
@@ -451,7 +451,7 @@ pub fn reauth(home: std::path::PathBuf, all: bool, cat: &Value) -> Result<()> {
         crate::profiles::renew_local(Store::open(home.clone(), args)?, args, cat)
     })
 }
-pub fn renew_invalid(
+fn renew_invalid(
     report: &Value,
     all: bool,
     mut renew: impl FnMut(&Args) -> Result<()>,
@@ -478,7 +478,7 @@ pub fn renew_invalid(
                 continue;
             }
             let args = Args {
-                path: vec!["profile".into(), "reauth".into()],
+                path: vec!["reauth".into()],
                 pos: vec![svc.to_owned(), name.to_owned()],
                 ..Args::default()
             };

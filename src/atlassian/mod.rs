@@ -46,6 +46,12 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
     )
     .map(Some)
 }
+pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
+    eprintln!("\nRe-authenticating {} / {id}...", a.arg(0)?);
+    let next = profiles::renew_via_setup(a, id, &[])?;
+    eprintln!("  Done ({})", text(&next, "siteUrl"));
+    Ok(profiles::merge_renewal(c, next))
+}
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     let svc = if a.path[0] == "profile" {
         a.arg(0)?
