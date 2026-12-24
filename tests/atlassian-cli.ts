@@ -38,3 +38,45 @@ try{
   }
 }finally{occupied.stop(true)}
 console.log("Matched 10 Jira and Confluence CLI failures for pasted redirects and busy callback ports");
+
+Object.assign(process.env,env);
+const {saveProfile}=await import("../../src/config/profile-store");
+for(const service of ["jira","confluence"] as const){
+  await saveProfile(service,"viewer",{
+    accessToken:"synthetic",cloudId:"team",siteUrl:"https://team.example.org",
+    expiryDate:Date.now()+3600000
+  },{readOnly:true});
+}
+function execute(client:string[],argv:string[],input:string){
+  const child=Bun.spawnSync([...client,...argv],{env,stdin:input?Buffer.from(input):"ignore",timeout:10000});
+  return {status:child.exitCode,out:child.stdout.toString(),err:child.stderr.toString()};
+}
+let comparisons=0;
+for(const args of [
+  ["confluence","create","--title","New","--space","OPS"],
+  ["confluence","update","77"],["confluence","comment","77"],["jira","comment","OPS-1"]
+]){
+  for(const [suffix,stdin] of [
+    [[], "text via stdin\n"],[args[1]==="comment"?["text"]:["--content","text"],""],
+    [[], " \n"]
+  ] as const){
+    const argv=[...args,...suffix,"--profile","viewer"];
+    const expected=execute(bun,argv,stdin);
+    assert.equal(expected.status,stdin.trim()||suffix.length?2:1,expected.err);
+    assert.deepEqual(execute(rust,argv,stdin),expected);
+    comparisons++;
+  }
+}
+for(const argv of [
+  ["jira","transition","OPS-1","12"],
+  ["jira","search","--profile","missing","--json"],
+  ["confluence","get","77","--profile","missing"],
+  ["confluence","create","--title","New","--content","text"],
+  ["confluence","get","77","--format","html"]
+]){
+  const expected=execute(bun,argv,"");
+  assert.notEqual(expected.status,0);
+  assert.deepEqual(execute(rust,argv,""),expected);
+  comparisons++;
+}
+console.log("Matched "+comparisons+" Jira and Confluence profile and write checks with a disposable vault");

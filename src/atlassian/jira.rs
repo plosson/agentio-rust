@@ -177,15 +177,11 @@ fn limit(a: &Args) -> Result<usize> {
 
 // Projects uses parseInt, unlike the strict issue and user search limits.
 fn project_path(input: &str) -> String {
-    let s = input.trim_start();
-    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
-    let n = digits[..len].trim_start_matches('0');
-    if n.is_empty() {
-        return "/project/search".into();
+    let n = list_limit(input);
+    match n.as_str() {
+        "NaN" | "0" => "/project/search".into(),
+        _ => format!("/project/search?maxResults={n}"),
     }
-    let sign = if s.starts_with('-') { "-" } else { "" };
-    format!("/project/search?maxResults={sign}{n}")
 }
 fn fields(a: &Args) -> Result<Vec<&str>> {
     let mut all = FIELDS.split(',').collect::<Vec<_>>();
@@ -221,22 +217,6 @@ pub fn prepare(a: &mut Args) -> Result<()> {
                 return Err(invalid("The search query cannot be empty"));
             }
             limit(a)?;
-        }
-        "comment" => {
-            if a.pos.get(1).is_none_or(String::is_empty) {
-                let body = if std::io::stdin().is_terminal() {
-                    String::new()
-                } else {
-                    services::input("-")?.trim().to_owned()
-                };
-                if body.is_empty() {
-                    return Err(invalid(
-                        "Comment body is required. Provide as argument or pipe via stdin.",
-                    ));
-                }
-                a.pos.truncate(1);
-                a.pos.push(body);
-            }
         }
         _ => (),
     }

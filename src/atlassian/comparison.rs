@@ -81,9 +81,7 @@ fn command() -> Result<()> {
         &crate::catalog::load(),
         &argv.iter().map(String::as_str).collect::<Vec<_>>(),
     )?;
-    if argv[0] == "jira" {
-        prepare_jira(&mut args)?;
-    }
+    prepare(&mut args)?;
     let ctx = Context {
         remote: std::env::var_os("ATL_REMOTE").is_some(),
         args: &args,
@@ -108,6 +106,16 @@ fn command_fixture() {
 fn compare_bun_jira() {
     let status = std::process::Command::new("bun")
         .arg("tests/jira.ts")
+        .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success())
+}
+#[test]
+#[ignore = "Docker with pinned Bun reference"]
+fn compare_bun_confluence() {
+    let status = std::process::Command::new("bun")
+        .arg("tests/confluence.ts")
         .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
         .status()
         .unwrap();

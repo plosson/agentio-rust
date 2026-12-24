@@ -18,6 +18,8 @@ function compare(command:string){
 }
 assert.equal(run(['vault','init','--no-migrate']).status,0);
 for(const cmd of [
+ 'confluence get 123 --format invalid','confluence create --title Demo','confluence create --title Demo --space ENG',
+ 'confluence update 123','confluence comment 123','confluence create --space ENG',
  'jira search --limit +1','jira search --limit 0 --json','jira search --fields ,','jira get A-1 --fields , --json',
  'jira users search query --limit 1.5','jira comment A-1','jira users search query --limit 0 --json',
  'github install invalid','github uninstall /repo','github install owner/','github uninstall a/b/c',

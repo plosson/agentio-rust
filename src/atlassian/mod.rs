@@ -8,7 +8,7 @@ use crate::{
     profiles, services,
 };
 use client::Client;
-pub use jira::prepare as prepare_jira;
+
 use serde_json::{Value, json};
 use std::io::IsTerminal;
 
@@ -36,16 +36,46 @@ fn run_at(ctx: &Context, base: &str) -> Result<()> {
         )
     }
 }
-fn content(arg: Option<&str>) -> Result<String> {
-    let body = match arg {
-        Some(s) => s.to_owned(),
-        None if !std::io::stdin().is_terminal() => services::input("-")?.trim().to_owned(),
-        _ => String::new(),
-    };
-    if body.is_empty() {
-        return Err(invalid("Body is required. Provide text or pipe via stdin."));
+// These commands read stdin and reject invalid arguments before profile lookup.
+pub fn prepare(a: &mut Args) -> Result<()> {
+    if a.path[1..] == ["comment"] {
+        if a.pos.get(1).is_none_or(String::is_empty) {
+            let body = piped("Comment body is required. Provide as argument or pipe via stdin.")?;
+            a.pos.truncate(1);
+            a.pos.push(body);
+        }
+    } else if a.path[0] == "jira" {
+        jira::prepare(a)?;
+    } else {
+        confluence::prepare(a)?;
     }
-    Ok(body)
+    Ok(())
+}
+
+fn piped(missing: &str) -> Result<String> {
+    if !std::io::stdin().is_terminal() {
+        let body = services::input("-")?;
+        if !body.trim().is_empty() {
+            return Ok(body.trim().to_owned());
+        }
+    }
+    Err(invalid(missing))
+}
+
+// Confluence lists and Jira projects pass the base-ten parseInt result to the API.
+fn list_limit(input: &str) -> String {
+    let s = input.trim_start();
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+    if len == 0 {
+        return "NaN".into();
+    }
+    let n = digits[..len].trim_start_matches('0');
+    if n.is_empty() {
+        return "0".into();
+    }
+    let sign = if s.starts_with('-') { "-" } else { "" };
+    format!("{sign}{n}")
 }
 fn adf(v: &Value) -> String {
     fn inner(n: &Value) -> String {

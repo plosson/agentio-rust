@@ -1,24 +1,53 @@
 use super::*;
 
-fn storage(s: &str) -> Value {
-    let mut value = String::new();
-    for block in s.split("\n\n") {
-        if block.is_empty() && !value.is_empty() {
-            continue;
+pub(super) fn prepare(a: &mut Args) -> Result<()> {
+    match a.path[1..].join(" ").as_str() {
+        "get" => {
+            let fmt = a.get("format").unwrap_or("storage");
+            if !matches!(fmt, "storage" | "atlas_doc_format" | "view") {
+                return Err(invalid(format!(
+                    "Invalid format \"{fmt}\". Use storage, atlas_doc_format, or view."
+                )));
+            }
         }
-        value.push_str("<p>");
-        value.push_str(
-            &block
-                .trim_start_matches('\n')
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('\n', "<br/>"),
-        );
-        value.push_str("</p>");
+        "create" | "update" => {
+            if a.path[1] == "create"
+                && ["space", "space-id"]
+                    .iter()
+                    .all(|k| a.get(k).is_none_or(str::is_empty))
+            {
+                return Err(invalid("--space or --space-id is required"));
+            }
+            if a.get("content").is_none_or(str::is_empty) {
+                let body = piped("Page body is required. Use --content or pipe via stdin.")?;
+                a.flags.insert("content".into(), vec![body]);
+            }
+        }
+        _ => (),
     }
+    Ok(())
+}
+
+fn storage(s: &str) -> Value {
+    let mut value = String::from("<p>");
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '&' => value.push_str("&amp;"),
+            '<' => value.push_str("&lt;"),
+            '>' => value.push_str("&gt;"),
+            '\n' if chars.peek() == Some(&'\n') => {
+                while chars.next_if_eq(&'\n').is_some() {}
+                value.push_str("</p><p>");
+            }
+            '\n' => value.push_str("<br/>"),
+            _ => value.push(c),
+        }
+    }
+    value.push_str("</p>");
     json!({"representation":"storage","value":value})
 }
+
 fn plain(mut raw: &str) -> String {
     let mut out = String::new();
     while let Some((before, rest)) = raw.split_once('<') {
@@ -30,39 +59,73 @@ fn plain(mut raw: &str) -> String {
             break;
         };
         raw = after;
-        match tag.to_ascii_lowercase().trim_end_matches('/').trim() {
-            "br" => out.push('\n'),
-            "/p" if raw.trim_start().starts_with("<p") => {
-                raw = raw.trim_start();
+        if tag
+            .strip_suffix('/')
+            .unwrap_or(tag)
+            .trim_end()
+            .eq_ignore_ascii_case("br")
+        {
+            out.push('\n');
+        } else if tag.eq_ignore_ascii_case("/p") {
+            let next = raw.trim_start();
+            if next.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("<p"))
+                && let Some((_, tail)) = next.split_once('>')
+            {
+                raw = tail;
                 out.push_str("\n\n")
             }
-            _ => (),
+        } else if tag.is_empty() {
+            out.push_str("<>")
         }
     }
     out.push_str(raw);
-    out.trim()
+    let decoded = out
         .replace("&nbsp;", " ")
         .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
-        .replace("&#39;", "'")
+        .replace("&#39;", "'");
+    let mut breaks = 0;
+    decoded
         .trim()
-        .to_owned()
+        .chars()
+        .filter(|c| {
+            if *c == '\n' {
+                breaks += 1
+            } else {
+                breaks = 0
+            }
+            breaks <= 2
+        })
+        .collect()
+}
+fn body(page: &Value, fmt: &str) -> String {
+    let raw = text(&page["body"][fmt], "value");
+    if raw.is_empty() {
+        plain(text(&page["body"]["storage"], "value"))
+    } else if fmt == "atlas_doc_format" {
+        serde_json::from_str(raw)
+            .map(|v| adf(&v))
+            .unwrap_or_else(|_| raw.into())
+    } else {
+        plain(raw)
+    }
 }
 fn preview(s: &str, n: usize) {
-    let mut chars = s.chars();
-    let snippet: String = chars.by_ref().take(n).collect();
+    // Bun slices snippets by UTF-16 code unit. A split surrogate becomes U+FFFD.
+    let mut units = s.encode_utf16();
+    let snippet = String::from_utf16_lossy(&units.by_ref().take(n).collect::<Vec<_>>());
     println!(
         "    > {snippet}{}",
-        if chars.next().is_some() { "..." } else { "" }
+        if units.next().is_some() { "..." } else { "" }
     );
 }
 fn space(api: &Client, a: &Args) -> Result<Option<String>> {
-    if let Some(id) = a.get("space-id") {
+    if let Some(id) = a.get("space-id").filter(|s| !s.is_empty()) {
         return Ok(Some(id.into()));
     }
-    let Some(key) = a.get("space") else {
+    let Some(key) = a.get("space").filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
     let v = if key.bytes().all(|b| b.is_ascii_digit()) {
@@ -84,22 +147,23 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
             println!("{prefix}Link: {site}/wiki{s}")
         }
     };
-    let limit = a
-        .get("limit")
-        .unwrap_or(if op == "spaces" { "50" } else { "25" });
+    let limit = list_limit(
+        a.get("limit")
+            .unwrap_or(if op == "spaces" { "50" } else { "25" }),
+    );
     let page = || a.arg(0).map(|id| format!("/pages/{}", enc(id)));
     match op.as_str() {
         "spaces" | "pages" | "comments" | "search" => {
             let mut params = vec![("limit", limit.to_owned())];
             let (label, url) = match op.as_str() {
                 "spaces" => {
-                    if let Some(t) = a.get("type") {
+                    if let Some(t) = a.get("type").filter(|s| !s.is_empty()) {
                         params.push(("type", t.into()))
                     }
                     ("Spaces", query("/spaces", &params))
                 }
                 "pages" => {
-                    if let Some(p) = a.get("parent") {
+                    if let Some(p) = a.get("parent").filter(|s| !s.is_empty()) {
                         params.push(("parent-id", p.into()))
                     }
                     let path = space(api, a)?
@@ -132,7 +196,11 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
                 println!(
                     "No {}{}",
                     label.to_lowercase(),
-                    if op == "comments" { "" } else { " found" }
+                    if matches!(op.as_str(), "comments" | "search") {
+                        ""
+                    } else {
+                        " found"
+                    }
                 );
                 return Ok(());
             }
@@ -151,6 +219,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
                         if let Some(d) = r
                             .pointer("/description/plain/value")
                             .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
                         {
                             preview(d, 100)
                         }
@@ -192,8 +261,9 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
                         opt(&c["space"], "key", "    Space");
                         opt(r, "lastModified", "    Modified");
                         link(text(r, "url"), "    ");
-                        if let Some(s) = r["excerpt"].as_str() {
-                            preview(&plain(s), 150)
+                        let excerpt = plain(text(r, "excerpt"));
+                        if !excerpt.is_empty() {
+                            preview(&excerpt, 150)
                         }
                     }
                 }
@@ -202,11 +272,6 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
         }
         "get" => {
             let fmt = a.get("format").unwrap_or("storage");
-            if !matches!(fmt, "storage" | "atlas_doc_format" | "view") {
-                return Err(invalid(format!(
-                    "Invalid format \"{fmt}\". Use storage, atlas_doc_format, or view."
-                )));
-            }
             let r = api.get(&format!("{}?body-format={fmt}", page()?))?;
             println!(
                 "ID: {}\nTitle: {}\nSpace: {}\nStatus: {}\nVersion: {}",
@@ -220,25 +285,24 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
             opt(&r, "authorId", "Author");
             opt(&r, "createdAt", "Created");
             link(text(&r["_links"], "webui"), "");
-            let raw = text(&r["body"][fmt], "value");
-            let body = if fmt == "atlas_doc_format" {
-                serde_json::from_str(raw)
-                    .map(|v| adf(&v))
-                    .unwrap_or_else(|_| raw.into())
-            } else {
-                plain(raw)
-            };
+            let body = body(&r, fmt);
             if !body.is_empty() {
                 println!("---\n{body}")
             }
         }
         "create" | "update" | "comment" => {
-            ctx.writable(&op)?;
-            let body = storage(&content(if op == "comment" {
-                a.pos.get(1).map(String::as_str)
+            ctx.writable(match op.as_str() {
+                "comment" => "add comment",
+                "create" => "create page",
+                _ => "update page",
+            })?;
+            let body = storage(if op == "comment" {
+                a.arg(1)?
             } else {
-                a.get("content")
-            })?);
+                a.get("content").ok_or_else(|| {
+                    invalid("Page body is required. Use --content or pipe via stdin.")
+                })?
+            });
             if op == "comment" {
                 let id = a.arg(0)?;
                 let r = api.call("POST", "/footer-comments", json!({"pageId":id,"body":body}))?;
@@ -265,7 +329,12 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
                     .as_u64()
                     .and_then(|n| n.checked_add(1))
                     .ok_or_else(|| config("Invalid page version"))?;
-                let r=api.call("PUT",&path,json!({"id":a.arg(0)?,"status":current["status"],"title":a.get("title").unwrap_or(text(&current,"title")),"body":body,"version":{"number":version}}))?;
+                let payload = json!({
+                    "id":a.arg(0)?, "status":current["status"],
+                    "title":a.get("title").unwrap_or(text(&current,"title")),
+                    "body":body, "version":{"number":version}
+                });
+                let r = api.call("PUT", &path, payload)?;
                 println!(
                     "Page updated\nID: {}\nTitle: {}\nVersion: {}",
                     text(&r, "id"),
