@@ -220,7 +220,8 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     }
     let opts: &[(&str, &str)] = match svc {
         "gchat" => &[("chat-method", "oauth")],
-        "gdrive" if c["accessLevel"] != "full" => &[("readonly", "true")],
+        "gdrive" if c["accessLevel"] == "full" => &[("full", "true")],
+        "gdrive" => &[("readonly", "true")],
         _ => &[],
     };
     eprintln!("\nRe-authenticating {svc} / {id}...");
@@ -236,6 +237,30 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     }
     Ok(crate::profiles::merge_renewal(c, next))
 }
+fn drive_full_access(a: &Args, ask: impl FnOnce() -> Result<String>) -> Result<bool> {
+    if a.has("readonly") || a.has("read-only") {
+        if a.has("full") {
+            let flag = if a.has("readonly") {
+                "--readonly"
+            } else {
+                "--read-only"
+            };
+            return Err(invalid(format!(
+                "Choose one of {flag} and --full\nSuggestion: Pass only one of them"
+            )));
+        }
+        return Ok(false);
+    }
+    if a.has("full") {
+        return Ok(true);
+    }
+    match ask()?.trim() {
+        "" | "1" | "readonly" => Ok(false),
+        "2" | "full" => Ok(true),
+        _ => Err(invalid("Choose readonly or full")),
+    }
+}
+
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     let svc = if a.path[0] == "profile" {
         a.arg(0)?
@@ -285,11 +310,12 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
         "gtasks" => "tasks",
         "gmail" => "gmail.readonly gmail.send gmail.compose gmail.modify gmail.settings.basic",
         "gcal" => "calendar",
-        "gdrive" if (a.has("read-only") || a.has("readonly")) && a.has("full") => {
-            return Err(invalid("Choose read-only or full access"));
+        "gdrive"
+            if drive_full_access(a, || prompt("Access (readonly or full) [readonly]", false))? =>
+        {
+            "drive"
         }
-        "gdrive" if a.has("read-only") || a.has("readonly") => "drive.readonly",
-        "gdrive" => "drive",
+        "gdrive" => "drive.readonly",
         "gdocs" => "documents drive",
         "gsheets" => "spreadsheets drive.file drive.readonly",
         "gslides" => "presentations drive.file drive.readonly",
@@ -299,6 +325,7 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
         }
         _ => return Err(invalid("Unknown Google service")),
     };
+    let full_drive = scopes == "drive";
     let (client_id, _) = app()?;
     let scopes = scopes
         .split_whitespace()
@@ -346,12 +373,7 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
         }
     }
     if svc == "gdrive" {
-        credentials["accessLevel"] = if a.has("read-only") || a.has("readonly") {
-            "readonly"
-        } else {
-            "full"
-        }
-        .into()
+        credentials["accessLevel"] = if full_drive { "full" } else { "readonly" }.into();
     }
     let summary = match svc {
         "gchat" => {
@@ -433,7 +455,7 @@ mod wire_tests {
             }
         });
         let a = Args::parse(&crate::catalog::load(), argv).unwrap();
-        let credentials = json!({"access_token":"fixture"});
+        let credentials = json!({"access_token":"fixture","accessLevel":"full"});
         let ctx = Context {
             remote: false,
             args: &a,
@@ -497,21 +519,49 @@ mod wire_tests {
         );
     }
     #[test]
+    fn drive_access_selection() {
+        let catalog = crate::catalog::load();
+        for (answer, full) in [("", false), ("readonly", false), ("full", true)] {
+            assert_eq!(
+                drive_full_access(&Args::default(), || Ok(answer.into())).unwrap(),
+                full
+            );
+        }
+        for flag in ["--full", "--readonly", "--read-only"] {
+            let mut args = vec!["gdrive", "profile", "add", flag];
+            let parsed = Args::parse(&catalog, &args).unwrap();
+            assert_eq!(
+                drive_full_access(&parsed, || panic!()).unwrap(),
+                flag == "--full"
+            );
+            if flag != "--full" {
+                args.push("--full");
+                let parsed = Args::parse(&catalog, &args).unwrap();
+                assert!(
+                    drive_full_access(&parsed, || panic!())
+                        .unwrap_err()
+                        .1
+                        .contains(flag)
+                );
+            }
+        }
+    }
+    #[test]
     fn drive_single_file_writes() {
         exercise(
             &["gdrive", "move", "file", "new"],
             vec![
                 (
                     "GET",
-                    "/files/file?fields=id,name,parents&supportsAllDrives=true",
+                    "/files/file?fields=parents&supportsAllDrives=true",
                     Value::Null,
                     json!({"name":"doc","parents":["old"]}),
                 ),
                 (
                     "PATCH",
-                    "/files/file?addParents=new&fields=id%2Cname%2Cparents&supportsAllDrives=true&removeParents=old",
-                    json!({}),
-                    json!({"parents":["new"]}),
+                    "/files/file?addParents=new&fields=id%2Cname%2CmimeType%2Csize%2CcreatedTime%2CmodifiedTime%2Cowners%2Cparents%2CwebViewLink%2CwebContentLink%2Cstarred%2Ctrashed%2Cshared%2Cdescription&supportsAllDrives=true&removeParents=old",
+                    Value::Null,
+                    json!({"id":"file","name":"doc","parents":["new"]}),
                 ),
             ],
         );
@@ -521,7 +571,7 @@ mod wire_tests {
                 "POST",
                 "/files/file/permissions?supportsAllDrives=true&sendNotificationEmail=false&fields=id%2Ctype%2Crole%2CemailAddress%2Cdomain",
                 json!({"type":"anyone","role":"reader","allowFileDiscovery":false}),
-                json!({"id":"permission"}),
+                json!({"id":"permission","type":"anyone","role":"reader"}),
             )],
         );
         exercise(
@@ -533,7 +583,7 @@ mod wire_tests {
             ],
             vec![(
                 "PATCH",
-                "/files/test?fields=id,name&supportsAllDrives=true",
+                "/files/test?fields=id,name,mimeType,size,createdTime,modifiedTime,owners,parents,webViewLink,webContentLink,starred,trashed,shared,description&supportsAllDrives=true",
                 json!({"name":"new name"}),
                 json!({"id":"test","name":"new name"}),
             )],
@@ -828,7 +878,7 @@ mod comparison {
         }
         if matches!(
             args.path[0].as_str(),
-            "gdocs" | "gslides" | "gsheets" | "gscript"
+            "gdrive" | "gdocs" | "gslides" | "gsheets" | "gscript"
         ) && let Err(Error(code, msg)) = files::prepare(&mut args)
         {
             println!("{code}: {msg}\nEND OUTPUT");
@@ -840,7 +890,7 @@ mod comparison {
             service: &args.path[0],
             profile: "demo",
             read_only: std::env::var_os("GOOGLE_READ_ONLY").is_some(),
-            credentials: &json!({"access_token":"synthetic-google-token","email":"test@example.org","type":"oauth","scope":std::env::var("GOOGLE_SCOPE").ok()}),
+            credentials: &json!({"access_token":"synthetic-google-token","accessLevel":std::env::var("GOOGLE_ACCESS").unwrap_or_else(|_|"full".into()),"email":"test@example.org","type":"oauth","scope":std::env::var("GOOGLE_SCOPE").ok()}),
         };
         let base = std::env::var("GOOGLE_FIXTURE").unwrap();
         assert!(base.starts_with("http://127.0.0.1:"));
@@ -857,7 +907,7 @@ mod comparison {
                 );
                 chat::execute(&ctx, &client, &client, &Client::new(&ctx, &base).unwrap())
             }
-            "gdocs" | "gslides" | "gsheets" | "gscript" => {
+            "gdrive" | "gdocs" | "gslides" | "gsheets" | "gscript" => {
                 let drive = format!(
                     "{}/drive/v3",
                     url::Url::parse(&base)
@@ -922,6 +972,11 @@ mod comparison {
     #[ignore = "Docker with the Bun reference"]
     fn compare_bun_workspace() {
         compare("tests/workspace.ts")
+    }
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_drive() {
+        compare("tests/drive.ts")
     }
     #[test]
     #[ignore = "Docker with the Bun reference"]

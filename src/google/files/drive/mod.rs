@@ -1,19 +1,10 @@
 use super::*;
 mod batch;
 mod list;
+mod media;
 const FOLDER: &str = "application/vnd.google-apps.folder";
 const SHORTCUT: &str = "application/vnd.google-apps.shortcut";
 const FIELDS: &str = "id,name,mimeType,size,md5Checksum,createdTime,modifiedTime,owners(displayName,emailAddress),parents,webViewLink,webContentLink,starred,trashed,shared,description,shortcutDetails(targetId,targetMimeType)";
-fn positive(a: &Args, k: &str, default: usize) -> Result<usize> {
-    a.get(k)
-        .map(|s| {
-            s.parse::<usize>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| invalid(format!("Invalid --{k}")))
-        })
-        .unwrap_or(Ok(default))
-}
 fn quote(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
 }
@@ -30,32 +21,50 @@ fn bytes(size: u64) -> String {
         ["B", "KB", "MB", "GB"][unit]
     )
 }
-fn normalize(v: &Value) -> Value {
-    let mut f = json!({"id":v["id"],"name":v["name"].as_str().unwrap_or("Untitled"),"mimeType":v["mimeType"].as_str().unwrap_or("application/octet-stream"),"size":v["size"].as_u64().or_else(||text(v,"size").parse::<u64>().ok()),"md5Checksum":v["md5Checksum"],"modifiedTime":v["modifiedTime"],"createdTime":v["createdTime"]});
+fn normalize(v: &Value, location: Option<(&str, usize)>) -> Value {
+    let field = |key: &str| v[key].as_str().filter(|s| !s.is_empty());
+    let mut f = json!({
+        "id":v["id"],
+        "name":field("name").unwrap_or("Untitled"),
+        "mimeType":field("mimeType").unwrap_or("application/octet-stream"),
+        "size":v["size"].as_u64().or_else(||field("size")?.parse::<u64>().ok()),
+        "md5Checksum":field("md5Checksum"),
+        "modifiedTime":field("modifiedTime"),
+        "createdTime":field("createdTime"),
+    });
+    if let Some((path, depth)) = location {
+        f["path"] = path.into();
+        f["depth"] = depth.into()
+    }
     f["parents"] = json!(items(v, "parents"));
     f["owners"] = json!(
         items(v, "owners")
             .iter()
             .map(|o| o["displayName"]
                 .as_str()
-                .or(o["emailAddress"].as_str())
+                .filter(|s| !s.is_empty())
+                .or(o["emailAddress"].as_str().filter(|s| !s.is_empty()))
                 .unwrap_or("Unknown"))
             .collect::<Vec<_>>()
     );
     for k in ["starred", "shared", "trashed"] {
         f[k] = (v[k] == true).into()
     }
-    if v["shortcutDetails"]["targetId"].is_string() {
-        f["shortcutDetails"] = v["shortcutDetails"].clone()
+    let shortcut = &v["shortcutDetails"];
+    if !text(shortcut, "targetId").is_empty() {
+        f["shortcutDetails"] = json!({"targetId":shortcut["targetId"]});
+        if !text(shortcut, "targetMimeType").is_empty() {
+            f["shortcutDetails"]["targetMimeType"] = shortcut["targetMimeType"].clone();
+        }
     }
-    f["webViewLink"] = v["webViewLink"].clone();
-    if v["description"].is_string() {
+    f["webViewLink"] = json!(field("webViewLink"));
+    if !text(v, "description").is_empty() {
         f["description"] = v["description"].clone()
     }
     f
 }
 fn show(raw: &Value, json: bool) {
-    let f = normalize(raw);
+    let f = normalize(raw, None);
     if json {
         println!("{f:#}");
         return;
@@ -105,39 +114,92 @@ fn show(raw: &Value, json: bool) {
         opt(raw, k, label)
     }
 }
-fn permissions(client: &Client, file: &str) -> Result<Vec<Value>> {
-    let mut rows = vec![];
-    let mut token = String::new();
-    loop {
-        let mut p=vec![("supportsAllDrives","true".into()),("fields","nextPageToken,permissions(id,type,role,emailAddress,domain,displayName,allowFileDiscovery)".into())];
-        if !token.is_empty() {
-            p.push(("pageToken", token.clone()))
-        }
-        let v = client.get(&query(&format!("/files/{file}/permissions"), &p))?;
-        rows.extend_from_slice(items(&v, "permissions"));
-        token = text(&v, "nextPageToken").into();
-        if token.is_empty() {
-            return Ok(rows);
-        }
-    }
+const WRITE_FIELDS: &str = "id,name,mimeType,size,createdTime,modifiedTime,owners,parents,webViewLink,webContentLink,starred,trashed,shared,description";
+
+fn api_error(status: u16, op: &str, msg: &str) -> Error {
+    let code = match status {
+        401 => "AUTH_FAILED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        429 => "RATE_LIMITED",
+        _ => "API_ERROR",
+    };
+    Error(code, format!("Failed to {op}: {msg}"))
 }
-fn share(client: &Client, file: &str, a: &Args) -> Result<()> {
+fn request(client: &Client, op: &str, method: &str, path: &str, payload: Value) -> Result<Value> {
+    client
+        .request_with_status(method, path, payload)
+        .map_err(|(status, Error(_, msg))| api_error(status, op, &msg))
+}
+fn permissions(client: &Client, file: &str) -> Result<Vec<Value>> {
+    let v = request(
+        client,
+        "list permissions",
+        "GET",
+        &format!(
+            "/files/{file}/permissions?supportsAllDrives=true&fields=permissions(id,type,role,emailAddress,domain,displayName,allowFileDiscovery)"
+        ),
+        Value::Null,
+    )?;
+    Ok(items(&v, "permissions").to_vec())
+}
+fn target(a: &Args) -> Result<&'static str> {
     let kinds = ["user", "anyone", "group", "domain"]
         .into_iter()
-        .filter(|k| a.has(k) || *k == "anyone" && a.has("public"))
+        .filter(|k| {
+            if *k == "anyone" {
+                a.has(k) || a.has("public")
+            } else {
+                a.get(k).is_some_and(|s| !s.is_empty())
+            }
+        })
         .collect::<Vec<_>>();
-    let [kind] = kinds.as_slice() else {
-        return Err(invalid("Choose one sharing target"));
-    };
-    let role = a.get("role").unwrap_or("reader");
-    if !matches!(role, "reader" | "commenter" | "writer")
-        || a.has("message") && !a.has("notify")
-        || a.has("allow-discovery") && *kind != "anyone"
-    {
-        return Err(invalid("Invalid sharing options"));
+    match kinds.as_slice() {
+        [] => Err(invalid(
+            "Specify one of --anyone, --user, --domain, or --group",
+        )),
+        [kind] => Ok(kind),
+        _ => Err(invalid(
+            "--anyone, --user, --domain, and --group are mutually exclusive",
+        )),
     }
+}
+pub(super) fn prepare(a: &mut Args) -> Result<()> {
+    match a.path.get(1).map(String::as_str) {
+        Some("move" | "shortcut") => batch::prepare(a)?,
+        Some("list" | "search") => list::prepare(a)?,
+        Some("share") => {
+            if target(a)? != "anyone" && a.has("allow-discovery") {
+                return Err(invalid("--allow-discovery only applies with --anyone"));
+            }
+            let role = a.get("role").unwrap_or("reader");
+            if !matches!(role, "reader" | "commenter" | "writer") {
+                return Err(invalid(format!(
+                    "Invalid role: {role}\nSuggestion: Use reader, commenter, or writer"
+                )));
+            }
+        }
+        Some("unshare") => match (
+            a.get("permission-id").is_some_and(|s| !s.is_empty()),
+            a.has("anyone"),
+        ) {
+            (false, false) => return Err(invalid("Specify --permission-id or --anyone")),
+            (true, true) => {
+                return Err(invalid(
+                    "--permission-id and --anyone are mutually exclusive",
+                ));
+            }
+            _ => (),
+        },
+        _ => (),
+    }
+    Ok(())
+}
+fn share(client: &Client, file: &str, a: &Args) -> Result<()> {
+    let kind = target(a)?;
+    let role = a.get("role").unwrap_or("reader");
     let mut body = json!({"type":kind,"role":role});
-    match *kind {
+    match kind {
         "anyone" => body["allowFileDiscovery"] = a.has("allow-discovery").into(),
         "domain" => body["domain"] = json!(a.get("domain")),
         _ => body["emailAddress"] = json!(a.get(kind)),
@@ -150,74 +212,23 @@ fn share(client: &Client, file: &str, a: &Args) -> Result<()> {
     if let Some(msg) = a.get("message") {
         params.push(("emailMessage", msg.into()))
     }
-    let result = client.call(
+    let result = request(
+        client,
+        "share file",
         "POST",
         &query(&format!("/files/{file}/permissions"), &params),
         body,
     )?;
     println!(
-        "Permission created\n  Permission ID: {}\n  Type: {kind}\n  Role: {role}",
-        text(&result, "id")
+        "Permission created\n  Permission ID: {}\n  Type: {}\n  Role: {}",
+        text(&result, "id"),
+        text(&result, "type"),
+        text(&result, "role")
     );
     opt(&result, "emailAddress", "  Email");
     opt(&result, "domain", "  Domain");
-    if *kind == "anyone" {
+    if result["type"] == "anyone" {
         println!("  Public URL: https://drive.google.com/uc?id={file}")
-    }
-    Ok(())
-}
-fn put(client: &Client, a: &Args) -> Result<()> {
-    let path = std::path::Path::new(a.arg(0)?);
-    let data = fs::read(path)?;
-    let name = a
-        .get("name")
-        .or_else(|| path.file_name()?.to_str())
-        .ok_or_else(|| invalid("Invalid name"))?;
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let ty = a
-        .get("type")
-        .unwrap_or_else(|| mime(&ext).unwrap_or("application/octet-stream"));
-    let mut body = json!({"name":name});
-    if let Some(folder) = a.get("folder") {
-        body["parents"] = json!([id(folder)?])
-    }
-    if a.has("convert") {
-        let kind = match ty {
-            "text/csv"
-            | "text/tab-separated-values"
-            | "application/vnd.ms-excel"
-            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            | "application/vnd.oasis.opendocument.spreadsheet" => "spreadsheet",
-            "application/vnd.ms-powerpoint"
-            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-            | "application/vnd.oasis.opendocument.presentation" => "presentation",
-            "text/plain"
-            | "text/html"
-            | "text/markdown"
-            | "application/msword"
-            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            | "application/vnd.oasis.opendocument.text"
-            | "application/rtf"
-            | "application/pdf" => "document",
-            _ => return Err(invalid("Unsupported conversion")),
-        };
-        body["mimeType"] = format!("application/vnd.google-apps.{kind}").into()
-    }
-    let result = upload(client, "", body, ty, &data)?;
-    println!(
-        "Uploaded: {}\n  ID: {}\n  Size: {}\n  Type: {}",
-        text(&result, "name"),
-        text(&result, "id"),
-        bytes(data.len() as u64),
-        text(&result, "mimeType")
-    );
-    opt(&result, "webViewLink", "  Link");
-    if a.has("public") {
-        share(client, id(text(&result, "id"))?, a)?
     }
     Ok(())
 }
@@ -228,37 +239,61 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
         return list::run(ctx, client);
     }
     if !matches!(op.as_str(), "get" | "permissions" | "download") && !a.has("dry-run") {
-        ctx.writable(&op)?;
-        if ctx.credentials["accessLevel"] == "readonly" {
-            return Err(Error(
-                "PERMISSION_DENIED",
-                "This profile has read-only access".into(),
-            ));
+        let action = match op.as_str() {
+            "put" => "upload file",
+            "copy" => "copy file",
+            "mkdir" => "create folder",
+            "rename" => "rename file",
+            "move" => "move file",
+            "shortcut" => "create shortcut",
+            "trash" => "trash file",
+            "share" => "share file",
+            "unshare" => "remove permission",
+            _ => return Err(invalid("Unknown Drive operation")),
+        };
+        ctx.writable(action)?;
+        if matches!(
+            op.as_str(),
+            "put" | "copy" | "mkdir" | "rename" | "move" | "shortcut"
+        ) && ctx.credentials["accessLevel"] != "full"
+        {
+            return Err(Error("PERMISSION_DENIED","This profile has read-only access\nSuggestion: Create a new profile with full access: agentio gdrive profile add --full".into()));
         }
     }
     if matches!(op.as_str(), "move" | "shortcut") {
         return batch::run(client, a, op == "shortcut");
     }
     if op == "put" {
-        return put(client, a);
+        return media::put(client, a);
     }
     if op == "mkdir" {
         let mut body = json!({"name":a.arg(0)?,"mimeType":FOLDER});
         if let Some(parent) = a.get("parent") {
             body["parents"] = json!([id(parent)?])
         }
-        let v = client.call(
+        let v = request(
+            client,
+            "create folder",
             "POST",
-            "/files?fields=id,name,webViewLink&supportsAllDrives=true",
+            &format!("/files?fields={WRITE_FIELDS}&supportsAllDrives=true"),
             body,
         )?;
+        let v = normalize(&v, None);
         println!("Created folder: {} ({})", text(&v, "name"), text(&v, "id"));
         opt(&v, "webViewLink", "  Link");
         return Ok(());
     }
     let file = id(a.arg(0)?)?;
     let path = format!("/files/{file}");
-    let metadata = || client.get(&format!("{path}?fields={FIELDS}&supportsAllDrives=true"));
+    let metadata = || {
+        request(
+            client,
+            "get file",
+            "GET",
+            &format!("{path}?fields={FIELDS}&supportsAllDrives=true"),
+            Value::Null,
+        )
+    };
     match op.as_str() {
         "get" => show(&metadata()?, a.has("json")),
         "rename" | "trash" => {
@@ -267,30 +302,34 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             } else {
                 (json!({"trashed":true}), "Trashed")
             };
-            let v = client.call(
+            let v = request(
+                client,
+                &format!("{op} file"),
                 "PATCH",
-                &format!("{path}?fields=id,name&supportsAllDrives=true"),
+                &format!("{path}?fields={WRITE_FIELDS}&supportsAllDrives=true"),
                 body,
             )?;
-            println!("{label}: {} ({file})", text(&v, "name"));
+            let v = normalize(&v, None);
+            println!("{label}: {} ({})", text(&v, "name"), text(&v, "id"));
         }
         "copy" => {
-            let name = if let Some(n) = a.get("name") {
-                n.into()
-            } else {
-                format!("Copy of {}", text(&metadata()?, "name"))
-            };
-            let mut body = json!({"name":name});
-            if let Some(folder) = a.get("folder") {
-                body["parents"] = json!([id(folder)?])
+            let mut body = json!({});
+            if let Some(name) = a.get("name").filter(|s| !s.is_empty()) {
+                body["name"] = name.into()
             }
-            let v = client.call(
+            if let Some(folder) = a.get("folder").filter(|s| !s.is_empty()) {
+                body["parents"] = json!([folder])
+            }
+            let v = request(
+                client,
+                "copy file",
                 "POST",
                 &format!(
                     "{path}/copy?fields=id,name,mimeType,parents,webViewLink&supportsAllDrives=true"
                 ),
                 body,
             )?;
+            let v = normalize(&v, None);
             println!(
                 "Copied: {}\n  ID: {}\n  Type: {}",
                 text(&v, "name"),
@@ -302,38 +341,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             }
             opt(&v, "webViewLink", "  Link")
         }
-        "download" => {
-            let v = metadata()?;
-            let ty = text(&v, "mimeType");
-            let (route, ty) = if let Some(kind) = ty.strip_prefix("application/vnd.google-apps.") {
-                let fmt = a
-                    .get("export")
-                    .ok_or_else(|| invalid("Workspace files require --export"))?;
-                if !matches!(
-                    (kind, fmt),
-                    ("spreadsheet", "xlsx" | "csv" | "pdf" | "ods" | "tsv")
-                        | ("document", "pdf" | "docx" | "odt" | "txt" | "html" | "rtf")
-                        | ("presentation", "pptx" | "pdf" | "odp" | "txt")
-                        | ("drawing", "pdf" | "png" | "jpeg" | "svg")
-                ) {
-                    return Err(invalid("Unsupported export format"));
-                }
-                let m = mime(fmt)?;
-                (
-                    query(&format!("{path}/export"), &[("mimeType", m.into())]),
-                    m,
-                )
-            } else {
-                (format!("{path}?alt=media&supportsAllDrives=true"), ty)
-            };
-            let out = a.get("output").ok_or_else(|| invalid("Missing --output"))?;
-            let n = download(client, &route, Some(out))?;
-            println!(
-                "Downloaded: {}\n  Path: {out}\n  Size: {}\n  Type: {ty}",
-                text(&v, "name"),
-                bytes(n)
-            )
-        }
+        "download" => media::download(client, a, &path, &normalize(&metadata()?, None))?,
         "permissions" => {
             let rows = permissions(client, file)?;
             if rows.is_empty() {
@@ -346,8 +354,13 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                     .as_str()
                     .or(p["domain"].as_str())
                     .unwrap_or_else(|| text(&p, "type"));
+                let discovery = if p["type"] == "anyone" && p["allowFileDiscovery"] == true {
+                    " (discoverable)"
+                } else {
+                    ""
+                };
                 println!(
-                    "  {:<10} {target}\n    ID: {}",
+                    "  {:<10} {target}{discovery}\n    ID: {}",
                     text(&p, "role"),
                     text(&p, "id")
                 );
@@ -356,19 +369,23 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
         }
         "share" => share(client, file, a)?,
         "unshare" => {
-            if a.has("permission-id") == a.has("anyone") {
-                return Err(invalid("Choose --permission-id or --anyone"));
-            }
-            let permission = if let Some(pid) = a.get("permission-id") {
+            let permission = if let Some(pid) = a.get("permission-id").filter(|s| !s.is_empty()) {
                 pid.to_owned()
             } else {
                 permissions(client, file)?
                     .iter()
                     .find(|p| p["type"] == "anyone")
                     .map(|p| text(p, "id").to_owned())
-                    .ok_or_else(|| Error("NOT_FOUND", "No anyone permission".into()))?
+                    .ok_or_else(|| {
+                        Error(
+                            "NOT_FOUND",
+                            "No anyone-with-link permission found on this file".into(),
+                        )
+                    })?
             };
-            client.call(
+            request(
+                client,
+                "remove permission",
                 "DELETE",
                 &format!(
                     "{path}/permissions/{}?supportsAllDrives=true",

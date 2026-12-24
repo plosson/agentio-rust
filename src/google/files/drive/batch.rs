@@ -18,83 +18,178 @@ fn row(target: &str, parent: &str, name: Option<&str>) -> Result<Row> {
             .map(String::from),
     })
 }
-fn rows(a: &Args, shortcut: bool, legacy: bool) -> Result<Vec<Row>> {
-    if a.has("batch") {
+fn chunk_size(a: &Args) -> Result<usize> {
+    let Some(s) = a.get("chunk") else {
+        return Ok(50);
+    };
+    s.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.fract() == 0. && (1.0..=100.0).contains(n))
+        .map(|n| n as usize)
+        .ok_or_else(|| {
+            invalid(format!(
+                "Invalid --chunk: {s}\nSuggestion: Use a whole number from 1 to 100"
+            ))
+        })
+}
+
+pub(super) fn prepare(a: &mut Args) -> Result<()> {
+    let shortcut = a.path[1] == "shortcut";
+    if !shortcut && !a.has("dry-run") && !a.has("to") && !a.has("batch") && a.pos.len() == 2 {
+        return Ok(());
+    }
+    if let Some(source) = a.get("batch") {
         if !a.pos.is_empty() || a.has("to") || a.has("name") || a.has("parent") {
-            return Err(invalid("Use --batch on its own"));
+            return Err(invalid(if shortcut {
+                "--batch cannot be combined with a target, --parent or --name\nSuggestion: Put every shortcut in the CSV"
+            } else {
+                "--batch cannot be combined with IDs or --to\nSuggestion: Put every move in the CSV"
+            }));
         }
+        let text = if source == "-" {
+            let raw = if io::stdin().is_terminal() {
+                String::new()
+            } else {
+                io::read_to_string(io::stdin())?
+            };
+            if raw.is_empty() {
+                let cols = if shortcut {
+                    "targetId,parentId[,name]"
+                } else {
+                    "fileId,destFolderId"
+                };
+                return Err(invalid(format!(
+                    "No input on stdin\nSuggestion: Pipe {cols} lines, or pass a file path"
+                )));
+            }
+            raw
+        } else {
+            fs::read_to_string(source).map_err(|e| invalid(format!("Cannot read {source}: {e}")))?
+        };
+        // Snapshot the input once before profile resolution, including piped CSV.
+        a.flags.insert("drive-csv".into(), vec![text]);
+    }
+    rows(a, shortcut, false)?;
+    chunk_size(a)?;
+    Ok(())
+}
+fn rows(a: &Args, shortcut: bool, legacy: bool) -> Result<Vec<Row>> {
+    if let Some(text) = a.get("drive-csv") {
         let mut rows = vec![];
-        for line in input(a, "unused", "batch")?
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with('#'))
-        {
+        let mut bad = vec![];
+        let mut first = true;
+        for (i, line) in text.lines().enumerate() {
+            let line = line.trim_start_matches('\u{feff}').trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
             let cells = csv(line);
-            let header = cells[0].to_ascii_lowercase().replace(['-', ' ', '_'], "");
-            if rows.is_empty()
-                && (matches!(header.as_str(), "fileid" | "id")
-                    || shortcut && matches!(header.as_str(), "targetid" | "target"))
+            let header = cells[0].to_ascii_lowercase();
+            if std::mem::take(&mut first)
+                && (matches!(
+                    header.as_str(),
+                    "fileid" | "file id" | "file_id" | "file-id" | "id"
+                ) || shortcut
+                    && matches!(
+                        header.as_str(),
+                        "targetid" | "target id" | "target_id" | "target-id" | "target"
+                    ))
             {
                 continue;
             }
-            if cells.len() < 2 || cells.len() > if shortcut { 3 } else { 2 } {
-                return Err(invalid("Invalid CSV row"));
+            if cells.len() < 2
+                || cells.len() > if shortcut { 3 } else { 2 }
+                || cells[0].is_empty()
+                || cells[1].is_empty()
+            {
+                bad.push(i + 1);
+                continue;
             }
             rows.push(row(&cells[0], &cells[1], cells.get(2).map(String::as_str))?)
         }
+        if !bad.is_empty() {
+            let mut shown = bad
+                .iter()
+                .take(10)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if bad.len() > 10 {
+                shown.push_str(", ...")
+            }
+            let usage = if shortcut {
+                "targetId,parentId[,name] (quote a name that holds commas)"
+            } else {
+                "fileId,destFolderId"
+            };
+            return Err(invalid(format!(
+                "Invalid batch line(s): {shown}\nSuggestion: Each line must be {usage}"
+            )));
+        }
         if rows.is_empty() {
-            return Err(invalid("Empty batch"));
+            return Err(invalid(if shortcut {
+                "The batch input holds no shortcuts"
+            } else {
+                "The batch input holds no moves"
+            }));
         }
         return Ok(rows);
     }
     if legacy || (!shortcut && !a.has("to") && a.pos.len() == 2) {
         return Ok(vec![row(a.arg(0)?, a.arg(1)?, None)?]);
     }
+    if shortcut && a.pos.is_empty() {
+        return Err(invalid(
+            "Specify <target-id-or-url> --parent <folder-id>, or --batch <file|->",
+        ));
+    }
     let parent = a
         .get(if shortcut { "parent" } else { "to" })
-        .ok_or_else(|| invalid("Missing destination folder"))?;
+        .ok_or_else(|| {
+            invalid(if shortcut {
+                "--parent is required\nSuggestion: Use \"root\" for My Drive root"
+            } else {
+                "Specify <file-id> <folder-id>, <ids...> --to <folder-id>, or --batch <file|->"
+            })
+        })?;
     if a.pos.is_empty() {
-        return Err(invalid("Missing file ID"));
+        return Err(invalid("Give at least one file ID to move with --to"));
     }
     a.pos
         .iter()
         .map(|target| row(target, parent, a.get("name")))
         .collect()
 }
-fn move_file(client: &Client, row: &Row, out: &mut Value, dry: bool) -> Result<()> {
+fn move_file(client: &Client, row: &Row) -> Result<Value> {
     let path = format!("/files/{}", row.target);
-    let meta = client.get(&format!(
-        "{path}?fields=id,name,parents&supportsAllDrives=true"
-    ))?;
-    out["name"] = meta["name"].clone();
-    let parents = items(&meta, "parents");
-    out["previousParents"] = json!(parents);
-    if parents.iter().any(|p| p == &row.parent) {
-        out["parents"] = json!(parents);
-        out["note"] = "Already in destination".into();
-        return Ok(());
-    }
-    if dry {
-        return Ok(());
-    }
+    let meta = request(
+        client,
+        "move file",
+        "GET",
+        &format!("{path}?fields=parents&supportsAllDrives=true"),
+        Value::Null,
+    )?;
     let mut params = vec![
         ("addParents", row.parent.clone()),
-        ("fields", "id,name,parents".into()),
+        ("fields", WRITE_FIELDS.into()),
         ("supportsAllDrives", "true".into()),
     ];
-    if !parents.is_empty() {
-        params.push((
-            "removeParents",
-            parents
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(","),
-        ))
+    let previous = items(&meta, "parents")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(",");
+    if !previous.is_empty() {
+        params.push(("removeParents", previous))
     }
-    let result = client.call("PATCH", &query(&path, &params), json!({}))?;
-    out["parents"] = result["parents"].clone();
-    Ok(())
+    request(
+        client,
+        "move file",
+        "PATCH",
+        &query(&path, &params),
+        Value::Null,
+    )
 }
 fn csv(line: &str) -> Vec<String> {
     let mut fields = Vec::new();
@@ -305,7 +400,8 @@ fn process(
         if let Some(name) = &row.name {
             out["name"] = name.clone().into()
         }
-        if !seen.insert((row.target.clone(), links.then(|| row.parent.clone()))) {
+        let duplicate = !seen.insert((row.target.clone(), links.then(|| row.parent.clone())));
+        if duplicate {
             out["status"] = "error".into();
             out["error"] = if links {
                 "Duplicate targetId,parentId in input; only the first entry is used"
@@ -313,7 +409,10 @@ fn process(
                 "Duplicate fileId in input; only the first entry is moved"
             }
             .into()
-        } else {
+        }
+        // Shortcut responses are grouped by input row. Duplicate moves, by
+        // contrast, have no lookup slot in the batch.
+        if links || !duplicate {
             let start = lookups.len();
             if links {
                 lookups.push(lookup(&row.target, "id,name,mimeType,trashed"));
@@ -327,7 +426,9 @@ fn process(
             } else {
                 lookups.push(lookup(&row.target, "id,name,parents"))
             }
-            slots.push((i, start..lookups.len()))
+            if !duplicate {
+                slots.push((i, start..lookups.len()))
+            }
         }
         output.push(out)
     }
@@ -380,18 +481,14 @@ pub(super) fn run(client: &Client, a: &Args, links: bool) -> Result<()> {
     let input = rows(a, links, legacy)?;
     if legacy {
         let row = &input[0];
-        let mut out = json!({});
-        move_file(client, row, &mut out, false)?;
-        println!("Moved: {} ({})", text(&out, "name"), row.target);
+        let out = move_file(client, row)?;
+        println!("Moved: {} ({})", text(&out, "name"), text(&out, "id"));
         if let Some(p) = out["parents"][0].as_str() {
             println!("  Folder: {p}")
         }
         return Ok(());
     }
-    let chunk = positive(a, "chunk", 50)?;
-    if chunk > 100 {
-        return Err(invalid("Use --chunk from 1 to 100"));
-    }
+    let chunk = chunk_size(a)?;
     let mut seen = HashSet::new();
     let (mut errors, mut existing, mut created) = (0, 0, 0);
     for group in input.chunks(chunk) {

@@ -383,6 +383,7 @@ pub(crate) fn request_raw(
         "PUT" => auth!(agent.put(url)).send_json(body),
         "POST" if body.is_null() => auth!(agent.post(url)).send_empty(),
         "POST" => auth!(agent.post(url)).send_json(body),
+        "PATCH" if body.is_null() => auth!(agent.patch(url)).send_empty(),
         "PATCH" => auth!(agent.patch(url)).send_json(body),
         "DELETE" => auth!(agent.delete(url)).call(),
         _ => return Err(invalid("Unsupported HTTP method")),

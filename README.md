@@ -115,6 +115,8 @@ Slack message collection combines conversation history and search, groups replie
 
 Slack canvas reads parse only the canvas HTML, omit repeated title headings and report content that cannot round-trip through Markdown. The Docker suite compares the upstream fixture and edge cases for lists, mentions, code, tables, files and layout warnings.
 
+Google Drive setup defaults to read-only OAuth access. Use `--full` for write access. Reauthentication preserves the current access level. Recursive listings include shared drives, track visited folders and can follow shortcuts. Uploads and downloads stream file contents. The Docker suite compares CLI output, SDK requests, uploaded metadata and downloaded bytes with Bun using a loopback server.
+
 Drive batches move files and create shortcuts using multipart requests. The client matches responses by content ID, retries individual transient failures and checks shortcut parents locally. A dry run performs metadata lookups only.
 
 Spotify library search matches names without regard to accents or case. It checks album names, playlist descriptions and, with `--in-playlists`, items in owned and collaborative playlists. Docker fixtures compare account, catalog, library, history, device and queue output against Bun in both text and URI-only modes. Tests use synthetic metadata, isolated vaults and a loopback API.

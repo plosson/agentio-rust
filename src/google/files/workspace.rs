@@ -3,6 +3,9 @@ use super::*;
 use ureq::http::Response;
 
 pub fn prepare(a: &mut Args) -> Result<()> {
+    if a.path[0] == "gdrive" {
+        return drive::prepare(a);
+    }
     if a.path[0] == "gscript" {
         return script::prepare(a);
     }

@@ -7,7 +7,8 @@ fn exercise(
     links: bool,
     steps: Vec<Vec<(u16, Value)>>,
 ) -> (Vec<Value>, Vec<String>) {
-    let a = Args::parse(&crate::catalog::load(), argv).unwrap();
+    let mut a = Args::parse(&crate::catalog::load(), argv).unwrap();
+    prepare(&mut a).unwrap();
     let input = rows(&a, links, false).unwrap();
     let server = Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}/drive/v3", server.server_addr());

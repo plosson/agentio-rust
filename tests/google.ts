@@ -5,21 +5,21 @@ import {Command} from "commander";
 
 if(!await Bun.file("/.dockerenv").exists()) throw Error("Docker only");
 const token="synthetic-google-token";
-let readOnly=false, stdin="", webhook=false,scope:string|undefined;
+let accessLevel="full",readOnly=false, stdin="", webhook=false,scope:string|undefined;
 
 // Keep the reference command handlers, validation, read-only policy and SDK.
 // Isolate profile lookup, terminal input and registration of unrelated commands.
 mock.module("../../src/plugins/google/profile-tokens",()=>({getValidTokens:async()=>({tokens:{access_token:token},profile:"demo"})}));
 mock.module("../../src/config/config-manager",()=>({isProfileReadOnly:async()=>readOnly}));
 mock.module("../../src/auth/remote",()=>({isRemoteMode:()=>false}));
-mock.module("../../src/utils/stdin",()=>({readStdin:async()=>stdin?stdin.trim():null}));
+mock.module("../../src/utils/stdin",()=>({readStdin:async()=>stdin?stdin.trim():null,readStdinRaw:async()=>stdin||null}));
 const errors=await import("../../src/utils/errors");
 mock.module("../../src/utils/errors",()=>({...errors,handleError:(e)=>{throw e}}));
 mock.module("../../src/utils/profile-commands",()=>({createProfileCommands:(cmd)=>cmd.command("profile")}));
 mock.module("../../src/plugins/profile-host",()=>({addProfileWithSetup:()=>{throw Error("unexpected profile setup")}}));
 mock.module("../../src/plugins/google/shared",()=>({googleSnakeSetup:()=>()=>{},googleCamelSetup:()=>()=>{}}));
 mock.module("../../src/plugins/google/token-manager",()=>({createGoogleAuth:()=>({})}));
-mock.module("../../src/utils/client-factory",()=>({createClientGetter:({createClient})=>async()=>({client:createClient({accessToken:token,scope,type:webhook?"webhook":"oauth",email:"test@example.org"}),profile:"demo"})}));
+mock.module("../../src/utils/client-factory",()=>({createClientGetter:({createClient})=>async()=>({client:createClient({accessToken:token,accessLevel,scope,type:webhook?"webhook":"oauth",email:"test@example.org"}),profile:"demo"})}));
 mock.module("../../src/utils/command-tree",()=>({addExamples:cmd=>cmd}));
 
 export function redirect(url:string,resources:any[]){
@@ -33,10 +33,11 @@ export function redirect(url:string,resources:any[]){
 
 export async function compareGoogle(
   register:(program:Command)=>void, argv:string[], base:string, calls:unknown[],
-  options:{scope?:string,webhook?:boolean,readOnly?:boolean, stdin?:string, invalid?:boolean, resetFiles?:()=>void}={}
+  options:{accessLevel?:string,scope?:string,webhook?:boolean,readOnly?:boolean, stdin?:string, invalid?:boolean, resetFiles?:()=>void}={}
 ){
   const program=new Command();
   register(program);
+  accessLevel=options.accessLevel??"full";
   readOnly=!!options.readOnly;
   webhook=!!options.webhook;
   scope=options.scope;
@@ -44,12 +45,12 @@ export async function compareGoogle(
   calls.length=0;
   let expected="", expectedErr="";
   const write=process.stdout.write;
-  if(argv[0]==="gscript" && argv[1]==="get")process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
+  if(argv[0]==="gdrive" || (argv[0]==="gscript" && argv[1]==="get"))process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
   const log=console.log, error=console.error;
   const exit=process.exit;
   const stopped=Symbol();
   let expectedCode=0;
-  if(argv[0]==="gmail")process.exit=((code:number)=>{expectedCode=code;throw stopped;}) as typeof exit;
+  if(["gmail","gdrive"].includes(argv[0]))process.exit=((code:number)=>{expectedCode=code;throw stopped;}) as typeof exit;
   console.error=(s="")=>{expectedErr+=s+"\n"};
   console.log=(s="")=>{expected+=s+"\n"};
   try {await program.parseAsync(argv,{from:"user"});}
@@ -63,7 +64,7 @@ export async function compareGoogle(
   const reference=calls.splice(0);
   assert.equal(reference.length===0,readOnly || !!options.invalid,argv.join(" ")+" "+expected);
   const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","google::comparison::fixture","--ignored","--nocapture"],{
-    env:{...process.env,GOOGLE_CASE:JSON.stringify(argv),GOOGLE_FIXTURE:base,...(scope?{GOOGLE_SCOPE:scope}:{}),...(webhook?{GOOGLE_WEBHOOK:"1"}:{}),...(readOnly?{GOOGLE_READ_ONLY:"1"}:{})},
+    env:{...process.env,GOOGLE_CASE:JSON.stringify(argv),GOOGLE_FIXTURE:base,GOOGLE_ACCESS:accessLevel,...(scope?{GOOGLE_SCOPE:scope}:{}),...(webhook?{GOOGLE_WEBHOOK:"1"}:{}),...(readOnly?{GOOGLE_READ_ONLY:"1"}:{})},
     stdout:"pipe",stderr:"pipe",stdin:stdin?Buffer.from(stdin):"ignore"
   });
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);

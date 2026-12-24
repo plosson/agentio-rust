@@ -1,0 +1,169 @@
+import {mkdtempSync,writeFileSync,unlinkSync,existsSync} from "node:fs";
+import {mock} from "bun:test";
+import {drive} from "@googleapis/drive";
+import {redirect,compareGoogle} from "./google";
+
+const api=drive({version:"v3"});
+const calls:unknown[]=[];
+const entry={id:"doc",name:"Budget",mimeType:"text/plain",size:"2048",parents:["folder"],owners:[{emailAddress:"owner@example.org"}],starred:true,modifiedTime:"2025",webViewLink:"https://example.org/doc",description:"A note"};
+const permissions=[{id:"abc",type:"user",role:"owner",emailAddress:"owner@example.org",displayName:"Owner"},{id:"open",type:"anyone",role:"reader",allowFileDiscovery:true},{id:"org",type:"domain",role:"writer",domain:"example.org"}];
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const u=new URL(req.url);
+  const path=decodeURIComponent(u.pathname);
+  const raw=await req.text();
+  const type=req.headers.get("content-type")||"";
+  if(path==="/batch/drive/v3"){
+    const boundary=type.split("boundary=")[1];
+    const parts=raw.split("--"+boundary).slice(1,-1).map(part=>{
+      const [,method,route]=part.match(/(GET|PATCH|POST) (\S+) HTTP\/1.1/)!;
+      const sub=new URL(route,u);
+      const data=part.split("\r\n\r\n")[2]?.trim();
+      return {method,path:sub.pathname,query:Object.fromEntries(sub.searchParams),data:data?JSON.parse(data):null};
+    });
+    calls.push({path,parts,auth:req.headers.get("authorization")});
+    const replies=parts.map(({method,path,query,data},i)=>{
+      const id=path.split("/").at(-1)!;
+      let code=200,body:any;
+      if(id==="denied"){code=403;body={error:{message:"Access denied"}};}
+      else if(method==="POST")body={id:"created",name:data.name};
+      else if(method==="PATCH")body={id,name:"Moved",parents:[query.addParents]};
+      else if(query.q)body={files:query.q.includes("'existing'")?[{id:"old",name:"Present",parents:["root"]}]:[]};
+      else if(query.fields.includes("capabilities"))body={id,mimeType:id==="doc"?"text/plain":"application/vnd.google-apps.folder",capabilities:{canAddChildren:id!=="blocked"}};
+      else body={id,name:"Sample "+id,parents:[id==="same"?"dest":"old"],trashed:id==="deleted"};
+      return "--reply\r\nContent-Type: application/http\r\nContent-ID: <response-item-"+i+">\r\n\r\nHTTP/1.1 "+code+" Test\r\nContent-Type: application/json\r\n\r\n"+JSON.stringify(body)+"\r\n";
+    });
+    return new Response(replies.reverse().join("")+"--reply--\r\n",{headers:{"Content-Type":"multipart/mixed; boundary=reply"}});
+  }
+  let body:any;
+  if(type.startsWith("multipart/related")){
+    const boundary=type.split("boundary=")[1];
+    const parts=raw.split("--"+boundary).slice(1,3);
+    const [metadata,data]=parts.map(p=>p.slice(p.indexOf("\r\n\r\n")+4,-2));
+    body={meta:JSON.parse(metadata),data,mime:/content-type: ([^\r]+)/i.exec(parts[1])?.[1]};
+  }else body=raw?JSON.parse(raw):null;
+  calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
+    if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
+  }
+  if(path.startsWith("/upload/")){
+    if(body.meta.name==="error")return Response.json({error:{message:"Upload refused"}},{status:403});
+    return Response.json({...entry,...body.meta});
+  }
+  if(path.endsWith("/files") && req.method==="GET"){
+    const q=u.searchParams.get("q")||"";
+    const folder="application/vnd.google-apps.folder";
+    const child={id:"child",name:"Shared",mimeType:folder};
+    const alias={id:"shortcut",name:"Link",mimeType:"application/vnd.google-apps.shortcut",shortcutDetails:{targetId:"other",targetMimeType:folder}};
+    if(q.includes("'child' in parents"))return Response.json({files:[{id:"deep",name:"Child"},{id:"root",name:"Cycle",mimeType:folder}]});
+    if(q.includes("'other' in parents"))return Response.json({files:[{id:"extra",name:"Extra"}]});
+    if(q.includes("BOOM"))return Response.json({error:{message:"Bad query"}},{status:400});
+    if(q.includes("EMPTY"))return Response.json({files:[]});
+    if(u.searchParams.get("pageToken"))return Response.json({files:[child,alias]});
+    return Response.json({files:[entry],nextPageToken:"second"});
+  }
+  if(path.endsWith("/export")||u.searchParams.get("alt")==="media"){
+    if(path.endsWith("/refused"))return Response.json({error:{message:"Denied"}},{status:403});
+    return new Response(new Uint8Array([0,1,2,255,0,13,10]));
+  }
+  for(const kind of ["document","spreadsheet","presentation","drawing","form"]){
+    if(path.endsWith("/"+kind))return Response.json({...entry,id:kind,mimeType:"application/vnd.google-apps."+kind});
+  }
+  if(req.method==="DELETE")return new Response(null,{status:204});
+  if(path.endsWith("/permissions"))return Response.json(body?{...body,id:"created"}:{permissions:path.includes("/empty/")?[]:permissions});
+  if(path.endsWith("/empty"))return Response.json({id:"empty"});
+  return Response.json({...entry,...body});
+}});
+const url=server.url.origin;
+redirect(url,[api.files,api.permissions]);
+const originalFetch=globalThis.fetch;
+globalThis.fetch=((input,init)=>originalFetch(input==="https://www.googleapis.com/batch/drive/v3"?url+"/batch/drive/v3":input,init)) as typeof fetch;
+mock.module("@googleapis/drive",()=>({drive:()=>api}));
+const {registerGDriveCommands}=await import("../../src/plugins/google/gdrive/commands");
+let count=0;
+async function check(args:string[],options={}){
+  await compareGoogle(registerGDriveCommands,["gdrive",...args],url+"/drive/v3",calls,options);
+  count++;
+}
+try{
+  const link="https://drive.google.com/file/d/doc/view";
+  const user="reader@example.org";
+  const writes=[
+    ["mkdir","test"],["mkdir","test","--parent","https://drive.google.com/drive/folders/parent"],
+    ["move",link,"dest"],["move","doc","folder"],["rename",link,"New"],["trash","doc"],["copy",link],["copy","doc","--folder","dest","--name","Copy"],
+    ["share",link,"--anyone"],["share","doc","--anyone","--allow-discovery"],
+    ["share","doc","--domain","example.org","--role","writer"],
+    ["share","doc","--group",user,"--message","Please review"],
+    ["share","doc","--user",user,"--role","commenter","--notify","--message","Hello"],
+    ["unshare","doc","--permission-id","abc"],["unshare",link,"--anyone"]
+  ];
+  for(const args of writes){
+    await check(args);
+    await check(args,{readOnly:true});
+  }
+  for(const args of [
+    ["get","doc"],["get","empty"],["get",link,"--json"],["get","empty","--json"],
+    ["permissions",link],["permissions","empty"],["unshare","empty","--anyone"],
+    ["permissions","failed"],["share","locked","--anyone"],["unshare","missing","--permission-id","abc"],
+    ["copy","locked"],["trash","missing"],["rename","expired","New"]
+  ])await check(args);
+  for(const id of ["missing","failed","locked","expired","limited"])await check(["get",id]);
+  for(const args of [
+    ["share","doc"],["share","doc","--user",user,"--anyone"],["share","doc","--group",user,"--allow-discovery"],
+    ["share","doc","--anyone","--role","owner"],["unshare","doc"],["unshare","doc","--anyone","--permission-id","abc"]
+  ])await check(args,{invalid:true});
+  for(const args of [
+    ["list"],["list","--limit","1"],["list","--trash","--json"],["list","--query","EMPTY"],["list","--query","BOOM"],
+    ["list","--folder","here","--query","starred=true","--order","name","--fields","bytes,md5, modified,mime,Target,link,path,parents,owners,bytes"],
+    ["list","--recursive"],["list","--recursive","--max-depth","1","--json"],
+    ["list","--recursive","--follow-shortcuts","--json"],["list","--recursive","--limit","2"],
+    ["list","--recursive","--query","starred=true","--follow-shortcuts"],["list","--recursive","--query","BOOM"],
+    ["list","--recursive","--folder","https://drive.google.com/drive/folders/child","--max-depth","2"],
+    ["folders"],["folders","--parent","root","--query","starred=true"],["search","--query","company's"],
+    ["search","--query","test","--folder","root","--type","text/plain","--json"]
+  ])await check(args);
+  for(const args of [["list","--max-depth","2"],["list","--recursive","--max-depth","0"],["list","--fields","x,y"],
+    ["list","--limit","0"],["search","--query","test","--limit","1.5"]])await check(args,{invalid:true});
+  const dir=mkdtempSync("/tmp/drive-"),out=dir+"/download";
+  for(const [id,formats] of Object.entries({doc:["","pdf"],refused:[""],missing:[""],document:["","docx","png","pdf","odt","txt","html","rtf"],spreadsheet:["csv","xlsx","pdf","ods","tsv"],drawing:["svg","png","jpeg","pdf"],presentation:["pptx","pdf","odp","txt"],form:["","pdf"]})){
+    for(const format of formats){
+      if(existsSync(out))unlinkSync(out);
+      await check(["download",id,"--output",out,...(format?["--export",format]:[])]);
+    }
+  }
+  const csv=dir+"/first.csv";
+  writeFileSync(csv,"one,two\n1,2\n");
+  for(const args of [[],["--public"],["--convert","--name","second.csv","--folder","dest"],["--type","text/plain","--convert"],["--name","error"]]){
+    await check(["put",csv,...args]);
+  }
+  await check(["put",csv,"--type","application/pdf","--convert"],{invalid:true});
+  await check(["put",csv],{readOnly:true});
+  for(const args of [
+    ["move"],["move","doc"],["move","--to","dest"],["move","doc","--batch","-"],
+    ["move","doc","--to","folder","--chunk","101"],["move","--batch","-"],
+    ["shortcut"],["shortcut","doc"],["shortcut","--batch","-"],["shortcut","doc","--batch","-"],
+    ["shortcut","doc","--parent","root","--chunk","0"]
+  ])await check(args,{invalid:true});
+  for(const op of ["move","shortcut"]){
+    for(const stdin of ["# ignored\n","id,parent\nwrong\n,folder\n# skip\ninvalid\n","bad\n".repeat(12)]){
+      await check([op,"--batch","-"],{invalid:true,stdin});
+    }
+  }
+  for(const args of [
+    ["move","doc","dest","--dry-run"],["move","doc","same","--to","dest"],["move","doc","denied","--to","dest"],
+    ["move","doc","same","doc","--to","dest","--chunk","2"],["move","doc","same","--to","dest","--dry-run"],
+    ["shortcut",link,"--parent","root"],["shortcut","doc","--parent","root","--name","Custom","--allow-duplicates"],
+    ["shortcut","existing","--parent","root","--dry-run"],["shortcut","denied","--parent","root","--name","Custom"],
+    ["shortcut","doc","--parent","blocked"],["shortcut","doc","--parent","doc"],["shortcut","deleted","--parent","root","--dry-run"]
+  ])await check(args);
+  await check(["move","--batch","-"],{stdin:"fileId,destFolderId\ndoc,dest\nsame,dest\n"});
+  await check(["shortcut","--batch","-","--chunk","2"],{stdin:'targetId,parentId,name\ndoc,root,"test, sample"\nexisting,root\n'});
+  await check(["shortcut","--batch","-"],{stdin:"doc,root\ndoc,root\n"});
+  for(const accessLevel of ["readonly",""]){
+    for(const args of [["copy","doc"],["mkdir","test"],["rename","doc","Other"],["put",csv],["move","doc","dest"],["move","doc","--to","dest"],["shortcut","doc","--parent","root"]]){
+      await check(args,{accessLevel,invalid:true});
+    }
+    await check(["move","doc","dest","--dry-run"],{accessLevel});
+    await check(["shortcut","doc","--parent","root","--dry-run"],{accessLevel});
+  }
+  console.log("Matched "+count+" Drive cases against Bun");
+} finally{server.stop(true);}

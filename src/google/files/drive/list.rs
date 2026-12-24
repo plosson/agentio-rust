@@ -53,7 +53,12 @@ fn print_list(rows: &[Value], title: &str, extra: &[String]) -> Result<()> {
             .filter(|n| *n != 0)
             .map(bytes)
             .unwrap_or_else(|| "-".into());
-        let date = text(f, "modifiedTime").get(..10).unwrap_or("");
+        let date = text(f, "modifiedTime");
+        let date = if date.is_empty() {
+            "          "
+        } else {
+            date.get(..10).unwrap_or(date)
+        };
         let flags = format!(
             "{}{}",
             if f["starred"] == true { "*" } else { "" },
@@ -61,7 +66,7 @@ fn print_list(rows: &[Value], title: &str, extra: &[String]) -> Result<()> {
         );
         let label = f["path"].as_str().unwrap_or_else(|| text(f, "name"));
         println!(
-            "{kind:<7} {size:>8}  {date:<10}  {flags:<2} {label}{}",
+            "{kind:<7} {size:>8}  {date}  {flags:<2} {label}{}",
             if kind == "folder" { "/" } else { "" }
         );
         print!("  {}", text(f, "id"));
@@ -72,16 +77,10 @@ fn print_list(rows: &[Value], title: &str, extra: &[String]) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
-    let a = ctx.args;
-    let op = ctx.op();
-    let recursive = a.has("recursive");
-    if !recursive && (a.has("max-depth") || a.has("follow-shortcuts")) {
-        return Err(invalid(
-            "--max-depth and --follow-shortcuts need --recursive",
-        ));
-    }
+fn fields(a: &Args) -> Result<Vec<String>> {
+    const FIELDS: &str = "md5, bytes, modified, created, mime, owners, parents, path, link, target";
     let mut extra = vec![];
+    let mut unknown = vec![];
     for k in a
         .get("fields")
         .unwrap_or("")
@@ -89,13 +88,59 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
     {
-        field(&Value::Null, &k)?;
-        if !extra.contains(&k) {
+        if !FIELDS.split(", ").any(|name| name == k) {
+            unknown.push(k)
+        } else if !extra.contains(&k) {
             extra.push(k)
         }
     }
-    let limit = positive(a, "limit", if recursive { usize::MAX } else { 20 })?;
-    let depth = positive(a, "max-depth", usize::MAX)?;
+    if !unknown.is_empty() {
+        return Err(invalid(format!(
+            "Unknown --fields: {}\nSuggestion: Choose from: {FIELDS}",
+            unknown.join(", ")
+        )));
+    }
+    Ok(extra)
+}
+fn number(a: &Args, key: &str, default: usize) -> Result<usize> {
+    let Some(s) = a.get(key) else {
+        return Ok(default);
+    };
+    let hint = if key == "max-depth" {
+        " (direct children only)"
+    } else {
+        ""
+    };
+    s.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.fract() == 0. && *n >= 1.)
+        .map(|n| n as usize)
+        .ok_or_else(|| {
+            invalid(format!(
+                "Invalid --{key}: {s}\nSuggestion: Use a whole number from 1{hint}"
+            ))
+        })
+}
+pub(super) fn prepare(a: &Args) -> Result<()> {
+    fields(a)?;
+    if a.path[1] == "list" {
+        number(a, "limit", 20)?;
+        if !a.has("recursive") && (a.has("max-depth") || a.has("follow-shortcuts")) {
+            return Err(invalid(
+                "--max-depth and --follow-shortcuts need --recursive",
+            ));
+        }
+    }
+    Ok(())
+}
+pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
+    let a = ctx.args;
+    let op = ctx.op();
+    let recursive = a.has("recursive");
+    let extra = fields(a)?;
+    let limit = number(a, "limit", if recursive { usize::MAX } else { 20 })?;
+    let depth = number(a, "max-depth", usize::MAX)?;
     let parent = a
         .get("folder")
         .or(a.get("parent"))
@@ -110,14 +155,16 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
     'walk: while let Some((parent, prefix, level)) = queue.pop_front() {
         folders += 1;
         let descend = recursive && level < depth;
-        let separate = descend && a.has("query");
+        let separate = descend && a.get("query").is_some_and(|s| !s.is_empty());
         for folders_only in [false, true] {
             if folders_only && !separate {
                 break;
             }
             let mut filters = vec![];
-            if !parent.is_empty() {
-                filters.push(format!("'{parent}' in parents"))
+            let folder = format!("'{}' in parents", quote(&parent));
+            let q = a.get("query").filter(|s| !s.is_empty());
+            if recursive {
+                filters.push(folder.clone())
             }
             if !a.has("trash") {
                 filters.push("trashed = false".into())
@@ -125,31 +172,51 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
             if folders_only {
                 filters.push(format!(
                     "(mimeType = '{FOLDER}' or mimeType = '{SHORTCUT}')"
-                ))
-            } else {
-                if op == "folders" {
-                    filters.push(format!("mimeType = '{FOLDER}'"))
-                }
-                if let Some(q) = a.get("query") {
-                    filters.push(if op == "search" {
-                        format!("fullText contains '{}'", quote(q))
-                    } else {
-                        format!("({q})")
-                    })
-                }
+                ));
+            } else if op == "search" {
+                filters.push("trashed = false".into());
+                filters.push(format!("fullText contains '{}'", quote(q.unwrap_or(""))));
                 if let Some(ty) = a.get("type") {
                     filters.push(format!("mimeType = '{}'", quote(ty)))
+                }
+                if !parent.is_empty() {
+                    filters.push(folder)
+                }
+            } else {
+                if op == "folders" {
+                    filters.push(format!("mimeType = '{FOLDER}'"));
+                    filters.push("trashed = false".into());
+                }
+                if !recursive && !parent.is_empty() {
+                    filters.push(folder)
+                }
+                if let Some(q) = q {
+                    filters.push(if recursive {
+                        format!("({q})")
+                    } else {
+                        q.into()
+                    })
                 }
             }
             let mut token = String::new();
             let mut tokens = HashSet::new();
             loop {
                 let mut params = vec![
-                    ("fields", format!("nextPageToken,files({FIELDS})")),
+                    (
+                        "fields",
+                        if folders_only {
+                            "nextPageToken,files(id,name,mimeType,shortcutDetails(targetId,targetMimeType))".into()
+                        } else {
+                            format!("nextPageToken,files({FIELDS})")
+                        },
+                    ),
                     (
                         "orderBy",
                         a.get("order")
-                            .unwrap_or(if recursive {
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(if op == "folders" {
+                                "name"
+                            } else if recursive {
                                 "folder,name"
                             } else {
                                 "modifiedTime desc"
@@ -166,24 +233,40 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                         .to_string(),
                     ),
                 ];
+                if recursive {
+                    params.push(("supportsAllDrives", "true".into()));
+                    params.push(("includeItemsFromAllDrives", "true".into()));
+                }
                 if !filters.is_empty() {
                     params.push(("q", filters.join(" and ")))
                 }
                 if !token.is_empty() {
                     params.push(("pageToken", token.clone()))
                 }
-                let page = client.get(&query("/files", &params))?;
+                let page = request(
+                    client,
+                    if recursive {
+                        "list files recursively"
+                    } else {
+                        "list files"
+                    },
+                    "GET",
+                    &query("/files", &params),
+                    Value::Null,
+                )?;
                 for raw in items(&page, "files") {
-                    let mut f = normalize(raw);
-                    let path = format!("{prefix}{}", text(&f, "name"));
+                    let path = format!(
+                        "{prefix}{}",
+                        raw["name"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| text(raw, "id"))
+                    );
+                    let f = normalize(raw, recursive.then_some((&path, level)));
                     if !folders_only {
                         if rows.len() == limit {
                             truncated = true;
                             break 'walk;
-                        }
-                        if recursive {
-                            f["path"] = path.clone().into();
-                            f["depth"] = level.into()
                         }
                         rows.push(f.clone());
                         if !recursive && rows.len() == limit {
@@ -193,7 +276,8 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                     if descend && folders_only == separate {
                         let target = if f["mimeType"] == FOLDER {
                             text(&f, "id")
-                        } else if a.has("follow-shortcuts")
+                        } else if f["mimeType"] == SHORTCUT
+                            && a.has("follow-shortcuts")
                             && f["shortcutDetails"]["targetMimeType"] == FOLDER
                         {
                             text(&f["shortcutDetails"], "targetId")

@@ -11,19 +11,6 @@ mod script;
 mod sheets;
 mod slides;
 
-fn input(a: &Args, key: &str, file: &str) -> Result<String> {
-    match (a.get(key), a.get(file)) {
-        (Some(_), Some(_)) => Err(invalid(format!("Specify only one of --{key} and --{file}"))),
-        (Some(s), None) => Ok(s.into()),
-        (_, Some(p)) if p != "-" => Ok(fs::read_to_string(p)?),
-        _ if !io::stdin().is_terminal() => {
-            let mut s = String::new();
-            io::stdin().read_to_string(&mut s)?;
-            Ok(s)
-        }
-        _ => Err(invalid(format!("Provide --{key}, --{file} or stdin"))),
-    }
-}
 fn parse(s: &str) -> Result<Value> {
     serde_json::from_str(s).map_err(|e| invalid(format!("Invalid JSON: {e}")))
 }
@@ -65,26 +52,6 @@ pub(super) fn mime(fmt: &str) -> Result<&'static str> {
         "odp" => "application/vnd.oasis.opendocument.presentation",
         _ => return Err(invalid(format!("Unknown format: {fmt}"))),
     })
-}
-fn transfer() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(120)))
-        .build()
-        .into()
-}
-pub(super) fn download(drive: &Client, path: &str, output: Option<&str>) -> Result<u64> {
-    let mut res = transfer()
-        .get(format!("{}{path}", drive.base))
-        .header("Authorization", format!("Bearer {}", drive.token))
-        .call()
-        .map_err(|_| Error("API_ERROR", "Export failed".into()))?;
-    let mut reader = res.body_mut().as_reader();
-    if let Some(path) = output {
-        save_download(&mut reader, path)
-    } else {
-        Ok(io::copy(&mut reader, &mut io::stdout())?)
-    }
 }
 pub(super) fn save_download(reader: &mut impl Read, path: &str) -> Result<u64> {
     let mut tmp = tempfile::NamedTempFile::new_in(
@@ -137,39 +104,6 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
         Kind::Presentation => slides::execute(ctx, api, &format!("/{file}")),
         Kind::Spreadsheet => sheets::execute(ctx, api, &format!("/{file}")),
     }
-}
-fn upload(drive: &Client, file: &str, metadata: Value, kind: &str, data: &[u8]) -> Result<Value> {
-    let base = drive.base.replace("/drive/v3", "/upload/drive/v3");
-    let path = if file.is_empty() {
-        "/files".into()
-    } else {
-        format!("/files/{file}")
-    };
-    let url = format!("{base}{path}?uploadType=multipart&fields=id,name,mimeType,webViewLink,size");
-    multipart(drive, &url, file.is_empty(), metadata, kind, data)
-}
-pub(super) fn multipart(
-    drive: &Client,
-    url: &str,
-    create: bool,
-    metadata: Value,
-    kind: &str,
-    data: &[u8],
-) -> Result<Value> {
-    let (content_type, body) = multipart_body(&metadata, kind, data)?;
-    let agent = transfer();
-    let req = if create {
-        agent.post(url)
-    } else {
-        agent.patch(url)
-    };
-    req.header("Authorization", format!("Bearer {}", drive.token))
-        .header("Content-Type", content_type)
-        .send(body.as_slice())
-        .map_err(|_| Error("API_ERROR", "Google upload failed".into()))?
-        .body_mut()
-        .read_json()
-        .map_err(|_| config("Invalid Google response"))
 }
 fn multipart_body(metadata: &Value, kind: &str, data: &[u8]) -> Result<(String, Vec<u8>)> {
     use io::Write;
