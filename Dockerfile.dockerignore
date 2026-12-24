@@ -1,0 +1,6 @@
+**
+!Cargo.*
+!catalog.ts
+!src/**
+!tests/**
+!catalog.json

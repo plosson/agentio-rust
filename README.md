@@ -1,0 +1,64 @@
+# Agentio in Rust
+
+This is an in-progress port of Agentio 3.61.1 at `c7b5aa88176bb0261546d1efd152cd8000030854`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/c7b5aa88176bb0261546d1efd152cd8000030854) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
+
+## Docker
+
+Run from the repository root. The standalone build uses the checked-in command catalog and needs only Rust to build. Its final image contains the binary and a Debian runtime. No host configuration or host binaries are mounted.
+
+```sh
+docker build --target standalone -f Dockerfile -t agentio-rust .
+docker run --rm --network none agentio-rust --help
+```
+
+For a disposable local session, use synthetic data. The example runs the entire sequence in one container and discards its vault on exit.
+
+```sh
+docker run --rm --network none --entrypoint sh agentio-rust -ec '
+  export AGENTIO_PASSPHRASE="disposable example passphrase"
+  r=/usr/local/bin/agentio
+  "$r" vault init --no-migrate
+  "$r" secrets profile add --profile demo
+  "$r" secrets set EXAMPLE sample
+  "$r" secrets get EXAMPLE
+  "$r" usage --by profile --json
+'
+```
+
+The optional `compatibility` Docker target builds a **hybrid** image with the `upstream-plugins` feature, Bun and the checked-out TypeScript source. Its dispatcher selects the implementation before executing the command. It routes many commands to Bun, including some with a native implementation. It never retries a failed write through another implementation. Passing tests in this image does not establish native parity.
+
+## Architecture
+
+- `catalog.ts` registers the reference CLI during a Docker build. `catalog.json` contains public command metadata, help, examples and the complete argument signatures. Rust uses these to parse the CLI and render documentation. The catalog describes all upstream commands, including those still missing from the native registry.
+- `store.rs`, `crypto.rs` and `vault.rs` handle encrypted vault data, atomic writes, import, export and the local pointer. A separate lock serializes Rust writers. Do not mix concurrent TypeScript and Rust writers. Linux passphrase persistence uses a private file. The native port has no macOS Keychain support.
+- `plugins.rs` resolves a local or remote profile and invokes the service with its effective read-only policy. Profile setup targets local storage or a scoped hub. OAuth plugins declare the fields to omit when giving credentials to remote clients.
+- `daemon.rs` serves the hub on loopback by default. `daemon/admin.rs` handles passphrase sessions and device approvals. `login.rs` polls for the result. `usage.rs` stores credential-use metadata in SQLite beside the vault.
+- `mcp/` discovers tools over Streamable HTTP, persists definitions, binds typed flags and enforces access changes on refresh. Public, bearer and header authentication are supported for local MCP definitions.
+
+## Native scope
+
+Implemented service handlers include ChatGPT, Confluence, Discourse, Dropbox, Elastic, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Jev, Jira, Memory, Notes, Pagerio, RSS, Secrets, Slack and SQL. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
+
+The following service families still need native handlers.
+
+- Claude, Falco, GitHub, Higgsfield, Kite
+- MeTube, Picsi, Recommand, Revolut, Spotify, WhatsApp
+
+Other gaps include external TypeScript plugin loading, automatic updates, passkeys, long-running service sessions, some profile reauthentication and status checks, remote MCP definitions, MCP OAuth, and parts of the admin UI. Atlassian sign-in requires AGENTIO_ATLASSIAN_CLIENT_ID and AGENTIO_ATLASSIAN_CLIENT_SECRET. Google sign-in requires `AGENTIO_GOOGLE_CLIENT_ID` and `AGENTIO_GOOGLE_CLIENT_SECRET`. ChatGPT requires a separate Codex CLI, with API key setup or an existing token profile. Some interactive flows require explicit flags. Drive batch operations currently make individual API calls. Slack canvas Markdown conversion and message enrichment are partial. Some output, validation and error paths differ from Bun. Keep production credentials and vaults out of this development environment.
+
+## Verification
+
+```sh
+./check.sh
+./tests/servers.sh
+```
+
+The first script builds a Docker development image, runs Rust tests offline, compares representative commands and vault operations with Bun, exercises local mock APIs, and checks all help pages. It also builds and smoke-tests both runtime images. Tests run with Docker networking disabled and disposable home directories. The build downloads toolchains and dependencies. The second script uses the development image to exercise PostgreSQL 17 and MySQL 8.4 on a separate internal Docker network with no published ports. It removes the database containers and their anonymous volumes on exit.
+
+To refresh the metadata after an upstream change, regenerate it from the reference Docker stage and rerun the test suite.
+
+```sh
+docker build --target reference -t agentio-rust-reference -f Dockerfile .
+docker run --rm --network none agentio-rust-reference cat /work/catalog.json > catalog.json.tmp &&
+  mv catalog.json.tmp catalog.json
+```

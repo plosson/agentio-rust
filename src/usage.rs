@@ -1,0 +1,232 @@
+//! An event describes a credential read. Arguments, output and credentials
+//! must never be copied into the database or the hub's usage headers.
+use crate::{cli::*, store::Store};
+use serde_json::{Value, json};
+use sqlx::{
+    Connection, Row, SqliteConnection,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
+};
+use std::{path::Path, time::Duration};
+const DAY: i64 = 86400000;
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
+ ts INTEGER NOT NULL, service TEXT NOT NULL, profile TEXT NOT NULL, command TEXT NOT NULL,
+ host TEXT NOT NULL, key_id TEXT NOT NULL, key_name TEXT NOT NULL, outcome TEXT NOT NULL,
+ refreshed INTEGER, version TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
+ CREATE INDEX IF NOT EXISTS events_key ON events(key_id);
+ CREATE INDEX IF NOT EXISTS events_profile ON events(service,profile);
+ CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY,value INTEGER NOT NULL);";
+fn error(_: sqlx::Error) -> Error {
+    config("Cannot access usage.db")
+}
+async fn open(path: &Path) -> Result<SqliteConnection> {
+    if !path.exists() {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => (),
+        }
+    }
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .busy_timeout(Duration::from_millis(200))
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal);
+    let mut db = SqliteConnection::connect_with(&opts).await.map_err(error)?;
+    sqlx::raw_sql(SCHEMA)
+        .execute(&mut db)
+        .await
+        .map_err(error)?;
+    Ok(db)
+}
+pub fn host() -> String {
+    let s = std::env::var("HOSTNAME")
+        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+        .unwrap_or_default();
+    clean(s.trim(), "host").to_owned()
+}
+fn clean<'a>(s: &'a str, kind: &str) -> &'a str {
+    if s.is_empty() {
+        return "unknown";
+    }
+    let valid = match kind {
+        "host" => {
+            s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        }
+        "command" => {
+            s.len() <= 100
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b" -".contains(&b))
+        }
+        "version" => {
+            s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+                && s.split('.').count() >= 3
+        }
+        _ => {
+            s.chars().count() <= 128
+                && !s
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        }
+    };
+    if valid {
+        s
+    } else if kind == "version" {
+        "unknown"
+    } else {
+        "invalid"
+    }
+}
+pub struct Event<'a> {
+    pub svc: &'a str,
+    pub profile: &'a str,
+    pub command: &'a str,
+    pub host: &'a str,
+    pub id: &'a str,
+    pub name: &'a str,
+    pub outcome: &'a str,
+    pub refreshed: Option<bool>,
+    pub version: &'a str,
+}
+pub fn record(path: &Path, e: Event) {
+    let file = path.with_file_name("usage.db");
+    let _ = crate::sql::block(async {
+        let mut db = open(&file).await?;
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query("INSERT INTO events(ts,service,profile,command,host,key_id,key_name,outcome,refreshed,version) VALUES(?,?,?,?,?,?,?,?,?,?)")
+          .bind(now).bind(clean(e.svc,"label")).bind(clean(e.profile,"label")).bind(clean(e.command,"command")).bind(clean(e.host,"host")).bind(clean(e.id,"label")).bind(clean(e.name,"label")).bind(e.outcome).bind(e.refreshed).bind(clean(e.version,"version")).execute(&mut db).await.map_err(error)?;
+        sqlx::query("DELETE FROM events WHERE ts < ?")
+            .bind(now - 90 * DAY)
+            .execute(&mut db)
+            .await
+            .map_err(error)?;
+        db.close().await.map_err(error)
+    });
+}
+pub fn local(store: &Store, svc: &str, profile: &str, a: &Args) {
+    record(
+        &store.path,
+        Event {
+            svc,
+            profile,
+            command: &a.path.join(" "),
+            host: &host(),
+            id: "local",
+            name: "local",
+            outcome: if store.data["credentials"][svc][profile].is_object() {
+                "ok"
+            } else {
+                "not_found"
+            },
+            refreshed: None,
+            version: env!("CARGO_PKG_VERSION"),
+        },
+    )
+}
+pub fn rename(path: &Path, svc: &str, from: &str, to: &str) {
+    let file = path.with_file_name("usage.db");
+    if !file.exists() {
+        return;
+    }
+    let _ = crate::sql::block(async {
+        let mut db = open(&file).await?;
+        sqlx::query("UPDATE events SET profile=? WHERE service=? AND profile=?")
+            .bind(to)
+            .bind(svc)
+            .bind(from)
+            .execute(&mut db)
+            .await
+            .map_err(error)?;
+        db.close().await.map_err(error)
+    });
+}
+fn query(path: &Path, by: &str, days: i64) -> Result<Vec<Value>> {
+    let key =
+        "(SELECT n.key_name FROM events n WHERE n.key_id=events.key_id ORDER BY n.ts DESC LIMIT 1)";
+    let machine = format!("host || ' · ' || {key}");
+    let (label, group) = match by {
+        "machine" => (machine.as_str(), "host,key_id"),
+        "key" => (key, "key_id"),
+        "command" => ("command", "1"),
+        "service" => ("service", "1"),
+        "profile" => ("service || '/' || profile", "1"),
+        "day" => ("strftime('%Y-%m-%d', ts / 1000, 'unixepoch')", "1"),
+        _ => return Err(invalid(format!("Invalid --by: {by}"))),
+    };
+    let file = path.with_file_name("usage.db");
+    if !file.exists() {
+        return Ok(vec![]);
+    }
+    let order = if by == "day" {
+        "1 ASC"
+    } else {
+        "count DESC,1 ASC"
+    };
+    let sql = format!(
+        "SELECT {label}, COUNT(*) AS count,SUM(outcome <> 'ok'),MAX(ts) FROM events WHERE ts>=? GROUP BY {group} ORDER BY {order}"
+    );
+    crate::sql::block(async {
+        let mut db = open(&file).await?;
+        let rows = sqlx::query(&sql)
+            .bind(chrono::Utc::now().timestamp_millis() - days * DAY)
+            .fetch_all(&mut db)
+            .await
+            .map_err(error)?;
+        let mut out = vec![];
+        for r in rows {
+            out.push(json!({"group":r.try_get::<String,_>(0).map_err(error)?,"count":r.try_get::<i64,_>(1).map_err(error)?,"failures":r.try_get::<i64,_>(2).map_err(error)?,"lastSeen":r.try_get::<i64,_>(3).map_err(error)?}))
+        }
+        Ok(out)
+    })
+}
+pub fn report(path: &Path, a: &Args) -> Result<()> {
+    let by = a.get("by").unwrap_or("command");
+    let since = a.get("since").unwrap_or("7d");
+    let days = since
+        .strip_suffix('d')
+        .filter(|s| s.len() <= 2 && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|n| (1..=90).contains(n))
+        .ok_or_else(|| invalid(format!("Invalid --since: {since}")))?;
+    let rows = query(path, by, days)?;
+    if a.has("json") {
+        println!("{}", json!({"v":1,"by":by,"since":since,"rows":rows}))
+    } else if rows.is_empty() {
+        println!("No usage recorded yet")
+    } else {
+        println!(
+            "  USES  FAILED  LAST SEEN (UTC)   {}",
+            by.to_ascii_uppercase()
+        );
+        for r in rows {
+            let count = r["count"].as_i64().unwrap();
+            let fails = r["failures"].as_i64().unwrap();
+            let percent = (fails as f64 / count as f64 * 100.).round() as i64;
+            let rate = if fails > 0 && percent == 0 {
+                "<1%".into()
+            } else {
+                format!("{percent}%")
+            };
+            let time = chrono::DateTime::from_timestamp_millis(r["lastSeen"].as_i64().unwrap())
+                .ok_or_else(|| config("Invalid usage time"))?;
+            println!(
+                "{count:>6}  {rate:>6}  {}  {}",
+                time.format("%Y-%m-%d %H:%M"),
+                r["group"]
+                    .as_str()
+                    .unwrap()
+                    .replace(['\r', '\n', '\t'], " ")
+            )
+        }
+    }
+    Ok(())
+}

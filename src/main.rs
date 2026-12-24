@@ -1,0 +1,264 @@
+mod ask;
+mod atlassian;
+mod cli;
+#[cfg(feature = "upstream-plugins")]
+mod compat;
+mod daemon;
+mod discourse;
+mod dropbox;
+mod elastic;
+mod google;
+mod keys;
+mod login;
+mod mcp;
+mod memory;
+mod pagerio;
+mod plugins;
+mod profiles;
+mod remote;
+mod rss;
+mod secrets;
+mod services;
+mod slack;
+mod sql;
+mod status;
+mod store;
+mod usage;
+use cli::*;
+mod catalog;
+mod crypto;
+mod vault;
+
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+fn config_dir() -> Option<PathBuf> {
+    if let Ok(dir) = env::var("AGENTIO_HOME")
+        && !dir.trim().is_empty()
+    {
+        return Some(env::current_dir().ok()?.join(dir.trim()));
+    }
+    Some(PathBuf::from(env::var_os("HOME")?).join(".config/agentio"))
+}
+
+fn present(key: &str) -> bool {
+    env::var(key).is_ok_and(|s| !s.trim().is_empty())
+}
+
+fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
+    if matches!(args, ["--version" | "-V"]) {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if let Some(&cmd) = args.first()
+        && !cmd.starts_with('-')
+        && cmd != "help"
+        && cat["help"].get(cmd).is_none()
+        && let Some(home) = config_dir()
+        && home.join("vault.path").exists()
+        && !present("AGENTIO_TOKEN")
+        && !home.join("token").exists()
+    {
+        return mcp::dynamic(store::Store::open(home, &Args::default())?, cat, args);
+    }
+    if matches!(args, [] | [.., "--help" | "-h"] | ["help", ..]) {
+        let path = match args {
+            [] => String::new(),
+            ["help", tail @ ..] => tail.join(" "),
+            [prefix @ .., _] => prefix.join(" "),
+        };
+        print!(
+            "{}",
+            cat["help"][path]
+                .as_str()
+                .ok_or_else(|| invalid("Unknown command"))?
+        );
+        return Ok(());
+    }
+    if let ["docs", tail @ ..] = args {
+        println!(
+            "{}",
+            catalog::docs(cat, tail)
+                .ok_or_else(|| invalid("Use --format markdown or --format json"))?
+        );
+        return Ok(());
+    }
+    let home = config_dir().ok_or_else(|| config("Missing HOME"))?;
+    let token = home.join("token");
+    if args == ["logout"] {
+        if token.exists() {
+            fs::remove_file(&token)?;
+            println!(
+                "Removed {}. The key still exists on the hub; revoke it there if it should stop working.",
+                token.display()
+            );
+        } else if present("AGENTIO_TOKEN") {
+            println!(
+                "No stored login. This machine uses AGENTIO_TOKEN; unset it to leave remote mode."
+            );
+        } else {
+            println!("No stored login on this machine.");
+        }
+        return Ok(());
+    }
+    let remote =
+        present("AGENTIO_TOKEN") || fs::read_to_string(&token).is_ok_and(|s| !s.trim().is_empty());
+    let pointer = home.join("vault.path");
+    let path = fs::read_to_string(&pointer).ok();
+    let path = path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let ["skill", id] = args
+        && (remote || path.is_some_and(|s| Path::new(s).exists()))
+    {
+        if *id == "--all" {
+            for id in catalog::skill(cat, "--list").unwrap().lines() {
+                let file = format!("claude/skills/agentio-{id}/SKILL.md");
+                fs::create_dir_all(Path::new(&file).parent().unwrap())?;
+                fs::write(&file, catalog::skill(cat, id).unwrap())?;
+                eprintln!("wrote {file}");
+            }
+        } else {
+            println!(
+                "{}",
+                catalog::skill(cat, id).ok_or_else(|| Error(
+                    "NOT_FOUND",
+                    format!("no commands found for service \"{id}\"")
+                ))?
+            );
+        }
+        return Ok(());
+    }
+    let expanded;
+    let args = if let ["gtasks", "lists", tail @ ..] = args
+        && tail.first().is_none_or(|s| s.starts_with('-'))
+    {
+        expanded = [&["gtasks", "lists", "list"][..], tail].concat();
+        &expanded[..]
+    } else {
+        args
+    };
+    let a = Args::parse(cat, args)?;
+    if a.path == ["login"] {
+        return login::run(&home, &a, cat);
+    }
+    if matches!(a.path.first().map(String::as_str), Some("gmail"))
+        && matches!(a.path.get(1).map(String::as_str), Some("archive" | "label"))
+        && a.has("dry-run")
+        && (remote || path.is_some_and(|p| Path::new(p).exists()))
+    {
+        return google::gmail::dry_run(&a);
+    }
+    if let Some(hub) = remote::Hub::from_home(&home)? {
+        if a.path[0] == "rss" {
+            return rss::run(&a, &a.path[1]);
+        }
+        return hub.run(&home, cat, &a);
+    }
+    if a.path == ["doctor"] {
+        return status::doctor(&home, path);
+    }
+    if a.path[0] == "daemon" {
+        return daemon::run(&home, path, &a);
+    }
+    if a.path == ["vault", "status"] {
+        let data = path.and_then(|p| vault::read(&home, p));
+        if path.is_none() && !a.has("json") {
+            return Err(Error(
+                "VAULT_NOT_CONFIGURED",
+                "No vault configured\nSuggestion: Run: agentio vault init".into(),
+            ));
+        }
+        vault::status(path, data.as_ref(), a.has("json"));
+        return Ok(());
+    }
+    if a.path == ["vault", "reset"] {
+        if !a.has("force") {
+            return Err(invalid("Pass --force to confirm reset"));
+        }
+        for p in path.map(Path::new).into_iter().chain([
+            pointer.as_path(),
+            &home.join("vault.passphrase"),
+            &home.join("passkeys.json"),
+        ]) {
+            if p.exists() {
+                fs::remove_file(p)?;
+            }
+        }
+        println!("Vault reset. Run `agentio vault init` to start fresh.");
+        return Ok(());
+    }
+    if a.path.first().is_some_and(|s| s == "rss")
+        && (remote || path.is_some_and(|p| Path::new(p).exists()))
+    {
+        return rss::run(&a, &a.path[1]);
+    }
+    let mut store = store::Store::open(home, &a)?;
+    let path = a.path.iter().map(String::as_str).collect::<Vec<_>>();
+    match path.as_slice() {
+        ["mcp", _] => mcp::manage(&mut store, &a, cat),
+        ["usage"] => usage::report(&store.path, &a),
+        ["status"] => status::run(&store, &a, cat),
+        ["vault", "init" | "set" | "passphrase" | "import"] => Ok(()),
+        ["vault", "clear"] => {
+            if !a.has("force") {
+                return Err(invalid("Pass --force to confirm clear"));
+            }
+            store.data = serde_json::json!({"version":1,"config":{"profiles":{}},"credentials":{}});
+            store.save()?;
+            println!("Configuration cleared");
+            Ok(())
+        }
+        ["vault", "export"] => {
+            vault::export(&store.data, &args[2..])
+                .ok_or_else(|| invalid("Cannot export profiles"))?;
+            Ok(())
+        }
+        ["profile", "list"] => {
+            println!(
+                "{}",
+                vault::profiles(
+                    &store.data,
+                    &cat["services"],
+                    a.pos.first().map(String::as_str)
+                )
+                .ok_or_else(|| invalid("Unknown service"))?
+            );
+            Ok(())
+        }
+        ["profile", "add"] => plugins::setup(&mut store, &a, a.arg(0)?),
+        ["profile", op] => profiles::run(&mut store, &a, a.arg(0)?, op, true),
+        [svc, "profile", "add"] => plugins::setup(&mut store, &a, svc),
+        [svc, "profile", op] => profiles::run(&mut store, &a, svc, op, false),
+        ["key", op] => keys::run(&mut store, &a, op),
+        _ => plugins::dispatch(plugins::Backend::Local(store), &a),
+    }
+}
+fn main() {
+    let raw: Vec<_> = env::args().skip(1).collect();
+    let args: Vec<_> = raw.iter().map(String::as_str).collect();
+    #[cfg(feature = "upstream-plugins")]
+    compat::dispatch(&args);
+    let mut cat = catalog::load();
+    if let Err(Error(code, message)) = run(&mut cat, &args) {
+        let structured = Args::parse(&cat, &args).ok().is_some_and(|a| {
+            a.has("json")
+                && cat["docs"]["commands"].as_array().unwrap().iter().any(|c| {
+                    c["command"] == format!("agentio {}", a.path.join(" ")) && c["output"] != "text"
+                })
+        });
+        if structured {
+            let (message, suggestion) = message
+                .split_once("\nSuggestion: ")
+                .map_or((message.as_str(), None), |(m, s)| (m, Some(s)));
+            let mut out = serde_json::json!({"v":1,"event":"error","code":code,"message":message});
+            if let Some(s) = suggestion {
+                out["suggestion"] = s.into();
+            }
+            println!("{out}");
+        } else {
+            eprintln!("Error [{code}]: {message}");
+        }
+        std::process::exit(cat["docs"]["errors"][code].as_i64().unwrap_or(1) as i32);
+    }
+}

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agentio · Vault</title>
+<style>
+*{box-sizing:border-box}body{max-width:780px;margin:6vh auto;padding:0 20px;background:#f4f6f7;color:#163042;font:16px/1.5 system-ui}header,section,form{display:flex;flex-wrap:wrap;gap:12px;align-items:center}h1{flex:1;margin:0;font-size:26px}h2{font-size:18px;margin:28px 0 10px}article,form{background:white;border:1px solid #d5dfe6;padding:20px;border-radius:12px;margin:12px 0}article p{overflow-wrap:anywhere}button,input,select{font:inherit;border:1px solid #acbdc9;border-radius:6px;padding:8px 12px;color:inherit;background:white}button{cursor:pointer}button.primary{background:#145a57;color:white;border-color:#145a57}button.danger{color:#932f2d}input{flex:1;min-width:120px}#msg{color:#932f2d}code{font-size:18px}label{display:block}[hidden]{display:none}
+</style>
+<header><h1>Agentio vault</h1><section id="controls" hidden><button id="refresh">Refresh</button><button id="logout">Sign out</button><button id="lock">Lock vault</button></section></header>
+<p id="msg" role="alert"></p>
+<form id="signin" hidden><label for="pw">Vault passphrase</label><input id="pw" type="password" autocomplete="current-password" required><button class="primary">Unlock</button></form>
+<main hidden><h2>Login requests</h2><div id="requests"></div><h2>Access keys</h2><div id="keys"></div><h2>Profiles</h2><div id="profiles"></div></main>
+<script>
+const $=s=>document.querySelector(s)
+function node(tag,text){const el=document.createElement(tag);el.textContent=text;return el}
+async function api(path,body,method=body?'POST':'GET'){
+ const r=await fetch('/ui/api/'+path,{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined})
+ if(r.status===204)return {}
+ const data=await r.json()
+ if(!r.ok)throw Error(data.error||'Request failed')
+ return data
+}
+async function action(fn){$('#msg').textContent='';try{await fn();await render()}catch(e){$('#msg').textContent=e.message}}
+function button(text,style,fn){const b=node('button',text);b.className=style;b.onclick=()=>action(fn);return b}
+async function render(){
+ const state=await api('session')
+ $('#signin').hidden=state.authenticated
+ $('main').hidden=$('#controls').hidden=!state.authenticated
+ if(!state.authenticated)return
+ const [pending,keys,profiles]=await Promise.all(['authorize','keys','profiles'].map(p=>api(p)))
+ const code=new URLSearchParams(location.hash.slice(1)).get('authorize')
+ const list=$('#requests');list.replaceChildren()
+ if(!pending.requests.length)list.append(node('p','No pending requests.'))
+ for(const r of pending.requests){
+  const card=node('article','')
+  card.append(node('code',r.userCode),node('p',r.name+' · '+r.from),node('p','Approve only if this code matches the one on your device.'))
+  if(r.replaces)card.append(node('p','Replaces key '+r.replaces.name+' ('+r.replaces.id+')'))
+  const row=node('section',''),select=node('select','')
+  if(r.scopes)card.append(node('p','All current and future profiles · '+r.scopes.join(', ')))
+  else {for(const [v,t] of [['read','All profiles · Read only'],['write','All profiles · Read and write']]){const opt=node('option',t);opt.value=v;select.append(opt)}row.append(select)}
+  const decide=approve=>api('authorize/'+encodeURIComponent(r.userCode),{approve,name:r.name,url:location.origin,allowedProfiles:'*',readOnly:select.value!=='write',canManageProfiles:false})
+  row.append(button('Approve','primary',()=>decide(true)),button('Deny','danger',()=>decide(false)))
+  card.append(row);list.append(card);if(code===r.userCode)card.scrollIntoView()
+ }
+ $('#keys').replaceChildren()
+ for(const k of keys.keys){const el=node('article','');el.append(node('strong',k.name),node('p',k.id+' · '+(k.allowedProfiles==='*'?'All profiles':k.allowedProfiles.join(', '))+(k.readOnly?' · Read only':' · Read and write')+(k.canManageProfiles?' · Can manage profiles':'')),button('Revoke','danger',()=>{if(confirm('Revoke this key?'))return api('keys/'+encodeURIComponent(k.id),null,'DELETE')}));$('#keys').append(el)}
+ $('#profiles').replaceChildren(...profiles.profiles.map(p=>node('p',p.service+' / '+p.name+(p.readOnly?' · Read only':''))))
+}
+$('#signin').onsubmit=e=>{e.preventDefault();const passphrase=$('#pw').value;$('#pw').value='';action(()=>api('unlock',{passphrase}))}
+for(const op of ['logout','lock'])$('#'+op).onclick=()=>action(()=>api(op,{}))
+$('#refresh').onclick=()=>action(()=>{})
+action(()=>{})
+</script></html>

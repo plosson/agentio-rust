@@ -1,0 +1,398 @@
+mod flags;
+mod transport;
+use crate::{
+    cli::*,
+    google::{items, text},
+    profiles,
+    store::Store,
+    vault,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use transport::Transport;
+fn command_name(s: &str) -> bool {
+    (2..=32).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_lowercase()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+fn catalog(
+    cmd: &str,
+    url: &str,
+    cred: &Value,
+    profile: &str,
+    old: &Value,
+    accept: bool,
+) -> Result<Value> {
+    let mut client = Transport::connect(url, cred, false)?;
+    let mut raw = vec![];
+    let mut params = json!({});
+    let mut cursors = std::collections::HashSet::new();
+    loop {
+        let page = client.request("tools/list", params.clone())?;
+        raw.extend(
+            page["tools"]
+                .as_array()
+                .ok_or_else(|| config("Missing MCP tools"))?
+                .iter()
+                .cloned(),
+        );
+        if raw.len() > 2000 {
+            return Err(invalid("Too many MCP tools"));
+        }
+        let cursor = text(&page, "nextCursor");
+        if cursor.is_empty() {
+            break;
+        }
+        if !cursors.insert(cursor.to_string()) || cursors.len() > 2000 {
+            return Err(config("Invalid tool pagination"));
+        }
+        params["cursor"] = cursor.into()
+    }
+    let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&raw).unwrap()));
+    let mut tools = vec![];
+    let mut used = std::collections::HashSet::new();
+    for tool in raw {
+        let name = text(&tool, "name");
+        if name.is_empty() {
+            continue;
+        }
+        let mut base = flags::kebab(name);
+        if matches!(
+            base.as_str(),
+            "profile" | "help" | "tools" | "refresh" | "call"
+        ) {
+            base.push_str("-tool")
+        }
+        let mut slug = base.clone();
+        let mut n = 2;
+        while !used.insert(slug.clone()) {
+            slug = format!("{base}-{n}");
+            n += 1
+        }
+        if slug.len() > 64 || !slug.as_bytes()[0].is_ascii_lowercase() || name.len() > 256 {
+            return Err(invalid("Invalid MCP tool name"));
+        }
+        let read = tool["annotations"]["readOnlyHint"] == true;
+        let before = items(&old["catalog"], "tools")
+            .iter()
+            .find(|t| t["name"] == name);
+        let mut entry = json!({"name":name,"slug":slug,"access":if read{"read"}else{"write"},"inputSchema":{"type":"object"}});
+        for k in [
+            "inputSchema",
+            "outputSchema",
+            "title",
+            "annotations",
+            "description",
+        ] {
+            if let Some(v) = tool.get(k) {
+                entry[k] = v.clone()
+            }
+        }
+        if !entry["inputSchema"].is_object() {
+            return Err(invalid("Invalid MCP schema"));
+        }
+        if read
+            && !accept
+            && old.is_object()
+            && before.is_none_or(|t| t["access"] != "read" || t["held"] == true)
+        {
+            entry["held"] = true.into()
+        }
+        tools.push(entry)
+    }
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let server = &client.info["serverInfo"];
+    let display = old["displayName"]
+        .as_str()
+        .or(server["title"].as_str())
+        .or(server["name"].as_str())
+        .unwrap_or(cmd);
+    let mut entry = json!({"v":1,"url":url,"displayName":display,"era":{"kind":if client.modern{"modern"}else{"legacy"},"protocolVersion":client.version,"checkedAt":now},"catalog":{"fetchedAt":now,"fromProfile":profile,"hash":hash,"tools":tools}});
+    if let Some(v) = client.info.get("instructions") {
+        entry["catalog"]["instructions"] = v.clone()
+    }
+    if entry.to_string().len() > 2097152 {
+        return Err(invalid("MCP definition too large"));
+    }
+    Ok(entry)
+}
+fn add(store: &mut Store, a: &Args, cmd: &str, url: &str) -> Result<()> {
+    if ["scope", "auth-server", "client-secret", "client-id"]
+        .iter()
+        .any(|k| a.has(k))
+    {
+        return Err(config(
+            "MCP OAuth registration is not available in this build",
+        ));
+    }
+    let mut cred = json!({"v":1,"auth":"none","headers":{}});
+    if let Some(headers) = a.flags.get("header") {
+        for raw in headers {
+            let (k, v) = raw
+                .split_once(':')
+                .ok_or_else(|| invalid("Header must look like Name: value"))?;
+            if k.trim().is_empty()
+                || matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "host" | "content-length" | "transfer-encoding"
+                )
+            {
+                return Err(invalid("Invalid request header"));
+            }
+            cred["headers"][k.trim()] = v.trim().into()
+        }
+        cred["auth"] = "headers".into()
+    }
+    if let Some(token) = a.get("bearer") {
+        cred["auth"] = "bearer".into();
+        cred["bearerToken"] = token.into()
+    }
+    if let Some(tools) = a.flags.get("allow-tool") {
+        cred["allowTools"] = json!(tools)
+    }
+    let entry = catalog(
+        cmd,
+        url,
+        &cred,
+        a.get("profile").unwrap_or("default"),
+        &store.data["config"]["mcp"][cmd],
+        true,
+    )?;
+    store.data["config"]["mcp"][cmd] = entry;
+    profiles::add(store, a, cmd, "default", cred)?;
+    println!("Try: agentio {cmd} tools");
+    Ok(())
+}
+pub fn manage(store: &mut Store, a: &Args, cat: &Value) -> Result<()> {
+    let defs = &store.data["config"]["mcp"];
+    if a.path[1] == "list" {
+        let mut rows = vec![];
+        for (cmd, def) in defs.as_object().into_iter().flatten() {
+            let mut row = json!({"cmd":cmd,"url":def["url"],"name":def["displayName"]});
+            if let Some(era) = def.get("era") {
+                row["protocol"] =
+                    format!("{} {}", text(era, "kind"), text(era, "protocolVersion")).into()
+            }
+            row["tools"] = items(&def["catalog"], "tools").len().into();
+            row["profiles"] = items(&store.data["config"]["profiles"], cmd).len().into();
+            row["fetchedAt"] = def["catalog"]["fetchedAt"].clone();
+            rows.push(row);
+        }
+        if a.has("json") {
+            println!("{:#}", json!(rows))
+        } else if rows.is_empty() {
+            println!("No MCP commands. Add one: agentio mcp add <cmd> <url>")
+        } else {
+            for r in rows {
+                println!(
+                    "{:<16}{:>4} tools  {} profile(s)  {}",
+                    text(&r, "cmd"),
+                    r["tools"],
+                    r["profiles"],
+                    text(&r, "url")
+                )
+            }
+        }
+        return Ok(());
+    }
+    let cmd = a.arg(0)?;
+    if a.path[1] == "remove" {
+        if !items(&store.data["config"]["profiles"], cmd).is_empty() {
+            return Err(invalid("Remove all profiles before removing this command"));
+        }
+        store.data["config"]["mcp"]
+            .as_object_mut()
+            .and_then(|d| d.remove(cmd))
+            .ok_or_else(|| Error("NOT_FOUND", "Unknown MCP command".into()))?;
+        store.save()?;
+        println!("Removed {cmd}");
+        return Ok(());
+    }
+    if !command_name(cmd) || cat["help"].get(cmd).is_some() || defs.get(cmd).is_some() {
+        return Err(invalid("Invalid or already registered command name"));
+    }
+    add(store, a, cmd, a.arg(1)?)
+}
+fn readable(tool: &Value, c: &Value) -> bool {
+    (tool["access"] == "read" && tool["held"] != true)
+        || items(c, "allowTools")
+            .iter()
+            .any(|n| n == &tool["name"] || n == &tool["slug"])
+}
+fn render(v: &Value) -> String {
+    let parts = items(v, "content")
+        .iter()
+        .map(|p| match text(p, "type") {
+            "text" => text(p, "text").into(),
+            "resource_link" => text(p, "uri").into(),
+            "resource" => p["resource"].to_string(),
+            ty => format!(
+                "[{ty}{}]",
+                p["mimeType"]
+                    .as_str()
+                    .map(|s| format!(" {s}"))
+                    .unwrap_or_default()
+            ),
+        })
+        .collect::<Vec<_>>();
+    if parts.is_empty() && v.get("structuredContent").is_some() {
+        format!("{:#}", v["structuredContent"])
+    } else {
+        parts.join("\n")
+    }
+}
+fn diff(old: &[Value], next: &[Value]) -> Value {
+    let mut d = json!({"tools":next.len(),"added":[],"removed":[],"changed":[],"held":[]});
+    for t in next {
+        let name = &t["name"];
+        match old.iter().find(|v| v["name"] == *name) {
+            None => d["added"].as_array_mut().unwrap().push(name.clone()),
+            Some(prev)
+                if ["inputSchema", "annotations", "description"]
+                    .iter()
+                    .any(|k| prev[*k] != t[*k]) =>
+            {
+                d["changed"].as_array_mut().unwrap().push(name.clone())
+            }
+            _ => (),
+        }
+        if t["held"] == true {
+            d["held"].as_array_mut().unwrap().push(name.clone())
+        }
+    }
+    for t in old {
+        if !next.iter().any(|v| v["name"] == t["name"]) {
+            d["removed"].as_array_mut().unwrap().push(t["name"].clone())
+        }
+    }
+    d
+}
+pub fn dynamic(mut store: Store, cat: &Value, raw: &[&str]) -> Result<()> {
+    let cmd = raw[0];
+    let def = &store.data["config"]["mcp"][cmd];
+    if !def.is_object() {
+        return Err(invalid("Unknown command. Run agentio --help"));
+    }
+    let tools = items(&def["catalog"], "tools");
+    let op = raw.get(1).copied().unwrap_or("--help");
+    let url = text(def, "url");
+    if raw.last() == Some(&"--help") || matches!(op, "--help" | "-h") {
+        println!(
+            "Usage: agentio {cmd} [options] [command]\n\n{}\n\nCommands:\n  tools\n  call\n  refresh\n  profile",
+            text(def, "displayName")
+        );
+        for tool in tools {
+            println!(
+                "  {:<26} {}",
+                text(tool, "slug"),
+                text(tool, "description").lines().next().unwrap_or("")
+            )
+        }
+        return Ok(());
+    }
+    if op == "profile" {
+        let action = raw
+            .get(2)
+            .ok_or_else(|| invalid("Missing profile action"))?;
+        if *action == "add" {
+            let url = url.to_owned();
+            let mut v = vec!["mcp", "add", cmd, url.as_str()];
+            v.extend_from_slice(&raw[3..]);
+            return add(&mut store, &Args::parse(cat, &v)?, cmd, &url);
+        }
+        let mut v = raw.to_vec();
+        v[0] = "secrets";
+        let mut a = Args::parse(cat, &v)?;
+        a.path[0] = cmd.into();
+        return profiles::run(&mut store, &a, cmd, action, false);
+    }
+    let tool = tools
+        .iter()
+        .find(|t| t["slug"] == op)
+        .unwrap_or(&Value::Null);
+    let (a, args) = flags::parse(cmd, tool, raw)?;
+    let entry = profiles::resolve(&store.data, cmd, &a)?;
+    let profile = vault::name(entry).ok_or_else(|| config("Malformed MCP profile"))?;
+    crate::usage::local(&store, cmd, profile, &a);
+    let cred = &store.data["credentials"][cmd][profile];
+    if op == "tools" {
+        let mut rows = vec![];
+        for t in tools {
+            let access = if readable(t, cred) { "read" } else { "write" };
+            let held = t["held"] == true;
+            let mut row = json!({"name":t["name"],"command":t["slug"],"access":access,"held":held});
+            if let Some(desc) = t["description"].as_str() {
+                row["description"] = desc.lines().next().unwrap_or("").into()
+            }
+            if !a.has("json") {
+                println!(
+                    "{:<28}{:<5} {}",
+                    text(t, "slug"),
+                    if held { "held" } else { access },
+                    text(&row, "description")
+                )
+            }
+            rows.push(row)
+        }
+        if a.has("json") {
+            println!("{:#}", json!(rows))
+        }
+        return Ok(());
+    }
+    if op == "refresh" {
+        let next = catalog(cmd, url, cred, profile, def, a.has("accept-changes"))?;
+        let delta = diff(tools, items(&next["catalog"], "tools"));
+        store.data["config"]["mcp"][cmd] = next;
+        store.save()?;
+        if a.has("json") {
+            println!("{delta:#}")
+        } else {
+            println!("{} tools", delta["tools"]);
+            for k in ["added", "removed", "changed", "held"] {
+                let values = items(&delta, k);
+                if !values.is_empty() {
+                    println!(
+                        "{}: {}",
+                        if k == "held" {
+                            "held as write until --accept-changes"
+                        } else {
+                            k
+                        },
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            }
+        }
+        return Ok(());
+    }
+    let name = if op == "call" { a.arg(0)? } else { op };
+    let tool = tools
+        .iter()
+        .find(|v| v["slug"] == name || v["name"] == name)
+        .ok_or_else(|| Error("NOT_FOUND", format!("Unknown tool {name}")))?;
+    if entry["readOnly"] == true && !readable(tool, cred) {
+        return Err(Error(
+            "PERMISSION_DENIED",
+            format!("Cannot call {name}: profile is read-only"),
+        ));
+    }
+    let mut client = Transport::connect(url, cred, def["era"]["kind"] == "legacy")?;
+    let result = client.request("tools/call", json!({"name":tool["name"],"arguments":args}))?;
+    if result["isError"] == true {
+        return Err(Error("API_ERROR", render(&result)));
+    }
+    if a.has("raw") {
+        println!("{result:#}")
+    } else if a.has("json") {
+        println!("{:#}", result.get("structuredContent").unwrap_or(&result))
+    } else {
+        println!("{}", render(&result))
+    }
+    Ok(())
+}

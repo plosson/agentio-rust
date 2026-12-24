@@ -1,0 +1,57 @@
+let deleted = new Set<string>();
+const server = Bun.serve({
+  hostname: '127.0.0.1', port: 0,
+  async fetch(req) {
+    const url = new URL(req.url);
+    const path = url.pathname;
+    if(path==='/p/abcdefghijklmnop'){
+      const raw=await req.text();
+      if(raw==='{')return new Response('',{status:400});
+      if(req.headers.get('idempotency-key')!=='fixture'||JSON.parse(raw).message!=='Hello')return new Response('',{status:403});
+      return Response.json({id:'xyz',view_url:'https://example.invalid/page'});
+    }
+    if(req.headers.get('api-key')==='test'&&req.headers.get('api-username')==='user'){
+      if(path==='/categories.json')return Response.json({category_list:{categories:[{name:'Examples',slug:'examples',id:1,topic_count:5,post_count:12,description:'<p>Text</p>'}]}});
+      const topic={id:5,category_id:1,posts_count:2,reply_count:1,like_count:5,views:4,title:'Hello',slug:'hello',created_at:'today',last_posted_at:'today',pinned:true};
+      if(path==='/c/examples/1/l/latest.json'&&url.searchParams.get('page')==='2')return Response.json({topic_list:{topics:[topic]}});
+      if(path==='/t/5.json')return Response.json({...topic,post_stream:{posts:[{username:'user',created_at:'today',post_number:1,like_count:3,reply_count:2,cooked:'<p>Post</p>'}]}});
+    }
+    if (path === '/blog') return new Response('<link rel="alternate" type="application/rss+xml" href="/news.xml">');
+    if (path === '/news.xml') return new Response('<?xml version="1.0"?><rss version="2.0"><channel><title>Test Blog</title><link>http://example.invalid</link><description>News</description><item><title>Hello</title><guid>article1</guid><description>Sample</description></item></channel></rss>', {headers:{'Content-Type':'application/rss+xml'}});
+    if (path === '/health') return Response.json({ok:true,platform:'darwin',version:'1'});
+    if (req.headers.get('authorization') === 'ApiKey test-key') {
+      if (path === '/_security/_authenticate') return Response.json({username:'fixture'});
+      if (path === '/logs-*/_search' && req.method === 'POST') return Response.json(await req.json());
+      if (path === '/_cluster/health') return Response.json({status:'green'});
+    }
+    if (req.headers.get('authorization') !== 'Bearer test-key') return new Response('',{status:401});
+    if (path === '/healthcheck') return Response.json({status:'healthy'});
+    if (path === '/episodes/work') return Response.json([{uuid:'e1',name:'Episode',group_id:'work',source_description:'ref:doc%201 url:https://example.invalid/a',content:'None(user): a note',created_at:'2025-01-01',valid_at:null,entity_edges:['exclusive','shared']}]);
+    const fact = {uuid:'exclusive',name:'Name',fact:'Alex lives here',episodes:['e1'],source_node_uuid:'person',target_node_uuid:'place'};
+    if (path === '/search' || path === '/get-memory') return Response.json({facts:[fact]});
+    if (path === '/messages') {
+      const data=await req.json();
+      if (data.messages[0]?.source_description !== 'ref:doc%201') return new Response('',{status:400});
+      return Response.json({ok:true});
+    }
+    if (req.method==='DELETE' && (path.startsWith('/entity-edge/') || path.startsWith('/episode/'))) {
+      if (path==='/entity-edge/shared') return new Response('',{status:403});
+      deleted.add(path);
+      return Response.json({ok:true});
+    }
+    if (path==='/entity-edge/shared') return Response.json({...fact,uuid:'shared',episodes:['e1','e2']});
+    if (path==='/entity-edge/exclusive') return Response.json(fact);
+    if (path==='/deleted') return Response.json([...deleted]);
+    if (path === '/v1/folders') return Response.json({folders:[{id:'one',name:'Work'}]});
+    const note={id:'x-coredata://one',name:'Fixture',body:'text',bodyHtml:'<div>text</div>',bodyMarkdown:'text'};
+    if (path === '/v1/notes' && req.method === 'POST') {
+      const data=await req.json();
+      if (data.name!=='New' || data.body!=='<div>&amp;</div>') return new Response('',{status:400});
+      return Response.json({note:{...note,name:data.name}});
+    }
+    if (path === '/v1/notes') return Response.json({notes:[note]});
+    if (decodeURIComponent(path)==='/v1/notes/x-coredata://one') return Response.json({note});
+    return new Response('',{status:404});
+  },
+});
+console.log(server.url.origin);

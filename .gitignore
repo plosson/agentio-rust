@@ -1,0 +1,6 @@
+/target
+.env
+.env.*
+*.vault
+.DS_Store
+/catalog.json.tmp

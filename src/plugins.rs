@@ -1,0 +1,220 @@
+//! Shared service host. A remote command and a local command resolve the same
+//! profile and invoke the same handler. Credentials are fetched only on use.
+use crate::{
+    cli::*, elastic, memory, profiles, remote::Hub, secrets, services, store::Store, vault,
+};
+use serde_json::Value;
+
+pub enum Backend {
+    Local(Store),
+    Remote(Hub, Value),
+}
+impl Backend {
+    pub fn data(&self) -> &Value {
+        match self {
+            Self::Local(store) => &store.data,
+            Self::Remote(_, v) => v,
+        }
+    }
+    pub fn data_mut(&mut self) -> &mut Value {
+        match self {
+            Self::Local(store) => &mut store.data,
+            Self::Remote(_, v) => v,
+        }
+    }
+}
+pub struct Context<'a> {
+    pub args: &'a Args,
+    pub service: &'a str,
+    pub profile: &'a str,
+    pub credentials: &'a Value,
+    pub read_only: bool,
+}
+impl Context<'_> {
+    pub fn writable(&self, op: &str) -> Result<()> {
+        if self.read_only {
+            return Err(Error(
+                "PERMISSION_DENIED",
+                format!(
+                    "Cannot {op}: profile \"{}\" is read-only\nSuggestion: To modify this profile's access: agentio {} profile update --profile {} --no-read-only",
+                    self.profile, self.service, self.profile
+                ),
+            ));
+        }
+        Ok(())
+    }
+    pub fn op(&self) -> String {
+        self.args.path[1..].join(" ")
+    }
+}
+
+type Setup = fn(&mut dyn profiles::Target, &Args) -> Result<()>;
+type Handler = fn(&Context<'_>) -> Result<()>;
+pub struct Plugin {
+    pub id: &'static str,
+    setup: Option<Setup>,
+    handler: Handler,
+    pub refresh: Option<fn(&Value, i64) -> Result<Option<Value>>>,
+    /// Credentials returned to a scoped agent must omit refresh material.
+    pub private_fields: &'static [&'static str],
+}
+impl Plugin {
+    const fn atlassian(id: &'static str) -> Self {
+        Self {
+            id,
+            setup: Some(crate::atlassian::setup),
+            handler: crate::atlassian::run,
+            refresh: Some(crate::atlassian::refresh),
+            private_fields: &["refreshToken"],
+        }
+    }
+
+    const fn new(id: &'static str, setup: Option<Setup>, handler: Handler) -> Self {
+        Self {
+            id,
+            setup,
+            handler,
+            refresh: None,
+            private_fields: &[],
+        }
+    }
+    const fn google(id: &'static str, handler: Handler) -> Self {
+        Self {
+            id,
+            handler,
+            setup: Some(crate::google::setup),
+            private_fields: &["refreshToken", "refresh_token"],
+            refresh: Some(crate::google::refresh),
+        }
+    }
+    pub fn public_credentials(&self, credentials: &Value) -> Value {
+        let mut out = credentials.clone();
+        if let Some(fields) = out.as_object_mut() {
+            for key in self.private_fields {
+                fields.remove(*key);
+            }
+        }
+        out
+    }
+}
+pub static REGISTRY: &[Plugin] = &[
+    Plugin::atlassian("jira"),
+    Plugin::atlassian("confluence"),
+    Plugin {
+        id: "dropbox",
+        setup: Some(crate::dropbox::setup),
+        handler: crate::dropbox::run,
+        refresh: Some(crate::dropbox::refresh),
+        private_fields: &["refreshToken"],
+    },
+    Plugin {
+        id: "chatgpt",
+        setup: Some(crate::ask::setup),
+        handler: crate::ask::chatgpt,
+        refresh: None,
+        private_fields: &["refreshToken"],
+    },
+    Plugin::new("jev", Some(crate::ask::setup), crate::ask::evaluate),
+    Plugin::new(
+        "discourse",
+        Some(crate::discourse::setup),
+        crate::discourse::run,
+    ),
+    Plugin::new("pagerio", Some(crate::pagerio::setup), crate::pagerio::run),
+    Plugin::new("elastic", Some(elastic::setup), elastic::run),
+    Plugin::google("gcal", crate::google::calendar::run),
+    Plugin::google("gchat", crate::google::chat::run),
+    Plugin::google("gdrive", crate::google::files::run),
+    Plugin::google("gdocs", crate::google::files::run),
+    Plugin::google("gsheets", crate::google::files::run),
+    Plugin::google("gslides", crate::google::files::run),
+    Plugin::google("gscript", crate::google::files::run),
+    Plugin::google("gmail", crate::google::gmail::run),
+    Plugin::google("gtasks", crate::google::tasks::run),
+    Plugin::new("memory", Some(memory::setup), memory::run),
+    Plugin::new("notes", Some(services::setup_notes), services::run),
+    Plugin::new("sql", Some(crate::sql::setup), crate::sql::run),
+    Plugin::new("slack", Some(crate::slack::setup), crate::slack::run),
+];
+pub fn lookup(id: &str) -> Option<&'static Plugin> {
+    REGISTRY.iter().find(|p| p.id == id)
+}
+pub fn setup(store: &mut Store, a: &Args, svc: &str) -> Result<()> {
+    if svc == "secrets" {
+        return profiles::run(store, a, svc, "add", false);
+    }
+    configure(store, a, svc)
+}
+pub fn configure(store: &mut dyn profiles::Target, a: &Args, svc: &str) -> Result<()> {
+    if svc == "secrets" {
+        profiles::add(store, a, svc, "default", serde_json::json!({"values":{}}))?;
+        return Ok(());
+    }
+    let f = lookup(svc).and_then(|p| p.setup).ok_or_else(|| {
+        invalid(format!(
+            "Profile setup for {svc} is unavailable in this build"
+        ))
+    })?;
+    f(store, a)
+}
+pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
+    let svc = a.path[0].as_str();
+    let plugin = lookup(svc);
+    if svc != "secrets" && plugin.is_none() {
+        return Err(invalid(format!(
+            "No native handler for {}",
+            a.path.join(" ")
+        )));
+    }
+    let entry = profiles::resolve(backend.data(), svc, a)?;
+    let id = vault::name(entry)
+        .ok_or_else(|| config("Malformed profile"))?
+        .to_owned();
+    let mut read_only = entry["readOnly"] == true;
+    if let Backend::Local(store) = &backend {
+        crate::usage::local(store, svc, &id, a)
+    }
+    if let Backend::Remote(hub, data) = &mut backend {
+        let response = hub.credentials(svc, &id, a)?;
+        read_only |= response["readOnly"] == true;
+        if !response["credentials"].is_object() {
+            return Err(config("Invalid credentials from hub"));
+        }
+        data["credentials"][svc][&id] = response["credentials"].clone();
+    }
+    if svc == "secrets" {
+        if read_only && matches!(a.path[1].as_str(), "set" | "unset" | "import") {
+            return Err(Error(
+                "PERMISSION_DENIED",
+                format!(
+                    "Cannot {}: profile \"{id}\" is read-only\nSuggestion: To modify this profile's access: agentio secrets profile update --profile {id} --no-read-only",
+                    match a.path[1].as_str() {
+                        "set" => "set a secret",
+                        "import" => "import secrets",
+                        _ => "remove a secret",
+                    }
+                ),
+            ));
+        }
+        return secrets::run(backend, a, &a.path[1]);
+    }
+    let plugin = plugin.unwrap();
+    if let Backend::Local(store) = &mut backend
+        && let Some(refresh) = plugin.refresh
+        && let Some(updated) = refresh(&store.data["credentials"][svc][&id], 300_000)?
+    {
+        store.data["credentials"][svc][&id] = updated;
+        store.save()?;
+    }
+    let credentials = &backend.data()["credentials"][svc][&id];
+    if !credentials.is_object() {
+        return Err(Error("NOT_FOUND", "No credentials stored".into()));
+    }
+    (plugin.handler)(&Context {
+        args: a,
+        service: svc,
+        profile: &id,
+        credentials,
+        read_only,
+    })
+}

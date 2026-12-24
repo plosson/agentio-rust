@@ -1,0 +1,31 @@
+[package]
+name = "agentio"
+version = "3.61.1"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "net", "time"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql", "sqlite", "chrono", "json", "uuid","bigdecimal"] }
+url = "2"
+tiny_http = "0.12"
+subtle = "2"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+sha2 = "0.10"
+chrono = "0.4"
+ureq = {version="3", features=["json"]}
+roxmltree = "0.21"
+percent-encoding = "2"
+aes-gcm = "0.10"
+base64 = "0.22"
+scrypt = { version = "0.11", default-features = false }
+serde_json = { version = "1", features = ["preserve_order"] }
+zeroize = "1"
+tempfile = "3"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[features]
+# Only the Docker compatibility image includes the pinned upstream tree.
+upstream-plugins = []

@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+docker build -f Dockerfile --target dev -t agentio-rust-dev .
+docker run --network none --rm agentio-rust-dev sh -ec 'cargo test --release --offline --locked; sh tests/parity.sh'
+docker run --network none --rm agentio-rust-dev sh tests/db.sh
+docker run --network none --rm agentio-rust-dev sh tests/services.sh
+docker run --network none --rm agentio-rust-dev bun tests/device.ts
+docker run --network none --rm agentio-rust-dev bun tests/mcp.ts
+docker run --network none --rm agentio-rust-dev bun tests/help.ts
+docker build -f Dockerfile --target standalone -t agentio-rust .
+docker build -f Dockerfile --target compatibility -t agentio-rust-compat .
+for image in agentio-rust agentio-rust-compat; do
+  docker run --rm --network none --entrypoint sh "$image" -ec '
+    export NODE_ENV=test AGENTIO_PASSPHRASE="synthetic smoke test fixture"
+    r=/usr/local/bin/agentio
+    "$r" vault init --no-migrate
+    "$r" secrets profile add --profile demo
+    "$r" secrets set TEST sample
+    [ "$("$r" secrets get TEST)" = sample ]
+    "$r" profile list
+    "$r" status --no-test --json
+  '
+done
+docker run --rm --network none --entrypoint sh agentio-rust -ec '! command -v bun && [ ! -e /opt/agentio ]'
+docker run --rm --network none --entrypoint sh agentio-rust-compat -ec '
+  export NODE_ENV=test AGENTIO_PASSPHRASE="synthetic smoke test fixture"
+  r=/usr/local/bin/agentio
+  "$r" vault init --no-migrate
+  if "$r" gmail list; then exit 1; else [ $? = 3 ]; fi
+'

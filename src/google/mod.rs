@@ -1,0 +1,634 @@
+pub mod calendar;
+pub mod chat;
+pub mod files;
+pub mod gmail;
+pub mod tasks;
+use crate::{cli::*, plugins::Context, services};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+pub fn enc(s: &str) -> String {
+    const ESC: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+    utf8_percent_encode(s, ESC).to_string()
+}
+pub fn text<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or_default()
+}
+pub fn items<'a>(v: &'a Value, k: &str) -> &'a [Value] {
+    v[k].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+pub fn opt(v: &Value, key: &str, label: &str) {
+    let s = text(v, key);
+    if !s.is_empty() {
+        println!("{label}: {s}");
+    }
+}
+pub fn query(path: &str, pairs: &[(&str, String)]) -> String {
+    if pairs.is_empty() {
+        return path.to_owned();
+    }
+    format!(
+        "{path}?{}",
+        pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={}", enc(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    )
+}
+pub struct Client<'a> {
+    base: &'a str,
+    token: &'a str,
+}
+impl<'a> Client<'a> {
+    pub fn new(ctx: &'a Context, base: &'a str) -> Result<Self> {
+        let c = ctx.credentials;
+        let token = c["access_token"]
+            .as_str()
+            .or_else(|| c["accessToken"].as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error("AUTH_FAILED", "Missing Google access token".into()))?;
+        Ok(Self { base, token })
+    }
+    pub fn call(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
+        services::request(
+            method,
+            &format!("{}{path}", self.base),
+            Some(self.token),
+            payload,
+        )
+    }
+    pub fn get(&self, path: &str) -> Result<Value> {
+        self.call("GET", path, Value::Null)
+    }
+}
+fn app() -> Result<(String, String)> {
+    let get = |k| {
+        std::env::var(k)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| config(format!("Set {k} for the Google desktop OAuth client")))
+    };
+    Ok((
+        get("AGENTIO_GOOGLE_CLIENT_ID")?,
+        get("AGENTIO_GOOGLE_CLIENT_SECRET")?,
+    ))
+}
+fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
+    let (id, secret) = app()?;
+    let mut params = vec![
+        ("client_id", id.as_str()),
+        ("client_secret", secret.as_str()),
+    ];
+    params.extend_from_slice(fields);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut res = agent
+        .post("https://oauth2.googleapis.com/token")
+        .send_form(params)
+        .map_err(|_| Error("NETWORK_ERROR", "Cannot reach Google OAuth".into()))?;
+    if !res.status().is_success() {
+        return Err(Error(
+            "AUTH_EXPIRED",
+            "Google rejected the token exchange. Re-authenticate the profile.".into(),
+        ));
+    }
+    let tokens: Value = res
+        .body_mut()
+        .read_json()
+        .map_err(|_| config("Invalid token response"))?;
+    if !tokens["access_token"].is_string() {
+        return Err(config("Missing access token"));
+    }
+    Ok(tokens)
+}
+fn merge_tokens(mut c: Value, tokens: &Value, camel: bool) -> Value {
+    for (field, alt) in [
+        ("access_token", "accessToken"),
+        ("refresh_token", "refreshToken"),
+        ("scope", "scope"),
+        ("token_type", "tokenType"),
+    ] {
+        if tokens[field].is_string() {
+            c[if camel { alt } else { field }] = tokens[field].clone();
+        }
+    }
+    c[if camel { "expiryDate" } else { "expiry_date" }] = (chrono::Utc::now().timestamp_millis()
+        + tokens["expires_in"].as_i64().unwrap_or(3600) * 1000)
+        .into();
+    c
+}
+pub fn refresh(c: &Value, buffer: i64) -> Result<Option<Value>> {
+    let camel = c["accessToken"].is_string();
+    let expires = c[if camel { "expiryDate" } else { "expiry_date" }].as_i64();
+    if expires.is_none_or(|t| t > chrono::Utc::now().timestamp_millis() + buffer) {
+        return Ok(None);
+    }
+    let Some(token) = c[if camel {
+        "refreshToken"
+    } else {
+        "refresh_token"
+    }]
+    .as_str() else {
+        return Ok(None);
+    };
+    let updated = exchange(&[("grant_type", "refresh_token"), ("refresh_token", token)])?;
+    Ok(Some(merge_tokens(c.clone(), &updated, camel)))
+}
+pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
+    let svc = if a.path[0] == "profile" {
+        a.arg(0)?
+    } else {
+        &a.path[0]
+    };
+    let scopes = match svc {
+        "gtasks" => "tasks",
+        "gmail" => "gmail.readonly gmail.send gmail.compose gmail.modify gmail.settings.basic",
+        "gcal" => "calendar",
+        "gdrive" if (a.has("read-only") || a.has("readonly")) && a.has("full") => {
+            return Err(invalid("Choose read-only or full access"));
+        }
+        "gdrive" if a.has("read-only") || a.has("readonly") => "drive.readonly",
+        "gdrive" => "drive",
+        "gdocs" => "documents drive",
+        "gsheets" => "spreadsheets drive.file drive.readonly",
+        "gslides" => "presentations drive.file drive.readonly",
+        "gscript" => "script.projects drive",
+        "gchat" => {
+            "chat.messages.create chat.messages.readonly chat.spaces.readonly chat.memberships.readonly directory.readonly drive.readonly"
+        }
+        _ => return Err(invalid("Unknown Google service")),
+    };
+    let (client_id, _) = app()?;
+    let scopes = scopes
+        .split_whitespace()
+        .chain(["userinfo.email"])
+        .map(|s| format!("https://www.googleapis.com/auth/{s}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let listener = tiny_http::Server::http("127.0.0.1:0").map_err(|e| config(e.to_string()))?;
+    let redirect = format!("http://{}/", listener.server_addr());
+    let state = crate::crypto::random_key();
+    let url = query(
+        "https://accounts.google.com/o/oauth2/v2/auth",
+        &[
+            ("response_type", "code".into()),
+            ("client_id", client_id),
+            ("redirect_uri", redirect.clone()),
+            ("access_type", "offline".into()),
+            ("prompt", "consent".into()),
+            ("scope", scopes),
+            ("state", state.clone()),
+        ],
+    );
+    eprintln!("Open this Google authorization URL in a browser:\n{url}");
+    let req = listener
+        .recv_timeout(Duration::from_secs(300))?
+        .ok_or_else(|| Error("AUTH_FAILED", "Google sign-in timed out".into()))?;
+    let mut params = std::collections::HashMap::new();
+    for pair in req.url().split_once('?').map_or("", |(_, q)| q).split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            params.insert(
+                k.to_owned(),
+                percent_encoding::percent_decode_str(v)
+                    .decode_utf8_lossy()
+                    .to_string(),
+            );
+        }
+    }
+    if params.get("state") != Some(&state) || !params.contains_key("code") {
+        let _ =
+            req.respond(tiny_http::Response::from_string("Sign-in failed").with_status_code(400));
+        return Err(Error("AUTH_FAILED", "Google sign-in failed".into()));
+    }
+    let _ = req.respond(tiny_http::Response::from_string(
+        "Return to the agentio terminal.",
+    ));
+    let tokens = exchange(&[
+        ("grant_type", "authorization_code"),
+        ("redirect_uri", &redirect),
+        ("code", &params["code"]),
+    ])?;
+    let info = services::request(
+        "GET",
+        "https://www.googleapis.com/oauth2/v2/userinfo",
+        tokens["access_token"].as_str(),
+        Value::Null,
+    )?;
+    let email = info["email"]
+        .as_str()
+        .ok_or_else(|| config("Missing account email"))?;
+    let mut credentials = merge_tokens(
+        json!({}),
+        &tokens,
+        !matches!(svc, "gmail" | "gtasks" | "gcal"),
+    );
+    credentials["email"] = email.into();
+    if svc == "gchat" {
+        credentials["type"] = "oauth".into()
+    }
+    if svc == "gdrive" {
+        credentials["accessLevel"] = if a.has("read-only") || a.has("readonly") {
+            "readonly"
+        } else {
+            "full"
+        }
+        .into()
+    }
+    crate::profiles::add(store, a, svc, email, credentials)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refresh_preserves_long_lived_fields() {
+        let old = json!({"accessToken":"old","refreshToken":"keep","scope":"scope","custom":1});
+        let v = merge_tokens(old, &json!({"access_token":"new","expires_in":3600}), true);
+        assert_eq!(v["accessToken"], "new");
+        assert_eq!(v["refreshToken"], "keep");
+        assert_eq!(v["custom"], 1);
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use std::thread;
+    use tiny_http::{Response, Server};
+    fn exercise(argv: &[&str], steps: Vec<(&'static str, &'static str, Value, Value)>) {
+        let s = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", s.server_addr());
+        let worker = thread::spawn(move || {
+            for (method, path, expected, reply) in steps {
+                let mut req = s
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .expect("expected an API call");
+                assert_eq!(req.method().as_str(), method);
+                assert_eq!(req.url(), path);
+                assert!(req.headers().iter().any(
+                    |h| h.field.equiv("Authorization") && h.value.as_str() == "Bearer fixture"
+                ));
+                let mut body = String::new();
+                req.as_reader().read_to_string(&mut body).unwrap();
+                if !expected.is_null() {
+                    let actual: Value = serde_json::from_str(&body).unwrap();
+                    if expected == "mime" {
+                        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+                        let mime = String::from_utf8(
+                            URL_SAFE_NO_PAD
+                                .decode(actual["raw"].as_str().unwrap())
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        assert!(mime.contains("Subject: Hello\r\n"));
+                        assert!(mime.ends_with("\r\n\r\nBody"));
+                    } else {
+                        assert_eq!(actual, expected);
+                    }
+                }
+                req.respond(Response::from_string(reply.to_string()))
+                    .unwrap();
+            }
+        });
+        let a = Args::parse(&crate::catalog::load(), argv).unwrap();
+        let credentials = json!({"access_token":"fixture"});
+        let ctx = Context {
+            args: &a,
+            service: argv[0],
+            credentials: &credentials,
+            profile: "local",
+            read_only: false,
+        };
+        let client = Client::new(&ctx, &base).unwrap();
+        if argv[0] == "gchat" {
+            chat::execute(&ctx, &client).unwrap()
+        } else if argv[0] == "gcal" {
+            calendar::execute(&ctx, &client).unwrap();
+        } else if matches!(
+            argv[0],
+            "gdrive" | "gdocs" | "gsheets" | "gslides" | "gscript"
+        ) {
+            files::execute(&ctx, &client, &client).unwrap();
+        } else if argv[0] == "gmail" {
+            gmail::execute(&ctx, &client).unwrap();
+        } else {
+            tasks::execute(&ctx, &client).unwrap();
+        }
+        worker.join().unwrap();
+    }
+    #[test]
+    fn chat_reply_and_list() {
+        exercise(
+            &[
+                "gchat",
+                "send",
+                "test",
+                "--space",
+                "spaces/abc",
+                "--thread",
+                "def",
+            ],
+            vec![
+                (
+                    "GET",
+                    "/spaces/abc",
+                    Value::Null,
+                    json!({"name":"spaces/abc"}),
+                ),
+                (
+                    "POST",
+                    "/spaces/abc/messages?messageReplyOption=REPLY_MESSAGE_OR_FAIL",
+                    json!({"text":"test","thread":{"name":"spaces/abc/threads/def"}}),
+                    json!({"name":"spaces/abc/messages/done"}),
+                ),
+            ],
+        );
+        exercise(
+            &["gchat", "spaces", "--filter", "demo"],
+            vec![(
+                "GET",
+                "/spaces?pageSize=100",
+                Value::Null,
+                json!({"spaces":[{"displayName":"demo","name":"spaces/abc"}]}),
+            )],
+        );
+    }
+    #[test]
+    fn drive_writes_and_dry_run() {
+        exercise(
+            &["gdrive", "move", "file", "--to", "new", "--dry-run"],
+            vec![(
+                "GET",
+                "/files/file?fields=id,name,parents&supportsAllDrives=true",
+                Value::Null,
+                json!({"name":"doc","parents":["old"]}),
+            )],
+        );
+        exercise(
+            &["gdrive", "move", "file", "new"],
+            vec![
+                (
+                    "GET",
+                    "/files/file?fields=id,name,parents&supportsAllDrives=true",
+                    Value::Null,
+                    json!({"name":"doc","parents":["old"]}),
+                ),
+                (
+                    "PATCH",
+                    "/files/file?addParents=new&fields=id%2Cname%2Cparents&supportsAllDrives=true&removeParents=old",
+                    json!({}),
+                    json!({"parents":["new"]}),
+                ),
+            ],
+        );
+        exercise(
+            &["gdrive", "share", "file", "--anyone"],
+            vec![(
+                "POST",
+                "/files/file/permissions?supportsAllDrives=true&sendNotificationEmail=false&fields=id%2Ctype%2Crole%2CemailAddress%2Cdomain",
+                json!({"type":"anyone","role":"reader","allowFileDiscovery":false}),
+                json!({"id":"permission"}),
+            )],
+        );
+        exercise(
+            &[
+                "gdrive",
+                "rename",
+                "https://drive.google.com/file/d/test/view",
+                "new name",
+            ],
+            vec![(
+                "PATCH",
+                "/files/test?fields=id,name&supportsAllDrives=true",
+                json!({"name":"new name"}),
+                json!({"id":"test","name":"new name"}),
+            )],
+        );
+    }
+    #[test]
+    fn calendar_and_workspace_requests() {
+        exercise(
+            &["gcal", "calendars", "--limit", "3"],
+            vec![(
+                "GET",
+                "/users/me/calendarList?maxResults=3",
+                Value::Null,
+                json!({"items":[]}),
+            )],
+        );
+        exercise(
+            &[
+                "gsheets",
+                "append",
+                "https://docs.google.com/spreadsheets/d/demo/edit",
+                "Sheet 1!A1",
+                "hello|world,1|2",
+            ],
+            vec![(
+                "POST",
+                "/demo/values/Sheet%201%21A1:append?valueInputOption=USER_ENTERED",
+                json!({"values":[["hello","world"],["1","2"]]}),
+                json!({"updates":{"updatedCells":4,"updatedRows":2,"updatedColumns":2,"updatedRange":"A1:B2"}}),
+            )],
+        );
+        exercise(
+            &["gsheets", "resize", "sample", "'Tab 2'!Z:AA", "--auto"],
+            vec![
+                (
+                    "GET",
+                    "/sample?fields=sheets.properties",
+                    Value::Null,
+                    json!({"sheets":[{"properties":{"title":"First","sheetId":0}},{"properties":{"title":"Tab 2","sheetId":42}}]}),
+                ),
+                (
+                    "POST",
+                    "/sample:batchUpdate",
+                    json!({"requests":[{"autoResizeDimensions":{"dimensions":{"sheetId":42,"dimension":"COLUMNS","startIndex":25,"endIndex":27}}}]}),
+                    json!({}),
+                ),
+            ],
+        );
+        exercise(
+            &["gdocs", "structure", "doc", "--tab", "second"],
+            vec![(
+                "GET",
+                "/doc?includeTabsContent=true",
+                Value::Null,
+                json!({"tabs":[{"childTabs":[{"tabProperties":{"tabId":"second"},"documentTab":{}}]}]}),
+            )],
+        );
+        exercise(
+            &[
+                "gslides",
+                "batch",
+                "slide",
+                "--requests-json",
+                r#"[{"createSlide":{}}]"#,
+            ],
+            vec![(
+                "POST",
+                "/slide:batchUpdate",
+                json!({"requests":[{"createSlide":{}}]}),
+                json!({"replies":[{}]}),
+            )],
+        );
+        let old = json!({"name":"appsscript","type":"JSON","source":"{}"});
+        exercise(
+            &[
+                "gscript",
+                "put",
+                "proj",
+                "Code.gs",
+                "--source",
+                "function main(){}",
+            ],
+            vec![
+                ("GET", "/proj/content", Value::Null, json!({"files":[old]})),
+                (
+                    "PUT",
+                    "/proj/content",
+                    json!({"files":[old,{"name":"Code","type":"SERVER_JS","source":"function main(){}"}]}),
+                    json!({"files":[old]}),
+                ),
+            ],
+        );
+    }
+    #[test]
+    fn task_paths_and_patches() {
+        exercise(
+            &[
+                "gtasks", "update", "list/a", "id", "--due", "", "--notes", "note",
+            ],
+            vec![(
+                "PATCH",
+                "/lists/list%2Fa/tasks/id",
+                json!({"due":null,"notes":"note"}),
+                json!({"id":"id"}),
+            )],
+        );
+        exercise(
+            &[
+                "gtasks",
+                "add",
+                "one",
+                "--title",
+                "test",
+                "--notes",
+                "hi",
+                "--due",
+                "2026-01-02",
+                "--parent",
+                "parent",
+            ],
+            vec![(
+                "POST",
+                "/lists/one/tasks?parent=parent",
+                json!({"title":"test","notes":"hi","due":"2026-01-02T00:00:00.000Z"}),
+                json!({"id":"new"}),
+            )],
+        );
+        exercise(
+            &["gtasks", "lists", "list"],
+            vec![(
+                "GET",
+                "/users/@me/lists?maxResults=100",
+                Value::Null,
+                json!({"items":[]}),
+            )],
+        );
+    }
+    #[test]
+    fn mail_read_modify_and_compose() {
+        exercise(
+            &["gmail", "get", "id", "--body-only"],
+            vec![(
+                "GET",
+                "/messages/id?format=full",
+                Value::Null,
+                json!({"payload":{"parts":[{"mimeType":"text/plain","body":{"data":"SGk"}}]}}),
+            )],
+        );
+        exercise(
+            &["gmail", "label", "id", "--apply", "urgent"],
+            vec![
+                (
+                    "GET",
+                    "/labels",
+                    Value::Null,
+                    json!({"labels":[{"name":"Urgent","id":"L1"}]}),
+                ),
+                (
+                    "POST",
+                    "/messages/id/modify",
+                    json!({"addLabelIds":["L1"],"removeLabelIds":[]}),
+                    json!({}),
+                ),
+            ],
+        );
+        exercise(
+            &[
+                "gmail",
+                "send",
+                "--to",
+                "nobody@example.invalid",
+                "--subject",
+                "Hello",
+                "--body",
+                "Body",
+            ],
+            vec![
+                (
+                    "GET",
+                    "/profile",
+                    Value::Null,
+                    json!({"emailAddress":"fixture@example.invalid"}),
+                ),
+                (
+                    "POST",
+                    "/messages/send",
+                    json!("mime"),
+                    json!({"id":"id","threadId":"thread"}),
+                ),
+            ],
+        );
+    }
+    #[test]
+    fn read_only_and_remote_redaction() {
+        let cat = crate::catalog::load();
+        for argv in [
+            vec!["gmail", "mark", "m", "--read"],
+            vec!["gtasks", "done", "list", "id"],
+        ] {
+            let a = Args::parse(&cat, &argv).unwrap();
+            let raw = json!({"access_token":"fixture","refresh_token":"never-export","refreshToken":"private"});
+            let plugin = crate::plugins::lookup(argv[0]).unwrap();
+            let public = plugin.public_credentials(&raw);
+            assert_eq!(public, json!({"access_token":"fixture"}));
+            let ctx = Context {
+                args: &a,
+                service: argv[0],
+                credentials: &public,
+                profile: "test",
+                read_only: true,
+            };
+            let result = if argv[0] == "gmail" {
+                gmail::run(&ctx)
+            } else {
+                tasks::run(&ctx)
+            };
+            assert!(matches!(result, Err(Error("PERMISSION_DENIED", _))));
+        }
+    }
+}
