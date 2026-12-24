@@ -263,6 +263,11 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         }
         return hub.run(&home, cat, &a);
     }
+    if a.path == ["usage"]
+        && let Some(path) = path
+    {
+        return usage::report(Path::new(path), &a);
+    }
     if a.path == ["doctor"] {
         return status::doctor(&home, path);
     }
@@ -310,7 +315,6 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
     let path = a.path.iter().map(String::as_str).collect::<Vec<_>>();
     match path.as_slice() {
         ["mcp", _] => mcp::manage(&mut mcp::Backend::Local(&mut store), &a, cat),
-        ["usage"] => usage::report(&store.path, &a),
         ["status"] => status::run(&mut store, &a, cat),
         ["vault", "init" | "set" | "passphrase" | "import"] => Ok(()),
         ["vault", "clear"] => {

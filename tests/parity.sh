@@ -86,6 +86,7 @@ import assert from "node:assert/strict";
 import {Database} from "bun:sqlite";
 const headers={authorization:"Bearer "+process.env.TOKEN,"X-Agentio-Command":"secrets get"};
 for (const [name,status] of [["renamed",200],["hidden",403],["absent",404]]) {
+  headers["X-Agentio-Version"]=name==="hidden"?"private.header.value":"1.0.0-beta.3+build-2";
   const url=process.env.URL+"/v1/profiles/secrets/"+name;
   const response=await fetch(url,{headers});
   assert.equal(response.status,status);
@@ -93,6 +94,7 @@ for (const [name,status] of [["renamed",200],["hidden",403],["absent",404]]) {
   else assert.equal((await fetch(url+"/credentials",{method:"POST",headers})).status,status);
 }
 const db=new Database(process.env.AGENTIO_HOME+"/usage.db",{readonly:true});
+assert.deepEqual(db.query("select version from events where key_name=? order by rowid").all("reader"),[{version:"unknown"},{version:"1.0.0-beta.3+build-2"}]);
 const rows=db.query("select profile,outcome,refreshed from events where key_name=? order by rowid").all("reader");
 assert.deepEqual(rows,[{profile:"hidden",outcome:"permission_denied",refreshed:null},{profile:"absent",outcome:"profile_not_found",refreshed:null}]);
 db.close();

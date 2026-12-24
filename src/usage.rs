@@ -19,7 +19,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
 fn error(_: sqlx::Error) -> Error {
     config("Cannot access usage.db")
 }
-async fn open(path: &Path) -> Result<SqliteConnection> {
+async fn init(path: &Path) -> sqlx::Result<SqliteConnection> {
     if !path.exists() {
         use std::os::unix::fs::OpenOptionsExt;
         match std::fs::OpenOptions::new()
@@ -37,12 +37,81 @@ async fn open(path: &Path) -> Result<SqliteConnection> {
         .busy_timeout(Duration::from_millis(200))
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal);
-    let mut db = SqliteConnection::connect_with(&opts).await.map_err(error)?;
-    sqlx::raw_sql(SCHEMA)
-        .execute(&mut db)
-        .await
-        .map_err(error)?;
+    let mut db = SqliteConnection::connect_with(&opts).await?;
+    sqlx::raw_sql(SCHEMA).execute(&mut db).await?;
     Ok(db)
+}
+async fn open(path: &Path) -> Result<SqliteConnection> {
+    use std::os::unix::fs::MetadataExt;
+    let original = std::fs::symlink_metadata(path).ok();
+    match init(path).await {
+        Ok(db) => return Ok(db),
+        Err(e) => {
+            let code = e
+                .as_database_error()
+                .and_then(|db| db.code())
+                .and_then(|code| code.parse::<i32>().ok())
+                .map(|n| n & 255);
+            // Only SQLITE_CORRUPT or SQLITE_NOTADB warrants replacing a file.
+            if !matches!(code, Some(11 | 26)) {
+                return Err(error(e));
+            }
+        }
+    }
+    let old = original
+        .filter(|m| m.is_file())
+        .ok_or_else(|| config("Cannot recover usage.db"))?;
+    let file = std::fs::File::open(path)?;
+    file.try_lock()
+        .map_err(|_| config("Usage recovery in progress"))?;
+    let current = std::fs::symlink_metadata(path)?;
+    if (old.dev(), old.ino()) == (current.dev(), current.ino()) {
+        let backup = path.with_extension(format!(
+            "db.corrupt-{}",
+            chrono::Utc::now().timestamp_millis()
+        ));
+        if backup.exists() {
+            return Err(config("Usage backup already exists"));
+        }
+        std::fs::rename(path, backup)?;
+    }
+    init(path).await.map_err(error)
+}
+
+fn warn_once(result: Result<()>) {
+    static WARNING: std::sync::Once = std::sync::Once::new();
+    if let Err(e) = result
+        && std::env::var_os("AGENTIO_DEBUG").is_some_and(|s| !s.is_empty())
+    {
+        WARNING.call_once(|| eprintln!("agentio: usage not recorded: {}", e.1));
+    }
+}
+
+fn valid_version(s: &str) -> bool {
+    fn suffix(s: &str) -> bool {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+    }
+    if s.len() > 64 {
+        return false;
+    }
+    let version = match s.split_once('+') {
+        Some((version, build)) if suffix(build) => version,
+        Some(_) => return false,
+        None => s,
+    };
+    let core = match version.split_once('-') {
+        Some((core, pre)) if suffix(pre) => core,
+        Some(_) => return false,
+        None => version,
+    };
+    let mut parts = core.split('.');
+    (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }) && parts.next().is_none()
 }
 pub fn host() -> String {
     let s = std::env::var("HOSTNAME")
@@ -51,6 +120,15 @@ pub fn host() -> String {
     clean(s.trim(), "host").to_owned()
 }
 fn clean<'a>(s: &'a str, kind: &str) -> &'a str {
+    if kind == "outcome" {
+        return if (1..=40).contains(&s.len())
+            && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        {
+            s
+        } else {
+            "error"
+        };
+    }
     if s.is_empty() {
         return "unknown";
     }
@@ -65,12 +143,7 @@ fn clean<'a>(s: &'a str, kind: &str) -> &'a str {
                 && s.bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b" -".contains(&b))
         }
-        "version" => {
-            s.len() <= 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
-                && s.split('.').count() >= 3
-        }
+        "version" => valid_version(s),
         _ => {
             s.chars().count() <= 128
                 && !s
@@ -99,18 +172,24 @@ pub struct Event<'a> {
 }
 pub fn record(path: &Path, e: Event) {
     let file = path.with_file_name("usage.db");
-    let _ = crate::sql::block(async {
+    warn_once(crate::sql::block(async {
         let mut db = open(&file).await?;
         let now = chrono::Utc::now().timestamp_millis();
         sqlx::query("INSERT INTO events(ts,service,profile,command,host,key_id,key_name,outcome,refreshed,version) VALUES(?,?,?,?,?,?,?,?,?,?)")
-          .bind(now).bind(clean(e.svc,"label")).bind(clean(e.profile,"label")).bind(clean(e.command,"command")).bind(clean(e.host,"host")).bind(clean(e.id,"label")).bind(clean(e.name,"label")).bind(e.outcome).bind(e.refreshed).bind(clean(e.version,"version")).execute(&mut db).await.map_err(error)?;
-        sqlx::query("DELETE FROM events WHERE ts < ?")
-            .bind(now - 90 * DAY)
-            .execute(&mut db)
-            .await
-            .map_err(error)?;
+          .bind(now).bind(clean(e.svc,"label")).bind(clean(e.profile,"label")).bind(clean(e.command,"command")).bind(clean(e.host,"host")).bind(clean(e.id,"label")).bind(clean(e.name,"label")).bind(clean(e.outcome,"outcome")).bind(e.refreshed).bind(clean(e.version,"version")).execute(&mut db).await.map_err(error)?;
+        let mut tx = db.begin().await.map_err(error)?;
+        let due = sqlx::query("INSERT INTO meta(name,value) VALUES ('pruned',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value WHERE meta.value<=?")
+            .bind(now).bind(now - DAY).execute(&mut *tx).await.map_err(error)?;
+        if due.rows_affected() != 0 {
+            sqlx::query("DELETE FROM events WHERE ts < ?")
+                .bind(now - 90 * DAY)
+                .execute(&mut *tx)
+                .await
+                .map_err(error)?;
+        }
+        tx.commit().await.map_err(error)?;
         db.close().await.map_err(error)
-    });
+    }));
 }
 pub fn local(store: &Store, svc: &str, profile: &str, a: &Args) {
     record(
@@ -137,7 +216,7 @@ pub fn rename(path: &Path, svc: &str, from: &str, to: &str) {
     if !file.exists() {
         return;
     }
-    let _ = crate::sql::block(async {
+    warn_once(crate::sql::block(async {
         let mut db = open(&file).await?;
         sqlx::query("UPDATE events SET profile=? WHERE service=? AND profile=?")
             .bind(to)
@@ -147,7 +226,7 @@ pub fn rename(path: &Path, svc: &str, from: &str, to: &str) {
             .await
             .map_err(error)?;
         db.close().await.map_err(error)
-    });
+    }));
 }
 fn query(path: &Path, by: &str, days: i64) -> Result<Vec<Value>> {
     let key =
@@ -190,13 +269,21 @@ fn query(path: &Path, by: &str, days: i64) -> Result<Vec<Value>> {
 }
 pub fn report(path: &Path, a: &Args) -> Result<()> {
     let by = a.get("by").unwrap_or("command");
+    if !matches!(
+        by,
+        "machine" | "key" | "service" | "profile" | "command" | "day"
+    ) {
+        return Err(invalid(format!(
+            "Invalid --by: {by}\nSuggestion: Use one of: machine, key, service, profile, command, day"
+        )));
+    }
     let since = a.get("since").unwrap_or("7d");
     let days = since
         .strip_suffix('d')
         .filter(|s| s.len() <= 2 && s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|n| (1..=90).contains(n))
-        .ok_or_else(|| invalid(format!("Invalid --since: {since}")))?;
+        .ok_or_else(|| invalid(format!("Invalid --since: {since}\nSuggestion: Use a number of days from 1 to 90, such as 30d")))?;
     let rows = query(path, by, days)?;
     if a.has("json") {
         println!("{}", json!({"v":1,"by":by,"since":since,"rows":rows}))
@@ -246,7 +333,7 @@ pub fn dashboard(path: &Path) -> Result<Value> {
                 .map(|(day, service, count)| json!({"day":day,"service":service,"count":count}))
                 .collect(),
         );
-        let rows=sqlx::query_as::<_,(String,String,String,i64,i64,i64)>("SELECT host,key_id,(SELECT n.key_name FROM events n WHERE n.key_id=events.key_id ORDER BY n.ts DESC LIMIT 1) AS label,count(*),sum(outcome <> 'ok'),max(ts) FROM events WHERE ts>=? GROUP BY host,key_id ORDER BY 4 DESC,host,label,key_id").bind(since).fetch_all(&mut db).await.map_err(error)?;
+        let rows=sqlx::query_as::<_,(String,String,String,i64,i64,i64)>("SELECT host,key_id,(SELECT n.key_name FROM events n WHERE n.key_id=events.key_id ORDER BY n.ts DESC LIMIT 1) AS label,count(*),sum(outcome <> 'ok'),max(ts) FROM events WHERE ts>=? GROUP BY host,key_id ORDER BY 4 DESC,host || ' · ' || label,key_id").bind(since).fetch_all(&mut db).await.map_err(error)?;
         out["machines"]=Value::Array(rows.into_iter().map(|(host,id,name,count,failures,last)|json!({"group":format!("{host} · {name}"),"host":host,"keyId":id,"keyName":name,"count":count,"failures":failures,"lastSeen":last})).collect());
         Ok(out)
     })
