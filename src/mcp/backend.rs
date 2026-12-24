@@ -109,10 +109,13 @@ impl<'a> Backend<'a> {
     pub fn creds(&mut self, cmd: &str, profile: &str, a: &Args) -> Result<(Value, bool)> {
         match self {
             Self::Local(store) => {
-                if let Some(fresh) = refresh(&store.data["credentials"][cmd][profile], 300_000)? {
-                    store.data["credentials"][cmd][profile] = fresh;
-                    store.save()?;
-                }
+                crate::lifecycle::update(
+                    store,
+                    cmd,
+                    profile,
+                    &Value::Null,
+                    crate::lifecycle::Refresh::Local,
+                )?;
                 crate::usage::local(store, cmd, profile, a);
                 Ok((store.data["credentials"][cmd][profile].clone(), false))
             }

@@ -300,6 +300,24 @@ impl Sessions {
     pub fn local(&self, req: &Request) -> bool {
         local_token(req, &self.token)
     }
+    pub fn shutdown(&mut self, home: &Path) {
+        self.clear_pairings(home);
+        // Closing the command channels delivers EOF to the worker, which
+        // flushes its session store before exiting. Bound the total wait.
+        for worker in self.active.values_mut() {
+            let (closed, _) = channel();
+            worker.input = closed;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.active.is_empty() && Instant::now() < deadline {
+            self.active
+                .retain(|_, w| matches!(w.child.try_wait(), Ok(None)));
+            if !self.active.is_empty() {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+        }
+        self.active.clear();
+    }
     pub fn interval(&self) -> Duration {
         if self
             .active

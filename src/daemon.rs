@@ -1,6 +1,7 @@
 mod admin;
 mod dashboard;
 mod definitions;
+mod keepalive;
 mod passkeys;
 mod sessions;
 use crate::{cli::*, vault};
@@ -111,10 +112,14 @@ impl State {
         let path = raw.split('?').next().unwrap_or("");
         let method = req.method().as_str();
         if path.starts_with("/ui/api/") || path == "/v1/device" || path == "/v1/device/token" {
-            return match self
-                .admin
-                .handle(home, req, path, &mut self.data, &mut self.sessions)
-            {
+            return match self.admin.handle(
+                &self.extensions,
+                home,
+                req,
+                path,
+                &mut self.data,
+                &mut self.sessions,
+            ) {
                 Ok(result) => result,
                 Err(Error(code, msg)) => (
                     match code {
@@ -137,7 +142,7 @@ impl State {
             );
         }
         let Some(data) = &self.data else {
-            return (423, json!({"error":"Vault locked"}));
+            return (423, json!({"error":"Vault locked","code":"VAULT_LOCKED"}));
         };
         let local = json!({"id":"local","allowedProfiles":"*","canManageProfiles":true,"requestsPerMinute":120});
         let owner = (path.starts_with("/v1/sessions/") || path == "/v1/profiles")
@@ -280,18 +285,15 @@ impl State {
                 || !raw
                     .split_once('?')
                     .is_some_and(|(_, q)| q.split('&').any(|kv| kv == "refresh=false"));
-            let mut lifecycle = crate::plugins::lookup(&svc).and_then(|p| p.refresh);
-            if lifecycle.is_none() && data["config"]["mcp"][svc.as_ref()].is_object() {
-                lifecycle = Some(crate::mcp::refresh)
-            }
             if refresh {
-                let result = if external {
-                    crate::external::refresh(&self.extensions, &svc, credentials, 600000)
-                } else if let Some(update) = lifecycle {
-                    update(credentials, 600000)
-                } else {
-                    Ok(None)
-                };
+                let result = crate::lifecycle::exchange(
+                    &svc,
+                    &id,
+                    credentials,
+                    data["config"]["mcp"][svc.as_ref()].is_object(),
+                    &self.extensions,
+                    crate::lifecycle::Refresh::Hub,
+                );
                 match result {
                     Ok(Some(updated)) => {
                         // The exchange happens outside the vault lock. Check the key and
@@ -434,7 +436,7 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
         }
     };
     let mut state = State {
-        extensions: json!({"external":cat["external"]}),
+        extensions: json!({"services":cat["services"],"external":cat["external"]}),
         started: Instant::now(),
         data: load(),
         admin: admin::Admin::new(home, unlocked),
@@ -449,6 +451,10 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
         std::thread::spawn(move || {
             let _ = passkeys::page(&dir, false);
         });
+    }
+    let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        signal_hook::flag::register(signal, stopping.clone())?;
     }
     let stamp = || fs::metadata(path).and_then(|m| m.modified()).ok();
     let mut modified = stamp();
@@ -468,10 +474,24 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
         println!("Daemon API listening on {addr}");
     }
     state.sessions.reconcile(home, state.data.as_ref());
-    loop {
-        let request = server
-            .recv_timeout(state.sessions.interval())
-            .map_err(|e| config(e.to_string()))?;
+    let mut pending = std::collections::VecDeque::new();
+    let mut keepalive = keepalive::Keepalive::default();
+    keepalive.poll(&mut state, home, Path::new(path), None);
+    while !stopping.load(std::sync::atomic::Ordering::Relaxed) {
+        let request = if pending.front().is_some_and(|r| !keepalive.conflicts(r)) {
+            pending.pop_front()
+        } else {
+            server
+                .recv_timeout(
+                    keepalive
+                        .interval(state.sessions.interval())
+                        .min(Duration::from_millis(200)),
+                )
+                .map_err(|e| config(e.to_string()))?
+        };
+        if stopping.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         let current = stamp();
         if current != modified || current.is_none() {
             state.data = state.admin.password().and_then(|pw| {
@@ -484,6 +504,9 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
             }
             modified = current;
         }
+        if keepalive.poll(&mut state, home, Path::new(path), request.as_ref()) {
+            modified = None;
+        }
         state.sessions.reconcile(home, state.data.as_ref());
         if let Some(data) = state.data.as_mut()
             && state
@@ -495,6 +518,19 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
         state.sessions.poll(state.data.as_ref());
         let Some(mut req) = request else { continue };
 
+        // Defer only consumers of the in-flight profile. Waiting requests
+        // authenticate against current grants when they actually run.
+        if keepalive.conflicts(&req) {
+            if pending.len() < 128 {
+                pending.push_back(req)
+            } else {
+                let _ = req.respond(
+                    Response::from_string(r#"{"error":"Refresh queue full"}"#)
+                        .with_status_code(429),
+                );
+            }
+            continue;
+        }
         if req.method().as_str() == "GET"
             && matches!(req.url().split('?').next(), Some("/ui" | "/ui/"))
         {
@@ -504,7 +540,11 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
             let _ = req.respond(page);
             continue;
         }
+        let was_locked = state.data.is_none();
         let (code, body) = state.respond(home, &mut req);
+        if was_locked != state.data.is_none() {
+            keepalive.poll(&mut state, home, Path::new(path), None);
+        }
         if state.sessions.deferred() {
             state.sessions.submit(req);
             continue;
@@ -579,6 +619,24 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
         }
         let _ = req.respond(response);
     }
+    drop(server);
+    drop(keepalive);
+    drop(pending);
+    state.sessions.shutdown(home);
+    state.admin.lock();
+    if fs::read(&record)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .is_some_and(|v| v["pid"] == std::process::id())
+    {
+        let _ = fs::remove_file(record);
+    }
+    if a.has("json") {
+        println!("{}", json!({"v":1,"event":"stopped"}))
+    } else {
+        println!("Daemon stopped")
+    }
+    Ok(())
 }
 
 fn manages(k: &Value) -> bool {

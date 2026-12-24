@@ -83,20 +83,67 @@ impl Hub {
         let status = res.status().as_u16();
         let answer = res.body_mut().read_json::<Value>().unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
-            let code = match status {
-                401 => "AUTH_FAILED",
-                403 => "PERMISSION_DENIED",
-                404 => "NOT_FOUND",
-                429 => "RATE_LIMITED",
-                _ => "API_ERROR",
-            };
-            return Err(Error(
-                code,
-                answer["error"]
-                    .as_str()
-                    .unwrap_or("Hub request failed")
-                    .into(),
-            ));
+            const CODES: &[&str] = &[
+                "AUTH_FAILED",
+                "AUTH_EXPIRED",
+                "TOKEN_EXPIRED",
+                "PROFILE_NOT_FOUND",
+                "INVALID_PARAMS",
+                "API_ERROR",
+                "NETWORK_ERROR",
+                "PERMISSION_DENIED",
+                "READ_ONLY_PROFILE",
+                "PREMIUM_REQUIRED",
+                "NO_ACTIVE_DEVICE",
+                "RATE_LIMITED",
+                "QUOTA_EXCEEDED",
+                "NOT_FOUND",
+                "CONFIG_ERROR",
+                "VAULT_NOT_CONFIGURED",
+                "VAULT_LOCKED",
+                "VAULT_CORRUPT",
+            ];
+            let code = CODES
+                .iter()
+                .copied()
+                .find(|s| answer["code"] == *s)
+                .unwrap_or(match status {
+                    401 => "AUTH_FAILED",
+                    403 => "PERMISSION_DENIED",
+                    404 => "NOT_FOUND",
+                    423 => "VAULT_LOCKED",
+                    429 => "RATE_LIMITED",
+                    _ => "API_ERROR",
+                });
+            let detail = answer["error"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(match code {
+                "AUTH_FAILED" => Error(
+                    code,
+                    format!(
+                        "The vault hub rejected this token: {detail}\nSuggestion: Get a new token from the hub admin UI, or `agentio key create` on the hub host"
+                    ),
+                ),
+                "TOKEN_EXPIRED" => Error(
+                    code,
+                    format!(
+                        "Re-authentication is needed on the vault host: {detail}\nSuggestion: Reauth the profile on the hub host, then retry"
+                    ),
+                ),
+                "VAULT_LOCKED" => config(format!(
+                    "The vault is locked on the hub\nSuggestion: Unlock it at {}/ui",
+                    self.url
+                )),
+                _ => Error(
+                    code,
+                    match answer["suggestion"].as_str() {
+                        Some(s) => format!("{detail}\nSuggestion: {s}"),
+                        None => detail,
+                    },
+                ),
+            });
         }
         Ok(answer)
     }
@@ -115,6 +162,71 @@ impl Hub {
             body["readOnly"] = ro.into();
         }
         self.request("PUT", &route("secrets", id), body)?;
+        Ok(())
+    }
+    fn renew(&self, cat: &Value, data: &Value, listing: &Value, a: &Args) -> Result<()> {
+        if listing["canManageProfiles"] != true {
+            return Err(Error(
+                "PERMISSION_DENIED",
+                "Managing profiles is not permitted".into(),
+            ));
+        }
+        let svc = a.arg(0)?;
+        let id = crate::profiles::renewal_name(data, a)?;
+        let path = route(svc, &id);
+        let definition = crate::google::items(listing, "services").iter().find(|d| {
+            d["kind"] == "mcp"
+                && d["id"] == svc
+                && crate::mcp::command_name(svc)
+                && cat["help"].get(svc).is_none()
+        });
+        let load_definition = |expected: &Value| -> Result<Value> {
+            let current = self.request("GET", &format!("/v1/services/{svc}"), Value::Null)?;
+            if current["kind"] != "mcp"
+                || !current["hash"].is_string()
+                || current["hash"] != expected["hash"]
+            {
+                return Err(config("Service changed while signing in, try again"));
+            }
+            Ok(current["definition"].clone())
+        };
+        let def = definition.map(load_definition).transpose()?;
+        // Never attempt a refresh before renewal. The rejected refresh token
+        // may be precisely why the user is signing in again.
+        let old = match self.request(
+            "POST",
+            &format!("{path}/credentials?refresh=false"),
+            json!({"command":"profile reauth"}),
+        ) {
+            Ok(v) => v,
+            Err(Error("NOT_FOUND", s)) if s.starts_with("No credentials stored") => Value::Null,
+            Err(e) => return Err(e),
+        };
+        let existing = &old["credentials"];
+        let renewed = if let Some(def) = def {
+            // The hub withholds client secrets. A prior dynamic registration
+            // may be confidential even if its redacted copy looks public.
+            let mut context = existing.clone();
+            if context["clientRegistration"] == "dcr" && context["clientSecret"].is_null() {
+                context.as_object_mut().unwrap().remove("clientId");
+            }
+            Some(crate::mcp::renew(svc, &id, &def, &context, a)?)
+        } else if cat["external"][svc].is_object() {
+            crate::external::reauth(cat, svc, &id, existing, a.has("no-browser"))?
+        } else {
+            crate::profiles::renew(a, &id, existing)?
+        };
+        if let Some(creds) = renewed {
+            if let Some(expected) = definition {
+                load_definition(expected)?;
+            }
+            self.request(
+                "PUT",
+                &path,
+                json!({"credentials":creds,"replaceOnly":true}),
+            )?;
+            eprintln!("  Done ({id})");
+        }
         Ok(())
     }
     pub fn run(self, home: &Path, cat: &Value, a: &Args) -> Result<()> {
@@ -144,7 +256,7 @@ impl Hub {
             }
             return Ok(());
         }
-        if matches!(path[0], "vault" | "daemon" | "key" | "usage" | "reauth") {
+        if matches!(path[0], "vault" | "daemon" | "key" | "usage") {
             return Err(config(format!(
                 "This machine uses the vault hub at {}. Manage profiles and keys there.",
                 self.url
@@ -239,34 +351,12 @@ impl Hub {
                 a,
                 a.arg(0)?,
             )?,
-            ["profile", "reauth"] if manage => {
-                let svc = a.arg(0)?;
-                let id = crate::profiles::renewal_name(&data, a)?;
-                let path = route(svc, &id);
-                let old = self.request(
-                    "POST",
-                    &format!("{path}/credentials?refresh=false"),
-                    json!({"command":"profile reauth"}),
-                )?;
-                let renewed = if cat["external"][svc].is_object() {
-                    crate::external::reauth(
-                        cat,
-                        svc,
-                        &id,
-                        &old["credentials"],
-                        a.has("no-browser"),
-                    )?
-                } else {
-                    crate::profiles::renew(a, &id, &old["credentials"])?
-                };
-                if let Some(creds) = renewed {
-                    self.request(
-                        "PUT",
-                        &path,
-                        json!({"credentials":creds,"replaceOnly":true}),
-                    )?;
-                    eprintln!("  Done ({id})");
-                }
+            ["profile", "reauth"] => return self.renew(cat, &data, &listing, a),
+            ["reauth"] => {
+                let report = crate::status::remote_report(&self, home, &data, manage, a, cat)?;
+                return crate::status::renew_invalid(&report, a.has("all"), |args| {
+                    self.renew(cat, &data, &listing, args)
+                });
             }
             ["profile", op @ ("remove" | "rename")] if manage => {
                 let svc = a.arg(0)?;

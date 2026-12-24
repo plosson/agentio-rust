@@ -144,6 +144,16 @@ pub fn remote(
     a: &Args,
     cat: &Value,
 ) -> Result<()> {
+    render(&remote_report(hub, home, data, manage, a, cat)?, a)
+}
+pub fn remote_report(
+    hub: &crate::remote::Hub,
+    home: &Path,
+    data: &Value,
+    manage: bool,
+    a: &Args,
+    cat: &Value,
+) -> Result<Value> {
     let report = json!({"version":env!("CARGO_PKG_VERSION"),"hub":hub.url,"canManageProfiles":manage,"services":{}});
     let report = collect(
         report,
@@ -155,8 +165,83 @@ pub fn remote(
         Some(hub),
         None,
     )?;
-    render(&report, a)
+    Ok(report)
 }
+fn failure(err: Error) -> Value {
+    let message = if err.0 == "TOKEN_EXPIRED" {
+        "refresh token rejected, re-authenticate"
+    } else {
+        err.1.split("\nSuggestion: ").next().unwrap_or_default()
+    };
+    json!({"valid":false,"error":message})
+}
+fn validation(result: Result<String>) -> Value {
+    match result {
+        Ok(info) if info.is_empty() => json!({"valid":true}),
+        Ok(info) => json!({"valid":true,"info":info}),
+        Err(err) => failure(err),
+    }
+}
+fn check_profile(
+    id: &str,
+    name: &str,
+    a: &Args,
+    cat: &Value,
+    store: Option<&mut Store>,
+    hub: Option<&crate::remote::Hub>,
+) -> Result<Value> {
+    use crate::lifecycle::{Refresh, update};
+    let plugin = crate::plugins::lookup(id);
+    let external = cat["external"][id]["spec"]["profile"].is_object();
+    let mcp = if id != "secrets" && plugin.is_none() && !external && crate::mcp::command_name(id) {
+        if let Some(hub) = hub {
+            match hub.request("GET", &format!("/v1/services/{id}"), Value::Null) {
+                Ok(response) => response["definition"].clone(),
+                Err(Error("NOT_FOUND", _)) => Value::Null,
+                Err(e) => return Err(e),
+            }
+        } else {
+            store.as_ref().unwrap().data["config"]["mcp"][id].clone()
+        }
+    } else {
+        Value::Null
+    };
+    if id != "secrets" && !mcp.is_object() && !external && plugin.is_none() {
+        return Ok(json!({"valid":false,"error":"plugin is not installed in this agentio build"}));
+    }
+    let validate = |c: &Value| -> Result<Value> {
+        if external {
+            return crate::external::check(cat, id, name, c);
+        }
+        let result = if id == "secrets" {
+            let n = c["values"]
+                .as_object()
+                .map_or(0, |m| m.values().filter(|v| v.is_string()).count());
+            Ok(format!("{n} secret{}", if n == 1 { "" } else { "s" }))
+        } else if mcp.is_object() {
+            crate::mcp::validate(id, name, &mcp, c)
+        } else {
+            (plugin.unwrap().validate)(id, c)
+        };
+        Ok(validation(result))
+    };
+    if let Some(hub) = hub {
+        return validate(&hub.credentials(id, name, a)?["credentials"]);
+    }
+    let st = store.unwrap();
+    update(st, id, name, cat, Refresh::Local)?;
+    let result = validate(&st.data["credentials"][id][name])?;
+    // Only retry a failed validation, never a failed exchange. A server may
+    // reject a token early, or explicitly require a new interactive sign-in.
+    if result["valid"] != true
+        && !crate::google::text(&result, "error").contains("re-authenticate")
+        && update(st, id, name, cat, Refresh::Forced)?
+    {
+        return validate(&st.data["credentials"][id][name]);
+    }
+    Ok(result)
+}
+
 fn collect(
     mut report: Value,
     data: &Value,
@@ -196,75 +281,41 @@ fn collect(
             } else if a.has("no-test") {
                 row["status"] = "skipped".into()
             } else {
-                let check = (|| -> Result<String> {
-                    if id == "whatsapp" {
-                        if let Some(check) = session.as_mut() {
-                            return check(name);
-                        }
-                        return crate::whatsapp::health(home, name);
-                    }
-                    let plugin = crate::plugins::lookup(id);
-                    let c = if let Some(hub) = hub {
-                        hub.credentials(id, name, a)?["credentials"].clone()
+                let result = if id == "whatsapp" {
+                    validation(if let Some(check) = session.as_mut() {
+                        check(name)
                     } else {
-                        let st = store.as_deref_mut().unwrap();
-                        if cat["external"][id].is_object()
-                            && let Some(fresh) = crate::external::refresh(
-                                cat,
-                                id,
-                                &st.data["credentials"][id][name],
-                                300000,
-                            )?
+                        crate::whatsapp::health(home, name)
+                    })
+                } else {
+                    match check_profile(id, name, a, cat, store.as_deref_mut(), hub) {
+                        Ok(result) => result,
+                        Err(err)
+                            if matches!(
+                                err.0,
+                                "AUTH_FAILED"
+                                    | "NETWORK_ERROR"
+                                    | "CONFIG_ERROR"
+                                    | "RATE_LIMITED"
+                                    | "VAULT_LOCKED"
+                                    | "VAULT_NOT_CONFIGURED"
+                                    | "VAULT_CORRUPT"
+                            ) =>
                         {
-                            st.data["credentials"][id][name] = fresh;
-                            st.save()?;
+                            return Err(err);
                         }
-                        let mut lifecycle = plugin.and_then(|p| p.refresh);
-                        if plugin.is_none() && st.data["config"]["mcp"][id].is_object() {
-                            lifecycle = Some(crate::mcp::refresh)
-                        }
-                        if let Some(refresh) = lifecycle
-                            && let Some(updated) =
-                                refresh(&st.data["credentials"][id][name], 300_000)?
-                        {
-                            st.data["credentials"][id][name] = updated;
-                            st.save()?;
-                        }
-                        st.data["credentials"][id][name].clone()
-                    };
-                    if id == "secrets" {
-                        let n = c["values"]
-                            .as_object()
-                            .map_or(0, |m| m.values().filter(|v| v.is_string()).count());
-                        return Ok(format!("{n} secret{}", if n == 1 { "" } else { "s" }));
+                        Err(err) => failure(err),
                     }
-                    if cat["external"].get(id).is_some() {
-                        return crate::external::check(cat, id, name, &c);
-                    }
-                    if plugin.is_none() && crate::mcp::command_name(id) {
-                        let def = if let Some(hub) = hub {
-                            hub.request("GET",&format!("/v1/services/{id}"),Value::Null)?["definition"].clone()
-                        } else {
-                            store.as_ref().unwrap().data["config"]["mcp"][id].clone()
-                        };
-                        if def.is_object() {
-                            return crate::mcp::validate(id, name, &def, &c);
-                        }
-                    }
-                    let plugin = plugin
-                        .ok_or_else(|| config("plugin is not installed in this agentio build"))?;
-                    (plugin.validate)(id, &c)
-                })();
-                match check {
-                    Ok(info) => {
-                        row["status"] = "ok".into();
-                        if !info.is_empty() {
-                            row["info"] = info.into()
-                        }
-                    }
-                    Err(e) => {
-                        row["status"] = "invalid".into();
-                        row["error"] = e.1.into()
+                };
+                row["status"] = if result["valid"] == true {
+                    "ok"
+                } else {
+                    "invalid"
+                }
+                .into();
+                for field in ["info", "error"] {
+                    if let Some(value) = result.get(field) {
+                        row[field] = value.clone()
                     }
                 }
             }
@@ -336,9 +387,17 @@ fn render(report: &Value, a: &Args) -> Result<()> {
 }
 
 pub fn reauth(home: std::path::PathBuf, all: bool, cat: &Value) -> Result<()> {
-    eprintln!("Checking profile credentials...\n");
     let a = Args::default();
     let report = local(&mut Store::open(home.clone(), &a)?, &a, cat)?;
+    renew_invalid(&report, all, |args| {
+        crate::profiles::renew_local(Store::open(home.clone(), args)?, args, cat)
+    })
+}
+pub fn renew_invalid(
+    report: &Value,
+    all: bool,
+    mut renew: impl FnMut(&Args) -> Result<()>,
+) -> Result<()> {
     let mut found = false;
     for (svc, rows) in report["services"].as_object().unwrap() {
         for row in rows
@@ -350,6 +409,7 @@ pub fn reauth(home: std::path::PathBuf, all: bool, cat: &Value) -> Result<()> {
             found = true;
             let name = crate::google::text(row, "profile");
             if !all
+                && std::io::IsTerminal::is_terminal(&std::io::stdin())
                 && matches!(
                     prompt(&format!("Re-authenticate {svc} / {name}? [Y/n]"), false)?
                         .to_lowercase()
@@ -364,10 +424,11 @@ pub fn reauth(home: std::path::PathBuf, all: bool, cat: &Value) -> Result<()> {
                 pos: vec![svc.to_owned(), name.to_owned()],
                 ..Args::default()
             };
-            if let Err(e) =
-                crate::profiles::renew_local(Store::open(home.clone(), &args)?, &args, cat)
-            {
-                eprintln!("  Failed to reauth {svc} / {name}: {}", e.1)
+            if let Err(e) = renew(&args) {
+                eprintln!(
+                    "\n  Failed to reauth {svc} / {name}: {}",
+                    e.1.split("\nSuggestion: ").next().unwrap_or_default()
+                )
             }
         }
     }
@@ -383,6 +444,7 @@ pub fn reauth(home: std::path::PathBuf, all: bool, cat: &Value) -> Result<()> {
 }
 
 pub fn dashboard(
+    cat: &Value,
     store: &mut Store,
     test: bool,
     only: Option<(&str, &str)>,
@@ -407,7 +469,7 @@ pub fn dashboard(
         &data,
         &home,
         &a,
-        &crate::catalog::load(),
+        cat,
         Some(store),
         None,
         Some(session),

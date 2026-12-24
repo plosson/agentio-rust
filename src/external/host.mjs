@@ -52,7 +52,7 @@ try {
   let result;
   switch(request.action){
     case "describe":
-      result={apiVersion:plugin.apiVersion,id:plugin.id,displayName:plugin.displayName,description:plugin.description,
+      result={apiVersion:plugin.apiVersion,id:plugin.id,displayName:plugin.displayName,brand:plugin.brand,description:plugin.description,
         profile:profile?{setup:typeof profile.setup==="function",validate:typeof profile.validate==="function",browserSignIn:profile.browserSignIn,addOptions:profile.addOptions,refresh:profile.refresh?(profile.refresh.secretFields??[]):undefined,reauth:typeof profile.reauthenticate==="function"}:null,
         commands:commands.map(c=>({...c,run:typeof c.run==="function"}))};
       break;
@@ -61,7 +61,7 @@ try {
     case "reauth":result=await profile.reauthenticate(context.credentials,context.profile,context);break;
     case "refresh":{
       const r=profile.refresh, c=context.credentials;
-      if(r?.applies(c)&&r.isStale(c,Date.now(),request.buffer??300000))result=await r.run(c);
+      if(r?.applies(c)&&(request.force||r.isStale(c,Date.now(),request.buffer??300000)))result=await r.run(c);
       break;
     }
     case "run":{

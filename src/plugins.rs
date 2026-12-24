@@ -56,7 +56,7 @@ pub struct Plugin {
     setup: Option<Setup>,
     handler: Handler,
     pub validate: Validate,
-    pub refresh: Option<fn(&Value, i64) -> Result<Option<Value>>>,
+    pub refresh: Option<fn(&Value, crate::lifecycle::Refresh) -> Result<Option<Value>>>,
     /// Credentials returned to a scoped agent must omit refresh material.
     pub private_fields: &'static [&'static str],
 }
@@ -315,12 +315,14 @@ pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
         return secrets::run(backend, a, &a.path[1]);
     }
     let plugin = plugin.unwrap();
-    if let Backend::Local(store) = &mut backend
-        && let Some(refresh) = plugin.refresh
-        && let Some(updated) = refresh(&store.data["credentials"][svc][&id], 300_000)?
-    {
-        store.data["credentials"][svc][&id] = updated;
-        store.save()?;
+    if let Backend::Local(store) = &mut backend {
+        crate::lifecycle::update(
+            store,
+            svc,
+            &id,
+            &Value::Null,
+            crate::lifecycle::Refresh::Local,
+        )?;
     }
     let credentials = backend.data()["credentials"][svc][&id].clone();
     if !credentials.is_object() {

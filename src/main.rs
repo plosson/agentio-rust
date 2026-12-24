@@ -15,6 +15,7 @@ mod google;
 mod higgsfield;
 mod keys;
 mod kite;
+mod lifecycle;
 mod login;
 mod mcp;
 mod memory;
@@ -95,8 +96,16 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
     let external = external::register(cat, args)?;
     if matches!(args, ["reauth"] | ["reauth", "--all"]) {
         let home = config_dir().ok_or_else(|| config("Missing HOME"))?;
-        if remote::Hub::from_home(&home)?.is_some() {
-            return Err(config("Manage reauthentication on the hub"));
+        eprintln!("Checking profile credentials...\n");
+        if let Some(hub) = remote::Hub::from_home(&home)? {
+            let mut a = Args {
+                path: vec!["reauth".into()],
+                ..Args::default()
+            };
+            if args.len() == 2 {
+                a.flags.insert("all".into(), vec![]);
+            }
+            return hub.run(&home, cat, &a);
         }
         return status::reauth(home, args.len() == 2, cat);
     }

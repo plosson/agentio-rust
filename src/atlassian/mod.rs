@@ -36,12 +36,8 @@ fn exchange(mut c: Value, mut grant: Value) -> Result<Value> {
         .into();
     Ok(c)
 }
-pub fn refresh(c: &Value, buffer: i64) -> Result<Option<Value>> {
-    if c["expiryDate"]
-        .as_i64()
-        .is_some_and(|t| t > chrono::Utc::now().timestamp_millis() + buffer)
-        || text(c, "refreshToken").is_empty()
-    {
+pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
+    if !policy.due(c["expiryDate"].as_i64(), false) || text(c, "refreshToken").is_empty() {
         return Ok(None);
     }
     exchange(

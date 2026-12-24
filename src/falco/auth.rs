@@ -25,11 +25,9 @@ fn credentials(mut c: Value, v: &Value) -> Result<Value> {
     }
     Ok(c)
 }
-pub fn refresh(c: &Value, buffer: i64) -> Result<Option<Value>> {
+pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
     let now = chrono::Utc::now().timestamp_millis();
-    if text(c, "refreshToken").is_empty()
-        || c["expiryDate"].as_i64().is_some_and(|t| t > now + buffer)
-    {
+    if text(c, "refreshToken").is_empty() || !policy.due(c["expiryDate"].as_i64(), true) {
         return Ok(None);
     }
     if c["refreshExpiryDate"].as_i64().is_some_and(|t| t <= now) {

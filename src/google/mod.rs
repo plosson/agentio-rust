@@ -127,10 +127,10 @@ fn merge_tokens(mut c: Value, tokens: &Value, camel: bool) -> Value {
         .into();
     c
 }
-pub fn refresh(c: &Value, buffer: i64) -> Result<Option<Value>> {
-    let camel = c["accessToken"].is_string();
+pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
+    let camel = c["refreshToken"].is_string() || c["accessToken"].is_string();
     let expires = c[if camel { "expiryDate" } else { "expiry_date" }].as_i64();
-    if expires.is_none_or(|t| t > chrono::Utc::now().timestamp_millis() + buffer) {
+    if !policy.due(expires, false) {
         return Ok(None);
     }
     let Some(token) = c[if camel {
@@ -138,7 +138,8 @@ pub fn refresh(c: &Value, buffer: i64) -> Result<Option<Value>> {
     } else {
         "refresh_token"
     }]
-    .as_str() else {
+    .as_str()
+    .filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
     let updated = exchange(&[("grant_type", "refresh_token"), ("refresh_token", token)])?;

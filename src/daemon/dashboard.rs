@@ -1,7 +1,7 @@
 use super::*;
 use crate::{google::items, store::Store};
 
-pub(super) fn services(data: &Value) -> Value {
+pub(super) fn services(data: &Value, extensions: &Value) -> Value {
     let cat = crate::catalog::load();
     let mut out = json!({});
     for (id, p) in cat["plugins"].as_object().into_iter().flatten() {
@@ -9,8 +9,17 @@ pub(super) fn services(data: &Value) -> Value {
             out[id] = p["admin"].clone()
         }
     }
+    for (id, plugin) in extensions["external"].as_object().into_iter().flatten() {
+        let spec = &plugin["spec"];
+        out[id] = json!({"displayName":spec["displayName"],"addable":spec["profile"].is_object(),"session":false,"reauth":spec["profile"]["reauth"]==true});
+        if let Some(color) = spec["brand"]["color"].as_str().filter(|s| {
+            s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            out[id]["color"] = color.into()
+        }
+    }
     for (id, def) in data["config"]["mcp"].as_object().into_iter().flatten() {
-        if !crate::mcp::command_name(id) || cat["help"].get(id).is_some() {
+        if !crate::mcp::command_name(id) || cat["help"].get(id).is_some() || out.get(id).is_some() {
             continue;
         }
         let tools = items(&def["catalog"], "tools");

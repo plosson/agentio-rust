@@ -222,6 +222,7 @@ impl Admin {
     }
     pub fn handle(
         &mut self,
+        cat: &Value,
         home: &Path,
         req: &mut Request,
         path: &str,
@@ -388,7 +389,7 @@ impl Admin {
                     }
                     return Ok((200, json!({"profiles":profiles})));
                 }
-                "/ui/api/services" => return Ok((200, dashboard::services(current))),
+                "/ui/api/services" => return Ok((200, dashboard::services(current, cat))),
                 "/ui/api/usage" => {
                     let path = fs::read_to_string(home.join("vault.path"))?;
                     return Ok((200, crate::usage::dashboard(Path::new(path.trim()))?));
@@ -400,9 +401,10 @@ impl Admin {
                         .is_some_and(|(_, q)| q.split('&').any(|kv| kv == "test=false"));
                     let mut st =
                         Store::open_with(home.to_owned(), &Args::default(), self.password())?;
+                    self.dirty |= test;
                     return Ok((
                         200,
-                        crate::status::dashboard(&mut st, test, None, &mut |id| {
+                        crate::status::dashboard(cat, &mut st, test, None, &mut |id| {
                             sessions.health(id)
                         })?,
                     ));
@@ -417,10 +419,12 @@ impl Admin {
                 let id = decode_name(id)?;
                 let mut store =
                     Store::open_with(home.to_owned(), &Args::default(), self.password())?;
+                self.dirty |= method == "GET" && tail == ["status"];
                 return match (method.as_str(), tail) {
                     ("GET", ["status"]) => Ok((
                         200,
                         crate::status::dashboard(
+                            cat,
                             &mut store,
                             true,
                             Some((&svc, &id)),

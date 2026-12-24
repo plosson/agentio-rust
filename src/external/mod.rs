@@ -254,25 +254,26 @@ pub fn reauth(
     }
     Ok(Some(result))
 }
-pub fn check(cat: &Value, id: &str, profile: &str, c: &Value) -> Result<String> {
+pub fn check(cat: &Value, id: &str, profile: &str, c: &Value) -> Result<Value> {
     let (path, _) = plugin(cat, id);
-    let v = invoke(
+    invoke(
         path,
         json!({"action":"validate","credentials":c,"profile":profile}),
-    )?;
-    if v["valid"] != true {
-        return Err(config(text(&v, "error")));
-    }
-    Ok(text(&v, "info").into())
+    )
 }
-pub fn refresh(cat: &Value, id: &str, c: &Value, buffer: i64) -> Result<Option<Value>> {
+pub fn refresh(
+    cat: &Value,
+    id: &str,
+    c: &Value,
+    policy: crate::lifecycle::Refresh,
+) -> Result<Option<Value>> {
     let (path, spec) = plugin(cat, id);
     if !spec["profile"]["refresh"].is_array() {
         return Ok(None);
     }
     let result = invoke(
         path,
-        json!({"action":"refresh","credentials":c,"buffer":buffer}),
+        json!({"action":"refresh","credentials":c,"buffer":policy.buffer_ms(),"force":policy==crate::lifecycle::Refresh::Forced}),
     )?;
     if result.is_null() {
         return Ok(None);
@@ -322,10 +323,8 @@ pub fn run(cat: &Value, home: PathBuf, a: &Args) -> Result<()> {
     let profile = vault::name(entry)
         .ok_or_else(|| config("Malformed profile"))?
         .to_owned();
-    if let Some(fresh) = refresh(cat, id, &st.data["credentials"][id][&profile], 300000)? {
-        st.data["credentials"][id][&profile] = fresh;
-        st.save()?;
-    }
+    crate::lifecycle::update(&mut st, id, &profile, cat, crate::lifecycle::Refresh::Local)?;
+
     crate::usage::local(&st, id, &profile, a);
     let credentials = st.data["credentials"][id][&profile].clone();
     drop(st);

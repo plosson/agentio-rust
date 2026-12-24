@@ -87,12 +87,10 @@ pub fn sign_in(c: Value, manual: bool) -> Result<Value> {
         json!({"grant_type":"authorization_code","client_id":CLIENT,"code":code,"code_verifier":verifier,"redirect_uri":CALLBACK,"state":state}),
     )
 }
-pub fn refresh(c: &Value, buffer: i64) -> Result<Option<Value>> {
+pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
     if c["kind"] != "account"
         || !c["refreshToken"].is_string()
-        || c["expiresAt"]
-            .as_i64()
-            .is_some_and(|t| t > chrono::Utc::now().timestamp_millis() + buffer)
+        || !policy.due(c["expiresAt"].as_i64(), true)
     {
         return Ok(None);
     }

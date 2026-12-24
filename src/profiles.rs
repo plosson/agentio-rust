@@ -653,12 +653,18 @@ pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
         return Ok(());
     };
     let mut store = Store::open(home, a)?;
+    if !crate::google::items(&store.data["config"]["profiles"], svc)
+        .iter()
+        .any(|e| name(e) == Some(&id))
+    {
+        return Err(Error(
+            "PROFILE_NOT_FOUND",
+            format!("Profile \"{id}\" not found for {svc}"),
+        ));
+    }
     if path != store.path
         || store.data["config"]["mcp"][svc] != mcp
         || existing != store.data["credentials"][svc][&id]
-        || !crate::google::items(&store.data["config"]["profiles"], svc)
-            .iter()
-            .any(|e| name(e) == Some(&id))
     {
         return Err(config("Profile changed during sign-in"));
     }

@@ -8,7 +8,7 @@ if(!await Bun.file('/.dockerenv').exists())throw Error('Docker only');
 const home=mkdtempSync('/tmp/oauth-');
 const env={...process.env,HOME:home,AGENTIO_HOME:home+'/config',AGENTIO_PASSPHRASE:'docker oauth fixture passphrase'};
 const cli='./target/release/agentio';
-let challenge='',redirect='',rotations=0,exchanges=0;
+let challenge='',redirect='',rotations=0,exchanges=0,registrations=0;
 const fixture=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
  const {origin,pathname}=new URL(req.url);
  switch(pathname){
@@ -16,6 +16,7 @@ const fixture=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
  case '/.well-known/oauth-authorization-server':
  return Response.json({issuer:origin,authorization_endpoint:origin+'/consent',token_endpoint:origin+'/token',registration_endpoint:origin+'/register',code_challenge_methods_supported:['S256'],authorization_response_iss_parameter_supported:true});
  case '/register':{
+  registrations++;
   const client=await req.json();
   assert.equal(client.application_type,'native');
   redirect=client.redirect_uris[0];
@@ -51,8 +52,9 @@ async function run(...args:string[]){
  const [status,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
  assert.equal(status,0,err);return out.trim()
 }
-async function signin(valid:boolean){
- const proc=spawn(cli,['mcp','add','secure',String(fixture.url)+'mcp'],{env});
+async function signin(valid:boolean,token?:string){
+ const args=token?['profile','reauth','secure','default','--no-browser']:['mcp','add','secure',String(fixture.url)+'mcp'];
+ const proc=spawn(cli,args,{env:token?{...env,AGENTIO_TOKEN:token,AGENTIO_HOME:home+'/client'}:env});
  const timer=setTimeout(()=>proc.kill(),20000);
  const lines=createInterface({input:proc.stderr});
  const done=once(proc,'exit');
@@ -99,6 +101,16 @@ try{
    assert.equal(credentials.refreshToken,undefined);
   }
   assert.equal(rotations,2);
+  const admin=await run('key','create','manager','--url',url,'--profiles','secure/default','--can-manage-profiles');
+  const before=registrations;
+  await signin(true,admin);
+  assert.equal(registrations,before+1);
+  assert.equal(exchanges,2);
+  const response=await fetch(url+'/v1/profiles/secure/default/credentials',{method:'POST',headers:{Authorization:'Bearer '+key}});
+  const renewed=(await response.json()).credentials;
+  assert.equal(renewed.clientSecret,undefined);
+  assert.equal(renewed.refreshToken,undefined);
+  assert.equal(renewed.accessToken,'access2');
    const report=JSON.parse(await run('status','--json'));
    assert.equal(report.services.secure[0].info,'1 tools');
  }finally{daemon.kill();lines.close()}

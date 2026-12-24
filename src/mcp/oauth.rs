@@ -243,12 +243,10 @@ fn exchange(mut c: Value, fields: &[(&str, &str)]) -> Result<Value> {
     }
     Ok(c)
 }
-pub fn refresh(c: &Value, buffer: i64) -> Result<Option<Value>> {
+pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
     if c["auth"] != "oauth"
         || text(c, "refreshToken").is_empty()
-        || c["expiresAt"]
-            .as_i64()
-            .is_none_or(|t| t > chrono::Utc::now().timestamp_millis() + buffer)
+        || !policy.due(c["expiresAt"].as_i64(), false)
     {
         return Ok(None);
     }

@@ -100,12 +100,8 @@ fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
     }
     Ok(out)
 }
-pub fn refresh(c: &Value, buffer: i64) -> Result<Option<Value>> {
-    if text(c, "refreshToken").is_empty()
-        || c["expiryDate"]
-            .as_i64()
-            .is_some_and(|t| t > Utc::now().timestamp_millis() + buffer)
-    {
+pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
+    if text(c, "refreshToken").is_empty() || !policy.due(c["expiryDate"].as_i64(), true) {
         return Ok(None);
     }
     exchange(c, None).map(Some)

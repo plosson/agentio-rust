@@ -162,12 +162,8 @@ fn sign_in(manual: bool, model: Option<&str>) -> Result<Value> {
     }
     Ok(c)
 }
-fn refresh_at(c: &Value, buffer: i64, url: &str) -> Result<Option<Value>> {
-    if c["kind"] != "chatgpt"
-        || c["expiresAt"]
-            .as_i64()
-            .is_some_and(|t| t > chrono::Utc::now().timestamp_millis() + buffer)
-    {
+fn refresh_at(c: &Value, policy: crate::lifecycle::Refresh, url: &str) -> Result<Option<Value>> {
+    if c["kind"] != "chatgpt" || !policy.due(c["expiresAt"].as_i64(), true) {
         return Ok(None);
     }
     let Some(token) = c["refreshToken"].as_str().filter(|s| !s.is_empty()) else {
@@ -176,8 +172,8 @@ fn refresh_at(c: &Value, buffer: i64, url: &str) -> Result<Option<Value>> {
     let updated = exchange(url, Grant::Refresh(token))?;
     credentials(&updated, c).map(Some)
 }
-pub(crate) fn refresh(c: &Value, buffer: i64) -> Result<Option<Value>> {
-    refresh_at(c, buffer, TOKEN)
+pub(crate) fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
+    refresh_at(c, policy, TOKEN)
 }
 pub(crate) fn renew(a: &Args, id: &str, existing: &Value) -> Result<Value> {
     if existing["kind"] == "apiKey" {
@@ -338,11 +334,21 @@ mod tests {
         )
         .unwrap();
         let mut initial = credentials(&result, &Value::Null).unwrap();
-        assert!(refresh_at(&initial, 300000, &endpoint).unwrap().is_none());
+        assert!(
+            refresh_at(&initial, crate::lifecycle::Refresh::Local, &endpoint)
+                .unwrap()
+                .is_none()
+        );
         initial["expiresAt"] = (chrono::Utc::now().timestamp_millis() + 500000).into();
         initial["model"] = "model".into();
-        assert!(refresh_at(&initial, 300000, &endpoint).unwrap().is_none());
-        let renewed = refresh_at(&initial, 600000, &endpoint).unwrap().unwrap();
+        assert!(
+            refresh_at(&initial, crate::lifecycle::Refresh::Local, &endpoint)
+                .unwrap()
+                .is_none()
+        );
+        let renewed = refresh_at(&initial, crate::lifecycle::Refresh::Hub, &endpoint)
+            .unwrap()
+            .unwrap();
         assert_eq!(renewed["accountId"], "acct");
         assert_eq!(renewed["model"], "model");
         assert_eq!(renewed["refreshToken"], "replacement");
@@ -351,7 +357,7 @@ mod tests {
         let remote = plugin.public_credentials(&renewed);
         assert!(remote.get("refreshToken").is_none());
         assert_eq!(remote["accessToken"], "new");
-        let err = refresh_at(&renewed, 4000000, &endpoint).unwrap_err();
+        let err = refresh_at(&renewed, crate::lifecycle::Refresh::Forced, &endpoint).unwrap_err();
         assert_eq!(err.0, "AUTH_EXPIRED");
         assert!(err.1.contains("[token]") && !err.1.contains("replacement"));
         peer.join().unwrap();

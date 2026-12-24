@@ -50,12 +50,8 @@ fn tokens(mut c: Value, fields: &[(&str, &str)]) -> Result<Value> {
         .into();
     Ok(c)
 }
-pub fn refresh(c: &Value, buffer: i64) -> Result<Option<Value>> {
-    if c["expiryDate"]
-        .as_i64()
-        .is_some_and(|t| t > chrono::Utc::now().timestamp_millis() + buffer)
-        || !c["refreshToken"].is_string()
-    {
+pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
+    if !policy.due(c["expiryDate"].as_i64(), true) || text(c, "refreshToken").is_empty() {
         return Ok(None);
     }
     tokens(
