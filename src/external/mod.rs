@@ -95,6 +95,7 @@ fn invoke(path: &Path, mut input: Value) -> Result<Value> {
                     "RATE_LIMITED" => "RATE_LIMITED",
                     "CONFIG_ERROR" => "CONFIG_ERROR",
                     "AUTH_EXPIRED" => "AUTH_EXPIRED",
+                    "TOKEN_EXPIRED" => "TOKEN_EXPIRED",
                     _ => "API_ERROR",
                 };
                 return Err(Error(

@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+signal-hook = {version = "0.3",default-features = false}
 scraper = { version = "0.24", default-features = false }
 webauthn-rs-core = "0.6.3"
 serde_cbor_2 = "0.13"

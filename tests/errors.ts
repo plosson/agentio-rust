@@ -18,6 +18,9 @@ function compare(command:string){
 }
 assert.equal(run(['vault','init','--no-migrate']).status,0);
 for(const cmd of [
+ 'whatsapp profile add --json --phone foo','whatsapp profile add --phone ++123456789','whatsapp profile add --json --phone 000',
+ 'whatsapp profile add --profile demo --json','whatsapp status','whatsapp contacts --profile unknown',
+ 'whatsapp send demo',
  'vault export --all','vault export --key invalid','vault import','vault import --key invalid',
  'vault import missing --key '+'0'.repeat(64),'vault import --key '+'0'.repeat(64),
  'gmail list --profile','secrets get','notes list --bad','notes list one two','gmail list --json','secrets list --json=yes',
@@ -32,3 +35,15 @@ for(const id of ['one','two'])assert.equal(run(['secrets','profile','add','--pro
 compare('secrets list --json');
 compare('profile reauth secrets');
 console.log('Matched '+comparisons+' parser and profile failures, including exit status, stdout and stderr');
+
+// Commander prints an uncaught JavaScript exception for these parser errors.
+// Compare its exit status, stdout, error code and diagnostic without engine frames.
+for(const [command,option] of [['whatsapp conversations --limit 0','--limit'],['whatsapp read demo --last 501','--last']]){
+ const args=command.split(' ');
+ const rust=run(args),bun=run(args,true);
+ const message=option+' must be a whole number from 1 to 500';
+ assert.equal(bun.status,1);
+ assert(bun.err.includes('CliError: '+message)&&bun.err.includes('INVALID_PARAMS'));
+ assert.deepEqual(rust,{status:bun.status,out:bun.out,err:'Error [INVALID_PARAMS]: '+message+'\n'});
+}
+console.log('Matched WhatsApp limit and last validation diagnostics and exit codes');

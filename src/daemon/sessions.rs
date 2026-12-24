@@ -267,13 +267,8 @@ fn send_media(req: Request, body: Value) -> std::io::Result<()> {
     }
     req.respond(r)
 }
-struct Pending {
-    owner: String,
-    created: Instant,
-    worker: Worker,
-    creds: Value,
-    read_only: Option<bool>,
-}
+mod pairing;
+use pairing::{Outcome, Pending};
 fn local_token(req: &Request, token: &str) -> bool {
     req.headers().iter().any(|h| {
         h.field.equiv("Authorization")
@@ -289,6 +284,7 @@ pub struct Sessions {
     pub token: String,
     active: HashMap<String, Worker>,
     pending: HashMap<String, Pending>,
+    outcomes: HashMap<String, Outcome>,
 }
 impl Sessions {
     pub fn new() -> Self {
@@ -298,6 +294,7 @@ impl Sessions {
             next: None,
             active: HashMap::new(),
             pending: HashMap::new(),
+            outcomes: HashMap::new(),
         }
     }
     pub fn local(&self, req: &Request) -> bool {
@@ -310,6 +307,8 @@ impl Sessions {
             .any(|w| w.running.is_some() || !w.queue.is_empty())
         {
             Duration::from_millis(20)
+        } else if !self.pending.is_empty() {
+            Duration::from_millis(125)
         } else {
             Duration::from_secs(2)
         }
@@ -349,14 +348,9 @@ impl Sessions {
             data.is_some_and(|d| d["credentials"][SERVICE][id]["sessionId"] == w.storage)
                 && w.child.try_wait().ok() == Some(None)
         });
-        self.pending.retain(|_, p| {
-            let keep = data.is_some() && p.created.elapsed() < Duration::from_secs(130);
-            if !keep {
-                let _ =
-                    fs::remove_dir_all(home.join("sessions").join(SERVICE).join(&p.worker.storage));
-            }
-            keep
-        });
+        if data.is_none() {
+            self.clear_pairings(home)
+        }
         if let Some(d) = data {
             for entry in items(&d["config"]["profiles"], SERVICE) {
                 let Some(id) = vault::name(entry) else {
@@ -365,6 +359,7 @@ impl Sessions {
                 let c = &d["credentials"][SERVICE][id];
                 if c["sessionKey"].is_string()
                     && !self.active.contains_key(id)
+                    && !self.pending.contains_key(id)
                     && let Ok(w) = Worker::spawn(home, c, None)
                 {
                     self.active.insert(id.into(), w);
@@ -379,7 +374,6 @@ impl Sessions {
         path: &str,
         data: &Value,
         key: &Value,
-        pw: Option<&str>,
     ) -> Result<(u16, Value)> {
         let parts = path.split('/').collect::<Vec<_>>();
         let ["", "v1", "sessions", "whatsapp", raw, tail @ ..] = parts.as_slice() else {
@@ -404,123 +398,21 @@ impl Sessions {
             if bytes.len() > 1048576 {
                 return Err(invalid("Request too large"));
             }
-            serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .filter(Value::is_object)
-                .ok_or_else(|| invalid("Invalid request body"))?
+            if bytes.iter().all(u8::is_ascii_whitespace) && op != "pair" {
+                json!({})
+            } else {
+                let body: Value =
+                    serde_json::from_slice(&bytes).map_err(|_| invalid("Body must be JSON"))?;
+                if !body.is_object() {
+                    return Err(invalid("Body must be a JSON object"));
+                }
+                body
+            }
         } else {
             json!({})
         };
         if op == "pair" {
-            if !manages(key) || key["readOnly"] == true {
-                return Err(denied());
-            }
-            let owner = text(key, "id");
-            if self.pending.get(&id).is_some_and(|p| p.owner != owner) {
-                return Err(denied());
-            }
-            if method == "POST" {
-                if self.pending.contains_key(&id) {
-                    return Err(invalid("Already pairing this profile"));
-                }
-                let phone = b
-                    .get("phone")
-                    .map(|v| crate::whatsapp::phone(v.as_str().unwrap_or_default()))
-                    .transpose()?;
-                if b.get("readOnly").is_some_and(|v| !v.is_boolean()) {
-                    return Err(invalid("Expected readOnly boolean"));
-                }
-                let creds = json!({"sessionId":random_key(),"sessionKey":random_key()});
-                let worker = Worker::spawn(home, &creds, phone.as_deref())?;
-                worker.start("status", &Value::Null, true)?;
-                self.pending.insert(
-                    id,
-                    Pending {
-                        owner: owner.into(),
-                        worker,
-                        creds,
-                        created: Instant::now(),
-                        read_only: b["readOnly"].as_bool(),
-                    },
-                );
-                return Ok((202, json!({"state":"waiting"})));
-            }
-            if method == "DELETE" {
-                if let Some(p) = self.pending.remove(&id) {
-                    let _ = fs::remove_dir_all(
-                        home.join("sessions").join(SERVICE).join(&p.worker.storage),
-                    );
-                }
-                return Ok((204, Value::Null));
-            }
-            if method != "GET" {
-                return Err(invalid("Invalid pairing request"));
-            }
-            let Some(p) = self.pending.get_mut(&id) else {
-                return Ok((200, json!({"state":"expired"})));
-            };
-            let v = match p.worker.answers.try_recv() {
-                Ok(reply) => reply?,
-                Err(TryRecvError::Empty) => return Ok((200, json!({"state":"waiting"}))),
-                Err(TryRecvError::Disconnected) => return Err(down()),
-            };
-            if v["state"] != "connected" {
-                p.worker.start("status", &Value::Null, true)?;
-                if v["state"] == "logged_out" {
-                    return Ok((200, json!({"state":"error","message":"Phone disconnected"})));
-                }
-                return Ok((
-                    200,
-                    json!({"state":"waiting","qr":v["qr"],"code":v["code"],"art":v["art"]}),
-                ));
-            }
-            let mut store = Store::open_with(home.to_owned(), &Args::default(), pw)?;
-            let local = self.local(req);
-            if !local
-                && !authenticate(req, &store.data).is_some_and(|k| {
-                    manages(k)
-                        && k["readOnly"] != true
-                        && text(k, "id") == owner
-                        && (allowed(k, SERVICE, &id)
-                            || !items(&store.data["config"]["profiles"], SERVICE)
-                                .iter()
-                                .any(|e| vault::name(e) == Some(&id)))
-                })
-            {
-                return Err(denied());
-            }
-            let p = self.pending.remove(&id).unwrap();
-            let profiles = &mut store.data["config"]["profiles"][SERVICE];
-            if profiles.is_null() {
-                *profiles = json!([])
-            }
-            let list = profiles
-                .as_array_mut()
-                .ok_or_else(|| config("Invalid profiles"))?;
-            if let Some(e) = list.iter_mut().find(|v| vault::name(v) == Some(&id)) {
-                if e.is_string() {
-                    *e = json!({"name":id})
-                }
-                if let Some(ro) = p.read_only {
-                    e["readOnly"] = json!(ro)
-                }
-            } else {
-                list.push(json!({"name":id,"readOnly":p.read_only.unwrap_or(false)}))
-            }
-            store.data["credentials"][SERVICE][&id] = p.creds;
-            if !local
-                && let Some(keys) = store.data["config"]["apiKeys"].as_array_mut()
-                && let Some(k) = keys.iter_mut().find(|k| k["id"] == owner)
-                && let Some(scope) = k["allowedProfiles"].as_array_mut()
-            {
-                let label = json!(format!("{SERVICE}/{id}"));
-                if !scope.contains(&label) {
-                    scope.push(label)
-                }
-            }
-            store.save()?;
-            self.active.insert(id, p.worker);
-            return Ok((200, json!({"state":"paired","account":v["account"]})));
+            return self.pairing(home, &method, &id, &b, data, key);
         }
         let entry =
             entry.ok_or_else(|| Error("PROFILE_NOT_FOUND", "No such session profile".into()))?;
@@ -532,14 +424,15 @@ impl Sessions {
         } else if method != "POST"
             || !matches!(op, "contacts" | "conversations" | "send" | "media" | "read")
         {
-            return Err(invalid("Unknown session operation"));
+            return Err(Error(
+                "NOT_FOUND",
+                format!("Unknown WhatsApp operation: {op}"),
+            ));
         }
         if ro && op == "send" {
             return Err(denied());
         }
-        if ro {
-            b["receipts"] = json!(false)
-        }
+        validate_operation(op, &mut b, ro)?;
         let worker = self.active.get_mut(&id).ok_or_else(down)?;
         if worker.queue.len() >= 16 || Arc::strong_count(&self.permits) > 32 {
             return Ok((429, json!({"error":"Session busy","code":"RATE_LIMITED"})));
@@ -556,4 +449,52 @@ impl Sessions {
         ));
         Ok((202, Value::Null))
     }
+}
+
+// Validate the daemon API independently of CLI parsing. The worker only
+// receives normalized limits and the effective receipt policy.
+fn validate_operation(op: &str, body: &mut Value, ro: bool) -> Result<()> {
+    let string = |key: &str| {
+        body[key]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| invalid(format!("{key} must be a non-empty string")))
+    };
+    match op {
+        "send" => {
+            string("to")?;
+            if string("text")?.encode_utf16().count() > 65536 {
+                return Err(invalid("A message is at most 65536 characters"));
+            }
+        }
+        "contacts" if body.get("query").is_some() => {
+            string("query")?;
+        }
+        "media" => {
+            string("chat")?;
+            string("id")?;
+        }
+        "read" | "conversations" => {
+            let field = if op == "read" {
+                string("chat")?;
+                "last"
+            } else {
+                "limit"
+            };
+            if let Some(v) = body.get(field) {
+                let n = v
+                    .as_f64()
+                    .filter(|n| n.fract() == 0. && (1.0..=500.0).contains(n))
+                    .ok_or_else(|| {
+                        invalid(format!("{field} must be a whole number from 1 to 500"))
+                    })?;
+                body[field] = json!(n as u64);
+            }
+            if op == "read" {
+                body["receipts"] = json!(!ro && body["receipts"] != false)
+            }
+        }
+        _ => (),
+    }
+    Ok(())
 }

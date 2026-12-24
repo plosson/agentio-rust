@@ -59,7 +59,7 @@ export default {
       secretFields:["privateKey"],
       applies:()=>true,
       isStale:(c,now,buffer)=>buffer===600000&&c.access==="old",
-      async run(c){if(!c.privateKey)throw Error("Missing secret");return {...c,access:"fresh"}}
+      async run(c){if(c.privateKey==="expired")throw Object.assign(Error("Expired!"),{code:"TOKEN_EXPIRED"});if(!c.privateKey)throw Error("Missing secret");return {...c,access:"fresh"}}
     }
   },
   commands:[{
@@ -76,6 +76,24 @@ url=$(bun -e 'console.log(JSON.parse(await Bun.stdin.text()).url)' < "$HOME/list
 token=$(r key create manager --profiles fixture/demo --url "$url" --can-manage-profiles)
 remote() { AGENTIO_HOME="$HOME/remote" AGENTIO_TOKEN="$token" r "$@"; }
 remote rotating profile add
+URL="$url" TOKEN="$token" bun -e '
+import assert from "node:assert/strict";
+const call=async (path,method="GET",body,status=200)=>{
+ const res=await fetch(process.env.URL+"/v1/profiles/"+path,{method,headers:{authorization:"Bearer "+process.env.TOKEN,"content-type":"application/json"},body:body?JSON.stringify(body):undefined});
+ assert.equal(res.status,status,path);
+ return res.status===204?null:res.json();
+};
+assert.deepEqual(await call("fixture/demo"),{status:"ok",readOnly:true});
+assert.deepEqual(await call("rotating/remote?refresh=false"),{status:"ok",readOnly:false});
+const saved=await call("rotating/remote/credentials?refresh=false","POST");
+assert.deepEqual(saved.credentials,{access:"fresh"});
+assert.equal(saved.refreshed,false);
+assert.equal((await call("rotating/missing","GET",undefined,404)).code,"PROFILE_NOT_FOUND");
+await call("rotating/expired","PUT",{credentials:{access:"old",privateKey:"expired"}},201);
+assert.deepEqual(await call("rotating/expired"),{status:"needs_reauth",readOnly:false});
+await call("rotating/expired","DELETE",undefined,204);
+console.log("Hub profile status refresh, read-only, redaction and expiry checks passed");
+'
 remote rotating inspect --json > "$HOME/inspect"
 grep -q '"access": "fresh"' "$HOME/inspect"
 grep -q '"redacted": true' "$HOME/inspect"

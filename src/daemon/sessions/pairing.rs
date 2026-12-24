@@ -1,0 +1,283 @@
+//! Pairing belongs to the daemon. A phone may finish linking after the CLI
+//! disconnects, so HTTP polls only read the latest snapshot.
+use super::*;
+
+pub(super) struct Outcome {
+    owner: String,
+    status: Value,
+    ended: Instant,
+}
+
+pub(super) struct Pending {
+    owner: String,
+    // Snapshot the key fingerprint, never the bearer token. Recheck under
+    // the vault's writer lock before accepting a new device.
+    fingerprint: Option<String>,
+    previous: Value,
+    replacing: bool,
+    created: Instant,
+    worker: Worker,
+    creds: Value,
+    read_only: Option<bool>,
+    waiting: Value,
+    next_probe: Option<Instant>,
+}
+
+impl Pending {
+    fn permitted(&self, id: &str, data: &Value) -> bool {
+        let exists = items(&data["config"]["profiles"], SERVICE)
+            .iter()
+            .any(|e| vault::name(e) == Some(id));
+        if exists != self.replacing
+            || data["credentials"][SERVICE][id]["sessionId"] != self.previous
+        {
+            return false;
+        }
+        let Some(hash) = &self.fingerprint else {
+            return true;
+        };
+        items(&data["config"], "apiKeys").iter().any(|k| {
+            k["id"] == self.owner
+                && k["secretHash"] == *hash
+                && manages(k)
+                && k["readOnly"] != true
+                && (!exists || allowed(k, SERVICE, id))
+        })
+    }
+    fn advance(&mut self) -> Result<Option<Value>> {
+        if self.created.elapsed() >= Duration::from_secs(180) {
+            return Ok(Some(json!({"state":"expired"})));
+        }
+        if let Some(next) = self.next_probe {
+            if Instant::now() >= next {
+                self.worker.start("status", &Value::Null, true)?;
+                self.next_probe = None;
+            }
+            return Ok(None);
+        }
+        let v = match self.worker.answers.try_recv() {
+            Ok(reply) => reply?,
+            Err(TryRecvError::Empty) => return Ok(None),
+            Err(TryRecvError::Disconnected) => return Err(down()),
+        };
+        match text(&v, "state") {
+            "connected" => Ok(Some(json!({"state":"paired","account":v["account"]}))),
+            "logged_out" => Ok(Some(
+                json!({"state":"error","message":"Phone disconnected"}),
+            )),
+            "expired" => Ok(Some(json!({"state":"expired"}))),
+            "error" => Ok(Some(json!({"state":"error","message":v["message"]}))),
+            _ => {
+                self.waiting = json!({"state":"waiting"});
+                for field in ["qr", "code", "art"] {
+                    if let Some(value) = v[field].as_str() {
+                        self.waiting[field] = value.into()
+                    }
+                }
+                self.next_probe = Some(Instant::now() + Duration::from_millis(1250));
+                Ok(None)
+            }
+        }
+    }
+
+    fn commit(&self, id: &str, home: &Path, pw: Option<&str>) -> Result<Value> {
+        let mut store = Store::open_with(home.to_owned(), &Args::default(), pw)?;
+        if !self.permitted(id, &store.data) {
+            return Err(denied());
+        }
+        let profiles = &mut store.data["config"]["profiles"][SERVICE];
+        if profiles.is_null() {
+            *profiles = json!([])
+        }
+        let list = profiles
+            .as_array_mut()
+            .ok_or_else(|| config("Invalid profiles"))?;
+        if let Some(entry) = list.iter_mut().find(|e| vault::name(e) == Some(id)) {
+            if let Some(ro) = self.read_only {
+                if entry.is_string() {
+                    *entry = json!({"name":id})
+                }
+                entry["readOnly"] = ro.into()
+            }
+        } else {
+            list.push(json!({"name":id,"readOnly":self.read_only.unwrap_or(false)}))
+        }
+        store.data["credentials"][SERVICE][id] = self.creds.clone();
+        if self.fingerprint.is_some()
+            && let Some(keys) = store.data["config"]["apiKeys"].as_array_mut()
+            && let Some(key) = keys.iter_mut().find(|k| k["id"] == self.owner)
+            && let Some(scope) = key["allowedProfiles"].as_array_mut()
+        {
+            let label = json!(format!("{SERVICE}/{id}"));
+            if !scope.contains(&label) {
+                scope.push(label)
+            }
+        }
+        store.save()?;
+        // A replacement may discard its old store only after the new
+        // credentials are durable and no other profile references it.
+        if let Some(old) = self.previous.as_str()
+            && old.len() == 64
+            && old.bytes().all(|c| c.is_ascii_hexdigit())
+            && store.data["credentials"][SERVICE]
+                .as_object()
+                .is_some_and(|entries| entries.values().all(|v| v["sessionId"] != old))
+        {
+            let _ = fs::remove_dir_all(home.join("sessions").join(SERVICE).join(old));
+        }
+        Ok(store.data)
+    }
+    fn discard(self, home: &Path) {
+        let dir = home
+            .join("sessions")
+            .join(SERVICE)
+            .join(&self.worker.storage);
+        drop(self.worker);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+impl Sessions {
+    pub(super) fn clear_pairings(&mut self, home: &Path) {
+        self.outcomes.clear();
+        for (_, p) in self.pending.drain() {
+            p.discard(home)
+        }
+    }
+    pub(in crate::daemon) fn advance_pairings(
+        &mut self,
+        home: &Path,
+        data: &mut Value,
+        pw: Option<&str>,
+    ) -> bool {
+        self.outcomes
+            .retain(|_, o| o.ended.elapsed() < Duration::from_secs(600));
+        let mut changed = false;
+        let mut ended = vec![];
+        for (id, p) in &mut self.pending {
+            let result = if p.permitted(id, data) {
+                p.advance()
+            } else {
+                Err(denied())
+            };
+            let mut status = match result {
+                Ok(None) => continue,
+                Ok(Some(v)) => v,
+                Err(Error(_, msg)) => json!({"state":"error","message":msg}),
+            };
+            if status["state"] == "paired" {
+                match p.commit(id, home, pw) {
+                    Ok(updated) => {
+                        *data = updated;
+                        changed = true
+                    }
+                    Err(Error(_, msg)) => status = json!({"state":"error","message":msg}),
+                }
+            }
+            ended.push((id.clone(), status));
+        }
+        for (id, status) in ended {
+            let p = self.pending.remove(&id).unwrap();
+            let paired = status["state"] == "paired";
+            self.outcomes.insert(
+                id.clone(),
+                Outcome {
+                    owner: p.owner.clone(),
+                    status,
+                    ended: Instant::now(),
+                },
+            );
+            if paired {
+                self.active.insert(id, p.worker);
+            } else {
+                p.discard(home)
+            }
+        }
+        changed
+    }
+
+    pub(super) fn pairing(
+        &mut self,
+        home: &Path,
+        method: &str,
+        id: &str,
+        body: &Value,
+        data: &Value,
+        key: &Value,
+    ) -> Result<(u16, Value)> {
+        if !manages(key) || key["readOnly"] == true {
+            return Err(denied());
+        }
+        let owner = text(key, "id");
+        if method == "POST" {
+            if self.pending.contains_key(id) {
+                return Err(invalid("Already pairing this profile"));
+            }
+            let phone = body
+                .get("phone")
+                .map(|v| crate::whatsapp::phone(v.as_str().unwrap_or_default()))
+                .transpose()?;
+            if body.get("readOnly").is_some_and(|v| !v.is_boolean()) {
+                return Err(invalid("Expected readOnly boolean"));
+            }
+            let creds = json!({"sessionId":random_key(),"sessionKey":random_key()});
+            let worker = Worker::spawn(home, &creds, phone.as_deref())?;
+            worker.start("status", &Value::Null, true)?;
+            let replacing = items(&data["config"]["profiles"], SERVICE)
+                .iter()
+                .any(|e| vault::name(e) == Some(id));
+            self.active.remove(id);
+            self.outcomes.remove(id);
+            self.pending.insert(
+                id.into(),
+                Pending {
+                    owner: owner.into(),
+                    fingerprint: key["secretHash"].as_str().map(String::from),
+                    previous: data["credentials"][SERVICE][id]["sessionId"].clone(),
+                    replacing,
+                    worker,
+                    creds,
+                    created: Instant::now(),
+                    read_only: body["readOnly"].as_bool(),
+                    waiting: json!({"state":"waiting"}),
+                    next_probe: None,
+                },
+            );
+            return Ok((202, json!({"state":"waiting"})));
+        }
+        let status = self
+            .pending
+            .get(id)
+            .filter(|p| p.owner == owner)
+            .map(|p| &p.waiting)
+            .or_else(|| {
+                self.outcomes
+                    .get(id)
+                    .filter(|o| o.owner == owner)
+                    .map(|o| &o.status)
+            })
+            .ok_or_else(|| {
+                Error(
+                    "NOT_FOUND",
+                    format!("No pairing in progress for {SERVICE}/{id}"),
+                )
+            })?;
+        match method {
+            "GET" => Ok((200, status.clone())),
+            "DELETE" => {
+                if let Some(p) = self.pending.remove(id) {
+                    p.discard(home);
+                    self.outcomes.insert(
+                        id.into(),
+                        Outcome {
+                            owner: owner.into(),
+                            ended: Instant::now(),
+                            status: json!({"state":"error","message":"pairing was cancelled"}),
+                        },
+                    );
+                }
+                Ok((204, Value::Null))
+            }
+            _ => Err(invalid("Invalid pairing request")),
+        }
+    }
+}

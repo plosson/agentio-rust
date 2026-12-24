@@ -25,13 +25,13 @@ cat > "$HOME/agentio-session" <<'STUB'
 #!/usr/local/bin/bun
 import {createInterface} from 'node:readline';
 import assert from 'node:assert/strict';
-let fresh=true;
+let fresh=true,phone;
 for await(const line of createInterface({input:process.stdin})) {
  const {op,key,params,readOnly}=JSON.parse(line);
- if(!op){assert.match(key,/^[a-f0-9]{64}$/);assert(!process.env.AGENTIO_PASSPHRASE);continue}
+ if(!op){phone=JSON.parse(line).phone;assert.match(key,/^[a-f0-9]{64}$/);assert(!process.env.AGENTIO_PASSPHRASE);continue}
  let result;
  switch(op){
- case 'status':result=fresh?{state:'pairing',code:'ABCD1234'}:{state:'connected',account:'+12345678'};fresh=false;break;
+ case 'status':result=phone==='+12345670'?{state:'expired'}:fresh||phone==='+12345671'?{state:'pairing',code:'ABCD1234'}:{state:'connected',account:'+12345678'};fresh=false;break;
  case 'read':assert.equal(params.receipts,!readOnly);result={chat:{id:'demo'},messages:[{id:'one',text:'hello',at:10,fromMe:false,sender:'sample',media:{type:'image',mimetype:'image/png'}}],receiptsSent:readOnly?0:1};break;
  case 'send':if(params.text==='queued')await Bun.write('/tmp/unauthorized','sent');assert.equal(readOnly,false);assert.equal(params.text,'fixture');result={id:'two',to:params.to,timestamp:22};break;
  case 'contacts':result=[{jid:'demo',source:'push',name:'Demo'}];break;
@@ -80,14 +80,19 @@ remote whatsapp read demo > "$HOME/output"
 grep -q hello "$HOME/output"
 if remote whatsapp send demo fixture; then exit 1; fi
 TOKEN="$token" URL="$url" bun -e '
+const status=await fetch(process.env.URL+"/v1/profiles/whatsapp/demo",{headers:{authorization:"Bearer "+process.env.TOKEN}});
+const info=await status.json();
+if(info.status!=="ok"||info.readOnly!==true||Object.keys(info).length!==2)throw Error("Invalid session status");
 for(const p of ["profiles/whatsapp/demo/credentials","sessions/whatsapp/demo/send","sessions/whatsapp/demo/pair"]){
 const r=await fetch(process.env.URL+"/v1/"+p,{method:"POST",headers:{authorization:"Bearer "+process.env.TOKEN},body:"{}"});
-if(r.status!==403)throw Error(p+" "+r.status)
+if(r.status!==(p.endsWith("credentials")?404:403))throw Error(p+" "+r.status)
 }'
 echo 'Session pairing, media and scoped hub checks passed'
 r status --json > "$HOME/local.json"
 remote status --json > "$HOME/remote.json"
 bun -e 'for(const k of ["local","remote"]){const v=await Bun.file(process.env.HOME+"/"+k+".json").json();const row=v.services.whatsapp[0];if(row.info!=="+12345678"||row.status!=="ok"||(k==="remote"&&(!row.readOnly||!v.hub)))throw Error("Invalid status")}'
 r whatsapp profile add --profile second --phone +12345678 --json > "$HOME/second"
+export MANAGER="$(r key create manager --profiles whatsapp/demo --url "$url" --can-manage-profiles)"
+timeout 70 bun tests/pairing.ts
 export WRITER="$(r key create writer --profiles whatsapp/demo --url "$url")"
 timeout 35 bun tests/session-queue.ts

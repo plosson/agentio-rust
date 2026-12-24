@@ -10,6 +10,7 @@ const client={...env,AGENTIO_HOME:dir+'/client'};
 function run(...args:string[]){
  const r=Bun.spawnSync([cli,...args],{env});
  assert.equal(r.exitCode,0,r.stderr.toString());
+ return r.stdout.toString();
 }
 run('vault','init','--no-migrate');
 run('secrets','profile','add','--profile','example');
@@ -89,6 +90,11 @@ try{
  await call('/v1/device/token',{deviceCode:d.deviceCode},404);
  const key=(await stored()).trim();
  await call('/v1/profiles/secrets/example/credentials',{},200,{authorization:'Bearer '+key,'X-Agentio-Command':'secrets list'});
+ const firstUse=(await call('/ui/api/keys')).keys[0].lastUsedAt;
+ assert(Number.isFinite(Date.parse(firstUse)));
+ await call('/v1/profiles',undefined,200,{authorization:'Bearer '+key});
+ assert.equal((await call('/ui/api/keys')).keys[0].lastUsedAt,firstUse);
+ assert(run('key','list').includes('last used '+firstUse));
  const usage=await call('/ui/api/usage');
  assert.equal(usage.daily[0].service,'secrets');
  assert.equal(usage.profiles[0].group,'secrets/example');

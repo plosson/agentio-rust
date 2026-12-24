@@ -10,10 +10,17 @@ function post(path:string,body:object,auth=token){
 async function started(id:string){
   while(!await Bun.file('/tmp/'+id).exists())await Bun.sleep(20);
 }
-assert.equal((await post('demo/media',{id:'bad'})).status,502);
-const media=post('demo/media',{id:'hold'},WRITER);
+for(const [op,body] of [['send',{to:'demo',text:'😀'.repeat(32769)}],['contacts',{query:''}],['read',{chat:'demo',last:-1}],['media',{chat:'demo'}],['conversations',{limit:1.5}]] as const){
+  const res=await post('demo/'+op,body);
+  assert.equal(res.status,400);
+  assert.equal((await res.json()).code,'INVALID_PARAMS');
+}
+assert.equal((await post('demo/missing',{})).status,404);
+assert.equal((await (await post('demo/read',{chat:'demo'})).json()).receiptsSent,1);
+assert.equal((await post('demo/media',{chat:'demo',id:'bad'})).status,502);
+const media=post('demo/media',{chat:'demo',id:'hold'},WRITER);
 await started('hold');
-const send=post('demo/send',{text:'queued'},WRITER);
+const send=post('demo/send',{to:'demo',text:'queued'},WRITER);
 const read=post('demo/contacts',{});
 await Bun.sleep(100);
 assert.equal((await fetch(url+'/health')).status,200);
@@ -29,7 +36,7 @@ assert(!await Bun.file('/tmp/unauthorized').exists());
 const unlock=await fetch(url+'/ui/api/unlock',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({passphrase:AGENTIO_PASSPHRASE})});
 assert.equal(unlock.status,200);
 const cookie=unlock.headers.get('set-cookie')!.split(';')[0];
-const pending=post('demo/media',{id:'lock'});
+const pending=post('demo/media',{chat:'demo',id:'lock'});
 await started('lock');
 const lock=await fetch(url+'/ui/api/lock',{method:'POST',headers:{cookie,'content-type':'application/json'},body:'{}'});
 assert.equal(lock.status,204);

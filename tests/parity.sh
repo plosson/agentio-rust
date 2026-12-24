@@ -81,6 +81,23 @@ url=$(bun -e 'console.log(JSON.parse(await Bun.stdin.text()).url)' < "$HOME/list
 token=$(r key create reader --profiles secrets/renamed --url "$url" --read-only)
 id=$(r key list | cut -d' ' -f1)
 remote() { AGENTIO_HOME="$HOME/remote" AGENTIO_TOKEN="$token" r "$@"; }
+TOKEN="$token" URL="$url" bun -e '
+import assert from "node:assert/strict";
+import {Database} from "bun:sqlite";
+const headers={authorization:"Bearer "+process.env.TOKEN,"X-Agentio-Command":"secrets get"};
+for (const [name,status] of [["renamed",200],["hidden",403],["absent",404]]) {
+  const url=process.env.URL+"/v1/profiles/secrets/"+name;
+  const response=await fetch(url,{headers});
+  assert.equal(response.status,status);
+  if(status===200)assert.deepEqual(await response.json(),{status:"ok",readOnly:true});
+  else assert.equal((await fetch(url+"/credentials",{method:"POST",headers})).status,status);
+}
+const db=new Database(process.env.AGENTIO_HOME+"/usage.db",{readonly:true});
+const rows=db.query("select profile,outcome,refreshed from events where key_name=? order by rowid").all("reader");
+assert.deepEqual(rows,[{profile:"hidden",outcome:"permission_denied",refreshed:null},{profile:"absent",outcome:"profile_not_found",refreshed:null}]);
+db.close();
+console.log("Scoped hub status and failed credential usage checks passed");
+'
 AGENTIO_HOME="$HOME/remote" AGENTIO_TOKEN="$token" compare doctor
 [ "$(remote secrets get SAMPLE)" = fixture ]
 [ "$(remote profile list)" = "$(printf 'secrets:\n  renamed [read-only]')" ]

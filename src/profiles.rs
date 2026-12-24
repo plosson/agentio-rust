@@ -186,6 +186,29 @@ impl Target for Store {
         self.save()
     }
 }
+pub fn available_name(
+    derived: &str,
+    read_only: bool,
+    taken: impl Fn(&str) -> bool,
+) -> Result<String> {
+    validate(derived)?;
+    if !taken(derived) {
+        return Ok(derived.into());
+    }
+    let base = if read_only {
+        format!("{derived}-readonly")
+    } else {
+        derived.to_owned()
+    };
+    let mut id = base.clone();
+    let mut n = 2;
+    while taken(&id) {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    Ok(id)
+}
+
 pub fn add(
     store: &mut dyn Target,
     a: &Args,
@@ -200,28 +223,17 @@ pub fn add(
     let entries = list
         .as_array_mut()
         .ok_or_else(|| config("Invalid profile list"))?;
-    let taken = |s: &str| entries.iter().any(|e| name(e) == Some(s));
-    let mut id = a.get("profile").unwrap_or(derived).to_owned();
-    validate(&id)?;
-    if id.trim().is_empty() {
-        return Err(invalid("Missing profile name"));
-    }
-    if taken(&id) {
-        if a.has("profile") {
+    let id = if let Some(id) = a.get("profile") {
+        validate(id)?;
+        if entries.iter().any(|e| name(e) == Some(id)) {
             return Err(invalid("Profile exists"));
         }
-        let base = if a.has("read-only") {
-            format!("{derived}-readonly")
-        } else {
-            derived.to_owned()
-        };
-        id = base.clone();
-        let mut n = 2;
-        while taken(&id) {
-            id = format!("{base}-{n}");
-            n += 1;
-        }
-    }
+        id.to_owned()
+    } else {
+        available_name(derived, a.has("read-only"), |id| {
+            entries.iter().any(|e| name(e) == Some(id))
+        })?
+    };
     let mut e = json!({"name":id});
     if a.has("read-only") {
         e["readOnly"] = true.into();

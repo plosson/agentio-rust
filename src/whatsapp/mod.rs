@@ -8,6 +8,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::IsTerminal,
     path::Path,
     time::{Duration, Instant},
 };
@@ -15,15 +16,24 @@ use zeroize::Zeroizing;
 mod output;
 pub use output::filename;
 pub fn phone(v: &str) -> Result<String> {
-    let s = v
-        .trim()
-        .trim_start_matches('+')
+    let raw = v.trim();
+    let number = raw.strip_prefix('+').unwrap_or(raw);
+    if !number
         .chars()
-        .filter(|c| !" ()-.".contains(*c))
-        .collect::<String>();
-    if !(7..=15).contains(&s.len()) || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit())
+        .all(|c| c.is_ascii_digit() || c.is_whitespace() || "()-.".contains(c))
     {
-        return Err(invalid("Expected an international phone number"));
+        return Err(invalid(
+            "--phone must be a number in international format\nSuggestion: For example: --phone +33612345678",
+        ));
+    }
+    let s = number
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect::<String>();
+    if !(7..=15).contains(&s.len()) || s.starts_with('0') {
+        return Err(invalid(format!(
+            "\"{v}\" is not a phone number in international format\nSuggestion: Include the country code, for example +33612345678"
+        )));
     }
     Ok(format!("+{s}"))
 }
@@ -47,7 +57,7 @@ impl Client {
             .ok_or_else(|| {
                 Error(
                     "NETWORK_ERROR",
-                    "The agentio daemon is not running on this machine".into(),
+                    "The agentio daemon is not running on this machine\nSuggestion: Run: agentio daemon start".into(),
                 )
             })?;
         let base = crate::keys::origin(text(&v, "url"))?;
@@ -114,11 +124,23 @@ impl Client {
             .read_json()
             .map_err(|_| config("Invalid session response"))
     }
-    fn pair(&self, a: &Args) -> Result<()> {
-        let number = a.get("phone").map(phone).transpose()?;
-        let id = a.get("profile").or(number.as_deref()).unwrap_or("whatsapp");
-        profiles::validate(id)?;
-        let p = format!("/v1/sessions/whatsapp/{}/pair", enc(id));
+    fn pair(&self, a: &Args, number: Option<String>) -> Result<()> {
+        let id = if let Some(id) = a.get("profile") {
+            profiles::validate(id)?;
+            id.to_owned()
+        } else {
+            let listing = self.call("GET", "/v1/profiles", Value::Null)?;
+            profiles::available_name(
+                number.as_deref().unwrap_or("whatsapp"),
+                a.has("read-only"),
+                |name| {
+                    items(&listing, "profiles")
+                        .iter()
+                        .any(|p| p["service"] == "whatsapp" && p["name"] == name)
+                },
+            )?
+        };
+        let p = format!("/v1/sessions/whatsapp/{}/pair", enc(&id));
         let mut b = json!({});
         if let Some(s) = &number {
             b["phone"] = json!(s)
@@ -126,20 +148,56 @@ impl Client {
         if a.has("read-only") {
             b["readOnly"] = json!(true)
         }
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let registration =
+            signal_hook::flag::register(signal_hook::consts::SIGINT, interrupted.clone())?;
+        struct Guard(signal_hook::SigId);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                signal_hook::low_level::unregister(self.0);
+            }
+        }
+        let _guard = Guard(registration);
         self.request("POST", &p, b)?;
+        if !a.has("json") {
+            if number.is_some() {
+                eprintln!(
+                    "On the phone: WhatsApp > Settings > Linked devices > Link a device > Link with phone number instead."
+                )
+            } else {
+                eprintln!(
+                    "On the phone: WhatsApp > Settings > Linked devices > Link a device, then scan this code."
+                )
+            }
+        }
+        let mut code_shown = false;
         let start = Instant::now();
         let mut last = String::new();
-        while start.elapsed() < Duration::from_secs(130) {
+        while start.elapsed() < Duration::from_secs(185) {
+            if interrupted.load(Ordering::Relaxed) {
+                let _ = self.request("DELETE", &p, Value::Null);
+                std::process::exit(130)
+            }
             let v = self.call("GET", &p, Value::Null)?;
             match text(&v, "state") {
                 "paired" => {
                     if a.has("json") {
-                        println!(
-                            "{}",
-                            json!({"event":"paired","profile":id,"number":v["account"]})
-                        )
+                        println!("{}", {
+                            let mut event = json!({"v":1,"event":"paired","profile":id});
+                            if let Some(account) = v["account"].as_str() {
+                                event["number"] = account.into()
+                            }
+                            event
+                        })
                     } else {
-                        println!("Profile \"{id}\" paired with {}", text(&v, "account"));
+                        println!(
+                            "Profile \"{id}\" paired with {}",
+                            v["account"].as_str().unwrap_or("WhatsApp")
+                        );
                         if a.has("read-only") {
                             println!("Access: read-only")
                         }
@@ -150,12 +208,18 @@ impl Client {
                 "error" => {
                     return Err(Error(
                         "API_ERROR",
-                        format!("Pairing failed: {}", text(&v, "message")),
+                        format!(
+                            "Pairing failed: {}\nSuggestion: Run the command again",
+                            text(&v, "message")
+                        ),
                     ));
                 }
                 _ => {}
             }
             for k in ["qr", "code"] {
+                if k == "code" && code_shown {
+                    continue;
+                }
                 if let Some(raw) = v[k].as_str().filter(|s| !s.is_empty() && *s != last) {
                     let val = if k == "code" && raw.is_ascii() && raw.len() == 8 {
                         format!("{}-{}", &raw[..4], &raw[4..])
@@ -163,7 +227,7 @@ impl Client {
                         raw.to_owned()
                     };
                     if a.has("json") {
-                        println!("{}", json!({"event":k,(k):val}))
+                        println!("{}", json!({"v":1,"event":k,(k):val}))
                     } else if k == "qr" {
                         eprintln!(
                             "Scan this in WhatsApp under Linked devices\n{}",
@@ -172,23 +236,78 @@ impl Client {
                     } else {
                         eprintln!("Enter this code on the phone: {val}")
                     }
-                    last = raw.into()
+                    if k == "qr" {
+                        last = raw.into()
+                    } else {
+                        code_shown = true
+                    }
                 }
             }
-            std::thread::sleep(Duration::from_millis(1000))
+            for _ in 0..20 {
+                if interrupted.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50))
+            }
         }
         let _ = self.request("DELETE", &p, Value::Null);
+        let message = "The pairing expired before the phone linked";
+        let suggestion = "Run the command again, and scan or type the code within two minutes";
+        if a.has("json") {
+            println!(
+                "{}",
+                json!({"v":1,"event":"expired","message":message,"suggestion":suggestion})
+            );
+            std::process::exit(2)
+        }
         Err(Error(
             "AUTH_FAILED",
-            "Pairing expired before the phone linked".into(),
+            format!("{message}\nSuggestion: {suggestion}"),
         ))
     }
 }
 pub fn run(home: &Path, a: &Args) -> Result<()> {
-    let client = Client::new(home)?;
     if a.path.last().is_some_and(|s| s == "add") {
-        return client.pair(a);
+        let number = a.get("phone").map(phone).transpose()?;
+        return Client::new(home)?.pair(a, number);
     }
+    let op = a.path[1].as_str();
+    let count = |key: &str| -> Result<usize> {
+        let raw = a.get(key).unwrap_or("20").trim();
+        raw.parse()
+            .ok()
+            .filter(|n| raw.bytes().all(|c| c.is_ascii_digit()) && (1..=500).contains(n))
+            .ok_or_else(|| invalid(format!("--{key} must be a whole number from 1 to 500")))
+    };
+    let limit = match op {
+        "conversations" => count("limit")?,
+        "read" => count("last")?,
+        _ => 20,
+    };
+    let msg = if op == "send" {
+        let input = match a.pos.get(1) {
+            Some(s) => s.clone(),
+            None if std::io::stdin().is_terminal() => String::new(),
+            None => services::input("-")?.trim().to_owned(),
+        };
+        if input.is_empty() {
+            return Err(invalid(
+                "Message is required. Provide it as an argument or pipe it via stdin.",
+            ));
+        }
+        Some(input)
+    } else {
+        None
+    };
+    let client = match Client::new(home) {
+        Ok(client) => client,
+        Err(e @ Error("NETWORK_ERROR", _)) if home.join("vault.path").exists() => {
+            let store = crate::store::Store::open(home.to_owned(), a)?;
+            profiles::resolve(&store.data, "whatsapp", a)?;
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
     let listing = client.call("GET", "/v1/profiles", Value::Null)?;
     let profiles = items(&listing, "profiles")
         .iter()
@@ -199,15 +318,6 @@ pub fn run(home: &Path, a: &Args) -> Result<()> {
     let id = vault::name(entry).ok_or_else(|| config("Malformed session profile"))?;
     let ro = entry["readOnly"] == true;
     let p = format!("/v1/sessions/whatsapp/{}", enc(id));
-    let op = a.path[1].as_str();
-    let count = |k: &str| {
-        a.get(k)
-            .unwrap_or("20")
-            .parse::<usize>()
-            .ok()
-            .filter(|n| (1..=500).contains(n))
-            .ok_or_else(|| invalid(format!("--{k} must be a whole number from 1 to 500")))
-    };
     let b = match op {
         "status" => {
             let v = client.call("GET", &p, Value::Null)?;
@@ -229,7 +339,7 @@ pub fn run(home: &Path, a: &Args) -> Result<()> {
             }
             return Ok(());
         }
-        "conversations" => json!({"limit":count("limit")?,"unreadOnly":a.has("unread-only")}),
+        "conversations" => json!({"limit":limit,"unreadOnly":a.has("unread-only")}),
         "contacts" => {
             if let Some(q) = a.pos.first() {
                 json!({"query":q})
@@ -239,22 +349,24 @@ pub fn run(home: &Path, a: &Args) -> Result<()> {
         }
         "send" => {
             if ro {
+                let suggestion = if client.remote {
+                    "The profile or the key is read-only on the vault hub; change it there".into()
+                } else {
+                    format!(
+                        "To modify this profile's access: agentio whatsapp profile update --profile {id} --no-read-only"
+                    )
+                };
                 return Err(Error(
                     "PERMISSION_DENIED",
-                    "Cannot send from a read-only profile".into(),
+                    format!(
+                        "Cannot send message: profile \"{id}\" is read-only\nSuggestion: {suggestion}"
+                    ),
                 ));
-            }
-            let msg = match a.pos.get(1) {
-                Some(s) => s.clone(),
-                None => services::input("-")?.trim_end().to_owned(),
-            };
-            if msg.is_empty() {
-                return Err(invalid("Message is required"));
             }
             json!({"to":a.arg(0)?,"text":msg})
         }
         "read" => {
-            json!({"chat":a.arg(0)?,"last":count("last")?,"receipts":!ro&&!a.has("no-read-receipts")})
+            json!({"chat":a.arg(0)?,"last":limit,"receipts":!ro&&!a.has("no-read-receipts")})
         }
         "download" => {
             return output::download(&client, &p, a.arg(0)?, a.arg(1)?, a.get("out"), false);

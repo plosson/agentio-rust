@@ -41,6 +41,38 @@ fn authenticate<'a>(request: &Request, data: &'a Value) -> Option<&'a Value> {
     let hash = format!("{:x}", Sha256::digest(secret.as_bytes()));
     bool::from(hash.as_bytes().ct_eq(k["secretHash"].as_str()?.as_bytes())).then_some(k)
 }
+fn touch_due(key: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
+    key["lastUsedAt"]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .is_none_or(|last| now.signed_duration_since(last) >= chrono::Duration::minutes(1))
+}
+
+// The request may have raced a key rotation, revocation or a scope change.
+// Reauthenticate under the writer lock and use the fresh vault for dispatch.
+fn touch_key(
+    home: &Path,
+    request: &Request,
+    pw: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Value> {
+    let mut store = crate::store::Store::open_with(home.to_owned(), &Args::default(), pw)?;
+    let revoked = || Error("AUTH_FAILED", "Unauthorized".into());
+    let key = authenticate(request, &store.data).ok_or_else(revoked)?;
+    if touch_due(key, now) {
+        let id = key["id"].clone();
+        let entry = store.data["config"]["apiKeys"]
+            .as_array_mut()
+            .and_then(|keys| keys.iter_mut().find(|k| k["id"] == id))
+            .ok_or_else(revoked)?;
+        entry["lastUsedAt"] = now
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            .into();
+        store.save()?;
+    }
+    Ok(store.data)
+}
+
 fn allowed(key: &Value, svc: &str, id: &str) -> bool {
     key["allowedProfiles"] == "*"
         || key["allowedProfiles"]
@@ -107,7 +139,7 @@ impl State {
         let Some(data) = &self.data else {
             return (423, json!({"error":"Vault locked"}));
         };
-        let local = json!({"id":"local","allowedProfiles":"*","canManageProfiles":true,"requestsPerMinute":null});
+        let local = json!({"id":"local","allowedProfiles":"*","canManageProfiles":true,"requestsPerMinute":120});
         let owner = (path.starts_with("/v1/sessions/") || path == "/v1/profiles")
             && self.sessions.local(req);
         let Some(key) = (if owner {
@@ -131,17 +163,24 @@ impl State {
             return (429, json!({"error":"Rate limited"}));
         }
         counter.1 += 1;
+        let now = chrono::Utc::now();
+        let (data, key) = if !owner && touch_due(key, now) {
+            let updated = match touch_key(home, req, self.admin.password(), now) {
+                Ok(updated) => updated,
+                Err(Error("AUTH_FAILED", _)) => return (401, json!({"error":"Unauthorized"})),
+                Err(_) => return (503, json!({"error":"Vault unavailable"})),
+            };
+            let current = self.data.insert(updated);
+            let Some(fresh) = authenticate(req, current) else {
+                return (401, json!({"error":"Unauthorized"}));
+            };
+            (&*current, fresh)
+        } else {
+            (data, key)
+        };
         if path.starts_with("/v1/sessions/") {
-            return match self
-                .sessions
-                .route(home, req, path, data, key, self.admin.password())
-            {
-                Ok((status, v)) => {
-                    if v["state"] == "paired" {
-                        self.admin.dirty = true
-                    }
-                    (status, v)
-                }
+            return match self.sessions.route(home, req, path, data, key) {
+                Ok(result) => result,
                 Err(Error(code, msg)) => (
                     match code {
                         "PERMISSION_DENIED" => 403,
@@ -179,107 +218,147 @@ impl State {
                 ),
             };
         }
-        if let ["", "v1", "profiles", svc, id, "credentials"] =
-            path.split('/').collect::<Vec<_>>().as_slice()
-            && method == "POST"
-        {
+        let segments = path.split('/').collect::<Vec<_>>();
+        let query = match (method, segments.as_slice()) {
+            ("GET", ["", "v1", "profiles", svc, id]) => Some((*svc, *id, true)),
+            ("POST", ["", "v1", "profiles", svc, id, "credentials"]) => Some((*svc, *id, false)),
+            _ => None,
+        };
+        if let Some((svc, id, status_only)) = query {
             let svc = percent_encoding::percent_decode_str(svc).decode_utf8_lossy();
             let id = percent_encoding::percent_decode_str(id).decode_utf8_lossy();
-            let external = self.extensions["external"][svc.as_ref()]["spec"]["profile"].is_object();
-            // OAuth refresh tokens and daemon sessions must never leave the vault.
-            if (svc != "secrets"
-                && (svc == "whatsapp"
-                    || (crate::plugins::lookup(&svc).is_none()
-                        && !external
-                        && !data["config"]["mcp"][svc.as_ref()].is_object())))
-                || !allowed(key, &svc, &id)
-            {
-                return (403, json!({"error":"Access denied"}));
-            }
-            let entry = data["config"]["profiles"][svc.as_ref()]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|e| vault::name(e) == Some(id.as_ref()));
-            let credentials = &data["credentials"][svc.as_ref()][id.as_ref()];
-            if let Some(e) = entry
-                && credentials.is_object()
-            {
-                let refresh = !raw
-                    .split_once('?')
-                    .is_some_and(|(_, q)| q.split('&').any(|kv| kv == "refresh=false"));
-                let mut lifecycle = crate::plugins::lookup(&svc).and_then(|p| p.refresh);
-                if lifecycle.is_none() && data["config"]["mcp"][svc.as_ref()].is_object() {
-                    lifecycle = Some(crate::mcp::refresh)
-                }
-                if refresh {
-                    let result = if external {
-                        crate::external::refresh(&self.extensions, &svc, credentials, 600000)
-                    } else if let Some(update) = lifecycle {
-                        update(credentials, 600000)
-                    } else {
-                        Ok(None)
-                    };
-                    match result {
-                        Ok(Some(updated)) => {
-                            // The exchange happens outside the vault lock. Check the key and
-                            // original credentials again before committing the new token.
-                            let Ok(mut store) = crate::store::Store::open_with(
-                                home.to_owned(),
-                                &Args::default(),
-                                self.admin.password(),
-                            ) else {
-                                return (503, json!({"error":"Vault unavailable"}));
-                            };
-                            let Some(fresh) =
-                                authenticate(req, &store.data).filter(|k| allowed(k, &svc, &id))
-                            else {
-                                return (403, json!({"error":"Access denied"}));
-                            };
-                            let entry = store.data["config"]["profiles"][svc.as_ref()]
-                                .as_array()
-                                .and_then(|v| {
-                                    v.iter().find(|p| vault::name(p) == Some(id.as_ref()))
-                                });
-                            let Some(profile) = entry else {
-                                return (404, json!({"error":"Profile no longer exists"}));
-                            };
-                            let ro = fresh["readOnly"] == true || profile["readOnly"] == true;
-                            if store.data["credentials"][svc.as_ref()][id.as_ref()] != *credentials
-                            {
-                                return (
-                                    409,
-                                    json!({"error":"Credentials changed during refresh"}),
-                                );
-                            }
-                            let public = public_credentials(&self.extensions, &svc, &updated);
-                            store.data["credentials"][svc.as_ref()][id.as_ref()] = updated;
-                            if store.save().is_err() {
-                                return (
-                                    503,
-                                    json!({"error":"Could not persist refreshed credentials"}),
-                                );
-                            }
-                            return (
-                                200,
-                                json!({"service":svc,"name":id,"readOnly":ro,"refreshed":true,"credentials":public}),
-                            );
-                        }
-                        Err(Error(code, _)) => {
-                            return (
-                                502,
-                                json!({"code":code,"error":"Credential refresh failed"}),
-                            );
-                        }
-                        Ok(None) => (),
-                    }
-                }
-                let credentials = public_credentials(&self.extensions, &svc, credentials);
+            let Some(e) = crate::google::items(&data["config"]["profiles"], &svc)
+                .iter()
+                .find(|e| vault::name(e) == Some(id.as_ref()))
+            else {
                 return (
-                    200,
-                    json!({"service":svc,"name":id,"readOnly":key["readOnly"]==true||e["readOnly"]==true,"refreshed":false,"credentials":credentials}),
+                    404,
+                    json!({"code":"PROFILE_NOT_FOUND","error":format!("No {svc} profile \"{id}\""),"suggestion":format!("Run: agentio {svc} profile list")}),
+                );
+            };
+            if !allowed(key, &svc, &id) {
+                return (
+                    403,
+                    json!({"code":"PERMISSION_DENIED","error":format!("This token is not allowed to use {svc}/{id}")}),
                 );
             }
+            let ro = key["readOnly"] == true || e["readOnly"] == true;
+            let status =
+                |value: &str, read_only: bool| (200, json!({"status":value,"readOnly":read_only}));
+            let credentials = &data["credentials"][svc.as_ref()][id.as_ref()];
+            let external = self.extensions["external"][svc.as_ref()]["spec"]["profile"].is_object();
+            if status_only && !credentials.is_object() {
+                return status("no_creds", ro);
+            }
+            if svc == "whatsapp" {
+                if status_only {
+                    return status("ok", ro);
+                }
+                return (
+                    404,
+                    json!({"error":"whatsapp credentials never leave the daemon","code":"NOT_FOUND","suggestion":"Use agentio whatsapp commands, which run through the daemon"}),
+                );
+            }
+            if !status_only
+                && svc != "secrets"
+                && crate::plugins::lookup(&svc).is_none()
+                && !external
+                && !data["config"]["mcp"][svc.as_ref()].is_object()
+            {
+                return (
+                    404,
+                    json!({"code":"NOT_FOUND","error":format!("Plugin \"{svc}\" is not installed on this hub")}),
+                );
+            }
+            if !credentials.is_object() {
+                return (
+                    404,
+                    json!({"code":"NOT_FOUND","error":format!("No credentials stored for {svc}/{id}"),"suggestion":"Add them on the hub host"}),
+                );
+            }
+            let refresh = status_only
+                || !raw
+                    .split_once('?')
+                    .is_some_and(|(_, q)| q.split('&').any(|kv| kv == "refresh=false"));
+            let mut lifecycle = crate::plugins::lookup(&svc).and_then(|p| p.refresh);
+            if lifecycle.is_none() && data["config"]["mcp"][svc.as_ref()].is_object() {
+                lifecycle = Some(crate::mcp::refresh)
+            }
+            if refresh {
+                let result = if external {
+                    crate::external::refresh(&self.extensions, &svc, credentials, 600000)
+                } else if let Some(update) = lifecycle {
+                    update(credentials, 600000)
+                } else {
+                    Ok(None)
+                };
+                match result {
+                    Ok(Some(updated)) => {
+                        // The exchange happens outside the vault lock. Check the key and
+                        // original credentials again before committing the new token.
+                        let Ok(mut store) = crate::store::Store::open_with(
+                            home.to_owned(),
+                            &Args::default(),
+                            self.admin.password(),
+                        ) else {
+                            return (503, json!({"error":"Vault unavailable"}));
+                        };
+                        let Some(fresh) =
+                            authenticate(req, &store.data).filter(|k| allowed(k, &svc, &id))
+                        else {
+                            return (403, json!({"error":"Access denied"}));
+                        };
+                        let entry = store.data["config"]["profiles"][svc.as_ref()]
+                            .as_array()
+                            .and_then(|v| v.iter().find(|p| vault::name(p) == Some(id.as_ref())));
+                        let Some(profile) = entry else {
+                            return (404, json!({"error":"Profile no longer exists"}));
+                        };
+                        let ro = fresh["readOnly"] == true || profile["readOnly"] == true;
+                        if store.data["credentials"][svc.as_ref()][id.as_ref()] != *credentials {
+                            return (409, json!({"error":"Credentials changed during refresh"}));
+                        }
+                        store.data["credentials"][svc.as_ref()][id.as_ref()] = updated;
+                        if store.save().is_err() {
+                            return (
+                                503,
+                                json!({"error":"Could not persist refreshed credentials"}),
+                            );
+                        }
+                        if status_only {
+                            self.admin.dirty = true;
+                            return status("ok", ro);
+                        }
+                        let public = public_credentials(
+                            &self.extensions,
+                            &svc,
+                            &store.data["credentials"][svc.as_ref()][id.as_ref()],
+                        );
+                        return (
+                            200,
+                            json!({"service":svc,"name":id,"readOnly":ro,"refreshed":true,"credentials":public}),
+                        );
+                    }
+                    Err(Error("TOKEN_EXPIRED" | "AUTH_EXPIRED", _)) if status_only => {
+                        return status("needs_reauth", ro);
+                    }
+                    Err(Error(code, _)) => {
+                        return (
+                            502,
+                            json!({"code":code,"error":"Credential refresh failed"}),
+                        );
+                    }
+                    Ok(None) => (),
+                }
+            }
+            if status_only {
+                return status("ok", ro);
+            }
+            let credentials = public_credentials(&self.extensions, &svc, credentials);
+            return (
+                200,
+                json!({"service":svc,"name":id,"readOnly":key["readOnly"]==true||e["readOnly"]==true,"refreshed":false,"credentials":credentials}),
+            );
         }
         (404, json!({"error":"Not found"}))
     }
@@ -406,6 +485,13 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
             modified = current;
         }
         state.sessions.reconcile(home, state.data.as_ref());
+        if let Some(data) = state.data.as_mut()
+            && state
+                .sessions
+                .advance_pairings(home, data, state.admin.password())
+        {
+            modified = None;
+        }
         state.sessions.poll(state.data.as_ref());
         let Some(mut req) = request else { continue };
 
@@ -427,15 +513,29 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
             state.sessions.reconcile(home, None)
         }
         if req.method().as_str() == "POST"
-            && req
+            && code != 429
+            && let Some(route) = req
                 .url()
                 .split('?')
                 .next()
-                .is_some_and(|s| s.ends_with("/credentials"))
+                .and_then(|p| p.strip_prefix("/v1/profiles/"))
+                .and_then(|p| p.strip_suffix("/credentials"))
+            && let Some((svc, id)) = route.split_once('/')
+            && !id.contains('/')
+            && !svc.is_empty()
+            && let Ok(profile) = decode_name(id)
             && let Some(data) = &state.data
             && let Some(key) = authenticate(&req, data)
-            && let (Some(svc), Some(profile)) = (body["service"].as_str(), body["name"].as_str())
         {
+            let svc = percent_encoding::percent_decode_str(svc).decode_utf8_lossy();
+            let outcome = if code == 200 {
+                "ok".to_owned()
+            } else {
+                body["code"]
+                    .as_str()
+                    .unwrap_or("error")
+                    .to_ascii_lowercase()
+            };
             let header = |name: &'static str| {
                 req.headers()
                     .iter()
@@ -446,14 +546,14 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
             crate::usage::record(
                 Path::new(path),
                 crate::usage::Event {
-                    svc,
-                    profile,
+                    svc: &svc,
+                    profile: &profile,
                     command: header("X-Agentio-Command"),
                     host: header("X-Agentio-Host"),
                     id: key["id"].as_str().unwrap_or(""),
                     name: key["name"].as_str().unwrap_or(""),
                     version: header("X-Agentio-Version"),
-                    outcome: if code == 200 { "ok" } else { "error" },
+                    outcome: &outcome,
                     refreshed: body["refreshed"].as_bool(),
                 },
             );
