@@ -23,6 +23,7 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 sha2 = "0.10"
 ring = "0.17"
 chrono = "0.4"
+jiff-tzdb = "0.1.10"
 ureq = {version="3", features=["json"]}
 roxmltree = "0.21"
 percent-encoding = "2"

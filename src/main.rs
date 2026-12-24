@@ -222,6 +222,11 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
     if a.path == ["claude", "ask"] || a.path == ["chatgpt", "ask"] {
         ask::prepare(&mut a)?
     }
+    if a.path.first().is_some_and(|s| s == "gcal")
+        && (remote || path.is_some_and(|p| Path::new(p).exists()))
+    {
+        google::calendar::validate(&a)?;
+    }
     if a.path == ["update"] {
         return update::run(&a);
     }

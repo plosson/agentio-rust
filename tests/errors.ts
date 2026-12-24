@@ -28,6 +28,13 @@ for(const cmd of [
  'secrets profile remove','secrets get TEST extra','notes list --profilee','profile add','notes list --json',
  'secrets get TEST --profile example','secrets profile remove --profile example','profile reauth notes',
  'profile reauth notes demo','profile add whatsapp','gmail list','gdrive list --json','gcal calendars','gdocs list',
+ 'gcal respond primary abc --status maybe','gcal freebusy ,,, --from start --to end',
+ 'gcal update primary abc --attendee a --add-attendee b','gcal update primary abc --timezone Mars/Olympus',
+ 'gcal update primary abc --timezone +01:00','gcal update primary abc --timezone Europe/Brussels',
+ 'gcal create --summary Demo --from start --to end --reminder email:',
+ 'gcal create --summary Demo --from start --to end --reminder sms:10 --timezone Invalid/Zone',
+ 'gcal create --summary Demo --from start --to end --timezone Europe/Imaginary',
+ 'gcal create --summary Demo --from start --to end --timezone UTC',
  'gsheets list','gslides list','gscript list','gtasks lists list','jira projects','confluence spaces','discourse list',
  'dropbox list','revolut accounts','falco peppol list','spotify account --json','kite views --json','memory episodes --json',
  'picsi account --json','metube list --json','higgsfield list --json','elastic info --json','recommand whoami --json'
