@@ -2,7 +2,7 @@ use crate::{cli::*, crypto, vault};
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{Read, Write},
+    io::{IsTerminal, Read, Write},
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
@@ -42,14 +42,36 @@ fn password(a: &Args, new: bool) -> Result<Zeroizing<String>> {
         std::io::stdin().read_to_string(&mut s)?;
         s.trim().into()
     } else {
-        a.get("passphrase")
+        if let Some(value) = a
+            .get("passphrase")
+            .filter(|s| !s.is_empty())
             .map(String::from)
-            .or_else(|| env::var("AGENTIO_PASSPHRASE").ok())
-            .unwrap_or_default()
+            .or_else(|| {
+                env::var("AGENTIO_PASSPHRASE")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
+        {
+            value
+        } else if std::io::stdin().is_terminal() {
+            let first = rpassword::prompt_password(if new {
+                "Create a passphrase (min 16 chars): "
+            } else {
+                "Vault passphrase: "
+            })?;
+            if new && first != rpassword::prompt_password("Confirm passphrase: ")? {
+                return Err(invalid("Passphrases do not match"));
+            }
+            first
+        } else {
+            return Err(invalid(
+                "A passphrase is required and no terminal is available to prompt\nSuggestion: Use --passphrase-stdin, --passphrase <value>, or set AGENTIO_PASSPHRASE",
+            ));
+        }
     });
     if pw.is_empty() {
         return Err(invalid(
-            "A passphrase is required. Use --passphrase-stdin or set AGENTIO_PASSPHRASE",
+            "No passphrase received on stdin\nSuggestion: Pipe it in, e.g. printf %s \"$PW\" | agentio vault set <path> --passphrase-stdin",
         ));
     }
     if new
@@ -62,7 +84,7 @@ fn password(a: &Args, new: bool) -> Result<Zeroizing<String>> {
                 < 6)
     {
         return Err(invalid(
-            "Passphrase must be at least 16 characters, with at least 6 different ones",
+            "Passphrase must be at least 16 characters, with at least 6 different ones\nSuggestion: Four random words, such as \"tidy otter maple crane\", are long enough and easy to type",
         ));
     }
     Ok(pw)
@@ -114,9 +136,22 @@ impl Store {
         let mut path = if set {
             env::current_dir()?.join(a.arg(0)?)
         } else if create {
-            a.get("path")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join("vault.enc"))
+            let default = home.join("vault.enc");
+            if let Some(path) = a.get("path") {
+                PathBuf::from(path)
+            } else if action == "vault init" && std::io::stdin().is_terminal() {
+                let chosen = prompt(
+                    &format!("Vault file location [{}]", default.display()),
+                    false,
+                )?;
+                if chosen.is_empty() {
+                    default
+                } else {
+                    PathBuf::from(chosen)
+                }
+            } else {
+                default
+            }
         } else {
             previous.clone().unwrap()
         };
@@ -125,6 +160,9 @@ impl Store {
         }
         if path.is_dir() || path.as_os_str().to_string_lossy().ends_with('/') {
             path.push("agentio.vault");
+            if create {
+                println!("Path is a directory; using {}", path.display());
+            }
         }
         if !create && !path.is_file() {
             return Err(config(format!("Vault file missing at {}", path.display())));
@@ -149,7 +187,15 @@ impl Store {
                     )
                 })?
         };
-        let mut data = if create {
+        let mut migrated = None;
+        let mut data = if action == "vault init"
+            && !a.has("no-migrate")
+            && home.join("config.json").try_exists()?
+        {
+            let (contents, recovered) = crate::migration::read(&home)?;
+            migrated = Some(recovered);
+            contents
+        } else if create {
             json!({"version":1,"config":{"profiles":{}},"credentials":{}})
         } else {
             decode(&fs::read_to_string(&path)?, &pw)?
@@ -224,10 +270,20 @@ impl Store {
             if set {
                 println!("Vault set to {}", store.path.display());
             } else if action == "vault init" {
-                println!(
-                    "Vault created at {}\n\nNext: configure a service. Examples:\n  agentio gmail profile add\n  agentio slack profile add\nRun `agentio --help` to see all available services.",
-                    store.path.display()
-                );
+                println!("Vault created at {}", store.path.display());
+                if let Some(recovered) = migrated {
+                    crate::migration::archive(&store.home, recovered)?;
+                }
+                if !store.data["config"]["profiles"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .any(|(_, v)| v.as_array().is_some_and(|p| !p.is_empty()))
+                {
+                    println!(
+                        "\nNext: configure a service. Examples:\n  agentio gmail profile add\n  agentio slack profile add\nRun `agentio --help` to see all available services."
+                    );
+                }
             }
         }
         if action == "vault import" {

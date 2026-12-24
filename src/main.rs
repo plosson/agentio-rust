@@ -19,6 +19,7 @@ mod login;
 mod mcp;
 mod memory;
 mod metube;
+mod migration;
 mod oauth;
 mod pagerio;
 mod passphrase;
@@ -62,6 +63,25 @@ fn present(key: &str) -> bool {
     env::var(key).is_ok_and(|s| !s.trim().is_empty())
 }
 
+fn confirm_wipe(a: &Args, message: &str) -> Result<bool> {
+    use std::io::IsTerminal;
+    if a.has("force") {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(invalid(
+            "Refusing to reset without confirmation and no terminal is available to prompt\nSuggestion: Re-run with --force if you are sure",
+        ));
+    }
+    if matches!(
+        prompt(message, false)?.to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ) {
+        return Ok(true);
+    }
+    eprintln!("Aborted");
+    Ok(false)
+}
 fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
     if matches!(args, ["--version" | "-V"]) {
         println!("{}", env!("CARGO_PKG_VERSION"));
@@ -163,6 +183,23 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         }
         return Ok(());
     }
+    if let [cmd @ ("setup" | "config"), ..] = args {
+        if remote || path.is_some_and(|p| Path::new(p).exists()) {
+            let replacement = if *cmd == "setup" {
+                "agentio vault init"
+            } else {
+                "agentio vault export | import | clear"
+            };
+            eprintln!(
+                "Error [INVALID_PARAMS]: `agentio {cmd}` was removed in 2.0\nSuggestion: use `{replacement}` (see: agentio vault --help)"
+            );
+            std::process::exit(1)
+        }
+        return Err(Error(
+            "VAULT_NOT_CONFIGURED",
+            "No vault configured\nSuggestion: Run: agentio vault init".into(),
+        ));
+    }
     let expanded;
     let args = if let ["gtasks", "lists", tail @ ..] = args
         && tail.first().is_none_or(|s| s.starts_with('-'))
@@ -228,14 +265,18 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         return Ok(());
     }
     if a.path == ["vault", "reset"] {
-        if !a.has("force") {
-            return Err(invalid("Pass --force to confirm reset"));
+        if !confirm_wipe(
+            &a,
+            "This will delete the vault, pointer, and stored passphrase. Continue? [y/N]",
+        )? {
+            return Ok(());
         }
-        for p in path
-            .map(Path::new)
-            .into_iter()
-            .chain([pointer.as_path(), &home.join("passkeys.json")])
-        {
+        for p in path.map(Path::new).into_iter().chain([
+            pointer.as_path(),
+            &home.join("passkeys.json"),
+            &home.join("config.json.bak"),
+            &home.join("tokens.enc.bak"),
+        ]) {
             if p.exists() {
                 fs::remove_file(p)?;
             }
@@ -257,8 +298,11 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         ["status"] => status::run(&mut store, &a, cat),
         ["vault", "init" | "set" | "passphrase" | "import"] => Ok(()),
         ["vault", "clear"] => {
-            if !a.has("force") {
-                return Err(invalid("Pass --force to confirm clear"));
+            if !confirm_wipe(
+                &a,
+                "This will delete all profiles, credentials, and API keys. Are you sure? [y/N]",
+            )? {
+                return Ok(());
             }
             store.data = serde_json::json!({"version":1,"config":{"profiles":{}},"credentials":{}});
             store.save()?;

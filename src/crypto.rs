@@ -91,3 +91,12 @@ mod tests {
         assert!(decrypt(&format!("{PREFIX}{}", STANDARD.encode(bytes)), "fixture").is_none());
     }
 }
+
+pub(crate) fn legacy(machine: &str, iv: &[u8], ciphertext: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let iv: &[u8; 16] = iv.try_into().ok()?;
+    let key = derive(machine, b"agentio-salt", 14);
+    AesGcm::<aes_gcm::aes::Aes256, U16>::new((&*key).into())
+        .decrypt(iv.into(), ciphertext)
+        .ok()
+        .map(Zeroizing::new)
+}
