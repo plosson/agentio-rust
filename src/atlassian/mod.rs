@@ -1,11 +1,14 @@
+mod client;
 mod confluence;
 mod jira;
 use crate::{
     cli::*,
-    google::{Client, enc, items, opt, query, text},
+    google::{enc, items, opt, query, text},
     plugins::Context,
     profiles, services,
 };
+use client::Client;
+pub use jira::prepare as prepare_jira;
 use serde_json::{Value, json};
 use std::io::IsTerminal;
 
@@ -15,15 +18,14 @@ pub use auth::{refresh, renew, setup};
 mod comparison;
 
 pub fn run(ctx: &Context) -> Result<()> {
+    run_at(ctx, "https://api.atlassian.com")
+}
+fn run_at(ctx: &Context, base: &str) -> Result<()> {
     let cloud = text(ctx.credentials, "cloudId");
     if matches!(cloud, "" | "." | "..") {
         return Err(config("Invalid Atlassian cloudId"));
     }
-    let root = format!(
-        "https://api.atlassian.com/ex/{}/{}",
-        ctx.service,
-        enc(cloud)
-    );
+    let root = format!("{base}/ex/{}/{}", ctx.service, enc(cloud));
     if ctx.service == "jira" {
         jira::execute(ctx, &Client::new(ctx, &format!("{root}/rest/api/3"))?)
     } else {
@@ -65,7 +67,7 @@ fn filter(a: &Args, raw: &str, fields: &[(&str, &str)], default: &str) -> String
         clauses.push(q.to_owned())
     }
     for (flag, expr) in fields {
-        if let Some(v) = a.get(flag) {
+        if let Some(v) = a.get(flag).filter(|s| !s.is_empty()) {
             clauses.push(format!("{expr} \"{}\"", v.replace('"', "\\\"")))
         }
     }

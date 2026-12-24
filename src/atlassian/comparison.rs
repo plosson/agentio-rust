@@ -72,3 +72,44 @@ fn compare_bun_atlassian_auth() {
         .unwrap();
     assert!(status.success())
 }
+
+fn command() -> Result<()> {
+    let base = std::env::var("ATL_BASE").unwrap();
+    assert!(base.starts_with("http://127.0.0.1:"));
+    let argv: Vec<String> = serde_json::from_str(&std::env::var("ATL_ARGS").unwrap()).unwrap();
+    let mut args = Args::parse(
+        &crate::catalog::load(),
+        &argv.iter().map(String::as_str).collect::<Vec<_>>(),
+    )?;
+    if argv[0] == "jira" {
+        prepare_jira(&mut args)?;
+    }
+    let ctx = Context {
+        remote: std::env::var_os("ATL_REMOTE").is_some(),
+        args: &args,
+        service: &argv[0],
+        profile: "demo",
+        credentials: &json!({"accessToken":"fixture-bearer","cloudId":"team","siteUrl":"https://team.example.org"}),
+        read_only: std::env::var_os("ATL_READ_ONLY").is_some(),
+    };
+    run_at(&ctx, &base)
+}
+#[test]
+#[ignore = "Docker subprocess with loopback Atlassian API"]
+fn command_fixture() {
+    println!("BEGIN OUTPUT");
+    if let Err(Error(code, msg)) = command() {
+        eprintln!("{code}: {msg}")
+    }
+    println!("END OUTPUT");
+}
+#[test]
+#[ignore = "Docker with pinned Bun reference"]
+fn compare_bun_jira() {
+    let status = std::process::Command::new("bun")
+        .arg("tests/jira.ts")
+        .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success())
+}

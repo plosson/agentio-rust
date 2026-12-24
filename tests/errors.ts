@@ -18,6 +18,8 @@ function compare(command:string){
 }
 assert.equal(run(['vault','init','--no-migrate']).status,0);
 for(const cmd of [
+ 'jira search --limit +1','jira search --limit 0 --json','jira search --fields ,','jira get A-1 --fields , --json',
+ 'jira users search query --limit 1.5','jira comment A-1','jira users search query --limit 0 --json',
  'github install invalid','github uninstall /repo','github install owner/','github uninstall a/b/c',
  'whatsapp profile add --json --phone foo','whatsapp profile add --phone ++123456789','whatsapp profile add --json --phone 000',
  'whatsapp profile add --profile demo --json','whatsapp status','whatsapp contacts --profile unknown',

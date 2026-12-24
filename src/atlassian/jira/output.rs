@@ -37,7 +37,7 @@ fn show(v: &Value, detail: bool) {
         if parent.is_object() {
             let info = ["issueType", "summary"]
                 .into_iter()
-                .filter_map(|k| parent[k].as_str())
+                .filter_map(|k| parent[k].as_str().filter(|s| !s.is_empty()))
                 .collect::<Vec<_>>()
                 .join(": ");
             println!(
@@ -150,6 +150,10 @@ fn show(v: &Value, detail: bool) {
         for c in rows {
             for x in items(c, "items") {
                 let value = |k: &str| {
+                    // Match Bun's text rendering for a missing (not null) toString.
+                    if k == "to" && x.get("toString").is_none() {
+                        return "function toString() { [native code] }";
+                    }
                     x[format!("{k}String")]
                         .as_str()
                         .or(x[k].as_str())

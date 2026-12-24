@@ -122,17 +122,6 @@ impl<'a> Client<'a> {
             )
         })
     }
-    pub fn call(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
-        services::request(
-            method,
-            &format!("{}{path}", self.base),
-            Some(self.token),
-            payload,
-        )
-    }
-    pub fn get(&self, path: &str) -> Result<Value> {
-        self.call("GET", path, Value::Null)
-    }
 }
 fn app() -> Result<(String, String)> {
     let get = |k| {

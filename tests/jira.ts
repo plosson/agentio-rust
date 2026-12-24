@@ -1,0 +1,107 @@
+import {commands} from "./atlassian-commands";
+import {strict as assert} from "node:assert";
+const {registerJiraCommands}=await import("../../src/plugins/jira/commands");
+const user={accountId:"account:1",displayName:"Éloïse",emailAddress:"demo@example.org",active:false,accountType:"atlassian"};
+const anonymous={accountId:"hidden"};
+const description={type:"doc",content:[
+  {type:"paragraph",content:[{type:"text",text:"first"},{type:"hardBreak"},{type:"text",text:"second"}]},
+  {type:"bulletList",content:[{type:"listItem",content:[{type:"text",text:"next"}]}]}
+]};
+const fields={summary:"A problem",status:{name:"Open",statusCategory:{key:"new"}},project:{key:"OPS"},
+  issuetype:{name:"Bug"},created:"2026-03-01",updated:"2026-03-02"};
+const issue={id:"100",key:"OPS-1",fields:{...fields,assignee:user,reporter:anonymous,priority:{name:"High"},
+  parent:{id:"99",key:"OPS-0",fields:{issuetype:{name:"Epic"},summary:"Release"}},
+  labels:["a","b"],components:[{name:"Web"}],fixVersions:[{name:"1.2"}],description,
+  customfield_42:{name:"abc"},duedate:"2026-04-04",resolution:{name:"Fixed"},resolutiondate:"2026-03-03"}};
+const minimal={id:"101",key:"OPS-2",fields:{...fields,priority:null,assignee:null,resolutiondate:null}};
+const {check,finish}=commands("jira",registerJiraCommands,(url,method,mode,i)=>{
+  const path=url.pathname.replace("/ex/jira/team/rest/api/3","");
+  const params=url.searchParams;
+  const status=Number(mode)||(mode==="transient"&&i<3?(i===1?429:503):0);
+  if(status)return new Response('{"errorMessages":["denied"]}',{status,headers:{"Retry-After":"0"}});
+  if(path==="/project/search")return Response.json({values:mode==="empty"?[]:[{key:"OPS",name:"Team",isPrivate:true,projectTypeKey:"software"}]});
+  if(path==="/search/jql"){
+    if(mode==="bulk"){
+      const start=Number(params.get("nextPageToken")||0);
+      const size=Math.min(100,Number(params.get("maxResults")),1225-start);
+      const issues=Array.from({length:size},(_,i)=>({...minimal,id:String(start+i),key:"OPS-"+(start+i)}));
+      const end=start+size;
+      return Response.json({issues,isLast:end===1225,nextPageToken:end===1225?undefined:String(end)});
+    }
+    if(mode==="empty")return Response.json({});
+    if(mode==="stop")return Response.json({issues:[],nextPageToken:"continue"});
+    if(params.get("nextPageToken"))return Response.json({issues:[minimal],isLast:true,nextPageToken:"ignored"});
+    return Response.json({issues:[issue],nextPageToken:"resume +/="});
+  }
+  if(path==="/user")return Response.json(mode==="missing"?{}:user);
+  if(path==="/user/search")return Response.json(mode==="empty"?[]:params.get("startAt")==="0"?[user,{},anonymous]:[user]);
+  if(path.endsWith("/transitions")){
+    if(method==="POST")return new Response(null,{status:204});
+    return Response.json({transitions:mode==="empty"?[]:[{id:"12",name:"Close",to:{id:"3",name:"Done",statusCategory:{key:"done",name:"Done"}}}]});
+  }
+  const first=params.get("startAt")==="0";
+  if(path.endsWith("/comment")){
+    if(method==="POST")return Response.json({id:"42"});
+    return Response.json({total:mode==="no-total"?undefined:2,isLast:true,comments:mode==="empty"?[]:[
+      {id:first?"1":"2",body:description,author:first?user:{accountId:""},created:"today",updated:"now"}]});
+  }
+  if(path.endsWith("/changelog"))return Response.json({isLast:!first,values:mode==="empty"?[]:[
+    {id:first?"1":"2",created:"today",author:first?user:undefined,items:[
+      {field:"Status",fieldId:"status",from:"1",to:"2",toString:"Resolved"},
+      {field:"Assignee",fieldId:"",fromString:"Old",to:null},
+      {field:"Resolution",from:"Fixed",to:null,toString:null},
+      {field:"Priority",to:"123",toString:null}]}]});
+  if(path.startsWith("/issue/"))return Response.json(mode==="minimal"?minimal:issue);
+  throw Error(path);
+});
+for(const [limit,token,pages] of [["1000","0",10],["20000","0",13],["all","1000",3],["1225","0",13]] as const){
+  const calls=await check(["search","--limit",limit,"--page-token",token,"--json"],"bulk");
+  assert.equal(calls.length,pages);
+  assert(calls.every(call=>Number(call[2].maxResults)<=5000));
+}
+await check(["projects"]);
+await check(["projects"],"empty");
+for(const limit of ["1","0","01","all","-3","5abc","1.2","+2","bad"])await check(["projects","--limit",limit]);
+for(const flag of [[],["--json"]]){
+  const extras=["--fields"," customfield_42, duedate,missing,summary customfield_42 "];
+  await check(["search",...flag]);
+  await check(["search","--limit","1",...flag,...extras]);
+  await check(["search","--page-token","resume +/=",...flag]);
+  await check(["search","--jql","updated >= -7d","--project","OPS","--status","In Progress","--assignee","demo","--limit","ALL",...flag]);
+  await check(["search","--page-token","","--project","",...flag]);
+  for(const mode of ["empty","stop","transient"])await check(["search",...flag],mode);
+  for(const mode of ["","empty","minimal","no-total"])await check(["get","OPS-1","--comments","--changelog",...extras,...flag],mode);
+  await check(["get","é /+?",...flag]);
+  await check(["get","OPS-1","--comments",...flag]);
+  await check(["get","OPS-1","--changelog",...flag]);
+  await check(["users","get","acct:abc +/",...flag]);
+  await check(["users","get","missing",...flag],"missing");
+  for(const limit of ["all","1","3","50","1001"])await check(["users","search","Él + a","--limit",limit,...flag]);
+  await check(["users","search","foo",...flag],"empty");
+}
+for(const n of ["-1","+1","0","1.2","NaN"," foo "," all ","0001"]){
+  await check(["search","--limit",n]);
+  await check(["users","search","name","--limit",n]);
+}
+await check(["search","--fields"," , "]);
+await check(["get","x","--fields",","]);
+await check(["users","search"," ","--limit","bad"]);
+await check(["comment","OPS-1"]);
+await check(["comment","OPS-1",""],"","  stdin\n");
+await check(["comment","OPS-1"],"","a\nb\n\nc\n");
+await check(["transitions","OPS-1"]);
+await check(["transitions","OPS-1"],"empty");
+await check(["transition","OPS-1","bad"]);
+for(const args of [["comment","OPS-1","text\nline\n\nnext"],["transition","OPS-1","12"]]){
+  await check(args);
+  await check(args,"","",true);
+  await check(args,"","",true,true);
+  await check(args,"transient");
+}
+for(const code of [400,401,403,404,429,500,503]){
+  for(const args of [["search","--json"],["users","get","abc"],["users","search","abc"],["comment","OPS-1","body"]]){
+    const calls=await check(args,String(code));
+    assert.equal(calls.length,[429,503].includes(code)?5:1);
+  }
+}
+finish();

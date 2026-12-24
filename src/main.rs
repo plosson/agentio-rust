@@ -220,6 +220,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
             {
                 github::repository(&a)?;
             }
+            Some("jira") => atlassian::prepare_jira(&mut a)?,
             Some("gchat") => google::chat::prepare(&mut a)?,
             Some("gmail") => google::gmail::prepare(&mut a)?,
             Some("gcal") => google::calendar::validate(&a)?,

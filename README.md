@@ -67,6 +67,8 @@ The public `/install.md` guide and `/mcp` discovery endpoint work while the vaul
 
 Implemented service handlers include ChatGPT, Claude, Confluence, Discourse, Dropbox, Elastic, Falco, GitHub, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Higgsfield, Jev, Jira, Kite, Memory, MeTube, Notes, Pagerio, Picsi, Recommand, Revolut, RSS, Secrets, Slack, Spotify, SQL and WhatsApp. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
 
+Jira search follows continuation tokens up to `--limit` and accepts `--limit all`. Truncated results include a token for `--page-token`. Issue comments and changelogs are read separately in pages of 100. Jira retries HTTP 429 and 503 up to four times, respecting `Retry-After` up to 30 seconds. For writes, a lost connection leaves the outcome uncertain and does not trigger an automatic retry.
+
 GitHub Actions installation and removal operate on `AGENTIO_KEY` and `AGENTIO_CONFIG` in that order. Installation encrypts each value with the repository public key. If the second operation fails, the first change remains in place. Docker tests use disposable keys and verify that the Bun client can read an export produced by Rust. No test writes to a real GitHub repository.
 
 Dropbox setup uses an app key and the code Dropbox displays after browser authorization. Uploads through 150 MiB use one request. Larger uploads use 8 MiB chunks and a separate commit. Folder downloads produce ZIP archives. `dropbox delete` asks for confirmation unless you pass `--force`. Docker comparisons cover all 11 file and account commands, read-only profiles, OAuth exchange and refresh.

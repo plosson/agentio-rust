@@ -12,9 +12,9 @@ fn user(v: &Value) -> Value {
     if text(v, "accountId").is_empty() {
         return Value::Null;
     }
-    let mut u = json!({"accountId":v["accountId"],"displayName":text(v,"displayName"),"active":v["active"]});
-    for k in ["emailAddress", "accountType"] {
-        if !text(v, k).is_empty() {
+    let mut u = json!({"accountId":v["accountId"],"displayName":text(v,"displayName")});
+    for k in ["emailAddress", "active", "accountType"] {
+        if (k == "active" && v[k].is_boolean()) || !text(v, k).is_empty() {
             u[k] = v[k].clone()
         }
     }
@@ -23,15 +23,22 @@ fn user(v: &Value) -> Value {
 fn issue(v: &Value, extras: &[&str]) -> Value {
     let f = &v["fields"];
     let names = |k| items(f, k).iter().map(|x| &x["name"]).collect::<Vec<_>>();
-    let mut out = compact(
-        json!({"id":v["id"],"key":v["key"],"summary":f["summary"],"status":f["status"]["name"],"statusCategoryKey":f["status"]["statusCategory"]["key"],"priority":f["priority"]["name"],"assignee":user(&f["assignee"]),"reporter":user(&f["reporter"]),"created":f["created"],"updated":f["updated"],"resolution":f["resolution"]["name"],"resolutionDate":f["resolutiondate"],"projectKey":f["project"]["key"],"issueType":f["issuetype"]["name"],"labels":items(f,"labels"),"components":names("components"),"fixVersions":names("fixVersions"),"description":adf(&f["description"])}),
-    );
-    let p = &f["parent"];
-    if p.is_object() {
-        out["parent"] = compact(
-            json!({"id":p["id"],"key":p["key"],"summary":p["fields"]["summary"],"issueType":p["fields"]["issuetype"]["name"]}),
-        )
-    }
+    let parent = f.get("parent").filter(|p| p.is_object()).map(|p| {
+        compact(json!({
+            "id":p["id"], "key":p["key"], "summary":p["fields"]["summary"],
+            "issueType":p["fields"]["issuetype"]["name"]
+        }))
+    });
+    let mut out = compact(json!({
+        "id":v["id"], "key":v["key"], "summary":f["summary"],
+        "status":f["status"]["name"], "statusCategoryKey":f["status"]["statusCategory"]["key"],
+        "priority":f["priority"]["name"], "assignee":user(&f["assignee"]), "reporter":user(&f["reporter"]),
+        "created":f["created"], "updated":f["updated"], "resolution":f["resolution"]["name"],
+        "resolutionDate":f["resolutiondate"], "projectKey":f["project"]["key"],
+        "issueType":f["issuetype"]["name"], "parent":parent, "labels":items(f,"labels"),
+        "components":names("components"), "fixVersions":names("fixVersions"),
+        "description":adf(&f["description"])
+    }));
     for &k in extras {
         out["extraFields"][k] = f[k].clone()
     }
@@ -52,19 +59,38 @@ fn history(api: &Client, path: &str, comments: bool) -> Result<Value> {
         let page = items(&v, key);
         for r in page {
             let who = &r["author"];
-            rows.push(if comments{
- compact(json!({"id":r["id"],"author":text(who,"displayName"),"authorAccountId":who["accountId"],"body":adf(&r["body"]),"created":r["created"],"updated":r["updated"]}))
- }else{
- let changes=items(r,"items").iter().map(|x|{
- let mut item=json!({"field":x["field"],"from":x["from"],"fromString":x["fromString"],"to":x["to"],"toString":x["toString"]});
- if x["fieldId"].is_string(){item["fieldId"]=x["fieldId"].clone()}
- item
- }).collect::<Vec<_>>();
- compact(json!({"id":r["id"],"created":r["created"],"author":user(who),"items":changes}))
- })
+            rows.push(if comments {
+                compact(json!({
+                    "id":r["id"],"author":text(who,"displayName"),
+                    "authorAccountId":who["accountId"].as_str().filter(|s| !s.is_empty()),
+                    "body":adf(&r["body"]),"created":r["created"],"updated":r["updated"]
+                }))
+            } else {
+                let changes = items(r, "items")
+                    .iter()
+                    .map(|x| {
+                        let mut item = json!({"field":x["field"]});
+                        if !text(x, "fieldId").is_empty() {
+                            item["fieldId"] = x["fieldId"].clone()
+                        }
+                        for k in ["from", "fromString", "to"] {
+                            item[k] = x[k].clone()
+                        }
+                        // Bun inherits Object.prototype.toString when the field
+                        // is absent. JSON.stringify omits it, but preserves null.
+                        if let Some(value) = x.get("toString") {
+                            item["toString"] = value.clone();
+                        }
+                        item
+                    })
+                    .collect::<Vec<_>>();
+                compact(
+                    json!({"id":r["id"],"created":r["created"],"author":user(who),"items":changes}),
+                )
+            })
         }
         if page.is_empty()
-            || v["isLast"] == true
+            || (!comments && v["isLast"] == true)
             || v["total"]
                 .as_u64()
                 .map_or(comments, |n| rows.len() as u64 >= n)
@@ -101,7 +127,10 @@ fn search(api: &Client, a: &Args, limit: usize, fields: &str, extras: &[&str]) -
         ],
         "ORDER BY created DESC",
     );
-    let mut token = a.get("page-token").map(str::to_owned);
+    let mut token = a
+        .get("page-token")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let mut rows = vec![];
     let mut seen = std::collections::HashSet::new();
     while rows.len() < limit {
@@ -132,24 +161,34 @@ fn search(api: &Client, a: &Args, limit: usize, fields: &str, extras: &[&str]) -
     }
     Ok(json!({"count":rows.len(),"truncated":token.is_some(),"nextPageToken":token,"issues":rows}))
 }
-pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
-    let a = ctx.args;
-    let op = ctx.op();
-    let raw = a.get("limit").unwrap_or("50").trim();
-    let limit = if raw.eq_ignore_ascii_case("all") {
-        usize::MAX
-    } else {
-        raw.parse::<usize>()
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "--limit must be a positive whole number or \"all\", not \"{raw}\""
-                ))
-            })?
-    };
+fn limit(a: &Args) -> Result<usize> {
+    let input = a.get("limit").unwrap_or("50");
+    let raw = input.trim();
+    if raw.eq_ignore_ascii_case("all") {
+        return Ok(usize::MAX);
+    }
+    if raw.bytes().all(|b| b.is_ascii_digit()) && raw.bytes().any(|b| b != b'0') {
+        return Ok(raw.parse().unwrap_or(usize::MAX));
+    }
+    Err(invalid(format!(
+        "--limit must be a positive whole number or \"all\", not \"{input}\""
+    )))
+}
+
+// Projects uses parseInt, unlike the strict issue and user search limits.
+fn project_path(input: &str) -> String {
+    let s = input.trim_start();
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+    let n = digits[..len].trim_start_matches('0');
+    if n.is_empty() {
+        return "/project/search".into();
+    }
+    let sign = if s.starts_with('-') { "-" } else { "" };
+    format!("/project/search?maxResults={sign}{n}")
+}
+fn fields(a: &Args) -> Result<Vec<&str>> {
     let mut all = FIELDS.split(',').collect::<Vec<_>>();
-    let base = all.len();
     if let Some(s) = a.get("fields") {
         let mut ids = s
             .split(|c: char| c == ',' || c.is_whitespace())
@@ -166,13 +205,55 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
             }
         }
     }
+    Ok(all)
+}
+pub fn prepare(a: &mut Args) -> Result<()> {
+    match a.path[1..].join(" ").as_str() {
+        "search" => {
+            limit(a)?;
+            fields(a)?;
+        }
+        "get" => {
+            fields(a)?;
+        }
+        "users search" => {
+            if a.arg(0)?.trim().is_empty() {
+                return Err(invalid("The search query cannot be empty"));
+            }
+            limit(a)?;
+        }
+        "comment" => {
+            if a.pos.get(1).is_none_or(String::is_empty) {
+                let body = if std::io::stdin().is_terminal() {
+                    String::new()
+                } else {
+                    services::input("-")?.trim().to_owned()
+                };
+                if body.is_empty() {
+                    return Err(invalid(
+                        "Comment body is required. Provide as argument or pipe via stdin.",
+                    ));
+                }
+                a.pos.truncate(1);
+                a.pos.push(body);
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
+pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
+    let a = ctx.args;
+    let op = ctx.op();
+    let all = fields(a)?;
+    let base = FIELDS.split(',').count();
     let extras = &all[base..];
     let fields = all.join(",");
     let key = a.pos.first().map_or("", String::as_str);
     let path = format!("/issue/{}", enc(key));
     let result = match op.as_str() {
         "projects" => {
-            let v = api.get(&format!("/project/search?maxResults={limit}"))?;
+            let v = api.get(&project_path(a.get("limit").unwrap_or("50")))?;
             let rows = items(&v, "values");
             if rows.is_empty() {
                 println!("No projects found")
@@ -194,7 +275,7 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
             }
             return Ok(());
         }
-        "search" => search(api, a, limit, &fields, extras)?,
+        "search" => search(api, a, limit(a)?, &fields, extras)?,
         "get" => {
             let mut out = issue(
                 &api.get(&format!("{path}?fields={}", enc(&fields)))?,
@@ -223,7 +304,7 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
             }
             let mut rows = vec![];
             let mut start = 0;
-            let cap = limit.min(1000);
+            let cap = limit(a)?.min(1000);
             while rows.len() < cap && start < 1000 {
                 let want = cap - rows.len();
                 let v = api.get(&format!(
@@ -244,11 +325,11 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
         }
         "comment" => {
             ctx.writable("add comment")?;
-            let body = content(a.pos.get(1).map(String::as_str))?;
+            let body = a.arg(1)?;
             let v = api.call(
                 "POST",
                 &format!("{path}/comment"),
-                json!({"body":comment(&body)}),
+                json!({"body":comment(body)}),
             )?;
             println!(
                 "Comment added\nIssue: {key}\nComment ID: {}",
