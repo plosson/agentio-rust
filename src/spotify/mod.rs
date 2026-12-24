@@ -121,7 +121,7 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     profiles::add(store, a, "spotify", &name, c)?;
     Ok(())
 }
-fn expiry(c: &Value) -> Result<DateTime<Utc>> {
+pub(crate) fn expiry(c: &Value) -> Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(text(c, "authorizedAt"))
         .ok()
         .and_then(|d| d.with_timezone(&Utc).checked_add_days(Days::new(182)))

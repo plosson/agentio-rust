@@ -150,7 +150,16 @@ impl Hub {
                 self.url
             )));
         }
-        let listing = self.request("GET", "/v1/profiles", Value::Null)?;
+        let listing = match self.request("GET", "/v1/profiles", Value::Null) {
+            Err(e) if path == ["doctor"] => {
+                println!(
+                    "✗ Hub                — {}",
+                    e.1.replace("\nSuggestion: ", "\n    fix: ")
+                );
+                std::process::exit(1)
+            }
+            result => result?,
+        };
         let mut data = json!({"config":{"profiles":{}},"credentials":{}});
         for p in listing["profiles"]
             .as_array()
@@ -170,6 +179,16 @@ impl Hub {
         }
         let manage = listing["canManageProfiles"] == true;
         match path.as_slice() {
+            ["doctor"] => {
+                let n = crate::google::items(&listing, "profiles").len();
+                let rights = if manage { ", can manage profiles" } else { "" };
+                println!(
+                    "✓ Hub                — {}, {n} profile(s) allowed for this token{rights}",
+                    self.url
+                );
+                crate::status::cli_checks(&data["config"]["profiles"]);
+                return Ok(());
+            }
             ["status"] => return crate::status::remote(&self, home, &data, manage, a, cat),
             ["profile", "list"] => println!(
                 "{}",

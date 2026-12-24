@@ -35,7 +35,94 @@ pub fn doctor(home: &Path, path: Option<&str>) -> Result<()> {
     } else {
         println!("✓ Profiles           — {n} configured");
     }
+    let profiles = &data["config"]["profiles"];
+    let mut errors = false;
+    let refs = crate::google::items(profiles, "spotify");
+    if !refs.is_empty() {
+        let mut details = vec![];
+        let now = chrono::Utc::now();
+        for entry in refs {
+            let Some(name) = vault::name(entry) else {
+                continue;
+            };
+            let Ok(end) = crate::spotify::expiry(&data["credentials"]["spotify"][name]) else {
+                details.push(format!("{name}: missing authorizedAt"));
+                continue;
+            };
+            let remaining = end - now;
+            if remaining <= chrono::Duration::days(14) {
+                let status = if remaining <= chrono::Duration::zero() {
+                    errors = true;
+                    "expired"
+                } else {
+                    "expires"
+                };
+                details.push(format!(
+                    "{name}: {status} {}",
+                    end.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                ));
+            }
+        }
+        if details.is_empty() {
+            println!(
+                "✓ Spotify auth       — {} profile(s), sign-in fresh",
+                refs.len()
+            );
+        } else {
+            let (symbol, state) = if errors {
+                ("✗", "expired")
+            } else {
+                ("!", "expiring soon")
+            };
+            println!("{symbol} Spotify auth       — sign-in {state}");
+            for detail in details {
+                println!("    {detail}")
+            }
+            println!("    fix: agentio profile reauth spotify");
+        }
+    }
+    cli_checks(profiles);
+    if errors {
+        std::process::exit(1)
+    }
     Ok(())
+}
+
+pub fn cli_checks(profiles: &Value) {
+    for (service, command, install) in [
+        (
+            "claude",
+            "claude",
+            "curl -fsSL https://claude.ai/install.sh | bash",
+        ),
+        ("chatgpt", "codex", "npm i -g @openai/codex"),
+    ] {
+        if crate::google::items(profiles, service).is_empty() {
+            continue;
+        }
+        let title = format!("{command} CLI");
+        let mut process = std::process::Command::new(command);
+        process
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        for key in ["AGENTIO_TOKEN", "AGENTIO_PASSPHRASE", "AGENTIO_VAULT_KEY"] {
+            process.env_remove(key);
+        }
+        match process.output() {
+            Ok(output) => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let version = text
+                    .trim()
+                    .lines()
+                    .next()
+                    .map(|s| format!(", {s}"))
+                    .unwrap_or_default();
+                println!("✓ {title:18} — found{version}")
+            }
+            Err(_) => println!("! {title:18} — not installed\n    fix: {install}"),
+        }
+    }
 }
 
 pub fn run(store: &mut Store, a: &Args, cat: &Value) -> Result<()> {

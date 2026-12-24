@@ -35,6 +35,7 @@ mod spotify;
 mod sql;
 mod status;
 mod store;
+mod update;
 mod usage;
 use cli::*;
 mod catalog;
@@ -165,6 +166,10 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         args
     };
     let a = Args::parse(cat, args)?;
+    if a.path == ["update"] {
+        return update::run(&a);
+    }
+    update::maybe(&home, &a);
     if external {
         if remote {
             return Err(config("External plugins currently require a local vault"));

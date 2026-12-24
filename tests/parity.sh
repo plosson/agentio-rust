@@ -69,12 +69,14 @@ url=$(bun -e 'console.log(JSON.parse(await Bun.stdin.text()).url)' < "$HOME/list
 token=$(r key create reader --profiles secrets/renamed --url "$url" --read-only)
 id=$(r key list | cut -d' ' -f1)
 remote() { AGENTIO_HOME="$HOME/remote" AGENTIO_TOKEN="$token" r "$@"; }
+AGENTIO_HOME="$HOME/remote" AGENTIO_TOKEN="$token" compare doctor
 [ "$(remote secrets get SAMPLE)" = fixture ]
 [ "$(remote profile list)" = "$(printf 'secrets:\n  renamed [read-only]')" ]
 if remote secrets get OTHER --profile hidden; then exit 1; fi
 if remote secrets set SAMPLE forbidden; then exit 1; fi
 r key revoke "$id"
 if remote secrets get SAMPLE; then exit 1; else [ $? = 2 ]; fi
+if remote doctor; then exit 1; else [ $? = 1 ]; fi
 echo 'Hub scope and revocation checks passed'
 bun tests/mock.ts > "$HOME/mock" &
 mock=$!

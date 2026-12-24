@@ -4,6 +4,9 @@ use crate::{config_dir, present};
 use std::{env, fs, io::IsTerminal, os::unix::process::CommandExt, process::Command};
 
 pub fn dispatch(args: &[&str]) {
+    if args.first() == Some(&"update") {
+        return;
+    }
     let dynamic =
         env::var("AGENTIO_SAFE_MODE").as_deref() != Ok("1") && present("AGENTIO_PLUGIN_PATHS");
     let remote = present("AGENTIO_TOKEN") || config_dir().is_some_and(|p| p.join("token").exists());
