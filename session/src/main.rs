@@ -4,6 +4,7 @@ mod archive;
 #[cfg(test)]
 mod history_tests;
 mod identity;
+mod media;
 use archive::{Archive, Failure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use identity::{RecipientError, target};
@@ -26,16 +27,6 @@ fn valid_jid(j: &str) -> bool {
 }
 fn phone(j: &str) -> Option<String> {
     j.strip_suffix("@s.whatsapp.net").map(|s| format!("+{s}"))
-}
-fn media_info(msg: &wa::Message) -> Value {
-    let m = msg.get_base_message();
-    macro_rules! check {($field:ident,$kind:expr)=>{if let Some(x)=m.$field.as_option(){return json!({"type":$kind,"mimetype":x.mimetype,"size":x.file_length,"fileName":m.document_message.as_option().and_then(|d|d.file_name.as_deref())})}}}
-    check!(image_message, "image");
-    check!(video_message, "video");
-    check!(document_message, "document");
-    check!(audio_message, "audio");
-    check!(sticker_message, "sticker");
-    Value::Null
 }
 async fn download(client: &Client, msg: &wa::Message) -> Result<Vec<u8>, Failure> {
     let m = msg.get_base_message();
@@ -233,13 +224,7 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
             )
             .await
         }
-        "media" => {
-            let (msg, info) = db.lock().unwrap().media(&id, s(p, "id"))?;
-            let content = download(client, &msg).await?;
-            Ok(
-                json!({"bytes":STANDARD.encode(content),"media":info["media"],"at":info["at"],"id":info["id"]}),
-            )
-        }
+        "media" => media::fetch(client, db, &jid, &id, raw, s(p, "id")).await,
         _ => Err("Unknown session operation".into()),
     }
 }
@@ -316,7 +301,7 @@ let from=&ctx.info.source;let chat=from.chat.to_non_ad_string();let sender=from.
 if let Some(alt)=&from.sender_alt{let _=db.associate(&sender,&alt.to_non_ad_string());}
 if from.is_from_me && !from.is_group && let Some(alt)=&from.recipient_alt{let _=db.associate(&chat,&alt.to_non_ad_string());}
 if !from.is_from_me{let _=db.name(&sender,&ctx.info.push_name,"self");}
-let _=db.add(&chat,json!({"id":ctx.info.id.to_string(),"at":ctx.info.timestamp.as_secs(),"fromMe":from.is_from_me,"sender":sender,"senderName":ctx.info.push_name.as_str()}),&ctx.message,true);
+let _=db.add(&chat,json!({"id":ctx.info.id.to_string(),"at":ctx.info.timestamp.as_secs(),"fromMe":from.is_from_me,"sender":sender,"senderName":ctx.info.push_name.as_str()}),&ctx.message,ctx.info.unavailable_request_id.is_none());
 }});
     if let Some(phone) = init_frame["phone"].as_str() {
         builder = builder.with_pair_code(PairCodeOptions {

@@ -1,19 +1,29 @@
 use super::*;
 use std::io::Read;
+use unicode_normalization::UnicodeNormalization;
 fn clean(s: &str) -> String {
     let s = s
-        .trim_matches(|c: char| c == '.' || c.is_whitespace())
-        .chars()
-        .take(200)
+        .nfc()
         .map(|c| {
-            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+            if c <= '\u{1f}' || c == '\u{7f}' || "/\\:*?\"<>|".contains(c) {
                 '_'
             } else {
                 c
             }
         })
         .collect::<String>();
-    if s.is_empty() { "file".into() } else { s }
+    let cleaned = s.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if cleaned.is_empty() {
+        return "file".into();
+    }
+    let mut left = 200;
+    cleaned
+        .chars()
+        .take_while(|c| {
+            left -= c.len_utf16() as i32;
+            left >= 0
+        })
+        .collect()
 }
 fn when(t: &Value) -> String {
     t.as_i64()
@@ -28,7 +38,16 @@ pub fn filename(v: &Value) -> String {
         .trim_end_matches('Z')
         .replace('T', "_")
         .replace(':', "-");
-    let ext = match text(m, "mimetype").split(';').next().unwrap_or_default() {
+    let mime = text(m, "mimetype")
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let ext = match mime.as_str() {
+        "video/3gpp" => "3gp",
+        "video/quicktime" => "mov",
+        "text/plain" => "txt",
         "image/jpeg" => "jpg",
         "audio/mpeg" => "mp3",
         "audio/mp4" => "m4a",
@@ -50,7 +69,9 @@ pub fn filename(v: &Value) -> String {
         && let Some(s) = m["fileName"].as_str()
     {
         let name = clean(s);
-        if name.contains('.') {
+        if name.rsplit_once('.').is_some_and(|(_, e)| {
+            !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric())
+        }) {
             return format!("{stamp}_{name}");
         }
         return format!("{stamp}_{name}.{ext}");
@@ -104,7 +125,13 @@ pub(super) fn download(
     let mime = header("content-type").to_owned();
     let mut dest = std::path::absolute(out.unwrap_or("."))?;
     if bulk || dest.is_dir() || out.is_some_and(|s| s.ends_with('/')) {
-        dest.push(clean(&name))
+        let base = name
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
+        dest.push(clean(base))
     }
     if bulk && dest.exists() {
         println!("    Saved: {} (already there)", dest.display());
@@ -119,8 +146,16 @@ pub(super) fn download(
     if bytes > 104857600 {
         return Err(invalid("Media exceeds 100 MiB"));
     }
-    f.persist_noclobber(&dest)
-        .map_err(|_| invalid(format!("Cannot save new file {}", dest.display())))?;
+    f.persist_noclobber(&dest).map_err(|err| {
+        if err.error.kind() == std::io::ErrorKind::AlreadyExists {
+            invalid(format!(
+                "{} already exists\nSuggestion: Choose another path with --out, or remove the file",
+                dest.display()
+            ))
+        } else {
+            Error::from(err.error)
+        }
+    })?;
     if bulk {
         println!("    Saved: {} ({})", dest.display(), size(bytes))
     } else {
@@ -212,6 +247,7 @@ pub(super) fn render(c: &Client, p: &str, op: &str, a: &Args, v: &Value) -> Resu
             }
             println!("Messages ({}), oldest first\n", msgs.len());
             let mut failed = 0;
+            let mut total = 0;
             for x in msgs {
                 let id = text(x, "id");
                 let sender = text(x, "sender");
@@ -240,11 +276,15 @@ pub(super) fn render(c: &Client, p: &str, op: &str, a: &Args, v: &Value) -> Resu
                     }
                     println!("    Media: {}", parts.join(", "));
                     if let Some(dir) = a.get("download-media") {
+                        total += 1;
                         let dest = std::path::absolute(dir)?.join(filename(x));
-                        if dest.exists() {
+                        if !text(m, "mimetype").is_empty() && dest.exists() {
                             println!("    Saved: {} (already there)", dest.display())
                         } else if let Err(e) = download(c, p, chat, id, Some(dir), true) {
-                            println!("    Not saved: {}", e.1);
+                            println!(
+                                "    Not saved: {}",
+                                e.1.split("\nSuggestion: ").next().unwrap_or_default()
+                            );
                             failed += 1
                         }
                     }
@@ -256,11 +296,44 @@ pub(super) fn render(c: &Client, p: &str, op: &str, a: &Args, v: &Value) -> Resu
             if failed != 0 {
                 return Err(Error(
                     "API_ERROR",
-                    format!("{failed} media downloads failed"),
+                    format!(
+                        "{failed} of {total} media file(s) could not be saved\nSuggestion: See \"Not saved\" above for each one"
+                    ),
                 ));
             }
         }
         _ => return Err(invalid("Unknown operation")),
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "uses the pinned Bun source in the Docker development image"]
+fn compare_bun_media_names() {
+    let output=std::process::Command::new("bun").args(["-e",r#"
+        import {mediaFileName} from "../src/plugins/whatsapp/records";
+        const cases=[
+          ["video","VIDEO/QuickTime; codecs=abc"],["video","video/3gpp"],
+          ["image","image/jpeg"],["audio","audio/mp4"],["sticker","image/webp"],
+          ["document","text/plain","..cafe\u0301 note"],["document","application/pdf","invoice.2026-03-01"],
+          ["document","application/pdf","../invoice.pdf"],["document","application/zip","a:b*?"],
+          ["document","application/octet-stream","...."],["audio","audio/ogg; codecs=opus"],
+          ["image",undefined],["document","text/plain","hello.TXT"]
+        ];
+        console.log(JSON.stringify(cases.map(([kind,mimetype,fileName])=>{
+            const media={type:kind,mimetype,fileName};
+            const record={id:"a/b",at:1720000123,media};
+            return [record,mediaFileName(record,{kind,mimetype,fileName})];
+        })));
+    "#]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cases: Vec<(Value, String)> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(cases.len(), 13);
+    for (record, expected) in cases {
+        assert_eq!(filename(&record), expected, "{record}")
+    }
 }

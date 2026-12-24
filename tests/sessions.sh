@@ -33,6 +33,18 @@ for await(const line of createInterface({input:process.stdin})) {
  if(op==="read" && params.chat==="unknown"){
    console.log(JSON.stringify({code:"NOT_FOUND",error:"No known WhatsApp name"}));continue;
  }
+ if(op==="read" && params.chat==="batch"){
+   assert.equal(params.receipts,false);
+   console.log(JSON.stringify({result:{chat:{id:"batch"},messages:["gone","fresh"].map(id=>({
+     id,at:12,sender:"sample",text:"[image]",media:{type:"image"}
+   })),receiptsSent:0}}));continue;
+ }
+ if(op==="media" && params.chat==="batch"){
+   if(params.id==="gone"){
+     console.log(JSON.stringify({code:"NOT_FOUND",error:"File expired\nSuggestion: Save from phone"}));continue;
+   }
+   console.log(JSON.stringify({result:{id:"fresh",at:12,media:{type:"image",mimetype:"image/png"},bytes:"Zml4dHVyZQ=="}}));continue;
+ }
  let result;
  switch(op){
  case 'status':result=phone==='+12345670'?{state:'expired'}:fresh||phone==='+12345671'?{state:'pairing',code:'ABCD1234'}:{state:'connected',account:'+12345678'};fresh=false;break;
@@ -73,6 +85,12 @@ grep -q '2 unread' "$HOME/output"
 r whatsapp read demo --download-media "$HOME/images" > "$HOME/output"
 grep -q hello "$HOME/output"
 test "$(cat "$HOME/images/1970-01-01_00-00-10_one.png")" = fixture
+echo existing > "$HOME/images/1970-01-01_00-00-12_fresh.jpg"
+if r whatsapp read batch --no-read-receipts --download-media "$HOME/images" > "$HOME/batch" 2> "$HOME/batch-error";then exit 1;fi
+grep -q 'Not saved: File expired' "$HOME/batch"
+grep -q '1 of 2 media file(s) could not be saved' "$HOME/batch-error"
+test "$(cat "$HOME/images/1970-01-01_00-00-12_fresh.png")" = fixture
+test "$(cat "$HOME/images/1970-01-01_00-00-12_fresh.jpg")" = existing
 echo original > "$HOME/exists"
 if r whatsapp download demo one --out "$HOME/exists"; then exit 1; fi
 test "$(cat "$HOME/exists")" = original

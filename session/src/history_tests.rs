@@ -76,7 +76,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
                     key["participant"].as_str().unwrap_or(chat)
                 };
                 archive.add(chat,json!({"sender":sender,"fromMe":key["fromMe"],"at":msg["messageTimestamp"],"id":key["id"]}),
-                    &wa::Message::text(s(&msg["message"],"conversation").to_owned()),payload["type"]=="notify")?;
+                    &fixture_message(&msg["message"]),payload["type"]=="notify")?;
             }
             continue;
         }
@@ -115,6 +115,46 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 11);
+    assert_eq!(checks, 12);
     Ok(())
+}
+
+fn fixture_message(value: &Value) -> wa::Message {
+    use whatsapp_rust::protobuf::MessageField;
+    let mut m = wa::Message::default();
+    if let Some(v) = value.get("imageMessage") {
+        let mut x = wa::message::ImageMessage::default();
+        x.caption = Some(s(v, "caption").into());
+        x.direct_path = Some(s(v, "directPath").into());
+        x.media_key = Some(vec![0]);
+        x.mimetype = Some(s(v, "mimetype").into());
+        x.file_length = v["fileLength"].as_u64();
+        m.image_message = MessageField::some(x);
+    } else if let Some(v) = value.get("documentMessage") {
+        let mut x = wa::message::DocumentMessage::default();
+        x.caption = Some(s(v, "caption").into());
+        x.file_name = Some(s(v, "fileName").into());
+        x.direct_path = Some(s(v, "directPath").into());
+        x.media_key = Some(vec![0]);
+        x.file_length = v["fileLength"].as_u64();
+        m.document_message = MessageField::some(x);
+    } else if let Some(v) = value.get("videoMessage") {
+        let mut x = wa::message::VideoMessage::default();
+        x.gif_playback = v["gifPlayback"].as_bool();
+        x.caption = Some(s(v, "caption").into());
+        m.video_message = MessageField::some(x);
+    } else if let Some(v) = value.get("audioMessage") {
+        let mut x = wa::message::AudioMessage::default();
+        x.ptt = v["ptt"].as_bool();
+        m.audio_message = MessageField::some(x);
+    } else if value.get("stickerMessage").is_some() {
+        m.sticker_message = MessageField::some(Default::default());
+    } else if value.get("contactMessage").is_some() {
+        m.contact_message = MessageField::some(Default::default());
+    } else if value.get("locationMessage").is_some() {
+        m.location_message = MessageField::some(Default::default());
+    } else {
+        return wa::Message::text(s(value, "conversation"));
+    }
+    m
 }

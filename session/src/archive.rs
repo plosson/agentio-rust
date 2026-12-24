@@ -18,6 +18,8 @@ struct Cipher {
 }
 #[derive(QueryableByName)]
 struct Blob {
+    #[diesel(sql_type=Text)]
+    data: String,
     #[diesel(sql_type=Binary)]
     raw: Vec<u8>,
 }
@@ -180,23 +182,15 @@ impl Archive {
         if info["fromMe"] == true || s(&info, "senderName").is_empty() {
             info.as_object_mut().unwrap().remove("senderName");
         }
-        let media = media_info(msg);
-        if !media.is_null() {
-            info["media"] = media
-        }
-        let text = msg.text_content().unwrap_or_default();
-        if text.is_empty() && info["media"].is_null() {
+        let Some(text) = media::text(msg) else {
             return Ok(());
-        }
-        info["text"] = json!(if text.is_empty() {
-            format!("[{}]", s(&info["media"], "type"))
+        };
+        info["text"] = json!(text);
+        let raw = if let Some((view, reference)) = media::reference(msg) {
+            info["media"] = view;
+            protobuf_codec::message_to_vec(&reference)
         } else {
-            text.to_string()
-        });
-        let raw = if info["media"].is_null() {
             vec![]
-        } else {
-            protobuf_codec::message_to_vec(msg)
         };
         let at = info["at"]
             .as_i64()
@@ -319,6 +313,11 @@ impl Archive {
             }
             v.as_object_mut().unwrap().remove("participant");
             v["sender"] = json!(self.canonical(s(&v, "sender"))?);
+            if v["media"].is_null()
+                && let Some(kind) = media::placeholder(s(&v, "text"))
+            {
+                v["media"] = json!({"type":kind});
+            }
             msgs.push(v)
         }
         Ok((msgs, pending))
@@ -340,19 +339,38 @@ impl Archive {
             .execute(&mut self.db)?;
         Ok(())
     }
-    pub fn media(&mut self, chat: &str, id: &str) -> Result<(wa::Message, Value), Failure> {
-        let raw = sql_query("SELECT raw FROM messages WHERE chat=? AND id=?")
+    pub fn media(
+        &mut self,
+        chat: &str,
+        id: &str,
+    ) -> Result<Option<(Option<wa::Message>, Value)>, Failure> {
+        let Some(row) = sql_query("SELECT raw,data FROM messages WHERE chat=? AND id=?")
             .bind::<Text, _>(chat)
             .bind::<Text, _>(id)
-            .get_result::<Blob>(&mut self.db)?;
-        let data = sql_query("SELECT data FROM messages WHERE chat=? AND id=?")
-            .bind::<Text, _>(chat)
-            .bind::<Text, _>(id)
-            .get_result::<Row>(&mut self.db)?;
-        Ok((
-            protobuf_codec::message_decode(&raw.raw)?,
-            serde_json::from_str(&data.data)?,
-        ))
+            .get_result::<Blob>(&mut self.db)
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let msg = if row.raw.is_empty() {
+            None
+        } else {
+            let decoded = protobuf_codec::message_decode(&row.raw)?;
+            media::reference(&decoded).map(|(_, m)| m)
+        };
+        Ok(Some((msg, serde_json::from_str(&row.data)?)))
+    }
+    pub fn next_message(&mut self, chat: &str, id: &str) -> Result<Option<Value>, Failure> {
+        let row = sql_query(
+            "SELECT n.data AS data FROM messages m JOIN messages n
+            ON n.chat=m.chat AND (n.at,n.rowid)>(m.at,m.rowid)
+            WHERE m.chat=? AND m.id=? ORDER BY n.at,n.rowid LIMIT 1",
+        )
+        .bind::<Text, _>(chat)
+        .bind::<Text, _>(id)
+        .get_result::<Row>(&mut self.db)
+        .optional()?;
+        Ok(row.map(|r| serde_json::from_str(&r.data)).transpose()?)
     }
 }
 

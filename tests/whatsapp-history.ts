@@ -47,5 +47,17 @@ await emit("chats.update",[{id:group,unreadCount:9,conversationTimestamp:500}]);
 await check("conversations");
 await emit("chats.update",[{id:group,unreadCount:0,conversationTimestamp:100}]);
 await check("conversations",{unreadOnly:true});
+const attachments=[
+  {imageMessage:{caption:"photo",directPath:"/example",mediaKey:"AA==",mimetype:"image/jpeg",fileLength:345}},
+  {videoMessage:{gifPlayback:true,caption:"loop"}},
+  {audioMessage:{ptt:true}},
+  {documentMessage:{fileName:"report.pdf",caption:"Report",directPath:"/file",mediaKey:"AA==",fileLength:44}},
+  {stickerMessage:{}},
+  {locationMessage:{}},
+  {contactMessage:{}},
+  {conversation:"[image] from an earlier sync"}
+];
+await emit("messages.upsert",{type:"append",messages:attachments.map((message,i)=>({...msg(500+i),message}))});
+await check("read",{chat:alice,last:attachments.length,receipts:false});
 await session.stop();
 console.log(JSON.stringify({me,steps}));
