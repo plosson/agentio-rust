@@ -67,6 +67,8 @@ The public `/install.md` guide and `/mcp` discovery endpoint work while the vaul
 
 Implemented service handlers include ChatGPT, Claude, Confluence, Discourse, Dropbox, Elastic, Falco, GitHub, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Higgsfield, Jev, Jira, Kite, Memory, MeTube, Notes, Pagerio, Picsi, Recommand, Revolut, RSS, Secrets, Slack, Spotify, SQL and WhatsApp. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
 
+GitHub Actions installation and removal operate on `AGENTIO_KEY` and `AGENTIO_CONFIG` in that order. Installation encrypts each value with the repository public key. If the second operation fails, the first change remains in place. Docker tests use disposable keys and verify that the Bun client can read an export produced by Rust. No test writes to a real GitHub repository.
+
 Dropbox setup uses an app key and the code Dropbox displays after browser authorization. Uploads through 150 MiB use one request. Larger uploads use 8 MiB chunks and a separate commit. Folder downloads produce ZIP archives. `dropbox delete` asks for confirmation unless you pass `--force`. Docker comparisons cover all 11 file and account commands, read-only profiles, OAuth exchange and refresh.
 
 Google Chat refreshes the workspace directory after 24 hours. An incremental refresh applies additions, changes and deletions. If the sync token is rejected, the client fetches the complete directory. The private cache is scoped to the signed-in email address. Use `gchat directory refresh` to force a full sync.

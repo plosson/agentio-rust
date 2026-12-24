@@ -1,0 +1,57 @@
+use super::*;
+
+fn invoke() -> Result<()> {
+    let base = std::env::var("GH_FIXTURE").unwrap();
+    assert!(base.starts_with("http://127.0.0.1:"));
+    let op = std::env::var("GH_OPERATION").unwrap();
+    if op == "signin" {
+        let c = sign_in(
+            &base,
+            &format!("{base}/login/oauth/access_token"),
+            "demo-id",
+            "demo-secret",
+            "fixture-code",
+            "http://localhost:3000/callback",
+        )?;
+        println!("{c}");
+        return Ok(());
+    }
+    let vault: Value = serde_json::from_str(&std::env::var("GH_DATA").unwrap()).unwrap();
+    let repo = std::env::var("GH_REPO").unwrap();
+    let args = Args::parse(&crate::catalog::load(), &["github", &op, &repo])?;
+    let ctx = Context {
+        remote: std::env::var_os("GH_REMOTE").is_some(),
+        args: &args,
+        service: "github",
+        profile: "demo",
+        credentials: &vault["credentials"]["github"]["demo"],
+        read_only: std::env::var_os("GH_READ_ONLY").is_some(),
+    };
+    repository(&args)?;
+    if op == "install" {
+        ctx.writable("install secrets")?;
+        let (key, config) = crate::vault::github_export(&vault)?;
+        change(&ctx, &base, Some([&key, &config]))
+    } else {
+        change(&ctx, &base, None)
+    }
+}
+#[test]
+#[ignore = "Docker subprocess with loopback GitHub fixture"]
+fn fixture() {
+    println!("BEGIN OUTPUT");
+    if let Err(Error(code, msg)) = invoke() {
+        eprintln!("{code}: {msg}")
+    }
+    println!("END OUTPUT");
+}
+#[test]
+#[ignore = "Docker with pinned Bun reference"]
+fn compare_bun_github() {
+    let status = std::process::Command::new("bun")
+        .arg("tests/github.ts")
+        .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success())
+}

@@ -1,23 +1,27 @@
-use crate::{cli::*, google::text, plugins::Context, profiles, services};
+use crate::{cli::*, google::text, plugins::Context, profiles};
 use aes_gcm::aead::OsRng;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crypto_box::PublicKey;
 use serde_json::{Value, json};
 const API: &str = "https://api.github.com";
-fn user(c: &Value) -> Result<Value> {
-    let u = services::request(
-        "GET",
-        &format!("{API}/user"),
-        c["accessToken"].as_str(),
-        Value::Null,
-    )?;
-    if text(&u, "login").is_empty() {
-        return Err(config("Missing GitHub login"));
-    }
-    Ok(u)
-}
+mod client;
+use client::Client;
+
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    Ok(text(&user(c)?, "login").into())
+    let user = Client::new(text(c, "accessToken"))?.user(API)?;
+    Ok(text(&user, "login").into())
+}
+fn sign_in(
+    api: &str,
+    endpoint: &str,
+    id: &str,
+    secret: &str,
+    code: &str,
+    redirect: &str,
+) -> Result<Value> {
+    let access = client::exchange(endpoint, id, secret, code, redirect)?;
+    let user = Client::new(&access)?.user(api)?;
+    Ok(json!({"accessToken":access,"username":user["login"],"email":user["email"]}))
 }
 pub fn renew(a: &Args, id: &str, _: &Value) -> Result<Value> {
     eprintln!("\nRe-authenticating github / {id}...");
@@ -26,6 +30,11 @@ pub fn renew(a: &Args, id: &str, _: &Value) -> Result<Value> {
     Ok(next)
 }
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+    if !a.has("renewal") {
+        eprintln!("\nGitHub Setup\n");
+        eprintln!("This will open your browser to authorize agentio with GitHub.");
+        eprintln!("You will need to grant access to repositories where you want to set secrets.\n");
+    }
     let setting = |k: &str| {
         std::env::var(k)
             .ok()
@@ -41,30 +50,36 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         "https://github.com/login/oauth/authorize",
         vec![("client_id", id.clone()), ("scope", "repo".into())],
     )?;
-    let token = services::request(
-        "POST",
+    let credentials = sign_in(
+        API,
         "https://github.com/login/oauth/access_token",
-        None,
-        json!({"client_id":id,"client_secret":secret,"code":code,"redirect_uri":redirect}),
+        &id,
+        &secret,
+        &code,
+        &redirect,
     )?;
-    let access = token["access_token"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error("AUTH_FAILED", "GitHub sign-in failed".into()))?;
-    let u = user(&json!({"accessToken":access}))?;
-
+    let login = text(&credentials, "username").to_owned();
+    if !a.has("renewal") {
+        let email = text(&credentials, "email");
+        let extra = if email.is_empty() {
+            String::new()
+        } else {
+            format!(" ({email})")
+        };
+        eprintln!("\nAuthenticated as: {login}{extra}");
+    }
     profiles::add(
         store,
         a,
         "github",
-        text(&u, "login"),
-        json!({"accessToken":access,"username":u["login"],"email":u["email"]}),
+        &login,
+        credentials,
         Some(r#"Install secrets: agentio github install owner/repo"#),
     )?;
     Ok(())
 }
-fn endpoint(ctx: &Context, base: &str) -> Result<String> {
-    let repo = ctx.args.arg(0)?;
+pub fn repository(a: &Args) -> Result<&str> {
+    let repo = a.arg(0)?;
     let parts = repo.split('/').collect::<Vec<_>>();
     if parts.len() != 2
         || parts.iter().any(|s| {
@@ -74,9 +89,11 @@ fn endpoint(ctx: &Context, base: &str) -> Result<String> {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
     {
-        return Err(invalid(format!("Invalid repository format: \"{repo}\"")));
+        return Err(invalid(format!(
+            "Invalid repository format: \"{repo}\"\nSuggestion: Use the format: owner/repo (e.g., octocat/hello-world)"
+        )));
     }
-    Ok(format!("{base}/repos/{repo}/actions/secrets"))
+    Ok(repo)
 }
 fn sealed(key: &Value, secret: &str) -> Result<Value> {
     let bad = || config("Invalid GitHub Actions public key");
@@ -90,18 +107,15 @@ fn sealed(key: &Value, secret: &str) -> Result<Value> {
     )
 }
 fn change(ctx: &Context, base: &str, values: Option<[&str; 2]>) -> Result<()> {
-    let url = endpoint(ctx, base)?;
-    let repo = ctx.args.arg(0)?;
+    let repo = repository(ctx.args)?;
+    let url = format!("{base}/repos/{repo}/actions/secrets");
     let install = values.is_some();
     ctx.writable(if install {
         "install secrets"
     } else {
         "uninstall secrets"
     })?;
-    let token = ctx.credentials["accessToken"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| config("Missing GitHub token"))?;
+    let client = Client::new(text(ctx.credentials, "accessToken"))?;
     eprintln!("Using GitHub profile: {}", ctx.profile);
     eprintln!(
         "{}: {repo}\n",
@@ -115,16 +129,11 @@ fn change(ctx: &Context, base: &str, values: Option<[&str; 2]>) -> Result<()> {
         let path = format!("{url}/{name}");
         if let Some(values) = values {
             eprintln!("Setting {name}...");
-            let public = services::request(
-                "GET",
-                &format!("{url}/public-key"),
-                Some(token),
-                Value::Null,
-            )?;
-            services::request("PUT", &path, Some(token), sealed(&public, values[i])?)?;
+            let public = client.request("GET", &format!("{url}/public-key"), Value::Null)?;
+            client.request("PUT", &path, sealed(&public, values[i])?)?;
         } else {
             eprintln!("Deleting {name}...");
-            services::request("DELETE", &path, Some(token), Value::Null)?;
+            client.request("DELETE", &path, Value::Null)?;
         }
     }
     if install {
@@ -213,3 +222,6 @@ fn actions_secret_lifecycle() {
     change(&ctx, &base, None).unwrap();
     worker.join().unwrap()
 }
+
+#[cfg(test)]
+mod comparison;

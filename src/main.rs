@@ -212,6 +212,14 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
             Some("gdrive" | "gdocs" | "gsheets" | "gslides" | "gscript") => {
                 google::files::prepare(&mut a)?
             }
+            Some("github")
+                if matches!(
+                    a.path.get(1).map(String::as_str),
+                    Some("install" | "uninstall")
+                ) =>
+            {
+                github::repository(&a)?;
+            }
             Some("gchat") => google::chat::prepare(&mut a)?,
             Some("gmail") => google::gmail::prepare(&mut a)?,
             Some("gcal") => google::calendar::validate(&a)?,

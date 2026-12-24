@@ -18,6 +18,7 @@ function compare(command:string){
 }
 assert.equal(run(['vault','init','--no-migrate']).status,0);
 for(const cmd of [
+ 'github install invalid','github uninstall /repo','github install owner/','github uninstall a/b/c',
  'whatsapp profile add --json --phone foo','whatsapp profile add --phone ++123456789','whatsapp profile add --json --phone 000',
  'whatsapp profile add --profile demo --json','whatsapp status','whatsapp contacts --profile unknown',
  'whatsapp send demo','chatgpt profile add --method invalid','chatgpt profile add --method chatgpt --api-key fixture',
