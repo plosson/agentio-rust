@@ -733,11 +733,18 @@ mod comparison {
             return;
         };
         let args: Vec<String> = serde_json::from_str(&input).unwrap();
-        let args = Args::parse(
+        let mut args = Args::parse(
             &crate::catalog::load(),
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
         )
         .unwrap();
+        println!("BEGIN OUTPUT");
+        if args.path[0] == "gdocs"
+            && let Err(Error(code, msg)) = files::prepare_docs(&mut args)
+        {
+            println!("{code}: {msg}\nEND OUTPUT");
+            return;
+        }
         let ctx = Context {
             remote: false,
             args: &args,
@@ -749,8 +756,11 @@ mod comparison {
         let base = std::env::var("GOOGLE_FIXTURE").unwrap();
         assert!(base.starts_with("http://127.0.0.1:"));
         let client = Client::new(&ctx, &base).unwrap();
-        println!("BEGIN OUTPUT");
         let result = match ctx.service {
+            "gdocs" => {
+                let drive = base.replace("/v1/documents", "/drive/v3");
+                files::execute(&ctx, &client, &Client::new(&ctx, &drive).unwrap())
+            }
             "gcal" => calendar::validate(&args).and_then(|_| calendar::execute(&ctx, &client)),
             "gtasks" => tasks::validate(&args).and_then(|_| tasks::execute(&ctx, &client)),
             _ => panic!("unsupported Google fixture"),
@@ -773,6 +783,11 @@ mod comparison {
     #[ignore = "Docker with the Bun reference"]
     fn compare_bun_calendar() {
         compare("tests/calendar.ts")
+    }
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_docs() {
+        compare("tests/docs.ts")
     }
     #[test]
     #[ignore = "Docker with the Bun reference"]

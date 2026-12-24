@@ -37,6 +37,9 @@ for(const cmd of [
  'gcal create --summary Demo --from start --to end --timezone UTC',
  'gtasks move demo task','gtasks update demo task --status invalid','gtasks lists','gtasks lists --limit 4',
  'gtasks add demo','gtasks lists create','gtasks move demo task --parent parent',
+ 'gdocs update work --force','gdocs update work --content X --file not-read','gdocs create --title Demo',
+ 'gdocs batch work','gdocs batch work --requests-json {}','gdocs batch work --requests-json []',
+ 'gdocs structure work --tab child --all-tabs','gdocs batch work --requests-json [] --file not-read',
  'gsheets list','gslides list','gscript list','gtasks lists list','jira projects','confluence spaces','discourse list',
  'dropbox list','revolut accounts','falco peppol list','spotify account --json','kite views --json','memory episodes --json',
  'picsi account --json','metube list --json','higgsfield list --json','elastic info --json','recommand whoami --json'

@@ -1,0 +1,95 @@
+import {mock} from "bun:test";
+import {mkdtempSync} from "node:fs";
+import {drive} from "@googleapis/drive";
+import {docs} from "@googleapis/docs";
+import {redirect,compareGoogle} from "./google";
+
+const driveApi=drive({version:"v3"}),docsApi=docs({version:"v1"});
+const calls:unknown[]=[];
+const sample="# Café — 日本語 🚀\n\n> « citation »\n";
+const tab={tabProperties:{tabId:"main",title:"Work"},documentTab:{body:{content:[]}}};
+const complex={tabs:[{...tab,childTabs:[{
+  tabProperties:{tabId:"child",title:"More"},
+  documentTab:{body:{content:[{suggestedInsertionIds:["x"]},{suggestedDeletionIds:["x"]},{suggestedTextStyleChanges:{y:{}}}]}}
+}]}]};
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const u=new URL(req.url);
+  const path=u.pathname;
+  const text=await req.text();
+  const type=req.headers.get("content-type")||"";
+  let body:unknown;
+  if(type.startsWith("multipart/related")){
+    const boundary=type.split("boundary=")[1];
+    const parts=text.split("--"+boundary).slice(1,3).map(p=>p.slice(p.indexOf("\r\n\r\n")+4,-2));
+    body={meta:JSON.parse(parts[0]),markdown:parts[1]};
+  }else if(type.startsWith("text/markdown")) body={markdown:text};
+  else body=text?JSON.parse(text):null;
+  calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  if(path.endsWith("/missing"))return Response.json({error:{message:"not found"}},{status:404});
+  if(path.endsWith("/old")||path.endsWith("/viewer")){
+    const reason=path.endsWith("/old")?"appNotAuthorizedToFile":"insufficientFilePermissions";
+    return Response.json({error:{message:"denied",errors:[{reason}]}},{status:403});
+  }
+  if(path.startsWith("/upload/")){
+    if(path.endsWith("/limited"))return Response.json({error:{message:"rate"}},{status:429});
+    return Response.json({id:"work"});
+  }
+  if(path.endsWith("/export") && u.searchParams.get("mimeType")?.includes("wordprocessingml"))return new Response(Uint8Array.from([80,75,3,4,0,255,1,13]));
+  if(path.endsWith("/export"))return new Response(sample, {headers:{"content-type":"text/markdown"}});
+  if(path.endsWith("/files"))return Response.json({files:[{id:"work",owners:[{emailAddress:"a@example.org"}]},{id:"two",name:"Sample",webViewLink:"https://fixture.invalid/docs",modifiedTime:"2026-03-26"}]});
+  if(path.endsWith("/comments")){
+    if(path.includes("/complex/"))return Response.json(u.searchParams.has("pageToken")?{comments:[{}]}:{comments:[{resolved:true},{resolved:false}],nextPageToken:"more"});
+    return Response.json({comments:[{resolved:true}]});
+  }
+  if(path.endsWith(":batchUpdate"))return Response.json({replies:[{}, {insertText:{}}]});
+  if(path.endsWith("/complex"))return Response.json(complex);
+  if(path.endsWith("/empty"))return Response.json({});
+  return Response.json({tabs:[tab],suggestionsViewMode:"SUGGESTIONS_INLINE",suggestedDeletionIds:[]});
+}});
+const url=server.url.origin;
+redirect(url,[driveApi.files,driveApi.comments,docsApi.documents]);
+mock.module("@googleapis/drive",()=>({drive:()=>driveApi}));
+mock.module("@googleapis/docs",()=>({docs:()=>docsApi}));
+const {registerGDocsCommands}=await import("../../src/plugins/google/gdocs/commands");
+let count=0;
+async function check(args:string[],options={}){
+  await compareGoogle(registerGDocsCommands,["gdocs",...args],url+"/v1/documents",calls,options);
+  count++;
+}
+try{
+  const dir=mkdtempSync("/tmp/google-docs-");
+  await Bun.write(dir+"/body.md",sample);
+  await Bun.write(dir+"/requests.json","[{}]");
+  await Bun.write(dir+"/empty.md","");
+  for(const args of [
+    ["get","work","--format","DOCX","--output",dir+"/document.docx"],
+    ["get","work","--output",dir+"/document.md"],
+    ["update","work","--file",dir+"/body.md"],
+    ["update","work","--file",dir+"/empty.md","--force"],
+    ["batch","work","--file",dir+"/requests.json"],
+    ["list","--query","name contains 'office'","--limit","101"],
+    ["tabs","complex"],["tabs","empty"],["get","work"],
+    ["structure","work"],["structure","complex","--all-tabs"],
+    ["structure","complex","--tab","child"],["structure","complex","--tab","missing"],["structure","empty","--tab","missing"],
+    ["batch","work","--requests-json",'[{"insertText":{"text":"Hello"}}]'],
+    ["create","--title","New","--content",sample,"--folder","parent"],
+    ["update","complex","--content","New"],
+    ["update","complex","--content","New","--force"],
+    ["update","work","--content",sample,"--title","Renamed"],
+    ["update","https://docs.google.com/document/d/work/edit?tab=t.0","--content",sample],
+    ["update","work","--content","","--force"],
+    ["update","work","--content","☕","--title",""],
+    ...["viewer","old","missing","limited"].map(id=>["update",id,"--content","New","--force"]),
+  ])await check(args);
+  for(const args of [
+    ["create","--title","Empty"],["update","work","--force"],["update","work","--content","   "],
+    ["update","work","--content","new","--file","not-read"],["get","work","--format","docx"],
+    ["get","work","--format","pdf"],["structure","work","--tab","main","--all-tabs"],
+    ["batch","work"],["batch","work","--requests-json","[]"],["batch","work","--requests-json","{}"]
+  ])await check(args,{invalid:true});
+  await check(["update","work"],{stdin:sample});
+  await check(["update","work","--content","New","--force"],{readOnly:true});
+  await check(["create","--title","Test","--content","Test"],{readOnly:true});
+  await check(["batch","work","--requests-json","[{}]"],{readOnly:true});
+  console.log("Matched "+count+" Google Docs cases against Bun");
+} finally {server.stop(true);}

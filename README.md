@@ -66,6 +66,8 @@ The public `/install.md` guide and `/mcp` discovery endpoint work while the vaul
 
 Implemented service handlers include ChatGPT, Claude, Confluence, Discourse, Dropbox, Elastic, Falco, GitHub, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Higgsfield, Jev, Jira, Kite, Memory, MeTube, Notes, Pagerio, Picsi, Recommand, Revolut, RSS, Secrets, Slack, Spotify, SQL and WhatsApp. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
 
+Google Docs checks write access before uploading a Markdown replacement, including when `--force` is set. Without that flag, the CLI reports the number of tabs, distinct pending suggestions and open comments affected by replacement and refuses to overwrite the document. Use `gdocs batch` for targeted edits. An empty pipe with no other input is rejected even with `--force`. An explicit empty string or empty file with `--force` clears the document.
+
 Google Tasks supports list management, completion, reopening, clearing completed tasks, moving subtasks and setting their sibling order. The Docker suite compares Google SDK requests and output with Bun, including missing resources, read-only profiles, piped notes and clearing existing fields.
 
 Google Calendar validates named time zones using an embedded IANA database. Recurring timed events inherit the event or calendar time zone and use the account setting as a fallback. The Docker suite compares requests and output for all nine Calendar operations with the Bun client and Google SDK on a loopback server. It uses synthetic credentials and does not exercise live OAuth or event delivery.

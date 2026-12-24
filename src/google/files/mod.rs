@@ -5,6 +5,7 @@ use std::{
     io::{self, IsTerminal, Read},
 };
 mod docs;
+pub use docs::prepare as prepare_docs;
 mod script;
 mod sheets;
 mod slides;
@@ -45,7 +46,6 @@ fn list(ctx: &Context, drive: &Client) -> Result<()> {
     let a = ctx.args;
     let (kind, label) = match ctx.service {
         "gsheets" => ("spreadsheet", "Spreadsheets"),
-        "gdocs" => ("document", "Documents"),
         "gslides" => ("presentation", "Presentations"),
         _ => ("script", "Script projects"),
     };
@@ -148,9 +148,7 @@ fn export(ctx: &Context, drive: &Client, file: &str) -> Result<()> {
     let size = download(drive, &path, output)?;
     if let Some(path) = output {
         println!("Exported to {path}");
-        if ctx.service != "gdocs" {
-            println!("  Format: {fmt}\n  Size: {size} bytes")
-        }
+        println!("  Format: {fmt}\n  Size: {size} bytes")
     }
     Ok(())
 }
@@ -162,18 +160,21 @@ pub(super) fn download(drive: &Client, path: &str, output: Option<&str>) -> Resu
         .map_err(|_| Error("API_ERROR", "Export failed".into()))?;
     let mut reader = res.body_mut().as_reader();
     if let Some(path) = output {
-        let mut tmp = tempfile::NamedTempFile::new_in(
-            std::path::Path::new(path)
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(".".as_ref()),
-        )?;
-        let size = io::copy(&mut reader, &mut tmp)?;
-        tmp.persist(path).map_err(|e| config(e.to_string()))?;
-        Ok(size)
+        save_download(&mut reader, path)
     } else {
         Ok(io::copy(&mut reader, &mut io::stdout())?)
     }
+}
+fn save_download(reader: &mut impl Read, path: &str) -> Result<u64> {
+    let mut tmp = tempfile::NamedTempFile::new_in(
+        std::path::Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(".".as_ref()),
+    )?;
+    let size = io::copy(reader, &mut tmp)?;
+    tmp.persist(path).map_err(|e| config(e.to_string()))?;
+    Ok(size)
 }
 pub fn run(ctx: &Context) -> Result<()> {
     let base = match ctx.service {
@@ -193,6 +194,9 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
     let op = ctx.op();
     if ctx.service == "gdrive" {
         return drive::execute(ctx, drive);
+    }
+    if ctx.service == "gdocs" {
+        return docs::execute(ctx, api, drive);
     }
     if !matches!(
         op.as_str(),
@@ -220,15 +224,10 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                 json!({"requests":requests}),
             )?;
             let replies = items(&v, "replies");
-            if ctx.service == "gdocs" {
-                eprintln!("Batch update applied to {file} ({} replies)", replies.len());
-                println!("{:#}", json!({"documentId":file,"replies":replies}));
-            } else {
-                println!(
-                    "Batch update applied to {file}\n  Replies: {}",
-                    replies.len()
-                )
-            }
+            println!(
+                "Batch update applied to {file}\n  Replies: {}",
+                replies.len()
+            );
         }
         "copy" => {
             let mut fields = json!({"name":a.arg(1)?});
@@ -243,7 +242,6 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
             created(ctx.service, text(&res, "id"), text(&res, "name"));
         }
         "export" => return export(ctx, drive, file),
-        _ if ctx.service == "gdocs" => return docs::execute(ctx, api, drive, file),
         _ if ctx.service == "gsheets" => return sheets::execute(ctx, api, &path),
         _ => return slides::execute(ctx, api, &path),
     }
@@ -277,6 +275,22 @@ pub(super) fn multipart(
     kind: &str,
     data: &[u8],
 ) -> Result<Value> {
+    let (content_type, body) = multipart_body(&metadata, kind, data)?;
+    let agent = transfer();
+    let req = if create {
+        agent.post(url)
+    } else {
+        agent.patch(url)
+    };
+    req.header("Authorization", format!("Bearer {}", drive.token))
+        .header("Content-Type", content_type)
+        .send(body.as_slice())
+        .map_err(|_| Error("API_ERROR", "Google upload failed".into()))?
+        .body_mut()
+        .read_json()
+        .map_err(|_| config("Invalid Google response"))
+}
+fn multipart_body(metadata: &Value, kind: &str, data: &[u8]) -> Result<(String, Vec<u8>)> {
     use io::Write;
     let boundary = format!("agentio-{}", crate::crypto::random_key());
     let mut body = Vec::new();
@@ -286,20 +300,5 @@ pub(super) fn multipart(
     )?;
     body.extend_from_slice(data);
     write!(body, "\r\n--{boundary}--\r\n")?;
-    let agent = transfer();
-    let req = if create {
-        agent.post(url)
-    } else {
-        agent.patch(url)
-    };
-    req.header("Authorization", format!("Bearer {}", drive.token))
-        .header(
-            "Content-Type",
-            format!("multipart/related; boundary={boundary}"),
-        )
-        .send(body.as_slice())
-        .map_err(|_| Error("API_ERROR", "Google upload failed".into()))?
-        .body_mut()
-        .read_json()
-        .map_err(|_| config("Invalid Google response"))
+    Ok((format!("multipart/related; boundary={boundary}"), body))
 }
