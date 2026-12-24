@@ -309,3 +309,36 @@ mod tests {
         );
     }
 }
+
+pub fn validate(id: &str, c: &Value) -> Result<String> {
+    let root = format!(
+        "https://api.atlassian.com/ex/{id}/{}",
+        enc(text(c, "cloudId"))
+    );
+    let get = |path: &str| {
+        services::request(
+            "GET",
+            &format!("{root}{path}"),
+            c["accessToken"].as_str(),
+            Value::Null,
+        )
+    };
+    if id == "jira" {
+        match get("/rest/api/3/myself") {
+            Ok(v) => {
+                if let Some(s) = ["displayName", "emailAddress"]
+                    .iter()
+                    .find_map(|k| v[*k].as_str().filter(|s| !s.is_empty()))
+                {
+                    return Ok(s.into());
+                }
+            }
+            Err(_) => {
+                get("/rest/api/3/project/search?maxResults=1")?;
+            }
+        }
+    } else {
+        get("/wiki/api/v2/spaces?limit=1")?;
+    }
+    Ok(text(c, "siteUrl").into())
+}

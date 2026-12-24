@@ -498,3 +498,12 @@ mod tests {
         assert_eq!(serde_json::from_str::<serde_json::Value>(&wire).unwrap(), v)
     }
 }
+
+pub fn validate(_: &str, c: &Value) -> Result<String> {
+    let v = Api::new(c)?.rpc("users/get_current_account", Value::Null)?;
+    Ok(format!(
+        "{} ({})",
+        text(&v, "email"),
+        text(&v["account_type"], ".tag")
+    ))
+}

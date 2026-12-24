@@ -114,3 +114,10 @@ pub fn run(ctx: &Context) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn validate(_: &str, c: &Value) -> Result<String> {
+    let raw = crate::google::text(c, "url");
+    post(raw, None, None)?;
+    let url = url::Url::parse(raw).map_err(|_| invalid("Invalid pager URL"))?;
+    Ok(url[url::Position::BeforeHost..url::Position::AfterPort].into())
+}

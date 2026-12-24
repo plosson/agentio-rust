@@ -43,6 +43,7 @@ bun -e 'const r=await Bun.stdin.json(); if(r.answer!=="Fixture answer"||r.usage.
 echo 'Isolated Codex adapter checks passed'
 r metube profile add --url "$base/media/" --username user --password test
 compare metube list
+compare status --json
 compare metube list --json
 compare metube status new
 compare metube status sample --json

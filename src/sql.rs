@@ -322,3 +322,8 @@ pub fn run(ctx: &Context) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn validate(_: &str, c: &Value) -> Result<String> {
+    block(execute(crate::google::text(c, "url"), "SELECT 1", true, 1))?;
+    Ok(crate::google::text(c, "displayName").into())
+}

@@ -49,11 +49,13 @@ impl Context<'_> {
 }
 
 type Setup = fn(&mut dyn profiles::Target, &Args) -> Result<()>;
+type Validate = fn(&str, &Value) -> Result<String>;
 type Handler = fn(&Context<'_>) -> Result<()>;
 pub struct Plugin {
     pub id: &'static str,
     setup: Option<Setup>,
     handler: Handler,
+    pub validate: Validate,
     pub refresh: Option<fn(&Value, i64) -> Result<Option<Value>>>,
     /// Credentials returned to a scoped agent must omit refresh material.
     pub private_fields: &'static [&'static str],
@@ -63,16 +65,23 @@ impl Plugin {
         Self {
             id,
             setup: Some(crate::atlassian::setup),
+            validate: crate::atlassian::validate,
             handler: crate::atlassian::run,
             refresh: Some(crate::atlassian::refresh),
             private_fields: &["refreshToken"],
         }
     }
 
-    const fn new(id: &'static str, setup: Option<Setup>, handler: Handler) -> Self {
+    const fn new(
+        id: &'static str,
+        setup: Option<Setup>,
+        handler: Handler,
+        validate: Validate,
+    ) -> Self {
         Self {
             id,
             setup,
+            validate,
             handler,
             refresh: None,
             private_fields: &[],
@@ -83,6 +92,7 @@ impl Plugin {
             id,
             handler,
             setup: Some(crate::google::setup),
+            validate: crate::google::validate,
             private_fields: &["refreshToken", "refresh_token"],
             refresh: Some(crate::google::refresh),
         }
@@ -103,6 +113,7 @@ pub static REGISTRY: &[Plugin] = &[
     Plugin {
         id: "dropbox",
         setup: Some(crate::dropbox::setup),
+        validate: crate::dropbox::validate,
         handler: crate::dropbox::run,
         refresh: Some(crate::dropbox::refresh),
         private_fields: &["refreshToken"],
@@ -110,18 +121,35 @@ pub static REGISTRY: &[Plugin] = &[
     Plugin {
         id: "chatgpt",
         setup: Some(crate::ask::setup),
+        validate: crate::ask::validate,
         handler: crate::ask::chatgpt,
         refresh: None,
         private_fields: &["refreshToken"],
     },
-    Plugin::new("jev", Some(crate::ask::setup), crate::ask::evaluate),
+    Plugin::new(
+        "jev",
+        Some(crate::ask::setup),
+        crate::ask::evaluate,
+        crate::ask::validate,
+    ),
     Plugin::new(
         "discourse",
         Some(crate::discourse::setup),
         crate::discourse::run,
+        crate::discourse::validate,
     ),
-    Plugin::new("pagerio", Some(crate::pagerio::setup), crate::pagerio::run),
-    Plugin::new("elastic", Some(elastic::setup), elastic::run),
+    Plugin::new(
+        "pagerio",
+        Some(crate::pagerio::setup),
+        crate::pagerio::run,
+        crate::pagerio::validate,
+    ),
+    Plugin::new(
+        "elastic",
+        Some(elastic::setup),
+        elastic::run,
+        crate::elastic::validate,
+    ),
     Plugin::google("gcal", crate::google::calendar::run),
     Plugin::google("gchat", crate::google::chat::run),
     Plugin::google("gdrive", crate::google::files::run),
@@ -131,11 +159,36 @@ pub static REGISTRY: &[Plugin] = &[
     Plugin::google("gscript", crate::google::files::run),
     Plugin::google("gmail", crate::google::gmail::run),
     Plugin::google("gtasks", crate::google::tasks::run),
-    Plugin::new("memory", Some(memory::setup), memory::run),
-    Plugin::new("metube", Some(crate::metube::setup), crate::metube::run),
-    Plugin::new("notes", Some(services::setup_notes), services::run),
-    Plugin::new("sql", Some(crate::sql::setup), crate::sql::run),
-    Plugin::new("slack", Some(crate::slack::setup), crate::slack::run),
+    Plugin::new(
+        "memory",
+        Some(memory::setup),
+        memory::run,
+        crate::services::validate,
+    ),
+    Plugin::new(
+        "metube",
+        Some(crate::metube::setup),
+        crate::metube::run,
+        crate::metube::validate,
+    ),
+    Plugin::new(
+        "notes",
+        Some(services::setup_notes),
+        services::run,
+        crate::services::validate,
+    ),
+    Plugin::new(
+        "sql",
+        Some(crate::sql::setup),
+        crate::sql::run,
+        crate::sql::validate,
+    ),
+    Plugin::new(
+        "slack",
+        Some(crate::slack::setup),
+        crate::slack::run,
+        crate::slack::validate,
+    ),
 ];
 pub fn lookup(id: &str) -> Option<&'static Plugin> {
     REGISTRY.iter().find(|p| p.id == id)

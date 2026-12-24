@@ -329,3 +329,22 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
         _ => Err(invalid("Unknown service operation")),
     }
 }
+
+pub fn validate(id: &str, c: &Value) -> Result<String> {
+    let base = crate::google::text(c, "baseUrl").trim_end_matches('/');
+    let (path, key) = if id == "memory" {
+        ("healthcheck", "token")
+    } else {
+        ("v1/folders", "apiKey")
+    };
+    let v = request(
+        "GET",
+        &format!("{base}/{path}"),
+        c[key].as_str(),
+        Value::Null,
+    )?;
+    if id == "memory" && v["status"] != "healthy" {
+        return Err(config("Invalid Graphiti health response"));
+    }
+    Ok(base.into())
+}

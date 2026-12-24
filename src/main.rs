@@ -199,7 +199,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
     match path.as_slice() {
         ["mcp", _] => mcp::manage(&mut store, &a, cat),
         ["usage"] => usage::report(&store.path, &a),
-        ["status"] => status::run(&store, &a, cat),
+        ["status"] => status::run(&mut store, &a, cat),
         ["vault", "init" | "set" | "passphrase" | "import"] => Ok(()),
         ["vault", "clear"] => {
             if !a.has("force") {

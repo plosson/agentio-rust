@@ -38,10 +38,11 @@ pub fn doctor(home: &Path, path: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-pub fn run(store: &Store, a: &Args, cat: &Value) -> Result<()> {
+pub fn run(store: &mut Store, a: &Args, cat: &Value) -> Result<()> {
     let mut report =
         json!({"version":env!("CARGO_PKG_VERSION"),"configDir":store.home,"services":{}});
-    let profiles = store.data["config"]["profiles"]
+    let data = store.data["config"]["profiles"].clone();
+    let profiles = data
         .as_object()
         .ok_or_else(|| config("Malformed profiles"))?;
     let order = cat["services"].as_array().unwrap();
@@ -76,17 +77,23 @@ pub fn run(store: &Store, a: &Args, cat: &Value) -> Result<()> {
                     .map_or(0, |m| m.values().filter(|v| v.is_string()).count());
                 row["status"] = "ok".into();
                 row["info"] = format!("{n} secret{}", if n == 1 { "" } else { "s" }).into();
-            } else if id == "notes" {
-                let base = c["baseUrl"].as_str().unwrap_or("").trim_end_matches('/');
-                match crate::services::request(
-                    "GET",
-                    &format!("{base}/v1/folders"),
-                    c["apiKey"].as_str(),
-                    Value::Null,
-                ) {
-                    Ok(_) => {
+            } else if let Some(plugin) = crate::plugins::lookup(id) {
+                let mut check = || -> Result<String> {
+                    if let Some(refresh) = plugin.refresh
+                        && let Some(updated) =
+                            refresh(&store.data["credentials"][id][name], 300_000)?
+                    {
+                        store.data["credentials"][id][name] = updated;
+                        store.save()?;
+                    }
+                    (plugin.validate)(id, &store.data["credentials"][id][name])
+                };
+                match check() {
+                    Ok(info) => {
                         row["status"] = "ok".into();
-                        row["info"] = base.into();
+                        if !info.is_empty() {
+                            row["info"] = info.into()
+                        }
                     }
                     Err(e) => {
                         row["status"] = "invalid".into();

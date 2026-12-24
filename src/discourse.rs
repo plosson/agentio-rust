@@ -215,3 +215,8 @@ pub fn run(ctx: &Context) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn validate(_: &str, c: &Value) -> Result<String> {
+    get(c, "/categories.json")?;
+    Ok(text(c, "baseUrl").into())
+}

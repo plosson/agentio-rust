@@ -405,3 +405,15 @@ mod tests {
         );
     }
 }
+
+pub fn validate(_: &str, c: &Value) -> Result<String> {
+    if c["type"] == "webhook" {
+        return Ok(c["channelName"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("#{s}"))
+            .unwrap_or_else(|| "webhook".into()));
+    }
+    let v = Api::new(BASE, text(c, "token")).call("auth.test", json!({}))?;
+    Ok(format!("{} @ {}", text(&v, "user"), text(&v, "team")))
+}

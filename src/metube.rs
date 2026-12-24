@@ -509,3 +509,14 @@ pub fn run(ctx: &Context) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn validate(_: &str, c: &Value) -> Result<String> {
+    let url = url::Url::parse(text(c, "url")).map_err(|_| invalid("Invalid MeTube URL"))?;
+    let v = Api(c).json("version", Value::Null)?;
+    Ok(format!(
+        "{} (MeTube {}, yt-dlp {})",
+        &url[url::Position::BeforeHost..url::Position::AfterPort],
+        text(&v, "version"),
+        text(&v, "yt-dlp")
+    ))
+}

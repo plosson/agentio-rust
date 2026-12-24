@@ -632,3 +632,45 @@ mod wire_tests {
         }
     }
 }
+
+pub fn validate(id: &str, c: &Value) -> Result<String> {
+    if id == "gchat" && c["type"] == "webhook" {
+        return Ok("webhook".into());
+    }
+    let token = c["access_token"]
+        .as_str()
+        .or(c["accessToken"].as_str())
+        .ok_or_else(|| config("Missing Google access token"))?;
+    let url = match id {
+        "gmail" => "https://gmail.googleapis.com/gmail/v1/users/me/profile".into(),
+        "gtasks" => "https://tasks.googleapis.com/tasks/v1/users/@me/lists?maxResults=1".into(),
+        "gcal" => "https://www.googleapis.com/calendar/v3/users/me/calendarList/primary".into(),
+        "gchat" => "https://chat.googleapis.com/v1/spaces?pageSize=1".into(),
+        _ => {
+            let mime = match id {
+                "gdocs" => "document",
+                "gsheets" => "spreadsheet",
+                "gslides" => "presentation",
+                "gscript" => "script",
+                _ => "",
+            };
+            let mut params = vec![("pageSize", "1".into())];
+            if !mime.is_empty() {
+                params.push((
+                    "q",
+                    format!("mimeType='application/vnd.google-apps.{mime}'"),
+                ))
+            }
+            query("https://www.googleapis.com/drive/v3/files", &params)
+        }
+    };
+    let v = services::request("GET", &url, Some(token), Value::Null)?;
+    Ok(match id {
+        "gtasks" => "tasks access ok",
+        "gmail" => v["emailAddress"].as_str().unwrap_or("me"),
+        "gcal" => v["id"].as_str().unwrap_or("me"),
+        "gchat" => c["email"].as_str().unwrap_or("oauth"),
+        _ => text(c, "email"),
+    }
+    .to_owned())
+}

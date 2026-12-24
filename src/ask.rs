@@ -323,3 +323,22 @@ mod tests {
         }
     }
 }
+
+pub fn validate(id: &str, c: &Value) -> Result<String> {
+    if id == "jev" {
+        jev(
+            c,
+            None,
+            json!("Hello there"),
+            json!({"type":"noul","instructions":"Is this a greeting?"}),
+        )?;
+        return Ok(String::new());
+    }
+    match c["kind"].as_str() {
+        Some("chatgpt") if !crate::google::text(c, "accessToken").is_empty() => {
+            Ok(c["email"].as_str().unwrap_or("ChatGPT sign-in").into())
+        }
+        Some("apiKey") if !crate::google::text(c, "apiKey").is_empty() => Ok("API key".into()),
+        _ => Err(config("No usable credential")),
+    }
+}

@@ -249,3 +249,19 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn validate(_: &str, c: &Value) -> Result<String> {
+    for (k, path) in [
+        ("elasticsearch", "/_security/_authenticate"),
+        ("kibana", "/api/status"),
+        ("cloud", "/api/v1/deployments"),
+    ] {
+        if c[k].is_object() {
+            send(&c[k], k == "kibana", "GET", path, None)?;
+            return Ok(crate::google::text(&c[k], "url").into());
+        }
+    }
+    Err(config(
+        "The profile has no Elasticsearch, Kibana or Elastic Cloud connection",
+    ))
+}
