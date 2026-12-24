@@ -7,7 +7,11 @@ fn time(raw: &str) -> Result<i64> {
     if let Ok(d) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
         return Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis());
     }
-    let bad = || invalid(format!("Invalid time: {raw}"));
+    let bad = || {
+        invalid(format!(
+            "Invalid time: {raw}\nSuggestion: Use ISO 8601 (2026-01-01T00:00:00Z) or a relative value like 2h, 1d"
+        ))
+    };
     let (n, suffix) = raw
         .split_at_checked(raw.len().saturating_sub(1))
         .ok_or_else(bad)?;
@@ -29,7 +33,7 @@ fn time(raw: &str) -> Result<i64> {
 pub(super) fn history(api: &Api, a: &Args) -> Result<()> {
     let mut params = vec![(
         "limit",
-        number(a.get("limit").unwrap_or("50"), false)?
+        page_number(a.get("limit").unwrap_or("50"), "--limit", false)?
             .min(50)
             .to_string(),
     )];
@@ -49,7 +53,7 @@ pub(super) fn history(api: &Api, a: &Args) -> Result<()> {
             row
         })
         .collect::<Vec<_>>();
-    render(a, &json!({"items":rows}));
+    render(a, "history", &json!({"items":rows}));
     Ok(())
 }
 fn device(v: &Value) -> Value {
@@ -65,31 +69,51 @@ fn playable(v: &Value) -> Value {
         },
     )
 }
-fn resolve(rows: &[Value], given: Option<&str>) -> Result<Option<String>> {
+fn resolve<'a>(rows: &'a [Value], given: Option<&str>) -> Result<Option<&'a Value>> {
     let Some(name) = given else {
-        return Ok(rows
-            .iter()
-            .find(|r| r["is_active"] == true)
-            .and_then(|r| r["id"].as_str())
-            .map(str::to_owned));
+        return Ok(rows.iter().find(|r| r["is_active"] == true));
     };
-    if rows.iter().any(|r| r["id"] == name) {
-        return Ok(Some(name.into()));
+    let name = name.trim();
+    if let Some(device) = rows.iter().find(|r| r["id"] == name) {
+        return Ok(Some(device));
     }
-    let mut found = rows
+    let needle = fold(name);
+    let matches = rows
         .iter()
-        .filter(|r| text(r, "name").eq_ignore_ascii_case(name.trim()));
-    let id = found
-        .next()
-        .and_then(|r| r["id"].as_str())
-        .ok_or_else(|| Error("NO_ACTIVE_DEVICE", "Device not found".into()))?;
-    if found.next().is_some() {
-        return Err(invalid("Several devices match. Use a device ID."));
+        .filter(|r| fold(text(r, "name")) == needle)
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [] => Err(invalid(format!(
+            "No device matches \"{name}\"\nSuggestion: Run: agentio spotify player devices"
+        ))),
+        [one] => Ok(Some(*one)),
+        _ => {
+            let list = matches
+                .iter()
+                .map(|d| {
+                    format!(
+                        "  {}  {}",
+                        text(d, "name"),
+                        d["id"].as_str().unwrap_or("(no id)")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Err(invalid(format!(
+                "Several devices match \"{name}\":\n{list}\nSuggestion: Pass the device ID to disambiguate"
+            )))
+        }
     }
-    Ok(Some(id.into()))
 }
 fn millis(s: &str) -> Result<usize> {
+    let s = s.trim();
+    if !s.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+        return Err(invalid("Invalid playback position"));
+    }
     if let Some((m, sec)) = s.split_once(':') {
+        if sec.len() > 2 {
+            return Err(invalid("Invalid playback position"));
+        }
         let sec = number(sec, true)?;
         return number(m, true)?
             .checked_mul(60)
@@ -107,15 +131,18 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         let mut out = if v.is_null() {
             json!({"playing":false})
         } else {
-            json!({"isPlaying":v["is_playing"]==true,"progressMs":v["progress_ms"],"shuffleState":v["shuffle_state"]==true,"repeatState":v["repeat_state"].as_str().unwrap_or("off"),"item":playable(&v["item"]),"currentlyPlayingType":v["currently_playing_type"]})
+            json!({"isPlaying":v["is_playing"]==true,"progressMs":v["progress_ms"],"shuffleState":v["shuffle_state"]==true,"repeatState":v["repeat_state"].as_str().unwrap_or("off"),"item":playable(&v["item"])})
         };
+        if let Some(t) = v.get("currently_playing_type") {
+            out["currentlyPlayingType"] = t.clone()
+        }
         if v["device"].is_object() {
             out["device"] = device(&v["device"])
         }
         if v["context"].is_object() {
             out["context"] = json!({"type":v["context"]["type"],"uri":v["context"]["uri"]})
         }
-        render(a, &out);
+        render(a, "status", &out);
         return Ok(());
     }
     if op == "player queue" {
@@ -127,70 +154,47 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
             .collect::<Vec<_>>();
         render(
             a,
+            "queue",
             &json!({"currentlyPlaying":playable(&v["currently_playing"]),"queue":rows}),
         );
         return Ok(());
     }
-    if op != "player devices" {
-        writable(ctx)?
-    }
-    let devices = api.get("/me/player/devices")?;
-    let rows = items(&devices, "devices");
+
     if op == "player devices" {
+        let devices = api.get("/me/player/devices")?;
+        let rows = items(&devices, "devices");
         render(
             a,
+            "devices",
             &json!({"devices":rows.iter().map(device).collect::<Vec<_>>() }),
         );
         return Ok(());
     }
-    let transfer = op == "player transfer";
-    let id = resolve(
-        rows,
-        if transfer {
-            Some(a.arg(0)?)
-        } else {
-            a.get("device")
-        },
-    )?;
+    writable(ctx)?;
     let mut params = vec![];
-    if let Some(s) = &id {
-        params.push(("device_id", s.clone()))
-    }
     let mut data = Value::Null;
     let mut method = "PUT";
     let mut msg = "OK".to_owned();
+    let control = |method: &str, path: &str, data: Value| {
+        api.call(method, path, data)
+            .map_err(|err| errors::enrich(api, err))
+    };
     let action = a.path[2].as_str();
     match action {
-        "transfer" => {
-            api.call(
-                "PUT",
-                "/me/player",
-                json!({"device_ids":[id],"play":a.has("play")}),
-            )?;
-            eprintln!("OK");
-            return Ok(());
-        }
-        "queue" => {
-            for uri in uris(&a.pos, &["track", "episode"])? {
-                params.insert(0, ("uri", uri));
-                api.call("POST", &query("/me/player/queue", &params), Value::Null)?;
-                params.remove(0);
-            }
-            eprintln!("OK");
-            return Ok(());
-        }
+        "transfer" | "queue" => (),
         "pause" => (),
         "next" | "previous" => method = "POST",
         "volume" => {
-            let n = number(a.arg(0)?, true)?;
+            let n = page_number(a.arg(0)?, "volume", true)?;
             if n > 100 {
-                return Err(invalid("Expected volume 0–100"));
+                return Err(invalid("Volume must be 0-100"));
             }
             params.insert(0, ("volume_percent", n.to_string()));
-            msg = format!("Volume {n}%")
+            msg = format!("Volume {n}")
         }
         "seek" => {
-            let n = millis(a.arg(0)?)?;
+            let raw = a.arg(0)?;
+            let n = millis(raw).map_err(|_| invalid(format!("Invalid position: {raw}")))?;
             params.insert(0, ("position_ms", n.to_string()));
             msg = format!("Seeked to {}:{:02}", n / 60000, n / 1000 % 60)
         }
@@ -205,7 +209,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         "repeat" => {
             let s = a.arg(0)?;
             if !matches!(s, "off" | "track" | "context") {
-                return Err(invalid("Invalid repeat state"));
+                return Err(invalid("repeat state must be off, track, or context"));
             }
             params.insert(0, ("state", s.into()));
             msg = format!("Repeat {s}")
@@ -220,19 +224,71 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
             }
             if let Some(s) = a.get("offset") {
                 data["offset"] = if s.bytes().all(|b| b.is_ascii_digit()) {
-                    json!({"position":number(s,false)?-1})
+                    json!({"position":page_number(s,"--offset",false)?-1})
                 } else {
                     let (k, id) = reference(s, &[])?;
                     json!({"uri":format!("spotify:{k}:{id}")})
                 }
             }
             if let Some(s) = a.get("position") {
-                data["position_ms"] = millis(s)?.into()
+                data["position_ms"] = millis(s)
+                    .map_err(|_| invalid(format!("Invalid --position: {s}")))?
+                    .into()
             }
         }
         _ => return Err(invalid("Invalid Spotify player command")),
     }
-    api.call(
+    let devices = api.get("/me/player/devices")?;
+    let rows = items(&devices, "devices");
+    let transfer = op == "player transfer";
+    let target = resolve(
+        rows,
+        if transfer {
+            Some(a.arg(0)?)
+        } else {
+            a.get("device")
+        },
+    )?;
+    let id = target.and_then(|d| d["id"].as_str());
+    if action == "play" && a.has("device") && id.is_none() {
+        return Err(Error(
+            "NO_ACTIVE_DEVICE",
+            "Resolved device has no ID".into(),
+        ));
+    }
+    if let Some(s) = id {
+        params.push(("device_id", s.to_string()))
+    }
+    match action {
+        "transfer" => {
+            if id.is_none() {
+                return Err(invalid("Device has no ID"));
+            }
+            control(
+                "PUT",
+                "/me/player",
+                json!({"device_ids":[id],"play":a.has("play")}),
+            )?;
+            eprintln!(
+                "Transferred to {}",
+                target.map(|d| text(d, "name")).unwrap_or_default()
+            );
+            return Ok(());
+        }
+        "queue" => {
+            let list = uris(&a.pos, &["track", "episode"])?;
+            let count = list.len();
+            for uri in list {
+                params.insert(0, ("uri", uri));
+                control("POST", &query("/me/player/queue", &params), Value::Null)?;
+                params.remove(0);
+            }
+            eprintln!("Queued {count} item(s)");
+            return Ok(());
+        }
+        _ => (),
+    }
+    control(
         method,
         &query(&format!("/me/player/{action}"), &params),
         data,

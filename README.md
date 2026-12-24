@@ -63,6 +63,8 @@ Slack canvas reads parse only the canvas HTML, omit repeated title headings and 
 
 Drive batches move files and create shortcuts using multipart requests. The client matches responses by content ID, retries individual transient failures and checks shortcut parents locally. A dry run performs metadata lookups only.
 
+Spotify library search matches names without regard to accents or case. It checks album names, playlist descriptions and, with `--in-playlists`, items in owned and collaborative playlists. Docker fixtures compare account, catalog, library, history, device and queue output against Bun in both text and URI-only modes. Tests use synthetic metadata, isolated vaults and a loopback API.
+
 ### Service setup
 
 - Atlassian requires `AGENTIO_ATLASSIAN_CLIENT_ID` and `AGENTIO_ATLASSIAN_CLIENT_SECRET`.
@@ -75,7 +77,7 @@ Drive batches move files and create shortcuts using multipart requests. The clie
 
 - WhatsApp is the only built-in session plugin. External plugins use the declarative SDK as in Bun. Some profile reauthentication and status checks and parts of the admin UI remain incomplete. Some interactive flows require explicit flags.
 - Slack live downloads and workspace-specific scope errors remain unverified.
-- Spotify text formatting, library labels and player error messages need further comparison. Some validation and error paths differ from Bun.
+- Spotify live account authorization and device behavior remain unverified. Some validation and error paths differ from Bun.
 
 Keep production credentials and vaults out of this development environment.
 

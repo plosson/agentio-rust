@@ -5,14 +5,14 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
         10000
     } else {
         a.get("limit")
-            .map(|s| number(s, false))
+            .map(|s| page_number(s, "--limit", false))
             .transpose()?
             .unwrap_or(max)
     };
     let mut offset = if all {
         0
     } else {
-        number(a.get("offset").unwrap_or("0"), true)?
+        page_number(a.get("offset").unwrap_or("0"), "--offset", true)?
     };
     let mut rows = vec![];
     let mut total = 0;
@@ -22,7 +22,7 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
         let mut params = vec![("limit", n.to_string())];
         let following = path == "/me/following";
         if following {
-            params.push(("type", "artist".into()));
+            params.insert(0, ("type", "artist".into()));
             if !after.is_empty() {
                 params.push(("after", after.clone()))
             }
@@ -30,14 +30,26 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
             params.push(("offset", offset.to_string()))
         }
         if let Some(include) = a.get("include") {
-            params.push(("include_groups", include.into()))
+            let groups = include
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            if !groups.is_empty() {
+                params.insert(0, ("include_groups", groups))
+            }
         }
         if path.starts_with("/me/top/") {
-            let range = a.get("range").unwrap_or("medium");
+            let raw = a.get("range").unwrap_or("medium");
+            let normalized = raw.to_lowercase();
+            let range = normalized.strip_suffix("_term").unwrap_or(&normalized);
             if !matches!(range, "short" | "medium" | "long") {
-                return Err(invalid("Invalid range"));
+                return Err(invalid(format!(
+                    "Unknown range: {raw}\nSuggestion: Use short, medium, or long"
+                )));
             }
-            params.push(("time_range", format!("{range}_term")))
+            params.insert(0, ("time_range", format!("{range}_term")))
         }
         let response = api.get(&query(path, &params))?;
         let v = if following {
@@ -46,14 +58,39 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
             &response
         };
         let entries = items(v, "items");
-        total = v["total"].as_u64().unwrap_or_default() as usize;
+        total = v["total"].as_u64().map_or(total, |x| x as usize);
         for item in entries {
-            rows.push(if k=="entry"{
- let t=item.get("track").unwrap_or(&item["item"]);let episode=t["type"]=="episode";
- let mut row=json!({"track":if episode{Value::Null}else{map(t,"track")},"episode":if episode{map(t,"episode")}else{Value::Null}});
- for(key,val)in [("addedAt",&item["added_at"]),("addedById",&item["added_by"]["id"]),("uri",&t["uri"])]{if !val.is_null(){row[key]=val.clone()}}
- row
- }else if path=="/me/tracks"{json!({"addedAt":item["added_at"],"item":map(&item["track"],"track")})}else{map(item.get(k).filter(|x|x.is_object()).unwrap_or(item),k)})
+            let row = match (k, path) {
+                ("entry", _) => {
+                    let t = item.get("track").unwrap_or(&item["item"]);
+                    let episode = t["type"] == "episode";
+                    let mut row = json!({"track":null,"episode":null});
+                    let kind = if episode { "episode" } else { "track" };
+                    row[kind] = map(t, kind);
+                    for (key, val) in [
+                        ("addedAt", item.get("added_at")),
+                        ("addedById", item.pointer("/added_by/id")),
+                        ("uri", t.get("uri")),
+                    ] {
+                        if let Some(val) = val {
+                            row[key] = val.clone()
+                        }
+                    }
+                    row
+                }
+                ("track", _) if path.starts_with("/albums/") => {
+                    let mut track = map(item, "track");
+                    if let Some(fields) = track.as_object_mut() {
+                        fields.remove("album");
+                    }
+                    track
+                }
+                (_, "/me/tracks") => {
+                    json!({"addedAt":item["added_at"],"item":map(&item["track"],"track")})
+                }
+                _ => map(item.get(k).filter(|x| x.is_object()).unwrap_or(item), k),
+            };
+            rows.push(row);
         }
         offset = offset
             .checked_add(entries.len())
@@ -67,9 +104,16 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
                 break;
             }
             after = next.into()
-        } else if offset >= total || v.get("next").is_some_and(Value::is_null) {
+        } else if entries.len() < n || (total > 0 && offset >= total) {
             break;
         }
+    }
+    if (all || a.has("all")) && rows.len() >= 10000 {
+        eprintln!("Warning: --all stopped at 10000 items")
+    }
+    rows.truncate(limit);
+    if path == "/me/following" || total == 0 {
+        total = rows.len()
     }
     Ok((rows, total))
 }
@@ -93,7 +137,11 @@ pub(super) fn catalog(api: &Api, a: &Args) -> Result<()> {
         (format!("/{group}s/{id}/{child}"), title.into())
     };
     let (rows, total) = page(api, a, &path, child.trim_end_matches('s'), false)?;
-    render(a, &json!({"title":title,"total":total,"items":rows}));
+    render(
+        a,
+        child.trim_end_matches('s'),
+        &json!({"title":title,"total":total,"items":rows}),
+    );
     Ok(())
 }
 pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
@@ -107,10 +155,12 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
     if types.iter().any(|k| !valid_type(k) || *k == "chapter") {
         return Err(invalid("Invalid search type"));
     }
-    let mut offset = number(a.get("offset").unwrap_or("0"), true)?;
-    let mut left = number(a.get("limit").unwrap_or("10"), false)?.min(50);
+    let mut offset = page_number(a.get("offset").unwrap_or("0"), "--offset", true)?;
+    let mut left = page_number(a.get("limit").unwrap_or("10"), "--limit", false)?.min(50);
     if offset > 1000 - left {
-        return Err(invalid("Spotify search offset + limit cannot exceed 1000"));
+        return Err(invalid(
+            "Spotify search offset + limit cannot exceed 1000\nSuggestion: Use a smaller --offset or --limit",
+        ));
     }
     let mut groups = types
         .iter()
@@ -147,10 +197,10 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
         println!("{:#}", json!({"query":q,"results":groups}))
     } else {
         for mut g in groups {
-            let k = text(&g, "type");
+            let k = text(&g, "type").to_owned();
             g["title"] = format!("{}{}s", k[..1].to_uppercase(), &k[1..]).into();
             g["total"] = items(&g, "items").len().into();
-            render(a, &g)
+            render(a, &k, &g)
         }
     }
     Ok(())
@@ -166,16 +216,27 @@ fn playlist_id(api: &Api, input: &str) -> Result<Value> {
         }
     }
     let (rows, _) = page(api, &Args::default(), "/me/playlists", "playlist", true)?;
-    let mut matches = rows
+    let matches = rows
         .into_iter()
-        .filter(|v| text(v, "name").to_lowercase() == input.trim().to_lowercase());
-    let first = matches
-        .next()
-        .ok_or_else(|| Error("NOT_FOUND", "Playlist not found".into()))?;
-    if matches.next().is_some() {
-        return Err(invalid("Several playlists match. Use the playlist URI."));
+        .filter(|v| fold(text(v, "name")) == fold(input.trim()))
+        .collect::<Vec<_>>();
+    let name = input.trim();
+    match matches.len() {
+        0 => Err(invalid(format!(
+            "No playlist matches \"{name}\"\nSuggestion: Run: agentio spotify playlist list"
+        ))),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => {
+            let list = matches
+                .iter()
+                .map(|p| format!("  {}  {}", text(p, "name"), text(p, "uri")))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Err(invalid(format!(
+                "Several playlists match \"{name}\":\n{list}\nSuggestion: Pass the playlist URI or ID to disambiguate"
+            )))
+        }
     }
-    Ok(first)
 }
 fn library_change(api: &Api, op: &str, uris: &[String]) -> Result<()> {
     for chunk in uris.chunks(40) {
@@ -204,7 +265,7 @@ fn library_page(api: &Api, a: &Args, k: &str, all: bool) -> Result<Value> {
         "shows" => "Saved shows",
         "episodes" => "Saved episodes",
         "audiobooks" => "Saved audiobooks",
-        _ => return Err(invalid("Invalid library type")),
+        _ => return Err(invalid(format!("Unknown library type: {k}"))),
     };
     let path = if k == "artists" {
         "/me/following".into()
@@ -222,84 +283,25 @@ pub(super) fn library(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
     let op = a.path[2].as_str();
     match op {
-        "list" => render(
-            a,
-            &library_page(api, a, a.get("type").unwrap_or("tracks"), false)?,
-        ),
-        "search" => {
-            let needle = a.arg(0)?.to_lowercase();
-            let mut hits = vec![];
-            let mut collect = |x: &Value, k: &str, pl: Option<&Value>| {
-                let name = text(x, "name");
-                let artists = items(x, "artists")
-                    .iter()
-                    .map(|v| text(v, "name"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let label = if artists.is_empty() {
-                    name.into()
-                } else {
-                    format!("{name} — {artists}")
-                };
-                if label.to_lowercase().contains(&needle) {
-                    let mut h = json!({"kind":k,"uri":x["uri"],"label":label});
-                    if let Some(p) = pl {
-                        h["playlist"] = p["name"].clone()
-                    }
-                    hits.push(h)
-                }
+        "list" => {
+            let kind = a.get("type").unwrap_or("tracks");
+            let view = if kind == "tracks" {
+                "saved"
+            } else {
+                kind.trim_end_matches('s')
             };
-            let types = a
-                .get("type")
-                .unwrap_or("tracks,albums,artists,playlists")
-                .split(',')
-                .map(str::trim)
-                .collect::<HashSet<_>>();
-            let mut playlists = vec![];
-            for k in [
-                "tracks",
-                "albums",
-                "artists",
-                "playlists",
-                "shows",
-                "episodes",
-                "audiobooks",
-            ] {
-                if !types.contains(k) && !(k == "playlists" && a.has("in-playlists")) {
-                    continue;
-                }
-                let v = library_page(api, a, k, true)?;
-                for row in items(&v, "items") {
-                    if types.contains(k) {
-                        collect(
-                            row.get("item").unwrap_or(row),
-                            k.trim_end_matches('s'),
-                            None,
-                        )
-                    }
-                    if k == "playlists" && a.has("in-playlists") {
-                        playlists.push(row.clone())
-                    }
-                }
-            }
-            for p in &playlists {
-                let path = format!("/playlists/{}/items", enc(text(p, "id")));
-                let (rows, _) = page(api, a, &path, "entry", true)?;
-                for row in rows {
-                    if row["track"].is_object() {
-                        collect(&row["track"], "track", Some(p))
-                    }
-                }
-            }
-            render(a, &json!({"query":a.arg(0)?,"hits":hits}))
+            render(a, view, &library_page(api, a, kind, false)?)
         }
+        "search" => render(a, "hits", &library_search(api, a)?),
         "save" | "remove" | "contains" => {
             if op != "contains" {
                 writable(ctx)?
             }
             let list = uris(&a.pos, &[])?;
-            if op == "save" && list.iter().any(|s| s.starts_with("spotify:local:")) {
-                return Err(invalid("Local tracks cannot be saved"));
+            if op == "save"
+                && let Some(local) = list.iter().find(|s| s.starts_with("spotify:local:"))
+            {
+                return Err(invalid(format!("Local tracks cannot be saved: {local}")));
             }
             library_change(api, op, &list)?;
             if op != "contains" {
@@ -322,14 +324,18 @@ fn export(pl: &Value, rows: &[Value], fmt: &str) -> Result<()> {
         }
         "csv" => println!("uri,name,artists,album,duration_ms"),
         "m3u" => println!("#EXTM3U"),
-        _ => return Err(invalid("Invalid playlist export format")),
+        _ => {
+            return Err(invalid(format!(
+                "Unknown format: {fmt}\nSuggestion: Use csv, json, or m3u"
+            )));
+        }
     }
     for t in rows.iter().map(|r| &r["track"]).filter(|t| t.is_object()) {
         let artists = items(t, "artists")
             .iter()
             .map(|v| text(v, "name"))
             .collect::<Vec<_>>()
-            .join(", ");
+            .join(if fmt == "csv" { "; " } else { ", " });
         let name = text(t, "name");
         let uri = text(t, "uri");
         let ms = t["durationMs"].as_u64().unwrap_or(0);
@@ -350,12 +356,19 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
     let op = a.path[2].as_str();
     if matches!(op, "list" | "find") {
+        let me = if op == "list" {
+            api.get("/me")?
+        } else {
+            eprintln!("Fetching playlists…");
+            Value::Null
+        };
         let (mut rows, total) = page(api, a, "/me/playlists", "playlist", op == "find")?;
-        let needle = a.pos.first().map(|s| s.to_lowercase()).unwrap_or_default();
+        let needle = a.pos.first().map(|s| fold(s)).unwrap_or_default();
         rows.retain(|p| {
-            (!a.has("owned") || p["ownerId"] == ctx.credentials["userId"])
+            (!a.has("owned") || p["ownerId"] == me["id"])
                 && (!a.has("collaborative") || p["collaborative"] == true)
-                && text(p, "name").to_lowercase().contains(&needle)
+                && (fold(text(p, "name")).contains(&needle)
+                    || fold(text(p, "description")).contains(&needle))
         });
         let title = if op == "list" {
             "Playlists".to_owned()
@@ -364,14 +377,12 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         };
         render(
             a,
+            "playlist",
             &json!({"title":title,"total":if op=="list"{total}else{rows.len()},"items":rows}),
         );
         return Ok(());
     }
-    if !matches!(op, "items" | "get" | "export")
-        && !(op == "cover" && !a.has("set"))
-        && !(op == "dedupe" && a.has("dry-run"))
-    {
+    if !matches!(op, "items" | "get" | "export") && !(op == "cover" && !a.has("set")) {
         writable(ctx)?
     }
     if op == "create" {
@@ -383,9 +394,23 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
     let uri = text(&pl, "uri");
     let path = format!("/playlists/{}", enc(text(&pl, "id")));
     let entries = format!("{path}/items");
+    let mut list = if matches!(op, "add" | "replace" | "remove") {
+        uris(&a.pos[1..], &["track", "episode"])?
+    } else {
+        vec![]
+    };
     if matches!(op, "replace" | "delete") && !a.has("yes") {
+        let name = text(&pl, "name");
+        let question = if op == "replace" {
+            format!(
+                "Replace all items in \"{name}\" with {} URI(s)?",
+                list.len()
+            )
+        } else {
+            format!("Unfollow playlist \"{name}\"? (Spotify cannot truly delete playlists)")
+        };
         if !matches!(
-            prompt(&format!("{op} {}? [y/N]", text(&pl, "name")), false)?
+            prompt(&format!("{question} [y/N]"), false)?
                 .to_lowercase()
                 .as_str(),
             "y" | "yes"
@@ -395,13 +420,22 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         }
     }
     match op {
-        "get" => render(a, &pl),
+        "get" => render(a, "playlist", &map(&api.get(&path)?, "playlist")),
         "items" | "export" => {
             let (rows, total) = page(api, a, &entries, "entry", op == "export")?;
             if op == "export" {
-                return export(&pl, &rows, a.get("format").unwrap_or("json"));
+                return export(
+                    &pl,
+                    &rows,
+                    &a.get("format").unwrap_or("json").to_lowercase(),
+                );
             }
-            render(a, &json!({"playlist":pl,"total":total,"items":rows}))
+            let pl = api.get(&path).map(|p| map(&p, "playlist")).unwrap_or(pl);
+            render(
+                a,
+                "entry",
+                &json!({"playlist":pl,"total":total,"items":rows}),
+            )
         }
         "update" => {
             let mut body = json!({});
@@ -433,16 +467,19 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         "cover" => {
             let route = format!("{path}/images");
             if let Some(file) = a.get("set") {
-                let data = STANDARD.encode(std::fs::read(file)?);
+                let data = std::fs::read(file)?;
                 if data.len() > 256 * 1024 {
-                    return Err(invalid("Cover exceeds 256 KiB"));
+                    return Err(invalid("Cover JPEG must be at most 256 KB"));
                 }
-                api.call("COVER", &route, data.into())?;
+                api.call("COVER", &route, STANDARD.encode(data).into())?;
                 println!("Cover updated for {uri}")
             } else {
                 let v = api.get(&route)?;
                 if let Some(file) = a.get("output") {
                     let url = text(&v[0], "url");
+                    if url.is_empty() {
+                        return Err(Error("NOT_FOUND", "Playlist has no cover image".into()));
+                    }
                     if !url.starts_with("https://") {
                         return Err(invalid("Missing cover URL"));
                     }
@@ -453,24 +490,34 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                     if !res.status().is_success() {
                         return Err(config("Cover download failed"));
                     }
-                    crate::store::private(
-                        &std::path::absolute(file)?,
-                        &res.body_mut()
-                            .with_config()
-                            .limit(16 * 1024 * 1024)
-                            .read_to_vec()
-                            .map_err(|_| config("Invalid cover"))?,
-                        false,
-                    )?
+                    let bytes = res
+                        .body_mut()
+                        .with_config()
+                        .limit(16 * 1024 * 1024)
+                        .read_to_vec()
+                        .map_err(|_| config("Invalid cover"))?;
+                    crate::store::private(&std::path::absolute(file)?, &bytes, false)?;
+                    eprintln!("Wrote {file} ({} bytes)", bytes.len());
                 } else {
                     for img in v.as_array().into_iter().flatten() {
-                        println!("{}x{}  {}", img["width"], img["height"], text(img, "url"))
+                        let dimension = |k: &str| {
+                            img[k]
+                                .as_u64()
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| "?".into())
+                        };
+                        println!(
+                            "{}x{}  {}",
+                            dimension("width"),
+                            dimension("height"),
+                            text(img, "url")
+                        )
                     }
                 }
             }
         }
         "reorder" => {
-            let mut body = json!({"range_start":number(a.get("from").unwrap_or(""),false)?-1,"insert_before":number(a.get("to").unwrap_or(""),false)?-1,"range_length":number(a.get("count").unwrap_or("1"),false)?});
+            let mut body = json!({"range_start":page_number(a.get("from").unwrap_or(""),"--from",false)?-1,"insert_before":page_number(a.get("to").unwrap_or(""),"--to",false)?-1,"range_length":page_number(a.get("count").unwrap_or("1"),"--count",false)?});
             if let Some(s) = a.get("snapshot") {
                 body["snapshot_id"] = s.into()
             }
@@ -478,11 +525,6 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             println!("Reordered. snapshot_id={}", text(&v, "snapshot_id"))
         }
         "add" | "replace" | "remove" | "dedupe" => {
-            let mut list = if op == "dedupe" {
-                vec![]
-            } else {
-                uris(&a.pos[1..], &["track", "episode"])?
-            };
             if op == "dedupe" || a.has("skip-duplicates") {
                 let (rows, _) = page(api, a, &entries, "entry", true)?;
                 let mut seen = HashSet::new();
@@ -505,7 +547,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                         return Ok(());
                     }
                 } else {
-                    list.retain(|s| seen.insert(s.clone()))
+                    list.retain(|s| !seen.contains(s))
                 }
             }
             if list.is_empty() {
@@ -513,7 +555,10 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                 return Ok(());
             }
             let mut snapshot = a.get("snapshot").unwrap_or("").to_owned();
-            let position = a.get("position").map(|s| number(s, false)).transpose()?;
+            let position = a
+                .get("position")
+                .map(|s| page_number(s, "--position", false))
+                .transpose()?;
             for (i, chunk) in list.chunks(100).enumerate() {
                 let (method, body) = if matches!(op, "remove" | "dedupe") {
                     let mut b =
@@ -525,7 +570,10 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                 } else {
                     let mut b = json!({"uris":chunk});
                     if let Some(n) = position {
-                        b["position"] = (n - 1 + i * 100).into()
+                        b["position"] = (n - 1)
+                            .checked_add(i * 100)
+                            .ok_or_else(|| invalid("Invalid playlist position"))?
+                            .into()
                     }
                     (
                         if op == "replace" && i == 0 {
@@ -552,4 +600,154 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         _ => return Err(invalid("Unknown playlist operation")),
     }
     Ok(())
+}
+
+fn library_search(api: &Api, a: &Args) -> Result<Value> {
+    let needle = fold(a.arg(0)?);
+    let mut hits = vec![];
+    let mut collect = |x: &Value, k: &str, pl: Option<&Value>| {
+        let name = text(x, "name");
+        let (matches, label) = if matches!(k, "track" | "album") {
+            let artists = items(x, "artists")
+                .iter()
+                .map(|v| text(v, "name"))
+                .collect::<Vec<_>>();
+            let mut blob = format!("{name} {}", artists.join(" "));
+            if k == "track" {
+                blob.push(' ');
+                blob += text(&x["album"], "name")
+            }
+            (
+                fold(&blob).contains(&needle),
+                format!("{name} — {}", artists.join(", ")),
+            )
+        } else {
+            (
+                fold(name).contains(&needle)
+                    || (k == "playlist" && fold(text(x, "description")).contains(&needle)),
+                name.into(),
+            )
+        };
+        if matches {
+            let mut h = json!({"kind":k,"uri":x["uri"],"label":label});
+            if let Some(p) = pl {
+                h["where"] = p["name"].clone()
+            }
+            hits.push(h)
+        }
+    };
+    let types = a
+        .get("type")
+        .unwrap_or("tracks,albums,artists,playlists")
+        .split(',')
+        .map(str::trim)
+        .collect::<HashSet<_>>();
+    for (k, title) in [
+        ("tracks", "saved tracks"),
+        ("albums", "saved albums"),
+        ("artists", "followed artists"),
+        ("playlists", "playlists"),
+        ("shows", "saved shows"),
+    ] {
+        let nested = k == "playlists" && a.has("in-playlists");
+        if !types.contains(k) && !nested {
+            continue;
+        }
+        eprintln!("Fetching {title}…");
+        let v = library_page(api, a, k, true)?;
+        if types.contains(k) {
+            for row in items(&v, "items") {
+                collect(
+                    row.get("item").unwrap_or(row),
+                    k.trim_end_matches('s'),
+                    None,
+                )
+            }
+        }
+        if nested {
+            let me = api.get("/me")?;
+            for p in items(&v, "items").iter().filter(|p| {
+                p["collaborative"] == true || (me["id"].is_string() && p["ownerId"] == me["id"])
+            }) {
+                eprintln!("Searching playlist {}…", text(p, "name"));
+                let path = format!("/playlists/{}/items", enc(text(p, "id")));
+                let Ok((rows, _)) = page(api, a, &path, "entry", true) else {
+                    continue;
+                };
+                for row in rows {
+                    if row["track"].is_object() {
+                        collect(&row["track"], "track", Some(p))
+                    }
+                }
+            }
+        }
+    }
+    Ok(json!({"query":a.arg(0)?,"hits":hits}))
+}
+
+#[test]
+fn library_matching() {
+    use tiny_http::{Response, Server};
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let worker = std::thread::spawn(move || {
+        let track = json!({"name":"Example","uri":"spotify:track:demo","album":{"name":"Été"},"artists":[{"name":"A"},{"name":"B"}]});
+        for (path, status, body) in [
+            ("/me/tracks", 200, json!({"items":[{"track":track}]})),
+            (
+                "/me/playlists",
+                200,
+                json!({"items":[
+                    {"id":"a","name":"Other","owner":{"id":"other"}},
+                    {"id":"b","name":"Owned","description":"Été","uri":"spotify:playlist:b","owner":{"id":"me"}},
+                    {"id":"c","name":"Shared","collaborative":true}
+                ]}),
+            ),
+            ("/me", 200, json!({"id":"me"})),
+            ("/playlists/b/items", 403, json!({"error":"forbidden"})),
+            (
+                "/playlists/c/items",
+                200,
+                json!({"items":[{"track":track},{"track":null}]}),
+            ),
+        ] {
+            let req = server
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(req.url().split('?').next().unwrap(), path);
+            req.respond(Response::from_string(body.to_string()).with_status_code(status))
+                .unwrap();
+        }
+    });
+    let args = Args::parse(
+        &crate::catalog::load(),
+        &[
+            "spotify",
+            "library",
+            "search",
+            "ETE",
+            "--type",
+            "tracks,playlists",
+            "--in-playlists",
+        ],
+    )
+    .unwrap();
+    let result = library_search(
+        &Api {
+            base: &base,
+            token: "fixture",
+        },
+        &args,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        json!({"query":"ETE","hits":[
+            {"kind":"track","uri":"spotify:track:demo","label":"Example — A, B"},
+            {"kind":"playlist","uri":"spotify:playlist:b","label":"Owned"},
+            {"kind":"track","uri":"spotify:track:demo","label":"Example — A, B","where":"Shared"}
+        ]})
+    );
+    worker.join().unwrap()
 }

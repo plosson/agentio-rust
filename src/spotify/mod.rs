@@ -1,5 +1,15 @@
 mod collections;
+mod errors;
+mod output;
 mod player;
+use output::render;
+fn fold(s: &str) -> String {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    s.nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .to_lowercase()
+}
 use crate::{
     cli::*,
     google::{enc, items, query, text},
@@ -158,7 +168,14 @@ impl Api<'_> {
         }
     }
     fn get(&self, path: &str) -> Result<Value> {
-        self.call("GET", path, Value::Null)
+        let data = self.call("GET", path, Value::Null)?;
+        if data.is_null() && path != "/me/player" {
+            return Err(Error(
+                "API_ERROR",
+                format!("Spotify returned an empty response for GET {path}"),
+            ));
+        }
+        Ok(data)
     }
     fn call(&self, method: &str, path: &str, data: Value) -> Result<Value> {
         let url = format!("{}{path}", self.base);
@@ -169,45 +186,70 @@ impl Api<'_> {
                 $r.header("Authorization", &auth)
             };
         }
-        let mut response = match method {
-            "GET" => req!(client.get(&url)).call(),
-            "POST" if data.is_null() => req!(client.post(&url)).send_empty(),
-            "POST" => req!(client.post(&url)).send_json(data),
-            "PUT" if data.is_null() => req!(client.put(&url)).send_empty(),
-            "PUT" => req!(client.put(&url)).send_json(data),
-            "COVER" => req!(client.put(&url))
-                .header("Content-Type", "image/jpeg")
-                .send(data.as_str().unwrap_or_default()),
-            "DELETE" if data.is_null() => req!(client.delete(&url)).call(),
-            "DELETE" => req!(client.delete(&url)).force_send_body().send_json(data),
-            _ => return Err(invalid("Unknown Spotify method")),
+        let mut attempts = 0;
+        loop {
+            let mut response = match method {
+                "GET" => req!(client.get(&url)).call(),
+                "POST" if data.is_null() => req!(client.post(&url)).send_empty(),
+                "POST" => req!(client.post(&url)).send_json(&data),
+                "PUT" if data.is_null() => req!(client.put(&url)).send_empty(),
+                "PUT" => req!(client.put(&url)).send_json(&data),
+                "COVER" => req!(client.put(&url))
+                    .header("Content-Type", "image/jpeg")
+                    .send(data.as_str().unwrap_or_default()),
+                "DELETE" if data.is_null() => req!(client.delete(&url)).call(),
+                "DELETE" => req!(client.delete(&url)).force_send_body().send_json(&data),
+                _ => return Err(invalid("Unknown Spotify method")),
+            }
+            .map_err(|_| Error("NETWORK_ERROR", "Cannot reach Spotify".into()))?;
+            let status = response.status().as_u16();
+            if matches!(status, 202 | 204) {
+                return Ok(Value::Null);
+            }
+            if !(200..300).contains(&status) {
+                let retry = response
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|x| x.is_finite())
+                    .unwrap_or(1.);
+                let mut reason = response
+                    .body_mut()
+                    .with_config()
+                    .limit(64 * 1024)
+                    .read_to_string()
+                    .unwrap_or_default();
+                if !self.token.is_empty() {
+                    reason = reason.replace(self.token, "[token]")
+                }
+                let err = errors::api(
+                    status,
+                    if method == "COVER" { "PUT" } else { method },
+                    path,
+                    &reason,
+                );
+                if err.0 == "RATE_LIMITED" && attempts < 3 {
+                    let Ok(delay) = std::time::Duration::try_from_secs_f64(retry.max(0.)) else {
+                        return Err(err);
+                    };
+                    std::thread::sleep(delay);
+                    attempts += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+            let raw = response
+                .body_mut()
+                .with_config()
+                .limit(32 * 1024 * 1024)
+                .read_to_string()
+                .map_err(|_| config("Invalid Spotify response"))?;
+            if raw.is_empty() {
+                return Ok(Value::Null);
+            }
+            return serde_json::from_str(&raw).map_err(|_| config("Invalid Spotify JSON"));
         }
-        .map_err(|_| Error("NETWORK_ERROR", "Cannot reach Spotify".into()))?;
-        let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(Error(
-                match status {
-                    401 => "AUTH_FAILED",
-                    403 => "PERMISSION_DENIED",
-                    404 if path.starts_with("/me/player") => "NO_ACTIVE_DEVICE",
-                    404 => "NOT_FOUND",
-                    429 => "RATE_LIMITED",
-                    400 => "INVALID_PARAMS",
-                    _ => "API_ERROR",
-                },
-                format!("Spotify answered HTTP {status}"),
-            ));
-        }
-        let raw = response
-            .body_mut()
-            .with_config()
-            .limit(32 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|_| config("Invalid Spotify response"))?;
-        if raw.is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str(&raw).map_err(|_| config("Invalid Spotify JSON"))
     }
 }
 fn valid_type(t: &str) -> bool {
@@ -218,36 +260,61 @@ fn valid_type(t: &str) -> bool {
 }
 fn reference(raw: &str, allowed: &[&str]) -> Result<(String, String)> {
     let s = raw.trim();
-    let (kind, id) = if let Some(rest) = s.strip_prefix("spotify:") {
-        let (k, id) = rest
-            .split_once(':')
-            .ok_or_else(|| invalid("Invalid Spotify URI"))?;
-        (k.into(), id.to_owned())
-    } else if s.contains("://") {
-        let u = url::Url::parse(s).map_err(|_| invalid("Invalid Spotify URL"))?;
+    if s.is_empty() {
+        return Err(invalid("Spotify identifier is empty"));
+    }
+    let (kind, id, source) = if let Some((k, id)) = s
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("spotify:"))
+        .and_then(|_| s[8..].split_once(':'))
+        .filter(|(k, id)| {
+            !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphabetic()) && !id.is_empty()
+        }) {
+        let k = k.to_ascii_lowercase();
+        if k == "local" {
+            return Ok((k, id.into()));
+        }
+        if !valid_type(&k) {
+            return Err(invalid(format!("Unsupported Spotify URI type: {k}")));
+        }
+        (k, id.to_owned(), "URI")
+    } else if s.starts_with("https://") || s.starts_with("http://") {
+        let bad = || invalid(format!("Could not parse Spotify URL: {s}"));
+        let url = url::Url::parse(s).map_err(|_| bad())?;
         if !matches!(
-            u.host_str(),
+            url.host_str(),
             Some("open.spotify.com" | "spotify.com" | "spotify.link")
         ) {
-            return Err(invalid("Not a Spotify URL"));
+            return Err(invalid(format!("Not a Spotify URL: {s}")));
         }
-        let mut p = u
-            .path()
-            .split('/')
-            .filter(|s| !s.is_empty() && !s.starts_with("intl-"));
-        (p.next().unwrap_or("").into(), p.next().unwrap_or("").into())
-    } else if !allowed.is_empty() && (14..=128).contains(&s.len()) {
-        (allowed[0].to_owned(), s.to_owned())
+        let mut parts = url.path().split('/').filter(|s| !s.is_empty());
+        let mut k = parts.next().ok_or_else(bad)?.to_ascii_lowercase();
+        if k.starts_with("intl-") {
+            k = parts.next().ok_or_else(bad)?.to_ascii_lowercase()
+        }
+        if !valid_type(&k) {
+            return Err(bad());
+        }
+        (k, parts.next().ok_or_else(bad)?.to_owned(), "URL")
     } else {
-        return Err(invalid("Use a Spotify URI, URL or a typed ID"));
+        if allowed.len() != 1 {
+            return Err(invalid(format!(
+                "Bare Spotify ID requires a known type: {s}\nSuggestion: Pass a URI (spotify:track:…) or an open.spotify.com URL, or use a command that implies the type"
+            )));
+        }
+        if !(14..=128).contains(&s.len()) || !valid_type(allowed[0]) {
+            return Err(invalid(format!("Malformed Spotify ID: {s}")));
+        }
+        (allowed[0].to_owned(), s.to_owned(), "ID")
     };
-    if kind != "local"
-        && (!valid_type(&kind)
-            || !allowed.is_empty() && !allowed.contains(&kind.as_str())
-            || id.is_empty()
-            || !id.bytes().all(|b| b.is_ascii_alphanumeric()))
-    {
-        return Err(invalid("Invalid Spotify reference or item type"));
+    if !allowed.is_empty() && !allowed.contains(&kind.as_str()) {
+        return Err(invalid(format!(
+            "Expected a {} but got {kind} {source}",
+            allowed.join(" or ")
+        )));
+    }
+    if !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(invalid(format!("Malformed Spotify ID: {s}")));
     }
     Ok((kind, id))
 }
@@ -263,7 +330,9 @@ fn uris(args: &[String], allowed: &[&str]) -> Result<Vec<String>> {
         args.to_vec()
     };
     if lines.is_empty() {
-        return Err(invalid("No items given"));
+        return Err(invalid(
+            "No items on stdin\nSuggestion: Pipe URIs, one per line",
+        ));
     }
     lines
         .iter()
@@ -274,7 +343,18 @@ fn uris(args: &[String], allowed: &[&str]) -> Result<Vec<String>> {
         .collect()
 }
 fn metadata(v: &Value) -> Value {
-    json!({"id":v["id"],"name":v["name"],"uri":v["uri"]})
+    let mut out = json!({});
+    for k in ["id", "name", "uri"] {
+        if let Some(x) = v.get(k) {
+            out[k] = x.clone()
+        }
+    }
+    out
+}
+// The reference get command passes chapter details through unchanged.
+// The paginated audiobook chapter list uses normalized fields.
+fn detail(raw: Value, k: &str) -> Value {
+    if k == "chapter" { raw } else { map(&raw, k) }
 }
 fn map(v: &Value, k: &str) -> Value {
     if v.is_null() {
@@ -293,7 +373,10 @@ fn map(v: &Value, k: &str) -> Value {
         _ => "",
     };
     for key in keys.split_whitespace() {
-        if let Some(val) = v.get(key).filter(|v| !v.is_null()) {
+        if let Some(val) = v
+            .get(key)
+            .filter(|v| !(k == "playlist" && key == "description" && v.is_null()))
+        {
             let mut parts = key.split('_');
             let mut camel = parts.next().unwrap().to_owned();
             for p in parts {
@@ -321,10 +404,13 @@ fn map(v: &Value, k: &str) -> Value {
         for (key, ptr) in [
             ("ownerId", "/owner/id"),
             ("ownerName", "/owner/display_name"),
-            ("totalItems", "/tracks/total"),
             ("totalItems", "/items/total"),
+            ("totalItems", "/tracks/total"),
         ] {
-            if let Some(x) = v.pointer(ptr) {
+            if let Some(x) = v
+                .pointer(ptr)
+                .filter(|x| key != "totalItems" || !x.is_null())
+            {
                 out[key] = x.clone()
             }
         }
@@ -337,59 +423,38 @@ fn number(s: &str, zero: bool) -> Result<usize> {
         .filter(|n| zero || *n > 0)
         .ok_or_else(|| invalid(format!("Invalid number: {s}")))
 }
+fn page_number(value: &str, flag: &str, zero: bool) -> Result<usize> {
+    number(value.trim(), zero).map_err(|_| {
+        invalid(format!(
+            "{flag} must be a {} number",
+            if zero { "non-negative" } else { "positive" }
+        ))
+    })
+}
 fn writable(ctx: &Context) -> Result<()> {
     if ctx.credentials["readOnly"] == true {
+        let op = match ctx.op().as_str() {
+            "playlist create" => "create a playlist",
+            "playlist update" => "update a playlist",
+            "playlist add" => "add playlist items",
+            "playlist remove" => "remove playlist items",
+            "playlist reorder" => "reorder playlist items",
+            "playlist replace" => "replace playlist items",
+            "playlist dedupe" => "dedupe a playlist",
+            "playlist cover" => "set playlist cover",
+            "playlist delete" => "delete (unfollow) a playlist",
+            "library save" => "save library items",
+            "library remove" => "remove library items",
+            _ => "control playback",
+        };
         return Err(Error(
             "READ_ONLY_PROFILE",
-            "This Spotify profile is read-only".into(),
+            format!(
+                "Cannot {op}: this Spotify profile is read-only\nSuggestion: Re-add the profile without --read-only to grant write and playback scopes"
+            ),
         ));
     }
     ctx.writable(&ctx.op())
-}
-fn render(a: &Args, v: &Value) {
-    if a.has("json") {
-        println!("{v:#}");
-        return;
-    }
-    if let Some(rows) = v["items"]
-        .as_array()
-        .or(v["devices"].as_array())
-        .or(v["hits"].as_array())
-        .or(v["queue"].as_array())
-    {
-        if !a.has("uris-only") && !text(v, "title").is_empty() {
-            println!("{} ({})", text(v, "title"), v["total"])
-        }
-        for (i, x) in rows.iter().enumerate() {
-            let item = ["item", "track", "episode"]
-                .iter()
-                .find_map(|k| x.get(*k).filter(|v| v.is_object()))
-                .unwrap_or(x);
-            if a.has("uris-only") {
-                if let Some(uri) = item["uri"].as_str() {
-                    println!("{uri}")
-                }
-            } else {
-                println!(
-                    "{}. {}  {}",
-                    i + 1,
-                    item["name"]
-                        .as_str()
-                        .or(item["label"].as_str())
-                        .unwrap_or("Unknown"),
-                    item["uri"].as_str().or(item["id"].as_str()).unwrap_or("")
-                )
-            }
-        }
-    } else if a.has("uris-only") {
-        if let Some(uri) = v["uri"].as_str().or(v["item"]["uri"].as_str()) {
-            println!("{uri}")
-        }
-    } else if v["playing"] == false {
-        println!("Nothing playing")
-    } else {
-        println!("{v:#}")
-    }
 }
 pub fn run(ctx: &Context) -> Result<()> {
     execute(ctx, &Api::new(ctx.credentials))
@@ -397,17 +462,24 @@ pub fn run(ctx: &Context) -> Result<()> {
 fn execute(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
     let c = ctx.credentials;
-    let result = match a.path[1].as_str() {
+    let (kind, result) = match a.path[1].as_str() {
         "account" => {
             let v = api.get("/me")?;
-            json!({"id":v["id"],"displayName":v["display_name"].as_str().unwrap_or(text(&v,"id")),"uri":v["uri"],"url":v["external_urls"]["spotify"],"scopes":c["scopes"],"readOnly":c["readOnly"],"authorizedAt":c["authorizedAt"],"signInExpiresAt":expiry(c)?.to_rfc3339_opts(SecondsFormat::Millis,true)})
+            let mut out = json!({"id":v["id"],"displayName":v["display_name"].as_str().filter(|s|!s.is_empty()).unwrap_or(text(&v,"id")),"uri":v["uri"],"scopes":c["scopes"],"readOnly":c["readOnly"],"authorizedAt":c["authorizedAt"],"signInExpiresAt":expiry(c)?.to_rfc3339_opts(SecondsFormat::Millis,true)});
+            if let Some(url) = v.pointer("/external_urls/spotify") {
+                out["url"] = url.clone()
+            }
+            ("account".to_owned(), out)
         }
         "get" => {
             let (k, id) = reference(a.arg(0)?, &a.get("type").into_iter().collect::<Vec<_>>())?;
             if k == "local" {
-                return Err(invalid("Local tracks cannot be looked up"));
+                return Err(invalid(
+                    "Local Spotify tracks cannot be fetched from the Web API",
+                ));
             }
-            map(&api.get(&format!("/{k}s/{id}"))?, &k)
+            let result = detail(api.get(&format!("/{k}s/{id}"))?, &k);
+            (k, result)
         }
         "search" => return collections::search(api, a),
         "player" => return player::execute(ctx, api),
@@ -416,7 +488,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
         "history" => return player::history(api, a),
         _ => return collections::catalog(api, a),
     };
-    render(a, &result);
+    render(a, &kind, &result);
     Ok(())
 }
 #[test]
