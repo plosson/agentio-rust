@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+[ -f /.dockerenv ] || exit 1
+export HOME="$(mktemp -d)" NODE_ENV=test AGENTIO_NO_AUTO_UPDATE=1
+export AGENTIO_HOME="$HOME/source" AGENTIO_PASSPHRASE='docker disposable terminal test'
+r() { ./target/release/agentio "$@"; }
+r vault init --no-migrate
+r secrets profile add --profile first
+r secrets set TOKEN keep --profile first
+r secrets profile add --profile second
+r secrets set TOKEN omit --profile second
+printf '1\n' | script -qec './target/release/agentio vault export --file "$HOME/selection.enc"' /dev/null > "$HOME/transcript"
+key=$(tr -d '\r' < "$HOME/transcript" | sed -n 's/^AGENTIO_KEY=//p')
+test "$(stat -c '%a' "$HOME/selection.enc")" = 600
+printf 'n\n' | script -qec './target/release/agentio vault clear' /dev/null > "$HOME/decline"
+grep -q Aborted "$HOME/decline"
+test "$(r secrets get TOKEN --profile second)" = omit
+export AGENTIO_HOME="$HOME/import"
+bun ../src/index.ts vault import "$HOME/selection.enc" --key "$key"
+test "$(r secrets get TOKEN)" = keep
+if r secrets get TOKEN --profile second; then exit 1;fi
+echo 'Interactive selection, cancellation, private file and Bun import checks passed'

@@ -313,11 +313,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
             println!("Configuration cleared");
             Ok(())
         }
-        ["vault", "export"] => {
-            vault::export(&store.data, &args[2..])
-                .ok_or_else(|| invalid("Cannot export profiles"))?;
-            Ok(())
-        }
+        ["vault", "export"] => vault::export(&store.data, &a),
         ["profile", "list"] => {
             println!(
                 "{}",

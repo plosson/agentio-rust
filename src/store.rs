@@ -116,6 +116,9 @@ impl Store {
     pub fn open_with(home: PathBuf, a: &Args, resident: Option<&str>) -> Result<Self> {
         let pointer = home.join("vault.path");
         let action = a.path.join(" ");
+        let incoming = (action == "vault import")
+            .then(|| vault::incoming(a))
+            .transpose()?;
         let previous = match fs::read_to_string(&pointer) {
             Ok(s) => Some(PathBuf::from(s.trim())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -200,22 +203,7 @@ impl Store {
         } else {
             decode(&fs::read_to_string(&path)?, &pw)?
         };
-        if action == "vault import" {
-            let key = a
-                .get("key")
-                .map(String::from)
-                .or_else(|| env::var("AGENTIO_KEY").ok())
-                .ok_or_else(|| invalid("Missing encryption key"))?;
-            if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(invalid("Invalid encryption key format"));
-            }
-            let blob = if let Some(file) = a.pos.first() {
-                fs::read_to_string(file)?
-            } else {
-                env::var("AGENTIO_CONFIG")
-                    .map_err(|_| invalid("No configuration source provided"))?
-            };
-            let incoming = decode(&blob, &key)?;
+        if let Some(incoming) = incoming {
             if a.has("merge") && !create {
                 for (id, entries) in incoming["config"]["profiles"].as_object().unwrap() {
                     let dst = data["config"]["profiles"]

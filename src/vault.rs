@@ -1,10 +1,6 @@
 use crate::crypto;
 use serde_json::{Value, json};
-use std::{
-    env, fs,
-    io::{IsTerminal, Write},
-    path::Path,
-};
+use std::{env, fs, io::IsTerminal, path::Path};
 use zeroize::Zeroizing;
 
 pub use crate::passphrase::get as stored_password;
@@ -106,68 +102,160 @@ pub fn profiles(data: &Value, order: &Value, filter: Option<&str>) -> Option<Str
     Some(lines.join("\n"))
 }
 
-pub fn export(data: &Value, mut args: &[&str]) -> Option<i32> {
-    let (mut all, mut key, mut file) = (false, None, None);
-    while !args.is_empty() {
-        match args {
-            ["--all", tail @ ..] => {
-                all = true;
-                args = tail;
-            }
-            ["--key", v, tail @ ..]
-                if v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
-                key = Some(v.to_string());
-                args = tail;
-            }
-            ["--file", v, tail @ ..] if !v.is_empty() => {
-                file = Some(*v);
-                args = tail;
-            }
-            _ => return None,
+fn export_key(s: &str) -> crate::cli::Result<Zeroizing<String>> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(crate::cli::invalid(
+            "Invalid encryption key format\nSuggestion: Key must be exactly 64 hexadecimal characters",
+        ));
+    }
+    Ok(Zeroizing::new(s.to_owned()))
+}
+pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
+    use crate::cli::*;
+    let key=a.get("key").filter(|s|!s.is_empty()).map(str::to_owned).or_else(||env::var("AGENTIO_KEY").ok().filter(|s|!s.is_empty())).ok_or_else(||invalid("No encryption key provided\nSuggestion: Provide --key option or set AGENTIO_KEY environment variable"))?;
+    let key = export_key(&key)?;
+    let blob = if let Some(file) = a.pos.first() {
+        let path = env::current_dir()?.join(file);
+        if !path.try_exists()? {
+            return Err(Error(
+                "NOT_FOUND",
+                format!(
+                    "File not found: {}\nSuggestion: Provide a valid path to the exported configuration file",
+                    path.display()
+                ),
+            ));
+        }
+        fs::read_to_string(path)?
+    } else {
+        env::var("AGENTIO_CONFIG").ok().filter(|s|!s.is_empty()).ok_or_else(||invalid("No configuration source provided\nSuggestion: Provide a file path or set AGENTIO_CONFIG environment variable"))?
+    };
+    let value:Value=crypto::decrypt(blob.trim(),&key).and_then(|plain|serde_json::from_slice(&plain).ok()).ok_or_else(||Error("AUTH_FAILED","Failed to decrypt configuration\nSuggestion: Check that you are using the correct encryption key".into()))?;
+    if value["version"] != 1 {
+        return Err(invalid(format!(
+            "Unsupported export version: {}\nSuggestion: This version of agentio may not support this export format",
+            value["version"]
+        )));
+    }
+    if !value["config"]["profiles"].as_object().is_some_and(|p| {
+        p.values().all(|a| {
+            a.as_array()
+                .is_some_and(|v| v.iter().all(|entry| name(entry).is_some()))
+        })
+    }) || !value["credentials"]
+        .as_object()
+        .is_some_and(|o| o.values().all(Value::is_object))
+    {
+        return Err(invalid("Invalid exported profiles or credentials"));
+    }
+    Ok(value)
+}
+fn selected_indices(raw: &str, n: usize) -> crate::cli::Result<std::collections::BTreeSet<usize>> {
+    let bad = || crate::cli::invalid("Select profiles by number, separated by commas");
+    if raw.eq_ignore_ascii_case("all") {
+        return Ok((0..n).collect());
+    }
+    raw.split(',')
+        .map(|part| {
+            part.trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|i| (1..=n).contains(i))
+                .map(|i| i - 1)
+                .ok_or_else(bad)
+        })
+        .collect()
+}
+pub fn export(data: &Value, a: &crate::cli::Args) -> crate::cli::Result<()> {
+    use crate::cli::*;
+    let key = match a.get("key") {
+        Some(s) => export_key(s)?,
+        None => Zeroizing::new(crypto::random_key()),
+    };
+    let mut entries = vec![];
+    for (svc, profiles) in data["config"]["profiles"]
+        .as_object()
+        .ok_or_else(|| config("Malformed profiles"))?
+    {
+        for entry in profiles
+            .as_array()
+            .ok_or_else(|| config("Malformed profile list"))?
+        {
+            entries.push((
+                svc,
+                name(entry).ok_or_else(|| config("Malformed profile"))?,
+                entry,
+            ))
         }
     }
-    if !all && std::io::stdin().is_terminal() {
-        return None;
+    if entries.is_empty() {
+        return Err(Error("NOT_FOUND","No profiles configured\nSuggestion: Add profiles first with: agentio <service> profile add".into()));
     }
+    let choice = if !a.has("all") && std::io::stdin().is_terminal() {
+        for (i, (svc, profile, _)) in entries.iter().enumerate() {
+            eprintln!("  {}. {svc}: {profile}", i + 1)
+        }
+        let answer = prompt(
+            "Profiles to export (all or comma-separated numbers) [all]",
+            false,
+        )?;
+        if answer.is_empty() {
+            "all".to_owned()
+        } else {
+            answer
+        }
+    } else {
+        "all".to_owned()
+    };
+    let selected = selected_indices(&choice, entries.len())?;
+    let count = selected.len();
     let mut out = json!({"version":1,"config":{"profiles":{}},"credentials":{}});
-    let mut count = 0;
-    for (id, entries) in data["config"]["profiles"].as_object()? {
-        let profiles = entries.as_array()?;
-        if profiles.is_empty() {
-            continue;
-        }
-        count += profiles.len();
-        out["config"]["profiles"][id] = entries.clone();
-        for entry in profiles {
-            let profile = name(entry)?;
-            let cred = &data["credentials"][id][profile];
-            if !cred.is_null() {
-                out["credentials"][id][profile] = cred.clone();
-            }
+    for i in selected {
+        let (svc, profile, entry) = entries[i];
+        out["config"]["profiles"]
+            .as_object_mut()
+            .unwrap()
+            .entry(svc)
+            .or_insert(json!([]))
+            .as_array_mut()
+            .unwrap()
+            .push(entry.clone());
+        if let Some(c) = data["credentials"][svc]
+            .get(profile)
+            .filter(|c| !c.is_null())
+        {
+            out["credentials"][svc][profile] = c.clone()
         }
     }
-    if count == 0 {
-        return None;
-    }
-    let key = Zeroizing::new(key.unwrap_or_else(crypto::random_key));
-    let plain = Zeroizing::new(serde_json::to_vec(&out).ok()?);
+    let plain =
+        Zeroizing::new(serde_json::to_vec(&out).map_err(|_| config("Unable to serialize export"))?);
     let encrypted = crypto::encrypt(&plain, &key);
     let noun = if count == 1 { "profile" } else { "profiles" };
-    if let Some(file) = file {
-        let dest = env::current_dir().ok()?.join(file);
-        let mut tmp = tempfile::NamedTempFile::new_in(dest.parent()?).ok()?;
-        tmp.write_all(encrypted.as_bytes()).ok()?;
-        tmp.persist(&dest).ok()?;
+    if let Some(file) = a.get("file") {
+        let dest = env::current_dir()?.join(file);
+        crate::store::private(&dest, encrypted.as_bytes(), false)?;
         eprintln!("Exported {count} {noun} to {}", dest.display());
     } else {
-        eprintln!("Exported {count} {noun}");
+        eprintln!("Exported {count} {noun}")
     }
     println!("AGENTIO_KEY={}", *key);
-    if file.is_none() {
-        println!("AGENTIO_CONFIG={encrypted}");
+    if !a.has("file") {
+        println!("AGENTIO_CONFIG={encrypted}")
     }
-    Some(0)
+    Ok(())
+}
+#[test]
+fn export_selection() {
+    assert_eq!(
+        selected_indices("2,1,2", 3)
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert_eq!(selected_indices("all", 3).unwrap().len(), 3);
+    for invalid in ["4", "0", "2,", "bad", ""] {
+        assert!(selected_indices(invalid, 3).is_err())
+    }
 }
 
 /// Only the host can read the entire vault. GitHub receives the portable

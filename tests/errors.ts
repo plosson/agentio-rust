@@ -18,6 +18,8 @@ function compare(command:string){
 }
 assert.equal(run(['vault','init','--no-migrate']).status,0);
 for(const cmd of [
+ 'vault export --all','vault export --key invalid','vault import','vault import --key invalid',
+ 'vault import missing --key '+'0'.repeat(64),'vault import --key '+'0'.repeat(64),
  'gmail list --profile','secrets get','notes list --bad','notes list one two','gmail list --json','secrets list --json=yes',
  'secrets profile remove','secrets get TEST extra','notes list --profilee','profile add','notes list --json',
  'secrets get TEST --profile example','secrets profile remove --profile example','profile reauth notes',
