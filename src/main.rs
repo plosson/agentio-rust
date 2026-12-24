@@ -8,6 +8,7 @@ mod daemon;
 mod discourse;
 mod dropbox;
 mod elastic;
+mod falco;
 mod github;
 mod google;
 mod higgsfield;

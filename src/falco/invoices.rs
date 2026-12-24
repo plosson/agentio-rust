@@ -1,0 +1,358 @@
+use super::*;
+use chrono::{Datelike, Days, Months, NaiveDate};
+const DOC: &str = "billing-documents";
+fn due(date: NaiveDate, s: &str) -> Option<NaiveDate> {
+    let s = s.trim();
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=3).contains(&n) {
+        return None;
+    }
+    let count = s[..n].parse::<u32>().ok()?;
+    let mut rule = &s[n..];
+    let months = rule.starts_with(['m', 'M']);
+    if rule.starts_with(['m', 'M', 'd', 'D', 'j', 'J']) {
+        rule = &rule[1..]
+    }
+    let end = |d: NaiveDate| {
+        d.with_day(1)?
+            .checked_add_months(Months::new(1))?
+            .pred_opt()
+    };
+    let d = match rule {
+        "f" | "e" => end(date)?,
+        "" | "F" | "E" => date,
+        _ => return None,
+    };
+    let d = if months {
+        d.checked_add_months(Months::new(count))?
+    } else {
+        d.checked_add_days(Days::new(count.into()))?
+    };
+    if matches!(rule, "F" | "E") {
+        end(d)
+    } else {
+        Some(d)
+    }
+}
+fn reference(kind: &str, n: u64) -> Result<String> {
+    if n > 999999999 {
+        return Err(invalid("Invalid document number"));
+    }
+    let digits = if kind == "invoice" {
+        1000000000
+    } else {
+        2000000000
+    } + n;
+    let check = match digits % 97 {
+        0 => 97,
+        r => r,
+    };
+    let s = format!("{digits}{check:02}");
+    Ok(format!("+++{}/{}/{}+++", &s[..3], &s[3..7], &s[7..]))
+}
+fn get(api: &Api, id: &str) -> Result<Value> {
+    let v = api.billing(
+        "GET",
+        &format!("{DOC}/{}/details", segment(id)?),
+        Value::Null,
+    )?;
+    if v["Id"] != id {
+        return Err(missing());
+    }
+    Ok(v)
+}
+fn kind(v: &Value) -> Result<&'static str> {
+    match text(v, "Type") {
+        "Invoice" => Ok("invoice"),
+        "CreditNote" => Ok("credit-note"),
+        _ => Err(invalid("Expected an invoice or credit note")),
+    }
+}
+fn create(api: &Api, a: &Args) -> Result<Value> {
+    let date = a
+        .get("date")
+        .map(day)
+        .transpose()?
+        .unwrap_or_else(|| chrono::Local::now().date_naive());
+    if a.has("due") && a.has("due-in") {
+        return Err(invalid("Give --due or --due-in"));
+    }
+    let src = if let Some(s) = a.get("from") {
+        let v = get(api, s)?;
+        kind(&v)?;
+        v
+    } else {
+        Value::Null
+    };
+    let mut b = math::compute(a, &src)?;
+    let name = a
+        .get("customer")
+        .or(src["CustomerId"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| invalid("Missing customer"))?;
+    let c = customers::resolve(api, name)?;
+    let o = api.organization()?;
+    if c["Id"].is_null() || o["id"] != api.org {
+        return Err(malformed());
+    }
+    let deadline = if let Some(s) = a.get("due") {
+        day(s)?
+    } else if let Some(s) = a.get("due-in") {
+        due(date, s).ok_or_else(|| invalid("Invalid due date format"))?
+    } else {
+        due(date, text(&c, "DueDateFormat"))
+            .or_else(|| due(date, text(&o, "dueDateFormat")))
+            .unwrap_or(date)
+    };
+    if deadline < date {
+        return Err(invalid("Due date before document date"));
+    }
+    let credit = a.has("credit-note");
+    let lang = c["LanguageCode"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or(o["defaultLanguageCode"].as_str())
+        .unwrap_or("fr");
+    let footer = a
+        .get("footer")
+        .or_else(|| {
+            o[if credit {
+                "creditNoteFooter"
+            } else {
+                "invoiceFooter"
+            }][format!("content{}", lang.to_uppercase())]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            o[if credit {
+                "defaultCreditNoteText"
+            } else {
+                "defaultInvoiceText"
+            }]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        });
+    for k in "BillingDocumentId ProfileId DocumentNumber Communication SendDate AdvancePayment TotalToPay MainComment CustomLegalText CustomerMemo PersonalNote DocumentLabel ExonerationType PaymentStatus CostSectionCode RecurringInvoiceTemplateId PeriodStartDate PeriodEndDate MasterEstimateId MasterProformaId".split_whitespace(){b[k]=Value::Null}
+    for (prefix, d) in [("CreationDate", date), ("DueDate", deadline)] {
+        b[prefix] = json!(format!("{d}T00:00:00"));
+        b[format!("{prefix}Year")] = json!(d.year());
+        b[format!("{prefix}Month")] = json!(d.month());
+        b[format!("{prefix}Day")] = json!(d.day())
+    }
+    for k in "Name Name2 Address1 Address2 ZipCode Locality VatNumber EmailAddress PhoneNumber"
+        .split_whitespace()
+    {
+        b[format!(
+            "Receiver{}{k}",
+            if k.starts_with("Name") { "Company" } else { "" }
+        )] = c[k].clone()
+    }
+    for (k, f) in [
+        ("name", "SenderCompanyName"),
+        ("address1", "SenderAddress1"),
+        ("address2", "SenderAddress2"),
+        ("zipCode", "SenderZipCode"),
+        ("locality", "SenderLocality"),
+        ("vatNumber", "SenderVatNumber"),
+        ("establishmentNumber", "SenderEstablishmentNumber"),
+        ("phone", "SenderPhoneNumber"),
+        ("iban", "Iban"),
+        ("bic", "Bic"),
+        ("bankLabel", "BankLabel"),
+    ] {
+        if let Some(v) = o.get(k) {
+            b[f] = v.clone()
+        }
+    }
+    for k in "ShowCountry ShowArticleUnit ShowPeriod ShowCustomerPhone ShowFooterLogo DisableVat DisableTotalArea DisableQuantity DisablePaymentInfo HideArticlePrice HideArticleReference".split_whitespace(){b[k]=json!(o[format!("{}{}",k[..1].to_lowercase(),&k[1..])]==true||credit&&k=="DisablePaymentInfo")}
+    let extra = json!({"OrganizationId":api.org,"CustomerId":c["Id"],"DocumentType":if credit{"CreditNote"}else{"Invoice"},"BillingDocumentStatus":"Draft","CommunicationType":"Vcs","ReceiverCountryCode":c["CountryCode"].as_str().unwrap_or("BE"),"AdditionalEmails":c["AdditionalEmails"],"SenderEmailAddress":o["email"].as_str().map(str::trim),"ReplyToEmail":o["replyToEmail"].as_str().map(str::trim),"AdditionalBankAccounts":items(&o,"additionalBankAccounts"),"CurrencyCode":o["currencyCode"].as_str().unwrap_or("EUR"),"Language":lang,"CustomerLanguage":lang,"DiscountEnabled":false,"TopComment":a.get("comment"),"CustomText":footer,"PurchaseOrderReference":a.get("po"),"HasGoods":true,"HasServices":true,"NeedReducedVatCertificate":false,"AttachedFileIds":[],"AttachedFiles":[],"LogoId":o["logoId"],"FooterLogoId":o["footerLogoId"],"Color":o["color"],"FooterFrequency":o["footerFrequency"].as_str().unwrap_or("None"),"IsPartialPaymentFinalInvoice":false,"IsIntermediaryInvoice":false});
+    b.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    if !text(&o, "logoId").is_empty() {
+        b["LogoSize"] = o["logoSize"].as_u64().unwrap_or(100).into()
+    }
+    if a.has("dry-run") {
+        return Ok(json!({"dryRun":true,"payload":b}));
+    }
+    let created = api.billing("POST", DOC, b)?;
+    get(api, text(&created, "Id"))
+}
+pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
+    if op == "invoices create" {
+        return create(api, a);
+    }
+    let id = a.arg(0)?;
+    let d = get(api, id)?;
+    if op == "invoices get" {
+        return Ok(d);
+    }
+    if d["Status"] != "Draft" {
+        return Err(invalid("Only a draft can be sent or deleted"));
+    }
+    if op == "invoices delete" {
+        api.billing("DELETE", &format!("{DOC}/{}", segment(id)?), Value::Null)?;
+        return Ok(json!({"deleted":id}));
+    }
+    if op != "invoices send" {
+        return Err(invalid("Unknown invoice operation"));
+    }
+    let kind = kind(&d)?;
+    let date = if let Some(s) = d["CreationDate"].as_str() {
+        day(s.get(..10).unwrap_or(""))?
+    } else {
+        chrono::Local::now().date_naive()
+    };
+    let info = api.billing(
+        "GET",
+        &format!(
+            "{DOC}/new-{kind}-info/{}?year={}&month={}",
+            enc(api.org),
+            date.year(),
+            date.month()
+        ),
+        Value::Null,
+    )?;
+    if info["NoNumberLeft"] == true {
+        return Err(Error("API_ERROR", "No document numbers left".into()));
+    }
+    let n = info["NextNumber"].as_u64().ok_or_else(malformed)?;
+    let reference = reference(kind, n)?;
+    let receiver = a.get("to").unwrap_or(text(&d, "ReceiverEmailAddress"));
+    if a.has("email") && receiver.is_empty() {
+        return Err(invalid("Missing recipient email"));
+    }
+    if a.has("peppol")
+        && text(&d, "ReceiverPeppolIdentifier").is_empty()
+        && customers::get(api, text(&d, "CustomerId"))?["IsPeppolRecipient"] != true
+    {
+        return Err(invalid("Customer is not a Peppol recipient"));
+    }
+    if a.has("dry-run") {
+        return Ok(
+            json!({"dryRun":true,"id":id,"number":n,"reference":reference,"email":a.has("email"),"peppol":a.has("peppol"),"receiver":receiver}),
+        );
+    }
+    let org = api.organization()?;
+    let lang = d["Language"]
+        .as_str()
+        .or(org["defaultLanguageCode"].as_str())
+        .unwrap_or("fr");
+    let msg = a.get("message").unwrap_or_else(|| {
+        text(
+            &org[if kind == "invoice" {
+                "invoiceEmail"
+            } else {
+                "creditNoteEmail"
+            }],
+            &format!("content{}", lang.to_uppercase()),
+        )
+    });
+    let cc = a
+        .get("cc")
+        .map(customers::emails)
+        .unwrap_or_else(|| text(&d, "AdditionalEmails").to_owned());
+    let mut b = json!({"OrganizationId":api.org,"BillingDocumentId":id,"DocumentNumber":n,"Communication":reference,"SendByEmail":a.has("email"),"SendByPeppol":a.has("peppol"),"ReceiverEmail":receiver,"SenderEmail":text(&org,"email"),"AdditionalEmails":cc,"EmailContent":msg,"UsePeppolTestServer":false});
+    if let Some(x) = d.get("PaymentStatus") {
+        b["PaymentStatus"] = x.clone()
+    }
+    let result = api.billing("POST", &format!("{DOC}/send"), b)?;
+    let mut sent = get(api, id)?;
+    if !a.has("json")
+        && ["HasError", "HasEmailError", "HasPeppolError"]
+            .iter()
+            .any(|k| result[k] == true)
+    {
+        return Err(Error(
+            "API_ERROR",
+            "Check the document in Falco before retrying delivery".into(),
+        ));
+    }
+    sent["sendResult"] = result;
+    Ok(sent)
+}
+
+#[test]
+fn bun_draft_parity() {
+    use tiny_http::{Response, Server};
+    let r = std::process::Command::new("bun")
+        .arg("tests/falco.ts")
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let data: Value = serde_json::from_slice(&r.stdout).unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let c = data["customer"].clone();
+    let o = data["organization"].clone();
+    let worker = std::thread::spawn(move || {
+        for _ in 0..4 {
+            for (path, v) in [
+                (format!("/customers/customer/{}", text(&c, "Id")), &c),
+                ("/organizations/org/detail".into(), &o),
+            ] {
+                let req = server
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(req.url(), path);
+                assert_eq!(req.method().as_str(), "GET");
+                req.respond(Response::from_string(v.to_string())).unwrap()
+            }
+        }
+    });
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), data["lines"].to_string()).unwrap();
+    let cat = crate::catalog::load();
+    let api = Api {
+        base: &base,
+        bill: &base,
+        token: "fixture",
+        org: "org",
+    };
+    for case in items(&data, "cases") {
+        let mut args = vec![
+            "falco",
+            "invoices",
+            "create",
+            "--dry-run",
+            "--customer",
+            text(&data["customer"], "Id"),
+            "--lines",
+            tmp.path().to_str().unwrap(),
+            "--date",
+            "2026-01-31",
+            "--due-in",
+            text(case, "terms"),
+            "--json",
+        ];
+        if case["vatIncluded"] == true {
+            args.push("--vat-included")
+        }
+        if case["kind"] == "credit-note" {
+            args.push("--credit-note")
+        }
+        let a = Args::parse(&cat, &args).unwrap();
+        let ctx = Context {
+            args: &a,
+            credentials: &Value::Null,
+            profile: "demo",
+            read_only: true,
+            service: "falco",
+        };
+        let v = super::execute(&ctx, &api).unwrap();
+        assert_eq!(
+            reference(text(case, "kind"), 123456).unwrap(),
+            case["reference"]
+        );
+        for (k, x) in case["payload"].as_object().unwrap() {
+            assert_eq!(v["payload"].get(k), Some(x), "{k}")
+        }
+        assert_eq!(
+            v["payload"].as_object().unwrap().len(),
+            case["payload"].as_object().unwrap().len()
+        )
+    }
+    worker.join().unwrap()
+}

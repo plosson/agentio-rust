@@ -109,6 +109,14 @@ impl Plugin {
 }
 pub static REGISTRY: &[Plugin] = &[
     Plugin {
+        id: "falco",
+        setup: Some(crate::falco::setup),
+        handler: crate::falco::run,
+        validate: crate::falco::validate,
+        refresh: Some(crate::falco::refresh),
+        private_fields: &["refreshToken"],
+    },
+    Plugin {
         id: "revolut",
         setup: Some(crate::revolut::setup),
         handler: crate::revolut::run,
