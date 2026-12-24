@@ -1,4 +1,6 @@
 mod admin;
+mod audit;
+use audit::Audit;
 mod dashboard;
 mod definitions;
 mod keepalive;
@@ -101,6 +103,7 @@ fn list(data: &Value, key: &Value) -> Value {
     json!({"profiles":profiles,"services":services,"canManageProfiles":manages(key)})
 }
 struct State {
+    json: bool,
     extensions: Value,
     admin: admin::Admin,
     sessions: sessions::Sessions,
@@ -151,7 +154,7 @@ impl State {
         let Some(data) = &self.data else {
             return (423, json!({"error":"Vault locked","code":"VAULT_LOCKED"}));
         };
-        let local = json!({"id":"local","allowedProfiles":"*","canManageProfiles":true,"requestsPerMinute":120});
+        let local = json!({"id":"local","name":"local owner","allowedProfiles":"*","canManageProfiles":true,"requestsPerMinute":120});
         let owner = (path.starts_with("/v1/sessions/") || path == "/v1/profiles")
             && self.sessions.local(req);
         let Some(key) = (if owner {
@@ -198,7 +201,7 @@ impl State {
             (data, key)
         };
         if path.starts_with("/v1/sessions/") {
-            return match self.sessions.route(home, req, path, data, key) {
+            return match self.sessions.route(home, req, path, data, key, self.json) {
                 Ok(result) => result,
                 Err(Error(code, msg)) => (
                     match code {
@@ -212,7 +215,7 @@ impl State {
             };
         }
         if let Some(id) = path.strip_prefix("/v1/services/") {
-            return definitions::route(home, req, id, data, key, self.admin.password());
+            return definitions::route(home, req, id, data, key, self.admin.password(), self.json);
         }
         if path == "/v1/profiles" && method == "GET" {
             return (200, list(data, key));
@@ -223,8 +226,16 @@ impl State {
             if !manages(key) {
                 return (403, json!({"error":"Managing profiles is not permitted"}));
             }
-            return match write_profile(home, req, svc, id, self.admin.password(), &self.extensions)
-            {
+            let action = match method {
+                "PUT" => "save",
+                "PATCH" => "rename",
+                _ => "delete",
+            };
+            let result = write_profile(home, req, svc, id, self.admin.password(), &self.extensions);
+            if let (Ok(service), Ok(name)) = (decode_name(svc), decode_name(id)) {
+                Audit::new(self.json, key, action, &service, &name).finish(&result);
+            }
+            return match result {
                 Ok(result) => result,
                 Err(Error(code, message)) => (
                     match code {
@@ -450,6 +461,7 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
         }
     };
     let mut state = State {
+        json: a.has("json"),
         extensions: json!({"services":cat["services"],"external":cat["external"]}),
         started: Instant::now(),
         data: load(),
@@ -593,6 +605,10 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
                     .map(|h| h.value.as_str())
                     .unwrap_or("")
             };
+            if code == 200 || code == 502 {
+                Audit::new(state.json, key, "credentials", &svc, &profile)
+                    .log(&outcome, body["refreshed"].as_bool());
+            }
             crate::usage::record(
                 Path::new(path),
                 crate::usage::Event {

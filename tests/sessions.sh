@@ -67,7 +67,7 @@ STUB
 chmod 700 "$HOME/agentio-session"
 r() { "$HOME/agentio" "$@"; }
 r vault init --no-migrate
-"$HOME/agentio" daemon start --host 127.0.0.1 --port 0 --json > "$HOME/listener" &
+"$HOME/agentio" daemon start --host 127.0.0.1 --port 0 --json > "$HOME/listener" 2>"$HOME/audit" &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 for i in $(seq 1 100); do [ -s "$HOME/listener" ] && break; sleep .1; done
@@ -120,3 +120,11 @@ export MANAGER="$(r key create manager --profiles whatsapp/demo --url "$url" --c
 timeout 70 bun tests/pairing.ts
 export WRITER="$(r key create writer --profiles whatsapp/demo --url "$url")"
 timeout 35 bun tests/session-queue.ts
+grep -Fq 'action=session.send key=local (local owner) profile=whatsapp/demo outcome=ok' "$HOME/audit"
+grep -Eq 'action=session.send .*\(reader\) profile=whatsapp/demo outcome=read_only' "$HOME/audit"
+grep -Eq 'action=session.send .*\(writer\) profile=whatsapp/demo outcome=permission_denied' "$HOME/audit"
+grep -Eq 'action=session.media .*profile=whatsapp/demo outcome=api_error' "$HOME/audit"
+# Pairing can use a phone number as the profile name. Only that label may include it.
+if sed -E 's#profile=whatsapp/[+]12345678(-readonly|-2)? #profile=whatsapp/name #g' "$HOME/audit" |
+  grep -Eq 'agio1[.]|1234567[018]|queued|fixture|action=session.send .*[(]writer[)].*outcome=ok'; then exit 1; fi
+echo 'Session result audit and sensitive field checks passed'

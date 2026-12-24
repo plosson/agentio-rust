@@ -73,7 +73,7 @@ compare secrets list --reveal --json
 echo 'Docker parity checks passed'
 r secrets profile add --profile hidden
 r secrets set OTHER hidden --profile hidden
-./target/release/agentio daemon start --host 127.0.0.1 --port 0 --json > "$HOME/listener" &
+./target/release/agentio daemon start --host 127.0.0.1 --port 0 --json > "$HOME/listener" 2>"$HOME/audit" &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 for i in $(seq 1 100); do [ -s "$HOME/listener" ] && break; sleep .1; done
@@ -157,3 +157,9 @@ r usage --by profile --json | grep -q 'notes/remote-renamed'
 r usage --by key --json | grep -q 'manager'
 remote profile remove notes remote-renamed
 echo 'Shared service setup and remote usage checks passed'
+for action in save rename delete credentials; do
+  grep -Eq "action=$action .*profile=secrets/(created|edited) outcome=ok" "$HOME/audit"
+done
+grep -Eq 'action=credentials .*profile=notes/remote-lab outcome=ok refreshed=false' "$HOME/audit"
+if grep -Eq 'agio1\.|test-key|private.header.value|NEW example' "$HOME/audit"; then exit 1; fi
+echo 'Credential and profile audit checks passed'

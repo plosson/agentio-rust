@@ -55,6 +55,8 @@ try{
  changed=false;
  await run(['mcp','add','hidden',String(server.url)+'modern','--bearer','fixture']);
  const daemon=spawn('./target/release/agentio',['daemon','start','--host','127.0.0.1','--port','0','--json'],{env});
+ let audit="";
+ daemon.stderr.on("data", chunk=>audit+=chunk);
  const lines=createInterface({input:daemon.stdout});
  const timer=setTimeout(()=>daemon.kill(),60000);
  try{
@@ -82,6 +84,8 @@ try{
   await remote(['shared','profile','remove','--profile','default']);
   await remote(['mcp','remove','shared']);
   assert.deepEqual(JSON.parse(await remote(list,0,reader)),[]);
+  for (const action of ["define","undefine"]) assert.match(audit,new RegExp("action="+action+" key=.* profile=shared/- outcome=ok"));
+  assert.doesNotMatch(audit,/Bearer fixture|agio1[.]/);
   console.log('Scoped remote MCP discovery, tool policies and concurrent update checks passed');
  }finally{clearTimeout(timer);daemon.kill();lines.close()}
  console.log('MCP catalog interoperability, legacy and modern transport, argument and held-access checks passed');

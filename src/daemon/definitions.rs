@@ -26,6 +26,7 @@ pub(super) fn route(
     data: &Value,
     key: &Value,
     password: Option<&str>,
+    json: bool,
 ) -> (u16, Value) {
     let missing = (
         404,
@@ -44,7 +45,14 @@ pub(super) fn route(
     if !manages(key) {
         return (403, json!({"error":"Managing services is not permitted"}));
     }
-    match write(home, req, id, password) {
+    let action = match req.method().as_str() {
+        "PUT" => "define",
+        "DELETE" => "undefine",
+        _ => return missing,
+    };
+    let result = write(home, req, id, password);
+    Audit::new(json, key, action, id, "-").finish(&result);
+    match result {
         Ok(v) => v,
         Err(Error(code, e)) => (
             match code {

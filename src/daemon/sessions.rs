@@ -177,6 +177,7 @@ fn parse_reply(line: &str) -> Result<Value> {
 }
 
 struct Operation {
+    audit: Option<Audit>,
     op: String,
     params: Value,
     ro: bool,
@@ -207,11 +208,27 @@ impl Job {
     fn finish(self, result: Result<Value>) {
         std::thread::spawn(move || {
             let _permit = self.permit;
-            let response = match result {
-                Ok(v) if self.command.op == "media" => {
-                    let _ = send_media(self.req, v);
-                    return;
+            if self.command.op == "media"
+                && let Ok(v) = result
+            {
+                let response = media_response(v);
+                if let Some(audit) = self.command.audit {
+                    audit.log(
+                        if response.status_code().0 == 200 {
+                            "ok"
+                        } else {
+                            "api_error"
+                        },
+                        None,
+                    );
                 }
+                let _ = self.req.respond(response);
+                return;
+            }
+            if let Some(audit) = self.command.audit {
+                audit.finish(&result);
+            }
+            let response = match result {
                 Ok(v) if self.command.op == "status" => (200, status(&v, self.command.ro)),
                 Ok(v) => (200, v),
                 Err(Error(code, msg)) => (
@@ -243,16 +260,13 @@ fn json_response(code: u16, v: Value) -> Response<std::io::Cursor<Vec<u8>>> {
         .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
         .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
 }
-fn send_media(req: Request, body: Value) -> std::io::Result<()> {
+fn media_response(body: Value) -> Response<std::io::Cursor<Vec<u8>>> {
     let Some(bytes) = body["bytes"].as_str().and_then(|encoded| {
         base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .ok()
     }) else {
-        return req.respond(json_response(
-            502,
-            json!({"error":"Invalid media","code":"API_ERROR"}),
-        ));
+        return json_response(502, json!({"error":"Invalid media","code":"API_ERROR"}));
     };
     let name = crate::whatsapp::filename(&body);
     let mime = body["media"]["mimetype"]
@@ -271,7 +285,7 @@ fn send_media(req: Request, body: Value) -> std::io::Result<()> {
     ) {
         r.add_header(h)
     }
-    req.respond(r)
+    r
 }
 mod pairing;
 use pairing::{Outcome, Pending};
@@ -398,6 +412,7 @@ impl Sessions {
         path: &str,
         data: &Value,
         key: &Value,
+        json: bool,
     ) -> Result<(u16, Value)> {
         let parts = path.split('/').collect::<Vec<_>>();
         let ["", "v1", "sessions", "whatsapp", raw, tail @ ..] = parts.as_slice() else {
@@ -436,7 +451,19 @@ impl Sessions {
             json!({})
         };
         if op == "pair" {
-            return self.pairing(home, &method, &id, &b, data, key);
+            let result = self.pairing(home, &method, &id, &b, data, key);
+            if matches!(method.as_str(), "POST" | "DELETE")
+                && manages(key)
+                && key["readOnly"] != true
+            {
+                let action = if method == "POST" {
+                    "pair"
+                } else {
+                    "pair.cancel"
+                };
+                Audit::new(json, key, action, SERVICE, &id).finish(&result);
+            }
+            return result;
         }
         let entry =
             entry.ok_or_else(|| Error("PROFILE_NOT_FOUND", "No such session profile".into()))?;
@@ -453,17 +480,35 @@ impl Sessions {
                 format!("Unknown WhatsApp operation: {op}"),
             ));
         }
+        let audit =
+            (op != "status").then(|| Audit::new(json, key, &format!("session.{op}"), SERVICE, &id));
         if ro && op == "send" {
-            return Err(denied());
+            if let Some(event) = audit {
+                event.log("read_only", None);
+            }
+            return Err(Error(
+                "PERMISSION_DENIED",
+                format!("Cannot send: profile \"{id}\" is read-only"),
+            ));
         }
-        validate_operation(op, &mut b, ro)?;
-        let worker = self.active.get_mut(&id).ok_or_else(down)?;
+        let worker = match validate_operation(op, &mut b, ro)
+            .and_then(|_| self.active.get_mut(&id).ok_or_else(down))
+        {
+            Ok(worker) => worker,
+            Err(e) => {
+                if let Some(event) = audit {
+                    event.log(e.0, None);
+                }
+                return Err(e);
+            }
+        };
         if worker.queue.len() >= 16 || Arc::strong_count(&self.permits) > 32 {
             return Ok((429, json!({"error":"Session busy","code":"RATE_LIMITED"})));
         }
         self.next = Some((
             id,
             Operation {
+                audit,
                 op: op.into(),
                 params: b,
                 ro,
