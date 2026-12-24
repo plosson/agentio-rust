@@ -498,6 +498,16 @@ pub fn renewal_name(data: &Value, a: &Args) -> Result<String> {
 }
 pub fn renew(a: &Args, id: &str, existing: &Value) -> Result<Option<Value>> {
     let svc = a.arg(0)?;
+    if svc == "spotify" {
+        return crate::spotify::signin(
+            existing["clientId"]
+                .as_str()
+                .ok_or_else(|| config("Missing Spotify client ID"))?,
+            existing["readOnly"] == true,
+            a.has("no-browser"),
+        )
+        .map(Some);
+    }
     if svc == "claude" {
         if existing.is_object() && existing["kind"] != "account" {
             return Err(invalid("Only a Claude account sign-in can be renewed"));

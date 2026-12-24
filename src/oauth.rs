@@ -12,7 +12,9 @@ pub fn authorize(
         .server_addr()
         .to_ip()
         .ok_or_else(|| config("Missing callback address"))?;
-    let redirect = if svc == "Google" {
+    let redirect = if svc == "Spotify" {
+        format!("http://{addr}/callback")
+    } else if svc == "Google" {
         format!("http://{addr}/")
     } else {
         format!("http://localhost:{}/callback", addr.port())

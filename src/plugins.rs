@@ -109,6 +109,14 @@ impl Plugin {
 }
 pub static REGISTRY: &[Plugin] = &[
     Plugin {
+        id: "spotify",
+        setup: Some(crate::spotify::setup),
+        handler: crate::spotify::run,
+        refresh: Some(crate::spotify::refresh),
+        validate: crate::spotify::validate,
+        private_fields: &["refreshToken"],
+    },
+    Plugin {
         id: "claude",
         setup: Some(crate::claude::setup),
         handler: crate::claude::run,

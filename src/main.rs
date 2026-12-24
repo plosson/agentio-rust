@@ -26,6 +26,7 @@ mod rss;
 mod secrets;
 mod services;
 mod slack;
+mod spotify;
 mod sql;
 mod status;
 mod store;
