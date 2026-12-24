@@ -227,14 +227,21 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
             "webhook" => {
                 let url = prompt("Webhook URL", true)?;
                 if !url.starts_with("https://chat.googleapis.com/") {
-                    return Err(invalid("Not a Google Chat webhook URL"));
+                    return Err(invalid(
+                        "Not a Google Chat webhook URL\nSuggestion: It starts with https://chat.googleapis.com/",
+                    ));
                 }
-                services::request(
-                    "POST",
-                    &url,
-                    None,
-                    json!({"text":"Test message from agentio"}),
-                )?;
+                let check=services::request_raw("POST",&url,None,json!({"text":"Test message from agentio"}))
+                    .map_err(|_|Error("API_ERROR","Failed to validate webhook\nSuggestion: Check that the URL is correct and accessible".into()))?;
+                if !check.status().is_success() {
+                    return Err(Error(
+                        "API_ERROR",
+                        format!(
+                            "Webhook validation failed: {}\nSuggestion: Check the webhook URL and try again",
+                            check.status().as_u16()
+                        ),
+                    ));
+                }
                 crate::profiles::add(
                     store,
                     a,
@@ -307,7 +314,10 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     );
     credentials["email"] = email.into();
     if svc == "gchat" {
-        credentials["type"] = "oauth".into()
+        credentials["type"] = "oauth".into();
+        if !a.has("chat-method") {
+            validate("gchat",&credentials).map_err(|e|Error("AUTH_FAILED",format!("Failed to validate Google Chat access: {}\nSuggestion: Google Chat API requires a Google Workspace account. Personal Gmail accounts cannot use the Chat API.",e.1)))?;
+        }
     }
     if svc == "gdrive" {
         credentials["accessLevel"] = if a.has("read-only") || a.has("readonly") {
@@ -387,7 +397,7 @@ mod wire_tests {
         };
         let client = Client::new(&ctx, &base).unwrap();
         if argv[0] == "gchat" {
-            chat::execute(&ctx, &client).unwrap()
+            chat::execute(&ctx, &client, &client, &client).unwrap()
         } else if argv[0] == "gcal" {
             calendar::execute(&ctx, &client).unwrap();
         } else if matches!(
@@ -757,6 +767,12 @@ mod comparison {
         )
         .unwrap();
         println!("BEGIN OUTPUT");
+        if args.path[0] == "gchat"
+            && let Err(Error(code, msg)) = chat::prepare(&mut args)
+        {
+            println!("{code}: {msg}\nEND OUTPUT");
+            return;
+        }
         if args.path[0] == "gmail"
             && let Err(Error(code, msg)) = gmail::prepare(&mut args)
         {
@@ -777,12 +793,23 @@ mod comparison {
             service: &args.path[0],
             profile: "demo",
             read_only: std::env::var_os("GOOGLE_READ_ONLY").is_some(),
-            credentials: &json!({"access_token":"synthetic-google-token"}),
+            credentials: &json!({"access_token":"synthetic-google-token","email":"test@example.org","type":"oauth","scope":std::env::var("GOOGLE_SCOPE").ok()}),
         };
         let base = std::env::var("GOOGLE_FIXTURE").unwrap();
         assert!(base.starts_with("http://127.0.0.1:"));
         let client = Client::new(&ctx, &base).unwrap();
         let result = match ctx.service {
+            "gchat" if std::env::var_os("GOOGLE_WEBHOOK").is_some() => chat::webhook(&ctx),
+            "gchat" => {
+                let base = format!(
+                    "{}/drive/v3",
+                    url::Url::parse(&base)
+                        .unwrap()
+                        .origin()
+                        .ascii_serialization()
+                );
+                chat::execute(&ctx, &client, &client, &Client::new(&ctx, &base).unwrap())
+            }
             "gdocs" | "gslides" | "gsheets" | "gscript" => {
                 let drive = format!(
                     "{}/drive/v3",
@@ -804,6 +831,9 @@ mod comparison {
             "gtasks" => tasks::validate(&args).and_then(|_| tasks::execute(&ctx, &client)),
             _ => panic!("unsupported Google fixture"),
         };
+        if let Err(Error("PARTIAL_FAILURE", _)) = &result {
+            std::process::exit(1);
+        }
         if let Err(Error("MAIL_PARTIAL_FAILURE", _)) = &result {
             std::process::exit(5);
         }
@@ -825,6 +855,11 @@ mod comparison {
     #[ignore = "Docker with the Bun reference"]
     fn compare_bun_calendar() {
         compare("tests/calendar.ts")
+    }
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_chat() {
+        compare("tests/chat.ts")
     }
     #[test]
     #[ignore = "Docker with the Bun reference"]

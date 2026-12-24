@@ -1,0 +1,174 @@
+import {mock} from "bun:test";
+import {strict as assert} from "node:assert";
+import {mkdtempSync,existsSync,readFileSync,writeFileSync,unlinkSync,mkdirSync,statSync,readdirSync} from "node:fs";
+import {dirname} from "node:path";
+import {chat} from "@googleapis/chat";
+import {redirect,compareGoogle} from "./google";
+
+process.env.AGENTIO_HOME=mkdtempSync("/tmp/chat-");
+const api=chat({version:"v1"});
+const calls:unknown[]=[];
+const room={name:"spaces/team",displayName:"Engineering",spaceDetails:{description:"Project room"}};
+const stamp="2026-03-10T12:00:00Z";
+const msg={name:"spaces/team/messages/m1",createTime:stamp,lastUpdateTime:stamp,text:"Hello 📫".repeat(20),
+  thread:{name:"spaces/team/threads/t",threadKey:"ignored"},sender:{name:"users/1",type:"HUMAN",displayName:"Original"},
+  attachment:[
+    {name:"spaces/team/messages/m1/attachments/one",contentName:"Plan",contentType:"application/pdf",source:"DRIVE_FILE",driveDataRef:{driveFileId:"doc",ignored:true}},
+    {name:"spaces/team/messages/m1/attachments/two",attachmentDataRef:{resourceName:"media/file",attachmentUploadToken:"private"},downloadUri:"fixture",thumbnailUri:"thumb"}
+  ],cardsV2:[{cardId:"one"},{cardId:"two"}],annotations:[{type:"USER_MENTION"}],attachedGifs:[{uri:"gif"}]};
+const second={name:"spaces/team/messages/m2",createTime:stamp,sender:{name:"users/2"},text:"",cardsV2:[{cardId:"sample"}],attachment:[]};
+const person=(id:string,name:string)=>({resourceName:"people/"+id,names:[{displayName:name}],emailAddresses:[{value:name.toLowerCase()+"@example.org"}]});
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const u=new URL(req.url),path=decodeURIComponent(u.pathname),q=u.searchParams;
+  const raw=Buffer.from(await req.arrayBuffer()).toString("latin1");
+  let body;
+  if(path.startsWith("/upload/")){
+    const boundary=req.headers.get("content-type")!.split("boundary=")[1].replaceAll('"',"");
+    const parts=raw.split("--"+boundary).slice(1,3);
+    const [meta,data]=parts.map(p=>p.slice(p.indexOf("\r\n\r\n")+4,-2));
+    const mime=parts[1].match(/content-type: ([^\r]+)/i)![1];
+    body={...JSON.parse(meta),mime,data};
+  }else body=raw?JSON.parse(Buffer.from(raw,"latin1").toString()):null;
+  calls.push({path,method:req.method,query:[...q].sort(),body,auth:req.headers.get("authorization")});
+  const fail=(status:number)=>Response.json({error:{message:"Fixture failure"}},{status});
+  if(path.startsWith("/upload/")){
+    if(body.filename==="no-ref")return Response.json({});
+    if(body.filename==="refused")return fail(403);
+    return Response.json({attachmentDataRef:{attachmentUploadToken:"upload-"+body.filename}});
+  }
+  if(path.includes("/attachments/")){
+    if(path.endsWith("/one"))return Response.json(msg.attachment[0]);
+    if(path.endsWith("/two"))return Response.json(msg.attachment[1]);
+    if(path.endsWith("/none"))return Response.json({name:"none"});
+    if(path.endsWith("/restricted"))return Response.json({driveDataRef:{driveFileId:"blocked"}});
+    if(path.endsWith("/native"))return Response.json({contentType:"application/vnd.google-apps.document",driveDataRef:{driveFileId:"native"}});
+    return fail(404);
+  }
+  if(path.includes("/drive/v3/files/")){
+    if(path.endsWith("/blocked"))return fail(403);
+    if(q.has("fields"))return Response.json({mimeType:"application/vnd.google-apps.document"});
+    return new Response(Uint8Array.from([0,2,255,1,13,9,10]));
+  }
+  if(path.includes("/media/"))return path.endsWith("/bad")?fail(404):new Response(Uint8Array.from([0,3,7,9]));
+  if(path.endsWith("/people:listDirectoryPeople")){
+    if(q.get("syncToken")==="expired" && q.has("pageToken"))return fail(410);
+    if(q.has("syncToken")){
+      if(!q.has("pageToken"))return Response.json({people:[{resourceName:"people/9",metadata:{deleted:true}},person("8","New")],nextPageToken:"updates"});
+      return Response.json({people:[person("1","Revised")],nextSyncToken:"next"});
+    }
+    if(!q.has("pageToken"))return Response.json({people:[person("1","Ada"),{}],nextPageToken:"more"});
+    return Response.json({people:[{resourceName:"people/3",emailAddresses:[{value:"bob@example.org"}]}],nextSyncToken:"current"});
+  }
+  if(path.includes("/people/")){
+    if(path.endsWith("/1"))return Response.json({});
+    if(!path.endsWith("/2"))return fail(404);
+    return Response.json({...person("2","Joe"),phoneNumbers:[{value:"123"}],photos:[{url:"avatar"}],locations:[{value:"London"}],organizations:[{title:"Designer",department:"Team",name:"Co"}]});
+  }
+  if(path.endsWith("/spaces:findDirectMessage"))return q.get("name")==="users/99"?fail(404):Response.json({name:"spaces/dm"});
+  if(path.endsWith("/spaces"))return Response.json(q.has("pageToken")?{spaces:[room]}:{spaces:[{name:"spaces/dm",spaceType:"DIRECT_MESSAGE",type:"ROOM"}],nextPageToken:"next"});
+  if(path.endsWith("/members"))return Response.json({memberships:[{role:"ROLE_MANAGER",member:{name:"users/2"},state:"JOINED"},{member:{name:"users/1",type:"BOT"},state:"INVITED"},{}]});
+  if(path.endsWith("/partial")||path.endsWith("/team")||path.endsWith("/empty")||path.endsWith("/denied"))return Response.json(room);
+  if(path.endsWith("/messages")){
+    if(path.includes("/partial/"))return Response.json({messages:[{...msg,attachment:[
+      {name:"a",contentName:"a,b.pdf",attachmentDataRef:{resourceName:"bad"}},
+      {name:"b",contentName:"no ref"},
+      {name:"c",contentName:"ok",attachmentDataRef:{resourceName:"ok"}},
+      {name:"d",contentName:"OK",attachmentDataRef:{resourceName:"ok"}},
+      {name:"e",contentName:"no export",contentType:"application/vnd.google-apps.form",driveDataRef:{driveFileId:"abc"}}
+    ]}]});
+    if(path.includes("/denied/"))return fail(403);
+    if(req.method==="POST")return Response.json({name:"spaces/team/messages/sent"});
+    if(path.includes("/empty/"))return Response.json({});
+    return Response.json(q.has("pageToken")?{messages:[second]}:{messages:[msg],nextPageToken:"next"});
+  }
+  if(path.endsWith("/m1"))return Response.json(msg);
+  if(path.endsWith("/m2"))return Response.json(second);
+  if(path.endsWith("/limited"))return fail(429);
+  if(path.endsWith("/expired"))return fail(401);
+  return fail(404);
+}});
+const url=server.url.origin;
+redirect(url,[api.media,api.spaces,api.spaces.members,api.spaces.messages,api.spaces.messages.attachments]);
+mock.module("@googleapis/chat",()=>({chat:()=>api}));
+const originalFetch=globalThis.fetch;
+globalThis.fetch=((input,init)=>{
+  const path=String(input).replace(/^https:\/\/(people|chat|www)\.googleapis\.com/,url);
+  return originalFetch(path,init);
+}) as typeof fetch;
+const {registerGChatCommands}=await import("../../src/plugins/google/gchat/commands");
+const {directoryPath}=await import("../../src/plugins/google/gchat/directory");
+const cache=directoryPath("test@example.org");
+mkdirSync(dirname(cache),{recursive:true});
+let count=0;
+const readCache=()=>existsSync(cache)?JSON.parse(readFileSync(cache,"utf8")):null;
+function reset(seed:any){
+  if(seed)writeFileSync(cache,JSON.stringify(seed));
+  else if(existsSync(cache))unlinkSync(cache);
+}
+async function check(args:string[],options:any={},seed:any=null){
+  reset(seed);
+  let expected;
+  await compareGoogle(registerGChatCommands,["gchat",...args],url+"/v1",calls,{...options,resetFiles(){
+    options.resetFiles?.();
+    expected=readCache();
+    reset(seed);
+  }});
+  const actual=readCache();
+  if(actual){
+    assert.equal(statSync(cache).mode&0o777,0o600);
+    assert.ok(Date.parse(actual.fetchedAt));
+    actual.fetchedAt=expected.fetchedAt;
+  }
+  assert.deepEqual(actual,expected);
+  count++;
+}
+try{
+  for(const args of [
+    ["spaces"],["spaces","--filter","ENG"],["spaces","--filter","no"],["spaces","--with","1"],["spaces","--with","users/2"],["spaces","--with","ADA@example.org"],["spaces","--with","99"],["spaces","--with","none@example.org"],["spaces","--with","foo"],
+    ["members","--space","team"],["user","1"],["user","users/2"],["user","none"],["directory","refresh"],
+    ["get","m1","--space","team"],["get","m2","--space","team"],["get","spaces/team/messages/m1","--space","spaces/team/","--format","json"],
+    ["get","missing","--space","team"],["get","limited","--space","team"],["get","expired","--space","team"],
+    ["get","spaces/other/messages/x","--space","team"],["get","spaces/team/threads/t","--space","team"],
+    ["list","--space","engineering"],["list","--space","team","--limit","1"],["list","--space","team","--limit","1001","--format","json"],
+    ["list","--space","empty"],["list","--space","absent"],["list","--space","denied"],
+    ["list","--space","team","--since","2026-01-01","--until","2026-02-01","--thread","spaces/team/threads/abc"],
+    ["list","--space","team","--thread","spaces/other/threads/abc"],
+    ["send","--space","team","Hi\\!"],["send","--space","team","--thread","t","Hey"],["send","--space","denied","Hello"],
+    ["send","--space","team","--attachment","absent"],["send","--space","team","--thread","spaces/wrong/threads/t","--attachment","absent"]
+  ])await check(args);
+  await check(["send","--space","team"],{stdin:"  Hello\n"});
+  await check(["send","--space","team","--json"],{stdin:JSON.stringify({cardsV2:[{cardId:"demo"}]})});
+  await check(["send","--space","team","test"],{readOnly:true});
+  for(const args of [["list","--space","spaces/x/messages/y"],["send"],["send","Hi"],["send","--json"],["send","Hi","--json"],["send","--json","absent"],["get","m1","--space","x","--format","csv"],["attachments","--space","x","--since","bad"]])await check(args,{invalid:true});
+  for(const args of [["spaces"],["user","1"],["members","--space","team"],["directory","refresh"],["list","--space","team"],["get","m1","--space","team"],["send","test","--thread","t"],["send","--attachment","absent"],["download","abc"]])await check(args,{invalid:true,webhook:true});
+  for(const syncToken of ["current","expired","fresh"]){
+    await check(["get","m1","--space","team"],{},{
+      fetchedAt:syncToken==="fresh"?new Date().toISOString():"2020-01-01T00:00:00Z",syncToken,
+      users:{"users/9":{displayName:"Stale"},"users/1":{displayName:"Cached"}}
+    });
+  }
+  for(const args of [
+    ["attachments","--space","team","--dry-run"],["attachments","--space","team","--format","json"],
+    ["attachments","--space","empty"],["attachments","--space","partial"],["attachments","--space","partial","--format","json"],
+    ["download","media/direct"],["download","bad"],
+    ...["one","two","native","none","restricted","missing"].map(id=>["download","spaces/team/messages/m1/attachments/"+id])
+  ]){
+    const dir=mkdtempSync("/tmp/chat-files-");
+    const snapshot=()=>readdirSync(dir).sort().map(f=>[f,readFileSync(dir+"/"+f).toString("base64")]);
+    let expected:string[][]=[];
+    await check([...args,"--out",args[0]==="download"?dir+"/file":dir],{resetFiles(){
+      expected=snapshot();
+      for(const [name] of expected)unlinkSync(dir+"/"+name);
+    }});
+    assert.deepEqual(snapshot(),expected,args.join(" "));
+  }
+  const uploads=mkdtempSync("/tmp/chat-uploads-");
+  for(const name of ["demo.MD","media.gif","no-ref","refused"])writeFileSync(uploads+"/"+name,Buffer.from([0,2,255,1,13,9,10]));
+  for(const name of ["demo.MD","no-ref","refused"])await check(["send","--space","team","--attachment",uploads+"/"+name]);
+  const payload=uploads+"/rich.json";
+  writeFileSync(payload,JSON.stringify({text:"Hi",attachment:[{name:"existing"}]}));
+  await check(["send","--space","team","--json",payload,"--thread","t","--attachment",uploads+"/media.gif","--attachment",uploads+"/demo.MD"]);
+  await check(["download","spaces/team/messages/m1/attachments/one","--out",uploads+"/blocked"],{scope:"https://www.googleapis.com/auth/chat.messages.readonly"});
+  assert(!existsSync(uploads+"/blocked"));
+  console.log("Matched "+count+" Chat cases against Bun");
+} finally{server.stop(true);}

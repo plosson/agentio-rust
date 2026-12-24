@@ -5,7 +5,7 @@ import {Command} from "commander";
 
 if(!await Bun.file("/.dockerenv").exists()) throw Error("Docker only");
 const token="synthetic-google-token";
-let readOnly=false, stdin="";
+let readOnly=false, stdin="", webhook=false,scope:string|undefined;
 
 // Keep the reference command handlers, validation, read-only policy and SDK.
 // Isolate profile lookup, terminal input and registration of unrelated commands.
@@ -19,12 +19,12 @@ mock.module("../../src/utils/profile-commands",()=>({createProfileCommands:(cmd)
 mock.module("../../src/plugins/profile-host",()=>({addProfileWithSetup:()=>{throw Error("unexpected profile setup")}}));
 mock.module("../../src/plugins/google/shared",()=>({googleSnakeSetup:()=>()=>{},googleCamelSetup:()=>()=>{}}));
 mock.module("../../src/plugins/google/token-manager",()=>({createGoogleAuth:()=>({})}));
-mock.module("../../src/utils/client-factory",()=>({createClientGetter:({createClient})=>async()=>({client:createClient({accessToken:token}),profile:"demo"})}));
+mock.module("../../src/utils/client-factory",()=>({createClientGetter:({createClient})=>async()=>({client:createClient({accessToken:token,scope,type:webhook?"webhook":"oauth",email:"test@example.org"}),profile:"demo"})}));
 mock.module("../../src/utils/command-tree",()=>({addExamples:cmd=>cmd}));
 
 export function redirect(url:string,resources:any[]){
   for(const resource of resources){
-    for(const name of ["list","get","getContent","updateContent","modify","batchModify","getProfile","send","insert","patch","delete","query","move","clear","export","batchUpdate","create","update","copy","append"]){
+    for(const name of ["list","get","upload","getContent","updateContent","modify","batchModify","getProfile","send","insert","patch","delete","query","move","clear","export","batchUpdate","create","update","copy","append"]){
       const original=resource[name]?.bind(resource);
       if(original) resource[name]=(params,options={})=>original(params,{...options,rootUrl:url,headers:{Authorization:"Bearer "+token},retry:false});
     }
@@ -33,11 +33,13 @@ export function redirect(url:string,resources:any[]){
 
 export async function compareGoogle(
   register:(program:Command)=>void, argv:string[], base:string, calls:unknown[],
-  options:{readOnly?:boolean, stdin?:string, invalid?:boolean, resetFiles?:()=>void}={}
+  options:{scope?:string,webhook?:boolean,readOnly?:boolean, stdin?:string, invalid?:boolean, resetFiles?:()=>void}={}
 ){
   const program=new Command();
   register(program);
   readOnly=!!options.readOnly;
+  webhook=!!options.webhook;
+  scope=options.scope;
   stdin=options.stdin??"";
   calls.length=0;
   let expected="", expectedErr="";
@@ -53,6 +55,7 @@ export async function compareGoogle(
   try {await program.parseAsync(argv,{from:"user"});}
   catch(e) {if(e!==stopped){if(!e.code)throw e; expected+=e.code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";}}
   finally {process.exit=exit;process.stdout.write=write;console.log=log;console.error=error;}
+  if(argv[0]==="gchat" && process.exitCode){expectedCode=Number(process.exitCode);process.exitCode=0;}
   const output=argv[1]!=="attachment" && argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
   const bytes=output && existsSync(output)?readFileSync(output):undefined;
   if(output && bytes)unlinkSync(output);
@@ -60,7 +63,7 @@ export async function compareGoogle(
   const reference=calls.splice(0);
   assert.equal(reference.length===0,readOnly || !!options.invalid,argv.join(" ")+" "+expected);
   const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","google::comparison::fixture","--ignored","--nocapture"],{
-    env:{...process.env,GOOGLE_CASE:JSON.stringify(argv),GOOGLE_FIXTURE:base,...(readOnly?{GOOGLE_READ_ONLY:"1"}:{})},
+    env:{...process.env,GOOGLE_CASE:JSON.stringify(argv),GOOGLE_FIXTURE:base,...(scope?{GOOGLE_SCOPE:scope}:{}),...(webhook?{GOOGLE_WEBHOOK:"1"}:{}),...(readOnly?{GOOGLE_READ_ONLY:"1"}:{})},
     stdout:"pipe",stderr:"pipe",stdin:stdin?Buffer.from(stdin):"ignore"
   });
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
@@ -70,13 +73,22 @@ export async function compareGoogle(
   // Bun starts three independent inspections concurrently before a Docs upload.
   // Compare that group as a set, while keeping any media write in its original position.
   function ordered(rows:any[]) {
+    if(argv[0]==="gchat" && argv[1]==="send"){
+      const uploads=rows.filter(r=>r.path.startsWith("/upload/"));
+      if(uploads.length>1){
+        assert(rows.slice(1,1+uploads.length).every(r=>r.path.startsWith("/upload/")));
+        return [rows[0],...uploads.sort((a,b)=>a.body.filename.localeCompare(b.body.filename)),...rows.slice(uploads.length+1)];
+      }
+    }
+    if(argv[0]==="gchat" && ["members","attachments"].includes(argv[1]))return [...rows].sort((a,b)=>a.path.localeCompare(b.path));
     if(argv[0]==="gmail" && argv[1]==="filters" && ["get","list"].includes(argv[2]))return [...rows].sort((a,b)=>a.path.localeCompare(b.path));
     if(argv[0]!=="gdocs" || argv[1]!=="update")return rows;
     const upload=rows.findIndex(r=>r.path.startsWith("/upload/"));
     const split=upload<0?rows.length:upload;
     return [...rows.slice(0,split).sort((a,b)=>a.path.localeCompare(b.path)),...rows.slice(split)];
   }
-  const timing=(s:string)=>argv[0]==="gmail"?s.replace(/(\] chunk .*? in )\d+ms/g,"$1<duration>ms"):s;
-  try {assert.deepEqual(ordered(calls),ordered(reference)); assert.equal(actual,expected);assert.equal(timing(err),timing(expectedErr));}
+  const timing=(s:string)=>argv[0]==="gchat" && argv[1]==="attachments"?s.split("\n").sort().join("\n"):argv[0]==="gmail"?s.replace(/(\] chunk .*? in )\d+ms/g,"$1<duration>ms"):s;
+  const timestamp=(s:string)=>argv[0]==="gchat" && argv[1]==="directory"?s.replace(/Fetched at: \d{4}-.*Z/,"Fetched at: <time>"):s;
+  try {assert.deepEqual(ordered(calls),ordered(reference)); assert.equal(timestamp(actual),timestamp(expected));assert.equal(timing(err),timing(expectedErr));}
   catch(e){console.error(argv);throw e;}
 }

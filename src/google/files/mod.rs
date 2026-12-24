@@ -86,7 +86,7 @@ pub(super) fn download(drive: &Client, path: &str, output: Option<&str>) -> Resu
         Ok(io::copy(&mut reader, &mut io::stdout())?)
     }
 }
-fn save_download(reader: &mut impl Read, path: &str) -> Result<u64> {
+pub(super) fn save_download(reader: &mut impl Read, path: &str) -> Result<u64> {
     let mut tmp = tempfile::NamedTempFile::new_in(
         std::path::Path::new(path)
             .parent()
