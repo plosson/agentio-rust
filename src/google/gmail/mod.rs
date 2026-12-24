@@ -8,7 +8,9 @@ use std::collections::HashSet;
 use std::{fs, io::IsTerminal, path::Path};
 mod batch;
 mod compose;
+mod input;
 mod labels;
+mod pdf;
 const BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 
 fn header<'a>(message: &'a Value, name: &str) -> &'a str {
@@ -228,53 +230,6 @@ fn download(client: &Client, a: &Args, parts: &[&Value]) -> Result<()> {
     }
     Ok(())
 }
-fn export(m: &Value, body: &str, a: &Args) -> Result<()> {
-    let output = a.get("output").unwrap_or("message.pdf");
-    let dest = std::env::current_dir()?.join(output);
-    let tmp = tempfile::tempdir()?;
-    let html = tmp.path().join("message.html");
-    let mut page = String::from(
-        "<!DOCTYPE html><meta charset=utf-8><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\">",
-    );
-    for k in ["Subject", "From", "To", "Date"] {
-        page.push_str(&format!(
-            "<div><b>{k}:</b> {}</div>",
-            header(m, k)
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-        ));
-    }
-    page.push_str("<hr>");
-    page.push_str(body);
-    fs::write(&html, page)?;
-    for binary in [
-        "google-chrome",
-        "chromium",
-        "chromium-browser",
-        "microsoft-edge",
-    ] {
-        let result = std::process::Command::new(binary)
-            .args(["--headless=new", "--disable-gpu", "--no-pdf-header-footer"])
-            .arg(format!("--user-data-dir={}", tmp.path().display()))
-            .arg(format!("--print-to-pdf={}", dest.display()))
-            .arg(&html)
-            .output();
-        match result {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Ok(out) if out.status.success() && dest.exists() => {
-                println!("Exported to {output}");
-                return Ok(());
-            }
-            _ => return Err(Error("API_ERROR", "Chrome PDF export failed".into())),
-        }
-    }
-    Err(Error(
-        "NOT_FOUND",
-        "Chrome/Chromium not found\nSuggestion: Install Google Chrome, Chromium, or Microsoft Edge"
-            .into(),
-    ))
-}
 fn get(client: &Client, a: &Args, op: &str) -> Result<()> {
     let format = if op == "export" {
         "html"
@@ -311,7 +266,7 @@ fn get(client: &Client, a: &Args, op: &str) -> Result<()> {
     let bytes = decode(encoded)?;
     let body = String::from_utf8_lossy(&bytes);
     if op == "export" {
-        return export(&m, &body, a);
+        return pdf::export(&m, &body, a.get("output").unwrap_or("message.pdf"));
     }
     if !a.has("body-only") {
         println!(
@@ -357,6 +312,9 @@ fn get(client: &Client, a: &Args, op: &str) -> Result<()> {
     Ok(())
 }
 pub fn prepare(a: &mut Args) -> Result<()> {
+    if a.path == ["gmail", "send"] || a.path == ["gmail", "draft"] {
+        return input::prepare(a);
+    }
     if a.path == ["gmail", "filters", "create"] {
         labels::criteria(a)?;
     }

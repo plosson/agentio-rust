@@ -1,6 +1,6 @@
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
-import {mkdtempSync,readFileSync,readdirSync,unlinkSync} from "node:fs";
+import {mkdtempSync,readFileSync,readdirSync,unlinkSync,writeFileSync} from "node:fs";
 import {gmail} from "@googleapis/gmail";
 import {redirect,compareGoogle} from "./google";
 
@@ -16,6 +16,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=decodeURIComponent(u.pathname);
   const raw=await req.text(),body=raw?JSON.parse(raw):null;
+  // Compare decoded MIME byte-for-byte except the randomly generated boundaries.
+  const message=body?.message??body;
+  if(message?.raw){
+    let mime=Buffer.from(message.raw,"base64url").toString("utf8");
+    const boundaries=[...mime.matchAll(/multipart\/(related|mixed); boundary="([^"]+)"/g)];
+    for(const [,kind,token] of boundaries)mime=mime.replaceAll(token,"boundary-"+kind);
+    message.raw=mime;
+  }
   calls.push({path,method:req.method,query:[...u.searchParams].sort(),body,auth:req.headers.get("authorization")});
   if(path.includes("/missing")||path.includes("/locked")||u.searchParams.get("q")==="bad")
     return Response.json({error:{message:"Fixture failure"}},{status:path.includes("/missing")?404:403});
@@ -28,6 +36,18 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.endsWith("/no-data"))return Response.json({});
     return Response.json({data:Buffer.from([0,255,1,path.charCodeAt(path.length-1)]).toString("base64url")});
   }
+  if(path.endsWith("/profile"))return Response.json({emailAddress:"demo+agent@example.org"});
+  if(path.endsWith("/messages/send"))return Response.json({id:"sent",threadId:"abcd"});
+  if(path.endsWith("/drafts")||path.includes("/drafts/")&&req.method!=="DELETE"){
+    const current={id:"old",threadId:"feed",payload:{headers:[{name:"References",value:"<first>\r\n<second>"},{name:"In-Reply-To",value:"<second>"}]}};
+    return Response.json({id:"r-demo",message:req.method==="GET"?current:{id:"saved",threadId:body.message.threadId??"beef"}});
+  }
+  if(path.endsWith("/threads/feed"))return Response.json({messages:[{labelIds:["INBOX"]}]});
+  if(path.endsWith("/threads/abcd")||path.endsWith("/threads/dad")){
+    const original={payload:{headers:[...headers,{name:"Reply-To",value:"ada@example.org"},{name:"Message-ID",value:"<reply>"},{name:"References",value:"<prior>"}]}};
+    return Response.json({messages:[...(path.endsWith("dad")?[]:[original]),{labelIds:["DRAFT"]}]});
+  }
+  if(path.endsWith("/threads/eee"))return Response.json({});
   if(req.method==="DELETE")return new Response(null,{status:204});
   if(path.endsWith("/labels") && req.method==="GET")return Response.json({labels:[
     {id:"L1",name:"Urgent",type:"user"},{id:"INBOX",name:"INBOX",type:"system"},{id:"L2",name:"Projects"}
@@ -50,7 +70,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   return Response.json({id,threadId:"first",labelIds:["INBOX","UNREAD"],snippet:"Preview",payload:{headers,parts}});
 }});
 const url=server.url.origin;
-redirect(url,[api.messages,api.messages.attachments,api.labels,api.threads,api.settings.filters,api.drafts]);
+redirect(url,[api,api.messages,api.messages.attachments,api.labels,api.threads,api.settings.filters,api.drafts]);
 mock.module("@googleapis/gmail",()=>({gmail:()=>({users:api})}));
 const {registerGmailCommands}=await import("../../src/plugins/google/gmail/commands");
 let count=0;
@@ -108,5 +128,36 @@ try{
     }});
     assert.deepEqual(snapshot(),expected);
   }
+  const folder=mkdtempSync("/tmp/compose-");
+  function file(name:string,data:string){
+    const path=folder+"/"+name;
+    writeFileSync(path,data);
+    return path;
+  }
+  const subject=file("subject.txt","  Hello  \n"),text=file("body.txt","Body\r\n\r\n");
+  const image=file("logo.png","test"),attachment=file("report.docx","document".repeat(75));
+  const spec=file("message.json",JSON.stringify({to:" a@example.org ",cc:["two@example.org","three@example.org"],bcc:"bcc@example.org",attachment,subject:"Demo",html:true,body:"-"}));
+  const fields=["--to","ada@example.org","--subject","Héllo","--body","Here"];
+  for(const args of [
+    ["send",...fields],["draft",...fields],["draft","r-demo",...fields],["draft","missing",...fields],
+    ["send",...fields,"--to","second@example.org","--cc","cc@example.org","--bcc","hidden@example.org","--html"],
+    ["send","--reply-to","abcd","--body","Reply"],["draft","--reply-to","abcd","--body","Reply"],
+    ["draft","r-demo","--reply-to","abcd",...fields],["send","--reply-to","dad","--body","no"],["send","--reply-to","eee","--body","no"],
+    ["send",...fields,"--attachment",attachment],["send",...fields,"--attachment","absent"],
+    ["send",...fields,"--inline","img:"+image,"--html"],["draft",...fields,"--inline","img:"+image,"--attachment",attachment],
+    ["send","--spec",spec],["draft","--spec",spec,...fields,"--attachment",image],
+    ["draft","--spec",file("reply.json",JSON.stringify({reply_to:"abcd",body:"Body"}))],
+    ["draft","--to","a@example.org","--subject-file",subject,"--body-file",text]
+  ])await check(args);
+  await check(["send","--to","test@example.org","--subject","Demo","--body","-"],{stdin:" piped text\n"});
+  for(const args of [
+    ["send"],["draft","--to","a@example.org"],["send","--to","a@example.org","--subject","Hello"],
+    ["send",...fields,"--subject-file","bad"],["draft",...fields,"--body-file","bad"],
+    ["send","--spec","absent"],["send","--body-file","absent"],["draft","--subject-file","absent"],
+    ["send",...fields,"--inline","invalid"],["draft","--subject","A\nB"],["send","--subject","EOF!"],
+    ["send","--subject","Hello <<"],["send","--subject","agentio  gmail"],["send","--subject","📩".repeat(251)]
+  ])await check(args,{invalid:true});
+  for(const value of [[],{to:123},{cc:[42]},{subject:42},{body:null},{html:42},{attachments:[1]}])
+    await check(["send","--spec",file("bad.json",JSON.stringify(value))],{invalid:true});
   console.log("Matched "+count+" Gmail cases against Bun");
 } finally{server.stop(true);}

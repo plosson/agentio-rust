@@ -66,6 +66,10 @@ The public `/install.md` guide and `/mcp` discovery endpoint work while the vaul
 
 Implemented service handlers include ChatGPT, Claude, Confluence, Discourse, Dropbox, Elastic, Falco, GitHub, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Higgsfield, Jev, Jira, Kite, Memory, MeTube, Notes, Pagerio, Picsi, Recommand, Revolut, RSS, Secrets, Slack, Spotify, SQL and WhatsApp. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
 
+Gmail send and draft commands accept inline text, UTF-8 files, piped input and JSON specs. Draft replacement preserves the existing thread and reply headers unless `--reply-to` selects a new target. The Docker suite compares decoded MIME messages with Bun, including mixed and inline attachments. The comparisons normalize random MIME boundaries. No test sends real mail.
+
+Gmail PDF export requires a Chromium-based browser. The browser test image includes Chromium. The standalone image does not. The Rust exporter uses an isolated browser profile, blocks scripts and remote images in the message, and checks for a PDF before replacing the output file.
+
 Gmail label and archive operations accept IDs from arguments or stdin. Use `--dry-run` to check a batch without contacting Gmail. A failed chunk does not stop later chunks. Partial failures in a batch or a multi-item draft or filter deletion return exit code 5. Gmail downloads sanitize filenames and resolve duplicates within a message without regard to case. **Existing files at the resulting paths are replaced.** All attachment requests finish before any files are written.
 
 The Docker suite compares Google Sheets and Slides requests, terminal output and exported file bytes with the Bun client. Fixtures include quoted sheet names, range formatting, resizing, slide titles, speaker notes and read-only profiles.

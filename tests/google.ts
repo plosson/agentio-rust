@@ -24,7 +24,7 @@ mock.module("../../src/utils/command-tree",()=>({addExamples:cmd=>cmd}));
 
 export function redirect(url:string,resources:any[]){
   for(const resource of resources){
-    for(const name of ["list","get","getContent","updateContent","modify","batchModify","insert","patch","delete","query","move","clear","export","batchUpdate","create","update","copy","append"]){
+    for(const name of ["list","get","getContent","updateContent","modify","batchModify","getProfile","send","insert","patch","delete","query","move","clear","export","batchUpdate","create","update","copy","append"]){
       const original=resource[name]?.bind(resource);
       if(original) resource[name]=(params,options={})=>original(params,{...options,rootUrl:url,headers:{Authorization:"Bearer "+token},retry:false});
     }

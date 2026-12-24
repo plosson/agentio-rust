@@ -42,7 +42,12 @@ COPY tests tests
 FROM debian:trixie-slim AS ui-browser
 RUN apt-get update && apt-get install -y --no-install-recommends chromium chromium-driver python3-selenium && rm -rf /var/lib/apt/lists/*
 
+FROM build AS browser-tests
+RUN cargo test --release --locked --offline --no-run --message-format=json > /tmp/artifacts && \
+    cp "$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' /tmp/artifacts)" /work/browser-tests
+
 FROM ui-browser AS ui-test
+COPY --from=browser-tests /work/browser-tests /work/browser-tests
 COPY --from=build /work/rust/target/release/agentio /usr/local/bin/agentio
 COPY tests/dashboard.py /work/dashboard.py
 CMD ["python3", "/work/dashboard.py"]

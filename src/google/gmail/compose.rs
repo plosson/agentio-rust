@@ -13,22 +13,37 @@ fn mime_file(path: &str, inline: Option<&str>) -> Result<String> {
             .ok_or_else(|| invalid("Invalid attachment name"))?,
     )?
     .replace(['"', '\\'], "_");
-    let mime = match name
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "pdf" => "application/pdf",
+    let ext = Path::new(&name)
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
         "txt" => "text/plain",
-        "csv" => "text/csv",
         "html" => "text/html",
+        "css" => "text/css",
+        "js" => "application/javascript",
         "json" => "application/json",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
         "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "wav" => "audio/wav",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         _ => "application/octet-stream",
     };
     let disp = if let Some(cid) = inline {
@@ -44,15 +59,19 @@ fn mime_file(path: &str, inline: Option<&str>) -> Result<String> {
     } else {
         "Content-Disposition: attachment".into()
     };
-    let raw = STANDARD.encode(fs::read(path)?);
-    let wrapped = raw
-        .as_bytes()
-        .chunks(76)
-        .map(|s| std::str::from_utf8(s).unwrap())
-        .collect::<Vec<_>>()
-        .join("\r\n");
+    let data = fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Error("NOT_FOUND", format!("Attachment not found: {path}"))
+        } else {
+            Error(
+                "API_ERROR",
+                format!("Failed to read attachment {path}: {e}"),
+            )
+        }
+    })?;
+    let encoded = STANDARD.encode(data);
     Ok(format!(
-        "Content-Type: {mime}; name=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n{disp}; filename=\"{name}\"\r\n\r\n{wrapped}"
+        "Content-Type: {mime}; name=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n{disp}; filename=\"{name}\"\r\n\r\n{encoded}"
     ))
 }
 fn web_id(s: &str) -> String {
@@ -75,85 +94,73 @@ fn web_id(s: &str) -> String {
     }
     digits.iter().rev().map(|d| alphabet[*d] as char).collect()
 }
-fn field(a: &Args, spec: &Value, key: &str) -> Result<String> {
-    if let Some(path) = a.get(&format!("{key}-file")) {
-        if a.has(key) {
-            return Err(invalid(format!("Pass either --{key} or --{key}-file")));
-        }
-        let s = fs::read_to_string(path)?;
-        return Ok(if key == "subject" {
-            s.trim_end().into()
-        } else {
-            s
-        });
+fn draft_error(id: &str, action: &str, Error(_, msg): Error) -> Error {
+    if msg.contains("404") || msg.to_ascii_lowercase().contains("not found") {
+        Error(
+            "NOT_FOUND",
+            format!(
+                "Draft not found: {id}\nSuggestion: Check the draft ID (use the ID returned when the draft was created)."
+            ),
+        )
+    } else {
+        Error("API_ERROR", format!("Failed to {action} draft: {msg}"))
     }
-    Ok(a.get(key).unwrap_or_else(|| text(spec, key)).into())
+}
+fn is_mail(m: &Value) -> bool {
+    !items(m, "labelIds").iter().any(|label| label == "DRAFT")
 }
 pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
-    let spec = if let Some(path) = a.get("spec") {
-        serde_json::from_slice::<Value>(&fs::read(path)?)
-            .map_err(|_| invalid("Invalid compose specification"))?
-    } else {
-        json!({})
-    };
-    let values = |key: &str| -> Result<Vec<String>> {
-        if let Some(v) = a.flags.get(key) {
-            return Ok(v.clone());
-        }
-        let field = &spec[if key == "attachment" {
-            "attachments"
-        } else {
-            key
-        }];
-        if field.is_null() {
-            return Ok(vec![]);
-        }
-        field
-            .as_array()
-            .ok_or_else(|| invalid(format!("Expected {key} array")))?
-            .iter()
-            .map(|s| {
-                s.as_str()
-                    .map(String::from)
-                    .ok_or_else(|| invalid("Expected string"))
-            })
-            .collect()
-    };
-    let mut to = values("to")?;
-    let cc = values("cc")?;
-    let bcc = values("bcc")?;
-    let mut subject = field(a, &spec, "subject")?;
-    if subject.chars().count() > 500
-        || subject.contains("<<")
-        || subject.split_whitespace().any(|w| w == "EOF")
-        || subject.to_lowercase().contains("agentio gmail")
-    {
-        return Err(invalid("Invalid subject"));
-    }
-    clean(&subject)?;
-    let mut body = field(a, &spec, "body")?;
-    if (body.is_empty() || body == "-") && !a.has("body-file") && !std::io::stdin().is_terminal() {
-        body = std::io::read_to_string(std::io::stdin())?.trim().into();
-    }
-    if body.is_empty() {
-        return Err(invalid(
-            "Body is required. Use --body, --body-file, --spec, or pipe via stdin.",
-        ));
-    }
+    let mut to = labels::flags(a, "to").to_vec();
+    let cc = labels::flags(a, "cc").to_vec();
+    let bcc = labels::flags(a, "bcc").to_vec();
+    let mut subject = a.get("subject").unwrap_or_default().to_owned();
+    let body = a
+        .get("body")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid("Body is required"))?;
     let mut extra = vec![];
-    let mut thread = a
-        .get("reply-to")
-        .or_else(|| spec["replyTo"].as_str())
-        .unwrap_or_default()
-        .to_owned();
+    let mut thread = a.get("reply-to").unwrap_or_default().to_owned();
+    let reply = !thread.is_empty();
     let draft = a.pos.first();
-    if !thread.is_empty() {
-        let t = client.get(&format!("/threads/{}?format=metadata", enc(&thread)))?;
+    if let Some(id) = draft {
+        let d = client
+            .request(
+                "GET",
+                &format!("/drafts/{}?format=metadata", enc(id)),
+                Value::Null,
+            )
+            .map_err(|e| draft_error(id, "read", e))?;
+        if !reply {
+            thread = text(&d["message"], "threadId").into();
+            for name in ["In-Reply-To", "References"] {
+                let value = header(&d["message"], name)
+                    .split(['\r', '\n'])
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !value.trim().is_empty() {
+                    extra.push(format!("{name}: {}", clean(value.trim())?));
+                }
+            }
+        }
+    }
+    let profile = client.request("GET", "/profile", Value::Null)?;
+    let from = clean(
+        profile["emailAddress"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("me"),
+    )?;
+    if reply {
+        let t = client.request("GET", &format!("/threads/{}", enc(&thread)), Value::Null)?;
+        if items(&t, "messages").is_empty() {
+            return Err(Error("NOT_FOUND", format!("Thread not found: {thread}")));
+        }
         let last = items(&t, "messages")
             .iter()
             .rev()
-            .find(|m| !items(m, "labelIds").iter().any(|l| l == "DRAFT"))
-            .ok_or_else(|| invalid("No messages to reply to"))?;
+            .find(|m|is_mail(m))
+            .ok_or_else(|| invalid(format!("Thread {thread} holds only drafts; there is no message to reply to\nSuggestion: Pass --reply-to with the thread ID of a sent or received message.")))?;
         if to.is_empty() {
             let target = header(last, "reply-to");
             to.push(
@@ -167,7 +174,9 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
         }
         if subject.is_empty() {
             let s = header(last, "subject");
-            subject = if s.starts_with("Re:") {
+            subject = if s.is_empty() {
+                "Re: (no subject)".into()
+            } else if s.starts_with("Re:") {
                 s.into()
             } else {
                 format!("Re: {s}")
@@ -181,23 +190,12 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                 format!("{} {id}", clean(header(last, "references"))?).trim()
             ));
         }
-    } else if let Some(id) = draft {
-        let d = client.get(&format!("/drafts/{}?format=metadata", enc(id)))?;
-        thread = text(&d["message"], "threadId").into();
-        for name in ["In-Reply-To", "References"] {
-            let v = header(&d["message"], name);
-            if !v.is_empty() {
-                extra.push(format!("{name}: {}", clean(v)?));
-            }
-        }
     }
     if to.is_empty() || to.iter().any(|v| v.trim().is_empty()) || subject.is_empty() {
         return Err(invalid(
             "Recipient and subject are required unless replying",
         ));
     }
-    let profile = client.get("/profile")?;
-    let from = clean(text(&profile, "emailAddress"))?;
     let mut headers = vec![format!("From: {from}")];
     for (name, list) in [("To", to), ("Cc", cc), ("Bcc", bcc)] {
         if !list.is_empty() {
@@ -210,15 +208,11 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
     }
     headers.push(format!("Subject: {subject}"));
     headers.extend(extra);
-    let kind = if a.has("html") || spec["html"] == true {
-        "html"
-    } else {
-        "plain"
-    };
+    let kind = if a.has("html") { "html" } else { "plain" };
     let mut content = format!("Content-Type: text/{kind}; charset=utf-8\r\n\r\n{body}");
     for (subtype, files) in [
-        ("related", values("inline")?),
-        ("mixed", values("attachment")?),
+        ("related", labels::flags(a, "inline")),
+        ("mixed", labels::flags(a, "attachment")),
     ] {
         if files.is_empty() {
             continue;
@@ -232,7 +226,7 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                     .ok_or_else(|| invalid("Expected cid:path"))?;
                 mime_file(path, Some(cid))?
             } else {
-                mime_file(&file, None)?
+                mime_file(file, None)?
             };
             parts.push(part);
         }
@@ -242,14 +236,18 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
             parts.join(&sep)
         );
     }
-    headers.push("MIME-Version: 1.0".into());
+    if content.starts_with("Content-Type: multipart/") {
+        headers.push("MIME-Version: 1.0".into());
+    }
     headers.push(content);
     let mut msg = json!({"raw":URL64.encode(headers.join("\r\n"))});
     if !thread.is_empty() {
-        msg["threadId"] = thread.into();
+        msg["threadId"] = thread.as_str().into();
     }
     if op == "send" {
-        let res = client.call("POST", "/messages/send", msg)?;
+        let res = client
+            .request("POST", "/messages/send", msg)
+            .map_err(|e| mail_error(e, None, "Failed to send email"))?;
         println!(
             "Message sent\nID: {}\nThread: {}",
             text(&res, "id"),
@@ -257,17 +255,34 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
         );
     } else {
         let res = if let Some(id) = draft {
-            client.call(
-                "PUT",
-                &format!("/drafts/{}", enc(id)),
-                json!({"message":msg}),
-            )?
+            client
+                .request(
+                    "PUT",
+                    &format!("/drafts/{}", enc(id)),
+                    json!({"message":msg}),
+                )
+                .map_err(|e| draft_error(id, "update", e))?
         } else {
-            client.call("POST", "/drafts", json!({"message":msg}))?
+            client
+                .request("POST", "/drafts", json!({"message":msg}))
+                .map_err(|e| mail_error(e, None, "Failed to create draft"))?
         };
         let id = text(&res, "id");
         let mid = text(&res["message"], "id");
-        let tid = text(&res["message"], "threadId");
+        let tid = res["message"]["threadId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&thread);
+        let in_conversation = if draft.is_some() && !reply && !tid.is_empty() {
+            let t = client.request(
+                "GET",
+                &format!("/threads/{}?format=minimal", enc(tid)),
+                Value::Null,
+            )?;
+            items(&t, "messages").iter().any(is_mail)
+        } else {
+            reply
+        };
         println!(
             "Draft {}\nDraft ID: {id}\nMessage ID: {mid}\nThread ID: {tid}",
             if draft.is_some() {
@@ -281,7 +296,7 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                 "https://mail.google.com/mail/u/?authuser={}#drafts",
                 enc(from)
             );
-            if a.has("reply-to") || spec["replyTo"].is_string() {
+            if in_conversation {
                 println!("Link: {base}/{}", web_id(&format!("f:{number}")));
             } else {
                 println!(

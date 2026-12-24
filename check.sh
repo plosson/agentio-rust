@@ -22,6 +22,7 @@ docker run --network none --rm agentio-rust-dev bun tests/device.ts
 docker run --network none --rm agentio-rust-dev bun tests/limits.ts
 docker build --target ui-test -t agentio-ui-test .
 docker run --network none --rm agentio-ui-test
+docker run --network none --rm agentio-ui-test /work/browser-tests --ignored --exact google::gmail::pdf::print_gmail_pdf
 docker run --network none --rm agentio-rust-dev bun tests/passkeys.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp-oauth.ts
