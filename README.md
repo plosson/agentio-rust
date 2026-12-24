@@ -51,6 +51,8 @@ The admin page supports passphrase and WebAuthn passkey sign-in. Passkeys requir
 
 Kite uses a device sign-in flow and checks the verification URL against the configured server. History reads request `record=false` for documents and canvases. Tests compare document, workspace, sharing, comment, history and readership output with the Bun formatters. A local HTTP fixture also checks CLI output and error handling against Bun.
 
+Falco checks the invoice register before falling back to the Peppol inbox for payment status changes. After an accepted write it reads the status back. If confirmation fails, the CLI reports the accepted write as unverified. Import checks the returned import state separately from the visibility of the new register entry. Docker tests cover delayed results and failed confirmation reads with synthetic data.
+
 The Revolut comparison runs the Bun client and Rust response mapping on the same fixtures. It checks JSON data, text views, CSV escaping and payment summaries. The mock API tests distinguish transfers between owned accounts from drafts for counterparties, and exercise receipt downloads without contacting a bank.
 
 Drive batches move files and create shortcuts using multipart requests. The client matches responses by content ID, retries individual transient failures and checks shortcut parents locally. A dry run performs metadata lookups only.
@@ -67,7 +69,7 @@ Drive batches move files and create shortcuts using multipart requests. The clie
 
 - Third-party session plugins, some profile reauthentication and status checks, and parts of the admin UI remain incomplete. Some interactive flows require explicit flags.
 - Slack canvas Markdown conversion and message enrichment are partial. Falco uses a simplified text PDF when UBL has no embedded PDF.
-- Some Falco text views print JSON. Spotify text formatting, library labels and player error messages need further comparison. Some validation and error paths differ from Bun.
+- Spotify text formatting, library labels and player error messages need further comparison. Some validation and error paths differ from Bun.
 
 Keep production credentials and vaults out of this development environment.
 

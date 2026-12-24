@@ -229,6 +229,40 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     {
         return Err(invalid("Customer is not a Peppol recipient"));
     }
+    let mut channels = vec![];
+    if a.has("email") {
+        channels.push(format!("email to {receiver}"))
+    }
+    if a.has("peppol") {
+        channels.push("Peppol".to_string())
+    }
+    let by = if channels.is_empty() {
+        String::new()
+    } else {
+        format!(" by {}", channels.join(" and "))
+    };
+    let total = d["FinalAmount"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_else(|| d["FinalAmount"].to_string());
+    let summary = format!(
+        "{kind} {n} ({reference}) for {}, {total} {}",
+        d["CustomerName"]
+            .as_str()
+            .unwrap_or(text(&d, "ReceiverCompanyName")),
+        d["CurrencyCode"].as_str().unwrap_or("EUR")
+    );
+    if a.has("dry-run") && !a.has("json") {
+        println!(
+            "Would send {summary}{}.",
+            if by.is_empty() {
+                ", without sending it anywhere"
+            } else {
+                &by
+            }
+        );
+        return Ok(Value::Null);
+    }
     if a.has("dry-run") {
         return Ok(
             json!({"dryRun":true,"id":id,"number":n,"reference":reference,"email":a.has("email"),"peppol":a.has("peppol"),"receiver":receiver}),
@@ -259,15 +293,28 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     }
     let result = api.billing("POST", &format!("{DOC}/send"), b)?;
     let mut sent = get(api, id)?;
-    if !a.has("json")
-        && ["HasError", "HasEmailError", "HasPeppolError"]
-            .iter()
-            .any(|k| result[k] == true)
-    {
-        return Err(Error(
-            "API_ERROR",
-            "Check the document in Falco before retrying delivery".into(),
-        ));
+    if !a.has("json") {
+        eprintln!("Sent {summary}{by}.");
+        output::print(a, op, &sent);
+        let problems = [
+            ("HasError", "the server reported an error"),
+            ("HasEmailError", "the email failed"),
+            ("HasPeppolError", "the Peppol delivery failed"),
+        ]
+        .into_iter()
+        .filter(|(k, _)| result[k] == true)
+        .map(|(_, msg)| msg)
+        .collect::<Vec<_>>();
+        if !problems.is_empty() {
+            return Err(Error(
+                "API_ERROR",
+                format!(
+                    "Document {id} was finalized, but {}",
+                    problems.join(" and ")
+                ),
+            ));
+        }
+        return Ok(Value::Null);
     }
     sent["sendResult"] = result;
     Ok(sent)

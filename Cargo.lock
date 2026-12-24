@@ -112,6 +112,7 @@ dependencies = [
  "tempfile",
  "tiny_http",
  "tokio",
+ "unicode-normalization",
  "ureq",
  "url",
  "webauthn-rs-core",

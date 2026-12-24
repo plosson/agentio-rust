@@ -5,6 +5,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+use unicode_normalization::UnicodeNormalization;
 fn binary(api: &Api, id: &str, billing: bool) -> Result<Vec<u8>> {
     let id = segment(id)?;
     let (url, accept) = if billing {
@@ -54,7 +55,12 @@ fn save(path: &Path, data: &[u8]) -> Result<()> {
     f.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
-fn pdf(data: &[u8]) -> Result<Vec<u8>> {
+struct Pdf {
+    bytes: Vec<u8>,
+    embedded: bool,
+    name: Option<String>,
+}
+fn pdf(data: &[u8]) -> Result<Pdf> {
     let xml = std::str::from_utf8(data).map_err(|_| malformed())?;
     let doc = roxmltree::Document::parse(xml).map_err(|_| invalid("Invalid UBL XML"))?;
     for n in doc
@@ -73,7 +79,11 @@ fn pdf(data: &[u8]) -> Result<Vec<u8>> {
                 .collect::<String>(),
         ) && !bytes.is_empty()
         {
-            return Ok(bytes);
+            return Ok(Pdf {
+                bytes,
+                embedded: true,
+                name: n.attribute("filename").map(String::from),
+            });
         }
     }
     // Build a printable fallback from the UBL text fields, keeping external entities disabled.
@@ -146,7 +156,11 @@ fn pdf(data: &[u8]) -> Result<Vec<u8>> {
         objects.len() + 1,
         out.len()
     ));
-    Ok(out.into_bytes())
+    Ok(Pdf {
+        bytes: out.into_bytes(),
+        embedded: false,
+        name: None,
+    })
 }
 fn matches(v: &Value, a: &Args, bill: bool) -> bool {
     let (date, fallback, filter, keys) = if bill {
@@ -191,6 +205,9 @@ fn basename(v: &Value, bill: bool, id: &str) -> String {
         .find_map(|k| text(v, k).get(..10).filter(|s| day(s).is_ok()))
         .unwrap_or("0000-00-00");
     let party = text(v, name)
+        .nfd()
+        .filter(|c| !('\u{0300}'..='\u{036f}').contains(c))
+        .collect::<String>()
         .to_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| !s.is_empty())
@@ -226,6 +243,17 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
             .ok_or_else(|| invalid("Missing output folder"))?,
     );
     fs::create_dir_all(dir)?;
+    if rows.is_empty() {
+        println!(
+            "{}",
+            if bill {
+                "No billing documents match."
+            } else {
+                "No matching documents."
+            }
+        );
+        return Ok(Value::Null);
+    }
     let manifest = dir.join(".manifest.json");
     let mut m = if manifest.exists() {
         serde_json::from_slice::<Value>(&fs::read(&manifest)?)
@@ -236,7 +264,8 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
     if m["version"] != 1 || !m["entries"].is_object() {
         return Err(invalid("Invalid manifest"));
     }
-    let mut failed = 0;
+    let (mut failed, mut wrote, mut skipped, mut renamed, mut extracted, mut rendered) =
+        (0, 0, 0, 0, 0, 0);
     for row in rows {
         let id = text(row, if bill { "Id" } else { "id" });
         segment(id)?;
@@ -261,6 +290,7 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
             if Path::new(old).file_name().and_then(|s| s.to_str()) != Some(old) {
                 return Err(invalid("Unsafe manifest entry"));
             }
+            let mut changed = false;
             for ext in if bill {
                 &["pdf"][..]
             } else {
@@ -269,39 +299,99 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
                 let src = dir.join(format!("{old}.{ext}"));
                 let dst = dir.join(format!("{target}.{ext}"));
                 if src.is_file() && !dst.exists() {
-                    fs::rename(src, dst)?
+                    fs::rename(src, dst)?;
+                    changed = true
                 }
+            }
+            if changed {
+                renamed += 1
             }
         }
         m["entries"][id] = json!(target);
         let pdf_path = dir.join(format!("{target}.pdf"));
         let xml = dir.join(format!("{target}.xml"));
-        let result = (|| -> Result<()> {
-            if bill {
-                if !pdf_path.is_file() || a.has("force") {
-                    save(&pdf_path, &binary(api, id, true)?)?
-                }
+        let reuse = !a.has("force")
+            && if bill {
+                pdf_path.is_file()
             } else {
-                if !xml.is_file() || a.has("force") {
-                    save(&xml, &binary(api, id, false)?)?
-                }
-                if a.has("extract-pdf") && (!pdf_path.is_file() || a.has("force")) {
-                    save(&pdf_path, &pdf(&fs::read(xml)?)?)?
+                xml.is_file()
+            };
+        let write_pdf = !bill && a.has("extract-pdf") && (!reuse || !pdf_path.is_file());
+        if reuse {
+            skipped += 1;
+            if !write_pdf {
+                continue;
+            }
+        }
+        let result = (|| -> Result<()> {
+            if !reuse {
+                save(if bill { &pdf_path } else { &xml }, &binary(api, id, bill)?)?;
+                wrote += 1;
+            }
+            if write_pdf {
+                let file = pdf(&fs::read(&xml)?)?;
+                save(&pdf_path, &file.bytes)?;
+                if file.embedded {
+                    extracted += 1
+                } else {
+                    rendered += 1
                 }
             }
             Ok(())
         })();
         if let Err(e) = result {
             failed += 1;
-            eprintln!("{target}: {}", e.1)
+            eprintln!("  ✗ {target} — {}", e.1);
+        } else {
+            let date = if bill {
+                row["SendDate"]
+                    .as_str()
+                    .unwrap_or(text(row, "CreationDate"))
+            } else {
+                text(row, "documentDate")
+            };
+            let day = date.get(..10).unwrap_or("—");
+            let party = row[if bill { "CustomerName" } else { "supplierName" }]
+                .as_str()
+                .unwrap_or("?");
+            let amount = if bill {
+                let total = match &row["FinalAmount"] {
+                    Value::Null => "?".into(),
+                    Value::String(s) => s.clone(),
+                    n => n.to_string(),
+                };
+                format!("{total} {}", text(row, "CurrencyCode"))
+                    .trim()
+                    .to_owned()
+            } else {
+                output::amount(row, "currency")
+            };
+            println!(
+                "  {} {target}  ({day}  {party}  {amount})",
+                if reuse { "·" } else { "✓" }
+            );
         }
     }
     m["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
     save(&manifest, format!("{m:#}\n").as_bytes())?;
+    let counts = if bill {
+        String::new()
+    } else {
+        format!(", {extracted} PDFs extracted, {rendered} PDFs rendered")
+    };
+    println!(
+        "\nDone: {wrote} downloaded, {skipped} already on disk, {renamed} renamed, {failed} failed{counts}. Dir: {}",
+        dir.display()
+    );
     if failed != 0 {
-        return Err(Error("API_ERROR", format!("{failed} downloads failed")));
+        return Err(Error(
+            "API_ERROR",
+            format!(
+                "{failed} of {} document(s) could not be downloaded\nSuggestion: Everything else was written. Re-run to retry only what is missing.",
+                rows.len()
+            ),
+        ));
     }
-    println!("Synced {} documents", rows.len());
     Ok(Value::Null)
 }
 pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
@@ -321,7 +411,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             path = name.into()
         } else {
             save(&path, &bytes)?;
-            println!("{}", path.display())
+            eprintln!("wrote {} ({} bytes)", path.display(), bytes.len())
         }
         if a.has("extract-pdf") {
             if path
@@ -332,7 +422,20 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             } else {
                 path.as_mut_os_string().push(".pdf")
             }
-            save(&path, &pdf(&bytes)?)?
+            let file = pdf(&bytes)?;
+            save(&path, &file.bytes)?;
+            let note = if file.embedded {
+                file.name
+                    .map(|s| format!("extracted [original name: {s}]"))
+                    .unwrap_or_else(|| "extracted".into())
+            } else {
+                "rendered from UBL".into()
+            };
+            eprintln!(
+                "wrote {} ({} bytes, {note})",
+                path.display(),
+                file.bytes.len()
+            )
         }
         return Ok(Value::Null);
     }
@@ -379,4 +482,82 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         return Ok(json!(rows));
     }
     sync(api, a, bill, &rows)
+}
+
+#[test]
+fn sync_reuses_xml_and_reconciles_renames() {
+    use tiny_http::{Response, Server};
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let worker = std::thread::spawn(move || {
+        for id in ["first", "second"] {
+            let req = server
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            assert_eq!(req.url(), format!("/peppol/document/{id}"));
+            let data = STANDARD.encode(format!("%PDF-{id}"));
+            req.respond(Response::from_string(format!(r#"<Invoice><EmbeddedDocumentBinaryObject filename="original.pdf" mimeCode="application/pdf">{data}</EmbeddedDocumentBinaryObject></Invoice>"#))).unwrap();
+        }
+        assert!(
+            server
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .unwrap()
+                .is_none()
+        );
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let api = Api {
+        base: &base,
+        bill: &base,
+        org: "org",
+        token: "fixture",
+    };
+    let path = dir.path();
+    let mut rows = vec![
+        json!({"id":"first","supplierName":"Société d'été","documentDate":"2026-03-01","documentNumber":"INV/01"}),
+        json!({"id":"second","supplierName":"Société d'été","documentDate":"2026-03-01","documentNumber":"INV/01"}),
+    ];
+    let mut a = Args::parse(
+        &crate::catalog::load(),
+        &[
+            "falco",
+            "peppol",
+            "sync",
+            "--output",
+            path.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    sync(&api, &a, false, &rows).unwrap();
+    let name = "2026-03-01_societe-d-ete_INV-01";
+    assert!(path.join(format!("{name}.xml")).exists());
+    assert!(path.join(format!("{name}_2.xml")).exists());
+    a.flags.insert("extract-pdf".into(), vec!["true".into()]);
+    sync(&api, &a, false, &rows).unwrap();
+    assert_eq!(
+        fs::read(path.join(format!("{name}.pdf"))).unwrap(),
+        b"%PDF-first"
+    );
+    rows[0]["documentNumber"] = "INV/02".into();
+    sync(&api, &a, false, &rows).unwrap();
+    // Once the first row moves, the second one inherits the unsuffixed basename.
+    assert!(!path.join(format!("{name}_2.pdf")).exists());
+    assert!(!path.join(format!("{name}_2.xml")).exists());
+    assert_eq!(
+        fs::read(path.join(format!("{name}.pdf"))).unwrap(),
+        b"%PDF-second"
+    );
+    assert_eq!(
+        fs::read(path.join("2026-03-01_societe-d-ete_INV-02.pdf")).unwrap(),
+        b"%PDF-first"
+    );
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(path.join(".manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["entries"]["second"], name);
+    assert_eq!(
+        manifest["entries"]["first"],
+        "2026-03-01_societe-d-ete_INV-02"
+    );
+    worker.join().unwrap();
 }

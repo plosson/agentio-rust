@@ -11,6 +11,8 @@ mod customers;
 mod files;
 mod invoices;
 mod math;
+mod output;
+mod payments;
 const API: &str = "https://api.my-falco.be";
 const BILL: &str = "https://horusapi-billing.azurewebsites.net/api.billing";
 fn http() -> ureq::Agent {
@@ -77,7 +79,7 @@ impl<'a> Api<'a> {
         let mut q = if invoices {
             vec![
                 ("organizationId", self.org.to_string()),
-                ("take", "200".into()),
+                ("take", if all { "100".into() } else { "200".into() }),
                 ("sortBy", "createdAt".into()),
                 ("sortDirection", "desc".into()),
             ]
@@ -122,25 +124,6 @@ impl<'a> Api<'a> {
         }
         Ok(rows)
     }
-    fn resolve(&self, invoices: bool, s: &str) -> Result<Option<Value>> {
-        let keys = if invoices {
-            "id peppolInvoiceId invoiceReference"
-        } else {
-            "id invoiceReference documentNumber fiduciaryDocumentId paymentReference"
-        };
-        if s.trim().is_empty() {
-            return Err(invalid("Missing reference"));
-        }
-        let mut hits = self
-            .documents(invoices, true)?
-            .into_iter()
-            .filter(|x| keys.split_whitespace().any(|k| x[k] == s));
-        let first = hits.next();
-        if hits.next().is_some() {
-            return Err(invalid("Ambiguous document reference. Use the ID"));
-        }
-        Ok(first)
-    }
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     let api = Api::from(c)?;
@@ -151,61 +134,6 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
         .ok_or_else(missing)?;
     Ok(format!("{} — {}", text(&me, "email"), text(org, "name")))
 }
-fn change(api: &Api, a: &Args, import: bool) -> Result<Value> {
-    let s = a.arg(0)?;
-    if import {
-        let d = api.resolve(false, s)?.ok_or_else(missing)?;
-        if d["doNotImport"] == true || d["importState"] == "Imported" {
-            return Err(invalid("This document cannot be imported"));
-        }
-        if a.has("dry-run") {
-            return Ok(d);
-        }
-        let v = api.request(
-            api.base,
-            "POST",
-            "peppol/transfer-falco",
-            json!({"PeppolDocumentId":d["id"]}),
-        )?;
-        let invoice = api
-            .documents(true, true)
-            .ok()
-            .and_then(|list| list.into_iter().find(|x| x["peppolInvoiceId"] == d["id"]));
-        return Ok(json!({"document":v,"invoice":invoice}));
-    }
-    let status = match a.get("status").unwrap_or("Paid") {
-        "Paid" if !a.has("unpaid") => "Paid",
-        "Paid" | "NotPaid" => "NotPaid",
-        _ => return Err(invalid("Expected Paid or NotPaid")),
-    };
-    let (invoice, d) = match api.resolve(true, s)? {
-        Some(v) => (true, v),
-        None => (false, api.resolve(false, s)?.ok_or_else(missing)?),
-    };
-    if d["paymentStatus"] == status {
-        return Ok(d);
-    }
-    let id = segment(text(&d, "id"))?;
-    if invoice {
-        api.request(
-            api.base,
-            "PUT",
-            "document/invoices/status",
-            json!({"DocumentId":d["id"],"PaymentStatus":status}),
-        )?;
-    } else {
-        api.request(
-            api.base,
-            "PUT",
-            &format!("peppol/document/{id}/status"),
-            json!({"Status":status}),
-        )?;
-    }
-    api.documents(invoice, true)?
-        .into_iter()
-        .find(|x| x["id"] == d["id"] && x["paymentStatus"] == status)
-        .ok_or_else(|| Error("API_ERROR", "Payment update was not confirmed".into()))
-}
 fn execute(ctx: &Context, api: &Api) -> Result<Value> {
     let a = ctx.args;
     let action = ctx.op();
@@ -215,10 +143,14 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
         "customers create" | "customers update" | "peppol mark-paid" | "invoices delete"
     ) || matches!(op, "invoices create" | "invoices send" | "peppol import") && !a.has("dry-run")
     {
-        ctx.writable(op)?
+        ctx.writable(match op {
+            "peppol mark-paid" => "mark an invoice as paid",
+            "peppol import" => "import a Peppol document into the invoice register",
+            _ => op,
+        })?
     }
     match op {
-        "peppol mark-paid" | "peppol import" => change(api, a, op == "peppol import"),
+        "peppol mark-paid" | "peppol import" => payments::change(api, a, op == "peppol import"),
         "peppol list" | "peppol get" | "peppol sync" | "invoices sync" => {
             files::execute(api, a, op)
         }
@@ -228,8 +160,6 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
 }
 pub fn run(ctx: &Context) -> Result<()> {
     let v = execute(ctx, &Api::from(ctx.credentials)?)?;
-    if !v.is_null() {
-        println!("{v:#}")
-    }
+    output::print(ctx.args, &ctx.op(), &v);
     Ok(())
 }

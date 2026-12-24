@@ -14,6 +14,7 @@ rustix = { version = "1", features = ["event"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql", "sqlite", "chrono", "json", "uuid","bigdecimal"] }
 url = "2"
+unicode-normalization = "0.1"
 tiny_http = "0.12"
 subtle = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
