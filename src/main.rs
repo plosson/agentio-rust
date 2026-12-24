@@ -8,6 +8,7 @@ mod discourse;
 mod dropbox;
 mod elastic;
 mod google;
+mod higgsfield;
 mod keys;
 mod login;
 mod mcp;

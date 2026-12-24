@@ -37,11 +37,11 @@ The optional `compatibility` Docker target builds a **hybrid** image with the `u
 
 ## Native scope
 
-Implemented service handlers include ChatGPT, Confluence, Discourse, Dropbox, Elastic, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Jev, Jira, Memory, MeTube, Notes, Pagerio, RSS, Secrets, Slack and SQL. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
+Implemented service handlers include ChatGPT, Confluence, Discourse, Dropbox, Elastic, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Higgsfield, Jev, Jira, Memory, MeTube, Notes, Pagerio, RSS, Secrets, Slack and SQL. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
 
 The following service families still need native handlers.
 
-- Claude, Falco, GitHub, Higgsfield, Kite
+- Claude, Falco, GitHub, Kite
 - Picsi, Recommand, Revolut, Spotify, WhatsApp
 
 Other gaps include external TypeScript plugin loading, automatic updates, passkeys, long-running service sessions, some profile reauthentication and status checks, remote MCP definitions, MCP OAuth, and parts of the admin UI. Atlassian sign-in requires AGENTIO_ATLASSIAN_CLIENT_ID and AGENTIO_ATLASSIAN_CLIENT_SECRET. Google sign-in requires `AGENTIO_GOOGLE_CLIENT_ID` and `AGENTIO_GOOGLE_CLIENT_SECRET`. ChatGPT requires a separate Codex CLI, with API key setup or an existing token profile. Some interactive flows require explicit flags. Drive batch operations currently make individual API calls. Slack canvas Markdown conversion and message enrichment are partial. Some output, validation and error paths differ from Bun. Keep production credentials and vaults out of this development environment.

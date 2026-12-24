@@ -68,7 +68,7 @@ fn count(a: &Args, key: &str, default: usize, max: usize) -> Result<usize> {
             .ok_or_else(|| invalid(format!("Invalid --{key}"))),
     }
 }
-fn uuid() -> String {
+pub(crate) fn uuid() -> String {
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
     bytes[6] = (bytes[6] & 15) | 64;

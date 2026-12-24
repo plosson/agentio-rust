@@ -108,6 +108,12 @@ impl Plugin {
     }
 }
 pub static REGISTRY: &[Plugin] = &[
+    Plugin::new(
+        "higgsfield",
+        Some(crate::higgsfield::setup),
+        crate::higgsfield::run,
+        crate::higgsfield::validate,
+    ),
     Plugin::atlassian("jira"),
     Plugin::atlassian("confluence"),
     Plugin {
