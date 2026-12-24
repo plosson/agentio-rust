@@ -130,6 +130,9 @@ fn collect(
                             .map_or(0, |m| m.values().filter(|v| v.is_string()).count());
                         return Ok(format!("{n} secret{}", if n == 1 { "" } else { "s" }));
                     }
+                    if cat["external"].get(id).is_some() {
+                        return crate::external::check(cat, id, name, &c);
+                    }
                     let plugin = plugin
                         .ok_or_else(|| config("plugin is not installed in this agentio build"))?;
                     (plugin.validate)(id, &c)
@@ -243,7 +246,9 @@ pub fn reauth(home: std::path::PathBuf, all: bool, cat: &Value) -> Result<()> {
                 pos: vec![svc.to_owned(), name.to_owned()],
                 ..Args::default()
             };
-            if let Err(e) = crate::profiles::renew_local(Store::open(home.clone(), &args)?, &args) {
+            if let Err(e) =
+                crate::profiles::renew_local(Store::open(home.clone(), &args)?, &args, cat)
+            {
                 eprintln!("  Failed to reauth {svc} / {name}: {}", e.1)
             }
         }

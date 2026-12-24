@@ -7,6 +7,7 @@ docker build -f Dockerfile --target dev -t agentio-rust-dev .
 docker run --network none --rm agentio-rust-dev sh -ec 'cargo test --release --offline --locked; sh tests/parity.sh'
 docker run --network none --rm agentio-rust-dev sh tests/db.sh
 docker run --network none --rm agentio-rust-dev sh tests/services.sh
+docker run --network none --rm agentio-rust-dev sh tests/plugins.sh
 docker run --network none --rm agentio-rust-dev sh tests/sessions.sh
 docker run --network none --rm agentio-rust-dev bun tests/device.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp.ts

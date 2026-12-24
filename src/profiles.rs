@@ -600,14 +600,19 @@ pub fn renew(a: &Args, id: &str, existing: &Value) -> Result<Option<Value>> {
     }
     Ok(Some(replacement))
 }
-pub fn renew_local(store: Store, a: &Args) -> Result<()> {
+pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     let svc = a.arg(0)?;
     let id = renewal_name(&store.data, a)?;
     let home = store.home.clone();
     let path = store.path.clone();
     let existing = store.data["credentials"][svc][&id].clone();
     drop(store);
-    let Some(replacement) = renew(a, &id, &existing)? else {
+    let result = if cat["external"][svc].is_object() {
+        crate::external::reauth(cat, svc, &id, &existing)?
+    } else {
+        renew(a, &id, &existing)?
+    };
+    let Some(replacement) = result else {
         return Ok(());
     };
     let mut store = Store::open(home, a)?;

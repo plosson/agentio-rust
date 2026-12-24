@@ -8,6 +8,7 @@ mod daemon;
 mod discourse;
 mod dropbox;
 mod elastic;
+mod external;
 mod falco;
 mod github;
 mod google;
@@ -64,6 +65,12 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if let ["plugin", "verify", paths @ ..] = args
+        && !paths.iter().any(|s| matches!(*s, "--help" | "-h"))
+    {
+        return external::verify(paths);
+    }
+    let external = external::register(cat, args)?;
     if matches!(args, ["reauth"] | ["reauth", "--all"]) {
         let home = config_dir().ok_or_else(|| config("Missing HOME"))?;
         if remote::Hub::from_home(&home)?.is_some() {
@@ -158,6 +165,12 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         args
     };
     let a = Args::parse(cat, args)?;
+    if external {
+        if remote {
+            return Err(config("External plugins currently require a local vault"));
+        }
+        return external::run(cat, home, &a);
+    }
     if a.path.first().is_some_and(|s| s == "whatsapp")
         && (a.path.get(1).is_none_or(|s| s != "profile")
             || a.path.get(2).is_some_and(|s| s == "add"))
@@ -252,7 +265,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
             );
             Ok(())
         }
-        ["profile", "reauth"] => profiles::renew_local(store, &a),
+        ["profile", "reauth"] => profiles::renew_local(store, &a, cat),
         ["profile", "add"] => plugins::setup(&mut store, &a, a.arg(0)?),
         ["profile", op] => profiles::run(&mut store, &a, a.arg(0)?, op, true),
         [svc, "profile", "add"] => plugins::setup(&mut store, &a, svc),
