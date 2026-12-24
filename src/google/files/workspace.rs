@@ -3,6 +3,9 @@ use super::*;
 use ureq::http::Response;
 
 pub fn prepare(a: &mut Args) -> Result<()> {
+    if a.path[0] == "gscript" {
+        return script::prepare(a);
+    }
     if a.path.get(1).is_some_and(|s| s == "batch") {
         let file = a.get("file").filter(|p| !p.is_empty());
         let source = match (a.get("requests-json").filter(|v| !v.is_empty()), file) {
@@ -30,6 +33,7 @@ pub(super) enum Kind {
     Document,
     Presentation,
     Spreadsheet,
+    Script,
 }
 
 type Reply = Response<ureq::Body>;
@@ -60,7 +64,11 @@ impl Kind {
                 return Err(Error("PERMISSION_DENIED", message.into()));
             }
         }
-        let denied = format!("Insufficient permissions to access this {}", self.noun());
+        let denied = if self == Self::Script {
+            "Insufficient permissions for this script project".to_string()
+        } else {
+            format!("Insufficient permissions to access this {}", self.noun())
+        };
         let missing = format!("{} not found", self.label());
         let (code, message) = match status {
             401 => ("AUTH_FAILED", "OAuth token expired or invalid"),
@@ -94,7 +102,11 @@ impl Kind {
             Some(client.token),
             payload,
         )?;
-        self.checked(reply, op, client.token)?
+        let mut reply = self.checked(reply, op, client.token)?;
+        if reply.status() == 204 {
+            return Ok(Value::Null);
+        }
+        reply
             .body_mut()
             .with_config()
             .limit(32 * 1024 * 1024)
@@ -107,6 +119,7 @@ impl Kind {
             Self::Document => "document",
             Self::Presentation => "presentation",
             Self::Spreadsheet => "spreadsheet",
+            Self::Script => "script project",
         }
     }
     fn label(self) -> &'static str {
@@ -114,6 +127,7 @@ impl Kind {
             Self::Document => "Document",
             Self::Presentation => "Presentation",
             Self::Spreadsheet => "Spreadsheet",
+            Self::Script => "Script project",
         }
     }
     pub(super) fn url(self, id: &str) -> String {
@@ -251,6 +265,7 @@ impl Kind {
                 "Use xlsx, pdf, csv, ods, or tsv",
             ),
             Self::Document => return Err(invalid("Use gdocs get")),
+            Self::Script => return Err(invalid("Use gscript pull")),
         };
         let fmt = a.get("format").unwrap_or(default).to_ascii_lowercase();
         if !allowed.contains(&fmt.as_str()) {

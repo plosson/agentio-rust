@@ -739,8 +739,10 @@ mod comparison {
         )
         .unwrap();
         println!("BEGIN OUTPUT");
-        if matches!(args.path[0].as_str(), "gdocs" | "gslides" | "gsheets")
-            && let Err(Error(code, msg)) = files::prepare(&mut args)
+        if matches!(
+            args.path[0].as_str(),
+            "gdocs" | "gslides" | "gsheets" | "gscript"
+        ) && let Err(Error(code, msg)) = files::prepare(&mut args)
         {
             println!("{code}: {msg}\nEND OUTPUT");
             return;
@@ -757,7 +759,7 @@ mod comparison {
         assert!(base.starts_with("http://127.0.0.1:"));
         let client = Client::new(&ctx, &base).unwrap();
         let result = match ctx.service {
-            "gdocs" | "gslides" | "gsheets" => {
+            "gdocs" | "gslides" | "gsheets" | "gscript" => {
                 let drive = format!(
                     "{}/drive/v3",
                     url::Url::parse(&base)
@@ -789,6 +791,11 @@ mod comparison {
     #[ignore = "Docker with the Bun reference"]
     fn compare_bun_calendar() {
         compare("tests/calendar.ts")
+    }
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_script() {
+        compare("tests/script.ts")
     }
     #[test]
     #[ignore = "Docker with the Bun reference"]

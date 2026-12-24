@@ -43,51 +43,6 @@ fn id(raw: &str) -> Result<&str> {
     }
     Ok(s)
 }
-fn list_scripts(a: &Args, drive: &Client) -> Result<()> {
-    let label = "Script projects";
-    let kind = "script";
-    let mut q = format!("mimeType='application/vnd.google-apps.{kind}' and trashed=false");
-    if let Some(s) = a.get("query") {
-        q.push_str(&format!(" and {s}"))
-    }
-    if let Some(parent) = a.get("parent") {
-        q.push_str(&format!(" and '{}' in parents", id(parent)?))
-    }
-    let limit = a
-        .get("limit")
-        .unwrap_or("25")
-        .parse::<usize>()
-        .map_err(|_| invalid("Invalid limit"))?
-        .clamp(1, 100);
-    let response = drive.get(&query(
-        "/files",
-        &[
-            ("q", q),
-            ("pageSize", limit.to_string()),
-            (
-                "fields",
-                "files(id,name,parents,owners,modifiedTime,webViewLink)".into(),
-            ),
-            ("orderBy", "modifiedTime desc".into()),
-        ],
-    ))?;
-    let rows = items(&response, "files");
-    if rows.is_empty() {
-        println!("No {} found", label.to_lowercase());
-        return Ok(());
-    }
-    println!("{label} ({})\n", rows.len());
-    for (i, f) in rows.iter().enumerate() {
-        print!("[{}] {}", i + 1, text(f, "name"));
-        if let Some(p) = f["parents"][0].as_str() {
-            print!("  [bound to {p}]")
-        }
-        println!("\n    ID: {}", text(f, "id"));
-        opt(f, "modifiedTime", "    Modified");
-        println!();
-    }
-    Ok(())
-}
 pub(super) fn mime(fmt: &str) -> Result<&'static str> {
     Ok(match fmt {
         "jpeg" | "jpg" => "image/jpeg",
@@ -161,33 +116,26 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
     use workspace::Kind;
     let kind = match ctx.service {
         "gdrive" => return drive::execute(ctx, drive),
-        "gscript" => {
-            if op == "list" {
-                return list_scripts(a, drive);
-            }
-            if !matches!(op.as_str(), "get" | "metadata" | "pull") {
-                ctx.writable(&op)?;
-            }
-            return script::execute(ctx, api, drive);
-        }
+        "gscript" => Kind::Script,
         "gdocs" => Kind::Document,
         "gslides" => Kind::Presentation,
         "gsheets" => Kind::Spreadsheet,
         _ => return Err(invalid("Unknown Google service")),
     };
-    if op == "list" {
-        return kind.list(a, drive);
-    }
-    let file = if op == "create" { "" } else { id(a.arg(0)?)? };
-    match op.as_str() {
-        "batch" => kind.batch(ctx, api, file),
-        "copy" => kind.copy(ctx, drive, file),
-        "export" => kind.export(a, drive, file),
-        _ => match kind {
-            Kind::Document => docs::execute(ctx, api, drive),
-            Kind::Presentation => slides::execute(ctx, api, &format!("/{file}")),
-            Kind::Spreadsheet => sheets::execute(ctx, api, &format!("/{file}")),
-        },
+    let file = if kind == Kind::Script || matches!(op.as_str(), "create" | "list") {
+        ""
+    } else {
+        id(a.arg(0)?)?
+    };
+    match kind {
+        Kind::Script => script::execute(ctx, api, drive),
+        _ if op == "list" => kind.list(a, drive),
+        _ if op == "batch" => kind.batch(ctx, api, file),
+        _ if op == "copy" => kind.copy(ctx, drive, file),
+        _ if op == "export" => kind.export(a, drive, file),
+        Kind::Document => docs::execute(ctx, api, drive),
+        Kind::Presentation => slides::execute(ctx, api, &format!("/{file}")),
+        Kind::Spreadsheet => sheets::execute(ctx, api, &format!("/{file}")),
     }
 }
 fn upload(drive: &Client, file: &str, metadata: Value, kind: &str, data: &[u8]) -> Result<Value> {

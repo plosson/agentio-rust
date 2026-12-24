@@ -24,7 +24,7 @@ mock.module("../../src/utils/command-tree",()=>({addExamples:cmd=>cmd}));
 
 export function redirect(url:string,resources:any[]){
   for(const resource of resources){
-    for(const name of ["list","get","insert","patch","delete","query","move","clear","export","batchUpdate","create","update","copy","append"]){
+    for(const name of ["list","get","getContent","updateContent","insert","patch","delete","query","move","clear","export","batchUpdate","create","update","copy","append"]){
       const original=resource[name]?.bind(resource);
       if(original) resource[name]=(params,options={})=>original(params,{...options,rootUrl:url,headers:{Authorization:"Bearer "+token},retry:false});
     }
@@ -33,7 +33,7 @@ export function redirect(url:string,resources:any[]){
 
 export async function compareGoogle(
   register:(program:Command)=>void, argv:string[], base:string, calls:unknown[],
-  options:{readOnly?:boolean, stdin?:string, invalid?:boolean}={}
+  options:{readOnly?:boolean, stdin?:string, invalid?:boolean, resetFiles?:()=>void}={}
 ){
   const program=new Command();
   register(program);
@@ -41,15 +41,18 @@ export async function compareGoogle(
   stdin=options.stdin??"";
   calls.length=0;
   let expected="", expectedErr="";
+  const write=process.stdout.write;
+  if(argv[0]==="gscript" && argv[1]==="get")process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
   const log=console.log, error=console.error;
   console.error=(s="")=>{expectedErr+=s+"\n"};
   console.log=(s="")=>{expected+=s+"\n"};
   try {await program.parseAsync(argv,{from:"user"});}
   catch(e) {if(!e.code)throw e; expected=e.code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";}
-  finally {console.log=log;console.error=error;}
+  finally {process.stdout.write=write;console.log=log;console.error=error;}
   const output=argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
   const bytes=output && existsSync(output)?readFileSync(output):undefined;
   if(output && bytes)unlinkSync(output);
+  options.resetFiles?.();
   const reference=calls.splice(0);
   assert.equal(reference.length===0,readOnly || !!options.invalid,argv.join(" ")+" "+expected);
   const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","google::comparison::fixture","--ignored","--nocapture"],{

@@ -66,6 +66,10 @@ The public `/install.md` guide and `/mcp` discovery endpoint work while the vaul
 
 Implemented service handlers include ChatGPT, Claude, Confluence, Discourse, Dropbox, Elastic, Falco, GitHub, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Higgsfield, Jev, Jira, Kite, Memory, MeTube, Notes, Pagerio, Picsi, Recommand, Revolut, RSS, Secrets, Slack, Spotify, SQL and WhatsApp. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
 
+The Docker suite compares Google Sheets and Slides requests, terminal output and exported file bytes with the Bun client. Fixtures include quoted sheet names, range formatting, resizing, slide titles, speaker notes and read-only profiles.
+
+Apps Script supports project creation, metadata, listing, deletion and file transfer. `gscript delete` previews the target. **With `--force` it calls Drive's permanent delete API.** A pull checks the destination's `.clasp.json` before replacing a different project. A push requires `appsscript.json` and replaces the remote file set. The Rust client skips symbolic links when collecting files and writes downloaded files directly inside the selected directory.
+
 Google Docs checks write access before uploading a Markdown replacement, including when `--force` is set. Without that flag, the CLI reports the number of tabs, distinct pending suggestions and open comments affected by replacement and refuses to overwrite the document. Use `gdocs batch` for targeted edits. An empty pipe with no other input is rejected even with `--force`. An explicit empty string or empty file with `--force` clears the document.
 
 Google Tasks supports list management, completion, reopening, clearing completed tasks, moving subtasks and setting their sibling order. The Docker suite compares Google SDK requests and output with Bun, including missing resources, read-only profiles, piped notes and clearing existing fields.

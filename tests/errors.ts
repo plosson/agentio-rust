@@ -43,6 +43,7 @@ for(const cmd of [
  'gsheets append work A1','gsheets update work A1 --values-json {}','gslides batch work',
  'gsheets batch work --file missing --requests-json []','gslides batch work --requests-json {}',
  'gsheets batch work --requests-json []','gslides export work',
+ 'gscript put work Code','gscript put work Code --source x --from missing','gscript push','gscript push --id work',
  'gsheets list','gslides list','gscript list','gtasks lists list','jira projects','confluence spaces','discourse list',
  'dropbox list','revolut accounts','falco peppol list','spotify account --json','kite views --json','memory episodes --json',
  'picsi account --json','metube list --json','higgsfield list --json','elastic info --json','recommand whoami --json'
