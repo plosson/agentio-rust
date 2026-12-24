@@ -143,15 +143,7 @@ pub fn run(ctx: &Context) -> Result<()> {
     let a = ctx.args;
     let c = ctx.credentials;
     validate("claude", c)?;
-    let piped = ask::stdin()?;
-    let prompt = [a.pos.first().map_or("", String::as_str).trim(), &piped]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if prompt.is_empty() {
-        return Err(invalid("No prompt given"));
-    }
+    let prompt = a.arg(0)?.to_owned();
     let token = text(c, "token");
     let dir = tempfile::tempdir()?;
     let mut cmd = Command::new("claude");

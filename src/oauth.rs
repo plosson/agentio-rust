@@ -54,6 +54,8 @@ pub fn authorize(
         .ok_or_else(|| config("Missing callback address"))?;
     let redirect = if svc == "Spotify" {
         format!("http://{addr}/callback")
+    } else if svc == "ChatGPT" {
+        format!("http://localhost:{}/auth/callback", addr.port())
     } else if svc == "Google" {
         format!("http://{addr}/")
     } else {
@@ -228,7 +230,7 @@ fn compare_browser() {
     assert!(!launch_browser("file:///example"));
     assert!(!launch_browser("https://user:pass@example.test"));
     assert!(!launch_browser("javascript:void(0)"));
-    for svc in ["Google", "Spotify", "GitHub"] {
+    for svc in ["Google", "Spotify", "GitHub", "ChatGPT"] {
         let (code, redirect) = authorize(
             svc,
             false,
@@ -238,6 +240,9 @@ fn compare_browser() {
         )
         .unwrap();
         assert_eq!(code, "fixture+code");
+        if svc == "ChatGPT" {
+            assert!(redirect.ends_with("/auth/callback"))
+        }
         assert!(redirect.ends_with(if svc == "Google" { "/" } else { "/callback" }));
     }
 }

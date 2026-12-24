@@ -209,7 +209,10 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
     } else {
         args
     };
-    let a = Args::parse(cat, args)?;
+    let mut a = Args::parse(cat, args)?;
+    if a.path == ["claude", "ask"] || a.path == ["chatgpt", "ask"] {
+        ask::prepare(&mut a)?
+    }
     if a.path == ["update"] {
         return update::run(&a);
     }

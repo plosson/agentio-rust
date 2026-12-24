@@ -20,7 +20,8 @@ assert.equal(run(['vault','init','--no-migrate']).status,0);
 for(const cmd of [
  'whatsapp profile add --json --phone foo','whatsapp profile add --phone ++123456789','whatsapp profile add --json --phone 000',
  'whatsapp profile add --profile demo --json','whatsapp status','whatsapp contacts --profile unknown',
- 'whatsapp send demo',
+ 'whatsapp send demo','chatgpt profile add --method invalid','chatgpt profile add --method chatgpt --api-key fixture',
+ 'chatgpt ask --json','claude ask --json',
  'vault export --all','vault export --key invalid','vault import','vault import --key invalid',
  'vault import missing --key '+'0'.repeat(64),'vault import --key '+'0'.repeat(64),
  'gmail list --profile','secrets get','notes list --bad','notes list one two','gmail list --json','secrets list --json=yes',

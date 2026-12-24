@@ -10,6 +10,7 @@ docker run --network none --rm agentio-rust-dev sh tests/terminal.sh
 docker run --network none --rm agentio-rust-dev bun tests/errors.ts
 docker run --network none --rm agentio-rust-dev sh tests/db.sh
 docker run --network none --rm agentio-rust-dev sh tests/services.sh
+docker run --network none --rm agentio-rust-dev sh tests/chatgpt.sh
 docker run --network none --rm agentio-rust-dev sh tests/plugins.sh
 docker run --network none --rm agentio-rust-dev sh tests/sessions.sh
 docker run --network none --rm agentio-rust-dev bun tests/device.ts

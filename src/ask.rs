@@ -1,3 +1,4 @@
+pub(crate) mod chatgpt;
 use crate::{cli::*, plugins::Context, profiles, services, store};
 use serde_json::{Value, json};
 use std::{
@@ -17,31 +18,40 @@ pub(crate) fn stdin() -> Result<String> {
     }
     Ok(s.trim().to_owned())
 }
+// The shared ask contract validates flags and consumes piped input before
+// looking up credentials or starting an external process.
+pub fn prepare(a: &mut Args) -> Result<()> {
+    for flag in ["model", "system", "effort"] {
+        optional(a, flag)?;
+    }
+    let piped = stdin()?;
+    let prompt = [a.pos.first().map_or("", String::as_str).trim(), &piped]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if prompt.is_empty() {
+        return Err(invalid(format!(
+            "No prompt given\nSuggestion: Pass it as an argument, or pipe it: echo \"…\" | agentio {} ask",
+            a.path[0]
+        )));
+    }
+    a.pos = vec![prompt];
+    Ok(())
+}
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
-    let svc = if a.path[0] == "profile" {
-        a.arg(0)?
-    } else {
-        &a.path[0]
-    };
     let key = optional(a, "api-key")?.ok_or_else(|| invalid("Provide --api-key"))?;
     let mut c = json!({"apiKey":key});
     if let Some(model) = optional(a, "model")? {
         c["model"] = model.into()
     }
-    if svc == "chatgpt" {
-        if a.get("method").is_some_and(|s| s != "apiKey") {
-            return Err(invalid("Cannot use --api-key with this method"));
-        }
-        c["kind"] = "apiKey".into()
-    } else {
-        jev(
-            &c,
-            None,
-            json!("Hello there"),
-            json!({"type":"noul","instructions":"Is this a greeting?"}),
-        )?;
-    }
-    profiles::add(store, a, svc, "default", c)?;
+    jev(
+        &c,
+        None,
+        json!("Hello there"),
+        json!({"type":"noul","instructions":"Is this a greeting?"}),
+    )?;
+    profiles::add(store, a, "jev", "default", c)?;
     Ok(())
 }
 fn jev(c: &Value, model: Option<&str>, state: Value, q: Value) -> Result<Value> {
@@ -167,15 +177,7 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
     let model = optional(a, "model")?.or(c["model"].as_str());
     let system = optional(a, "system")?;
     let effort = optional(a, "effort")?;
-    let piped = stdin()?;
-    let prompt = [a.pos.first().map_or("", String::as_str).trim(), &piped]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if prompt.is_empty() {
-        return Err(invalid("No prompt given"));
-    }
+    let prompt = a.arg(0)?.to_owned();
     let start = std::time::Instant::now();
     let home = tempfile::tempdir()?;
     let cwd = tempfile::tempdir()?;
@@ -246,7 +248,7 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
             continue;
         };
         match event["type"].as_str() {
-            Some("turn.completed") => usage = event["usage"].clone(),
+            Some("turn.completed") if event["usage"].is_object() => usage = event["usage"].clone(),
             Some("error" | "turn.failed") if error.is_none() => {
                 error = event["message"]
                     .as_str()
@@ -263,21 +265,41 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
                 msg = msg.replace(s, "[token]")
             }
         }
+        let mut msg = msg.trim().chars().take(500).collect::<String>();
+        if msg.is_empty() {
+            msg = format!("exit code {}", output.status.code().unwrap_or(1))
+        }
         let lower = msg.to_lowercase();
-        let code = if lower.contains("401") || lower.contains("unauthorized") {
-            "AUTH_EXPIRED"
-        } else if lower.contains("429") || lower.contains("rate limit") {
-            "RATE_LIMITED"
-        } else {
-            "API_ERROR"
+        let http = |code: &str| {
+            lower
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|s| s == code)
         };
-        return Err(Error(
-            code,
-            format!(
-                "Codex failed: {}",
-                msg.trim().chars().take(500).collect::<String>()
-            ),
-        ));
+        if http("401")
+            || lower.contains("unauthorized")
+            || lower
+                .split_once("token")
+                .is_some_and(|(_, tail)| tail.contains("expired") || tail.contains("invalid"))
+        {
+            let suggestion = if c["kind"] == "apiKey" {
+                "Run: agentio chatgpt profile add"
+            } else {
+                "Run: agentio profile reauth chatgpt <profile>"
+            };
+            return Err(Error(
+                "AUTH_EXPIRED",
+                format!(
+                    "OpenAI refused the profile's credentials: {msg}\nSuggestion: {suggestion}"
+                ),
+            ));
+        }
+        if http("429") || lower.contains("rate limit") || lower.contains("usage limit") {
+            return Err(Error(
+                "RATE_LIMITED",
+                format!("ChatGPT's limit is reached: {msg}\nSuggestion: Wait and retry"),
+            ));
+        }
+        return Err(Error("API_ERROR", format!("Codex failed: {msg}")));
     }
     sent?;
     let answer = std::fs::read_to_string(path).unwrap_or_default();

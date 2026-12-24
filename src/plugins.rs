@@ -182,10 +182,10 @@ pub static REGISTRY: &[Plugin] = &[
     },
     Plugin {
         id: "chatgpt",
-        setup: Some(crate::ask::setup),
+        setup: Some(crate::ask::chatgpt::setup),
         validate: crate::ask::validate,
         handler: crate::ask::chatgpt,
-        refresh: None,
+        refresh: Some(crate::ask::chatgpt::refresh),
         private_fields: &["refreshToken"],
     },
     Plugin::new(

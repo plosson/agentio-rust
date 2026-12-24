@@ -529,6 +529,9 @@ pub fn renewal_name(data: &Value, a: &Args) -> Result<String> {
 }
 pub fn renew(a: &Args, id: &str, existing: &Value) -> Result<Option<Value>> {
     let svc = a.arg(0)?;
+    if svc == "chatgpt" {
+        return crate::ask::chatgpt::renew(a, id, existing).map(Some);
+    }
     if svc == "falco" {
         return crate::falco::signin(existing).map(Some);
     }

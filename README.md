@@ -66,7 +66,7 @@ Drive batches move files and create shortcuts using multipart requests. The clie
 - Atlassian requires `AGENTIO_ATLASSIAN_CLIENT_ID` and `AGENTIO_ATLASSIAN_CLIENT_SECRET`.
 - Google requires `AGENTIO_GOOGLE_CLIENT_ID` and `AGENTIO_GOOGLE_CLIENT_SECRET`.
 - GitHub uses `AGENTIO_GITHUB_CLIENT_ID` and `AGENTIO_GITHUB_CLIENT_SECRET`. GitHub Actions installation requires a local vault and exports its complete config and credentials.
-- Claude prompts require a separate Claude CLI. ChatGPT requires a separate Codex CLI with API key setup or an existing token profile.
+- Claude prompts require a separate Claude CLI. ChatGPT requires a separate Codex CLI for prompts. The Rust client supports API keys and ChatGPT account sign-in, using PKCE and a localhost callback on port 1455. It refreshes account credentials in the vault and gives Codex an isolated temporary home without the refresh token. The Docker suite uses synthetic token exchanges and a simulated Codex executable.
 - Picsi requires an existing session token. Browser sign-in tries the desktop opener on macOS and Linux and prints the URL for headless use.
 
 ### Remaining differences
