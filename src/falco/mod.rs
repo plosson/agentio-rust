@@ -13,6 +13,7 @@ mod invoices;
 mod math;
 mod output;
 mod payments;
+mod ubl;
 const API: &str = "https://api.my-falco.be";
 const BILL: &str = "https://horusapi-billing.azurewebsites.net/api.billing";
 fn http() -> ureq::Agent {

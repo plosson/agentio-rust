@@ -86,78 +86,8 @@ fn pdf(data: &[u8]) -> Result<Pdf> {
             });
         }
     }
-    // Build a printable fallback from the UBL text fields, keeping external entities disabled.
-    let mut lines = vec![doc.root_element().tag_name().name().to_owned()];
-    for n in doc.descendants().filter(|n| {
-        n.is_element()
-            && !n.children().any(|c| c.is_element())
-            && n.tag_name().name() != "EmbeddedDocumentBinaryObject"
-    }) {
-        let value = n.text().unwrap_or("").trim();
-        if value.is_empty() {
-            continue;
-        }
-        let line = format!(
-            "{}: {} {}",
-            n.tag_name().name(),
-            value,
-            n.attribute("currencyID").unwrap_or("")
-        )
-        .chars()
-        .map(|c| {
-            if c.is_ascii_graphic() {
-                c
-            } else if c.is_whitespace() {
-                ' '
-            } else {
-                '?'
-            }
-        })
-        .collect::<String>();
-        for chunk in line.as_bytes().chunks(92) {
-            lines.push(String::from_utf8_lossy(chunk).into_owned())
-        }
-    }
-    let mut objects = vec![
-        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-        String::new(),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".to_string(),
-    ];
-    let mut kids = vec![];
-    for page in lines.chunks(55) {
-        let id = objects.len() + 1;
-        kids.push(format!("{id} 0 R"));
-        let mut s = "BT /F1 9 Tf 14 TL 44 800 Td\n".to_string();
-        for l in page {
-            s.push_str(&format!(
-                "({}) Tj T*\n",
-                l.replace('\\', "\\\\")
-                    .replace('(', "\\(")
-                    .replace(')', "\\)")
-            ))
-        }
-        s.push_str("ET\n");
-        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",id+1));
-        objects.push(format!("<< /Length {} >>\nstream\n{s}endstream", s.len()))
-    }
-    objects[1] = format!(
-        "<< /Type /Pages /Count {} /Kids [{}] >>",
-        kids.len(),
-        kids.join(" ")
-    );
-    let mut out = "%PDF-1.4\n".to_owned();
-    let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
-    for (i, obj) in objects.iter().enumerate() {
-        xref.push_str(&format!("{:010} 00000 n \n", out.len()));
-        out.push_str(&format!("{} 0 obj\n{obj}\nendobj\n", i + 1))
-    }
-    out.push_str(&format!(
-        "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-        objects.len() + 1,
-        out.len()
-    ));
     Ok(Pdf {
-        bytes: out.into_bytes(),
+        bytes: super::ubl::render(doc.root_element())?,
         embedded: false,
         name: None,
     })

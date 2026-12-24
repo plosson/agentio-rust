@@ -51,6 +51,8 @@ The admin page supports passphrase and WebAuthn passkey sign-in. Passkeys requir
 
 Kite uses a device sign-in flow and checks the verification URL against the configured server. History reads request `record=false` for documents and canvases. Tests compare document, workspace, sharing, comment, history and readership output with the Bun formatters. A local HTTP fixture also checks CLI output and error handling against Bun.
 
+Falco preserves embedded PDFs. When a Peppol invoice or credit note contains no PDF, the CLI renders an A4 document with seller and buyer information, line items, VAT, totals and payment instructions. The original XML remains the legal document. Text uses Helvetica with WinAnsi encoding. Unsupported characters appear as question marks and line wrapping can differ from Bun.
+
 Falco checks the invoice register before falling back to the Peppol inbox for payment status changes. After an accepted write it reads the status back. If confirmation fails, the CLI reports the accepted write as unverified. Import checks the returned import state separately from the visibility of the new register entry. Docker tests cover delayed results and failed confirmation reads with synthetic data.
 
 The Revolut comparison runs the Bun client and Rust response mapping on the same fixtures. It checks JSON data, text views, CSV escaping and payment summaries. The mock API tests distinguish transfers between owned accounts from drafts for counterparties, and exercise receipt downloads without contacting a bank.
@@ -72,7 +74,7 @@ Drive batches move files and create shortcuts using multipart requests. The clie
 ### Remaining differences
 
 - WhatsApp is the only built-in session plugin. External plugins use the declarative SDK as in Bun. Some profile reauthentication and status checks and parts of the admin UI remain incomplete. Some interactive flows require explicit flags.
-- Slack live downloads and workspace-specific scope errors remain unverified. Falco uses a simplified text PDF when UBL has no embedded PDF.
+- Slack live downloads and workspace-specific scope errors remain unverified.
 - Spotify text formatting, library labels and player error messages need further comparison. Some validation and error paths differ from Bun.
 
 Keep production credentials and vaults out of this development environment.
