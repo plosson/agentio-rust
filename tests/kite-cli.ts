@@ -9,7 +9,7 @@ const fixture=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const {origin,pathname,search}=new URL(req.url);
  if(pathname==="/api/auth/device") {
    if(!(await req.json()).label.startsWith("agentio on "))return new Response(null,{status:400});
-   return Response.json({deviceCode:"code",userCode:"sign-in",verificationUrl:mode==="bad"?"https://example.test/":origin+"/verify",expiresInSeconds:15,intervalSeconds:1});
+   return Response.json({deviceCode:"code",userCode:"sign-in",verificationUrl:mode==="bad"?"https://example.test/":(mode==="uppercase"?origin.replace("http:", "HTTP:"):origin)+"/verify",expiresInSeconds:mode==="short"?0.25:15,intervalSeconds:1});
  }
  if(pathname==="/api/auth/device/token"){
    if(mode==="denied")return Response.json({state:"denied"},{status:403});
@@ -36,14 +36,21 @@ const fixture=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    default:return new Response(null,{status:404});
  }
 }});
-async function run(args:string[],bun=false) {
- const p=Bun.spawn([...(bun?["bun","../src/index.ts"]:["./target/release/agentio"]),...args],{env,stdin:"ignore",stdout:"pipe",stderr:"pipe"});
+async function run(args:string[],bun=false,input="") {
+ const p=Bun.spawn([...(bun?["bun","../src/index.ts"]:["./target/release/agentio"]),...args],{env,timeout:14000,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe"});
  const [status,out,err]=await Promise.all([p.exited,new Response(p.stdout).text(),new Response(p.stderr).text()]);
  return {status,out,err};
 }
 try{
  assert.equal((await run(["vault","init","--no-migrate"])).status,0);
  const add=["kite","profile","add","--url",fixture.url.origin,"--no-browser"];
+ let differences=0,setupCount=0;
+ async function checkSetup(args:string[],input=""){
+   const expected=await run(args,true,input),actual=await run(args,false,input);
+   assert(![expected,actual].some(r=>r.err.includes("fixture-secret")||r.out.includes("fixture-secret")));
+   try {assert.deepEqual(actual,expected)}catch(e){differences++;console.error(args.slice(-2),e.message.slice(0,640))}
+   setupCount++;
+ }
  const login=await run([...add,"--profile","demo"]);
  assert.equal(login.status,0,login.err);
  assert.equal(polls,3);
@@ -59,9 +66,24 @@ try{
  assert.equal(history,4);
  for(const [state,error] of [["bad","another site"],["expired","expired before"],["denied","refused in the browser"],["missing","sent no token"]]){
    mode=state;
+   await checkSetup([...add,"--profile",state,"--json"]);
    const bad=await run([...add,"--profile",state]);
    assert.notEqual(bad.status,0);
    assert(bad.err.includes(error),bad.err);
  }
+ for(const value of ["","   ","ftp://invalid.test","https://name@invalid.test","bad url","http://[bad"]){
+   await checkSetup(["kite","profile","add","--url",value,"--no-browser"]);
+   await checkSetup(["profile","add","kite","--no-browser"],value+"\n");
+ }
+ for(const state of ["uppercase","short"]){
+   mode=state;
+   await checkSetup([...add,"--profile",state,"--json","--read-only"]);
+ }
+ mode="normal";
+ await checkSetup(["kite","profile","add","--no-browser","--profile","piped"],"  "+fixture.url.origin+"///?ignored#anchor  \n");
+ await checkSetup([...add,"--profile","events","--json","--url",fixture.url.origin+"//?discard#ignored"]);
+ await checkSetup(["profile","reauth","kite","demo"]);
+ assert.equal(differences,0);
+ console.log("Matched "+setupCount+" Kite setup, URL validation, JSON events and renewal comparisons");
  console.log("Kite device approval, retries, rejection, redaction, history and "+comparisons.length+" Bun CLI comparisons passed");
 }finally{fixture.stop(true)}

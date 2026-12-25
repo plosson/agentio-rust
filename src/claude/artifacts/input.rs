@@ -1,4 +1,5 @@
 use super::*;
+use std::io::IsTerminal;
 use std::io::Read;
 
 fn input(path: &str) -> Result<String> {

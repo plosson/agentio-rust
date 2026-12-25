@@ -185,41 +185,31 @@ pub(crate) fn renew(a: &Args, id: &str, existing: &Value) -> Result<Value> {
     sign_in(a.has("no-browser"), existing["model"].as_str())
 }
 pub(crate) fn setup(a: &Args) -> Result<profiles::SetupResult> {
-    let key = match a.get("method") {
-        Some("apiKey") => true,
-        Some("chatgpt") if a.has("api-key") => {
-            return Err(invalid("--api-key cannot be used with --method chatgpt"));
-        }
-        Some("chatgpt") => false,
-        None if a.has("api-key") => true,
-        None => match prompt(
-            "Sign in with (1 ChatGPT account, 2 OpenAI API key) [1]",
-            false,
-        )?
-        .as_str()
-        {
-            "1" | "chatgpt" | "" => false,
-            "2" | "apiKey" => true,
-            _ => return Err(invalid("Sign in with must be one of: chatgpt, apiKey")),
-        },
-        _ => return Err(invalid("Sign in with must be one of: chatgpt, apiKey")),
-    };
-    let model = match a.get("model") {
-        Some(s) => s.trim().to_owned(),
-        None => {
-            eprintln!("Blank for Codex's default");
-            prompt("? Default model", false)?
-        }
-    };
-    let model = (!model.is_empty()).then_some(model.as_str());
-    let (c, summary) = if key {
-        let mut c = json!({"kind":"apiKey","apiKey":answer(a,"api-key","OpenAI API key",true)?});
+    let method = sign_in_method(
+        a,
+        &json!({
+            "label":"Sign in with","kind":"choice","default":"chatgpt",
+            "choices":[
+                {"value":"chatgpt","label":"ChatGPT account (subscription)"},
+                {"value":"apiKey","label":"OpenAI API key"}
+            ]
+        }),
+        "api-key",
+        "apiKey",
+    )?;
+    let model = default_model(a, "Blank for Codex's default")?;
+    let (c, summary) = if method == "apiKey" {
+        let api_key = crate::cli::setup::answer_or_ask(
+            &json!({"label":"OpenAI API key","kind":"secret"}),
+            a.get("api-key"),
+        )?;
+        let mut c = json!({"kind":"apiKey","apiKey":api_key});
         if let Some(m) = model {
             c["model"] = m.into()
         }
         (c, String::from("OpenAI API key saved"))
     } else {
-        let c = sign_in(a.has("no-browser"), model)?;
+        let c = sign_in(a.has("no-browser"), model.as_deref())?;
         let who = c["email"]
             .as_str()
             .map(|s| format!(" as {s}"))

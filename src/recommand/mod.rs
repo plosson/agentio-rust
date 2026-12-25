@@ -248,16 +248,15 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         "Recommand URL",
         a.get("url").unwrap_or("https://app.recommand.eu"),
     )?;
-    let field = |k, label, secret| {
-        answer(a, k, label, secret).map_err(|e| {
-            if e.1 == format!("{label} required") {
-                invalid(format!("{label} is required"))
-            } else {
-                e
-            }
-        })
-    };
-    let mut c = json!({"url":raw,"apiKey":field("api-key","API key",false)?,"apiSecret":field("api-secret","API secret",true)?});
+    let key = setup::answer_or_ask(
+        &json!({"label":"API key","kind":"text","help":"The key id from Recommand, API Keys (key_...)"}),
+        a.get("api-key"),
+    )?;
+    let secret = setup::answer_or_ask(
+        &json!({"label":"API secret","kind":"secret"}),
+        a.get("api-secret"),
+    )?;
+    let mut c = json!({"url":raw,"apiKey":key,"apiSecret":secret});
     let api = Api(&c);
     let (env, p) = api.verify()?;
     if env == "live" {

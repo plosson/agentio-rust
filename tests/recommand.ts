@@ -75,6 +75,8 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
 }
 const setup=["profile","add","--url",base+"///?ignored#anchor","--api-key",key,"--api-secret",secret];
 await compare(setup);
+await compare(["profile","add","--url",base,"--api-secret",secret],"",true,"prompted","  "+key+"  \n");
+await compare(["profile","add","--url",base,"--api-secret",secret],"",false,"empty","  \n");
 await compare(setup,"test",true,"");
 await compare([...setup,"--url","ftp://invalid.example"],"",false,"bad-url");
 await compare([...setup,"--api-secret"," "],"",false,"bad-secret");

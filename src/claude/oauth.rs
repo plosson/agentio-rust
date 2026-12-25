@@ -129,7 +129,8 @@ pub(super) fn sign_in(c: Value, manual: bool) -> Result<Value> {
             "\nOpen this address to sign in to Claude, authorize, then copy the code it shows:\n\n  {auth}\n"
         );
     }
-    let reply = prompt("? Code shown after signing in", true)?;
+    let reply =
+        crate::cli::setup::ask(&json!({"label":"Code shown after signing in","kind":"secret"}))?;
     let code = parse_code(&reply, &state)?;
     exchange(
         c,

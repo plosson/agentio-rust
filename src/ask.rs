@@ -4,6 +4,37 @@ use serde_json::{Value, json};
 pub(crate) mod external;
 use external::Tool;
 use std::io::{IsTerminal, Read};
+/// A supplied key selects the paste method, but an explicit method still
+/// needs validation. Never consume a piped model or OAuth reply as a choice.
+pub(crate) fn sign_in_method(
+    args: &Args,
+    spec: &Value,
+    key_flag: &str,
+    key_method: &str,
+) -> Result<String> {
+    if args.has(key_flag) {
+        if let Some(value) = args.get("method") {
+            let chosen = setup::answer_or_ask(spec, Some(value))?;
+            if chosen != key_method {
+                return Err(invalid(format!(
+                    "--{key_flag} cannot be used with --method {chosen}"
+                )));
+            }
+        }
+        Ok(key_method.into())
+    } else {
+        setup::answer_or_ask(spec, args.get("method"))
+    }
+}
+
+pub(crate) fn default_model(args: &Args, help: &str) -> Result<Option<String>> {
+    let model = setup::answer_or_ask(
+        &json!({"label":"Default model","kind":"text","required":false,"help":help}),
+        args.get("model"),
+    )?;
+    Ok((!model.is_empty()).then_some(model))
+}
+
 pub(crate) fn optional<'a>(a: &'a Args, flag: &str) -> Result<Option<&'a str>> {
     match a.get(flag).map(str::trim) {
         Some("") => Err(invalid(format!("--{flag} cannot be empty"))),

@@ -283,18 +283,6 @@ pub fn prompt(label: &str, secret: bool) -> Result<String> {
     }
     Ok(value.trim().to_owned())
 }
-pub fn answer(a: &Args, key: &str, label: &str, secret: bool) -> Result<String> {
-    let v = if let Some(s) = a.get(key) {
-        s.trim().to_owned()
-    } else {
-        prompt(label, secret)?
-    };
-    if v.is_empty() {
-        return Err(invalid(format!("{label} required")));
-    }
-    Ok(v)
-}
-
 fn syntax(message: String) -> Error {
     Error("CLI_SYNTAX", message)
 }
@@ -443,6 +431,18 @@ pub fn server_answer(label: &str, input: &str) -> Result<String> {
     if s.is_empty() {
         return Err(invalid(format!("{label} is required")));
     }
+    server_url(input, label, "https://example.com")
+        .map_err(|_| invalid(format!("{label} must be an http or https address")))
+}
+
+/// Direct URL options use service-specific errors. SDK questions collapse
+/// these to the single validation message tied to their input label.
+pub fn server_url(input: &str, service: &str, example: &str) -> Result<String> {
+    let s = input.trim();
+    let hint = format!("\nSuggestion: Example: --url {example}");
+    if s.is_empty() {
+        return Err(invalid(format!("The {service} URL is required{hint}")));
+    }
     let has_scheme = s.split_once("://").is_some_and(|(scheme, _)| {
         scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             && scheme
@@ -454,13 +454,15 @@ pub fn server_answer(label: &str, input: &str) -> Result<String> {
     } else {
         format!("https://{s}")
     };
-    let bad = || invalid(format!("{label} must be an http or https address"));
+    let bad = || invalid(format!("Not a valid {service} URL: {input}{hint}"));
     let url = url::Url::parse(&raw).map_err(|_| bad())?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.has_host()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(invalid(format!(
+            "A {service} URL must use https or http, not {}",
+            url.scheme()
+        )));
+    }
+    if !url.has_host() || !url.username().is_empty() || url.password().is_some() {
         return Err(bad());
     }
     Ok(format!(

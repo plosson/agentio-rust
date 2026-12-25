@@ -15,7 +15,7 @@ use ask::external::Tool;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{io::IsTerminal, process::Command};
+use std::process::Command;
 fn kind(token: &str) -> Result<&'static str> {
     if token.starts_with("sk-ant-oat") {
         Ok("oauth")
@@ -39,49 +39,30 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     const HINT: &str = "`claude` is not installed here; prompts need it. Install it with `curl -fsSL https://claude.ai/install.sh | bash`.";
-    let method = match a.get("method").map(str::trim) {
-        Some("") => return Err(invalid("How do you want to add Claude? is required")),
-        Some(m @ ("account" | "setupToken" | "paste")) => m,
-        Some(_) => {
-            return Err(invalid(
-                "How do you want to add Claude? must be one of: account, setupToken, paste",
-            ));
-        }
-        None if a.has("token") => "paste",
-        None => {
-            let mut options = vec![(
-                "account",
-                "Sign in with my Claude account in the browser (renews itself)",
-            )];
-            if Tool::Claude.path().is_some() {
-                options.push((
-                    "setupToken",
-                    "Create a subscription token now (runs claude setup-token; lasts a year)",
-                ))
-            } else {
-                eprintln!("{HINT}")
-            }
-            options.push(("paste", "Paste a token or API key I already have"));
-            let labels = options
-                .iter()
-                .map(|(_, label)| label.to_string())
-                .collect::<Vec<_>>();
-            if std::io::stdin().is_terminal() {
-                options[select("How do you want to add Claude?", &labels)?].0
-            } else {
-                "account"
-            }
-        }
-    };
-    if a.has("token") && method != "paste" {
-        return Err(invalid(format!(
-            "--token cannot be used with --method {method}"
-        )));
+    let installed = Tool::Claude.path();
+    let mut choices = vec![
+        json!({"value":"account","label":"Sign in with my Claude account in the browser (renews itself)"}),
+    ];
+    // An explicit setupToken request can fall back to pasting a token even
+    // on a machine without Claude Code. Only offer it in the menu if present.
+    if installed.is_some() || a.has("method") {
+        choices.push(json!({"value":"setupToken","label":"Create a subscription token now (runs claude setup-token; lasts a year)"}));
+    } else if !a.has("token") {
+        eprintln!("{HINT}");
     }
+    choices.push(json!({"value":"paste","label":"Paste a token or API key I already have"}));
+    let method = ask::sign_in_method(
+        a,
+        &json!({
+            "label":"How do you want to add Claude?", "kind":"choice","default":"account","choices":choices
+        }),
+        "token",
+        "paste",
+    )?;
     let mut c = json!({});
     if method != "account" {
         if method == "setupToken" {
-            if let Some(path) = Tool::Claude.path() {
+            if let Some(path) = installed {
                 eprintln!(
                     "Opening `claude setup-token`; copy the token it shows, then paste it below."
                 );
@@ -100,28 +81,15 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
                 eprintln!("{HINT} A token can still be pasted now.")
             }
         }
-        let token = match a.get("token") {
-            Some(t) => t.trim().to_owned(),
-            None => prompt("? Token or API key", true)?,
-        };
-        if token.is_empty() {
-            return Err(invalid("Token or API key is required"));
-        }
+        let token = crate::cli::setup::answer_or_ask(
+            &json!({"label":"Token or API key","kind":"secret"}),
+            a.get("token"),
+        )?;
         c = json!({"token":token,"kind":kind(&token)?});
     }
-    let model = match a.get("model") {
-        Some(m) => m.trim().to_owned(),
-        None => {
-            eprintln!("Such as opus or sonnet; blank for Claude Code's default");
-            eprint!("? Default model: ");
-            let mut line = String::new();
-            if std::io::stdin().read_line(&mut line)? == 0 {
-                eprintln!()
-            }
-            line.trim().to_owned()
-        }
-    };
-    if !model.is_empty() {
+    if let Some(model) =
+        ask::default_model(a, "Such as opus or sonnet; blank for Claude Code's default")?
+    {
         c["model"] = model.into()
     }
     if method == "account" {

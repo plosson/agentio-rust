@@ -293,12 +293,19 @@ pub fn add(
     store.data_mut()["credentials"][svc][&id] = credentials;
     store.persist(svc, &id, a.has("read-only"))?;
     if !a.has("renewal") {
-        println!("Profile \"{id}\" configured!");
+        let log = |line: &str| {
+            if a.has("json") {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
+        };
+        log(&format!("Profile \"{id}\" configured!"));
         if let Some(info) = info.filter(|s| !s.is_empty()) {
-            println!("{info}");
+            log(info);
         }
         if a.has("read-only") {
-            println!("Access: read-only");
+            log("Access: read-only");
         }
     }
     Ok(id)

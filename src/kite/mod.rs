@@ -60,7 +60,12 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     Ok(next)
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
-    let url = answer(a, "url", "Kite URL", false)?;
+    let url = match a.get("url") {
+        Some(input) => server_url(input, "Kite", "https://kite.example.com")?,
+        None => setup::ask(
+            &json!({"label":"Kite server URL","kind":"url","help":"For example https://kite.example.com"}),
+        )?,
+    };
     let c = signin(a, &url)?;
     let parsed = url::Url::parse(text(&c, "baseUrl")).map_err(|_| invalid("Invalid Kite URL"))?;
     let host = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
@@ -77,7 +82,9 @@ pub fn signin(a: &Args, url: &str) -> Result<Value> {
     } else {
         format!("https://{u}")
     };
-    let origin = crate::keys::origin(&base)?;
+    let origin = url::Url::parse(&base)
+        .map_err(|_| invalid("Invalid Kite URL"))?
+        .origin();
     let api = Api {
         base: &base,
         token: "",
@@ -103,12 +110,14 @@ pub fn signin(a: &Args, url: &str) -> Result<Value> {
     let verify = text(&start, "verificationUrl");
     if text(&start, "deviceCode").is_empty()
         || text(&start, "userCode").is_empty()
-        || !start["expiresInSeconds"].is_u64()
+        || !start["expiresInSeconds"].is_number()
         || !start["verificationUrl"].is_string()
     {
         return Err(Error("API_ERROR","Kite answered the sign-in request with something unexpected\nSuggestion: Check that the profile URL points at a Kite server".into()));
     }
-    if crate::keys::origin(verify).ok().as_deref() != Some(&origin) {
+    if !url::Url::parse(verify)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.origin() == origin)
+    {
         return Err(Error(
             "API_ERROR",
             format!(
@@ -119,7 +128,7 @@ pub fn signin(a: &Args, url: &str) -> Result<Value> {
     if a.has("json") {
         println!(
             "{}",
-            json!({"event":"code","verificationUrl":verify,"userCode":start["userCode"],"expiresIn":start["expiresInSeconds"]})
+            json!({"v":1,"event":"code","userCode":start["userCode"],"verificationUrl":verify,"expiresIn":start["expiresInSeconds"]})
         )
     } else {
         eprintln!(
@@ -132,8 +141,14 @@ pub fn signin(a: &Args, url: &str) -> Result<Value> {
     }
     eprintln!("Waiting for approval…");
     let start_time = Instant::now();
-    let limit = Duration::from_secs(start["expiresInSeconds"].as_u64().unwrap_or(0));
-    let mut delay = Duration::from_secs(start["intervalSeconds"].as_u64().unwrap_or(2).max(1));
+    let seconds = |value: f64| Duration::try_from_secs_f64(value).unwrap_or(Duration::MAX);
+    let limit = seconds(
+        start["expiresInSeconds"]
+            .as_f64()
+            .unwrap_or_default()
+            .max(0.0),
+    );
+    let mut delay = seconds(start["intervalSeconds"].as_f64().unwrap_or(2.0).max(1.0));
     let mut failures = 0;
     let expired = || {
         Error("AUTH_FAILED","The sign-in code expired before it was approved.\nSuggestion: Run agentio kite profile add again.".into())
