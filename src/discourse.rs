@@ -139,7 +139,8 @@ fn rows<'a>(data: &'a Value, parent: &str, key: &str, root: &str) -> Result<&'a 
 }
 
 pub fn setup(_: &Args) -> Result<profiles::SetupResult> {
-    let base = setup::ask(
+    let mut questions = setup::Questions::default();
+    let base = questions.ask(
         &json!({"label":"Forum URL","kind":"url","help":"For example https://meta.discourse.org"}),
     )?;
     eprintln!("Create an API key");
@@ -150,10 +151,9 @@ pub fn setup(_: &Args) -> Result<profiles::SetupResult> {
     eprintln!("  4. User Level: Choose your user or \"All Users\" for admin access");
     eprintln!("  5. Scope: \"Read\" (or \"Read, Write\" if you plan to create topics later)");
     eprintln!("  6. Click \"Save\" and copy the API key");
-    let key = setup::ask(&json!({"label":"API key","kind":"secret"}))?;
-    let user = setup::ask(
-        &json!({"label":"Username","kind":"text","help":"The user the API key acts as"}),
-    )?;
+    let key = questions.ask(&json!({"label":"API key","kind":"secret"}))?;
+    let user = questions
+        .ask(&json!({"label":"Username","kind":"text","help":"The user the API key acts as"}))?;
     eprintln!("Validating credentials...");
     let c = json!({"baseUrl":base,"apiKey":key,"username":user});
     Client::new(&c)?.categories().map_err(|e|match e.0{

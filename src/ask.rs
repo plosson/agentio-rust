@@ -27,8 +27,12 @@ pub(crate) fn sign_in_method(
     }
 }
 
-pub(crate) fn default_model(args: &Args, help: &str) -> Result<Option<String>> {
-    let model = setup::answer_or_ask(
+pub(crate) fn default_model(
+    questions: &mut setup::Questions,
+    args: &Args,
+    help: &str,
+) -> Result<Option<String>> {
+    let model = questions.answer_or_ask(
         &json!({"label":"Default model","kind":"text","required":false,"help":help}),
         args.get("model"),
     )?;

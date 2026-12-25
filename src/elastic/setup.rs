@@ -1,21 +1,28 @@
 use super::*;
-use crate::cli::setup::{answer_or_ask, ask};
+use crate::cli::setup::Questions;
 
-fn secret(a: &Args, key: &str, label: &str, required: bool) -> Result<String> {
-    answer_or_ask(
+fn secret(
+    questions: &mut Questions,
+    a: &Args,
+    key: &str,
+    label: &str,
+    required: bool,
+) -> Result<String> {
+    questions.answer_or_ask(
         &json!({"label":label,"kind":"secret","required":required}),
         a.get(key),
     )
 }
 
 pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
+    let mut questions = Questions::default();
     let flags = ["es", "kibana", "cloud"]
         .iter()
         .any(|name| a.has(&format!("{name}-url")) || a.has(&format!("{name}-api-key")));
     let choice = if flags {
         String::new()
     } else {
-        ask(&json!({
+        questions.ask(&json!({
             "label":"What do you want to connect?","kind":"choice","default":"elasticsearch",
             "choices":[
                 {"value":"elasticsearch","label":"Elasticsearch: search and documents, on Elastic Cloud or your own server"},
@@ -40,7 +47,7 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
             } else {
                 format!("For example https://my-cluster.{domain}.example.com; leave empty to skip")
             };
-            answer_or_ask(
+            questions.answer_or_ask(
                 &json!({"label":format!("{label} URL"),"kind":"url","required":required,"help":help}),
                 given,
             )?
@@ -55,11 +62,12 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
             }
             continue;
         }
-        let key = secret(a, &key, &format!("{label} API key"), true)?;
+        let key = secret(&mut questions, a, &key, &format!("{label} API key"), true)?;
         credentials[endpoint.name()] = json!({"url":url,"apiKey":key});
     }
     let cloud_key = if a.has("cloud-api-key") || matches!(choice.as_str(), "cloud" | "several") {
         secret(
+            &mut questions,
             a,
             "cloud-api-key",
             "Elastic Cloud API key",

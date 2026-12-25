@@ -239,9 +239,10 @@ pub(crate) fn setup(a: &Args) -> Result<profiles::SetupResult> {
         "api-key",
         "apiKey",
     )?;
-    let model = default_model(a, "Blank for Codex's default")?;
+    let mut questions = setup::Questions::default();
+    let model = default_model(&mut questions, a, "Blank for Codex's default")?;
     let (c, summary) = if method == "apiKey" {
-        let api_key = crate::cli::setup::answer_or_ask(
+        let api_key = questions.answer_or_ask(
             &json!({"label":"OpenAI API key","kind":"secret"}),
             a.get("api-key"),
         )?;

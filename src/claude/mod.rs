@@ -65,6 +65,7 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         "token",
         "paste",
     )?;
+    let mut questions = crate::cli::setup::Questions::default();
     let mut c = json!({});
     if method != "account" {
         if method == "setupToken" {
@@ -87,15 +88,17 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
                 eprintln!("{HINT} A token can still be pasted now.")
             }
         }
-        let token = crate::cli::setup::answer_or_ask(
+        let token = questions.answer_or_ask(
             &json!({"label":"Token or API key","kind":"secret"}),
             a.get("token"),
         )?;
         c = json!({"token":token,"kind":kind(&token)?});
     }
-    if let Some(model) =
-        ask::default_model(a, "Such as opus or sonnet; blank for Claude Code's default")?
-    {
+    if let Some(model) = ask::default_model(
+        &mut questions,
+        a,
+        "Such as opus or sonnet; blank for Claude Code's default",
+    )? {
         c["model"] = model.into()
     }
     if method == "account" {

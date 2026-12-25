@@ -34,6 +34,7 @@ run_dev bun tests/pagerio.ts
 run_dev bun tests/notifications.ts
 run_dev bun tests/rss.ts
 run_dev bun tests/ask-setup.ts
+run_dev bun tests/native-prompts.ts
 run_dev bun tests/claude.ts
 run_dev bun tests/migration.ts
 run_dev bun tests/vault.ts

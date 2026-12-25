@@ -3,11 +3,12 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
-    let key = setup::answer_or_ask(
+    let mut questions = setup::Questions::default();
+    let key = questions.answer_or_ask(
         &json!({"label":"API key","kind":"secret","help":"console.typesafe.ai → Settings → Keys"}),
         a.get("api-key"),
     )?;
-    let model = setup::answer_or_ask(
+    let model = questions.answer_or_ask(
         &json!({"label":"Default model","kind":"text","required":false,"help":"Blank for jev-latest"}),
         a.get("model"),
     )?;

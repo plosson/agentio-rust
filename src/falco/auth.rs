@@ -111,8 +111,9 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
     .map(Some)
 }
 fn login(existing: &Value, email: &str) -> Result<Value> {
+    let mut questions = setup::Questions::default();
     let password =
-        zeroize::Zeroizing::new(setup::ask(&json!({"label":"Password","kind":"secret"}))?);
+        zeroize::Zeroizing::new(questions.ask(&json!({"label":"Password","kind":"secret"}))?);
     let mut code: Option<String> = None;
     loop {
         let mut res=http().post(endpoint("login")).header("Accept","application/json")
@@ -128,7 +129,7 @@ fn login(existing: &Value, email: &str) -> Result<Value> {
             return credentials(existing.clone(), &v);
         }
         let message=match text(&v,"error"){
-            "two_factor_required" if code.is_none()=>{code=Some(setup::ask(&json!({"label":"Two-factor code","kind":"text"}))?);continue},
+            "two_factor_required" if code.is_none()=>{code=Some(questions.ask(&json!({"label":"Two-factor code","kind":"text"}))?);continue},
             "two_factor_required"=>"Falco is still asking for a two-factor code\nSuggestion: Re-run the command and enter a fresh code.".into(),
             "invalid_credentials"=>"Invalid Falco credentials\nSuggestion: Check the email and password".into(),
             "invalid_two_factor_code"=>"Falco rejected the two-factor code\nSuggestion: Codes expire quickly. Re-run the command and enter a fresh one.".into(),

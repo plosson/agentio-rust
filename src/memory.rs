@@ -136,11 +136,12 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
     } else {
         None
     };
-    let base = setup::answer_or_ask(
+    let mut questions = setup::Questions::default();
+    let base = questions.answer_or_ask(
         &json!({"label":"Graphiti server URL","kind":"url","help":"For example https://graphiti.example.com"}),
         a.get("url"),
     )?;
-    let token = setup::answer_or_ask(
+    let token = questions.answer_or_ask(
         &json!({"label":"Bearer token","kind":"secret"}),
         token.as_deref(),
     )?;
@@ -148,7 +149,7 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
     if let Some(g) = a.get("group") {
         creds["defaultGroup"] = group(g, "--group")?.into();
     } else if !a.has("url") {
-        let g = setup::ask(&json!({
+        let g = questions.ask(&json!({
             "label":"Default group","kind":"text","required":false,
             "help":"The namespace used when a command has no --group, such as famille; leave empty for none"
         }))?;

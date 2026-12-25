@@ -149,14 +149,17 @@ pub(crate) fn select_by_id<'a>(
 /// A supplied flag is checked exactly like a typed answer, without prompting
 /// or silently substituting a default for an explicitly empty flag.
 pub(crate) fn answer_or_ask(spec: &Value, given: Option<&str>) -> Result<String> {
-    if let Some(value) = given {
-        return check_answer(spec, value);
-    }
-
-    Questions::default().ask(spec)
+    Questions::default().answer_or_ask(spec, given)
 }
 
 impl Questions {
+    pub(crate) fn answer_or_ask(&mut self, spec: &Value, given: Option<&str>) -> Result<String> {
+        match given {
+            Some(value) => check_answer(spec, value),
+            None => self.ask(spec),
+        }
+    }
+
     pub(crate) fn ask(&mut self, spec: &Value) -> Result<String> {
         let label = text(spec, "label");
         let kind = text(spec, "kind");
