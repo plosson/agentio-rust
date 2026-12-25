@@ -112,7 +112,7 @@ pub(super) fn enrich(api: &Api, err: Error) -> Error {
                 format!(
                     "  {}{}",
                     output::device(d),
-                    if d["is_active"] == true {
+                    if js_truthy(&d["is_active"]) {
                         " [active]"
                     } else {
                         ""

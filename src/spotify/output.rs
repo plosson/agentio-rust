@@ -121,8 +121,8 @@ fn label(k: &str, v: &Value, single: bool) -> String {
 pub(super) fn device(v: &Value) -> String {
     format!(
         "{} ({}) id={}",
-        text(v, "name"),
-        text(v, "type"),
+        js_field(v, "name"),
+        js_field(v, "type"),
         v["id"].as_str().unwrap_or("?")
     )
 }
@@ -204,7 +204,7 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
                     } else {
                         "off"
                     },
-                    text(v, "repeatState")
+                    js_field(v, "repeatState")
                 ),
                 "",
             );

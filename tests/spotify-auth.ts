@@ -53,6 +53,8 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(scenario==="number")return Response.json({error:503},{status:503});
     if(scenario==="success-error")return Response.json({error:{message:"Rejected"}});
     if(scenario==="grant-array")return Response.json({error_description:["INVALID_GRANT"]},{status:400});
+    if(scenario==="bom-error")return new Response('\ufeff{"error":"invalid_grant"}',{status:400});
+    if(scenario==="bom")return new Response("\ufeff"+JSON.stringify({access_token:access,expires_in:3600,token_type:"Bearer",refresh_token:refresh,scope:"user-read-private  playlist-read-private"}));
     if(scenario==="plain")return new Response("Temporarily unavailable",{status:503});
     return Response.json({access_token:access,expires_in:scenario==="short"?"600.5":scenario==="omitted"?undefined:3600,token_type:"Bearer",
       ...scenario==="omit"?{}:{refresh_token:refresh},
@@ -207,11 +209,11 @@ try{
   assert.match(failed.err,/code=\[redacted\]/);
   assert.match(failed.err,/code_verifier=\[redacted\]/);
   assert(!failed.err.includes(encodeURIComponent(code)));
-  for(const mode of ["structured","array","number","success-error","grant-array"]){
+  for(const mode of ["bom-error","structured","array","number","success-error","grant-array"]){
     for(const args of [renew,account])await compare(args,mode,false,args===renew?code+"\n":"");
   }
   for(const mode of ["retry-ok","retry-fails","retry-invalid","retry-bad","rotate"])await compare(check,mode,true,"");
-  for(const mode of ["legacy","remote-legacy","spaces","scope-separator","short","omitted"])await compare(renew,mode,true);
+  for(const mode of ["bom","legacy","remote-legacy","spaces","scope-separator","short","omitted"])await compare(renew,mode,true);
   for(const mode of ["success","reader","denied","empty","deleted","unavailable"]){
     await compare(renew,"remote-"+mode,mode==="success");
   }

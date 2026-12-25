@@ -2,6 +2,7 @@ mod auth;
 pub(crate) use auth::{SignIn, expiry};
 pub use auth::{refresh, renew, setup, validate};
 mod collections;
+mod cover;
 mod errors;
 mod output;
 mod player;
@@ -33,6 +34,13 @@ fn query(path: &str, pairs: &[(&str, String)]) -> String {
         .extend_pairs(pairs.iter().map(|(key, value)| (*key, value)))
         .finish();
     format!("{path}?{encoded}")
+}
+// Fetch strips one leading UTF-8 byte order mark when decoding response text.
+fn response_text(mut raw: String) -> String {
+    if raw.starts_with('\u{feff}') {
+        raw.remove(0);
+    }
+    raw
 }
 fn http() -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -75,7 +83,14 @@ impl Api<'_> {
         macro_rules! req {
             ($r:expr) => {
                 $r.header("Authorization", &auth)
-                    .header("Accept", "application/json")
+                    .header(
+                        "Accept",
+                        if method == "COVER" {
+                            "*/*"
+                        } else {
+                            "application/json"
+                        },
+                    )
                     .header(
                         "Content-Type",
                         if method == "COVER" {
@@ -117,6 +132,7 @@ impl Api<'_> {
                     .with_config()
                     .limit(64 * 1024)
                     .read_to_string()
+                    .map(response_text)
                     .unwrap_or_default();
                 let mut err = errors::api(
                     status,
@@ -148,6 +164,7 @@ impl Api<'_> {
                 .with_config()
                 .limit(32 * 1024 * 1024)
                 .read_to_string()
+                .map(response_text)
                 .map_err(|_| config("Invalid Spotify response"))?;
             if raw.is_empty() {
                 return Ok(Value::Null);

@@ -508,59 +508,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                 "Unfollowed {uri} (Spotify has no real delete — the playlist was removed from your library)"
             )
         }
-        "cover" => {
-            let route = format!("{path}/images");
-            if let Some(file) = a.get("set") {
-                writable(ctx)?;
-                let data = std::fs::read(file)?;
-                if data.len() > 256 * 1024 {
-                    return Err(invalid("Cover JPEG must be at most 256 KB"));
-                }
-                api.call("COVER", &route, STANDARD.encode(data).into())?;
-                println!("Cover updated for {uri}")
-            } else {
-                let v = api.get(&route)?;
-                if let Some(file) = a.get("output") {
-                    let url = text(&v[0], "url");
-                    if url.is_empty() {
-                        return Err(Error("NOT_FOUND", "Playlist has no cover image".into()));
-                    }
-                    if !url.starts_with("https://") {
-                        return Err(invalid("Missing cover URL"));
-                    }
-                    let mut res = http()
-                        .get(url)
-                        .call()
-                        .map_err(|_| config("Cannot download cover"))?;
-                    if !res.status().is_success() {
-                        return Err(config("Cover download failed"));
-                    }
-                    let bytes = res
-                        .body_mut()
-                        .with_config()
-                        .limit(16 * 1024 * 1024)
-                        .read_to_vec()
-                        .map_err(|_| config("Invalid cover"))?;
-                    crate::store::private(&std::path::absolute(file)?, &bytes, false)?;
-                    eprintln!("Wrote {file} ({} bytes)", bytes.len());
-                } else {
-                    for img in v.as_array().into_iter().flatten() {
-                        let dimension = |k: &str| {
-                            img[k]
-                                .as_u64()
-                                .map(|n| n.to_string())
-                                .unwrap_or_else(|| "?".into())
-                        };
-                        println!(
-                            "{}x{}  {}",
-                            dimension("width"),
-                            dimension("height"),
-                            text(img, "url")
-                        )
-                    }
-                }
-            }
-        }
+        "cover" => return cover::run(ctx, api, &path, uri),
         "reorder" => {
             let mut body = json!({"range_start":page_number(a.get("from").unwrap_or(""),"--from",false)?-1,"insert_before":page_number(a.get("to").unwrap_or(""),"--to",false)?-1,"range_length":page_number(a.get("count").unwrap_or("1"),"--count",false)?});
             if let Some(s) = a.get("snapshot") {

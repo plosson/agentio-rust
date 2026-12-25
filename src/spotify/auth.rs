@@ -22,6 +22,7 @@ fn tokens(endpoint: &str, mut c: Value, fields: &[(&str, &str)]) -> Result<Value
         .with_config()
         .limit(1024 * 1024)
         .read_to_string()
+        .map(response_text)
         .map_err(|_| config("Invalid Spotify token response"))?;
     let parsed = serde_json::from_str::<Value>(&raw);
     let valid_json = parsed.is_ok();

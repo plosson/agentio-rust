@@ -55,9 +55,21 @@ pub(super) fn history(api: &Api, a: &Args) -> Result<()> {
     Ok(())
 }
 fn device(v: &Value) -> Value {
-    json!({"id":v["id"],"name":v["name"],"type":v["type"],"isActive":v["is_active"]==true,"isRestricted":v["is_restricted"]==true,"volumePercent":v["volume_percent"]})
+    let mut result = json!({"id":v["id"]});
+    for field in ["name", "type"] {
+        if let Some(value) = v.get(field) {
+            result[field] = value.clone();
+        }
+    }
+    result["isActive"] = js_truthy(&v["is_active"]).into();
+    result["isRestricted"] = js_truthy(&v["is_restricted"]).into();
+    result["volumePercent"] = v["volume_percent"].clone();
+    result
 }
 fn playable(v: &Value) -> Value {
+    if !js_truthy(v) {
+        return Value::Null;
+    }
     map(
         v,
         if v["type"] == "episode" {
@@ -69,7 +81,7 @@ fn playable(v: &Value) -> Value {
 }
 fn resolve<'a>(rows: &'a [Value], given: Option<&str>) -> Result<Option<&'a Value>> {
     let Some(name) = given.filter(|s| !s.is_empty()) else {
-        return Ok(rows.iter().find(|r| r["is_active"] == true));
+        return Ok(rows.iter().find(|r| js_truthy(&r["is_active"])));
     };
     let name = name.trim_matches(js_space);
     if let Some(device) = rows.iter().find(|r| r["id"] == name) {
@@ -126,11 +138,21 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
     let op = ctx.op();
     if op == "player status" {
         let v = api.call("GET", "/me/player", Value::Null)?;
-        let mut out = if v.is_null() {
-            json!({"playing":false})
+        if !js_truthy(&v) {
+            render(a, "status", &json!({"playing":false}));
+            return Ok(());
+        }
+        let repeat = if v["repeat_state"].is_null() {
+            Value::from("off")
         } else {
-            json!({"isPlaying":v["is_playing"]==true,"progressMs":v["progress_ms"],"shuffleState":v["shuffle_state"]==true,"repeatState":v["repeat_state"].as_str().unwrap_or("off")})
+            v["repeat_state"].clone()
         };
+        let mut out = json!({
+            "isPlaying": js_truthy(&v["is_playing"]),
+            "progressMs": v["progress_ms"],
+            "shuffleState": js_truthy(&v["shuffle_state"]),
+            "repeatState": repeat,
+        });
         if v["device"].is_object() {
             out["device"] = device(&v["device"])
         }
@@ -142,9 +164,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 }
             }
         }
-        if !v.is_null() {
-            out["item"] = playable(&v["item"])
-        }
+        out["item"] = playable(&v["item"]);
         if let Some(t) = v.get("currently_playing_type") {
             out["currentlyPlayingType"] = t.clone()
         }
@@ -155,8 +175,8 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         let v = api.get("/me/player/queue")?;
         let rows = items(&v, "queue")
             .iter()
-            .filter(|v| !v.is_null())
             .map(playable)
+            .filter(|v| !v.is_null())
             .collect::<Vec<_>>();
         render(
             a,
