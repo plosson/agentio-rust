@@ -48,6 +48,7 @@ async fn init(path: &Path) -> sqlx::Result<SqliteConnection> {
 }
 async fn open(path: &Path) -> Result<SqliteConnection> {
     use std::os::unix::fs::MetadataExt;
+    crate::cli::paths::test_writable(path, "usage store")?;
     let original = std::fs::symlink_metadata(path).ok();
     match init(path).await {
         Ok(db) => return Ok(db),

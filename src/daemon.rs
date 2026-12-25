@@ -494,8 +494,8 @@ pub fn run(
         bad_tokens: Default::default(),
     };
     let info = json!({"url":url,"pid":std::process::id(),"token":state.sessions.token});
-    if let Err(Error(_, message)) =
-        crate::store::private(&record, format!("{info}\n").as_bytes(), false)
+    if let Err(Error(_, message)) = paths::test_writable(&record, "daemon record")
+        .and_then(|_| crate::store::private(&record, format!("{info}\n").as_bytes(), false))
     {
         eprintln!("Could not record the daemon address: {message}");
     }
@@ -736,10 +736,11 @@ pub fn run(
     drop(pending);
     state.sessions.shutdown(home);
     state.admin.lock();
-    if fs::read(&record)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .is_some_and(|v| v["pid"] == std::process::id())
+    if paths::test_writable(&record, "daemon record").is_ok()
+        && fs::read(&record)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|v| v["pid"] == std::process::id())
     {
         let _ = fs::remove_file(record);
     }

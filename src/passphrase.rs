@@ -136,7 +136,12 @@ pub fn get(home: &Path) -> Option<Zeroizing<String>> {
         })?;
     (!value.is_empty()).then(|| Zeroizing::new(value))
 }
+pub fn check_writable(home: &Path) -> Result<()> {
+    let file = memory().unwrap_or_else(|| home.join("vault.passphrase"));
+    paths::test_writable(&file, "passphrase file")
+}
 pub fn save(home: &Path, value: Option<&str>) -> Result<()> {
+    check_writable(home)?;
     if let Some(file) = memory() {
         let mut data = memory_data(&file)?;
         if let Some(v) = value {

@@ -117,7 +117,7 @@ impl Pending {
                 .as_object()
                 .is_some_and(|entries| entries.values().all(|v| v["sessionId"] != old))
         {
-            let _ = fs::remove_dir_all(vault.home.join("sessions").join(SERVICE).join(old));
+            discard_directory(vault.home.join("sessions").join(SERVICE).join(old));
         }
         Ok(store.data)
     }
@@ -144,12 +144,13 @@ fn stop_workers(
     });
     Worker::stop(active.into_iter().chain(provisional), revoke);
     for dir in dirs {
-        let _ = fs::remove_dir_all(dir);
+        discard_directory(dir);
     }
 }
 
 fn launch(home: &Path, creds: &Value, phone: Option<&str>) -> Result<Worker> {
     let root = home.join("sessions").join(SERVICE);
+    crate::cli::paths::test_writable(&root, "plugin store")?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -164,7 +165,7 @@ fn launch(home: &Path, creds: &Value, phone: Option<&str>) -> Result<Worker> {
             Ok(worker)
         });
     if result.is_err() {
-        let _ = fs::remove_dir_all(dir);
+        discard_directory(dir);
     }
     result
 }

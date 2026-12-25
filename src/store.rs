@@ -152,6 +152,13 @@ fn decode(s: &str, pw: &str, stored: bool) -> Result<Value> {
 }
 
 pub(crate) fn writer_lock(home: &Path) -> Result<fs::File> {
+    // Reading another fixture must not create a directory or rust.lock
+    // beside it. Serialize those readers on the existing directory instead.
+    if paths::test_writable(&home.join("rust.lock"), "vault lock").is_err() {
+        let lock = fs::File::open(home).or_else(|_| tempfile::tempfile())?;
+        lock.lock()?;
+        return Ok(lock);
+    }
     directory(home)?;
     let lock = fs::OpenOptions::new()
         .create(true)
@@ -179,19 +186,36 @@ pub fn reset(home: &Path, expected: Option<&str>) -> Result<()> {
     if current.as_deref().filter(|s| !s.is_empty()) != expected {
         return Err(config("Vault changed while waiting for confirmation"));
     }
+    // Preflight the complete reset before unlinking the first file. Preserve
+    // the usual deletion order so the pointer stays until the vault is gone.
+    let backups = ["config.json.bak", "tokens.enc.bak"].map(|name| home.join(name));
+    for backup in &backups {
+        if backup.exists() {
+            paths::test_writable(backup, "legacy backup")?;
+        }
+    }
+    let mut files = Vec::new();
     if let Some(path) = expected.map(Path::new) {
         for name in ["usage.db", "usage.db-wal", "usage.db-shm"] {
-            remove_file(&path.with_file_name(name))?;
+            let file = path.with_file_name(name);
+            if file.exists() {
+                paths::test_writable(&file, "usage store")?;
+            }
+            files.push(file);
         }
-        remove_file(path)?;
+        paths::test_writable(path, "vault")?;
+        files.push(path.to_owned());
     }
-    for name in [
-        "passkeys.json",
-        "config.json.bak",
-        "tokens.enc.bak",
-        "vault.path",
-    ] {
-        remove_file(&home.join(name))?;
+    let keys = home.join("passkeys.json");
+    paths::test_writable(&keys, "passkey store")?;
+    let pointer = home.join("vault.path");
+    paths::test_writable(&pointer, "vault pointer")?;
+    crate::passphrase::check_writable(home)?;
+    files.push(keys);
+    files.extend(backups);
+    files.push(pointer);
+    for file in files {
+        remove_file(&file)?;
     }
     crate::passphrase::save(home, None)
 }
@@ -489,6 +513,9 @@ impl Store {
             persisted,
         };
         if create {
+            paths::test_writable(&store.home.join("passkeys.json"), "passkey store")?;
+            paths::test_writable(&pointer, "vault pointer")?;
+            paths::test_writable(&store.path, "vault")?;
             // Passkeys are bound to a path. Reusing the path must not carry a
             // previous vault's unlock material into the replacement.
             if !store.path.exists() {
@@ -499,6 +526,7 @@ impl Store {
             store.write(create)?;
         }
         if create || set {
+            paths::test_writable(&pointer, "vault pointer")?;
             private(
                 &pointer,
                 format!("{}\n", store.path.display()).as_bytes(),
@@ -597,6 +625,7 @@ impl Store {
         if self.persisted == Some(digest) {
             return Ok(());
         }
+        paths::test_writable(&self.path, "vault")?;
         let encrypted = crypto::encrypt(&plain, &self.pw);
         private(&self.path, encrypted.as_bytes(), new)?;
         self.encrypted = Some(Sha256::digest(encrypted.as_bytes()).into());

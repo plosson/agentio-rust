@@ -307,9 +307,11 @@ fn automatic(home: &Path) -> Result<()> {
     if NamedTempFile::new_in(dir).is_err() {
         return Ok(());
     }
+    crate::cli::paths::test_writable(&home.join("update.lock"), "update lock")?;
     let Ok(check_lock) = CheckLock::acquire(home) else {
         return Ok(());
     };
+    crate::cli::paths::test_writable(&file, "update state")?;
     crate::store::private(
         &file,
         format!("{{\"lastCheck\":{now}}}\n").as_bytes(),

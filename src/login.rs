@@ -143,6 +143,7 @@ pub fn run(home: &Path, a: &Args, cat: &Value) -> Result<()> {
                     return Err(config("Returned token belongs to a different hub"));
                 }
                 let path = home.join("token");
+                crate::cli::paths::test_writable(&path, "token")?;
                 store::private(&path, format!("{token}\n").as_bytes(), false)?;
                 if a.has("json") {
                     let mut view = json!({});

@@ -31,3 +31,45 @@ fn destinations() {
         assert_eq!(normalized(input), Path::new(expected));
     }
 }
+
+/// Test-mode configuration writes belong under the process temporary directory.
+/// Check path components, not string prefixes. Also reject an existing symlink
+/// that would redirect the write out of the temporary tree.
+pub(crate) fn test_writable(path: &Path, what: &str) -> super::Result<()> {
+    if std::env::var("NODE_ENV").as_deref() != Ok("test") {
+        return Ok(());
+    }
+    let root = resolve(std::env::temp_dir())?;
+    let target = resolve(path)?;
+    let refused = || {
+        super::Error(
+            "UNKNOWN_ERROR",
+            format!(
+                "Refusing to write a {what} outside {} during tests: {}",
+                root.display(),
+                path.display()
+            ),
+        )
+    };
+    let relative = target.strip_prefix(&root).map_err(|_| refused())?;
+    if relative.as_os_str().as_encoded_bytes().starts_with(b"..") {
+        return Err(refused());
+    }
+    let canonical_root = root.canonicalize().map_err(|_| refused())?;
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) => {
+                if !ancestor
+                    .canonicalize()
+                    .is_ok_and(|p| p.starts_with(&canonical_root))
+                {
+                    return Err(refused());
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(refused()),
+        }
+    }
+    Ok(())
+}

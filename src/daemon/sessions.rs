@@ -18,6 +18,11 @@ use std::{
     },
 };
 const SERVICE: &str = "whatsapp";
+fn discard_directory(dir: std::path::PathBuf) {
+    if paths::test_writable(&dir, "plugin store").is_ok() {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
 fn denied() -> Error {
     Error("PERMISSION_DENIED", "Session access denied".into())
 }
@@ -136,6 +141,7 @@ impl Worker {
             return Err(StartFailure::Mismatch);
         }
         let dir = home.join("sessions").join(SERVICE).join(storage);
+        paths::test_writable(&dir, "plugin store").map_err(|_| StartFailure::Unavailable)?;
         let phone = match startup {
             Startup::Resume { .. } => {
                 // Opening SQLite creates a new database. Never do that for a lost device.
@@ -505,7 +511,7 @@ impl Sessions {
             Worker::stop([worker], true);
             audit::session(self.json, SERVICE, id, "stopped logout=true");
         }
-        let _ = fs::remove_dir_all(store.home.join("sessions").join(SERVICE).join(old));
+        discard_directory(store.home.join("sessions").join(SERVICE).join(old));
         Ok(())
     }
     fn stop_profile(&self, id: &str, worker: Option<Worker>) {

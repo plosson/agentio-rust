@@ -57,6 +57,7 @@ pub(super) fn update<T>(
     let _lock = crate::store::writer_lock(vault.home)?;
     let mut file = load_for(vault)?;
     let result = edit(&mut file)?;
+    crate::cli::paths::test_writable(&vault.home.join("passkeys.json"), "passkey store")?;
     crate::store::private(
         &vault.home.join("passkeys.json"),
         &serde_json::to_vec_pretty(&file).map_err(|_| config("Unable to serialize passkeys"))?,

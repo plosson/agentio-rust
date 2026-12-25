@@ -34,6 +34,7 @@ pub fn read(path: &Path) -> Option<Value> {
 }
 
 pub fn write(path: &Path, value: &Value) -> Result<()> {
+    crate::cli::paths::test_writable(path, "plugin cache")?;
     let dir = path
         .parent()
         .ok_or_else(|| config("Invalid plugin cache path"))?;

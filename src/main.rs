@@ -176,6 +176,7 @@ fn run(
         Args::parse(cat, args)?;
         update::maybe(&["logout"]);
         if token.exists() {
+            crate::cli::paths::test_writable(&token, "token")?;
             fs::remove_file(&token)?;
             println!(
                 "Removed {}. The key still exists on the hub; revoke it there if it should stop working.",

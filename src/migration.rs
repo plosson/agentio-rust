@@ -68,6 +68,14 @@ pub fn archive(home: &Path, recovered: bool) -> Result<()> {
             files.push(src.display().to_string());
             continue;
         }
+        paths::test_writable(
+            &src,
+            if name == "config.json" {
+                "legacy config"
+            } else {
+                "legacy token store"
+            },
+        )?;
         fs::rename(src, &backup)?;
         files.push(backup.display().to_string());
     }

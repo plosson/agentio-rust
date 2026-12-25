@@ -258,6 +258,8 @@ Keep production credentials and vaults out of this development environment.
 
 ## Verification
 
+Run the tests in Docker with disposable homes and vaults. With `NODE_ENV=test`, the CLI can read a vault outside the process temporary directory but refuses to write it or its usage database there. Rust also checks existing symlinks and validates reset destinations before deleting files. These checks help catch fixture mistakes. They do not isolate arbitrary command outputs or protect against concurrent path changes.
+
 ```sh
 ./check.sh
 ./tests/servers.sh
