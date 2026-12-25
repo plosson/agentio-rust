@@ -207,10 +207,13 @@ pub struct Store {
     lock: Option<fs::File>,
     // Track the serialized order without retaining a second plaintext vault.
     persisted: Option<[u8; 32]>,
+    encrypted: Option<[u8; 32]>,
 }
 /// A report can retain a read snapshot without keeping the vault writer
 /// lock. Reopen for mutations so unrelated changes are always preserved.
 pub(crate) struct Snapshot {
+    persisted: Option<[u8; 32]>,
+    encrypted: Option<[u8; 32]>,
     home: PathBuf,
     pub(crate) path: PathBuf,
     pw: Zeroizing<String>,
@@ -218,7 +221,14 @@ pub(crate) struct Snapshot {
 }
 impl Snapshot {
     pub fn reopen(&self) -> Result<Store> {
-        let current = Store::open_with(self.home.clone(), &Args::default(), Some(&self.pw))?;
+        let current = Store::reopen(
+            &self.home,
+            &self.path,
+            &self.pw,
+            &self.data,
+            self.persisted,
+            self.encrypted,
+        )?;
         if current.path != self.path {
             return Err(config("Vault changed during profile check"));
         }
@@ -226,8 +236,48 @@ impl Snapshot {
     }
 }
 impl Store {
+    // A status report can reopen the same vault twice per profile. Under
+    // the writer lock, reuse only the exact encrypted file we authenticated
+    // and only if the caller has no uncommitted changes.
+    fn reopen(
+        home: &Path,
+        path: &Path,
+        pw: &str,
+        data: &Value,
+        persisted: Option<[u8; 32]>,
+        encrypted: Option<[u8; 32]>,
+    ) -> Result<Self> {
+        if let (Some(plain), Some(cipher)) = (persisted, encrypted) {
+            let lock = writer_lock(home)?;
+            if fs::read_to_string(home.join("vault.path"))
+                .is_ok_and(|s| Path::new(s.trim()) == path)
+                && fs::read(path)
+                    .is_ok_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == cipher)
+                && Self::digest(data)? == plain
+            {
+                return Ok(Self {
+                    home: home.to_owned(),
+                    path: path.to_owned(),
+                    pw: Zeroizing::new(pw.to_owned()),
+                    data: data.clone(),
+                    lock: Some(lock),
+                    persisted,
+                    encrypted,
+                });
+            }
+        }
+        Self::open_with(home.to_owned(), &Args::default(), Some(pw))
+    }
+    fn digest(data: &Value) -> Result<[u8; 32]> {
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, data)
+            .map_err(|_| config("Unable to serialize vault"))?;
+        Ok(digest.finalize().into())
+    }
     pub(crate) fn detach(self) -> Snapshot {
         Snapshot {
+            persisted: self.persisted,
+            encrypted: self.encrypted,
             home: self.home,
             path: self.path,
             pw: self.pw,
@@ -362,6 +412,7 @@ impl Store {
                 lock
             }
         };
+        let mut encrypted = None;
         let mut migrated = None;
         let mut data = if action == "vault init"
             && !a.has("no-migrate")
@@ -377,6 +428,7 @@ impl Store {
                 && resident.is_none()
                 && !env::var("AGENTIO_PASSPHRASE").is_ok_and(|s| !s.is_empty());
             let bytes = fs::read(&path)?;
+            encrypted = Some(Sha256::digest(&bytes).into());
             match decode(&String::from_utf8_lossy(&bytes), &pw, stored) {
                 Err(_) if set => {
                     return Err(Error(
@@ -397,10 +449,7 @@ impl Store {
         let persisted = if create {
             None
         } else {
-            let mut digest = Sha256::new();
-            serde_json::to_writer(&mut digest, &data)
-                .map_err(|_| config("Unable to serialize vault"))?;
-            Some(digest.finalize().into())
+            Some(Self::digest(&data)?)
         };
         let importing = incoming.is_some();
         if let Some(mut incoming) = incoming {
@@ -421,6 +470,7 @@ impl Store {
             data,
             pw,
             lock: Some(lock),
+            encrypted,
             persisted,
         };
         if create {
@@ -501,7 +551,14 @@ impl Store {
     pub(crate) fn outside_lock<T>(&mut self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         self.release();
         let value = work()?;
-        let current = Self::open_with(self.home.clone(), &Args::default(), Some(&self.pw))?;
+        let current = Self::reopen(
+            &self.home,
+            &self.path,
+            &self.pw,
+            &self.data,
+            self.persisted,
+            self.encrypted,
+        )?;
         if current.path != self.path {
             return Err(config("Vault changed during operation"));
         }
@@ -525,11 +582,9 @@ impl Store {
         if self.persisted == Some(digest) {
             return Ok(());
         }
-        private(
-            &self.path,
-            crypto::encrypt(&plain, &self.pw).as_bytes(),
-            new,
-        )?;
+        let encrypted = crypto::encrypt(&plain, &self.pw);
+        private(&self.path, encrypted.as_bytes(), new)?;
+        self.encrypted = Some(Sha256::digest(encrypted.as_bytes()).into());
         self.persisted = Some(digest);
         Ok(())
     }
@@ -584,4 +639,31 @@ pub fn prune(data: &mut Value) {
             scope.retain(|v| v.as_str().is_some_and(|s| names.contains(s)));
         }
     }
+}
+
+#[test]
+fn snapshot_rechecks_disk_and_discards_unsaved_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let path = home.join("vault.enc");
+    let pw = "disposable snapshot fixture";
+    let data = json!({"version":1,"config":{"profiles":{}},"credentials":{}});
+    fs::write(home.join("vault.path"), path.to_str().unwrap()).unwrap();
+    fs::write(&path, crypto::encrypt(data.to_string().as_bytes(), pw)).unwrap();
+    let snapshot = Store::open_with(home.to_owned(), &Args::default(), Some(pw))
+        .unwrap()
+        .detach();
+    let mut store = snapshot.reopen().unwrap();
+    store.data["config"]["profiles"]["notes"] = json!(["unsaved"]);
+    store.outside_lock(|| Ok(())).unwrap();
+    assert_eq!(store.data, data);
+    store.data["config"]["profiles"]["notes"] = json!([{"name":"saved"}]);
+    store.save().unwrap();
+    drop(store);
+    assert_eq!(
+        snapshot.reopen().unwrap().data["config"]["profiles"]["notes"][0]["name"],
+        "saved"
+    );
+    fs::write(&path, b"broken").unwrap();
+    assert!(snapshot.reopen().is_err());
 }
