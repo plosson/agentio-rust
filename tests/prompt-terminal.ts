@@ -1,0 +1,68 @@
+import { strict as assert } from "node:assert";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { decryptVault } from "../../src/vault/crypto";
+assert(existsSync("/.dockerenv"));
+
+const rust="./target/release/agentio",phrase="terminal editor test passphrase";
+const cases:[string,string,string|boolean][]=[
+  ["text","ac\x1b[Db\r","abc"],
+  ["text","àX文\x1b[D\x7fé\r","àé文"],
+  ["text","xx-right\x01\x1b[3~\x1b[3~left\x05!\r","left-right!"],
+  ["text","old\x15team  \r","team"],
+  ["text","first last\x17new\r","first new"],
+  ["text","\x04","default"],
+  ["prompt","before-after\x01\x06\x0b!\r","b!"],
+  ["confirm","ys\x1b[De\r",true],
+  ["confirm","yes\x01\x0bno\r",false],
+  ["confirm","\x04",false]
+];
+
+async function exercise(binary:string){
+  const home=mkdtempSync("/tmp/visible-tty-"),file=home+"/example.ts";
+  const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_PLUGIN_PATHS:file,
+    AGENTIO_TOKEN:"",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",TERM:"xterm"};
+  writeFileSync(file,[
+    'export default {apiVersion:1,id:"example",displayName:"Example",description:"Visible terminal fixture",',
+    'profile:{validate(){return {valid:true}},async setup(_,ctx){',
+    'const answer=process.env.MODE==="prompt"?await ctx.prompt("Edit:"):',
+    'process.env.MODE==="confirm"?await ctx.confirm("Edit?"):',
+    'await ctx.ask({label:"Edit",kind:"text",default:"default"});',
+    'return {credentials:{answer},suggestedProfileName:"demo"}',
+    '}},commands:[{path:"info",description:"Info",examples:["agentio example info"],run(){return {}}}]};'
+  ].join("\n"));
+  try{
+    assert.equal(Bun.spawnSync([rust,"vault","init","--no-migrate"],{env}).exitCode,0);
+    const path=home+"/vault.enc";
+    async function enter(mode:string,keys:string,name:string,code=0){
+      const command=["before=$(stty -g)",binary+" example profile add --profile "+name,
+        "code=$?",'[ "$(stty -g)" = "$before" ] || exit 99','exit "$code"'].join("; ");
+      const child=Bun.spawn(["script","-qec",command,"/dev/null"],{
+        env:{...env,MODE:mode},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
+      let sent=false,output="";
+      try{
+        for await(const part of child.stdout){
+          output+=Buffer.from(part).toString();
+          if(!sent && output.includes("Edit")){
+            sent=true;
+            await Bun.sleep(125);
+            child.stdin.write(keys);
+            await child.stdin.flush();
+          }
+        }
+        assert(sent,output);
+        assert.equal(await child.exited,code,binary+" "+name+" "+output);
+      }finally{child.kill()}
+    }
+    for(const [index,[mode,keys]] of cases.entries())await enter(mode,keys,"row"+index);
+    const before=readFileSync(path,"utf8");
+    await enter("text","cancel\x03","cancel",130);
+    assert.equal(readFileSync(path,"utf8"),before);
+    const data=JSON.parse(await decryptVault(before,phrase));
+    return cases.map((_,index)=>data.credentials.example["row"+index].answer);
+  }finally{rmSync(home,{recursive:true,force:true})}
+}
+
+const reference=await exercise("bun ../src/index.ts");
+assert.deepEqual(reference,cases.map(([, ,answer])=>answer));
+assert.deepEqual(await exercise(rust),reference);
+console.log("Visible text, prompt and confirmation editing, EOF, interrupt and terminal restoration matched Bun");

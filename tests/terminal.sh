@@ -16,8 +16,12 @@ for mode in --no-test --json; do
   script -qec "./target/release/agentio status $mode" /dev/null > "$HOME/quiet"
   if grep -q 'checking secrets' "$HOME/quiet"; then exit 1; fi
 done
-printf '2\n\n \n' | timeout 10 script -qec './target/release/agentio vault export --file "$HOME/selection.enc"' /dev/null > "$HOME/transcript"
-grep -q 'Select at least one profile' "$HOME/transcript"
+# Bun treats an empty required selection as a failed command.
+select_profiles='./target/release/agentio vault export --file "$HOME/selection.enc"'
+if printf '2\n\n' | timeout 10 script -qec "$select_profiles" /dev/null > "$HOME/empty"; then exit 1; fi
+grep -Fq 'Error [INVALID_PARAMS]: At least one option must be selected' "$HOME/empty"
+test ! -e "$HOME/selection.enc"
+printf '2\n \n' | timeout 10 script -qec "$select_profiles" /dev/null > "$HOME/transcript"
 grep -q 'Exported 1 profile' "$HOME/transcript"
 printf '\n' | timeout 10 script -qec './target/release/agentio vault export --file "$HOME/all.enc"' /dev/null > "$HOME/all"
 grep -q 'Exported 2 profiles' "$HOME/all"

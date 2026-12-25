@@ -4,8 +4,15 @@ use crate::google::{items, text};
 use std::io::{self, IsTerminal};
 
 pub(crate) fn question(label: &str, secret: bool) -> Result<String> {
-    if secret && io::stdin().is_terminal() {
-        return super::masked::read(label);
+    if io::stdin().is_terminal() {
+        if secret {
+            return super::editor::password(label);
+        }
+        if io::stderr().is_terminal() {
+            return Ok(super::editor::visible(label)?
+                .trim_matches(js_space)
+                .to_owned());
+        }
     }
     let mut line = String::new();
     eprint!("{label}");

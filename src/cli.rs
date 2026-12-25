@@ -332,21 +332,17 @@ impl Args {
 /// Shared by the command handlers and the external plugin SDK. A closed
 /// pipe declines the action and leaves the next diagnostic on its own line.
 pub fn confirm(question: &str) -> Result<bool> {
-    eprint!("{question} (y/n): ");
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line)? == 0 {
-        eprintln!()
-    }
-    Ok(matches!(
-        line.trim_matches(js_space).to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+    let line = setup::question(&format!("{question} (y/n): "), false)?;
+    Ok(matches!(line.to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
 /// Retain scriptable stdin while hiding interactive credentials from the terminal.
 pub fn prompt(label: &str, secret: bool) -> Result<String> {
     use std::io::IsTerminal;
     let mut value = String::new();
+    if !secret && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+        return setup::question(&format!("{label}: "), false);
+    }
     if secret && std::io::stdin().is_terminal() {
         value = rpassword::prompt_password(format!("{label}: "))?;
     } else {
@@ -471,9 +467,9 @@ pub fn json_error(raw: &str, e: &serde_json::Error) -> String {
 }
 
 mod choice;
-mod masked;
+mod editor;
 pub use choice::{checkbox, select, select_default};
-pub(crate) use masked::prompt_hidden;
+pub(crate) use editor::prompt_hidden;
 
 /// Parse an integer prefix like JavaScript parseInt(input, 10). Keep the
 /// floating-point range until callers have applied service-specific caps.

@@ -1,9 +1,15 @@
-//! Setup secrets use the caller's terminal, including when a plugin asks
-//! through the SDK socket. The secrets command uses the same editor with
-//! all feedback disabled so even the length stays hidden.
+//! Single-line terminal input for native commands and SDK questions.
+//! Keep visible, masked and completely hidden feedback separate.
 use super::*;
 use std::io::{self, IsTerminal, Read, Write};
 use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Feedback {
+    Visible,
+    Masked,
+    Hidden,
+}
 
 #[derive(Default)]
 struct Line {
@@ -55,9 +61,12 @@ impl Line {
             }
             23 => {
                 let left = &self.value[..self.cursor];
-                let start = left.trim_end().rfind(js_space).map_or(0, |pos| {
-                    pos + left[pos..].chars().next().unwrap().len_utf8()
-                });
+                let start = left
+                    .trim_end_matches(js_space)
+                    .rfind(js_space)
+                    .map_or(0, |pos| {
+                        pos + left[pos..].chars().next().unwrap().len_utf8()
+                    });
                 self.value.drain(start..self.cursor);
                 self.cursor = start;
             }
@@ -82,8 +91,8 @@ impl Line {
     }
 }
 
-pub(super) fn read(label: &str) -> Result<String> {
-    edit_line(label, true)?.ok_or_else(|| {
+pub(super) fn password(label: &str) -> Result<String> {
+    edit_line(label, Feedback::Masked)?.ok_or_else(|| {
         Error(
             "UNKNOWN_ERROR",
             "User force closed the prompt with SIGINT".into(),
@@ -92,21 +101,33 @@ pub(super) fn read(label: &str) -> Result<String> {
 }
 
 pub(crate) fn prompt_hidden(label: &str) -> Result<String> {
+    prompt(label, Feedback::Hidden)
+}
+
+pub(super) fn visible(label: &str) -> Result<String> {
+    prompt(label, Feedback::Visible)
+}
+
+fn prompt(label: &str, feedback: Feedback) -> Result<String> {
     // Exit only after the terminal and the input buffer have been restored
     // and cleared by the editor's drop guards.
-    match edit_line(label, false)? {
+    match edit_line(label, feedback)? {
         Some(answer) => Ok(answer),
         None => std::process::exit(130),
     }
 }
 
-fn edit_line(label: &str, mask: bool) -> Result<Option<String>> {
+fn edit_line(label: &str, feedback: Feedback) -> Result<Option<String>> {
     let mut input = io::stdin().lock();
     let mut output = io::stderr().lock();
     let _restore = super::choice::raw_input()?;
     let mut line = Line::default();
     write!(output, "{label}")?;
-    let tty = mask && output.is_terminal();
+    let tty = output.is_terminal();
+    if tty && feedback == Feedback::Visible {
+        // Save the start of the answer, even for a multi-line question.
+        write!(output, "\x1b[s")?;
+    }
     let mut masked = 0;
     let mut position = 0;
     let mut escape = Vec::new();
@@ -116,6 +137,8 @@ fn edit_line(label: &str, mask: bool) -> Result<Option<String>> {
         input.read_exact(&mut byte)?;
         // An incomplete escape sequence must never swallow Enter or Ctrl+C.
         let escaped = !escape.is_empty();
+        let before = line.value.len();
+        let at_end = line.cursor == before;
         match byte[0] {
             b'\n' | b'\r' => {
                 write!(output, "\r\n")?;
@@ -127,7 +150,7 @@ fn edit_line(label: &str, mask: bool) -> Result<Option<String>> {
             }
             4 if line.value.is_empty() => {
                 write!(output, "\r\n")?;
-                if !mask {
+                if feedback != Feedback::Masked {
                     return Ok(Some(String::new()));
                 }
                 return Err(invalid("Input cancelled"));
@@ -158,7 +181,21 @@ fn edit_line(label: &str, mask: bool) -> Result<Option<String>> {
             }
             b => line.edit(b, &mut input)?,
         }
-        if !tty {
+        if !tty || feedback == Feedback::Hidden {
+            continue;
+        }
+        if feedback == Feedback::Visible {
+            if at_end && line.value.len() > before {
+                // Appending (including paste) only writes the new character.
+                write!(output, "{}", &line.value[before..])?;
+            } else {
+                // Let the terminal place the cursor for wide and combining
+                // characters instead of counting bytes or code points.
+                write!(output, "\x1b[u\x1b[J{}", &*line.value)?;
+                if line.cursor != line.value.len() {
+                    write!(output, "\x1b[u{}", &line.value[..line.cursor])?;
+                }
+            }
             continue;
         }
         // Long pasted tokens are generally ASCII. Keep that path linear.
