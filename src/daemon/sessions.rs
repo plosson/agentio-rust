@@ -6,6 +6,7 @@ use crate::{
     google::{items, text},
     store::Store,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, Write},
@@ -23,9 +24,46 @@ fn denied() -> Error {
 fn down() -> Error {
     Error("API_ERROR", "WhatsApp worker unavailable".into())
 }
+fn fingerprint(c: &Value) -> [u8; 32] {
+    Sha256::digest(text(c, "sessionKey").as_bytes()).into()
+}
+
+struct FailedStore {
+    storage: String,
+    key: [u8; 32],
+    mismatch: bool,
+    retry: Instant,
+}
+fn inactive_error(id: &str, state: &str, detail: &str) -> Error {
+    if state == "needs_pairing" {
+        Error(
+            "AUTH_EXPIRED",
+            format!(
+                "The {SERVICE} profile \"{id}\" needs pairing: {detail}\nSuggestion: Run: agentio {SERVICE} profile add --profile {id}"
+            ),
+        )
+    } else {
+        Error(
+            "API_ERROR",
+            format!(
+                "No {SERVICE} session is running for \"{id}\": {detail}\nSuggestion: Check the daemon log"
+            ),
+        )
+    }
+}
+impl FailedStore {
+    fn status(&self) -> (&'static str, &'static str) {
+        if self.mismatch {
+            ("needs_pairing", "the store does not match its key")
+        } else {
+            ("closed", "WhatsApp worker unavailable")
+        }
+    }
+}
 struct Worker {
+    key: [u8; 32],
     child: Child,
-    input: Sender<Value>,
+    input: Option<Sender<Value>>,
     answers: Receiver<Result<Value>>,
     running: Option<(Job, Instant)>,
     probe: Option<(Sender<Result<String>>, Instant)>,
@@ -49,6 +87,27 @@ enum Startup<'a> {
     Pair(Option<&'a str>),
 }
 impl Worker {
+    // Send EOF to all workers before waiting for any one of them. On
+    // revocation, kill outstanding operations without waiting for a reply.
+    // Drop rejects queued requests and terminates any worker that hangs.
+    fn stop(workers: impl IntoIterator<Item = Self>, revoke: bool) {
+        let mut closing = Vec::new();
+        for mut worker in workers {
+            if revoke && (worker.running.is_some() || worker.probe.is_some()) {
+                continue;
+            }
+            worker.input.take();
+            closing.push(worker);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !closing.is_empty() && Instant::now() < deadline {
+            closing.retain_mut(|w| matches!(w.child.try_wait(), Ok(None)));
+            if !closing.is_empty() {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+        }
+    }
+
     fn spawn(home: &Path, c: &Value, startup: Startup<'_>) -> Result<Self> {
         let storage = text(c, "sessionId");
         let secret = text(c, "sessionKey");
@@ -109,7 +168,8 @@ impl Worker {
             }
         });
         Ok(Self {
-            input,
+            input: Some(input),
+            key: fingerprint(c),
             child,
             answers,
             storage: storage.into(),
@@ -120,6 +180,8 @@ impl Worker {
     }
     fn start(&self, op: &str, params: &Value, ro: bool) -> Result<()> {
         self.input
+            .as_ref()
+            .ok_or_else(down)?
             .send(json!({"op":op,"params":params,"readOnly":ro}))
             .map_err(|_| down())
     }
@@ -139,7 +201,8 @@ impl Worker {
                 Ok(reply) => {
                     reply.and_then(|v| crate::whatsapp::session_health(&status(&v, false)))
                 }
-                Err(TryRecvError::Empty) if Instant::now() < deadline => {
+                Err(reason) if Instant::now() < deadline => {
+                    let deadline = reply_deadline(reason, deadline);
                     self.probe = Some((tx, deadline));
                     return;
                 }
@@ -160,7 +223,8 @@ impl Worker {
         if let Some((job, deadline)) = self.running.take() {
             let result = match self.answers.try_recv() {
                 Ok(result) => result,
-                Err(TryRecvError::Empty) if Instant::now() < deadline => {
+                Err(reason) if Instant::now() < deadline => {
+                    let deadline = reply_deadline(reason, deadline);
                     self.running = Some((job, deadline));
                     return;
                 }
@@ -191,6 +255,15 @@ impl Worker {
             self.running = Some((job, deadline));
             break;
         }
+    }
+}
+
+// EOF can precede the worker exit status. Give reconciliation a few
+// ticks to collect it without waiting for the entire media timeout.
+fn reply_deadline(reason: TryRecvError, deadline: Instant) -> Instant {
+    match reason {
+        TryRecvError::Empty => deadline,
+        TryRecvError::Disconnected => deadline.min(Instant::now() + Duration::from_millis(250)),
     }
 }
 
@@ -320,6 +393,7 @@ pub struct Sessions {
     next: Option<(String, Operation)>,
     pub token: String,
     active: HashMap<String, Worker>,
+    failed: HashMap<String, FailedStore>,
     pending: HashMap<String, Pending>,
     outcomes: HashMap<String, Outcome>,
 }
@@ -330,6 +404,7 @@ impl Sessions {
             permits: Arc::new(()),
             next: None,
             active: HashMap::new(),
+            failed: HashMap::new(),
             pending: HashMap::new(),
             outcomes: HashMap::new(),
         }
@@ -350,13 +425,14 @@ impl Sessions {
         if to == Some(id) {
             return Ok(());
         }
+        self.failed.remove(id);
         self.outcomes.remove(id);
         if let Some(pairing) = self.pending.remove(id) {
             pairing.discard(&store.home);
         }
         let worker = self.active.remove(id);
         if let Some(new_name) = to {
-            drop(worker);
+            Worker::stop(worker, true);
             crate::usage::rename(&store.path, SERVICE, id, new_name);
             self.reconcile(&store.home, Some(&store.data));
             return Ok(());
@@ -389,27 +465,14 @@ impl Sessions {
                     }
                 }
             }
+            Worker::stop([worker], true);
         }
         let _ = fs::remove_dir_all(store.home.join("sessions").join(SERVICE).join(old));
         Ok(())
     }
     pub fn shutdown(&mut self, home: &Path) {
         self.clear_pairings(home);
-        // Closing the command channels delivers EOF to the worker, which
-        // flushes its session store before exiting. Bound the total wait.
-        for worker in self.active.values_mut() {
-            let (closed, _) = channel();
-            worker.input = closed;
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !self.active.is_empty() && Instant::now() < deadline {
-            self.active
-                .retain(|_, w| matches!(w.child.try_wait(), Ok(None)));
-            if !self.active.is_empty() {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-        }
-        self.active.clear();
+        Worker::stop(self.active.drain().map(|(_, worker)| worker), false);
     }
     pub fn interval(&self) -> Duration {
         if self
@@ -446,6 +509,8 @@ impl Sessions {
         let credentials = &data["credentials"][SERVICE][id];
         if self.pending.contains_key(id) {
             ("closed", "no session for this profile")
+        } else if let Some(failure) = self.failed.get(id) {
+            failure.status()
         } else if credentials["storeKey"]
             .as_str()
             .is_some_and(|s| !s.is_empty())
@@ -464,26 +529,78 @@ impl Sessions {
         Err(config(format!("session {state}: {detail}")))
     }
     pub fn reconcile(&mut self, home: &Path, data: Option<&Value>) {
-        self.active.retain(|id, w| {
-            data.is_some_and(|d| d["credentials"][SERVICE][id]["sessionId"] == w.storage)
-                && w.child.try_wait().ok() == Some(None)
+        let Some(d) = data else {
+            self.clear_pairings(home);
+            self.failed.clear();
+            Worker::stop(self.active.drain().map(|(_, worker)| worker), true);
+            return;
+        };
+        let profiles = items(&d["config"]["profiles"], SERVICE);
+        let matches = |id: &str, storage: &str, key: &[u8; 32]| {
+            let c = &d["credentials"][SERVICE][id];
+            c["sessionId"] == storage
+                && &fingerprint(c) == key
+                && profiles.iter().any(|e| vault::name(e) == Some(id))
+        };
+        self.failed.retain(|id, f| {
+            matches(id, &f.storage, &f.key) && (f.mismatch || f.retry > Instant::now())
         });
-        if data.is_none() {
-            self.clear_pairings(home)
-        }
-        if let Some(d) = data {
-            for entry in items(&d["config"]["profiles"], SERVICE) {
-                let Some(id) = vault::name(entry) else {
-                    continue;
+        let mut stale = Vec::new();
+        self.active.retain(|id, w| {
+            if !matches(id, &w.storage, &w.key) {
+                stale.push(id.clone());
+            } else if let Ok(Some(exit)) = w.child.try_wait() {
+                // A wrong key is permanent for this vault entry. Avoid
+                // repeatedly spawning workers against the same broken store.
+                let failure = FailedStore {
+                    storage: w.storage.clone(),
+                    key: w.key,
+                    mismatch: exit.code() == Some(78),
+                    retry: Instant::now() + Duration::from_secs(30),
                 };
-                let c = &d["credentials"][SERVICE][id];
-                if c["sessionKey"].is_string()
-                    && !self.active.contains_key(id)
-                    && !self.pending.contains_key(id)
-                    && let Ok(w) = Worker::spawn(home, c, Startup::Resume)
-                {
-                    self.active.insert(id.into(), w);
+                // Requests arriving while SQLCipher opens must see the
+                // same result as a later request, subject to current grants.
+                let (state, detail) = failure.status();
+                if let Some((tx, _)) = w.probe.take() {
+                    let _ = tx.send(Err(config(format!("session {state}: {detail}"))));
                 }
+                for job in w
+                    .running
+                    .take()
+                    .map(|(job, _)| job)
+                    .into_iter()
+                    .chain(w.queue.drain(..))
+                {
+                    let result = if !job.authorized(id, d, &self.token) {
+                        Err(denied())
+                    } else if job.command.op == "status" {
+                        Ok(json!({"state":state,"detail":detail}))
+                    } else {
+                        Err(inactive_error(id, state, detail))
+                    };
+                    job.finish(result);
+                }
+                self.failed.insert(id.clone(), failure);
+                return false;
+            }
+            true
+        });
+        Worker::stop(
+            stale.into_iter().filter_map(|id| self.active.remove(&id)),
+            true,
+        );
+        for entry in profiles {
+            let Some(id) = vault::name(entry) else {
+                continue;
+            };
+            let c = &d["credentials"][SERVICE][id];
+            if c["sessionKey"].is_string()
+                && !self.active.contains_key(id)
+                && !self.failed.contains_key(id)
+                && !self.pending.contains_key(id)
+                && let Ok(w) = Worker::spawn(home, c, Startup::Resume)
+            {
+                self.active.insert(id.into(), w);
             }
         }
     }
@@ -562,21 +679,7 @@ impl Sessions {
             if action.is_none() {
                 return Ok((200, json!({"state":state,"detail":detail,"readOnly":ro})));
             }
-            let err = if state == "needs_pairing" {
-                Error(
-                    "AUTH_EXPIRED",
-                    format!(
-                        "The {SERVICE} profile \"{id}\" needs pairing: {detail}\nSuggestion: Run: agentio {SERVICE} profile add --profile {id}"
-                    ),
-                )
-            } else {
-                Error(
-                    "API_ERROR",
-                    format!(
-                        "No {SERVICE} session is running for \"{id}\": {detail}\nSuggestion: Check the daemon log"
-                    ),
-                )
-            };
+            let err = inactive_error(&id, state, detail);
             if let Some(event) = audit {
                 event.log(err.0, None)
             }

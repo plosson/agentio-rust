@@ -238,7 +238,8 @@ impl Sessions {
             let replacing = items(&data["config"]["profiles"], SERVICE)
                 .iter()
                 .any(|e| vault::name(e) == Some(id));
-            self.active.remove(id);
+            Worker::stop(self.active.remove(id), true);
+            self.failed.remove(id);
             self.outcomes.remove(id);
             self.pending.insert(
                 id.into(),

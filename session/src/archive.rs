@@ -39,6 +39,15 @@ pub fn init(conn: &mut SqliteConnection, key: &str) -> Result<(), Failure> {
     sql_query("SELECT count(*) FROM sqlite_master").execute(conn)?;
     Ok(())
 }
+/// Check the existing device before creating an archive or starting the
+/// connection pool. Its retry logic cannot fix a mismatched encryption key.
+pub fn verify_device(key: &str) -> Result<(), Failure> {
+    if std::path::Path::new("device.db").try_exists()? {
+        let mut conn = SqliteConnection::establish("device.db")?;
+        init(&mut conn, key)?;
+    }
+    Ok(())
+}
 // Keep the newest 100, with insertion order breaking ties as in Bun.
 fn trim_history(db: &mut SqliteConnection, chat: &str) -> Result<(), Failure> {
     sql_query(

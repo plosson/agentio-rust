@@ -14,7 +14,15 @@ worker="$PWD/target/release/agentio-session"
     test -s "$db"
     ! head -c 16 "$db" | grep -q SQLite
   done
-  if init 2 | timeout 15 "$worker" 2>err; then exit 1; else [ $? = 1 ]; fi
+  if init 2 | timeout 15 "$worker" 2>err; then exit 1; else [ $? = 78 ]; fi
+  mv messages.db saved.db
+  if init 2 | timeout 5 "$worker" 2>err; then exit 1; else [ $? = 78 ]; fi
+  test ! -e messages.db
+  mv saved.db messages.db
+  mv device.db saved.db
+  if init 2 | timeout 5 "$worker" 2>err; then exit 1; else [ $? = 78 ]; fi
+  test ! -e device.db
+  mv saved.db device.db
   { init 1; echo '{"op":"conversations","params":{}}'; } | timeout 15 "$worker" >out
   grep -q '"result":\[\]' out
 )
@@ -69,6 +77,8 @@ for await(const line of createInterface({input:process.stdin})) {
  }
  console.log(JSON.stringify({result}));
 }
+await Bun.sleep(60);
+await Bun.write('flushed',String(process.pid));
 STUB
 chmod 700 "$HOME/agentio-session"
 r() { "$HOME/agentio" "$@"; }

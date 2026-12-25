@@ -54,6 +54,7 @@ docker run --network none --rm agentio-rust-dev bun tests/secrets.ts
 docker run --network none --rm agentio-rust-dev bun tests/whatsapp-cli.ts
 docker run --network none --rm agentio-rust-dev bun tests/session-api.ts
 docker run --network none --rm agentio-rust-dev sh tests/sessions.sh
+docker run --network none --rm agentio-rust-dev bun tests/session-store.ts
 docker run --network none --rm agentio-rust-dev bun tests/daemon.ts
 docker run --network none --rm agentio-rust-dev bun tests/admin-profiles.ts
 docker run --network none --rm agentio-rust-dev bun tests/admin-access.ts

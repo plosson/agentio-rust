@@ -31,10 +31,16 @@ for(const [method,path,status] of [["DELETE","profiles/secrets/demo",404],["PUT"
   }
 }
 cli(["profile","rename","whatsapp","background","demo"],false,false);
+const markers=before.map(id=>root+"/"+id+"/flushed");
+for(const file of markers)if(existsSync(file))unlinkSync(file);
 cli(["profile","rename","whatsapp","background","renamed"]);
+const flushed=markers.filter(existsSync);
+assert.equal(flushed.length,1,"renaming must wait for the previous worker to flush");
+const firstPid=readFileSync(flushed[0],"utf8");
 assert.match(cli(["profile","list","whatsapp"],true),/renamed \[read-only\]/);
 cli(["whatsapp","profile","rename","--profile","renamed","--to","other"],true);
 assert.deepEqual(stores(),before);
+assert.notEqual(readFileSync(flushed[0],"utf8"),firstPid,"remote rename must flush the replacement worker");
 assert(!existsSync(logged));
 assert.match(cli(["whatsapp","contacts","--profile","other"]),/Demo/);
 cli(["whatsapp","profile","remove","--profile","other"]);

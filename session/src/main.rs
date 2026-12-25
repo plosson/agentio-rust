@@ -266,7 +266,18 @@ fn store_event(db: &mut Archive, event: &Event, own: &str) -> Result<(), Failure
     Ok(())
 }
 #[tokio::main(worker_threads = 2)]
-async fn main() -> Result<(), Failure> {
+async fn main() -> Result<std::process::ExitCode, Failure> {
+    match run().await {
+        Ok(()) => Ok(std::process::ExitCode::SUCCESS),
+        // SQLCipher returns SQLITE_NOTADB when the supplied key cannot
+        // read the store. Diesel exposes this SQLite error as text.
+        Err(err) if err.to_string().contains("file is not a database") => {
+            Ok(std::process::ExitCode::from(78))
+        }
+        Err(err) => Err(err),
+    }
+}
+async fn run() -> Result<(), Failure> {
     let mut input = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let init_frame: Value = serde_json::from_str(
         &input
@@ -275,6 +286,7 @@ async fn main() -> Result<(), Failure> {
             .ok_or("Missing initialization frame")?,
     )?;
     let key = s(&init_frame, "key").to_owned();
+    archive::verify_device(&key)?;
     let db = Arc::new(Mutex::new(Archive::open(&key)?));
     let config =
         SqliteDatabaseConfig::default().with_connection_init(move |c| archive::init(c, &key));

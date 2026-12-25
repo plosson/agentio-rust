@@ -1,3 +1,4 @@
+import {readdirSync,existsSync,unlinkSync} from 'node:fs';
 import assert from 'node:assert/strict';
 
 const {AGENTIO_HOME,HOME,WRITER,AGENTIO_PASSPHRASE}=process.env;
@@ -52,10 +53,15 @@ assert.equal(status.status,'ok');
 assert.equal(status.info,'+12345678');
 assert.equal((await (await contacts).json())[0].name,'Demo');
 console.log('Nonblocking WhatsApp dashboard probe and command ordering passed');
+const root=AGENTIO_HOME+'/sessions/whatsapp';
+const markers=readdirSync(root).map(id=>root+'/'+id+'/flushed');
+for(const file of markers)if(existsSync(file))unlinkSync(file);
 const pending=post('demo/media',{chat:'demo',id:'lock'});
 await started('lock');
 const lock=await fetch(url+'/ui/api/lock',{method:'POST',headers:{cookie,'content-type':'application/json'},body:'{}'});
 assert.equal(lock.status,204);
+assert(markers.length>1);
+assert.equal(markers.filter(existsSync).length,markers.length-1,'idle workers must flush before lock returns');
 assert.equal((await pending).status,403);
 assert((await (await fetch(url+'/health')).json()).locked);
 console.log('Concurrent sessions, malformed media, in-flight revocation and lock checks passed');
