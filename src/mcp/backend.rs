@@ -55,12 +55,13 @@ pub(crate) fn save_remote_definition(
     hash: &Value,
     entry: &Value,
 ) -> Result<Value> {
+    let sanitized = parse_definition(cmd, entry)?;
     let answer = hub.request(
         "PUT",
         &format!("/v1/services/{cmd}"),
         json!({"kind":"mcp","ifHash":hash,"definition":entry}),
     )?;
-    cache_definition(home, hub, cmd, &answer["hash"], entry);
+    cache_definition(home, hub, cmd, &answer["hash"], &sanitized);
     Ok(answer["hash"].clone())
 }
 
@@ -137,7 +138,6 @@ impl<'a> Backend<'a> {
     }
     pub fn define(&mut self, cmd: &str, entry: Value) -> Result<()> {
         self.writable()?;
-        let entry = parse_definition(cmd, &entry)?;
         if let Self::Hub {
             hub, home, hashes, ..
         } = self

@@ -126,8 +126,19 @@ fn write(
                 "{id} changed on the hub since it was read\nSuggestion: Run the command again"
             )));
         }
-        if used && current["url"] != definition["url"] {
-            return Err(invalid("Remove profiles before changing the service URL"));
+        // The URL is shared by every profile. Redirecting it also changes
+        // where other clients will present their credentials.
+        if used
+            && current["url"] != definition["url"]
+            && !items(&store.data["config"]["profiles"], id)
+                .iter()
+                .all(|p| vault::name(p).is_some_and(|name| allowed(key, id, name)))
+        {
+            return Err(Error(
+                "PERMISSION_DENIED",
+                "Changing the MCP server URL requires access to every profile of this service"
+                    .into(),
+            ));
         }
         let digest = hash(&definition);
         if previous.as_ref() != Some(&digest) {

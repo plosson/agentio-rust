@@ -32,8 +32,7 @@ fn list_tools(client: &mut Transport<'_>) -> Result<(Vec<Value>, Option<Value>)>
     let mut raw = vec![];
     let mut params = json!({});
     let mut ttl = None;
-    let mut cursors = std::collections::HashSet::new();
-    loop {
+    for _ in 0..100 {
         let page = client.request("tools/list", params.clone())?;
         raw.extend_from_slice(items(&page, "tools"));
         if page["ttlMs"].is_number() {
@@ -43,11 +42,8 @@ fn list_tools(client: &mut Transport<'_>) -> Result<(Vec<Value>, Option<Value>)>
             return Err(invalid("Too many MCP tools"));
         }
         let cursor = text(&page, "nextCursor");
-        if cursor.is_empty() || cursors.len() >= 99 {
+        if cursor.is_empty() {
             break;
-        }
-        if !cursors.insert(cursor.to_string()) {
-            return Err(config("Invalid tool pagination"));
         }
         params["cursor"] = cursor.into()
     }
@@ -64,6 +60,10 @@ fn catalog(
     let mut client = Transport::connect(url, cred, &Value::Null)?;
     let (raw, ttl) = list_tools(&mut client)?;
     let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&raw).unwrap()));
+    let previous = items(&old["catalog"], "tools")
+        .iter()
+        .map(|t| (text(t, "name"), t))
+        .collect::<std::collections::HashMap<_, _>>();
     let mut tools = vec![];
     let mut used = std::collections::HashSet::new();
     for tool in raw {
@@ -87,32 +87,34 @@ fn catalog(
         if slug.is_empty()
             || slug.len() > 64
             || !slug.as_bytes()[0].is_ascii_lowercase()
-            || name.len() > 256
+            || name.encode_utf16().count() > 256
         {
             return Err(invalid("Invalid MCP tool name"));
         }
         let read = tool["annotations"]["readOnlyHint"] == true;
-        let before = items(&old["catalog"], "tools")
-            .iter()
-            .find(|t| t["name"] == name);
-        let mut entry = json!({"name":name,"slug":slug,"access":if read{"read"}else{"write"},"inputSchema":{"type":"object"}});
-        for k in [
-            "inputSchema",
-            "outputSchema",
-            "title",
-            "annotations",
-            "description",
-        ] {
-            if let Some(v) = tool.get(k) {
-                entry[k] = v.clone()
-            }
+        let before = previous.get(name);
+        let mut entry = json!({"name":name,"slug":slug});
+        if let Some(title) = tool["title"]
+            .as_str()
+            .or_else(|| tool["annotations"]["title"].as_str())
+        {
+            entry["title"] = title.into();
         }
-        if entry["title"].is_null() && tool["annotations"]["title"].is_string() {
-            entry["title"] = tool["annotations"]["title"].clone();
+        if tool["description"].is_string() {
+            entry["description"] = tool["description"].clone();
         }
-        if !entry["inputSchema"].is_object() {
-            return Err(invalid("Invalid MCP schema"));
+        entry["inputSchema"] = if tool["inputSchema"].is_null() {
+            json!({"type":"object"})
+        } else {
+            tool["inputSchema"].clone()
+        };
+        if let Some(schema) = tool.get("outputSchema") {
+            entry["outputSchema"] = schema.clone();
         }
+        if !tool["annotations"].is_null() {
+            entry["annotations"] = tool["annotations"].clone();
+        }
+        entry["access"] = if read { "read" } else { "write" }.into();
         if read
             && !accept
             && old.is_object()
@@ -129,16 +131,17 @@ fn catalog(
         .or(server["title"].as_str())
         .or(server["name"].as_str())
         .unwrap_or(cmd);
-    let mut entry = json!({"v":1,"url":url,"displayName":display,"era":{"kind":if client.modern{"modern"}else{"legacy"},"protocolVersion":client.version,"checkedAt":now},"catalog":{"fetchedAt":now,"fromProfile":profile,"hash":hash,"tools":tools}});
+    let mut entry = json!({"v":1,"url":url,"displayName":display,"era":{"kind":if client.modern{"modern"}else{"legacy"},"protocolVersion":client.version,"checkedAt":now},"catalog":{"fetchedAt":now,"fromProfile":profile,"hash":hash}});
     if let Some(ttl) = ttl {
         entry["catalog"]["ttlMs"] = ttl;
     }
     if let Some(v) = client.info.get("instructions") {
         entry["catalog"]["instructions"] = v.clone()
     }
-    if entry.to_string().len() > 2097152 {
-        return Err(invalid("MCP definition too large"));
-    }
+    entry["catalog"]["tools"] = Value::Array(tools);
+    // Validate before publishing. Local catalogs retain the original server
+    // annotations and property order used for refresh comparisons.
+    parse_definition(cmd, &entry)?;
     Ok(entry)
 }
 fn add(store: &mut Backend, a: &Args, cmd: &str, url: &str) -> Result<()> {
@@ -309,12 +312,12 @@ fn diff(old: &[Value], next: &[Value]) -> Value {
     let mut d = json!({"tools":next.len(),"added":[],"removed":[],"changed":[],"held":[]});
     for t in next {
         let name = &t["name"];
-        match old.iter().find(|v| v["name"] == *name) {
+        match old.iter().rev().find(|v| v["name"] == *name) {
             None => d["added"].as_array_mut().unwrap().push(name.clone()),
             Some(prev)
                 if ["inputSchema", "annotations", "description"]
                     .iter()
-                    .any(|k| prev[*k] != t[*k]) =>
+                    .any(|k| prev[*k].to_string() != t[*k].to_string()) =>
             {
                 d["changed"].as_array_mut().unwrap().push(name.clone())
             }
@@ -416,7 +419,7 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
             let held = t["held"] == true;
             let mut row = json!({"name":t["name"],"command":t["slug"],"access":access,"held":held});
             if let Some(desc) = t["description"].as_str() {
-                row["description"] = desc.lines().next().unwrap_or("").into()
+                row["description"] = desc.split('\n').next().unwrap_or("").into()
             }
             if !a.has("json") {
                 println!(
@@ -583,6 +586,6 @@ pub fn renew(
     let entry = catalog(cmd, text(def, "url"), &next, profile, def, true)?;
     Ok(profiles::RenewedProfile {
         credentials: next,
-        definition: Some(parse_definition(cmd, &entry)?),
+        definition: Some(entry),
     })
 }

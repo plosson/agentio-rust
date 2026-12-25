@@ -73,6 +73,7 @@ docker run --network none --rm agentio-rust-dev bun tests/passkeys.ts
 docker run --network none --rm agentio-rust-dev bun tests/definitions.ts
 docker run --network none --rm agentio-rust-dev bun tests/plugin-precedence.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp.ts
+docker run --network none --rm agentio-rust-dev bun tests/mcp-definitions.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp-cli.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp-grants.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp-oauth.ts

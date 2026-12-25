@@ -1,0 +1,65 @@
+import {encryptVault, decryptVault} from "../../src/vault/crypto";
+import {strict as assert} from "node:assert";
+import {existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync} from "node:fs";
+import {spawn} from "node:child_process";
+import {once} from "node:events";
+import {createInterface} from "node:readline";
+assert(existsSync("/.dockerenv"));
+const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
+const phrase="temporary definition passphrase";
+const definition={v:1,url:"https://example.test/one",displayName:"Sample",
+  catalog:{fetchedAt:"2026-01-01",fromProfile:"one",hash:"fixture",
+    tools:[{name:"search",slug:"search",inputSchema:{type:"object"},access:"read"}]}};
+async function exercise(cmd:string[]){
+  const home=mkdtempSync("/tmp/mcp-definitions-");
+  const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_KEEPALIVE_HOURS:"0"};
+  function cli(...args:string[]){
+    const child=Bun.spawnSync([...rust,...args],{env,timeout:10000});
+    assert.equal(child.exitCode,0,child.stderr.toString());
+    return child.stdout.toString().trim();
+  }
+  cli("vault","init","--no-migrate");
+  const path=readFileSync(home+"/vault.path","utf8").trim();
+  const credentials={sample:{one:{v:1,auth:"none"},two:{v:1,auth:"none"}}};
+  const data={version:1,config:{profiles:{sample:["one",{name:"two",readOnly:true}]},mcp:{sample:definition}},credentials};
+  writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
+  const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{env});
+  const timer=setTimeout(()=>child.kill("SIGKILL"),60000);
+  const exit=once(child,"exit"),lines=createInterface({input:child.stdout!});
+  child.stderr!.resume();
+  const events:any[]=[];
+  try {
+    const {url}=JSON.parse((await once(lines,"line"))[0]);
+    const manager=cli("key","create","manager","--url",url,"--profiles","sample/one,sample/two","--can-manage-profiles");
+    const scoped=cli("key","create","scoped","--url",url,"--profiles","sample/one","--can-manage-profiles");
+    const reader=cli("key","create","reader","--url",url,"--profiles","sample/one");
+    async function request(status:number,body?:object,key=manager){
+      const res=await fetch(url+"/v1/services/sample",{method:body?"PUT":"GET",body:JSON.stringify(body),headers:{
+        "content-type":"application/json",authorization:"Bearer "+key},signal:AbortSignal.timeout(6000)});
+      const value=await res.json();
+      assert.equal(res.status,status,JSON.stringify(value));
+      if(status!==403 || key!==scoped) events.push({status,value});
+      return value;
+    }
+    const original=await request(200);
+    const change={kind:"mcp",ifHash:original.hash,definition:{...definition,url:"https://example.test/two"}};
+    await request(403,change,reader);
+    await request(400,{...change,ifHash:"stale"});
+    if(cmd===rust)await request(403,change,scoped);
+    assert.deepEqual(await request(200),original);
+    const updated=await request(200,change);
+    assert.notEqual(updated.hash,original.hash);
+    await request(400,change);
+    const latest=await request(200,undefined,scoped);
+    assert.equal(latest.definition.url,change.definition.url);
+    await request(200,{...change,ifHash:latest.hash,definition:{...latest.definition,displayName:"New name"}},scoped);
+    const saved=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+    assert.deepEqual(saved.credentials.sample,credentials.sample);
+    return events;
+  } finally {
+    child.kill();await exit;clearTimeout(timer);lines.close();rmSync(home,{recursive:true,force:true});
+  }
+}
+const expected=await exercise(reference);
+assert.deepEqual(await exercise(rust),expected);
+console.log(expected.length+" MCP definition comparisons and scoped URL guard passed");

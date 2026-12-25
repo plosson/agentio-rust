@@ -17,6 +17,7 @@ const tools=[
   {name:"writeItem",description:"Write something"},
   {name:"tools",annotations:{readOnlyHint:true}}
 ];
+let pages=0;
 let events:any[]=[],scenario="",attempt=0,count=0,failures=0;
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const legacy=new URL(req.url).pathname==="/legacy";
@@ -34,6 +35,17 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(method==="initialize")return reply({protocolVersion:"2025-03-26",serverInfo:{name:"Legacy"}},{"mcp-session-id":"session-"+(++attempt)});
  if(method==="notifications/initialized")return new Response(null,{status:202});
  if(method==="tools/list"){
+   if(scenario.startsWith("catalog")){
+     pages++;
+     if(pages<3)return reply({tools:[],nextCursor:"same",ttlMs:321});
+     const reversed=scenario==="catalog-order";
+     return reply({tools:[
+       {name:"custom",annotations:{readOnlyHint:true,extra:scenario==="catalog-v2"?2:1},description:"Custom",inputSchema:null},
+       {name:"ordered",inputSchema:reversed?{properties:{},type:"object"}:{type:"object",properties:{}}},
+       {name:"fallback",annotations:{title:"Title"},title:42,description:null},
+       {name:"duplicate",description:"First"},{name:"duplicate",description:"Last",annotations:{readOnlyHint:true}},
+     ]});
+   }
    if(!params.cursor)return reply({tools:tools.slice(0,2),nextCursor:"next",ttlMs:1000});
    return reply({tools:scenario==="changed"?[{...tools[2],annotations:{readOnlyHint:true}},{name:"newRead",annotations:{readOnlyHint:true}}]:tools.slice(2),ttlMs:2000});
  }
@@ -56,7 +68,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 const url=server.url.origin;
 function norm(s:string){return s.replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d.\d{3}Z/g,"<timestamp>");}
 async function run(args:string[],rust:boolean,input:string){
- events=[];attempt=0;
+ events=[];attempt=0;pages=0;
  const child=Bun.spawn([...(rust?[binary]:["bun",resolve("../src/index.ts")]),...args],{env:envs[Number(rust)],cwd:envs[Number(rust)].AGENTIO_HOME,stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
  const [status,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
  assert(status!==null);
@@ -147,10 +159,18 @@ try {
  await check(["demo","new-read"]);
  await check(["mcp","add","very-long-command-name-for-wrap",url,"--bearer","fixture"]);
  await check(["--help"]);
+ await check(["mcp","add","metadata",url,"--bearer","fixture"],"catalog");
+ await check(["metadata","tools","--json"]);
+ await check(["metadata","refresh","--json"],"catalog-v2");
+ await check(["metadata","refresh","--json"],"catalog-order");
+ const saved=[];
  for(const env of envs){
    const data=JSON.parse(await decryptVault(readFileSync(env.AGENTIO_HOME+"/vault.enc","utf8"),pass));
+   assert.equal(data.config.mcp.metadata.catalog.ttlMs,321);
+   saved.push(norm(JSON.stringify(data.config.mcp)));
    if(data.config.mcp.demo.catalog.ttlMs!==2000){failures++;console.error("missing ttl",env.AGENTIO_HOME);}
  }
+ assert.equal(saved[1],saved[0],"stored MCP catalogs including field order");
 } finally {server.stop(true);rmSync(home,{recursive:true,force:true});}
 assert.equal(failures,0);
 console.log("Matched "+count+" MCP CLI cases including JSON-RPC requests, headers and session cleanup");
