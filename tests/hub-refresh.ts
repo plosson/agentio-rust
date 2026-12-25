@@ -1,0 +1,155 @@
+import { encryptVault, decryptVault } from "../../src/vault/crypto";
+import { strict as assert } from "node:assert";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+assert(existsSync("/.dockerenv"));
+const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
+const phrase="temporary refresh passphrase";
+async function exercise(cmd:string[]){
+  const home=mkdtempSync("/tmp/hub-refresh-");
+  const env={AGENTIO_PLUGIN_PATHS:home+"/rotator.ts",...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_KEEPALIVE_HOURS:"0"};
+  function cli(args:string[]){
+    const child=Bun.spawnSync([...rust,...args],{env,timeout:10000});
+    assert.equal(child.exitCode,0,child.stderr.toString());
+    return child.stdout.toString().trim();
+  }
+  writeFileSync(home+"/rotator.ts",`
+    import {CliError} from "/work/src/utils/errors";
+    import {appendFileSync,existsSync} from "node:fs";
+    export default {apiVersion:1,id:"rotator",displayName:"Rotator",description:"Refresh fixture",
+      profile:{
+        async setup(){return {credentials:{}}},
+        async validate(){return {valid:true}},
+        refresh:{secretFields:["privateKey"],applies:c=>c.name!=="static",
+          isStale:(c,now,buffer)=>buffer===600000&&c.count===0,
+          async run(c){
+            const root=process.env.HOME+"/";
+            appendFileSync(root+"events",c.name+" start\\n");
+            if(c.name==="expired")throw new CliError("TOKEN_EXPIRED","Sign in again","Renew access");
+            if(c.name==="auth")throw new CliError("AUTH_EXPIRED","Authorization ended","Contact admin");
+            if(c.name==="echo")throw Error("Rejected "+c.privateKey);
+            if(c.name==="broken")throw Error("Upstream unavailable");
+            if(c.name.startsWith("slow")){
+              const end=Date.now()+10000;
+              while(!existsSync(root+c.name)&&Date.now()<end)await Bun.sleep(20);
+              if(!existsSync(root+c.name))throw Error("Timed out");
+            }
+            appendFileSync(root+"events",c.name+" done\\n");
+            return {...c,count:c.count+1,privateKey:"PRIVATE replacement"};
+          }
+        }
+      },commands:[{path:"show",description:"Show",examples:["agentio rotator show"],async run(){return {}}}]
+    };
+  `);
+  cli(["vault","init","--no-migrate"]);
+  const path=readFileSync(home+"/vault.path","utf8").trim();
+  const names=["static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","fast","readonly","probe","echo"];
+  const data={version:1,config:{profiles:{
+    rotator:[...names.map(name=>({name,readOnly:name==="readonly"})),"empty"],
+    retired:["gone","empty"],whatsapp:["device"],secrets:["shared"]
+  }},credentials:{
+    rotator:Object.fromEntries(names.map(name=>[name,{name,count:0,privateKey:"PRIVATE original"}])),
+    retired:{gone:{secret:"PRIVATE"}},whatsapp:{device:{storeKey:"PRIVATE"}},secrets:{shared:{values:{}}}
+  }};
+  writeFileSync(home+"/events","");
+  writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
+  const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{env});
+  const timer=setTimeout(()=>child.kill("SIGKILL"),120000);
+  const exit=once(child,"exit"),lines=createInterface({input:child.stdout!});
+  child.stderr!.resume();
+  const events:any[]=[];
+  try {
+    const {url}=JSON.parse((await once(lines,"line"))[0]);
+    const key=cli(["key","create","reader","--url",url,"--all"]);
+    const limited=cli(["key","create","limited","--url",url,"--profiles","rotator/slow2","--read-only"]);
+    const forbidden=await fetch(url+"/v1/profiles/rotator/normal/credentials",{method:"POST",headers:{authorization:"Bearer "+limited}});
+    assert.equal(forbidden.status,403);
+    async function request(profile:string,status=false,query="",token=key){
+      const route=profile+(status?"":"/credentials")+query;
+      const res=await fetch(url+"/v1/profiles/"+route,{method:status?"GET":"POST",
+        headers:{authorization:"Bearer "+token},signal:AbortSignal.timeout(18000)});
+      const value=await res.json();
+      assert(!JSON.stringify(value).includes("PRIVATE"));
+      return {route,status:res.status,value};
+    }
+    for(const id of ["retired/gone","retired/empty","whatsapp/device","secrets/shared","rotator/empty",
+        "rotator/unknown","rotator/static","rotator/expired","rotator/auth","rotator/broken","rotator/readonly"]){
+      events.push(await request(id,true),await request(id),await request(id,false,"?refresh=false"));
+    }
+    for(const q of ["?refresh=%66alse","?refresh=true&refresh=false","?refresh=false&refresh=true",""])
+      events.push(await request("rotator/normal",false,q));
+    events.push(await request("rotator/probe",true,"?refresh=false"),await request("rotator/probe"));
+    const trace=()=>readFileSync(home+"/events","utf8");
+    async function waitFor(line:string){
+      for(let i=0;i<200;i++){if(trace().includes(line))return;await Bun.sleep(20)}
+      throw Error("Did not observe "+line);
+    }
+    const release=(name:string)=>writeFileSync(home+"/"+name,"ok");
+    const first=request("rotator/slow1");
+    await waitFor("slow1 start");
+    try{
+      const second=request("rotator/slow1");
+      const health=await fetch(url+"/health",{signal:AbortSignal.timeout(2000)});
+      assert.equal(health.status,200);
+      events.push(await request("rotator/fast"));
+      assert(!trace().includes("slow1 done"));
+      release("slow1");
+      events.push(await first,await second);
+      assert.equal(trace().match(/slow1 start/g)?.length,1);
+    }finally{release("slow1")}
+    const saved=async()=>JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+    const rotated=(await saved()).credentials.rotator;
+    assert.equal(rotated.slow1.privateKey,"PRIVATE replacement");
+    assert.equal(rotated.expired.privateKey,"PRIVATE original");
+    if(cmd===rust){
+      const echo=await request("rotator/echo");
+      assert.equal(echo.status,409);
+      assert.match(echo.value.error,/Rejected \[redacted\]/);
+      // A caller can lose access, or a profile can change, while the
+      // exchange runs. A late result must never overwrite a replacement.
+      const revoked=request("rotator/slow2",false,"",limited);
+      await waitFor("slow2 start");
+      const {kid}=JSON.parse(Buffer.from(limited.split(".")[1],"base64url").toString());
+      cli(["key","revoke",kid]);
+      release("slow2");
+      assert.equal((await revoked).status,401);
+      assert.equal((await saved()).credentials.rotator.slow2.count,0);
+
+      const replaced=request("rotator/slow3");
+      await waitFor("slow3 start");
+      const {token}=JSON.parse(readFileSync(home+"/daemon.json","utf8"));
+      const updated=await fetch(url+"/v1/profiles/rotator/slow3",{
+        method:"PUT",headers:{authorization:"Bearer "+token,"content-type":"application/json"},
+        body:JSON.stringify({credentials:{name:"slow3",count:99,privateKey:"PRIVATE changed"}}),
+        signal:AbortSignal.timeout(5000)});
+      assert.equal(updated.status,201);
+      release("slow3");
+      assert.equal((await replaced).status,409);
+      assert.equal((await saved()).credentials.rotator.slow3.count,99);
+
+      const auth=await fetch(url+"/ui/api/unlock",{method:"POST",
+        headers:{"content-type":"application/json"},body:JSON.stringify({passphrase:phrase})});
+      assert.equal(auth.status,200);
+      const cookie=auth.headers.get("set-cookie")!.split(";")[0];
+      const locked=request("rotator/slow4");
+      await waitFor("slow4 start");
+      const lock=await fetch(url+"/ui/api/lock",{method:"POST",body:"{}",
+        headers:{cookie,"content-type":"application/json"},signal:AbortSignal.timeout(3000)});
+      assert.equal(lock.status,204);
+      assert.equal((await locked).status,503);
+      release("slow4");
+      await waitFor("slow4 done");
+      assert.equal((await saved()).credentials.rotator.slow4.count,0);
+      console.log("Revocation, profile replacement and vault lock during refresh passed");
+    }
+    return events;
+  }finally{
+    child.kill();await exit;clearTimeout(timer);rmSync(home,{recursive:true,force:true});
+  }
+}
+const expected=await exercise(reference),actual=await exercise(rust);
+assert.equal(actual.length,expected.length);
+for(const [i,event] of expected.entries())assert.deepEqual(actual[i],event);
+console.log(expected.length,"hub credential comparisons and concurrent refresh checks passed");

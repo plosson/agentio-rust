@@ -1,0 +1,226 @@
+//! One exchange at a time per profile, shared by scheduled and on-demand work.
+//! Only the daemon loop can authorize a response or commit a replacement.
+use super::*;
+use crate::{
+    lifecycle::{Refresh, exchange},
+    store::Store,
+};
+use std::thread::JoinHandle;
+
+pub(super) struct Job {
+    pub service: String,
+    pub name: String,
+    thread: JoinHandle<Exchange>,
+}
+
+struct Exchange {
+    original: Value,
+    definition: Value,
+    result: Result<Option<Value>>,
+}
+
+// A plugin or provider may echo a private field in its failure message.
+// Apply the service's response allowlist to error details as well.
+fn safe_error(svc: &str, cat: &Value, old: &Value, mut error: Error) -> Error {
+    let public = public_credentials(cat, svc, old);
+    for (field, value) in old.as_object().into_iter().flatten() {
+        if public.get(field).is_none()
+            && let Some(secret) = value.as_str().filter(|s| !s.is_empty())
+        {
+            error.1 = error.1.replace(secret, "[redacted]");
+        }
+    }
+    error
+}
+
+impl Job {
+    pub fn supported(svc: &str, data: &Value, extensions: &Value) -> bool {
+        extensions["external"][svc]["spec"]["profile"]["refresh"].is_array()
+            || data["config"]["mcp"][svc].is_object()
+            || crate::plugins::lookup(svc)
+                .and_then(|p| p.refresh)
+                .is_some()
+    }
+    pub fn start(service: String, name: String, data: &Value, extensions: &Value) -> Result<Self> {
+        let old = data["credentials"][&service][&name].clone();
+        let definition = data["config"]["mcp"][&service].clone();
+        let spec = &extensions["external"][&service];
+        let cat = if spec.is_object() {
+            json!({"external":{(&service):spec}})
+        } else {
+            Value::Null
+        };
+        let (svc, id) = (service.clone(), name.clone());
+        let thread = std::thread::Builder::new().spawn(move || {
+            let result = exchange(&svc, &id, &old, definition.is_object(), &cat, Refresh::Hub)
+                .map_err(|e| safe_error(&svc, &cat, &old, e));
+            Exchange {
+                original: old,
+                definition,
+                result,
+            }
+        })?;
+        Ok(Self {
+            service,
+            name,
+            thread,
+        })
+    }
+    pub fn ready(&self) -> bool {
+        self.thread.is_finished()
+    }
+    pub fn conflicts(service: &str, name: &str, req: &Request) -> bool {
+        let path = req.url().split('?').next().unwrap_or("");
+        let method = req.method().as_str();
+        if path == "/ui/api/status" {
+            return method == "GET" && enabled(req.url(), "test");
+        }
+        let matches = |rest: &str, action| {
+            profile_path(rest)
+                .is_ok_and(|p| p.service == service && p.name == name && p.action == action)
+        };
+        if let Some(rest) = path.strip_prefix("/ui/api/profiles/") {
+            return method == "GET" && matches(rest, Some("status"));
+        }
+        path.strip_prefix("/v1/profiles/")
+            .is_some_and(|rest| match method {
+                "GET" => matches(rest, None),
+                "POST" => matches(rest, Some("credentials")) && enabled(req.url(), "refresh"),
+                _ => false,
+            })
+    }
+    pub fn finish(
+        self,
+        home: &Path,
+        path: &Path,
+        password: &str,
+        data: &mut Value,
+        authorize: impl FnOnce(&Value) -> Result<()>,
+    ) -> Result<bool> {
+        let Exchange {
+            original: old,
+            definition,
+            result,
+        } = self
+            .thread
+            .join()
+            .map_err(|_| config("Refresh worker stopped"))?;
+        let (svc, name) = (&self.service, &self.name);
+        if data["credentials"][svc][name] != old || data["config"]["mcp"][svc] != definition {
+            return Err(Error("API_ERROR", "Profile changed during refresh".into()));
+        }
+        let Some(next) = result? else {
+            return Ok(false);
+        };
+        let mut store = Store::open_with(home.to_owned(), &Args::default(), Some(password))?;
+        authorize(&store.data)?;
+        if store.path != path
+            || store.data["credentials"][svc][name] != old
+            || store.data["config"]["mcp"][svc] != definition
+            || !crate::google::items(&store.data["config"]["profiles"], svc)
+                .iter()
+                .any(|e| vault::name(e) == Some(name))
+        {
+            return Err(Error("API_ERROR", "Profile changed during refresh".into()));
+        }
+        store.data["credentials"][svc][name] = next;
+        store.save()?;
+        *data = store.data;
+        Ok(true)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Requests {
+    pub next: Option<Job>,
+    pub running: Vec<(Job, Request)>,
+}
+impl Requests {
+    pub fn busy(&self, svc: &str, id: &str) -> bool {
+        self.running
+            .iter()
+            .any(|(j, _)| j.service == svc && j.name == id)
+    }
+    pub fn conflicts(&self, req: &Request) -> bool {
+        self.running
+            .iter()
+            .any(|(j, _)| Job::conflicts(&j.service, &j.name, req))
+    }
+    pub fn completed(&mut self, locked: bool) -> Option<(Job, Request)> {
+        let i = self.running.iter().position(|(j, _)| locked || j.ready())?;
+        Some(self.running.swap_remove(i))
+    }
+}
+
+impl State {
+    pub(super) fn refreshed(
+        &mut self,
+        home: &Path,
+        path: &Path,
+        job: Job,
+        req: &Request,
+    ) -> (u16, Value) {
+        let Some((data, password)) = self.data.as_mut().zip(self.admin.password()) else {
+            return error_response(Error("VAULT_LOCKED", "Vault is locked on the hub".into()));
+        };
+        let (svc, id) = (job.service.clone(), job.name.clone());
+        let check = |data: &Value| -> Result<bool> {
+            let key = request_key(req, data, &self.sessions.token)
+                .ok_or_else(|| Error("AUTH_FAILED", "Invalid or missing token".into()))?;
+            let entry = crate::google::items(&data["config"]["profiles"], &svc)
+                .iter()
+                .find(|e| vault::name(e) == Some(&id))
+                .ok_or_else(|| crate::profiles::missing(&svc, &id))?;
+            if !allowed(key, &svc, &id) {
+                return Err(Error(
+                    "PERMISSION_DENIED",
+                    format!("This token is not allowed to use {svc}/{id}"),
+                ));
+            }
+            Ok(key["readOnly"] == true || entry["readOnly"] == true)
+        };
+        if let Err(e) = check(data) {
+            return error_response(e);
+        }
+        let result = job.finish(home, path, password, data, |stored| {
+            check(stored).map(|_| ())
+        });
+        let ro = match check(data) {
+            Ok(ro) => ro,
+            Err(e) => return error_response(e),
+        };
+        let status = req.method().as_str() == "GET";
+        let refreshed = match result {
+            Ok(v) => v,
+            Err(Error("TOKEN_EXPIRED", _)) if status => {
+                return (200, json!({"status":"needs_reauth","readOnly":ro}));
+            }
+            Err(
+                e
+                @ Error("TOKEN_EXPIRED" | "AUTH_EXPIRED" | "PERMISSION_DENIED" | "AUTH_FAILED", _),
+            ) => return error_response(e),
+            Err(Error("API_ERROR", _)) => {
+                return (
+                    409,
+                    json!({"code":"API_ERROR","error":"Profile changed during refresh"}),
+                );
+            }
+            Err(_) => {
+                return (
+                    503,
+                    json!({"code":"API_ERROR","error":"Could not complete credential refresh"}),
+                );
+            }
+        };
+        self.admin.dirty |= refreshed;
+        if status {
+            return (200, json!({"status":"ok","readOnly":ro}));
+        }
+        let credentials =
+            public_credentials(&self.extensions, &svc, &data["credentials"][&svc][&id]);
+        (
+            200,
+            json!({"service":svc,"name":id,"readOnly":ro,"refreshed":refreshed,"credentials":credentials}),
+        )
+    }
+}

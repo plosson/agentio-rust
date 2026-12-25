@@ -1,12 +1,9 @@
 //! Refresh idle profiles on unlock, then wait a full interval after each pass.
 //! The network worker only sees a single profile. The event loop retains the
 //! passphrase, checks the current vault and commits any replacement.
+use super::refresh::Job;
 use super::*;
-use crate::{
-    lifecycle::{self, Refresh},
-    store::Store,
-};
-use std::{collections::VecDeque, thread::JoinHandle};
+use std::collections::VecDeque;
 
 fn hours(raw: &str) -> f64 {
     if raw.trim().is_empty() {
@@ -48,53 +45,6 @@ struct Pass {
     skipped: usize,
     failed: usize,
 }
-struct Job {
-    service: String,
-    name: String,
-    thread: JoinHandle<Result<Option<(Value, Value, Value)>>>,
-}
-impl Job {
-    fn conflicts(service: &str, name: &str, req: &Request) -> bool {
-        let path = req.url().split('?').next().unwrap_or("");
-        if path == "/ui/api/status"
-            || (path.starts_with("/ui/api/profiles/") && path.ends_with("/status"))
-        {
-            return true;
-        }
-        if let Some(path) = path.strip_prefix("/v1/profiles/") {
-            let mut fields = path.split('/');
-            return fields.next().and_then(|s| decode_name(s).ok()).as_deref() == Some(service)
-                && fields.next().and_then(|s| decode_name(s).ok()).as_deref() == Some(name)
-                && matches!(req.method().as_str(), "GET" | "POST");
-        }
-        false
-    }
-    fn finish(self, home: &Path, path: &Path, password: &str, data: &mut Value) -> Result<bool> {
-        let Some((old, next, definition)) = self
-            .thread
-            .join()
-            .map_err(|_| config("Refresh worker stopped"))??
-        else {
-            return Ok(false);
-        };
-        let mut store = Store::open_with(home.to_owned(), &Args::default(), Some(password))?;
-        let (svc, name) = (&self.service, &self.name);
-        if store.path != path
-            || store.data["credentials"][svc][name] != old
-            || store.data["config"]["mcp"][svc] != definition
-            || !crate::google::items(&store.data["config"]["profiles"], svc)
-                .iter()
-                .any(|e| vault::name(e) == Some(name))
-        {
-            return Err(config("Profile changed during refresh"));
-        }
-        store.data["credentials"][svc][name] = next;
-        store.save()?;
-        *data = store.data;
-        Ok(true)
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Keepalive {
     next: Option<Instant>,
@@ -165,12 +115,12 @@ impl Keepalive {
         };
         let mut changed = false;
         if let Some(job) = self.job.take() {
-            if !job.thread.is_finished() {
+            if !job.ready() {
                 self.job = Some(job);
                 return false;
             }
             let profile = format!("{}/{}", job.service, job.name);
-            match job.finish(home, path, password, data) {
+            match job.finish(home, path, password, data, |_| Ok(())) {
                 Ok(true) => {
                     pass.refreshed += 1;
                     changed = true
@@ -191,47 +141,25 @@ impl Keepalive {
                 pass.skipped += 1;
                 continue;
             }
-            let def = &data["config"]["mcp"][&svc];
-            let spec = &state.extensions["external"][&svc];
-            if !spec["spec"]["profile"]["refresh"].is_array()
-                && !def.is_object()
-                && crate::plugins::lookup(&svc)
-                    .and_then(|p| p.refresh)
-                    .is_none()
-            {
+            if !Job::supported(&svc, data, &state.extensions) {
                 pass.fresh += 1;
                 continue;
             }
             // Let an ordinary credential request run first, then re-read the
             // profile next tick. Never exchange the same rotating token twice.
-            if request.is_some_and(|r| Job::conflicts(&svc, &id, r)) {
+            if state.refresh.busy(&svc, &id)
+                || request.is_some_and(|r| Job::conflicts(&svc, &id, r))
+            {
                 pass.queue.push_front((svc, id));
                 return changed;
             }
-            let old = c.clone();
-            let definition = def.clone();
-            let cat = if spec.is_object() {
-                json!({"external":{(&svc):spec}})
-            } else {
-                Value::Null
-            };
-            let (service, name) = (svc.clone(), id.clone());
-            let thread = std::thread::spawn(move || {
-                let next = lifecycle::exchange(
-                    &svc,
-                    &id,
-                    &old,
-                    definition.is_object(),
-                    &cat,
-                    Refresh::Hub,
-                )?;
-                Ok(next.map(|updated| (old, updated, definition)))
-            });
-            self.job = Some(Job {
-                service,
-                name,
-                thread,
-            });
+            match Job::start(svc, id, data, &state.extensions) {
+                Ok(job) => self.job = Some(job),
+                Err(_) => {
+                    pass.failed += 1;
+                    continue;
+                }
+            }
             return changed;
         }
         report(

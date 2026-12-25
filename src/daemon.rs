@@ -8,6 +8,7 @@ mod definitions;
 mod keepalive;
 mod limits;
 mod passkeys;
+mod refresh;
 mod sessions;
 mod web;
 use crate::{cli::*, vault};
@@ -155,6 +156,7 @@ struct State {
     extensions: Value,
     admin: admin::Admin,
     sessions: sessions::Sessions,
+    refresh: refresh::Requests,
     started: Instant,
     data: Option<Value>,
     limits: limits::Limits,
@@ -327,6 +329,12 @@ impl State {
                     json!({"error":"whatsapp credentials never leave the daemon","code":"NOT_FOUND","suggestion":"Use agentio whatsapp commands, which run through the daemon"}),
                 );
             }
+            if !credentials.is_object() {
+                return (
+                    404,
+                    json!({"code":"NOT_FOUND","error":format!("No credentials stored for {svc}/{id}"),"suggestion":"Add them on the hub host"}),
+                );
+            }
             if !status_only
                 && crate::plugins::lookup(&svc).is_none()
                 && !external
@@ -334,83 +342,30 @@ impl State {
             {
                 return (
                     404,
-                    json!({"code":"NOT_FOUND","error":format!("Plugin \"{svc}\" is not installed on this hub")}),
+                    json!({"code":"NOT_FOUND","error":format!("Plugin \"{svc}\" is not installed on this hub"),"suggestion":"Update the hub to an agentio version that includes this plugin"}),
                 );
             }
-            if !credentials.is_object() {
-                return (
-                    404,
-                    json!({"code":"NOT_FOUND","error":format!("No credentials stored for {svc}/{id}"),"suggestion":"Add them on the hub host"}),
-                );
-            }
-            let refresh = status_only || enabled(&raw, "refresh");
-            if refresh {
-                let result = crate::lifecycle::exchange(
-                    &svc,
-                    &id,
-                    credentials,
-                    data["config"]["mcp"][svc.as_ref()].is_object(),
-                    &self.extensions,
-                    crate::lifecycle::Refresh::Hub,
-                );
-                match result {
-                    Ok(Some(updated)) => {
-                        // The exchange happens outside the vault lock. Check the key and
-                        // original credentials again before committing the new token.
-                        let Ok(mut store) = crate::store::Store::open_with(
-                            home.to_owned(),
-                            &Args::default(),
-                            self.admin.password(),
-                        ) else {
-                            return (503, json!({"error":"Vault unavailable"}));
-                        };
-                        let Some(fresh) = request_key(req, &store.data, &self.sessions.token)
-                            .filter(|k| allowed(k, &svc, &id))
-                        else {
-                            return (403, json!({"error":"Access denied"}));
-                        };
-                        let entry = store.data["config"]["profiles"][svc.as_ref()]
-                            .as_array()
-                            .and_then(|v| v.iter().find(|p| vault::name(p) == Some(id.as_ref())));
-                        let Some(profile) = entry else {
-                            return (404, json!({"error":"Profile no longer exists"}));
-                        };
-                        let ro = fresh["readOnly"] == true || profile["readOnly"] == true;
-                        if store.data["credentials"][svc.as_ref()][id.as_ref()] != *credentials {
-                            return (409, json!({"error":"Credentials changed during refresh"}));
-                        }
-                        store.data["credentials"][svc.as_ref()][id.as_ref()] = updated;
-                        if store.save().is_err() {
-                            return (
-                                503,
-                                json!({"error":"Could not persist refreshed credentials"}),
-                            );
-                        }
-                        if status_only {
-                            self.admin.dirty = true;
-                            return status("ok", ro);
-                        }
-                        let public = public_credentials(
-                            &self.extensions,
-                            &svc,
-                            &store.data["credentials"][svc.as_ref()][id.as_ref()],
-                        );
-                        return (
-                            200,
-                            json!({"service":svc,"name":id,"readOnly":ro,"refreshed":true,"credentials":public}),
-                        );
-                    }
-                    Err(Error("TOKEN_EXPIRED" | "AUTH_EXPIRED", _)) if status_only => {
-                        return status("needs_reauth", ro);
-                    }
-                    Err(Error(code, _)) => {
-                        return (
-                            502,
-                            json!({"code":code,"error":"Credential refresh failed"}),
-                        );
-                    }
-                    Ok(None) => (),
+            if (status_only || enabled(&raw, "refresh"))
+                && refresh::Job::supported(&svc, data, &self.extensions)
+            {
+                if self.refresh.running.len() >= 16 {
+                    return error_response(Error("RATE_LIMITED", "Refresh queue full".into()));
                 }
+                return match refresh::Job::start(
+                    svc.into_owned(),
+                    id.into_owned(),
+                    data,
+                    &self.extensions,
+                ) {
+                    Ok(job) => {
+                        self.refresh.next = Some(job);
+                        (202, Value::Null)
+                    }
+                    Err(_) => error_response(Error(
+                        "API_ERROR",
+                        "Could not start credential refresh".into(),
+                    )),
+                };
             }
             if status_only {
                 return status("ok", ro);
@@ -494,6 +449,7 @@ pub fn run(
         data,
         admin: admin::Admin::new(password),
         sessions: sessions::Sessions::new(),
+        refresh: Default::default(),
         limits: Default::default(),
         bad_tokens: Default::default(),
     };
@@ -518,14 +474,25 @@ pub fn run(
     let mut keepalive = keepalive::Keepalive::default();
     keepalive.poll(&mut state, home, Path::new(path), None);
     while stopping.load(Ordering::Relaxed) == 0 {
-        let request = if pending.front().is_some_and(|r| !keepalive.conflicts(r)) {
-            pending.pop_front()
+        let completed = state.refresh.completed(state.data.is_none());
+        let request = if completed.is_some() {
+            None
+        } else if let Some(i) = pending
+            .iter()
+            .position(|r| !keepalive.conflicts(r) && !state.refresh.conflicts(r))
+        {
+            pending.remove(i)
         } else {
+            let interval = if state.refresh.running.is_empty() {
+                200
+            } else {
+                20
+            };
             server
                 .recv_timeout(
                     keepalive
                         .interval(state.sessions.interval())
-                        .min(Duration::from_millis(200)),
+                        .min(Duration::from_millis(interval)),
                 )
                 .map_err(|e| config(e.to_string()))?
         };
@@ -544,7 +511,9 @@ pub fn run(
             }
             modified = current;
         }
-        if keepalive.poll(&mut state, home, Path::new(path), request.as_ref()) {
+        if completed.is_none()
+            && keepalive.poll(&mut state, home, Path::new(path), request.as_ref())
+        {
             modified = None;
         }
         state.sessions.reconcile(home, state.data.as_ref());
@@ -556,37 +525,47 @@ pub fn run(
             modified = None;
         }
         state.sessions.poll(state.data.as_ref());
-        let Some(mut req) = request else { continue };
+        let (req, code, body) = if let Some((job, req)) = completed {
+            let (code, body) = state.refreshed(home, Path::new(path), job, &req);
+            (req, code, body)
+        } else {
+            let Some(mut req) = request else { continue };
 
-        // Defer only consumers of the in-flight profile. Waiting requests
-        // authenticate against current grants when they actually run.
-        if keepalive.conflicts(&req) {
-            if pending.len() < 128 {
-                pending.push_back(req)
-            } else {
-                let _ = req.respond(
-                    Response::from_string(r#"{"error":"Refresh queue full"}"#)
-                        .with_status_code(429),
-                );
+            // Defer only consumers of the in-flight profile. Waiting requests
+            // authenticate against current grants when they actually run.
+            if keepalive.conflicts(&req) || state.refresh.conflicts(&req) {
+                if pending.len() < 128 {
+                    pending.push_back(req)
+                } else {
+                    let _ = req.respond(
+                        Response::from_string(r#"{"error":"Refresh queue full"}"#)
+                            .with_status_code(429),
+                    );
+                }
+                continue;
             }
-            continue;
-        }
-        if let Some(page) = web::route(&mut req, &state.extensions) {
-            let _ = req.respond(page);
-            continue;
-        }
-        let was_locked = state.data.is_none();
-        let (code, body) = state.respond(home, &mut req);
-        if was_locked != state.data.is_none() {
-            keepalive.poll(&mut state, home, Path::new(path), None);
-        }
-        if state.sessions.deferred() {
-            state.sessions.submit(req);
-            continue;
-        }
-        if state.data.is_none() {
-            state.sessions.reconcile(home, None)
-        }
+            if let Some(page) = web::route(&mut req, &state.extensions) {
+                let _ = req.respond(page);
+                continue;
+            }
+            let was_locked = state.data.is_none();
+            let (code, body) = state.respond(home, &mut req);
+            if was_locked != state.data.is_none() {
+                keepalive.poll(&mut state, home, Path::new(path), None);
+            }
+            if let Some(job) = state.refresh.next.take() {
+                state.refresh.running.push((job, req));
+                continue;
+            }
+            if state.sessions.deferred() {
+                state.sessions.submit(req);
+                continue;
+            }
+            if state.data.is_none() {
+                state.sessions.reconcile(home, None)
+            }
+            (req, code, body)
+        };
         if req.method().as_str() == "POST"
             && code != 429
             && let Some(route) = req
@@ -618,7 +597,7 @@ pub fn run(
                     .map(|h| h.value.as_str())
                     .unwrap_or("")
             };
-            if code == 200 || code == 502 {
+            if code == 200 || code == 409 || code == 502 {
                 Audit::new(state.json, key, "credentials", &svc, &profile)
                     .log(&outcome, body["refreshed"].as_bool());
             }
