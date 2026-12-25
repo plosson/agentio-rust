@@ -20,6 +20,9 @@ mod setup;
 pub use setup::setup;
 fn exception(v: &Value) -> Option<Error> {
     let err = v["error"].as_str()?;
+    if v["thrownValue"] == true {
+        return Some(Error("PLUGIN_THROWN_VALUE", err.into()));
+    }
     let code = match text(v, "code") {
         "INVALID_PARAMS" => "INVALID_PARAMS",
         "AUTH_FAILED" => "AUTH_FAILED",
@@ -36,6 +39,9 @@ fn exception(v: &Value) -> Option<Error> {
         "NO_ACTIVE_DEVICE" => "NO_ACTIVE_DEVICE",
         "QUOTA_EXCEEDED" => "QUOTA_EXCEEDED",
         "API_ERROR" => "API_ERROR",
+        "VAULT_LOCKED" => "VAULT_LOCKED",
+        "VAULT_NOT_CONFIGURED" => "VAULT_NOT_CONFIGURED",
+        "VAULT_CORRUPT" => "VAULT_CORRUPT",
         _ => "UNKNOWN_ERROR",
     };
     Some(Error(

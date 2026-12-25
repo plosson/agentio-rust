@@ -70,6 +70,7 @@ run_dev bun tests/daemon-hooks.ts
 run_dev bun tests/hub-refresh.ts
 run_dev bun tests/hub-transfer.ts
 run_dev bun tests/plugin-refresh.ts
+run_dev bun tests/plugin-errors.ts
 run_dev bun tests/status.ts
 run_dev bun tests/status-changes.ts
 run_dev bun tests/offline-status.ts

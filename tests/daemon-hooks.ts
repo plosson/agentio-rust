@@ -17,6 +17,8 @@ export default {apiVersion:1,id:"hooks",displayName:"Hooks",description:"Daemon 
       secretFields:["private"],
       applies(c){
         console.log("hook check",c.name);
+        if(c.name==="plain")throw "Provider offline";
+        if(c.name==="library")throw Object.assign(Error("Provider unavailable"),{code:"NETWORK_ERROR"});
         if(c.name==="gate")throw Error(process.env.ECHO_FAILURE ? "Rejected "+c.private+"\\nsecond line" : "Eligibility unavailable");
         return true;
       },
@@ -39,7 +41,7 @@ async function exercise(cmd:string[],home:string,echo=false){
   }
   cli("vault","init","--no-migrate");
   const path=home+"/vault.enc",data=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
-  const names=["gate","bad","ok","missing"];
+  const names=["gate","plain","library","bad","ok","missing"];
   data.config.profiles.hooks=names.map(name=>({name}));
   data.credentials.hooks=Object.fromEntries(names.slice(0,-1).map(name=>[name,{name,private:"synthetic-private"}]));
   writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
@@ -66,6 +68,13 @@ async function exercise(cmd:string[],home:string,echo=false){
     assert.deepEqual((await response.json()).credentials,{name:"ok",fresh:true});
     const status=await fetch(url+"/ui/api/profiles/hooks/ok/status",{headers:{cookie},signal:AbortSignal.timeout(6000)});
     assert.equal((await status.json()).info,"healthy");
+    for(const [name,reason] of [["plain","Provider offline"],["library","Provider unavailable"]]){
+      const row=await fetch(url+"/ui/api/profiles/hooks/"+name+"/status",{headers:{cookie},signal:AbortSignal.timeout(6000)});
+      assert.equal(row.status,200);
+      const report=await row.json();
+      assert.equal(report.status,"invalid");
+      assert.equal(report.error,reason);
+    }
   }finally{
     child.kill("SIGTERM");
     const [code]=await exit;

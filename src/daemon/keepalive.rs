@@ -160,7 +160,9 @@ impl Keepalive {
                 Ok(false) => pass.fresh += 1,
                 // A plain plugin exception has no CLI code. Report the
                 // redacted service message, never an internal vault error.
-                Err(Failure::Service(e)) if e.0 == "UNKNOWN_ERROR" => {
+                Err(Failure::Service(e))
+                    if matches!(e.0, "UNKNOWN_ERROR" | "PLUGIN_THROWN_VALUE") =>
+                {
                     let reason = e.message().replace(['\r', '\n'], " ");
                     pass.failure(state.json, &profile, &reason);
                 }

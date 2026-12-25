@@ -267,6 +267,9 @@ impl State {
             Err(Failure::Service(Error("TOKEN_EXPIRED", _))) if status => {
                 return (200, json!({"status":"needs_reauth","readOnly":ro}));
             }
+            Err(Failure::Service(Error("PLUGIN_THROWN_VALUE", _))) => {
+                return error_response(Error("API_ERROR", "Unexpected error".into()));
+            }
             Err(Failure::Service(Error("UNKNOWN_ERROR", message))) => {
                 return error_response(Error("API_ERROR", message));
             }

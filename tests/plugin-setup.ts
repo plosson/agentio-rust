@@ -13,7 +13,7 @@ async function input(ctx){
  if(spec.mode==="prompt")return ctx.prompt(spec.label,{secret:spec.kind==="secret"});
  if(spec.mode==="terminal")return ctx.runInTerminal(["sh","-c","read value; echo out-$value; echo err-$value >&2; exit 7"]);
  if(spec.mode==="catch"){
-   try{return await ctx.ask(spec)}catch(e){return {code:e.code,message:e.message}}
+   try{return await ctx.ask(spec)}catch(e){return {name:e.name,code:e.code,message:e.message}}
  }
  return ctx.ask(spec);
 }

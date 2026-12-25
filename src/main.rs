@@ -504,6 +504,18 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
                     c["command"] == format!("agentio {}", a.path.join(" ")) && c["output"] != "text"
                 })
         });
+        let (code, message) = if code == "PLUGIN_THROWN_VALUE" {
+            if !structured {
+                eprintln!("An unexpected error occurred");
+                std::process::exit(failure);
+            }
+            (
+                "UNKNOWN_ERROR",
+                String::from("An unexpected error occurred"),
+            )
+        } else {
+            (code, message)
+        };
         if structured {
             let (message, suggestion) = message
                 .split_once("\nSuggestion: ")

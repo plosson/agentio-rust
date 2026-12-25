@@ -27,11 +27,31 @@ async function exchange(message) {
   if (reply.error) fail(reply.code,reply.error,reply.suggestion);
   return reply.answer;
 }
+class CliError extends Error {
+  constructor(code,message,suggestion) {
+    super(message);
+    this.name="CliError";
+    this.code=code;
+    this.suggestion=suggestion;
+  }
+}
 function fail(code,message,suggestion) {
-  throw Object.assign(new Error(message), {code,suggestion});
+  throw new CliError(code,message,suggestion);
 }
 function exception(error) {
-  return {error:String(error?.message??error),code:error?.code,suggestion:error?.suggestion};
+  if(!(error instanceof Error)){
+    // Status and bulk renewal stringify thrown values. The top-level CLI
+    // uses a generic diagnostic for these instead.
+    let text;
+    try { text=String(error); } catch { text="An unexpected error occurred"; }
+    return {error:text,thrownValue:true};
+  }
+  // Libraries also use .code for their own errors. Only SDK failures and
+  // Agentio CliError instances carry CLI exit codes and suggestions.
+  if(error instanceof CliError || (error.name==="CliError" && error.constructor?.name==="CliError")){
+    return {error:error.message,code:error.code,suggestion:error.suggestion};
+  }
+  return {error:error.message};
 }
 let prepared;
 async function handle(request) {
