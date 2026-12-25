@@ -1,6 +1,7 @@
 mod api;
 mod body;
 mod errors;
+use crate::plugin_cache;
 use crate::{
     cli::*,
     google::{items, opt, text},
@@ -12,7 +13,6 @@ use api::Api;
 pub(crate) use body::validate_args;
 use body::{body, limit, prepare};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -73,10 +73,10 @@ fn outputs(v: &Value) -> Vec<String> {
 struct History(PathBuf);
 impl History {
     fn read(&self) -> Vec<Value> {
-        std::fs::read(&self.0)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        match plugin_cache::read(&self.0) {
+            Some(Value::Array(rows)) => rows,
+            _ => vec![],
+        }
     }
     fn update(&self, record: Value) -> Result<()> {
         let mut rows = self.read();
@@ -96,16 +96,12 @@ impl History {
             return Ok(());
         }
         rows.truncate(500);
-        crate::store::private(&self.0, &serde_json::to_vec(&rows).unwrap(), false)
+        plugin_cache::write(&self.0, &Value::Array(rows))
     }
 }
 pub fn run(ctx: &Context) -> Result<()> {
-    let digest = format!("{:x}", Sha256::digest(ctx.profile.as_bytes()));
-    let file = crate::config_dir()
-        .ok_or_else(|| config("Missing config directory"))?
-        .join("cache/higgsfield")
-        .join(&digest[..24])
-        .join("requests.json");
+    let home = crate::config_dir().ok_or_else(|| config("Missing config directory"))?;
+    let file = plugin_cache::path(&home, "higgsfield", ctx.profile, "requests")?;
     execute(ctx, &Api::new(ctx.credentials), &History(file))
 }
 fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {

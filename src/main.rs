@@ -27,6 +27,7 @@ mod oauth;
 mod pagerio;
 mod passphrase;
 mod picsi;
+mod plugin_cache;
 mod plugins;
 mod profiles;
 mod recommand;
@@ -122,7 +123,12 @@ fn run(
         && let Some(home) = config_dir()
     {
         if let Some(hub) = remote::Hub::from_home(&home)? {
-            return mcp::dynamic(mcp::Backend::remote(hub, &home, Some(cmd), cat)?, cat, args);
+            // The plugin loader leaves the command unregistered when
+            // discovery fails. Explicit hub operations still surface errors.
+            return match mcp::Backend::remote(hub, &home, Some(cmd), cat) {
+                Ok(backend) => mcp::dynamic(backend, cat, args),
+                Err(_) => routing::root(cat, args).map(|_| ()),
+            };
         }
         if home.join("vault.path").exists() {
             return mcp::dynamic(
@@ -337,14 +343,13 @@ fn run(
     }
     if let Some(hub) = hub? {
         if a.path[0] == "mcp" {
-            if a.path[1] != "list" {
+            let mut backend = if a.path[1] == "list" {
+                mcp::Backend::remote_list(hub, &home, cat)?
+            } else {
                 hub.require_management()?;
-            }
-            return mcp::manage(
-                &mut mcp::Backend::remote(hub, &home, a.pos.first().map(String::as_str), cat)?,
-                &a,
-                cat,
-            );
+                mcp::Backend::remote(hub, &home, a.pos.first().map(String::as_str), cat)?
+            };
+            return mcp::manage(&mut backend, &a, cat);
         }
         if a.path[0] == "rss" {
             return rss::run(&a, &a.path[1]);

@@ -2,50 +2,68 @@ use super::*;
 use crate::{profiles::Target, remote::Hub};
 use std::path::Path;
 
-fn cache_path(home: &Path, hub: &Hub, id: &str) -> std::path::PathBuf {
-    let scope = format!("{:x}", Sha256::digest(hub.url.as_bytes()));
-    home.join("cache")
-        .join("mcp")
-        .join(&scope[..24])
-        .join(format!("{id}.json"))
-}
+use crate::plugin_cache;
+
 fn cache_definition(home: &Path, hub: &Hub, id: &str, hash: &Value, definition: &Value) {
-    if !command_name(id) {
-        return;
+    if let Ok(path) = plugin_cache::path(home, "mcp", &hub.url, id) {
+        let entry = json!({"kind":"mcp","hash":hash,"definition":definition});
+        let _ = plugin_cache::write(&path, &entry);
     }
-    let entry = json!({"kind":"mcp","hash":hash,"definition":definition});
-    let _ = crate::store::private(
-        &cache_path(home, hub, id),
-        entry.to_string().as_bytes(),
-        false,
-    );
 }
 
-/// A cached definition is scoped to the origin and only usable after the
-/// current token's listing has advertised its id and matching content hash.
-pub(crate) fn remote_definition(hub: &Hub, home: &Path, id: &str, hash: &Value) -> Result<Value> {
+struct Definition {
+    data: Value,
+    hash: Value,
+}
+
+fn cached_definition(home: &Path, hub: &Hub, id: &str) -> Option<Definition> {
+    let path = plugin_cache::path(home, "mcp", &hub.url, id).ok()?;
+    let entry = plugin_cache::read(&path)?;
+    let raw = &entry["definition"];
+    let digest = format!("{:x}", Sha256::digest(raw.to_string().as_bytes()));
+    if entry["kind"] != "mcp" || entry["hash"] != digest {
+        return None;
+    }
+    Some(Definition {
+        data: parse_definition(id, raw).ok()?,
+        hash: entry["hash"].clone(),
+    })
+}
+
+// Only a service advertised by the current token is eligible for recovery.
+// Keep the cached revision separate so discovery cannot authorize a connection
+// or a profile setup against a previously configured server.
+fn load_definition(
+    hub: &Hub,
+    home: &Path,
+    id: &str,
+    hash: &Value,
+    discovery: bool,
+) -> Result<Definition> {
     if !command_name(id) || !hash.is_string() {
         return Err(config("Invalid service summary"));
     }
-    if let Ok(bytes) = std::fs::read(cache_path(home, hub, id))
-        && let Ok(entry) = serde_json::from_slice::<Value>(&bytes)
-        && entry["kind"] == "mcp"
-        && entry["hash"] == *hash
-        && format!(
-            "{:x}",
-            Sha256::digest(entry["definition"].to_string().as_bytes())
-        ) == *hash
-        && let Ok(def) = parse_definition(id, &entry["definition"])
-    {
-        return Ok(def);
-    }
-    let result = hub.request("GET", &format!("/v1/services/{id}"), Value::Null)?;
+    let cached = match cached_definition(home, hub, id) {
+        Some(entry) if entry.hash == *hash => return Ok(entry),
+        other => other,
+    };
+    let result = match hub.request("GET", &format!("/v1/services/{id}"), Value::Null) {
+        Err(error) if discovery => return cached.ok_or(error),
+        response => response?,
+    };
     if result["kind"] != "mcp" || result["hash"] != *hash {
         return Err(config("Service changed while loading, try again"));
     }
-    let def = parse_definition(id, &result["definition"])?;
+    let data = parse_definition(id, &result["definition"])?;
     cache_definition(home, hub, id, hash, &result["definition"]);
-    Ok(def)
+    Ok(Definition {
+        data,
+        hash: hash.clone(),
+    })
+}
+
+pub(crate) fn remote_definition(hub: &Hub, home: &Path, id: &str, hash: &Value) -> Result<Value> {
+    Ok(load_definition(hub, home, id, hash, false)?.data)
 }
 
 pub(crate) fn save_remote_definition(
@@ -72,11 +90,18 @@ pub enum Backend<'a> {
         home: &'a Path,
         data: Value,
         hashes: Value,
+        stale: bool,
     },
 }
 
 impl<'a> Backend<'a> {
     pub fn remote(hub: Hub, home: &'a Path, cmd: Option<&str>, cat: &Value) -> Result<Self> {
+        Self::load(hub, home, cmd, cat, false)
+    }
+    pub fn remote_list(hub: Hub, home: &'a Path, cat: &Value) -> Result<Self> {
+        Self::load(hub, home, None, cat, true)
+    }
+    fn load(hub: Hub, home: &'a Path, cmd: Option<&str>, cat: &Value, list: bool) -> Result<Self> {
         let listing = hub.listing()?;
         let mut data = json!({"config":{"profiles":{},"mcp":{}},"credentials":{}});
         for p in items(listing, "profiles") {
@@ -91,6 +116,7 @@ impl<'a> Backend<'a> {
                 .push(p.clone());
         }
         let mut hashes = json!({});
+        let mut stale = false;
         for summary in items(listing, "services") {
             let id = text(summary, "id");
             if cmd.is_some_and(|c| c != id)
@@ -100,14 +126,23 @@ impl<'a> Backend<'a> {
             {
                 continue;
             }
-            data["config"]["mcp"][id] = remote_definition(&hub, home, id, &summary["hash"])?;
-            hashes[id] = summary["hash"].clone();
+            let hash = &summary["hash"];
+            // The list action reads the catalog again after plugin discovery.
+            // This retries failed downloads and normally hits the disk cache.
+            if list {
+                let _ = load_definition(&hub, home, id, hash, true);
+            }
+            let entry = load_definition(&hub, home, id, hash, true)?;
+            stale |= entry.hash != *hash;
+            data["config"]["mcp"][id] = entry.data;
+            hashes[id] = entry.hash;
         }
         Ok(Self::Hub {
             hub,
             home,
             data,
             hashes,
+            stale,
         })
     }
     pub fn data(&self) -> &Value {
@@ -127,7 +162,13 @@ impl<'a> Backend<'a> {
     }
     pub fn writable(&self) -> Result<()> {
         match self {
-            Self::Hub { hub, .. } => hub.require_management(),
+            Self::Hub { hub, stale, .. } => {
+                hub.require_management()?;
+                if *stale {
+                    return Err(config("Service definition changed, try again"));
+                }
+                Ok(())
+            }
             Self::Local(_) => Ok(()),
         }
     }
@@ -177,11 +218,17 @@ impl<'a> Backend<'a> {
                     crate::lifecycle::read_only(&store.data, cmd, profile)?,
                 ))
             }
-            Self::Hub { hub, hashes, .. } => {
+            Self::Hub {
+                hub, hashes, stale, ..
+            } => {
+                let listing_tools = a.path.get(1).is_some_and(|op| op == "tools");
+                if *stale && !listing_tools {
+                    return Err(config("Service definition changed, try again"));
+                }
                 let result = hub.strict_credentials(cmd, profile, a)?;
                 // Listing the cached tool catalog never sends credentials to a server.
                 // Recheck the definition before connecting to its endpoint.
-                if a.path.get(1).is_none_or(|op| op != "tools") {
+                if !listing_tools {
                     let check = hub.request("GET", &format!("/v1/services/{cmd}"), Value::Null)?;
                     if check["hash"] != hashes[cmd] {
                         return Err(config("Service definition changed, try again"));

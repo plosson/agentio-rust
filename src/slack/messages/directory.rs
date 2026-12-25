@@ -1,5 +1,5 @@
 use super::*;
-use sha2::{Digest, Sha256};
+use crate::plugin_cache;
 
 fn referenced(m: &Value, ids: &mut HashSet<String>) {
     if let Some(id) = m["user"].as_str() {
@@ -22,15 +22,10 @@ fn referenced(m: &Value, ids: &mut HashSet<String>) {
 
 fn directory(api: &Api, auth: &Value, rows: &[Value]) -> Result<Value> {
     let scope = format!("{}:{}", text(auth, "team_id"), text(auth, "user_id"));
-    let hash = format!("{:x}", Sha256::digest(scope));
-    let path = crate::config_dir()
-        .ok_or_else(|| config("Cannot locate Slack directory cache"))?
-        .join("cache/slack")
-        .join(&hash[..24])
-        .join("directory.json");
+    let home = crate::config_dir().ok_or_else(|| config("Cannot locate Slack directory cache"))?;
+    let path = plugin_cache::path(&home, "slack", &scope, "directory")?;
     let now = Utc::now();
-    if let Ok(bytes) = std::fs::read(&path)
-        && let Ok(data) = serde_json::from_slice::<Value>(&bytes)
+    if let Some(data) = plugin_cache::read(&path)
         && let Ok(then) = DateTime::parse_from_rfc3339(text(&data, "fetchedAt"))
         && let Some(users) = data["users"].as_object()
     {
@@ -58,11 +53,7 @@ fn directory(api: &Api, auth: &Value, rows: &[Value]) -> Result<Value> {
         }
         users[text(&u, "id")] = entry;
     }
-    crate::store::private(
-        &path,
-        &serde_json::to_vec(&json!({"fetchedAt":iso(now),"users":users})).unwrap(),
-        false,
-    )?;
+    plugin_cache::write(&path, &json!({"fetchedAt":iso(now),"users":users}))?;
     Ok(users)
 }
 

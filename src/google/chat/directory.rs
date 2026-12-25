@@ -1,22 +1,16 @@
 use super::*;
-use sha2::{Digest, Sha256};
+use crate::plugin_cache;
 use std::collections::HashSet;
 
 fn path(ctx: &Context) -> Result<std::path::PathBuf> {
     let email = nonempty(ctx.credentials, "email")
         .ok_or_else(|| config("Directory cache requires an OAuth profile with an email"))?
         .to_lowercase();
-    let hash = format!("{:x}", Sha256::digest(email.as_bytes()));
-    Ok(crate::config_dir()
-        .ok_or_else(|| config("Missing home"))?
-        .join("cache/gchat")
-        .join(&hash[..24])
-        .join("directory.json"))
+    let home = crate::config_dir().ok_or_else(|| config("Missing home"))?;
+    plugin_cache::path(&home, "gchat", &email, "directory")
 }
 fn cached(path: &Path) -> Value {
-    fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    plugin_cache::read(path)
         .filter(|v| v["users"].is_object())
         .unwrap_or_default()
 }
@@ -104,7 +98,7 @@ fn directory(ctx: &Context, people: &Client, force: bool) -> Result<Value> {
         Err(_) if nonempty(&old, "syncToken").is_some() => sync(people, &Value::Null)?,
         other => other?,
     };
-    crate::store::private(&path, data.to_string().as_bytes(), false)?;
+    plugin_cache::write(&path, &data)?;
     Ok(data)
 }
 pub(super) fn resolve(ctx: &Context, people: &Client, rows: &[Value], export: bool) -> Value {
