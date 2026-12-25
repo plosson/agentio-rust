@@ -135,6 +135,48 @@ fn app() -> Result<(String, String)> {
         get("AGENTIO_GOOGLE_CLIENT_SECRET")?,
     ))
 }
+fn oauth_endpoint(url: &str) -> String {
+    #[cfg(test)]
+    if let Ok(base) = std::env::var("GOOGLE_FIXTURE") {
+        return format!("{base}{}", url::Url::parse(url).unwrap().path());
+    }
+    url.to_string()
+}
+
+fn account_email(token: &str) -> Result<String> {
+    let lookup = || -> Result<String> {
+        let mut res = services::request_raw(
+            "GET",
+            &oauth_endpoint("https://www.googleapis.com/oauth2/v2/userinfo"),
+            Some(token),
+            Value::Null,
+        )?;
+        if !res.status().is_success() {
+            return Err(config(format!(
+                "Failed to fetch user info: {}",
+                res.status().as_u16()
+            )));
+        }
+        let info: Value = res
+            .body_mut()
+            .read_json()
+            .map_err(|_| config("Invalid userinfo response"))?;
+        info["email"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| config("No email returned from userinfo endpoint"))
+    };
+    lookup().map_err(|e| {
+        Error(
+            "AUTH_FAILED",
+            format!(
+                "Could not read the Google account's email: {}\nSuggestion: Try again",
+                e.1
+            ),
+        )
+    })
+}
 fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
     let (id, secret) = app()?;
     let mut params = vec![
@@ -149,7 +191,7 @@ fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
         .build()
         .into();
     let mut res = agent
-        .post("https://oauth2.googleapis.com/token")
+        .post(oauth_endpoint("https://oauth2.googleapis.com/token"))
         .send_form(params)
         .map_err(|_| Error("NETWORK_ERROR", "Cannot reach Google OAuth".into()))?;
     if !res.status().is_success() {
@@ -167,22 +209,63 @@ fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
     }
     Ok(tokens)
 }
+// A refresh reuses the established Google grant. A sign-in starts
+// with an empty credential object, even when renewing an existing profile.
 fn merge_tokens(mut c: Value, tokens: &Value, camel: bool) -> Value {
-    for (field, alt) in [
-        ("access_token", "accessToken"),
-        ("refresh_token", "refreshToken"),
-        ("scope", "scope"),
-        ("token_type", "tokenType"),
-    ] {
-        if tokens[field].is_string() {
-            c[if camel { alt } else { field }] = tokens[field].clone();
-        }
+    let (access, refresh, kind, expiry) = if camel {
+        ("accessToken", "refreshToken", "tokenType", "expiryDate")
+    } else {
+        ("access_token", "refresh_token", "token_type", "expiry_date")
+    };
+    c[access] = tokens["access_token"].clone();
+    if text(&c, refresh).is_empty() && !text(tokens, "refresh_token").is_empty() {
+        c[refresh] = tokens["refresh_token"].clone();
     }
-    c[if camel { "expiryDate" } else { "expiry_date" }] = (chrono::Utc::now().timestamp_millis()
-        + tokens["expires_in"].as_i64().unwrap_or(3600) * 1000)
+    if !text(tokens, "scope").is_empty() {
+        c["scope"] = tokens["scope"].clone();
+    }
+    c[kind] = tokens["token_type"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .unwrap_or("Bearer")
         .into();
+    let seconds = tokens["expires_in"]
+        .as_i64()
+        .or_else(|| text(tokens, "expires_in").parse().ok());
+    if let Some(ms) = seconds
+        .filter(|s| *s != 0)
+        .and_then(|s| s.checked_mul(1000))
+        .and_then(|ms| chrono::Utc::now().timestamp_millis().checked_add(ms))
+    {
+        c[expiry] = ms.into();
+    } else if let Some(map) = c.as_object_mut() {
+        map.remove(expiry);
+    }
     c
 }
+
+fn renewed(existing: &Value, next: Value) -> Value {
+    // The provider may omit refresh_token, scope or expiry on a new login.
+    // Preserve custom profile fields without carrying over the prior grant.
+    let mut metadata = existing.clone();
+    if let Some(fields) = metadata.as_object_mut() {
+        for key in [
+            "access_token",
+            "accessToken",
+            "refresh_token",
+            "refreshToken",
+            "token_type",
+            "tokenType",
+            "expiry_date",
+            "expiryDate",
+            "scope",
+        ] {
+            fields.remove(key);
+        }
+    }
+    crate::profiles::merge_renewal(&metadata, next)
+}
+
 pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
     let camel = c["refreshToken"].is_string() || c["accessToken"].is_string();
     let expires = c[if camel { "expiryDate" } else { "expiry_date" }].as_i64();
@@ -224,7 +307,7 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     } else {
         eprintln!("  Done ({})", text(&next, "email"));
     }
-    Ok(crate::profiles::merge_renewal(c, next))
+    Ok(renewed(c, next))
 }
 fn drive_full_access(a: &Args, ask: impl FnOnce() -> Result<String>) -> Result<bool> {
     if a.has("readonly") || a.has("read-only") {
@@ -250,20 +333,48 @@ fn drive_full_access(a: &Args, ask: impl FnOnce() -> Result<String>) -> Result<b
     }
 }
 
+// The SDK uses the initial choice without consuming stdin outside a
+// terminal. The next line may already contain the OAuth redirect.
+fn setup_choice(label: &str, choices: [(&str, &str); 2]) -> Result<String> {
+    use std::io::IsTerminal;
+    let index = if std::io::stdin().is_terminal() {
+        select(label, &choices.map(|(_, label)| label.to_owned()))?
+    } else {
+        0
+    };
+    Ok(choices[index].0.into())
+}
+
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     let svc = if a.path[0] == "profile" {
         a.arg(0)?
     } else {
         &a.path[0]
     };
+    let initial = !a.has("renewal");
     if svc == "gchat" {
+        if initial {
+            eprintln!("\nGoogle Chat Setup\n");
+        }
         let method = match a.get("chat-method") {
             Some(method) => method.to_owned(),
-            None => prompt("Profile type (oauth or webhook)", false)?,
+            None => setup_choice(
+                "Profile type",
+                [
+                    (
+                        "oauth",
+                        "Google account: full API access (Google Workspace)",
+                    ),
+                    ("webhook", "Webhook: send messages to one space"),
+                ],
+            )?,
         };
         match method.as_str() {
             "webhook" => {
-                let url = prompt("Webhook URL", true)?;
+                if initial {
+                    eprintln!("Webhook Setup\n");
+                }
+                let url = prompt("? Webhook URL", true)?;
                 if !url.starts_with("https://chat.googleapis.com/") {
                     return Err(invalid(
                         "Not a Google Chat webhook URL\nSuggestion: It starts with https://chat.googleapis.com/",
@@ -291,20 +402,44 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
                 )?;
                 return Ok(());
             }
-            "oauth" | "" => (),
+            "oauth" | "" => {
+                if initial {
+                    eprintln!("OAuth Setup\n");
+                    eprintln!("Starting OAuth flow for Google Chat profile...\n");
+                }
+            }
             _ => return Err(invalid("Expected oauth or webhook")),
         }
+    }
+    if initial && svc != "gchat" && svc != "gdrive" {
+        eprintln!("Signing in to Google for {svc}...\n");
     }
     let scopes = match svc {
         "gtasks" => "tasks",
         "gmail" => "gmail.readonly gmail.send gmail.compose gmail.modify gmail.settings.basic",
         "gcal" => "calendar",
-        "gdrive"
-            if drive_full_access(a, || prompt("Access (readonly or full) [readonly]", false))? =>
-        {
-            "drive"
+        "gdrive" => {
+            let mut shown = false;
+            let full = drive_full_access(a, || {
+                eprintln!("Google Drive Setup\n");
+                shown = true;
+                setup_choice(
+                    "Access",
+                    [
+                        ("readonly", "Read-only: list, search and download files"),
+                        ("full", "Full: also upload, create folders and change files"),
+                    ],
+                )
+            })?;
+            if initial {
+                if !shown {
+                    eprintln!("Google Drive Setup\n");
+                }
+                let access = if full { "full" } else { "readonly" };
+                eprintln!("\nStarting OAuth flow ({access} access)...\n");
+            }
+            if full { "drive" } else { "drive.readonly" }
         }
-        "gdrive" => "drive.readonly",
         "gdocs" => "documents drive",
         "gsheets" => "spreadsheets drive.file drive.readonly",
         "gslides" => "presentations drive.file drive.readonly",
@@ -340,15 +475,8 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
         ("redirect_uri", &redirect),
         ("code", &code),
     ])?;
-    let info = services::request(
-        "GET",
-        "https://www.googleapis.com/oauth2/v2/userinfo",
-        tokens["access_token"].as_str(),
-        Value::Null,
-    )?;
-    let email = info["email"]
-        .as_str()
-        .ok_or_else(|| config("Missing account email"))?;
+    let account = account_email(text(&tokens, "access_token"))?;
+    let email = account.as_str();
     let mut credentials = merge_tokens(
         json!({}),
         &tokens,
@@ -796,18 +924,29 @@ mod wire_tests {
 }
 
 pub fn validate(id: &str, c: &Value) -> Result<String> {
+    let host = match id {
+        "gmail" => "https://gmail.googleapis.com",
+        "gtasks" => "https://tasks.googleapis.com",
+        "gchat" => "https://chat.googleapis.com",
+        _ => "https://www.googleapis.com",
+    };
+    validate_at(id, c, host)
+}
+
+fn validate_at(id: &str, c: &Value, base: &str) -> Result<String> {
     if id == "gchat" && c["type"] == "webhook" {
         return Ok("webhook".into());
     }
     let token = c["access_token"]
         .as_str()
         .or(c["accessToken"].as_str())
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| config("Missing Google access token"))?;
-    let url = match id {
-        "gmail" => "https://gmail.googleapis.com/gmail/v1/users/me/profile".into(),
-        "gtasks" => "https://tasks.googleapis.com/tasks/v1/users/@me/lists?maxResults=1".into(),
-        "gcal" => "https://www.googleapis.com/calendar/v3/users/me/calendarList/primary".into(),
-        "gchat" => "https://chat.googleapis.com/v1/spaces?pageSize=1".into(),
+    let path = match id {
+        "gmail" => "/gmail/v1/users/me/profile".into(),
+        "gtasks" => "/tasks/v1/users/@me/lists?maxResults=1".into(),
+        "gcal" => "/calendar/v3/users/me/calendarList/primary".into(),
+        "gchat" => "/v1/spaces?pageSize=1".into(),
         _ => {
             let mime = match id {
                 "gdocs" => "document",
@@ -823,23 +962,97 @@ pub fn validate(id: &str, c: &Value) -> Result<String> {
                     format!("mimeType='application/vnd.google-apps.{mime}'"),
                 ))
             }
-            query("https://www.googleapis.com/drive/v3/files", &params)
+            query("/drive/v3/files", &params)
         }
     };
-    let v = services::request("GET", &url, Some(token), Value::Null)?;
-    Ok(match id {
+    let v = Client { base, token }
+        .request("GET", &path, Value::Null)
+        .map_err(|mut err| {
+            // A revoked grant needs a new login. Retrying it as a transient
+            // validation failure would trigger another OAuth exchange.
+            if err.1.contains("invalid_grant")
+                || err.1.contains("Token has been expired or revoked")
+            {
+                err.1 = "refresh token expired, re-authenticate".into();
+            }
+            for field in ["refreshToken", "refresh_token"] {
+                if let Some(secret) = c[field].as_str().filter(|s| !s.is_empty()) {
+                    err.1 = err.1.replace(secret, "[redacted]");
+                }
+            }
+            err
+        })?;
+    let info = match id {
         "gtasks" => "tasks access ok",
-        "gmail" => v["emailAddress"].as_str().unwrap_or("me"),
-        "gcal" => v["id"].as_str().unwrap_or("me"),
-        "gchat" => c["email"].as_str().unwrap_or("oauth"),
+        "gmail" => v["emailAddress"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .unwrap_or("me"),
+        "gcal" => v["id"].as_str().filter(|v| !v.is_empty()).unwrap_or("me"),
+        "gchat" => c["email"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .unwrap_or("oauth"),
         _ => text(c, "email"),
-    }
-    .to_owned())
+    };
+    Ok(info.to_owned())
 }
 
 #[cfg(test)]
 mod comparison {
     use super::*;
+    #[test]
+    #[ignore = "Docker Google token subprocess"]
+    fn token_fixture() {
+        let Ok(input) = std::env::var("GOOGLE_STATUS") else {
+            return;
+        };
+        let (id, credentials, mode): (String, Value, String) =
+            serde_json::from_str(&input).unwrap();
+        let result = if mode == "signin" {
+            let args = Args::parse(
+                &crate::catalog::load(),
+                &["profile", "reauth", &id, "demo", "--no-browser"],
+            )
+            .unwrap();
+            let handler = crate::plugins::lookup(&id).unwrap().reauthenticate.unwrap();
+            match handler(&args, "demo", &credentials) {
+                Ok(next) => next,
+                Err(Error(code, detail)) => json!({"code":code,"detail":detail}),
+            }
+        } else {
+            let handler = crate::plugins::lookup(&id).unwrap().refresh.unwrap();
+            let policy = match mode.as_str() {
+                "hub" => crate::lifecycle::Refresh::Hub,
+                "forced" => crate::lifecycle::Refresh::Forced,
+                _ => crate::lifecycle::Refresh::Local,
+            };
+            handler(&credentials, policy)
+                .unwrap()
+                .unwrap_or(Value::Null)
+        };
+        println!("RESULT {result}");
+    }
+    #[test]
+    #[ignore = "Docker Google validation subprocess"]
+    fn validation_fixture() {
+        let Ok(input) = std::env::var("GOOGLE_STATUS") else {
+            return;
+        };
+        let (id, credentials): (String, Value) = serde_json::from_str(&input).unwrap();
+        let base = std::env::var("GOOGLE_FIXTURE").unwrap();
+        let result = crate::status::validation(validate_at(&id, &credentials, &base));
+        println!(
+            "RESULT {}",
+            json!({"retry":crate::status::retry(&result),"result":result})
+        );
+    }
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_validation() {
+        compare("tests/google-status.ts")
+    }
+
     #[test]
     #[ignore = "Docker fixture subprocess for Google command comparisons"]
     fn fixture() {

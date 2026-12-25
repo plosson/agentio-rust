@@ -116,6 +116,8 @@ GitHub Actions installation and removal operate on `AGENTIO_KEY` and `AGENTIO_CO
 
 Dropbox setup uses an app key and the code Dropbox displays after browser authorization. Uploads through 150 MiB use one request. Larger uploads use 8 MiB chunks and a separate commit. Folder downloads produce ZIP archives. `dropbox delete` asks for confirmation unless you pass `--force`. Docker comparisons cover all 11 file and account commands, read-only profiles, OAuth exchange and refresh.
 
+The nine Google services share OAuth handling. A routine refresh keeps the current refresh token and uses the existing scope if Google omits it. Signing in again replaces the previous grant, including when the new account returns no refresh token. A revoked grant prompts reauthentication. Docker tests compare validation requests, OAuth scopes, token responses and saved credential fields against Bun with a loopback server and synthetic accounts.
+
 Google Chat refreshes the workspace directory after 24 hours. An incremental refresh applies additions, changes and deletions. If the sync token is rejected, the client fetches the complete directory. The private cache is scoped to the signed-in email address. Use `gchat directory refresh` to force a full sync.
 
 `gchat attachments` reads one page at a time and downloads up to four files concurrently. The JSON and CSV manifests preserve message order and include individual failures. A partial export returns exit code 1. Use `--dry-run` to write the manifests without downloading files. An OAuth profile needs Drive read access for Drive attachments. Webhook profiles can only send messages.

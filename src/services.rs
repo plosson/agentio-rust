@@ -1,6 +1,6 @@
 use crate::cli::*;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{fs, io::Read, time::Duration};
 
 pub fn encode_component(r: &str) -> String {
@@ -24,41 +24,6 @@ pub fn input(file: &str) -> Result<String> {
     std::io::stdin().read_to_string(&mut s)?;
     Ok(s)
 }
-pub fn request(method: &str, url: &str, token: Option<&str>, body: Value) -> Result<Value> {
-    request_meta(method, url, token, body).map(|(_, _, v)| v)
-}
-pub fn request_meta(
-    method: &str,
-    url: &str,
-    token: Option<&str>,
-    body: Value,
-) -> Result<(u16, ureq::http::HeaderMap, Value)> {
-    let mut res = request_raw(method, url, token, body)?;
-    let status = res.status().as_u16();
-    let raw = res
-        .body_mut()
-        .with_config()
-        .limit(32 * 1024 * 1024)
-        .read_to_string()
-        .map_err(|_| Error("API_ERROR", "Cannot read response".into()))?;
-    if !(200..300).contains(&status) {
-        let code = match status {
-            401 => "AUTH_FAILED",
-            403 => "PERMISSION_DENIED",
-            404 => "NOT_FOUND",
-            429 => "RATE_LIMITED",
-            _ => "API_ERROR",
-        };
-        return Err(Error(code, format!("Service returned HTTP {status}")));
-    }
-    if raw.trim() == "ok" || raw.is_empty() {
-        return Ok((status, res.headers().clone(), json!({"ok":true})));
-    }
-    serde_json::from_str(&raw)
-        .map(|v| (status, res.headers().clone(), v))
-        .map_err(|_| Error("API_ERROR", "Invalid JSON response".into()))
-}
-
 pub(crate) fn request_raw(
     method: &str,
     url: &str,

@@ -1,0 +1,180 @@
+import {OAuth2Client} from "google-auth-library";
+import {mock} from "bun:test";
+import assert from "node:assert/strict";
+import {existsSync,mkdtempSync,rmSync} from "node:fs";
+import {gmail} from "@googleapis/gmail";
+import {calendar} from "@googleapis/calendar";
+import {tasks} from "@googleapis/tasks";
+import {drive} from "@googleapis/drive";
+import {chat} from "@googleapis/chat";
+
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/google-status-");
+process.env.HOME=process.env.AGENTIO_HOME=home;
+const token="synthetic-google-status";
+const calls:unknown[]=[];
+let status=200,body:any,accountStatus=200;
+let referenceScope:string;
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const u=new URL(req.url);
+  if(u.pathname==="/token"){
+    const form=new URLSearchParams(await req.text());
+    if(form.has("redirect_uri")){
+      const redirect=new URL(form.get("redirect_uri")!);
+      assert(["127.0.0.1","localhost"].includes(redirect.hostname));
+      form.set("redirect_uri","http://localhost");
+    }
+    calls.push([req.method,[...form].sort()]);
+    return Response.json(body);
+  }
+  calls.push([req.method,decodeURIComponent(u.pathname),[...u.searchParams].sort(),req.headers.get("authorization")]);
+  if(u.pathname==="/oauth2/v2/userinfo")
+    return Response.json(accountStatus===200?{email:"new@example.org"}:{},{status:accountStatus||200});
+  return Response.json(body,{status});
+}});
+
+// Use the upstream SDK serializers and error handling with loopback transport.
+function redirect(resource:any,method:string){
+  const original=resource[method].bind(resource);
+  resource[method]=(params:any)=>original(params,{rootUrl:server.url.href,retry:false,
+    headers:{Authorization:"Bearer "+token}});
+}
+const mail=gmail({version:"v1"}),cal=calendar({version:"v3"}),task=tasks({version:"v1"}),
+  files=drive({version:"v3"}),spaces=chat({version:"v1"});
+redirect(mail.users,"getProfile");
+redirect(cal.calendarList,"get");
+redirect(task.tasklists,"list");
+redirect(files.files,"list");
+redirect(spaces.spaces,"list");
+mock.module("@googleapis/gmail",()=>({gmail:()=>mail}));
+mock.module("@googleapis/calendar",()=>({calendar:()=>cal}));
+mock.module("@googleapis/tasks",()=>({tasks:()=>task}));
+mock.module("@googleapis/drive",()=>({drive:()=>files}));
+mock.module("@googleapis/chat",()=>({chat:()=>spaces}));
+
+// Retain the Google SDK's grant handling, including its refresh token
+// preservation. Replace the client registration and endpoint with fixtures.
+for(const method of ["refreshTokenNoCache","getTokenAsync"]){
+  const original=OAuth2Client.prototype[method];
+  OAuth2Client.prototype[method]=function(...args){
+    this._clientId="fixture";this._clientSecret="test-secret";
+    this.endpoints={...this.endpoints,oauth2TokenUrl:new URL("/token",server.url)};
+    return original.apply(this,args);
+  };
+}
+const originalFetch=globalThis.fetch;
+globalThis.fetch=((input,...args)=>String(input)==="https://www.googleapis.com/oauth2/v2/userinfo"
+  ?originalFetch(server.url.origin+"/oauth2/v2/userinfo",...args):originalFetch(input,...args)) as typeof fetch;
+
+async function rust(id:string,credentials:any,mode?:string){
+  const fixture=mode?"token_fixture":"validation_fixture";
+  const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","google::comparison::"+fixture,"--ignored","--nocapture"],{
+    env:{...process.env,GOOGLE_STATUS:JSON.stringify(mode?[id,credentials,mode]:[id,credentials]),
+      AGENTIO_GOOGLE_CLIENT_ID:"fixture",AGENTIO_GOOGLE_CLIENT_SECRET:"test-secret",GOOGLE_FIXTURE:server.url.origin},
+    stdin:Buffer.from("demo\n"),stderr:"pipe",stdout:"pipe",timeout:10000
+  });
+  const out=await new Response(child.stdout).text();
+  const err=await new Response(child.stderr).text();
+  assert.equal(await child.exited,0,err);
+  if(mode==="signin"){
+    const url=new URL(err.match(/https:\/\/accounts.google.com\/[^\s]+/)![0]);
+    assert.equal(url.searchParams.get("scope"),referenceScope);
+    assert.equal(url.searchParams.get("prompt"),"consent");
+    assert.equal(url.searchParams.get("access_type"),"offline");
+    assert(url.searchParams.has("state"));
+  }
+  return JSON.parse(out.match(/^RESULT (.*)$/m)![1]);
+}
+let count=0,tokenCases=0;
+async function compareTokens(plugin:any,snake:boolean){
+  const lifecycle=plugin.credentialLifecycle;
+  const expiry=snake?"expiry_date":"expiryDate";
+  const old={email:"old@example.org",custom:123,scope:"original",
+    ...(plugin.id==="gchat"?{type:"oauth"}:{}),
+    ...(plugin.id==="gdrive"?{accessLevel:"full"}:{}),
+    ...(snake?{access_token:"old",refresh_token:"original-refresh",token_type:"Old"}
+      :{accessToken:"old",refreshToken:"original-refresh",tokenType:"Old"})};
+  for(const [mode,seconds,tokens] of [
+    ["local",1,{access_token:"fresh",expires_in:3600,scope:"new",token_type:"Bearer"}],
+    ["local",480,{access_token:"unused"}],
+    ["hub",480,{access_token:"fresh",expires_in:"7200"}],
+    ["forced",3600,{access_token:"fresh",refresh_token:"ignored",scope:""}],
+    ...(plugin.id==="gdrive"?[["signin",1,{access_token:"readonly-account"}] as const]:[]),
+    ["signin",1,{access_token:"new-account"}],
+    ["signin",1,{access_token:"missing-email"}],
+    ["signin",1,{access_token:"denied"}],
+    ["signin",1,{access_token:"other",refresh_token:"replacement",scope:"new",expires_in:900}],
+  ] as const){
+    const start=Date.now();
+    const credentials={...old,[expiry]:start+seconds*1000};
+    if(tokens.access_token==="readonly-account")credentials.accessLevel="readonly";
+    body=tokens;
+    let expected=null;
+    if(mode==="signin"){
+      accountStatus=tokens.access_token==="missing-email"?0:tokens.access_token==="denied"?403:200;
+      try{
+        expected=await plugin.profile.reauthenticate(credentials,"demo",{
+          log(){},oauth:async(options)=>{
+            const redirectUri="http://localhost";
+            referenceScope=new URL(options.authorizationUrl(redirectUri)).searchParams.get("scope")!;
+            return {code:"demo",redirectUri};
+          }
+        });
+      }catch(e){
+        if(!e.code||accountStatus===200)throw e;
+        expected={code:e.code,detail:e.message+"\nSuggestion: "+e.suggestion};
+      }
+    }else if(lifecycle.applies(credentials)&&(mode==="forced"||lifecycle.isStale(credentials,start,mode==="hub"?600000:300000))){
+      expected=await lifecycle.refresh(credentials);
+    }
+    const requests=calls.splice(0);
+    assert.equal(requests.length,mode==="signin"?2:expected?1:0);
+    const actual=await rust(plugin.id,credentials,mode);
+    assert.deepEqual(calls.splice(0),requests);
+    if(expected?.[expiry]){
+      assert(Math.abs(actual[expiry]-expected[expiry])<=Date.now()-start+10);
+      actual[expiry]=expected[expiry];
+    }
+    assert.deepEqual(actual,JSON.parse(JSON.stringify(expected)));
+    tokenCases++;
+  }
+}
+try{
+  for(const id of ["gmail","gcal","gtasks","gchat","gdrive","gdocs","gsheets","gslides","gscript"]){
+    const plugin=(await import("../../src/plugins/registry")).findServicePlugin(id)!;
+    const snake=["gmail","gcal","gtasks"].includes(id);
+    await compareTokens(plugin,snake);
+    for(const [code,data,email="demo@example.org"] of [
+      [200,{emailAddress:"mail@example.org",id:"calendar@example.org"}],
+      [200,{emailAddress:"",id:""},""],
+      [401,{error:{message:"invalid_grant: sign-in expired"}}],
+      [400,{error:{message:"Token has been expired or revoked."}}],
+      [403,{error:{message:"Insufficient permission"}}],
+      [429,{error:{message:"Rate limit exceeded"}}],
+      [404,{error:{message:"Resource not found"}}],
+      ...(id==="gchat"?[[200,{},"webhook"]]:[])
+    ] as const){
+      const credentials=email==="webhook"?{type:"webhook"}:{email,type:"oauth",
+        ...(snake?{access_token:token}:{accessToken:token})};
+      status=code;body=data;
+      const result=await plugin.profile.createClient(credentials).validate();
+      const reference=calls.splice(0);
+      assert.equal(reference.length,email==="webhook"?0:1,id+" "+JSON.stringify(result));
+      assert.equal(result.valid,status===200);
+      const retry=!result.valid&&!result.error.includes("re-authenticate");
+      const actual=await rust(id,credentials);
+      // The status report omits empty info strings.
+      if(!result.info)delete result.info;
+      assert.deepEqual({actual,calls:calls.splice(0)},{actual:{result,retry},calls:reference});
+      count++;
+    }
+  }
+  status=403;
+  body={error:{message:"Denied for synthetic-refresh"}};
+  const sanitized=await rust("gdrive",{accessToken:token,refreshToken:"synthetic-refresh"});
+  assert.equal(sanitized.result.error,"Denied for [redacted]");
+  body={error:{message:"Denied for "+token}};
+  assert.equal((await rust("gmail",{access_token:token})).result.error,"Service returned HTTP 403");
+  console.log(tokenCases+" Google refresh and reauthentication comparisons passed");
+  console.log(count+" Google validation, request and retry comparisons passed, plus token redaction checks");
+}finally{server.stop(true);rmSync(home,{recursive:true,force:true})}
