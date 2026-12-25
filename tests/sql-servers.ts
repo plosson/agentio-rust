@@ -46,10 +46,13 @@ try{
   run(true,["vault","init","--no-migrate"]);
   for(const [name,url,queries] of [
     ["postgres","postgres://postgres:fixture@pg:5432/test",pg],
-    ["mysql","mysql://demo:fixture@my:3306/test",my]
+    ["mysql","mysql://demo:fixture@my:3306/test",my],
+    ["mariadb","mariadb://demo:fixture@my:3306/test",my.slice(-2)],
+    ["upper","MYSQL://demo:fixture@my:3306/test",my.slice(-2)],
+    ["upperpg","POSTGRESQL://postgres:fixture@pg:5432/test",pg.slice(-2)]
   ] as const){
     run(true,["sql","profile","add","--profile",name],url+"\n");
-    for(const sql of ["CREATE TEMPORARY TABLE work(id int); INSERT INTO work VALUES (1),(2); SELECT * FROM work ORDER BY id",
+    if(name==="mysql" || name==="postgres")for(const sql of ["CREATE TEMPORARY TABLE work(id int); INSERT INTO work VALUES (1),(2); SELECT * FROM work ORDER BY id",
         "SELECT 1 AS one; SELECT 2 AS two", "SELECT 1 AS x; SELECT 2 AS y WHERE FALSE; SELECT 3 AS z",
         "SELECT 1 as x WHERE FALSE; SELECT 2 as y WHERE FALSE", "SELECT 1 AS x UNION ALL SELECT 2; SELECT 3 AS y"]){
       for(const limit of ["1","100"]){

@@ -50,6 +50,48 @@ assert.match(execute("SELECT count(*) AS total FROM t"), /"total": 1/);
 assert.equal(run(true,["sql","profile","update","--profile","demo","--read-only"]).status,0);
 for(const sql of [...queries,"BEGIN","PRAGMA query_only","CREATE TABLE foo (x integer)","-- comment","SELECT 1; -- ending","SELECT 1; /* x */ SELECT 2"]) check(["query",sql]);
 check(["profile","add","--interactive"],"sqlite\n");
+// Setup prompts draw differently. Compare the validation result, the file
+// actually opened and the queries run through the persisted profile.
+function setup(url:string,success=true){
+  const args=["sql","profile","add","--profile","connection"];
+  function result(native:boolean){
+    const r=run(native,args,url+"\n");
+    return {status:r.status,validation:r.err.split("Validating connection...").at(-1)};
+  }
+  const reference=result(false);
+  assert.equal(reference.status,success?0:2,url+" "+reference.validation);
+  assert.deepEqual(result(true),reference,url);
+  count++;
+}
+const connected=(sql:string)=>check(["query",sql,"--profile","connection"]);
+for(const mode of ["ro","rw","ro&mode=rwc","rwc&mode=rw","%72o","unknown",""]){
+  const missing=home+"/missing.db";
+  setup("sqlite://"+missing+"?mode="+mode,false);
+  assert(!existsSync(missing));
+}
+for(const url of ["sqlite://:memory:?mode=ro","sqlite://"+home+"/absent/db"])setup(url,false);
+for(const url of [":memory:","sqlite::memory:","file://:memory:","sqlite://:memory:?cache=shared","sqlite://"]){
+  setup(url);
+  connected("PRAGMA database_list");
+  connected("SELECT 1");
+}
+for(const suffix of ["a%20b","a b","a%2Fb","a#b",":memory:extra","foo?cache=unknown","named?mode=memory"]){
+  const url="SQLITE://"+home+"/"+suffix;
+  setup(url);
+  connected("PRAGMA database_list");
+}
+assert(!existsSync(home+"/a/b"));
+for(const mode of ["ro","rw","rwc","ro&mode=rw","rw&mode=ro","%72o","ro#fragment"]){
+  setup("file://"+path+"?mode="+mode);
+  connected("SELECT count(*) AS total FROM t");
+  connected("UPDATE t SET x=x");
+}
+setup("sqlite://"+path);
+connected("PRAGMA busy_timeout");
+connected("PRAGMA foreign_keys");
+assert.equal(run(true,["sql","profile","update","--profile","connection","--read-only"]).status,0);
+connected("UPDATE t SET x=x");
+connected("SELECT 1 AS start");
 rmSync(home,{force:true,recursive:true});
 assert.equal(failed,0);
 console.log("Matched "+count+" SQL CLI cases against Bun");

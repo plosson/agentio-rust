@@ -60,10 +60,14 @@ fn single(sql: &str) -> Result<()> {
             "Read-only SQL profiles accept exactly one statement".into(),
         ));
     }
-    if code
-        .to_ascii_uppercase()
+    let normalized = code.to_ascii_uppercase();
+    let mut words = normalized
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|w| {
+        .filter(|word| !word.is_empty());
+    // Reject standalone session changes without treating an UPDATE's SET
+    // clause or a column named start as an attempt to control a transaction.
+    if matches!(words.clone().next(), Some("SET" | "START"))
+        || words.any(|w| {
             matches!(
                 w,
                 "BEGIN"
@@ -75,8 +79,6 @@ fn single(sql: &str) -> Result<()> {
                     | "ATTACH"
                     | "DETACH"
                     | "VACUUM"
-                    | "SET"
-                    | "START"
             )
         })
     {
@@ -87,6 +89,23 @@ fn single(sql: &str) -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn readonly_statement_controls() {
+    for sql in [
+        "SET TRANSACTION READ WRITE",
+        "/* comment */ start transaction",
+        "BEGIN",
+        "PRAGMA query_only=OFF",
+        "SELECT 1; SELECT 2",
+    ] {
+        assert_eq!(single(sql).unwrap_err().0, "PERMISSION_DENIED");
+    }
+    // Database read-only policy still applies to these statements.
+    for sql in ["SELECT 1 AS start", "UPDATE t SET x=1"] {
+        single(sql).unwrap();
+    }
+}
+
 fn failure(e: sqlx::Error) -> Error {
     let Some(db) = e.as_database_error() else {
         return Error("API_ERROR", "Database connection or decoding failed".into());
@@ -202,6 +221,55 @@ async fn sqlite_query(
     Ok((out, rows.len()))
 }
 
+// Bun passes SQLite filenames through literally. SQLx's URL parser would
+// percent-decode the path and interpret different query options.
+fn sqlite_options(raw: &str, profile_readonly: bool) -> Result<sqlx::sqlite::SqliteConnectOptions> {
+    let path = raw.strip_prefix("//").unwrap_or(raw);
+    let (filename, params) = path.split_once('?').unwrap_or((path, ""));
+    let anonymous = filename.is_empty() || filename == ":memory:";
+    let mut readonly = false;
+    let mut create = true;
+    let params = params.split('#').next().unwrap_or_default();
+    for (name, value) in url::form_urlencoded::parse(params.as_bytes()) {
+        if name != "mode" {
+            continue;
+        }
+        // Repeated options only restrict access. Bun treats mode=memory
+        // on a named file like its default open mode.
+        match value.as_ref() {
+            "ro" => readonly = true,
+            "rw" => create = false,
+            "rwc" | "memory" => (),
+            _ => {
+                return Err(Error(
+                    "API_ERROR",
+                    format!(
+                        "The argument 'mode' must be one of: ro, rw, rwc, memory. Received '{value}'"
+                    ),
+                ));
+            }
+        }
+    }
+    if anonymous && readonly {
+        return Err(Error(
+            "API_ERROR",
+            "Cannot open an anonymous database in read-only mode.".into(),
+        ));
+    }
+    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .foreign_keys(false)
+        .busy_timeout(std::time::Duration::ZERO);
+    if anonymous {
+        // Profile policy is enforced by query_only before executing SQL.
+        return Ok(opts.in_memory(true));
+    }
+    let readonly = profile_readonly || readonly;
+    Ok(opts
+        .filename(filename)
+        .read_only(readonly)
+        .create_if_missing(create && !readonly))
+}
+
 async fn execute(
     url: &str,
     query: &str,
@@ -211,17 +279,14 @@ async fn execute(
     if readonly {
         single(query)?
     }
-    match url.split(':').next().unwrap_or("") {
-        "sqlite" | "file" if !url.contains("://:memory:") => {
-            use std::str::FromStr;
-            let url = url
-                .strip_prefix("file:")
-                .map(|s| format!("sqlite:{s}"))
-                .unwrap_or_else(|| url.into());
-            let opts = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
-                .map_err(failure)?
-                .create_if_missing(!readonly)
-                .read_only(readonly);
+    let (scheme, address) = if url == ":memory:" {
+        ("sqlite", url)
+    } else {
+        url.split_once(':').unwrap_or_default()
+    };
+    match scheme.to_ascii_lowercase().as_str() {
+        "sqlite" | "file" => {
+            let opts = sqlite_options(address, readonly)?;
             let mut db = SqliteConnection::connect_with(&opts)
                 .await
                 .map_err(failure)?;
@@ -239,8 +304,9 @@ async fn execute(
             )
             .await
         }
-        "mysql" => {
-            let mut db = MySqlConnection::connect(url).await.map_err(failure)?;
+        "mysql" | "mariadb" => {
+            let endpoint = format!("mysql:{address}");
+            let mut db = MySqlConnection::connect(&endpoint).await.map_err(failure)?;
             server::execute::<sqlx::MySql>(
                 &mut db,
                 "START TRANSACTION READ ONLY",
@@ -250,12 +316,6 @@ async fn execute(
                 limit,
             )
             .await
-        }
-        _ if url == ":memory:" || url == "sqlite://:memory:" => {
-            let mut db = SqliteConnection::connect("sqlite::memory:")
-                .await
-                .map_err(failure)?;
-            sqlite_query(&mut db, query, readonly, limit).await
         }
         _ => Err(invalid("Expected a PostgreSQL, MySQL or SQLite URL")),
     }
@@ -287,6 +347,16 @@ fn interactive_url() -> Result<String> {
 // secret. Never interpolate parser errors or an unparsed authority.
 fn connection_detail(raw: &str, error: Error) -> String {
     let Ok(url) = url::Url::parse(raw) else {
+        // Anonymous SQLite URLs like sqlite://:memory: have no parseable authority.
+        if raw.split_once(':').is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("sqlite") || scheme.eq_ignore_ascii_case("file")
+        }) {
+            return error
+                .1
+                .strip_prefix("Query failed: ")
+                .unwrap_or(&error.1)
+                .replace(raw, "[connection url]");
+        }
         return if raw.contains("://") {
             "Invalid URL".into()
         } else {
@@ -295,11 +365,18 @@ fn connection_detail(raw: &str, error: Error) -> String {
     };
     let mut detail = match error.1.as_str() {
         "Database connection or decoding failed"
-            if matches!(url.scheme(), "postgres" | "postgresql" | "mysql") =>
+            if matches!(
+                url.scheme(),
+                "postgres" | "postgresql" | "mysql" | "mariadb"
+            ) =>
         {
             let port = url
                 .port()
-                .unwrap_or(if url.scheme() == "mysql" { 3306 } else { 5432 });
+                .unwrap_or(if matches!(url.scheme(), "mysql" | "mariadb") {
+                    3306
+                } else {
+                    5432
+                });
             format!(
                 "Failed to connect to {}:{port}",
                 url.host_str().unwrap_or("localhost")

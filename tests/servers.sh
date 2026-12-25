@@ -37,6 +37,7 @@ for name in postgres mysql; do
   q "INSERT INTO records VALUES (1)" >/dev/null
   r sql profile update --profile "$name" --read-only
   if q "INSERT INTO records VALUES (2)"; then exit 1; fi
+  if q "UPDATE records SET id=2"; then exit 1; else [ $? = 5 ]; fi
   if q "SELECT 1; INSERT INTO records VALUES (2)"; then exit 1; else [ $? = 2 ]; fi
   q "SELECT id FROM records" > "$HOME/out"
   grep -q "\"id\": 1" "$HOME/out"

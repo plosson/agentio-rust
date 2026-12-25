@@ -61,6 +61,9 @@ console.log("Matched 20 incomplete account profiles across GitHub, Dropbox, Falc
 
 const imported={
   sql:[{},...["",null,":memory:","sqlite://:memory:","sqlite::memory:",
+    "file::memory:","sqlite://:memory:?mode=ro","sqlite://:memory:?cache=shared",
+    "sqlite://"+home+"/missing?mode=ro","sqlite://"+home+"/missing?mode=rw",
+    "sqlite://"+home+"/missing?mode=bad","mariadb://demo:dummy-password@127.0.0.1:1/db",
     "postgres://demo:dummy-password@127.0.0.1:1/db","mysql://demo:dummy-password@127.0.0.1:1/db",
     "postgresql://demo:dummy-password@site.invalid/db","mysql://demo:dummy-password@site.invalid/db",
     "https://site.invalid"].map(url=>({url,displayName:"db"}))],
