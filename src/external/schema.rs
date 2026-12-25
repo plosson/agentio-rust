@@ -1,13 +1,8 @@
 use super::*;
+use crate::plugins::identifier;
 use crate::dynamic::{self, Rows};
 pub(super) fn segments(path: &str) -> impl Iterator<Item = &str> {
     path.split(js_space).filter(|s| !s.is_empty())
-}
-fn identifier(id: &str) -> bool {
-    id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 fn option(o: &Value) -> Result<Value> {
     let flags = text(o, "flags");

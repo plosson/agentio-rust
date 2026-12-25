@@ -23,10 +23,7 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use transport::Transport;
 pub fn command_name(s: &str) -> bool {
-    (2..=32).contains(&s.len())
-        && s.as_bytes()[0].is_ascii_lowercase()
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    (2..=32).contains(&s.len()) && crate::plugins::identifier(s)
 }
 fn validate_command(cmd: &str) -> Result<()> {
     if !command_name(cmd) {

@@ -509,6 +509,14 @@ pub(crate) fn safe_mode() -> bool {
     std::env::var("AGENTIO_SAFE_MODE").as_deref() == Ok("1")
 }
 
+/// Shared syntax for plugin identifiers and command path segments.
+pub(crate) fn identifier(id: &str) -> bool {
+    id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// Names owned by the application, including legacy names without help pages.
 pub(crate) fn reserved(id: &str) -> bool {
     matches!(

@@ -18,7 +18,20 @@ async function exercise(cmd:string[]){
   }
   cli(["vault","init","--no-migrate"]);
   const path=readFileSync(home+"/vault.path","utf8").trim();
-  const data={version:1,config:{profiles:{
+  const tool={name:"search",slug:"search",inputSchema:{type:"object"},access:"read"};
+  const server=(tools:object[],displayName="Workspace")=>({
+    v:1,displayName,url:"https://example.test/mcp",
+    catalog:{fetchedAt:"2026-01-01",hash:"fixture",fromProfile:"one",tools}
+  });
+  const mcp={
+    workspace:server([tool,{...tool,name:"review",slug:"review",held:true},
+      {...tool,name:"publish",slug:"publish",access:"write"}]),
+    empty:server([]),duplicate:server([tool,tool]),reserved:server([{...tool,slug:"profile"}]),
+    conflict:server([{...tool,slug:"call"}]),malformed:server([{...tool,slug:"bad.name"}]),
+    unnamed:server([tool],"  "),blank:server([{...tool,description:"  "}]),
+    missing:server([{...tool,slug:undefined}])
+  };
+  const data={version:1,config:{mcp,profiles:{
     secrets:["legacy",{name:"flag",readOnly:false,extra:7},{name:"one",readOnly:true,description:"First"},"two",{name:"missing"}],
     uninstalled:[{name:"retired"}]
   }},credentials:{secrets:{one:{values:{A:"PRIVATE"}},two:{values:{}},stray:{values:{B:"PRIVATE"}}},
@@ -59,7 +72,19 @@ async function exercise(cmd:string[]){
     await unlock();
     assert((await request("session")).authenticated);
     await request("profiles");
-    await request("services");
+    const services=(await request("services")).services;
+    for(const id of Object.keys(mcp))events.push({route:"service "+id,value:services[id]});
+    assert.deepEqual(services.workspace.mcp,{url:"https://example.test/mcp",tools:3,write:2,held:["review"],fetchedAt:"2026-01-01"});
+    // The running hub must follow catalog edits made by a separate vault writer.
+    const updated=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+    updated.config.mcp={workspace:server([tool],"Renamed"),added:server([],"Added")};
+    writeFileSync(path,await encryptVault(JSON.stringify(updated),phrase));
+    await request("profiles");
+    const changed=(await request("services")).services;
+    assert.equal(changed.workspace.displayName,"Renamed");
+    assert.equal(changed.workspace.mcp.write,0);
+    assert.equal(changed.added.mcp.tools,0);
+    assert(!changed.empty);
     for(const query of ["?test=false","?test=%66alse","?test=true&test=false",""])
       await request("status"+query);
     for(const name of ["secrets/one","secrets/missing","uninstalled/retired","secrets/absent",

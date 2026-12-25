@@ -18,9 +18,23 @@ pub(crate) fn available(id: &str, cat: &Value) -> bool {
     command_name(id) && check_id(id, cat).is_ok()
 }
 
-/// A saved server without a catalog cannot register commands or a lifecycle.
+/// Stored definitions can predate today's wire schema. Validate the generated
+/// plugin separately from import validation, just as the live registry does.
+/// A broken command invalidates its server, without affecting other servers.
 pub(crate) fn registered(id: &str, def: &Value, cat: &Value) -> bool {
-    def["catalog"]["tools"].is_array() && available(id, cat)
+    let Some(tools) = def["catalog"]["tools"].as_array() else {
+        return false;
+    };
+    if !available(id, cat) || text(def, "displayName").trim_matches(js_space).is_empty() {
+        return false;
+    }
+    let mut paths = std::collections::HashSet::from(["profile", "tools", "refresh", "call"]);
+    tools.iter().all(|tool| {
+        let slug = text(tool, "slug");
+        crate::plugins::identifier(slug)
+            && paths.insert(slug)
+            && !help::description(tool).is_empty()
+    })
 }
 
 // Documentation must remain usable without a passphrase or a reachable hub.
@@ -36,7 +50,7 @@ fn definitions(home: &Path, cat: &Value, hub: Option<&Hub>) -> Option<Value> {
     };
     snapshot
         .as_object_mut()?
-        .retain(|id, def| available(id, cat) && parse_definition(id, def).is_ok());
+        .retain(|id, def| registered(id, def, cat) && parse_definition(id, def).is_ok());
     Some(snapshot)
 }
 fn commands(id: &str, def: &Value, cat: &Value) -> Result<Vec<help::Command>> {

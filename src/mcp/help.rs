@@ -5,7 +5,7 @@ const REFRESH: &str =
     "Fetch the tool list again; tools newly claiming read-only stay held until --accept-changes";
 pub use crate::dynamic::Command;
 use crate::dynamic::{self, Rows};
-fn description(tool: &Value) -> String {
+pub(super) fn description(tool: &Value) -> String {
     let prefix = if tool["held"] == true {
         "[held] "
     } else if tool["access"] == "read" {
@@ -17,7 +17,10 @@ fn description(tool: &Value) -> String {
         .into_iter()
         .find_map(|k| tool[k].as_str())
         .unwrap_or_default();
-    format!("{prefix}{}", label.lines().next().unwrap_or("").trim())
+    format!(
+        "{prefix}{}",
+        label.lines().next().unwrap_or("").trim_matches(js_space)
+    )
 }
 fn setup_options(cat: &Value, options: &mut Rows) -> Result<()> {
     let add = items(&cat["docs"], "commands")

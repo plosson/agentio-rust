@@ -38,11 +38,7 @@ fn tool(i: usize, v: &Value) -> Result<Value> {
         return Err(fail("outputSchema"));
     }
     let slug = string(&v["slug"], &format!("{label} slug"), 64, false)?;
-    if !slug.as_bytes()[0].is_ascii_lowercase()
-        || !slug
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-    {
+    if !crate::plugins::identifier(slug) {
         return Err(fail("slug"));
     }
     let name = string(&v["name"], &format!("{label} name"), 256, false)?;

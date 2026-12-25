@@ -827,11 +827,7 @@ fn profile_path(rest: &str) -> Result<ProfilePath<'_>> {
 }
 
 fn is_service_id(id: &str) -> bool {
-    id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && id
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        && id != "constructor"
+    crate::plugins::identifier(id) && id != "constructor"
 }
 
 fn decode_name(segment: &str) -> Result<String> {

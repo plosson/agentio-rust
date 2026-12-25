@@ -31,12 +31,19 @@ async function exercise(reference:boolean){
   assert.equal(Bun.spawnSync([binary,"vault","init","--no-migrate"],{env}).exitCode,0);
   const load=async()=>JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
   const data=await load();
-  data.config.mcp={secrets:def,fixture:def,broken:{v:1,url:def.url},sample:def};
+  const tool={name:"search",slug:"search",access:"read",inputSchema:{type:"object"}};
+  const catalog=(tools:object[])=>({...def,catalog:{...def.catalog,tools}});
+  data.config.mcp={secrets:def,fixture:def,broken:{v:1,url:def.url},sample:def,
+    duplicate:catalog([tool,tool]),collision:catalog([{...tool,slug:"tools"}]),
+    malformed:catalog([{...tool,slug:"bad.name"}]),unnamed:{...def,displayName:"  "},
+    blank:catalog([{...tool,description:"\ufeff  "}])};
   writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
   const events=[];
   for(const args of ["profile add secrets --profile native","profile add fixture --profile external",
     "profile reauth fixture external","fixture show --json","profile reauth secrets native",
-    "sample tools --json","broken tools","profile add broken","status --json"]){
+    "sample tools --json","broken tools","profile add broken","status --json",
+    "profile add duplicate","profile add collision","profile add malformed","profile add unnamed","profile add blank",
+    "duplicate tools","collision tools","malformed tools","unnamed tools","blank tools"]){
     const c=Bun.spawnSync([...(reference?["bun","../src/index.ts"]:[binary]),...args.split(" ")],
       {env,stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
     const out=c.stdout.toString().replaceAll(dir,"<home>"),err=c.stderr.toString().replaceAll(dir,"<home>");
