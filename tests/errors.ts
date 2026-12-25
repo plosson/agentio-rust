@@ -18,6 +18,7 @@ function compare(command:string){
 }
 assert.equal(run(['vault','init','--no-migrate']).status,0);
 for(const cmd of [
+ "elastic search logs --sort bad:none","elastic search logs --fields ,","elastic es POST //bad","elastic es OTHER /","elastic index test --body []","elastic search logs --body bad",
  "notes list --limit +2","notes search query --limit 1001","notes get id --format bad --json","notes create --title name --format html","notes update id --body text --file file",
  "memory search test --limit +1","memory entity Demo --scan 10001","memory add --ref doc --time nope","memory episodes --limit 0","memory forget --ref doc --scan 1.5",
  'confluence get 123 --format invalid','confluence create --title Demo','confluence create --title Demo --space ENG',

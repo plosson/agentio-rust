@@ -1,0 +1,119 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync} from "node:fs";
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/elastic-");
+const key="fixture-elastic-key";
+const rust=["./target/release/agentio"],bun=["bun","../src/index.ts"];
+let mode="",count=0;
+const calls:any[]=[];
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const u=new URL(req.url);
+  const target=u.pathname.split("/")[1];
+  assert(["es","kb","cloud"].includes(target));
+  assert.equal(req.headers.get("authorization"),"ApiKey "+key+"-"+target);
+  assert.equal(req.headers.get("accept"),"application/json");
+  const body=await req.text();
+  calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),req.headers.get("kbn-xsrf"),body]);
+  if(mode==="redirect")return new Response("",{status:302,headers:{location:server.url.origin+"/unwanted"}});
+  if(mode==="fail-kb"&&target==="kb")return Response.json({message:"denied"},{status:401});
+  if(mode==="found")return Response.json({found:false},{status:404});
+  if(mode==="message")return Response.json({message:"missing"},{status:404});
+  if(mode==="errors")return Response.json({errors:[{message:"first"},{message:"second"}]},{status:403});
+  if(mode==="reason")return Response.json({error:"forbidden"},{status:403});
+  if(mode==="proxy")return new Response(" service unavailable\n",{status:503});
+  if(Number(mode))return Response.json({error:{type:"fixture",reason:"denied"}},{status:Number(mode)});
+  if(mode==="empty")return new Response(null,{status:204});
+  if(mode==="text")return new Response("one\ntwo\n\n");
+  if(mode==="string")return Response.json("plain");
+  return Response.json({status:"green",items:[{name:"sample"}]});
+}});
+const base=server.url.origin;
+async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun"){
+  calls.length=0;
+  const env={...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic elastic passphrase",
+    AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+  const child=Bun.spawn([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
+  const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  assert(!out.includes(key)&&!err.includes(key),"credential exposed");
+  return {code,out,err,calls:calls.splice(0)};
+}
+for(const side of ["rust","bun"])assert.equal((await run(rust,["vault","init","--no-migrate"],"",side)).code,0);
+const main=["--profile","main"];
+async function compare(args:string[],scenario="",input="",ok=true){
+  mode=scenario;
+  const cmd=["elastic",...args,...(args.includes("--profile")?[]:main)];
+  const expected=await run(bun,cmd,input),actual=await run(rust,cmd,input);
+  assert.deepEqual(actual,expected,cmd.join(" ").replaceAll(key,"***")+" "+scenario);
+  assert.equal(expected.code===0,ok,JSON.stringify(expected));
+  count++;
+}
+const setup=["profile","add"];
+const es=["--es-url",base+"/es///?ignored#anchor","--es-api-key"," "+key+"-es "];
+const kb=["--kibana-url",base+"/kb","--kibana-api-key",key+"-kb"];
+const cloud=["--cloud-url",base+"/cloud","--cloud-api-key",key+"-cloud"];
+const all=[...setup,...es,...kb,...cloud];
+await compare(all);
+await compare([...all,"--profile","reader","--read-only"]);
+await compare([...setup,...kb,"--profile","dashboard"]);
+await compare([...all,"--profile","failed"],"fail-kb","",false);
+await compare([...setup,...es,"--profile","failed"]);
+for(const args of [["--es-api-key","x"],["--es-url","file:///tmp"],["--es-url",""],["--cloud-url",base],["--cloud-api-key"," "],
+  ["--kibana-api-key","x"],[...es,"--kibana-api-key","x"],["--kibana-url",base,"--kibana-api-key"," "]])
+  await compare([...setup,...args,"--profile","bad"],"","",false);
+for(const json of [[],["--json"]]){
+  for(const args of [["info"],["health"],["indices"],["indices"," logs-*,abc "],["mapping","foo"],["get"," idx "," a/b !'()~ "],
+    ["search","logs-*"],["search","idx","--query"," x ","--sort","time:DESC","--sort"," name ","--fields","a, b,,","--size"," 003 ","--body",'{"query":{},"size":2}'],
+    ["esql","FROM logs | LIMIT 2"],["index","idx","--body",'{"x": 1}'],["index","idx","doc","--body","{}"],
+    ["delete","idx","d","--force"],["es"," HEAD "," /idx "],["kb","get","/api/items?name=work team"],
+    ["cloud","patch","/api/projects","--body","{\"id\": 4}"]])await compare([...args,...json]);
+  for(const scenario of ["empty","text","string"])await compare(["es","GET","/_cat/indices",...json],scenario);
+}
+for(const args of [["delete","idx","d"],["delete","idx","d","--force"],["index","idx","--body","{}"],
+  ["kb","POST","/api"],["cloud","DELETE","/project"],["es","PUT","/logs"]])
+  await compare([...args,"--profile","reader"],"","",false);
+for(const args of [["search","logs"],["esql","FROM logs"],["es","HEAD","/logs"]])await compare([...args,"--profile","reader"]);
+for(const input of ["n\n","yes\n",""])await compare(["delete","idx","d"],"",input);
+for(const path of ["/_bulk","/idx/_msearch?pretty","/_bulk/child","/_bulky","/test/_msearchx"])
+  await compare(["es","POST",path,"--body","-"],"",'{}\n{"name":"Sam"}\n');
+await compare(["search","idx","--body","-"],"",'{"size": 0}\n');
+await compare(["index","idx"],"",'{"fld": "test"}\n');
+await compare(["esql","-"],"","FROM logs\n");
+for(const args of [["info","--profile","dashboard"],["cloud","GET","/v1","--profile","dashboard"],
+  ["indices"," "],["mapping","."],["get","idx",".."],["index","a"],["index","a","--body","[]"],["index","b","--body","{"],
+  ["esql"," "],["esql","-"],["es","GET","path"],["kb","get","//other"],["es","TRACE","/"],["es","POST","/_bulk","--body","-"]])
+  await compare(args,"","",false);
+for(const flags of [["--size","10001"],["--size","+1"],["--sort","a:"],["--sort",":desc"],["--sort","a:b:desc"],
+  ["--query"," "],["--fields"," , "],["--body","null"],["--body","not json"],["--body","{bad}"],["--body","-"]])
+  await compare(["search","idx",...flags],"","",false);
+for(const scenario of ["redirect","proxy","found","message","errors","reason","400","401","403","404","429","500"])
+  await compare(["es","GET","/test","--json"],scenario,"",false);
+for(const method of ["GET","HEAD"]){
+  await compare(["es",method,"/api","--body","{}"],"","",false);
+  await compare(["es",method,"/api","--body",""]);
+}
+await compare(["es","DELETE","/api","--body","{}"]);
+await compare(["profile","add","--profile","interactive"],"","",false);
+// Drive the native terminal selector and hidden API key prompt in a pseudo-terminal.
+mode="";
+calls.length=0;
+const term=Bun.spawn(["script","-qec","./target/release/agentio elastic profile add --profile terminal","/dev/null"],{
+  env:{...process.env,HOME:home,AGENTIO_HOME:home+"/rust",AGENTIO_PASSPHRASE:"synthetic elastic passphrase",
+    AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
+const answers=[["Enter to select","3\r"],["? Kibana URL: ",base+"/kb\n"],["? Kibana API key: ",key+"-kb\n"]];
+let transcript="";
+for await(const data of term.stdout){
+  transcript+=new TextDecoder().decode(data);
+  if(answers.length&&transcript.includes(answers[0][0])){
+    const [,reply]=answers.shift()!;
+    await Bun.sleep(70);
+    term.stdin.write(reply);
+    term.stdin.flush();
+  }
+}
+assert(!transcript.includes(key),"API key echoed");
+assert.equal(await term.exited,0,transcript);
+assert.equal(answers.length,0);
+assert.deepEqual(calls.map(c=>c[1]),["/kb/api/status"]);
+assert(transcript.includes('Profile "terminal" configured!'),transcript);
+server.stop(true);
+console.log("Matched "+count+" Elastic CLI cases including endpoint setup, requests, bodies, errors and output");

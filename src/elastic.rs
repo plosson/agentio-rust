@@ -1,283 +1,319 @@
-use crate::cli::*;
+use crate::{
+    cli::*,
+    google::{items, text},
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-fn segment(s: &str) -> Result<String> {
-    if matches!(s.trim(), "" | "." | "..") {
-        return Err(invalid("Invalid path segment"));
-    }
-    const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-        .remove(b'-')
-        .remove(b'.')
-        .remove(b'_')
-        .remove(b'*');
-    Ok(percent_encoding::utf8_percent_encode(s, ESCAPE).to_string())
+mod input;
+mod setup;
+pub use input::prepare;
+pub use setup::setup;
+
+#[derive(Clone, Copy)]
+enum Endpoint {
+    Search,
+    Kibana,
+    Cloud,
 }
-fn read(s: &str) -> Result<String> {
-    if s == "-" {
-        Ok(std::io::read_to_string(std::io::stdin())?)
-    } else {
-        Ok(s.into())
+const ENDPOINTS: [Endpoint; 3] = [Endpoint::Search, Endpoint::Kibana, Endpoint::Cloud];
+
+fn reason(v: &Value) -> String {
+    if let Some(raw) = v.as_str() {
+        return String::from_utf16_lossy(&raw.trim().encode_utf16().take(300).collect::<Vec<_>>());
     }
-}
-fn send(
-    endpoint: &Value,
-    kibana: bool,
-    method: &str,
-    path: &str,
-    body: Option<String>,
-) -> Result<String> {
-    let base = endpoint["url"]
-        .as_str()
-        .ok_or_else(|| config("Missing Elastic endpoint"))?
-        .trim_end_matches('/');
-    let key = endpoint["apiKey"]
-        .as_str()
-        .ok_or_else(|| config("Missing API key"))?;
-    if !path.starts_with('/') || path.starts_with("//") || path.contains(['\\', '#']) {
-        return Err(invalid("Expected an API path"));
-    }
-    let url = format!("{base}{path}");
-    if crate::keys::origin(base)? != crate::keys::origin(&url)? {
-        return Err(invalid("Invalid API path"));
-    }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(60)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let content = if path.contains("/_bulk") || path.contains("/_msearch") {
-        "application/x-ndjson"
-    } else {
-        "application/json"
-    };
-    macro_rules! headers {
-        ($req:expr) => {{
-            let req = $req
-                .header("Authorization", format!("ApiKey {key}"))
-                .header("Accept", "application/json");
-            if kibana {
-                req.header("kbn-xsrf", "true")
-            } else {
-                req
-            }
-        }};
-    }
-    macro_rules! with_body {
-        ($req:expr) => {{
-            let req = headers!($req);
-            if let Some(b) = body {
-                req.header("Content-Type", content).send(b.as_bytes())
-            } else {
-                req.send_empty()
-            }
-        }};
-    }
-    let mut res = match method {
-        "GET" if body.is_none() => headers!(agent.get(url)).call(),
-        "GET" => with_body!(agent.get(url).force_send_body()),
-        "HEAD" => headers!(agent.head(url)).call(),
-        "DELETE" => with_body!(agent.delete(url).force_send_body()),
-        "POST" => with_body!(agent.post(url)),
-        "PUT" => with_body!(agent.put(url)),
-        "PATCH" => with_body!(agent.patch(url)),
-        _ => return Err(invalid("Invalid HTTP method")),
-    }
-    .map_err(|_| Error("NETWORK_ERROR", "Cannot reach Elastic endpoint".into()))?;
-    let status = res.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(Error(
-            match status {
-                401 => "AUTH_FAILED",
-                403 => "PERMISSION_DENIED",
-                404 => "NOT_FOUND",
-                429 => "RATE_LIMITED",
-                _ => "API_ERROR",
-            },
-            format!("Elastic returned HTTP {status}"),
-        ));
-    }
-    res.body_mut()
-        .with_config()
-        .limit(64 * 1024 * 1024)
-        .read_to_string()
-        .map_err(|_| Error("API_ERROR", "Cannot read response".into()))
-}
-pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
-    let mut credentials = json!({});
-    let mut labels = Vec::new();
-    for (flag, k, path) in [
-        ("es", "elasticsearch", "/_security/_authenticate"),
-        ("kibana", "kibana", "/api/status"),
-        ("cloud", "cloud", "/api/v1/deployments"),
-    ] {
-        let url = a.get(&format!("{flag}-url"));
-        let key = a.get(&format!("{flag}-api-key"));
-        if url.is_none() && key.is_none() {
-            continue;
-        }
-        let url = url
-            .or_else(|| (flag == "cloud").then_some("https://api.elastic-cloud.com"))
-            .ok_or_else(|| invalid("Missing endpoint URL"))?;
-        let key = key
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| invalid("Missing API key"))?;
-        credentials[k] = json!({"url":url,"apiKey":key});
-        send(&credentials[k], k == "kibana", "GET", path, None)?;
-        let label = match k {
-            "elasticsearch" => "Elasticsearch",
-            "kibana" => "Kibana",
-            _ => "Elastic Cloud",
+    let error = &v["error"];
+    if let Some(msg) = error["reason"].as_str() {
+        return match error["type"].as_str() {
+            Some(kind) => format!("{kind}: {msg}"),
+            None => msg.into(),
         };
-        labels.push(label);
-        eprintln!("{label} answers at {url}");
     }
-    if credentials == json!({}) {
-        return Err(invalid("Provide at least one endpoint"));
+    if let Some(s) = error.as_str().or_else(|| v["message"].as_str()) {
+        return s.into();
+    }
+    let messages = items(v, "errors")
+        .iter()
+        .filter_map(|v| v["message"].as_str())
+        .collect::<Vec<_>>();
+    if messages.is_empty() && v["found"] == false {
+        return "not found".into();
+    }
+    messages.join("; ")
+}
+
+impl Endpoint {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Search => "elasticsearch",
+            Self::Kibana => "kibana",
+            Self::Cloud => "cloud",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Search => "Elasticsearch",
+            Self::Kibana => "Kibana",
+            Self::Cloud => "Elastic Cloud",
+        }
+    }
+    fn check(self, c: &Value) -> Result<String> {
+        let path = match self {
+            Self::Search => "/_security/_authenticate",
+            Self::Kibana => "/api/status",
+            Self::Cloud => "/api/v1/deployments",
+        };
+        self.send(c, "GET", path, None, false)?;
+        Ok(text(&c[self.name()], "url").into())
+    }
+    fn error(self, status: u16, origin: &str, data: &Value, key: &str) -> Error {
+        let label = self.label();
+        let reason = reason(data).replace(key, "[api key]");
+        let suffix = if reason.is_empty() {
+            String::new()
+        } else {
+            format!(": {reason}")
+        };
+        if (300..400).contains(&status) {
+            return Error(
+                "API_ERROR",
+                format!(
+                    "{label} at {origin} answered with a redirect ({status})\nSuggestion: Check the profile URL: it should be the address the API answers on"
+                ),
+            );
+        }
+        if status == 401 {
+            return Error(
+                "AUTH_FAILED",
+                format!(
+                    "{label} refused the API key{suffix}\nSuggestion: Create a new API key, then add the profile again: agentio elastic profile add --profile <name>"
+                ),
+            );
+        }
+        let code = match status {
+            403 => "PERMISSION_DENIED",
+            404 => "NOT_FOUND",
+            429 => "RATE_LIMITED",
+            _ => "API_ERROR",
+        };
+        Error(code, format!("{label} answered {status}{suffix}"))
     }
 
-    crate::profiles::add(
-        store,
-        a,
-        "elastic",
-        "default",
-        credentials,
-        Some(&format!("Elastic profile saved: {}", labels.join(", "))),
-    )?;
-    Ok(())
-}
-fn object(raw: &str) -> Result<Value> {
-    serde_json::from_str::<Value>(&read(raw)?)
-        .ok()
-        .filter(Value::is_object)
-        .ok_or_else(|| invalid("Expected a JSON object"))
-}
-fn query(a: &Args) -> Result<String> {
-    let mut q = object(a.get("body").unwrap_or("{}"))?;
-    if let Some(s) = a.get("query") {
-        if s.trim().is_empty() {
-            return Err(invalid("Empty query"));
+    fn send(
+        self,
+        c: &Value,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        raw: bool,
+    ) -> Result<Value> {
+        let endpoint = &c[self.name()];
+        let label = self.label();
+        if !endpoint.is_object() {
+            let flag = match self {
+                Self::Search => "--es-url <url>",
+                Self::Kibana => "--kibana-url <url>",
+                Self::Cloud => "--cloud-api-key <key>",
+            };
+            return Err(config(format!(
+                "The profile has no {label} connection\nSuggestion: Add one: agentio elastic profile add --profile <name> {flag}"
+            )));
         }
-        q["query"] = json!({"query_string":{"query":s}});
-    }
-    if let Some(s) = a.get("size") {
-        q["size"] = s
-            .parse::<u32>()
-            .ok()
-            .filter(|v| *v <= 10000)
-            .ok_or_else(|| invalid("Invalid size"))?
+        let base = text(endpoint, "url").trim_end_matches('/');
+        let key = text(endpoint, "apiKey");
+        if key.is_empty() {
+            return Err(config("Missing API key"));
+        }
+        let origin = url::Url::parse(base)
+            .map_err(|_| config("Missing Elastic endpoint"))?
+            .origin();
+        let mut target = url::Url::parse(&format!("{base}{path}"))
+            .map_err(|_| invalid("Expected an API path"))?;
+        if target.origin() != origin {
+            return Err(invalid(format!(
+                "The path \"{path}\" leaves {}",
+                origin.ascii_serialization()
+            )));
+        }
+        target.set_fragment(None);
+        let url = target.as_str();
+        let origin = origin.ascii_serialization();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(60)))
+            .http_status_as_error(false)
+            .build()
             .into();
-    }
-    if let Some(s) = a.get("fields") {
-        let fields = s
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>();
-        if fields.is_empty() {
-            return Err(invalid("Missing fields"));
+        let ndjson = path
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .split('/')
+            .any(|s| matches!(s, "_bulk" | "_msearch"));
+        let content = if raw && ndjson {
+            "application/x-ndjson"
+        } else {
+            "application/json"
+        };
+        macro_rules! headers {
+            ($req:expr) => {{
+                let req = $req
+                    .header("Authorization", format!("ApiKey {key}"))
+                    .header("Accept", "application/json");
+                if matches!(self, Self::Kibana) {
+                    req.header("kbn-xsrf", "true")
+                } else {
+                    req
+                }
+            }};
         }
-        q["_source"] = json!(fields);
-    }
-    if let Some(sorts) = a.flags.get("sort") {
-        let mut order = vec![];
-        for s in sorts {
-            let (field, direction) = s.split_once(':').unwrap_or((s, "asc"));
-            let direction = direction.to_ascii_lowercase();
-            if field.is_empty() || !matches!(direction.as_str(), "asc" | "desc") {
-                return Err(invalid("Invalid --sort"));
-            }
-            order.push(json!({(field):{"order":direction}}));
+        macro_rules! with_body {
+            ($req:expr) => {{
+                let req = headers!($req);
+                if let Some(b) = body {
+                    req.header("Content-Type", content).send(b.as_bytes())
+                } else {
+                    req.send_empty()
+                }
+            }};
         }
-        q["sort"] = json!(order);
+        // Bun's fetch rejects a non-empty GET or HEAD body before sending a request.
+        if matches!(method, "GET" | "HEAD") && body.is_some_and(|s| !s.is_empty()) {
+            return Err(Error(
+                "NETWORK_ERROR",
+                format!(
+                    "Cannot reach {label} at {origin}\nSuggestion: Check the profile URL and your network"
+                ),
+            ));
+        }
+        let mut res = match method {
+            "GET" if body.is_none() => headers!(agent.get(url)).call(),
+            "GET" => headers!(agent.get(url))
+                .header("Content-Type", content)
+                .call(),
+            "HEAD" if body.is_some() => headers!(agent.head(url))
+                .header("Content-Type", content)
+                .call(),
+            "HEAD" => headers!(agent.head(url)).call(),
+            "DELETE" => with_body!(agent.delete(url).force_send_body()),
+            "POST" => with_body!(agent.post(url)),
+            "PUT" => with_body!(agent.put(url)),
+            "PATCH" => with_body!(agent.patch(url)),
+            _ => return Err(invalid("Invalid HTTP method")),
+        }
+        .map_err(|e| {
+            let msg = if matches!(e, ureq::Error::Timeout(_)) {
+                format!("{label} at {origin} did not answer within 60 seconds")
+            } else {
+                format!("Cannot reach {label} at {origin}")
+            };
+            Error(
+                "NETWORK_ERROR",
+                format!("{msg}\nSuggestion: Check the profile URL and your network"),
+            )
+        })?;
+        let status = res.status();
+        let content = res
+            .body_mut()
+            .with_config()
+            .limit(128 * 1024 * 1024)
+            .read_to_string()
+            .map_err(|_| Error("API_ERROR", "Cannot read response".into()))?;
+        let data = serde_json::from_str(&content).unwrap_or(Value::String(content));
+        if !status.is_success() {
+            return Err(self.error(status.as_u16(), &origin, &data, key));
+        }
+        if method == "HEAD" {
+            return Ok(json!({"status":status.as_u16()}));
+        }
+        Ok(data)
     }
-    Ok(q.to_string())
 }
+
+pub fn validate(_: &str, c: &Value) -> Result<String> {
+    ENDPOINTS
+        .into_iter()
+        .find(|e| c[e.name()].is_object())
+        .ok_or_else(|| {
+            config("The profile has no Elasticsearch, Kibana or Elastic Cloud connection")
+        })?
+        .check(c)
+}
+
+fn confirm_delete(index: &str, id: &str) -> Result<bool> {
+    eprint!("Delete document \"{id}\" from \"{index}\"? (y/n): ");
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line)? == 0 {
+        eprintln!()
+    }
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
     let a = ctx.args;
     let operation = ctx.op();
     let op = operation.as_str();
-    let c = ctx.credentials;
     let endpoint = match op {
-        "kb" => "kibana",
-        "cloud" => "cloud",
-        _ => "elasticsearch",
+        "kb" => Endpoint::Kibana,
+        "cloud" => Endpoint::Cloud,
+        _ => Endpoint::Search,
     };
-    let credentials = &c[endpoint];
-    let method = match op {
-        "es" | "kb" | "cloud" => a.arg(0)?.to_ascii_uppercase(),
-        "search" | "esql" => "POST".into(),
-        "index" => if a.pos.len() == 1 { "POST" } else { "PUT" }.into(),
-        "delete" => "DELETE".into(),
-        _ => "GET".into(),
-    };
-    if ctx.read_only
-        && !matches!(op, "search" | "esql")
-        && !matches!(method.as_str(), "GET" | "HEAD")
-    {
-        return Err(Error("PERMISSION_DENIED", "Read-only profile".into()));
-    }
-    let suffix = |n: usize| -> Result<String> {
-        match a.pos.get(n) {
-            Some(s) => Ok(format!("/{}", segment(s)?)),
-            None => Ok(String::new()),
+    let raw = matches!(op, "es" | "kb" | "cloud");
+    let index = || input::segment(a.arg(0)?, "index");
+    let doc = || input::segment(a.arg(1)?, "document id");
+    let (method, path) = match op {
+        "info" => ("GET", "/".into()),
+        "health" => ("GET", "/_cluster/health".into()),
+        "indices" => {
+            let pattern = match a.pos.first() {
+                Some(s) => format!("/{}", input::segment(s, "index pattern")?),
+                None => String::new(),
+            };
+            ("GET", format!("/_cat/indices{pattern}?format=json&s=index"))
         }
-    };
-    let mut body = None;
-    let path = match op {
-        "info" => "/".into(),
-        "health" => "/_cluster/health".into(),
-        "indices" => format!("/_cat/indices{}?format=json&s=index", suffix(0)?),
-        "mapping" => format!("{}/_mapping", suffix(0)?),
-        "esql" => {
-            body = Some(json!({"query":read(a.arg(0)?)?}).to_string());
-            "/_query?format=json".into()
-        }
-        "search" => {
-            body = Some(query(a)?);
-            format!("{}/_search", suffix(0)?)
-        }
-        "index" | "get" | "delete" => {
-            if op == "delete" && !a.has("force") {
-                return Err(invalid("Use --force to confirm deletion"));
+        "mapping" => ("GET", format!("/{}/_mapping", index()?)),
+        "search" => ("POST", format!("/{}/_search", index()?)),
+        "esql" => ("POST", "/_query?format=json".into()),
+        "index" => {
+            ctx.writable("index a document")?;
+            if a.pos.len() == 1 {
+                ("POST", format!("/{}/_doc", index()?))
+            } else {
+                ("PUT", format!("/{}/_doc/{}", index()?, doc()?))
             }
-            if op == "index" {
-                body = Some(object(a.get("body").unwrap_or("-"))?.to_string());
-            }
-            format!("{}/_doc{}", suffix(0)?, suffix(1)?)
         }
-        "es" | "kb" | "cloud" => {
-            body = a.get("body").map(read).transpose()?;
-            a.arg(1)?.into()
+        "get" => ("GET", format!("/{}/_doc/{}", index()?, doc()?)),
+        "delete" => {
+            ctx.writable("delete a document")?;
+            if !a.has("force") && !confirm_delete(a.arg(0)?, a.arg(1)?)? {
+                eprintln!("Cancelled");
+                return Ok(());
+            }
+            ("DELETE", format!("/{}/_doc/{}", index()?, doc()?))
+        }
+        _ if raw => {
+            let method = a.arg(0)?;
+            if !matches!(method, "GET" | "HEAD") {
+                ctx.writable(&format!("send a {method} request"))?
+            }
+            (method, a.arg(1)?.into())
         }
         _ => return Err(invalid("Unknown Elastic operation")),
     };
-    let raw = send(credentials, endpoint == "kibana", &method, &path, body)?;
-    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-        if a.has("json") {
-            println!("{v}");
+    let data = endpoint.send(ctx.credentials, method, &path, a.get("body"), raw)?;
+    if let Value::String(s) = data {
+        if s.is_empty() || s.ends_with('\n') {
+            print!("{s}")
         } else {
-            println!("{v:#}");
+            println!("{s}")
         }
-    } else if !raw.is_empty() {
-        println!("{}", raw.trim_end_matches('\n'));
+    } else if a.has("json") {
+        println!("{data}")
+    } else {
+        println!("{data:#}")
     }
     Ok(())
-}
-
-pub fn validate(_: &str, c: &Value) -> Result<String> {
-    for (k, path) in [
-        ("elasticsearch", "/_security/_authenticate"),
-        ("kibana", "/api/status"),
-        ("cloud", "/api/v1/deployments"),
-    ] {
-        if c[k].is_object() {
-            send(&c[k], k == "kibana", "GET", path, None)?;
-            return Ok(crate::google::text(&c[k], "url").into());
-        }
-    }
-    Err(config(
-        "The profile has no Elasticsearch, Kibana or Elastic Cloud connection",
-    ))
 }

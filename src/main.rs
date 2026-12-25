@@ -224,6 +224,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
             Some("discourse") if a.path == ["discourse", "get"] => {
                 discourse::topic_id(&a)?;
             }
+            Some("elastic") => elastic::prepare(&mut a)?,
             Some("notes") => notes::prepare(&mut a)?,
             Some("memory") => memory::prepare(&mut a)?,
             Some("jira" | "confluence") => atlassian::prepare(&mut a)?,
