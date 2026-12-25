@@ -97,4 +97,25 @@ await check("read",{chat:pn,receipts:false});
 await check("conversations",{unreadOnly:true});
 await resolve("saved");
 await session.stop();
-console.log(JSON.stringify({me,steps}));
+const connections=[];
+for(const code of [0,401,403,440]){
+  const store=memoryStore(), api=new FakeBaileys();
+  if(code) await store.set(CREDS_KEY,{me:{id:me},noiseKey:"n",registered:true});
+  const session=await WhatsAppSession.start(api,fakeHost(store));
+  if(code){
+    api.last.open();
+    await tick();
+    api.last.close(code);
+    await tick();
+  }
+  const status=session.status();
+  try{
+    await session.handle({operation:"send",params:{to:"unlisted",text:"hello"},readOnly:false});
+    assert.fail("send was accepted while disconnected");
+  }catch(e:any){
+    assert(e.suggestion);
+    connections.push({code,status,error:e.message+"\nSuggestion: "+e.suggestion,errorCode:e.code});
+  }
+  await session.stop();
+}
+console.log(JSON.stringify({me,steps,connections}));

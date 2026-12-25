@@ -1,6 +1,7 @@
 //! One daemon-owned session. The first stdin frame supplies the encryption key.
 //! Subsequent frames carry requests. Protocol state never travels back to the CLI.
 mod archive;
+mod connection;
 #[cfg(test)]
 mod history_tests;
 mod identity;
@@ -46,7 +47,7 @@ async fn download(client: &Client, msg: &wa::Message) -> Result<Vec<u8>, Failure
     Err("No media".into())
 }
 type Db = Arc<Mutex<Archive>>;
-type State = Arc<Mutex<Value>>;
+type State = Arc<Mutex<connection::Connection>>;
 fn history(db: &mut Archive, h: &wa::HistorySync, own: &str) -> Result<(), Failure> {
     for mapping in &h.phone_number_to_lid_mappings {
         if let (Some(lid), Some(pn)) = (&mapping.lid_jid, &mapping.pn_jid) {
@@ -140,12 +141,12 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
         let _ = client.logout().await;
         return Ok(Value::Null);
     }
+    let live = client.is_logged_in() && client.is_socket_connected();
     if op == "status" {
-        let mut v = state.lock().unwrap().clone();
-        if v["state"] == "connected" && !client.is_socket_connected() {
-            v["state"] = json!("reconnecting")
-        }
-        return Ok(v);
+        return Ok(state.lock().unwrap().status(live));
+    }
+    if op == "send" {
+        state.lock().unwrap().require_open(live)?;
     }
     if op == "conversations" {
         return db
@@ -174,9 +175,6 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
             }
             if r["readOnly"] != false || body.trim().is_empty() {
                 return Err("Cannot send".into());
-            }
-            if !client.is_logged_in() {
-                return Err("Not connected".into());
             }
             let (id, jid) = if recipient.number {
                 let found = client
@@ -208,13 +206,14 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
             Ok(result)
         }
         "read" => {
+            let online = state.lock().unwrap().require_open(live).is_ok();
             read_chat(
                 db,
                 &id,
                 limit("last"),
                 r["readOnly"] == false,
                 p["receipts"] != false,
-                client.is_logged_in() && client.is_socket_connected(),
+                online,
                 async |sender, ids| {
                     let sender = sender
                         .map(|s: &str| s.parse::<Jid>())
@@ -232,7 +231,7 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
             )
             .await
         }
-        "media" => media::fetch(client, db, &jid, &id, raw, s(p, "id")).await,
+        "media" => media::fetch(client, state, db, &jid, &id, raw, s(p, "id")).await,
         _ => Err("Unknown session operation".into()),
     }
 }
@@ -286,6 +285,16 @@ async fn main() -> Result<std::process::ExitCode, Failure> {
         Err(err) => Err(err),
     }
 }
+// The SDK requires all writes to stop before resetting a device. Preserve a
+// pending reset across crashes so a restarted worker never dials a revoked link.
+async fn reset_if_unlinked(database: &SqliteDatabase, db: &Db) -> Result<(), Failure> {
+    let pending = db.lock().unwrap().unlinked()?;
+    if pending {
+        database.reset_device(1).await?;
+        db.lock().unwrap().reset_complete()?;
+    }
+    Ok(())
+}
 async fn run() -> Result<(), Failure> {
     let mut input = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let init_frame: Value = serde_json::from_str(
@@ -299,27 +308,99 @@ async fn run() -> Result<(), Failure> {
     let db = Arc::new(Mutex::new(Archive::open(&key)?));
     let config =
         SqliteDatabaseConfig::default().with_connection_init(move |c| archive::init(c, &key));
-    let store = SqliteDatabase::open("device.db", config).await?.store(1);
-    let state = Arc::new(Mutex::new(json!({"state":"connecting"})));
+    let database = SqliteDatabase::open("device.db", config).await?;
+    reset_if_unlinked(&database, &db).await?;
+    let store = database.store(1);
+    let pairing = init_frame["pairing"] == true || init_frame["phone"].is_string();
+    let logout_db = db.clone();
+    let state = Arc::new(Mutex::new(connection::Connection::default()));
     let (qr, code, online, offline) = (state.clone(), state.clone(), state.clone(), state.clone());
     let (live, hist) = (db.clone(), db.clone());
-    let mut builder=Bot::builder().with_backend(store)
-.on_qr_code(move |value,_|{let state=qr.clone();async move{
-*state.lock().unwrap()=json!({"state":"pairing","qr":value})}})
-.on_pair_code(move |value,_|{let state=code.clone();async move{*state.lock().unwrap()=json!({"state":"pairing","code":value})}})
-.on_connected(move |client|{let state=online.clone();let db=live.clone();async move{
-*state.lock().unwrap()=json!({"state":"connected","account":client.pn().map(|j|format!("+{}",j.user))});
-if let Ok(groups)=client.groups().list_participating().await{let mut db=db.lock().unwrap();for g in groups{if let Some(name)=g.subject{let id=g.id.to_non_ad_string();let _=db.group(&id,&name);}}}
-}})
-.on_logged_out(move |_|{let state=offline.clone();async move{*state.lock().unwrap()=json!({"state":"logged_out"})}})
-.on_event_for(&[EventKind::HistorySync,EventKind::GroupUpdate,EventKind::MarkChatAsReadUpdate,EventKind::ContactUpdate,EventKind::ContactRemoved],move |event,client|{
-    let db=hist.clone();
-    async move{
-        let mut archive=db.lock().unwrap();
-        let own=client.pn().map(|j|j.to_non_ad_string());
-        if store_event(&mut archive,event.as_ref(),own.as_deref().unwrap_or("me")).is_err(){eprintln!("WhatsApp contact or history sync could not be saved");}
-    }
-});
+    let mut builder = Bot::builder()
+        .with_backend(store)
+        .on_qr_code(move |value, _| {
+            let state = qr.clone();
+            async move {
+                if pairing {
+                    state
+                        .lock()
+                        .unwrap()
+                        .challenge(json!({"state":"pairing","qr":value}))
+                }
+            }
+        })
+        .on_pair_code(move |value, _| {
+            let state = code.clone();
+            async move {
+                if pairing {
+                    state
+                        .lock()
+                        .unwrap()
+                        .challenge(json!({"state":"pairing","code":value}))
+                }
+            }
+        })
+        .on_connected(move |client| {
+            let state = online.clone();
+            let db = live.clone();
+            async move {
+                state
+                    .lock()
+                    .unwrap()
+                    .connected(client.pn().map(|j| format!("+{}", j.user)));
+                if let Ok(groups) = client.groups().list_participating().await {
+                    let mut db = db.lock().unwrap();
+                    for g in groups {
+                        if let Some(name) = g.subject {
+                            let id = g.id.to_non_ad_string();
+                            let _ = db.group(&id, &name);
+                        }
+                    }
+                }
+            }
+        })
+        .on_event_for(
+            &[
+                EventKind::LoggedOut,
+                EventKind::StreamReplaced,
+                EventKind::ConnectFailure,
+                EventKind::PairingQrCodesExhausted,
+                EventKind::PairError,
+                EventKind::Disconnected,
+            ],
+            move |event, _| {
+                let state = offline.clone();
+                let db = logout_db.clone();
+                async move {
+                    if state.lock().unwrap().event(event.as_ref())
+                        && db.lock().unwrap().unlink().is_err()
+                    {
+                        eprintln!("WhatsApp logout could not be saved");
+                    }
+                }
+            },
+        )
+        .on_event_for(
+            &[
+                EventKind::HistorySync,
+                EventKind::GroupUpdate,
+                EventKind::MarkChatAsReadUpdate,
+                EventKind::ContactUpdate,
+                EventKind::ContactRemoved,
+            ],
+            move |event, client| {
+                let db = hist.clone();
+                async move {
+                    let mut archive = db.lock().unwrap();
+                    let own = client.pn().map(|j| j.to_non_ad_string());
+                    if store_event(&mut archive, event.as_ref(), own.as_deref().unwrap_or("me"))
+                        .is_err()
+                    {
+                        eprintln!("WhatsApp contact or history sync could not be saved");
+                    }
+                }
+            },
+        );
     let incoming = db.clone();
     builder=builder.on_message(move|ctx|{let db=incoming.clone();async move{
 let from=&ctx.info.source;let chat=from.chat.to_non_ad_string();let sender=from.sender.to_non_ad_string();let mut db=db.lock().unwrap();
@@ -336,7 +417,9 @@ let _=db.add(&chat,json!({"id":ctx.info.id.to_string(),"at":ctx.info.timestamp.a
     }
     let bot = builder.build().await?;
     let client = bot.client();
-    if init_frame["offline"] != true {
+    if !pairing && client.pn().is_none() {
+        state.lock().unwrap().missing();
+    } else if init_frame["offline"] != true {
         tokio::spawn(bot.run());
     }
     while let Some(line) = input.next_line().await? {
@@ -359,7 +442,11 @@ let _=db.add(&chat,json!({"id":ctx.info.id.to_string(),"at":ctx.info.timestamp.a
         };
         println!("{result}")
     }
-    let _ = client.shutdown().await;
+    if client.shutdown().await.is_clean() {
+        reset_if_unlinked(&database, &db).await?;
+    } else {
+        eprintln!("WhatsApp shutdown did not finish cleanly");
+    }
     Ok(())
 }
 #[test]
@@ -386,8 +473,12 @@ fn encrypted_archive() {
             .unwrap();
     }
     assert_eq!(archive.conversations(true, 2).unwrap()[0]["unread"], 3);
+    archive.unlink().unwrap();
     drop(archive);
     let mut db = Archive::open(&key).unwrap();
+    assert!(db.unlinked().unwrap());
+    db.reset_complete().unwrap();
+    assert!(!db.unlinked().unwrap());
     let (msgs, refs) = db.messages(id, 20).unwrap();
     assert_eq!(msgs[0]["id"], "one");
     assert_eq!(refs[id], ["one", "two"]);

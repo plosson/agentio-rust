@@ -45,6 +45,34 @@ async fn read_receipt_races() -> Result<(), Failure> {
 #[ignore = "check.sh supplies a recording from the upstream fake socket"]
 async fn compare_bun_history() -> Result<(), Failure> {
     let recording: Value = serde_json::from_slice(&std::fs::read("/tmp/history.json")?)?;
+    use whatsapp_rust::wacore::types::events::{ConnectFailureReason, LoggedOut, StreamReplaced};
+    let cases = recording["connections"].as_array().unwrap();
+    assert_eq!(cases.len(), 4);
+    for case in cases {
+        let mut connection = connection::Connection::default();
+        let code = case["code"].as_i64().unwrap() as i32;
+        if code == 0 {
+            connection.missing();
+        } else {
+            connection.connected(phone(s(&recording, "me")));
+            let event = match code {
+                440 => Event::StreamReplaced(StreamReplaced::builder().build()),
+                _ => Event::LoggedOut(Box::new(
+                    LoggedOut::builder()
+                        .on_connect(false)
+                        .reason(ConnectFailureReason::from(code))
+                        .build(),
+                )),
+            };
+            assert_eq!(connection.event(&event), code == 401);
+            connection.challenge(json!({"qr":"stale"}));
+            connection.connected(None);
+        }
+        assert_eq!(connection.status(false), case["status"]);
+        let error = connection.require_open(true).unwrap_err();
+        assert_eq!(error.0, case["errorCode"]);
+        assert_eq!(error.1, case["error"]);
+    }
     let db = session()?;
     let mut checks = 0;
     for step in recording["steps"].as_array().unwrap() {
@@ -202,4 +230,36 @@ fn fixture_message(value: &Value) -> wa::Message {
         return wa::Message::text(s(value, "conversation"));
     }
     m
+}
+
+#[tokio::test]
+async fn recover_pending_logout() -> Result<(), Failure> {
+    let path = format!("/tmp/wa-logout-{}", std::process::id());
+    std::fs::create_dir(&path)?;
+    let archive = format!("{path}/archive.db");
+    let device = format!("{path}/device.db");
+    let key = "cd".repeat(32);
+    let config = SqliteDatabaseConfig::default()
+        .with_connection_init(|c| archive::init(c, &"cd".repeat(32)));
+    let database = SqliteDatabase::open(&device, config).await?;
+    database.provision_device(1).await?;
+    let mut before = Archive::open_file(&archive, &key)?;
+    let chat = "12345678@s.whatsapp.net";
+    before.add(
+        chat,
+        json!({"id":"1","at":1,"sender":chat}),
+        &wa::Message::text("cached"),
+        true,
+    )?;
+    before.unlink()?;
+    drop(before);
+    let db = Arc::new(Mutex::new(Archive::open_file(&archive, &key)?));
+    reset_if_unlinked(&database, &db).await?;
+    assert!(!db.lock().unwrap().unlinked()?);
+    assert_eq!(db.lock().unwrap().messages(chat, 1)?.0[0]["id"], "1");
+    assert_eq!(database.list_devices().await?.len(), 1);
+    drop(db);
+    drop(database);
+    std::fs::remove_dir_all(path)?;
+    Ok(())
 }

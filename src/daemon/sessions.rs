@@ -144,7 +144,7 @@ impl Worker {
             .spawn()
             .map_err(|_| down())?;
         let output = child.stdout.take().unwrap();
-        let init = json!({"key":secret,"phone":phone,"offline":cfg!(test)});
+        let init = json!({"key":secret,"phone":phone,"pairing":matches!(startup,Startup::Pair(_)),"offline":cfg!(test)});
         let mut stdin = child.stdin.take().unwrap();
         let (input, commands) = channel::<Value>();
         let (tx, answers) = channel();
@@ -272,6 +272,7 @@ fn parse_reply(line: &str) -> Result<Value> {
     if let Some(e) = v["error"].as_str() {
         let code = match text(&v, "code") {
             "NOT_FOUND" => "NOT_FOUND",
+            "AUTH_EXPIRED" => "AUTH_EXPIRED",
             "INVALID_PARAMS" => "INVALID_PARAMS",
             _ => "API_ERROR",
         };

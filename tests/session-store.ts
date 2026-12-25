@@ -45,8 +45,8 @@ try {
   const first=await child.stdout.getReader().read();
   assert.equal(JSON.parse(new TextDecoder().decode(first.value)).event,"listening");
   const {url,token}=await Bun.file(home+"/daemon.json").json();
-  const api=(suffix="",method="GET")=>fetch(url+"/v1/sessions/whatsapp/test"+suffix,{
-    method,headers:{authorization:"Bearer "+token},body:method==="POST"?"{}":undefined,signal:AbortSignal.timeout(3000)});
+  const api=(suffix="",method="GET",params={})=>fetch(url+"/v1/sessions/whatsapp/test"+suffix,{
+    method,headers:{authorization:"Bearer "+token},body:method==="POST"?JSON.stringify(params):undefined,signal:AbortSignal.timeout(3000)});
   async function mismatch(){
 
     const status=await (await api()).json();
@@ -63,13 +63,16 @@ try {
   await mismatch();
   assert.deepEqual(trace("exits"),["78","0","78"]);
   await save(correct);
-  assert.equal((await (await api()).json()).state,"connecting");
+  assert.deepEqual(await (await api()).json(),{state:"needs_pairing",detail:"no linked account in the store",readOnly:false});
+  const send=await api("/send","POST",{to:"unlisted",text:"hello"});
+  assert.equal(send.status,409);
+  assert.deepEqual(await send.json(),{code:"AUTH_EXPIRED",error:"This WhatsApp profile needs pairing: no linked account in the store",suggestion:"Run: agentio whatsapp profile add --profile <name>"});
   // A stale credentials entry alone must never keep a deleted profile running.
   await save(correct,[]);
   assert.equal((await api()).status,404);
   assert.deepEqual(trace("exits"),["78","0","78","0"]);
   await save(correct);
-  assert.equal((await (await api()).json()).state,"connecting");
+  assert.deepEqual(await (await api()).json(),{state:"needs_pairing",detail:"no linked account in the store",readOnly:false});
 } finally {
   child.kill("SIGTERM");
   await child.exited;

@@ -71,6 +71,23 @@ pub struct Archive {
     db: SqliteConnection,
 }
 impl Archive {
+    pub fn unlink(&mut self) -> Result<(), Failure> {
+        sql_query("INSERT OR IGNORE INTO pending_reset(device) VALUES (1)")
+            .execute(&mut self.db)?;
+        Ok(())
+    }
+    pub fn unlinked(&mut self) -> Result<bool, Failure> {
+        Ok(
+            sql_query("SELECT 'pending' AS data FROM pending_reset WHERE device=1")
+                .get_result::<Row>(&mut self.db)
+                .optional()?
+                .is_some(),
+        )
+    }
+    pub fn reset_complete(&mut self) -> Result<(), Failure> {
+        sql_query("DELETE FROM pending_reset WHERE device=1").execute(&mut self.db)?;
+        Ok(())
+    }
     pub fn open(key: &str) -> Result<Self, Failure> {
         Self::open_file("messages.db", key)
     }
@@ -83,6 +100,7 @@ impl Archive {
         sql_query("CREATE INDEX IF NOT EXISTS by_chat ON messages(chat,at DESC)")
             .execute(&mut db)?;
         db.transaction::<_,Failure,_>(|db|{
+            sql_query("CREATE TABLE IF NOT EXISTS pending_reset(device INTEGER PRIMARY KEY)").execute(db)?;
             sql_query("CREATE TABLE IF NOT EXISTS aliases(lid TEXT PRIMARY KEY,pn TEXT NOT NULL)").execute(db)?;
             sql_query("CREATE TABLE IF NOT EXISTS labels(jid TEXT,source TEXT,name TEXT NOT NULL,PRIMARY KEY(jid,source))").execute(db)?;
             if sql_query("SELECT name AS data FROM sqlite_master WHERE type='table' AND name='chats'")

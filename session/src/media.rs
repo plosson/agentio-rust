@@ -257,6 +257,7 @@ fn failure(id: &str, status: Option<u16>) -> RecipientError {
 
 pub async fn fetch(
     client: &Arc<Client>,
+    state: &State,
     db: &Db,
     jid: &Jid,
     chat: &str,
@@ -268,10 +269,17 @@ pub async fn fetch(
             RecipientError("INVALID_PARAMS", "id must be a non-empty string".into()).into(),
         );
     }
-    let (msg,info)=resolve(db,chat,raw,id,Duration::from_secs(20),async |action|{
-        if !client.is_logged_in()||!client.is_socket_connected(){return Err(RecipientError("API_ERROR","WhatsApp is not connected (connecting)\nSuggestion: Try again in a moment, or check `agentio whatsapp status`".into()).into())}
-        action.send(client,jid).await.map_err(|_|Failure::from(unavailable(id)))
-    }).await?;
+    let (msg, info) = resolve(db, chat, raw, id, Duration::from_secs(20), async |action| {
+        state
+            .lock()
+            .unwrap()
+            .require_open(client.is_logged_in() && client.is_socket_connected())?;
+        action
+            .send(client, jid)
+            .await
+            .map_err(|_| Failure::from(unavailable(id)))
+    })
+    .await?;
     let content = download(client, &msg)
         .await
         .map_err(|e| failure(id, e.as_ref().http_status()))?;

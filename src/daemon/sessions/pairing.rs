@@ -61,6 +61,9 @@ impl Pending {
         };
         match text(&v, "state") {
             "connected" => Ok(Some(json!({"state":"paired","account":v["account"]}))),
+            "needs_pairing" | "closed" | "replaced" => {
+                Ok(Some(json!({"state":"error","message":v["detail"]})))
+            }
             "logged_out" => Ok(Some(
                 json!({"state":"error","message":"Phone disconnected"}),
             )),
