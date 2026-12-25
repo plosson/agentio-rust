@@ -252,6 +252,9 @@ fn run(
     {
         return Err(no_vault());
     }
+    if a.path == ["status"] {
+        return status::run(home, &a, cat);
+    }
     if a.path == ["claude", "ask"] || a.path == ["chatgpt", "ask"] {
         ask::prepare(&mut a)?
     }
@@ -409,7 +412,6 @@ fn run(
             mcp::add_profile(&mut mcp::Backend::Local(&mut store), &a, a.arg(0)?)
         }
         ["mcp", _] => mcp::manage(&mut mcp::Backend::Local(&mut store), &a, cat),
-        ["status"] => status::run(&mut store, &a, cat),
         ["vault", "init" | "set" | "passphrase" | "import"] => Ok(()),
         ["vault", "clear"] => {
             if !a.has("force") && path.map(Path::new) != Some(store.path.as_path()) {
@@ -501,6 +503,10 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
                 print!("{help}");
                 return;
             }
+        }
+        if code == "STATUS_FAILED" {
+            eprintln!("Error: {message}");
+            std::process::exit(1)
         }
         if code == "CLI_SYNTAX" {
             eprintln!("error: {message}");

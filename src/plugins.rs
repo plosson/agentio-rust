@@ -286,6 +286,14 @@ pub fn configure(store: &mut dyn profiles::Target, a: &Args, svc: &str) -> Resul
     })?;
     f(store, a)
 }
+pub(crate) fn no_credentials(svc: &str, id: &str) -> Error {
+    Error(
+        "AUTH_FAILED",
+        format!(
+            "No credentials found for {svc} profile \"{id}\"\nSuggestion: Run: agentio {svc} profile add --profile {id}"
+        ),
+    )
+}
 pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
     let svc = a.path[0].as_str();
     let plugin = lookup(svc)
@@ -303,7 +311,7 @@ pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
         crate::usage::local(store, svc, &id, a)
     }
     if let Backend::Remote(hub, data) = &mut backend {
-        let response = hub.credentials(svc, &id, a)?;
+        let response = hub.strict_credentials(svc, &id, a)?;
         read_only |= response["readOnly"] == true;
         if !response["credentials"].is_object() {
             return Err(config("Invalid credentials from hub"));
@@ -322,7 +330,7 @@ pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
     }
     let credentials = backend.data()["credentials"][svc][&id].clone();
     if !credentials.is_object() {
-        return Err(Error("NOT_FOUND", "No credentials stored".into()));
+        return Err(no_credentials(svc, &id));
     }
     let ctx = Context {
         remote,

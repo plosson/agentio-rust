@@ -39,6 +39,7 @@ docker run --network none --rm agentio-rust-dev bun tests/plugin-cli.ts
 docker run --network none --rm agentio-rust-dev bun tests/plugin-setup.ts
 docker run --network none --rm agentio-rust-dev sh tests/lifecycle.sh
 docker run --network none --rm agentio-rust-dev bun tests/hub-refresh.ts
+docker run --network none --rm agentio-rust-dev bun tests/status.ts
 docker run --network none --rm agentio-rust-dev bun tests/reauth.ts
 docker run --network none --rm agentio-rust-dev bun tests/profiles.ts
 docker run --network none --rm agentio-rust-dev bun tests/secrets.ts

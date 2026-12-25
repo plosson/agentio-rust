@@ -32,6 +32,14 @@ impl Refresh {
     }
 }
 
+pub fn supported(svc: &str, data: &Value, extensions: &Value) -> bool {
+    extensions["external"][svc]["spec"]["profile"]["refresh"].is_array()
+        || data["config"]["mcp"][svc].is_object()
+        || crate::plugins::lookup(svc)
+            .and_then(|p| p.refresh)
+            .is_some()
+}
+
 pub fn exchange(
     service: &str,
     name: &str,
@@ -60,6 +68,26 @@ pub fn exchange(
             Error("TOKEN_EXPIRED", format!("{message}\nSuggestion: {help}"))
         }
     })
+}
+
+/// Only commit an exchange if it still belongs to the same configured
+/// profile and server. An owner may have replaced either while we waited.
+pub fn ensure_current(
+    data: &Value,
+    svc: &str,
+    name: &str,
+    old: &Value,
+    definition: &Value,
+) -> Result<()> {
+    if data["credentials"][svc][name] != *old
+        || data["config"]["mcp"][svc] != *definition
+        || !crate::google::items(&data["config"]["profiles"], svc)
+            .iter()
+            .any(|e| crate::vault::name(e) == Some(name))
+    {
+        return Err(Error("API_ERROR", "Profile changed during refresh".into()));
+    }
+    Ok(())
 }
 
 pub fn update(

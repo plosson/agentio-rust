@@ -1,0 +1,104 @@
+import {createHash} from "node:crypto";
+import assert from "node:assert/strict";
+import {existsSync,mkdtempSync,rmSync,statSync,writeFileSync,readFileSync} from "node:fs";
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/status-");
+const env={...process.env,HOME:home,AGENTIO_HOME:home+"/config",NODE_ENV:"test",
+  AGENTIO_PASSPHRASE:"status comparison password",AGENTIO_NO_AUTO_UPDATE:"1"};
+const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
+const calls:string[]=[];
+let mode="",failed=0,count=0;
+let generation=1;
+function definition(){
+  const definition={v:1,url:hub.url.origin+"/tool",displayName:"Sample "+generation,
+    era:{kind:"legacy",protocolVersion:"2025-03-26",checkedAt:"now"},
+    catalog:{fetchedAt:"now",fromProfile:"one",hash:"fixture",tools:[]}};
+  const hash=createHash("sha256").update(JSON.stringify(definition)).digest("hex");
+  return {kind:"mcp",hash,definition};
+}
+const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const path=new URL(req.url).pathname;
+  calls.push(req.method+" "+path);
+  const failure=(code:string,status:number)=>Response.json({error:"fixture failure",code,suggestion:"fixture help"},{status});
+  if(mode==="mcp"){
+    if(path==="/v1/profiles")return Response.json({canManageProfiles:false,
+      services:[{kind:"mcp",id:"demo",hash:definition().hash}],
+      profiles:["one","two"].map(name=>({service:"demo",name,hasCredentials:true,readOnly:false}))});
+    if(path==="/v1/services/demo")return Response.json(definition());
+    if(path.endsWith("/credentials"))return Response.json({credentials:{v:1,auth:"none",headers:{}},refreshed:false});
+    if(path==="/tool"){
+      if(req.method==="DELETE")return new Response(null,{status:204});
+      const {id,method}=await req.json();
+      calls.push(method);
+      if(method==="notifications/initialized")return new Response(null,{status:202});
+      const result=method==="initialize"?{protocolVersion:"2025-03-26",capabilities:{},serverInfo:{name:"sample"}}:{tools:[{name:"one"}]};
+      return Response.json({jsonrpc:"2.0",id,result},{headers:{"Mcp-Session-Id":"sample"}});
+    }
+  }
+  if(path==="/v1/profiles"){
+    if(mode.startsWith("listing-"))return failure(mode.slice(8),401);
+    if(mode==="legacy")return Response.json({profiles:[]});
+    return Response.json({canManageProfiles:false,profiles:[
+      {service:"secrets",name:"empty",hasCredentials:false,readOnly:true},
+      {service:"secrets",name:"ok",hasCredentials:true,description:"read me",readOnly:false},
+      {service:"secrets",name:"last",hasCredentials:true,readOnly:true},
+      {service:"orphan",name:"missing",hasCredentials:true,readOnly:false}
+    ]});
+  }
+  if(path==="/v1/profiles/secrets/last/credentials" && mode){
+    if(mode==="no-store")return Response.json({code:"NOT_FOUND",error:"No credentials stored for secrets/last"},{status:404});
+    return failure(mode,403);
+  }
+  if(path.endsWith("/credentials"))return Response.json({credentials:{values:{demo:"private-fixture"}},refreshed:false});
+  return failure("NOT_FOUND",404);
+}});
+const token="agio1."+Buffer.from(JSON.stringify({v:1,url:hub.url.origin,kid:"fixture"})).toString("base64url")+".demo";
+async function compare(flags:string[],overrides:Record<string,string>){
+  async function run(cmd:string[]){
+    calls.length=0;
+    const clientEnv={...env,...overrides};
+    if(mode==="mcp")clientEnv.AGENTIO_HOME=home+(cmd===rust?"/rust":"/bun");
+    const c=Bun.spawn([...cmd,"status",...flags],{env:clientEnv,stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
+    const [status,out,err]=await Promise.all([c.exited,new Response(c.stdout).text(),new Response(c.stderr).text()]);
+    assert(!out.includes("private-fixture")&&!err.includes("private-fixture"));
+    return {status,out,err,calls:[...calls]};
+  }
+  const expected=await run(reference),actual=await run(rust);
+  count++;
+  try{assert.deepEqual(actual,expected)}
+  catch(e){failed++;console.error(mode,flags.join(" "),e.message.slice(0,1050))}
+}
+try{
+  assert.equal(Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env}).exitCode,0);
+  for(const flags of [[],["--json"],["--no-test"],["--no-test","--json"]]){
+    mode="locked";await compare(flags,{AGENTIO_PASSPHRASE:"wrong"});
+    mode="bad-token";await compare(flags,{AGENTIO_TOKEN:"bad"});
+    for(mode of ["","legacy","listing-AUTH_FAILED","listing-VAULT_LOCKED","listing-RATE_LIMITED",
+      ...(!flags.includes("--no-test")?["no-store","PERMISSION_DENIED","TOKEN_EXPIRED","AUTH_EXPIRED","AUTH_FAILED","RATE_LIMITED","VAULT_LOCKED","NOT_FOUND"]:[])]){
+      await compare(flags,{AGENTIO_TOKEN:token});
+    }
+  }
+  mode="mcp";
+  await compare(["--json"],{AGENTIO_TOKEN:token});
+  assert.equal(calls.filter(s=>s==="GET /v1/services/demo").length,1);
+  await compare(["--json"],{AGENTIO_TOKEN:token});
+  assert(!calls.includes("GET /v1/services/demo"));
+  const scope=createHash("sha256").update(hub.url.origin).digest("hex").slice(0,24);
+  for(const client of ["bun","rust"]){
+    const path=home+"/"+client+"/cache/mcp/"+scope+"/demo.json";
+    assert.equal(statSync(path).mode & 0o777,0o600);
+    assert.deepEqual(JSON.parse(readFileSync(path,"utf8")),definition());
+    writeFileSync(path,"broken cache");
+  }
+  await compare(["--json"],{AGENTIO_TOKEN:token});
+  assert(calls.includes("GET /v1/services/demo"));
+  generation++;
+  await compare(["--json"],{AGENTIO_TOKEN:token});
+  assert(calls.includes("GET /v1/services/demo"));
+  await compare(["--json"],{AGENTIO_TOKEN:token,AGENTIO_SAFE_MODE:"1"});
+  mode="unreachable";
+  hub.stop(true);
+  for(const flags of [[],["--json"]])await compare(flags,{AGENTIO_TOKEN:token});
+  assert.equal(failed,0);
+  console.log(count+" status comparisons matched Bun output, requests and exit codes");
+}finally{hub.stop(true);rmSync(home,{recursive:true,force:true})}

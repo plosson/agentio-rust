@@ -32,11 +32,7 @@ fn safe_error(svc: &str, cat: &Value, old: &Value, mut error: Error) -> Error {
 
 impl Job {
     pub fn supported(svc: &str, data: &Value, extensions: &Value) -> bool {
-        extensions["external"][svc]["spec"]["profile"]["refresh"].is_array()
-            || data["config"]["mcp"][svc].is_object()
-            || crate::plugins::lookup(svc)
-                .and_then(|p| p.refresh)
-                .is_some()
+        crate::lifecycle::supported(svc, data, extensions)
     }
     pub fn start(service: String, name: String, data: &Value, extensions: &Value) -> Result<Self> {
         Self::start_with(service, name, data, extensions, Refresh::Hub)
@@ -120,14 +116,7 @@ impl Job {
         };
         let mut store = VaultRef { home, path }.open(Some(password))?;
         authorize(&store.data)?;
-        if store.data["credentials"][svc][name] != old
-            || store.data["config"]["mcp"][svc] != definition
-            || !crate::google::items(&store.data["config"]["profiles"], svc)
-                .iter()
-                .any(|e| vault::name(e) == Some(name))
-        {
-            return Err(Error("API_ERROR", "Profile changed during refresh".into()));
-        }
+        crate::lifecycle::ensure_current(&store.data, svc, name, &old, &definition)?;
         store.data["credentials"][svc][name] = next;
         store.save()?;
         *data = store.data;

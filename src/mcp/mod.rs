@@ -2,6 +2,7 @@ mod oauth;
 pub use oauth::refresh;
 mod backend;
 pub use backend::Backend;
+pub(crate) use backend::remote_definition;
 mod definition;
 pub use definition::parse_definition;
 mod flags;
@@ -26,15 +27,7 @@ pub fn command_name(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
-fn catalog(
-    cmd: &str,
-    url: &str,
-    cred: &Value,
-    profile: &str,
-    old: &Value,
-    accept: bool,
-) -> Result<Value> {
-    let mut client = Transport::connect(url, cred, &Value::Null)?;
+fn list_tools(client: &mut Transport<'_>) -> Result<(Vec<Value>, Option<Value>)> {
     let mut raw = vec![];
     let mut params = json!({});
     let mut ttl = None;
@@ -57,6 +50,18 @@ fn catalog(
         }
         params["cursor"] = cursor.into()
     }
+    Ok((raw, ttl))
+}
+fn catalog(
+    cmd: &str,
+    url: &str,
+    cred: &Value,
+    profile: &str,
+    old: &Value,
+    accept: bool,
+) -> Result<Value> {
+    let mut client = Transport::connect(url, cred, &Value::Null)?;
+    let (raw, ttl) = list_tools(&mut client)?;
     let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&raw).unwrap()));
     let mut tools = vec![];
     let mut used = std::collections::HashSet::new();
@@ -522,10 +527,11 @@ fn authorize(url: &str, a: &Args, cred: &mut Value, existing: &Value) -> Result<
     }
     Ok(())
 }
-pub fn validate(cmd: &str, profile: &str, def: &Value, c: &Value) -> Result<String> {
+pub fn validate(cmd: &str, _profile: &str, def: &Value, c: &Value) -> Result<String> {
     parse_definition(cmd, def)?;
-    let v = catalog(cmd, text(def, "url"), c, profile, def, false)?;
-    Ok(format!("{} tools", items(&v["catalog"], "tools").len()))
+    let mut client = Transport::connect(text(def, "url"), c, &def["era"])?;
+    let (tools, _) = list_tools(&mut client)?;
+    Ok(format!("{} tools", tools.len()))
 }
 pub fn renew(cmd: &str, profile: &str, def: &Value, c: &Value, a: &Args) -> Result<Value> {
     parse_definition(cmd, def)?;

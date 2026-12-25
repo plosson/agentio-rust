@@ -85,9 +85,31 @@ done
 test -f "$HOME/waiting"
 grep -q 'retry .*healthy 1' "$HOME/stream"
 ! grep -q 'stale ' "$HOME/stream" || exit 1
+# Another writer can update an unrelated profile while the validator waits.
+timeout 5 ./target/release/agentio rotating profile update --profile static --description "concurrent edit"
+test -f "$HOME/pause"
 rm "$HOME/pause"
 wait "$status_pid"
 test ! -s "$HOME/stderr"
 diff -u "$HOME/bun-text" "$HOME/stream"
 echo "Status output matched Bun and streamed the first result before the next validation completed"
+r status --json --no-test | grep -q 'concurrent edit'
+# A simultaneous sign-in replaces the checked profile. Do not retry using
+# its obsolete credentials or overwrite the replacement with a late result.
+seed
+rm -f "$HOME/waiting"
+touch "$HOME/pause"
+r status --json > "$HOME/race" &
+status_pid=$!
+for i in $(seq 1 200); do
+  [ -f "$HOME/waiting" ] && break
+  sleep .05
+done
+test -f "$HOME/waiting"
+timeout 5 ./target/release/agentio profile reauth rotating stale --no-browser
+rm "$HOME/pause"
+wait "$status_pid"
+grep -q 'Profile changed during refresh' "$HOME/race"
+r rotating inspect --profile stale --json | grep -q '"count": 10'
+echo "Local validation allowed concurrent edits and preserved replacement credentials"
 bun tests/keepalive.ts

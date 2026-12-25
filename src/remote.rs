@@ -76,7 +76,13 @@ impl Hub {
                 .send_empty(),
             _ => return Err(invalid("Invalid hub method")),
         }
-        .map_err(|_| unreachable_hub(&self.url))?;
+        .map_err(|e| match e {
+            ureq::Error::Io(io) if io.kind()==std::io::ErrorKind::ConnectionRefused => Error(
+                "NETWORK_ERROR",
+                format!("Cannot reach the vault hub at {}: ECONNREFUSED: Unable to connect. Is the computer able to access the url?\nSuggestion: Check the network, and that the hub daemon is running",self.url)
+            ),
+            _ => unreachable_hub(&self.url)
+        })?;
         hub_response(&self.url, method, path, res)
     }
     pub fn credentials(&self, svc: &str, id: &str, a: &Args) -> Result<Value> {
@@ -85,6 +91,24 @@ impl Hub {
             &format!("{}/credentials", route(svc, id)),
             json!({"command":a.path.join(" ")}),
         )
+    }
+    pub fn strict_credentials(&self, svc: &str, id: &str, a: &Args) -> Result<Value> {
+        match self.credentials(svc, id, a) {
+            Err(Error("NOT_FOUND", reason)) if !reason.starts_with("No credentials stored") => {
+                Err(Error(
+                    "NOT_FOUND",
+                    format!(
+                        "The vault hub at {} cannot hand out {svc}/{id}: {reason}",
+                        self.url
+                    ),
+                ))
+            }
+            Err(Error("NOT_FOUND", _)) => Err(crate::plugins::no_credentials(svc, id)),
+            Ok(value) if value["credentials"].is_null() => {
+                Err(crate::plugins::no_credentials(svc, id))
+            }
+            result => result,
+        }
     }
     pub fn save_credentials(&self, svc: &str, id: &str, credentials: &Value) -> Result<()> {
         self.request("PUT", &route(svc, id), json!({"credentials":credentials}))?;
@@ -289,7 +313,29 @@ impl Hub {
                 crate::status::cli_checks(&data["config"]["profiles"]);
                 return Ok(());
             }
-            ["status"] => return crate::status::remote(&self, home, &data, manage, a, cat),
+            ["status"] => {
+                if std::env::var("AGENTIO_SAFE_MODE").as_deref() != Ok("1") {
+                    for summary in services {
+                        let id = crate::google::text(summary, "id");
+                        if summary["kind"] == "mcp"
+                            && ids.contains(&id)
+                            && !crate::google::items(&data["config"]["profiles"], id).is_empty()
+                            && let Ok(def) =
+                                crate::mcp::remote_definition(&self, home, id, &summary["hash"])
+                        {
+                            data["config"]["mcp"][id] = def;
+                        }
+                    }
+                }
+                return crate::status::remote(
+                    &self,
+                    home,
+                    &data,
+                    listing["canManageProfiles"].as_bool(),
+                    a,
+                    cat,
+                );
+            }
             ["profile", "list"] => println!(
                 "{}",
                 vault::profiles(&data, &cat["services"], a.pos.first().map(String::as_str))
@@ -370,7 +416,7 @@ impl Hub {
                 let entry = crate::profiles::resolve(&data, svc, a)?;
                 let profile = vault::name(entry).ok_or_else(|| config("Malformed profile"))?;
                 command.authorize(profile, entry["readOnly"] == true, true)?;
-                let answer = self.credentials(svc, profile, a)?;
+                let answer = self.strict_credentials(svc, profile, a)?;
                 command.authorize(profile, answer["readOnly"] != false, true)?;
                 return command.execute(profile, answer["credentials"].clone());
             }

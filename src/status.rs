@@ -1,4 +1,8 @@
-use crate::{cli::*, store::Store, vault};
+use crate::{
+    cli::*,
+    store::{Snapshot, Store},
+    vault,
+};
 use serde_json::{Value, json};
 use std::{io::IsTerminal, path::Path, sync::mpsc, thread, time::Duration};
 
@@ -118,52 +122,69 @@ pub fn cli_checks(profiles: &Value) {
     }
 }
 
-pub fn run(store: &mut Store, a: &Args, cat: &Value) -> Result<()> {
-    let report = local(store, a, cat)?;
-    if a.has("json") {
-        println!("{report:#}");
+pub fn run(home: std::path::PathBuf, a: &Args, cat: &Value) -> Result<()> {
+    // The status command streams its heading before opening the vault or
+    // contacting the hub. Its action catches failures even in JSON mode.
+    let human = !a.has("json");
+    if human {
+        println!("agentio v{}", env!("CARGO_PKG_VERSION"));
     }
-    Ok(())
+    let run = || -> Result<()> {
+        if let Some(hub) = crate::remote::Hub::from_home(&home)? {
+            if human {
+                println!("Hub: {}\n", hub.url);
+            }
+            return hub.run(&home, cat, a);
+        }
+        if human {
+            println!("Config: {}\n", home.display());
+        }
+        let report = local(Store::open(home, a)?, a, cat)?;
+        if !human {
+            println!("{report:#}");
+        }
+        Ok(())
+    };
+    run().map_err(|e| {
+        Error(
+            "STATUS_FAILED",
+            e.1.split("\nSuggestion: ")
+                .next()
+                .unwrap_or_default()
+                .into(),
+        )
+    })
 }
-fn local(store: &mut Store, a: &Args, cat: &Value) -> Result<Value> {
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Local(&'a Snapshot),
+    Remote(&'a crate::remote::Hub, &'a Value),
+}
+
+fn local(store: Store, a: &Args, cat: &Value) -> Result<Value> {
     let home = store.home.clone();
-    let data = store.data["config"]["profiles"].clone();
+    let snapshot = store.detach();
     let report = json!({"version":env!("CARGO_PKG_VERSION"),"configDir":home,"services":{}});
-    collect(report, &data, &home, a, cat, Some(store), None)
+    collect(report, &home, a, cat, Source::Local(&snapshot))
 }
 pub fn remote(
     hub: &crate::remote::Hub,
     home: &Path,
     data: &Value,
-    manage: bool,
+    manage: Option<bool>,
     a: &Args,
     cat: &Value,
 ) -> Result<()> {
-    let report = remote_report(hub, home, data, manage, a, cat)?;
+    let mut report = json!({"version":env!("CARGO_PKG_VERSION"),"hub":hub.url});
+    if let Some(flag) = manage {
+        report["canManageProfiles"] = flag.into();
+    }
+    report["services"] = json!({});
+    let report = collect(report, home, a, cat, Source::Remote(hub, data))?;
     if a.has("json") {
         println!("{report:#}");
     }
     Ok(())
-}
-fn remote_report(
-    hub: &crate::remote::Hub,
-    home: &Path,
-    data: &Value,
-    manage: bool,
-    a: &Args,
-    cat: &Value,
-) -> Result<Value> {
-    let report = json!({"version":env!("CARGO_PKG_VERSION"),"hub":hub.url,"canManageProfiles":manage,"services":{}});
-    let report = collect(
-        report,
-        &data["config"]["profiles"],
-        home,
-        a,
-        cat,
-        None,
-        Some(hub),
-    )?;
-    Ok(report)
 }
 fn failure(err: Error) -> Value {
     let message = if err.0 == "TOKEN_EXPIRED" {
@@ -180,63 +201,79 @@ pub(crate) fn validation(result: Result<String>) -> Value {
         Err(err) => failure(err),
     }
 }
-fn check_profile(
-    id: &str,
-    name: &str,
-    a: &Args,
-    cat: &Value,
-    store: Option<&mut Store>,
-    hub: Option<&crate::remote::Hub>,
-) -> Result<Value> {
-    use crate::lifecycle::{Refresh, update};
+fn check_profile(id: &str, name: &str, a: &Args, cat: &Value, source: Source<'_>) -> Result<Value> {
+    use crate::lifecycle::{Refresh, ensure_current, exchange};
     let plugin = crate::plugins::lookup(id);
     let external = cat["external"][id]["spec"]["profile"].is_object();
-    let mcp = if plugin.is_none() && !external && crate::mcp::command_name(id) {
-        if let Some(hub) = hub {
-            match hub.request("GET", &format!("/v1/services/{id}"), Value::Null) {
-                Ok(response) => response["definition"].clone(),
-                Err(Error("NOT_FOUND", _)) => Value::Null,
-                Err(e) => return Err(e),
-            }
-        } else {
-            store.as_ref().unwrap().data["config"]["mcp"][id].clone()
+    let mcp = if plugin.is_none()
+        && !external
+        && crate::mcp::command_name(id)
+        && std::env::var("AGENTIO_SAFE_MODE").as_deref() != Ok("1")
+        && cat["help"].get(id).is_none()
+    {
+        match source {
+            Source::Local(st) => &st.data["config"]["mcp"][id],
+            Source::Remote(_, data) => &data["config"]["mcp"][id],
         }
     } else {
-        Value::Null
+        &Value::Null
     };
     if !mcp.is_object() && !external && plugin.is_none() {
         return Ok(json!({"valid":false,"error":"plugin is not installed in this agentio build"}));
     }
-    let validate = |c: &Value| validate_profile(id, name, cat, &mcp, c);
-    if let Some(hub) = hub {
-        return validate(&hub.credentials(id, name, a)?["credentials"]);
+    let validate = |c: &Value| validate_profile(id, name, cat, mcp, c);
+    let snapshot = match source {
+        Source::Remote(hub, _) => {
+            return validate(&hub.strict_credentials(id, name, a)?["credentials"]);
+        }
+        Source::Local(snapshot) => snapshot,
+    };
+    let mut credentials = snapshot.data["credentials"][id][name].clone();
+    let definition = &snapshot.data["config"]["mcp"][id];
+    if !crate::lifecycle::supported(id, &snapshot.data, cat) {
+        return validate(&credentials);
     }
-    let st = store.unwrap();
-    update(st, id, name, cat, Refresh::Local)?;
-    let result = validate(&st.data["credentials"][id][name])?;
-    // Only retry a failed validation, never a failed exchange. A server may
-    // reject a token early, or explicitly require a new interactive sign-in.
-    if retry(&result) && update(st, id, name, cat, Refresh::Forced)? {
-        return validate(&st.data["credentials"][id][name]);
+    let refresh = |policy, credentials: &mut Value| -> Result<bool> {
+        if policy == Refresh::Forced {
+            // A long validation must not trigger a retry with a credential
+            // that has since been replaced or removed.
+            ensure_current(&snapshot.reopen()?.data, id, name, credentials, definition)?;
+        }
+        let Some(next) = exchange(id, name, credentials, mcp.is_object(), cat, policy)? else {
+            return Ok(false);
+        };
+        let mut current = snapshot.reopen()?;
+        ensure_current(&current.data, id, name, credentials, definition)?;
+        current.data["credentials"][id][name] = next.clone();
+        current.save()?;
+        *credentials = next;
+        Ok(true)
+    };
+    refresh(Refresh::Local, &mut credentials)?;
+    let result = validate(&credentials)?;
+    if retry(&result) && refresh(Refresh::Forced, &mut credentials)? {
+        return validate(&credentials);
     }
     Ok(result)
 }
 
 fn collect(
     mut report: Value,
-    data: &Value,
     home: &Path,
     a: &Args,
     cat: &Value,
-    mut store: Option<&mut Store>,
-    hub: Option<&crate::remote::Hub>,
+    source: Source<'_>,
 ) -> Result<Value> {
-    let profiles = data
+    let data = match source {
+        Source::Local(st) => &st.data,
+        Source::Remote(_, data) => data,
+    };
+    let profiles = data["config"]["profiles"]
         .as_object()
         .ok_or_else(|| config("Malformed profiles"))?;
     let ids = vault::service_order(profiles, &cat["services"]);
     let output = (a.path == ["status"] && !a.has("json"))
-        .then(|| TextOutput::new(&report, profiles, !a.has("no-test")));
+        .then(|| TextOutput::new(profiles, !a.has("no-test")));
     let mut index = 0;
     for id in ids {
         for entry in profiles[id].as_array().into_iter().flatten() {
@@ -247,10 +284,18 @@ fn collect(
                 .filter(|o| o.progress)
                 .map(|o| Spinner::start(format!("{id} {name} ({index}/{})", o.total)));
             let mut row = row(entry, name);
-            let missing = store.as_ref().map_or_else(
-                || entry["hasCredentials"] == false,
-                |st| st.data["credentials"][id][name].is_null(),
-            );
+            if matches!(source, Source::Remote(..)) {
+                let fields = row.as_object_mut().unwrap();
+                fields.retain(|k, v| match k.as_str() {
+                    "readOnly" => v == true,
+                    "description" => v.as_str().is_some_and(|s| !s.is_empty()),
+                    _ => true,
+                });
+            }
+            let missing = match source {
+                Source::Remote(..) => entry["hasCredentials"] != true,
+                Source::Local(st) => st.data["credentials"][id][name].is_null(),
+            };
             if missing {
                 row["status"] = "no-creds".into()
             } else if a.has("no-test") {
@@ -259,7 +304,7 @@ fn collect(
                 let result = if id == "whatsapp" {
                     validation(crate::whatsapp::health(home, name))
                 } else {
-                    checked(check_profile(id, name, a, cat, store.as_deref_mut(), hub))?
+                    checked(check_profile(id, name, a, cat, source))?
                 };
                 apply(&mut row, &result);
             }
@@ -315,13 +360,7 @@ struct TextOutput {
     progress: bool,
 }
 impl TextOutput {
-    fn new(report: &Value, profiles: &serde_json::Map<String, Value>, test: bool) -> Self {
-        println!("agentio v{}", env!("CARGO_PKG_VERSION"));
-        if let Some(url) = report["hub"].as_str() {
-            println!("Hub: {url}\n")
-        } else {
-            println!("Config: {}\n", crate::google::text(report, "configDir"))
-        }
+    fn new(profiles: &serde_json::Map<String, Value>, test: bool) -> Self {
         let mut output = Self {
             service_width: 0,
             profile_width: 0,
@@ -375,7 +414,7 @@ impl TextOutput {
 
 pub fn reauth(home: std::path::PathBuf, all: bool, cat: &Value) -> Result<()> {
     let a = Args::default();
-    let report = local(&mut Store::open(home.clone(), &a)?, &a, cat)?;
+    let report = local(Store::open(home.clone(), &a)?, &a, cat)?;
     renew_invalid(&report, all, |args| {
         crate::profiles::renew_local(Store::open(home.clone(), args)?, args, cat)
     })

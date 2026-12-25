@@ -212,7 +212,32 @@ pub struct Store {
     pw: Zeroizing<String>,
     _lock: fs::File,
 }
+/// A report can retain a read snapshot without keeping the vault writer
+/// lock. Reopen for mutations so unrelated changes are always preserved.
+pub(crate) struct Snapshot {
+    home: PathBuf,
+    path: PathBuf,
+    pw: Zeroizing<String>,
+    pub data: Value,
+}
+impl Snapshot {
+    pub fn reopen(&self) -> Result<Store> {
+        let current = Store::open_with(self.home.clone(), &Args::default(), Some(&self.pw))?;
+        if current.path != self.path {
+            return Err(config("Vault changed during profile check"));
+        }
+        Ok(current)
+    }
+}
 impl Store {
+    pub(crate) fn detach(self) -> Snapshot {
+        Snapshot {
+            home: self.home,
+            path: self.path,
+            pw: self.pw,
+            data: self.data,
+        }
+    }
     pub fn open(home: PathBuf, a: &Args) -> Result<Self> {
         Self::open_with(home, a, None)
     }

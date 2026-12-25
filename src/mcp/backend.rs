@@ -2,6 +2,52 @@ use super::*;
 use crate::{profiles::Target, remote::Hub};
 use std::path::Path;
 
+fn cache_path(home: &Path, hub: &Hub, id: &str) -> std::path::PathBuf {
+    let scope = format!("{:x}", Sha256::digest(hub.url.as_bytes()));
+    home.join("cache")
+        .join("mcp")
+        .join(&scope[..24])
+        .join(format!("{id}.json"))
+}
+fn cache_definition(home: &Path, hub: &Hub, id: &str, hash: &Value, definition: &Value) {
+    if !command_name(id) {
+        return;
+    }
+    let entry = json!({"kind":"mcp","hash":hash,"definition":definition});
+    let _ = crate::store::private(
+        &cache_path(home, hub, id),
+        entry.to_string().as_bytes(),
+        false,
+    );
+}
+
+/// A cached definition is scoped to the origin and only usable after the
+/// current token's listing has advertised its id and matching content hash.
+pub(crate) fn remote_definition(hub: &Hub, home: &Path, id: &str, hash: &Value) -> Result<Value> {
+    if !command_name(id) || !hash.is_string() {
+        return Err(config("Invalid service summary"));
+    }
+    if let Ok(bytes) = std::fs::read(cache_path(home, hub, id))
+        && let Ok(entry) = serde_json::from_slice::<Value>(&bytes)
+        && entry["kind"] == "mcp"
+        && entry["hash"] == *hash
+        && format!(
+            "{:x}",
+            Sha256::digest(entry["definition"].to_string().as_bytes())
+        ) == *hash
+        && let Ok(def) = parse_definition(id, &entry["definition"])
+    {
+        return Ok(def);
+    }
+    let result = hub.request("GET", &format!("/v1/services/{id}"), Value::Null)?;
+    if result["kind"] != "mcp" || result["hash"] != *hash {
+        return Err(config("Service changed while loading, try again"));
+    }
+    let def = parse_definition(id, &result["definition"])?;
+    cache_definition(home, hub, id, hash, &result["definition"]);
+    Ok(def)
+}
+
 pub enum Backend<'a> {
     Local(&'a mut Store),
     Hub {
@@ -29,26 +75,18 @@ impl<'a> Backend<'a> {
                 .push(p.clone());
         }
         let mut hashes = json!({});
-        for s in items(&listing, "services") {
-            let id = text(s, "id");
+        for summary in items(&listing, "services") {
+            let id = text(summary, "id");
             if cmd.is_some_and(|c| c != id)
-                || s["kind"] != "mcp"
+                || summary["kind"] != "mcp"
                 || !command_name(id)
                 || cat["help"].get(id).is_some()
+                || items(&data["config"]["profiles"], id).is_empty()
             {
                 continue;
             }
-            if items(&data["config"]["profiles"], id).is_empty() {
-                continue;
-            }
-            let result = hub.request("GET", &format!("/v1/services/{id}"), Value::Null)?;
-            if result["kind"] != "mcp" || !result["hash"].is_string() || result["hash"] != s["hash"]
-            {
-                return Err(config("Service changed while loading, try again"));
-            }
-            let definition = parse_definition(id, &result["definition"])?;
-            hashes[id] = result["hash"].clone();
-            data["config"]["mcp"][id] = definition;
+            data["config"]["mcp"][id] = remote_definition(&hub, home, id, &summary["hash"])?;
+            hashes[id] = summary["hash"].clone();
         }
         Ok(Self::Hub {
             hub,
@@ -76,13 +114,17 @@ impl<'a> Backend<'a> {
     pub fn define(&mut self, cmd: &str, entry: Value) -> Result<()> {
         self.writable()?;
         let entry = parse_definition(cmd, &entry)?;
-        if let Self::Hub { hub, hashes, .. } = self {
+        if let Self::Hub {
+            hub, home, hashes, ..
+        } = self
+        {
             let answer = hub.request(
                 "PUT",
                 &format!("/v1/services/{cmd}"),
                 json!({"kind":"mcp","ifHash":hashes[cmd],"definition":entry}),
             )?;
             hashes[cmd] = answer["hash"].clone();
+            cache_definition(home, hub, cmd, &hashes[cmd], &entry);
         }
         self.data_mut()["config"]["mcp"][cmd] = entry;
         Ok(())
