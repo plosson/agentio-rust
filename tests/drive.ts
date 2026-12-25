@@ -213,6 +213,9 @@ try{
     ["shortcut"],["shortcut","doc"],["shortcut","--batch","-"],["shortcut","doc","--batch","-"],
     ["shortcut","doc","--parent","root","--chunk","0"]
   ])await check(args,{invalid:true});
+  await check(["shortcut","--batch","-"],{stdin:"\ufefftargetId,parentId,name\n\ufeffdoc,\ufeffroot, \ufeffExample\ufeff\n"});
+  await check(["move","--batch",dir+"/absent.csv"],{invalid:true});
+  await check(["move","--batch",dir],{invalid:true});
   for(const op of ["move","shortcut"]){
     for(const stdin of ["# ignored\n","id,parent\nwrong\n,folder\n# skip\ninvalid\n","bad\n".repeat(12)]){
       await check([op,"--batch","-"],{invalid:true,stdin});

@@ -201,19 +201,12 @@ pub(super) fn prepare(a: &mut Args) -> Result<()> {
                 (Some(_), None) => return Ok(()),
                 (_, Some(p)) => workspace::input_file(p)?,
                 _ => {
-                    let raw = if io::stdin().is_terminal() {
-                        String::new()
-                    } else {
-                        let mut bytes = vec![];
-                        io::stdin().read_to_end(&mut bytes)?;
-                        String::from_utf8_lossy(&bytes).into_owned()
-                    };
-                    if raw.is_empty() {
+                    let Some(raw) = read_stdin()? else {
                         return Err(invalid(
                             "No content provided\nSuggestion: Pass --source <text>, --from <path>, or pipe content via stdin",
                         ));
-                    }
-                    raw.trim_matches(js_space).to_owned()
+                    };
+                    raw
                 }
             };
             a.flags.insert("source".into(), vec![src]);

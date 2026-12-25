@@ -43,9 +43,11 @@ process.stdout.write(out);process.stderr.write(err);process.exitCode=code;
 const reply=(out:any,err="",code=0)=>writeFileSync(home+"/reply",JSON.stringify({out:typeof out==="string"?out:JSON.stringify(out),err,code}));
 const ask=["ask","test","--profile","default"];
 for(const flag of ["model","effort","system"])compare([...ask,"--"+flag," "]);
+compare(["ask","\ufeff"]);
 compare(["ask"," "]);
 for(const json of [[],["--json"]]){
   reply({result:"hello",modelUsage:{z:{},a:{}},usage:{input_tokens:2},duration_ms:4,total_cost_usd:0.02});
+  compare(["ask","\ufeff hello ","--profile","subscriber",...json],"\ufeff body \ufeff",true);
   compare([...ask,...json],"  extra  ",true);
   compare(["ask","--profile","subscriber","--model"," override ","--system"," own ","--effort"," low ",...json]," only stdin ",true);
   reply({result:"line\n",total_cost_usd:"bad",duration_ms:"bad"});

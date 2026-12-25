@@ -3,7 +3,7 @@ use crate::{cli::*, plugins::Context, store};
 use serde_json::{Value, json};
 pub(crate) mod external;
 use external::Tool;
-use std::io::{IsTerminal, Read};
+
 /// A supplied key selects the paste method, but an explicit method still
 /// needs validation. Never consume a piped model or OAuth reply as a choice.
 pub(crate) fn sign_in_method(
@@ -36,17 +36,10 @@ pub(crate) fn default_model(args: &Args, help: &str) -> Result<Option<String>> {
 }
 
 pub(crate) fn optional<'a>(a: &'a Args, flag: &str) -> Result<Option<&'a str>> {
-    match a.get(flag).map(str::trim) {
+    match a.get(flag).map(|s| s.trim_matches(js_space)) {
         Some("") => Err(invalid(format!("--{flag} cannot be empty"))),
         other => Ok(other),
     }
-}
-pub(crate) fn stdin() -> Result<String> {
-    let mut s = String::new();
-    if !std::io::stdin().is_terminal() {
-        std::io::stdin().read_to_string(&mut s)?;
-    }
-    Ok(s.trim().to_owned())
 }
 // The shared ask contract validates flags and consumes piped input before
 // looking up credentials or starting an external process.
@@ -54,12 +47,18 @@ pub fn prepare(a: &mut Args) -> Result<()> {
     for flag in ["model", "system", "effort"] {
         optional(a, flag)?;
     }
-    let piped = stdin()?;
-    let prompt = [a.pos.first().map_or("", String::as_str).trim(), &piped]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let piped = read_stdin()?.unwrap_or_default();
+    let prompt = [
+        a.pos
+            .first()
+            .map_or("", String::as_str)
+            .trim_matches(js_space),
+        &piped,
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n");
     if prompt.is_empty() {
         return Err(invalid(format!(
             "No prompt given\nSuggestion: Pass it as an argument, or pipe it: echo \"…\" | agentio {} ask",

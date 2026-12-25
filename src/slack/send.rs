@@ -10,7 +10,7 @@ pub(crate) fn prepare(a: &mut Args) -> Result<()> {
     } else {
         let text = match message {
             Some(s) => s.clone(),
-            None => crate::ask::stdin()?,
+            None => read_stdin()?.unwrap_or_default(),
         };
         if text.is_empty() {
             return Err(invalid(

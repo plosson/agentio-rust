@@ -7,7 +7,7 @@ const project=mkdtempSync(home+"/project-");
 writeFileSync(project+"/.clasp.json",JSON.stringify({scriptId:"work"}));
 writeFileSync(project+"/appsscript.json","{}");
 writeFileSync(project+"/Code.gs","// private-source");
-const services=["gcal","gscript","gdocs","gsheets","gslides"];
+const services=["gtasks","gcal","gscript","gdocs","gsheets","gslides"];
 const calls:string[]=[];
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
@@ -31,6 +31,11 @@ async function run(binary:string[],args:string[]){
   return {code,out,err,calls:[...calls]};
 }
 const writes=[
+  ["gtasks","add","work","--title","New"],["gtasks","update","work","task","--due",""],
+  ["gtasks","complete","work","task"],["gtasks","uncomplete","work","task"],
+  ["gtasks","delete","work","task"],["gtasks","clear","work"],
+  ["gtasks","move","work","task","--parent","parent"],
+  ["gtasks","lists","create","New"],["gtasks","lists","delete","work"],
   ["gcal","respond","primary","abc","--status","Accepted"],
   ["gcal","create","--summary","Demo","--from","2026-01-01","--to","2026-01-02"],
   ["gcal","update","primary","abc","--add-attendee","other@example.org"],
@@ -43,6 +48,7 @@ const writes=[
   ["gslides","batch","work","--requests-json","[{}]"],
 ];
 const invalid=[
+  ["gtasks","update","work","task","--status","other"],["gtasks","move","work","task"],
   ["gcal","respond","primary","abc","--status","Maybe"],
   ["gcal","update","primary","abc","--timezone","Factory"],
   ["gscript","push",project+"/missing","--id","work"],

@@ -121,6 +121,8 @@ try{
     ["archive","retry","two","--max-retries","1"],["archive","retry","two","--max-retries","0"],
     ["label","locked","--thread","--apply","L1"],["archive","one"],["archive","missing"],["archive","one","two"],["archive","bad","two","--chunk-size","1"]
   ])await check(args);
+  await check(["archive"],{stdin:"\ufeffone\ufefftwo\nthree"});
+  await check(["label","--remove","INBOX"],{stdin:"\ufeffone\u0085two\n"});
   await check(["archive"],{stdin:"one\ntwo\n"});
   await check(["label","--remove","INBOX"],{stdin:"one\ntwo\n"});
   for(const args of [
@@ -168,6 +170,14 @@ try{
     ["send",...fields,"--inline","invalid"],["draft","--subject","A\nB"],["send","--subject","EOF!"],
     ["send","--subject","Hello <<"],["send","--subject","agentio  gmail"],["send","--subject","📩".repeat(251)]
   ])await check(args,{invalid:true});
+  for(const stdin of ["\ufeff ⚡ \ufeff",new Uint8Array([65,255,66])]){
+    await check(["draft","--to","ada@example.org","--subject","Demo"],{stdin});
+  }
+  await check(["send","--to","ada@example.org","--subject-file",file("bom.txt","\ufeff Subject\n"),"--body","Body"]);
+  await check(["send","--subject","agentio\ufeffgmail"],{invalid:true});
+  for(const raw of ["{","[1,]","invalid"]){
+    await check(["draft","--spec",file("broken.json",raw)],{invalid:true});
+  }
   for(const value of [[],{to:123},{cc:[42]},{subject:42},{body:null},{html:42},{attachments:[1]}])
     await check(["send","--spec",file("bad.json",JSON.stringify(value))],{invalid:true});
   console.log("Matched "+count+" Gmail cases against Bun");

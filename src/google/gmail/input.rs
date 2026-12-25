@@ -3,7 +3,7 @@
 use super::*;
 
 fn read(path: &str, label: &str) -> Result<String> {
-    fs::read_to_string(path).map_err(|_|{
+    fs::read(path).map(|bytes|String::from_utf8_lossy(&bytes).into_owned()).map_err(|_|{
         invalid(format!("Failed to read {label} file: {path}\nSuggestion: Check that the file exists and is readable UTF-8 text"))
     })
 }
@@ -15,8 +15,8 @@ fn strings(spec: &Value, key: &str) -> Result<Vec<String>> {
     };
     match &spec[key] {
         Value::Null => Ok(vec![]),
-        Value::String(s) => Ok((!s.trim().is_empty())
-            .then(|| s.trim().to_owned())
+        Value::String(s) => Ok((!s.trim_matches(js_space).is_empty())
+            .then(|| s.trim_matches(js_space).to_owned())
             .into_iter()
             .collect()),
         Value::Array(values) => values
@@ -27,7 +27,9 @@ fn strings(spec: &Value, key: &str) -> Result<Vec<String>> {
     }
 }
 fn load(a: &mut Args, path: &str) -> Result<Value> {
-    let spec:Value=serde_json::from_str(&read(path,"spec")?).map_err(|e|{
+    let raw = read(path, "spec")?;
+    let spec:Value=serde_json::from_str(&raw).map_err(|e|{
+        let e = services::json_parse_error(&raw, &e);
         invalid(format!("Invalid JSON in spec file: {e}\nSuggestion: Provide a JSON object with fields like {{to, cc, bcc, subject, body, attachments}}"))
     })?;
     if !spec.is_object() {
@@ -100,7 +102,8 @@ fn check_subject(s: &str) -> Result<()> {
             "Subject contains {reason}. Refusing to create a garbage draft.\nSuggestion: Use --subject-file or --spec instead of heredoc/shell quoting for --subject."
         )));
     }
-    if s.split_whitespace()
+    if s.split(js_space)
+        .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
@@ -130,7 +133,7 @@ pub(super) fn prepare(a: &mut Args) -> Result<()> {
         ));
     }
     let subject = if let Some(path) = subject_file {
-        read(path, "subject")?.trim().to_owned()
+        read(path, "subject")?.trim_matches(js_space).to_owned()
     } else {
         a.get("subject")
             .unwrap_or_else(|| text(&spec, "subject"))
@@ -160,11 +163,7 @@ pub(super) fn prepare(a: &mut Args) -> Result<()> {
         }
     }
     if !literal && (body.is_empty() || body == "-") {
-        body = if std::io::stdin().is_terminal() {
-            String::new()
-        } else {
-            std::io::read_to_string(std::io::stdin())?.trim().into()
-        };
+        body = read_stdin()?.unwrap_or_default();
     }
     if body.is_empty() {
         return Err(invalid(

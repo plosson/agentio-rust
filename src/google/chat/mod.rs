@@ -1,5 +1,5 @@
 use super::*;
-use std::{fs, io::IsTerminal, path::Path};
+use std::{fs, path::Path};
 mod attachments;
 mod directory;
 const SPACE_HINT: &str = "Check that the space ID is valid and OAuth token is not expired";
@@ -121,12 +121,6 @@ fn child(space: &str, collection: &str, raw: &str) -> Result<String> {
     }
     Ok(format!("spaces/{space}/{collection}/{id}"))
 }
-fn stdin() -> Result<String> {
-    if std::io::stdin().is_terminal() {
-        return Ok(String::new());
-    }
-    Ok(std::io::read_to_string(std::io::stdin())?.trim().to_owned())
-}
 pub fn prepare(a: &mut Args) -> Result<()> {
     if let Some(fmt) = a.get("format")
         && !matches!(fmt, "text" | "json")
@@ -150,7 +144,7 @@ pub fn prepare(a: &mut Args) -> Result<()> {
         let body = crate::webhook::read_payload(a, source)?;
         a.flags.insert("json".into(), vec![body.to_string()]);
     } else if msg.is_none() {
-        let text = stdin()?;
+        let text = read_stdin()?.unwrap_or_default();
         if text.is_empty() && !a.has("attachment") {
             return Err(invalid(
                 "Message or --attachment is required. Provide as argument, pipe via stdin, or attach a file.",

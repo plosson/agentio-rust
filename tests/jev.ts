@@ -54,6 +54,7 @@ for(const flags of [[],["--json"]]){
   await compare(["score","Q","--level"," low ","--level","high",...flags],"","[1,2]",0);
   for(const scenario of ["wrong","plain","400","401","403","422","429","500","offline"])await compare([...yes,...flags],scenario);
 }
+await compare(["yesno","\ufeff Q \ufeff"],"","\ufeff state \ufeff",1);
 for(const input of ["true","1","null","[invalid","  hello  "])await compare(["yesno","Q"],"",input,1);
 await compare(["profile","add","--profile","other","--api-key",key,"--model"," "],"","",0);
 await compare([...yes,"--profile","other"],"","",1);

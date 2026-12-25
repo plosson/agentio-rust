@@ -1,6 +1,5 @@
 use super::*;
 use chrono::{Days, Local, SecondsFormat};
-use std::io::{IsTerminal, Read};
 
 fn reminders(a: &Args) -> Result<Vec<Value>> {
     let mut list = Vec::new();
@@ -22,20 +21,7 @@ fn reminders(a: &Args) -> Result<Vec<Value>> {
 pub fn prepare(a: &mut Args) -> Result<()> {
     match a.path.get(1).map(String::as_str) {
         Some("create" | "update") => {
-            let from_pipe = match a.get("description") {
-                None => true,
-                Some("") => a.path[1] == "create",
-                _ => false,
-            };
-            if from_pipe && !std::io::stdin().is_terminal() {
-                let mut bytes = vec![];
-                std::io::stdin().read_to_end(&mut bytes)?;
-                let input = String::from_utf8_lossy(&bytes);
-                let desc = input.trim_matches(js_space);
-                if !desc.is_empty() {
-                    a.flags.insert("description".into(), vec![desc.to_owned()]);
-                }
-            }
+            prepare_description(a, "description", a.path[1] == "create")?;
             if a.has("attendee") && a.has("add-attendee") {
                 return Err(invalid("Cannot use both --attendee and --add-attendee"));
             }

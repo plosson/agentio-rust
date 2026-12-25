@@ -1,7 +1,9 @@
 use super::*;
-use std::io::IsTerminal;
 
-pub fn validate(a: &Args) -> Result<()> {
+pub fn prepare(a: &mut Args) -> Result<()> {
+    if matches!(a.path.get(1).map(String::as_str), Some("add" | "update")) {
+        prepare_description(a, "notes", a.path[1] == "add")?;
+    }
     match a.path.get(1).map(String::as_str) {
         Some("move")
             if ["parent", "previous"]
@@ -140,14 +142,6 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                     body[field] = v.into();
                 }
             }
-            if (!a.has("notes") || (op == "add" && a.get("notes") == Some("")))
-                && !std::io::stdin().is_terminal()
-            {
-                let notes = std::io::read_to_string(std::io::stdin())?;
-                if !notes.trim().is_empty() {
-                    body["notes"] = notes.trim().into();
-                }
-            }
             if let Some(date) = a.get("due") {
                 if date.is_empty() {
                     if op == "update" {
@@ -173,7 +167,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
     let data = client
         .request(method, &query(&path, &params), body)
         .map_err(|e| api_error(op, a, e))?;
-    let id = text(&data, "id");
+    let id = js_field(&data, "id");
     let title = text(&data, "title");
     let status = task_status(&data);
     match op {
@@ -201,7 +195,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                         "[{}] {}\n    ID: {}",
                         i + 1,
                         text(t, "title"),
-                        text(t, "id")
+                        js_field(t, "id")
                     );
                     opt(t, "updated", "    Updated");
                 } else {
@@ -219,7 +213,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                             "[ ]"
                         },
                         text(t, "title"),
-                        text(t, "id"),
+                        js_field(t, "id"),
                         task_status(t)
                     );
                     if let Some(notes) = t["notes"].as_str().filter(|s| !s.is_empty()) {

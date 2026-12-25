@@ -332,7 +332,7 @@ pub static REGISTRY: &[Service] = &[
     ),
     Service::Profile(
         Plugin::google_snake("gtasks", crate::google::tasks::run)
-            .with_prepare(|a| crate::google::tasks::validate(a)),
+            .with_prepare(crate::google::tasks::prepare),
     ),
     Service::Profile(
         Plugin::new(

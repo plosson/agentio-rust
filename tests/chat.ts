@@ -151,6 +151,9 @@ try{
     ["send","--space","team","Hi\\!"],["send","--space","team","--thread","t","Hey"],["send","--space","denied","Hello"],
     ["send","--space","team","--attachment","absent"],["send","--space","team","--thread","spaces/wrong/threads/t","--attachment","absent"]
   ])await check(args);
+  await check(["send","--space","team"],{stdin:new Uint8Array([65,255,66])});
+  await check(["send","--space","team"],{stdin:"\ufeff hello \ufeff"});
+  await check(["send","--space","team","--json"],{stdin:'\ufeff{"text":"hi"}'});
   await check(["send","--space","team"],{stdin:"  Hello\n"});
   await check(["send","--space","team","--json"],{stdin:JSON.stringify({cardsV2:[{cardId:"demo"}]})});
   await check(["send","--space","team","test"],{readOnly:true});

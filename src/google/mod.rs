@@ -8,6 +8,17 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+// Calendar descriptions and task notes both accept piped text on creation.
+// An explicit empty string on update clears the field and must win over stdin.
+fn prepare_description(a: &mut Args, flag: &str, create: bool) -> Result<()> {
+    if a.get(flag).is_none_or(|value| create && value.is_empty())
+        && let Some(value) = read_stdin()?.filter(|s| !s.is_empty())
+    {
+        a.flags.insert(flag.into(), vec![value]);
+    }
+    Ok(())
+}
+
 // Commander passes strings through to JavaScript's parseInt(value, 10).
 fn decimal(value: &str) -> Option<i64> {
     let v = value.trim_start_matches(js_space);
@@ -1178,36 +1189,17 @@ mod comparison {
         let Ok(input) = std::env::var("GOOGLE_CASE") else {
             return;
         };
-        let args: Vec<String> = serde_json::from_str(&input).unwrap();
+        let mut args: Vec<String> = serde_json::from_str(&input).unwrap();
+        if let Some(alias) = routing::alias(&args[0], &args[1]) {
+            args[1] = alias.into();
+        }
         let mut args = Args::parse(
             &crate::catalog::load(),
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
         )
         .unwrap();
         println!("BEGIN OUTPUT");
-        if args.path[0] == "gcal"
-            && let Err(Error(code, msg)) = calendar::prepare(&mut args)
-        {
-            println!("{code}: {msg}\nEND OUTPUT");
-            return;
-        }
-        if args.path[0] == "gchat"
-            && let Err(Error(code, msg)) = chat::prepare(&mut args)
-        {
-            println!("{code}: {msg}\nEND OUTPUT");
-            return;
-        }
-        if args.path[0] == "gmail"
-            && let Err(Error(code, msg)) = gmail::prepare(&mut args)
-        {
-            println!("{code}: {msg}\nEND OUTPUT");
-            return;
-        }
-        if matches!(
-            args.path[0].as_str(),
-            "gdrive" | "gdocs" | "gslides" | "gsheets" | "gscript"
-        ) && let Err(Error(code, msg)) = files::prepare(&mut args)
-        {
+        if let Err(Error(code, msg)) = crate::plugins::prepare(&mut args) {
             println!("{code}: {msg}\nEND OUTPUT");
             return;
         }
@@ -1252,7 +1244,7 @@ mod comparison {
                 }
             }
             "gcal" => calendar::execute(&ctx, &client),
-            "gtasks" => tasks::validate(&args).and_then(|_| tasks::execute(&ctx, &client)),
+            "gtasks" => tasks::execute(&ctx, &client),
             _ => panic!("unsupported Google fixture"),
         };
         if let Err(Error("PARTIAL_FAILURE", _)) = &result {

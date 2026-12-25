@@ -15,6 +15,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const text=await req.text();
   const body=text?JSON.parse(text):null;
   calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  if(path.includes("/gateway"))return new Response("Try later",{status:503});
+  if(path.includes("/failure"))return Response.json({error:{errors:[{message:"first"},{message:"second"}]}},{status:400});
+  if(path.includes("/sparse/tasks"))return Response.json({items:[{title:"No ID",notes:"a".repeat(59)+"📝",status:""}]});
+  if(path.endsWith("/noid"))return Response.json({title:"No ID"});
   if(path.includes("/missing"))return Response.json({error:{message:"not found"}},{status:404});
   if(path.includes("/blocked"))return Response.json({error:{message:"Tasks inaccessible"}},{status:403});
   if(req.method==="DELETE" || path.endsWith("/clear"))return new Response(null,{status:204});
@@ -68,5 +72,26 @@ try{
   await check(["add","work","--title","Title","--due",date,"--notes",""],{stdin});
   await check(["update","work","abc"],{stdin});
   await check(["update","work","abc","--notes",""],{stdin});
+  for(const args of [
+    ["list","work","--limit","invalid"],["list","work","--limit","0"],
+    ["list","work","--show-completed","--no-show-completed","--due-min","","--due-max",""],
+    ["list","sparse"],["get","work","noid"],["lists","--limit","-5"],
+    ["get","work/one","abc /?&%"],["list","list + ñ"],["get","work","gateway"],
+    ["add","work","--title","Empty","--notes","","--due",""],
+    ["add","work","--title","Child","--parent","parent 1","--previous","A+B","--due",date],
+    ["update","work","abc","--status","","--title","","--due","2026-03-26"],
+    ["update","work","abc","--due",date,"--status","completed"],
+    ["update","work","abc","--due","","--title","Move"],["update","work","abc"],
+    ["done","work","failure"],["delete","work","gateway"],
+    ["complete","work","abc"],["uncomplete","work","abc"],
+    ["move","work","abc","--parent","new/parent"],["move","work","abc","--previous","a b"],
+  ])await check(args);
+  for(const stdin of ["\ufeff  hello\nthere \ufeff","\u0085keep\u0085","  \n",new Uint8Array([32,97,255,98,32])]){
+    await check(["add","work","--title","New"],{stdin});
+    await check(["update","work","abc"],{stdin});
+  }
+  await check(["update","work","abc","--notes","explicit"],{stdin:"ignored"});
+  await check(["move","work","abc","--parent","","--previous",""],{invalid:true});
+  await check(["update","work","abc","--status","Completed"],{stdin:"body",invalid:true});
   console.log("Matched "+count+" Google Tasks cases against Bun");
 } finally {server.stop(true);}

@@ -2,7 +2,7 @@ mod drive;
 use super::*;
 use std::{
     fs,
-    io::{self, IsTerminal, Read},
+    io::{self, Read},
 };
 mod docs;
 mod workspace;

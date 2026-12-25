@@ -1,9 +1,4 @@
-use crate::{
-    ask::{optional, stdin},
-    cli::*,
-    plugins::Context,
-    services,
-};
+use crate::{ask::optional, cli::*, plugins::Context, services};
 use serde_json::{Value, json};
 
 pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
@@ -112,7 +107,7 @@ fn jev(c: &Value, model: Option<&str>, state: Value, q: Value) -> Result<Value> 
     Ok(answer)
 }
 fn question(a: &Args, op: &str) -> Result<(Value, f64)> {
-    let question = a.arg(0)?.trim();
+    let question = a.arg(0)?.trim_matches(js_space);
     if question.is_empty() {
         return Err(invalid("The question cannot be blank"));
     }
@@ -131,7 +126,7 @@ fn question(a: &Args, op: &str) -> Result<(Value, f64)> {
             for raw in opts {
                 let (key, desc) = raw
                     .split_once('=')
-                    .map(|(k, v)| (k.trim(), v.trim()))
+                    .map(|(k, v)| (k.trim_matches(js_space), v.trim_matches(js_space)))
                     .filter(|(k, v)| !k.is_empty() && !v.is_empty())
                     .ok_or_else(|| {
                         invalid(format!("--option must be key=description, not \"{raw}\""))
@@ -148,14 +143,19 @@ fn question(a: &Args, op: &str) -> Result<(Value, f64)> {
                 .get("level")
                 .filter(|v| (2..=10).contains(&v.len()))
                 .ok_or_else(|| invalid("A score needs 2 to 10 --level values, lowest first"))?;
-            if levels.iter().any(|l| l.trim().is_empty()) {
+            if levels.iter().any(|l| l.trim_matches(js_space).is_empty()) {
                 return Err(invalid("A --level cannot be blank"));
             }
-            q["criteria"] = json!(levels.iter().map(|s| s.trim()).collect::<Vec<_>>())
+            q["criteria"] = json!(
+                levels
+                    .iter()
+                    .map(|s| s.trim_matches(js_space))
+                    .collect::<Vec<_>>()
+            )
         }
         "yesno" => {
             q["type"] = "noul".into();
-            let raw = a.get("threshold").unwrap_or("0.5").trim();
+            let raw = a.get("threshold").unwrap_or("0.5").trim_matches(js_space);
             let valid = matches!(raw, "0" | "1")
                 || raw.split_once('.').is_some_and(|(n, f)| {
                     matches!(n, "" | "0" | "1")
@@ -184,13 +184,13 @@ pub fn prepare(a: &mut Args) -> Result<()> {
     }
     question(a, &a.path[1])?;
     optional(a, "model")?;
-    let piped = stdin()?;
+    let piped = read_stdin()?.unwrap_or_default();
     if !piped.is_empty() && a.has("state") {
         return Err(invalid(
             "Input given both on stdin and with --state\nSuggestion: Use one of them",
         ));
     }
-    let raw = a.get("state").unwrap_or(&piped).trim();
+    let raw = a.get("state").unwrap_or(&piped).trim_matches(js_space);
     if raw.is_empty() {
         return Err(invalid(
             "No input to evaluate\nSuggestion: Pipe it on stdin, or pass --state <text>",

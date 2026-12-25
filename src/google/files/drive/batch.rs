@@ -10,10 +10,10 @@ struct Row {
 }
 fn row(target: &str, parent: &str, name: Option<&str>) -> Result<Row> {
     Ok(Row {
-        target: id(target.trim())?.into(),
-        parent: id(parent.trim())?.into(),
+        target: id(target.trim_matches(js_space))?.into(),
+        parent: id(parent.trim_matches(js_space))?.into(),
         name: name
-            .map(str::trim)
+            .map(|s| s.trim_matches(js_space))
             .filter(|s| !s.is_empty())
             .map(String::from),
     })
@@ -46,12 +46,7 @@ pub(super) fn prepare(a: &mut Args) -> Result<()> {
             }));
         }
         let text = if source == "-" {
-            let raw = if io::stdin().is_terminal() {
-                String::new()
-            } else {
-                io::read_to_string(io::stdin())?
-            };
-            if raw.is_empty() {
+            let Some(raw) = read_stdin_raw()? else {
                 let cols = if shortcut {
                     "targetId,parentId[,name]"
                 } else {
@@ -60,10 +55,11 @@ pub(super) fn prepare(a: &mut Args) -> Result<()> {
                 return Err(invalid(format!(
                     "No input on stdin\nSuggestion: Pipe {cols} lines, or pass a file path"
                 )));
-            }
+            };
             raw
         } else {
-            fs::read_to_string(source).map_err(|e| invalid(format!("Cannot read {source}: {e}")))?
+            workspace::input_file(source)
+                .map_err(|e| invalid(format!("Cannot read {source}: {}", e.1)))?
         };
         // Snapshot the input once before profile resolution, including piped CSV.
         a.flags.insert("drive-csv".into(), vec![text]);
@@ -78,7 +74,7 @@ fn rows(a: &Args, shortcut: bool, legacy: bool) -> Result<Vec<Row>> {
         let mut bad = vec![];
         let mut first = true;
         for (i, line) in text.lines().enumerate() {
-            let line = line.trim_start_matches('\u{feff}').trim();
+            let line = line.trim_matches(js_space);
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -201,18 +197,18 @@ fn csv(line: &str) -> Vec<String> {
                 field.push('"')
             }
             '"' if quoted => quoted = false,
-            '"' if field.trim().is_empty() => {
+            '"' if field.trim_matches(js_space).is_empty() => {
                 quoted = true;
                 field.clear()
             }
             ',' if !quoted => {
-                fields.push(field.trim().into());
+                fields.push(field.trim_matches(js_space).into());
                 field.clear()
             }
             _ => field.push(ch),
         }
     }
-    fields.push(field.trim().into());
+    fields.push(field.trim_matches(js_space).into());
     fields
 }
 fn lookup(id: &str, fields: &str) -> Call {

@@ -33,7 +33,7 @@ export function redirect(url:string,resources:any[]){
 
 export async function compareGoogle(
   register:(program:Command)=>void, argv:string[], base:string, calls:unknown[],
-  options:{accessLevel?:string,scope?:string,webhook?:boolean,readOnly?:boolean, stdin?:string, invalid?:boolean, resetFiles?:()=>void}={}
+  options:{accessLevel?:string,scope?:string,webhook?:boolean,readOnly?:boolean, stdin?:string|Uint8Array, invalid?:boolean, resetFiles?:()=>void}={}
 ){
   const program=new Command();
   register(program);
@@ -41,7 +41,8 @@ export async function compareGoogle(
   readOnly=!!options.readOnly;
   webhook=!!options.webhook;
   scope=options.scope;
-  stdin=options.stdin??"";
+  const input=Buffer.from(options.stdin??"");
+  stdin=input.toString("utf8");
   calls.length=0;
   const output=argv[1]!=="attachment" && argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
   const snapshot=()=>output && existsSync(output) && statSync(output).isFile()?readFileSync(output):undefined;
@@ -60,6 +61,9 @@ export async function compareGoogle(
   catch(e) {if(e!==stopped){const native=e.syscall || (argv[0]==="gscript" && e instanceof SyntaxError);if(!e.code && !native)throw e; expected+=(native && !(e instanceof errors.CliError)?"UNKNOWN_ERROR":e.code)+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";}}
   finally {process.exit=exit;process.stdout.write=write;console.log=log;console.error=error;}
   if(argv[0]==="gchat" && process.exitCode){expectedCode=Number(process.exitCode);process.exitCode=0;}
+  // Bun writes a replacement character for a lone surrogate when a
+  // UTF-16 preview ends midway through a supplementary character.
+  expected=Buffer.from(expected).toString("utf8");
   const bytes=snapshot();
   // Both implementations must start with the same destination, including
   // a previous successful export when the next request fails.
@@ -70,7 +74,7 @@ export async function compareGoogle(
   assert.equal(reference.length===0,readOnly || !!options.invalid,argv.join(" ")+" "+expected);
   const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","google::comparison::fixture","--ignored","--nocapture"],{
     env:{...process.env,GOOGLE_CASE:JSON.stringify(argv),GOOGLE_FIXTURE:base,GOOGLE_ACCESS:accessLevel,...(scope?{GOOGLE_SCOPE:scope}:{}),...(webhook?{GOOGLE_WEBHOOK:"1"}:{}),...(readOnly?{GOOGLE_READ_ONLY:"1"}:{})},
-    stdout:"pipe",stderr:"pipe",stdin:stdin?Buffer.from(stdin):"ignore"
+    stdout:"pipe",stderr:"pipe",stdin:input.length?input:"ignore"
   });
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   assert.equal(code,expectedCode,argv.join(" ")+err);

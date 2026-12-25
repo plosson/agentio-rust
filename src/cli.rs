@@ -5,6 +5,23 @@ pub(crate) mod paths;
 pub mod routing;
 pub(crate) mod setup;
 
+// Match readStdinRaw and readStdin. An empty pipe is different from a
+// whitespace-only replacement, even when both yield no non-space characters.
+pub(crate) fn read_stdin_raw() -> Result<Option<String>> {
+    use std::io::{IsTerminal, Read};
+    let mut input = std::io::stdin().lock();
+    if input.is_terminal() {
+        return Ok(None);
+    }
+    let mut bytes = vec![];
+    input.read_to_end(&mut bytes)?;
+    Ok((!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+pub(crate) fn read_stdin() -> Result<Option<String>> {
+    Ok(read_stdin_raw()?.map(|s| s.trim_matches(js_space).to_owned()))
+}
+
 // JavaScript treats a BOM as whitespace and U+0085 as ordinary text.
 pub(crate) fn js_space(c: char) -> bool {
     c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')

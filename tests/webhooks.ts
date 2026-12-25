@@ -85,6 +85,8 @@ try{
       assert.notEqual(reply.code,0);
       assert.equal(reply.requests.length,0);
     }
+    await compare(send,"\ufeff hello \ufeff");
+    await compare([...send,"--json"],'\ufeff {"text":"Hello"}');
     await compare(send," from stdin\n");
     await compare([...send,"--json",file]);
     for(const flags of [["--json","true"],["--json=true"],["--json","--json=true"],["--json=true","--json"]]){

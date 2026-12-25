@@ -15,13 +15,8 @@ pub fn prepare(a: &mut Args) -> Result<()> {
                 Some(workspace::input_file(path)?)
             } else if let Some(value) = inline.filter(|v| !create || !v.is_empty()) {
                 Some(value.to_string())
-            } else if !io::stdin().is_terminal() {
-                let mut piped = Vec::new();
-                io::stdin().read_to_end(&mut piped)?;
-                let piped = String::from_utf8_lossy(&piped);
-                (!piped.is_empty()).then(|| piped.trim_matches(crate::cli::js_space).to_owned())
             } else {
-                None
+                read_stdin()?
             };
             // Missing input must never be treated as an explicit empty replacement.
             let Some(value) = content.filter(|s| !create || !s.is_empty()) else {

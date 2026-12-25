@@ -5,7 +5,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as URL64},
 };
 use std::collections::HashSet;
-use std::{fs, io::IsTerminal, path::Path};
+use std::{fs, path::Path};
 mod batch;
 mod compose;
 mod input;
@@ -324,9 +324,12 @@ pub fn prepare(a: &mut Args) -> Result<()> {
         if !archive && !a.has("apply") && !a.has("remove") {
             return Err(invalid("Specify at least one --apply or --remove"));
         }
-        if a.pos.is_empty() && !std::io::stdin().is_terminal() {
-            a.pos = std::io::read_to_string(std::io::stdin())?
-                .split_whitespace()
+        if a.pos.is_empty()
+            && let Some(ids) = read_stdin()?
+        {
+            a.pos = ids
+                .split(js_space)
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect();
         }

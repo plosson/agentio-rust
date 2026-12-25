@@ -146,7 +146,7 @@ pub(crate) fn read_payload(args: &Args, source: &str) -> Result<Value> {
         .find(|(key, _)| key == "json")
         .is_some_and(|(_, bare)| *bare);
     let raw = if bare {
-        let value = crate::ask::stdin()?;
+        let value = read_stdin()?.unwrap_or_default();
         if value.is_empty() {
             return Err(invalid(format!(
                 "No JSON provided via stdin\nSuggestion: Pipe JSON content: cat message.json | agentio {service} send --json"
