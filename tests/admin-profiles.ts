@@ -32,7 +32,7 @@ async function exercise(cmd:string[]){
     missing:server([{...tool,slug:undefined}])
   };
   const data={version:1,config:{mcp,profiles:{
-    secrets:["legacy",{name:"flag",readOnly:false,extra:7},{name:"one",readOnly:true,description:"First"},"two",{name:"missing"}],
+    secrets:["legacy",{name:"flag",readOnly:false,description:"",extra:7},{name:"one",readOnly:true,description:"First"},"two",{name:"missing"}],
     uninstalled:[{name:"retired"}]
   }},credentials:{secrets:{one:{values:{A:"PRIVATE"}},two:{values:{}},stray:{values:{B:"PRIVATE"}}},
     uninstalled:{retired:{secret:"PRIVATE"}}}};
@@ -72,6 +72,9 @@ async function exercise(cmd:string[]){
     await unlock();
     assert((await request("session")).authenticated);
     await request("profiles");
+    const hubProfiles=(await request("/v1/profiles")).profiles;
+    const flag=hubProfiles.find(p=>p.name==="flag");
+    assert(flag && !("description" in flag));
     const services=(await request("services")).services;
     for(const id of Object.keys(mcp))events.push({route:"service "+id,value:services[id]});
     assert.deepEqual(services.workspace.mcp,{url:"https://example.test/mcp",tools:3,write:2,held:["review"],fetchedAt:"2026-01-01"});

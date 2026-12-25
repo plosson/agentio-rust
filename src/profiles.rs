@@ -5,6 +5,14 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+pub(crate) fn description_suffix(entry: &Value) -> String {
+    entry["description"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" — {s}"))
+        .unwrap_or_default()
+}
+
 pub fn resolve<'a>(data: &'a Value, svc: &str, a: &Args) -> Result<&'a Value> {
     let entries = data["config"]["profiles"][svc]
         .as_array()

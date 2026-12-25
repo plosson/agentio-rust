@@ -434,7 +434,7 @@ pub static REGISTRY: &[Service] = &[
         describe: None,
         setup: crate::revolut::setup,
         prepare: Some(|a| crate::revolut::prepare(a)),
-        listing: Some(Detail::Field("environment")),
+        listing: Some(Detail::Revolut),
         handler: CommandHandler::Service(crate::revolut::run),
         validate: crate::revolut::validate,
         refresh: Some(crate::revolut::refresh),

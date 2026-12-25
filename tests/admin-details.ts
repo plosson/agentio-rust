@@ -11,7 +11,7 @@ const rows=[];
 for(const plugin of SERVICE_PLUGINS){
   const cases:any[]=[null,{}, {token:"PRIVATE",apiKey:"PRIVATE"}];
   switch(plugin.id){
-    case "github":cases.push({username:"dev!'()* /名字"},credentials);break;
+    case "github":cases.push({username:42},{username:0},{username:"dev!'()* /名字"},credentials);break;
     case "higgsfield":cases.push({key:"🌍🌍🌍🌍ab:PRIVATE"},{key:"short:PRIVATE"},credentials);break;
     case "dropbox":cases.push({email:null,name:"fallback"},{email:0,name:"ignored"},credentials);break;
     case "spotify":cases.push({displayName:null,userId:"fallback"},{displayName:false,userId:"ignored"},credentials);break;

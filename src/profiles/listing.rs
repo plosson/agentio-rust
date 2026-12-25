@@ -10,6 +10,7 @@ pub(crate) enum Detail {
     Drive,
     Memory,
     Recommand,
+    Revolut,
     Spotify,
     Falco,
     Slack,
@@ -17,70 +18,66 @@ pub(crate) enum Detail {
 
 impl Detail {
     fn render(self, c: &Value) -> String {
-        let t = |k| crate::google::text(c, k);
+        // Some plugins test the field, others test only the grant itself.
+        // Keep missing, null, empty and numeric labels distinct as in JS.
+        let field = |key| js_field(c, key);
+        let has = |key: &str| js_truthy(&c[key]);
         let suffix = match self {
-            Self::Github if !t("username").is_empty() => return format!(" ({})", t("username")),
+            Self::Github if has("username") => return format!(" ({})", field("username")),
             Self::Chat => if c["type"] == "webhook" {
                 "webhook"
             } else {
                 "oauth"
             }
             .into(),
-            Self::Drive if c.is_object() => format!(
+            Self::Drive if js_truthy(c) => format!(
                 "{} ({})",
-                t("email"),
+                field("email"),
                 if c["accessLevel"] == "full" {
                     "full"
                 } else {
                     "read-only"
                 }
             ),
-            Self::Field(key) => t(key).into(),
-            Self::Memory if !t("baseUrl").is_empty() => format!(
-                "{}{}",
-                t("baseUrl"),
-                c["defaultGroup"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|g| format!(" (group {g})"))
-                    .unwrap_or_default()
-            ),
-            Self::Recommand => format!(
-                "{}{}",
-                t("environment"),
-                c["teamName"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| format!(" · {s}"))
-                    .unwrap_or_default()
-            ),
-            Self::Spotify => c["displayName"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(t("userId"))
-                .into(),
-            Self::Falco if c.is_object() => format!(
+            Self::Field(key) if has(key) => field(key),
+            Self::Memory if has("baseUrl") => {
+                let mut label = field("baseUrl");
+                if has("defaultGroup") {
+                    label.push_str(&format!(" (group {})", field("defaultGroup")));
+                }
+                label
+            }
+            Self::Recommand | Self::Revolut if js_truthy(c) => {
+                let mut label = field("environment");
+                if matches!(self, Self::Recommand) && has("teamName") {
+                    label.push_str(&format!(" · {}", field("teamName")));
+                }
+                label
+            }
+            Self::Spotify if has("displayName") => field("displayName"),
+            Self::Spotify if has("userId") => field("userId"),
+            Self::Falco if js_truthy(c) => format!(
                 "{} ({})",
-                t("userEmail"),
-                c["organizationName"]
-                    .as_str()
-                    .unwrap_or(t("organizationId"))
+                field("userEmail"),
+                field(if c["organizationName"].is_null() {
+                    "organizationId"
+                } else {
+                    "organizationName"
+                })
             ),
             Self::Slack if c["type"] == "token" => {
-                format!("{} (token)", c["teamName"].as_str().unwrap_or("user token"))
+                let team = if c["teamName"].is_null() {
+                    "user token".into()
+                } else {
+                    field("teamName")
+                };
+                format!("{team} (token)")
             }
-            Self::Slack => c["channelName"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|s| format!("#{s}"))
-                .unwrap_or_else(|| "webhook".into()),
-            _ => String::new(),
+            Self::Slack if has("channelName") => format!("#{}", field("channelName")),
+            Self::Slack => "webhook".into(),
+            _ => return String::new(),
         };
-        if suffix.is_empty() {
-            suffix
-        } else {
-            format!(" - {suffix}")
-        }
+        format!(" - {suffix}")
     }
 }
 pub(crate) enum Listing<'a> {
@@ -152,11 +149,7 @@ pub fn list(svc: &str, a: &Args, entries: &[Value], source: Listing<'_>) -> Resu
             } else {
                 ""
             };
-            let desc = e["description"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|d| format!(" — {d}"))
-                .unwrap_or_default();
+            let desc = description_suffix(e);
             let extra = match result {
                 Ok(info) => info,
                 Err(error) => {

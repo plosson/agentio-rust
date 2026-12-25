@@ -466,15 +466,7 @@ impl Admin {
                     ));
                 }
                 "/ui/api/profiles" => {
-                    let mut profiles = list(
-                        current,
-                        &json!({"allowedProfiles":"*"}),
-                        &cat["services"],
-                    )["profiles"]
-                        .take();
-                    for entry in profiles.as_array_mut().unwrap() {
-                        entry.as_object_mut().unwrap().remove("hasCredentials");
-                    }
+                    let profiles = profile_rows(current, &cat["services"], None);
                     return Ok((200, json!({"profiles":profiles})));
                 }
                 "/ui/api/services" => return Ok((200, dashboard::services(current, cat))),

@@ -70,7 +70,20 @@ async function compare(flags:string[],overrides:Record<string,string>){
 }
 try{
   assert.equal(Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env}).exitCode,0);
+  const seed=Bun.spawnSync(["bun","-e",`
+    import {updateVault} from "../src/vault/vault";
+    await updateVault(v=>{
+      v.config.profiles.secrets=[
+        {name:"blank",description:"",readOnly:false},
+        {name:"🌿",description:"label\\ufeff",readOnly:true},
+        {name:"other",description:"note\\u0085"}
+      ];
+      v.credentials.secrets={blank:{values:{demo:"private-fixture"}}};
+    });
+  `],{env});
+  assert.equal(seed.exitCode,0,seed.stderr.toString());
   for(const flags of [[],["--json"],["--no-test"],["--no-test","--json"]]){
+    mode="local metadata";await compare(flags,{});
     mode="locked";await compare(flags,{AGENTIO_PASSPHRASE:"wrong"});
     mode="bad-token";await compare(flags,{AGENTIO_TOKEN:"bad"});
     for(mode of ["","legacy","listing-AUTH_FAILED","listing-VAULT_LOCKED","listing-RATE_LIMITED",

@@ -131,9 +131,7 @@ pub fn profiles(data: &Value, order: &Value, filter: Option<&str>) -> Option<Str
             if e["readOnly"] == true {
                 line.push_str(" [read-only]");
             }
-            if let Some(desc) = e["description"].as_str().filter(|s| !s.is_empty()) {
-                line.push_str(&format!(" — {desc}"));
-            }
+            line.push_str(&crate::profiles::description_suffix(e));
             lines.push(line);
         }
     }

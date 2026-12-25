@@ -139,7 +139,10 @@ fn allowed(key: &Value, svc: &str, id: &str) -> bool {
             .as_array()
             .is_some_and(|s| s.iter().any(|r| r == &format!("{svc}/{id}")))
 }
-fn list(data: &Value, key: &Value, order: &Value) -> Value {
+// An authenticated owner sees the stored description, including an explicit
+// empty string. A machine sees scoped rows with effective access and grant
+// availability, and only nonempty descriptions.
+fn profile_rows(data: &Value, order: &Value, machine: Option<&Value>) -> Vec<Value> {
     let mut profiles = vec![];
     let services = data["config"]["profiles"]
         .as_object()
@@ -149,16 +152,28 @@ fn list(data: &Value, key: &Value, order: &Value) -> Value {
         let entries = &data["config"]["profiles"][svc];
         for e in entries.as_array().into_iter().flatten() {
             let Some(id) = vault::name(e) else { continue };
-            if !allowed(key, svc, id) {
+            if machine.is_some_and(|key| !allowed(key, svc, id)) {
                 continue;
             }
-            let mut item = json!({"service":svc,"name":id,"readOnly":key["readOnly"]==true||e["readOnly"]==true,"hasCredentials":vault::has_stored(data,svc,id)});
-            if e["description"].is_string() {
-                item["description"] = e["description"].clone();
+            let read_only =
+                e["readOnly"] == true || machine.is_some_and(|key| key["readOnly"] == true);
+            let mut item = json!({"service":svc,"name":id,"readOnly":read_only});
+            if machine.is_some() {
+                item["hasCredentials"] = vault::has_stored(data, svc, id).into();
+            }
+            if let Some(desc) = e["description"]
+                .as_str()
+                .filter(|d| machine.is_none() || !d.is_empty())
+            {
+                item["description"] = desc.into();
             }
             profiles.push(item);
         }
     }
+    profiles
+}
+fn list(data: &Value, key: &Value, order: &Value) -> Value {
+    let profiles = profile_rows(data, order, Some(key));
     let services = definitions::visible(data, &profiles);
     json!({"profiles":profiles,"services":services,"canManageProfiles":manages(key)})
 }

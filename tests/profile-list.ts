@@ -18,6 +18,16 @@ const creds:Record<string,object>={
   spotify:{displayName:"",userId:"listener"},memory:{baseUrl:"https://example.test",defaultGroup:""},
   recommand:{environment:"production",teamName:""},secrets:{secrets:{hidden:"PRIVATE_FIXTURE"}},
 };
+// Imported grants can lack optional account data or use numeric identifiers.
+// Exercise the same public fields on disk and through a scoped hub.
+function grant(service:string,name:string){
+ if(name==="alpha")return {token:"PRIVATE_FIXTURE"};
+ if(name==="eclair")return {environment:null,email:null,organizationId:1234,userEmail:"demo",userId:123,
+   teamName:"",type:"token",displayName:"",username:42,baseUrl:"https://base.test",defaultGroup:73};
+ if(name==="Zoë")return {environment:"",type:"token",teamName:null,organizationName:"",organizationId:"fallback",
+   displayName:"Demo",userId:"fallback",email:"owner@example.test",accessLevel:"read"};
+ return creds[service];
+}
 const profiles=Object.keys(creds).flatMap(service=>names.map((name,i)=>({
   service,name,readOnly:i===3,hasCredentials:i!==0,description:i===5?"example":undefined
 })));
@@ -37,7 +47,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(mixed&&name==="Alpha")return fail("TOKEN_EXPIRED",403);
  if(mixed&&name==="école")return fail("RATE_LIMITED",429);
 
- return Response.json({credentials:creds[svc],readOnly:false});
+ return Response.json({credentials:grant(svc,name),readOnly:false});
 }});
 const token="agio1."+Buffer.from(JSON.stringify({v:1,url:hub.url.origin,kid:"fixture"})).toString("base64url")+".demo";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:"disposable listing fixture",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
@@ -66,11 +76,12 @@ try{
  assert.equal(init.exitCode,0,init.stderr.toString());
  const seed=Bun.spawnSync(["bun","-e",`
    import {updateVault} from "../src/vault/vault";
-   const credentials=${JSON.stringify(creds)};
+   const credentials=${JSON.stringify(Object.fromEntries(services.map(service=>[service,
+     Object.fromEntries(names.map(name=>[name,grant(service,name)]))])))};
    await updateVault(v=>{
      for(const {service,hasCredentials,...entry} of ${JSON.stringify(profiles)}){
        (v.config.profiles[service]??=[]).push(entry);
-       if(hasCredentials)(v.credentials[service]??={})[entry.name]=credentials[service];
+       if(hasCredentials)(v.credentials[service]??={})[entry.name]=credentials[service][entry.name];
      }
    });
  `],{env});

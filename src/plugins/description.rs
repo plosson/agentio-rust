@@ -69,10 +69,10 @@ pub fn claude(c: &Value) -> Description {
 pub fn github(c: &Value) -> Description {
     let name = text(c, "username");
     let mut result = Description::account(name);
-    if !name.is_empty() {
+    if js_truthy(&c["username"]) {
         result.url = format!(
             "https://github.com/{}",
-            crate::services::encode_component(name)
+            crate::services::encode_component(&js_label(&c["username"]))
         );
     }
     result

@@ -302,10 +302,7 @@ impl TextOutput {
             Some("no-creds") => ("ERR", "no credentials"),
             _ => ("-", ""),
         };
-        let desc = row["description"]
-            .as_str()
-            .map(|d| format!(" — {d}"))
-            .unwrap_or_default();
+        let desc = crate::profiles::description_suffix(row);
         let sw = self.service_width.saturating_sub(id.encode_utf16().count()) + 2;
         let pw = self
             .profile_width
@@ -313,7 +310,8 @@ impl TextOutput {
             + 2;
         println!(
             "{}",
-            format!("{id}{:sw$}{label}{:pw$}{mark:3}  {info}{desc}", "", "").trim_end()
+            format!("{id}{:sw$}{label}{:pw$}{mark:3}  {info}{desc}", "", "")
+                .trim_end_matches(js_space)
         );
     }
 }
