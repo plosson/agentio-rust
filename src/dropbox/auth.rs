@@ -25,10 +25,12 @@ fn exchange(
         .post(endpoint)
         .header("Accept", "application/json")
         .send_form(fields.iter().copied())
-        .map_err(|_| {
+        .map_err(|error| {
+            let reason = crate::services::fetch_reason(endpoint, error)
+                .unwrap_or_else(|| "Request failed".into());
             Error(
                 "NETWORK_ERROR",
-                "Could not reach the Dropbox token endpoint".into(),
+                format!("Could not reach the Dropbox token endpoint: {reason}"),
             )
         })?;
     let status = response.status();
@@ -43,7 +45,11 @@ fn exchange(
         let mut detail = raw;
         for (key, value) in fields {
             if matches!(*key, "code" | "code_verifier" | "refresh_token") && !value.is_empty() {
-                detail = detail.replace(value, "[redacted]")
+                let encoded: String =
+                    url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+                detail = detail
+                    .replace(&encoded, "[redacted]")
+                    .replace(value, "[redacted]")
             }
         }
         if let Ok(v) = &parsed {
@@ -134,6 +140,15 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     Ok(profiles::merge_renewal(c, next))
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
+    #[cfg(test)]
+    if let Ok(base) = std::env::var("DROPBOX_FIXTURE") {
+        assert!(base.starts_with("http://127.0.0.1:"));
+        return setup_at(a, &format!("{base}/oauth2/token"), &format!("{base}/2"));
+    }
+    setup_at(a, TOKEN_URL, RPC)
+}
+
+fn setup_at(a: &Args, token_url: &str, rpc: &str) -> Result<profiles::SetupResult> {
     let renewal = a.has("renewal");
     if !renewal {
         eprintln!("\nDropbox Setup\n");
@@ -165,11 +180,13 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     if !renewal {
         eprintln!("\nExchanging the authorisation code...")
     }
-    let mut c = initial_at(TOKEN_URL, &app, &code, &verifier)?;
+    let mut c = initial_at(token_url, &app, &code, &verifier)?;
     if !renewal {
         eprintln!("Validating access...")
     }
-    let info = Api::new(&c)?.rpc("users/get_current_account", Value::Null)?;
+    let mut api = Api::new(&c)?;
+    api.rpc = rpc;
+    let info = api.rpc("users/get_current_account", Value::Null)?;
     c["accountId"] = info["account_id"].clone();
     c["email"] = info["email"].clone();
     c["name"] = text(&info["name"], "display_name").into();
