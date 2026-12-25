@@ -92,7 +92,10 @@ impl<'a> Api<'a> {
         })
     }
     fn call(&self, m: &str, p: &str, b: Value) -> Result<Value> {
-        let mut res = services::request_raw(m, &format!("{}{p}", self.base), Some(self.token), b)?;
+        let mut res = services::request_raw(m, &format!("{}{p}", self.base), Some(self.token), b)
+            .map_err(|Error(code, msg)| {
+            Error(code, format!("Could not reach the Revolut API: {msg}"))
+        })?;
         check_status(&mut res, false, self.token)?;
         if res.status() == 204 {
             return Ok(Value::Null);

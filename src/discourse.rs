@@ -29,6 +29,12 @@ impl<'a> Client<'a> {
         }
     }
     fn get(&self, path: &str) -> Result<Value> {
+        let network = |reason: &str| {
+            Error(
+                "NETWORK_ERROR",
+                format!("Failed to connect to Discourse: {reason}"),
+            )
+        };
         let mut res = self
             .agent
             .get(format!("{}{path}", self.base))
@@ -36,10 +42,10 @@ impl<'a> Client<'a> {
             .header("Api-Username", self.username)
             .header("Content-Type", "application/json")
             .call()
-            .map_err(|_| {
-                Error(
-                    "NETWORK_ERROR",
-                    "Failed to connect to Discourse: Request failed".into(),
+            .map_err(|e| {
+                network(
+                    &crate::services::fetch_reason(self.base, e)
+                        .unwrap_or_else(|| "Request failed".into()),
                 )
             })?;
         let status = res.status().as_u16();
@@ -52,52 +58,66 @@ impl<'a> Client<'a> {
                 .unwrap_or_default();
             let fallback = || format!("Discourse API error: {status}");
             let mut message = match serde_json::from_str::<Value>(&raw) {
-                Ok(data) => data["errors"]
-                    .as_array()
-                    .map(|errors| {
-                        errors
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_else(fallback),
+                Ok(data) if data["errors"].is_array() => js_join(items(&data, "errors"), ", "),
+                Ok(data) if data.is_null() || js_truthy(&data["errors"]) => raw,
                 Err(_) if !raw.is_empty() => raw,
                 _ => fallback(),
             };
             if !self.key.is_empty() {
                 message = message.replace(self.key, "[redacted]")
             }
-            let code = match status {
-                401 => "AUTH_FAILED",
-                403 => "PERMISSION_DENIED",
-                404 => "NOT_FOUND",
-                429 => "RATE_LIMITED",
-                _ => "API_ERROR",
-            };
-            return Err(Error(code, message));
+            return Err(Error(crate::services::http_code(status), message));
         }
-        res.body_mut()
+        let body = res
+            .body_mut()
             .with_config()
             .limit(64 * 1024 * 1024)
-            .read_json()
-            .map_err(|_| {
-                Error(
-                    "NETWORK_ERROR",
-                    "Failed to connect to Discourse: Invalid JSON response".into(),
-                )
-            })
+            .read_to_string()
+            .map_err(|_| network("Invalid JSON response"))?;
+        let body = body.strip_prefix('\u{feff}').unwrap_or(&body);
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(body).map_err(|e| {
+            let mut reason = crate::services::json_parse_error(body, &e);
+            if !self.key.is_empty() {
+                reason = reason.replace(self.key, "[redacted]")
+            }
+            network(&reason)
+        })
     }
     fn categories(&self) -> Result<Vec<Value>> {
-        let mut data = self.get("/categories.json")?;
-        match data
-            .pointer_mut("/category_list/categories")
-            .map(Value::take)
-        {
-            Some(Value::Array(rows)) => Ok(rows),
-            _ => Err(Error("API_ERROR", "Invalid Discourse category list".into())),
-        }
+        let data = self.get("/categories.json")?;
+        Ok(rows(
+            &data,
+            "category_list",
+            "categories",
+            r#"(await this.request("GET", "/categories.json"))"#,
+        )?
+        .to_vec())
     }
+}
+
+// Absence of a required array signals a broken server response. Do not
+// render it as a valid empty collection or print a partial topic first.
+fn rows<'a>(data: &'a Value, parent: &str, key: &str, root: &str) -> Result<&'a [Value]> {
+    fn required<'a>(value: Option<&'a Value>, expression: &str) -> Result<&'a Value> {
+        if let Some(v) = value.filter(|v| !v.is_null()) {
+            return Ok(v);
+        }
+        let kind = if value.is_none() { "undefined" } else { "null" };
+        Err(Error(
+            "UNKNOWN_ERROR",
+            format!("{kind} is not an object (evaluating '{expression}')"),
+        ))
+    }
+    let container = required(Some(data), &format!("{root}.{parent}"))?.get(parent);
+    let list = required(container, &format!("{root}.{parent}.{key}"))?.get(key);
+    let expr = format!("{root}.{parent}.{key}.map");
+    required(list, &expr)?
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| Error("UNKNOWN_ERROR", format!("{expr} is not a function")))
 }
 
 pub fn setup(_: &Args) -> Result<profiles::SetupResult> {
@@ -292,7 +312,7 @@ pub fn run(ctx: &Context) -> Result<()> {
                 categories = client.categories()?
             }
             let categories = names(&categories);
-            let topics = items(&data["topic_list"], "topics");
+            let topics = rows(&data, "topic_list", "topics", "data")?;
             if topics.is_empty() {
                 println!("No topics found")
             } else {
@@ -305,7 +325,9 @@ pub fn run(ctx: &Context) -> Result<()> {
         "get" => {
             let id = topic_id(a)?;
             let data = client.get(&format!("/t/{id}.json"))?;
-            topic(&data, &names(&client.categories()?), None)
+            let categories = client.categories()?;
+            rows(&data, "post_stream", "posts", "data")?;
+            topic(&data, &names(&categories), None)
         }
         _ => return Err(invalid("Unknown forum operation")),
     }

@@ -69,7 +69,10 @@ impl<'a> Client<'a> {
                     .send_json(&body),
                 _ => return Err(invalid("Unsupported Atlassian method")),
             }
-            .map_err(|_| Error("NETWORK_ERROR", format!("Could not reach {product}")))?;
+            .map_err(|e| match services::fetch_reason(&url, e) {
+                Some(reason) => Error("UNKNOWN_ERROR", reason),
+                None => Error("NETWORK_ERROR", format!("Could not reach {product}")),
+            })?;
             let status = res.status().as_u16();
             // A transport failure may have committed a write. Only replay explicit
             // Jira backpressure responses, never a lost connection.

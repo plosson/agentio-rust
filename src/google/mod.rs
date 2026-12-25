@@ -91,6 +91,16 @@ impl<'a> Client<'a> {
         self.request_with_status(method, path, payload)
             .map_err(|(_, err)| err)
     }
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        payload: Value,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        let url = format!("{}{path}", self.base);
+        services::request_raw(method, &url, Some(token), payload)
+    }
     fn request_with_status(
         &self,
         method: &str,
@@ -98,13 +108,9 @@ impl<'a> Client<'a> {
         payload: Value,
     ) -> std::result::Result<Value, (u16, Error)> {
         let token = self.token().map_err(|e| (0, e))?;
-        let mut response = services::request_raw(
-            method,
-            &format!("{}{path}", self.base),
-            Some(token),
-            payload,
-        )
-        .map_err(|e| (0, e))?;
+        let mut response = self
+            .send(method, path, token, payload)
+            .map_err(|e| (0, e))?;
         let status = response.status();
         if status.as_u16() == 204 {
             return Ok(Value::Null);
@@ -982,6 +988,11 @@ fn validate_at(id: &str, c: &Value, base: &str) -> Result<String> {
     let v = Client::from_credentials(id, c, base)
         .request("GET", &path, Value::Null)
         .map_err(|mut err| {
+            // Only status probes have fixed paths and queries. Other requests
+            // can include private search terms or resource names.
+            if err.1.starts_with("getaddrinfo ") {
+                err.1 = format!("request to {base}{path} failed, reason: {}", err.1);
+            }
             // A revoked grant needs a new login. Retrying it as a transient
             // validation failure would trigger another OAuth exchange.
             if err.1.contains("invalid_grant")

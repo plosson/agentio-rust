@@ -55,6 +55,7 @@ docker run --network none --rm agentio-rust-dev bun tests/daemon-hooks.ts
 docker run --network none --rm agentio-rust-dev bun tests/hub-refresh.ts
 docker run --network none --rm agentio-rust-dev bun tests/plugin-refresh.ts
 docker run --network none --rm agentio-rust-dev bun tests/status.ts
+docker run --network none --rm agentio-rust-dev bun tests/offline-status.ts
 docker run --network none --rm agentio-rust-dev bun tests/doctor.ts
 docker run --network none --rm agentio-rust-dev bun tests/oauth-callback.ts
 docker run --network none --rm agentio-rust-dev bun tests/google-setup.ts

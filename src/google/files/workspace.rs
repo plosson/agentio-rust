@@ -102,12 +102,9 @@ impl Kind {
         let token = client
             .token()
             .map_err(|Error(code, msg)| Error(code, format!("Failed to {op}: {msg}")))?;
-        let reply = services::request_raw(
-            method,
-            &format!("{}{path}", client.base),
-            Some(token),
-            payload,
-        )?;
+        let reply = client
+            .send(method, path, token, payload)
+            .map_err(|Error(_, msg)| Error("API_ERROR", format!("Failed to {op}: {msg}")))?;
         let mut reply = self.checked(reply, op, token)?;
         if reply.status() == 204 {
             return Ok(Value::Null);

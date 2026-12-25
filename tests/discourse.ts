@@ -25,6 +25,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   assert.equal(req.headers.get("api-username"),username);
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type")]);
   const path=u.pathname.replace(/^\/forum/,"");
+  if(mode==="partial"&&path!=="/categories.json")return Response.json({});
+  if(mode==="missing")return Response.json({});
+  if(mode==="null")return Response.json(null);
+  if(mode==="bad-array")return Response.json({category_list:{}});
+  if(mode==="error-object")return Response.json({errors:"not allowed"},{status:403});
+  if(mode==="mixed")return Response.json({errors:["a,b",null,42,["nested",false],{}]},{status:400});
+  if(mode==="html")return new Response("<html>");
+  if(mode==="blank-ok")return new Response("");
   if(mode==="plain")return new Response("Forum error",{status:500});
   if(mode==="blank")return new Response("",{status:404});
   if(mode==="unknown")return Response.json({message:"invalid"},{status:400});
@@ -99,8 +107,15 @@ for(const value of ["0","-2","3abc"," 02 ","1.5","+4","bad","01","90071992547409
   await compare(["discourse","list","--page",value]);
   await compare(["discourse","get",value]);
 }
+for(const scenario of ["malformed","html","blank-ok","null","missing","bad-array","error-object","mixed"]){
+  await compare(["discourse","categories"],scenario);
+  await compare(["status","--json"],scenario);
+}
+for(const op of [["list"],["get","7"]])await compare(["discourse",...op],"partial");
 mode="redact";
 const redacted=await run(rust,["discourse","categories"]);
 assert(redacted.err.includes("Bad [redacted]"));
 server.stop(true);
+await compare(["discourse","categories"]);
+await compare(["status","--json"]);
 console.log("Matched "+count+" Discourse setup, credential, request, output and error cases");

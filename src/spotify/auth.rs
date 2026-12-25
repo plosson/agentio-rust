@@ -15,7 +15,7 @@ fn tokens(endpoint: &str, mut c: Value, fields: &[(&str, &str)]) -> Result<Value
         .post(endpoint)
         .header("Accept", "application/json")
         .send_form(fields.iter().copied())
-        .map_err(|e| errors::network("the Spotify token endpoint", e))?;
+        .map_err(|e| errors::network("the Spotify token endpoint", endpoint, e))?;
     let status = res.status();
     let raw = res
         .body_mut()

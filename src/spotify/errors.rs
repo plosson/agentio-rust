@@ -1,16 +1,14 @@
 use super::*;
 
-pub(super) fn network(target: &str, error: ureq::Error) -> Error {
-    let detail = crate::services::transport_detail(error);
+pub(super) fn network(target: &str, url: &str, error: ureq::Error) -> Error {
+    let detail = crate::services::fetch_reason(url, error)
+        .map(|s| format!(": {s}"))
+        .unwrap_or_default();
     Error("NETWORK_ERROR", format!("Could not reach {target}{detail}"))
 }
 
 pub(super) fn invalid_response(raw: &str, err: &serde_json::Error, token: &str) -> Error {
-    let mut message = if raw.trim_start().starts_with('<') {
-        "JSON Parse error: Unrecognized token '<'".to_owned()
-    } else {
-        format!("JSON Parse error: {}", json_error(raw, err))
-    };
+    let mut message = crate::services::json_parse_error(raw, err);
     if !token.is_empty() {
         message = message.replace(token, "[token]");
     }
@@ -19,25 +17,6 @@ pub(super) fn invalid_response(raw: &str, err: &serde_json::Error, token: &str) 
 
 // The API sometimes sends an array or a numeric status in place of
 // error.message. Follow the fallback order and string conversion in Bun.
-fn present(value: &Value) -> bool {
-    match value {
-        Value::Null | Value::Bool(false) => false,
-        Value::Number(n) => n.as_f64() != Some(0.0),
-        Value::String(s) => !s.is_empty(),
-        _ => true,
-    }
-}
-
-fn describe(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        Value::Object(_) => "[object Object]".into(),
-        Value::Array(values) => values.iter().map(describe).collect::<Vec<_>>().join(","),
-        _ => value.to_string(),
-    }
-}
-
 pub(super) fn api(status: u16, method: &str, path: &str, body: &str) -> Error {
     let raw: Value = serde_json::from_str(body).unwrap_or_default();
     let reason = [
@@ -47,17 +26,17 @@ pub(super) fn api(status: u16, method: &str, path: &str, body: &str) -> Error {
     ]
     .into_iter()
     .flatten()
-    .find(|v| present(v))
-    .map(describe)
+    .find(|v| js_truthy(v))
+    .map(js_label)
     .unwrap_or_else(|| body.to_owned());
     let lower = body.to_ascii_lowercase();
     // Decode escaped reason codes before deciding whether to suggest a
     // Premium upgrade or query the current list of playback devices.
     let provider_code = raw
         .pointer("/error/reason")
-        .filter(|v| present(v))
+        .filter(|v| js_truthy(v))
         .or_else(|| raw.get("error"))
-        .map(describe)
+        .map(js_label)
         .unwrap_or_default()
         .to_ascii_lowercase();
     let suggestion =

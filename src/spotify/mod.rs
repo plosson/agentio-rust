@@ -99,7 +99,7 @@ impl Api<'_> {
                 "DELETE" => req!(client.delete(&url)).force_send_body().send_json(&data),
                 _ => return Err(invalid("Unknown Spotify method")),
             }
-            .map_err(|e| errors::network("Spotify", e))?;
+            .map_err(|e| errors::network("Spotify", &url, e))?;
             let status = response.status().as_u16();
             if matches!(status, 202 | 204) {
                 return Ok(Value::Null);

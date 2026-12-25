@@ -99,10 +99,12 @@ impl<'a> Client<'a> {
                 .send_json(body),
             _ => return Err(invalid("Unsupported GitHub method")),
         }
-        .map_err(|_| {
+        .map_err(|e| {
+            let reason =
+                crate::services::fetch_reason(url, e).unwrap_or_else(|| "Request failed".into());
             Error(
                 "NETWORK_ERROR",
-                "Failed to connect to GitHub: Request failed".into(),
+                format!("Failed to connect to GitHub: {reason}"),
             )
         })?;
         let status = res.status();

@@ -144,7 +144,14 @@ impl<'a> Api<'a> {
                 .header("Content-Type", "application/octet-stream")
                 .send(chunk),
         }
-        .map_err(|_| Error("NETWORK_ERROR", "Cannot reach Dropbox".into()))?;
+        .map_err(|e| {
+            let reason =
+                crate::services::fetch_reason(base, e).unwrap_or_else(|| "Request failed".into());
+            Error(
+                "NETWORK_ERROR",
+                format!("Could not reach the Dropbox API: {reason}"),
+            )
+        })?;
         if !res.status().is_success() {
             let status = res.status().as_u16();
             let raw = res

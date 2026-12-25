@@ -10,21 +10,39 @@ pub(crate) fn js_space(c: char) -> bool {
     c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
 }
 
-pub(crate) fn js_field(data: &Value, key: &str) -> String {
-    fn label(v: &Value) -> String {
-        match v {
-            Value::String(s) => s.clone(),
-            Value::Object(_) => "[object Object]".into(),
-            Value::Array(values) => values
-                .iter()
-                .map(|v| if v.is_null() { String::new() } else { label(v) })
-                .collect::<Vec<_>>()
-                .join(","),
-            _ => v.to_string(),
-        }
+pub(crate) fn js_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
     }
+}
+
+pub(crate) fn js_join(values: &[Value], separator: &str) -> String {
+    values
+        .iter()
+        .map(|v| {
+            if v.is_null() {
+                String::new()
+            } else {
+                js_label(v)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+pub(crate) fn js_label(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Object(_) => "[object Object]".into(),
+        Value::Array(values) => js_join(values, ","),
+        _ => v.to_string(),
+    }
+}
+pub(crate) fn js_field(data: &Value, key: &str) -> String {
     data.get(key)
-        .map(label)
+        .map(js_label)
         .unwrap_or_else(|| "undefined".into())
 }
 

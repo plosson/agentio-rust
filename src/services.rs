@@ -68,7 +68,38 @@ pub(crate) fn request_raw(
         "DELETE" => auth!(agent.delete(url)).call(),
         _ => return Err(invalid("Unsupported HTTP method")),
     }
-    .map_err(|_| Error("NETWORK_ERROR", "Service request failed".into()))
+    .map_err(|e| {
+        Error(
+            "NETWORK_ERROR",
+            fetch_reason(url, e).unwrap_or_else(|| "Service request failed".into()),
+        )
+    })
+}
+
+/// Match fetch diagnostics without passing through request URLs, headers
+/// or opaque transport error strings. Only DNS errors identify the host.
+pub(crate) fn fetch_reason(url: &str, error: ureq::Error) -> Option<String> {
+    let code = match &error {
+        ureq::Error::HostNotFound => "ENOTFOUND",
+        ureq::Error::Io(e)
+            if e.to_string()
+                .starts_with("failed to lookup address information:") =>
+        {
+            let message = e.to_string();
+            if message.contains("Temporary failure") || message.contains("try again") {
+                "EAI_AGAIN"
+            } else if message.contains("Name or service not known")
+                || message.contains("nodename nor servname")
+            {
+                "ENOTFOUND"
+            } else {
+                return None;
+            }
+        }
+        _ => return transport_detail(error).strip_prefix(": ").map(String::from),
+    };
+    let endpoint = url::Url::parse(url).ok()?;
+    Some(format!("getaddrinfo {code} {}", endpoint.host_str()?))
 }
 
 /// Static fetch diagnostics shared by provider requests and the vault hub.
@@ -99,4 +130,34 @@ pub(crate) fn http_code(status: u16) -> &'static str {
         429 => "RATE_LIMITED",
         _ => "API_ERROR",
     }
+}
+
+pub(crate) fn json_parse_error(raw: &str, err: &serde_json::Error) -> String {
+    if raw.trim_start().starts_with('<') {
+        "JSON Parse error: Unrecognized token '<'".to_owned()
+    } else {
+        format!("JSON Parse error: {}", json_error(raw, err))
+    }
+}
+
+#[test]
+fn transport_diagnostics_omit_private_request_data() {
+    let url = "https://user:password@example.invalid/private?token=secret";
+    assert_eq!(
+        fetch_reason(url, ureq::Error::HostNotFound).as_deref(),
+        Some("getaddrinfo ENOTFOUND example.invalid")
+    );
+    let io = |msg: &str| ureq::Error::Io(std::io::Error::other(msg.to_owned()));
+    assert_eq!(
+        fetch_reason(
+            url,
+            io("failed to lookup address information: Temporary failure in name resolution")
+        )
+        .as_deref(),
+        Some("getaddrinfo EAI_AGAIN example.invalid")
+    );
+    assert_eq!(
+        fetch_reason(url, io("custom failure: Bearer private")),
+        None
+    );
 }
