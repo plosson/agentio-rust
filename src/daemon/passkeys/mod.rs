@@ -27,11 +27,16 @@ fn now() -> String {
 fn public(k: &Value) -> Value {
     json!({"id":k["id"],"name":k["name"],"createdAt":k["createdAt"],"lastUsedAt":k["lastUsedAt"]})
 }
+fn no_prf() -> Error {
+    invalid(
+        "This passkey can't unlock the vault: its password manager does not support the PRF extension.",
+    )
+}
 fn output(res: &Value) -> Result<Zeroizing<Vec<u8>>> {
     let first = text(&res["clientExtensionResults"]["prf"]["results"], "first");
-    let v = Zeroizing::new(decode(first)?);
+    let v = Zeroizing::new(decode(first).map_err(|_| no_prf())?);
     if v.len() != 32 {
-        return Err(invalid("Passkey requires the PRF extension"));
+        return Err(no_prf());
     }
     Ok(v)
 }
@@ -105,7 +110,9 @@ pub(super) struct Passkeys {
 pub(super) fn core(origin: &str) -> Result<WebauthnCore> {
     let url = url::Url::parse(origin).map_err(|_| invalid("Invalid host"))?;
     let Some(url::Host::Domain(host)) = url.host() else {
-        return Err(invalid("Passkeys do not work on an IP address"));
+        return Err(invalid(
+            "Passkeys do not work on an IP address\nSuggestion: Open the hub by its host name",
+        ));
     };
     if url.origin().ascii_serialization() != origin || !matches!(url.scheme(), "http" | "https") {
         return Err(invalid("Passkeys need a plain host name"));
@@ -120,10 +127,10 @@ pub(super) fn core(origin: &str) -> Result<WebauthnCore> {
     ))
 }
 fn assertion_options(origin: &str, keys: &[Value]) -> Result<(Value, AuthenticationState)> {
+    let rp = core(origin)?;
     if keys.is_empty() {
         return Err(Error("NOT_FOUND", "No passkey is registered".into()));
     }
-    let rp = core(origin)?;
     let creds = keys.iter().map(credential).collect::<Result<Vec<_>>>()?;
     let builder = rp
         .new_challenge_authenticate_builder(creds, Some(UserVerificationPolicy::Required))
@@ -219,10 +226,13 @@ impl Passkeys {
         Ok(json!({"code":code}))
     }
     pub fn redeem(&mut self, body: &Value) -> Result<()> {
-        let challenge = take(&mut self.handoff, text(body, "code"), "")?;
-        let verifier = body["verifier"].as_str().ok_or_else(fail)?;
+        let missing = || invalid("code and verifier are required");
+        let bad = || Error("AUTH_FAILED", "This sign-in code is not valid".into());
+        let code = body["code"].as_str().ok_or_else(missing)?;
+        let challenge = take(&mut self.handoff, code, "").map_err(|_| bad())?;
+        let verifier = body["verifier"].as_str().ok_or_else(missing)?;
         if !bool::from(challenge.ct_eq(&Sha256::digest(verifier))) {
-            return Err(fail());
+            return Err(bad());
         }
         Ok(())
     }
@@ -240,6 +250,12 @@ impl Passkeys {
         let rp = core(origin)?;
         let mut file = load(home)?;
         let res = &body["response"];
+        let expired = |_| {
+            Error(
+                "AUTH_FAILED",
+                "Passkey registration expired or unknown".into(),
+            )
+        };
         let mut k = match step {
             "options" => {
                 let name = text(body, "name").trim();
@@ -272,7 +288,10 @@ impl Passkeys {
                 return Ok(opts);
             }
             "verify" => {
-                let (state, mut k) = take(&mut self.registration, sid, origin)?;
+                let (state, mut k) = take(&mut self.registration, sid, origin).map_err(expired)?;
+                if res["clientExtensionResults"]["prf"]["enabled"] == false {
+                    return Err(no_prf());
+                }
                 client(res, origin)?;
                 let response = serde_json::from_value(res.clone()).map_err(|_| fail())?;
                 let c = rp
@@ -299,7 +318,7 @@ impl Passkeys {
                 k
             }
             "finish" => {
-                let (state, mut k) = take(&mut self.pending, sid, origin)?;
+                let (state, mut k) = take(&mut self.pending, sid, origin).map_err(expired)?;
                 client(res, origin)?;
                 verify(origin, res, &state, &mut k)?;
                 k
@@ -427,12 +446,12 @@ pub(super) fn manage(
             return Ok((204, Value::Null));
         }
         ("DELETE", path) => {
-            let id = path.strip_prefix('/').ok_or_else(fail)?;
+            let id = decode_segment(path.strip_prefix('/').ok_or_else(fail)?)?;
             let keys = file["passkeys"].as_array_mut().unwrap();
             let index = keys
                 .iter()
-                .position(|k| k["id"] == id)
-                .ok_or_else(|| Error("NOT_FOUND", "Unknown passkey".into()))?;
+                .position(|k| k["id"] == id.as_ref())
+                .ok_or_else(|| Error("NOT_FOUND", "Passkey not found".into()))?;
             keys.remove(index);
         }
         _ => return Err(Error("NOT_FOUND", "Unknown passkey action".into())),

@@ -715,22 +715,23 @@ struct ProfilePath<'a> {
     action: Option<&'a str>,
 }
 
-fn profile_path(rest: &str) -> Result<ProfilePath<'_>> {
-    fn decode(segment: &str) -> Result<std::borrow::Cow<'_, str>> {
-        let malformed = || Error("API_ERROR", "URI error".into());
-        for (i, _) in segment.match_indices('%') {
-            if !segment
-                .as_bytes()
-                .get(i + 1..i + 3)
-                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
-            {
-                return Err(malformed());
-            }
+fn decode_segment(segment: &str) -> Result<std::borrow::Cow<'_, str>> {
+    let malformed = || Error("API_ERROR", "URI error".into());
+    for (i, _) in segment.match_indices('%') {
+        if !segment
+            .as_bytes()
+            .get(i + 1..i + 3)
+            .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+        {
+            return Err(malformed());
         }
-        percent_encoding::percent_decode_str(segment)
-            .decode_utf8()
-            .map_err(|_| malformed())
     }
+    percent_encoding::percent_decode_str(segment)
+        .decode_utf8()
+        .map_err(|_| malformed())
+}
+
+fn profile_path(rest: &str) -> Result<ProfilePath<'_>> {
     let missing = || Error("NOT_FOUND", "Not found".into());
     let mut parts = rest.split('/');
     let svc = parts.next().ok_or_else(missing)?;
@@ -739,13 +740,13 @@ fn profile_path(rest: &str) -> Result<ProfilePath<'_>> {
     if svc.is_empty() || id.is_empty() || action == Some("") || parts.next().is_some() {
         return Err(missing());
     }
-    let service = decode(svc)?;
+    let service = decode_segment(svc)?;
     if !is_service_id(&service) {
         return Err(missing());
     }
     Ok(ProfilePath {
         service,
-        name: decode(id)?,
+        name: decode_segment(id)?,
         action,
     })
 }

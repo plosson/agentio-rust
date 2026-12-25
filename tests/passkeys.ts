@@ -7,14 +7,15 @@ import { createInterface } from "node:readline";
 import { SoftAuthenticator } from "../../tests/helpers/authenticator";
 import { unwrapPassphrase } from "../../src/vault/passkey-store";
 if (!await Bun.file('/.dockerenv').exists()) throw Error('Run only in Docker');
+for(const cmd of [['bun','../src/index.ts'],['./target/release/agentio']]){
 const dir=mkdtempSync('/tmp/passkeys-'), cli='./target/release/agentio';
 const passphrase='docker passkey fixture password';
-const env={...process.env,HOME:dir,AGENTIO_HOME:dir+'/owner',AGENTIO_PASSPHRASE:passphrase};
+const env={...process.env,AGENTIO_NO_AUTO_UPDATE:'1',NODE_ENV:'test',HOME:dir,AGENTIO_HOME:dir+'/owner',AGENTIO_PASSPHRASE:passphrase};
 const init=Bun.spawnSync([cli,'vault','init','--no-migrate'],{env});
 assert.equal(init.exitCode,0,init.stderr.toString());
 const software=new SoftAuthenticator(), synced=new SoftAuthenticator({prfAtCreate:true,zeroCounter:true});
 async function daemonTest(test){
- const proc=spawn(cli,['daemon','start','--host','127.0.0.1','--port','0','--json'],{env:{...env,AGENTIO_PASSPHRASE:''}});
+ const proc=spawn(cmd[0],[...cmd.slice(1),'daemon','start','--host','127.0.0.1','--port','0','--json'],{env:{...env,AGENTIO_PASSPHRASE:''}});
  const lines=createInterface({input:proc.stdout});
  const timer=setTimeout(()=>proc.kill(),45000);
  try{
@@ -45,6 +46,14 @@ await daemonTest(async(api,origin)=>{
   assert.equal(result.passkey.id,auth.id);
   assert(!result.passkey.wrapped)
  }
+ const extra=new SoftAuthenticator();
+ const setup=await api('passkeys/register/options',{name:'unsupported',passphrase});
+ const unsupported=await extra.create(setup,origin);
+ unsupported.clientExtensionResults={prf:{enabled:false}};
+ const noPrf=await api('passkeys/register/verify',{response:unsupported},400);
+ assert.match(noPrf.error,/does not support the PRF extension/);
+ const expired=await api('passkeys/register/verify',{response:unsupported},401);
+ assert.equal(expired.error,'Passkey registration expired or unknown');
  const file=env.AGENTIO_HOME+'/passkeys.json';
  assert.equal(statSync(file).mode&0o777,0o600);
  const db=await Bun.file(file).json();
@@ -69,17 +78,54 @@ await daemonTest(async(api,origin)=>{
  await api('passkeys/unlock',{response});
  assert((await api('session')).authenticated);
  await api('passkeys/unlock',{response},401);
- await api('passkeys/'+software.id,undefined,204,'DELETE');
+ const encoded='%'+software.id.charCodeAt(0).toString(16)+software.id.slice(1);
+ await api('passkeys/'+encoded,undefined,204,'DELETE');
  assert.equal((await api('passkeys')).passkeys.length,1);
 });
 await daemonTest(async(api,origin)=>{
  const response=await synced.get(await api('passkeys/unlock/options',{}),origin);
  const verifier=randomBytes(32).toString('base64url');
  const challenge=createHash('sha256').update(verifier).digest('base64url');
+ const malformed=await api('passkeys/unlock',{response,handoff:{challenge:'short'}},400);
+ assert.equal(malformed.error,'handoff.challenge must be 43 characters of base64url');
  const {code}=await api('passkeys/unlock',{response,handoff:{challenge}});
  assert(!(await api('session')).authenticated);
  await api('passkeys/handoff',{code,verifier});
  assert((await api('session')).authenticated);
  await api('passkeys/handoff',{code,verifier},401);
 });
-console.log('Passkey enrollment, Bun vault compatibility, verification, restart, replay and handoff checks passed');
+await daemonTest(async(api,origin)=>{
+ const verifier=randomBytes(32).toString('base64url');
+ const challenge=createHash('sha256').update(verifier).digest('base64url');
+ const response=await synced.get(await api('passkeys/unlock/options',{}),origin);
+ const {code}=await api('passkeys/unlock',{response,handoff:{challenge}});
+ const missing=await api('passkeys/handoff',{code},400);
+ assert.equal(missing.error,'code and verifier are required');
+ const spent=await api('passkeys/handoff',{code,verifier},401);
+ assert.equal(spent.error,'This sign-in code is not valid');
+ assert(!(await api('session')).authenticated);
+});
+const next='new synthetic passphrase for rotation';
+const change=Bun.spawnSync([cli,'vault','passphrase','--passphrase',next],{env});
+assert.equal(change.exitCode,0,change.stderr.toString());
+await daemonTest(async(api,origin)=>{
+ const sign=async(status=200)=>api('passkeys/unlock',{response:await synced.get(await api('passkeys/unlock/options',{}),origin)},status);
+ const stale=await sign(401);
+ assert.equal(stale.error,'This passkey was set up before the passphrase changed.');
+ assert.match(stale.suggestion,/Unlock with the passphrase once/);
+ assert((await api('session')).locked);
+ await api('unlock',{passphrase:next});
+ await api('logout',{},204);
+ await sign();
+ const [item]=(await Bun.file(env.AGENTIO_HOME+'/passkeys.json').json()).passkeys;
+ const salt=Buffer.from(item.prfSalt,'base64url');
+ assert.equal(unwrapPassphrase(item.wrapped,synced.prfOutput(salt),salt),next);
+ await api('lock',{},204);
+});
+await daemonTest(async(api,origin)=>{
+ const response=await synced.get(await api('passkeys/unlock/options',{}),origin);
+ await api('passkeys/unlock',{response});
+ assert((await api('session')).authenticated);
+});
+console.log(cmd[0],'passkey enrollment, verification, restart, replay, handoff and passphrase recovery passed');
+}

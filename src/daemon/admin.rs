@@ -40,7 +40,6 @@ fn unknown_code() -> Error {
     )
 }
 fn normalize_code(code: &str) -> String {
-    let code = percent_encoding::percent_decode_str(code).decode_utf8_lossy();
     let mut raw = code
         .to_ascii_uppercase()
         .chars()
@@ -50,6 +49,11 @@ fn normalize_code(code: &str) -> String {
         raw.insert(4, '-');
     }
     raw
+}
+fn session_cookie(token: &str, secure: bool) -> String {
+    let tls = if secure { "Secure; " } else { "" };
+    let expiry = if token.is_empty() { "; Max-Age=0" } else { "" };
+    format!("agentio_session={token}; HttpOnly; {tls}SameSite=Strict; Path=/{expiry}")
 }
 impl Pending {
     fn describe(&self, data: &Value) -> Value {
@@ -124,10 +128,7 @@ impl Admin {
     }
     fn signed_in(&mut self, secure: bool) {
         let token = keys::random::<32>();
-        self.cookie = Some(format!(
-            "agentio_session={token}; HttpOnly; SameSite=Strict; Path=/ui{}",
-            if secure { "; Secure" } else { "" }
-        ));
+        self.cookie = Some(session_cookie(&token, secure));
         self.sessions.insert(token, Instant::now());
     }
     pub fn lock(&mut self) {
@@ -275,6 +276,27 @@ impl Admin {
             if !public && !auth {
                 return Err(Error("AUTH_FAILED", "Unauthorized".into()));
             }
+            let deleting = method == "DELETE"
+                && op
+                    .strip_prefix('/')
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+            if !public
+                && !deleting
+                && !matches!(
+                    (method.as_str(), op),
+                    ("GET", "")
+                        | ("PUT", "/notify")
+                        | (
+                            "POST",
+                            "/notify/test"
+                                | "/register/options"
+                                | "/register/verify"
+                                | "/register/finish"
+                        )
+                )
+            {
+                return Err(Error("NOT_FOUND", "Not found".into()));
+            }
             if method == "POST" && op == "/unlock/options" {
                 self.options
                     .check(req, 30, "Too many sign-in requests, try again in a minute")?;
@@ -285,11 +307,17 @@ impl Admin {
             if method == "POST" && matches!(op, "/unlock" | "/handoff" | "/register/options") {
                 self.limit(req)?
             }
-            let input = if matches!(method.as_str(), "POST" | "PUT") {
+            let input = if matches!(method.as_str(), "POST" | "PUT") && op != "/notify/test" {
                 read(req)?
             } else {
                 Value::Null
             };
+            if matches!(op, "/unlock" | "/register/verify" | "/register/finish")
+                && !deleting
+                && !input["response"].is_object()
+            {
+                return Err(invalid("response is required"));
+            }
             if public {
                 match op {
                     "/unlock/options" => return Ok((200, self.passkeys.options(home, &origin)?)),
@@ -305,18 +333,28 @@ impl Admin {
                                 B64.decode(h["challenge"].as_str().unwrap_or_default())
                                     .ok()
                                     .filter(|b| b.len() == 32)
-                                    .ok_or_else(|| invalid("Invalid handoff challenge"))?,
+                                    .ok_or_else(|| {
+                                        invalid(
+                                            "handoff.challenge must be 43 characters of base64url",
+                                        )
+                                    })?,
                             )
                         } else {
                             None
                         };
+                        passkeys::core(&origin)?;
                         let pw = self.passkeys.unlock(
                             home,
                             &origin,
                             &input["response"],
                             self.resident.as_deref().map(String::as_str),
                         )?;
-                        let store = Store::open_with(home.to_owned(), &Args::default(), Some(&pw))?;
+                        let store = Store::open_with(home.to_owned(), &Args::default(), Some(&pw))
+                            .map_err(|error| match error {
+                                Error("AUTH_FAILED", _) if self.resident.is_none() => Error("AUTH_FAILED",
+                                    "This passkey was set up before the passphrase changed.\nSuggestion: Unlock with the passphrase once; the passkey refreshes the next time you use it.".into()),
+                                other => other,
+                            })?;
                         *data = Some(store.data);
                         self.resident = Some(pw);
                         if let Some(challenge) = challenge {
@@ -363,8 +401,7 @@ impl Admin {
         }
         if matches!(path, "/ui/api/logout" | "/ui/api/lock") && method == "POST" {
             self.sessions.remove(&sid);
-            self.cookie =
-                Some("agentio_session=; Max-Age=0; Path=/ui; HttpOnly; SameSite=Strict".into());
+            self.cookie = Some(session_cookie("", secure));
             if path.ends_with("/lock") {
                 self.lock();
                 *data = None
@@ -436,9 +473,21 @@ impl Admin {
                 _ => Err(Error("NOT_FOUND", "Not found".into())),
             };
         }
+        // Match the route and method before reading a body or opening the vault.
+        let missing = || Error("NOT_FOUND", "Not found".into());
         let mut decision = None;
+        let mut key_id = None;
+        let mut body;
         if let Some(code) = path.strip_prefix("/ui/api/authorize/") {
-            let code = normalize_code(code);
+            if code.is_empty() || code.contains('/') {
+                return Err(missing());
+            }
+            let code = normalize_code(&decode_segment(code)?);
+            body = match method.as_str() {
+                "GET" => Value::Null,
+                "POST" => read(req)?,
+                _ => return Err(missing()),
+            };
             let request = self
                 .requests
                 .values_mut()
@@ -447,21 +496,23 @@ impl Admin {
             if method == "GET" {
                 return Ok((200, request.describe(current)));
             }
-            if method != "POST" {
-                return Err(Error("NOT_FOUND", "Not found".into()));
+            decision = Some(request);
+        } else if let Some(s) = path.strip_prefix("/ui/api/keys/") {
+            let id = s.strip_suffix("/rotate").unwrap_or(s);
+            if id.contains('/') || id.is_empty() {
+                return Err(missing());
             }
-            decision = Some(request)
-        } else if !(path == "/ui/api/keys" && method == "POST"
-            || path.starts_with("/ui/api/keys/")
-                && matches!(method.as_str(), "POST" | "PATCH" | "DELETE"))
-        {
-            return Err(Error("NOT_FOUND", "Not found".into()));
-        }
-        let mut body = if method == "DELETE" {
-            json!({})
+            key_id = Some(decode_segment(id)?);
+            body = match (method.as_str(), s != id) {
+                ("DELETE", false) => Value::Null,
+                ("PATCH", false) | ("POST", true) => read(req)?,
+                _ => return Err(missing()),
+            };
+        } else if path == "/ui/api/keys" && method == "POST" {
+            body = read(req)?;
         } else {
-            read(req)?
-        };
+            return Err(missing());
+        }
         if let Some(r) = &mut decision
             && body["approve"] != true
         {
@@ -488,26 +539,18 @@ impl Admin {
                 body = json!({"url":body["url"],"name":name,"allowedProfiles":"*","readOnly":!scopes.iter().any(|s|s=="profiles:write"),"canManageProfiles":scopes.iter().any(|s|s=="profiles:manage")});
             }
         }
-        let (status, mut out) = if let Some(s) = path.strip_prefix("/ui/api/keys/") {
-            let id = s.strip_suffix("/rotate").unwrap_or(s);
-            if id.contains('/') || id.is_empty() {
-                return Err(Error("NOT_FOUND", "Not found".into()));
+        let (status, mut out) = match (key_id, method.as_str()) {
+            (Some(id), "DELETE") => {
+                keys::revoke(&mut store.data, &id)?;
+                (204, Value::Null)
             }
-            let decoded = percent_encoding::percent_decode_str(id).decode_utf8_lossy();
-            match (method.as_str(), s != id) {
-                ("DELETE", false) => {
-                    keys::revoke(&mut store.data, &decoded)?;
-                    (204, Value::Null)
-                }
-                ("PATCH", false) => (200, keys::update(&mut store.data, &decoded, &body)?),
-                ("POST", true) => (200, keys::rotate(&mut store.data, &decoded, &body)?),
-                _ => return Err(Error("NOT_FOUND", "Not found".into())),
-            }
-        } else {
-            (
+            (Some(id), "PATCH") => (200, keys::update(&mut store.data, &id, &body)?),
+            (Some(id), "POST") => (200, keys::rotate(&mut store.data, &id, &body)?),
+            (None, "POST") => (
                 201,
                 keys::create(&mut store.data, &body, replaced.as_str())?,
-            )
+            ),
+            _ => return Err(missing()),
         };
         store.save()?;
         self.dirty = true;
