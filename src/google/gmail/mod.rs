@@ -85,21 +85,22 @@ fn fetch(client: &Client, path: &str, id: Option<&str>) -> Result<Value> {
 }
 
 fn list(client: &Client, a: &Args) -> Result<()> {
-    let limit = a.get("limit").map_or(10, |v| {
-        decimal(v).unwrap_or_default().clamp(0, 10000) as usize
-    });
+    let limit = a
+        .get("limit")
+        .map_or(10, |v| (decimal_number(v) as usize).min(10000));
     let mut q = a.get("query").unwrap_or("").to_string();
     for label in a.flags.get("label").into_iter().flatten() {
         q.push_str(&format!(" label:{label}"));
     }
+    let query_text = q.trim_matches(js_space);
     let mut page = String::new();
     let mut seen = HashSet::new();
     let mut rows = vec![];
     let mut total = 0;
     while rows.len() < limit {
         let mut params = vec![("maxResults", (limit - rows.len()).min(500).to_string())];
-        if !q.trim().is_empty() {
-            params.push(("q", q.trim().into()));
+        if !query_text.is_empty() {
+            params.push(("q", query_text.into()));
         }
         if !page.is_empty() {
             params.push(("pageToken", page.clone()));

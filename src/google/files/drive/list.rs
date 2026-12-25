@@ -85,7 +85,7 @@ fn fields(a: &Args) -> Result<Vec<String>> {
         .get("fields")
         .unwrap_or("")
         .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim_matches(js_space).to_lowercase())
         .filter(|s| !s.is_empty())
     {
         if !FIELDS.split(", ").any(|name| name == k) {
@@ -111,9 +111,7 @@ fn number(a: &Args, key: &str, default: usize) -> Result<usize> {
     } else {
         ""
     };
-    s.trim()
-        .parse::<f64>()
-        .ok()
+    numeric_option(s)
         .filter(|n| n.fract() == 0. && *n >= 1.)
         .map(|n| n as usize)
         .ok_or_else(|| {
@@ -139,14 +137,24 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
     let op = ctx.op();
     let recursive = a.has("recursive");
     let extra = fields(a)?;
-    let limit = number(a, "limit", if recursive { usize::MAX } else { 20 })?;
+    // Unlike the strict list/search flags, folders uses
+    // parseInt, always requests a first page and applies Array.slice at the end.
+    let folder_limit = (op == "folders").then(|| a.get("limit").unwrap_or("20"));
+    let limit = if let Some(raw) = &folder_limit {
+        decimal_number(raw) as usize
+    } else {
+        number(a, "limit", if recursive { usize::MAX } else { 20 })?
+    };
     let depth = number(a, "max-depth", usize::MAX)?;
-    let parent = a
-        .get("folder")
-        .or(a.get("parent"))
-        .map(id)
-        .transpose()?
-        .unwrap_or(if recursive { "root" } else { "" });
+    let parent = a.get("folder").or(a.get("parent")).unwrap_or_default();
+    // Only recursive walks accept a URL as a starting folder.
+    let parent = if recursive && parent.is_empty() {
+        "root"
+    } else if recursive {
+        id(parent)?
+    } else {
+        parent
+    };
     let mut queue = VecDeque::from([(parent.to_owned(), String::new(), 1usize)]);
     let mut seen = HashSet::from([parent.to_owned()]);
     let mut rows = vec![];
@@ -175,8 +183,11 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                 ));
             } else if op == "search" {
                 filters.push("trashed = false".into());
-                filters.push(format!("fullText contains '{}'", quote(q.unwrap_or(""))));
-                if let Some(ty) = a.get("type") {
+                filters.push(format!(
+                    "fullText contains '{}'",
+                    q.unwrap_or_default().replace('\'', "\\'")
+                ));
+                if let Some(ty) = a.get("type").filter(|s| !s.is_empty()) {
                     filters.push(format!("mimeType = '{}'", quote(ty)))
                 }
                 if !parent.is_empty() {
@@ -226,11 +237,12 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                     (
                         "pageSize",
                         if recursive {
-                            1000
+                            "1000".into()
+                        } else if limit == 0 {
+                            decimal_prefix(folder_limit.unwrap_or_default())
                         } else {
-                            (limit - rows.len()).min(1000)
-                        }
-                        .to_string(),
+                            (limit - rows.len()).min(1000).to_string()
+                        },
                     ),
                 ];
                 if recursive {
@@ -254,7 +266,18 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                     &query("/files", &params),
                     Value::Null,
                 )?;
-                for raw in items(&page, "files") {
+                let files = items(&page, "files");
+                if limit == 0 {
+                    // A nonpositive folder limit, including NaN, cannot advance
+                    // to the next page. A negative end is relative to this page.
+                    let end = folder_limit
+                        .map(|n| decimal_number(n) as isize)
+                        .filter(|n| *n < 0)
+                        .map_or(0, |n| files.len().saturating_sub(n.unsigned_abs()));
+                    rows.extend(files[..end].iter().map(|v| normalize(v, None)));
+                    break 'walk;
+                }
+                for raw in files {
                     let path = format!(
                         "{prefix}{}",
                         raw["name"]

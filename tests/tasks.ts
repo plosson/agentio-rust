@@ -38,7 +38,7 @@ async function check(args:string[],options={}){
 }
 try{
   for(const args of [
-    ["lists"],["lists","--limit","3"],["lists","list","--limit","105"],
+    ["lists","--limit","100000000000000000000"],["lists","--limit","\ufeff2items"],["lists"],["lists","--limit","3"],["lists","list","--limit","105"],
     ["list","work"],["list","empty"],["list","@default","--show-hidden","--no-show-completed","--due-min",date,"--due-max",date],
     ["list","work","--limit","7x","--no-show-completed","--show-completed"],
     ["get","work","abc"],["get","work","blank"],

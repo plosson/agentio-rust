@@ -455,21 +455,23 @@ pub fn json_error(raw: &str, e: &serde_json::Error) -> String {
 mod choice;
 pub use choice::{checkbox, select, select_default};
 
-/// String form of JavaScript parseInt(input, 10), used for legacy command
-/// options that accept a numeric prefix and send the result to an API.
-pub fn decimal_prefix(input: &str) -> String {
-    let s = input.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+/// Parse an integer prefix like JavaScript parseInt(input, 10). Keep the
+/// floating-point range until callers have applied service-specific caps.
+pub fn decimal_number(input: &str) -> f64 {
+    let s = input.trim_start_matches(js_space);
     let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
     let len = digits.bytes().take_while(u8::is_ascii_digit).count();
-    if len == 0 {
+    let n = digits[..len].parse::<f64>().unwrap_or(f64::NAN);
+    if s.starts_with('-') { -n } else { n }
+}
+
+pub fn decimal_prefix(input: &str) -> String {
+    let value = decimal_number(input);
+    if value.is_nan() {
         return "NaN".into();
     }
-    let n = digits[..len].parse::<f64>().unwrap_or(f64::INFINITY);
-    let sign = if s.starts_with('-') && n != 0.0 {
-        "-"
-    } else {
-        ""
-    };
+    let n = value.abs();
+    let sign = if value < 0. { "-" } else { "" };
     if !n.is_finite() {
         format!("{sign}Infinity")
     } else if n >= 1e21 {

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 // Commander passes strings through to JavaScript's parseInt(value, 10).
 fn decimal(value: &str) -> Option<i64> {
-    let v = value.trim_start();
+    let v = value.trim_start_matches(js_space);
     let sign = usize::from(v.starts_with(['+', '-']));
     let digits = v[sign..].bytes().take_while(u8::is_ascii_digit).count();
     v[..sign + digits].parse().ok()
@@ -19,9 +19,8 @@ fn decimal(value: &str) -> Option<i64> {
 fn limit(a: &Args, default: i64, cap: i64) -> String {
     match a.get("limit") {
         None => default.to_string(),
-        Some(s) => decimal(s)
-            .map(|n| n.min(cap).to_string())
-            .unwrap_or_else(|| "NaN".into()),
+        Some(s) if decimal_number(s) > cap as f64 => cap.to_string(),
+        Some(s) => decimal_prefix(s),
     }
 }
 pub fn enc(s: &str) -> String {

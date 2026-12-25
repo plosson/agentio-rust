@@ -45,7 +45,7 @@ redirect(url,[sdk.calendarList,sdk.events,sdk.calendars,sdk.settings,sdk.freebus
 mock.module("@googleapis/calendar",()=>({calendar:()=>sdk}));
 const {registerGCalCommands}=await import("../../src/plugins/google/gcal/commands");
 const cases=[
-  ["calendars","--limit","500"],
+  ["calendars","--limit","100000000000000000000"],["calendars","--limit","\ufeff2items"],["calendars","--limit","500"],
   ["events","team","--query","one & two","--from",start,"--to",end,"--limit","500"],
   ["events","--days","0","--from",start],
   ["events","--tomorrow"],

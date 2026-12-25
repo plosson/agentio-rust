@@ -28,6 +28,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.includes("/missing")||path.includes("/locked")||u.searchParams.get("q")==="bad")
     return Response.json({error:{message:"Fixture failure"}},{status:path.includes("/missing")?404:403});
   if(path.endsWith("/messages")){
+    const q=u.searchParams.get("q"),page=u.searchParams.get("pageToken");
+    if(q==="paged"||q==="late"||q==="vanished"){
+      if(!page)return Response.json({resultSizeEstimate:0,messages:[],nextPageToken:"empty /+?"});
+      if(page==="empty /+?")return Response.json({messages:[{id:"bad"},{id:"one",threadId:"first"}],resultSizeEstimate:2,nextPageToken:"last"});
+      if(q==="late")return Response.json({error:{message:"Failed on final page"}},{status:403});
+      return Response.json({messages:[{id:q==="vanished"?"missing":"empty",threadId:"second"}]});
+    }
     if(u.searchParams.get("q")==="empty")return Response.json({});
     if(u.searchParams.has("pageToken"))return Response.json({messages:[{id:"empty",threadId:"second"}]});
     return Response.json({resultSizeEstimate:15,messages:[{id:"ignored"},{id:"one",threadId:"first",snippet:"omit"}],nextPageToken:"next"});
@@ -81,6 +88,9 @@ async function check(args:string[],options={}){
 }
 try{
   for(const args of [
+    ["list","--query","paged"],["list","--query","late"],["list","--query","vanished"],
+    ["search","--query","\ufeffpaged\ufeff","--limit","\ufeff1","--ids-only"],
+    ["search","--query","paged","--limit","100000000000000000000","--ids-only"],
     ["list"],["list","--limit","1x","--label","INBOX","--label","UNREAD","--query"," is:starred "],
     ["list","--limit","101"],["list","--limit","11000"],["list","--query","empty"],
     ["search","--query","from:ada"],["search","--query","bad"],["search","--query","unread","--ids-only"],

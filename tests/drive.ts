@@ -54,6 +54,20 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const folder="application/vnd.google-apps.folder";
     const child={id:"child",name:"Shared",mimeType:folder};
     const alias={id:"shortcut",name:"Link",mimeType:"application/vnd.google-apps.shortcut",shortcutDetails:{targetId:"other",targetMimeType:folder}};
+    const token=u.searchParams.get("pageToken");
+    if(q.includes("BIGPAGE"))return Response.json(token?{files:[child,alias]}:{
+      files:Array.from({length:1000},(_,i)=>({id:"row"+i,name:"File "+i})),nextPageToken:"last"
+    });
+    if(q.includes("PAGED")||q.includes("LATE_ERROR")){
+      if(!token)return Response.json({files:[],nextPageToken:"skip + /?="});
+      if(token==="skip + /?=")return Response.json({files:[entry],nextPageToken:"last"});
+      if(q.includes("LATE_ERROR"))return Response.json({error:{message:"Later page unavailable"}},{status:403});
+      return Response.json({files:[{...entry,id:"round",size:"1280"},{...entry,id:"end",size:"2304"}]});
+    }
+    if(q.includes("'tree' in parents")){
+      if(q.includes("mimeType ="))return Response.json(token?{files:[alias]}:{files:[child],nextPageToken:"sub"});
+      return Response.json({files:[]});
+    }
     if(q.includes("'child' in parents"))return Response.json({files:[{id:"deep",name:"Child"},{id:"root",name:"Cycle",mimeType:folder}]});
     if(q.includes("'other' in parents"))return Response.json({files:[{id:"extra",name:"Extra"}]});
     if(q.includes("BOOM"))return Response.json({error:{message:"Bad query"}},{status:400});
@@ -85,6 +99,27 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const args of [
+    ["list","--query","BIGPAGE","--limit","1001","--json"],
+    ["folders","--query","BIGPAGE","--limit","-2"],
+    ["list","--query","PAGED","--limit","2","--json"],
+    ["list","--query","PAGED","--limit","1500"],
+    ["list","--query","LATE_ERROR","--limit","1"],
+    ["list","--query","LATE_ERROR","--limit","2"],
+    ["list","--recursive","--query","LATE_ERROR","--limit","1"],
+    ["list","--recursive","--query","PAGED","--limit","3","--max-depth","1"],
+    ["list","--recursive","--query","PAGED","--limit","2","--max-depth","1","--json"],
+    ["list","--recursive","--folder","tree","--query","starred=true","--follow-shortcuts","--max-depth","2","--json"],
+    ["list","--limit","0x2","--fields","\ufeffBYTES,md5"],
+    ["list","--recursive","--max-depth","0b10","--json"],
+    ["list","--folder","https://drive.google.com/drive/folders/child"],
+    ["list","--recursive","--folder",""],
+    ["folders","--parent","https://drive.google.com/drive/folders/child"],
+    ...["1.9","2files","0","-1","bad","2e3"].map(n=>["folders","--limit",n]),
+    ["search","--query","PAGED","--limit","0o2","--json"],
+    ["search","--query","a\\b","--folder","https://drive.google.com/drive/folders/child"],
+    ["search","--query","budget","--type",""]
+  ])await check(args);
   const link="https://drive.google.com/file/d/doc/view";
   const user="reader@example.org";
   const writes=[
@@ -149,6 +184,7 @@ try{
     }
   }
   for(const args of [
+    ["move","doc","same","--to","dest","--chunk","0x1","--dry-run"],
     ["move","doc","dest","--dry-run"],["move","doc","same","--to","dest"],["move","doc","denied","--to","dest"],
     ["move","doc","same","doc","--to","dest","--chunk","2"],["move","doc","same","--to","dest","--dry-run"],
     ["shortcut",link,"--parent","root"],["shortcut","doc","--parent","root","--name","Custom","--allow-duplicates"],

@@ -128,6 +128,8 @@ Dropbox setup uses an app key and the code Dropbox displays after browser author
 
 The nine Google services share OAuth handling. Gmail, Calendar and Tasks use snake_case grant fields. The other six use camelCase. A failed refresh returns `TOKEN_EXPIRED` and identifies the service and profile to sign in again. A routine refresh keeps the current refresh token and uses the existing scope if Google omits it. Signing in again replaces the previous grant, including when the new account returns no refresh token. A revoked grant prompts reauthentication. Docker tests compare validation requests, OAuth scopes, token responses and saved credential fields against Bun with a loopback server and synthetic accounts.
 
+Drive, Gmail and Google Chat follow continuation tokens through empty pages. The Docker suite compares page sizes, tokens, truncation warnings and failures on later pages with Bun. Gmail caps a search at 10,000 messages. When the requested limit exceeds 100, Gmail skips individual message metadata requests.
+
 Google Chat refreshes the workspace directory after 24 hours. An incremental refresh applies additions, changes and deletions. If the sync token is rejected, the client fetches the complete directory. The private cache is scoped to the signed-in email address. Use `gchat directory refresh` to force a full sync.
 
 `gchat attachments` reads one page at a time and downloads up to four files concurrently. The JSON and CSV manifests preserve message order and include individual failures. A partial export returns exit code 1. Use `--dry-run` to write the manifests without downloading files. An OAuth profile needs Drive read access for Drive attachments. Webhook profiles can only send messages.
@@ -200,7 +202,7 @@ Slack and Google Chat share the CLI date parser with Spotify. ISO dates use UTC 
 
 Slack canvas reads parse only the canvas HTML, omit repeated title headings and report content that cannot round-trip through Markdown. The Docker suite compares the upstream fixture and edge cases for lists, mentions, code, tables, files and layout warnings.
 
-Google Drive setup defaults to read-only OAuth access. Use `--full` for write access. Reauthentication preserves the current access level. Recursive listings include shared drives, track visited folders and can follow shortcuts. Uploads and downloads stream file contents. The Docker suite compares CLI output, SDK requests, uploaded metadata and downloaded bytes with Bun using a loopback server.
+Google Drive setup defaults to read-only OAuth access. Use `--full` for write access. Reauthentication preserves the current access level. Recursive listings include shared drives, track visited folders and can follow shortcuts. With a recursive query, a separate folder listing lets the walk reach matching files inside folders that do not match the query. A truncation warning appears only when the walk finds another match beyond the limit. Uploads and downloads stream file contents. The Docker suite compares CLI output, SDK requests, uploaded metadata and downloaded bytes with Bun using a loopback server.
 
 Drive batches move files and create shortcuts using multipart requests. The client matches responses by content ID, retries individual transient failures and checks shortcut parents locally. A dry run performs metadata lookups only.
 

@@ -15,6 +15,8 @@ fn bytes(size: u64) -> String {
         unit += 1;
         n /= 1024.
     }
+    // JavaScript toFixed rounds positive half-tenths upward.
+    let n = (n * 10.).round() / 10.;
     format!(
         "{} {}",
         format!("{n:.1}").trim_end_matches(".0"),

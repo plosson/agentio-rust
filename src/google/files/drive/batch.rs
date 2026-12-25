@@ -22,9 +22,7 @@ fn chunk_size(a: &Args) -> Result<usize> {
     let Some(s) = a.get("chunk") else {
         return Ok(50);
     };
-    s.trim()
-        .parse::<f64>()
-        .ok()
+    numeric_option(s)
         .filter(|n| n.fract() == 0. && (1.0..=100.0).contains(n))
         .map(|n| n as usize)
         .ok_or_else(|| {

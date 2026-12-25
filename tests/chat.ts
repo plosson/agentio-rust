@@ -67,8 +67,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/spaces:findDirectMessage"))return q.get("name")==="users/99"?fail(404):Response.json({name:"spaces/dm"});
   if(path.endsWith("/spaces"))return Response.json(q.has("pageToken")?{spaces:[room]}:{spaces:[{name:"spaces/dm",spaceType:"DIRECT_MESSAGE",type:"ROOM"}],nextPageToken:"next"});
   if(path.endsWith("/members"))return Response.json({memberships:[{role:"ROLE_MANAGER",member:{name:"users/2"},state:"JOINED"},{member:{name:"users/1",type:"BOT"},state:"INVITED"},{}]});
+  if(path.endsWith("/paged")||path.endsWith("/late"))return Response.json(room);
   if(path.endsWith("/partial")||path.endsWith("/team")||path.endsWith("/empty")||path.endsWith("/denied"))return Response.json(room);
   if(path.endsWith("/messages")){
+    if(path.includes("/paged/")||path.includes("/late/")){
+      const token=q.get("pageToken");
+      if(!token)return Response.json({messages:[],nextPageToken:"empty /+?"});
+      if(token==="empty /+?")return Response.json({messages:[msg],nextPageToken:"last"});
+      if(path.includes("/late/"))return fail(403);
+      return Response.json({messages:[second]});
+    }
     if(path.includes("/partial/"))return Response.json({messages:[{...msg,attachment:[
       {name:"a",contentName:"a,b.pdf",attachmentDataRef:{resourceName:"bad"}},
       {name:"b",contentName:"no ref"},
@@ -132,6 +140,9 @@ try{
     ["get","m1","--space","team"],["get","m2","--space","team"],["get","spaces/team/messages/m1","--space","spaces/team/","--format","json"],
     ["get","missing","--space","team"],["get","limited","--space","team"],["get","expired","--space","team"],
     ["get","spaces/other/messages/x","--space","team"],["get","spaces/team/threads/t","--space","team"],
+    ["list","--space","paged","--limit","1"],["list","--space","paged","--limit","2"],
+    ["list","--space","late","--limit","1"],["list","--space","late","--limit","2"],
+    ["list","--space","\ufeffteam","--limit","\ufeff1"],["list","--space","paged","--limit","100000000000000000000"],
     ["list","--space","engineering"],["list","--space","team","--limit","1"],["list","--space","team","--limit","1001","--format","json"],
     ["list","--space","empty"],["list","--space","absent"],["list","--space","denied"],
     ["list","--space","team","--since","2026-01-01","--until","2026-02-01","--thread","spaces/team/threads/abc"],

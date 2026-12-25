@@ -64,7 +64,7 @@ fn pages(
     Ok((rows, !token.is_empty()))
 }
 fn space(api: &Client, raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_matches(js_space);
     let name = if let Some(value) = trimmed.strip_prefix("spaces/") {
         let id = value.trim_end_matches('/');
         if id.is_empty() || id.contains('/') {
@@ -94,7 +94,7 @@ fn child(space: &str, collection: &str, raw: &str) -> Result<String> {
     } else {
         ("thread", "Thread")
     };
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.trim_matches(js_space).trim_end_matches('/');
     if trimmed.is_empty() {
         return Err(invalid(format!("Empty {label} ID")));
     }
@@ -445,9 +445,9 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
         usize::MAX
     } else {
         a.get("limit")
-            .and_then(decimal)
+            .map(|s| decimal_number(s) as usize)
             .filter(|n| *n > 0)
-            .unwrap_or(10) as usize
+            .unwrap_or(10)
     };
     let mut filters = vec![];
     if let Some(t) = a.get("thread").filter(|s| !s.is_empty()) {

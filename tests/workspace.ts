@@ -66,7 +66,7 @@ try{
     const batch=presentation?'[{"createSlide":{}}]':'[{"addSheet":{}}]';
     await Bun.write(dir+"/requests.json",batch);
     for(const args of [
-      ["list"],["list","--query","name contains 'office'","--limit","103"],
+      ["list","--limit","100000000000000000000"],["list","--limit","\ufeff2items"],["list"],["list","--query","name contains 'office'","--limit","103"],
       ["metadata",source],["metadata","https://drive.google.com/open?id=work"],
       ["metadata","missing"],["metadata","locked"],["metadata","limited"],["metadata","expired"],["metadata","failed"],
       ["copy","link","New title"],["batch",source,"--file",dir+"/requests.json"],

@@ -35,7 +35,7 @@ async function check(args:string[],options={}){
 try{
   const dir=mkdtempSync("/tmp/script-"),clasp=dir+"/.clasp.json";
   for(const args of [
-    ["list"],["list","--limit","200","--parent","sheet"],["create","--title","Demo"],["create","--title","Demo","--parent","sheet"],
+    ["list","--limit","100000000000000000000"],["list","--limit","\ufeff2items"],["list"],["list","--limit","200","--parent","sheet"],["create","--title","Demo"],["create","--title","Demo","--parent","sheet"],
     ["delete","work"],["delete","work","--force"],["delete","locked","--force"],
     ["get","work","Code.gs"],["get","work","View"],["get","work","Other"],["get","empty","Other"],
     ["put","work","View.gs","--source",""],["put","work","Other.html","--source","Hello"],["put","work","bad.json","--source","{}"]
