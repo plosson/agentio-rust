@@ -101,21 +101,30 @@ fn directory(ctx: &Context, people: &Client, force: bool) -> Result<Value> {
     plugin_cache::write(&path, &data)?;
     Ok(data)
 }
-pub(super) fn resolve(ctx: &Context, people: &Client, rows: &[Value], export: bool) -> Value {
-    let mut ids = rows
+pub(super) fn resolve(
+    ctx: &Context,
+    people: &Client,
+    rows: &[Value],
+    export: bool,
+    users: &mut Value,
+) {
+    // Keep successful lookups for the command, including People results that
+    // are absent from the workspace directory. Retry misses on later pages.
+    let mut seen = HashSet::new();
+    let ids = rows
         .iter()
-        .filter(|m| !export || !items(m, "attachment").is_empty())
+        .filter(|m| !export || has_attachments(m))
         .filter_map(|m| nonempty(&m["sender"], "name"))
-        .peekable();
-    if ids.peek().is_none() {
-        return Value::Null;
+        .filter(|&name| !users[name].is_object() && seen.insert(name))
+        .collect::<Vec<_>>();
+    if ids.is_empty() {
+        return;
     }
     let mut data = directory(ctx, people, false)
         .unwrap_or_else(|_| path(ctx).map(|p| cached(&p)).unwrap_or_default());
-    let mut users = data["users"].take();
-    let mut seen = HashSet::new();
     for name in ids {
-        if users[name].is_object() || !seen.insert(name) {
+        if data["users"][name].is_object() {
+            users[name] = data["users"][name].take();
             continue;
         }
         let id = name.strip_prefix("users/").unwrap_or(name);
@@ -129,7 +138,6 @@ pub(super) fn resolve(ctx: &Context, people: &Client, rows: &[Value], export: bo
             users[name] = u;
         }
     }
-    users
 }
 fn person(ctx: &Context, api: &Client, id: &str) -> Option<Value> {
     let id = id.strip_prefix("users/").unwrap_or(id);

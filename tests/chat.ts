@@ -18,6 +18,13 @@ const msg={name:"spaces/team/messages/m1",createTime:stamp,lastUpdateTime:stamp,
   ],cardsV2:[{cardId:"one"},{cardId:"two"}],annotations:[{type:"USER_MENTION"}],attachedGifs:[{uri:"gif"}]};
 const second={name:"spaces/team/messages/m2",createTime:stamp,sender:{name:"users/2"},text:"",cardsV2:[{cardId:"sample"}],attachment:[]};
 const person=(id:string,name:string)=>({resourceName:"people/"+id,names:[{displayName:name}],emailAddresses:[{value:name.toLowerCase()+"@example.org"}]});
+const malformed={
+  badpage:{messages:{}},
+  nullrow:{messages:[null]},
+  badfiles:{messages:[{createTime:stamp,attachment:"invalid"}]},
+  nullfile:{messages:[{createTime:stamp,attachment:[null]}]},
+};
+const driveCases=["empty-meta","null-meta","bad-meta","wrong-mime","forbidden","spreadsheet","presentation","drawing","script"];
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url),path=decodeURIComponent(u.pathname),q=u.searchParams;
   const raw=Buffer.from(await req.arrayBuffer()).toString("latin1");
@@ -37,6 +44,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({attachmentDataRef:{attachmentUploadToken:"upload-"+body.filename}});
   }
   if(path.includes("/attachments/")){
+    const id=path.split("/").pop()!;
+    if(driveCases.includes(id))return Response.json({contentName:id,driveDataRef:{driveFileId:id}});
     if(path.endsWith("/one"))return Response.json(msg.attachment[0]);
     if(path.endsWith("/two"))return Response.json(msg.attachment[1]);
     if(path.endsWith("/none"))return Response.json({name:"none"});
@@ -46,6 +55,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.includes("/drive/v3/files/")){
     if(path.endsWith("/blocked"))return fail(403);
+    if(q.has("fields")){
+      const id=path.split("/").pop()!;
+      if(id==="empty-meta")return Response.json({});
+      if(id==="null-meta")return Response.json(null);
+      if(id==="bad-meta")return new Response("not JSON");
+      if(id==="wrong-mime")return Response.json({mimeType:42});
+      if(id==="forbidden")return new Response('{ "error": { "code": 403 } }',{status:403});
+      if(driveCases.includes(id))return Response.json({mimeType:"application/vnd.google-apps."+id});
+    }
     if(q.has("fields"))return Response.json({mimeType:"application/vnd.google-apps.document"});
     return new Response(Uint8Array.from([0,2,255,1,13,9,10]));
   }
@@ -68,9 +86,23 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/spaces:findDirectMessage"))return q.get("name")==="users/99"?fail(404):Response.json({name:"spaces/dm"});
   if(path.endsWith("/spaces"))return Response.json(q.has("pageToken")?{spaces:[room]}:{spaces:[{name:"spaces/dm",spaceType:"DIRECT_MESSAGE",type:"ROOM"}],nextPageToken:"next"});
   if(path.endsWith("/members"))return Response.json({memberships:[{role:"ROLE_MANAGER",member:{name:"users/2"},state:"JOINED"},{member:{name:"users/1",type:"BOT"},state:"INVITED"},{}]});
+  if(path.endsWith("/repeat")||path.endsWith("/sparse")||(path.split("/").at(-2)==="spaces" && Object.hasOwn(malformed,path.split("/").pop()!)))return Response.json(room);
   if(path.endsWith("/paged")||path.endsWith("/late"))return Response.json(room);
   if(path.endsWith("/partial")||path.endsWith("/team")||path.endsWith("/empty")||path.endsWith("/denied"))return Response.json(room);
   if(path.endsWith("/messages")){
+    const space=path.split("/").at(-2)!;
+    if(Object.hasOwn(malformed,space))return Response.json(malformed[space]);
+    if(space==="repeat"){
+      const row={...second,attachment:[{contentName:"photo.png",attachmentDataRef:{resourceName:"photo"}}]};
+      return Response.json(q.has("pageToken")?{messages:[row]}:{messages:[row],nextPageToken:"more"});
+    }
+    if(path.includes("/sparse/"))return Response.json({messages:[{createTime:"2024-02-31T12:00Z",attachment:[
+      {contentName:"Budget.XLSX",driveDataRef:{driveFileId:"spreadsheet"}},
+      {contentName:"Budget",driveDataRef:{driveFileId:"spreadsheet"}},
+      {source:"DRIVE_FILE",driveDataRef:{},attachmentDataRef:{resourceName:"skip"}},
+      {name:"files/raw",driveDataRef:{driveFileId:"empty-meta"}},
+      {name:"files/unavailable",driveDataRef:{driveFileId:"forbidden"}}
+    ]}]});
     if(path.includes("/paged/")||path.includes("/late/")){
       const token=q.get("pageToken");
       if(!token)return Response.json({messages:[],nextPageToken:"empty /+?"});
@@ -93,6 +125,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.includes("/empty/"))return Response.json({});
     return Response.json(q.has("pageToken")?{messages:[second]}:{messages:[msg],nextPageToken:"next"});
   }
+  if(path.endsWith("/badfiles"))return Response.json(malformed.badfiles.messages[0]);
+  if(path.endsWith("/nullfile"))return Response.json(malformed.nullfile.messages[0]);
   if(path.endsWith("/m1"))return Response.json(msg);
   if(path.endsWith("/m2"))return Response.json(second);
   if(path.endsWith("/limited"))return fail(429);
@@ -165,12 +199,17 @@ try{
       users:{"users/9":{displayName:"Stale"},"users/1":{displayName:"Cached"}}
     });
   }
+  for(const space of Object.keys(malformed))await check(["list","--space",space]);
+  for(const id of ["badfiles","nullfile"])await check(["get",id,"--space","team"]);
   for(const args of [
     ...["2024-01-01T00:00","2024-01-01T02:00:00+0200","2023-02-29","2023-12-31T24:00Z","2023-10-29T02:30:00","2023-03-26T02:30:00","2023-12","2023"].map(since=>["attachments","--space","team","--since",since,"--until","2024-01-03","--dry-run"]),
+    ...Object.keys(malformed).map(space=>["attachments","--space",space,"--dry-run"]),
+    ["attachments","--space","repeat"],["attachments","--space","repeat","--dry-run"],
+    ["attachments","--space","sparse"],["attachments","--space","sparse","--dry-run"],
     ["attachments","--space","team","--dry-run"],["attachments","--space","team","--format","json"],
     ["attachments","--space","empty"],["attachments","--space","partial"],["attachments","--space","partial","--format","json"],
     ["download","media/direct"],["download","forward"],["download","bad"],
-    ...["one","two","native","none","restricted","missing"].map(id=>["download","spaces/team/messages/m1/attachments/"+id])
+    ...[...driveCases,"one","two","native","none","restricted","missing"].map(id=>["download","spaces/team/messages/m1/attachments/"+id])
   ]){
     const dir=mkdtempSync("/tmp/chat-files-");
     const snapshot=()=>readdirSync(dir).sort().map(f=>[f,readFileSync(dir+"/"+f).toString("base64")]);

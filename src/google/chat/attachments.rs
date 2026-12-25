@@ -21,16 +21,24 @@ fn get(api: &Client, route: &str, drive: bool) -> Result<Reply> {
         return Ok(res);
     }
     let mut msg = format!("HTTP {status}");
-    if let Ok(v) = res
+    if let Ok(bytes) = res
         .body_mut()
         .with_config()
         .limit(1024 * 1024)
-        .read_json::<Value>()
+        .read_to_vec()
     {
-        let detail = nonempty(&v["error"], "message")
-            .map(str::to_owned)
-            .unwrap_or_else(|| v.to_string().chars().take(200).collect());
-        if !detail.contains(api.token()?) {
+        let raw = api_text(&bytes);
+        let token = api.token()?;
+        if let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && !v.is_null()
+            && safe_message(&raw, token)
+            && safe_message(&v.to_string(), token)
+        {
+            let detail = nonempty(&v["error"], "message")
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    String::from_utf16_lossy(&raw.encode_utf16().take(200).collect::<Vec<_>>())
+                });
             msg.push_str(&format!(": {detail}"));
         }
     }
@@ -95,11 +103,28 @@ impl<'a> Downloads<'a> {
                 &format!("/files/{id}?fields=mimeType,name&supportsAllDrives=true"),
                 true,
             )?;
-            let info = meta
+            let bytes = meta
                 .body_mut()
-                .read_json::<Value>()
+                .with_config()
+                .limit(1024 * 1024)
+                .read_to_vec()
                 .map_err(|_| error("Invalid Drive metadata"))?;
-            mime = text(&info, "mimeType").to_owned();
+            let raw = api_text(&bytes);
+            let token = self.drive.token()?;
+            let info: Value = serde_json::from_str(&raw).map_err(|e| {
+                error(crate::oauth::redact(
+                    services::json_parse_error(&raw, &e),
+                    [token],
+                ))
+            })?;
+            if info.is_null() {
+                return Err(error(
+                    "null is not an object (evaluating '(await meta.json()).mimeType')",
+                ));
+            }
+            if js_truthy(&info["mimeType"]) {
+                mime = info["mimeType"].as_str().ok_or_else(||error(r#"mimeType.startsWith is not a function. (In 'mimeType.startsWith("application/vnd.google-apps.")', 'mimeType.startsWith' is undefined)"#))?.to_owned();
+            }
         }
         if let Some(ty) = mime.strip_prefix(PREFIX) {
             let ext = match ty {
@@ -235,20 +260,25 @@ impl<'a> Export<'a> {
         entry["status"] = "saved".into();
         Ok(())
     }
-    pub(super) fn page(&mut self, rows: &[Value], users: &Value) {
+    pub(super) fn page(&mut self, rows: &[Value], users: &Value) -> Result<()> {
         self.scanned += rows.len();
         let mut tasks = vec![];
         for raw in rows {
-            if items(raw, "attachment").is_empty() {
+            if !has_attachments(raw) {
                 continue;
             }
             self.with += 1;
-            let m = map_message(raw, users);
+            let m = map_message(raw, users)?;
             let who = sender(&m["sender"]);
             let time = text(&m, "createTime");
             let date = time
                 .get(..10)
-                .filter(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok())
+                .filter(|s| {
+                    s.bytes().enumerate().all(|(i, b)| match i {
+                        4 | 7 => b == b'-',
+                        _ => b.is_ascii_digit(),
+                    })
+                })
                 .unwrap_or("unknown-date");
             for f in items(&m, "attachment") {
                 let name = nonempty(f, "contentName")
@@ -321,6 +351,7 @@ impl<'a> Export<'a> {
         });
         done.sort_by_key(|(i, _)| *i);
         self.entries.extend(done.into_iter().map(|(_, e)| e));
+        Ok(())
     }
     pub(super) fn finish(self, as_json: bool) -> Result<()> {
         let dir = self.dir;

@@ -51,6 +51,11 @@ fn pages(
         let v = api
             .request_with_status("GET", &query(path, &params), Value::Null)
             .map_err(|e| api_error(e, op, hint))?;
+        if key == "messages" && js_truthy(&v[key]) && !v[key].is_array() {
+            return Err(list_error(malformed(
+                "Spread syntax requires ...iterable[Symbol.iterator] to be a function",
+            )));
+        }
         rows.extend_from_slice(items(&v, key));
         token = text(&v, "nextPageToken").to_owned();
         if token.is_empty() {
@@ -217,7 +222,24 @@ fn send(ctx: &Context, api: Option<&Client>) -> Result<()> {
 fn nonempty<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v[k].as_str().filter(|s| !s.is_empty())
 }
-fn map_message(m: &Value, users: &Value) -> Value {
+fn malformed(message: &str) -> Error {
+    Error("UNKNOWN_ERROR", message.into())
+}
+fn list_error(e: Error) -> Error {
+    api_error((0, e), "list messages", SPACE_HINT)
+}
+fn has_attachments(m: &Value) -> bool {
+    let a = &m["attachment"];
+    !items(m, "attachment").is_empty()
+        || a.as_str().is_some_and(|s| !s.is_empty())
+        || js_truthy(&a["length"])
+}
+fn map_message(m: &Value, users: &Value) -> Result<Value> {
+    if has_attachments(m) && !m["attachment"].is_array() {
+        return Err(malformed(
+            "msg.attachment.map is not a function. (In 'msg.attachment.map(mapAttachment)', 'msg.attachment.map' is undefined)",
+        ));
+    }
     let created = nonempty(m, "createTime")
         .map(str::to_owned)
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
@@ -240,6 +262,9 @@ fn map_message(m: &Value, users: &Value) -> Value {
     }
     let mut files = vec![];
     for a in items(m, "attachment") {
+        if a.is_null() {
+            return Err(malformed("null is not an object (evaluating 'a.name')"));
+        }
         let mut f = json!({"name":text(a,"name")});
         for key in ["contentName", "contentType", "source"] {
             if let Some(val) = nonempty(a, key) {
@@ -269,7 +294,7 @@ fn map_message(m: &Value, users: &Value) -> Value {
             v[key] = m[key].clone();
         }
     }
-    v
+    Ok(v)
 }
 fn markers(m: &Value) -> Vec<String> {
     let mut result = vec![];
@@ -407,8 +432,16 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
         }));
     }
     let sid = space(api, raw)?;
+    let mut users = json!({});
     if op == "get" {
         let path = child(&sid, "messages", a.arg(0)?)?;
+        let get_error = |e| {
+            api_error(
+                e,
+                "get message",
+                "Check that the space ID and message ID are valid",
+            )
+        };
         let msg = api
             .request_with_status(
                 "GET",
@@ -418,15 +451,9 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
                 ),
                 Value::Null,
             )
-            .map_err(|e| {
-                api_error(
-                    e,
-                    "get message",
-                    "Check that the space ID and message ID are valid",
-                )
-            })?;
-        let users = directory::resolve(ctx, people, std::slice::from_ref(&msg), false);
-        let v = map_message(&msg, &users);
+            .map_err(get_error)?;
+        directory::resolve(ctx, people, std::slice::from_ref(&msg), false, &mut users);
+        let v = map_message(&msg, &users).map_err(|e| get_error((0, e)))?;
         if as_json {
             println!("{v:#}");
         } else {
@@ -477,9 +504,19 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
             let response = api
                 .request_with_status("GET", &query(&path, &params), Value::Null)
                 .map_err(|e| api_error(e, "list messages", SPACE_HINT))?;
+            if js_truthy(&response["messages"]) && !response["messages"].is_array() {
+                return Err(malformed(
+                    "page.filter is not a function. (In 'page.filter((m) => m.attachment?.length)', 'page.filter' is undefined)",
+                ));
+            }
             let rows = items(&response, "messages");
-            let users = directory::resolve(ctx, people, rows, true);
-            batch.page(rows, &users);
+            if rows.iter().any(Value::is_null) {
+                return Err(malformed(
+                    "null is not an object (evaluating 'm.attachment')",
+                ));
+            }
+            directory::resolve(ctx, people, rows, true, &mut users);
+            batch.page(rows, &users)?;
             let Some(token) = nonempty(&response, "nextPageToken") else {
                 break;
             };
@@ -492,9 +529,14 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
         return batch.finish(as_json);
     }
     let (mut rows, truncated) = pages(api, &path, "messages", params, limit, 1000)?;
-    let users = directory::resolve(ctx, people, &rows, false);
+    if rows.iter().any(Value::is_null) {
+        return Err(list_error(malformed(
+            "null is not an object (evaluating 'm.sender')",
+        )));
+    }
+    directory::resolve(ctx, people, &rows, false, &mut users);
     for m in &mut rows {
-        *m = map_message(m, &users);
+        *m = map_message(m, &users).map_err(list_error)?;
     }
     if as_json {
         println!("{:#}", json!(rows));
