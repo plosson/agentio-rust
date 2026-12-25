@@ -1,0 +1,127 @@
+import { strict as assert } from "node:assert";
+import { existsSync, mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import { decryptVault } from "../../src/vault/crypto";
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/mcp-cli-"),pass="disposable MCP CLI vault";
+const binary="./target/release/agentio";
+const envs=["bun","rust"].map(name=>({...process.env,HOME:home,AGENTIO_HOME:home+"/"+name,
+  AGENTIO_PASSPHRASE:pass,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"}));
+for(const env of envs)assert.equal(Bun.spawnSync([binary,"vault","init","--no-migrate"],{env}).exitCode,0);
+const tools=[
+  {name:"findRecord",description:"Find a record\nHelp",annotations:{readOnlyHint:true},inputSchema:{type:"object",
+    required:["recordId","team"],properties:{recordId:{type:"integer"},team:{type:"string"},active:{type:"boolean"},
+      cost:{type:["null","number"]},tags:{type:"array",items:{type:"integer"}},data:{type:"object"},profile:{type:"string"},
+      "arg-profile":{type:"string"},"no-cache":{type:"boolean"},mode:{enum:["none","all"]},rank:{enum:[1,2]},acceptChanges:{type:"string"}}}},
+  {name:"find_record",annotations:{readOnlyHint:true,title:"Other"}},
+  {name:"writeItem",description:"Write something"},
+  {name:"tools",annotations:{readOnlyHint:true}}
+];
+let events:any[]=[],scenario="",attempt=0,count=0,failures=0;
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+ const legacy=new URL(req.url).pathname==="/legacy";
+ const body=req.method==="DELETE"?{}:await req.json();
+ const {method,id,params}=body;
+ events.push({body,method:req.method,headers:["mcp-method","mcp-name","mcp-protocol-version","mcp-session-id","authorization","x-team"].map(k=>req.headers.get(k))});
+ if(req.method==="DELETE")return new Response(null,{status:204});
+ const reply=(result:any,headers={})=>Response.json({jsonrpc:"2.0",id,result},{headers});
+ const error=(code:number,message:string,status=200,data?:any)=>Response.json({jsonrpc:"2.0",id,error:{code,message,data}},{status});
+ if(method==="server/discover"){
+   if(legacy)return error(-32601,"no discovery",400);
+   if(scenario==="negotiate"&&id===1)return error(-32020,"change version",400,{supported:["2026-03-01"]});
+   return reply({serverInfo:{title:"Example"},instructions:"fixture",supportedVersions:["2026-03-01"]});
+ }
+ if(method==="initialize")return reply({protocolVersion:"2025-03-26",serverInfo:{name:"Legacy"}},{"mcp-session-id":"session-"+(++attempt)});
+ if(method==="notifications/initialized")return new Response(null,{status:202});
+ if(method==="tools/list"){
+   if(!params.cursor)return reply({tools:tools.slice(0,2),nextCursor:"next",ttlMs:1000});
+   return reply({tools:scenario==="changed"?[{...tools[2],annotations:{readOnlyHint:true}},{name:"newRead",annotations:{readOnlyHint:true}}]:tools.slice(2),ttlMs:2000});
+ }
+ if(method!=="tools/call")return new Response("no",{status:400});
+ if(scenario==="expired"&&attempt===1)return new Response(null,{status:404});
+ if(scenario.startsWith("http"))return new Response("plain",{status:Number(scenario.slice(4))});
+ if(scenario.startsWith("rpc"))return error(Number(scenario.slice(3)),"bad args",scenario==="rpc-32601"?400:200);
+ if(scenario==="empty")return reply({});
+ if(scenario==="failure")return reply({isError:true,content:[{type:"text",text:"failed"}]});
+ if(scenario==="failure-empty")return reply({isError:true});
+ if(scenario==="structured")return reply({structuredContent:{example:1}});
+ if(scenario==="mixed")return reply({content:[{type:"resource_link",uri:"file:///demo"},{type:"resource",resource:{text:"test"}},{type:"image",mimeType:"image/png"}]});
+ const result={structuredContent:params.arguments,content:[{type:"text",text:"done"}]};
+ if(scenario.startsWith("sse")){
+   const stream='data: not-json\r\n\r\ndata: {"method":"notifications/progress","params":{"progress":1}}\r\n\r\ndata: {"id":999,"result":{}}\n\n';
+   return new Response(stream+(scenario==="sse-empty"?"":'data: '+JSON.stringify({id,result})),{headers:{"content-type":"text/event-stream"}});
+ }
+ return reply(result);
+}});
+const url=server.url.origin;
+function norm(s:string){return s.replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d.\d{3}Z/g,"<timestamp>");}
+async function run(args:string[],rust:boolean,input:string){
+ events=[];attempt=0;
+ const child=Bun.spawn([...(rust?[binary]:["bun","../src/index.ts"]),...args],{env:envs[Number(rust)],stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
+ const [status,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+ assert(status!==null);
+ return {status,out:norm(out),err:norm(err),events};
+}
+async function check(args:string[],mode="",input=""){
+ scenario=mode;
+ const expected=await run(args,false,input),actual=await run(args,true,input);
+ count++;
+ try{assert.deepEqual(actual,expected)}catch(e){
+   failures++;
+   const a={...actual,events:undefined},b={...expected,events:undefined};
+   console.error(count,args.join(" "),mode,JSON.stringify(a)===JSON.stringify(b)?"wire":JSON.stringify(b).slice(0,280)+" got "+JSON.stringify(a).slice(0,220));
+   if(failures<=6)console.error((e as Error).message.slice(0,550));
+ }
+}
+try {
+ await check(["mcp","list"]);
+ await check(["mcp","remove","absent"]);
+ for(const name of ["x","Bad","123","gmail","vault"])await check(["mcp","add",name,url]);
+ await check(["mcp","add","bad","bad"]);
+ await check(["mcp","add","bad",url,"--header","missing"]);
+ await check(["mcp","add","demo",url,"--profile","one","--read-only","--bearer","fixture","--header","X-Team: group"],"negotiate");
+ await check(["mcp","add","archive",url+"/legacy","--bearer","fixture"]);
+ await check(["mcp","add","demo",url]);
+ await check(["mcp","remove","demo"]);
+ await check(["mcp","list"]);
+ await check(["mcp","list","--json"]);
+ await check(["demo","tools"]);
+ await check(["demo","tools","--json"]);
+ for(const path of ["","profile","profile list","profile add","profile rename","profile update","profile remove","tools","refresh","call","find-record","find-record-2","write-item","tools-tool"]){
+   await check(["demo",...(path?path.split(" "):[]),"--help"]);
+ }
+ for(const args of [[],["profile"],["help","call"],["nope"],["findRecord"]])await check(["demo",...args]);
+ await check(["demo","write-item"]);
+ await check(["demo","call","writeItem","--json"]);
+ await check(["demo","call","absent"]);
+ await check(["demo","call"]);
+ await check(["demo","tools","--raw"]);
+ await check(["demo","refresh","--input-json","{}"]);
+ await check(["demo","find-record","--record-id"]);
+ await check(["demo","find-record","--json"]);
+ const base=["demo","find-record","--record-id","3","--team","dev"];
+ for(const flags of [["--cost","NaN"],["--active","bad"],["--mode","wrong"],["--rank","0"],["--tags","3","a"],["--data","oops"],["--input-json","[]"],["--input-json","false"],["--input-json","{"],["--record-id","4.1"]])await check([...base,...flags]);
+ writeFileSync(home+"/input.json",'{"team":"file","recordId":7}');
+ await check(["demo","find-record","--input-json","@"+home+"/input.json","--json"]);
+ await check([...base,"--data","@"+home+"/input.json","--tags","3","4","--tags","5","--json"]);
+ await check([...base,"--active","--arg-profile","a","--arg-arg-profile","b","--arg-no-cache","false","--accept-changes","c","--json"]);
+ await check([...base,"--record-id","0x20","--cost","1e3","--json"]);
+ await check([...base,"--json","--input-json",'{"recordId":1,"extra":2}'],"",'{"team":"stdin","stuff":"ok"}');
+ await check([...base,"--json"],"","bad");
+ for(const flags of [[],["--json"],["--raw"],["--raw","--json"]])await check([...base,...flags]);
+ await check(["demo","call","findRecord","--input-json",'{"arbitrary":"yes"}',"--json"]);
+ await check(["demo","find-record-2"]);
+ await check(["demo","tools-tool"]);
+ for(const mode of ["http401","http403","http503","http200","rpc-32601","rpc-32602","rpc-32800","sse","sse-empty","empty","mixed","structured","failure","failure-empty"])await check(base,mode);
+ for(const mode of ["","expired","http404","rpc-32602","sse"])await check(["archive","write-item","--json"],mode);
+ await check(["demo","refresh","--json"],"changed");
+ await check(["demo","new-read"]);
+ await check(["demo","refresh"],"changed");
+ await check(["demo","refresh","--accept-changes"],"changed");
+ await check(["demo","new-read"]);
+ for(const env of envs){
+   const data=JSON.parse(await decryptVault(readFileSync(env.AGENTIO_HOME+"/vault.enc","utf8"),pass));
+   if(data.config.mcp.demo.catalog.ttlMs!==2000){failures++;console.error("missing ttl",env.AGENTIO_HOME);}
+ }
+} finally {server.stop(true);rmSync(home,{recursive:true,force:true});}
+assert.equal(failures,0);
+console.log("Matched "+count+" MCP CLI cases including JSON-RPC requests, headers and session cleanup");

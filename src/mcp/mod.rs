@@ -5,6 +5,7 @@ pub use backend::Backend;
 mod definition;
 pub use definition::parse_definition;
 mod flags;
+mod help;
 mod transport;
 use crate::{
     cli::*,
@@ -31,27 +32,25 @@ fn catalog(
     old: &Value,
     accept: bool,
 ) -> Result<Value> {
-    let mut client = Transport::connect(url, cred, false)?;
+    let mut client = Transport::connect(url, cred, &Value::Null)?;
     let mut raw = vec![];
     let mut params = json!({});
+    let mut ttl = None;
     let mut cursors = std::collections::HashSet::new();
     loop {
         let page = client.request("tools/list", params.clone())?;
-        raw.extend(
-            page["tools"]
-                .as_array()
-                .ok_or_else(|| config("Missing MCP tools"))?
-                .iter()
-                .cloned(),
-        );
+        raw.extend_from_slice(items(&page, "tools"));
+        if page["ttlMs"].is_number() {
+            ttl = Some(page["ttlMs"].clone())
+        }
         if raw.len() > 2000 {
             return Err(invalid("Too many MCP tools"));
         }
         let cursor = text(&page, "nextCursor");
-        if cursor.is_empty() {
+        if cursor.is_empty() || cursors.len() >= 99 {
             break;
         }
-        if !cursors.insert(cursor.to_string()) || cursors.len() > 2000 {
+        if !cursors.insert(cursor.to_string()) {
             return Err(config("Invalid tool pagination"));
         }
         params["cursor"] = cursor.into()
@@ -100,6 +99,9 @@ fn catalog(
                 entry[k] = v.clone()
             }
         }
+        if entry["title"].is_null() && tool["annotations"]["title"].is_string() {
+            entry["title"] = tool["annotations"]["title"].clone();
+        }
         if !entry["inputSchema"].is_object() {
             return Err(invalid("Invalid MCP schema"));
         }
@@ -120,6 +122,9 @@ fn catalog(
         .or(server["name"].as_str())
         .unwrap_or(cmd);
     let mut entry = json!({"v":1,"url":url,"displayName":display,"era":{"kind":if client.modern{"modern"}else{"legacy"},"protocolVersion":client.version,"checkedAt":now},"catalog":{"fetchedAt":now,"fromProfile":profile,"hash":hash,"tools":tools}});
+    if let Some(ttl) = ttl {
+        entry["catalog"]["ttlMs"] = ttl;
+    }
     if let Some(v) = client.info.get("instructions") {
         entry["catalog"]["instructions"] = v.clone()
     }
@@ -135,7 +140,8 @@ fn add(store: &mut Backend, a: &Args, cmd: &str, url: &str) -> Result<()> {
         for raw in headers {
             let (k, v) = raw
                 .split_once(':')
-                .ok_or_else(|| invalid("Header must look like Name: value"))?;
+                .filter(|(k, _)| !k.is_empty())
+                .ok_or_else(|| invalid(format!(r#"Header must look like "Name: value": {raw}"#)))?;
             if k.trim().is_empty()
                 || matches!(
                     k.trim().to_ascii_lowercase().as_str(),
@@ -209,7 +215,7 @@ pub fn manage(store: &mut Backend, a: &Args, cat: &Value) -> Result<()> {
                 println!(
                     "{:<16}{:>4} tools  {} profile(s)  {}",
                     text(&r, "cmd"),
-                    r["tools"],
+                    r["tools"].as_u64().unwrap_or_default(),
                     r["profiles"],
                     text(&r, "url")
                 )
@@ -219,12 +225,22 @@ pub fn manage(store: &mut Backend, a: &Args, cat: &Value) -> Result<()> {
     }
     let cmd = a.arg(0)?;
     if a.path[1] == "remove" {
+        if matches!(store, Backend::Local(_)) && defs.get(cmd).is_none() {
+            return Err(Error("NOT_FOUND", format!("No MCP command {cmd}")));
+        }
         if !items(&store.data()["config"]["profiles"], cmd).is_empty() {
-            return Err(invalid("Remove all profiles before removing this command"));
+            return Err(invalid(format!(
+                "{cmd} still has profiles\nSuggestion: Remove them first: agentio {cmd} profile remove --profile <name>"
+            )));
         }
         store.remove(cmd)?;
         println!("Removed {cmd}");
         return Ok(());
+    }
+    if !command_name(cmd) {
+        return Err(invalid(format!(
+            "Command name must be lowercase letters, digits and dashes: {cmd}"
+        )));
     }
     if defs.get(cmd).is_some() {
         return Err(invalid(format!(
@@ -236,9 +252,7 @@ pub fn manage(store: &mut Backend, a: &Args, cat: &Value) -> Result<()> {
             "\"{cmd}\" is already an agentio command\nSuggestion: Pick another name"
         )));
     }
-    if !command_name(cmd) {
-        return Err(invalid("Invalid command name"));
-    }
+
     add(store, a, cmd, a.arg(1)?)?;
     println!("Try: agentio {cmd} tools");
     Ok(())
@@ -307,18 +321,21 @@ pub fn dynamic(mut store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
     let tools = items(&def["catalog"], "tools");
     let op = raw.get(1).copied().unwrap_or("--help");
     let url = text(def, "url");
-    if raw.last() == Some(&"--help") || matches!(op, "--help" | "-h") {
-        println!(
-            "Usage: agentio {cmd} [options] [command]\n\n{}\n\nCommands:\n  tools\n  call\n  refresh\n  profile",
-            text(def, "displayName")
-        );
-        for tool in tools {
-            println!(
-                "  {:<26} {}",
-                text(tool, "slug"),
-                text(tool, "description").lines().next().unwrap_or("")
-            )
+    let implicit = raw.len() == 1 || raw == [cmd, "profile"];
+    if implicit || matches!(raw.last(), Some(&"--help" | &"-h")) || op == "help" {
+        let path = if implicit {
+            &raw[1..]
+        } else if op == "help" {
+            &raw[2..]
+        } else {
+            &raw[1..raw.len() - 1]
+        };
+        let output = help::show(cmd, def, cat, path)?;
+        if implicit {
+            eprint!("{output}");
+            return Err(Error("PARTIAL_FAILURE", String::new()));
         }
+        print!("{output}");
         return Ok(());
     }
     if op == "profile" {
@@ -344,7 +361,11 @@ pub fn dynamic(mut store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
         .iter()
         .find(|t| t["slug"] == op)
         .unwrap_or(&Value::Null);
-    let (a, args) = flags::parse(cmd, tool, raw)?;
+    if tool.is_null() && !matches!(op, "tools" | "refresh" | "call") {
+        return Err(help::unknown(op, tools));
+    }
+    let bindings = flags::bindings(tool);
+    let (a, args) = flags::parse(cmd, &bindings, raw)?;
     let entry = profiles::resolve(store.data(), cmd, &a)?.clone();
     let profile = vault::name(&entry).ok_or_else(|| config("Malformed MCP profile"))?;
     if op == "refresh" {
@@ -411,25 +432,66 @@ pub fn dynamic(mut store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
     let name = if op == "call" { a.arg(0)? } else { op };
     let tool = tools
         .iter()
-        .find(|v| v["slug"] == name || v["name"] == name)
-        .ok_or_else(|| Error("NOT_FOUND", format!("Unknown tool {name}")))?;
+        .find(|v| v["slug"] == name || (op == "call" && v["name"] == name))
+        .ok_or_else(|| {
+            Error(
+                "NOT_FOUND",
+                format!("Unknown tool {name}\nSuggestion: Run: agentio {cmd} refresh"),
+            )
+        })?;
     if (read_only || entry["readOnly"] == true) && !readable(tool, cred) {
-        return Err(Error(
-            "PERMISSION_DENIED",
-            format!("Cannot call {name}: profile is read-only"),
+        let op = if op == "call" {
+            format!("call {name}")
+        } else {
+            op.into()
+        };
+        return Err(crate::plugins::read_only_error(
+            cmd,
+            profile,
+            &op,
+            matches!(store, Backend::Hub { .. }),
         ));
     }
-    let mut client = Transport::connect(url, cred, def["era"]["kind"] == "legacy")?;
-    let result = client.request("tools/call", json!({"name":tool["name"],"arguments":args}))?;
+    let args = flags::arguments(&a, &bindings, args)?;
+    let suggest = |e: Error| match e {
+        Error(code @ ("AUTH_EXPIRED" | "PERMISSION_DENIED"), msg) => Error(
+            code,
+            format!("{msg}\nSuggestion: Run: agentio profile reauth {cmd}"),
+        ),
+        e => e,
+    };
+    let mut client = Transport::connect(url, cred, &def["era"]).map_err(suggest)?;
+    let result = client
+        .request("tools/call", json!({"name":tool["name"],"arguments":args}))
+        .map_err(suggest)?;
     if result["isError"] == true {
-        return Err(Error("API_ERROR", render(&result)));
+        let msg = render(&result);
+        return Err(Error(
+            "API_ERROR",
+            if msg.is_empty() {
+                format!("Tool {} failed", text(tool, "name"))
+            } else {
+                msg
+            },
+        ));
     }
-    if a.has("raw") {
+    if a.has("raw") && a.has("json") {
+        println!("{:#}", json!({"__raw":result}))
+    } else if a.has("raw") {
         println!("{result:#}")
     } else if a.has("json") {
-        println!("{:#}", result.get("structuredContent").unwrap_or(&result))
+        println!(
+            "{:#}",
+            result
+                .get("structuredContent")
+                .filter(|v| !v.is_null())
+                .unwrap_or(&result)
+        )
     } else {
-        println!("{}", render(&result))
+        let msg = render(&result);
+        if !msg.is_empty() {
+            println!("{msg}")
+        }
     }
     Ok(())
 }
@@ -438,7 +500,7 @@ fn authorize(url: &str, a: &Args, cred: &mut Value, existing: &Value) -> Result<
     if !a.has("bearer") {
         let mut probe = cred.clone();
         probe["_probe"] = true.into();
-        match Transport::connect(url, &probe, false) {
+        match Transport::connect(url, &probe, &Value::Null) {
             Err(Error("MCP_CHALLENGE", header)) => oauth::signin(url, a, cred, &header, existing)?,
             Err(e) => return Err(e),
             Ok(_) => (),

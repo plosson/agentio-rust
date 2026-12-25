@@ -47,6 +47,7 @@ docker run --network none --rm agentio-ui-test /work/browser-tests --ignored --e
 docker run --network none --rm agentio-rust-dev bun tests/passkeys.ts
 docker run --network none --rm agentio-rust-dev bun tests/definitions.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp.ts
+docker run --network none --rm agentio-rust-dev bun tests/mcp-cli.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp-oauth.ts
 docker run --network none --rm agentio-rust-dev bun tests/help.ts
 docker build -f Dockerfile --target standalone -t agentio-rust .

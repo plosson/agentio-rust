@@ -14,7 +14,7 @@ pub struct Transport<'a> {
     pub info: Value,
 }
 impl<'a> Transport<'a> {
-    pub fn connect(url: &'a str, creds: &'a Value, legacy: bool) -> Result<Self> {
+    pub fn connect(url: &'a str, creds: &'a Value, era: &Value) -> Result<Self> {
         validate_url(url)?;
         let mut t = Self {
             url,
@@ -31,11 +31,16 @@ impl<'a> Transport<'a> {
             modern: true,
             info: Value::Null,
         };
-        if !legacy {
-            let mut probe = t.send("server/discover", json!({}))?;
-            if let Some(version) = probe["error"]["data"]["supported"][0].as_str() {
+        if era["kind"] != "legacy" {
+            if let Some(v) = era["protocolVersion"].as_str() {
+                t.version = v.into();
+            }
+            let mut probe = t.discover()?;
+            if matches!(probe["error"]["code"].as_i64(), Some(-32022..=-32020))
+                && let Some(version) = probe["error"]["data"]["supported"][0].as_str()
+            {
                 t.version = version.into();
-                probe = t.send("server/discover", json!({}))?;
+                probe = t.discover()?;
             }
             if probe["result"].is_object() {
                 t.info = probe["result"].take();
@@ -48,32 +53,45 @@ impl<'a> Transport<'a> {
                 return Ok(t);
             }
         }
-        t.modern = false;
-        t.version = LEGACY.into();
-        t.info=t.request("initialize",json!({"protocolVersion":LEGACY,"capabilities":{},"clientInfo":{"name":"agentio","version":env!("CARGO_PKG_VERSION")}}))?;
-        if let Some(v) = t.info["protocolVersion"].as_str() {
-            t.version = v.into()
-        }
-        t.send("notifications/initialized", Value::Null)?;
+        t.initialize()?;
         Ok(t)
     }
+    fn discover(&mut self) -> Result<Value> {
+        self.id += 1;
+        Ok(self.send("server/discover", json!({}), self.id)?.1)
+    }
+    fn initialize(&mut self) -> Result<()> {
+        self.modern = false;
+        self.session = None;
+        self.id += 1;
+        let params = json!({
+            "protocolVersion":LEGACY,
+            "capabilities":{},
+            "clientInfo":{"name":"agentio","version":env!("CARGO_PKG_VERSION")}
+        });
+        let (_, rpc) = self.send("initialize", params, self.id)?;
+        self.info = decode(rpc)?;
+        self.version = self.info["protocolVersion"]
+            .as_str()
+            .unwrap_or(LEGACY)
+            .into();
+        self.send("notifications/initialized", Value::Null, 0)?;
+        Ok(())
+    }
     fn headers(&self) -> Vec<(String, String)> {
-        let mut h = vec![
-            (
-                "Accept".into(),
-                "application/json, text/event-stream".into(),
-            ),
-            ("MCP-Protocol-Version".into(), self.version.clone()),
-        ];
+        let mut h = vec![];
         for (k, v) in self.creds["headers"].as_object().into_iter().flatten() {
             if let Some(v) = v.as_str() {
                 h.push((k.clone(), v.into()))
             }
         }
-        if let Some(token) = self.creds["bearerToken"]
-            .as_str()
-            .or(self.creds["accessToken"].as_str())
-        {
+        let token = match self.creds["auth"].as_str() {
+            Some("bearer") => self.creds["bearerToken"].as_str(),
+            Some("oauth") => self.creds["accessToken"].as_str(),
+            _ => None,
+        };
+        if let Some(token) = token.filter(|s| !s.is_empty()) {
+            h.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
             h.push(("Authorization".into(), format!("Bearer {token}")))
         }
         if let Some(id) = &self.session {
@@ -81,9 +99,14 @@ impl<'a> Transport<'a> {
         }
         h
     }
-    fn send(&mut self, method: &str, mut params: Value) -> Result<Value> {
-        self.id += 1;
-        let mut req = self.agent.post(self.url);
+    fn send(&mut self, method: &str, mut params: Value, id: u32) -> Result<(u16, Value)> {
+        let mut req = self
+            .agent
+            .post(self.url)
+            .header("Accept", "application/json, text/event-stream");
+        if method != "initialize" {
+            req = req.header("MCP-Protocol-Version", &self.version);
+        }
         for (k, v) in self.headers() {
             req = req.header(k, v)
         }
@@ -92,12 +115,16 @@ impl<'a> Transport<'a> {
             if let Some(name) = params["name"].as_str() {
                 req = req.header("Mcp-Name", name)
             }
-            params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":self.version,"io.modelcontextprotocol/clientInfo":{"name":"agentio","version":env!("CARGO_PKG_VERSION")},"io.modelcontextprotocol/clientCapabilities":{}});
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion":self.version,
+                "io.modelcontextprotocol/clientInfo":{"name":"agentio","version":env!("CARGO_PKG_VERSION")},
+                "io.modelcontextprotocol/clientCapabilities":{}
+            });
         }
         let notify = method == "notifications/initialized";
         let mut body = json!({"jsonrpc":"2.0","method":method});
         if !notify {
-            body["id"] = self.id.into();
+            body["id"] = id.into();
             body["params"] = params
         }
         let mut response = req
@@ -113,24 +140,37 @@ impl<'a> Transport<'a> {
                     .unwrap_or_default();
                 return Err(Error("MCP_CHALLENGE", header.into()));
             }
+            if status == 401 {
+                return Err(Error(
+                    "AUTH_EXPIRED",
+                    "MCP server requires authorization (401)".into(),
+                ));
+            }
             return Err(Error(
-                if status == 401 {
-                    "AUTH_EXPIRED"
+                "PERMISSION_DENIED",
+                if self.creds["_probe"] == true {
+                    "The MCP server refused these headers (403)"
                 } else {
-                    "PERMISSION_DENIED"
-                },
-                format!("MCP authorization failed ({status})"),
+                    "MCP server refused the request (403)"
+                }
+                .into(),
             ));
         }
+        let ok = (200..300).contains(&status);
+        if notify || (!ok && !self.modern && method != "initialize") {
+            return Ok((status, Value::Null));
+        }
         if method == "initialize" {
+            if !ok {
+                return Err(config(format!(
+                    "MCP server rejected initialize (HTTP {status})\nSuggestion: agentio supports Streamable HTTP servers only; the deprecated HTTP+SSE transport is not supported"
+                )));
+            }
             self.session = response
                 .headers()
                 .get("mcp-session-id")
                 .and_then(|v| v.to_str().ok())
                 .map(String::from)
-        }
-        if notify && (200..300).contains(&status) {
-            return Ok(Value::Null);
         }
         let sse = response
             .headers()
@@ -138,20 +178,27 @@ impl<'a> Transport<'a> {
             .is_some_and(|s| s.as_bytes().starts_with(b"text/event-stream"));
         let reader = response.body_mut().as_reader().take(16 * 1024 * 1024);
         let mut rpc: Option<Value> = None;
-        if sse {
+        if sse && ok {
             let mut data = String::new();
-            for line in BufReader::new(reader).lines() {
+            for line in BufReader::new(reader)
+                .lines()
+                .chain(std::iter::once(Ok(String::new())))
+            {
                 let line = line?;
                 if let Some(s) = line.strip_prefix("data:") {
                     data.push_str(s.trim_start());
                     data.push('\n')
                 }
                 if line.is_empty() {
-                    if let Ok(v) = serde_json::from_str::<Value>(&data)
-                        && v["id"] == self.id
-                    {
-                        rpc = Some(v);
-                        break;
+                    if let Ok(v) = serde_json::from_str::<Value>(&data) {
+                        if v["method"] == "notifications/progress" {
+                            eprintln!("progress: {}", v["params"]);
+                        }
+                        if v["id"] == id && (v.get("result").is_some() || v.get("error").is_some())
+                        {
+                            rpc = Some(v);
+                            break;
+                        }
                     }
                     data.clear();
                 }
@@ -159,28 +206,59 @@ impl<'a> Transport<'a> {
         } else {
             rpc = serde_json::from_reader(reader).ok()
         }
-        if method == "server/discover" && !(200..300).contains(&status) {
-            return Ok(rpc.unwrap_or_default());
+        if !ok {
+            return Ok((status, json!({"error":rpc.unwrap_or_default()["error"]})));
         }
-        if !(200..300).contains(&status) {
-            return Err(Error("API_ERROR", format!("MCP HTTP {status}")));
-        }
-        rpc.filter(|v| v["id"] == self.id)
-            .ok_or_else(|| config("Invalid MCP reply"))
+        let rpc = rpc.ok_or_else(|| {
+            Error(
+                "API_ERROR",
+                if sse {
+                    "MCP server closed the stream without a response".into()
+                } else {
+                    format!(
+                        "MCP server answered with something that is not JSON-RPC (HTTP {status})"
+                    )
+                },
+            )
+        })?;
+        Ok((status, rpc))
     }
     pub fn request(&mut self, method: &str, params: Value) -> Result<Value> {
-        let mut rpc = self.send(method, params)?;
-        if let Some(v) = rpc.get_mut("result") {
-            return Ok(v.take());
+        self.id += 1;
+        let id = self.id;
+        let (mut status, mut rpc) = self.send(method, params.clone(), id)?;
+        if status == 404 && self.session.is_some() {
+            self.initialize()?;
+            (status, rpc) = self.send(method, params, id)?;
         }
-        Err(Error(
-            "API_ERROR",
-            rpc["error"]["message"]
-                .as_str()
-                .unwrap_or("MCP request failed")
-                .into(),
-        ))
+        if !(200..300).contains(&status) && rpc["error"].is_null() {
+            return Err(Error(
+                "API_ERROR",
+                format!("MCP server answered HTTP {status} to {method}"),
+            ));
+        }
+        decode(rpc)
     }
+}
+fn decode(mut rpc: Value) -> Result<Value> {
+    let error = &rpc["error"];
+    if error.is_null() {
+        return Ok(rpc.get_mut("result").map(Value::take).unwrap_or_default());
+    }
+    let msg = text(error, "message");
+    Err(match error["code"].as_i64() {
+        Some(-32602) => invalid(format!("MCP server: {msg}")),
+        Some(-32601) => Error(
+            "NOT_FOUND",
+            format!(
+                "MCP server: {msg}\nSuggestion: If the server changed its tools, run: agentio mcp profile refresh <cmd>"
+            ),
+        ),
+        _ => Error(
+            "API_ERROR",
+            format!("MCP server error {}: {msg}", error["code"]),
+        ),
+    })
 }
 impl Drop for Transport<'_> {
     fn drop(&mut self) {
@@ -189,7 +267,11 @@ impl Drop for Transport<'_> {
             for (k, v) in self.headers() {
                 req = req.header(k, v)
             }
-            let _ = req.call();
+            let _ = req
+                .config()
+                .timeout_global(Some(Duration::from_secs(5)))
+                .build()
+                .call();
         }
     }
 }
@@ -197,7 +279,10 @@ impl Drop for Transport<'_> {
 pub(super) fn validate_url(url: &str) -> Result<()> {
     let uri = url
         .parse::<ureq::http::Uri>()
-        .map_err(|_| invalid("Invalid MCP URL"))?;
+        .map_err(|_| invalid(format!("Not a URL: {url}")))?;
+    if uri.scheme().is_none() {
+        return Err(invalid(format!("Not a URL: {url}")));
+    }
     if uri.authority().is_none_or(|a| a.as_str().contains('@'))
         || !matches!(
             (uri.scheme_str(), uri.host()),

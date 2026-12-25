@@ -251,20 +251,31 @@ fn syntax(message: String) -> Error {
     Error("CLI_SYNTAX", message)
 }
 
-// Commander suggests the closest long options within three edits, including transpositions.
+// Commander suggests the closest commands and long options within three edits, including transpositions.
 fn unknown_option(word: &str, options: &[Value]) -> Error {
-    let mut message = format!("unknown option '{word}'");
-    let Some(source) = word.strip_prefix("--") else {
+    let names = options
+        .iter()
+        .filter_map(|o| o["long"].as_str())
+        .chain(["--help"]);
+    unknown_name("option", word, "--", names)
+}
+pub fn unknown_command<'a>(word: &str, names: impl IntoIterator<Item = &'a str>) -> Error {
+    unknown_name("command", word, "", names)
+}
+fn unknown_name<'a>(
+    kind: &str,
+    word: &str,
+    prefix: &str,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Error {
+    let mut message = format!("unknown {kind} '{word}'");
+    let Some(source) = word.strip_prefix(prefix) else {
         return syntax(message);
     };
     let mut best = 3;
     let mut hits = std::collections::BTreeSet::new();
-    for name in options
-        .iter()
-        .filter_map(|o| o["long"].as_str())
-        .chain(["--help"])
-    {
-        let Some(target) = name.strip_prefix("--") else {
+    for name in names {
+        let Some(target) = name.strip_prefix(prefix) else {
             continue;
         };
         if target.len() <= 1 || target.len().abs_diff(source.len()) > best || target.len() > 128 {

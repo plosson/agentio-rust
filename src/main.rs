@@ -112,6 +112,7 @@ fn run(
     if let Some(&cmd) = args.first()
         && !cmd.starts_with('-')
         && cmd != "help"
+        && std::env::var("AGENTIO_SAFE_MODE").as_deref() != Ok("1")
         && cat["help"].get(cmd).is_none()
         && let Some(home) = config_dir()
     {
