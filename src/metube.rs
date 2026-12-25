@@ -12,13 +12,12 @@ use std::{
     time::Duration,
 };
 mod client;
-use client::Api;
-fn version(v: &Value, key: &str) -> String {
-    match v.get(key) {
-        None => "undefined".into(),
-        Some(Value::String(s)) => s.clone(),
-        Some(value) => value.to_string(),
-    }
+use client::{Api, History};
+fn field(v: &Value, key: &str) -> String {
+    v[key]
+        .as_f64()
+        .map(decimal_string)
+        .unwrap_or_else(|| js_field(v, key))
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let base = setup::answer_or_ask(
@@ -42,12 +41,11 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         return Err(invalid("--password needs --username"));
     }
     let api = Api::new(&c)?;
-    let v = api.json("version", Value::Null)?;
-    api.history()?;
+    let v = api.version(true)?;
     let info = format!(
         "Connected to MeTube {} (yt-dlp {}) at {}",
-        version(&v, "version"),
-        version(&v, "yt-dlp"),
+        field(&v, "version"),
+        field(&v, "yt-dlp"),
         api.host
     );
     let default = url
@@ -59,12 +57,12 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     let api = Api::new(c)?;
-    let v = api.json("version", Value::Null)?;
+    let v = api.version(false)?;
     Ok(format!(
         "{} (MeTube {}, yt-dlp {})",
         api.host,
-        version(&v, "version"),
-        version(&v, "yt-dlp")
+        field(&v, "version"),
+        field(&v, "yt-dlp")
     ))
 }
 pub fn prepare(a: &Args) -> Result<()> {
@@ -95,9 +93,16 @@ fn size(mut n: f64) -> String {
     for unit in ["B", "KB", "MB", "GB", "TB"] {
         if n < 1024. || unit == "TB" {
             return if unit == "B" {
-                format!("{n} B")
+                format!("{} B", decimal_string(n))
             } else {
-                format!("{:.1} {unit}", (n * 10.).round() / 10.)
+                // Exact half-tenths are odd multiples of 1/4.
+                if n >= 1e21 {
+                    format!("{} {unit}", decimal_string(n))
+                } else if (n * 2.).fract() == 0.5 {
+                    format!("{:.1} {unit}", (n * 10.).round() / 10.)
+                } else {
+                    format!("{n:.1} {unit}")
+                }
             };
         }
         n /= 1024.;
@@ -105,9 +110,21 @@ fn size(mut n: f64) -> String {
     unreachable!()
 }
 fn view(x: &Value) -> Value {
-    let mut v = json!({"id":x["id"],"key":x["url"],"title":x["title"],"state":x["state"],"status":x["status"],"type":x["download_type"]});
+    let mut v = json!({});
+    for (source, name) in [
+        ("id", "id"),
+        ("url", "key"),
+        ("title", "title"),
+        ("state", "state"),
+        ("status", "status"),
+        ("download_type", "type"),
+    ] {
+        if let Some(value) = x.get(source) {
+            v[name] = value.clone();
+        }
+    }
     for k in ["format", "quality", "folder", "filename"] {
-        if !text(x, k).is_empty() {
+        if js_truthy(&x[k]) {
             v[k] = x[k].clone()
         }
     }
@@ -130,18 +147,15 @@ fn view(x: &Value) -> Value {
 
     v
 }
-fn display(rows: &[Value], op: &str, json: bool) {
+fn display(rows: Vec<Value>, op: &str, json: bool) {
     let removed = matches!(op, "delete" | "clear");
     if json {
-        println!(
-            "{}",
-            if op == "status" {
-                serde_json::to_string_pretty(&rows[0])
-            } else {
-                serde_json::to_string_pretty(rows)
-            }
-            .unwrap()
-        );
+        let data = if op == "status" {
+            &rows[0]
+        } else {
+            &Value::Array(rows)
+        };
+        println!("{}", js_json(data, true));
         return;
     }
     if rows.is_empty() {
@@ -154,8 +168,8 @@ fn display(rows: &[Value], op: &str, json: bool) {
             }
         )
     }
-    for x in rows {
-        let t = |k| text(x, k);
+    for x in &rows {
+        let t = |k| field(x, k);
         let bytes = x["size"].as_f64().map(size);
         let percent = x["percent"].as_f64().filter(|_| x["state"] == "queued");
         if removed {
@@ -172,8 +186,8 @@ fn display(rows: &[Value], op: &str, json: bool) {
                 t("status"),
                 ["type", "format", "quality"]
                     .into_iter()
+                    .filter(|k| *k == "type" || js_truthy(&x[*k]))
                     .map(t)
-                    .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join(" ")
             );
@@ -215,7 +229,7 @@ fn display(rows: &[Value], op: &str, json: bool) {
 fn wait_for(api: &Api, keys: &[String]) -> Result<Vec<Value>> {
     let mut progress = HashMap::new();
     loop {
-        let history = api.history()?;
+        let history = api.history(History::ByKey)?;
         // After resolving a short ID, follow the server key only. An unrelated
         // download may have the old key as its short ID.
         let rows=keys.iter().map(|key|{
@@ -293,7 +307,11 @@ pub fn run(ctx: &Context) -> Result<()> {
     let selected = if waiting {
         wait_for(&api, &keys)?
     } else {
-        let history = api.history()?;
+        let history = api.history(match op.as_str() {
+            "list" => History::List,
+            "clear" => History::Done,
+            _ => History::ByKey,
+        })?;
         if matches!(op.as_str(), "list" | "clear") {
             let all = !(a.has("done") || a.has("failed") || a.has("queue"));
             history
@@ -347,9 +365,8 @@ pub fn run(ctx: &Context) -> Result<()> {
     } else {
         views.extend(selected.iter().map(view))
     }
-    display(&views, &op, a.has("json"));
-    if waiting || a.has("follow") {
-        let errors = views
+    let errors = if waiting || a.has("follow") {
+        views
             .iter()
             .filter(|v| v["state"] == "failed")
             .map(|v| {
@@ -359,18 +376,21 @@ pub fn run(ctx: &Context) -> Result<()> {
                     v["error"].as_str().unwrap_or("unknown error")
                 )
             })
-            .collect::<Vec<_>>();
-        if !errors.is_empty() {
-            return Err(Error(
-                "API_ERROR",
-                format!(
-                    "{} download{} failed: {}",
-                    errors.len(),
-                    if errors.len() > 1 { "s" } else { "" },
-                    errors.join("; ")
-                ),
-            ));
-        }
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    display(views, &op, a.has("json"));
+    if !errors.is_empty() {
+        return Err(Error(
+            "API_ERROR",
+            format!(
+                "{} download{} failed: {}",
+                errors.len(),
+                if errors.len() > 1 { "s" } else { "" },
+                errors.join("; ")
+            ),
+        ));
     }
     Ok(())
 }

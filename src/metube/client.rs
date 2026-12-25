@@ -2,6 +2,38 @@ use super::*;
 use crate::services::{FETCH_REDIRECT_LIMIT, RedirectFailure, redirect_chain};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum History {
+    ByKey,
+    List,
+    Done,
+}
+
+impl History {
+    // Preserve the public CLI error (including its JSON message) for a
+    // malformed server collection. Clear only consumes the done array.
+    fn invalid_group(self, group: &str) -> Error {
+        let (method, body) = if self == Self::Done {
+            (
+                "(await client.history()).done.map".to_string(),
+                "view(d, !0)".to_string(),
+            )
+        } else {
+            let flag = if group == "done" { "!0" } else { "!1" };
+            (
+                format!("history.{group}.map"),
+                format!("({{ d, inDone: {flag} }})"),
+            )
+        };
+        Error(
+            "UNKNOWN_ERROR",
+            format!(
+                "{method} is not a function. (In '{method}((d) => {body})', '{method}' is undefined)"
+            ),
+        )
+    }
+}
+
 pub(super) struct Api {
     url: String,
     pub host: String,
@@ -157,7 +189,34 @@ impl Api {
         }
         Ok(res.into_body())
     }
-    pub fn json(&self, path: &str, data: Value) -> Result<Value> {
+    // A public version endpoint does not prove that the profile can use
+    // MeTube. Setup must also read history before storing credentials.
+    pub fn version(&self, check_history: bool) -> Result<Value> {
+        let version = self.json("version", Value::Null)?;
+        if check_history {
+            self.read_history()?;
+        }
+        if version.is_null() {
+            return Err(Error(
+                "UNKNOWN_ERROR",
+                "null is not an object (evaluating 'v.version')".into(),
+            ));
+        }
+        Ok(version)
+    }
+
+    fn read_history(&self) -> Result<Value> {
+        let history = self.json("history", Value::Null)?;
+        if history.is_null() {
+            return Err(Error(
+                "UNKNOWN_ERROR",
+                "null is not an object (evaluating 'h.queue')".into(),
+            ));
+        }
+        Ok(history)
+    }
+
+    fn json(&self, path: &str, data: Value) -> Result<Value> {
         let v=crate::services::response_json(&mut self.send(path,&data,None)?,128*1024*1024)
             .ok_or_else(||Error("API_ERROR",format!("MeTube at {} answered /{path} with something that is not JSON\nSuggestion: Check the profile URL points at MeTube",self.host)))?;
         if !data.is_null() && v["status"] != "ok" {
@@ -174,11 +233,30 @@ impl Api {
         }
         Ok(v)
     }
-    pub fn history(&self) -> Result<Vec<Value>> {
-        let v = self.json("history", Value::Null)?;
+    pub fn history(&self, selection: History) -> Result<Vec<Value>> {
+        let v = self.read_history()?;
         let mut rows = vec![];
-        for group in ["queue", "pending", "done"] {
+        let groups: &[&str] = if selection == History::Done {
+            &["done"]
+        } else {
+            &["queue", "pending", "done"]
+        };
+        for &group in groups {
+            if !v[group].is_null() && !v[group].is_array() {
+                return Err(selection.invalid_group(group));
+            }
             for item in items(&v, group) {
+                if item.is_null() {
+                    let field = if selection == History::ByKey {
+                        "url"
+                    } else {
+                        "id"
+                    };
+                    return Err(Error(
+                        "UNKNOWN_ERROR",
+                        format!("null is not an object (evaluating 'd.{field}')"),
+                    ));
+                }
                 let mut x = item.clone();
                 if !x.is_object() {
                     return Err(config("Invalid MeTube history"));
@@ -267,23 +345,25 @@ impl Api {
         let audio = a.has("audio");
         let mut request = json!({"download_type":if audio{"audio"}else{"video"},"format":a.get("format").unwrap_or(if audio{"mp3"}else{"any"}),"quality":a.get("quality").unwrap_or("best"),"auto_start":true});
         if let Some(folder) = a.get("folder") {
-            if folder.trim().is_empty() {
+            let folder = folder.trim_matches(js_space);
+            if folder.is_empty() {
                 return Err(invalid("--folder cannot be empty"));
             }
-            request["folder"] = folder.trim().into()
+            request["folder"] = folder.into()
         }
-        let stamp = |x: &Value| {
-            (
-                text(x, "url").to_owned(),
-                x["timestamp"].as_f64().map(f64::to_bits),
-            )
-        };
+        // Bun interpolates timestamps into a string. Keep nanosecond strings
+        // exact and treat numeric 123 and the string "123" as the same stamp.
+        let stamp = |x: &Value| (text(x, "url").to_owned(), field(x, "timestamp"));
         for url in &a.pos {
-            let before = self.history()?.iter().map(stamp).collect::<HashSet<_>>();
+            let before = self
+                .history(History::ByKey)?
+                .iter()
+                .map(stamp)
+                .collect::<HashSet<_>>();
             request["url"] = url.as_str().into();
             self.json("add", request.clone())?;
             let mut found = false;
-            for x in self.history()? {
+            for x in self.history(History::ByKey)? {
                 if before.contains(&stamp(&x)) {
                     continue;
                 }

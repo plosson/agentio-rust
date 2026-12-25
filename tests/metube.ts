@@ -15,6 +15,14 @@ const calls:any[]=[];
 const bytes=Buffer.from([0,5,0,9,255,1,3]);
 function rows(){
   history++;
+  if(mode==="badQueue")return {queue:{},done:[video,failed]};
+  if(mode==="badDone")return {done:{}};
+  if(mode==="nullItem")return {done:[null]};
+  if(mode==="nullHistory")return null;
+  if(mode==="stringTime")return {done:[{...video,timestamp:added.length?"1700000000000000002":"1700000000000000001"}]};
+  if(mode==="sameTime")return {done:[{...video,timestamp:added.length?"123":123}]};
+  if(mode==="sparse")return {pending:[{id:"p",url:"key-p",status:"pending",title:"Starting"}],
+    done:[{...video,quality:720,size:"large-bytes",format:null}]};
   if(mode==="empty")return {};
   if(mode==="missing"&&history>1)return {done:[{...video,id:"key-q"}]};
   if(mode==="progress"){
@@ -53,7 +61,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="long")return new Response("x".repeat(500),{status:500});
   if(mode==="denied"&&path==="history")return new Response("missing",{status:401});
   if(Number(mode))return new Response(" "+mode+": test reason ",{status:Number(mode)});
+  if(path==="version"&&mode==="nullVersion")return Response.json(null);
+  if(path==="version"&&mode==="versionNumbers")return new Response('{"version":2.0,"yt-dlp":20251201.0}');
   if(path==="version")return Response.json({version:"2","yt-dlp":"fixture"});
+  // Send an unrounded integer on the wire, bypassing JS Number conversion.
+  if(path==="history"&&mode==="sparse")return new Response(JSON.stringify(rows()).replace('"large-bytes"',"9007199254740993"));
   if(path==="history")return Response.json(rows());
   if(path==="add"){
     if(mode==="refused")return Response.json({status:"error",msg:"bad URL"});
@@ -104,6 +116,25 @@ async function compare(args:string[],scenario="",input="",ok=true){
 const setup=["profile","add","--url",base+"///?ignored#anchor"];
 const user=["--username"," user ","--password"," "+key+" "];
 await compare([...setup,...user]);
+for(const scenario of ["nullHistory","nullVersion"]){
+  const profile=["--profile","missing"];
+  await compare([...setup,...user,...profile],scenario,"",false);
+  await compare(["list","--json",...profile],"","",false);
+}
+for(const scenario of ["badQueue","badDone","nullItem","nullHistory"]){
+  await compare(["list","--json"],scenario,"",false);
+  await compare(["get","fixture:1","--no-wait"],scenario,"",false);
+  await compare(["clear","--done"],scenario,"",scenario==="badQueue");
+}
+await compare(["get","fixture:1"],"stringTime");
+await compare(["get","fixture:1","--no-wait"],"sameTime","",false);
+await compare([...setup,...user,"--profile","numeric"],"versionNumbers");
+await compare(["get","fixture:1","--folder","\ufeff"],"","",false);
+await compare(["get","fixture:1","--no-wait","--folder","\u0085"]);
+for(const args of [["list"],["status","v"],["status","p"]]){
+  await compare(args,"sparse");
+  await compare([...args,"--json"],"sparse");
+}
 await compare([...setup,...user,...reader,"--read-only"]);
 await compare([...setup,"--profile","guest"]);
 await compare(["list","--profile","guest","--json"]);

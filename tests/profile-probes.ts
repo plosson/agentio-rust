@@ -25,6 +25,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="cross"&&["discourse","kite","memory","notes"].includes(service)&&!u.search){
     return new Response(null,{status:307,headers:{location:server.url.origin.replace("127.0.0.1","localhost")+path+"?anonymous=1"}});
   }
+  if(mode==="nullVersion"&&service==="metube")return Response.json(null);
   if(mode==="denied")return Response.json({message:"denied",errors:["denied"]},{status:401});
   if(mode==="redirect"&&!u.search&&service!=="recommand")return new Response(null,{status:307,headers:{location:path+"?moved=1"}});
   const data={discourse:{category_list:{categories:[]}},kite:{email:"demo@example.invalid"},memory:{status:"healthy"},
@@ -51,7 +52,7 @@ try{
       v.credentials[id]=grants;
     }
   });
-  for(mode of ["skip","ok","denied","redirect","bom"]){
+  for(mode of ["skip","ok","denied","redirect","bom","nullVersion"]){
     const args=["status","--json",...mode==="skip"?["--no-test"]:[]];
     const expected=await run(reference,args),actual=await run(rust,args);
     const rows=JSON.parse(expected.out).services;
@@ -68,5 +69,5 @@ try{
   const anonymous=result.requests.filter(([,path])=>path.endsWith("?anonymous=1"));
   assert.equal(anonymous.length,8);
   for(const entry of anonymous)assert.deepEqual(entry.slice(2),[null,null,null,""]);
-  console.log("Matched 245 stored-profile status rows and provider requests across seven services");
+  console.log("Matched 294 stored-profile status rows and provider requests across seven services");
 }finally{server.stop(true);rmSync(home,{recursive:true,force:true})}
