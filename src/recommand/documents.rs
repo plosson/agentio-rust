@@ -32,8 +32,18 @@ fn next(s: &str) -> Option<String> {
     ))
 }
 pub(super) fn date<'a>(raw: &'a str, flag: &str) -> Result<&'a str> {
-    let s = raw.trim();
-    if s.len() != 10 || chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_err() {
+    let s = raw.trim_matches(js_space);
+    // Bun checks ISO syntax and Date.parse accepts days 01..31, including
+    // short-month overflows. Pass the original date through to the API.
+    let bytes = s.as_bytes();
+    if bytes.len() != 10
+        || !bytes.iter().enumerate().all(|(i, b)| match i {
+            4 | 7 => *b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+        || !matches!(s[5..7].parse::<u8>(), Ok(1..=12))
+        || !matches!(s[8..].parse::<u8>(), Ok(1..=31))
+    {
         return Err(invalid(format!(
             "--{flag} must be a date as YYYY-MM-DD, not \"{raw}\""
         )));
@@ -48,11 +58,17 @@ fn all(api: &Api, mut params: Vec<(&str, String)>, progress: bool) -> Result<Vec
         let v = api.get(&query("documents", &params))?;
         params.pop();
         params.pop();
-        let p = &v["pagination"];
+        let documents = v["documents"].as_array().ok_or_else(|| {
+            Error(
+                "UNKNOWN_ERROR",
+                "Spread syntax requires ...iterable not be null or undefined".into(),
+            )
+        })?;
+        let p = required_field(&v, "pagination", "answer.pagination.totalPages")?;
         let total = p["totalPages"]
             .as_u64()
             .ok_or_else(|| config("Invalid pagination"))?;
-        rows.extend_from_slice(items(&v, "documents"));
+        rows.extend_from_slice(documents);
         if progress {
             eprintln!("  [page {page}/{total}] {} of {}", rows.len(), p["total"])
         }
@@ -61,6 +77,19 @@ fn all(api: &Api, mut params: Vec<(&str, String)>, progress: bool) -> Result<Vec
         }
     }
     unreachable!()
+}
+fn created_at(row: &Value) -> f64 {
+    let raw = text(row, "createdAt");
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|d| d.timestamp_millis())
+        .or_else(|_| {
+            chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").map(|d| {
+                d.and_time(chrono::NaiveTime::MIN)
+                    .and_utc()
+                    .timestamp_millis()
+            })
+        })
+        .map_or(f64::NAN, |ms| ms as f64)
 }
 fn latest(api: &Api, a: &Args, op: &str) -> Result<()> {
     let kind = match a.get("type").unwrap_or("invoice") {
@@ -79,12 +108,28 @@ fn latest(api: &Api, a: &Args, op: &str) -> Result<()> {
         ],
         false,
     )?;
-    let last = list
-        .iter()
-        .rev()
-        .max_by_key(|r| chrono::DateTime::parse_from_rfc3339(text(r, "createdAt")).ok());
+    // A strict comparison keeps the first result on ties and when Date.parse
+    // produces NaN. API timestamps sometimes include sub-millisecond digits.
+    let last = list.iter().reduce(|best, row| {
+        if created_at(row) > created_at(best) {
+            row
+        } else {
+            best
+        }
+    });
     let num = last.and_then(|r| number(&r["parsed"]));
-    let doc=last.map(|r|json!({"id":r["id"],"number":num,"createdAt":r["createdAt"],"receiverId":r["receiverId"],"deliveryStatus":r["deliveryStatus"]}));
+    let doc = last.map(|r| {
+        let mut summary = json!({});
+        for key in ["id", "number", "createdAt", "receiverId", "deliveryStatus"] {
+            match key {
+                "number" => summary[key] = json!(num),
+                "deliveryStatus" => summary[key] = r[key].clone(),
+                _ if r.get(key).is_some() => summary[key] = r[key].clone(),
+                _ => (),
+            }
+        }
+        summary
+    });
     let next = num.and_then(next);
     if op == "last" {
         if doc.is_none() && !a.has("json") {
@@ -167,6 +212,9 @@ fn list(api: &Api, a: &Args, inbox: bool) -> Result<()> {
         print(a, result);
         return Ok(());
     }
+    if !inbox {
+        required_field(&result, "documents", "documents.length")?;
+    }
     if rows.is_empty() {
         println!("No documents.")
     }
@@ -195,10 +243,13 @@ fn list(api: &Api, a: &Args, inbox: bool) -> Result<()> {
             .join("  ")
         )
     }
-    if let Some(p) = result.get("pagination") {
+    if !inbox && !a.has("all") {
+        let p = required_field(&result, "pagination", "answer.pagination.page")?;
         eprintln!(
             "Page {} of {} ({} documents)",
-            p["page"], p["totalPages"], p["total"]
+            js_field(p, "page"),
+            js_field(p, "totalPages"),
+            js_field(p, "total")
         )
     }
     Ok(())
@@ -212,11 +263,12 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
         return list(api, a, op == "inbox");
     }
     let id = a.arg(0)?;
-    let path = format!("documents/{}", segment(id, "document id")?);
+    let path = || segment(id, "document id").map(|id| format!("documents/{id}"));
     let v = match op {
         "get" => {
-            let d = api.get(&path)?["document"].clone();
+            let answer = api.get(&path()?)?;
             if a.has("xml") {
+                let d = required_field(&answer, "document", "document.xml")?;
                 let xml = d["xml"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
                     Error("NOT_FOUND", format!("Document {id} has no stored XML"))
                 })?;
@@ -226,7 +278,11 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
                 }
                 return Ok(());
             }
-            d
+            let Some(document) = answer.get("document") else {
+                println!("undefined");
+                return Ok(());
+            };
+            document.clone()
         }
         "mark-read" => {
             writable(
@@ -238,12 +294,8 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
                 ),
             )?;
             let read = !a.has("unread");
-            for id in a
-                .pos
-                .iter()
-                .map(|s| segment(s, "document id"))
-                .collect::<Result<Vec<_>>>()?
-            {
+            for raw in &a.pos {
+                let id = segment(raw, "document id")?;
                 api.call(
                     "POST",
                     &format!("documents/{id}/mark-as-read"),
@@ -256,14 +308,14 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
             writable(ctx, &format!("{op} document {id}"))?;
             api.call(
                 if op == "label" { "POST" } else { "DELETE" },
-                &format!("{path}/labels/{}", segment(a.arg(1)?, "label id")?),
+                &format!("{}/labels/{}", path()?, segment(a.arg(1)?, "label id")?),
                 Value::Null,
             )?
         }
         "delete" => {
             writable(ctx, &format!("delete document {id}"))?;
             api.confirm(a, "delete a document")?;
-            api.call("DELETE", &path, Value::Null)?
+            api.call("DELETE", &path()?, Value::Null)?
         }
         "download" | "render" => {
             let (suffix, ext, mime) = if op == "download" {
@@ -286,7 +338,7 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
             };
             let bytes = api.send(
                 "GET",
-                &format!("v1/{path}/{suffix}"),
+                &format!("v1/{}/{suffix}", path()?),
                 Value::Null,
                 None,
                 mime,

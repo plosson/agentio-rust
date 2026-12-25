@@ -4,13 +4,13 @@ pub(super) fn address(raw: &str) -> Result<&str> {
     check_address(raw, "The Peppol address")
 }
 fn check_address<'a>(raw: &'a str, label: &str) -> Result<&'a str> {
-    let s = raw.trim();
+    let s = raw.trim_matches(js_space);
     if s.split_once(':').is_some_and(|(k, v)| {
         (1..=10).contains(&k.len())
             && k.bytes().all(|b| b.is_ascii_alphanumeric())
             && !v.is_empty()
             && !v.contains(':')
-            && !v.contains(char::is_whitespace)
+            && !v.contains(js_space)
     }) {
         Ok(s)
     } else {
@@ -36,7 +36,7 @@ fn line(raw: &str) -> Result<Value> {
     let mut pairs = Vec::<(&str, String)>::new();
     for part in raw.split(',') {
         if let Some((key, value)) = part.split_once('=') {
-            let k = match key.trim().to_ascii_lowercase().as_str() {
+            let k = match key.trim_matches(js_space).to_ascii_lowercase().as_str() {
                 "name" => "name",
                 "description" => "description",
                 "quantity" | "qty" => "quantity",
@@ -52,7 +52,7 @@ fn line(raw: &str) -> Result<Value> {
                 if pairs.iter().any(|(field, _)| *field == k) {
                     return Err(invalid(format!(
                         "--line \"{raw}\": {} is given twice",
-                        key.trim()
+                        key.trim_matches(js_space)
                     )));
                 }
                 pairs.push((k, value.into()));
@@ -61,12 +61,15 @@ fn line(raw: &str) -> Result<Value> {
         }
         if pairs.is_empty()
             && let Some((key, _)) = part.split_once('=')
-            && !key.trim().is_empty()
-            && key.trim().bytes().all(|b| b.is_ascii_alphabetic())
+            && !key.trim_matches(js_space).is_empty()
+            && key
+                .trim_matches(js_space)
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic())
         {
             return Err(invalid(format!(
                 "--line \"{raw}\": unknown key \"{}\"\nSuggestion: Use: name, description, quantity, qty, unit, price, vat, category, id, note",
-                key.trim()
+                key.trim_matches(js_space)
             )));
         }
         let (_, value) = pairs
@@ -77,7 +80,7 @@ fn line(raw: &str) -> Result<Value> {
     }
     let mut v = json!({});
     for (k, val) in pairs {
-        v[k] = val.trim().into()
+        v[k] = val.trim_matches(js_space).into()
     }
     if text(&v, "name").is_empty() {
         return Err(invalid(format!("--line \"{raw}\" needs a name")));
@@ -102,9 +105,10 @@ fn line(raw: &str) -> Result<Value> {
     }
     Ok(row)
 }
+const ATTACHMENTS: &str = "_recommand_attachments";
 fn invoice(a: &Args, kind: &str, customer: &Value) -> Result<Value> {
     let mut doc = prepared(a)?;
-    let num = a.get("number").unwrap_or_default().trim();
+    let num = a.get("number").unwrap_or_default().trim_matches(js_space);
     if num.is_empty() {
         return Err(invalid("--number cannot be empty"));
     }
@@ -116,10 +120,7 @@ fn invoice(a: &Args, kind: &str, customer: &Value) -> Result<Value> {
     if doc.get(k).is_some_and(|s| s != num) {
         return Err(invalid(format!(
             "--number {num} differs from {k} \"{}\" in --document\nSuggestion: Give the same number in both, or leave it out of the document",
-            doc[k]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| doc[k].to_string())
+            js_label(&doc[k])
         )));
     }
     doc[k] = num.into();
@@ -152,12 +153,12 @@ fn invoice(a: &Args, kind: &str, customer: &Value) -> Result<Value> {
             ("buyer-street", "street"),
             ("buyer-city", "city"),
             ("buyer-postal-code", "postalZone"),
-            ("buyer-email", "email"),
         ],
     );
     if let Some(s) = a.get("buyer-country") {
         buyer["country"] = country(s, "buyer-country")?.into()
     }
+    fields(a, &mut buyer, &[("buyer-email", "email")]);
     let missing = ["name", "street", "city", "postalZone", "country"]
         .into_iter()
         .filter(|k| text(&buyer, k).is_empty())
@@ -192,7 +193,7 @@ fn invoice(a: &Args, kind: &str, customer: &Value) -> Result<Value> {
         }
     }
     if let Some(raw) = a.get("currency") {
-        let code = raw.trim().to_uppercase();
+        let code = raw.trim_matches(js_space).to_uppercase();
         if code.len() != 3 || !code.bytes().all(|c| c.is_ascii_alphabetic()) {
             return Err(invalid(format!(
                 "--currency must be a three-letter code such as EUR, not \"{raw}\""
@@ -204,7 +205,7 @@ fn invoice(a: &Args, kind: &str, customer: &Value) -> Result<Value> {
         let mut out = vec![];
         for s in refs {
             let mut parts = s.splitn(2, '@');
-            let id = parts.next().unwrap().trim();
+            let id = parts.next().unwrap().trim_matches(js_space);
             if id.is_empty() || s.matches('@').count() > 1 {
                 return Err(invalid(format!(
                     "--invoice-ref must be an invoice number, optionally @YYYY-MM-DD, not \"{s}\""
@@ -218,11 +219,22 @@ fn invoice(a: &Args, kind: &str, customer: &Value) -> Result<Value> {
         }
         doc["invoiceReferences"] = out.into()
     }
+    if let Some(files) = a.flags.get(ATTACHMENTS) {
+        let mut attachments = items(&doc, "attachments").to_vec();
+        for file in files {
+            attachments.push(
+                serde_json::from_str(file).map_err(|_| config("Invalid prepared attachment"))?,
+            );
+        }
+        doc["attachments"] = attachments.into()
+    }
     Ok(doc)
 }
-pub(super) fn attach(a: &Args, doc: &mut Value) -> Result<()> {
+// Read files before profile lookup. Append them after building invoice fields
+// so the serialized body matches a retry made with the Bun client.
+pub(super) fn prepare_attachments(a: &mut Args) -> Result<()> {
     if let Some(paths) = a.flags.get("attach") {
-        let mut attachments = items(doc, "attachments").to_vec();
+        let mut files = Vec::with_capacity(paths.len());
         for (i, s) in paths.iter().enumerate() {
             let path = Path::new(s);
             if !path.is_file() {
@@ -247,18 +259,26 @@ pub(super) fn attach(a: &Args, doc: &mut Value) -> Result<()> {
                     )));
                 }
             };
-            attachments.push(json!({"id":format!("attachment-{}",i+1),"filename":path.file_name().unwrap().to_string_lossy(),"mimeCode":mime,"embeddedDocument":STANDARD.encode(std::fs::read(path)?)}))
+            files.push(
+                json!({
+                    "id":format!("attachment-{}",i+1),
+                    "filename":path.file_name().unwrap().to_string_lossy(),
+                    "mimeCode":mime,
+                    "embeddedDocument":STANDARD.encode(std::fs::read(path)?)
+                })
+                .to_string(),
+            );
         }
-        doc["attachments"] = attachments.into()
+        a.flags.insert(ATTACHMENTS.into(), files);
     }
     Ok(())
 }
 fn email<'a>(s: &'a str, flag: &str) -> Result<&'a str> {
-    let s = s.trim();
+    let s = s.trim_matches(js_space);
     if s.is_empty() {
         return Err(invalid(format!("--{flag} is required")));
     }
-    if s.contains(char::is_whitespace)
+    if s.contains(js_space)
         || !s
             .split_once('@')
             .is_some_and(|(n, d)| !n.is_empty() && !d.is_empty() && !d.contains('@'))
@@ -267,7 +287,7 @@ fn email<'a>(s: &'a str, flag: &str) -> Result<&'a str> {
     }
     Ok(s)
 }
-fn envelope(a: &Args, customer: &Value) -> Result<Value> {
+fn envelope(a: &Args) -> Result<Value> {
     let html = if let Some(file) = a.get("email-html-body-file") {
         if a.has("email-html-body") {
             return Err(invalid(
@@ -341,10 +361,6 @@ fn envelope(a: &Args, customer: &Value) -> Result<Value> {
         body["doctypeId"] = s.into();
         body["processId"] = json!(a.get("process-id"))
     }
-    if body.get("recipient").is_none() {
-        let to=customer["peppolAddresses"][0].as_str().ok_or_else(||invalid("No recipient\nSuggestion: Give --to <peppol address>, or --email-only with --email-to"))?;
-        body["recipient"] = check_address(to, "The customer's Peppol address")?.into()
-    }
     Ok(body)
 }
 pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
@@ -374,9 +390,15 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
     } else {
         prepared(a)?
     };
-    let mut body = envelope(a, &customer)?;
+    let mut body = envelope(a)?;
     body["documentType"] = kind.into();
     body["document"] = doc;
+    if body.get("recipient").is_none() {
+        let to = items(&customer, "peppolAddresses").first().ok_or_else(|| {
+            invalid("No recipient\nSuggestion: Give --to <peppol address>, or --email-only with --email-to")
+        })?;
+        body["recipient"] = check_address(&js_label(to), "The customer's Peppol address")?.into();
+    }
     if a.has("dry-run") {
         if kind == "xml" {
             return Err(invalid(
@@ -392,7 +414,7 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
         if a.has("json") {
             print(a, v)
         } else {
-            println!("{}", text(&v, "xml").trim_end())
+            println!("{}", text(&v, "xml").trim_end_matches(js_space))
         }
         return Ok(());
     }

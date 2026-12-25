@@ -12,13 +12,20 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const u=new URL(req.url),path=u.pathname.replace(/^\/base\/api\/(v1\/)?/,"");
  assert.equal(req.headers.get("authorization"),auth);
  const raw=await req.text();
- calls.push([req.method,u.pathname+u.search,req.headers.get("accept"),req.headers.get("content-type"),req.headers.get("idempotency-key"),raw?JSON.parse(raw):null]);
+ calls.push([req.method,u.pathname+u.search,req.headers.get("accept"),req.headers.get("content-type"),req.headers.get("idempotency-key"),raw]);
  const ok=(v={})=>Response.json({success:true,...v});
+ if(mode==="decimals")return new Response('{"success":true,"amount":42.0,"rate":0.0000001,"zero":-0.0}');
+ if(mode==="missing")return ok();
+ if(mode==="nulls")return ok({documents:null,document:null,playground:null});
+ if(mode==="missing-pages")return ok({documents:[]});
  if(mode==="redirect")return Response.redirect(server.url.origin+"/unwanted",302);
+ if(mode==="long-error")return new Response("\ufeff  "+"💡".repeat(165),{status:502});
+ if(mode==="reflected-auth")return new Response(encodeURIComponent(auth),{status:403});
  if(mode==="raw")return new Response(" bad gateway ",{status:502});
  if(mode==="bad")return new Response("not JSON");
  if(mode==="array")return Response.json([1,"two"]);
  if(mode==="empty")return new Response(null,{status:204});
+ if(mode==="send-unknown"&&path.endsWith("/send"))return Response.json({outcomeUnknown:true},{status:500});
  if(mode==="unknown"||mode==="category")return Response.json({outcomeUnknown:mode==="unknown",deliveryFailure:{category:"offline",channel:"peppol"}},{status:500});
  if(/^\d/.test(mode)){
    const [status,code]=mode.split(":");
@@ -33,6 +40,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    const page=Number(u.searchParams.get("page")||1);
    const document={id:"d"+page,createdAt:page===1?"2025-01-03T00:00:00Z":"2025-01-01T10:00:00Z",direction:"outgoing",type:"invoice",
      receiverId:"0208:0100",deliveryStatus:"delivered",parsed:{invoiceNumber:mode==="letters"?"ABC":"INV-0099-A"},xml:mode==="no-xml"?null:"<invoice/>"};
+   if(mode==="date-only")document.createdAt=page===1?"2025-01-02":"2025-01-03";
+   if(mode==="fraction")document.createdAt="2025-01-03T00:00:00.000"+page+"Z";
+   if(mode==="invalid-first"&&page===1)document.createdAt="invalid";
+   if(mode==="sparse"){delete document.receiverId;delete document.deliveryStatus}
    if(path==="documents/d1")return ok({document});
    return ok({documents:mode==="none"?[]:[document],pagination:{page,totalPages:mode==="none"?1:2,total:mode==="none"?0:2}});
  }
@@ -72,6 +83,7 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
    covered.add(name);
  }
  count++;
+ return actual;
 }
 const setup=["profile","add","--url",base+"///?ignored#anchor","--api-key",key,"--api-secret",secret];
 await compare(setup);
@@ -101,6 +113,39 @@ assert.equal(profiles.credentials["equipe-test"].environment,"test-network");
 assert.equal(profiles.credentials.demo.defaultCompanyId,"c_1");
 assert.equal(profiles.credentials.multi.defaultCompanyId,undefined);
 await compare(["whoami"]);
+for(const mode of ["missing","nulls"]){
+ await compare(["playground","show"],mode,false);
+ await compare(["documents","get","d1"],mode);
+ await compare(["documents","get","d1","--xml"],mode,false);
+ await compare(["documents","list","--json"],mode);
+ await compare(["documents","inbox"],mode);
+}
+for(const mode of ["missing","nulls","missing-pages"]){
+ await compare(["documents","list"],mode,false);
+ await compare(["documents","list","--all"],mode,false);
+}
+for(const args of [["documents","label","..","a"],["documents","mark-read",".."],["companies","identifiers","add","..","--body","{}"]]){
+ for(const profile of ["demo","reader"])await compare(args,"",false,profile);
+}
+for(const group of ["documents","companies"])await compare([group,"delete",".."],"",false,"live");
+const partial=await compare(["documents","mark-read","d1","..","d2"],"",false);
+assert.deepEqual(partial.calls.map(c=>c[1]),["/base/api/v1/documents/d1/mark-as-read"]);
+await compare(["companies","identifiers","get"," c_1 "," item / 1 "]);
+await compare(["suppliers","label"," supplier "," label / 1 "]);
+for(const mode of ["date-only","fraction","invalid-first","sparse"])await compare(["documents","next-number","--json"],mode);
+for(const date of ["2026-02-29","2026-04-31"])await compare(["documents","list","--from",date]);
+for(const date of ["2026-04-32","2026-12-00","2026-13-01","2026-4-10","2026-00-01"])await compare(["documents","list","--to",date],"",false);
+await compare(["labels","list","--page","9007199254740993"]);
+await compare(["labels","list"],"long-error",false);
+mode="reflected-auth";
+const denied=await run(rust,["recommand","labels","list","--profile","demo"]);
+assert.notEqual(denied.code,0);
+assert(denied.err.includes("[redacted]")&&!denied.err.includes(encodeURIComponent(auth)));
+for(const flags of [[],["--json"]])await compare(["labels","list",...flags],"decimals");
+await compare(["labels","get","\ufeffid\ufeff"]);
+await compare(["labels","list","--limit","\ufeff5\ufeff"]);
+await compare(["labels","create","--body",'{"value":2.0,"rate":1e-7,"n":-0.0}']);
+await compare(["companies","update","c_1","--name","\ufeffTeam\ufeff","--country","\ufeffbe\ufeff"]);
 await compare(["whoami","--json"],"live",true,"live");
 await compare(["playground","show"],"test");
 await compare(["playground","show"],"live",false,"live");
@@ -118,7 +163,16 @@ await compare(xml,"unknown",false,"demo","<doc/>");
 await compare(xml,"",true,"demo","<doc/>");
 await compare([...xml,"--dry-run"],"",false,"demo","<doc/>");
 await compare([...xml,"--email-html-body-file","-"],"",false,"demo","<doc/>");
-await compare(invoice);
+const attempt=await compare(invoice,"send-unknown",false);
+const retry=await compare(invoice);
+const sent=attempt.calls.filter(c=>c[1].endsWith("/send"));
+assert.equal(sent.length,1);
+assert.equal(sent[0][4],'"agentio:c_1:invoice:INV_1"');
+assert.deepEqual(retry.calls.filter(c=>c[1].endsWith("/send")),sent);
+await compare([...invoice,"--number","\ufeffA\ufeff","--line","\ufeffname=New,price=10,vat=21\ufeff","--currency","\ufeffEUR\ufeff"]);
+await compare([...invoice,"--to","\ufeff0208:0100\ufeff","--email-to","\ufeffa@b\ufeff"]);
+await compare([...invoice,"--dry-run","--issue-date","\ufeff2026-03-01\ufeff"]);
+await compare(document,"",true,"demo",'{"id":"","invoiceNumber":"","creditNoteNumber":"INV-1"}');
 await compare(invoice,"",false,"live");
 await compare(invoice,"",false,"reader");
 await compare([...invoice,"--yes"],"",true,"live");
@@ -127,6 +181,11 @@ const pdf=home+"/Test.PDF",html=home+"/body.html",bodyFile=home+"/company.json";
 writeFileSync(pdf,new Uint8Array([0,5,21,99,255]));
 writeFileSync(html,"<p>Text</p>\r\n");
 writeFileSync(bodyFile,'{"name":"old","isSmpRecipient":true}');
+const bomFile=home+"/bom.json";
+writeFileSync(bomFile,'\ufeff{"name":"from file"}');
+await compare(["companies","create","--body",bomFile]);
+await compare([...invoice,"--attach",pdf,"--attach",pdf,"--dry-run"]);
+await compare([...invoice,"--document","-"],"",false,"demo",'{"invoiceNumber":{"id":1}}');
 const credit=["send","credit-note","--number","CN-2026-03","--customer","cu_1","--invoice-ref","INV-1@2026-01-01","--invoice-ref","other",
  "--line","name=Refund,unit=C62,quantity=-1,price=10.10,vat=0,category=e,description=Manual,id=A,note=hey"];
 await compare([...credit,"--attach",pdf,"--currency","eur","--buyer-country","fr","--issue-date","2026-03-01","--due-date","2026-04-01","--note"," notes ","--json"]);

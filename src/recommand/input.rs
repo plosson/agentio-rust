@@ -13,7 +13,7 @@ pub(super) fn read_input(path: &str, flag: &str) -> Result<String> {
     if !Path::new(path).is_file() {
         return Err(invalid(format!("--{flag}: no file at {path}")));
     }
-    Ok(String::from_utf8_lossy(&std::fs::read(path)?).into_owned())
+    Ok(services::fetch_text(&std::fs::read(path)?).into_owned())
 }
 fn object(raw: &str, flag: &str) -> Result<Value> {
     let value: Value = serde_json::from_str(raw).map_err(|e| {
@@ -28,7 +28,7 @@ fn object(raw: &str, flag: &str) -> Result<Value> {
     Ok(value)
 }
 pub(super) fn country(raw: &str, k: &str) -> Result<String> {
-    let s = raw.trim().to_uppercase();
+    let s = raw.trim_matches(js_space).to_uppercase();
     if s.len() != 2 || !s.bytes().all(|c| c.is_ascii_alphabetic()) {
         return Err(invalid(format!(
             "--{k} must be a two-letter country code such as BE, not \"{raw}\""
@@ -146,7 +146,8 @@ pub fn prepare(a: &mut Args) -> Result<()> {
         }
     }
     let mut body = if let Some(value) = a.get(flag) {
-        let s = if !sending && !main_company && value.trim_start().starts_with('{') {
+        let s = if !sending && !main_company && value.trim_start_matches(js_space).starts_with('{')
+        {
             value.to_owned()
         } else {
             read_input(value, flag)?
@@ -163,7 +164,7 @@ pub fn prepare(a: &mut Args) -> Result<()> {
         company(a, &mut body, op)?
     }
     if sending && op != "document" {
-        send::attach(a, &mut body)?
+        send::prepare_attachments(a)?
     }
     a.flags.insert(BODY.into(), vec![body.to_string()]);
     Ok(())

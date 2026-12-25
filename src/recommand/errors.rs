@@ -2,8 +2,9 @@ use super::*;
 
 fn reason(v: &Value) -> Option<String> {
     if let Some(s) = v.as_str() {
-        let s = s.trim();
-        return (!s.is_empty()).then(|| s.chars().take(300).collect());
+        let s = s.trim_matches(js_space);
+        return (!s.is_empty())
+            .then(|| String::from_utf16_lossy(&s.encode_utf16().take(300).collect::<Vec<_>>()));
     }
     let mut messages = vec![];
     for (field, values) in v["errors"].as_object().into_iter().flatten() {

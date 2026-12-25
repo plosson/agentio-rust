@@ -14,7 +14,7 @@ use input::*;
 use serde_json::{Value, json};
 use std::path::Path;
 fn segment(raw: &str, what: &str) -> Result<String> {
-    let s = raw.trim();
+    let s = raw.trim_matches(js_space);
     if s.is_empty() {
         return Err(invalid(format!("The {what} cannot be empty")));
     }
@@ -23,6 +23,32 @@ fn segment(raw: &str, what: &str) -> Result<String> {
     }
     Ok(services::encode_component(s))
 }
+// These collection item IDs are opaque in the API. Preserve spaces while
+// refusing empty and dot segments that could target the collection itself.
+fn item_segment(raw: &str, what: &str) -> Result<String> {
+    if matches!(raw.trim_matches(js_space), "" | "." | "..") {
+        return segment(raw, what);
+    }
+    Ok(services::encode_component(raw))
+}
+
+fn required_field<'a>(response: &'a Value, field: &str, expression: &str) -> Result<&'a Value> {
+    match response.get(field) {
+        Some(value) if !value.is_null() => Ok(value),
+        missing => {
+            let name = if missing.is_some() {
+                "null"
+            } else {
+                "undefined"
+            };
+            Err(Error(
+                "UNKNOWN_ERROR",
+                format!("{name} is not an object (evaluating '{expression}')"),
+            ))
+        }
+    }
+}
+
 fn query(path: &str, pairs: &[(&str, String)]) -> String {
     if pairs.is_empty() {
         return path.to_owned();
@@ -77,12 +103,12 @@ impl Api<'_> {
                     req.send_empty()
                 } else {
                     req.header("Content-Type", "application/json")
-                        .send(data.to_string().as_bytes())
+                        .send(js_json(&data, false).as_bytes())
                 }
             }
             "PUT" => headers!(client.put(&url))
                 .header("Content-Type", "application/json")
-                .send(data.to_string().as_bytes()),
+                .send(js_json(&data, false).as_bytes()),
             "DELETE" => headers!(client.delete(&url)).call(),
             _ => return Err(invalid("Unsupported Recommand method")),
         }
@@ -116,16 +142,15 @@ impl Api<'_> {
                 method == "POST" && path.ends_with("/send") && path.matches('/').count() == 2,
                 key,
             );
-            for secret in [
-                auth.as_str(),
-                auth.trim_start_matches("Basic "),
-                text(self.0, "apiKey"),
-                text(self.0, "apiSecret"),
-            ] {
-                if !secret.is_empty() {
-                    err.1 = err.1.replace(secret, "[redacted]")
-                }
-            }
+            err.1 = crate::oauth::redact(
+                err.1,
+                [
+                    auth.as_str(),
+                    auth.trim_start_matches("Basic "),
+                    text(self.0, "apiKey"),
+                    text(self.0, "apiSecret"),
+                ],
+            );
             return Err(err);
         }
         Ok(raw)
@@ -168,7 +193,10 @@ impl Api<'_> {
                 },
                 v["playground"].clone(),
             )),
-            Ok(_) => Err(config("Invalid playground response")),
+            Ok(v) => {
+                required_field(&v, "playground", "playground.useTestNetwork")?;
+                Err(config("Invalid playground response"))
+            }
             Err(Error("NOT_FOUND", _)) => Ok(("live", Value::Null)),
             Err(e) => Err(e),
         }
@@ -178,7 +206,7 @@ impl Api<'_> {
         self.environment()
     }
     fn company(&self, a: &Args) -> Result<String> {
-        let given = a.get("company").map(str::trim);
+        let given = a.get("company").map(|s| s.trim_matches(js_space));
         if let Some(s) = given.filter(|s| s.starts_with("c_")) {
             return Ok(s.into());
         }
@@ -275,7 +303,7 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         );
     }
     let company = if let Some(id) = a.get("company") {
-        if id.trim().is_empty() {
+        if id.trim_matches(js_space).is_empty() {
             return Err(invalid("Company id is required"));
         }
         Some(api.get(&format!("companies/{}", segment(id, "company id")?))?["company"].clone())
@@ -346,23 +374,19 @@ fn mask(v: &mut Value) {
 }
 fn print(a: &Args, mut v: Value) {
     mask(&mut v);
-    if a.has("json") {
-        println!("{v}")
-    } else {
-        println!("{v:#}")
-    }
+    println!("{}", js_json(&v, !a.has("json")));
 }
 fn paging(a: &Args, params: &mut Vec<(&'static str, String)>) -> Result<()> {
     for k in ["limit", "page"] {
         if let Some(raw) = a.get(k) {
-            let n = raw
-                .trim()
-                .parse::<usize>()
+            let digits = raw.trim_matches(js_space);
+            let n = digits
+                .parse::<f64>()
                 .ok()
                 .filter(|n| {
-                    raw.trim().bytes().all(|b| b.is_ascii_digit())
-                        && *n > 0
-                        && (k != "limit" || *n <= 200)
+                    digits.bytes().all(|b| b.is_ascii_digit())
+                        && *n >= 1.0
+                        && (k != "limit" || *n <= 200.0)
                 })
                 .ok_or_else(|| {
                     invalid(if k == "limit" {
@@ -371,7 +395,7 @@ fn paging(a: &Args, params: &mut Vec<(&'static str, String)>) -> Result<()> {
                         "--page must be a whole number from 1"
                     })
                 })?;
-            params.push((k, n.to_string()))
+            params.push((k, decimal_string(n)))
         }
     }
     Ok(())
@@ -379,7 +403,7 @@ fn paging(a: &Args, params: &mut Vec<(&'static str, String)>) -> Result<()> {
 fn fields(a: &Args, v: &mut Value, keys: &[(&str, &str)]) {
     for (flag, k) in keys {
         if let Some(s) = a.get(flag) {
-            v[*k] = s.trim().into()
+            v[*k] = s.trim_matches(js_space).into()
         }
     }
 }
@@ -396,18 +420,6 @@ fn collection(ctx: &Context, api: &Api, group: &str, op: &str) -> Result<()> {
     let a = ctx.args;
     let company = group == "companies";
     let nested = company && a.path.len() == 4;
-    let mut path = group.to_string();
-    let mut key = "";
-    if nested {
-        let (route, k) = match a.path[2].as_str() {
-            "identifiers" => ("identifiers", "identifiers"),
-            "document-types" => ("document-types", "documentTypes"),
-            "notification-emails" => ("notification-email-addresses", "notificationEmailAddresses"),
-            _ => return Err(invalid("Unknown company collection")),
-        };
-        path = format!("companies/{}/{route}", segment(a.arg(0)?, "company id")?);
-        key = k
-    }
     let mut body = Value::Null;
     let method = match op {
         "list" | "get" | "schemes" | "migrations" => "GET",
@@ -432,22 +444,37 @@ fn collection(ctx: &Context, api: &Api, group: &str, op: &str) -> Result<()> {
         };
         writable(ctx, &operation)?
     }
+    if company && !nested && op == "delete" {
+        api.confirm(a, "delete a company")?;
+    }
+    let mut path = group.to_string();
+    let mut key = "";
+    if nested {
+        let (route, k) = match a.path[2].as_str() {
+            "identifiers" => ("identifiers", "identifiers"),
+            "document-types" => ("document-types", "documentTypes"),
+            "notification-emails" => ("notification-email-addresses", "notificationEmailAddresses"),
+            _ => return Err(invalid("Unknown company collection")),
+        };
+        path = format!("companies/{}/{route}", segment(a.arg(0)?, "company id")?);
+        key = k
+    }
     if matches!(
         op,
         "get" | "verify" | "update" | "delete" | "migrate" | "migrations" | "label" | "unlabel"
     ) {
         path.push('/');
-        path.push_str(&segment(
-            a.arg(nested as usize)?,
-            &format!(
-                "{} id",
-                if company {
-                    "company"
-                } else {
-                    group.trim_end_matches('s')
-                }
-            ),
-        )?)
+        let id = if nested {
+            item_segment(a.arg(1)?, "company item id")?
+        } else {
+            let name = if company {
+                "company"
+            } else {
+                group.trim_end_matches('s')
+            };
+            segment(a.arg(0)?, &format!("{name} id"))?
+        };
+        path.push_str(&id);
     }
     match op {
         "list" => {
@@ -470,9 +497,8 @@ fn collection(ctx: &Context, api: &Api, group: &str, op: &str) -> Result<()> {
             body = prepared(a)?;
         }
         "label" | "unlabel" => {
-            path.push_str(&format!("/labels/{}", segment(a.arg(1)?, "label id")?))
+            path.push_str(&format!("/labels/{}", item_segment(a.arg(1)?, "label id")?))
         }
-        "delete" if company && !nested => api.confirm(a, "delete a company")?,
         "verify" | "schemes" | "migrations" => path.push_str(&format!("/{op}")),
         "migrate" => {
             path.push_str("/migration");
