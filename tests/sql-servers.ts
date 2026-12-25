@@ -13,6 +13,16 @@ function run(native:boolean,args:string[],input=""){
   return {out:child.stdout.toString().replaceAll(/untrusted-data-[a-f0-9-]+/g,"untrusted-data-ID"),err};
 }
 const pg=[
+  "SELECT '{\"a\":[1.00,-0.0,9007199254740993],\"z\":1.0,\"1\":1}'::json AS obj, 1 AS \"9\", 2 AS \"3\"",
+
+  "SELECT ARRAY[[1,2],[3,4]] AS matrix, ARRAY[ARRAY['foo','hello,there'],ARRAY[NULL,'NULL']] AS names",
+  "SELECT ARRAY['','{braces}', 'a\"b', 'back\\slash', 'NULL', NULL, '東京'] AS phrases, ARRAY[]::int[] AS empty",
+  "SELECT '2 years 1 day 3 hours'::interval AS i, point(2,3) AS p, '(1,8]'::int4range AS r,'(2,5),(3,9)'::box AS b, '127.0.0.1'::inet AS ip, '10.0.0.0/8'::cidr AS subnet",
+  "SELECT '11:20:30.120+04'::timetz AS tz, '110'::bit(3) AS b, ARRAY['00:00:00+02'::timetz,NULL] AS times, ARRAY['1 hour'::interval,'1 day'::interval] AS delays",
+  "SELECT 'infinity'::timestamp AS high, '-infinity'::date AS low, 'hello'::char(7) AS label, ARRAY[1::oid,2::oid] AS ids",
+  "SELECT ARRAY[1::real, 'NaN'::real] AS f, '[2:3]={5,6}'::int[] AS custom",
+  "SELECT ARRAY['(2,1),(3,4)'::box,'(1,1),(2,2)'::box] AS boxes",
+  "SELECT '2026-03-01 11:15:17.999999-02'::timestamptz as t, '{{1,2},{3,NULL}}'::bigint[] AS n",
   "SELECT 0.000::numeric AS zero, 1.200000::numeric AS price, ARRAY['NaN'::numeric,'Infinity'::numeric,'-Infinity'::numeric] AS special",
   "SELECT 485::bigint AS n, 9007199254740993::bigint AS big, 12.3400::numeric AS dec, 1.234::real AS f, 1.0::float AS x",
   "SELECT '2026-02-01'::date AS d, '2026-02-01 11:15:17.88888'::timestamp AS dt, '2026-02-01 11:15:17+07'::timestamptz AS tz, '11:15:17.120'::time AS t",
@@ -22,6 +32,8 @@ const pg=[
   "SELECT '{\"a\":true}'::jsonb AS obj, ARRAY['{}'::jsonb,NULL,'[1,2]'::jsonb] AS data, 'hello'::varchar AS label",
 ];
 const my=[
+  "SELECT CAST('{\"a\":[1.00,-0.0,9007199254740993],\"z\":1.0,\"1\":1}' AS JSON) AS obj",
+
   "SELECT 485 AS n, 9007199254740993 AS big, 12.3400 AS d, TRUE AS flag",
   "SELECT CAST('2026-02-01' AS DATE) AS dat, CAST('2026-02-01 11:15:17.88888' AS DATETIME(5)) AS dt, CAST('01:15:17' AS TIME) AS t",
   "SELECT UNHEX('0041ff') AS bytes, JSON_OBJECT('a',1) AS obj, b'101' as bits",
@@ -35,6 +47,17 @@ try{
     ["mysql","mysql://demo:fixture@my:3306/test",my]
   ] as const){
     run(true,["sql","profile","add","--profile",name],url+"\n");
+    if(name==="postgres"){
+      for(const sql of ["CREATE TEMPORARY TABLE work(id int); INSERT INTO work VALUES (1),(2); SELECT * FROM work ORDER BY id",
+          "SELECT 1 AS one; SELECT 2 AS two", "SELECT 1 AS x; SELECT 2 AS y WHERE FALSE; SELECT 3 AS z",
+          "SELECT 1 as x WHERE FALSE; SELECT 2 as y WHERE FALSE", "SELECT 1 AS x UNION ALL SELECT 2; SELECT 3 AS y"]){
+        for(const limit of ["1","100"]){
+          const args=["sql","query",sql,"--profile",name,"--limit",limit];
+          assert.deepEqual(run(true,args),run(false,args));
+          count++;
+        }
+      }
+    }
     if(name==="mysql"){
       for(const sql of [
         "CREATE TABLE typed_rows (i BIGINT, u BIGINT UNSIGNED, f FLOAT, b BINARY(3), t TIMESTAMP(6), j JSON)",
