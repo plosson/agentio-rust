@@ -25,6 +25,7 @@ const pg=[
   "SELECT '0002-01-01 BC'::date AS bc, '10000-03-01 01:02:03.456789+04'::timestamptz as future, '275760-09-13 00:00:00'::timestamp as max, '275760-09-13 00:00:00.001'::timestamp as over",
   "SELECT ARRAY['(1,2)'::tid] as t,ARRAY['1'::xid] as x,ARRAY['42'::cid] as c,ARRAY['1 2'::int2vector] as v, ARRAY['1 2'::oidvector] as o",
   "SELECT ARRAY['pg_type'::regclass] as a, ARRAY['int4'::regtype] as b,ARRAY['public'::regnamespace] as c, ARRAY['abc'::refcursor] as d,ARRAY['abc'::tsvector] as e,ARRAY['foo'::tsquery] as f, ARRAY['postgres'::regrole] as g",
+  "SELECT '{[1,3),[6,9)}'::int4multirange AS ranges, ARRAY['{}'::int8multirange, NULL] AS sets",
   "SELECT ARRAY['{[1,2)}'::int4multirange] as m,ARRAY['0/01234567'::pg_lsn] as l, ARRAY['1:2:'::txid_snapshot] AS snap",
   "SELECT '2001-02-03 04:05:06.789 BC'::timestamp as a, '0044-01-10 23:59:59+00 BC'::timestamptz as b",
   "SELECT '4294967295'::xid AS x, '4294967295'::cid AS c, ARRAY['4294967295'::xid] AS ids",

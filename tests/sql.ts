@@ -42,6 +42,12 @@ queries.push(
   "SELECT '000' AS v UNION ALL SELECT 1 UNION ALL SELECT x'0001' UNION ALL SELECT 2.5 UNION ALL SELECT NULL",
   "SELECT missing_password", "SELECT 1e999 AS positive, -1e999 AS negative, -0.0 AS zero",
   "SELECT sqrt(4) AS root, pow(2,3) AS power, log2(16) AS bits, ceil(1.4) AS c",
+  "SELECT sqlite_version() AS version, unistr('\\0041\\+01F33F') AS decoded, unistr_quote(char(10)) AS quoted",
+  "SELECT if(1,'ok','bad') AS cond, iif(0,1,0,2,3) AS multi, json_array_insert('[1,3]','$[1]',2) AS arr",
+  "SELECT json(jsonb_array_insert('[1,3]','$[1]',2)) AS items",
+  "WITH samples(x) AS (VALUES(3),(2),(NULL),(1),(6)) SELECT median(x) AS med, percentile(x,50) AS p, percentile_cont(x,0.5) AS cont, percentile_disc(x,0.5) AS disc FROM samples",
+  "WITH samples(x) AS (VALUES(1),(4),(7)) SELECT x, median(x) OVER (ORDER BY x ROWS 1 PRECEDING) AS rolling FROM samples",
+  "SELECT percentile(1,101)", "SELECT median('bad')",
   "SELECT geopoly_area('[[0,0],[4,0],[4,3],[0,0]]') AS area",
 );
 for(const sql of queries) check(["query",sql]);

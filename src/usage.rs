@@ -290,7 +290,8 @@ async fn grouped(
         "SELECT {label}, COUNT(*) AS count,SUM(outcome <> 'ok'),MAX(ts){extra}
          FROM events WHERE ts>=? GROUP BY {group} ORDER BY {order}"
     );
-    let rows = sqlx::query(&sql)
+    // The fragments above are fixed expressions. User values stay bound.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(since)
         .fetch_all(db)
         .await
@@ -388,7 +389,7 @@ pub fn dashboard(path: &Path) -> Result<Value> {
             "SELECT {UTC_DAY},service,count(*) FROM events
             WHERE ts>=? GROUP BY 1,2 ORDER BY 1 ASC,3 DESC,2 ASC"
         );
-        let days = sqlx::query_as::<_, (String, String, i64)>(&sql)
+        let days = sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(sql))
             .bind(since)
             .fetch_all(&mut *tx)
             .await

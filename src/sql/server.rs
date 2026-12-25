@@ -2,12 +2,12 @@
 //! Bun's server drivers, which differs from both SQLite and serde defaults.
 use super::*;
 use chrono::{DateTime, NaiveDate, NaiveTime, SecondsFormat, Utc};
-use sqlx::{Either, Executor};
+use sqlx::{AssertSqlSafe, Either, Executor, SqlSafeStr};
 use std::future::poll_fn;
 
 pub(super) async fn execute<DB: sqlx::Database>(
     db: &mut DB::Connection,
-    begin: &str,
+    begin: &'static str,
     row: fn(&DB::Row) -> Result<Value>,
     query: &str,
     readonly: bool,
@@ -22,11 +22,24 @@ where
             .await
             .map_err(failure)?;
     }
+    // The entire statement is the user's SQL. No values are interpolated
+    // by the CLI. Keep the read-only policy and server transaction in force.
+    let query = AssertSqlSafe(query).into_sql_str();
     let result = async {
         if readonly {
             // Keep the server-side single-statement guarantee in addition to
             // the CLI policy. Parse on the same connection without executing.
-            db.prepare(query).await?;
+            match db.prepare(query.clone()).await {
+                Ok(_) => {}
+                // SQLx 0.9.1 resolves pg_type after ParseComplete. Its
+                // typtype enum omits 'm' (multirange). We only need the
+                // successful parse here and decode the text rows ourselves.
+                Err(sqlx::Error::ColumnDecode { index, source })
+                    if std::any::TypeId::of::<DB>() == std::any::TypeId::of::<sqlx::Postgres>()
+                        && index == "\"typtype\""
+                        && source.to_string() == "unknown type code 109" => {}
+                Err(error) => return Err(error),
+            }
         }
         let mut stream = sqlx::raw_sql(query).fetch_many(&mut *db);
         let mut sets = Vec::new();

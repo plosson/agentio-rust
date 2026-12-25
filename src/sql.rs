@@ -222,7 +222,7 @@ async fn sqlite_query(
     };
     // The CLI has no binding arguments. Let SQLite treat unbound names
     // and numbered placeholders as NULL without SQLx parsing their names.
-    let mut rows = sqlx::raw_sql(statement).fetch(db);
+    let mut rows = sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).fetch(db);
     let mut out = Vec::new();
     let mut count = 0;
     while let Some(result) = std::future::poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
