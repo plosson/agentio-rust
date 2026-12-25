@@ -91,7 +91,13 @@ fn invoke(path: &Path, mut input: Value) -> Result<Value> {
                     "CONFIG_ERROR" => "CONFIG_ERROR",
                     "AUTH_EXPIRED" => "AUTH_EXPIRED",
                     "TOKEN_EXPIRED" => "TOKEN_EXPIRED",
-                    _ => "API_ERROR",
+                    "PROFILE_NOT_FOUND" => "PROFILE_NOT_FOUND",
+                    "READ_ONLY_PROFILE" => "READ_ONLY_PROFILE",
+                    "PREMIUM_REQUIRED" => "PREMIUM_REQUIRED",
+                    "NO_ACTIVE_DEVICE" => "NO_ACTIVE_DEVICE",
+                    "QUOTA_EXCEEDED" => "QUOTA_EXCEEDED",
+                    "API_ERROR" => "API_ERROR",
+                    _ => "UNKNOWN_ERROR",
                 };
                 return Err(Error(
                     code,
@@ -116,41 +122,65 @@ struct Plugin {
     file: PathBuf,
     spec: Value,
 }
+fn plugin_error(message: impl Into<String>) -> Error {
+    Error("UNKNOWN_ERROR", message.into())
+}
+fn module(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some("js" | "mjs" | "ts")
+    )
+}
 fn load(paths: impl Iterator<Item = PathBuf>) -> Result<Vec<Plugin>> {
+    let mut files = vec![];
+    for path in paths {
+        let raw = path.to_string_lossy();
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let path = crate::vault::resolve_path(raw.trim())?;
+        if module(&path) {
+            files.push(path);
+            continue;
+        }
+        let entries = fs::read_dir(&path).map_err(|e| {
+            let reason = match e.kind() {
+                std::io::ErrorKind::NotFound => "ENOENT: no such file or directory",
+                std::io::ErrorKind::NotADirectory => "ENOTDIR: not a directory",
+                std::io::ErrorKind::PermissionDenied => "EACCES: permission denied",
+                _ => return plugin_error(e.to_string()),
+            };
+            plugin_error(format!("{reason}, scandir '{}'", path.display()))
+        })?;
+        let mut dir = vec![];
+        for entry in entries {
+            let entry = entry?;
+            let file = entry.path();
+            if entry.file_type()?.is_file()
+                && module(&file)
+                && !file.to_string_lossy().ends_with(".d.ts")
+            {
+                dir.push(file)
+            }
+        }
+        dir.sort();
+        files.extend(dir)
+    }
     let mut list = vec![];
     let mut ids = HashSet::new();
-    for path in paths.filter(|p| !p.as_os_str().is_empty()) {
-        let mut files = if path.is_file() {
-            vec![path]
-        } else {
-            fs::read_dir(path)?
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                .map(|e| e.path())
-                .filter(|p| {
-                    matches!(
-                        p.extension().and_then(|s| s.to_str()),
-                        Some("js" | "mjs" | "ts")
-                    ) && !p.to_string_lossy().ends_with(".d.ts")
-                })
-                .collect::<Vec<_>>()
-        };
-        files.sort();
-        for f in files {
-            let file = fs::canonicalize(f)?;
-            let spec = invoke(&file, json!({"action":"describe"}))?;
-            schema::validate(&spec)?;
-            let id = text(&spec, "id");
-            if !ids.insert(id.to_owned()) {
-                return Err(invalid(format!("Duplicate service id: {id}")));
-            }
-            list.push(Plugin { file, spec })
+    for file in files {
+        let spec = invoke(&file, json!({"action":"describe"}))?;
+        schema::validate(&spec)?;
+        let id = text(&spec, "id");
+        if !ids.insert(id.to_owned()) {
+            return Err(plugin_error(format!("Duplicate service id: {id}")));
         }
+        list.push(Plugin { file, spec });
     }
     Ok(list)
 }
-pub fn verify(raw: &[&str]) -> Result<()> {
-    let list = load(raw.iter().map(PathBuf::from))?;
+pub fn verify(raw: &[String]) -> Result<()> {
+    let list = load(raw.iter().flat_map(env::split_paths))?;
     if list.is_empty() {
         return Err(invalid("No plugin modules found"));
     }
@@ -198,30 +228,43 @@ fn camel(k: &str) -> String {
 fn options(a: &Args, cat: &Value) -> Value {
     let path = format!("agentio {}", a.path.join(" "));
     let mut o = json!({});
-    if let Some(c) = items(&cat["docs"], "commands")
+    let Some(c) = items(&cat["docs"], "commands")
         .iter()
         .find(|c| c["command"] == path)
-    {
-        for flag in items(c, "options") {
-            let k = text(flag, "long").trim_start_matches('-');
-            let mut key = camel(k);
-            if let Some(name) = k.strip_prefix("no-") {
-                key = camel(name);
-                o[key] = json!(!a.has(k));
-                continue;
+    else {
+        return o;
+    };
+    let flags = items(c, "options");
+    for flag in flags {
+        let k = text(flag, "long").trim_start_matches('-');
+        if let Some(name) = k.strip_prefix("no-") {
+            if !flags.iter().any(|f| f["long"] == format!("--{name}")) {
+                o[camel(name)] = true.into()
             }
-            if let Some(vals) = a.flags.get(k) {
-                o[key] = if flag["repeatable"] == true {
-                    json!(vals)
-                } else if flag["takesValue"].is_null() {
-                    json!(true)
-                } else {
-                    json!(a.get(k))
-                }
-            } else if let Some(v) = flag.get("defaultValue") {
-                o[key] = v.clone()
-            }
+        } else if flag["repeatable"] != true
+            && let Some(v) = flag.get("defaultValue")
+        {
+            o[camel(k)] = v.clone()
         }
+    }
+    for (name, bare) in &a.supplied {
+        let Some(flag) = flags
+            .iter()
+            .find(|f| text(f, "long").trim_start_matches('-') == name)
+        else {
+            continue;
+        };
+        if let Some(key) = name.strip_prefix("no-") {
+            o[camel(key)] = false.into();
+            continue;
+        }
+        o[camel(name)] = if flag["repeatable"] == true || flag["variadic"] == true {
+            json!(a.flags.get(name))
+        } else if *bare {
+            true.into()
+        } else {
+            json!(a.get(name))
+        };
     }
     o
 }
@@ -293,51 +336,47 @@ pub fn setup(cat: &Value, id: &str, st: &mut dyn profiles::Target, a: &Args) -> 
 pub fn run(cat: &Value, home: PathBuf, a: &Args) -> Result<()> {
     let id = &a.path[0];
     if !cat["external"][id]["spec"]["profile"].is_object() {
-        return execute(cat, a, "", json!({}), false);
+        return prepare(cat, a)?.execute("", json!({}));
     }
     if let Some(hub) = crate::remote::Hub::from_home(&home)? {
         return hub.run(&home, cat, a);
     }
-    let mut st = Store::open(home, a)?;
     if a.path[1] == "profile" {
+        let mut st = Store::open(home, a)?;
         if a.path[2] == "add" {
             return setup(cat, id, &mut st, a);
         }
         return profiles::run(&mut st, a, id, &a.path[2], false);
     }
+    let command = prepare(cat, a)?;
+    let mut st = Store::open(home, a)?;
     let entry = profiles::resolve(&st.data, id, a)?;
-    let ro = entry["readOnly"] == true;
     let profile = vault::name(entry)
         .ok_or_else(|| config("Malformed profile"))?
         .to_owned();
+    command.authorize(&profile, entry["readOnly"] == true, false)?;
     crate::lifecycle::update(&mut st, id, &profile, cat, crate::lifecycle::Refresh::Local)?;
-
     crate::usage::local(&st, id, &profile, a);
     let credentials = st.data["credentials"][id][&profile].clone();
     drop(st);
-    execute(cat, a, &profile, credentials, ro)
+    command.execute(&profile, credentials)
 }
-pub fn execute(
-    cat: &Value,
-    a: &Args,
-    profile: &str,
-    credentials: Value,
-    read_only: bool,
-) -> Result<()> {
+pub struct Prepared<'a> {
+    file: &'a Path,
+    id: &'a str,
+    op: String,
+    write: bool,
+    input: Value,
+}
+pub fn prepare<'a>(cat: &'a Value, a: &'a Args) -> Result<Prepared<'a>> {
     let id = &a.path[0];
     let (file, spec) = plugin(cat, id);
     let op = a.path[1..].join(" ");
     let opts = options(a, cat);
-    if !credentials.is_object() {
-        return Err(config("Missing plugin credentials"));
-    }
     let cmd = items(spec, "commands")
         .iter()
         .find(|v| v["path"] == op)
         .ok_or_else(|| invalid("Unknown plugin command"))?;
-    if read_only && cmd["access"] == "write" {
-        return Err(Error("PERMISSION_DENIED", "Profile is read-only".into()));
-    }
     let mut args = json!({});
     for (i, d) in items(cmd, "arguments").iter().enumerate() {
         if d["variadic"] == true {
@@ -351,30 +390,57 @@ pub fn execute(
         use std::io::IsTerminal;
         if !std::io::stdin().is_terminal() {
             let raw = services::input("-")?;
-            let raw = raw.trim_end();
             if !raw.is_empty() {
+                let raw = raw.trim();
                 input["stdin"] = if cmd["input"] == "json" {
-                    serde_json::from_str(raw).map_err(|_| invalid("Invalid JSON on stdin"))?
+                    serde_json::from_str(raw).map_err(|e| {
+                        invalid(format!(
+                            "Invalid JSON on stdin: JSON Parse error: {}",
+                            json_error(raw, &e)
+                        ))
+                    })?
                 } else {
                     json!(raw)
                 }
             }
         }
     }
-    let v = invoke(
+    Ok(Prepared {
         file,
-        json!({"action":"run","command":op,"input":input,"profile":profile,"credentials":credentials}),
-    )?;
-    if let Some(x) = v["formatted"].as_str() {
-        if !x.is_empty() {
-            println!("{x}")
+        id,
+        op,
+        write: cmd["access"] == "write",
+        input,
+    })
+}
+impl Prepared<'_> {
+    pub fn authorize(&self, profile: &str, read_only: bool, remote: bool) -> Result<()> {
+        if self.write && read_only {
+            return Err(crate::plugins::read_only_error(
+                self.id, profile, &self.op, remote,
+            ));
         }
-    } else if let Some(x) = v.get("raw") {
-        if !a.has("json") && x.is_string() {
-            println!("{}", x.as_str().unwrap())
-        } else {
-            println!("{x:#}")
-        }
+        Ok(())
     }
-    Ok(())
+    pub fn execute(self, profile: &str, credentials: Value) -> Result<()> {
+        if !credentials.is_object() {
+            return Err(config("Missing plugin credentials"));
+        }
+        let v = invoke(
+            self.file,
+            json!({"action":"run","command":self.op,"input":self.input,"profile":profile,"credentials":credentials}),
+        )?;
+        if let Some(x) = v["formatted"].as_str() {
+            if !x.is_empty() {
+                println!("{x}")
+            }
+        } else if let Some(x) = v.get("raw") {
+            if self.input["options"]["json"] != true && x.is_string() {
+                println!("{}", x.as_str().unwrap())
+            } else {
+                println!("{x:#}")
+            }
+        }
+        Ok(())
+    }
 }

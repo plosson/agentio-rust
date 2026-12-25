@@ -18,7 +18,8 @@ try {
   const request = await receive();
   const module = await import(pathToFileURL(request.path).href);
   const plugin = module.default ?? module.plugin;
-  if (!plugin || !Array.isArray(plugin.commands)) fail("INVALID_PARAMS","Expected a declarative Agentio plugin");
+  if (!plugin) throw Error(`External plugin ${request.path} has no default or named "plugin" export`);
+  if (typeof plugin !== "object" || !("commands" in plugin)) throw Error(`External plugin ${request.path} must use the declarative Agentio plugin contract`);
   const {profile,commands}=plugin;
   const context = {
     credentials:request.credentials ?? {},profile:request.profile ?? "",
@@ -54,7 +55,7 @@ try {
     case "describe":
       result={apiVersion:plugin.apiVersion,id:plugin.id,displayName:plugin.displayName,brand:plugin.brand,description:plugin.description,
         profile:profile?{setup:typeof profile.setup==="function",validate:typeof profile.validate==="function",browserSignIn:profile.browserSignIn,addOptions:profile.addOptions,refresh:profile.refresh?(profile.refresh.secretFields??[]):undefined,reauth:typeof profile.reauthenticate==="function"}:null,
-        commands:commands.map(c=>({...c,run:typeof c.run==="function"}))};
+        commands:Array.isArray(commands)?commands.map(c=>({...c,run:typeof c?.run==="function"})):null};
       break;
     case "setup":result=await profile.setup(request.options,context);break;
     case "validate":result=await profile.validate(context);break;

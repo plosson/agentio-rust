@@ -46,6 +46,8 @@ pub struct Args {
     pub path: Vec<String>,
     pub pos: Vec<String>,
     pub flags: HashMap<String, Vec<String>>,
+    // The declarative plugin ABI exposes option insertion order and bare optional flags.
+    pub supplied: Vec<(String, bool)>,
 }
 impl Args {
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -188,6 +190,11 @@ impl Args {
                     _ => (),
                 }
             }
+            let bare = opt["takesValue"].is_null()
+                || (opt["takesValue"] == "optional"
+                    && inline.is_none()
+                    && rest.len() == tail.len());
+            args.supplied.push((name.into(), bare));
             args.flags.entry(name.into()).or_default().extend(values);
         }
         for opt in options {

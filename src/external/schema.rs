@@ -28,7 +28,11 @@ fn option(o: &Value) -> Result<Value> {
         } else {
             "optional"
         });
-        v["valueName"] = json!(arg.trim_matches(['<', '>', '[', ']']))
+        let name = arg.trim_matches(['<', '>', '[', ']']);
+        v["valueName"] = name.trim_end_matches("...").into();
+        if name.ends_with("...") {
+            v["variadic"] = true.into()
+        }
     }
     for k in ["repeatable", "defaultValue"] {
         if let Some(x) = o.get(k) {
@@ -37,79 +41,121 @@ fn option(o: &Value) -> Result<Value> {
     }
     Ok(v)
 }
-fn options(spec: &Value, key: &str, setup: bool) -> Result<Vec<Value>> {
-    items(spec, key)
-        .iter()
-        .map(|o| {
-            let v = option(o)?;
-            let k = text(&v, "long");
-            if matches!(k, "--profile" | "--json")
-                || setup && matches!(k, "--read-only" | "--no-browser")
-            {
-                return Err(invalid(format!("Cannot redeclare host option {k}")));
-            }
-            Ok(v)
-        })
-        .collect()
+fn options(spec: &Value, key: &str) -> Result<Vec<Value>> {
+    items(spec, key).iter().map(option).collect()
+}
+fn validate_options(spec: &Value, key: &str, label: &str, setup: bool) -> Result<()> {
+    for opt in items(spec, key) {
+        let flags = text(opt, "flags");
+        let parsed = option(opt)
+            .map_err(|_| plugin_error(format!("{label} has invalid option flags: {flags}")))?;
+        let long = text(&parsed, "long");
+        if matches!(long, "--profile" | "--json")
+            || setup && matches!(long, "--read-only" | "--no-browser")
+        {
+            return Err(plugin_error(format!(
+                "{label} redeclares host option: {flags}"
+            )));
+        }
+    }
+    Ok(())
 }
 pub(super) fn validate(p: &Value) -> Result<()> {
     let id = text(p, "id");
     if p["apiVersion"] != 1 {
-        return Err(invalid(format!("Unsupported plugin API version for {id}")));
+        let version = p
+            .get("apiVersion")
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string())
+            })
+            .unwrap_or_else(|| "undefined".into());
+        let name = if id.is_empty() { "<unknown>" } else { id };
+        return Err(plugin_error(format!(
+            "Unsupported plugin API version for {name}: {version}"
+        )));
     }
     if !identifier(id) {
-        return Err(invalid(format!("Invalid service id: {id}")));
+        return Err(plugin_error(format!("Invalid service id: {id}")));
     }
-    if "config daemon docs doctor key login logout mcp plugin profile reauth setup skill status update vault".split_whitespace().any(|k|k==id){return Err(invalid(format!("Service id is reserved by Agentio: {id}")))}
-    for k in ["displayName", "description"] {
-        if text(p, k).trim().is_empty() {
-            return Err(invalid(format!("Missing {k} for {id}")));
+    if "config daemon docs doctor key login logout mcp plugin profile reauth setup skill status update vault".split_whitespace().any(|k|k==id){
+        return Err(plugin_error(format!("Service id is reserved by Agentio: {id}")))
+    }
+    let bad = |reason: &str| plugin_error(format!("Plugin {id} {reason}"));
+    for (key, label) in [
+        ("displayName", "display name"),
+        ("description", "description"),
+    ] {
+        if text(p, key).trim().is_empty() {
+            return Err(bad(&format!("has no {label}")));
         }
+    }
+    if !p["commands"].is_array() {
+        return Err(bad("has no commands"));
     }
     let profile = &p["profile"];
     if !profile.is_null() {
-        if profile["setup"] != true || profile["validate"] != true {
-            return Err(invalid("Invalid profile contract"));
-        }
         if profile.get("refresh").is_some()
             && (items(profile, "refresh").is_empty()
                 || items(profile, "refresh")
                     .iter()
                     .any(|f| f.as_str().is_none_or(|s| s.trim().is_empty())))
         {
-            return Err(invalid("Refresh requires secret fields"));
+            return Err(plugin_error(format!(
+                "Refreshable plugin {id} must declare secret fields"
+            )));
         }
-        options(profile, "addOptions", true)?;
+        if profile["setup"] != true || profile["validate"] != true {
+            return Err(bad("has an invalid profile contract"));
+        }
+        validate_options(
+            profile,
+            "addOptions",
+            &format!("Plugin {id} profile add"),
+            true,
+        )?;
     }
     let mut paths = HashSet::new();
     for cmd in items(p, "commands") {
         let path = text(cmd, "path");
-        if path.trim().is_empty()
-            || path.split_whitespace().next() == Some("profile")
-            || !path.split_whitespace().all(identifier)
-            || !paths.insert(path)
-        {
-            return Err(invalid(format!(
-                "Invalid or duplicate command path: {path}"
-            )));
+        if path.trim().is_empty() {
+            return Err(bad("has an empty command path"));
         }
-        if text(cmd, "description").trim().is_empty()
-            || items(cmd, "examples").is_empty()
-            || cmd["run"] != true
-        {
-            return Err(invalid(format!(
-                "Command {path} needs a description, examples and a handler"
-            )));
+        if !path.split_whitespace().all(identifier) {
+            return Err(bad(&format!("has an invalid command path: {path}")));
         }
-        options(cmd, "options", false)?;
+        if path.split_whitespace().next() == Some("profile") {
+            return Err(bad("command path \"profile\" is reserved"));
+        }
+        if !paths.insert(path) {
+            return Err(bad(&format!("has duplicate command path: {path}")));
+        }
+        let label = format!("Plugin {id} command {path}");
+        let fail = |reason: &str| plugin_error(format!("{label} {reason}"));
+        if text(cmd, "description").trim().is_empty() {
+            return Err(fail("has no description"));
+        }
+        if items(cmd, "examples").is_empty() {
+            return Err(fail("has no examples"));
+        }
+        if cmd["run"] != true {
+            return Err(fail("has no handler"));
+        }
+        validate_options(cmd, "options", &label, false)?;
         let mut names = HashSet::new();
         let mut optional = false;
         for arg in items(cmd, "arguments") {
             let name = text(arg, "name");
-            if !identifier(name) || !names.insert(name) || optional && arg["required"] == true {
-                return Err(invalid(format!("Invalid argument {name}")));
+            if !identifier(name) || !names.insert(name) {
+                return Err(fail(&format!(
+                    "has an invalid or duplicate argument: {name}"
+                )));
             }
-            optional |= arg["required"] != true
+            if optional && arg["required"] == true {
+                return Err(fail("has a required argument after an optional argument"));
+            }
+            optional |= arg["required"] != true;
         }
     }
     Ok(())
@@ -153,7 +199,7 @@ fn add(cat: &mut Value, id: &str, cmd: &Value, opts: Vec<Value>) {
     }
     cat["help"][&path] = json!(help);
     cat["syntax"][&full] = json!(syntax);
-    cat["docs"]["commands"].as_array_mut().unwrap().push(json!({"command":full,"group":"service","description":desc,"arguments":args,"argumentDetails":syntax,"options":opts,"output":"json","examples":items(cmd,"examples")}));
+    cat["docs"]["commands"].as_array_mut().unwrap().push(json!({"command":full,"group":"service","description":desc,"arguments":args,"argumentDetails":syntax,"options":opts,"output":"text","examples":items(cmd,"examples")}));
 }
 pub(super) fn register(cat: &mut Value, p: &Value) -> Result<()> {
     let id = text(p, "id");
@@ -164,7 +210,7 @@ pub(super) fn register(cat: &mut Value, p: &Value) -> Result<()> {
     let profile = &p["profile"];
     let prof = option(&json!({"flags":"--profile <name>","description":"Profile name"}))?;
     for cmd in items(p, "commands") {
-        let mut opts = options(cmd, "options", false)?;
+        let mut opts = options(cmd, "options")?;
         if profile.is_object() {
             opts.push(prof.clone())
         }
@@ -179,7 +225,7 @@ pub(super) fn register(cat: &mut Value, p: &Value) -> Result<()> {
         ))
     }
     if profile.is_object() {
-        let mut opts = options(profile, "addOptions", true)?;
+        let mut opts = options(profile, "addOptions")?;
         opts.extend([prof, option(&json!({"flags":"--read-only"}))?]);
         if profile["browserSignIn"] == true {
             opts.push(option(&json!({"flags":"--no-browser"}))?)

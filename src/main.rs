@@ -95,10 +95,10 @@ fn run(
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    if let ["plugin", "verify", paths @ ..] = args
-        && !paths.iter().any(|s| matches!(*s, "--help" | "-h"))
+    if args.starts_with(&["plugin", "verify"])
+        && !args.iter().any(|s| matches!(*s, "--help" | "-h"))
     {
-        return external::verify(paths);
+        return external::verify(&Args::parse(cat, args)?.pos);
     }
     let external = external::register(cat, args)?;
     if matches!(
@@ -182,9 +182,10 @@ fn run(
     let pointer = home.join("vault.path");
     let path = fs::read_to_string(&pointer).ok();
     let path = path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let configured = remote || path.is_some_and(|p| Path::new(p).exists());
     if args.first() == Some(&"skill") {
         let options = catalog::parse_hidden(cat, args)?;
-        if !remote && !path.is_some_and(|s| Path::new(s).exists()) {
+        if !configured {
             return Err(Error(
                 "VAULT_NOT_CONFIGURED",
                 "No vault configured\nSuggestion: Run: agentio vault init".into(),
@@ -215,7 +216,7 @@ fn run(
         return Ok(());
     }
     if let [cmd @ ("setup" | "config"), ..] = args {
-        if remote || path.is_some_and(|p| Path::new(p).exists()) {
+        if configured {
             let replacement = if *cmd == "setup" {
                 "agentio vault init"
             } else {
@@ -235,7 +236,7 @@ fn run(
     if a.path == ["claude", "ask"] || a.path == ["chatgpt", "ask"] {
         ask::prepare(&mut a)?
     }
-    if remote || path.is_some_and(|p| Path::new(p).exists()) {
+    if configured {
         match a.path.first().map(String::as_str) {
             Some("sql") if a.path == ["sql", "query"] => sql::prepare(&mut a)?,
             Some("gdrive" | "gdocs" | "gsheets" | "gslides" | "gscript") => {
@@ -285,6 +286,12 @@ fn run(
         profiles::description(d)?;
     }
     if external {
+        if !configured {
+            return Err(Error(
+                "VAULT_NOT_CONFIGURED",
+                "No vault configured\nSuggestion: Run: agentio vault init".into(),
+            ));
+        }
         return external::run(cat, home, &a);
     }
     if a.path.first().is_some_and(|s| s == "whatsapp")

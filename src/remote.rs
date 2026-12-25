@@ -366,16 +366,13 @@ impl Hub {
                 )?;
             }
             [svc, ..] if cat["external"][svc].is_object() => {
+                let command = crate::external::prepare(cat, a)?;
                 let entry = crate::profiles::resolve(&data, svc, a)?;
                 let profile = vault::name(entry).ok_or_else(|| config("Malformed profile"))?;
+                command.authorize(profile, entry["readOnly"] == true, true)?;
                 let answer = self.credentials(svc, profile, a)?;
-                return crate::external::execute(
-                    cat,
-                    a,
-                    profile,
-                    answer["credentials"].clone(),
-                    entry["readOnly"] == true || answer["readOnly"] != false,
-                );
+                command.authorize(profile, answer["readOnly"] != false, true)?;
+                return command.execute(profile, answer["credentials"].clone());
             }
             _ => return plugins::dispatch(plugins::Backend::Remote(self, data), a),
         }
