@@ -915,14 +915,14 @@ fn write_profile(
     }
     let response = match method.as_str() {
         "DELETE" => {
-            crate::profiles::mutate_name(&mut store.data, &svc, &id, None)?;
+            crate::profiles::commit_edit(&mut store, &svc, &id, None)?;
             (204, Value::Null)
         }
         "PATCH" => {
             let to = body["name"]
                 .as_str()
                 .ok_or_else(|| invalid("name must be a string"))?;
-            crate::profiles::mutate_name(&mut store.data, &svc, &id, Some(to))?;
+            crate::profiles::commit_edit(&mut store, &svc, &id, Some(to))?;
             (200, json!({"service":svc,"name":to}))
         }
         "PUT" => {
@@ -952,16 +952,11 @@ fn write_profile(
                     }
                 }
             }
+            store.save()?;
             (201, json!({"service":svc,"name":id,"readOnly":ro}))
         }
         _ => return Err(invalid("Unknown profile method")),
     };
-    store.save()?;
-    if method == "PATCH"
-        && let Some(to) = body["name"].as_str()
-    {
-        crate::usage::rename(&store.path, &svc, &id, to)
-    }
     Ok(response)
 }
 

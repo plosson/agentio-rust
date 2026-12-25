@@ -1,4 +1,5 @@
 import { encryptVault, decryptVault } from "../../src/vault/crypto";
+import { Database } from "bun:sqlite";
 import { strict as assert } from "node:assert";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -23,6 +24,15 @@ async function exercise(cmd:string[]){
   }},credentials:{secrets:{one:{values:{A:"PRIVATE"}},two:{values:{}},stray:{values:{B:"PRIVATE"}}},
     uninstalled:{retired:{secret:"PRIVATE"}}}};
   writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
+  cli(["secrets","list","--profile","one"]);
+  cli(["secrets","list","--profile","two"]);
+  function history(){
+    const db=new Database(home+"/usage.db",{readonly:true});
+    try{
+      return db.query("SELECT profile FROM events WHERE service='secrets' AND command='secrets list' ORDER BY profile").all().map(row=>row.profile);
+    }finally{db.close()}
+  }
+  assert.deepEqual(history(),["one","two"]);
   const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{env});
   const timer=setTimeout(()=>child.kill("SIGKILL"),120000);
   const exit=once(child,"exit"),lines=createInterface({input:child.stdout!});
@@ -89,6 +99,10 @@ async function exercise(cmd:string[]){
     await request(one,"PATCH",{name:"new name",readOnly:23});
     await request("profiles");
     await request("profiles/secrets/new%20name/status");
+    assert.deepEqual(history(),["new name","two"]);
+    await request(api+"secrets/new%20name","PATCH",{name:"via-hub"});
+    assert.deepEqual(history(),["two","via-hub"]);
+    await request(api+"secrets/via-hub","PATCH",{name:"new name"});
     for(const name of ["secrets/stray","secrets/two","secrets/two","uninstalled/retired"])
       await request("profiles/"+name,"DELETE");
     await request("profiles");
@@ -97,6 +111,8 @@ async function exercise(cmd:string[]){
     await unlock();
     await request("lock","POST",{});
     await request("session");
+    // Deleting a profile preserves its past usage.
+    assert.deepEqual(history(),["new name","two"]);
     const saved=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
     assert.equal(saved.credentials.secrets["new name"].values.A,"PRIVATE");
     events.push({route:"vault",profiles:saved.config.profiles,

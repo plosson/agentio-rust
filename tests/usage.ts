@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {decryptVault} from "../../src/vault/crypto";
 import {Database} from "bun:sqlite";
 import {existsSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync} from "node:fs";
 
@@ -30,6 +31,12 @@ assert(!existsSync(file));
 ok("secrets","profile","add","--profile","one");
 const bytes = "corrupt sqlite fixture";
 writeFileSync(file,bytes);
+// A no-op rename must leave usage history untouched, even when unreadable.
+compare(["profile","rename","secrets","one","one"]);
+assert.equal(readFileSync(file,"utf8"),bytes);
+const path=readFileSync(home+"/vault.path","utf8").trim();
+const data=JSON.parse(await decryptVault(readFileSync(path,"utf8"),env.AGENTIO_PASSPHRASE));
+assert.equal(data.config.apiKeys,undefined);
 ok("secrets","set","PRIVATE","sensitive-value");
 const backups = readdirSync(home).filter(name=>name.startsWith("usage.db.corrupt-"));
 assert.equal(backups.length,1);
@@ -37,6 +44,10 @@ assert.equal(readFileSync(home+"/"+backups[0],"utf8"),bytes);
 assert.equal(statSync(file).mode & 0o777,0o600);
 const db=new Database(file);
 assert.deepEqual(db.query("SELECT command,outcome FROM events").all(),[{command:"secrets set",outcome:"ok"}]);
+compare(["profile","rename","secrets","one","one"]);
+ok("profile","rename","secrets","one","moved");
+assert.deepEqual(db.query("SELECT DISTINCT profile FROM events").all(),[{profile:"moved"}]);
+ok("profile","rename","secrets","moved","one");
 const last=()=>db.query("SELECT value FROM meta WHERE name='pruned'").get().value;
 const start=last();
 const now=Date.now();

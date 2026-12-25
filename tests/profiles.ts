@@ -31,7 +31,9 @@ const clients=["bun","rust"].map((kind)=>{
     import {updateVault} from "../src/vault/vault";
     await updateVault(v=>{
       v.config.profiles.secrets=["legacy",{name:"flag",readOnly:false,extra:"keep"}];
-      v.credentials.secrets={legacy:{values:{}},flag:{values:{}}};
+      v.credentials.secrets={legacy:{values:{}},flag:{values:{}},orphan:{values:{}},stray:{values:{}}};
+      v.config.profiles.notes=["empty"];
+      v.config.apiKeys=[{id:"fixture",name:"fixture",allowedProfiles:["secrets/legacy","secrets/legacy","notes/empty"]}];
       v.config.profiles.retired=[{name:"old"}];
       v.credentials.retired={old:{key:"synthetic"}};
     });`],{env});
@@ -45,11 +47,12 @@ const clients=["bun","rust"].map((kind)=>{
     manager=owner("key","create","manager","--profiles","secrets/demo","--url",url,"--can-manage-profiles");
     reader=owner("key","create","reader","--profiles","secrets/demo","--url",url);
   }
-  async function entries(){
+  async function state(){
     const path=readFileSync(env.AGENTIO_HOME+"/vault.path","utf8").trim();
-    return JSON.parse(await decryptVault(readFileSync(path,"utf8"),env.AGENTIO_PASSPHRASE)).config.profiles.secrets;
+    const data=JSON.parse(await decryptVault(readFileSync(path,"utf8"),env.AGENTIO_PASSPHRASE));
+    return {profiles:data.config.profiles,credentials:data.credentials,scopes:data.config.apiKeys.map(k=>k.allowedProfiles)};
   }
-  return {run,start,owner,entries};
+  return {run,start,owner,state};
 });
 let count=0;
 function compare(command:string|string[],mode="local"){
@@ -65,8 +68,17 @@ try{
   compare("secrets profile update --profile flag --no-read-only");
   compare(["secrets","profile","update","--profile","legacy","--description","  "]);
   compare("profile add secrets --profile legacy");
-  const [bun,rustEntries]=await Promise.all(clients.map(c=>c.entries()));
-  assert.deepEqual(rustEntries,bun);
+  for(const cmd of ["profile remove secrets orphan","secrets profile remove --profile stray"])
+    assert.equal(compare(cmd).status,3);
+  compare("profile rename secrets legacy legacy");
+  for(const client of clients)assert.deepEqual((await client.state()).scopes,[["secrets/legacy","notes/empty"]]);
+  compare(["secrets","profile","update","--profile","missing","--description","bad\nline"]);
+  compare("profile rename notes empty renamed");
+  compare("profile remove notes renamed");
+  const [bun,rustState]=await Promise.all(clients.map(c=>c.state()));
+  assert.deepEqual(Object.keys(bun.credentials.secrets),["legacy","flag"]);
+  assert.deepEqual(bun.scopes,[["secrets/legacy"]]);
+  assert.deepEqual(rustState,bun);
   compare("profile remove secrets flag");
   assert.equal(compare(empty).status,0);
   compare("profile remove secrets legacy");

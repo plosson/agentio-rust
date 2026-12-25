@@ -43,27 +43,10 @@ pub(super) fn profile(
     body: Option<Value>,
 ) -> Result<(u16, Value)> {
     let Some(body) = body else {
-        // An owner can clean up credentials left behind by a removed profile.
-        // No session removal or scope changes apply when the entry is absent.
-        if !items(&store.data["config"]["profiles"], svc)
-            .iter()
-            .any(|entry| vault::name(entry) == Some(id))
-        {
-            if store.data["credentials"]
-                .get_mut(svc)
-                .and_then(Value::as_object_mut)
-                .and_then(|entries| entries.remove(id))
-                .is_some()
-            {
-                store.save()?;
-            }
-            return Err(crate::profiles::missing(svc, id));
-        }
         if crate::plugins::session(svc).is_some() {
             sessions.edit_profile(store, id, None)?;
         } else {
-            crate::profiles::mutate_name(&mut store.data, svc, id, None)?;
-            store.save()?;
+            crate::profiles::commit_edit(store, svc, id, None)?;
         }
         return Ok((204, Value::Null));
     };
@@ -74,9 +57,7 @@ pub(super) fn profile(
         if crate::plugins::session(svc).is_some() {
             sessions.edit_profile(store, id, Some(to))?;
         } else {
-            crate::profiles::mutate_name(&mut store.data, svc, id, Some(to))?;
-            store.save()?;
-            crate::usage::rename(&store.path, svc, id, to);
+            crate::profiles::commit_edit(store, svc, id, Some(to))?;
         }
         return Ok((200, json!({"service":svc,"name":to})));
     }

@@ -57,14 +57,6 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
             Listing::Local(store),
         );
     }
-    let data = &mut store.data;
-    let profiles = &mut data["config"]["profiles"][svc];
-    if profiles.is_null() {
-        *profiles = json!([]);
-    }
-    let entries = profiles
-        .as_array_mut()
-        .ok_or_else(|| config("Malformed profile list"))?;
     let id = if global {
         a.arg(1)?
     } else {
@@ -77,24 +69,19 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
             "No update specified\nSuggestion: Use --read-only, --no-read-only or --description",
         ));
     }
-    if action == "rename" {
-        validate(if global {
-            a.arg(2)?
-        } else {
-            a.get("to").ok_or_else(|| invalid("Missing --to"))?
-        })?;
-    }
-    let index = entries
-        .iter()
-        .position(|p| name(p) == Some(id))
-        .ok_or_else(|| missing(svc, id))?;
     let mut lines = vec![];
     match action {
         "update" => {
             let read_only =
                 (a.has("read-only") || a.has("no-read-only")).then(|| a.has("read-only"));
             let desc = a.get("description").map(description).transpose()?;
-            edit_entry(&mut entries[index], read_only, desc)?;
+            let entry = store.data["config"]["profiles"]
+                .get_mut(svc)
+                .and_then(Value::as_array_mut)
+                .and_then(|entries| entries.iter_mut().find(|e| name(e) == Some(id)))
+                .ok_or_else(|| missing(svc, id))?;
+            edit_entry(entry, read_only, desc)?;
+            store.save()?;
             if let Some(ro) = read_only {
                 lines.push(format!(
                     "Profile \"{id}\" {}",
@@ -113,7 +100,7 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
             }
         }
         "remove" => {
-            mutate_name(data, svc, id, None)?;
+            commit_edit(store, svc, id, None)?;
             lines.push(format!("Removed profile \"{id}\""));
         }
         "rename" => {
@@ -122,23 +109,10 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
             } else {
                 a.get("to").ok_or_else(|| invalid("Missing --to"))?
             };
-            mutate_name(data, svc, id, Some(to))?;
+            commit_edit(store, svc, id, Some(to))?;
             lines.push(format!("Renamed profile \"{id}\" to \"{to}\""));
         }
         _ => return Err(invalid("Unsupported profile operation")),
-    }
-    store.save()?;
-    if action == "rename" {
-        crate::usage::rename(
-            &store.path,
-            svc,
-            id,
-            if global {
-                a.arg(2)?
-            } else {
-                a.get("to").unwrap()
-            },
-        )
     }
     println!("{}", lines.join("\n"));
     Ok(())
@@ -396,30 +370,38 @@ pub fn validate(id: &str) -> Result<()> {
     }
     Ok(())
 }
-/// Both the owner and the authenticated HTTP API use the same in-vault edit.
-pub fn mutate_name(data: &mut Value, svc: &str, id: &str, to: Option<&str>) -> Result<()> {
-    if let Some(to) = to {
-        validate(to)?;
-    }
-    let entries = data["config"]["profiles"][svc]
-        .as_array_mut()
-        .ok_or_else(|| missing(svc, id))?;
-    let index = entries
-        .iter()
-        .position(|p| name(p) == Some(id))
-        .ok_or_else(|| missing(svc, id))?;
-    let Some(to) = to else {
-        entries.remove(index);
-        if let Some(creds) = data["credentials"][svc].as_object_mut() {
-            creds.remove(id);
-        }
-        prune(data);
-        return Ok(());
+/// Commit one authorized edit while holding the vault lock. Scoped hub
+/// requests must establish existence and access before calling this function.
+/// The owner can also clean up stray credentials for an absent profile.
+pub(crate) fn commit_edit(store: &mut Store, svc: &str, id: &str, to: Option<&str>) -> Result<()> {
+    let data = &mut store.data;
+    let entries = match data["config"]["profiles"].get_mut(svc) {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(entries)) => Some(entries),
+        _ => return Err(config("Malformed profile list")),
     };
-    if to == id {
-        return Ok(());
-    }
-    if entries.iter().any(|e| name(e) == Some(to)) {
+    let index = entries
+        .as_ref()
+        .and_then(|list| list.iter().position(|p| name(p) == Some(id)));
+    let Some(to) = to else {
+        if let (Some(entries), Some(index)) = (entries, index) {
+            entries.remove(index);
+            prune(data);
+        }
+        let deleted = data["credentials"]
+            .get_mut(svc)
+            .and_then(Value::as_object_mut)
+            .and_then(|creds| creds.remove(id));
+        if index.is_some() || deleted.is_some() {
+            store.save()?;
+        }
+        return index.map(|_| ()).ok_or_else(|| missing(svc, id));
+    };
+    validate(to)?;
+    let (Some(entries), Some(index)) = (entries, index) else {
+        return Err(missing(svc, id));
+    };
+    if to != id && entries.iter().any(|e| name(e) == Some(to)) {
         return Err(invalid(format!(
             "Profile {svc}/{to} already exists\nSuggestion: Choose another name"
         )));
@@ -430,18 +412,22 @@ pub fn mutate_name(data: &mut Value, svc: &str, id: &str, to: Option<&str>) -> R
     } else {
         p["name"] = to.into();
     }
-    if let Some(creds) = data["credentials"][svc].as_object_mut()
+    if to != id
+        && let Some(creds) = data["credentials"]
+            .get_mut(svc)
+            .and_then(Value::as_object_mut)
         && let Some(c) = creds.remove(id)
     {
         creds.insert(to.into(), c);
     }
     let old = format!("{svc}/{id}");
-    for key in data["config"]["apiKeys"]
-        .as_array_mut()
+    for key in data["config"]
+        .get_mut("apiKeys")
+        .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
     {
-        if let Some(refs) = key["allowedProfiles"].as_array_mut() {
+        if let Some(refs) = key.get_mut("allowedProfiles").and_then(Value::as_array_mut) {
             let mut seen = std::collections::HashSet::new();
             for r in refs.iter_mut() {
                 if *r == old {
@@ -450,6 +436,10 @@ pub fn mutate_name(data: &mut Value, svc: &str, id: &str, to: Option<&str>) -> R
             }
             refs.retain(|v| seen.insert(v.clone()));
         }
+    }
+    store.save()?;
+    if to != id {
+        crate::usage::rename(&store.path, svc, id, to);
     }
     Ok(())
 }

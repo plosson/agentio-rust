@@ -459,8 +459,7 @@ impl Sessions {
         let old = store.data["credentials"][SERVICE][id]["sessionId"]
             .as_str()
             .map(str::to_owned);
-        crate::profiles::mutate_name(&mut store.data, SERVICE, id, to)?;
-        store.save()?;
+        crate::profiles::commit_edit(store, SERVICE, id, to)?;
         if to == Some(id) {
             return Ok(());
         }
@@ -470,9 +469,8 @@ impl Sessions {
             pairing.discard(&store.home);
         }
         let worker = self.active.remove(id);
-        if let Some(new_name) = to {
+        if to.is_some() {
             self.stop_profile(id, worker);
-            crate::usage::rename(&store.path, SERVICE, id, new_name);
             self.reconcile(&store.home, Some(&store.data));
             return Ok(());
         }
