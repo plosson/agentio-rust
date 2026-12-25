@@ -1,10 +1,11 @@
 mod auth;
-pub(crate) use auth::expiry;
+pub(crate) use auth::{SignIn, expiry};
 pub use auth::{refresh, renew, setup, validate};
 mod collections;
 mod errors;
 mod output;
 mod player;
+mod time;
 use output::render;
 fn fold(s: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -520,6 +521,17 @@ mod comparison {
         let base = std::env::var("SPOTIFY_FIXTURE").unwrap();
         assert!(base.starts_with("http://127.0.0.1:"));
         let c = json!({"accessToken":"fixture-bearer","userId":"owner","readOnly":std::env::var_os("SPOTIFY_READ_ONLY").is_some(),"authorizedAt":"2026-01-01T00:00:00.000Z","scopes":[]});
+        let api = Api {
+            base: &base,
+            token: text(&c, "accessToken"),
+        };
+        if let Ok(date) = std::env::var("SPOTIFY_SIGNED_IN") {
+            let mut profile = c.clone();
+            profile["authorizedAt"] = date.into();
+            let result = crate::status::validation(auth::validate_with(&api, &profile));
+            println!("VALIDATION {result}");
+            return;
+        }
         let ctx = Context {
             remote: false,
             args: &args,
@@ -529,13 +541,7 @@ mod comparison {
             credentials: &c,
         };
         println!("BEGIN OUTPUT");
-        if let Err(Error(code, msg)) = execute(
-            &ctx,
-            &Api {
-                base: &base,
-                token: text(&c, "accessToken"),
-            },
-        ) {
+        if let Err(Error(code, msg)) = execute(&ctx, &api) {
             eprintln!("{code}: {msg}");
         }
         println!("END OUTPUT");

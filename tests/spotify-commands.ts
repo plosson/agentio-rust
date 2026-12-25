@@ -50,6 +50,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="reason-only")return Response.json({error:{reason:"other"}},{status:500});
   if(mode==="unsupported")return new Response("Unsupported region",{status:451});
   if(mode==="accepted-text")return new Response("OK");
+  if(mode==="blank-name" && path==="/me")return Response.json({id:"owner",display_name:""});
   if(mode==="sparse" && path==="/me")return Response.json({id:"owner"});
   if(mode==="sparse" && path==="/me/tracks")return Response.json({items:[{track}]});
   if(mode==="sparse" && path==="/me/player/recently-played")return Response.json({items:[{track,context:{uri:null}}]});
@@ -145,7 +146,28 @@ async function check(argv:string[],scenario="",input="",ro=false){
   }
   count++;
 }
+async function checkValidation(){
+  const {SpotifyClient}=await import("../../src/plugins/spotify/client");
+  const now=new Date().toISOString(),warn=new Date(Date.now()-175*86400000).toISOString();
+  for(const [authorizedAt,scenario] of [[now,""],[warn,"sparse"],[warn,"blank-name"],[now,"forbidden"],
+    ["2020-01-01",""],["2020-02-01T04:30:12",""],["2020-02-01T04:30:12+0230",""],
+    ["invalid",""],["invalid","forbidden"],["",""]]){
+    mode=scenario;
+    const expected=await new SpotifyClient({...credentials(),authorizedAt}).validate();
+    const reference=calls.splice(0);
+    const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","spotify::comparison::fixture","--ignored","--nocapture"],{
+      env:{...process.env,SPOTIFY_CASE:'["spotify","account"]',SPOTIFY_FIXTURE:server.url.origin+"/v1",SPOTIFY_SIGNED_IN:authorizedAt},
+      stdin:"ignore",stdout:"pipe",stderr:"pipe"
+    });
+    const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+    assert.equal(code,0,err);
+    assert.deepEqual(calls.splice(0),reference);
+    assert.deepEqual(JSON.parse(out.match(/VALIDATION (.*)/)![1]),expected);
+    count++;
+  }
+}
 try{
+  await checkValidation();
   for(const flags of [[],["--json"],["--uris-only"]]){
     for(const mode of ["","episode","ad","empty"])await check(["player","status",...flags],mode);
     for(const mode of ["","none"])await check(["player","devices",...flags],mode);
@@ -240,5 +262,5 @@ try{
   await check(["library","contains",...batch],"fail-later");
   for(const op of ["add","remove","replace"])await check(["playlist",op,list,...batch,...(op==="replace"?["--yes"]:[])]);
   assert.equal(failures,0);
-  console.log("Matched "+count+" Spotify command cases against Bun");
+  console.log("Matched "+count+" Spotify validation and command cases against Bun");
 }finally{server.stop(true)}

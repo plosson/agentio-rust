@@ -15,7 +15,7 @@ pub(crate) fn running(home: &Path) -> Option<Value> {
     .then_some(record)
 }
 
-pub(crate) fn status(home: &Path, json: bool) {
+fn health(home: &Path) -> (String, Option<Value>) {
     let record = running(home).unwrap_or_default();
     let url = record["url"].as_str().unwrap_or("http://127.0.0.1:7890");
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -30,7 +30,20 @@ pub(crate) fn status(home: &Path, json: bool) {
         .filter(|r| r.status().is_success())
         .and_then(|mut r| r.body_mut().read_json::<Value>().ok())
         .filter(|v| !v.is_null());
+    (url.to_owned(), health)
+}
+
+pub(crate) fn diagnostic(home: &Path) -> &'static str {
+    match health(home).1 {
+        None => "! Daemon             — not running\n    fix: agentio daemon start",
+        Some(v) if v["locked"] == true => "! Daemon             — running, vault locked",
+        Some(_) => "✓ Daemon             — running",
+    }
+}
+
+pub(crate) fn status(home: &Path, json: bool) {
     if json {
+        let (url, health) = health(home);
         let mut out = json!({"v":1,"event":"daemon","running":health.is_some(),"url":url});
         if let Some(v) = health {
             for field in ["locked", "uptime"] {
@@ -41,12 +54,6 @@ pub(crate) fn status(home: &Path, json: bool) {
         }
         println!("{out}");
     } else {
-        match health {
-            None => println!("! Daemon             — not running\n    fix: agentio daemon start"),
-            Some(v) if v["locked"] == true => {
-                println!("! Daemon             — running, vault locked")
-            }
-            Some(_) => println!("✓ Daemon             — running"),
-        }
+        println!("{}", diagnostic(home));
     }
 }

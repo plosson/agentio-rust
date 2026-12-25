@@ -81,3 +81,29 @@ fn token_errors_and_expired_sign_in() {
         assert!(!err.1.contains("old-refresh"));
     }
 }
+
+#[test]
+fn imported_sign_in_dates_and_expiry_boundaries() {
+    for date in [
+        "2020-01-01",
+        "2020-01-01T04:30:00+0430",
+        "Wed, 01 Jan 2020 00:00:00 GMT",
+    ] {
+        let c = json!({"authorizedAt":date,"clientId":"demo","refreshToken":"fixture"});
+        let end = expiry(&c).unwrap();
+        assert_eq!(end.to_rfc3339(), "2020-07-01T00:00:00+00:00");
+        assert_eq!(SignIn::at(end, end), SignIn::Expired);
+        let warning = end - chrono::Duration::days(14);
+        assert_eq!(SignIn::at(end, warning), SignIn::Warning);
+        assert_eq!(
+            SignIn::at(end, warning - chrono::Duration::milliseconds(1)),
+            SignIn::Fresh
+        );
+        for policy in [Refresh::Forced, Refresh::Hub, Refresh::Local] {
+            assert_eq!(
+                refresh_at(&c, policy, "http://127.0.0.1:0").unwrap_err().0,
+                "AUTH_EXPIRED"
+            );
+        }
+    }
+}

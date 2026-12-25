@@ -1,0 +1,155 @@
+//! Collect diagnostics before printing so failures never leave a partial report.
+use super::*;
+use crate::spotify::SignIn;
+
+pub fn doctor(home: &Path, path: Option<&str>) -> Result<()> {
+    let path = path.filter(|p| Path::new(p).is_file());
+    let data = path.and_then(|p| vault::read(home, p));
+    let profiles = data
+        .as_ref()
+        .map(|d| &d["config"]["profiles"])
+        .unwrap_or(&Value::Null);
+    let (daemon, tools, spotify) = thread::scope(|scope| {
+        let daemon = scope.spawn(|| crate::daemon::client::diagnostic(home));
+        let tools = scope.spawn(|| tools(profiles));
+        let spotify = spotify_check(
+            profiles,
+            data.as_ref()
+                .map(|d| &d["credentials"]["spotify"])
+                .unwrap_or(&Value::Null),
+        );
+        (daemon.join().unwrap(), tools.join().unwrap(), spotify)
+    });
+    let (failed, lines) = spotify?;
+    if let Some(p) = path {
+        println!("✓ Vault              — at {p}");
+    } else {
+        println!("✗ Vault              — not configured\n    fix: agentio vault init");
+    }
+    println!("{daemon}");
+    let Some(entries) = profiles.as_object() else {
+        println!("✗ Profiles           — cannot read config");
+        std::process::exit(1);
+    };
+    let n: usize = entries
+        .values()
+        .filter_map(Value::as_array)
+        .map(Vec::len)
+        .sum();
+    if n == 0 {
+        println!(
+            "! Profiles           — no services configured\n    fix: agentio <service> profile add (e.g. gmail, slack, jira)"
+        );
+    } else {
+        println!("✓ Profiles           — {n} configured");
+    }
+    for line in lines.into_iter().chain(tools) {
+        println!("{line}");
+    }
+    if failed {
+        std::process::exit(1)
+    }
+    Ok(())
+}
+
+fn spotify_check(profiles: &Value, credentials: &Value) -> Result<(bool, Vec<String>)> {
+    let refs = crate::google::items(profiles, "spotify");
+    if refs.is_empty() {
+        return Ok((false, vec![]));
+    }
+    let mut details = vec![];
+    let mut failed = false;
+    let now = chrono::Utc::now();
+    for entry in refs {
+        let Some(name) = vault::name(entry) else {
+            continue;
+        };
+        let c = &credentials[name];
+        if crate::google::text(c, "authorizedAt").is_empty() {
+            details.push(format!("    {name}: missing authorizedAt"));
+            // Bun resets the summary to a warning here even if an earlier
+            // profile expired. Keep every individual finding in the report.
+            failed = false;
+            continue;
+        }
+        let end = crate::spotify::expiry(c)?;
+        let status = match SignIn::at(end, now) {
+            SignIn::Fresh => continue,
+            SignIn::Warning => "expires",
+            SignIn::Expired => {
+                failed = true;
+                "expired"
+            }
+        };
+        details.push(format!(
+            "    {name}: {status} {}",
+            end.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        ));
+    }
+    if details.is_empty() {
+        return Ok((
+            false,
+            vec![format!(
+                "✓ Spotify auth       — {} profile(s), sign-in fresh",
+                refs.len()
+            )],
+        ));
+    }
+    let (symbol, state) = if failed {
+        ("✗", "expired")
+    } else {
+        ("!", "expiring soon")
+    };
+    details.insert(0, format!("{symbol} Spotify auth       — sign-in {state}"));
+    details.push("    fix: agentio profile reauth spotify".into());
+    Ok((failed, details))
+}
+
+pub fn cli_checks(profiles: &Value) {
+    for line in tools(profiles) {
+        println!("{line}");
+    }
+}
+
+fn tools(profiles: &Value) -> Vec<String> {
+    thread::scope(|scope| {
+        let mut checks = Vec::new();
+        for (service, command, install) in [
+            (
+                "claude",
+                "claude",
+                "curl -fsSL https://claude.ai/install.sh | bash",
+            ),
+            ("chatgpt", "codex", "npm i -g @openai/codex"),
+        ] {
+            if crate::google::items(profiles, service).is_empty() {
+                continue;
+            }
+            checks.push(scope.spawn(move || {
+                let title = format!("{command} CLI");
+                let mut process = std::process::Command::new(command);
+                process
+                    .arg("--version")
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                for key in ["AGENTIO_TOKEN", "AGENTIO_PASSPHRASE", "AGENTIO_VAULT_KEY"] {
+                    process.env_remove(key);
+                }
+                match process.output() {
+                    Ok(output) => {
+                        let text = String::from_utf8_lossy(&output.stdout);
+                        let version = text
+                            .trim()
+                            .lines()
+                            .next()
+                            .map(|s| format!(", {s}"))
+                            .unwrap_or_default();
+                        format!("✓ {title:18} — found{version}")
+                    }
+                    Err(_) => format!("! {title:18} — not installed\n    fix: {install}"),
+                }
+            }));
+        }
+        checks.into_iter().map(|job| job.join().unwrap()).collect()
+    })
+}

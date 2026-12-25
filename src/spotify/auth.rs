@@ -103,7 +103,7 @@ fn refresh_at(
     {
         return Ok(None);
     }
-    if expiry(c).is_ok_and(|end| Utc::now() >= end) {
+    if expiry(c).is_ok_and(|end| SignIn::at(end, Utc::now()) == SignIn::Expired) {
         return Err(expired());
     }
     tokens(
@@ -233,16 +233,44 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     );
     Ok(profiles::SetupResult::new(&name, c, Some(&info)))
 }
+// The six-month lifetime starts when the user signs in. Access-token
+// rotation has its own, much shorter lifetime and never resets this clock.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SignIn {
+    Fresh,
+    Warning,
+    Expired,
+}
+impl SignIn {
+    pub(crate) fn at(end: DateTime<Utc>, now: DateTime<Utc>) -> Self {
+        let remaining = end.signed_duration_since(now);
+        if remaining <= chrono::Duration::zero() {
+            Self::Expired
+        } else if remaining <= chrono::Duration::days(14) {
+            Self::Warning
+        } else {
+            Self::Fresh
+        }
+    }
+}
 pub(crate) fn expiry(c: &Value) -> Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(text(c, "authorizedAt"))
-        .ok()
-        .and_then(|d| d.with_timezone(&Utc).checked_add_days(Days::new(182)))
-        .ok_or_else(|| config("Invalid Spotify sign-in date"))
+    super::time::absolute_time(text(c, "authorizedAt"))
+        .and_then(DateTime::from_timestamp_millis)
+        .and_then(|d| d.checked_add_days(Days::new(182)))
+        .ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid Date".into()))
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let expires = expiry(c)?;
-    let days = expires.signed_duration_since(Utc::now());
-    if days <= chrono::Duration::zero() {
+    validate_with(&Api::new(c), c)
+}
+
+pub(super) fn validate_with(api: &Api, c: &Value) -> Result<String> {
+    let end = expiry(c);
+    // An invalid timestamp is only formatted after /me succeeds. Provider
+    // failures take precedence, while known expired logins skip /me.
+    let now = Utc::now();
+    if let Ok(expires) = &end
+        && SignIn::at(*expires, now) == SignIn::Expired
+    {
         return Err(Error(
             "AUTH_EXPIRED",
             format!(
@@ -251,12 +279,14 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
             ),
         ));
     }
-    let v = Api::new(c).get("/me")?;
+    let v = api.get("/me")?;
+    let expires = end?;
     let mut name = v["display_name"]
         .as_str()
+        .filter(|s| !s.is_empty())
         .unwrap_or(text(&v, "id"))
         .to_owned();
-    if days <= chrono::Duration::days(14) {
+    if SignIn::at(expires, now) == SignIn::Warning {
         name.push_str(&format!(
             " ⚠ sign-in expires {}",
             expires.to_rfc3339_opts(SecondsFormat::Millis, true)
