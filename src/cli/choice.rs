@@ -12,14 +12,18 @@ impl Drop for Restore {
 /// A single-choice setup prompt. Never consume a piped response meant for a
 /// different step. The terminal is restored before returning or exiting.
 pub fn select(label: &str, choices: &[String]) -> Result<usize> {
-    Ok(choose(label, choices, false)?[0])
+    select_default(label, choices, 0)
+}
+
+pub fn select_default(label: &str, choices: &[String], initial: usize) -> Result<usize> {
+    Ok(choose(label, choices, false, initial)?[0])
 }
 
 pub fn checkbox(label: &str, choices: &[String]) -> Result<Vec<usize>> {
-    choose(label, choices, true)
+    choose(label, choices, true, 0)
 }
 
-fn choose(label: &str, choices: &[String], multiple: bool) -> Result<Vec<usize>> {
+fn choose(label: &str, choices: &[String], multiple: bool, initial: usize) -> Result<Vec<usize>> {
     if !io::stdin().is_terminal() {
         return Err(invalid(
             "Interactive input required but not running in terminal\nSuggestion: Run this command in an interactive terminal",
@@ -34,7 +38,7 @@ fn choose(label: &str, choices: &[String], multiple: bool) -> Result<Vec<usize>>
     raw.make_raw();
     tcsetattr(&input, OptionalActions::Now, &raw).map_err(io::Error::from)?;
     let restore = Restore(original);
-    let mut index = 0;
+    let mut index = initial.min(choices.len() - 1);
     let mut digits = String::new();
     let clean = |s: &str| s.chars().filter(|ch| !ch.is_control()).collect::<String>();
     eprint!("? {} (↑/↓ or number, Enter to select)\r\n", clean(label));

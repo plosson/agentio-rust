@@ -428,7 +428,7 @@ fn run(
         }
         ["profile", "reauth"] => profiles::renew_local(store, &a, cat),
         ["profile", "add"] if cat["external"][a.arg(0)?].is_object() => {
-            external::setup(cat, a.arg(0)?, &mut store, &a)
+            external::setup_local(cat, a.arg(0)?, store, &a)
         }
         ["profile", "add"] => plugins::configure(&mut store, &a, a.arg(0)?),
         ["profile", op] => profiles::run(&mut store, &a, a.arg(0)?, op, true),

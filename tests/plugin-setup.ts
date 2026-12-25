@@ -1,0 +1,114 @@
+import { strict as assert } from "node:assert";
+import { existsSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { decryptVault } from "../../src/vault/crypto";
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/setup-"),file=home+"/fixture.ts",binary="./target/release/agentio",pass="docker setup test vault";
+const envs=["bun","rust"].map(name=>({...process.env,HOME:home,AGENTIO_HOME:home+"/"+name,AGENTIO_PLUGIN_PATHS:file,
+ AGENTIO_PASSPHRASE:pass,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_TOKEN:""}));
+writeFileSync(file,`
+async function input(ctx){
+ const spec=JSON.parse(process.env.FIXTURE);
+ if(spec.mode==="confirm")return ctx.confirm(spec.label);
+ if(spec.mode==="prompt")return ctx.prompt(spec.label);
+ if(spec.mode==="terminal")return ctx.runInTerminal(["sh","-c","read value; echo out-$value; echo err-$value >&2; exit 7"]);
+ if(spec.mode==="catch"){
+   try{return await ctx.ask(spec)}catch(e){return {code:e.code,message:e.message}}
+ }
+ return ctx.ask(spec);
+}
+export default {apiVersion:1,id:"example",displayName:"Example",description:"Input fixture",
+ profile:{
+  browserSignIn:true,addOptions:[{flags:"--tag <name>",description:"Tag",repeatable:true}],
+  async setup(options,ctx){
+   const answer=await input(ctx);
+   return {credentials:{answer,options},suggestedProfileName:"demo",info:JSON.parse(process.env.FIXTURE).kind==="secret"?undefined:JSON.stringify({answer,options})}
+  },
+  async reauthenticate(previous,name,ctx){return {...previous,answer:await input(ctx),name}},
+  validate(){return {valid:true}}
+ },commands:[{path:"info",description:"Show input",examples:["agentio example info"],run(_,ctx){return ctx.credentials}}]
+}`);
+function run(args:string[],rust:boolean,spec:any={},input=""){
+ const env={...envs[Number(rust)],FIXTURE:JSON.stringify(spec)};
+ const proc=Bun.spawnSync([...(rust?[binary]:["bun","../src/index.ts"]),...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
+ return {status:proc.exitCode,out:proc.stdout.toString(),err:proc.stderr.toString()};
+}
+let count=0,failures=0;
+function check(args:string[],spec:any,input=""){
+ const b=run(args,false,spec,input),r=run(args,true,spec,input);
+ count++;
+ if(JSON.stringify(b)!==JSON.stringify(r)){
+   failures++;console.error(count,args.slice(0,3).join(" "),spec.kind||spec.mode,JSON.stringify(b).slice(0,300),JSON.stringify(r).slice(0,300));
+ }
+}
+const add=["example","profile","add","--profile","work"];
+try{
+ for(const env of envs)assert.equal(Bun.spawnSync([binary,"vault","init","--no-migrate"],{env}).exitCode,0);
+ const choices=[{value:"blue",label:"Blue"},{value:"red",label:"Red"}];
+ const cases:[any,string][]=[
+  [{kind:"text"},"  trimmed  \n"],[{kind:"text"},"\n"],[{kind:"text"},""],
+  [{kind:"text",required:false},"\n"],[{kind:"text",default:"sample",help:"Enter a name."}," \n"],
+  [{kind:"text",default:"sample"},"other\n"],[{kind:"file"},"/tmp/example-not-created\n"],
+  ...["a@b","user@EXAMPLE.org","bad","bad@","@invalid","a@@b","user name@host","a@b c"].map(v=>[{kind:"email"},v+"\n"]),
+  ...["Example.org:443/path///?foo#bar","http://127.0.0.1:8080/hello/","ftp://invalid","https://user:pass@example.org","bad host",""].map(v=>[{kind:"url"},v+"\n"]),
+  [{kind:"choice",choices,default:"red"},"blue\n"],[{kind:"choice",choices},"blue\n"],[{kind:"choice",choices,default:"invalid"},""],
+  [{mode:"prompt",label:"Answer:"}," hello \n"],[{mode:"prompt",label:"Input "}," ok\n"],
+  ...["YES","y","N","no","true",""].map(v=>[{mode:"confirm"},v+"\n"]),
+  [{mode:"terminal"},"test\n"],[{kind:"email",mode:"catch"},"invalid\n"]
+ ] as [any,string][];
+ for(const [spec,input] of cases)check(add,{label:"Value",...spec},input);
+ const spec={kind:"text",label:"Name"};
+ check([...add,"--read-only","--no-browser","--tag","first","--tag","second"],spec,"one\n");
+ check(["profile","add","example","--profile","global","--description","test","--no-browser"],spec,"two\n");
+ check(["profile","reauth","example","work","--no-browser"],{kind:"email",label:"Address"},"incorrect\n");
+ check(["profile","reauth","example","work","--no-browser"],{kind:"url",label:"Server"},"example.org\n");
+ for(const name of ["work","global"])check(["example","info","--json","--profile",name],spec);
+ const [b,r]=await Promise.all(envs.map(async env=>JSON.parse(await decryptVault(readFileSync(env.AGENTIO_HOME+"/vault.enc","utf8"),pass))));
+ assert.deepEqual(r.credentials.example,b.credentials.example);
+ assert.deepEqual(r.config.profiles.example,b.config.profiles.example);
+ assert.equal(failures,0);
+ // A waiting prompt must leave the vault available to another CLI. Naming
+ // the delayed profile must use the current vault after the answer arrives.
+ const env={...envs[1],FIXTURE:JSON.stringify(spec)};
+ const first=Bun.spawn([binary,"example","profile","add"],{env,stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:18000});
+ try{
+   const prompt=await first.stderr.getReader().read();
+   assert.match(new TextDecoder().decode(prompt.value),/Name/);
+   const second=run(["profile","add","example"],true,spec,"fast\n");
+   assert.equal(second.status,0,second.err);
+   assert.match(second.out,/Profile "demo"/);
+   first.stdin.write("slow\n");first.stdin.end();
+   assert.equal(await first.exited,0);
+   assert.match(await new Response(first.stdout).text(),/Profile "demo-2"/);
+ }finally{first.kill()}
+ async function stored(name:string){
+   const data=await decryptVault(readFileSync(env.AGENTIO_HOME+"/vault.enc","utf8"),pass);
+   return JSON.parse(data).credentials.example[name].answer;
+ }
+ assert.equal(await stored("demo"),"fast");
+ assert.equal(await stored("demo-2"),"slow");
+ async function interactive(name:string,question:any,marker:string,keys:string,expected:string){
+   const child=Bun.spawn(["script","-qec",binary+" example profile add --profile "+name,"/dev/null"],{
+     env:{...env,FIXTURE:JSON.stringify(question)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
+   let sent=false,transcript="";
+   try{
+     for await(const part of child.stdout){
+       transcript+=new TextDecoder().decode(part);
+       if(!sent&&transcript.includes(marker)){
+         await Bun.sleep(100);
+         child.stdin.write(keys);child.stdin.flush();sent=true;
+       }
+     }
+     assert(sent);
+     assert.equal(await child.exited,0,transcript);
+     assert.equal(await stored(name),expected);
+     if(question.kind==="secret")assert(!transcript.includes(expected));
+   }finally{child.kill()}
+ }
+ const pick={label:"Color",kind:"choice",choices,default:"red"};
+ await interactive("color",pick,"2. Red","\r","red");
+ await interactive("changed",pick,"2. Red","\x1b[A\r","blue");
+ await interactive("hidden",{label:"Private",kind:"secret"},"Private: ","fixture-hidden-value\r","fixture-hidden-value");
+ console.log("Concurrent profile creation, terminal choice defaults, arrow selection and hidden input passed");
+
+ console.log("Matched "+count+" setup and renewal cases, saved credentials and metadata");
+}finally{rmSync(home,{recursive:true,force:true})}

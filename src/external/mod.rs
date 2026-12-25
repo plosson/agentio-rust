@@ -15,32 +15,8 @@ use std::{
 };
 mod oauth;
 mod schema;
-fn ask(spec: &Value) -> Result<String> {
-    let choices = items(spec, "choices");
-    for c in choices {
-        eprintln!("  {}  {}", text(c, "value"), text(c, "label"))
-    }
-    let mut s = prompt(text(spec, "label"), spec["kind"] == "secret")?;
-    if s.is_empty() {
-        s = text(spec, "default").to_owned()
-    }
-    if s.is_empty() {
-        if spec["required"] == false {
-            return Ok(s);
-        }
-        return Err(invalid("An answer is required"));
-    }
-    match text(spec, "kind") {
-        "url" => return server_answer(text(spec, "label"), &s),
-        "email" if !s.contains('@') => return Err(invalid("Invalid email")),
-        "choice" if !choices.iter().any(|c| c["value"] == s) => {
-            return Err(invalid("Invalid choice"));
-        }
-        "file" if !Path::new(&s).is_file() => return Err(invalid("File not found")),
-        _ => {}
-    }
-    Ok(s)
-}
+mod setup;
+pub use setup::{setup, setup_local};
 fn invoke(path: &Path, mut input: Value) -> Result<Value> {
     input["path"] = json!(path);
     let mut child = Command::new("bun")
@@ -76,8 +52,8 @@ fn invoke(path: &Path, mut input: Value) -> Result<Value> {
                 writeln!(stdin, "{answer}")?;
                 continue;
             }
-            if let Some(spec) = v.get("ask") {
-                writeln!(stdin, "{}", json!({"answer":ask(spec)?}))?;
+            if let Some(response) = setup::respond(&v, text(&input, "action")) {
+                writeln!(stdin, "{response}")?;
                 continue;
             }
             if let Some(err) = v["error"].as_str() {
@@ -360,27 +336,6 @@ pub fn refresh(
     }
     Ok(Some(result))
 }
-pub fn setup(cat: &Value, id: &str, st: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    let (file, spec) = plugin(cat, id);
-    if !spec["profile"].is_object() {
-        return Err(invalid("This plugin does not use profiles"));
-    }
-    let mut opts = options(a, cat);
-    opts["noBrowser"] = json!(a.has("no-browser"));
-    let r = invoke(file, json!({"action":"setup","options":opts}))?;
-    if !r["credentials"].is_object() {
-        return Err(config("Invalid setup credentials"));
-    }
-    profiles::add(
-        st,
-        a,
-        id,
-        text(&r, "suggestedProfileName"),
-        r["credentials"].clone(),
-        r["info"].as_str(),
-    )?;
-    Ok(())
-}
 pub fn run(cat: &Value, home: PathBuf, a: &Args) -> Result<()> {
     let id = &a.path[0];
     if !cat["external"][id]["spec"]["profile"].is_object() {
@@ -392,7 +347,7 @@ pub fn run(cat: &Value, home: PathBuf, a: &Args) -> Result<()> {
     if a.path[1] == "profile" {
         let mut st = Store::open(home, a)?;
         if a.path[2] == "add" {
-            return setup(cat, id, &mut st, a);
+            return setup_local(cat, id, st, a);
         }
         return profiles::run(&mut st, a, id, &a.path[2], false);
     }

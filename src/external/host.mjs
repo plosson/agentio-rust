@@ -2,14 +2,15 @@
 // catalog, credential persistence, access checks and terminal prompts.
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
-import { spawn } from "node:child_process";
 const lines = createInterface({input:process.stdin})[Symbol.asyncIterator]();
 const receive = async () => JSON.parse((await lines.next()).value);
 const send = data => process.stdout.write(JSON.stringify(data)+"\n");
 console.log = console.error;
-async function ask(spec) {
-  send({ask:spec});
-  return (await receive()).answer;
+async function exchange(message) {
+  send(message);
+  const reply=await receive();
+  if (reply.error) fail(reply.code,reply.error,reply.suggestion);
+  return reply.answer;
 }
 function fail(code,message,suggestion) {
   throw Object.assign(new Error(message), {code,suggestion});
@@ -24,8 +25,9 @@ try {
   const context = {
     credentials:request.credentials ?? {},profile:request.profile ?? "",
     fetch,log:console.error,fail,signal:new AbortController().signal,
-    ask, prompt:(label,options)=>ask({label,kind:options?.secret?"secret":"text",required:false}),
-    confirm:async label=>/^(y|yes)$/i.test(await ask({label,required:false})),
+    ask:spec=>exchange({ask:spec}),
+    prompt:(label,options)=>exchange({prompt:label,secret:!!options?.secret}),
+    confirm:label=>exchange({confirm:label}),
     openUrl(raw) {
       if (request.options?.noBrowser) return false;
       try {
@@ -45,10 +47,7 @@ try {
       send({oauthAuthorize:String(opts.authorizationUrl(redirectUri))});
       return await receive();
     },
-    runInTerminal:args=>new Promise((resolve,reject)=>{
-      const child=spawn(args[0],args.slice(1),{stdio:["ignore",2,2]});
-      child.on("error",reject).on("close",resolve);
-    })
+    runInTerminal:args=>exchange({terminal:args})
   };
   let result;
   switch(request.action){
