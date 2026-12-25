@@ -1,8 +1,18 @@
 use super::*;
 
 fn duration(v: &Value) -> String {
-    let seconds = (v.as_f64().unwrap_or_default() / 1000.) as u64;
-    format!("{}:{:02}", seconds / 60, seconds % 60)
+    format_duration(v.as_f64().unwrap_or_default())
+}
+pub(super) fn format_duration(ms: f64) -> String {
+    if !ms.is_finite() || ms <= 0. {
+        return "0:00".into();
+    }
+    let seconds = (ms / 1000.).floor();
+    format!(
+        "{}:{:02}",
+        decimal_string((seconds / 60.).floor()),
+        (seconds % 60.) as u8
+    )
 }
 fn names(v: &Value, key: &str) -> String {
     items(v, key)
@@ -136,7 +146,7 @@ pub(super) fn device(v: &Value) -> String {
         }
     )
 }
-fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
+fn lines(kind: &str, v: &Value, offset: f64, uris: bool) -> Vec<String> {
     let mut out = vec![];
     let mut emit = |line: String, id: Option<String>| {
         if !uris {
@@ -284,13 +294,14 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
         }
         _ if v["items"].is_array() => {
             let rows = items(v, "items");
-            let total = v["total"].as_u64().unwrap_or(rows.len() as u64) as usize;
+            let total = &v["total"];
             if kind == "entry" {
                 let p = &v["playlist"];
                 emit(
                     format!(
-                        "{} — {total} items (owner: {}, {}) {}",
+                        "{} — {} items (owner: {}, {}) {}",
                         js_field(p, "name"),
+                        js_label(total),
                         owner(p),
                         visibility(p),
                         js_field(p, "uri")
@@ -301,7 +312,7 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
                 emit(text(v, "title").into(), None)
             }
             for (i, row) in rows.iter().enumerate() {
-                let n = offset.saturating_add(i + 1);
+                let n = decimal_string(offset + i as f64 + 1.);
                 match kind {
                     "saved" | "history" => {
                         let (key, stamp) = if kind == "saved" {
@@ -312,7 +323,7 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
                         let item = &row[key];
                         emit(
                             format!(
-                                "{n:2}. [{}] {}  {}",
+                                "{n:>2}. [{}] {}  {}",
                                 js_field(row, stamp),
                                 caption(item),
                                 js_field(item, "uri")
@@ -333,20 +344,24 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
                             "(unavailable item)".into()
                         };
                         emit(
-                            format!(" {n:2}. {s}"),
+                            format!(" {n:>2}. {s}"),
                             present(&row["uri"]).or_else(|| present(&item["uri"])),
                         );
                     }
                     _ => emit(
-                        format!("{n:2}. {}", label(kind, row, false)),
+                        format!("{n:>2}. {}", label(kind, row, false)),
                         Some(js_field(row, "uri")),
                     ),
                 }
             }
-            let shown = offset.saturating_add(rows.len());
-            if total > shown {
+            let remaining = numeric_total(total) - offset - rows.len() as f64;
+            if remaining > 0. {
+                let shown = decimal_string(offset + rows.len() as f64);
                 emit(
-                    format!("({} more — use --all or --offset {shown})", total - shown),
+                    format!(
+                        "({} more — use --all or --offset {shown})",
+                        decimal_string(remaining)
+                    ),
                     None,
                 )
             }
@@ -362,11 +377,11 @@ pub(super) fn render(a: &Args, kind: &str, v: &Value) {
     }
     let offset =
         if a.path.get(1).is_some_and(|s| s == "search") || text(v, "title") == "Followed artists" {
-            0
+            0.
         } else {
             a.get("offset")
                 .and_then(|s| page_number(s, "--offset", true).ok())
-                .unwrap_or(0)
+                .unwrap_or(0.)
         };
     for line in lines(kind, v, offset, a.has("uris-only")) {
         println!("{line}")
@@ -392,7 +407,7 @@ fn compare_bun() {
             let out = lines(
                 text(f, "kind"),
                 &f["data"],
-                f["offset"].as_u64().unwrap() as usize,
+                f["offset"].as_f64().unwrap(),
                 mode == "uris",
             );
             let actual = out.into_iter().map(|line| line + "\n").collect::<String>();

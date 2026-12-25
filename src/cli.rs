@@ -493,7 +493,11 @@ pub fn decimal_number(input: &str) -> f64 {
 }
 
 pub fn decimal_prefix(input: &str) -> String {
-    let value = decimal_number(input);
+    decimal_string(decimal_number(input))
+}
+
+/// JavaScript's spelling for a parsed integer, including rounded large values.
+pub(crate) fn decimal_string(value: f64) -> String {
     if value.is_nan() {
         return "NaN".into();
     }

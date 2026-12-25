@@ -311,30 +311,47 @@ fn detail(raw: Value, k: &str) -> Result<Value> {
         decode::catalog(Some(&raw), k)
     }
 }
-fn number(s: &str, zero: bool) -> Result<usize> {
-    s.parse::<usize>()
-        .ok()
-        .filter(|n| zero || *n > 0)
-        .ok_or_else(|| invalid(format!("Invalid number: {s}")))
-}
-fn page_number(value: &str, flag: &str, zero: bool) -> Result<usize> {
-    let raw = value.trim_start_matches(js_space);
-    let sign = usize::from(raw.starts_with(['+', '-']));
-    let digits = raw[sign..].bytes().take_while(u8::is_ascii_digit).count();
-    let prefix = &raw[..sign + digits];
-    let prefix = if prefix.starts_with('-') && digits > 0 && prefix[1..].bytes().all(|b| b == b'0')
-    {
-        "0"
-    } else {
-        prefix
-    };
-    number(prefix, zero).map_err(|_| {
-        invalid(format!(
+// Keep the decimal prefix in the same range as parseInt until each
+// endpoint has applied its own bounds or converted it to a wire value.
+fn page_number(value: &str, flag: &str, zero: bool) -> Result<f64> {
+    let n = decimal_number(value);
+    let min = if zero { 0. } else { 1. };
+    if n.is_nan() || n < min {
+        return Err(invalid(format!(
             "{flag} must be a {} number",
             if zero { "non-negative" } else { "positive" }
-        ))
-    })
+        )));
+    }
+    Ok(n)
 }
+
+fn wire_integer(n: f64) -> Value {
+    if n < 9_007_199_254_740_992. {
+        (n as u64).into()
+    } else {
+        // JSON.stringify maps non-finite numbers to null.
+        serde_json::from_str(&decimal_string(n)).unwrap_or(Value::Null)
+    }
+}
+
+// Keep a provider-supplied total (including a string count) unchanged
+// for JSON output and coerce only for pagination and the remaining count.
+fn numeric_total(value: &Value) -> f64 {
+    match value {
+        Value::Bool(true) => 1.,
+        Value::Bool(false) | Value::Null => 0.,
+        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
+        _ => {
+            let text = js_label(value);
+            if text.trim_matches(js_space).is_empty() {
+                0.
+            } else {
+                numeric_option(&text).unwrap_or(f64::NAN)
+            }
+        }
+    }
+}
+
 fn writable(ctx: &Context) -> Result<()> {
     if js_truthy(&ctx.credentials["readOnly"]) {
         let op = match ctx.op().as_str() {

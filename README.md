@@ -264,7 +264,7 @@ Spotify history accepts relative times such as `2h`, ISO dates and timestamps, a
 
 Spotify API and token requests follow redirects within a 60-second deadline per attempt. A redirect to a different origin strips authorization for the rest of the chain. Rust refuses to send a request body to a different origin and rejects HTTPS downgrades. A rate-limit retry starts again at the original endpoint.
 
-Spotify validates each collection page before requesting the next one. Missing or null item arrays count as empty. A malformed array or a missing required saved track, album, episode or show stops the command. Playlist deduplication and additions with `--skip-duplicates` finish reading all pages up to the item cap before writing. A malformed device list stops playback controls before the control request.
+Spotify validates each collection page before requesting the next one. When the API returns a total as text, the CLI keeps that value in JSON and uses the numeric count to decide when to stop. Followed artists use cursor pagination, so a repeated cursor can still yield another page. Missing or null item arrays count as empty. A malformed array or a missing required saved track, album, episode or show stops the command. Playlist deduplication and additions with `--skip-duplicates` finish reading all pages up to the item cap before writing. A malformed device list stops playback controls before the control request.
 
 Spotify playlist exports preserve the original millisecond duration in CSV and round to whole seconds in M3U. With `--uris-only`, playlist items skip unavailable entries. Queue entries, search results and listening history keep a line for each result, including entries with missing or null URIs.
 

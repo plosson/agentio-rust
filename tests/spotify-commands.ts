@@ -50,6 +50,17 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const raw=await req.text();
   calls.push({path,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(req.headers.get("content-type")==="image/jpeg"?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
   const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
+  if(mode==="same-cursor"){
+    return Response.json({artists:{items:[item("artist","page"+calls.length)],cursors:{after:calls.length<3?"same":null}}});
+  }
+  if(mode==="numeric-cursor"){
+    const next=u.searchParams.has("after");
+    return Response.json({artists:{items:[catalog.artist],cursors:{after:next?null:42}}});
+  }
+  if(mode==="string-total"||mode==="changed-total"){
+    const offset=Number(u.searchParams.get("offset"));
+    return Response.json({items:Array(offset<100?50:0).fill(track),total:offset===0?"100":mode==="changed-total"?0:null});
+  }
   if(mode==="late-invalid"){
     if(path==="/playlists/mix")return Response.json(playlist);
     if(u.searchParams.get("offset")==="0")return Response.json({items:Array(100).fill({track}),total:101});
@@ -253,6 +264,29 @@ async function checkValidation(){
   }
 }
 try{
+  for(const flags of [[],["--json"]]){
+    for(const total of ["17","0",false,true,-1,3.5,"unknown",[5],{}]){
+      await check(["top","tracks","--offset","1",...flags],"payload:"+JSON.stringify({total,items:[track]}));
+    }
+    await check(["library","list","--type","artists",...flags],"numeric-cursor");
+    for(const scenario of ["string-total","changed-total"])await check(["top","tracks","--all",...flags],scenario);
+  }
+  await check(["library","list","--type","artists","--limit","4","--json"],"same-cursor");
+  for(const kind of ["artists","tracks"])await check(["top",kind,"--range","bad","--limit","-1"]);
+  await check(["history","--after","9".repeat(320)+"w"]);
+  for(const large of ["9007199254740993","18446744073709551615","1"+"0".repeat(24),"9".repeat(320)]){
+    await check(["top","tracks","--offset",large]);
+    await check(["playlist","list","--limit",large,"--json"]);
+    await check(["history","--limit",large]);
+    await check(["search","q","--limit",large]);
+    await check(["search","q","--offset",large]);
+    await check(["player","volume",large]);
+    await check(["player","seek",large]);
+    await check(["player","play","--position",large]);
+    await check(["player","play","--offset",large]);
+    await check(["player","seek",large+":09"]);
+    await check(["playlist","reorder","spotify:playlist:mix","--from",large,"--to","1"]);
+  }
   await checkValidation();
   for(const flags of [[],["--json"],["--uris-only"]]){
     for(const mode of ["","episode","ad","empty"])await check(["player","status",...flags],mode);
@@ -453,6 +487,7 @@ try{
     await check(["library","contains",ref]);
   }
   const batch=Array.from({length:105},(_,i)=>"spotify:track:t"+i);
+  for(const position of ["2","18446744073709551615"])await check(["playlist","add",list,...batch,"--position",position]);
   for(const op of ["save","remove","contains"])await check(["library",op,...batch]);
   await check(["library","contains",...batch],"fail-later");
   for(const op of ["add","remove","replace"])await check(["playlist",op,list,...batch,...(op==="replace"?["--yes"]:[])]);

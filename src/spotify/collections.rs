@@ -1,36 +1,49 @@
 use super::*;
-fn paging(a: &Args) -> Result<(Option<usize>, usize)> {
+fn paging(a: &Args) -> Result<(Option<usize>, f64)> {
     let limit = a
         .get("limit")
         .map(|s| page_number(s, "--limit", false))
         .transpose()?;
     let offset = page_number(a.get("offset").unwrap_or("0"), "--offset", true)?;
-    Ok((limit, offset))
+    Ok((limit.map(|n| n as usize), offset))
 }
 const ALL_ITEMS_CAP: usize = 10_000;
-fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Value>, usize)> {
+fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Value>, Value)> {
     let max = if k == "entry" { 100 } else { 50 };
-    let (requested, mut offset) = if all { (None, 0) } else { paging(a)? };
+    let range = if path.starts_with("/me/top/") {
+        let raw = a.get("range").unwrap_or("medium");
+        let normalized = raw.to_lowercase();
+        let range = normalized.strip_suffix("_term").unwrap_or(&normalized);
+        if !matches!(range, "short" | "medium" | "long") {
+            return Err(invalid(format!(
+                "Unknown range: {raw}\nSuggestion: Use short, medium, or long"
+            )));
+        }
+        Some(format!("{range}_term"))
+    } else {
+        None
+    };
+    let (requested, mut offset) = if all { (None, 0.) } else { paging(a)? };
     let limit = if all || a.has("all") {
         ALL_ITEMS_CAP
     } else {
         requested.unwrap_or(max)
     };
     let mut rows = vec![];
-    let mut total = 0;
+    let mut total = Value::Null;
     let following = path == "/me/following";
-    let mut after = String::new();
+    let mut after: Option<String> = None;
     let mut capped = false;
     while rows.len() < limit {
         let n = max.min(limit - rows.len());
         let mut params = vec![("limit", n.to_string())];
         if following {
             params.insert(0, ("type", "artist".into()));
-            if !after.is_empty() {
+            if let Some(after) = &after {
                 params.push(("after", after.clone()))
             }
         } else {
-            params.push(("offset", offset.to_string()))
+            params.push(("offset", decimal_string(offset)))
         }
         if let Some(include) = a.get("include") {
             let groups = include
@@ -43,16 +56,8 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
                 params.insert(0, ("include_groups", groups))
             }
         }
-        if path.starts_with("/me/top/") {
-            let raw = a.get("range").unwrap_or("medium");
-            let normalized = raw.to_lowercase();
-            let range = normalized.strip_suffix("_term").unwrap_or(&normalized);
-            if !matches!(range, "short" | "medium" | "long") {
-                return Err(invalid(format!(
-                    "Unknown range: {raw}\nSuggestion: Use short, medium, or long"
-                )));
-            }
-            params.insert(0, ("time_range", format!("{range}_term")))
+        if let Some(range) = &range {
+            params.insert(0, ("time_range", range.clone()))
         }
         let response = api.get(&query(path, &params))?;
         let v = if following {
@@ -66,7 +71,9 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
             decode::Array::Page
         }
         .read(&v["items"])?;
-        total = v["total"].as_u64().map_or(total, |x| x as usize);
+        if !following && !v["total"].is_null() {
+            total = v["total"].clone();
+        }
         for item in entries {
             let row = match (k, path) {
                 ("entry", _) => {
@@ -127,24 +134,23 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
             };
             rows.push(row);
         }
-        offset = offset
-            .checked_add(entries.len())
-            .ok_or_else(|| invalid("Invalid offset"))?;
+        offset += entries.len() as f64;
         if entries.is_empty() {
             break;
         }
         if following {
-            let next = text(&v["cursors"], "after");
-            if next.is_empty() || next == after {
+            let cursor = &v["cursors"]["after"];
+            if !js_truthy(cursor) {
                 break;
             }
-            // Bun caps cursor pagination even for an explicit --limit.
+            // The cursor is opaque and can repeat. Every nonempty page
+            // advances the item count, bounded even for an explicit --limit.
             if rows.len() >= ALL_ITEMS_CAP {
                 capped = true;
                 break;
             }
-            after = next.into()
-        } else if entries.len() < n || (total > 0 && offset >= total) {
+            after = Some(js_label(cursor))
+        } else if entries.len() < n || (js_truthy(&total) && offset >= numeric_total(&total)) {
             break;
         }
     }
@@ -152,9 +158,9 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
         eprintln!("Warning: --all stopped at {ALL_ITEMS_CAP} items")
     }
     if following {
-        total = rows.len().min(limit)
-    } else if total == 0 {
-        total = rows.len()
+        total = rows.len().min(limit).into()
+    } else if !js_truthy(&total) {
+        total = rows.len().into()
     }
     rows.truncate(limit);
     Ok((rows, total))
@@ -197,7 +203,7 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
         .collect::<Vec<_>>();
     let (limit, mut offset) = paging(a)?;
     let mut left = limit.unwrap_or(10).min(50);
-    if offset > 1000 - left {
+    if offset + left as f64 > 1000. {
         return Err(invalid(
             "Spotify search offset + limit cannot exceed 1000\nSuggestion: Use a smaller --offset or --limit",
         ));
@@ -209,7 +215,7 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
             ("q", q.into()),
             ("type", types.join(",")),
             ("limit", n.to_string()),
-            ("offset", offset.to_string()),
+            ("offset", decimal_string(offset)),
         ];
         if let Some(m) = a.get("market").filter(|s| !s.is_empty()) {
             params.push(("market", m.into()))
@@ -231,7 +237,7 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
         if got < n {
             break;
         }
-        offset += n;
+        offset += n as f64;
         left -= n
     }
     let groups = types
@@ -477,7 +483,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         render(
             a,
             "playlist",
-            &json!({"title":title,"total":if op=="list"{total}else{rows.len()},"items":rows}),
+            &json!({"title":title,"total":if op=="list"{total}else{rows.len().into()},"items":rows}),
         );
         return Ok(());
     }
@@ -561,7 +567,11 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         }
         "cover" => return cover::run(ctx, api, &path, uri),
         "reorder" => {
-            let mut body = json!({"range_start":page_number(a.get("from").unwrap_or(""),"--from",false)?-1,"insert_before":page_number(a.get("to").unwrap_or(""),"--to",false)?-1,"range_length":page_number(a.get("count").unwrap_or("1"),"--count",false)?});
+            let mut body = json!({
+                "range_start": wire_integer(page_number(a.get("from").unwrap_or(""),"--from",false)? - 1.),
+                "insert_before": wire_integer(page_number(a.get("to").unwrap_or(""),"--to",false)? - 1.),
+                "range_length": wire_integer(page_number(a.get("count").unwrap_or("1"),"--count",false)?),
+            });
             if let Some(s) = a.get("snapshot").filter(|s| !s.is_empty()) {
                 body["snapshot_id"] = s.into()
             }
@@ -599,9 +609,9 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                 return Ok(());
             }
             let mut snapshot = a.get("snapshot").unwrap_or("").to_owned();
-            let position = a
+            let mut position = a
                 .get("position")
-                .map(|s| page_number(s, "--position", false))
+                .map(|s| page_number(s, "--position", false).map(|n| n - 1.))
                 .transpose()?;
             for (i, chunk) in list.chunks(100).enumerate() {
                 let (method, body) = if matches!(op, "remove" | "dedupe") {
@@ -613,11 +623,9 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                     ("DELETE", b)
                 } else {
                     let mut b = json!({"uris":chunk});
-                    if let Some(n) = position {
-                        b["position"] = (n - 1)
-                            .checked_add(i * 100)
-                            .ok_or_else(|| invalid("Invalid playlist position"))?
-                            .into()
+                    if let Some(n) = &mut position {
+                        b["position"] = wire_integer(*n);
+                        *n += chunk.len() as f64;
                     }
                     (
                         if op == "replace" && i == 0 {

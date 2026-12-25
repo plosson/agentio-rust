@@ -1,39 +1,43 @@
 use super::*;
-fn time(input: &str) -> Result<i64> {
+fn time(input: &str) -> Result<String> {
     let raw = input.trim_matches(js_space);
     let bad = || {
         invalid(format!(
             "Invalid time: {input}\nSuggestion: Use ISO 8601 (2026-01-01T00:00:00Z) or a relative value like 2h, 1d"
         ))
     };
-    let scale = match raw.as_bytes().last().map(u8::to_ascii_lowercase) {
-        Some(b's') => 1000,
-        Some(b'm') => 60000,
-        Some(b'h') => 3600000,
-        Some(b'd') => 86400000,
-        Some(b'w') => 604800000,
-        _ => return crate::cli::dates::absolute_time(raw).ok_or_else(bad),
-    };
-    let n = &raw[..raw.len() - 1];
-    if !n.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(bad());
+    if let Some((unit, digits)) = raw.as_bytes().split_last()
+        && !digits.is_empty()
+        && digits.iter().all(u8::is_ascii_digit)
+    {
+        let scale = match unit.to_ascii_lowercase() {
+            b's' => Some(1000.),
+            b'm' => Some(60000.),
+            b'h' => Some(3600000.),
+            b'd' => Some(86400000.),
+            b'w' => Some(604800000.),
+            _ => None,
+        };
+        if let Some(scale) = scale {
+            return Ok(decimal_string(
+                Utc::now().timestamp_millis() as f64 - decimal_number(raw) * scale,
+            ));
+        }
     }
-    n.parse::<i64>()
-        .ok()
-        .and_then(|n| n.checked_mul(scale))
-        .and_then(|ms| Utc::now().timestamp_millis().checked_sub(ms))
+    crate::cli::dates::absolute_time(raw)
+        .map(|ms| ms.to_string())
         .ok_or_else(bad)
 }
 pub(super) fn history(api: &Api, a: &Args) -> Result<()> {
     let mut params = vec![(
         "limit",
         page_number(a.get("limit").unwrap_or("50"), "--limit", false)?
-            .min(50)
+            .min(50.)
             .to_string(),
     )];
     for k in ["after", "before"] {
         if let Some(s) = a.get(k).filter(|s| !s.is_empty()) {
-            params.push((k, time(s)?.to_string()))
+            params.push((k, time(s)?))
         }
     }
     let v = api.get(&query("/me/player/recently-played", &params))?;
@@ -113,23 +117,14 @@ fn resolve<'a>(rows: &'a [Value], given: Option<&str>) -> Result<Option<&'a Valu
         }
     }
 }
-fn millis(s: &str) -> Result<usize> {
+fn millis(s: &str) -> Option<f64> {
     let s = s.trim_matches(js_space);
-    if !s.bytes().all(|b| b.is_ascii_digit() || b == b':') {
-        return Err(invalid("Invalid playback position"));
-    }
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     if let Some((m, sec)) = s.split_once(':') {
-        if sec.len() > 2 {
-            return Err(invalid("Invalid playback position"));
-        }
-        let sec = number(sec, true)?;
-        return number(m, true)?
-            .checked_mul(60)
-            .and_then(|n| n.checked_add(sec))
-            .and_then(|n| n.checked_mul(1000))
-            .ok_or_else(|| invalid("Invalid playback position"));
+        return (digits(m) && digits(sec) && sec.len() <= 2)
+            .then(|| (decimal_number(m) * 60. + decimal_number(sec)) * 1000.);
     }
-    number(s, true)
+    digits(s).then(|| decimal_number(s))
 }
 pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
@@ -215,17 +210,18 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         "next" | "previous" => method = "POST",
         "volume" => {
             let n = page_number(a.arg(0)?, "volume", true)?;
-            if n > 100 {
+            if n > 100. {
                 return Err(invalid("Volume must be 0-100"));
             }
-            params.insert(0, ("volume_percent", n.to_string()));
+            let n = decimal_string(n);
+            params.insert(0, ("volume_percent", n.clone()));
             msg = format!("Volume {n}")
         }
         "seek" => {
             let raw = a.arg(0)?;
-            let n = millis(raw).map_err(|_| invalid(format!("Invalid position: {raw}")))?;
-            params.insert(0, ("position_ms", n.to_string()));
-            msg = format!("Seeked to {}:{:02}", n / 60000, n / 1000 % 60)
+            let n = millis(raw).ok_or_else(|| invalid(format!("Invalid position: {raw}")))?;
+            params.insert(0, ("position_ms", decimal_string(n)));
+            msg = format!("Seeked to {}", output::format_duration(n))
         }
         "shuffle" => {
             let s = a.arg(0)?;
@@ -280,16 +276,16 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
             }
             if let Some(s) = a.get("offset").filter(|s| !s.is_empty()) {
                 data["offset"] = if s.bytes().all(|b| b.is_ascii_digit()) {
-                    json!({"position":page_number(s,"--offset",false)?-1})
+                    json!({"position":wire_integer(page_number(s,"--offset",false)?-1.)})
                 } else {
                     let (k, id) = reference(s, &[])?;
                     json!({"uri":format!("spotify:{k}:{id}")})
                 }
             }
             if let Some(s) = a.get("position").filter(|s| !s.is_empty()) {
-                data["position_ms"] = millis(s)
-                    .map_err(|_| invalid(format!("Invalid --position: {s}")))?
-                    .into()
+                data["position_ms"] = wire_integer(
+                    millis(s).ok_or_else(|| invalid(format!("Invalid --position: {s}")))?,
+                )
             }
         }
         "transfer" => {
