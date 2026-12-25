@@ -3,6 +3,12 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 use std::{fs, io::Read, time::Duration};
 
+/// Fetch decodes HTTP bodies as UTF-8, dropping exactly one leading BOM.
+/// Binary downloads and JSON read directly from files have separate rules.
+pub(crate) fn fetch_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+}
+
 pub fn encode_component(r: &str) -> String {
     const ESC: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-')

@@ -64,6 +64,8 @@ async function exercise(cmd:string[]){
     for(const op of ["read","contacts","conversations","media","send","status","other"]){
       for(const body of ["  ","[]","null","{","{}"])await request("whatsapp/one/"+op,"POST",body);
     }
+    for(const body of ["\ufeff{}","\ufeff\ufeff{}"," \ufeff ","\u0085","\ufeff[]"])
+      await request("whatsapp/one/contacts","POST",body);
     await request("whatsapp/one/send","POST","{",reader);
     await request("secrets/shared/pair","POST","{");
     await request("secrets/shared/read","POST","{");

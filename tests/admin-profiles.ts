@@ -58,7 +58,7 @@ async function exercise(cmd:string[]){
     let cookie="";
     async function request(route:string,method="GET",body?:unknown){
       const response=await fetch(url+(route.startsWith("/v1/")?"":"/ui/api/")+route,{method,
-        headers:{"content-type":"application/json",cookie,...(route.startsWith("/v1/")?{authorization:"Bearer "+manager}:{})},body:JSON.stringify(body),
+        headers:{"content-type":"application/json",cookie,...(route.startsWith("/v1/")?{authorization:"Bearer "+manager}:{})},body:body instanceof Uint8Array?body:JSON.stringify(body),
         signal:AbortSignal.timeout(6000)});
       cookie=response.headers.get("set-cookie")?.split(";")[0]??cookie;
       const value=response.status===204?null:await response.json();
@@ -118,6 +118,16 @@ async function exercise(cmd:string[]){
     await request(api+"uninstalled/new","PATCH",{name:"changed"});
     await request(api+"uninstalled/changed","DELETE");
     const one="profiles/secrets/one";
+    // Send raw bytes to exercise Request.json() rather than the test client's encoder.
+    const bom=Buffer.from("\ufeff");
+    const patch=Buffer.from(JSON.stringify({description:"with BOM"}));
+    assert.equal((await request(one,"PATCH",Buffer.concat([bom,patch]))).description,"with BOM");
+    await request(one,"PATCH",Buffer.concat([bom,bom,patch]));
+    const malformed=Buffer.concat([Buffer.from('{"description":"start'),Buffer.from([255]),Buffer.from('end"}')]);
+    assert.equal((await request(one,"PATCH",malformed)).description,"start\ufffdend");
+    await request(one,"PATCH",Buffer.concat([bom,Buffer.from("null")]));
+    await request(api+"secrets/flag","PUT",Buffer.from('\ufeff{"credentials":{"values":{}},"replaceOnly":true}'));
+    await request(api+"secrets/flag","PATCH",Buffer.from('\ufeff{"name":"flag"}'));
     for(const body of [undefined,null,[],{}, {name:42},{name:""},{name:"/"},{name:"constructor"},
         {name:"two"},{name:"one"},{name:"\uFEFF "},{description:null},
         {description:"\uFEFF"+"😀".repeat(150)+"\uFEFF"},{description:"😀".repeat(150)+"!"},

@@ -1,8 +1,14 @@
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,rmSync} from "node:fs";
+import {existsSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
 import {createHash} from "node:crypto";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/remote-client-");
+const plugin=home+"/example.ts";
+writeFileSync(plugin,`
+export default {apiVersion:1,id:"example",displayName:"Example",description:"Hub encoding fixture",
+ profile:{setup(){return {credentials:{}}},validate(){return {valid:true}}},
+ commands:[{path:"show",description:"Show label",examples:["agentio example show"],run(_,ctx){return ctx.credentials.label}}]};
+`);
 const name="dev-team_1.2~!'()* +é";
 const token=(url:string)=>"agio1."+Buffer.from(JSON.stringify({v:1,url,kid:"fixture"})).toString("base64url")+".demo";
 let mode="",calls:string[]=[],usage:string[][]=[],count=0,failures=0;
@@ -16,6 +22,10 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,idleTimeout:30,async fetch(req)
  if(path==="/v1/profiles"){
    if(mode==="timeout")await Bun.sleep(20000);
    const profiles=["secrets","whatsapp","custom"].map(service=>({service,name,readOnly:false,hasCredentials:true}));
+   if(mode.startsWith("encoded-")){
+     profiles.push({service:"example",name,readOnly:false,hasCredentials:true});
+     return new Response("\ufeff"+JSON.stringify({profiles,canManageProfiles:true}));
+   }
    return Response.json({profiles,...mode==="legacy"?{}:{canManageProfiles:mode!=="denied"},
      services:(mode==="dynamic"||mode.startsWith("tools-"))?[{kind:"mcp",id:"custom",hash}]:[]});
  }
@@ -24,6 +34,11 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,idleTimeout:30,async fetch(req)
    const reply=mode.replace(/^tools-/,"");
    usage.push(["x-agentio-command","x-agentio-host","x-agentio-version"].map(k=>req.headers.get(k)??""));
    assert.equal(await req.text(),"");
+   if(reply==="encoded-error")return new Response('\ufeff{"code":"TOKEN_EXPIRED","error":"expired grant"}',{status:401});
+   if(reply==="encoded-valid"&&path.startsWith("/v1/profiles/secrets/"))
+     return new Response('\ufeff{"credentials":{"values":{"sample":"synthetic"}},"readOnly":false}');
+   if(reply==="encoded-valid")return new Response('\ufeff{"credentials":{"values":{"sample":"synthetic"},"label":"\\ud800ok"},"readOnly":false}');
+   if(reply==="encoded-invalid")return new Response(Buffer.concat([Buffer.from('{"credentials":{"values":{"sample":"synthetic"},"label":"bad'),Buffer.from([255]),Buffer.from('"}}')]));
    if(reply==="false")return Response.json({credentials:false});
    if(reply==="zero")return Response.json({credentials:0});
    if(reply==="blank")return Response.json({credentials:""});
@@ -37,6 +52,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,idleTimeout:30,async fetch(req)
    if(reply==="locked")return Response.json({code:"VAULT_LOCKED"},{status:423});
    return Response.json({credentials:{values:{sample:"synthetic"}},readOnly:false});
  }
+ if(path.startsWith("/v1/sessions/")&&mode==="encoded-valid")return new Response('\ufeff{"state":"open","account":"Example"}');
  if(path.startsWith("/v1/sessions/")&&path.endsWith("/pair"))return Response.json({error:"unexpected pairing attempt"},{status:403});
  if(path.startsWith("/v1/sessions/"))return Response.json({state:"open",account:"+12345678"});
  return Response.json({ok:true});
@@ -49,7 +65,7 @@ async function run(args:string[],reference:boolean){
  const base=mode==="offline"?"http://127.0.0.1:1":mode==="reset"?"http://127.0.0.1:"+reset.port:hub.url.origin;
  const config=home+(reference?"/bun":"/rust");
  const env={...process.env,HOME:home,AGENTIO_HOME:config,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",
-    AGENTIO_TOKEN:args[0]==="login"?"":token(base)};
+    AGENTIO_PLUGIN_PATHS:mode.startsWith("encoded-")?plugin:"",AGENTIO_TOKEN:args[0]==="login"?"":token(base)};
  const command=reference?["bun","../src/index.ts"]:["./target/release/agentio"];
  const proc=Bun.spawn([...command,...args],{env,stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:24000});
  const [status,out,err]=await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()]);
@@ -62,6 +78,15 @@ async function check(...args:string[]){
  if(["legacy","denied","timeout"].includes(mode)){
    assert.notEqual(expected.status,0);
    assert.deepEqual(expected.calls,["GET /v1/profiles"]);
+ }
+ if(mode.startsWith("encoded-")){
+   if(mode==="encoded-error"&&args[0]!=="profile"){
+     assert.notEqual(expected.status,0);
+     assert.match(expected.err+expected.out,/expired grant/);
+   }else{
+     assert.equal(expected.status,0,args.join(" ")+" "+expected.err);
+     if(args[0]==="example")assert.equal(JSON.parse(expected.out),mode==="encoded-valid"?"\ud800ok":"bad\ufffd");
+   }
  }
  if(mode==="dynamic")assert.equal(expected.calls.filter(c=>c==="GET /v1/profiles").length,1);
  if(failuresToCheck.includes(mode.replace(/^tools-/,""))){
@@ -86,6 +111,12 @@ try{
  for(mode of failuresToCheck){
    await check("secrets","list","--profile",name,"--json");
    await check("secrets","set","KEY","sample","--profile",name);
+ }
+ for(mode of ["encoded-valid","encoded-invalid","encoded-error"]){
+   await check("profile","list");
+   await check("example","show","--profile",name,"--json");
+   await check("secrets","list","--profile",name,"--json");
+   if(mode==="encoded-valid")await check("whatsapp","status","--profile",name);
  }
  mode="allowed";
  await check("secrets","list","--profile",name,"--json");

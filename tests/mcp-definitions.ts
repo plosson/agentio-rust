@@ -34,7 +34,7 @@ async function exercise(cmd:string[]){
     const scoped=cli("key","create","scoped","--url",url,"--profiles","sample/one","--can-manage-profiles");
     const reader=cli("key","create","reader","--url",url,"--profiles","sample/one");
     async function request(status:number,body?:object,key=manager){
-      const res=await fetch(url+"/v1/services/sample",{method:body?"PUT":"GET",body:JSON.stringify(body),headers:{
+      const res=await fetch(url+"/v1/services/sample",{method:body?"PUT":"GET",body:body instanceof Uint8Array?body:JSON.stringify(body),headers:{
         "content-type":"application/json",authorization:"Bearer "+key},signal:AbortSignal.timeout(6000)});
       const value=await res.json();
       assert.equal(res.status,status,JSON.stringify(value));
@@ -47,7 +47,8 @@ async function exercise(cmd:string[]){
     await request(400,{...change,ifHash:"stale"});
     if(cmd===rust)await request(403,change,scoped);
     assert.deepEqual(await request(200),original);
-    const updated=await request(200,change);
+    await request(400,Buffer.from("\ufeff\ufeff"+JSON.stringify(change)));
+    const updated=await request(200,Buffer.from("\ufeff"+JSON.stringify(change)));
     assert.notEqual(updated.hash,original.hash);
     await request(400,change);
     const latest=await request(200,undefined,scoped);

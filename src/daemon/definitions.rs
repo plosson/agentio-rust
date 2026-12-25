@@ -84,10 +84,7 @@ fn read_definition(req: &mut Request, id: &str, extensions: &Value) -> Result<(V
     if buf.len() > MAX_BODY {
         return Err(invalid("Invalid MCP definition: too large"));
     }
-    let v: Value = serde_json::from_slice(&buf).map_err(|_| invalid("Body must be JSON"))?;
-    if !v.is_object() {
-        return Err(invalid("Body must be a JSON object"));
-    }
+    let v = parse_object(&buf, false)?;
     if v["kind"] != "mcp" {
         return Err(invalid("kind must be \"mcp\""));
     }

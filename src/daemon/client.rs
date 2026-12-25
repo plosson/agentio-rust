@@ -33,10 +33,7 @@ fn health(home: &Path) -> (String, Option<Value>) {
         .ok()
         .filter(|r| r.status().is_success())
         .and_then(|mut r| r.body_mut().read_to_vec().ok())
-        .and_then(|bytes| {
-            let text = String::from_utf8_lossy(&bytes);
-            serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()
-        })
+        .and_then(|bytes| serde_json::from_str(&crate::services::fetch_text(&bytes)).ok())
         .filter(js_truthy);
     (url.to_owned(), health)
 }

@@ -784,10 +784,14 @@ fn read_params(req: &mut Request, limit: usize, allow_empty: bool) -> Result<Val
     if bytes.len() > limit {
         return Err(invalid("Request too large"));
     }
-    if allow_empty && std::str::from_utf8(&bytes).is_ok_and(|s| s.trim().is_empty()) {
+    parse_object(&bytes, allow_empty)
+}
+fn parse_object(bytes: &[u8], allow_empty: bool) -> Result<Value> {
+    let text = crate::services::fetch_text(bytes);
+    if allow_empty && text.trim_matches(js_space).is_empty() {
         return Ok(json!({}));
     }
-    let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid("Body must be JSON"))?;
+    let body = serde_json::from_str::<Value>(&text).map_err(|_| invalid("Body must be JSON"))?;
     if !body.is_object() {
         return Err(invalid("Body must be a JSON object"));
     }

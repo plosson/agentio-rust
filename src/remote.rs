@@ -1,4 +1,4 @@
-use crate::services::encode_component;
+use crate::services::{encode_component, fetch_text};
 use crate::{cli::*, keys, plugins, vault};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde_json::{Value, json};
@@ -147,7 +147,7 @@ impl Hub {
     }
     fn request_credentials(&self, path: &str, a: &Args) -> Result<Value> {
         let mut res = self.credential_response(path, a)?;
-        let answer = res.body_mut().read_json::<Value>().unwrap_or(Value::Null);
+        let answer = hub_json(res.body_mut());
         // A null or unparseable response is a protocol failure. Only an
         // envelope can report that no grant is stored. Preserve the CLI
         // diagnostic emitted by Bun when accessing the missing envelope.
@@ -182,10 +182,13 @@ impl Hub {
             Some(res) => res,
             None => return Ok(None),
         };
-        let mut envelope = res
-            .body_mut()
-            .read_json::<std::collections::HashMap<String, Box<RawValue>>>()
-            .map_err(|_| invalid_envelope())?;
+        let bytes = Zeroizing::new(
+            res.body_mut()
+                .read_to_vec()
+                .map_err(|_| invalid_envelope())?,
+        );
+        let mut envelope: std::collections::HashMap<String, Box<RawValue>> =
+            serde_json::from_str(&fetch_text(&bytes)).map_err(|_| invalid_envelope())?;
         let Some(json) = envelope.remove("credentials") else {
             return Ok(None);
         };
@@ -571,6 +574,14 @@ pub fn device_request(base: &str, suffix: &str, body: Value) -> Result<Value> {
         .map_err(|e| transport_error(base, e))?;
     hub_response(base, "POST", &path, res)
 }
+// hubCall and hubFailure both return null for missing or malformed JSON.
+fn hub_json(body: &mut ureq::Body) -> Value {
+    let Ok(bytes) = body.read_to_vec() else {
+        return Value::Null;
+    };
+    let bytes = Zeroizing::new(bytes);
+    serde_json::from_str(&fetch_text(&bytes)).unwrap_or(Value::Null)
+}
 fn hub_response(
     base: &str,
     method: &str,
@@ -578,7 +589,7 @@ fn hub_response(
     mut res: ureq::http::Response<ureq::Body>,
 ) -> Result<Value> {
     check_response(base, method, path, &mut res)?;
-    Ok(res.body_mut().read_json::<Value>().unwrap_or(Value::Null))
+    Ok(hub_json(res.body_mut()))
 }
 /// Leave successful bodies untouched so session media can stream directly to disk.
 pub(crate) fn check_response(
@@ -589,7 +600,7 @@ pub(crate) fn check_response(
 ) -> Result<()> {
     if !res.status().is_success() {
         let status = res.status().as_u16();
-        let answer = res.body_mut().read_json::<Value>().unwrap_or(Value::Null);
+        let answer = hub_json(res.body_mut());
         const CODES: &[&str] = &[
             "AUTH_FAILED",
             "AUTH_EXPIRED",

@@ -139,11 +139,14 @@ impl Client {
         Ok(r)
     }
     fn call(&self, method: &str, path: &str, b: Value) -> Result<Value> {
-        self.request(method, path, b)?
+        let bytes = self
+            .request(method, path, b)?
             .body_mut()
             .with_config()
             .limit(32 * 1024 * 1024)
-            .read_json()
+            .read_to_vec()
+            .map_err(|_| config("Invalid session response"))?;
+        serde_json::from_str(&crate::services::fetch_text(&bytes))
             .map_err(|_| config("Invalid session response"))
     }
     fn pair(&self, a: &Args, number: Option<String>, id: &str) -> Result<()> {

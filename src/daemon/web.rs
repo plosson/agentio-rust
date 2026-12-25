@@ -172,10 +172,7 @@ fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
     if req.as_reader().take(65537).read_to_end(&mut bytes).is_err() || bytes.len() > 65536 {
         return failure(413, &Value::Null, -32600, "Request too large");
     }
-    // Match TextDecoder before JSON.parse, including a leading UTF-8 BOM.
-    let text = String::from_utf8_lossy(&bytes);
-    let Ok(v) = serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(&text))
-    else {
+    let Ok(v) = serde_json::from_str::<Value>(&crate::services::fetch_text(&bytes)) else {
         return failure(400, &Value::Null, -32700, "Parse error");
     };
     if v.is_array() {
