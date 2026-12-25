@@ -89,5 +89,15 @@ for(const body of ["![diagram](https://img.org/a.png)","[search](https://example
   "## title\n\n1. a\n2. b\n\n> quote\n\n---\n\na  \nb","[link](https://example.org)",
   "plain\nnext\n\nwww.test.org hi@example.org","<div>raw</div>","~~~js\ncode\n~~~"])
   await compare([...create,"--body",body]);
+for (const args of [
+  ["get", "\ufeff" + id + "\ufeff"], ["list", "--limit", "\ufeff2"],
+  [...update, "--title", "Renamed", "--folder", "Work"],
+  [...update, "--folder", "Work", "--body", ""],
+  [...update, "--body", "- [ ] review\n\n- [x] done", "--title", "Tasks", "--folder", "Work"],
+  [...create, "--body", "Read (https://example.org/été_path), demo+tag@example.org &copy;"],
+  [...create, "--body", "![Screenshot](/[demo].png)"],
+]) await compare([...args, "--json"]);
+for (const args of [["search", "\ufeff"], [...update, "--title", "\ufeff"], [...update, "--folder", "\ufeff"]])
+  await compare([...args, "--json"], "", "", false);
 server.stop(true);
 console.log("Matched "+count+" Notes CLI cases including setup, requests, bodies, errors and output");

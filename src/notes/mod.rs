@@ -7,6 +7,7 @@ use crate::{
 use serde_json::{Value, json};
 
 mod client;
+mod links;
 mod markdown;
 mod output;
 use client::Client;
@@ -128,15 +129,20 @@ pub fn prepare(a: &mut Args) -> Result<()> {
     let Some(op) = a.path.get(1).map(String::as_str) else {
         return Ok(());
     };
-    if op == "search" && a.arg(0)?.trim().is_empty() {
+    if op == "search" && a.arg(0)?.trim_matches(js_space).is_empty() {
         return Err(invalid("The search text is empty"));
     }
     if let Some(raw) = a.get("limit") {
         let n = raw
-            .trim()
+            .trim_matches(js_space)
             .parse::<usize>()
             .ok()
-            .filter(|n| raw.trim().bytes().all(|c| c.is_ascii_digit()) && (1..=1000).contains(n))
+            .filter(|n| {
+                raw.trim_matches(js_space)
+                    .bytes()
+                    .all(|c| c.is_ascii_digit())
+                    && (1..=1000).contains(n)
+            })
             .ok_or_else(|| {
                 invalid(format!(
                     "--limit must be a whole number from 1 to 1000, not \"{raw}\""
@@ -145,7 +151,9 @@ pub fn prepare(a: &mut Args) -> Result<()> {
         a.flags.insert("limit".into(), vec![n.to_string()]);
     }
     for key in ["title", "folder"] {
-        if a.get(key).is_some_and(|s| s.trim().is_empty()) {
+        if a.get(key)
+            .is_some_and(|s| s.trim_matches(js_space).is_empty())
+        {
             return Err(invalid(format!("--{key} cannot be empty")));
         }
     }
@@ -224,7 +232,7 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
         _ => return Err(invalid("Unknown Notes operation")),
     };
     if matches!(op, "get" | "update" | "delete") {
-        let id = a.arg(0)?.trim();
+        let id = a.arg(0)?.trim_matches(js_space);
         if matches!(id, "" | "." | "..") {
             return Err(invalid(
                 "A note id is required\nSuggestion: Note ids look like x-coredata://…; see: agentio notes list",
