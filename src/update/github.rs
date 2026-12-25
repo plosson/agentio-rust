@@ -41,9 +41,14 @@ fn redirect(timeout: Duration) -> Option<String> {
         return None;
     }
     let location = res.headers().get("location")?.to_str().ok()?;
-    let tag = location
-        .strip_prefix(&format!("{WEB}/tag/"))
-        .or_else(|| location.strip_prefix("/plosson/agentio-rust/releases/tag/"))?;
+    // GitHub may canonicalize owner and repository capitalization. Preserve
+    // the tag verbatim and keep the repository and origin checks in place.
+    let (repo, tag) = location.rsplit_once("/releases/tag/")?;
+    if !repo.eq_ignore_ascii_case("https://github.com/plosson/agentio-rust")
+        && !repo.eq_ignore_ascii_case("/plosson/agentio-rust")
+    {
+        return None;
+    }
     let tag = percent_encoding::percent_decode_str(tag)
         .decode_utf8()
         .ok()?;

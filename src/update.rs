@@ -137,9 +137,11 @@ fn replace(exe: &Path, cli: NamedTempFile, worker: NamedTempFile) -> Result<()> 
     let path = exe.with_file_name("agentio-session");
     let backup = tempfile::tempdir_in(exe.parent().unwrap())?;
     let old = backup.path().join("worker");
-    if path.try_exists()? {
-        fs::hard_link(&path, &old)?
-    }
+    let saved_worker = match fs::hard_link(&path, &old) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
     for (target, file) in [(exe, &cli), (path.as_path(), &worker)] {
         if let Ok(meta) = fs::metadata(target) {
             file.as_file().set_permissions(fs::Permissions::from_mode(
@@ -149,7 +151,7 @@ fn replace(exe: &Path, cli: NamedTempFile, worker: NamedTempFile) -> Result<()> 
     }
     worker.persist(&path).map_err(|e| e.error)?;
     if let Err(e) = cli.persist(exe) {
-        if old.exists() {
+        if saved_worker {
             fs::rename(old, path)?
         } else {
             fs::remove_file(path)?
@@ -215,12 +217,8 @@ pub fn run(a: &Args) -> Result<()> {
     }
     let assets = release.assets()?;
     if !a.has("yes") {
-        eprint!("Update from {CURRENT} to {tag}? [y/N] ");
-        let mut answer = String::new();
-        if std::io::stdin().read_line(&mut answer)? == 0 {
-            eprintln!()
-        }
-        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        let answer = setup::question(&format!("Update from {CURRENT} to {tag}? [y/N] "), false)?;
+        if !matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes") {
             eprintln!("Update cancelled");
             return Ok(());
         }
@@ -292,10 +290,52 @@ fn executable() -> Result<std::path::PathBuf> {
     }
     Ok(env::current_exe()?)
 }
+// Keep the previous inodes alive without leaving backup files behind on
+// successful exec. Like the directory lock, these descriptors close on exec.
+enum Previous {
+    File(fs::File),
+    Link(std::path::PathBuf),
+    Missing,
+}
+
+impl Previous {
+    fn capture(path: &Path) -> std::io::Result<Self> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_symlink() => fs::read_link(path).map(Self::Link),
+            Ok(meta) if meta.is_file() => fs::File::open(path).map(Self::File),
+            Ok(_) => Err(std::io::Error::other("Expected an executable file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::Missing),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn restore(self, path: &Path) -> std::io::Result<()> {
+        let dir = path.parent().unwrap();
+        match self {
+            Self::Missing => fs::remove_file(path),
+            Self::Link(target) => {
+                let tmp = tempfile::tempdir_in(dir)?;
+                let link = tmp.path().join("link");
+                std::os::unix::fs::symlink(target, &link)?;
+                fs::rename(link, path)
+            }
+            Self::File(mut old) => {
+                let mut tmp = NamedTempFile::new_in(dir)?;
+                std::io::copy(&mut old, &mut tmp)?;
+                tmp.as_file()
+                    .set_permissions(fs::Permissions::from_mode(old.metadata()?.mode() & 0o777))?;
+                tmp.as_file().sync_all()?;
+                tmp.persist(path).map_err(|e| e.error)?;
+                Ok(())
+            }
+        }
+    }
+}
+
 fn automatic(home: &Path) -> Result<()> {
     let exe = executable()?;
     let dir = exe.parent().unwrap();
-    let Ok(guard) = lock(dir) else { return Ok(()) };
+    let Ok(_guard) = lock(dir) else { return Ok(()) };
     let now = chrono::Utc::now().timestamp_millis();
     let file = home.join("update-check.json");
     if let Ok(data) = fs::read(&file)
@@ -329,16 +369,29 @@ fn automatic(home: &Path) -> Result<()> {
         return Ok(());
     }
     let assets = release.assets()?;
+    let worker = exe.with_file_name("agentio-session");
+    let previous_cli = Previous::capture(&exe)?;
+    let previous_worker = Previous::capture(&worker)?;
     eprintln!("Updating agentio {CURRENT} -> {tag}...");
     install(&exe, &assets)?;
     drop(check_lock);
-    drop(guard);
     eprintln!("Updated agentio to {tag}");
-    Err(std::process::Command::new(exe)
+    let launch = std::process::Command::new(&exe)
         .env("AGENTIO_AUTO_UPDATED", "1")
         .args(env::args_os().skip(1))
-        .exec()
-        .into())
+        .exec();
+    // exec only returns on failure. Restore both paths under the installation
+    // lock before continuing the requested command in the original process.
+    let cli_result = previous_cli.restore(&exe);
+    let worker_result = previous_worker.restore(&worker);
+    if let Err(e) = cli_result.and(worker_result) {
+        return Err(api(format!(
+            "Could not launch {tag}: {launch}. Could not restore installation: {e}"
+        )));
+    }
+    Err(api(format!(
+        "Could not launch {tag}: {launch}. Restored previous installation"
+    )))
 }
 fn disabled(path: &[impl AsRef<str>]) -> bool {
     path.iter()

@@ -1,6 +1,6 @@
 import {strict as assert} from "node:assert";
 import {createHash} from "node:crypto";
-import {existsSync,mkdtempSync,writeFileSync,readFileSync,statSync,rmSync,utimesSync} from "node:fs";
+import {existsSync,mkdtempSync,writeFileSync,readFileSync,statSync,symlinkSync,readlinkSync,rmSync,utimesSync} from "node:fs";
 import {getCurrentVersion,getPlatform} from "../../src/commands/update";
 
 assert(existsSync("/.dockerenv"));
@@ -10,6 +10,7 @@ const newer="v"+major+"."+(minor+1)+".0";
 const platform=getPlatform(),repo="plosson/agentio-rust";
 const payload='#!/bin/sh\necho "relaunch:$AGENTIO_AUTO_UPDATED:$1"\nexit 23\n';
 let mode="",tag=newer;
+const cliBytes=()=>mode==="unlaunchable"?"#!/no/such/interpreter\n":payload;
 const requests:{path:string,method:string,auth:string|null}[]=[];
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=new URL(req.url).pathname.replace("plosson/agentio/","plosson/agentio-rust/");
@@ -18,7 +19,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(mode==="slow")await Bun.sleep(4000);
     if(mode==="hold")await Bun.sleep(400);
     if(mode.startsWith("api"))return new Response(null);
-    const target=mode==="foreign"?"another/project":repo;
+    const target=mode==="foreign"?"another/project":mode==="canonical"?"PLOSSON/Agentio-Rust":repo;
     return new Response(null,{status:302,headers:{location:"https://github.com/"+target+"/releases/tag/"+tag}});
   }
   if(path.startsWith("/api.github.com/")){
@@ -28,7 +29,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(mode==="apiRate")return new Response("",{status:403,headers:{"x-ratelimit-remaining":"0","x-ratelimit-reset":"1"}});
     const assets=["agentio","agentio-session"].map(bin=>{
       const name=bin+"-"+platform;
-      const data=bin==="agentio"?payload:"new session";
+      const data=bin==="agentio"?cliBytes():"new session";
       const digest=createHash("sha256").update(data).digest("hex");
       return {name,digest:"sha256:"+digest,browser_download_url:"https://github.com/"+repo+"/releases/download/"+tag+"/"+name};
     });
@@ -37,7 +38,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(mode==="noDigest")assets[1].digest="";
     return Response.json({tag_name:mode==="changed"?"v1.0.0":tag,assets});
   }
-  if(path.endsWith("/agentio-"+platform))return new Response(payload);
+  if(path.endsWith("/agentio-"+platform))return new Response(cliBytes());
   if(path.endsWith("/agentio-session-"+platform)){
     if(mode==="gone")return new Response("",{status:404});
     return new Response(mode==="corrupt"?"corrupt":"new session");
@@ -78,6 +79,32 @@ async function run(args:string[],reference=false,input="",origin=root,tty=false,
   return {code,out:reference?out:out.replaceAll("\r\n","\n").split("BEGIN OUTPUT\n")[1],err};
 }
 const lock=home+"/update.lock";
+async function terminal(keys:string,code:number,install:boolean){
+  reset();
+  requests.length=0;
+  const env={...process.env,HOME:home,AGENTIO_HOME:home,UPDATE_FIXTURE:root,UPDATE_TEST_EXE:exe,
+    UPDATE_ARGS:'["update"]',GITHUB_TOKEN:"synthetic",TERM:"xterm"};
+  const cmd=process.env.RUST_TEST_BIN+" --exact update::comparison::fixture --ignored --nocapture";
+  const child=Bun.spawn(["script","-qec",cmd,"/dev/null"],{
+    env,stdin:"pipe",stdout:"pipe",stderr:"inherit",timeout:10000
+  });
+  let sent=false,output="";
+  try{
+    for await(const part of child.stdout){
+      output+=Buffer.from(part).toString();
+      if(!sent && output.includes("[y/N]")){
+        sent=true;
+        child.stdin.write(keys);
+        await child.stdin.flush();
+      }
+    }
+    assert(sent,output);
+    assert.equal(await child.exited,code,output);
+    assert.equal(read(exe),install?payload:"old cli",output);
+    assert.equal(read(worker),install?"new session":"old session",output);
+    assert.equal(requests.filter(r=>r.path.includes("/download/")).length,install?2:0);
+  }finally{child.kill()}
+}
 async function policy(reference:boolean,condition:string){
   reset();
   rmSync(lock,{force:true});
@@ -135,16 +162,25 @@ try{
   const rate=await run([...check,"--json"]);
   assert.equal(JSON.parse(rate.out).code,"RATE_LIMITED");
   assert.match(rate.out,/resets in ~1 min/);
+  mode="canonical";
+  const canonical=await run(check,true);
+  assert.deepEqual(await run(check),canonical);
+  assert.deepEqual(requests.map(r=>r.method),["HEAD"]);
+  count++;
   mode="foreign";
   assert.equal((await run(check)).code,0);
   assert(requests[1].path.endsWith("/releases/latest"));
   const offline=await run([...check,"--json"],false,"","http://127.0.0.1:1");
   assert.equal(JSON.parse(offline.out).code,"NETWORK_ERROR");
   mode="";
-  for(const reply of ["","no\n"]){
+  for(const reply of ["","no\n","\u0085yes\n"]){
     assert.deepEqual(await run(["update"],false,reply),await run(["update"],true,reply));
     count++;
   }
+  await terminal("ys\x1b[De\r",0,true);
+  await terminal("yes\x01\x0bno\r",0,false);
+  await terminal("\x04",0,false);
+  await terminal("\x03",130,false);
   for(mode of ["changed","missing","wrongUrl","noDigest","gone","corrupt"]){
     const failure=await run(["update","-y"]);
     assert.notEqual(failure.code,0,mode);
@@ -153,7 +189,7 @@ try{
     if(!["gone","corrupt"].includes(mode))assert.equal(requests.length,2);
   }
   mode="";
-  const result=await run(["update"],false," YES \n");
+  const result=await run(["update"],false,"\ufeff YES \n");
   assert.equal(result.code,0,result.err);
   assert.match(result.err,/Downloading update\.\.\.\nInstalling update/);
   assert.equal(read(exe),payload);
@@ -183,6 +219,33 @@ try{
   assert.match(failed.err,/automatic update skipped: Release checksum mismatch/);
   assert.equal(read(exe),"old cli");
   assert.equal(read(worker),"old session");
+  for(const withWorker of [true,false]){
+    reset();
+    if(!withWorker)rmSync(worker);
+    mode="unlaunchable";
+    const result=await run([]);
+    assert.equal(result.code,0,result.err);
+    assert.match(result.err,/automatic update skipped: Could not launch .*Restored previous installation/);
+    assert.equal(read(exe),"old cli");
+    assert.equal(statSync(exe).mode&0o777,0o750);
+    assert.equal(existsSync(worker),withWorker);
+    if(withWorker){
+      assert.equal(read(worker),"old session");
+      assert.equal(statSync(worker).mode&0o777,0o700);
+    }
+    assert(!existsSync(lock));
+    await run([]);
+    assert.equal(requests.length,0);
+  }
+  reset();
+  rmSync(worker);
+  symlinkSync("absent-worker",worker);
+  const linked=await run([]);
+  assert.equal(linked.code,0,linked.err);
+  assert.equal(readlinkSync(worker),"absent-worker");
+  assert.equal(read(exe),"old cli");
+  rmSync(worker);
+  reset();
   mode="";
   writeFileSync(state,JSON.stringify({lastCheck:Date.now()+3600000}));
   const auto=await run([]);
