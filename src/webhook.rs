@@ -57,16 +57,38 @@ impl Webhook {
             _ => url.into(),
         };
         #[cfg(not(test))]
-        let target = url;
-        let mut reply = services::http_agent(std::time::Duration::from_secs(60))
-            .post(target)
-            .header("Content-Type","application/json")
-            .send_json(payload)
-            .map_err(|error| {
+        let target = url.to_owned();
+        let reply = services::follow_redirects(
+            "POST",
+            &target,
+            std::time::Duration::from_secs(60),
+            services::FETCH_REDIRECT_LIMIT,
+            |method, destination, _, remaining| {
+                let agent = services::http_agent(remaining);
+                if method == "GET" {
+                    agent.get(destination).call()
+                } else {
+                    agent
+                        .post(destination)
+                        .header("Content-Type", "application/json")
+                        .send_json(&payload)
+                }
+                .map_err(|error| {
+                    Error(
+                        "NETWORK_ERROR",
+                        services::fetch_reason(destination, error).unwrap_or_default(),
+                    )
+                })
+            },
+        );
+        let mut reply = reply.map_err(|error| {
                 if checking {
                     return Error("API_ERROR", "Failed to validate webhook\nSuggestion: Check that the URL is correct and accessible".into());
                 }
-                let detail = services::transport_detail(error);
+                let detail = match error.1.as_str() {
+                    "" | "Service request failed" => String::new(),
+                    msg => format!(": {msg}"),
+                };
                 Error("NETWORK_ERROR", format!(
                     "Webhook request failed{detail}\nSuggestion: Verify the webhook URL is correct and accessible"
                 ))
@@ -74,7 +96,14 @@ impl Webhook {
         if reply.status().is_success() {
             // Chat may accept the message without returning a message ID.
             return Ok(if !checking && self == Self::Chat {
-                reply.body_mut().read_json().unwrap_or_default()
+                reply
+                    .body_mut()
+                    .with_config()
+                    .limit(10 * 1024 * 1024)
+                    .read_to_vec()
+                    .ok()
+                    .and_then(|bytes| serde_json::from_str(&services::fetch_text(&bytes)).ok())
+                    .unwrap_or_default()
             } else {
                 Value::Null
             });
@@ -87,7 +116,8 @@ impl Webhook {
                 .body_mut()
                 .with_config()
                 .limit(65536)
-                .read_to_string()
+                .read_to_vec()
+                .map(|bytes| services::fetch_text(&bytes).into_owned())
                 .unwrap_or_default();
             // A provider may echo the secret path or a single query value.
             let mut detail = raw.replace(url, "[webhook]");

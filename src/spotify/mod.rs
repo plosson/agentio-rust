@@ -50,7 +50,7 @@ fn fetch(
         method,
         url,
         std::time::Duration::from_secs(60),
-        126,
+        services::FETCH_REDIRECT_LIMIT,
         |method, url, authorized, remaining| {
             send(&services::http_agent(remaining), method, url, authorized).map_err(|e| {
                 Error(

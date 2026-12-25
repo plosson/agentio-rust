@@ -30,6 +30,7 @@ const cdn=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   const u=new URL(req.url);
   calls.push(["cdn",u.pathname+u.search,req.headers.has("authorization")]);
   if(req.headers.has("authorization"))return new Response(null,{status:403});
+  if(mode==="api-cross")return Response.json({ok:true,members:users});
   if(mode==="cdn-chain"&&u.pathname==="/signed")return new Response(null,{status:307,headers:{location:"/finished"}});
   if(mode==="cdn-return"){
     const location=native?"https://files.slack.com/returned":server.url.origin+"/storage/returned";
@@ -50,6 +51,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(method.startsWith("/storage/")){
     assert.equal(req.headers.get("authorization"),"Bearer "+token);
     calls.push([method,req.method]);
+    if(mode==="many-redirects"){
+      const hop=Number(method.split("/").pop())||0;
+      if(hop<24)return new Response(null,{status:307,headers:{location:String(hop+1)}});
+    }
     if(mode.startsWith("cdn")){
       const origin=native?"https://cdn.example.test":cdn.url.origin.replace("127.0.0.1","localhost");
       return new Response(null,{status:302,headers:{location:origin+"/signed?file=letter%20one"}});
@@ -75,6 +80,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(hook)return new Response(mode?"invalid_payload":"ok",{status:mode?400:200});
   const ok=(data={})=>Response.json({ok:true,...data});
   const fail=(error:string)=>Response.json({ok:false,error,needed:"users:read"});
+  if(mode==="api-cross"){
+    const origin=native?"https://cdn.example.test":cdn.url.origin.replace("127.0.0.1","localhost");
+    return new Response(null,{status:303,headers:{location:origin+"/users"}});
+  }
+  if(mode.startsWith("api-move:")){
+    if(method==="users.list")return new Response(null,{status:Number(mode.split(":")[1]),headers:{location:"/api/forwarded"}});
+    if(mode.endsWith(":retry")&&calls.length===2)return new Response(null,{status:429,headers:{"retry-after":"0.001"}});
+    return ok({members:users});
+  }
+  if(mode==="invalid-byte")return new Response(new Blob(['{"ok":true,"members":[{"id":"U01","name":"A',new Uint8Array([255]),'B"}]}']),{headers:{"content-type":"application/json"}});
   if(mode==="empty")return new Response(null,{status:204});
   if(mode==="empty-forbidden")return new Response("",{status:403});
   if(mode==="empty-json")return new Response("",{headers:{"content-type":"application/json"}});
@@ -213,6 +228,15 @@ async function setup(kind:string,secret:string,scenario="",channel=""){
   }
   count++;
 }
+for(const status of ["301","302","303","307","308","307:retry"]){
+  await compare(["users","list","--json"],"api-move:"+status);
+  assert.equal(calls.length,status.endsWith(":retry")?4:2);
+}
+await compare(["users","list","--json"],"api-cross");
+assert.deepEqual(calls.at(-1),["cdn","/users",false]);
+await compare(["users","list","--json"],"invalid-byte");
+await compare(["download","F000001","--json","--out",folder],"many-redirects");
+assert.equal(calls.filter(c=>c[0].startsWith("/storage/")).length,25);
 const range=["--since","2024-01-01","--until","2024-01-02"];
 for(const flags of [[],["--channel","updates"],["--channel","news","--channel","updates"],
     ["--types","\uFEFFchannel","--channel","\uFEFF#updates"]]){

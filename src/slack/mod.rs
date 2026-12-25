@@ -102,13 +102,45 @@ impl<'a> Api<'a> {
             }
         }
         let body = form.finish();
-        let url = endpoint(&format!("{}/{method}", self.base));
+        let url = format!("{}/{method}", self.base);
+        let offline = || {
+            Error(
+                "NETWORK_ERROR",
+                format!("Cannot reach Slack ({method})\nSuggestion: Check your network connection"),
+            )
+        };
         for attempt in 0..=3 {
-            let mut r=self.agent.post(&url)
-                .header("Authorization",format!("Bearer {token}"))
-                .header("Content-Type","application/x-www-form-urlencoded")
-                .send(body.as_bytes())
-                .map_err(|_|Error("NETWORK_ERROR",format!("Cannot reach Slack ({method})\nSuggestion: Check your network connection")))?;
+            let mut r = crate::services::follow_redirects(
+                "POST",
+                &url,
+                Duration::from_secs(30),
+                crate::services::FETCH_REDIRECT_LIMIT,
+                |verb, target, authorized, remaining| {
+                    if verb == "GET" {
+                        let mut request = self.agent.get(endpoint(target));
+                        if authorized {
+                            request = request.header("Authorization", format!("Bearer {token}"));
+                        }
+                        request
+                            .config()
+                            .timeout_global(Some(remaining))
+                            .build()
+                            .call()
+                    } else {
+                        // The redirect policy permits replay only within the original origin.
+                        self.agent
+                            .post(endpoint(target))
+                            .header("Authorization", format!("Bearer {token}"))
+                            .header("Content-Type", "application/x-www-form-urlencoded")
+                            .config()
+                            .timeout_global(Some(remaining))
+                            .build()
+                            .send(body.as_bytes())
+                    }
+                    .map_err(|_| offline())
+                },
+            )
+            .map_err(|_| offline())?;
             let status = r.status().as_u16();
             if status == 429 {
                 if attempt == 3 {
@@ -141,7 +173,7 @@ impl<'a> Api<'a> {
             let data: Value = if bytes.is_empty() && !matches!(status, 204 | 205 | 304) {
                 Value::Null
             } else {
-                serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+                serde_json::from_str(&crate::services::fetch_text(&bytes))
                     .map_err(|_| not_json())?
             };
             if data["ok"] == true {

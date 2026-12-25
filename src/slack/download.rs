@@ -68,10 +68,7 @@ impl Api<'_> {
             .with_config()
             .limit(512 * 1024 * 1024)
             .read_to_vec()
-            .map(|bytes| {
-                String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
-                    .into_owned()
-            })
+            .map(|bytes| crate::services::fetch_text(&bytes).into_owned())
             .map_err(|_| offline())
     }
 
@@ -88,7 +85,7 @@ impl Api<'_> {
                 ),
             )
         };
-        let mut url = Url::parse(raw).map_err(|_| Error("UNKNOWN_ERROR", "Invalid URL".into()))?;
+        let url = Url::parse(raw).map_err(|_| Error("UNKNOWN_ERROR", "Invalid URL".into()))?;
         let host = url.host_str().unwrap_or_default();
         if !trusted(&url) || !(host == "slack.com" || host.ends_with(".slack.com")) {
             return Err(Error(
@@ -99,40 +96,36 @@ impl Api<'_> {
         // Slack can redirect to a signed storage URL. Only the original
         // origin can receive the token. A cross-origin hop drops it for
         // the rest of the chain, including a redirect back to Slack.
-        let mut authorized = true;
-        let start = std::time::Instant::now();
-        for _ in 0..=20 {
-            let timeout = Duration::from_secs(600)
-                .checked_sub(start.elapsed())
-                .ok_or_else(offline)?;
-            let agent = crate::services::http_agent(timeout);
-            let mut request = agent.get(endpoint(url.as_str()));
-            if authorized {
-                request = request.header("Authorization", format!("Bearer {}", self.token()?))
-            }
-            let r = request.call().map_err(|_| offline())?;
-            let status = r.status().as_u16();
-            if matches!(status, 301 | 302 | 303 | 307 | 308)
-                && let Some(location) = r.headers().get("location")
-            {
-                let next = url
-                    .join(location.to_str().map_err(|_| offline())?)
-                    .map_err(|_| offline())?;
-                if !trusted(&next) {
+        let token = self.token()?;
+        let r = crate::services::follow_redirects(
+            "GET",
+            url.as_str(),
+            Duration::from_secs(600),
+            crate::services::FETCH_REDIRECT_LIMIT,
+            |_, target, authorized, remaining| {
+                if !Url::parse(target).is_ok_and(|u| trusted(&u)) {
                     return Err(offline());
                 }
-                authorized &= next.origin() == url.origin();
-                url = next;
-                continue;
-            }
-            if !r.status().is_success() {
-                return Err(Error(
-                    crate::services::http_code(status),
-                    format!("Slack answered HTTP {status} for {name}"),
-                ));
-            }
-            return Ok(r);
+                let mut request = self.agent.get(endpoint(target));
+                if authorized {
+                    request = request.header("Authorization", format!("Bearer {token}"));
+                }
+                request
+                    .config()
+                    .timeout_global(Some(remaining))
+                    .build()
+                    .call()
+                    .map_err(|_| offline())
+            },
+        )
+        .map_err(|_| offline())?;
+        let status = r.status().as_u16();
+        if !r.status().is_success() {
+            return Err(Error(
+                crate::services::http_code(status),
+                format!("Slack answered HTTP {status} for {name}"),
+            ));
         }
-        Err(offline())
+        Ok(r)
     }
 }

@@ -18,8 +18,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(mode==="restricted")return Response.json({ok:false,error:"restricted_action"});
     return Response.json({ok:false,error:"missing_scope",needed:mode==="unspecified"?undefined:"users:read,users:read.email"});
   }
-  calls.push([service,req.method,req.headers.get("content-type"),await req.json()]);
+  calls.push([service,req.method,req.headers.get("content-type"),req.method==="GET"?null:await req.json()]);
   assert.equal(req.headers.get("authorization"),null);
+  if(mode.startsWith("move:")&&calls.length===1)return new Response(null,{status:Number(mode.slice(5)),headers:{location:"/forwarded"}});
+  if(mode==="invalid-byte")return new Response(new Blob(["\ufeffbad ",new Uint8Array([255])," text"]),{status:400});
+  if(mode==="bom")return new Response('\ufeff{"name":"spaces/demo/messages/m123"}');
   if(mode==="partial")return new Response(service==="gchat"?"rejected chat-secret fixture-key":"rejected slack-secret",{status:400});
   if(mode==="echo")return new Response(urls[service],{status:403});
   if(Number(mode))return new Response("denied",{status:Number(mode)});
@@ -76,7 +79,11 @@ try{
   writeFileSync(file,JSON.stringify({text:"rich",cardsV2:[{cardId:"demo"}]}));
   for(const service of ["gchat","slack"]){
     const send=[service,"send","--profile","demo"];
-    for(const status of ["","plain","400","401","403","404","429","500"]){
+    for(const status of [301,302,303,307,308]){
+      const reply=await compare([...send,"Hello"],"","move:"+status);
+      assert.equal(reply.requests.length,2);
+    }
+    for(const status of ["","plain","invalid-byte","bom","400","401","403","404","429","500"]){
       const reply=await compare([...send,"Hello"],"",status);
       assert.equal(reply.requests.length,1);
     }

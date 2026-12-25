@@ -85,6 +85,9 @@ pub(crate) fn request_following_redirects(
     )
 }
 
+/// Bun fetch permits 127 requests including the initial request.
+pub(crate) const FETCH_REDIRECT_LIMIT: usize = 126;
+
 /// Share the redirect policy across JSON, form and binary requests. The
 /// sender keeps its service-specific headers and serialization on each hop.
 pub(crate) fn follow_redirects(
