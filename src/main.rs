@@ -87,6 +87,12 @@ fn confirm_wipe(a: &Args, message: &str) -> Result<bool> {
     eprintln!("Aborted");
     Ok(false)
 }
+fn no_vault() -> Error {
+    Error(
+        "VAULT_NOT_CONFIGURED",
+        "No vault configured\nSuggestion: Run: agentio vault init".into(),
+    )
+}
 fn run(
     cat: &mut serde_json::Value,
     args: &[&str],
@@ -96,9 +102,7 @@ fn run(
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    if args.starts_with(&["plugin", "verify"])
-        && !args.iter().any(|s| matches!(*s, "--help" | "-h"))
-    {
+    if args.starts_with(&["plugin", "verify"]) {
         let parsed = Args::parse(cat, args)?;
         update::maybe(&parsed.path);
         return external::verify(&parsed.pos);
@@ -110,18 +114,6 @@ fn run(
     ) && let Some(home) = config_dir()
     {
         mcp::register(cat, &home);
-    }
-    if external && external::show_help(cat, args)? {
-        return Ok(());
-    }
-    if matches!(args, ["reauth"] | ["reauth", "--all"]) {
-        let home = config_dir().ok_or_else(|| config("Missing HOME"))?;
-        if let Some(hub) = remote::Hub::from_home(&home)? {
-            return Err(hub.local_only("reauth"));
-        }
-        update::maybe(&["reauth"]);
-        eprintln!("Checking profile credentials...\n");
-        return status::reauth(home, args.len() == 2, cat);
     }
     if let Some(&cmd) = args.first()
         && !cmd.starts_with('-')
@@ -141,18 +133,7 @@ fn run(
             );
         }
     }
-    if !args.contains(&"--") && matches!(args, [] | [.., "--help" | "-h"] | ["help", ..]) {
-        let path = match args {
-            [] => String::new(),
-            ["help", tail @ ..] => tail.join(" "),
-            [prefix @ .., _] => prefix.join(" "),
-        };
-        print!(
-            "{}",
-            cat["help"][path]
-                .as_str()
-                .ok_or_else(|| invalid("Unknown command"))?
-        );
+    if routing::route(cat, args)? {
         return Ok(());
     }
     if args.first() == Some(&"docs") {
@@ -169,7 +150,8 @@ fn run(
     }
     let home = config_dir().ok_or_else(|| config("Missing HOME"))?;
     let token = home.join("token");
-    if args == ["logout"] {
+    if args.first() == Some(&"logout") {
+        Args::parse(cat, args)?;
         update::maybe(&["logout"]);
         if token.exists() {
             fs::remove_file(&token)?;
@@ -192,14 +174,31 @@ fn run(
     let path = fs::read_to_string(&pointer).ok();
     let path = path.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let configured = remote || path.is_some_and(|p| Path::new(p).exists());
+    if args.is_empty() || args == ["--"] {
+        if !configured {
+            return Err(no_vault());
+        }
+        update::maybe(&[] as &[&str]);
+        print!("{}", cat["help"][""].as_str().unwrap());
+        return Ok(());
+    }
+    if args.first() == Some(&"reauth") {
+        let options = catalog::parse_hidden(cat, args)?;
+        if let Some(hub) = remote::Hub::from_home(&home)? {
+            return Err(hub.local_only("reauth"));
+        }
+        update::maybe(&options.path);
+        if !configured {
+            return Err(no_vault());
+        }
+        eprintln!("Checking profile credentials...\n");
+        return status::reauth(home, options.has("all"), cat);
+    }
     if args.first() == Some(&"skill") {
         let options = catalog::parse_hidden(cat, args)?;
         update::maybe(&options.path);
         if !configured {
-            return Err(Error(
-                "VAULT_NOT_CONFIGURED",
-                "No vault configured\nSuggestion: Run: agentio vault init".into(),
-            ));
+            return Err(no_vault());
         }
         if options.has("list") {
             println!("{}", catalog::skill(cat, "--list").unwrap());
@@ -237,14 +236,22 @@ fn run(
             );
             std::process::exit(1)
         }
-        return Err(Error(
-            "VAULT_NOT_CONFIGURED",
-            "No vault configured\nSuggestion: Run: agentio vault init".into(),
-        ));
+        return Err(no_vault());
     }
     let mut a = Args::parse(cat, args)?;
     // A replacement process must inherit the original, unread stdin.
     update::maybe(&a.path);
+    if !configured
+        && !a.path.iter().rev().take(2).any(|s| {
+            matches!(
+                s.as_str(),
+                "docs" | "update" | "doctor" | "vault" | "login" | "logout" | "plugin"
+            )
+        })
+        && a.path != ["daemon", "status"]
+    {
+        return Err(no_vault());
+    }
     if a.path == ["claude", "ask"] || a.path == ["chatgpt", "ask"] {
         ask::prepare(&mut a)?
     }
@@ -298,10 +305,7 @@ fn run(
     }
     if external {
         if !configured {
-            return Err(Error(
-                "VAULT_NOT_CONFIGURED",
-                "No vault configured\nSuggestion: Run: agentio vault init".into(),
-            ));
+            return Err(no_vault());
         }
         return external::run(cat, home, &a);
     }
@@ -472,16 +476,10 @@ fn cli_main(args: &[&str]) {
 fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String>>) {
     // Commander aliases share the canonical handler and help page.
     let mut canonical = args.to_vec();
-    let start = usize::from(args.first() == Some(&"help"));
-    if let Some([service, op, ..]) = args.get(start..) {
-        canonical[start + 1] = match (*service, *op) {
-            ("whatsapp", "chats" | "inbox") => "conversations",
-            ("gtasks", "complete") => "done",
-            ("gtasks", "uncomplete") => "undo",
-            ("gcal", "list") => "events",
-            ("gcal", "event") => "get",
-            _ => op,
-        };
+    if let [service, op, ..] = args
+        && let Some(name) = routing::alias(service, op)
+    {
+        canonical[1] = name;
     }
     let args = &canonical[..];
     // A successful negative answer reserves exit 1 for Jev scripts.
@@ -497,6 +495,12 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
         }
         if code == "PARTIAL_FAILURE" && message.is_empty() {
             std::process::exit(1)
+        }
+        if code == "CLI_HELP" {
+            if let Some(help) = cat["help"][&message].as_str() {
+                print!("{help}");
+                return;
+            }
         }
         if code == "CLI_SYNTAX" {
             eprintln!("error: {message}");

@@ -1,0 +1,61 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync,rmSync} from "node:fs";
+import {createProgram} from "../../src/cli";
+import type {Command} from "commander";
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/routes-");
+const env={...process.env,HOME:home,AGENTIO_HOME:home+"/config",NODE_ENV:"test",
+  AGENTIO_PASSPHRASE:"disposable routing test phrase",AGENTIO_NO_AUTO_UPDATE:"1"};
+const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
+function run(cmd:string[],args:string[]){
+  const p=Bun.spawnSync([...cmd,...args],{env,stdin:"ignore",timeout:10000});
+  assert.notEqual(p.exitCode,null,args.join(" "));
+  return {status:p.exitCode,out:p.stdout.toString(),err:p.stderr.toString()};
+}
+let count=0,failed=0;
+function check(args:string[]){
+  const expected=run(reference,args),actual=run(rust,args);
+  count++;
+  try{assert.deepEqual(actual,expected)}
+  catch(e){
+    failed++;
+    const summary=(r:typeof actual)=>[r.status,r.out.slice(0,90),r.err.slice(0,140)];
+    console.error(JSON.stringify([args,summary(expected),summary(actual)]));
+  }
+}
+function groups(cmd:Command,path:string[]){
+  if(!cmd.commands.length)return;
+  check(path);
+  for(const child of cmd.commands)groups(child,[...path,child.name()]);
+}
+try{
+  const cases=[
+    "help","help gmail","help gmail list","status --help extra","--help gmail","--version hi",
+    "gmal list","not-a-service","--versin","--version=hi","--unknown --help",
+    "gmail lsti","gmail filters wrong --bad","gmail filters help list","gmail help filters list",
+    "gmail help unknown","gmail --help list","gmail list --limit 3 --help","gmail list --help xyz",
+    "gmail --json list","gmail list --version","gmail --version","gmail list --bad --help",
+    "gmail list --profile --help","gmail list --limit --help","gmail list --help --limit",
+    "gmail list --profile=x --help","gmail list -- --help","gmail --bad --help",
+    "gmail list --profile --help --help","gmail list --limit=3 -h","gmail draft delete --help",
+    "gcal help list","gcal help event","gtasks help complete","gtasks help uncomplete",
+    "gtasks lists bad","gtasks lists --help","kite versions --help","kite canvas versions --help",
+    "whatsapp help chats","whatsapp help inbox","whatsapp status","whatsapp send hi",
+    "reauth","reauth --all --all","reauth --invalid","reauth extra","reauth --help",
+    "logout foo","logout --help","logout --unknown","profile help","profile help reauth",
+    "profile reauth","vault --json status","setup","setup --help","config -h","docs --format json -h",
+    "skill --list --help","plugin verify --help","plugin verify --bad","chatgpt ask --json",
+    "claude ask --json","secrets list --json","key create --bad","key create --url",
+    "gdrive download file -oresult.txt","notes create -tTitle","rss discover example.org",
+    "gmail list --limt 2","jira search -h","secrets set EXAMPLE -- --help",
+    "gtasks done --help","gcal list --help","whatsapp inbox --help"
+  ];
+  for(const c of cases)check(c.split(" "));
+  groups(createProgram(),[]);
+  assert.equal(run(rust,["vault","init","--no-migrate"]).status,0);
+  for(const args of [[],["--help"],["help"],["unknown"],["unknown","--help"],["reauth","--all","--all"],
+      ["config","obsolete"],["setup","--unknown"],["logout","extra"],["gdrive","download","file","-odemo"],
+      ["notes","create","-tTitle"],["notes","create","-t","--help"]])check(args);
+  assert.equal(failed,0);
+  console.log(count+" command routing, group usage and vault prerequisite comparisons passed");
+}finally{rmSync(home,{recursive:true,force:true})}

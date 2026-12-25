@@ -313,37 +313,48 @@ fn diff(old: &[Value], next: &[Value]) -> Value {
     }
     d
 }
-pub fn dynamic(mut store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
+pub fn dynamic(store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
     let cmd = raw[0];
     let definition = store.data()["config"]["mcp"][cmd].clone();
     let def = &definition;
     if !def.is_object() {
-        return Err(invalid("Unknown command. Run agentio --help"));
+        return crate::cli::routing::root(cat, raw).map(|_| ());
     }
     let tools = items(&def["catalog"], "tools");
-    let op = raw.get(1).copied().unwrap_or("--help");
-    let url = text(def, "url");
-    let implicit = raw.len() == 1 || raw == [cmd, "profile"];
-    if implicit || matches!(raw.last(), Some(&"--help" | &"-h")) || op == "help" {
-        let path = if implicit {
-            &raw[1..]
-        } else if op == "help" {
-            &raw[2..]
-        } else {
-            &raw[1..raw.len() - 1]
-        };
-        let output = help::command(cmd, def, cat, path)?.help;
-        if implicit {
-            eprint!("{output}");
-            return Err(Error("PARTIAL_FAILURE", String::new()));
-        }
-        print!("{output}");
-        return Ok(());
+    let ops = tools
+        .iter()
+        .map(|t| text(t, "slug"))
+        .chain(["call", "tools", "refresh", "profile"]);
+    if !raw.get(1).is_some_and(|op| ops.clone().any(|s| s == *op)) {
+        return routing::group(cmd, &raw[1..], false, ops, |child| {
+            Ok(help::command(cmd, def, cat, child.as_slice())?.help)
+        })
+        .map(|_| ());
     }
+    let actions = ["list", "add", "remove", "rename", "update"];
+    if raw[1] == "profile" && !raw.get(2).is_some_and(|op| actions.contains(op)) {
+        return routing::group("profile", &raw[2..], false, actions, |child| {
+            let mut path = vec!["profile"];
+            path.extend(child);
+            Ok(help::command(cmd, def, cat, &path)?.help)
+        })
+        .map(|_| ());
+    }
+    match execute(store, cat, raw, def) {
+        Err(Error("CLI_HELP", _)) => {
+            let depth = if raw[1] == "profile" { 3 } else { 2 };
+            print!("{}", help::command(cmd, def, cat, &raw[1..depth])?.help);
+            Ok(())
+        }
+        result => result,
+    }
+}
+fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result<()> {
+    let (cmd, op) = (raw[0], raw[1]);
+    let tools = items(&def["catalog"], "tools");
+    let url = text(def, "url");
     if op == "profile" {
-        let action = raw
-            .get(2)
-            .ok_or_else(|| invalid("Missing profile action"))?;
+        let action = &raw[2];
         if *action == "add" {
             let url = url.to_owned();
             let mut v = vec!["mcp", "add", cmd, url.as_str()];
@@ -366,13 +377,9 @@ pub fn dynamic(mut store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
         .iter()
         .find(|t| t["slug"] == op)
         .unwrap_or(&Value::Null);
-    if tool.is_null() && !matches!(op, "tools" | "refresh" | "call") {
-        return Err(help::unknown(op, tools));
-    }
     let bindings = flags::bindings(tool);
     let spec = help::command(cmd, def, cat, &[op])?;
     let (a, args) = flags::parse(spec.metadata, raw)?;
-    crate::update::maybe(&[cmd, op]);
     let entry = profiles::resolve(store.data(), cmd, &a)?.clone();
     let profile = vault::name(&entry).ok_or_else(|| config("Malformed MCP profile"))?;
     if op == "refresh" {

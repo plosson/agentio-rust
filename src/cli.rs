@@ -1,5 +1,6 @@
 use serde_json::Value;
 use std::collections::HashMap;
+pub mod routing;
 
 #[derive(Debug)]
 pub struct Error(pub &'static str, pub String);
@@ -95,6 +96,8 @@ impl Args {
             .find(|c| c["command"] == path)
             .ok_or_else(|| invalid("Unknown command. Run agentio --help"))?;
         let options = cmd["options"].as_array().unwrap();
+        let mut unknown = None;
+        let mut help = false;
         while let Some((&word, tail)) = rest.split_first() {
             rest = tail;
             if word == "--" {
@@ -105,18 +108,35 @@ impl Args {
                 args.pos.push(word.into());
                 continue;
             }
-            let (key, inline) = word
-                .split_once('=')
-                .map_or((word, None), |(k, v)| (k, Some(v)));
-            let opt = options
+            if matches!(word, "-h" | "--help") {
+                help = true;
+                continue;
+            }
+            let (key, inline) = if word.starts_with("--") {
+                word.split_once('=')
+                    .map_or((word, None), |(k, v)| (k, Some(v)))
+            } else if let Some(short) = word.get(..2).filter(|_| word.len() > 2)
+                && options
+                    .iter()
+                    .any(|o| o["short"] == short && !o["takesValue"].is_null())
+            {
+                (short, Some(&word[2..]))
+            } else {
+                (word, None)
+            };
+            let Some(opt) = options
                 .iter()
                 .find(|o| o["long"] == key || o["short"] == key)
-                .ok_or_else(|| unknown_option(word, options))?;
+            else {
+                unknown.get_or_insert(word);
+                continue;
+            };
             let name = opt["long"].as_str().unwrap_or(key).trim_start_matches('-');
             let mut values = vec![];
             if opt["takesValue"].is_null() {
                 if inline.is_some() {
-                    return Err(unknown_option(word, options));
+                    unknown.get_or_insert(word);
+                    continue;
                 }
                 values.push("true".into());
             } else if let Some(v) = inline {
@@ -197,6 +217,9 @@ impl Args {
             args.supplied.push((name.into(), bare));
             args.flags.entry(name.into()).or_default().extend(values);
         }
+        if help {
+            return Err(Error("CLI_HELP", args.path.join(" ")));
+        }
         for opt in options {
             if opt["required"] == true
                 && let Some(long) = opt["long"].as_str()
@@ -207,6 +230,9 @@ impl Args {
                     opt["flags"].as_str().unwrap_or(long)
                 )));
             }
+        }
+        if let Some(word) = unknown {
+            return Err(unknown_option(word, options));
         }
         let details = cat["syntax"][&path].as_array().unwrap();
         if args.pos.len() > details.len() && !details.iter().any(|d| d["variadic"] == true) {

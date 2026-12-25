@@ -198,44 +198,6 @@ pub fn register(cat: &mut Value, raw: &[&str]) -> Result<bool> {
     crate::dynamic::install(cat, rows, &profiles, docs);
     Ok(found)
 }
-pub fn show_help(cat: &Value, args: &[&str]) -> Result<bool> {
-    let mut path = args[0].to_owned();
-    let mut rest = &args[1..];
-    let mut explicit = false;
-    while cat["syntax"].get(format!("agentio {path}")).is_none() {
-        let Some((&word, tail)) = rest.split_first() else {
-            if explicit {
-                break;
-            }
-            eprint!("{}", text(&cat["help"], &path));
-            return Err(Error("PARTIAL_FAILURE", String::new()));
-        };
-        rest = tail;
-        if word == "help" {
-            explicit = true;
-            continue;
-        }
-        if word.starts_with('-') {
-            return Ok(false);
-        }
-        let next = format!("{path} {word}");
-        if cat["help"].get(&next).is_none() {
-            let prefix = format!("{path} ");
-            let names = cat["help"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .filter_map(|s| s.strip_prefix(&prefix))
-                .filter(|s| !s.contains(' '));
-            return Err(unknown_command(word, names.chain(["help"])));
-        }
-        path = next;
-    }
-    if explicit {
-        print!("{}", text(&cat["help"], &path))
-    }
-    Ok(explicit)
-}
 fn camel(k: &str) -> String {
     let mut segments = k.split('-');
     let mut out = segments.next().unwrap_or("").to_owned();

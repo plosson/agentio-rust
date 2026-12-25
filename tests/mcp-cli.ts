@@ -90,7 +90,12 @@ try {
  for(const path of ["","profile","profile list","profile add","profile rename","profile update","profile remove","tools","refresh","call","find-record","find-record-2","write-item","tools-tool"]){
    await check(["demo",...(path?path.split(" "):[]),"--help"]);
  }
- for(const args of [[],["profile"],["help","call"],["nope"],["findRecord"]])await check(["demo",...args]);
+ for(const args of [[],["profile"],["help","call"],["nope"],["findRecord"],
+    ["help","profile","rename"],["profile","help","add"],["profile","help","remove"],["profile","help","missing"],
+    ["profile","rename","--profile","one","-h"],["profile","add","--profile","x","--help"],
+    ["find-record","--record-id","3","--help"],["find-record","--help","--bad"],
+    ["call","findRecord","-h"],["call","--help","x"],["tools","--json","--help"],
+    ["--help","call"],["--json"],["unknown","--help"],["profile","bad"],["profile","--bad"]])await check(["demo",...args]);
  for(const args of [[],["--help"],["skill","--list"],["skill","demo"],["skill","archive"],["docs","--service","demo,archive"],["docs","--service","demo","--format","json"],["docs"],["docs","--format","json"]])await check(args);
  for(const args of [["skill"],["skill","unknown"],["skill","--bad"],["skill","demo","extra"],["skill","demo","--list"],["docs","--format","bad"],["docs","--format"],["docs","--bad"],["docs","foo"],["docs","--service","missing"],["skill","--list","--all"]])await check(args);
  for(const action of ["add","rename","remove","reauth"])await check(["profile",action,"--help"]);

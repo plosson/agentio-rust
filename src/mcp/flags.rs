@@ -125,6 +125,7 @@ pub fn parse(metadata: Value, raw: &[&str]) -> Result<(Args, Value)> {
     let path = text(&metadata, "command");
     let cat = json!({"docs":{"commands":[metadata]},"syntax":{(path):metadata["argumentDetails"]}});
     let a = Args::parse(&cat, raw)?;
+    crate::update::maybe(&a.path);
     let mut args = json!({});
     use std::io::IsTerminal;
     if !matches!(raw[1], "tools" | "refresh") && !std::io::stdin().is_terminal() {

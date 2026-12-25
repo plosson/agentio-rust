@@ -67,6 +67,7 @@ fn render(cmd: &Value, skill: bool) -> String {
 pub fn parse_hidden(cat: &Value, raw: &[&str]) -> Result<Args> {
     let path = format!("agentio {}", raw[0]);
     let options = match raw[0] {
+        "reauth" => json!([{"long":"--all"}]),
         "skill" => json!([{"long":"--list"},{"long":"--all"}]),
         "docs" => json!([
             {"long":"--service","flags":"--service <names>","takesValue":"required"},

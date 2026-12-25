@@ -1,0 +1,169 @@
+//! Commander dispatches a group before parsing its leaf's arguments. In
+//! particular, an incomplete group prints usage on stderr, while an explicit
+//! help request prints the same page on stdout and succeeds.
+use super::*;
+
+pub fn alias(service: &str, op: &str) -> Option<&'static str> {
+    match (service, op) {
+        ("whatsapp", "chats" | "inbox") => Some("conversations"),
+        ("gtasks", "complete") => Some("done"),
+        ("gtasks", "uncomplete") => Some("undo"),
+        ("gcal", "list") => Some("events"),
+        ("gcal", "event") => Some("get"),
+        _ => None,
+    }
+}
+
+fn display(cat: &Value, path: &str, missing: bool) -> Result<bool> {
+    let help = cat["help"][path]
+        .as_str()
+        .ok_or_else(|| invalid("Unknown command"))?;
+    print_help(help, missing)
+}
+
+fn print_help(help: &str, missing: bool) -> Result<bool> {
+    if missing {
+        eprint!("{help}");
+        return Err(Error("PARTIAL_FAILURE", String::new()));
+    }
+    print!("{help}");
+    Ok(true)
+}
+
+fn help_requested(rest: &[&str]) -> bool {
+    rest.iter()
+        .take_while(|s| **s != "--")
+        .any(|s| matches!(*s, "--help" | "-h"))
+}
+
+pub fn root(cat: &Value, raw: &[&str]) -> Result<bool> {
+    let mut operands = 0;
+    let mut unknown = None;
+    let mut literal = false;
+    for &arg in raw {
+        if !literal && arg == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && (arg == "--version" || arg.starts_with("-V")) {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            return Ok(true);
+        }
+        if !literal && arg.starts_with('-') && arg != "-" {
+            unknown.get_or_insert(arg);
+        }
+        operands += 1;
+    }
+    if help_requested(raw) {
+        return display(cat, "", false);
+    }
+    if let Some(word) = unknown {
+        return Err(unknown_name("option", word, "--", ["--version", "--help"]));
+    }
+    if operands > 0 {
+        return Err(syntax(format!(
+            "too many arguments. Expected 0 arguments but got {operands}."
+        )));
+    }
+    Ok(false)
+}
+
+/// Resolve an incomplete group or its implicit help command. The caller
+/// supplies the available children and renders only the requested page.
+pub fn group<'a>(
+    name: &str,
+    rest: &[&str],
+    default: bool,
+    children: impl IntoIterator<Item = &'a str>,
+    page: impl FnOnce(Option<&str>) -> Result<String>,
+) -> Result<bool> {
+    if rest.first() == Some(&"help") {
+        let Some(&child) = rest.get(1).filter(|s| !looks_like_option(s)) else {
+            return print_help(&page(None)?, false);
+        };
+        let child = alias(name, child).unwrap_or(child);
+        if children.into_iter().any(|s| s == child) {
+            return print_help(&page(Some(child))?, false);
+        }
+        return print_help(&page(None)?, true);
+    }
+    if help_requested(rest) {
+        return print_help(&page(None)?, false);
+    }
+    if default {
+        return Ok(false);
+    }
+    let Some(&word) = rest.first() else {
+        return print_help(&page(None)?, true);
+    };
+    if looks_like_option(word) {
+        return Err(unknown_option(word, &[]));
+    }
+    let aliases: &[&str] = match name {
+        "whatsapp" => &["chats"],
+        "gtasks" => &["complete", "uncomplete"],
+        "gcal" => &["list", "event"],
+        _ => &[],
+    };
+    Err(unknown_command(
+        word,
+        children
+            .into_iter()
+            .chain(aliases.iter().copied())
+            .chain(["help"]),
+    ))
+}
+
+pub fn route(cat: &Value, raw: &[&str]) -> Result<bool> {
+    let Some((&first, mut rest)) = raw.split_first() else {
+        return Ok(false);
+    };
+    if !cat["help"][first].is_string() {
+        return root(cat, raw);
+    }
+    if matches!(first, "setup" | "config") {
+        return if help_requested(rest) {
+            display(cat, first, false)
+        } else {
+            Ok(false)
+        };
+    }
+    if matches!(first, "docs" | "skill" | "reauth") {
+        return Ok(false);
+    }
+    let mut path = first.to_string();
+    loop {
+        let full = format!("agentio {path}");
+        let action = cat["docs"]["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["command"] == full);
+        let default = matches!(
+            path.as_str(),
+            "kite versions" | "kite canvas versions" | "gtasks lists"
+        );
+        if let Some((&word, tail)) = rest.split_first() {
+            let next = format!("{path} {word}");
+            if cat["help"][&next].is_string() {
+                path = next;
+                rest = tail;
+                continue;
+            }
+        }
+        if action {
+            return Ok(false);
+        }
+        let prefix = format!("{path} ");
+        let children = cat["help"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter_map(|s| s.strip_prefix(&prefix))
+            .filter(|s| !s.contains(' '));
+        return group(&path, rest, default, children, |child| {
+            let key = child.map_or_else(|| path.clone(), |c| format!("{path} {c}"));
+            Ok(cat["help"][key].as_str().unwrap().to_string())
+        });
+    }
+}
