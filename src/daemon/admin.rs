@@ -21,6 +21,8 @@ pub(super) struct Admin {
     pub cookie: Option<String>,
     pub dirty: bool,
     pub check: Option<checks::Report>,
+    pub page: Option<passkeys::TestPage>,
+    pub deliveries: Vec<(passkeys::TestPage, Option<Request>)>,
 }
 pub(super) fn header<'a>(req: &'a Request, k: &'static str) -> &'a str {
     req.headers()
@@ -104,6 +106,27 @@ impl Admin {
             .get(sid)
             .is_some_and(|t| t.elapsed() <= Duration::from_secs(30 * 60))
     }
+    pub fn poll_deliveries(&mut self) {
+        for i in (0..self.deliveries.len()).rev() {
+            if self.deliveries[i].1.is_some() && !self.active(&self.deliveries[i].0.sid) {
+                // A page already dispatched cannot be recalled. Keep its slot
+                // until it finishes, even after the browser signs out.
+                if let Some(req) = self.deliveries[i].1.take() {
+                    respond(
+                        req,
+                        error_response(Error("AUTH_FAILED", "Unauthorized".into())),
+                    );
+                }
+            }
+            if self.deliveries[i].0.ready() {
+                let (job, request) = self.deliveries.swap_remove(i);
+                if let Some(req) = request {
+                    respond(req, job.finish())
+                }
+            }
+        }
+    }
+
     fn check(
         &mut self,
         sid: String,
@@ -393,6 +416,13 @@ impl Admin {
                     self.passkeys
                         .register(vault, &origin, &sid, step, &input, pw)?,
                 ));
+            }
+            if method == "POST" && op == "/notify/test" {
+                if self.deliveries.len() >= 16 {
+                    return Err(Error("RATE_LIMITED", "Too many pending test pages".into()));
+                }
+                self.page = Some(passkeys::TestPage::start(vault, sid)?);
+                return Ok((202, Value::Null));
             }
             return passkeys::manage(vault, &origin, &method, op, current, &input);
         }

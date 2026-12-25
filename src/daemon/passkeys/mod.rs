@@ -1,11 +1,13 @@
+mod notifications;
 mod storage;
 use super::*;
 use crate::{
     google::{items, text},
     keys::random,
 };
+pub(super) use notifications::{TestPage, page_on_boot};
 use serde_cbor_2::Value as Cbor;
-use storage::{load, load_for, save, wrap};
+use storage::{load, load_for, update, wrap};
 use webauthn_rs_core::{
     WebauthnCore,
     proto::{
@@ -200,25 +202,25 @@ impl Passkeys {
     ) -> Result<Zeroizing<String>> {
         let challenge = client(res, origin)?;
         let state = take(&mut self.authentication, &challenge, origin)?;
-        let mut file = load_for(vault)?;
-        let item = file["passkeys"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|k| k["id"] == res["id"])
-            .ok_or_else(fail)?;
-        verify(origin, res, &state, item)?;
-        let prf = output(res)?;
-        let mut pw = storage::unwrap(item, &prf)?;
-        if let Some(current) = resident
-            && current != pw.as_str()
-        {
-            item["wrapped"] = wrap(current, &prf, text(item, "prfSalt"))?.into();
-            pw = Zeroizing::new(current.into());
-        }
-        item["lastUsedAt"] = now().into();
-        save(vault.home, &file)?;
-        Ok(pw)
+        update(vault, |file| {
+            let item = file["passkeys"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|k| k["id"] == res["id"])
+                .ok_or_else(fail)?;
+            verify(origin, res, &state, item)?;
+            let prf = output(res)?;
+            let mut pw = storage::unwrap(item, &prf)?;
+            if let Some(current) = resident
+                && current != pw.as_str()
+            {
+                item["wrapped"] = wrap(current, &prf, text(item, "prfSalt"))?.into();
+                pw = Zeroizing::new(current.into());
+            }
+            item["lastUsedAt"] = now().into();
+            Ok(pw)
+        })
     }
     pub fn mint(&mut self, challenge: Vec<u8>) -> Result<Value> {
         let code = random::<32>();
@@ -248,7 +250,6 @@ impl Passkeys {
         pw: &str,
     ) -> Result<Value> {
         let rp = core(origin)?;
-        let mut file = load_for(vault)?;
         let res = &body["response"];
         let expired = |_| {
             Error(
@@ -258,6 +259,7 @@ impl Passkeys {
         };
         let mut k = match step {
             "options" => {
+                let file = load_for(vault)?;
                 let name = text(body, "name").trim();
                 let user = decode(text(&file, "userHandle"))?;
                 let exclude = items(&file, "passkeys")
@@ -325,80 +327,27 @@ impl Passkeys {
             }
             _ => return Err(Error("NOT_FOUND", "Unknown passkey operation".into())),
         };
-        if k["vaultPath"] != file["vaultPath"]
-            || items(&file, "passkeys").iter().any(|v| v["id"] == k["id"])
-        {
-            return Err(invalid("Vault changed or passkey already registered"));
-        }
-        if items(&file, "passkeys").is_empty() {
-            file["userHandle"] = k["userHandle"].clone()
-        } else if k["userHandle"] != file["userHandle"] {
-            return Err(fail());
-        }
-        k.as_object_mut().unwrap().remove("userHandle");
-        k.as_object_mut().unwrap().remove("vaultPath");
-        k["createdAt"] = now().into();
-        k["lastUsedAt"] = Value::Null;
-        k["wrapped"] = wrap(pw, &output(res)?, text(&k, "prfSalt"))?.into();
-        let response = json!({"passkey":public(&k)});
-        file["passkeys"].as_array_mut().unwrap().push(k);
-        save(vault.home, &file)?;
-        Ok(response)
+        update(vault, |file| {
+            if k["vaultPath"] != file["vaultPath"]
+                || items(&file, "passkeys").iter().any(|v| v["id"] == k["id"])
+            {
+                return Err(invalid("Vault changed or passkey already registered"));
+            }
+            if items(&file, "passkeys").is_empty() {
+                file["userHandle"] = k["userHandle"].clone()
+            } else if k["userHandle"] != file["userHandle"] {
+                return Err(fail());
+            }
+            k.as_object_mut().unwrap().remove("userHandle");
+            k.as_object_mut().unwrap().remove("vaultPath");
+            k["createdAt"] = now().into();
+            k["lastUsedAt"] = Value::Null;
+            k["wrapped"] = wrap(pw, &output(res)?, text(&k, "prfSalt"))?.into();
+            let response = json!({"passkey":public(&k)});
+            file["passkeys"].as_array_mut().unwrap().push(k);
+            Ok(response)
+        })
     }
-}
-fn page(target: &Value, title: &str, message: &str) -> Result<()> {
-    if target.is_null() {
-        return Err(Error("NOT_FOUND", "No restart notification is set".into()));
-    }
-    crate::pagerio::post(
-        text(target, "url"),
-        Some(json!({"title":title,"message":message,"url":format!("{}/ui",text(target,"hubUrl"))})),
-        None,
-    )?;
-    Ok(())
-}
-
-// The hub can page its owner while the vault is locked. The copy of the
-// target in the passkey store is private, including on failure.
-fn boot_outcome(home: &Path, unlocked: bool) -> String {
-    if unlocked {
-        return "unlocked".into();
-    }
-    let file = match load(home) {
-        Ok(file) => file,
-        Err(e) => return format!("failed reason=store code={}", e.0),
-    };
-    let target = &file["notify"];
-    if target.is_null() {
-        return "no-target".into();
-    }
-    if crate::pagerio::parse_url(text(target, "url")).is_err() {
-        return "failed reason=store".into();
-    }
-    match page(target, "agentio hub restarted", "Tap to unlock the vault.") {
-        Ok(()) => "sent".into(),
-        Err(e) => {
-            let reason = if e.0 == "NETWORK_ERROR" {
-                "network"
-            } else {
-                "pager"
-            };
-            format!("failed reason={reason} code={}", e.0)
-        }
-    }
-}
-
-pub(super) fn page_on_boot(home: &Path, unlocked: bool, json: bool) {
-    let dir = home.to_owned();
-    std::thread::spawn(move || {
-        let outcome = boot_outcome(&dir, unlocked);
-        let line = format!("{} boot-page outcome={outcome}", now());
-        if json {
-            eprintln!("{line}")
-        } else {
-            println!("{line}")
-        }
-    });
 }
 pub(super) fn manage(
     vault: VaultRef<'_>,
@@ -408,54 +357,47 @@ pub(super) fn manage(
     data: &Value,
     body: &Value,
 ) -> Result<(u16, Value)> {
-    let mut file = load_for(vault)?;
-    match (method, op) {
-        ("GET", "") => {
-            let keys = items(&file, "passkeys")
-                .iter()
-                .map(public)
-                .collect::<Vec<_>>();
-            let notify = if file["notify"].is_object() {
-                json!({"profile":file["notify"]["profile"]})
-            } else {
-                Value::Null
-            };
-            return Ok((200, json!({"passkeys":keys,"notify":notify})));
-        }
-        ("PUT", "/notify") => {
-            file["notify"] = match body.get("profile") {
-                Some(Value::Null) => Value::Null,
-                Some(Value::String(id)) => {
-                    let url = data["credentials"]["pagerio"][id]["url"]
-                        .as_str()
-                        .ok_or_else(|| {
-                            Error("NOT_FOUND", "No pagerio profile with that name".into())
-                        })?;
-                    let url = crate::pagerio::parse_url(url)?.to_string();
-                    json!({"url":url,"profile":id,"hubUrl":origin})
-                }
-                _ => return Err(invalid("profile must be a string or null")),
-            }
-        }
-        ("POST", "/notify/test") => {
-            page(
-                &file["notify"],
-                "agentio test",
-                "Pages like this arrive when the hub restarts locked.",
-            )?;
-            return Ok((204, Value::Null));
-        }
-        ("DELETE", path) => {
-            let id = decode_segment(path.strip_prefix('/').ok_or_else(fail)?)?;
-            let keys = file["passkeys"].as_array_mut().unwrap();
-            let index = keys
-                .iter()
-                .position(|k| k["id"] == id.as_ref())
-                .ok_or_else(|| Error("NOT_FOUND", "Passkey not found".into()))?;
-            keys.remove(index);
-        }
-        _ => return Err(Error("NOT_FOUND", "Unknown passkey action".into())),
+    if method == "GET" && op.is_empty() {
+        let file = load_for(vault)?;
+        let keys = items(&file, "passkeys")
+            .iter()
+            .map(public)
+            .collect::<Vec<_>>();
+        let notify = if file["notify"].is_object() {
+            json!({"profile":file["notify"]["profile"]})
+        } else {
+            Value::Null
+        };
+        return Ok((200, json!({"passkeys":keys,"notify":notify})));
     }
-    save(vault.home, &file)?;
-    Ok((204, Value::Null))
+    update(vault, |file| {
+        match (method, op) {
+            ("PUT", "/notify") => {
+                file["notify"] = match body.get("profile") {
+                    Some(Value::Null) => Value::Null,
+                    Some(Value::String(id)) => {
+                        let url = data["credentials"]["pagerio"][id]["url"]
+                            .as_str()
+                            .ok_or_else(|| {
+                                Error("NOT_FOUND", "No pagerio profile with that name".into())
+                            })?;
+                        let url = crate::pagerio::parse_url(url)?.to_string();
+                        json!({"url":url,"profile":id,"hubUrl":origin})
+                    }
+                    _ => return Err(invalid("profile must be a string or null")),
+                }
+            }
+            ("DELETE", path) => {
+                let id = decode_segment(path.strip_prefix('/').ok_or_else(fail)?)?;
+                let keys = file["passkeys"].as_array_mut().unwrap();
+                let index = keys
+                    .iter()
+                    .position(|k| k["id"] == id.as_ref())
+                    .ok_or_else(|| Error("NOT_FOUND", "Passkey not found".into()))?;
+                keys.remove(index);
+            }
+            _ => return Err(Error("NOT_FOUND", "Unknown passkey action".into())),
+        }
+        Ok((204, Value::Null))
+    })
 }

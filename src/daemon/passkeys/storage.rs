@@ -49,16 +49,21 @@ pub(super) fn load_for(vault: VaultRef<'_>) -> Result<Value> {
     }
     Ok(file)
 }
-pub(super) fn save(home: &Path, file: &Value) -> Result<()> {
-    let _lock = crate::store::writer_lock(home)?;
-    if fs::read_to_string(home.join("vault.path"))?.trim() != text(file, "vaultPath") {
-        return Err(config("Vault changed during passkey operation"));
-    }
+// Two daemons may share the same home. Read inside the writer lock so a
+// notification edit cannot revive a deleted key or roll back its counter.
+pub(super) fn update<T>(
+    vault: VaultRef<'_>,
+    edit: impl FnOnce(&mut Value) -> Result<T>,
+) -> Result<T> {
+    let _lock = crate::store::writer_lock(vault.home)?;
+    let mut file = load_for(vault)?;
+    let result = edit(&mut file)?;
     crate::store::private(
-        &home.join("passkeys.json"),
-        &serde_json::to_vec_pretty(file).map_err(|_| config("Unable to serialize passkeys"))?,
+        &vault.home.join("passkeys.json"),
+        &serde_json::to_vec_pretty(&file).map_err(|_| config("Unable to serialize passkeys"))?,
         false,
-    )
+    )?;
+    Ok(result)
 }
 fn cipher(prf: &[u8], salt: &str) -> Result<Aes256Gcm> {
     let salt = decode(salt)?;
@@ -89,4 +94,38 @@ pub(super) fn unwrap(item: &Value, prf: &[u8]) -> Result<Zeroizing<String>> {
         .decrypt(Nonce::from_slice(nonce), data)
         .map_err(|_| fail())?;
     Ok(Zeroizing::new(String::from_utf8(pw).map_err(|_| fail())?))
+}
+
+#[test]
+fn shared_passkey_edits_are_serialized() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let path = home.join("test.vault");
+    fs::write(home.join("vault.path"), path.as_os_str().as_encoded_bytes()).unwrap();
+    let vault = VaultRef { home, path: &path };
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                barrier.wait();
+                update(vault, |file| {
+                    let changes = file["changes"].as_u64().unwrap_or_default();
+                    std::thread::yield_now();
+                    file["changes"] = (changes + 1).into();
+                    Ok(())
+                })
+                .unwrap();
+            });
+        }
+    });
+    let saved = load_for(vault).unwrap();
+    assert_eq!(saved["changes"], 8);
+    let rejected: Result<()> = update(vault, |file| {
+        file["changes"] = 0.into();
+        Err(invalid("cancelled"))
+    });
+    assert!(rejected.is_err());
+    assert_eq!(load_for(vault).unwrap(), saved);
+    fs::write(home.join("vault.path"), "different.vault").unwrap();
+    assert!(update(vault, |_| Ok(())).is_err());
 }

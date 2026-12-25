@@ -180,10 +180,14 @@ fn error_response(Error(code, detail): Error) -> (u16, Value) {
 }
 fn respond(req: Request, (code, body): (u16, Value)) {
     let _ = req.respond(
-        Response::from_string(body.to_string())
-            .with_status_code(code)
-            .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
-            .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
+        Response::from_string(if code == 204 {
+            String::new()
+        } else {
+            body.to_string()
+        })
+        .with_status_code(code)
+        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
     );
 }
 struct State {
@@ -515,7 +519,10 @@ pub fn run(
         }) {
             pending.remove(i)
         } else {
-            let interval = if state.refresh.running.is_empty() && !state.checks.active() {
+            let interval = if state.refresh.running.is_empty()
+                && !state.checks.active()
+                && state.admin.deliveries.is_empty()
+            {
                 200
             } else {
                 20
@@ -585,6 +592,7 @@ pub fn run(
         }
         state.sessions.poll(state.data.as_ref());
         state.poll_checks(home, path, &keepalive);
+        state.admin.poll_deliveries();
         if state.admin.dirty {
             modified = None;
             state.admin.dirty = false;
@@ -619,6 +627,10 @@ pub fn run(
             let (code, body) = state.respond(vault, &mut req);
             if was_locked != state.data.is_none() {
                 keepalive.poll(&mut state, home, path, None);
+            }
+            if let Some(job) = state.admin.page.take() {
+                state.admin.deliveries.push((job, Some(req)));
+                continue;
             }
             if let Some(report) = state.admin.check.take() {
                 state.checks.submit(report, req);
