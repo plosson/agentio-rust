@@ -14,8 +14,7 @@ function denied(cmd:string[],args:string[]){
   assert(link,args.join(" ")+" did not enter OAuth");
   const url=new URL(link);
   const redirect=new URL(url.searchParams.get("redirect_uri")!);
-  assert(["localhost","127.0.0.1"].includes(redirect.hostname));
-  assert(redirect.port);
+  assert.equal(redirect.href,"http://localhost:3000/callback");
   assert(url.searchParams.has("client_id"));
   for(const key of ["client_id","state","redirect_uri"])url.searchParams.delete(key);
   assert(err.includes("access_denied"));

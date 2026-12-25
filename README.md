@@ -194,6 +194,8 @@ Spotify library search matches names without regard to accents or case. It check
 
 ### Service setup
 
+GitHub and Google sign-in reserve the first available loopback port from 3000 through 3010 and use `http://localhost:<port>/callback`. External OAuth plugins use the same range unless they specify a port. MCP tries to reuse the registered callback for the same issuer. When pasting a redirect, copy the complete URL. Rust checks the callback address and rejects duplicate authorization parameters. MCP also requires matching state and checks the issuer when supplied or required by the server.
+
 - Jira and Confluence use `AGENTIO_ATLASSIAN_CLIENT_ID` and `AGENTIO_ATLASSIAN_CLIENT_SECRET`. Register `http://localhost:9999/callback` for the Atlassian app. Run `agentio profile add jira --no-browser` or `agentio profile add confluence --no-browser` to paste the redirect address. Port 9999 must be available even when pasting. If several sites are available, use an interactive terminal to select one with the arrow keys and Enter.
 - Google requires `AGENTIO_GOOGLE_CLIENT_ID` and `AGENTIO_GOOGLE_CLIENT_SECRET`.
 - GitHub uses `AGENTIO_GITHUB_CLIENT_ID` and `AGENTIO_GITHUB_CLIENT_SECRET`. GitHub Actions installation requires a local vault and exports its complete config and credentials.

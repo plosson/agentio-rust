@@ -266,9 +266,9 @@ pub fn signin(url: &str, a: &Args, c: &mut Value, header: &str, existing: &Value
         .ok()
         .and_then(|u| u.port())
         .filter(|p| *p > 1023 && existing["issuer"] == meta["issuer"]);
-    let listener = tiny_http::Server::http(("127.0.0.1", previous.unwrap_or(0)))
-        .or_else(|_| tiny_http::Server::http(("127.0.0.1", 0)))
-        .map_err(|e| config(e.to_string()))?;
+    let listener = previous
+        .and_then(|port| crate::oauth::listen("MCP server", "localhost", port).ok())
+        .map_or_else(|| crate::oauth::listen("MCP server", "localhost", 0), Ok)?;
     let port = listener.server_addr().to_ip().unwrap().port();
     let redirect = format!("http://localhost:{port}/callback");
     let client = if !a.has("client-id")
@@ -301,26 +301,33 @@ pub fn signin(url: &str, a: &Args, c: &mut Value, header: &str, existing: &Value
     if !scope.is_empty() {
         authorize.query_pairs_mut().append_pair("scope", &scope);
     }
-    eprintln!("Open this URL to authorize MCP server:\n{authorize}");
-    let callback = |raw: &str| -> Result<String> {
-        let code = crate::oauth::callback(raw, &redirect, &state)?;
-        let url = Url::parse(raw).map_err(|_| auth("Invalid redirect"))?;
-        let mut issuers = url.query_pairs().filter(|(k, _)| k == "iss");
-        if issuers.next().map_or(
-            meta["authorization_response_iss_parameter_supported"] == true,
-            |(_, v)| v != text(&meta, "issuer"),
-        ) || issuers.next().is_some()
-        {
-            return Err(auth("Authorization response issuer mismatch"));
-        }
-        Ok(code)
-    };
     let code = crate::oauth::wait(
         &listener,
         &redirect,
+        "MCP server",
         authorize.as_str(),
         a.has("no-browser"),
-        callback,
+        |raw, pasted| {
+            let response = crate::oauth::answer("MCP server", raw, &redirect, Some(&state), pasted)
+                .map_err(|Error(_, message)| Error("AUTH_FAILED", message))?;
+            if response.state.is_none() {
+                return Err(auth(
+                    "The pasted value is not the full redirect URL (no matching state)\nSuggestion: Copy the whole address bar contents, starting with http://",
+                ));
+            }
+            match response.issuer {
+                None if meta["authorization_response_iss_parameter_supported"] == true => {
+                    return Err(auth("Authorization response has no iss parameter"));
+                }
+                Some(issuer) if issuer != text(&meta, "issuer") => {
+                    return Err(auth(
+                        "Authorization response came from another issuer (iss mismatch)",
+                    ));
+                }
+                _ => (),
+            }
+            Ok(response.code)
+        },
     )?;
     for (k, v) in client.as_object().unwrap() {
         if !v.is_null() {

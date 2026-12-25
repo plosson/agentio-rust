@@ -52,16 +52,16 @@ async function run(...args:string[]){
  const [status,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
  assert.equal(status,0,err);return out.trim()
 }
-async function signin(valid:boolean,token?:string){
+async function signin(valid:boolean,token?:string,failure="issuer"){
  const args=token?['profile','reauth','secure','default','--no-browser']:['mcp','add','secure',String(fixture.url)+'mcp'];
  const proc=spawn(cli,args,{env:token?{...env,AGENTIO_TOKEN:token,AGENTIO_HOME:home+'/client'}:env});
  const timer=setTimeout(()=>proc.kill(),20000);
  const lines=createInterface({input:proc.stderr});
  const done=once(proc,'exit');
  try{
-  let saw=false;
+  let saw=false,errors='';
   for await(const line of lines){
-   if(!line.startsWith('http://'))continue;
+   if(!line.trim().startsWith('http://')){errors+=line+'\n';continue;}
    saw=true;
    const url=new URL(line),q=url.searchParams;
    assert.equal(q.get('scope'),'read notes');
@@ -70,18 +70,24 @@ async function signin(valid:boolean,token?:string){
    assert.equal(q.get('code_challenge_method'),'S256');
    challenge=q.get('code_challenge')!;
    const reply=new URL(redirect);
+   assert.equal(reply.port,'3000');
+   if(!valid&&failure==='bare'){proc.stdin.end('test-code\n');continue;}
    reply.hostname='127.0.0.1';
    reply.search=new URLSearchParams({code:'test-code',state:q.get('state')!,iss:valid?url.origin:'https://invalid.example'}).toString();
+   if(!valid&&failure==='missing')reply.searchParams.delete('iss');
    assert.equal((await fetch(reply)).status,valid?200:400);
   }
   assert(saw);
   const [status]=await done;
-  if(valid)assert.equal(status,0);else assert.notEqual(status,0);
+  if(valid)assert.equal(status,0);else{
+   assert.notEqual(status,0);
+   assert.match(errors,failure==="bare"?/not the full redirect URL/:failure==="missing"?/has no iss parameter/:/iss mismatch/);
+  }
  }finally{clearTimeout(timer);proc.kill()}
 }
 try{
  await run('vault','init','--no-migrate');
- await signin(false);
+ for(const failure of ["issuer","missing","bare"])await signin(false,undefined,failure);
  assert.equal(exchanges,0);
  await signin(true);
  assert.equal(exchanges,1);

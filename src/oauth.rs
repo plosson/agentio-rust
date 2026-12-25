@@ -39,6 +39,25 @@ pub(crate) fn launch_browser(raw: &str) -> bool {
     true
 }
 
+// Reserve the socket while building the authorization URL so another
+// process cannot claim the chosen port between discovery and use.
+pub(crate) fn listen(service: &str, host: &str, port: u16) -> Result<tiny_http::Server> {
+    let bind = |port| tiny_http::Server::http(("127.0.0.1", port));
+    if port == 0 {
+        return (3000..=3010).find_map(|p| bind(p).ok()).ok_or_else(|| {
+            Error(
+                "UNKNOWN_ERROR",
+                "No available port found in range 3000-3010".into(),
+            )
+        });
+    }
+    bind(port).map_err(|e|{
+        if e.downcast_ref::<std::io::Error>().is_some_and(|io|io.kind()==std::io::ErrorKind::AddrInUse) {
+            config(format!("{service} sign-in needs port {port} on {host}, and another program is using it\nSuggestion: Stop the program using {host}:{port}, then try again"))
+        }else{config(e.to_string())}
+    })
+}
+
 pub fn authorize(
     svc: &str,
     manual: bool,
@@ -46,37 +65,43 @@ pub fn authorize(
     base: &str,
     mut params: Vec<(&str, String)>,
 ) -> Result<(String, String)> {
-    let listener =
-        tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| {
-            if e.downcast_ref::<std::io::Error>().is_some_and(|io|io.kind()==std::io::ErrorKind::AddrInUse) {
-                let host=if svc=="Spotify"{"127.0.0.1"}else{"localhost"};
-                return config(format!("{svc} sign-in needs port {port} on {host}, and another program is using it\nSuggestion: Stop the program using {host}:{port}, then try again"))
-            }
-            config(e.to_string())
-        })?;
-    let addr = listener
-        .server_addr()
-        .to_ip()
-        .ok_or_else(|| config("Missing callback address"))?;
-    let redirect = if svc == "Spotify" {
-        format!("http://{addr}/callback")
-    } else if svc == "ChatGPT" {
-        format!("http://localhost:{}/auth/callback", addr.port())
-    } else if svc == "Google" {
-        format!("http://{addr}/")
+    let host = if svc == "Spotify" {
+        "127.0.0.1"
     } else {
-        format!("http://localhost:{}/callback", addr.port())
+        "localhost"
     };
+    let listener = listen(svc, host, port)?;
+    let port = listener.server_addr().to_ip().unwrap().port();
+    let path = if svc == "ChatGPT" {
+        "/auth/callback"
+    } else {
+        "/callback"
+    };
+    let redirect = format!("http://{host}:{port}{path}");
     let state = crate::crypto::random_key();
     params.push(("redirect_uri", redirect.clone()));
     params.push(("state", state.clone()));
     let auth = query(base, &params);
+    let code = wait(&listener, &redirect, svc, &auth, manual, |raw, pasted| {
+        parse_redirect(svc, raw, &redirect, &state, pasted)
+    })?;
+    Ok((code, redirect))
+}
+
+pub(crate) fn wait<T>(
+    listener: &tiny_http::Server,
+    redirect: &str,
+    svc: &str,
+    auth: &str,
+    manual: bool,
+    parse: impl FnOnce(&str, bool) -> Result<T>,
+) -> Result<T> {
     if manual {
         eprintln!("\nOpen this URL in a browser on any machine to authorize {svc}:\n\n  {auth}\n");
     } else {
         eprintln!("\nOpening browser for {svc} authorization...");
         eprintln!("If the browser doesn't open, visit:\n{auth}\n");
-        if !launch_browser(&auth) {
+        if !launch_browser(auth) {
             eprintln!("No browser could be opened on this machine.\n");
         }
     }
@@ -84,30 +109,18 @@ pub fn authorize(
         "Waiting for the browser to come back.\nOn a remote machine the redirect lands on this host and your browser cannot\nreach it - approve access anyway, then paste the address bar contents here.\n"
     );
     eprint!("? Redirect URL (or code): ");
-    let code = receive(&listener, &redirect, |raw, pasted| {
-        parse_redirect(svc, raw, &redirect, &state, pasted)
-    })?;
-    Ok((code, redirect))
+    receive(listener, redirect, parse)
+}
+
+fn sign_in_failed(message: impl std::fmt::Display) -> Error {
+    Error(
+        "AUTH_FAILED",
+        format!("{message}\nSuggestion: Run the command again and approve access in the browser"),
+    )
 }
 
 /// Poll stdin only while waiting for the callback. A detached blocking reader
 /// could consume the next prompt's answer after a browser has completed login.
-pub(crate) fn wait<T>(
-    listener: &tiny_http::Server,
-    redirect: &str,
-    auth: &str,
-    manual: bool,
-    parse: impl FnOnce(&str) -> Result<T>,
-) -> Result<T> {
-    if !manual {
-        launch_browser(auth);
-    }
-    eprintln!(
-        "Waiting for the browser to come back.\nOn a remote machine, paste the redirect URL here."
-    );
-    receive(listener, redirect, |raw, _| parse(raw))
-}
-
 fn receive<T>(
     listener: &tiny_http::Server,
     redirect: &str,
@@ -123,7 +136,7 @@ fn receive<T>(
     let origin = expected.origin().ascii_serialization();
     let req = loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let timeout = || Error("AUTH_FAILED", "OAuth flow timed out after 5 minutes".into());
+        let timeout = || sign_in_failed("OAuth flow timed out after 5 minutes");
         if remaining.is_zero() {
             return Err(timeout());
         }
@@ -211,18 +224,48 @@ pub(crate) fn parse_redirect(
     state: &str,
     pasted: bool,
 ) -> Result<String> {
-    if !raw.starts_with("http://") && !raw.starts_with("https://") {
-        return Ok(raw.to_owned());
+    Ok(answer(svc, raw, redirect, Some(state), pasted)?.code)
+}
+
+pub(crate) struct Answer {
+    pub code: String,
+    pub state: Option<String>,
+    pub issuer: Option<String>,
+}
+
+pub(crate) fn answer(
+    svc: &str,
+    raw: &str,
+    redirect: &str,
+    expected: Option<&str>,
+    pasted: bool,
+) -> Result<Answer> {
+    if pasted && !raw.starts_with("http://") && !raw.starts_with("https://") {
+        if raw.trim().is_empty() {
+            return Err(invalid("An authorization code is required"));
+        }
+        return Ok(Answer {
+            code: raw.trim().to_owned(),
+            state: None,
+            issuer: None,
+        });
     }
     let url=url::Url::parse(raw).map_err(|_|invalid("Could not parse the pasted redirect URL\nSuggestion: Copy the whole address bar, starting with http://"))?;
     let param = |name: &str| {
         url.query_pairs()
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.into_owned())
-            .filter(|v| !v.is_empty())
     };
-    if let Some(err) = param("error") {
+    let failed = |msg: String| {
+        if pasted {
+            Error("AUTH_FAILED", msg)
+        } else {
+            sign_in_failed(msg)
+        }
+    };
+    if let Some(err) = param("error").filter(|e| !e.is_empty()) {
         let detail = param("error_description")
+            .filter(|s| !s.is_empty())
             .map(|v| format!(" - {v}"))
             .unwrap_or_default();
         let reason = if pasted {
@@ -230,55 +273,35 @@ pub(crate) fn parse_redirect(
         } else {
             "OAuth error"
         };
-        return Err(Error(
-            "AUTH_FAILED",
-            format!("{svc} {reason}: {err}{detail}"),
-        ));
+        return Err(failed(format!("{svc} {reason}: {err}{detail}")));
     }
-    if param("state").as_deref() != Some(state) {
-        return Err(Error(
-            "AUTH_FAILED",
-            "OAuth state mismatch - possible CSRF attack".into(),
-        ));
+    let state = param("state").filter(|v| !v.is_empty());
+    if expected.is_some() && state.as_deref() != expected {
+        return Err(failed("OAuth state mismatch - possible CSRF attack".into()));
     }
-    if pasted && param("code").is_none() {
-        return Err(invalid(
-            "No \"code\" parameter found in the pasted redirect URL\nSuggestion: Copy the full URL from the browser address bar after approving access",
-        ));
+    let code=param("code").filter(|s|!s.is_empty()).ok_or_else(|| if pasted{
+        invalid("No \"code\" parameter found in the pasted redirect URL\nSuggestion: Copy the full URL from the browser address bar after approving access")
+    }else{
+        sign_in_failed("Missing authorization code in OAuth callback")
+    })?;
+    if raw.split_once('?').map(|s| s.0) != Some(redirect)
+        || ["code", "state", "iss", "error"]
+            .iter()
+            .any(|key| url.query_pairs().filter(|(k, _)| k == *key).count() > 1)
+    {
+        return Err(Error("AUTH_FAILED", "Invalid OAuth callback".into()));
     }
-    callback(raw, redirect, state)
-}
-pub(crate) fn callback(raw: &str, redirect: &str, state: &str) -> Result<String> {
-    let bad = || Error("AUTH_FAILED", "Invalid OAuth callback".into());
-    let url = url::Url::parse(raw).map_err(|_| bad())?;
-    if raw.split_once('?').map(|s| s.0) != Some(redirect) {
-        return Err(bad());
-    }
-    let mut code = None;
-    let mut valid = false;
-    for (k, v) in url.query_pairs() {
-        match k.as_ref() {
-            "state" if !valid && v == state => valid = true,
-            "code" if code.is_none() && !v.is_empty() => code = Some(v.into_owned()),
-            "error" | "code" | "state" => return Err(bad()),
-            _ => (),
-        }
-    }
-    if !valid {
-        return Err(Error(
-            "AUTH_FAILED",
-            "OAuth state mismatch - possible CSRF attack".into(),
-        ));
-    }
-    code.ok_or_else(|| {
-        Error(
-            "AUTH_FAILED",
-            "Missing authorization code in OAuth callback".into(),
-        )
+    Ok(Answer {
+        code,
+        state,
+        issuer: param("iss"),
     })
 }
 #[test]
 fn validate_redirect() {
+    let callback = |raw: &str, redirect: &str, state: &str| {
+        parse_redirect("Example", raw, redirect, state, false)
+    };
     let redirect = "http://localhost:9000/callback";
     for suffix in [
         "?code=a",
@@ -314,6 +337,6 @@ fn compare_browser() {
         if svc == "ChatGPT" {
             assert!(redirect.ends_with("/auth/callback"))
         }
-        assert!(redirect.ends_with(if svc == "Google" { "/" } else { "/callback" }));
+        assert!(redirect.ends_with("/callback"));
     }
 }

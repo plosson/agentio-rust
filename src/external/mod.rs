@@ -39,16 +39,24 @@ fn invoke(path: &Path, mut input: Value) -> Result<Value> {
                 if pending.is_some() || !matches!(text(&input, "action"), "setup" | "reauth") {
                     return Err(invalid("Unexpected OAuth setup request"));
                 }
-                let flow = oauth::Pending::reserve(spec)?;
-                writeln!(stdin, "{}", json!({"redirectUri":flow.redirect}))?;
-                pending = Some(flow);
+                let result = oauth::Pending::reserve(spec).map(|flow| {
+                    let value = json!({"redirectUri":flow.redirect});
+                    pending = Some(flow);
+                    value
+                });
+                writeln!(stdin, "{}", setup::reply(result))?;
+                continue;
+            }
+            if v["oauthCancel"] == true {
+                pending.take();
+                writeln!(stdin, "{}", setup::reply(Ok(Value::Null)))?;
                 continue;
             }
             if let Some(auth) = v["oauthAuthorize"].as_str() {
                 let flow = pending
                     .take()
                     .ok_or_else(|| invalid("OAuth callback was not reserved"))?;
-                let answer = flow.finish(auth, input["options"]["noBrowser"] == true)?;
+                let answer = setup::reply(flow.finish(auth, input["options"]["noBrowser"] == true));
                 writeln!(stdin, "{answer}")?;
                 continue;
             }

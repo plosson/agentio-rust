@@ -42,10 +42,15 @@ try {
     },
     async oauth(opts) {
       const {serviceName,expectedState,host,port,path}=opts;
-      send({oauthReserve:{serviceName,expectedState,host,port,path}});
-      const {redirectUri}=await receive();
-      send({oauthAuthorize:String(opts.authorizationUrl(redirectUri))});
-      return await receive();
+      const {redirectUri}=await exchange({oauthReserve:{serviceName,expectedState,host,port,path}});
+      let url;
+      try {
+        url=String(opts.authorizationUrl(redirectUri));
+      } catch(error) {
+        await exchange({oauthCancel:true});
+        throw error;
+      }
+      return exchange({oauthAuthorize:url});
     },
     runInTerminal:args=>exchange({terminal:args})
   };

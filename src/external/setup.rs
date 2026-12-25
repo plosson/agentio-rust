@@ -128,7 +128,11 @@ pub(super) fn respond(msg: &Value, action: &str) -> Option<Value> {
         return None;
     }
     // Return validation errors to the plugin so it can catch and retry a question.
-    Some(match answer(msg, action) {
+    Some(reply(answer(msg, action)))
+}
+
+pub(super) fn reply(answer: Result<Value>) -> Value {
+    match answer {
         Ok(value) => json!({"answer":value}),
         Err(Error(code, detail)) => {
             let (message, suggestion) = detail
@@ -136,7 +140,7 @@ pub(super) fn respond(msg: &Value, action: &str) -> Option<Value> {
                 .map_or((detail.as_str(), None), |(m, s)| (m, Some(s)));
             json!({"code":code,"error":message,"suggestion":suggestion})
         }
-    })
+    }
 }
 
 fn collect(cat: &Value, id: &str, a: &Args) -> Result<Value> {

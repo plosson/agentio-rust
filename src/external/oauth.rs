@@ -24,23 +24,16 @@ impl Pending {
             ));
         }
         let service = text(spec, "serviceName").to_owned();
-        let ports = if spec["port"].is_null() {
-            3000..=3010
+        let requested = if spec["port"].is_null() {
+            0
         } else {
-            let port = spec["port"]
+            spec["port"]
                 .as_u64()
                 .and_then(|n| u16::try_from(n).ok())
                 .filter(|p| *p > 0)
-                .ok_or_else(|| invalid("Invalid OAuth port"))?;
-            port..=port
+                .ok_or_else(|| invalid("Invalid OAuth port"))?
         };
-        let listener=ports.clone().find_map(|port|Server::http(("127.0.0.1",port)).ok()).ok_or_else(||{
-            if ports.start()==ports.end(){
-                config(format!("{service} sign-in needs port {} on {host}, and another program is using it",ports.start()))
-            }else{
-                config("No available port found in range 3000-3010")
-            }
-        })?;
+        let listener = crate::oauth::listen(&service, host, requested)?;
         let port = listener.server_addr().to_ip().unwrap().port();
         let redirect = format!("http://{host}:{port}{path}");
         let state = spec["expectedState"].as_str().map(str::to_string);
@@ -53,54 +46,29 @@ impl Pending {
     }
     pub fn finish(self, auth: &str, manual: bool) -> Result<Value> {
         crate::keys::origin(auth)?;
-        eprintln!("Open this URL to authorize {}:\n{auth}", self.service);
-        crate::oauth::wait(&self.listener, &self.redirect, auth, manual, |raw| {
-            let mut answer = json!({"redirectUri":self.redirect});
-            if !raw.starts_with("https://") && !raw.starts_with("http://") {
-                answer["code"] = raw.into();
-                return Ok(answer);
-            }
-            if raw.split_once('?').map(|s| s.0) != Some(self.redirect.as_str()) {
-                return Err(Error(
-                    "AUTH_FAILED",
-                    "Invalid authorization redirect".into(),
-                ));
-            }
-            let url = url::Url::parse(raw)
-                .map_err(|_| invalid("Could not parse the pasted redirect URL"))?;
-            for (key, value) in url.query_pairs() {
-                match key.as_ref() {
-                    "error" => {
-                        return Err(Error(
-                            "AUTH_FAILED",
-                            format!("{} denied the authorization: {value}", self.service),
-                        ));
-                    }
-                    "state" | "code" | "iss" => {
-                        if !answer[key.as_ref()].is_null() {
-                            return Err(Error(
-                                "AUTH_FAILED",
-                                "Duplicate OAuth callback parameter".into(),
-                            ));
-                        }
-                        answer[key.as_ref()] = value.into_owned().into()
-                    }
-                    _ => (),
+        crate::oauth::wait(
+            &self.listener,
+            &self.redirect,
+            &self.service,
+            auth,
+            manual,
+            |raw, pasted| {
+                let response = crate::oauth::answer(
+                    &self.service,
+                    raw,
+                    &self.redirect,
+                    self.state.as_deref(),
+                    pasted,
+                )?;
+                let mut answer = json!({"redirectUri":self.redirect,"code":response.code});
+                if let Some(state) = response.state {
+                    answer["state"] = state.into()
                 }
-            }
-            if self.state.as_deref().is_some_and(|s| answer["state"] != s) {
-                return Err(Error(
-                    "AUTH_FAILED",
-                    "OAuth state mismatch - possible CSRF attack".into(),
-                ));
-            }
-            if text(&answer, "code").is_empty() {
-                return Err(Error(
-                    "AUTH_FAILED",
-                    "Missing authorization code in OAuth callback".into(),
-                ));
-            }
-            Ok(answer)
-        })
+                if let Some(issuer) = response.issuer {
+                    answer["iss"] = issuer.into()
+                }
+                Ok(answer)
+            },
+        )
     }
 }
