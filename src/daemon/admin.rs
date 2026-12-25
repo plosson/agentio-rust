@@ -291,11 +291,13 @@ impl Admin {
             return Ok((200, json!({"ok":true})));
         }
         if let Some(op) = path.strip_prefix("/ui/api/passkeys") {
-            let origin = keys::origin(&format!(
-                "{}://{}",
-                if secure { "https" } else { "http" },
-                header(req, "Host")
-            ))?;
+            let origin = web::origin(req);
+            // Listing, removing or clearing settings needs no relying party.
+            let relying_party = || {
+                origin
+                    .as_deref()
+                    .ok_or_else(|| invalid("Passkeys need a plain host name"))
+            };
             let public =
                 method == "POST" && matches!(op, "/unlock/options" | "/unlock" | "/handoff");
             if !public && !auth {
@@ -327,7 +329,7 @@ impl Admin {
                     .check(req, 30, "Too many sign-in requests, try again in a minute")?;
             }
             if method == "POST" && op == "/register/options" {
-                passkeys::core(&origin)?;
+                passkeys::core(relying_party()?)?;
             }
             if method == "POST" && matches!(op, "/unlock" | "/handoff" | "/register/options") {
                 self.limit(req)?
@@ -345,7 +347,9 @@ impl Admin {
             }
             if public {
                 match op {
-                    "/unlock/options" => return Ok((200, self.passkeys.options(vault, &origin)?)),
+                    "/unlock/options" => {
+                        return Ok((200, self.passkeys.options(vault, relying_party()?)?));
+                    }
                     "/handoff" => {
                         self.passkeys.redeem(&input)?;
                         if data.is_none() {
@@ -367,10 +371,10 @@ impl Admin {
                         } else {
                             None
                         };
-                        passkeys::core(&origin)?;
+                        passkeys::core(relying_party()?)?;
                         let pw = self.passkeys.unlock(
                             vault,
-                            &origin,
+                            relying_party()?,
                             &input["response"],
                             self.resident.as_deref().map(String::as_str),
                         )?;
@@ -414,7 +418,7 @@ impl Admin {
                 return Ok((
                     200,
                     self.passkeys
-                        .register(vault, &origin, &sid, step, &input, pw)?,
+                        .register(vault, relying_party()?, &sid, step, &input, pw)?,
                 ));
             }
             if method == "POST" && op == "/notify/test" {
@@ -424,7 +428,7 @@ impl Admin {
                 self.page = Some(passkeys::TestPage::start(vault, sid)?);
                 return Ok((202, Value::Null));
             }
-            return passkeys::manage(vault, &origin, &method, op, current, &input);
+            return passkeys::manage(vault, origin.as_deref(), &method, op, current, &input);
         }
         if !auth {
             return Err(Error("AUTH_FAILED", "Unauthorized".into()));

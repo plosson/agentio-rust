@@ -15,16 +15,16 @@ const env={...process.env,AGENTIO_NO_AUTO_UPDATE:'1',NODE_ENV:'test',HOME:dir,AG
 const init=Bun.spawnSync([cli,'vault','init','--no-migrate'],{env});
 assert.equal(init.exitCode,0,init.stderr.toString());
 const software=new SoftAuthenticator(), synced=new SoftAuthenticator({prfAtCreate:true,zeroCounter:true});
-async function daemonTest(test,server=cmd){
+async function daemonTest(test,server=cmd,proxy=false){
  const proc=spawn(server[0],[...server.slice(1),'daemon','start','--host','127.0.0.1','--port','0','--json'],{env:{...env,AGENTIO_PASSPHRASE:''}});
  const lines=createInterface({input:proc.stdout});
  const timer=setTimeout(()=>proc.kill(),45000);
  try{
   const {url}=JSON.parse((await once(lines,'line'))[0]);
-  const origin=url.replace('127.0.0.1','localhost');
+  const origin=proxy?"https://vault.example.test:8443":url.replace('127.0.0.1','localhost');
   let cookie='';
   async function api(path,body?,expected=200,method=body?'POST':'GET'){
-   const r=await fetch(url+'/ui/api/'+path,{method,headers:{cookie,host:new URL(origin).host,'content-type':'application/json'},body:body?JSON.stringify(body):undefined});
+   const r=await fetch(url+'/ui/api/'+path,{method,headers:{cookie,host:proxy?"Vault.Example.TEST:8443":new URL(origin).host,...(proxy?{"x-forwarded-proto":"https"}:{}),'content-type':'application/json'},body:body?JSON.stringify(body):undefined});
    const out=r.status===204?null:await r.json();
    assert.equal(r.status,expected,path+' '+JSON.stringify(out));
    if(r.headers.has('set-cookie'))cookie=r.headers.get('set-cookie')!.split(';')[0];
@@ -33,6 +33,20 @@ async function daemonTest(test,server=cmd){
   await test(api,origin)
  }finally{clearTimeout(timer);proc.kill();lines.close()}
 }
+// The TLS proxy preserves Host casing. A browser signs the canonical origin.
+await daemonTest(async(api,origin)=>{
+ const device=new SoftAuthenticator({prfAtCreate:true});
+ await api('unlock',{passphrase});
+ const options=await api('passkeys/register/options',{name:"proxy",passphrase});
+ assert.equal(options.rp.id,"vault.example.test");
+ await api('passkeys/register/verify',{response:await device.create(options,origin)});
+ await api('lock',{},204);
+ const assertion=await api('passkeys/unlock/options',{});
+ assert.equal(assertion.rpId,options.rp.id);
+ await api('passkeys/unlock',{response:await device.get(assertion,origin)});
+ assert((await api('session')).authenticated);
+ await api('passkeys/'+device.id,undefined,204,'DELETE');
+},cmd,true);
 await daemonTest(async(api,origin)=>{
  await api('passkeys',undefined,401);
  await api('unlock',{passphrase});

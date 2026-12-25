@@ -37,8 +37,8 @@ async function exercise(cmd:string[]){
  try{
   const {url}=JSON.parse((await once(lines,"line"))[0]);
   let cookie="";
-  async function api(path:string,method="GET",body?:unknown){
-    const res=await fetch(url+"/ui/api/"+path,{method,headers:{cookie,"content-type":"application/json"},
+  async function api(path:string,method="GET",body?:unknown,headers:Record<string,string>={}){
+    const res=await fetch(url+"/ui/api/"+path,{method,headers:{cookie,...headers,"content-type":"application/json"},
       body:JSON.stringify(body),signal:AbortSignal.timeout(5000)});
     if(res.headers.has("set-cookie"))cookie=res.headers.get("set-cookie")!.split(";")[0];
     const raw=await res.text();
@@ -70,6 +70,21 @@ async function exercise(cmd:string[]){
     event.page.url="HUB/ui";
   }
   const report={results,pages:events.splice(0)};
+  // A proxied dashboard must bind passkeys and send restart links to
+  // the same public host that the installation guide advertises.
+  mode=200;
+  for(const host of ["Hub.Example.TEST:8443","vault_box.example.test","vault.example.test.","[::1]:8080","127.0.0.1:8080"]){
+    const headers={host,"x-forwarded-proto":"https"};
+    const options=await api("passkeys/unlock/options","POST",{},headers);
+    if(options.status===200)options.body={rpId:options.body.rpId};
+    results.push(options);
+    const saved=await api("passkeys/notify","PUT",{profile:"phone"},headers);
+    results.push(saved);
+    if(saved.status===204){
+      assert.equal((await test()).status,204);
+      report.pages.push(events.pop());
+    }
+  }
   if(cmd===rust){
     for(const action of ["logout","lock"]){
       assert.equal((await set("phone")).status,204);

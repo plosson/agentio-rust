@@ -7,12 +7,15 @@ import sqlite3
 import subprocess
 import time
 import tempfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+from urllib.parse import urlsplit
 from pathlib import Path
 from selenium import webdriver
 from selenium.common.exceptions import StaleElementReferenceException
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support.ui import Select, WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 
 assert Path("/.dockerenv").exists()
@@ -39,6 +42,27 @@ daemon = subprocess.Popen([cli, "daemon", "start", "--host", "127.0.0.1", "--por
                           env=env, stdout=subprocess.PIPE, text=True)
 login = None
 browser = None
+pager = None
+pages = []
+
+
+class Pager(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # The request path contains the private pager token.
+
+    def do_POST(self):
+        assert self.path == "/p/FixturePhone0001"
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if raw == b"{":
+            self.send_error(400)
+            return
+        pages.append(json.loads(raw))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"id":"test","view_url":"https://example.test/one"}')
+
+
 try:
     hub = json.loads(daemon.stdout.readline())
     assert hub["locked"]
@@ -250,6 +274,12 @@ try:
     click("#confirm-ok")
     visible("#passphrase")
     assert label not in browser.page_source
+    # Add a pager while locked so it appears in the next Settings session.
+    pager = HTTPServer(("127.0.0.1", 0), Pager)
+    Thread(target=pager.serve_forever, daemon=True).start()
+    subprocess.run([cli, "pagerio", "profile", "add", "--profile", "phone", "--url",
+                    f"http://127.0.0.1:{pager.server_port}/p/FixturePhone0001"],
+                   env=dict(env, AGENTIO_PASSPHRASE=password), check=True, stdout=subprocess.DEVNULL)
     # WebAuthn requires a domain. Use the same daemon on localhost with a
     # fresh browser session and a disposable, PRF-capable platform authenticator.
     browser.execute_cdp_cmd("WebAuthn.enable", {})
@@ -262,6 +292,15 @@ try:
     visible("#passphrase").send_keys(password)
     click("#unlock-btn")
     click('[data-tab="settings"]')
+    notify = '[data-change="passkey-notify"]'
+    send_test = '[data-action="passkey-notify-test"]'
+    assert not visible(send_test).is_enabled()
+    Select(visible(notify)).select_by_value("phone")
+    click(send_test)
+    wait.until(lambda b: len(pages) == 1 and b.execute_script("return window.activeCalls === 0"))
+    public_url = hub["url"].replace("127.0.0.1", "localhost") + "/ui"
+    assert pages[0]["url"] == public_url and pages[0]["title"] == "agentio test"
+    assert "FixturePhone0001" not in browser.page_source
     name = visible("#passkey-name")
     name.clear()
     name.send_keys("Docker passkey")
@@ -284,6 +323,23 @@ try:
     browser.execute_cdp_cmd("WebAuthn.removeVirtualAuthenticator", authenticator)
     browser.execute_cdp_cmd("WebAuthn.disable", {})
     print("Chromium verified passkey enrollment, vault unlock and removal")
+    # The locked daemon must be able to page without the vault passphrase.
+    daemon.terminate()
+    daemon.wait(timeout=10)
+    daemon = subprocess.Popen([cli, "daemon", "start", "--host", "127.0.0.1",
+                               "--port", str(urlsplit(hub["url"]).port), "--json"],
+                              env=env, stdout=subprocess.PIPE, text=True)
+    assert json.loads(daemon.stdout.readline())["locked"]
+    wait.until(lambda b: len(pages) == 2)
+    assert pages[1]["url"] == public_url and pages[1]["title"] == "agentio hub restarted"
+    browser.refresh()
+    visible("#passphrase").send_keys(password)
+    click("#unlock-btn")
+    click('[data-tab="settings"]')
+    assert Select(visible(notify)).first_selected_option.get_attribute("value") == "phone"
+    Select(visible(notify)).select_by_value("")
+    wait.until(lambda b: not visible(send_test).is_enabled())
+    print("Chromium verified test pages, locked restart delivery and notification removal")
     errors = [log for log in browser.get_log("browser") if log["level"] == "SEVERE"]
     assert not errors, errors
     print("Chromium verified connection steps, usage charts, filters, profile links, unlock, profile test, escaped description, persistence, scoped CLI approval, machine edits, rotation, access matrix, profile rename and deletion, revocation, navigation and lock")
@@ -293,6 +349,9 @@ except Exception:
         print(re.sub(r"agio1[.\w-]+", "[redacted]", browser.find_element(By.TAG_NAME, "body").text)[:750])
     raise
 finally:
+    if pager:
+        pager.shutdown()
+        pager.server_close()
     if login and login.poll() is None:
         login.terminate()
         login.wait(timeout=5)

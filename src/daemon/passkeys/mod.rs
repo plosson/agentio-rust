@@ -426,7 +426,7 @@ impl Passkeys {
 }
 pub(super) fn manage(
     vault: VaultRef<'_>,
-    origin: &str,
+    origin: Option<&str>,
     method: &str,
     op: &str,
     data: &Value,
@@ -457,6 +457,8 @@ pub(super) fn manage(
                                 Error("NOT_FOUND", "No pagerio profile with that name".into())
                             })?;
                         let url = crate::pagerio::parse_url(url)?.to_string();
+                        let origin = origin
+                            .ok_or_else(|| invalid("The hub address could not be determined"))?;
                         json!({"url":url,"profile":id,"hubUrl":origin})
                     }
                     _ => return Err(invalid("profile must be a string or null")),

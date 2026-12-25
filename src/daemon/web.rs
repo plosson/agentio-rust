@@ -86,7 +86,9 @@ const MCP_CMD_PATTERN = /^[a-z][a-z0-9-]{{1,31}}$/;"#,
         )
 }
 
-fn origin(req: &Request) -> Option<String> {
+/// The public hub address used by the install guide, WebAuthn and restart links.
+/// Accept plain hosts only and canonicalize case and default ports as browsers do.
+pub(super) fn origin(req: &Request) -> Option<String> {
     let host = header(req, "Host");
     let bare = host.split_once(':').map_or(host, |(name, _)| name);
     if !bare.split('.').all(|label| {
