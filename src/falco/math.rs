@@ -147,8 +147,13 @@ fn inputs(a: &Args, src: &Value) -> Result<Vec<Value>> {
         list.push(json!({"label":parts[3],"quantity":parts[2],"unitPrice":parts[1],"vat":parts[0]}))
     }
     if let Some(f) = a.get("lines").filter(|s| !s.is_empty()) {
-        let data = services::input(f).map_err(|_| invalid(format!("Cannot read {f}")))?;
-        if data.trim().is_empty() {
+        let data = if f == "-" {
+            read_stdin_raw()?.unwrap_or_default()
+        } else {
+            let bytes = std::fs::read(f).map_err(|_| invalid(format!("Cannot read {f}")))?;
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        if data.trim_matches(js_space).is_empty() {
             return Err(invalid("--lines - reads stdin, and nothing was piped"));
         }
         let parsed: Value =

@@ -57,6 +57,7 @@ for(const args of [
   ["confluence","update","77"],["confluence","comment","77"],["jira","comment","OPS-1"]
 ]){
   for(const [suffix,stdin] of [
+    [[], "\ufeff  "],
     [[], "text via stdin\n"],[args[1]==="comment"?["text"]:["--content","text"],""],
     [[], " \n"]
   ] as const){

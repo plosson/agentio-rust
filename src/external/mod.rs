@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     os::unix::{io::OwnedFd, net::UnixStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -459,13 +459,9 @@ pub fn prepare<'a>(cat: &'a Value, a: &'a Args) -> Result<Prepared<'a>> {
     }
     let mut input = json!({"args":args,"options":opts});
     if matches!(text(cmd, "input"), "json" | "text")
-        && !std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && let Some(data) = read_stdin()?
     {
-        let mut bytes = vec![];
-        std::io::stdin().read_to_end(&mut bytes)?;
-        if !bytes.is_empty() {
-            input["stdin"] = String::from_utf8_lossy(&bytes).into_owned().into();
-        }
+        input["stdin"] = data.into();
     }
     let op = text(cmd, "path").to_owned();
     // Parse before resolving a profile and keep JS values in the same

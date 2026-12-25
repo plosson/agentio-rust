@@ -86,6 +86,7 @@ for(const hub of [false,true]){
  for(const args of [["contacts"],["contacts","Alice"],["conversations"],read])await check(args,"empty",true,hub);
  for(const args of [["profile","remove"],["profile","rename","--to","other"]])await check(args,"PROFILE_NOT_FOUND",false,hub);
  await check(["profile","update","--description","Synthetic profile"],"",!hub,hub);
+ await check(["send","Team"],"",true,hub,"demo","\ufeff hi \ufeff");
  await check(["send","Team"],"",true,hub,"demo","  first\nsecond \n");
  await check(["send","Team"],"",false,hub);
  await check(["status"],"",false,hub,"");

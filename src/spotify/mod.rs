@@ -251,7 +251,8 @@ fn reference(raw: &str, allowed: &[&str]) -> Result<(String, String)> {
 }
 fn uris(args: &[String], allowed: &[&str]) -> Result<Vec<String>> {
     let lines = if args == ["-"] {
-        crate::services::input("-")?
+        read_stdin()?
+            .unwrap_or_default()
             .lines()
             .map(|s| s.trim_matches(js_space))
             .filter(|s| !s.is_empty())

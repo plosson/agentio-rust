@@ -3,7 +3,6 @@ use crate::{
     google::{items, text},
     profiles,
     remote::Hub,
-    services,
     services::encode_component as enc,
     vault,
 };
@@ -377,8 +376,7 @@ pub fn run(home: &Path, a: &Args, hub: Option<Hub>) -> Result<()> {
     let msg = if op == "send" {
         let input = match a.pos.get(1) {
             Some(s) => s.clone(),
-            None if std::io::stdin().is_terminal() => String::new(),
-            None => services::input("-")?.trim().to_owned(),
+            None => read_stdin()?.unwrap_or_default(),
         };
         if input.is_empty() {
             return Err(invalid(

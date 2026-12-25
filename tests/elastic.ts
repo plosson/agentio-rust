@@ -75,6 +75,7 @@ for(const args of [["search","logs"],["esql","FROM logs"],["es","HEAD","/logs"]]
 for(const input of ["n\n","yes\n",""])await compare(["delete","idx","d"],"",input);
 for(const path of ["/_bulk","/idx/_msearch?pretty","/_bulk/child","/_bulky","/test/_msearchx"])
   await compare(["es","POST",path,"--body","-"],"",'{}\n{"name":"Sam"}\n');
+await compare(["search","idx","--body","-"],"","\ufeff  ",false);
 await compare(["search","idx","--body","-"],"",'{"size": 0}\n');
 await compare(["index","idx"],"",'{"fld": "test"}\n');
 await compare(["esql","-"],"","FROM logs\n");

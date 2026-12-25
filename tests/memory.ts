@@ -82,6 +82,7 @@ for(const flags of [["--token-stdin"],["--group","a b"],["--profile","x"],["--ur
 const main=["--profile","main"],add=["add","--ref"," doc 1 ",...main],forget=["forget","--ref","doc 1",...main];
 for(const json of [[],["--json"]]){
   await compare([...add,"--time","2026-03-14","--text"," an idea ","--url","HTTPS://EXAMPLE.ORG/a b",...json]);
+  await compare([...add,"--text","-",...json],"","\ufeff hello \ufeff");
   await compare([...add,"--name"," custom ","--time","2026-03-14T01:00:00+02:00","--text","-",...json],"","via stdin\n");
   for(const args of [["episodes"],["episodes","--ref","doc 1","--scan","2","--limit","1"],["entity"," Sam "],["entity","Sam","--limit","1"],
     ["entity","absent"],["search"," Sam ","--group","work","--group","work","--group","demo"],["search","all","--profile","bare"]])

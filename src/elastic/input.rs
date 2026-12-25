@@ -1,5 +1,4 @@
 use super::*;
-use std::io::IsTerminal;
 
 pub(super) fn segment(value: &str, what: &str) -> Result<String> {
     let s = value.trim();
@@ -16,16 +15,9 @@ fn read(value: &str) -> Result<String> {
     if value != "-" {
         return Ok(value.into());
     }
-    let mut raw = Vec::new();
-    if !std::io::stdin().is_terminal() {
-        use std::io::Read;
-        std::io::stdin().read_to_end(&mut raw)?;
-    }
-    let body = String::from_utf8_lossy(&raw);
-    if body.trim().is_empty() {
-        return Err(invalid("--body - reads stdin, and nothing was piped"));
-    }
-    Ok(body.into_owned())
+    read_stdin_raw()?
+        .filter(|body| !body.trim_matches(js_space).is_empty())
+        .ok_or_else(|| invalid("--body - reads stdin, and nothing was piped"))
 }
 
 fn object(raw: &str, source: &str) -> Result<Value> {

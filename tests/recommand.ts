@@ -185,6 +185,7 @@ for(const group of ["customers","labels","suppliers","webhooks"]){
  await compare([group,"get",".."],"",false);
 }
 for(const op of ["label","unlabel"])await compare(["suppliers",op,"s1","l1"]);
+await compare(["webhooks","create","--body","-"],"",false,"demo","\ufeff  ");
 for(const input of ["","bad","[]","{"])await compare(["webhooks","create","--body","-"],"",false,"demo",input);
 await compare(["documents","list","--direction","incoming","--direction","outgoing","--label","a","--label","b"]);
 await compare([...invoice,"--email-to","a@b","--email-html-body-file","-"],"",true,"demo","<div>Hi</div>\n");

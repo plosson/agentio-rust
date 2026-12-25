@@ -1,14 +1,9 @@
 use super::*;
-use std::io::IsTerminal;
 
 pub(super) fn read_input(path: &str, flag: &str) -> Result<String> {
     if path == "-" {
-        let data = if std::io::stdin().is_terminal() {
-            String::new()
-        } else {
-            services::input("-")?
-        };
-        if data.trim().is_empty() {
+        let data = read_stdin_raw()?.unwrap_or_default();
+        if data.trim_matches(js_space).is_empty() {
             return Err(invalid(format!(
                 "--{flag} - reads stdin, and nothing was piped"
             )));

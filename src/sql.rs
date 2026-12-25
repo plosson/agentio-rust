@@ -3,7 +3,6 @@ use serde_json::{Value, json};
 use sqlx::{
     Column, Connection, MySqlConnection, PgConnection, Row, SqliteConnection, TypeInfo, ValueRef,
 };
-use std::io::{IsTerminal, Read};
 pub fn block<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -379,17 +378,13 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
 // Consume stdin before opening the vault or asking a hub for credentials.
 pub fn prepare(a: &mut Args) -> Result<()> {
     if a.pos.first().is_none_or(String::is_empty) {
-        let mut sql = String::new();
-        if !std::io::stdin().is_terminal() {
-            std::io::stdin().read_to_string(&mut sql)?;
-        }
-        let sql = sql.trim_matches(js_space);
+        let sql = read_stdin()?.unwrap_or_default();
         if sql.is_empty() {
             return Err(invalid(
                 "Query is required. Provide as argument or pipe via stdin.",
             ));
         }
-        a.pos = vec![sql.to_owned()];
+        a.pos = vec![sql];
     }
     let limit = decimal_prefix(a.get("limit").unwrap_or("100"))
         .parse::<f64>()

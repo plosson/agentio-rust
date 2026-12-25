@@ -101,7 +101,7 @@ async function handle(request) {
       for(const spec of command.arguments??[]){
         if(!Object.hasOwn(args,spec.name))args[spec.name]=undefined;
       }
-      let stdin=request.input.stdin?.trim();
+      let stdin=request.input.stdin;
       if(command.input==="json"&&stdin!==undefined){
         try { stdin=JSON.parse(stdin); }
         catch(error){ fail("INVALID_PARAMS","Invalid JSON on stdin: "+error.message); }

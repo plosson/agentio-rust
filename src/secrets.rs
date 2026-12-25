@@ -1,11 +1,6 @@
 use crate::{cli::*, plugins::Backend, profiles, vault::name};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    io::{IsTerminal, Read},
-    os::unix::process::ExitStatusExt,
-    process::Command,
-};
+use std::{fs, io::IsTerminal, os::unix::process::ExitStatusExt, process::Command};
 
 pub fn setup(_: &Args) -> Result<profiles::SetupResult> {
     Ok(profiles::SetupResult::new(
@@ -108,15 +103,14 @@ fn read_value(key: &str) -> Result<String> {
     let value = if std::io::stdin().is_terminal() {
         prompt_hidden(&format!("? Value for {key}: "))?
     } else {
-        let mut bytes = Vec::new();
-        std::io::stdin().read_to_end(&mut bytes)?;
-        if bytes.last() == Some(&b'\n') {
-            bytes.pop();
-            if bytes.last() == Some(&b'\r') {
-                bytes.pop();
+        let mut value = read_stdin_raw()?.unwrap_or_default();
+        if value.ends_with('\n') {
+            value.pop();
+            if value.ends_with('\r') {
+                value.pop();
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        value
     };
     if value.is_empty() {
         return Err(invalid(format!(

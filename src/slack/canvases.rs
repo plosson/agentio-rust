@@ -272,9 +272,7 @@ pub(super) fn prepare(a: &mut Args) -> Result<()> {
                 }
                 String::new()
             } else {
-                let mut bytes = Vec::new();
-                std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)?;
-                String::from_utf8_lossy(&bytes).into_owned()
+                read_stdin_raw()?.unwrap_or_default()
             };
             if op == "set" && markdown.trim_matches(js_space).is_empty() && !a.has("force") {
                 return Err(invalid(

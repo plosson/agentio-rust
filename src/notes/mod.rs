@@ -5,7 +5,6 @@ use crate::{
     services::encode_component,
 };
 use serde_json::{Value, json};
-use std::io::IsTerminal;
 
 mod client;
 mod markdown;
@@ -64,19 +63,9 @@ fn body(a: &Args) -> Result<Option<String>> {
     let content = match (a.get("body"), a.get("file")) {
         (Some(_), Some(_)) => return Err(invalid("Pass either --body or --file, not both")),
         (Some(b), None) => b.to_owned(),
-        (None, Some("-")) => {
-            let mut input = Vec::new();
-            if !std::io::stdin().is_terminal() {
-                use std::io::Read;
-                std::io::stdin().read_to_end(&mut input)?;
-            }
-            if input.is_empty() {
-                return Err(invalid(
-                    "--file - reads the body from stdin, but nothing was piped in",
-                ));
-            }
-            String::from_utf8_lossy(&input).trim().to_owned()
-        }
+        (None, Some("-")) => read_stdin()?.ok_or_else(|| {
+            invalid("--file - reads the body from stdin, but nothing was piped in")
+        })?,
         (None, Some(path)) => {
             let info =
                 std::fs::metadata(path).map_err(|_| invalid(format!("File not found: {path}")))?;

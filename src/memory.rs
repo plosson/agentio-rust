@@ -91,16 +91,9 @@ pub(crate) fn uuid() -> String {
         &h[20..]
     )
 }
-fn piped() -> Result<String> {
-    use std::io::IsTerminal;
-    if std::io::stdin().is_terminal() {
-        return Ok(String::new());
-    }
-    Ok(std::io::read_to_string(std::io::stdin())?.trim().to_owned())
-}
 pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
     let token = if a.has("token-stdin") {
-        let t = piped()?;
+        let t = read_stdin()?.unwrap_or_default();
         if t.is_empty() {
             return Err(invalid(
                 "--token-stdin reads the token from stdin, but nothing was piped in",
@@ -218,8 +211,10 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
             let r = r.ok_or_else(|| invalid("Missing --ref"))?;
             let url = a.get("url");
             let text = match a.get("text") {
-                Some("-") | None => piped()?,
-                Some(s) if s.trim().is_empty() => return Err(invalid("--text cannot be empty")),
+                Some("-") | None => read_stdin()?.unwrap_or_default(),
+                Some(s) if s.trim_matches(js_space).is_empty() => {
+                    return Err(invalid("--text cannot be empty"));
+                }
                 Some(s) => s.into(),
             };
             if text.is_empty() {
@@ -237,7 +232,7 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
                 encode(r),
                 url.map(|s| format!(" url:{s}")).unwrap_or_default()
             );
-            let mut msg = json!({"uuid":uuid,"name":name,"content":text.trim(),"role_type":"user","role":null,"source_description":desc});
+            let mut msg = json!({"uuid":uuid,"name":name,"content":text.trim_matches(js_space),"role_type":"user","role":null,"source_description":desc});
             if let Some(t) = a.get("time") {
                 msg["timestamp"] = t.into();
             }

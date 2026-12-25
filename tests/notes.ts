@@ -77,6 +77,7 @@ for(const ext of ["TXT","htm","html","md"]){
   await Bun.write(file,"**Test**\r\n\n<&>\n");
   await compare([...create,"--file",file]);
 }
+await compare([...update,"--file","-","--format","text"],"","\ufeff title \ufeff");
 await compare([...update,"--file","-","--format","text"],"","  stdin\r\n  text \n");
 for(const body of ["![diagram](https://img.org/a.png)","[search](https://example.org?q=abc&b=2)","- nested\n  - list","https://example.org?q=A&b=C, yes","~~~ts\nconst s = 'x';\n~~~","x`a & b`","a &amp; b","a <b>word</b>","# Heading\n\nA *note* with **strong** & 'quoted' \"text\"","- eggs\n- milk","- [ ] a\n- [x] b",
   "~~gone~~", "A | B\n:-- | --:\nx | y","A | B\n-- | --\n1|2\n3|4","A|B\n-|-",

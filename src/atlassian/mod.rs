@@ -10,7 +10,6 @@ use crate::{
 use client::Client;
 
 use serde_json::{Value, json};
-use std::io::IsTerminal;
 
 mod auth;
 pub use auth::{refresh, renew, setup};
@@ -53,13 +52,9 @@ pub fn prepare(a: &mut Args) -> Result<()> {
 }
 
 fn piped(missing: &str) -> Result<String> {
-    if !std::io::stdin().is_terminal() {
-        let body = services::input("-")?;
-        if !body.trim().is_empty() {
-            return Ok(body.trim().to_owned());
-        }
-    }
-    Err(invalid(missing))
+    read_stdin()?
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| invalid(missing))
 }
 
 fn adf(v: &Value) -> String {
