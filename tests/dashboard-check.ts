@@ -38,6 +38,7 @@ async function exercise(cmd:string[]){
       profile:{
         async setup(){return {credentials:{}}},
         async validate({credentials:c}){
+          if(typeof c==="string"||Array.isArray(c))return {valid:true,info:JSON.stringify(c)};
           await record(c,"validate");
           if(c.name==="interactive")return {valid:false,error:"re-authenticate first"};
           if((c.name==="retry"||existsSync(root+"race"))&&c.count===0)return {valid:false,error:"try again"};
@@ -59,10 +60,10 @@ async function exercise(cmd:string[]){
   const path=readFileSync(home+"/vault.path","utf8").trim();
   const names=["holdFirst","stale","retry","expired","interactive","static","pauseProbe","holdLogout","pauseLock"];
   const data={version:1,config:{profiles:{
-    rotator:[...names.map(name=>({name,readOnly:name==="retry"})),"empty"],
+    rotator:["legacy","array",...names.map(name=>({name,readOnly:name==="retry"})),"empty"],
     retired:["gone"],whatsapp:["device"],secrets:["shared"]
   }},credentials:{
-    rotator:Object.fromEntries(names.map(name=>[name,{name,count:0,privateKey:"PRIVATE original"}])),
+    rotator:{legacy:"demo",array:["one","two"],...Object.fromEntries(names.map(name=>[name,{name,count:0,privateKey:"PRIVATE original"}]))},
     retired:{gone:{secret:"PRIVATE"}},whatsapp:{device:{storeKey:"PRIVATE"}},secrets:{shared:{values:{}}}
   }};
   writeFileSync(home+"/events","");
@@ -96,6 +97,7 @@ async function exercise(cmd:string[]){
     await unlock();
     events.push(await call("status?test=false"));
     assert.equal(trace(),"");
+    events.push(await probe("legacy"),await probe("array"));
     const slow=probe("holdFirst");
     await waitFor("holdFirst validate");
     try{

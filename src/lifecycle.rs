@@ -46,6 +46,33 @@ pub(crate) fn expired(value: &Value, deadline: i64) -> bool {
     time.is_some_and(|ms| ms <= deadline as f64)
 }
 
+/// Bun spreads refreshable credentials into a new object before removing
+/// private fields. Legacy arrays and strings have enumerable index keys.
+/// Keep the original value untouched for the provider and the vault.
+pub(crate) fn credential_fields(value: &Value) -> std::borrow::Cow<'_, Value> {
+    use std::borrow::Cow;
+    let fields = match value {
+        Value::Object(_) => return Cow::Borrowed(value),
+        Value::Array(values) => values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v.clone()))
+            .collect(),
+        // Index by UTF-16 code unit so a non-BMP character cannot shift
+        // subsequent private indices. JSON strings in Rust require Unicode.
+        Value::String(s) => s
+            .encode_utf16()
+            .enumerate()
+            .map(|(i, unit)| {
+                let ch = char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER);
+                (i.to_string(), Value::String(ch.to_string()))
+            })
+            .collect(),
+        _ => Default::default(),
+    };
+    Cow::Owned(Value::Object(fields))
+}
+
 pub fn supported(svc: &str, data: &Value, extensions: &Value) -> bool {
     extensions["external"][svc]["spec"]["profile"]["refresh"].is_array()
         || crate::mcp::registered(svc, &data["config"]["mcp"][svc], extensions)
@@ -151,7 +178,7 @@ pub fn update(
             store.outside_lock(|| Ok(lock.lock()?))?;
             let current = &store.data["credentials"][service][name];
             ensure_current(&store.data, service, name, current, &definition)?;
-            if !current.is_object() {
+            if !crate::vault::credential_present(current) {
                 return Err(plugins::no_credentials(service, name));
             }
             if *current != prior {
@@ -161,7 +188,7 @@ pub fn update(
         }
     }
     let old = store.data["credentials"][service][name].clone();
-    if !old.is_object() {
+    if !crate::vault::credential_present(&old) {
         return Err(plugins::no_credentials(service, name));
     }
     let next = store.outside_lock(|| exchange(service, name, &old, &definition, cat, policy))?;

@@ -134,7 +134,10 @@ impl Plugin {
         }
     }
     pub fn public_credentials(&self, credentials: &Value) -> Value {
-        let mut out = credentials.clone();
+        if self.refresh.is_none() {
+            return credentials.clone();
+        }
+        let mut out = crate::lifecycle::credential_fields(credentials).into_owned();
         if let Some(fields) = out.as_object_mut() {
             for key in self.private_fields {
                 fields.remove(*key);

@@ -22,15 +22,17 @@ async function exercise(cmd:string[]){
       profile:{
         async setup(){return {credentials:{}}},
         async validate(){return {valid:true}},
-        refresh:{secretFields:["privateKey"],applies(c){
+        refresh:{secretFields:["privateKey","1"],applies(c){
+            if(c[0]==="reject")throw Error("Eligibility rejected "+c[1]);
             if(c.name==="config")throw new CliError("CONFIG_ERROR","Missing setting");
             if(c.name==="api")throw new CliError("API_ERROR","Provider not responding");
             if(c.name==="gate")throw Error("Eligibility unavailable");
             if(c.name==="malformed")throw new CliError("INVALID_PARAMS","Invalid expiry","Repair metadata");
             return c.name!=="static";
           },
-          isStale:(c,now,buffer)=>buffer===600000&&c.count===0,
+          isStale:(c,now,buffer)=>buffer===600000&&(c.count===0||c[0]==="rotate"),
           async run(c){
+            if(c[0]==="rotate")return {name:"upgrade",count:1,privateKey:"PRIVATE rotated"};
             const root=process.env.HOME+"/";
             appendFileSync(root+"events",c.name+" start\\n");
             if(c.name==="expired")throw new CliError("TOKEN_EXPIRED","Sign in again","Renew access");
@@ -53,10 +55,13 @@ async function exercise(cmd:string[]){
   const path=readFileSync(home+"/vault.path","utf8").trim();
   const names=["config","api","gate","malformed","static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","slow5","fast","readonly","probe","echo"];
   const data={version:1,config:{profiles:{
-    rotator:[...names.map(name=>({name,readOnly:name==="readonly"})),"empty"],
+    spotify:["legacy","array","flag"],
+    rotator:["legacy","array","flag","upgrade","arrayecho",...names.map(name=>({name,readOnly:name==="readonly"})),"empty"],
     retired:["gone","empty"],whatsapp:["device"],secrets:["shared","legacy","absent"]
   }},credentials:{
-    rotator:Object.fromEntries(names.map(name=>[name,{name,count:0,privateKey:"PRIVATE original"}])),
+    spotify:{legacy:"demo",array:["one","two"],flag:true},
+    rotator:{legacy:"demo",array:["one","PRIVATE"],flag:5,upgrade:["rotate"],arrayecho:["reject","PRIVATE index"],
+      ...Object.fromEntries(names.map(name=>[name,{name,count:0,privateKey:"PRIVATE original"}]))},
     retired:{gone:{secret:"PRIVATE"}},whatsapp:{device:{storeKey:"PRIVATE"}},secrets:{shared:{values:{}},legacy:"legacy",absent:false}
   }};
   writeFileSync(home+"/events","");
@@ -84,6 +89,13 @@ async function exercise(cmd:string[]){
         "rotator/unknown","rotator/static","rotator/expired","rotator/auth","rotator/broken","rotator/readonly"]){
       events.push(await request(id,true),await request(id),await request(id,false,"?refresh=false"));
     }
+    for(const id of ["rotator/legacy","rotator/flag","rotator/array","spotify/legacy","spotify/flag","spotify/array"]){
+      events.push(await request(id,true),await request(id),await request(id,false,"?refresh=false"));
+    }
+    const upgrade=await request("rotator/upgrade");
+    assert.equal(upgrade.value.refreshed,true);
+    assert.deepEqual(upgrade.value.credentials,{name:"upgrade",count:1});
+    events.push(upgrade,await request("rotator/upgrade"));
     for(const q of ["?refresh=%66alse","?refresh=true&refresh=false","?refresh=false&refresh=true",""])
       events.push(await request("rotator/normal",false,q));
     events.push(await request("rotator/probe",true,"?refresh=false"),await request("rotator/probe"));
@@ -107,9 +119,14 @@ async function exercise(cmd:string[]){
     }finally{release("slow1")}
     const saved=async()=>JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
     const rotated=(await saved()).credentials.rotator;
+    assert.deepEqual(rotated.array,["one","PRIVATE"]);
+    assert.equal(rotated.legacy,"demo");
+    assert.equal(rotated.upgrade.privateKey,"PRIVATE rotated");
     assert.equal(rotated.slow1.privateKey,"PRIVATE replacement");
     assert.equal(rotated.expired.privateKey,"PRIVATE original");
     if(cmd===rust){
+      const arrayEcho=await request("rotator/arrayecho");
+      assert.match(arrayEcho.value.error,/Eligibility rejected \[redacted\]/);
       const echo=await request("rotator/echo");
       assert.equal(echo.status,409);
       assert.match(echo.value.error,/Rejected \[redacted\]/);

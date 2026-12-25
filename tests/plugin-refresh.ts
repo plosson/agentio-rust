@@ -16,7 +16,7 @@ const refresh={
   applies(c){
     record("applies");
     if(c.mode==="applies")throw Error("Eligibility unavailable");
-    return c.mode!=="static";
+    return c!=="legacy"&&c.mode!=="static";
   },
   isStale(c,now,buffer){
     record("stale "+buffer);
@@ -39,7 +39,7 @@ export default {apiVersion:1,id:"${id}",displayName:"Fixture",description:"Crede
 }}]};`);
 let count=0,failures=0;
 try{
-  for(const [id,modes] of [["fixed",["missing",false,"legacy",[]]],["rotate",["missing","applies","stale","static","failed","expired","retry","fresh","due"]]] as const){
+  for(const [id,modes] of [["fixed",["missing",false,"legacy",[]]],["rotate",["missing",false,"legacy",true,1,[],"applies","stale","static","failed","expired","retry","fresh","due"]]] as const){
     for(const mode of modes){
       const credentials=mode==="missing"?{}:{demo:typeof mode==="string"&&mode!=="legacy"?{mode}:mode};
       const data={version:1,config:{profiles:{[id]:["demo"]}},credentials:{[id]:credentials}};

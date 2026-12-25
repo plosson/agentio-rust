@@ -965,12 +965,17 @@ fn public_credentials(extensions: &Value, svc: &str, credentials: &Value) -> Val
     crate::plugins::lookup(svc)
         .map(|p| p.public_credentials(credentials))
         .unwrap_or_else(|| {
-            let mut result = credentials.clone();
+            let profile = &extensions["external"][svc]["spec"]["profile"];
+            let mut result = if profile.is_object() && !profile["refresh"].is_array() {
+                credentials.clone()
+            } else {
+                // Both MCP and refreshable SDK plugins filter enumerable fields.
+                crate::lifecycle::credential_fields(credentials).into_owned()
+            };
             if let Some(obj) = result.as_object_mut() {
-                for field in
-                    crate::google::items(&extensions["external"][svc]["spec"]["profile"], "refresh")
-                        .iter()
-                        .filter_map(Value::as_str)
+                for field in crate::google::items(profile, "refresh")
+                    .iter()
+                    .filter_map(Value::as_str)
                 {
                     obj.remove(field);
                 }

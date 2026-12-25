@@ -46,7 +46,8 @@ struct Exchange {
 // A plugin or provider may echo a private field in its failure message.
 // Apply the service's response allowlist to error details as well.
 fn safe_error(svc: &str, cat: &Value, old: &Value, mut error: Error) -> Error {
-    let public = public_credentials(cat, svc, old);
+    let old = crate::lifecycle::credential_fields(old);
+    let public = public_credentials(cat, svc, &old);
     for (field, value) in old.as_object().into_iter().flatten() {
         if public.get(field).is_none()
             && let Some(secret) = value.as_str().filter(|s| !s.is_empty())
@@ -114,7 +115,7 @@ impl Job {
         } else {
             Value::Null
         };
-        if !old.is_object() {
+        if !vault::credential_present(&old) {
             return Err(Error("API_ERROR", "Profile changed during refresh".into()));
         }
         let (svc, id) = (service, name);
