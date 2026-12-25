@@ -1,39 +1,67 @@
 use super::*;
-fn summary(n: &Value) {
+fn missing(value: &str, field: &str) -> Error {
+    Error(
+        "UNKNOWN_ERROR",
+        format!("{value} is not an object (evaluating '{field}')"),
+    )
+}
+fn summary(n: &Value) -> Result<()> {
+    if n.is_null() {
+        return Err(missing("null", "note.name"));
+    }
     println!(
         "{}\n  ID: {}",
         n["name"]
             .as_str()
             .filter(|s| !s.is_empty())
             .unwrap_or("(untitled)"),
-        n["id"].as_str().unwrap_or_default()
+        js_field(n, "id")
     );
     for (field, label) in [("folder", "Folder"), ("modified", "Modified")] {
         if let Some(v) = n[field].as_str().filter(|v| !v.is_empty()) {
             println!("  {label}: {v}");
         }
     }
+    Ok(())
 }
 pub(super) fn print(a: &Args, op: &str, mut out: Value) -> Result<()> {
-    if op == "folders" {
-        out = json!({"folders":items(&out,"folders")})
-    }
-    if matches!(op, "list" | "search") {
-        out = json!({"notes":items(&out,"notes")})
+    if matches!(op, "folders" | "list" | "search") {
+        let key = if op == "folders" { "folders" } else { "notes" };
+        let rows = out
+            .get_mut(key)
+            .map(Value::take)
+            .filter(|v| !v.is_null())
+            .unwrap_or_else(|| json!([]));
+        out = json!({(key):rows});
     }
     if op == "delete" {
-        let id = out["id"].as_str().unwrap_or(a.arg(0)?.trim());
+        let id = out
+            .get("id")
+            .filter(|id| !id.is_null())
+            .cloned()
+            .unwrap_or(Value::from(a.arg(0)?.trim_matches(js_space)));
         if a.has("json") {
-            println!("{:#}", json!({"id":id,"deleted":true}));
+            println!("{}", js_json(&json!({"id":id,"deleted":true}), true));
         } else {
-            println!("Moved to Recently Deleted: {id}");
+            println!("Moved to Recently Deleted: {}", js_label(&id));
         }
         return Ok(());
     }
     if matches!(op, "create" | "update" | "get") {
-        out = out["note"].take();
-        if !out.is_object() {
-            return Err(Error("API_ERROR", "Missing note".into()));
+        let note = out.get_mut("note").map(Value::take);
+        if op == "get" && note.is_none() {
+            if a.has("json") {
+                println!("undefined");
+                return Ok(());
+            }
+            return Err(missing("undefined", "note.name"));
+        }
+        out = note.unwrap_or_default();
+        if op != "get" && out.is_null() {
+            return Err(Error(
+                "UNKNOWN_ERROR",
+                "Cannot destructure property 'id' from null or undefined value".into(),
+            ));
         }
         if op != "get" {
             let mut summary = json!({});
@@ -46,7 +74,7 @@ pub(super) fn print(a: &Args, op: &str, mut out: Value) -> Result<()> {
         }
     }
     if a.has("json") {
-        println!("{out:#}");
+        println!("{}", js_json(&out, true));
         return Ok(());
     }
     match op {
@@ -60,15 +88,18 @@ pub(super) fn print(a: &Args, op: &str, mut out: Value) -> Result<()> {
                 println!("Folders ({})\n", folders.len());
             }
             for f in folders {
+                if f.is_null() {
+                    return Err(missing("null", "folder.name"));
+                }
                 println!(
                     "{}{}\n  ID: {}",
-                    f["name"].as_str().unwrap_or_default(),
+                    js_field(f, "name"),
                     f["account"]
                         .as_str()
                         .filter(|v| !v.is_empty())
                         .map(|v| format!(" ({v})"))
                         .unwrap_or_default(),
-                    f["id"].as_str().unwrap_or_default()
+                    js_field(f, "id")
                 );
             }
         }
@@ -82,7 +113,7 @@ pub(super) fn print(a: &Args, op: &str, mut out: Value) -> Result<()> {
                 println!("Notes ({})\n", notes.len());
             }
             for n in notes {
-                summary(n);
+                summary(n)?;
                 println!();
             }
         }
@@ -93,18 +124,18 @@ pub(super) fn print(a: &Args, op: &str, mut out: Value) -> Result<()> {
                 "markdown" => "bodyMarkdown",
                 _ => return Err(invalid("Invalid format")),
             };
-            summary(&out);
+            summary(&out)?;
             if let Some(v) = out["created"].as_str().filter(|v| !v.is_empty()) {
                 println!("  Created: {v}");
             }
-            println!("---\n{}", out[field].as_str().unwrap_or_default());
+            println!("---\n{}", js_field(&out, field));
         }
         _ => {
             println!(
                 "{} note",
                 if op == "create" { "Created" } else { "Updated" }
             );
-            summary(&out);
+            summary(&out)?;
         }
     }
     Ok(())

@@ -40,7 +40,7 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         }
         Err(e) if e.0 == "AUTH_FAILED" => return Err(e),
         Err(e) => {
-            let reason = e.1.split("\nSuggestion: ").next().unwrap_or_default();
+            let reason = e.message();
             eprintln!("Warning: the API key works, but Notes.app did not answer: {reason}");
             eprintln!(
                 "Check the Mac (Automation permission for Notes, or a busy Notes.app), then run: agentio notes folders"
@@ -211,12 +211,11 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
             for (key, field) in [("title", "name"), ("body", "body"), ("folder", "folder")] {
                 if let Some(s) = a.get(key) {
                     payload[field] = s.into();
+                } else if key == "body" && op == "create" {
+                    payload[field] = "".into();
                 }
             }
             if op == "create" {
-                if !a.has("body") {
-                    payload["body"] = "".into()
-                }
                 "POST"
             } else {
                 if payload == json!({}) {

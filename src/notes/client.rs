@@ -8,18 +8,20 @@ pub(super) struct Client<'a> {
 fn issues(data: &Value) -> String {
     let mut parts: Vec<String> = items(data, "formErrors")
         .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
+        .map(|v| {
+            if v.is_null() {
+                String::new()
+            } else {
+                js_label(v)
+            }
+        })
         .collect();
     if let Some(fields) = data["fieldErrors"].as_object() {
         for (field, errors) in fields {
             let list = errors
                 .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
+                .map(|values| js_join(values, ", "))
+                .unwrap_or_default();
             parts.push(format!("{field}: {list}"))
         }
     }
@@ -49,11 +51,7 @@ impl<'a> Client<'a> {
         })
     }
     fn clean(&self, message: &str) -> String {
-        if self.key.is_empty() {
-            message.into()
-        } else {
-            message.replace(self.key, "[api key]")
-        }
+        crate::oauth::redact_with(message.to_owned(), [self.key], "[api key]")
     }
     fn error(&self, status: u16, data: &Value) -> Error {
         let base = self.base;

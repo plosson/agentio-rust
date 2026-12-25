@@ -19,6 +19,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(!u.search)return new Response(null,{status:307,headers:{location:u.pathname+"?next=1"}});
     return Response.json(req.method==="DELETE"?{id:"removed"}:{note});
   }
+  if(mode==="null-note")return Response.json({note:null,folders:[null],notes:[null]});
+  if(mode==="sparse")return Response.json({note:{},folders:[{}],notes:[{}]});
+  if(mode==="decimal")return new Response('{"note":{"id":"a","score":1.0,"properties":{"z":0,"1":-0.0}}}');
+  if(mode==="mixed-validation")return Response.json({error:"ValidationError",issues:{formErrors:["bad",null,1],fieldErrors:{name:["missing",false],folder:null}}},{status:422});
   if(mode==="bad")return new Response("html");
   if(mode==="html")return new Response("<html>",{status:500});
   if(Number(mode))return Response.json({},{status:Number(mode)});
@@ -55,12 +59,26 @@ async function compare(args:string[],scenario="",input="",ok=true){
 }
 const setup=["profile","add","--url",base+"///?ignored#anchor","--api-key"," "+key+" "];
 await compare(setup);
+await compare(["profile","add","--url",base,"--profile","prompt"],"",key+"\n");
 await compare([...setup,"--profile","reader","--read-only"]);
 for(const mode of ["missing","empty","PermissionDenied","NotesError","Unauthorized","sick","linux","401","bad"])
   await compare([...setup,"--profile","test"+mode],mode,"",["missing","empty","PermissionDenied","NotesError"].includes(mode));
 for(const flags of [["--api-key"," "],["--url",""],["--url","file:///tmp"]])
   await compare([...setup,"--profile","bad",...flags],"","",false);
 const create=["create","--title"," Project "],update=["update",id];
+await compare([...create,"--folder","Work"]);
+await compare(["get",id,"--json"],"decimal");
+await compare([...update,"--body","demo"],"mixed-validation","",false);
+for(const flags of [[],["--json"]]){
+  await compare(["delete","\ufeff"+id+"\ufeff",...flags],"empty");
+  for(const scenario of ["empty","null-note","sparse"]){
+    await compare(["get",id,...flags],scenario,"",scenario==="sparse"||flags.length>0);
+    for(const cmd of [create,[...update,"--title","renamed"]])await compare([...cmd,...flags],scenario,"",scenario==="sparse");
+    for(const cmd of [["folders"],["list"],["search","anything"]])await compare([...cmd,...flags],scenario,"",scenario!=="null-note"||flags.length>0);
+  }
+}
+for(const body of ["- a\n    b","foo@site.org,bar@site.org","![a <i>label</i>](img)","[link](x?a=1&amp;b=2)","- [ ] \n- [x] ","  intro\n  indented"])
+  await compare([...create,"--body",body]);
 for(const args of [create,[...update,"--title","Changed"],["delete",id]])await compare(args,"moved");
 for(const json of [[],["--json"]]){
   for(const args of [["folders"],["list"],["list","--limit"," 001 "],["search"," +/? ! ~ é ","--folder"," My Folder ","--limit","1000"],
@@ -81,9 +99,13 @@ for(const ext of ["TXT","htm","html","md"]){
   const file=home+"/input."+ext;
   await Bun.write(file,"**Test**\r\n\n<&>\n");
   await compare([...create,"--file",file]);
+  await Bun.write(file,"\ufeff**café**\r\n\n  detail\n");
+  await compare([...create,"--file",file]);
+  await compare([...update,"--file",file,"--format","html"]);
 }
 await compare([...update,"--file","-","--format","text"],"","\ufeff title \ufeff");
 await compare([...update,"--file","-","--format","text"],"","  stdin\r\n  text \n");
+await compare([...update,"--file","-","--format","text"],"","   \n");
 for(const body of ["![diagram](https://img.org/a.png)","[search](https://example.org?q=abc&b=2)","- nested\n  - list","https://example.org?q=A&b=C, yes","~~~ts\nconst s = 'x';\n~~~","x`a & b`","a &amp; b","a <b>word</b>","# Heading\n\nA *note* with **strong** & 'quoted' \"text\"","- eggs\n- milk","- [ ] a\n- [x] b",
   "~~gone~~", "A | B\n:-- | --:\nx | y","A | B\n-- | --\n1|2\n3|4","A|B\n-|-",
   "## title\n\n1. a\n2. b\n\n> quote\n\n---\n\na  \nb","[link](https://example.org)",
@@ -95,6 +117,7 @@ for (const args of [
   [...update, "--folder", "Work", "--body", ""],
   [...update, "--body", "- [ ] review\n\n- [x] done", "--title", "Tasks", "--folder", "Work"],
   [...create, "--body", "Read (https://example.org/été_path), demo+tag@example.org &copy;"],
+  [...create, "--body", "[![before ![inner](icon) after](cover)](destination)"],
   [...create, "--body", "![Screenshot](/[demo].png)"],
 ]) await compare([...args, "--json"]);
 for (const args of [["search", "\ufeff"], [...update, "--title", "\ufeff"], [...update, "--folder", "\ufeff"]])

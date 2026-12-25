@@ -76,19 +76,171 @@ impl Table {
     }
 }
 
+// CommonMark decodes entities in link destinations and titles, while
+// Marked preserves them. Escape the ampersand only in those source ranges.
+// This leaves code spans and literal HTML untouched.
+fn preserve_link_entities(input: &str, opts: Options) -> std::borrow::Cow<'_, str> {
+    if !input.contains('&') || !input.contains(';') || !input.contains(']') {
+        return input.into();
+    }
+    let parser = Parser::new_ext(input, opts);
+    let mut ranges: Vec<_> = parser
+        .reference_definitions()
+        .iter()
+        .filter_map(|(_, link)| {
+            let start = input[link.span.clone()].find("]:")?;
+            Some(link.span.start + start + 2..link.span.end)
+        })
+        .collect();
+    for (event, span) in parser.into_offset_iter() {
+        if let Event::Start(
+            Tag::Link {
+                link_type: pulldown_cmark::LinkType::Inline,
+                ..
+            }
+            | Tag::Image {
+                link_type: pulldown_cmark::LinkType::Inline,
+                ..
+            },
+        ) = event
+            && let Some(i) = input[span.clone()].rfind("](")
+        {
+            ranges.push(span.start + i + 2..span.end);
+        }
+    }
+    ranges.sort_unstable_by_key(|r| r.start);
+    let mut result = String::new();
+    let mut cursor = 0;
+    for range in ranges {
+        for (i, _) in input[range.clone()].match_indices('&') {
+            let at = range.start + i;
+            if at >= cursor && entity(&input[at + 1..range.end]) {
+                result.push_str(&input[cursor..=at]);
+                result.push_str("amp;");
+                cursor = at + 1;
+            }
+        }
+    }
+    if cursor == 0 {
+        return input.into();
+    }
+    result.push_str(&input[cursor..]);
+    result.into()
+}
+
+// Marked allows one nested label. At deeper levels the outer brackets
+// stay literal and parsing resumes with the inner image or link.
+fn limit_nested_labels(input: &str, opts: Options) -> std::borrow::Cow<'_, str> {
+    if input.match_indices('[').nth(2).is_none() {
+        return input.into();
+    }
+    let mut labels = Vec::new();
+    let mut escapes = Vec::new();
+    for (event, span) in Parser::new_ext(input, opts).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Image { .. } | Tag::Link { .. }) => {
+                if labels.len() >= 2 {
+                    escapes.push(labels[labels.len() - 2]);
+                }
+                labels.push(span.start + usize::from(input[span].starts_with('!')));
+            }
+            Event::End(TagEnd::Image | TagEnd::Link) => {
+                labels.pop();
+            }
+            _ => {}
+        }
+    }
+    if escapes.is_empty() {
+        return input.into();
+    }
+    escapes.sort_unstable();
+    escapes.dedup();
+    let mut result = String::new();
+    let mut cursor = 0;
+    for at in escapes {
+        result.push_str(&input[cursor..at]);
+        result.push('\\');
+        cursor = at;
+    }
+    result.push_str(&input[cursor..]);
+    result.into()
+}
+
+fn continuation(input: &str, skip: usize) -> &str {
+    let line = input.split_once('\n').map_or(input, |(line, _)| line);
+    let rest = line
+        .rsplit_once('>')
+        .map_or(line, |(_, after)| after.strip_prefix(' ').unwrap_or(after));
+    let padding = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    &rest[skip.min(padding)..padding]
+}
+
 pub(super) fn render(input: &str) -> String {
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let labels = limit_nested_labels(input, opts);
+    let prepared = preserve_link_entities(&labels, opts);
+    let input = prepared.as_ref();
+    let mut indents = Vec::new();
+    let mut pending = None;
     let mut table = Table::default();
     let mut output = String::new();
     let mut inside_link = false;
+    let mut literal_email = false;
     let mut raw = false;
     let mut code = None::<String>;
     let mut image = None;
+    let mut nested_images = 0usize;
     let mut item_depth = 0usize;
     let mut parser = Parser::new_ext(input, opts).into_offset_iter().peekable();
     // CommonMark can split one URL into several text events at punctuation.
     let events = std::iter::from_fn(|| {
+        if let Some(extra) = pending.take() {
+            return Some(Event::Text(extra));
+        }
         let (event, range) = parser.next()?;
+        match &event {
+            Event::Start(Tag::Paragraph) if indents.is_empty() => {
+                let prefix = input[..range.start].rsplit('\n').next().unwrap_or_default();
+                if !prefix.is_empty() && prefix.bytes().all(|b| b == b' ') {
+                    pending = Some(prefix.into());
+                }
+            }
+            Event::Start(Tag::Item) => {
+                let item = &input[range.clone()];
+                let marker = item.bytes().take_while(u8::is_ascii_digit).count() + 1;
+                let padding = item[marker..].bytes().take_while(|b| *b == b' ').count();
+                indents.push(indents.last().copied().unwrap_or(0) + marker + padding.max(1));
+            }
+            Event::End(TagEnd::Item) => {
+                indents.pop();
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some((_, next)) = parser.peek()
+                    && next.start > range.end
+                {
+                    let ws = continuation(
+                        &input[range.end..next.start],
+                        indents.last().copied().unwrap_or(0),
+                    );
+                    if !ws.is_empty() {
+                        pending = Some(ws.into());
+                    }
+                }
+            }
+            Event::TaskListMarker(_) => {
+                let tail = &input[range.end..];
+                let padding = tail.len() - tail.trim_start_matches([' ', '\t']).len();
+                if tail[padding..].is_empty() || tail[padding..].starts_with(['\r', '\n']) {
+                    let end = if tail.trim().is_empty() {
+                        range.end
+                    } else {
+                        range.end + padding
+                    };
+                    return Some(Event::Text(input[range.start..end].into()));
+                }
+            }
+            _ => {}
+        }
         match event {
             Event::Text(s) => {
                 let mut text = String::new();
@@ -120,13 +272,16 @@ pub(super) fn render(input: &str) -> String {
         if let Some((src, title, alt)) = &mut image {
             let alt: &mut String = alt;
             match &event {
+                Event::Start(Tag::Image { .. }) => nested_images += 1,
+                Event::End(TagEnd::Image) if nested_images > 0 => nested_images -= 1,
                 Event::End(TagEnd::Image) => {
                     let tag = format!("<img src=\"{src}\" alt=\"{}\"{title}>", escape(alt));
                     image = None;
                     return Event::InlineHtml(tag.into());
                 }
                 Event::Text(s) | Event::Code(s) => alt.push_str(s),
-                Event::HardBreak | Event::SoftBreak => alt.push(' '),
+                Event::InlineHtml(s) => alt.push_str(s),
+                Event::SoftBreak => alt.push('\n'),
                 _ => (),
             }
             return Event::InlineHtml("".into());
@@ -146,6 +301,13 @@ pub(super) fn render(input: &str) -> String {
             }) => {
                 inside_link = true;
                 let prefix = if link_type == pulldown_cmark::LinkType::Email {
+                    if dest_url
+                        .rsplit_once('@')
+                        .is_some_and(|(_, domain)| !domain.contains('.'))
+                    {
+                        literal_email = true;
+                        return Event::InlineHtml("&lt;".into());
+                    }
                     "mailto:"
                 } else {
                     ""
@@ -158,7 +320,11 @@ pub(super) fn render(input: &str) -> String {
             }
             Event::End(TagEnd::Link) => {
                 inside_link = false;
-                "</a>".into()
+                if std::mem::take(&mut literal_email) {
+                    "&gt;".into()
+                } else {
+                    "</a>".into()
+                }
             }
             Event::Start(Tag::BlockQuote(_)) => "<blockquote>\n".into(),
             Event::Start(Tag::Heading { level, .. }) => format!("<{level}>"),
@@ -270,7 +436,7 @@ pub(super) fn render(input: &str) -> String {
         Event::InlineHtml(fragment.into())
     });
     html::push_html(&mut output, events);
-    output.trim().to_owned()
+    output.trim_matches(crate::cli::js_space).to_owned()
 }
 
 #[test]

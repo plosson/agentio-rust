@@ -26,4 +26,49 @@ for (const target of ["https://example.org/été", "/a%20b", "/a?b=1&c=2", "/[fo
   for (const prefix of ["", "!"])
     for (const title of ["", ' "Title & more"'])
       cases.add(prefix + "[item](" + target + title + ")");
+for(const body of [
+  "  intro\n  indented", "  **bold**", "   a **b**", "  # Header", " > quote",
+  "a  \n   **bold**", "a\n\tb", "> a\n>    b", "- one\n  - two\n      three",
+  "[a][b]\n\n[b]: /p?x&amp;y", "[a](x?x=1&amp;y=2 \"&copy;\")","[a](<foo&amp;bar>)",
+  "![A](img?size=4&amp;x=1 \"&amp;\")", "![a  \nb](x)", "[x](x?a=1&#38;b=2)",
+  "https://example.net/&amp;&copy;", "https://example.net/?a=1&b=2&amp;", "https://foo/&amp;.",
+  "a@b.c,a@b.c", "x@b.io+test@example.org", "foo @abc x@y.z", "a@b.c_foo", "a@b.c_",
+  "- [ ]", "- [ ] ", "- [ ]  word", "- [x]\n- [ ] text", "before\n\n  indented",
+  "<me@localhost> www.example.com", "https://ex.org/a&amp;b?x=a&amp;z=4",
+  "  first\n  second", "- [ ] a\n- [x]", "<https://ex.org/a&amp;b>",
+
+  "a\r\nb\r\n\r\nc", "one\rtwo\r\rthree", "x\n\n\n\ny", "a\n    code", "    line1\n    line2\n\nnext",
+  "~~two~~ ~one~", "*italics* **strong** ***both***", "foo_bar_baz", "a ~ b ~ c", "A <kbd>Ctrl</kbd> & <code>x && y</code>",
+  "- [ ] open\n  - [x] nested\n  - [ ] second\n- [x] done", "- a\n    b\n    c", "1. first\n2. second\n   1. nested\n   2. last",
+  "- a\n  > quote\n- b", "- a\n  \n  paragraph\n- b", "- x\n\n  ~~~js\n  x()\n  ~~~\n\n- y",
+  "3. [ ] third\n4. [x] fourth", "- [X] a\n    more\n\n- [ ] b", "- [ ] \n- [x] ", "- [ ] first\n\n  details\n\n- [x] done",
+  "- parent\n  - first\n  - second\n- next", "> - one\n> - two", "> quote\n> > deeper\n> still here",
+  "## header\n<div>one</div>\n\npara", "before\n\n<!-- note -->\n\nafter", "<div>raw</div>\n\n**bold**", "x\n<br>\ny",
+  "<kbd>http://a.example, a@b.com</kbd>", "a <code>**strong**</code>", "inline &amp; and &lt; &gt;",
+  "![**A** & \u0060B\u0060](image.png)", "![a\nb](a)", "![a <i>label</i>](img)", "[![Alt](pic)](target)",
+  "[a](<https://ex.org/a b> \"A &amp; B\")", "[link](x?a=1&amp;b=2)", "[foo][r]\n\n[r]: /url \"Title\"",
+  "q | r\n:-|:-\n| a | b |\n\nnext", "A|B\n---|---\n1|2\n3|4\n", "a|b\n---|---\nhello",
+  "~~~ts\nfoo\n\n\n~~~", "~~~ts\n\n~~~", "~~~ts\n\nfoo\n~~~", "~~~ts\nfoo\n\n", "~~~\r\nline\r\n~~~",
+  "a\n---\nnext", "https://example.org/a?x=1&y=2", "www.example.org,me@example.org", "foo@site.org,bar@site.org",
+  "me@example.org;https://example.org", "a@example.org,b@example.org,c@example.org", "x@y.invalid.", "A+B@example.co.uk",
+  "www.a.net and www.b.org", "abcwww.example.org", "nothttps://a.org", "https://example.com/a(b(c)d)e", "https://ex.org/a(b",
+  "https://example.org/&amp;", "https://host/foo_bar_baz", "see https://example.com/test).", "http://localhost:3000/a?q=b#c",
+  "ftp://files.test/a.zip", "http://[::1]:8080/path", "example.com", "example@test.io_","foo@example.org--","a@b.c/d",
+  "alice@example.org; bob@example.org","me@localhost","<me@localhost>","<https://example.org?a&b>",
+])cases.add(body);
+for(const content of ["plain","**bold** and *italic*","<kbd>Ctrl</kbd> + C","demo@team.example", "www.test.org","[page](https://a.org/?a=1&amp;b=2)", "![alt *text*](a.svg)", "~~gone~~", "A &amp; B"]){
+  for(const [prefix,suffix] of [
+    ["  ",""],["## ",""],["- [ ] ","\n- [x] finished"],["1. ","\n2. next"],["> ","\n> end"],
+    ["- parent\n  - ","\n- next"],["- checklist\n  - [ ] ","\n  - [x] done"],
+    ["- a\n    ",""],["- a\n\n  ",""],["a\n  ",""],["a  \n  ",""],
+    ["| What | Status |\n|:-|--:|\n| "," | ready |"],["<div>\n","\n</div>"],
+  ]) cases.add(prefix+content+suffix);
+}
+for (const addr of ["me@example.com", "a@b.c", "john+tag@department.example.org", "foo-bar@team.dev"]) {
+  for (const sep of [",", ";", " / ", "\n"," and "," • "])cases.add(addr+sep+"you@work.org");
+}
+for(const alt of ["![inner](icon)", "before ![inner](icon) after", "[caption](page)", "a &amp; b", "**a**\n_b_"]){
+  cases.add("!["+alt+"](cover)");
+  cases.add("[!["+alt+"](cover)](destination)");
+}
 console.log(JSON.stringify([...cases].map(body => [body, bodyToHtml(body, "markdown")])));
