@@ -251,6 +251,9 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         b["content"] = a.prepared.clone();
         return Ok(doc(&api.call("POST", DOC, b)?));
     }
+    if op == "image" {
+        return image(api, a);
+    }
     let id = api.id(a.arg(0)?)?;
     let path = format!("{DOC}/{id}");
     let p = format!("{path}/canvas");
@@ -260,7 +263,6 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         .transpose()?
         .or_else(|| a.prepared["baseVersion"].as_u64());
     match op {
-        "image" => image(api, a, &id, &p),
         "outline" => {
             let mut q = vec![];
             if let Some(f) = a.get("frame") {
@@ -412,8 +414,52 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         }
     }
 }
-fn image(api: &Api, a: &Args, id: &str, p: &str) -> Result<Value> {
-    let mut file = std::path::absolute(a.get("out").unwrap_or("."))?;
+fn image_name(header: &str, fallback: String) -> String {
+    let lower = header.to_ascii_lowercase();
+    let parameter = |key: &str| {
+        lower.match_indices(key).find_map(|(offset, _)| {
+            header[offset + key.len()..]
+                .trim_start()
+                .strip_prefix('=')
+                .map(str::trim_start)
+        })
+    };
+    let encoded = parameter("filename*").and_then(|v| {
+        if !v.get(..7)?.eq_ignore_ascii_case("UTF-8''") {
+            return None;
+        }
+        let value = v[7..].split(';').next()?.trim();
+        if value.is_empty()
+            || value.split('%').skip(1).any(|s| {
+                !s.get(..2)
+                    .is_some_and(|hex| hex.bytes().all(|c| c.is_ascii_hexdigit()))
+            })
+        {
+            return None;
+        }
+        percent_encoding::percent_decode_str(value)
+            .decode_utf8()
+            .ok()
+    });
+    let quoted =
+        parameter("filename").and_then(|s| s.strip_prefix('"')?.split_once('"').map(|x| x.0));
+    let safe = encoded
+        .as_deref()
+        .or(quoted)
+        .unwrap_or_default()
+        .split(|c: char| c.is_whitespace() || c.is_ascii_control() || r#"/\:*?"<>|"#.contains(c))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if safe.trim_matches('.').is_empty() {
+        fallback
+    } else {
+        safe
+    }
+}
+
+fn image(api: &Api, a: &Args) -> Result<Value> {
+    let mut file = paths::resolve(a.get("out").unwrap_or("."))?;
     let format = a.get("format").unwrap_or("png");
     let mime = if format == "svg" {
         "image/svg+xml"
@@ -423,21 +469,26 @@ fn image(api: &Api, a: &Args, id: &str, p: &str) -> Result<Value> {
     let mut q = vec![("format", format.into())];
     for k in ["version", "node", "scale", "padding"] {
         if let Some(v) = a.get(k) {
-            match k {
-                "version" => {
-                    number(v)?;
-                }
-                "scale" => {
-                    numeric(v, "--scale", 1.)?;
-                }
-                "padding" => {
-                    numeric(v, "--padding", 0.)?;
-                }
-                _ => {}
-            }
-            q.push((k, v.into()))
+            let value = match k {
+                "version" => number(v)?.to_string(),
+                "scale" => numeric(v, "--scale", 1.)?.to_string(),
+                "padding" => numeric(v, "--padding", 0.)?.to_string(),
+                _ => v.to_owned(),
+            };
+            q.push((k, value))
         }
     }
+    let id = api.id(a.arg(0)?)?;
+    let p = format!("{DOC}/{id}/canvas");
+    let unsupported = || {
+        Error(
+            "API_ERROR",
+            format!(
+                "Kite at {} cannot draw canvases as images yet\nSuggestion: Canvas images need Kite 1.6.0 or later. Ask whoever runs it to update.",
+                api.base
+            ),
+        )
+    };
     if a.has("transparent") {
         q.push(("background", "transparent".into()))
     }
@@ -452,9 +503,14 @@ fn image(api: &Api, a: &Args, id: &str, p: &str) -> Result<Value> {
         .header("Authorization", format!("Bearer {}", api.token))
         .header("Accept", format!("{mime}, application/json"))
         .call()
-        .map_err(|_| Error("API_ERROR", "Canvas image request failed".into()))?;
+        .map_err(|_| Error("NETWORK_ERROR",format!("Cannot reach Kite at {}\nSuggestion: Check the URL and your network connection",api.base)))?;
     if !res.status().is_success() {
-        return Err(api.error(&api.response(&mut res)?));
+        let reply = api.response(&mut res)?;
+        return Err(if reply.missing_route() {
+            unsupported()
+        } else {
+            api.error(&reply)
+        });
     }
     let header = |k: &str| {
         res.headers()
@@ -462,38 +518,48 @@ fn image(api: &Api, a: &Args, id: &str, p: &str) -> Result<Value> {
             .and_then(|h| h.to_str().ok())
             .unwrap_or("")
     };
-    if header("content-type").split(';').next() != Some(mime) {
-        return Err(config("Unexpected canvas image type"));
+    if !header("content-type")
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case(mime)
+    {
+        return Err(unsupported());
     }
-    let version = header("x-artifact-version").parse::<u64>().ok();
-    let mut coords = header("x-canvas-origin")
-        .split(',')
-        .map(|s| s.parse::<f64>().unwrap_or_default());
+    let value = |v: &str| {
+        if v.trim().is_empty() {
+            json!(0)
+        } else {
+            numeric(v, "header", f64::NEG_INFINITY).unwrap_or(Value::Null)
+        }
+    };
+    let version = value(header("x-artifact-version"));
+    let mut coords = header("x-canvas-origin").split(',').map(value);
     let origin =
-        json!({"x":coords.next().unwrap_or_default(),"y":coords.next().unwrap_or_default()});
+        json!({"x":coords.next().unwrap_or(json!(0)),"y":coords.next().unwrap_or(json!(0))});
     if file.is_dir() {
-        let name = header("content-disposition")
-            .split("filename=")
-            .nth(1)
-            .and_then(|s| s.split(';').next())
-            .map(|s| s.trim_matches('"'))
-            .filter(|n| {
-                Path::new(n).file_name().and_then(|s| s.to_str()) == Some(n)
-                    && n.ends_with(&format!(".{format}"))
-                    && !n.contains('\\')
-            });
-        file.push(
-            name.map(String::from)
-                .unwrap_or_else(|| format!("{id}.{format}")),
-        )
+        file.push(image_name(
+            header("content-disposition"),
+            format!("{id}.{format}"),
+        ));
     }
     let bytes = res
         .body_mut()
         .with_config()
         .limit(64 * 1024 * 1024)
         .read_to_vec()
-        .map_err(|_| config("Unable to read canvas image"))?;
-    std::fs::write(&file, &bytes)?;
+        .map_err(|_| {
+            Error(
+                "NETWORK_ERROR",
+                format!(
+                    "Kite at {} stopped before the whole file arrived\nSuggestion: Try again",
+                    api.base
+                ),
+            )
+        })?;
+    std::fs::write(&file, &bytes)
+        .map_err(|_| invalid(format!("Cannot write {}", file.display())))?;
     Ok(
         json!({"id":id,"version":version,"format":format,"file":file,"origin":origin,"bytes":bytes.len()}),
     )

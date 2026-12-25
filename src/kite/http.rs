@@ -6,6 +6,15 @@ pub(super) struct Reply {
     pub data: Value,
     pub headers: HeaderMap,
 }
+impl Reply {
+    pub(super) fn missing_route(&self) -> bool {
+        matches!(self.status, 404 | 405)
+            && (self.data["error"].is_null()
+                || text(&self.data["error"], "message")
+                    .to_ascii_lowercase()
+                    .contains("no such endpoint"))
+    }
+}
 fn clean(s: &str, token: &str) -> String {
     let s = if token.is_empty() {
         s.to_owned()
@@ -114,12 +123,7 @@ impl Api<'_> {
                 ),
             ));
         }
-        if matches!(res.status, 404 | 405)
-            && (res.data["error"].is_null()
-                || text(&res.data["error"], "message")
-                    .to_ascii_lowercase()
-                    .contains("no such endpoint"))
-        {
+        if res.missing_route() {
             if path.contains("/canvas") {
                 return Err(unsupported_canvas());
             }

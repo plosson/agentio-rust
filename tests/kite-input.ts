@@ -1,9 +1,10 @@
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
+import {existsSync,readFileSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/kite-input-"),file=home+"/notes.md",summary=home+"/summary";
 writeFileSync(file,"# Notes\n");
 writeFileSync(summary,"Outline\n");
+let disposition="",missing=false;
 let calls:any[]=[],readOnly=false,legacy=false;
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const {origin,pathname,search}=new URL(req.url);
@@ -12,6 +13,17 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(pathname==="/v1/profiles")return Response.json({profiles:[{service:"kite",name:"demo",readOnly,hasCredentials:true}]});
  if(pathname==="/v1/profiles/kite/demo/credentials")return Response.json({credentials:{baseUrl:origin,token:"fixture-secret"},readOnly});
  if(req.headers.get("authorization")!=="Bearer fixture-secret")return new Response(null,{status:401});
+ if(pathname.endsWith("/canvas/image")){
+   if(missing)return new Response(null,{status:404});
+   if(!legacy){
+     const svg=search.includes("format=svg");
+     return new Response(new Uint8Array([0,255,42]),{headers:{
+       "content-type":svg?"Image/SVG+XML; charset=utf-8":"image/png",
+       "content-disposition":disposition,
+       ...(svg?{}:{"x-artifact-version":"0004","x-canvas-origin":"-3.25, 16"})
+     }});
+   }
+ }
  if(legacy)return Response.json({version:4});
  if(pathname.endsWith("/canvas/outline"))return Response.json({docId:"art_a",version:4,tree:[]});
  if(pathname.endsWith("/canvas"))return Response.json({nodes:[],edges:[],kite:{version:4,theme:{grid:"dots"}}});
@@ -26,6 +38,12 @@ async function run(binary:string[],command:string,input:string){
  const [status,out,err]=await Promise.all([p.exited,new Response(p.stdout).text(),new Response(p.stderr).text()]);
  assert.notEqual(status,null);
  assert(!out.includes("fixture-secret")&&!err.includes("fixture-secret"));
+ if(command.startsWith("canvas image ")&&status===0){
+   const path=JSON.parse(out).file;
+   assert(path.startsWith(home+"/"));
+   assert.deepEqual([...readFileSync(path)],[0,255,42]);
+   rmSync(path);
+ }
  return {status,out,err,calls};
 }
 let count=0,failures=0;
@@ -73,7 +91,22 @@ try{
  }
  readOnly=false;
  for(const command of ["canvas get art_a","canvas outline art_a --depth 2"])await check(command,"","success");
+ for(const name of [
+   "attachment; filename=\"fallback.png\"; filename*=UTF-8''Caf%C3%A9%20plan.png",
+   "attachment; filename*=UTF-8''..%2Fsecret%3F%2A.png",
+   "attachment; filename*=UTF-8''%ZZ; filename=\"Plan; A.png\"",
+   "attachment; filename=\"...\"",
+   "attachment; filename=\"Plan.png\""
+ ]){
+   disposition=name;
+   await check("canvas image art_a --out "+home+" --version 0004 --node n --scale 2.00 --padding 0x10 --transparent","","success");
+ }
+ await check("canvas image art_a --out "+home+"/plan.svg","","success");
+ missing=true;
+ await check("canvas image art_a --out "+home,"","legacy");
+ missing=false;
  legacy=true;
+ await check("canvas image art_a --out "+home,"","legacy");
  for(const command of ["canvas get art_a","canvas outline art_a","canvas move art_a n 1 2"])await check(command,"","legacy");
  assert.equal(failures,0);
  console.log(count+" Kite input, request, stdin and read-only comparisons passed");
