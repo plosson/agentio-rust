@@ -397,7 +397,7 @@ impl Admin {
                 && let Some(step) = op.strip_prefix("/register/")
             {
                 if step == "options" {
-                    let name = input["name"].as_str().unwrap_or("").trim();
+                    let name = input["name"].as_str().unwrap_or("").trim_matches(js_space);
                     if name.is_empty() || name.encode_utf16().count() > 64 {
                         return Err(invalid("name must be 1 to 64 characters"));
                     }

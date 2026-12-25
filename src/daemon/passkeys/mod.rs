@@ -172,16 +172,26 @@ fn assertion_options(origin: &str, keys: &[Value]) -> Result<(Value, Authenticat
     transport_hints(&mut options["allowCredentials"], keys);
     Ok((options, state))
 }
-fn client(res: &Value, origin: &str) -> Result<String> {
+fn registration_failed() -> Error {
+    Error(
+        "AUTH_FAILED",
+        "Passkey registration could not be verified".into(),
+    )
+}
+
+fn client_data(res: &Value) -> Result<Value> {
+    let raw = decode(text(&res["response"], "clientDataJSON"))?;
+    serde_json::from_slice(&raw).map_err(|_| fail())
+}
+
+fn check_client(res: &Value, data: &Value, origin: &str) -> Result<()> {
     if res["type"] != "public-key" || res["id"] != res["rawId"] {
         return Err(fail());
     }
-    let raw = decode(text(&res["response"], "clientDataJSON"))?;
-    let data: Value = serde_json::from_slice(&raw).map_err(|_| fail())?;
     if data["origin"] != origin || data["crossOrigin"] == true {
         return Err(fail());
     }
-    Ok(text(&data, "challenge").into())
+    Ok(())
 }
 fn verify(origin: &str, res: &Value, state: &AuthenticationState, item: &mut Value) -> Result<()> {
     let response = serde_json::from_value(res.clone()).map_err(|_| fail())?;
@@ -231,16 +241,28 @@ impl Passkeys {
         res: &Value,
         resident: Option<&str>,
     ) -> Result<Zeroizing<String>> {
-        let challenge = client(res, origin)?;
-        let state = take(&mut self.authentication, &challenge, origin)?;
+        // A parseable challenge is single-use, even if client validation
+        // or the subsequent WebAuthn verification fails.
+        let malformed = || Error("AUTH_FAILED", "Passkey response is malformed".into());
+        let client = client_data(res).map_err(|_| malformed())?;
+        let challenge = client["challenge"].as_str().ok_or_else(malformed)?;
+        let state = take(&mut self.authentication, challenge, origin)
+            .map_err(|_| Error("AUTH_FAILED", "Passkey challenge expired or unknown".into()))?;
         update(vault, |file| {
             let item = file["passkeys"]
                 .as_array_mut()
                 .unwrap()
                 .iter_mut()
                 .find(|k| k["id"] == res["id"])
-                .ok_or_else(fail)?;
-            verify(origin, res, &state, item)?;
+                .ok_or_else(|| Error("AUTH_FAILED", "Passkey is not registered".into()))?;
+            check_client(res, &client, origin)
+                .and_then(|_| verify(origin, res, &state, item))
+                .map_err(|_| {
+                    Error(
+                        "AUTH_FAILED",
+                        "Passkey sign-in could not be verified".into(),
+                    )
+                })?;
             let prf = output(res)?;
             let mut pw = storage::unwrap(item, &prf)?;
             if let Some(current) = resident
@@ -291,7 +313,7 @@ impl Passkeys {
         let mut k = match step {
             "options" => {
                 let file = load_for(vault)?;
-                let name = text(body, "name").trim();
+                let name = text(body, "name").trim_matches(js_space);
                 let user = decode(text(&file, "userHandle"))?;
                 let exclude = items(&file, "passkeys")
                     .iter()
@@ -327,16 +349,21 @@ impl Passkeys {
                 if res["clientExtensionResults"]["prf"]["enabled"] == false {
                     return Err(no_prf());
                 }
-                client(res, origin)?;
-                let response = serde_json::from_value(res.clone()).map_err(|_| fail())?;
+                client_data(res)
+                    .and_then(|data| check_client(res, &data, origin))
+                    .map_err(|_| registration_failed())?;
+                let response =
+                    serde_json::from_value(res.clone()).map_err(|_| registration_failed())?;
                 let c = rp
                     .register_credential(&response, &state, None)
-                    .map_err(|_| fail())?;
+                    .map_err(|_| registration_failed())?;
                 if !c.user_verified || res["id"] != B64.encode(&c.cred_id) {
-                    return Err(fail());
+                    return Err(registration_failed());
                 }
                 k["id"] = res["id"].clone();
-                k["publicKey"] = public_key(res, &c)?.into();
+                k["publicKey"] = public_key(res, &c)
+                    .map_err(|_| registration_failed())?
+                    .into();
                 // With attestation "none", the verifier drops untrusted hints.
                 // These are only used by the browser to locate an authenticator.
                 k["transports"] = items(&res["response"], "transports")
@@ -367,8 +394,10 @@ impl Passkeys {
             }
             "finish" => {
                 let (state, mut k) = take(&mut self.pending, sid, origin).map_err(expired)?;
-                client(res, origin)?;
-                verify(origin, res, &state, &mut k)?;
+                client_data(res)
+                    .and_then(|data| check_client(res, &data, origin))
+                    .and_then(|_| verify(origin, res, &state, &mut k))
+                    .map_err(|_| registration_failed())?;
                 k
             }
             _ => return Err(Error("NOT_FOUND", "Unknown passkey operation".into())),

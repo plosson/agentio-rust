@@ -37,7 +37,7 @@ await daemonTest(async(api,origin)=>{
  await api('passkeys',undefined,401);
  await api('unlock',{passphrase});
  for(const [name,auth] of [['one',software],['two',synced]] as const){
-  const options=await api('passkeys/register/options',{name,passphrase});
+  const options=await api('passkeys/register/options',{name:'\uFEFF '+name+' \uFEFF',passphrase});
   assert.equal(options.timeout,60000);
   assert.equal(options.extensions.credProps,true);
   assert.deepEqual(options.hints,[]);
@@ -54,6 +54,7 @@ await daemonTest(async(api,origin)=>{
    result=await api('passkeys/register/finish',{response:await auth.get(result.options,origin)});
   }
   assert.equal(result.passkey.id,auth.id);
+  assert.equal(result.passkey.name,name);
   assert(!result.passkey.wrapped)
  }
  const extra=new SoftAuthenticator();
@@ -76,6 +77,36 @@ await daemonTest(async(api,origin)=>{
  }
  await api('lock',{},204);
  assert((await api('session')).passkeys)
+});
+await daemonTest(async(api,origin)=>{
+ const rejected=async(response,error)=>{
+  const reply=await api('passkeys/unlock',{response},401);
+  assert.equal(reply.code,'AUTH_FAILED');
+  assert.equal(reply.error,error);
+ };
+ const options=()=>api('passkeys/unlock/options',{});
+ await rejected({},'Passkey response is malformed');
+ const challenge=await options();
+ await rejected(await software.get(challenge,origin,{origin:'https://other.invalid'}),'Passkey sign-in could not be verified');
+ await rejected(await software.get(challenge,origin),'Passkey challenge expired or unknown');
+ const unknown=new SoftAuthenticator();
+ await rejected(await unknown.get(await options(),origin),'Passkey is not registered');
+ assert(!(await api('session')).authenticated);
+});
+await daemonTest(async(api,origin)=>{
+ await api('unlock',{passphrase});
+ const options=await api('passkeys/register/options',{name:'unused',passphrase});
+ const candidate=new SoftAuthenticator();
+ const response=await candidate.create(options,origin,{uv:false});
+ const failed=await api('passkeys/register/verify',{response},401);
+ assert.equal(failed.error,'Passkey registration could not be verified');
+ const retry=await api('passkeys/register/verify',{response},401);
+ assert.equal(retry.error,'Passkey registration expired or unknown');
+ const next=await api('passkeys/register/options',{name:'unused',passphrase});
+ const pending=await api('passkeys/register/verify',{response:await candidate.create(next,origin)});
+ const finish=await api('passkeys/register/finish',{response:await candidate.get(pending.options,origin,{uv:false})},401);
+ assert.equal(finish.error,'Passkey registration could not be verified');
+ assert.equal((await api('passkeys')).passkeys.length,2);
 });
 // A vault can move between implementations. Exercise both directions with
 // a counting credential and a zero-counter one, then resume on the creator.
@@ -101,7 +132,7 @@ await daemonTest(async(api,origin)=>{
  const wrong=await software.get(await options(),origin,{origin:'https://other.invalid'});
  await api('passkeys/unlock',{response:wrong},401);
  const noUV=await software.get(await options(),origin,{uv:false});
- await api('passkeys/unlock',{response:noUV},401);
+ assert.equal((await api('passkeys/unlock',{response:noUV},401)).error,'Passkey sign-in could not be verified');
  assert(!(await api('session')).authenticated);
  const response=await software.get(await options(),origin);
  await api('passkeys/unlock',{response});
