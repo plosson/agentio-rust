@@ -346,9 +346,9 @@ fn wire_integer(n: f64) -> Value {
     }
 }
 
-// Keep a provider-supplied total (including a string count) unchanged
-// for JSON output and coerce only for pagination and the remaining count.
-fn numeric_total(value: &Value) -> f64 {
+// Keep provider values unchanged in JSON. Coerce them for arithmetic
+// on pagination totals and M3U track lengths.
+fn provider_number(value: &Value) -> f64 {
     match value {
         Value::Bool(true) => 1.,
         Value::Bool(false) | Value::Null => 0.,
@@ -390,7 +390,10 @@ fn writable(ctx: &Context) -> Result<()> {
     ctx.writable(&ctx.op())
 }
 fn folded_name(row: &Value) -> Result<String> {
-    let value = decode::required(row.get("name"), "value.normalize")?;
+    fold_field(decode::required(row.get("name"), "value.normalize")?)
+}
+
+fn fold_field(value: &Value) -> Result<String> {
     value.as_str().map(fold).ok_or_else(|| Error("UNKNOWN_ERROR",r#"value.normalize is not a function. (In 'value.normalize("NFD")', 'value.normalize' is undefined)"#.into()))
 }
 fn matching_names<'a>(rows: &'a [Value], name: &str) -> Result<Vec<&'a Value>> {

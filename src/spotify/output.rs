@@ -14,7 +14,7 @@ pub(super) fn format_duration(ms: f64) -> String {
         (seconds % 60.) as u8
     )
 }
-fn names(v: &Value, key: &str) -> String {
+pub(super) fn names(v: &Value, key: &str, separator: &str) -> String {
     items(v, key)
         .iter()
         .map(|x| {
@@ -25,22 +25,30 @@ fn names(v: &Value, key: &str) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(separator)
 }
 fn caption(v: &Value) -> String {
     let name = js_field(v, "name");
     if v["artists"].is_array() {
-        format!("{name} — {}", names(v, "artists"))
+        format!("{name} — {}", names(v, "artists", ", "))
     } else {
         name
     }
 }
-fn owner(v: &Value) -> &str {
+pub(super) fn optional_label(value: &Value) -> String {
+    if js_truthy(value) {
+        js_label(value)
+    } else {
+        String::new()
+    }
+}
+fn owner(v: &Value) -> String {
     ["ownerName", "ownerId"]
         .iter()
-        .map(|k| text(v, k))
-        .find(|x| !x.is_empty())
-        .unwrap_or("?")
+        .map(|k| &v[k])
+        .find(|value| js_truthy(value))
+        .map(js_label)
+        .unwrap_or_else(|| "?".into())
 }
 fn visibility(v: &Value) -> &str {
     if js_truthy(&v["collaborative"]) {
@@ -64,42 +72,39 @@ fn suffix(s: &str) -> String {
 fn label(k: &str, v: &Value, single: bool) -> String {
     let name = js_field(v, "name");
     let uri = js_field(v, "uri");
-    let genres = items(v, "genres")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>();
-    let date = text(v, "releaseDate");
+    let genres = items(v, "genres");
+    let date = optional_label(&v["releaseDate"]);
     let mut label = match k {
         "track" => format!(
             "{}{} · {}",
             caption(v),
-            suffix(text(&v["album"], "name")),
+            suffix(&optional_label(&v["album"]["name"])),
             duration(&v["durationMs"])
         ),
         "album" if single => format!(
             "{} ({})",
             caption(v),
-            if date.is_empty() { "?" } else { date }
+            if date.is_empty() { "?" } else { &date }
         ),
-        "album" => format!("{}{}", caption(v), suffix(date)),
+        "album" => format!("{}{}", caption(v), suffix(&date)),
         "artist" if !single => format!(
             "{name}{}",
-            suffix(&genres[..genres.len().min(3)].join(", "))
+            suffix(&js_join(&genres[..genres.len().min(3)], ", "))
         ),
         "playlist" if !single => format!(
             "{name} — {} (owner: {}, {})",
             v.get("totalItems")
-                .map(|x| format!("{x} items"))
+                .map(|x| format!("{} items", js_label(x)))
                 .unwrap_or_default(),
             owner(v),
             visibility(v)
         ),
-        "show" => format!("{name} — {}", text(v, "publisher")),
-        "audiobook" if !single => format!("{name} — {}", names(v, "authors")),
+        "show" => format!("{name} — {}", optional_label(&v["publisher"])),
+        "audiobook" if !single => format!("{name} — {}", names(v, "authors", ", ")),
         "episode" | "chapter" => {
             let mut s = format!("{name} · {}", duration(&v["durationMs"]));
             let resume = &v["resumePoint"]["resumePositionMs"];
-            if !single && resume.as_u64().unwrap_or(0) > 0 {
+            if !single && k == "episode" && js_truthy(resume) {
                 s += &format!(" (resume {})", duration(resume))
             }
             s
@@ -111,10 +116,12 @@ fn label(k: &str, v: &Value, single: bool) -> String {
         match k {
             "album" => {
                 if let Some(n) = v.get("totalTracks") {
-                    label += &format!("\nTracks: {n}")
+                    label += &format!("\nTracks: {}", js_label(n))
                 }
             }
-            "artist" if !genres.is_empty() => label += &format!("\nGenres: {}", genres.join(", ")),
+            "artist" if !genres.is_empty() => {
+                label += &format!("\nGenres: {}", js_join(genres, ", "))
+            }
             "playlist" => {
                 label += &format!(
                     "\nOwner: {}\nPublic: {}  Collaborative: {}",
@@ -123,8 +130,8 @@ fn label(k: &str, v: &Value, single: bool) -> String {
                     yes(&v["collaborative"])
                 );
                 for (key, prefix) in [("snapshotId", "Snapshot: "), ("description", "")] {
-                    if !text(v, key).is_empty() {
-                        label += &format!("\n{prefix}{}", text(v, key))
+                    if js_truthy(&v[key]) {
+                        label += &format!("\n{prefix}{}", js_label(&v[key]))
                     }
                 }
                 label += "\n(use: agentio spotify playlist items … for contents)";
@@ -193,7 +200,11 @@ fn lines(kind: &str, v: &Value, offset: f64, uris: bool) -> Vec<String> {
                 return out;
             }
             let item = &v["item"];
-            let uri = text(item, "uri");
+            let uri = item
+                .get("uri")
+                .filter(|u| !u.is_null())
+                .map(js_label)
+                .unwrap_or_default();
             let name = if item.is_null() {
                 "(unknown)".into()
             } else {
@@ -230,9 +241,9 @@ fn lines(kind: &str, v: &Value, offset: f64, uris: bool) -> Vec<String> {
                 ),
                 None,
             );
-            let context = text(&v["context"], "uri");
-            if !context.is_empty() {
-                emit(format!("Context:  {context}"), None)
+            let context = &v["context"]["uri"];
+            if js_truthy(context) {
+                emit(format!("Context:  {}", js_label(context)), None)
             }
         }
         "devices" => {
@@ -354,7 +365,7 @@ fn lines(kind: &str, v: &Value, offset: f64, uris: bool) -> Vec<String> {
                     ),
                 }
             }
-            let remaining = numeric_total(total) - offset - rows.len() as f64;
+            let remaining = provider_number(total) - offset - rows.len() as f64;
             if remaining > 0. {
                 let shown = decimal_string(offset + rows.len() as f64);
                 emit(
@@ -372,7 +383,7 @@ fn lines(kind: &str, v: &Value, offset: f64, uris: bool) -> Vec<String> {
 }
 pub(super) fn render(a: &Args, kind: &str, v: &Value) {
     if a.has("json") {
-        println!("{v:#}");
+        println!("{}", js_json(v, true));
         return;
     }
     let offset =

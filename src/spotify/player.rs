@@ -106,7 +106,11 @@ fn resolve<'a>(rows: &'a [Value], given: Option<&str>) -> Result<Option<&'a Valu
                     format!(
                         "  {}  {}",
                         text(d, "name"),
-                        d["id"].as_str().unwrap_or("(no id)")
+                        if d["id"].is_null() {
+                            "(no id)".to_owned()
+                        } else {
+                            js_label(&d["id"])
+                        }
                     )
                 })
                 .collect::<Vec<_>>()
@@ -146,10 +150,10 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
             "shuffleState": js_truthy(&v["shuffle_state"]),
             "repeatState": repeat,
         });
-        if v["device"].is_object() {
+        if js_truthy(&v["device"]) {
             out["device"] = device(&v["device"])
         }
-        if v["context"].is_object() {
+        if js_truthy(&v["context"]) {
             out["context"] = json!({});
             for key in ["type", "uri"] {
                 if let Some(value) = v["context"].get(key) {
@@ -297,7 +301,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
             )?;
             eprintln!(
                 "Transferred to {}",
-                target.map(|d| text(d, "name")).unwrap_or_default()
+                target.map(|d| js_field(d, "name")).unwrap_or_default()
             );
             return Ok(());
         }

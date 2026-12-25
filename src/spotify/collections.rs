@@ -150,7 +150,7 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
                 break;
             }
             after = Some(js_label(cursor))
-        } else if entries.len() < n || (js_truthy(&total) && offset >= numeric_total(&total)) {
+        } else if entries.len() < n || (js_truthy(&total) && offset >= provider_number(&total)) {
             break;
         }
     }
@@ -245,7 +245,7 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
         .map(|k| json!({"type":k,"items":collected[k]}))
         .collect::<Vec<_>>();
     if a.has("json") {
-        println!("{:#}", json!({"query":q,"results":groups}))
+        println!("{}", js_json(&json!({"query":q,"results":groups}), true))
     } else {
         for mut g in groups {
             let k = text(&g, "type").to_owned();
@@ -296,7 +296,7 @@ fn playlist_id(api: &Api, input: &str) -> Result<Value> {
         _ => {
             let list = matches
                 .iter()
-                .map(|p| format!("  {}  {}", text(p, "name"), text(p, "uri")))
+                .map(|p| format!("  {}  {}", js_field(p, "name"), js_field(p, "uri")))
                 .collect::<Vec<_>>()
                 .join("\n");
             Err(invalid(format!(
@@ -406,10 +406,27 @@ pub(super) fn library(ctx: &Context, api: &Api) -> Result<()> {
     }
     Ok(())
 }
+// Math.round breaks ties towards positive infinity, including negative lengths.
+fn m3u_seconds(ms: &Value) -> String {
+    let seconds = provider_number(ms) / 1000.;
+    let rounded = if seconds.fract() == -0.5 {
+        seconds.ceil()
+    } else {
+        seconds.round()
+    };
+    decimal_string(rounded)
+}
+
+fn csv_name<'a>(value: &'a Value, expression: &str) -> Result<&'a str> {
+    value.as_str().ok_or_else(|| Error("UNKNOWN_ERROR",format!(
+        r#"{expression}.replace is not a function. (In '{expression}.replace(/"/g, '""')', '{expression}.replace' is undefined)"#
+    )))
+}
+
 fn export(pl: &Value, rows: &[Value], fmt: &str) -> Result<()> {
     match fmt {
         "json" => {
-            println!("{:#}", json!({"playlist":pl,"items":rows}));
+            println!("{}", js_json(&json!({"playlist":pl,"items":rows}), true));
             return Ok(());
         }
         "csv" => println!("uri,name,artists,album,duration_ms"),
@@ -421,26 +438,31 @@ fn export(pl: &Value, rows: &[Value], fmt: &str) -> Result<()> {
         }
     }
     for t in rows.iter().map(|r| &r["track"]).filter(|t| t.is_object()) {
-        let artists = items(t, "artists")
-            .iter()
-            .map(|v| text(v, "name"))
-            .collect::<Vec<_>>()
-            .join(if fmt == "csv" { "; " } else { ", " });
+        let artists = output::names(t, "artists", if fmt == "csv" { "; " } else { ", " });
         let name = js_field(t, "name");
         let uri = js_field(t, "uri");
-        let ms = js_field(t, "durationMs");
         if fmt == "csv" {
-            decode::required(t.get("name"), "t.name.replace")?;
+            let ms = match t["durationMs"].as_f64() {
+                Some(n) => decimal_string(n),
+                None => js_field(t, "durationMs"),
+            };
+            let name = csv_name(decode::required(t.get("name"), "t.name.replace")?, "t.name")?;
+            let album = &t["album"]["name"];
+            let album = if js_truthy(album) {
+                csv_name(album, r#"(t.album?.name || "")"#)?
+            } else {
+                ""
+            };
             println!(
                 "\"{uri}\",\"{}\",\"{}\",\"{}\",{ms}",
                 name.replace('"', "\"\""),
                 artists.replace('"', "\"\""),
-                text(&t["album"], "name").replace('"', "\"\"")
+                album.replace('"', "\"\"")
             )
         } else {
             println!(
                 "#EXTINF:{},{artists} - {name}\n{uri}",
-                (t["durationMs"].as_f64().unwrap_or_default() / 1000. + 0.5).floor()
+                m3u_seconds(&t["durationMs"])
             )
         }
     }
@@ -462,9 +484,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             let needle = fold(a.arg(0)?);
             let mut found = Vec::new();
             for p in rows {
-                if folded_name(&p)?.contains(&needle)
-                    || fold(text(&p, "description")).contains(&needle)
-                {
+                if playlist_matches(&p, &needle)? {
                     found.push(p)
                 }
             }
@@ -664,31 +684,30 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
     Ok(())
 }
 
+fn playlist_matches(row: &Value, needle: &str) -> Result<bool> {
+    Ok(folded_name(row)?.contains(needle)
+        || (js_truthy(&row["description"]) && fold_field(&row["description"])?.contains(needle)))
+}
+
 fn library_search(api: &Api, a: &Args) -> Result<Value> {
     let needle = fold(a.arg(0)?);
     let mut hits = vec![];
     let mut collect = |x: &Value, k: &str, pl: Option<&Value>| -> Result<()> {
         let name = js_field(x, "name");
         let (matches, label) = if matches!(k, "track" | "album") {
-            let artists = items(x, "artists")
-                .iter()
-                .map(|v| text(v, "name"))
-                .collect::<Vec<_>>();
-            let mut blob = format!("{name} {}", artists.join(" "));
+            let mut blob = format!("{name} {}", output::names(x, "artists", " "));
             if k == "track" {
                 blob.push(' ');
-                blob += text(&x["album"], "name")
+                blob += &output::optional_label(&x["album"]["name"])
             }
             (
                 fold(&blob).contains(&needle),
-                format!("{name} — {}", artists.join(", ")),
+                format!("{name} — {}", output::names(x, "artists", ", ")),
             )
+        } else if k == "playlist" {
+            (playlist_matches(x, &needle)?, name)
         } else {
-            (
-                folded_name(x)?.contains(&needle)
-                    || (k == "playlist" && fold(text(x, "description")).contains(&needle)),
-                name,
-            )
+            (folded_name(x)?.contains(&needle), name)
         };
         if matches {
             let mut h = json!({"kind":k});

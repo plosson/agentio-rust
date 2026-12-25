@@ -396,6 +396,42 @@ try{
     await payload(["library","search","song","--type","artists",...flags],{artists:{items:[{}]}});
     await payload(["library","search","test","--type","tracks",...flags],{items:[{track:{name:"test"}}]});
   }
+  for(const flags of [[],["--json"],["--uris-only"]]){
+    for(const changes of [{artists:[{name:12},{name:null}]},{album:{name:12}}]){
+      const row={...track,...changes};
+      await payload(["library","search","12","--type","tracks",...flags],{items:[{track:row}]});
+      await payload(["get",song,...flags],row);
+    }
+    for(const description of [42,false,["text"],"Road"]){
+      const page={items:[{...playlist,description}]};
+      await payload(["library","search","road","--type","playlists",...flags],page);
+      await payload(["playlist","find","road",...flags],page);
+    }
+    const metadata={...playlist,owner:{id:123},snapshot_id:12,items:{total:"7"}};
+    await payload(["get",list,...flags],metadata);
+    await payload(["playlist","list",...flags],{items:[metadata]});
+    await payload(["get",catalog.album.uri,...flags],{...catalog.album,total_tracks:"9",release_date:2025});
+    await payload(["get",catalog.artist.uri,...flags],{...catalog.artist,genres:["jazz",null,42]});
+    await payload(["get",catalog.show.uri,...flags],{...catalog.show,publisher:23});
+    await payload(["show","episodes",catalog.show.uri,...flags],{items:[0,-1,12500.5,"1000"].map(ms=>({...episode,resume_point:{resume_position_ms:ms}}))});
+    for(const state of [
+      {device:"legacy",context:true,item:track},
+      {device:[],context:[],item:{uri:12,name:"Numeric"},progress_ms:1},
+      {device:{id:0},context:{uri:123},item:{uri:false}},
+      {item:{uri:null},context:{uri:false}},
+    ])await payload(["player","status",...flags],state);
+  }
+  for(const id of [null,12,false,["device"]]){
+    await payload(["player","pause","--device","cafe"],{devices:[{name:"Café",id},{name:"Cafe",id:"next"}]});
+    await payload(["playlist","get","cafe"],{items:[{name:"Café",uri:id},{name:"Cafe"}]});
+  }
+  for(const format of ["csv","m3u"]){
+    for(const changes of [
+      {artists:[{name:12},{name:null},{name:"A, B"}],duration_ms:"3500"},
+      {name:42},{album:{name:42}},{duration_ms:"bad"},{duration_ms:1e28},
+      {name:'Test "name"',album:{name:'A "quote"'},artists:[{name:'a "b"'}]},
+    ])await payload(["playlist","export",list,"--format",format],{items:[{track},{track:{...track,...changes}}]});
+  }
   for(const row of [{},{name:null},{name:42}]){
     await payload(["playlist","get","named playlist"],{items:[row]});
     await payload(["playlist","find","abc"],{items:[row]});
