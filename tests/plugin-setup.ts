@@ -13,6 +13,28 @@ async function input(ctx){
  if(spec.mode==="confirm")return ctx.confirm(spec.label);
  if(spec.mode==="prompt")return ctx.prompt(spec.label,{secret:spec.kind==="secret"});
  if(spec.mode==="terminal")return ctx.runInTerminal(["sh","-c","read value; echo out-$value; echo err-$value >&2; exit 7"]);
+ if(spec.mode==="absent")return ctx.runInTerminal(["unavailable-test-helper"]);
+ if(spec.mode==="private"){
+   process.env.AGENTIO_TOKEN="test";
+   process.env.AGENTIO_VAULT_KEY="test";
+   return ctx.runInTerminal(["sh","-c",'test -z "$AGENTIO_TOKEN$AGENTIO_PASSPHRASE$AGENTIO_VAULT_KEY"']);
+ }
+ if(spec.mode==="helpers"){
+   const cwd=process.cwd();
+   try{
+     process.chdir(process.env.HOME);
+     process.env.SETUP_MARKER="from-hook";
+     delete process.env.REMOVE_BEFORE_START;
+     process.env.PATH=process.env.HOME+":"+process.env.PATH;
+     const answers=[];
+     for(const command of [["setup-helper"],["./setup-helper"],["sh","-c","kill -TERM $$"],
+        ["sh","-c","kill -INT $$"],["missing-setup-tool"],["./missing-helper"],["/tmp"],[]]){
+       try {answers.push(await ctx.runInTerminal(command))}
+       catch(e){answers.push({name:e.name,message:e.message,code:e.code,errno:e.errno,path:e.path,syscall:e.syscall})}
+     }
+     return answers;
+   }finally{process.chdir(cwd)}
+ }
  if(spec.mode==="catch"){
    try{return await ctx.ask(spec)}catch(e){return {name:e.name,code:e.code,message:e.message}}
  }
@@ -30,7 +52,7 @@ export default {apiVersion:1,id:"example",displayName:"Example",description:"Inp
  },commands:[{path:"info",description:"Show input",examples:["agentio example info"],run(_,ctx){return JSON.parse(process.env.FIXTURE).mode==="context"?Object.keys(ctx).sort():ctx.credentials}}]
 }`);
 function run(args:string[],rust:boolean,spec:any={},input:string|Buffer=""){
- const env={...envs[Number(rust)],FIXTURE:JSON.stringify(spec)};
+ const env={...envs[Number(rust)],REMOVE_BEFORE_START:"yes",FIXTURE:JSON.stringify(spec)};
  const proc=Bun.spawnSync([...(rust?[binary]:["bun","../src/index.ts"]),...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
  return {status:proc.exitCode,out:proc.stdout.toString(),err:proc.stderr.toString()};
 }
@@ -49,6 +71,31 @@ try{
  check(["example","profile","add","--profile","sdk"],context);
  check(["profile","reauth","example","sdk"],context);
  check(["example","info","--json","--profile","sdk"],context);
+ writeFileSync(home+"/setup-helper",`#!/bin/sh
+[ "$PWD" = "$HOME" ] && [ "$SETUP_MARKER" = from-hook ] && [ -z "$REMOVE_BEFORE_START" ] || exit 33
+exit 12
+`,{mode:0o700});
+ for(const command of [["example","profile","add","--profile","helper"],["profile","reauth","example","helper"]]){
+   const snapshots=[];
+   for(const [index,env] of envs.entries()){
+     const result=run(command,!!index,{mode:"helpers"});
+     assert.equal(result.status,0,result.err);
+     const data=await decryptVault(readFileSync(env.AGENTIO_HOME+"/vault.enc","utf8"),pass);
+     snapshots.push({result,answer:JSON.parse(data).credentials.example.helper.answer});
+   }
+   assert.deepEqual(snapshots[0].answer.slice(0,4),[12,12,143,130]);
+   assert.deepEqual(snapshots[1],snapshots[0]);
+   count++;
+ }
+ const renewal=["profile","reauth","example","helper"];
+ const failed=envs.map((env,index)=>{
+   const path=env.AGENTIO_HOME+"/vault.enc",before=readFileSync(path);
+   const result=run(renewal,!!index,{mode:"absent"});
+   assert.notEqual(result.status,0);
+   assert(before.equals(readFileSync(path)));
+   return result;
+ });
+ assert.deepEqual(failed[1],failed[0]);
  // Exercise readline delimiters independently of the masked password editor.
  for(const input of ["first\rsecond\n","only\r","first\r\nsecond","no newline","\rignored",
    Buffer.from([97,255,98,10]),Buffer.from([97,226,130])]){
@@ -162,6 +209,10 @@ try{
      }
    }finally{child.kill()}
  }
+ // The Rust host strips vault secrets even if the hook sets them again.
+ const isolated=run(["example","profile","add","--profile","isolated"],true,{mode:"private"});
+ assert.equal(isolated.status,0,isolated.err);
+ assert.equal(await stored("isolated"),0);
  const pick={label:"Color",kind:"choice",choices,default:"red"};
  await interactive("color",pick,"2. Red","\r","red");
  await interactive("changed",pick,"2. Red","\x1b[A\r","blue");

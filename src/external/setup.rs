@@ -1,23 +1,44 @@
 use super::*;
 use crate::cli::setup::{ask, question};
+use std::os::unix::process::ExitStatusExt;
 
 // The JS bridge uses its stdin for the host protocol. A terminal child
 // must inherit the CLI's actual streams, including when input is piped.
 fn terminal(command: &Value) -> Result<Value> {
-    let argv = command
+    let argv = command["argv"]
         .as_array()
         .and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
         .ok_or_else(|| invalid("Invalid terminal command"))?;
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| invalid("Missing terminal command"))?;
-    let status = Command::new(program)
-        .args(args)
+    let mut child = Command::new(program);
+    child.args(args).current_dir(text(command, "cwd"));
+    // Only the plugin's changes cross the channel. The worker starts with
+    // the same environment as this process minus the vault credentials.
+    for (name, value) in command["changes"].as_object().into_iter().flatten() {
+        if let Some(value) = value.as_str() {
+            child.env(name, value);
+        } else {
+            child.env_remove(name);
+        }
+    }
+    child
         .env_remove("AGENTIO_TOKEN")
         .env_remove("AGENTIO_PASSPHRASE")
-        .env_remove("AGENTIO_VAULT_KEY")
-        .status()?;
-    Ok(status.code().unwrap_or(1).into())
+        .env_remove("AGENTIO_VAULT_KEY");
+    match child.status() {
+        Ok(status) => Ok(status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or_default())
+            .into()),
+        // Let the SDK bridge expose a native spawn error to the hook. A
+        // helper that cannot start is distinct from a nonzero exit.
+        Err(err) => match err.raw_os_error() {
+            Some(errno) => Ok(json!({"errno": -errno})),
+            None => Err(err.into()),
+        },
+    }
 }
 
 fn answer(msg: &Value, action: &str) -> Result<Value> {

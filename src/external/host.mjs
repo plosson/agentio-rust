@@ -1,5 +1,6 @@
 // JS ABI for explicitly trusted external modules. The Rust host owns the
 // catalog, credential persistence, access checks and terminal prompts.
+import { getSystemErrorName, getSystemErrorMessage } from "node:util";
 import { writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
@@ -53,6 +54,32 @@ function exception(error) {
   }
   return {error:error.message};
 }
+// Rust owns the terminal. Forward changes made by a hook without copying
+// unrelated environment values into each private protocol message.
+const initialEnv = {...process.env};
+async function runInTerminal(command) {
+  const argv = [...command].map(String);
+  if (!argv.length) throw Object.assign(new TypeError("cmd must not be empty"), {code:"ERR_INVALID_ARG_TYPE"});
+  const path = argv[0];
+  if (!path.includes("/")) {
+    const executable = Bun.which(path, {PATH:process.env.PATH,cwd:process.cwd()});
+    if (!executable) {
+      throw Object.assign(new Error('Executable not found in $PATH: "' + path + '"'),
+        {code:"ENOENT",errno:-2,...(path ? {path} : {})});
+    }
+    argv[0] = executable;
+  }
+  const changes = Object.create(null);
+  for (const name of new Set([...Object.keys(initialEnv), ...Object.keys(process.env)])) {
+    if (initialEnv[name] !== process.env[name]) changes[name] = process.env[name] ?? null;
+  }
+  const result = await exchange({terminal:{argv,cwd:process.cwd(),changes}});
+  if (typeof result === "number") return result;
+  const {errno} = result;
+  const code = getSystemErrorName(errno);
+  const message = code + ": " + getSystemErrorMessage(errno) + ", posix_spawn '" + path + "'";
+  throw Object.assign(new Error(message), {code,errno,path,syscall:"posix_spawn"});
+}
 let prepared;
 async function handle(request) {
   const module = await import(pathToFileURL(request.path).href);
@@ -94,7 +121,7 @@ async function handle(request) {
       }
       return exchange({oauthAuthorize:url});
     },
-    runInTerminal:args=>exchange({terminal:args})
+    runInTerminal
   };
   let result;
   switch(request.action){
