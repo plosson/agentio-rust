@@ -215,7 +215,7 @@ fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
         .into();
     let mut res = agent
         .post(oauth_endpoint("https://oauth2.googleapis.com/token"))
-        .send_form(params)
+        .send_form(params.iter().copied())
         .map_err(|_| Error("NETWORK_ERROR", "Cannot reach Google OAuth".into()))?;
     if !res.status().is_success() {
         // A failed authorization-code exchange bubbles up as an SDK error.
@@ -237,22 +237,12 @@ fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
                 format!("Request failed with status code {}", res.status().as_u16())
             });
         // The provider may reflect submitted fields in its error message.
-        let mut kind = "UNKNOWN_ERROR";
-        for &(name, value) in fields
-            .iter()
-            .chain([("client_secret", secret.as_str())].iter())
-        {
-            if name == "refresh_token" {
-                kind = "API_ERROR";
-            }
-            if matches!(name, "refresh_token" | "code" | "client_secret") && !value.is_empty() {
-                let encoded: String =
-                    url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
-                reason = reason
-                    .replace(&encoded, "[redacted]")
-                    .replace(value, "[redacted]");
-            }
-        }
+        let kind = if fields.iter().any(|(name, _)| *name == "refresh_token") {
+            "API_ERROR"
+        } else {
+            "UNKNOWN_ERROR"
+        };
+        reason = crate::oauth::redact(reason, crate::oauth::private_fields(&params));
         return Err(Error(kind, reason));
     }
     let tokens: Value = res

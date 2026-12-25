@@ -44,6 +44,15 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(verifier)assert.match(verifier,/^[\w-]{86}$/);
     if(scenario==="invalid"||scenario==="retry-invalid")return Response.json({error:"invalid_grant"},{status:400});
     if(scenario==="bad"||scenario==="retry-bad")return Response.json({error:"invalid_client",error_description:"Denied"},{status:400});
+    if(scenario==="echo"){
+      const echoed=new URLSearchParams({...fields,code_verifier:verifier}).toString();
+      return Response.json({error:"failed",error_description:echoed},{status:400});
+    }
+    if(scenario==="structured")return Response.json({error:{message:"Rejected"}},{status:403});
+    if(scenario==="array")return Response.json({error:"failed",error_description:["Denied",429]},{status:429});
+    if(scenario==="number")return Response.json({error:503},{status:503});
+    if(scenario==="success-error")return Response.json({error:{message:"Rejected"}});
+    if(scenario==="grant-array")return Response.json({error_description:["INVALID_GRANT"]},{status:400});
     if(scenario==="plain")return new Response("Temporarily unavailable",{status:503});
     return Response.json({access_token:access,expires_in:scenario==="short"?"600.5":scenario==="omitted"?undefined:3600,token_type:"Bearer",
       ...scenario==="omit"?{}:{refresh_token:refresh},
@@ -191,6 +200,16 @@ async function compare(args:string[],mode:string,ok:boolean,input=code+"\n"){
   count++;
 }
 try{
+  // Check Rust independently when a provider echoes the submitted form.
+  scenario="echo";
+  const failed=await run(true,renew,code+"\n");
+  assert.notEqual(failed.status,0);
+  assert.match(failed.err,/code=\[redacted\]/);
+  assert.match(failed.err,/code_verifier=\[redacted\]/);
+  assert(!failed.err.includes(encodeURIComponent(code)));
+  for(const mode of ["structured","array","number","success-error","grant-array"]){
+    for(const args of [renew,account])await compare(args,mode,false,args===renew?code+"\n":"");
+  }
   for(const mode of ["retry-ok","retry-fails","retry-invalid","retry-bad","rotate"])await compare(check,mode,true,"");
   for(const mode of ["legacy","remote-legacy","spaces","scope-separator","short","omitted"])await compare(renew,mode,true);
   for(const mode of ["success","reader","denied","empty","deleted","unavailable"]){

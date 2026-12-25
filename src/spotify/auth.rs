@@ -26,30 +26,24 @@ fn tokens(endpoint: &str, mut c: Value, fields: &[(&str, &str)]) -> Result<Value
     let parsed = serde_json::from_str::<Value>(&raw);
     let valid_json = parsed.is_ok();
     let v = parsed.unwrap_or_default();
-    if !valid_json || !status.is_success() || !text(&v, "error").is_empty() {
+    if !valid_json || !status.is_success() || js_truthy(&v["error"]) {
         let reason = ["error_description", "error"]
             .into_iter()
-            .map(|k| text(&v, k))
-            .find(|s| !s.is_empty())
-            .unwrap_or(&raw);
+            .map(|k| &v[k])
+            .find(|value| js_truthy(value))
+            .map(js_label)
+            .unwrap_or(raw);
         if valid_json
             && (v["error"] == "invalid_grant"
                 || reason.to_ascii_lowercase().contains("invalid_grant"))
         {
             return Err(expired());
         }
-        let mut detail = reason.to_owned();
-        for (key, value) in fields {
-            if matches!(*key, "code" | "refresh_token" | "code_verifier") && !value.is_empty() {
-                detail = detail.replace(value, "[redacted]");
-            }
-        }
-        for key in ["access_token", "refresh_token"] {
-            let value = text(&v, key);
-            if !value.is_empty() {
-                detail = detail.replace(value, "[redacted]")
-            }
-        }
+        let detail = crate::oauth::redact(
+            reason,
+            crate::oauth::private_fields(fields)
+                .chain([text(&v, "access_token"), text(&v, "refresh_token")]),
+        );
         let code = crate::services::http_code(status.as_u16());
         let hint = if valid_json && status.as_u16() == 400 {
             "\nSuggestion: Authorisation codes are single-use and short-lived — request a fresh one"

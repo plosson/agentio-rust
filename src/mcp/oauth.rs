@@ -176,7 +176,7 @@ fn exchange(mut c: Value, fields: &[(&str, &str)], server: &Url) -> Result<Value
             reason.push_str(detail);
         }
         // Never repeat private inputs echoed by an OAuth provider.
-        for value in [
+        let secrets = [
             secret,
             text(&c, "accessToken"),
             text(&c, "refreshToken"),
@@ -184,16 +184,8 @@ fn exchange(mut c: Value, fields: &[(&str, &str)], server: &Url) -> Result<Value
             text(&t, "refresh_token"),
         ]
         .into_iter()
-        .chain(
-            fields
-                .iter()
-                .filter(|(k, _)| matches!(*k, "code" | "code_verifier"))
-                .map(|(_, v)| *v),
-        )
-        .filter(|s| !s.is_empty())
-        {
-            reason = reason.replace(value, "[redacted]");
-        }
+        .chain(crate::oauth::private_fields(fields));
+        reason = crate::oauth::redact(reason, secrets);
         return Err(Error(code, format!("Token request failed: {reason}")));
     }
     if text(&t, "access_token").is_empty() {

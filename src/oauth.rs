@@ -1,4 +1,48 @@
 use crate::{cli::*, google::query};
+/// A token endpoint can echo either the decoded grant or a fragment of
+/// the posted form. Match longer values first when one token prefixes another.
+pub(crate) fn redact<'a>(mut detail: String, secrets: impl IntoIterator<Item = &'a str>) -> String {
+    let mut variants = Vec::new();
+    for secret in secrets.into_iter().filter(|v| !v.is_empty()) {
+        variants.push(secret.to_owned());
+        variants.push(url::form_urlencoded::byte_serialize(secret.as_bytes()).collect());
+        variants.push(crate::services::encode_component(secret));
+        let escaped = serde_json::to_string(secret).unwrap();
+        variants.push(escaped[1..escaped.len() - 1].to_owned());
+    }
+    variants.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+    variants.dedup();
+    for variant in variants {
+        detail = detail.replace(&variant, "[redacted]");
+    }
+    detail
+}
+
+pub(crate) fn private_fields<'a>(fields: &'a [(&str, &'a str)]) -> impl Iterator<Item = &'a str> {
+    fields.iter().filter_map(|&(key, value)| {
+        matches!(
+            key,
+            "code" | "code_verifier" | "refresh_token" | "client_secret"
+        )
+        .then_some(value)
+    })
+}
+
+#[test]
+fn redact_reflected_grants() {
+    let fields = [
+        ("client_id", "public"),
+        ("code", "a+b"),
+        ("code_verifier", "a+b/c d"),
+        ("client_secret", r"p\q"),
+    ];
+    let detail = r"public a+b/c d a%2Bb%2Fc+d a%2Bb%2Fc%20d p\\q a+b".to_owned();
+    assert_eq!(
+        redact(detail, private_fields(&fields)),
+        "public [redacted] [redacted] [redacted] [redacted] [redacted]"
+    );
+}
+
 /// All first-party OAuth clients use the same RFC 7636 S256 pair.
 pub(crate) fn pkce() -> (String, String) {
     let verifier = crate::keys::random::<64>();

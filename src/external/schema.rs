@@ -1,6 +1,6 @@
 use super::*;
-use crate::plugins::identifier;
 use crate::dynamic::{self, Rows};
+use crate::plugins::identifier;
 pub(super) fn segments(path: &str) -> impl Iterator<Item = &str> {
     path.split(js_space).filter(|s| !s.is_empty())
 }

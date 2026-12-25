@@ -23,9 +23,7 @@ fn response(
         .read_to_string()
         .map_err(|_| Error("API_ERROR", "Cannot read Atlassian response".into()))?;
     if !success {
-        for value in private.iter().filter(|s| !s.is_empty()) {
-            body = body.replace(value, "[redacted]");
-        }
+        body = crate::oauth::redact(body, private.iter().copied());
         return Err(Error(
             "UNKNOWN_ERROR",
             format!("Failed to {operation}: {body}"),

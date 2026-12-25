@@ -42,24 +42,10 @@ fn exchange(
         .map_err(|_| Error("API_ERROR", "Invalid Dropbox token response".into()))?;
     let parsed = serde_json::from_str::<Value>(&raw);
     if !status.is_success() || parsed.is_err() {
-        let mut detail = raw;
-        for (key, value) in fields {
-            if matches!(*key, "code" | "code_verifier" | "refresh_token") && !value.is_empty() {
-                let encoded: String =
-                    url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
-                detail = detail
-                    .replace(&encoded, "[redacted]")
-                    .replace(value, "[redacted]")
-            }
-        }
-        if let Ok(v) = &parsed {
-            for key in ["access_token", "refresh_token"] {
-                let value = text(v, key);
-                if !value.is_empty() {
-                    detail = detail.replace(value, "[redacted]")
-                }
-            }
-        }
+        let tokens = parsed
+            .iter()
+            .flat_map(|v| [text(v, "access_token"), text(v, "refresh_token")]);
+        let detail = crate::oauth::redact(raw, crate::oauth::private_fields(fields).chain(tokens));
         if status.is_success() {
             return Err(Error(
                 "API_ERROR",
