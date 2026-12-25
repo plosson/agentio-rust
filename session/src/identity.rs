@@ -21,10 +21,21 @@ pub fn fold(name: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+/// Search ignores case, accents and spacing. Display order instead uses
+/// locale collation on the original labels and then on the JIDs.
+pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
+    static COLLATOR: std::sync::LazyLock<icu_collator::CollatorBorrowed<'static>> =
+        std::sync::LazyLock::new(|| {
+            icu_collator::Collator::try_new(Default::default(), Default::default())
+                .expect("compiled ICU collation data")
+        });
+    COLLATOR.compare(a, b)
+}
 pub fn contacts(mut rows: Vec<Value>, query: &str) -> Vec<Value> {
     let needle = fold(query);
-    rows.retain(|v| fold(s(v, "name")).contains(&needle));
-    rows.sort_by_cached_key(|v| (fold(s(v, "name")), s(v, "jid").to_string()));
+    if !needle.is_empty() {
+        rows.retain(|v| fold(s(v, "name")).contains(&needle));
+    }
     rows
 }
 
@@ -125,4 +136,37 @@ pub fn target(input: &str, rows: &[Value]) -> Result<Recipient, RecipientError> 
             "No known WhatsApp name is \"{text}\"{hint}\nSuggestion: Use the phone number, for example +33612345678, or run `agentio whatsapp contacts` to see the names known"
         ),
     ))
+}
+
+/// Only use the single phone lookup's confirmed address, which can differ
+/// from the number as typed. The archive and send result use this ID too.
+pub fn registered(
+    input: &str,
+    answer: Option<(bool, &Jid)>,
+) -> Result<(String, Jid), RecipientError> {
+    let Some((true, address)) = answer else {
+        let number = phone(input).unwrap_or_else(|| input.to_owned());
+        return Err(RecipientError(
+            "NOT_FOUND",
+            format!(
+                "{number} is not on WhatsApp\nSuggestion: Check the number, including its country code"
+            ),
+        ));
+    };
+    let address = address.to_non_ad();
+    Ok((address.to_non_ad_string(), address))
+}
+
+#[test]
+fn registered_phone_target() {
+    let supplied = "33611111111@s.whatsapp.net";
+    let confirmed = "33622222222:4@s.whatsapp.net".parse::<Jid>().unwrap();
+    let (to, jid) = registered(supplied, Some((true, &confirmed))).unwrap();
+    assert_eq!(to, "33622222222@s.whatsapp.net");
+    assert_eq!(jid.to_string(), to);
+    for unavailable in [None, Some((false, &confirmed))] {
+        assert!(
+            matches!(registered(supplied,unavailable),Err(RecipientError("NOT_FOUND",message)) if message.starts_with("+33611111111 is not on WhatsApp"))
+        );
+    }
 }

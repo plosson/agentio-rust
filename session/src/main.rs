@@ -80,7 +80,9 @@ fn history(db: &mut Archive, h: &wa::HistorySync, own: &str) -> Result<(), Failu
         db.sync_chat(
             &chat.id,
             chat.unread_count,
-            chat.conversation_timestamp.or(chat.last_msg_timestamp),
+            chat.conversation_timestamp
+                .filter(|v| *v > 0)
+                .or(chat.last_msg_timestamp),
         )?;
         for item in &chat.messages {
             let Some(w) = item.message.as_option() else {
@@ -162,7 +164,6 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
 
     match op {
         "send" => {
-            let chat = db.lock().unwrap().summary(&id)?;
             let body = s(p, "text");
             if body.encode_utf16().count() > 65536 {
                 return Err(RecipientError(
@@ -177,17 +178,19 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
             if !client.is_logged_in() {
                 return Err("Not connected".into());
             }
-            if recipient.number
-                && phone(&id).is_some()
-                && !client
+            let (id, jid) = if recipient.number {
+                let found = client
                     .contacts()
                     .is_on_whatsapp(std::slice::from_ref(&jid))
-                    .await?
-                    .iter()
-                    .any(|v| v.is_registered)
-            {
-                return Err(RecipientError("NOT_FOUND",format!("{} is not on WhatsApp\nSuggestion: Check the number, including its country code",phone(&id).unwrap())).into());
-            }
+                    .await?;
+                identity::registered(&id, found.first().map(|r| (r.is_registered, &r.jid)))?
+            } else {
+                (id, jid)
+            };
+            let to_name = match recipient.name {
+                Some(name) => Some(name),
+                None => db.lock().unwrap().recipient_name(&id)?,
+            };
             let msg = wa::Message::text(body.to_owned());
             let sent = client.send_message(jid, msg.clone()).await?;
             let at = whatsapp_rust::time::now_secs();
@@ -199,7 +202,7 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
                 true,
             );
             let mut result = json!({"id":key,"to":id,"timestamp":at});
-            if let Some(name) = recipient.name.as_deref().or(chat["name"].as_str()) {
+            if let Some(name) = to_name {
                 result["toName"] = json!(name)
             }
             Ok(result)
@@ -243,6 +246,12 @@ fn store_event(db: &mut Archive, event: &Event, own: &str) -> Result<(), Failure
         Event::MarkChatAsReadUpdate(update) => {
             if update.action.read == Some(true) {
                 db.sync_chat(&update.jid.to_non_ad_string(), Some(0), None)?;
+            }
+        }
+        Event::GroupUpdate(update) => {
+            use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
+            if let GroupNotificationAction::Subject { subject, .. } = update.action.as_ref() {
+                db.group(&update.group_jid.to_non_ad_string(), subject)?;
             }
         }
         Event::ContactUpdate(update) => {
@@ -300,10 +309,10 @@ async fn run() -> Result<(), Failure> {
 .on_pair_code(move |value,_|{let state=code.clone();async move{*state.lock().unwrap()=json!({"state":"pairing","code":value})}})
 .on_connected(move |client|{let state=online.clone();let db=live.clone();async move{
 *state.lock().unwrap()=json!({"state":"connected","account":client.pn().map(|j|format!("+{}",j.user))});
-if let Ok(groups)=client.groups().list_participating().await{let mut db=db.lock().unwrap();for g in groups{if let Some(name)=g.subject{let id=g.id.to_non_ad_string();let _=db.name(&id,&name,"group");let _=db.sync_chat(&id,None,None);}}}
+if let Ok(groups)=client.groups().list_participating().await{let mut db=db.lock().unwrap();for g in groups{if let Some(name)=g.subject{let id=g.id.to_non_ad_string();let _=db.group(&id,&name);}}}
 }})
 .on_logged_out(move |_|{let state=offline.clone();async move{*state.lock().unwrap()=json!({"state":"logged_out"})}})
-.on_event_for(&[EventKind::HistorySync,EventKind::MarkChatAsReadUpdate,EventKind::ContactUpdate,EventKind::ContactRemoved],move |event,client|{
+.on_event_for(&[EventKind::HistorySync,EventKind::GroupUpdate,EventKind::MarkChatAsReadUpdate,EventKind::ContactUpdate,EventKind::ContactRemoved],move |event,client|{
     let db=hist.clone();
     async move{
         let mut archive=db.lock().unwrap();

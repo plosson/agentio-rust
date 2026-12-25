@@ -1,5 +1,5 @@
 import {WhatsAppSession} from "../../src/plugins/whatsapp/session";
-import {CREDS_KEY} from "../../src/plugins/whatsapp/records";
+import {CREDS_KEY,resolveName} from "../../src/plugins/whatsapp/records";
 import {FakeBaileys,fakeHost,memoryStore,tick} from "../../tests/helpers/fake-baileys";
 import assert from "node:assert/strict";
 import {existsSync} from "node:fs";
@@ -59,5 +59,42 @@ const attachments=[
 ];
 await emit("messages.upsert",{type:"append",messages:attachments.map((message,i)=>({...msg(500+i),message}))});
 await check("read",{chat:alice,last:attachments.length,receipts:false});
+// Tied timestamps exercise locale-aware ordering before the SQL limit.
+await emit("chats.update",[{id:group,conversationTimestamp:0,lastMessageRecvTimestamp:850}]);
+await check("conversations",{limit:1});
+await emit("chats.update",["A","a","a_1","a-1","a1"].map(id=>({id:id+"@lid",conversationTimestamp:901})));
+await check("conversations",{limit:3});
+await emit("groups.update",[{id:group,subject:"Équipe"}]);
+await emit("contacts.upsert",[
+  {id:alice,name:"Élodie",notify:"elodie"},
+  {id:"33611111112@s.whatsapp.net",name:"Elodie"},
+  {id:"33611111113@s.whatsapp.net",name:"élodie"},
+  {id:"33611111114@s.whatsapp.net",name:"Elodie  Marie"},
+  {id:"33611111115@s.whatsapp.net",name:"Elodie-Marie"},
+  {id:"33611111116@s.whatsapp.net",name:"Élodie_Marie"},
+  {id:"33611111117@s.whatsapp.net",name:"Zulu"},
+  {id:"33611111118@s.whatsapp.net",name:"Åke"},
+]);
+await check("contacts");
+await check("contacts",{query:"  ÉLO  "});
+await check("conversations");
+async function resolve(input:string){
+  const names=(await store.list("name:")).map(r=>r.value);
+  let expected;
+  try { expected=resolveName(names,input); }
+  catch(e){ expected={code:e.code,error:e.message+"\nSuggestion: "+e.suggestion}; }
+  steps.push({operation:"resolve",params:{input},expected,receipts:[]});
+}
+for(const input of ["ELODIE","élo","equipe","élodie marie","missing"])await resolve(input);
+// A later number mapping replays the hidden chat over an earlier copy
+// of the same message and retains the hidden contact's saved name.
+const lid="777@lid",pn="33622222222@s.whatsapp.net";
+await emit("contacts.upsert",[{id:pn,name:"Earlier",notify:"Old"},{id:lid,name:"Saved",notify:"New"}]);
+await emit("messages.upsert",{type:"notify",messages:[msg(800,"old copy",pn),{...msg(800,"new copy",lid),message:attachments[0]},msg(801,"later",lid)]});
+await emit("lid-mapping.update",{lid,pn});
+await check("contacts");
+await check("read",{chat:pn,receipts:false});
+await check("conversations",{unreadOnly:true});
+await resolve("saved");
 await session.stop();
 console.log(JSON.stringify({me,steps}));

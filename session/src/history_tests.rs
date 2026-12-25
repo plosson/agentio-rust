@@ -52,6 +52,42 @@ async fn compare_bun_history() -> Result<(), Failure> {
         let event = s(step, "event");
         if !event.is_empty() {
             let mut archive = db.lock().unwrap();
+            match event {
+                "groups.update" => {
+                    use whatsapp_rust::wacore::{
+                        stanza::groups::GroupNotificationAction, types::events::GroupUpdate,
+                    };
+                    for row in payload.as_array().unwrap() {
+                        let action = GroupNotificationAction::subject()
+                            .subject(s(row, "subject").into())
+                            .build();
+                        let group = GroupUpdate::builder()
+                            .group_jid(s(row, "id").parse()?)
+                            .timestamp(whatsapp_rust::Timestamp::UNIX_EPOCH)
+                            .is_lid_addressing_mode(false)
+                            .action(Box::new(action))
+                            .build();
+                        store_event(
+                            &mut archive,
+                            &Event::GroupUpdate(group),
+                            s(&recording, "me"),
+                        )?;
+                    }
+                    continue;
+                }
+                "contacts.upsert" => {
+                    for row in payload.as_array().unwrap() {
+                        archive.name(s(row, "id"), s(row, "name"), "contact")?;
+                        archive.name(s(row, "id"), s(row, "notify"), "self")?;
+                    }
+                    continue;
+                }
+                "lid-mapping.update" => {
+                    archive.associate(s(payload, "lid"), s(payload, "pn"))?;
+                    continue;
+                }
+                _ => {}
+            }
             let chats = if event == "chats.update" {
                 payload
             } else {
@@ -64,6 +100,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
                 c.name = chat["name"].as_str().map(String::from);
                 c.unread_count = chat["unreadCount"].as_u64().map(|n| n as u32);
                 c.conversation_timestamp = chat["conversationTimestamp"].as_u64();
+                c.last_msg_timestamp = chat["lastMessageRecvTimestamp"].as_u64();
                 sync.conversations.push(c);
             }
             history(&mut archive, &sync, s(&recording, "me"))?;
@@ -83,6 +120,14 @@ async fn compare_bun_history() -> Result<(), Failure> {
         let params = &step["params"];
         let mut receipts = vec![];
         let actual = match s(step, "operation") {
+            "contacts" => json!(identity::contacts(
+                db.lock().unwrap().contacts()?,
+                s(params, "query")
+            )),
+            "resolve" => match target(s(params, "input"), &db.lock().unwrap().contacts()?) {
+                Ok(recipient) => json!({"jid":recipient.jid,"name":recipient.name}),
+                Err(RecipientError(code, error)) => json!({"code":code,"error":error}),
+            },
             "conversations" => db.lock().unwrap().conversations(
                 params["unreadOnly"] == true,
                 params["limit"].as_u64().unwrap_or(20) as usize,
@@ -115,7 +160,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 12);
+    assert_eq!(checks, 26);
     Ok(())
 }
 

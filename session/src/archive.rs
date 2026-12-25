@@ -77,6 +77,8 @@ impl Archive {
     pub(super) fn open_file(path: &str, key: &str) -> Result<Self, Failure> {
         let mut db = SqliteConnection::establish(path)?;
         init(&mut db, key)?;
+        // Diesel passes the right operand first for SQLite collations.
+        db.register_collation("agentio_name", |right, left| identity::compare(left, right))?;
         sql_query("CREATE TABLE IF NOT EXISTS messages(chat TEXT,id TEXT,at INTEGER,unread INTEGER,data TEXT,raw BLOB,PRIMARY KEY(chat,id))").execute(&mut db)?;
         sql_query("CREATE INDEX IF NOT EXISTS by_chat ON messages(chat,at DESC)")
             .execute(&mut db)?;
@@ -133,7 +135,8 @@ impl Archive {
         }
         self.db.transaction::<_,Failure,_>(|db|{
             sql_query("INSERT OR REPLACE INTO aliases VALUES (?,?)").bind::<Text,_>(&lid).bind::<Text,_>(&pn).execute(db)?;
-            sql_query("INSERT OR IGNORE INTO labels SELECT ?,source,name FROM labels WHERE jid=?").bind::<Text,_>(&pn).bind::<Text,_>(&lid).execute(db)?;
+            sql_query("INSERT INTO labels SELECT ?,source,name FROM labels WHERE jid=?
+                ON CONFLICT(jid,source) DO UPDATE SET name=excluded.name WHERE excluded.source IN ('contact','self')").bind::<Text,_>(&pn).bind::<Text,_>(&lid).execute(db)?;
             sql_query("DELETE FROM labels WHERE jid=?").bind::<Text,_>(&lid).execute(db)?;
             sql_query("INSERT INTO chats(chat,unread,at,preview)
                 SELECT ?,unread,at,preview FROM chats WHERE chat=?
@@ -145,8 +148,10 @@ impl Archive {
                         THEN coalesce(excluded.at,chats.at) ELSE chats.at END")
                 .bind::<Text,_>(&pn).bind::<Text,_>(&lid).execute(db)?;
             sql_query("DELETE FROM chats WHERE chat=?").bind::<Text,_>(&lid).execute(db)?;
-            // Keep the original participant for group receipts.
-            sql_query("UPDATE OR IGNORE messages SET chat=? WHERE chat=?").bind::<Text,_>(&pn).bind::<Text,_>(&lid).execute(db)?;
+            // Replay the hidden chat in history order. A copy under its old
+            // ID supersedes the same message in the phone chat, including media.
+            sql_query("INSERT OR REPLACE INTO messages(chat,id,at,unread,data,raw)
+                SELECT ?,id,at,unread,data,raw FROM messages WHERE chat=? ORDER BY at,rowid").bind::<Text,_>(&pn).bind::<Text,_>(&lid).execute(db)?;
             sql_query("DELETE FROM messages WHERE chat=?").bind::<Text,_>(&lid).execute(db)?;
             trim_history(db,&pn)?;
             sql_query("UPDATE messages SET data=json_set(data,'$.sender',?) WHERE chat=? AND json_extract(data,'$.sender')=?").bind::<Text,_>(&pn).bind::<Text,_>(&pn).bind::<Text,_>(&lid).execute(db)?;
@@ -226,12 +231,29 @@ impl Archive {
     }
     pub fn contacts(&mut self) -> Result<Vec<Value>, Failure> {
         let mut rows = vec![];
-        for row in sql_query("SELECT json_object('jid',jid,'name',name,'source',source) AS data FROM labels WHERE source!='chat' ORDER BY jid,CASE source WHEN 'contact' THEN 1 WHEN 'self' THEN 2 ELSE 3 END").load::<Row>(&mut self.db)?{
+        for row in sql_query("SELECT json_object('jid',jid,'name',name,'source',source) AS data FROM labels WHERE source!='chat' ORDER BY name COLLATE agentio_name,jid COLLATE agentio_name,CASE source WHEN 'contact' THEN 1 WHEN 'self' THEN 2 ELSE 3 END").load::<Row>(&mut self.db)?{
             let mut item:Value=serde_json::from_str(&row.data)?;
             if let Some(number)=phone(s(&item,"jid")){item["phone"]=json!(number)}
             rows.push(item);
         }
-        Ok(identity::contacts(rows, ""))
+        Ok(rows)
+    }
+    pub fn group(&mut self, id: &str, subject: &str) -> Result<(), Failure> {
+        if id.ends_with("@g.us") && !subject.trim().is_empty() {
+            self.name(id, subject, "group")?;
+            self.sync_chat(id, None, None)?;
+        }
+        Ok(())
+    }
+    pub fn recipient_name(&mut self, id: &str) -> Result<Option<String>, Failure> {
+        Ok(sql_query(
+            "SELECT name AS data FROM labels WHERE jid=? AND source!='chat'
+            ORDER BY CASE source WHEN 'contact' THEN 1 WHEN 'group' THEN 2 ELSE 3 END LIMIT 1",
+        )
+        .bind::<Text, _>(id)
+        .get_result::<Row>(&mut self.db)
+        .optional()?
+        .map(|r| r.data))
     }
     pub fn summary(&mut self, chat: &str) -> Result<Value, Failure> {
         let mut d = json!({"id":chat,"isGroup":chat.ends_with("@g.us")});
@@ -281,7 +303,7 @@ impl Archive {
     pub fn conversations(&mut self, unread: bool, limit: usize) -> Result<Value, Failure> {
         let rows = sql_query(
             "SELECT json_object('chat',chat,'unread',unread,'at',at,'text',preview) AS data
-            FROM chats WHERE (?=0 OR unread>0) ORDER BY at DESC,chat LIMIT ?",
+            FROM chats WHERE (?=0 OR unread>0) ORDER BY coalesce(at,0) DESC,chat COLLATE agentio_name LIMIT ?",
         )
         .bind::<Integer, _>(i32::from(unread))
         .bind::<Integer, _>(limit as i32)
@@ -441,6 +463,11 @@ fn encrypted_identity_merge() -> Result<(), Failure> {
     let mut db = Archive::open_file(path, &key)?;
     assert_eq!(db.canonical("700:9@lid")?, pn);
     assert_eq!(db.summary(pn)?["name"], "Saved");
+    let other = "22222222@s.whatsapp.net";
+    db.name(other, "chat title", "chat")?;
+    assert_eq!(db.summary(other)?["name"], "chat title");
+    assert_eq!(db.recipient_name(other)?, None);
+    assert_eq!(db.recipient_name(pn)?.as_deref(), Some("Saved"));
     let rows = db.contacts()?;
     assert_eq!(rows.len(), 3);
     assert_eq!(target("EMILIE ROSE", &rows)?.jid, pn);
