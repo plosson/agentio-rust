@@ -12,7 +12,7 @@ const text = (path:string) => existsSync(path) ? readFileSync(path,"utf8") : nul
 const file = (root:string,name:string) => root+"/config/"+name;
 const pointer = (root:string) => text(file(root,"vault.path"))?.trim();
 for (const root of roots) mkdirSync(root+"/config",{recursive:true});
-type Options = { input?:string, pw?:string, env?:Record<string,string>, stable?:boolean };
+type Options = { input?:string|Buffer, pw?:string, env?:Record<string,string>, stable?:boolean };
 let count=0, failures=0;
 function run(index:number,args:string[],options:Options={}) {
   const root=roots[index];
@@ -147,6 +147,31 @@ for(const root of roots){
 }
 check(["reset","--force"]);
 check(["status","--json"]);
+// JavaScript treats a BOM as outer whitespace and U+0085 as part of the
+// passphrase. Check the stored value and re-open each vault using Bun.
+for(const [input,expected] of [
+  ["\uFEFF  "+password+" \uFEFF\n",password],
+  ["\u0085"+password+"\u0085","\u0085"+password+"\u0085"],
+  [Buffer.concat([Buffer.from(password),Buffer.from([0xff])]),password+"\uFFFD"],
+  ["\uFEFF\n",null],
+  ["\uFEFF123456789012345",null],
+  ["\u0085123456789012345","\u0085123456789012345"],
+] as const){
+  const result=check(["init","--no-migrate","--passphrase-stdin"],{input});
+  assert.equal(result.status===0,expected!==null);
+  if(expected!==null){
+    for(const root of roots){
+      const vault=JSON.parse(await decryptVault(text(pointer(root)!)!,expected));
+      assert.equal(vault.version,1);
+    }
+  }
+  check(["reset","--force"]);
+}
+for(const value of ["\uFEFF123456789012345","\u0085123456789012345","\uFEFF"+password+"\uFEFF"]){
+  const result=check(["init","--no-migrate","--passphrase",value]);
+  if(result.status===0)assert.equal(result.saved,value);
+  check(["reset","--force"]);
+}
 rmSync(home,{force:true,recursive:true});
 assert.equal(failures,0);
 console.log("Matched "+count+" vault CLI and persistence cases against Bun");

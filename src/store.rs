@@ -33,9 +33,11 @@ pub fn private(path: &Path, bytes: &[u8], new: bool) -> Result<()> {
     Ok(())
 }
 fn validate_password(pw: &str) -> Result<()> {
-    if pw.trim().chars().count() < 16
-        || pw
-            .trim()
+    // Validate the trimmed character count, but keep the exact typed or
+    // explicitly supplied passphrase for encryption and confirmation.
+    let trimmed = pw.trim_matches(js_space);
+    if trimmed.chars().count() < 16
+        || trimmed
             .chars()
             .collect::<std::collections::HashSet<_>>()
             .len()
@@ -50,12 +52,7 @@ fn validate_password(pw: &str) -> Result<()> {
 
 fn ask_password(new: bool) -> Result<Zeroizing<String>> {
     let ask = |label: &str| -> Result<Zeroizing<String>> {
-        let config = rpassword::ConfigBuilder::new()
-            .password_feedback_mask('*')
-            .build();
-        Ok(Zeroizing::new(rpassword::prompt_password_with_config(
-            label, config,
-        )?))
+        setup::question(label, true).map(Zeroizing::new)
     };
     if !new {
         return ask("Vault passphrase: ");
@@ -80,11 +77,12 @@ fn password(a: &Args, new: bool) -> Result<Zeroizing<String>> {
         ));
     }
     let pw = Zeroizing::new(if a.has("passphrase-stdin") {
-        let mut s = String::new();
+        let mut input = Zeroizing::new(Vec::new());
         if !std::io::stdin().is_terminal() {
-            std::io::stdin().read_to_string(&mut s)?;
+            std::io::stdin().read_to_end(&mut input)?;
         }
-        s.trim().into()
+        let line = Zeroizing::new(String::from_utf8_lossy(&input).into_owned());
+        line.trim_matches(js_space).into()
     } else {
         if let Some(value) = a
             .get("passphrase")

@@ -344,7 +344,7 @@ pub fn prompt(label: &str, secret: bool) -> Result<String> {
         return setup::question(&format!("{label}: "), false);
     }
     if secret && std::io::stdin().is_terminal() {
-        value = rpassword::prompt_password(format!("{label}: "))?;
+        value = prompt_hidden(&format!("{label}: "))?;
     } else {
         eprint!("{label}: ");
         std::io::stdin().read_line(&mut value)?;

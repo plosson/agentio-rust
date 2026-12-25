@@ -12,7 +12,6 @@ webauthn-rs-core = "0.6.3"
 serde_cbor_2 = "0.13"
 hkdf = "0.12"
 crypto_box = { version = "0.9", features = ["seal"] }
-rpassword = "7"
 rustix = { version = "1", features = ["event", "termios", "process", "system"] }
 tokio = { version = "1", features = ["rt", "net", "time", "sync"] }
 libsqlite3-sys = { version = "0.30.1", default-features = false }

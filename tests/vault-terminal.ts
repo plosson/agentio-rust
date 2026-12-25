@@ -52,6 +52,17 @@ async function run(binary:string){
   assert.equal(pointer(),home+"/custom.enc");
   assert.equal((await read(pointer(),phrase)).version,1);
   const old=pointer();
+  // Correct a missing character in the middle and remove an extra one
+  // without retyping the whole passphrase or exposing its contents.
+  const insert=phrase.slice(0,-3)+phrase.slice(-2)+"\x1b[D\x1b[D"+phrase.at(-3)+"\r";
+  const remove=phrase.slice(0,-1)+"!"+phrase.at(-1)+"\x1b[D\x1b[D\x1b[3~\r";
+  await tty("set "+old,[["Vault passphrase",insert]]);
+  await tty("passphrase",[[create,remove],[confirm,phrase+"\r"]]);
+  assert.equal((await read(old,phrase)).version,1);
+  const beforeCancel=readFileSync(old);
+  await tty("passphrase",[[create,next+"\r"],[confirm,"\x03"]],false);
+  assert(beforeCancel.equals(readFileSync(old)),"Cancelled confirmation changed the vault");
+  assert.equal(pointer(),old);
   const mismatch=await tty("passphrase",[[create,next+"\r"],[confirm,phrase+"\r"]],false);
   assert(mismatch.includes("Passphrases do not match"));
   assert.equal((await read(old,phrase)).version,1);
@@ -75,6 +86,6 @@ async function run(binary:string){
   const exported=await read(home+"/export",key);
   assert.deepEqual(exported.config.profiles.secrets,[{name:"two",readOnly:true}]);
   assert.deepEqual(Object.keys(exported.credentials.secrets),["two"]);
-  console.log(binary,"terminal path, retries, confirmation, rotation, set, reset and selective export passed");
+  console.log(binary,"terminal path, retries, masked editing, cancellation, rotation, set, reset and selective export passed");
 }
 try{await run(bun);await run(rust)}finally{rmSync(root,{recursive:true,force:true})}
