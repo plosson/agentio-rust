@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn segment(value: &str, what: &str) -> Result<String> {
-    let s = value.trim();
+    let s = value.trim_matches(js_space);
     if s.is_empty() {
         return Err(invalid(format!("The {what} cannot be empty")));
     }
@@ -35,17 +35,17 @@ fn object(raw: &str, source: &str) -> Result<Value> {
 fn query(a: &Args) -> Result<Value> {
     let mut q = object(&read(a.get("body").unwrap_or("{}"))?, "--body")?;
     if let Some(s) = a.get("query") {
-        if s.trim().is_empty() {
+        if s.trim_matches(js_space).is_empty() {
             return Err(invalid("--query cannot be empty"));
         }
         q["query"] = json!({"query_string":{"query":s}});
     }
     if let Some(s) = a.get("size") {
-        let n = s
-            .trim()
+        let digits = s.trim_matches(js_space);
+        let n = digits
             .parse::<u32>()
             .ok()
-            .filter(|n| *n <= 10000 && s.trim().bytes().all(|b| b.is_ascii_digit()))
+            .filter(|n| *n <= 10000 && digits.bytes().all(|b| b.is_ascii_digit()))
             .ok_or_else(|| {
                 invalid(format!(
                     "--size must be a whole number from 0 to 10000, not \"{s}\""
@@ -56,7 +56,7 @@ fn query(a: &Args) -> Result<Value> {
     if let Some(sorts) = a.flags.get("sort") {
         let mut order = vec![];
         for raw in sorts {
-            let s = raw.trim();
+            let s = raw.trim_matches(js_space);
             let (field, direction) = s.split_once(':').unwrap_or((s, "asc"));
             let direction = direction.to_ascii_lowercase();
             if field.is_empty() || !matches!(direction.as_str(), "asc" | "desc") {
@@ -71,7 +71,7 @@ fn query(a: &Args) -> Result<Value> {
     if let Some(s) = a.get("fields") {
         let fields = s
             .split(',')
-            .map(str::trim)
+            .map(|s| s.trim_matches(js_space))
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>();
         if fields.is_empty() {
@@ -84,22 +84,22 @@ fn query(a: &Args) -> Result<Value> {
 
 pub fn prepare(a: &mut Args) -> Result<()> {
     let body = match a.path.get(1).map(String::as_str) {
-        Some("search") => Some(query(a)?.to_string()),
+        Some("search") => Some(js_json(&query(a)?, false)),
         Some("index") => {
             let arg = a.get("body").unwrap_or("-");
             let source = if arg == "-" { "stdin" } else { "--body" };
-            Some(object(&read(arg)?, source)?.to_string())
+            Some(js_json(&object(&read(arg)?, source)?, false))
         }
         Some("esql") => {
             let s = read(a.arg(0)?)?;
-            if s.trim().is_empty() {
+            if s.trim_matches(js_space).is_empty() {
                 return Err(invalid("The ES|QL query cannot be empty"));
             }
             Some(json!({"query":s}).to_string())
         }
         Some("es" | "kb" | "cloud") => {
             let arg = a.arg(0)?;
-            let method = arg.trim().to_ascii_uppercase();
+            let method = arg.trim_matches(js_space).to_uppercase();
             if !matches!(
                 method.as_str(),
                 "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
@@ -109,7 +109,7 @@ pub fn prepare(a: &mut Args) -> Result<()> {
                 )));
             }
             let raw = a.arg(1)?;
-            let path = raw.trim();
+            let path = raw.trim_matches(js_space);
             if !path.starts_with('/') || path.starts_with("//") {
                 return Err(invalid(format!(
                     "The path must start with a single /, not \"{raw}\"\nSuggestion: For example: /_cat/indices?format=json"

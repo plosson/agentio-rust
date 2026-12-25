@@ -15,6 +15,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const body=await req.text();
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),req.headers.get("kbn-xsrf"),body]);
   if(mode==="redirect")return new Response("",{status:302,headers:{location:server.url.origin+"/unwanted"}});
+  if(mode==="precision")return new Response('{"z":1.0,"20":-0,"3":9007199254740993,"hits":[{"score":1e-7,"small":1e-6}]}');
+  if(mode==="bom")return new Response('\ufeff{"items":[1,2]}');
+  if(mode==="badUtf8")return new Response(Uint8Array.from([0x61,0xff,0x62]));
+  if(mode==="bomError")return new Response('\ufeff{"error":{"type":"query","reason":"invalid"}}',{status:400});
+  if(mode==="echoKey")return Response.json({message:req.headers.get("authorization")},{status:403});
+  if(mode==="proxySpace")return new Response('\ufeff\ufeff bad gateway \ufeff',{status:502});
   if(mode==="fail-kb"&&target==="kb")return Response.json({message:"denied"},{status:401});
   if(mode==="found")return Response.json({found:false},{status:404});
   if(mode==="message")return Response.json({message:"missing"},{status:404});
@@ -53,6 +59,21 @@ const kb=["--kibana-url",base+"/kb","--kibana-api-key",key+"-kb"];
 const cloud=["--cloud-url",base+"/cloud","--cloud-api-key",key+"-cloud"];
 const all=[...setup,...es,...kb,...cloud];
 await compare(all);
+const numeric='{"z":1.0,"10":-0,"3":9007199254740993,"x":[1e-7,1e-6,1e+21]}';
+await compare(["index","logs","--body",numeric]);
+await compare(["search","logs","--body","-","--size","10"],"",numeric);
+await compare(["es","POST","/raw","--body",numeric]);
+for(const scenario of ["precision","bom","badUtf8"]){
+  await compare(["info"],scenario);
+  await compare(["kb","GET","/api/items","--json"],scenario);
+}
+for(const scenario of ["bomError","proxySpace"])await compare(["cloud","GET","/api/items","--json"],scenario,"",false);
+for(const args of [["get","\ufefflogs","\ufeff42 "],["mapping","\u0085"],["es","\ufeffget","\ufeff/path\ufeff"],
+    ["search","logs","--size","\ufeff1","--fields","\ufeffname, timestamp\ufeff","--sort","\ufeffts:desc\ufeff"],
+    ["esql","\u0085"]])await compare(args);
+for(const args of [["get","logs","\ufeff.."],["indices","\ufeff"],["esql","\ufeff"],["search","idx","--query","\ufeff"],
+    ["search","logs","--size","\u00851"],["search","logs","--fields","\ufeff"],["search","idx","--sort","\ufeff"]])
+  await compare(args,"","",false);
 await compare([...all,"--profile","reader","--read-only"]);
 await compare([...setup,...kb,"--profile","dashboard"]);
 await compare([...all,"--profile","failed"],"fail-kb","",false);
@@ -73,7 +94,7 @@ for(const args of [["delete","idx","d"],["delete","idx","d","--force"],["index",
   await compare([...args,"--profile","reader"],"","",false);
 for(const args of [["search","logs"],["esql","FROM logs"],["es","HEAD","/logs"]])await compare([...args,"--profile","reader"]);
 for(const input of ["n\n","yes\n","","yes","yes\rno\n","no\ryes\n","yes\r\n"])await compare(["delete","idx","d"],"",input);
-for(const path of ["/_bulk","/idx/_msearch?pretty","/_bulk/child","/_bulky","/test/_msearchx"])
+for(const path of ["/_bulk","/idx/_msearch?pretty","/_bulk/child","/_bulky","/test/_msearchx","/route?path=/idx/_bulk","/_bulk#fragment"])
   await compare(["es","POST",path,"--body","-"],"",'{}\n{"name":"Sam"}\n');
 await compare(["search","idx","--body","-"],"","\ufeff  ",false);
 await compare(["search","idx","--body","-"],"",'{"size": 0}\n');
@@ -94,6 +115,11 @@ for(const method of ["GET","HEAD"]){
 }
 await compare(["es","DELETE","/api","--body","{}"]);
 await compare(["profile","add","--profile","interactive"],"","",false);
+// A proxy may include the Authorization header in an error message.
+mode="echoKey";
+const denied=await run(rust,["elastic","info","--json",...main]);
+assert.notEqual(denied.code,0);
+assert.equal(JSON.parse(denied.out).message,"Elasticsearch answered 403: ApiKey [api key]");
 // Drive the native terminal selector and hidden API key prompt in a pseudo-terminal.
 mode="";
 calls.length=0;

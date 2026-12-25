@@ -9,7 +9,7 @@ Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",NODE_ENV:"test"
 const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
 assert.equal(Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env:process.env}).exitCode,0);
 const {updateVault}=await import("../../src/vault/vault");
-const services=["discourse","kite","memory","metube","notes","pagerio","recommand"];
+const services=["discourse","elastic","kite","memory","metube","notes","pagerio","recommand"];
 const secret="synthetic-profile-key";
 let mode="";
 const requests:any[]=[];
@@ -28,7 +28,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="nullVersion"&&service==="metube")return Response.json(null);
   if(mode==="denied")return Response.json({message:"denied",errors:["denied"]},{status:401});
   if(mode==="redirect"&&!u.search&&service!=="recommand")return new Response(null,{status:307,headers:{location:path+"?moved=1"}});
-  const data={discourse:{category_list:{categories:[]}},kite:{email:"demo@example.invalid"},memory:{status:"healthy"},
+  const data={elastic:{ok:true},discourse:{category_list:{categories:[]}},kite:{email:"demo@example.invalid"},memory:{status:"healthy"},
     metube:{version:"2","yt-dlp":"test"},notes:{folders:[]},recommand:{success:true,playground:{name:"Sample"}}}[service];
   if(!data)return new Response(null,{status:404});
   return new Response((mode==="bom"?"\ufeff":"")+JSON.stringify(data),{headers:{"content-type":"application/json"}});
@@ -45,19 +45,28 @@ try{
   await updateVault(v=>{
     for(const id of services){
       const base=server.url.origin+"/"+id;
-      const grants={blank:{},nil:{baseUrl:null,url:null},numeric:{baseUrl:42,url:42},empty:{baseUrl:"",url:""},
+      const endpoint={url:base,apiKey:secret};
+      const grants=id==="elastic"?{
+        blank:{},nil:{elasticsearch:null},empty:{elasticsearch:{}},
+        invalid:{elasticsearch:{url:"not-a-url",apiKey:secret}},missingUrl:{elasticsearch:{apiKey:secret}},
+        missingKey:{elasticsearch:{url:base}},emptyKey:{elasticsearch:{url:base,apiKey:""}},
+        incomplete:{elasticsearch:42,kibana:endpoint},all:{cloud:endpoint,kibana:endpoint,elasticsearch:endpoint},
+        cloud:{cloud:endpoint},kb:{kibana:endpoint},fallback:{elasticsearch:null,kibana:endpoint,cloud:endpoint}
+      }:{blank:{},nil:{baseUrl:null,url:null},numeric:{baseUrl:42,url:42},empty:{baseUrl:"",url:""},
         invalid:{baseUrl:"not-a-url",url:"not-a-url"},partial:{baseUrl:base,url:base},
         configured:{baseUrl:base+"/",url:base,apiKey:secret,apiSecret:secret,username:"demo",token:secret,environment:"playground"}};
       v.config.profiles[id]=Object.keys(grants).map(name=>({name}));
       v.credentials[id]=grants;
     }
   });
+  let checked=0;
   for(mode of ["skip","ok","denied","redirect","bom","nullVersion"]){
     const args=["status","--json",...mode==="skip"?["--no-test"]:[]];
     const expected=await run(reference,args),actual=await run(rust,args);
     const rows=JSON.parse(expected.out).services;
     for(const id of services){
-      assert.equal(rows[id].length,7);
+      assert.equal(rows[id].length,id==="elastic"?12:7);
+      checked+=rows[id].length;
       assert.deepEqual(JSON.parse(actual.out).services[id],rows[id],mode+" "+id);
     }
     assert.equal(expected.requests.length===0,mode==="skip");
@@ -69,5 +78,5 @@ try{
   const anonymous=result.requests.filter(([,path])=>path.endsWith("?anonymous=1"));
   assert.equal(anonymous.length,8);
   for(const entry of anonymous)assert.deepEqual(entry.slice(2),[null,null,null,""]);
-  console.log("Matched 294 stored-profile status rows and provider requests across seven services");
+  console.log("Matched",checked,"stored-profile status rows and provider requests across",services.length,"services");
 }finally{server.stop(true);rmSync(home,{recursive:true,force:true})}

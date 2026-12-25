@@ -20,7 +20,12 @@ const ENDPOINTS: [Endpoint; 3] = [Endpoint::Search, Endpoint::Kibana, Endpoint::
 
 fn reason(v: &Value) -> String {
     if let Some(raw) = v.as_str() {
-        return String::from_utf16_lossy(&raw.trim().encode_utf16().take(300).collect::<Vec<_>>());
+        return String::from_utf16_lossy(
+            &raw.trim_matches(js_space)
+                .encode_utf16()
+                .take(300)
+                .collect::<Vec<_>>(),
+        );
     }
     let error = &v["error"];
     if let Some(msg) = error["reason"].as_str() {
@@ -68,7 +73,10 @@ impl Endpoint {
     }
     fn error(self, status: u16, origin: &str, data: &Value, key: &str) -> Error {
         let label = self.label();
-        let reason = reason(data).replace(key, "[api key]");
+        let mut reason = reason(data);
+        if !key.is_empty() {
+            reason = reason.replace(key, "[api key]");
+        }
         let suffix = if reason.is_empty() {
             String::new()
         } else {
@@ -109,7 +117,7 @@ impl Endpoint {
     ) -> Result<Value> {
         let endpoint = &c[self.name()];
         let label = self.label();
-        if !endpoint.is_object() {
+        if !js_truthy(endpoint) {
             let flag = match self {
                 Self::Search => "--es-url <url>",
                 Self::Kibana => "--kibana-url <url>",
@@ -119,16 +127,14 @@ impl Endpoint {
                 "The profile has no {label} connection\nSuggestion: Add one: agentio elastic profile add --profile <name> {flag}"
             )));
         }
-        let base = text(endpoint, "url").trim_end_matches('/');
-        let key = text(endpoint, "apiKey");
-        if key.is_empty() {
-            return Err(config("Missing API key"));
-        }
-        let origin = url::Url::parse(base)
-            .map_err(|_| config("Missing Elastic endpoint"))?
-            .origin();
-        let mut target = url::Url::parse(&format!("{base}{path}"))
-            .map_err(|_| invalid("Expected an API path"))?;
+        // A stored profile may predate setup validation. Bun selects a
+        // connection before parsing its URL and lets the server check the key.
+        let base = text(endpoint, "url");
+        let bad_url = |_| Error("UNKNOWN_ERROR", "Invalid URL".into());
+        let origin = url::Url::parse(base).map_err(bad_url)?.origin();
+        let base = base.trim_end_matches('/');
+        let key = js_field(endpoint, "apiKey");
+        let mut target = url::Url::parse(&format!("{base}{path}")).map_err(bad_url)?;
         if target.origin() != origin {
             return Err(invalid(format!(
                 "The path \"{path}\" leaves {}",
@@ -145,11 +151,9 @@ impl Endpoint {
             .build()
             .into();
         let ndjson = path
-            .split('?')
-            .next()
-            .unwrap_or_default()
             .split('/')
-            .any(|s| matches!(s, "_bulk" | "_msearch"));
+            .skip(1)
+            .any(|segment| matches!(segment.split('?').next(), Some("_bulk" | "_msearch")));
         let content = if raw && ndjson {
             "application/x-ndjson"
         } else {
@@ -213,15 +217,17 @@ impl Endpoint {
             )
         })?;
         let status = res.status();
-        let content = res
+        let bytes = res
             .body_mut()
             .with_config()
             .limit(128 * 1024 * 1024)
-            .read_to_string()
+            .read_to_vec()
             .map_err(|_| Error("API_ERROR", "Cannot read response".into()))?;
-        let data = serde_json::from_str(&content).unwrap_or(Value::String(content));
+        let content = crate::services::fetch_text(&bytes);
+        let data =
+            serde_json::from_str(&content).unwrap_or_else(|_| Value::String(content.into_owned()));
         if !status.is_success() {
-            return Err(self.error(status.as_u16(), &origin, &data, key));
+            return Err(self.error(status.as_u16(), &origin, &data, &key));
         }
         if method == "HEAD" {
             return Ok(json!({"status":status.as_u16()}));
@@ -233,7 +239,7 @@ impl Endpoint {
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     ENDPOINTS
         .into_iter()
-        .find(|e| c[e.name()].is_object())
+        .find(|e| js_truthy(&c[e.name()]))
         .ok_or_else(|| {
             config("The profile has no Elasticsearch, Kibana or Elastic Cloud connection")
         })?
@@ -302,10 +308,8 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
         } else {
             println!("{s}")
         }
-    } else if a.has("json") {
-        println!("{data}")
     } else {
-        println!("{data:#}")
+        println!("{}", js_json(&data, !a.has("json")))
     }
     Ok(())
 }
