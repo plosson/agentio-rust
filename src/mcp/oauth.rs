@@ -231,7 +231,7 @@ pub fn refresh(
 ) -> Result<Option<Value>> {
     if c["auth"] != "oauth"
         || (policy != crate::lifecycle::Refresh::Forced && text(c, "refreshToken").is_empty())
-        || !policy.due(c["expiresAt"].as_i64(), false)
+        || !policy.due(c.get("expiresAt"), false)
     {
         return Ok(None);
     }

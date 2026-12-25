@@ -40,7 +40,12 @@ async function run(args:string[],rust:boolean){
  clearVaultCache();
  await updateVault(v=>{
    v.config.profiles.falco=[{name:"demo"}];
-   v.credentials.falco={demo:{...original,...mode==="expired"?{refreshExpiryDate:2}:mode==="fresh"?{expiryDate:4102444800000}:{}}};
+   const overrides={
+     expired:{refreshExpiryDate:2},fresh:{expiryDate:4102444800000},
+     "expired-string":{refreshExpiryDate:"2"},"expired-null":{refreshExpiryDate:null},
+     "fresh-string":{expiryDate:"4102444800000"},"malformed-date":{expiryDate:"invalid"}
+   };
+   v.credentials.falco={demo:{...original,...overrides[mode]}};
  });
  const input=[...args[1]==="profile"?[mode==="invalid"?"bad":"user@example.test"]:[],"fixture-secret","478291"];
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
@@ -77,6 +82,7 @@ for(const s of ["","two","badcode","repeat","invalid","fail","unexpected","malfo
 await check([...setup,"--profile","reader","--read-only"],"",true);
 for(const s of ["","two","none","forbidden","revoke-error","fail","missing"])await check(renew,s,["","two","revoke-error"].includes(s));
 for(const s of ["","fresh","fail","missing","expired"])await check(refresh,s,["","fresh"].includes(s));
+for(const s of ["expired-string","expired-null","fresh-string","malformed-date"])await check(refresh,s,["fresh-string","malformed-date"].includes(s));
 server.stop(true);rmSync(home,{recursive:true,force:true});
 assert.equal(failures,0);
 console.log("Matched "+count+" Falco setup, sign-in and token rotation cases");

@@ -17,19 +17,33 @@ impl Refresh {
             Self::Local | Self::Forced => 300_000,
         }
     }
-    pub fn due(self, expiry: Option<i64>, missing_is_stale: bool) -> bool {
+    pub fn due(self, expiry: Option<&Value>, missing_is_stale: bool) -> bool {
         self.due_at(
             chrono::Utc::now().timestamp_millis(),
             expiry,
             missing_is_stale,
         )
     }
-    fn due_at(self, now: i64, expiry: Option<i64>, missing_is_stale: bool) -> bool {
+    fn due_at(self, now: i64, expiry: Option<&Value>, missing_is_stale: bool) -> bool {
         self == Self::Forced
-            || expiry.map_or(missing_is_stale, |t| {
-                t <= now.saturating_add(self.buffer_ms())
+            || expiry.map_or(missing_is_stale, |value| {
+                expired(value, now.saturating_add(self.buffer_ms()))
             })
     }
+}
+
+// Bun compares the stored value numerically. A missing field has a
+// provider-specific default, whereas explicit null is the epoch.
+pub(crate) fn expired(value: &Value, deadline: i64) -> bool {
+    let time = match value {
+        Value::Null => Some(0.0),
+        Value::Bool(v) => Some(u8::from(*v) as f64),
+        Value::String(s) if s.trim().is_empty() => Some(0.0),
+        Value::String(s) => numeric_option(s),
+        Value::Number(n) => n.as_f64(),
+        _ => None,
+    };
+    time.is_some_and(|ms| ms <= deadline as f64)
 }
 
 pub fn supported(svc: &str, data: &Value, extensions: &Value) -> bool {
@@ -166,11 +180,17 @@ pub fn read_only(data: &Value, svc: &str, name: &str) -> Result<bool> {
 #[test]
 fn expiry_buffers_and_forced_refresh() {
     use Refresh::*;
-    assert!(Local.due_at(42, Some(300_042), false));
-    assert!(!Local.due_at(42, Some(300_043), true));
-    assert!(Hub.due_at(42, Some(300_043), true));
+    use serde_json::json;
+    assert!(Local.due_at(42, Some(&json!("300042")), false));
+    assert!(!Local.due_at(42, Some(&json!(300042.1)), true));
+    assert!(Hub.due_at(42, Some(&Value::Null), false));
+    assert!(!Hub.due_at(42, Some(&json!("bad")), true));
+    assert!(Forced.due_at(42, Some(&json!("bad")), false));
+    assert!(Local.due_at(42, Some(&json!(300_042)), false));
+    assert!(!Local.due_at(42, Some(&json!(300_043)), true));
+    assert!(Hub.due_at(42, Some(&json!(300_043)), true));
     assert!(!Hub.due_at(42, None, false));
     assert!(Hub.due_at(42, None, true));
     assert!(Forced.due_at(42, None, false));
-    assert!(Forced.due_at(42, Some(i64::MAX), false));
+    assert!(Forced.due_at(42, Some(&json!(i64::MAX)), false));
 }

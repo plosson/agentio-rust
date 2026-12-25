@@ -54,7 +54,13 @@ fn exchange(endpoint: &str, grant: Grant<'_>) -> Result<Value> {
         .iter()
         .find_map(|k| data[*k].as_str())
         .filter(|s| !s.is_empty())
-        .map(|s| format!(": {}", s.replace(secret, "[token]")))
+        .map(|s| {
+            if secret.is_empty() {
+                format!(": {s}")
+            } else {
+                format!(": {}", s.replace(secret, "[token]"))
+            }
+        })
         .unwrap_or_default();
     if matches!(status.as_u16(), 400 | 401) {
         return Err(Error(
@@ -106,14 +112,22 @@ fn credentials(tokens: &Value, previous: &Value) -> Result<Value> {
         ));
     }
     let expires = claims(access)["exp"]
-        .as_i64()
-        .and_then(|exp| exp.checked_mul(1000))
-        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis() + 3600000);
+        .as_f64()
+        .map(|exp| exp * 1000.)
+        .filter(|ms| ms.is_finite())
+        .map(|ms| {
+            if ms.fract() == 0. && ms.abs() < i64::MAX as f64 {
+                json!(ms as i64)
+            } else {
+                json!(ms)
+            }
+        })
+        .unwrap_or_else(|| json!(chrono::Utc::now().timestamp_millis() + 3600000));
     let mut c = previous.clone();
     c["kind"] = "chatgpt".into();
     c["accessToken"] = access.into();
     c["refreshToken"] = refresh.into();
-    c["expiresAt"] = expires.into();
+    c["expiresAt"] = expires;
     c["accountId"] = account.into();
     if let Some(id) = id {
         c["idToken"] = id.into()
@@ -159,10 +173,10 @@ fn sign_in(manual: bool, model: Option<&str>) -> Result<Value> {
     Ok(c)
 }
 fn refresh_at(c: &Value, policy: crate::lifecycle::Refresh, url: &str) -> Result<Option<Value>> {
-    if c["kind"] != "chatgpt" || !policy.due(c["expiresAt"].as_i64(), true) {
+    if c["kind"] != "chatgpt" || !policy.due(c.get("expiresAt"), true) {
         return Ok(None);
     }
-    let Some(token) = c["refreshToken"].as_str().filter(|s| !s.is_empty()) else {
+    let Some(token) = c["refreshToken"].as_str() else {
         return Ok(None);
     };
     let updated = exchange(url, Grant::Refresh(token))?;
@@ -260,7 +274,7 @@ mod tests {
         let server = Server::http("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/oauth/token", server.server_addr());
         let peer = std::thread::spawn(move || {
-            for step in 0..3 {
+            for step in 0..4 {
                 let mut req = server
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap()
@@ -295,16 +309,18 @@ mod tests {
                     assert!(content.starts_with("application/json"));
                     assert_eq!(
                         serde_json::from_str::<Value>(&raw).unwrap(),
-                        json!({"client_id":CLIENT,"scope":"openid profile email","grant_type":"refresh_token","refresh_token":if step==1{"synthetic"}else{"replacement"}})
+                        json!({"client_id":CLIENT,"scope":"openid profile email","grant_type":"refresh_token","refresh_token":match step{1=>"synthetic",2=>"replacement",_=>""}})
                     );
                     if step == 1 {
                         json!({"access_token":"new","refresh_token":"replacement"})
-                    } else {
+                    } else if step == 2 {
                         json!({"error_description":"invalid replacement"})
+                    } else {
+                        json!({"error":"missing token"})
                     }
                 };
                 req.respond(
-                    Response::from_string(reply.to_string()).with_status_code(if step == 2 {
+                    Response::from_string(reply.to_string()).with_status_code(if step >= 2 {
                         401
                     } else {
                         200
@@ -349,6 +365,17 @@ mod tests {
         let err = refresh_at(&renewed, crate::lifecycle::Refresh::Forced, &endpoint).unwrap_err();
         assert_eq!(err.0, "AUTH_EXPIRED");
         assert!(err.1.contains("[token]") && !err.1.contains("replacement"));
+        let err = refresh_at(
+            &json!({"kind":"chatgpt","refreshToken":""}),
+            crate::lifecycle::Refresh::Local,
+            &endpoint,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "AUTH_EXPIRED");
+        assert!(
+            err.1
+                .starts_with("OpenAI refused the ChatGPT sign-in: missing token\n")
+        );
         peer.join().unwrap();
     }
 }

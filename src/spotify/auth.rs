@@ -97,7 +97,7 @@ fn refresh_at(
 ) -> Result<Option<Value>> {
     if text(c, "clientId").is_empty()
         || text(c, "refreshToken").is_empty()
-        || !policy.due(c["expiryDate"].as_i64(), true)
+        || !policy.due(c.get("expiryDate"), true)
     {
         return Ok(None);
     }

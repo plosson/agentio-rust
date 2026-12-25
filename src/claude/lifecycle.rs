@@ -3,7 +3,7 @@ use super::*;
 pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
     if c["kind"] != "account"
         || !c["refreshToken"].is_string()
-        || !policy.due(c["expiresAt"].as_i64(), true)
+        || !policy.due(c.get("expiresAt"), true)
     {
         return Ok(None);
     }

@@ -98,7 +98,7 @@ fn exchange(
 }
 
 pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
-    if !policy.due(c["expiryDate"].as_i64(), true) || text(c, "refreshToken").is_empty() {
+    if !policy.due(c.get("expiryDate"), true) || text(c, "refreshToken").is_empty() {
         return Ok(None);
     }
     refresh_at(TOKEN_URL, c).map(Some)

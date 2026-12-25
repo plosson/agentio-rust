@@ -13,7 +13,13 @@ const home=mkdtempSync("/tmp/google-status-");
 process.env.HOME=process.env.AGENTIO_HOME=home;
 const token="synthetic-google-status";
 const calls:unknown[]=[];
-let status=200,body:any,accountStatus=200;
+let status=200,body:any,accountStatus=200,tokenStatus=200;
+let stored:any;
+mock.module("../../src/auth/token-store",()=>({
+  getCredentials:async()=>stored,
+  setCredentials:async(_service:string,_name:string,next:any)=>{stored=next}
+}));
+const {getFreshCredentials}=await import("../../src/auth/refresh");
 let referenceScope:string;
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
@@ -25,7 +31,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       form.set("redirect_uri","http://localhost");
     }
     calls.push([req.method,[...form].sort()]);
-    return Response.json(body);
+    return Response.json(body,{status:tokenStatus});
   }
   calls.push([req.method,decodeURIComponent(u.pathname),[...u.searchParams].sort(),req.headers.get("authorization")]);
   if(u.pathname==="/oauth2/v2/userinfo")
@@ -94,6 +100,42 @@ async function compareTokens(plugin:any,snake:boolean){
     ...(plugin.id==="gdrive"?{accessLevel:"full"}:{}),
     ...(snake?{access_token:"old",refresh_token:"original-refresh",token_type:"Old"}
       :{accessToken:"old",refreshToken:"original-refresh",tokenType:"Old"})};
+  // Exercise the same lifecycle wrapper the CLI and hub use, including
+  // failures which must leave the stored grant unchanged.
+  const other=snake?{refreshToken:"wrong",expiryDate:1}:{refresh_token:"wrong",expiry_date:1};
+  const fresh={access_token:"fresh"};
+  const failed={...old,[expiry]:1};
+  for(const [mode,credentials,code,response] of [
+    ["local",old,200,fresh],
+    ["local",{...old,[expiry]:null},200,fresh],
+    ["local",{...old,[expiry]:"1"},200,fresh],
+    ["local",{...old,[expiry]:0.25},200,fresh],
+    ["local",{...old,[expiry]:"invalid"},200,fresh],
+    ["forced",other,200,fresh],
+    ["hub",{...old,...other,[expiry]:1},200,fresh],
+    ["local",failed,400,{error:"invalid_grant",error_description:"Rejected grant"}],
+    ["hub",failed,401,{error:"invalid_client"}],
+    ["forced",failed,403,{error:{message:"Access denied"}}],
+    ["forced",failed,400,{reason:"bad request"}],
+  ] as const){
+    stored=credentials;tokenStatus=code;body=response;
+    let expected:any=null;
+    try{
+      const result=await getFreshCredentials(plugin.id,"demo",{bufferMs:mode==="hub"?600000:300000,force:mode==="forced"});
+      if(result.refreshed)expected=result.credentials;
+      assert.equal(code,200);
+    }catch(e:any){
+      assert.equal(e.code,"TOKEN_EXPIRED");
+      assert.deepEqual(stored,credentials);
+      expected={code:e.code,detail:e.message+"\nSuggestion: "+e.suggestion};
+    }
+    const requests=calls.splice(0);
+    const actual=await rust(plugin.id,credentials,mode);
+    assert.deepEqual(calls.splice(0),requests,plugin.id+" "+mode+" requests");
+    assert.deepEqual(actual,JSON.parse(JSON.stringify(expected)),plugin.id+" "+mode+" "+code);
+    tokenCases++;
+  }
+  tokenStatus=200;
   for(const [mode,seconds,tokens] of [
     ["local",1,{access_token:"fresh",expires_in:3600,scope:"new",token_type:"Bearer"}],
     ["local",480,{access_token:"unused"}],
@@ -169,6 +211,12 @@ try{
       count++;
     }
   }
+  tokenStatus=400;
+  body={error:{message:"Denied for synthetic-refresh and test-secret"}};
+  const rejected=await rust("gdrive",{refreshToken:"synthetic-refresh"},"forced");
+  assert.equal(rejected.code,"TOKEN_EXPIRED");
+  assert.match(rejected.detail,/Denied for \[redacted\] and \[redacted\]/);
+  assert(!rejected.detail.includes("synthetic-refresh")&&!rejected.detail.includes("test-secret"));
   status=403;
   body={error:{message:"Denied for synthetic-refresh"}};
   const sanitized=await rust("gdrive",{accessToken:token,refreshToken:"synthetic-refresh"});

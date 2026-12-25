@@ -110,6 +110,12 @@ impl Plugin {
             private_fields: &[],
         }
     }
+    const fn google_snake(id: &'static str, handler: Handler) -> Self {
+        Self {
+            refresh: Some(crate::google::refresh_snake),
+            ..Self::google(id, handler)
+        }
+    }
     const fn google(id: &'static str, handler: Handler) -> Self {
         Self {
             id,
@@ -118,7 +124,7 @@ impl Plugin {
             listing: Some(Detail::Field("email")),
             validate: crate::google::validate,
             private_fields: &["refreshToken", "refresh_token"],
-            refresh: Some(crate::google::refresh),
+            refresh: Some(crate::google::refresh_camel),
             reauthenticate: Some(crate::google::renew),
         }
     }
@@ -266,15 +272,15 @@ pub static REGISTRY: &[Plugin] = &[
         elastic::run,
         crate::elastic::validate,
     ),
-    Plugin::google("gcal", crate::google::calendar::run),
+    Plugin::google_snake("gcal", crate::google::calendar::run),
     Plugin::google("gchat", crate::google::chat::run).with_listing(Detail::Chat),
     Plugin::google("gdrive", crate::google::files::run).with_listing(Detail::Drive),
     Plugin::google("gdocs", crate::google::files::run),
     Plugin::google("gsheets", crate::google::files::run),
     Plugin::google("gslides", crate::google::files::run),
     Plugin::google("gscript", crate::google::files::run),
-    Plugin::google("gmail", crate::google::gmail::run),
-    Plugin::google("gtasks", crate::google::tasks::run),
+    Plugin::google_snake("gmail", crate::google::gmail::run),
+    Plugin::google_snake("gtasks", crate::google::tasks::run),
     Plugin::new("memory", Some(memory::setup), memory::run, memory::validate)
         .with_listing(Detail::Memory),
     Plugin::new(

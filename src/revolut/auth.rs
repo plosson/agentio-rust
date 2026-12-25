@@ -161,7 +161,7 @@ fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
     Ok(out)
 }
 pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
-    if text(c, "refreshToken").is_empty() || !policy.due(c["expiryDate"].as_i64(), true) {
+    if text(c, "refreshToken").is_empty() || !policy.due(c.get("expiryDate"), true) {
         return Ok(None);
     }
     exchange(c, None).map(Some)

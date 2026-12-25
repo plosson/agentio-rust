@@ -61,10 +61,12 @@ fn credentials(mut c: Value, v: &Value) -> Result<Value> {
 }
 pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
     let now = chrono::Utc::now().timestamp_millis();
-    if text(c, "refreshToken").is_empty() || !policy.due(c["expiryDate"].as_i64(), true) {
+    if text(c, "refreshToken").is_empty() || !policy.due(c.get("expiryDate"), true) {
         return Ok(None);
     }
-    if c["refreshExpiryDate"].as_i64().is_some_and(|t| t <= now) {
+    if c.get("refreshExpiryDate")
+        .is_some_and(|t| crate::lifecycle::expired(t, now))
+    {
         return Err(Error(
             "TOKEN_EXPIRED",
             "The Falco refresh token has expired\nSuggestion: Run: agentio reauth".into(),

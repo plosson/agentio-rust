@@ -56,6 +56,10 @@ async function check(svc:string,op:string,scenario=""){
   const now=Date.now();
   const c={accessToken:"old-access",refreshToken:mode==="absent"?undefined:"old-refresh",
     cloudId:"a",siteUrl:sites[0].url,other:"keep",expiryDate:mode==="unset"?undefined:now+(mode==="expired"?-1:450000)};
+  if(mode==="string-expiry")c.expiryDate=String(now+450000);
+  if(mode==="fractional-expiry")c.expiryDate=now-0.25;
+  if(mode==="null-expiry")c.expiryDate=null;
+  if(mode==="invalid-expiry")c.expiryDate="invalid";
   let expected:any,url="";
   try{
     if(op==="setup"){
@@ -107,7 +111,7 @@ async function check(svc:string,op:string,scenario=""){
 }
 for(const svc of ["jira","confluence"]){
   for(const mode of ["","none","multiple","reject","forbidden","tty"])await check(svc,"setup",mode);
-  for(const op of ["local","hub","forced"])for(const mode of ["","absent","unset","expired","retain","reject"])await check(svc,op,mode);
+  for(const op of ["local","hub","forced"])for(const mode of ["","absent","unset","expired","retain","reject","string-expiry","fractional-expiry","null-expiry","invalid-expiry"])await check(svc,op,mode);
   for(const mode of ["","401","403","404","429","500"])await check(svc,"validate",mode);
 }
 for(const mode of ["fallback","email","site"])await check("jira","validate",mode);

@@ -195,6 +195,24 @@ fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
         .send_form(params)
         .map_err(|_| Error("NETWORK_ERROR", "Cannot reach Google OAuth".into()))?;
     if !res.status().is_success() {
+        if let Some((_, refresh)) = fields.iter().find(|(k, _)| *k == "refresh_token") {
+            // A rejected refresh is normalized by lifecycle::exchange. Never
+            // forward raw provider responses or reflected grant material.
+            let status = res.status().as_u16();
+            let body = res.body_mut().read_json::<Value>().unwrap_or_default();
+            let mut reason = body["error"]
+                .as_str()
+                .or_else(|| body["error"]["message"].as_str())
+                .filter(|s| !s.trim().is_empty() && s.len() <= 512 && !s.contains(['\n', '\r']))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Request failed with status code {status}"));
+            for value in [*refresh, secret.as_str()] {
+                if !value.is_empty() {
+                    reason = reason.replace(value, "[redacted]");
+                }
+            }
+            return Err(Error("API_ERROR", reason));
+        }
         return Err(Error(
             "AUTH_EXPIRED",
             "Google rejected the token exchange. Re-authenticate the profile.".into(),
@@ -266,9 +284,14 @@ fn renewed(existing: &Value, next: Value) -> Value {
     crate::profiles::merge_renewal(&metadata, next)
 }
 
-pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
-    let camel = c["refreshToken"].is_string() || c["accessToken"].is_string();
-    let expires = c[if camel { "expiryDate" } else { "expiry_date" }].as_i64();
+pub fn refresh_snake(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
+    refresh(c, policy, false)
+}
+pub fn refresh_camel(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
+    refresh(c, policy, true)
+}
+fn refresh(c: &Value, policy: crate::lifecycle::Refresh, camel: bool) -> Result<Option<Value>> {
+    let expires = c.get(if camel { "expiryDate" } else { "expiry_date" });
     if !policy.due(expires, false) {
         return Ok(None);
     }
@@ -1000,15 +1023,22 @@ mod comparison {
                 Err(Error(code, detail)) => json!({"code":code,"detail":detail}),
             }
         } else {
-            let handler = crate::plugins::lookup(&id).unwrap().refresh.unwrap();
             let policy = match mode.as_str() {
                 "hub" => crate::lifecycle::Refresh::Hub,
                 "forced" => crate::lifecycle::Refresh::Forced,
                 _ => crate::lifecycle::Refresh::Local,
             };
-            handler(&credentials, policy)
-                .unwrap()
-                .unwrap_or(Value::Null)
+            match crate::lifecycle::exchange(
+                &id,
+                "demo",
+                &credentials,
+                &Value::Null,
+                &Value::Null,
+                policy,
+            ) {
+                Ok(next) => next.unwrap_or_default(),
+                Err(Error(code, detail)) => json!({"code":code,"detail":detail}),
+            }
         };
         println!("RESULT {result}");
     }

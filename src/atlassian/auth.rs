@@ -77,7 +77,7 @@ pub(super) fn refresh_at(
     c: &Value,
     policy: crate::lifecycle::Refresh,
 ) -> Result<Option<Value>> {
-    if !policy.due(c["expiryDate"].as_i64(), false) || text(c, "refreshToken").is_empty() {
+    if !policy.due(c.get("expiryDate"), false) || text(c, "refreshToken").is_empty() {
         return Ok(None);
     }
     exchange(
