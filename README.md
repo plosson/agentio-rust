@@ -67,6 +67,8 @@ The public `/install.md` guide and `/mcp` discovery endpoint work while the vaul
 
 Implemented service handlers include ChatGPT, Claude, Confluence, Discourse, Dropbox, Elastic, Falco, GitHub, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Higgsfield, Jev, Jira, Kite, Memory, MeTube, Notes, Pagerio, Picsi, Recommand, Revolut, RSS, Secrets, Slack, Spotify, SQL and WhatsApp. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
 
+Jev accepts state from stdin or `--state`. It sends JSON objects and arrays as structured data and other input as text. For scripts, `jev yesno` exits with 0 for yes, 1 for no, and at least 2 for errors. Profile setup and validation each send one short question to check the API key and model.
+
 RSS supports RSS, RDF and Atom feeds. It follows redirects, discovers feeds through HTML alternate links and common feed paths, and supports article limits and date filters. Docker comparisons check the discovery requests as well as the displayed articles and errors.
 
 Pocket Pager treats the pager URL as a secret. Profile setup and status checks send a malformed JSON probe that checks the URL without paging anyone. If you enable restart notifications in the hub settings, the hub saves a copy of the URL outside the encrypted vault in `passkeys.json` with owner-only permissions. This lets a locked hub send one page on startup. Clear the setting to remove that copy. The `boot-page` log records the outcome and, on failure, the stage and error code.

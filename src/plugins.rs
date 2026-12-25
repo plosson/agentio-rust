@@ -214,9 +214,9 @@ pub static REGISTRY: &[Plugin] = &[
     },
     Plugin::new(
         "jev",
-        Some(crate::ask::setup),
-        crate::ask::evaluate,
-        crate::ask::validate,
+        Some(crate::jev::setup),
+        crate::jev::run,
+        crate::jev::validate,
     ),
     Plugin::new(
         "discourse",

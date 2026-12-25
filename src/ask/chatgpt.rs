@@ -2,7 +2,7 @@
 //! The hub owns refresh tokens. Only short-lived access and account details
 //! cross the boundary to an agent or to the Codex process.
 use super::*;
-use crate::google::text;
+use crate::{google::text, profiles};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::time::Duration;

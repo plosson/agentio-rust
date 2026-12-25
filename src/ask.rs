@@ -1,5 +1,5 @@
 pub(crate) mod chatgpt;
-use crate::{cli::*, plugins::Context, profiles, services, store};
+use crate::{cli::*, plugins::Context, store};
 use serde_json::{Value, json};
 use std::{
     io::{IsTerminal, Read, Write},
@@ -37,142 +37,6 @@ pub fn prepare(a: &mut Args) -> Result<()> {
         )));
     }
     a.pos = vec![prompt];
-    Ok(())
-}
-pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
-    let key = optional(a, "api-key")?.ok_or_else(|| invalid("Provide --api-key"))?;
-    let mut c = json!({"apiKey":key});
-    if let Some(model) = optional(a, "model")? {
-        c["model"] = model.into()
-    }
-    jev(
-        &c,
-        None,
-        json!("Hello there"),
-        json!({"type":"noul","instructions":"Is this a greeting?"}),
-    )?;
-    let info = c["model"]
-        .as_str()
-        .map(|m| format!("Connected to Jev ({m})"))
-        .unwrap_or_else(|| "Connected to Jev".into());
-    profiles::add(store, a, "jev", "default", c, Some(&info))?;
-    Ok(())
-}
-fn jev(c: &Value, model: Option<&str>, state: Value, q: Value) -> Result<Value> {
-    let model = model.or(c["model"].as_str()).unwrap_or("jev-latest");
-    let payload = json!({"model":model,"state":state,"questions":{"answer":q}});
-    let reply = services::request(
-        "POST",
-        "https://api.typesafe.ai/v1/systemone",
-        Some(
-            c["apiKey"]
-                .as_str()
-                .ok_or_else(|| config("Missing API key"))?,
-        ),
-        payload,
-    )?;
-    let mut answer = reply["answers"]["answer"].clone();
-    if answer["type"] != q["type"]
-        || !match q["type"].as_str() {
-            Some("noul") => answer["noul"].is_number(),
-            Some("choice") => answer["choice"].is_string() && answer["confidence"].is_number(),
-            Some("score") => answer["score"].is_number() && answer["confidence"].is_number(),
-            _ => false,
-        }
-    {
-        return Err(Error(
-            "API_ERROR",
-            "Jev answered without a usable answer".into(),
-        ));
-    }
-    answer["model"] = reply["model"].as_str().unwrap_or(model).into();
-    answer["usage"] = reply["usage"].clone();
-    Ok(answer)
-}
-fn question(a: &Args, op: &str) -> Result<(Value, f64)> {
-    let question = a.arg(0)?.trim();
-    if question.is_empty() {
-        return Err(invalid("The question cannot be blank"));
-    }
-    let mut q = json!({"type":op,"instructions":question});
-    let mut threshold = 0.5;
-    match op {
-        "choice" => {
-            let opts = a
-                .flags
-                .get("option")
-                .filter(|v| (2..=255).contains(&v.len()))
-                .ok_or_else(|| invalid("A choice needs 2 to 255 options"))?;
-            for raw in opts {
-                let (key, desc) = raw
-                    .split_once('=')
-                    .map(|(k, v)| (k.trim(), v.trim()))
-                    .filter(|(k, v)| !k.is_empty() && !v.is_empty())
-                    .ok_or_else(|| invalid("Use --option key=description"))?;
-                if q["criteria"].get(key).is_some() {
-                    return Err(invalid(format!("Duplicate option {key}")));
-                }
-                q["criteria"][key] = desc.into();
-            }
-        }
-        "score" => {
-            let levels = a
-                .flags
-                .get("level")
-                .filter(|v| (2..=10).contains(&v.len()) && v.iter().all(|l| !l.trim().is_empty()))
-                .ok_or_else(|| invalid("A score needs 2 to 10 --level values, lowest first"))?;
-            q["criteria"] = json!(levels.iter().map(|s| s.trim()).collect::<Vec<_>>())
-        }
-        "yesno" => {
-            q["type"] = "noul".into();
-            let raw = a.get("threshold").unwrap_or("0.5").trim();
-            let valid = matches!(raw, "0" | "1")
-                || raw.split_once('.').is_some_and(|(n, f)| {
-                    matches!(n, "" | "0" | "1")
-                        && !f.is_empty()
-                        && f.bytes()
-                            .all(|b| b.is_ascii_digit() && (n != "1" || b == b'0'))
-                });
-            if !valid {
-                return Err(invalid("--threshold must be a number from 0 to 1"));
-            }
-            threshold = raw.parse().map_err(|_| invalid("Invalid threshold"))?
-        }
-        _ => return Err(invalid("Unknown question type")),
-    }
-    Ok((q, threshold))
-}
-pub fn evaluate(ctx: &Context) -> Result<()> {
-    let a = ctx.args;
-    let op = ctx.op();
-    let (q, threshold) = question(a, &op)?;
-    let piped = stdin()?;
-    if !piped.is_empty() && a.has("state") {
-        return Err(invalid("Input given both on stdin and with --state"));
-    }
-    let raw = a.get("state").unwrap_or(&piped).trim();
-    if raw.is_empty() {
-        return Err(invalid("No input to evaluate"));
-    }
-    let state = serde_json::from_str::<Value>(raw)
-        .ok()
-        .filter(|v| v.is_array() || v.is_object())
-        .unwrap_or_else(|| raw.into());
-    let v = jev(ctx.credentials, optional(a, "model")?, state, q)?;
-    let n = v["noul"].as_f64().unwrap_or_default();
-    if a.has("json") {
-        println!("{v}")
-    } else {
-        let confidence = v["confidence"].as_f64().unwrap_or_default();
-        match op.as_str() {
-            "choice" => println!("{} {confidence:.2}", v["choice"].as_str().unwrap()),
-            "score" => println!("{} (confidence {confidence:.2})", v["score"]),
-            _ => println!("{} {n:.2}", if n >= threshold { "yes" } else { "no" }),
-        }
-    }
-    if op == "yesno" && n < threshold {
-        std::process::exit(1)
-    }
     Ok(())
 }
 pub fn chatgpt(ctx: &Context) -> Result<()> {
@@ -326,40 +190,7 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn typed_questions() {
-        use super::*;
-        let cat = crate::catalog::load();
-        let a = Args::parse(
-            &cat,
-            &[
-                "jev", "choice", "classify", "--option", "a=one", "--option", "b=two",
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            question(&a, "choice").unwrap().0["criteria"],
-            json!({"a":"one","b":"two"})
-        );
-        for n in ["-1", "1.01", "abc", "1e-1"] {
-            let a = Args::parse(&cat, &["jev", "yesno", "ok?", "--threshold", n]).unwrap();
-            assert!(question(&a, "yesno").is_err())
-        }
-    }
-}
-
-pub fn validate(id: &str, c: &Value) -> Result<String> {
-    if id == "jev" {
-        jev(
-            c,
-            None,
-            json!("Hello there"),
-            json!({"type":"noul","instructions":"Is this a greeting?"}),
-        )?;
-        return Ok(String::new());
-    }
+pub fn validate(_: &str, c: &Value) -> Result<String> {
     match c["kind"].as_str() {
         Some("chatgpt") if !crate::google::text(c, "accessToken").is_empty() => {
             Ok(c["email"].as_str().unwrap_or("ChatGPT sign-in").into())

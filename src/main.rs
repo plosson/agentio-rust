@@ -14,6 +14,7 @@ mod falco;
 mod github;
 mod google;
 mod higgsfield;
+mod jev;
 mod keys;
 mod kite;
 mod lifecycle;
@@ -225,6 +226,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
                 discourse::topic_id(&a)?;
             }
             Some("elastic") => elastic::prepare(&mut a)?,
+            Some("jev") => jev::prepare(&mut a)?,
             Some("pagerio") => pagerio::prepare(&a)?,
             Some("notes") => notes::prepare(&mut a)?,
             Some("metube") => metube::prepare(&a)?,
@@ -403,8 +405,18 @@ fn main() {
     let args: Vec<_> = raw.iter().map(String::as_str).collect();
     #[cfg(feature = "upstream-plugins")]
     compat::dispatch(&args);
+    cli_main(&args)
+}
+
+fn cli_main(args: &[&str]) {
+    // A successful negative answer reserves exit 1 for Jev scripts.
+    let failure = if args.starts_with(&["jev", "yesno"]) {
+        6
+    } else {
+        1
+    };
     let mut cat = catalog::load();
-    if let Err(Error(code, message)) = run(&mut cat, &args) {
+    if let Err(Error(code, message)) = run(&mut cat, args) {
         if code == "MAIL_PARTIAL_FAILURE" {
             std::process::exit(5)
         }
@@ -413,9 +425,9 @@ fn main() {
         }
         if code == "CLI_SYNTAX" {
             eprintln!("error: {message}");
-            std::process::exit(1)
+            std::process::exit(failure)
         }
-        let structured = Args::parse(&cat, &args).ok().is_some_and(|a| {
+        let structured = Args::parse(&cat, args).ok().is_some_and(|a| {
             a.has("json")
                 && cat["docs"]["commands"].as_array().unwrap().iter().any(|c| {
                     c["command"] == format!("agentio {}", a.path.join(" ")) && c["output"] != "text"
@@ -435,6 +447,7 @@ fn main() {
         } else {
             eprintln!("Error [{code}]: {message}");
         }
-        std::process::exit(cat["docs"]["errors"][code].as_i64().unwrap_or(1) as i32);
+        let status = cat["docs"]["errors"][code].as_i64().unwrap_or(1) as i32;
+        std::process::exit(if status == 1 { failure } else { status });
     }
 }

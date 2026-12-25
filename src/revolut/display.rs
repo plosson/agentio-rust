@@ -15,24 +15,7 @@ fn fields(out: &mut Vec<String>, v: &Value, keys: &[(&str, &str)]) {
         }
     }
 }
-// JS toFixed rounds exact halfway cases away from zero. Rust's default
-// formatting uses ties to even. A binary float halfway between cents
-// has a reduced denominator of exactly eight.
-pub(super) fn fixed(n: f64) -> String {
-    if n == 0.0 {
-        return "0.00".into();
-    }
-    if (n * 4.).fract().abs() == 0.5 {
-        let cents = ((n.abs() * 8.) as u128 * 25).div_ceil(2);
-        return format!(
-            "{}{}.{:02}",
-            if n < 0. { "-" } else { "" },
-            cents / 100,
-            cents % 100
-        );
-    }
-    format!("{n:.2}")
-}
+pub(super) use crate::cli::fixed_two as fixed;
 pub(super) fn money(v: &Value, amount: &str, currency: &str) -> String {
     let Some(value) = v[amount].as_f64() else {
         return "-".into();
