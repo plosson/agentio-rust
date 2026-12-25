@@ -56,7 +56,7 @@ fn task_status(task: &Value) -> &str {
 }
 
 pub fn run(ctx: &Context) -> Result<()> {
-    let client = Client::new(ctx, "https://tasks.googleapis.com/tasks/v1")?;
+    let client = Client::new(ctx, "https://tasks.googleapis.com/tasks/v1");
     execute(ctx, &client)
 }
 pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {

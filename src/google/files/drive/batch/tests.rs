@@ -55,7 +55,7 @@ fn exercise(
     let result = process(
         &Client {
             base: &base,
-            token: "fixture",
+            token: Some("fixture"),
         },
         &a,
         links,

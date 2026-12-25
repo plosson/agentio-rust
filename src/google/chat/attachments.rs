@@ -18,7 +18,7 @@ fn get(api: &Client, route: &str, drive: bool) -> Result<Reply> {
     let mut res = services::request_raw(
         "GET",
         &format!("{}{route}", api.base),
-        Some(api.token),
+        Some(api.token()?),
         Value::Null,
     )?;
     let status = res.status().as_u16();
@@ -35,7 +35,7 @@ fn get(api: &Client, route: &str, drive: bool) -> Result<Reply> {
         let detail = nonempty(&v["error"], "message")
             .map(str::to_owned)
             .unwrap_or_else(|| v.to_string().chars().take(200).collect());
-        if !detail.contains(api.token) {
+        if !detail.contains(api.token()?) {
             msg.push_str(&format!(": {detail}"));
         }
     }
@@ -470,7 +470,7 @@ fn upload(api: &Client, sid: &str, name: &str) -> Result<Value> {
         .into();
     let mut response = agent
         .post(url)
-        .header("Authorization", format!("Bearer {}", api.token))
+        .header("Authorization", format!("Bearer {}", api.token()?))
         .header(
             "Content-Type",
             format!("multipart/related; boundary={boundary}"),
@@ -481,7 +481,7 @@ fn upload(api: &Client, sid: &str, name: &str) -> Result<Value> {
     let mut data = response.body_mut().read_json::<Value>().unwrap_or_default();
     if !status.is_success() {
         let reason = nonempty(&data["error"], "message")
-            .filter(|s| !s.contains(api.token))
+            .filter(|s| !api.token.is_some_and(|t| s.contains(t)))
             .unwrap_or("Upload failed");
         return Err(api_error((status.as_u16(), error(reason)), &op, hint));
     }

@@ -58,6 +58,7 @@ docker run --network none --rm agentio-rust-dev bun tests/status.ts
 docker run --network none --rm agentio-rust-dev bun tests/doctor.ts
 docker run --network none --rm agentio-rust-dev bun tests/oauth-callback.ts
 docker run --network none --rm agentio-rust-dev bun tests/google-setup.ts
+docker run --network none --rm agentio-rust-dev bun tests/google-credentials.ts
 docker run --network none --rm agentio-rust-dev bun tests/service-concurrency.ts
 docker run --network none --rm agentio-rust-dev bun tests/setup-concurrency.ts
 docker run --network none --rm agentio-rust-dev bun tests/reauth.ts

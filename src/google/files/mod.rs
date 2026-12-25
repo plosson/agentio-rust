@@ -73,8 +73,8 @@ pub fn run(ctx: &Context) -> Result<()> {
     };
     execute(
         ctx,
-        &Client::new(ctx, base)?,
-        &Client::new(ctx, "https://www.googleapis.com/drive/v3")?,
+        &Client::new(ctx, base),
+        &Client::new(ctx, "https://www.googleapis.com/drive/v3"),
     )
 }
 pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()> {

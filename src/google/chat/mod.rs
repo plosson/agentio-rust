@@ -366,9 +366,9 @@ pub fn run(ctx: &Context) -> Result<()> {
     }
     execute(
         ctx,
-        &Client::new(ctx, "https://chat.googleapis.com/v1")?,
-        &Client::new(ctx, "https://people.googleapis.com/v1")?,
-        &Client::new(ctx, "https://www.googleapis.com/drive/v3")?,
+        &Client::new(ctx, "https://chat.googleapis.com/v1"),
+        &Client::new(ctx, "https://people.googleapis.com/v1"),
+        &Client::new(ctx, "https://www.googleapis.com/drive/v3"),
     )
 }
 pub(super) fn webhook(ctx: &Context) -> Result<()> {

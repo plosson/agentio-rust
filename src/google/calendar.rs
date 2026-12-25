@@ -427,7 +427,7 @@ fn event_body(
 pub fn run(ctx: &Context) -> Result<()> {
     execute(
         ctx,
-        &Client::new(ctx, "https://www.googleapis.com/calendar/v3")?,
+        &Client::new(ctx, "https://www.googleapis.com/calendar/v3"),
     )
 }
 pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {

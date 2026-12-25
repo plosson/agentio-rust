@@ -195,13 +195,13 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
         agent.patch(&url)
     };
     let reply = req
-        .header("Authorization", format!("Bearer {}", drive.token))
+        .header("Authorization", format!("Bearer {}", drive.token()?))
         .header("Content-Type", content_type)
         .send(body.as_slice())
         .map_err(|_| Error("API_ERROR", "Google upload failed".into()))?;
     let op = if create { "create" } else { "update" };
     let data: Value = Document
-        .checked(reply, &format!("{op} document"), drive.token)?
+        .checked(reply, &format!("{op} document"), drive.token()?)?
         .body_mut()
         .read_json()
         .map_err(|_| config("Invalid Google response"))?;
@@ -244,9 +244,12 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                 &format!("{}/files/{file}/export", drive.base),
                 &[("mimeType", mime(&format)?.into())],
             );
-            let reply = services::request_raw("GET", &url, Some(drive.token), Value::Null)?;
-            let mut response =
-                Document.checked(reply, &format!("export document as {format}"), drive.token)?;
+            let reply = services::request_raw("GET", &url, Some(drive.token()?), Value::Null)?;
+            let mut response = Document.checked(
+                reply,
+                &format!("export document as {format}"),
+                drive.token()?,
+            )?;
             let mut reader = response.body_mut().as_reader();
             if let Some(path) = output {
                 save_download(&mut reader, path)?;

@@ -347,7 +347,7 @@ pub fn prepare(a: &mut Args) -> Result<()> {
     Ok(())
 }
 pub fn run(ctx: &Context) -> Result<()> {
-    let client = Client::new(ctx, BASE)?;
+    let client = Client::new(ctx, BASE);
     execute(ctx, &client)
 }
 pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {

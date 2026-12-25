@@ -112,7 +112,7 @@ fn checked(
         .unwrap_or_default();
     let msg = error["error"]["message"]
         .as_str()
-        .filter(|s| !s.contains(client.token))
+        .filter(|s| !client.token.is_some_and(|t| s.contains(t)))
         .unwrap_or("Google API error");
     Err(api_error(status.as_u16(), op, msg))
 }
@@ -131,7 +131,7 @@ fn upload(client: &Client, metadata: Value, ty: &str, file: fs::File) -> Result<
         .post(format!(
             "{base}/files?uploadType=multipart&fields=id,name,mimeType,size,webViewLink"
         ))
-        .header("Authorization", format!("Bearer {}", client.token))
+        .header("Authorization", format!("Bearer {}", client.token()?))
         .header(
             "Content-Type",
             format!("multipart/related; boundary={boundary}"),
@@ -175,7 +175,7 @@ pub(super) fn download(client: &Client, a: &Args, path: &str, v: &Value) -> Resu
     let out = a.get("output").ok_or_else(|| invalid("Missing --output"))?;
     let reply = transfer()
         .get(format!("{}{route}", client.base))
-        .header("Authorization", format!("Bearer {}", client.token))
+        .header("Authorization", format!("Bearer {}", client.token()?))
         .call();
     let mut body = checked(client, "download file", reply)?;
     let n = save_download(&mut body.as_reader(), out)?;

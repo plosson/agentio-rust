@@ -102,7 +102,7 @@ fn send(client: &Client, calls: &[&Call]) -> Result<Vec<Reply>> {
     let boundary = format!("agentio_{}", crate::keys::random::<18>());
     let response = agent
         .post(format!("{base}/batch/drive/v3"))
-        .header("Authorization", format!("Bearer {}", client.token))
+        .header("Authorization", format!("Bearer {}", client.token()?))
         .header(
             "Content-Type",
             format!("multipart/mixed; boundary={boundary}"),

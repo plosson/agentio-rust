@@ -99,13 +99,16 @@ impl Kind {
         payload: Value,
         op: &str,
     ) -> Result<Value> {
+        let token = client
+            .token()
+            .map_err(|Error(code, msg)| Error(code, format!("Failed to {op}: {msg}")))?;
         let reply = services::request_raw(
             method,
             &format!("{}{path}", client.base),
-            Some(client.token),
+            Some(token),
             payload,
         )?;
-        let mut reply = self.checked(reply, op, client.token)?;
+        let mut reply = self.checked(reply, op, token)?;
         if reply.status() == 204 {
             return Ok(Value::Null);
         }
@@ -283,8 +286,9 @@ impl Kind {
             &format!("{}/files/{file}/export", drive.base),
             &[("mimeType", mime(&fmt)?.into())],
         );
-        let reply = services::request_raw("GET", &url, Some(drive.token), Value::Null)?;
-        let mut response = self.checked(reply, &format!("export {}", self.noun()), drive.token)?;
+        let reply = services::request_raw("GET", &url, Some(drive.token()?), Value::Null)?;
+        let mut response =
+            self.checked(reply, &format!("export {}", self.noun()), drive.token()?)?;
         let size = save_download(&mut response.body_mut().as_reader(), output)?;
         println!("Exported to {output}\n  Format: {fmt}\n  Size: {size} bytes");
         Ok(())

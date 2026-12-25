@@ -56,19 +56,36 @@ pub fn query(path: &str, pairs: &[(&str, String)]) -> String {
             .join("&")
     )
 }
+fn access_field(service: &str) -> &'static str {
+    match service {
+        "gmail" | "gcal" | "gtasks" => "access_token",
+        _ => "accessToken",
+    }
+}
+
 pub struct Client<'a> {
     base: &'a str,
-    token: &'a str,
+    token: Option<&'a str>,
 }
 impl<'a> Client<'a> {
-    pub fn new(ctx: &'a Context, base: &'a str) -> Result<Self> {
-        let c = ctx.credentials;
-        let token = c["access_token"]
+    pub fn new(ctx: &'a Context, base: &'a str) -> Self {
+        Self::from_credentials(ctx.service, ctx.credentials, base)
+    }
+    fn from_credentials(service: &str, credentials: &'a Value, base: &'a str) -> Self {
+        let token = credentials[access_field(service)]
             .as_str()
-            .or_else(|| c["accessToken"].as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error("AUTH_FAILED", "Missing Google access token".into()))?;
-        Ok(Self { base, token })
+            .filter(|s| !s.is_empty());
+        Self { base, token }
+    }
+    // Like the SDK, report an absent grant at the first authenticated request.
+    // This lets argument checks and operation-specific diagnostics run first.
+    fn token(&self) -> Result<&'a str> {
+        self.token.ok_or_else(|| {
+            Error(
+                "API_ERROR",
+                "No access, refresh token, API key or refresh handler callback is set.".into(),
+            )
+        })
     }
     fn request(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
         self.request_with_status(method, path, payload)
@@ -80,10 +97,11 @@ impl<'a> Client<'a> {
         path: &str,
         payload: Value,
     ) -> std::result::Result<Value, (u16, Error)> {
+        let token = self.token().map_err(|e| (0, e))?;
         let mut response = services::request_raw(
             method,
             &format!("{}{path}", self.base),
-            Some(self.token),
+            Some(token),
             payload,
         )
         .map_err(|e| (0, e))?;
@@ -100,7 +118,7 @@ impl<'a> Client<'a> {
             let message = data
                 .ok()
                 .and_then(|v| v["error"]["message"].as_str().map(String::from))
-                .filter(|s| !s.is_empty() && !s.contains(self.token))
+                .filter(|s| !s.is_empty() && !s.contains(token))
                 .unwrap_or_else(|| format!("Service returned HTTP {}", status.as_u16()));
             return Err((
                 status.as_u16(),
@@ -573,7 +591,7 @@ mod wire_tests {
             }
         });
         let a = Args::parse(&crate::catalog::load(), argv).unwrap();
-        let credentials = json!({"access_token":"fixture","accessLevel":"full"});
+        let credentials = json!({(access_field(argv[0])):"fixture","accessLevel":"full"});
         let ctx = Context {
             remote: false,
             args: &a,
@@ -582,7 +600,7 @@ mod wire_tests {
             profile: "local",
             read_only: false,
         };
-        let client = Client::new(&ctx, &base).unwrap();
+        let client = Client::new(&ctx, &base);
         if argv[0] == "gchat" {
             chat::execute(&ctx, &client, &client, &client).unwrap()
         } else if argv[0] == "gcal" {
@@ -938,11 +956,6 @@ fn validate_at(id: &str, c: &Value, base: &str) -> Result<String> {
     if id == "gchat" && c["type"] == "webhook" {
         return Ok("webhook".into());
     }
-    let token = c["access_token"]
-        .as_str()
-        .or(c["accessToken"].as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| config("Missing Google access token"))?;
     let path = match id {
         "gmail" => "/gmail/v1/users/me/profile".into(),
         "gtasks" => "/tasks/v1/users/@me/lists?maxResults=1".into(),
@@ -966,7 +979,7 @@ fn validate_at(id: &str, c: &Value, base: &str) -> Result<String> {
             query("/drive/v3/files", &params)
         }
     };
-    let v = Client { base, token }
+    let v = Client::from_credentials(id, c, base)
         .request("GET", &path, Value::Null)
         .map_err(|mut err| {
             // A revoked grant needs a new login. Retrying it as a transient
@@ -1100,11 +1113,11 @@ mod comparison {
             service: &args.path[0],
             profile: "demo",
             read_only: std::env::var_os("GOOGLE_READ_ONLY").is_some(),
-            credentials: &json!({"access_token":"synthetic-google-token","accessLevel":std::env::var("GOOGLE_ACCESS").unwrap_or_else(|_|"full".into()),"email":"test@example.org","type":"oauth","scope":std::env::var("GOOGLE_SCOPE").ok()}),
+            credentials: &json!({(access_field(&args.path[0])):"synthetic-google-token","accessLevel":std::env::var("GOOGLE_ACCESS").unwrap_or_else(|_|"full".into()),"email":"test@example.org","type":"oauth","scope":std::env::var("GOOGLE_SCOPE").ok()}),
         };
         let base = std::env::var("GOOGLE_FIXTURE").unwrap();
         assert!(base.starts_with("http://127.0.0.1:"));
-        let client = Client::new(&ctx, &base).unwrap();
+        let client = Client::new(&ctx, &base);
         let result = match ctx.service {
             "gchat" if std::env::var_os("GOOGLE_WEBHOOK").is_some() => chat::webhook(&ctx),
             "gchat" => {
@@ -1115,7 +1128,7 @@ mod comparison {
                         .origin()
                         .ascii_serialization()
                 );
-                chat::execute(&ctx, &client, &client, &Client::new(&ctx, &base).unwrap())
+                chat::execute(&ctx, &client, &client, &Client::new(&ctx, &base))
             }
             "gdrive" | "gdocs" | "gslides" | "gsheets" | "gscript" => {
                 let drive = format!(
@@ -1125,7 +1138,7 @@ mod comparison {
                         .origin()
                         .ascii_serialization()
                 );
-                files::execute(&ctx, &client, &Client::new(&ctx, &drive).unwrap())
+                files::execute(&ctx, &client, &Client::new(&ctx, &drive))
             }
             "gmail" => {
                 if args.has("dry-run") {
