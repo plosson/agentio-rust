@@ -1,7 +1,7 @@
 use crate::{
     cli::*,
     google::{items, text},
-    profiles, services,
+    profiles,
     store::Store,
     vault,
 };
@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{io::OwnedFd, net::UnixStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -48,13 +49,18 @@ fn exception(v: &Value) -> Option<Error> {
         ),
     ))
 }
-fn invoke(path: &Path, mut input: Value) -> Result<Value> {
-    input["path"] = json!(path);
-    let mut child = Command::new("bun")
+fn host() -> Command {
+    let mut command = Command::new("bun");
+    command
         .args(["-e", include_str!("host.mjs")])
         .env_remove("AGENTIO_TOKEN")
         .env_remove("AGENTIO_PASSPHRASE")
-        .env_remove("AGENTIO_VAULT_KEY")
+        .env_remove("AGENTIO_VAULT_KEY");
+    command
+}
+fn invoke(path: &Path, mut input: Value) -> Result<Value> {
+    input["path"] = json!(path);
+    let mut child = host()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -357,11 +363,11 @@ pub fn run(
     command.execute(&profile, credentials)
 }
 pub struct Prepared<'a> {
-    file: &'a Path,
+    child: std::process::Child,
+    channel: BufReader<UnixStream>,
     id: &'a str,
     op: String,
     write: bool,
-    input: Value,
 }
 pub fn prepare<'a>(cat: &'a Value, a: &'a Args) -> Result<Prepared<'a>> {
     let id = &a.path[0];
@@ -384,33 +390,39 @@ pub fn prepare<'a>(cat: &'a Value, a: &'a Args) -> Result<Prepared<'a>> {
         }
     }
     let mut input = json!({"args":args,"options":opts});
-    if matches!(text(cmd, "input"), "json" | "text") {
-        use std::io::IsTerminal;
-        if !std::io::stdin().is_terminal() {
-            let raw = services::input("-")?;
-            if !raw.is_empty() {
-                let raw = raw.trim();
-                input["stdin"] = if cmd["input"] == "json" {
-                    serde_json::from_str(raw).map_err(|e| {
-                        invalid(format!(
-                            "Invalid JSON on stdin: JSON Parse error: {}",
-                            json_error(raw, &e)
-                        ))
-                    })?
-                } else {
-                    json!(raw)
-                }
-            }
+    if matches!(text(cmd, "input"), "json" | "text")
+        && !std::io::IsTerminal::is_terminal(&std::io::stdin())
+    {
+        let mut bytes = vec![];
+        std::io::stdin().read_to_end(&mut bytes)?;
+        if !bytes.is_empty() {
+            input["stdin"] = String::from_utf8_lossy(&bytes).into_owned().into();
         }
     }
-    let op = text(cmd, "path").to_owned();
-    Ok(Prepared {
-        file,
+    // A command may write arbitrary bytes to stdout. Use a duplex socket on
+    // fd 0 for control messages and keep its stdout and stderr attached.
+    let (parent, child) = UnixStream::pair()?;
+    let child = host()
+        .stdin(Stdio::from(OwnedFd::from(child)))
+        .spawn()
+        .map_err(|_| config("External JavaScript and TypeScript plugins require Bun on PATH"))?;
+    let mut command = Prepared {
+        child,
+        channel: BufReader::new(parent),
         id,
-        op,
+        op: text(cmd, "path").to_owned(),
         write: cmd["access"] == "write",
-        input,
-    })
+    };
+    let request = json!({"action":"run","path":file,"command":command.op,"input":input});
+    // Validate input before resolving a profile and fetching credentials.
+    command.exchange(request, "ready")?;
+    Ok(command)
+}
+impl Drop for Prepared<'_> {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 impl Prepared<'_> {
     pub fn authorize(&self, profile: &str, read_only: bool, remote: bool) -> Result<()> {
@@ -421,25 +433,29 @@ impl Prepared<'_> {
         }
         Ok(())
     }
-    pub fn execute(self, profile: &str, credentials: Value) -> Result<()> {
+    fn exchange(&mut self, message: Value, expected: &str) -> Result<()> {
+        writeln!(self.channel.get_mut(), "{message}")?;
+        let mut line = String::new();
+        if self.channel.read_line(&mut line)? == 0 {
+            return Err(config("External plugin stopped without returning a result"));
+        }
+        let reply: Value =
+            serde_json::from_str(&line).map_err(|_| config("Invalid plugin response"))?;
+        if let Some(error) = exception(&reply) {
+            return Err(error);
+        }
+        if reply[expected] != true {
+            return Err(config("Invalid plugin response"));
+        }
+        Ok(())
+    }
+    pub fn execute(mut self, profile: &str, credentials: Value) -> Result<()> {
         if !vault::credential_present(&credentials) {
             return Err(crate::plugins::no_credentials(self.id, profile));
         }
-        let v = invoke(
-            self.file,
-            json!({"action":"run","command":self.op,"input":self.input,"profile":profile,"credentials":credentials}),
-        )?;
-        if let Some(x) = v["formatted"].as_str() {
-            if !x.is_empty() {
-                println!("{x}")
-            }
-        } else if let Some(x) = v.get("raw") {
-            if self.input["options"]["json"] != true && x.is_string() {
-                println!("{}", x.as_str().unwrap())
-            } else {
-                println!("{x:#}")
-            }
-        }
-        Ok(())
+        self.exchange(
+            json!({"profile":profile,"credentials":credentials}),
+            "result",
+        )
     }
 }

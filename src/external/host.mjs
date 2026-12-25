@@ -1,11 +1,12 @@
 // JS ABI for explicitly trusted external modules. The Rust host owns the
 // catalog, credential persistence, access checks and terminal prompts.
+import { writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 const lines = createInterface({input:process.stdin})[Symbol.asyncIterator]();
 const receive = async () => JSON.parse((await lines.next()).value);
-const send = data => process.stdout.write(JSON.stringify(data)+"\n");
-console.log = console.error;
+let send = data => process.stdout.write(JSON.stringify(data)+"\n");
+
 async function exchange(message) {
   send(message);
   const reply=await receive();
@@ -20,6 +21,9 @@ function exception(error) {
 }
 try {
   const request = await receive();
+  if(request.action==="run") {
+    send = data => writeSync(0,JSON.stringify(data)+"\n");
+  } else console.log = console.error;
   const module = await import(pathToFileURL(request.path).href);
   const plugin = module.default ?? module.plugin;
   if (!plugin) throw Error(`External plugin ${request.path} has no default or named "plugin" export`);
@@ -81,8 +85,25 @@ try {
     }
     case "run":{
       const command=commands.find(c=>c.path===request.command);
-      const raw=await command.run(request.input,runContext);
-      result=!request.input.options.json&&command.format?{formatted:command.format(raw)}:{raw};
+      const {args,options}=request.input;
+      for(const spec of command.arguments??[]){
+        if(!Object.hasOwn(args,spec.name))args[spec.name]=undefined;
+      }
+      let stdin=request.input.stdin?.trim();
+      if(command.input==="json"&&stdin!==undefined){
+        try { stdin=JSON.parse(stdin); }
+        catch(error){ fail("INVALID_PARAMS","Invalid JSON on stdin: "+error.message); }
+      }
+      send({ready:true});
+      const {profile,credentials}=await receive();
+      const raw=await command.run({args,options,stdin},{...runContext,profile,credentials});
+      if(options.json)console.log(JSON.stringify(raw,null,2));
+      else if(command.format){
+        const rendered=command.format(raw);
+        if(rendered)console.log(rendered);
+      }else if(typeof raw==="string")console.log(raw);
+      else if(raw!==undefined)console.log(JSON.stringify(raw,null,2));
+      result=true;
       break;
     }
     default:fail("INVALID_PARAMS","Invalid plugin action");
