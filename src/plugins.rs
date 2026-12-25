@@ -247,12 +247,7 @@ pub static REGISTRY: &[Plugin] = &[
     Plugin::google("gscript", crate::google::files::run),
     Plugin::google("gmail", crate::google::gmail::run),
     Plugin::google("gtasks", crate::google::tasks::run),
-    Plugin::new(
-        "memory",
-        Some(memory::setup),
-        memory::run,
-        crate::services::validate,
-    ),
+    Plugin::new("memory", Some(memory::setup), memory::run, memory::validate),
     Plugin::new(
         "metube",
         Some(crate::metube::setup),

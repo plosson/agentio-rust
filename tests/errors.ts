@@ -18,6 +18,7 @@ function compare(command:string){
 }
 assert.equal(run(['vault','init','--no-migrate']).status,0);
 for(const cmd of [
+ "memory search test --limit +1","memory entity Demo --scan 10001","memory add --ref doc --time nope","memory episodes --limit 0","memory forget --ref doc --scan 1.5",
  'confluence get 123 --format invalid','confluence create --title Demo','confluence create --title Demo --space ENG',
  'confluence update 123','confluence comment 123','confluence create --space ENG',
  'discourse get -2','discourse get -1.5','discourse get -.5','discourse get -1e+4','discourse get -1E4','discourse get -1.',

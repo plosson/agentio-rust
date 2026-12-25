@@ -1,47 +1,77 @@
-use crate::{cli::*, services::request};
+use crate::{
+    cli::*,
+    google::{items, text},
+};
 use aes_gcm::aead::{OsRng, rand_core::RngCore};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-fn group(s: &str) -> Result<&str> {
-    let s = s.trim();
-    if s.is_empty()
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return Err(invalid("Invalid group name"));
-    }
-    Ok(s)
+mod client;
+mod forget;
+mod input;
+use client::Client;
+pub use input::prepare;
+use input::{count, group};
+
+fn reason(e: &Error) -> &str {
+    e.1.split("\nSuggestion: ").next().unwrap_or_default()
 }
-fn source(e: &Value) -> Value {
-    let mut out = json!({"ref":null,"url":null});
-    for item in e["source_description"]
-        .as_str()
-        .unwrap_or("")
-        .split_whitespace()
-    {
-        if let Some(r) = item.strip_prefix("ref:") {
-            out["ref"] = percent_decode_str(r).decode_utf8_lossy().to_string().into();
-        }
-        if let Some(url) = item.strip_prefix("url:") {
-            out["url"] = url.into();
-        }
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+fn snippet(s: &str, n: usize) -> String {
+    let mut units = s.encode_utf16();
+    let mut out = String::from_utf16_lossy(&units.by_ref().take(n).collect::<Vec<_>>());
+    if units.next().is_some() {
+        out.push('…')
     }
     out
 }
+fn encode(r: &str) -> String {
+    const ESC: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~')
+        .remove(b'!')
+        .remove(b'\'')
+        .remove(b'(')
+        .remove(b')')
+        .remove(b'*');
+    utf8_percent_encode(r, ESC).to_string()
+}
+fn source(e: &Value) -> Value {
+    let desc = text(e, "source_description");
+    let field = |key: &str| {
+        desc.split_whitespace()
+            .find_map(|s| s.strip_prefix(key).filter(|v| !v.is_empty()))
+    };
+    let reference = field("ref:").map(|s| {
+        let valid = s.match_indices('%').all(|(i, _)| {
+            s.as_bytes()
+                .get(i + 1..i + 3)
+                .is_some_and(|bytes| bytes.iter().all(u8::is_ascii_hexdigit))
+        });
+        if valid && let Ok(decoded) = percent_decode_str(s).decode_utf8() {
+            return decoded.into_owned();
+        }
+        s.to_owned()
+    });
+    json!({"ref":reference,"url":field("url:")})
+}
 fn episode(e: &Value) -> Value {
     let src = source(e);
-    let raw = e["content"].as_str().unwrap_or("");
+    let raw = text(e, "content");
     let text = raw
-        .split_once("): ")
-        .filter(|(p, _)| {
-            ["(user", "(assistant", "(system"]
+        .split_once('(')
+        .filter(|(p, _)| !p.contains(['\n', ')']))
+        .and_then(|(_, tail)| {
+            ["user): ", "assistant): ", "system): "]
                 .iter()
-                .any(|suffix| p.ends_with(suffix))
+                .find_map(|s| tail.strip_prefix(s))
         })
-        .map_or(raw, |(_, v)| v);
+        .unwrap_or(raw);
     json!({"uuid":e["uuid"],"name":e["name"],"group":e["group_id"],"ref":src["ref"],"url":src["url"],"text":text,"created_at":e["created_at"],"valid_at":e["valid_at"],"source_description":e["source_description"].as_str().unwrap_or("")})
 }
 fn ref_line(s: &Value) -> String {
@@ -56,16 +86,6 @@ fn ref_line(s: &Value) -> String {
         "(unknown source)".into()
     } else {
         parts.join(" ")
-    }
-}
-fn count(a: &Args, key: &str, default: usize, max: usize) -> Result<usize> {
-    match a.get(key) {
-        None => Ok(default),
-        Some(s) => s
-            .parse::<usize>()
-            .ok()
-            .filter(|n| (1..=max).contains(n))
-            .ok_or_else(|| invalid(format!("Invalid --{key}"))),
     }
 }
 pub(crate) fn uuid() -> String {
@@ -83,56 +103,77 @@ pub(crate) fn uuid() -> String {
         &h[20..]
     )
 }
+fn piped() -> Result<String> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        return Ok(String::new());
+    }
+    Ok(std::io::read_to_string(std::io::stdin())?.trim().to_owned())
+}
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
-    let base = a
-        .get("url")
-        .ok_or_else(|| invalid("Missing --url"))?
-        .trim_end_matches('/');
-    crate::keys::origin(base)?;
     let token = if a.has("token-stdin") {
-        std::io::read_to_string(std::io::stdin())?.trim().to_owned()
+        let t = piped()?;
+        if t.is_empty() {
+            return Err(invalid(
+                "--token-stdin reads the token from stdin, but nothing was piped in",
+            ));
+        }
+        Some(t)
+    } else if a.path.first().is_some_and(|p| p == "memory") {
+        std::env::var("AGENTIO_MEMORY_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty())
     } else {
-        std::env::var("AGENTIO_MEMORY_TOKEN").unwrap_or_default()
+        None
     };
-    if token.is_empty() {
-        return Err(invalid("Use --token-stdin or set AGENTIO_MEMORY_TOKEN"));
-    }
-    if request(
-        "GET",
-        &format!("{base}/healthcheck"),
-        Some(&token),
-        Value::Null,
-    )?["status"]
-        != "healthy"
-    {
-        return Err(config("Invalid Graphiti health response"));
-    }
-    let uri = base
-        .parse::<ureq::http::Uri>()
-        .map_err(|_| invalid("Invalid URL"))?;
-    let host = uri.host().ok_or_else(|| invalid("Missing hostname"))?;
-    let default = {
-        if host.parse::<std::net::IpAddr>().is_ok() {
-            host
-        } else {
-            host.split('.').next().unwrap_or(host)
+    let raw = match a.get("url") {
+        Some(s) => s.to_owned(),
+        None => {
+            eprintln!("For example https://graphiti.example.com");
+            prompt("? Graphiti server URL", false)?
         }
     };
-    let mut creds = json!({"baseUrl":base,"token":token});
-    if let Some(g) = a.get("group") {
-        creds["defaultGroup"] = group(g)?.into();
+    let base = server_answer("Graphiti server URL", &raw)?;
+    let token = match token {
+        Some(t) => t,
+        None => {
+            eprintln!("The token the proxy in front of the Graphiti server checks");
+            prompt("? Bearer token", true)?
+        }
+    };
+    if token.trim().is_empty() {
+        return Err(invalid("Bearer token is required"));
     }
-    let mut info = format!("Connected to Graphiti at {}", uri.authority().unwrap());
+    let mut creds = json!({"baseUrl":base,"token":token.trim()});
+    if let Some(g) = a.get("group") {
+        creds["defaultGroup"] = group(g, "--group")?.into();
+    } else if !a.has("url") {
+        eprintln!(
+            "The namespace used when a command has no --group, such as famille; leave empty for none"
+        );
+        let g = prompt("? Default group", false)?;
+        if !g.is_empty() {
+            creds["defaultGroup"] = group(&g, "The default group")?.into()
+        }
+    }
+    let api = Client::new(&creds)?;
+    api.health()?;
+    let uri = url::Url::parse(&base).map_err(|_| invalid("Invalid URL"))?;
+    let host = uri.host_str().ok_or_else(|| invalid("Missing hostname"))?;
+    let default = if host.contains(':') || host.parse::<std::net::IpAddr>().is_ok() {
+        host
+    } else {
+        host.split('.').next().unwrap_or(host)
+    };
+    let mut info = format!(
+        "Connected to Graphiti at {}",
+        &uri[url::Position::BeforeHost..url::Position::AfterPort]
+    );
     if let Some(g) = creds["defaultGroup"].as_str() {
-        match (Client {
-            base,
-            token: &token,
-        })
-        .episodes(g, 1)
-        {
-            Ok(episodes) => info.push_str(&format!(
+        match api.episodes(g, 1) {
+            Ok(eps) => info.push_str(&format!(
                 ", default group {g}{}",
-                if episodes.is_empty() {
+                if eps.is_empty() {
                     " (empty so far)"
                 } else {
                     ""
@@ -141,116 +182,47 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
             Err(e) if e.0 == "AUTH_FAILED" => return Err(e),
             Err(e) => eprintln!(
                 "Warning: the server answers, but listing group {g} failed: {}",
-                e.1
+                reason(&e)
             ),
         }
     }
     crate::profiles::add(store, a, "memory", default, creds, Some(&info))?;
     Ok(())
 }
-struct Client<'a> {
-    base: &'a str,
-    token: &'a str,
-}
-impl Client<'_> {
-    fn call(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
-        request(
-            method,
-            &format!("{}{path}", self.base.trim_end_matches('/')),
-            Some(self.token),
-            payload,
-        )
-    }
-    fn episodes(&self, g: &str, n: usize) -> Result<Vec<Value>> {
-        let v = self.call("GET", &format!("/episodes/{g}?last_n={n}"), Value::Null)?;
-        v.as_array()
-            .cloned()
-            .ok_or_else(|| Error("API_ERROR", "Expected an episode list".into()))
-    }
-    fn forget(&self, g: &str, r: &str, scan: usize, a: &Args) -> Result<Value> {
-        let selected = self
-            .episodes(g, scan)?
-            .into_iter()
-            .filter(|e| source(e)["ref"] == r)
-            .collect::<Vec<_>>();
-        if !selected.is_empty() && !a.has("yes") {
-            return Err(invalid("Pass --yes to confirm deletion"));
-        }
-        let ids = selected
-            .iter()
-            .filter_map(|e| e["uuid"].as_str())
-            .collect::<Vec<_>>();
-        let mut seen = HashSet::new();
-        let mut remove = vec![];
-        let mut keep = vec![];
-        if !a.has("keep-facts") {
-            for edge in selected
-                .iter()
-                .flat_map(|e| e["entity_edges"].as_array().into_iter().flatten())
-                .filter_map(Value::as_str)
-            {
-                if !seen.insert(edge) {
-                    continue;
-                }
-                let path = format!(
-                    "/entity-edge/{}",
-                    utf8_percent_encode(edge, NON_ALPHANUMERIC)
-                );
-                let fact = match self.call("GET", &path, Value::Null) {
-                    Err(Error("NOT_FOUND", _)) => continue,
-                    v => v?,
-                };
-                if fact["episodes"].as_array().is_some_and(|eps| {
-                    eps.iter()
-                        .all(|e| e.as_str().is_some_and(|id| ids.contains(&id)))
-                }) {
-                    remove.push(edge);
-                } else {
-                    keep.push(edge);
-                }
-            }
-        }
-        for (resource, items) in [("entity-edge", &remove), ("episode", &ids)] {
-            for id in items {
-                let path = format!("/{resource}/{}", utf8_percent_encode(id, NON_ALPHANUMERIC));
-                match self.call("DELETE", &path, Value::Null) {
-                    Ok(_) | Err(Error("NOT_FOUND", _)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        Ok(
-            json!({"ref":r,"group":g,"deletedEpisodes":ids,"deletedFacts":remove,"keptFacts":keep,"failed":[]}),
-        )
-    }
+pub fn validate(_: &str, c: &Value) -> Result<String> {
+    let api = Client::new(c)?;
+    api.health()?;
+    Ok(api.base.into())
 }
 pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
     let a = ctx.args;
     let operation = ctx.op();
     let op = operation.as_str();
     let c = ctx.credentials;
-    if matches!(op, "add" | "forget") {
-        ctx.writable(op)?;
+    match op {
+        "add" => ctx.writable("add to memory")?,
+        "forget" => ctx.writable("forget a document")?,
+        _ => (),
     }
-    let client = Client {
-        base: c["baseUrl"]
-            .as_str()
-            .ok_or_else(|| config("Missing server URL"))?,
-        token: c["token"].as_str().ok_or_else(|| config("Missing token"))?,
-    };
-    let groups = if let Some(ids) = a.flags.get("group") {
-        ids.iter().map(|s| group(s)).collect::<Result<Vec<_>>>()?
-    } else {
-        c["defaultGroup"]
-            .as_str()
-            .map(group)
-            .transpose()?
-            .into_iter()
-            .collect()
-    };
+    let client = Client::new(c)?;
+    let mut groups = Vec::new();
+    if op == "search"
+        && let Some(ids) = a.flags.get("group")
+    {
+        for id in ids {
+            let id = group(id, "--group")?;
+            if !groups.contains(&id) {
+                groups.push(id)
+            }
+        }
+    } else if let Some(id) = a.get("group").or_else(|| c["defaultGroup"].as_str()) {
+        groups.push(group(id, "--group")?)
+    }
     let g = groups.first().copied().unwrap_or("");
     if g.is_empty() && op != "search" {
-        return Err(invalid("Specify --group"));
+        return Err(invalid(
+            "No group given and the profile has no default group\nSuggestion: Pass --group <id>, or add the profile again with --group <id>",
+        ));
     }
     let scan = count(a, "scan", 1000, 10000)?;
     let limit = count(
@@ -259,77 +231,57 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
         if op == "search" { 10 } else { 20 },
         if op == "episodes" { 10000 } else { 200 },
     )?;
-    let r = a.get("ref").map(str::trim);
-    if r == Some("") {
-        return Err(invalid("Empty reference"));
-    }
+    let r = a.get("ref");
     let output = match op {
         "add" => {
             let r = r.ok_or_else(|| invalid("Missing --ref"))?;
             let url = a.get("url");
-            if let Some(u) = url {
-                crate::keys::origin(u)?;
-            }
             let text = match a.get("text") {
-                Some("-") | None => std::io::read_to_string(std::io::stdin())?,
+                Some("-") | None => piped()?,
+                Some(s) if s.trim().is_empty() => return Err(invalid("--text cannot be empty")),
                 Some(s) => s.into(),
             };
-            if text.trim().is_empty() {
-                return Err(invalid("Nothing to remember"));
+            if text.is_empty() {
+                return Err(invalid(
+                    "Nothing to remember\nSuggestion: Pass --text \"...\", or pipe the text on stdin",
+                ));
             }
             let uuid = uuid();
             let name = a
                 .get("name")
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("ref:{r}"));
-            const ESC: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
-                .remove(b'-')
-                .remove(b'.')
-                .remove(b'_')
-                .remove(b'~')
-                .remove(b'!')
-                .remove(b'\'')
-                .remove(b'(')
-                .remove(b')')
-                .remove(b'*');
             let desc = format!(
                 "ref:{}{}",
-                utf8_percent_encode(r, ESC),
+                encode(r),
                 url.map(|s| format!(" url:{s}")).unwrap_or_default()
             );
             let mut msg = json!({"uuid":uuid,"name":name,"content":text.trim(),"role_type":"user","role":null,"source_description":desc});
             if let Some(t) = a.get("time") {
-                msg["timestamp"] = chrono::DateTime::parse_from_rfc3339(t)
-                    .map_err(|_| invalid("Invalid time"))?
-                    .to_utc()
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-                    .into();
+                msg["timestamp"] = t.into();
             }
             client.call("POST", "/messages", json!({"group_id":g,"messages":[msg]}))?;
             json!({"uuid":uuid,"name":name,"group":g,"ref":r,"url":url,"source_description":desc,"queued":true})
         }
-        "forget" => client.forget(g, r.ok_or_else(|| invalid("Missing --ref"))?, scan, a)?,
+        "forget" => return client.forget(g, r.ok_or_else(|| invalid("Missing --ref"))?, scan, a),
         "episodes" => {
             let eps = client
                 .episodes(g, if r.is_some() { scan.max(limit) } else { limit })?
                 .iter()
                 .map(episode)
                 .filter(|e| r.is_none_or(|v| e["ref"] == v))
-                .take(limit)
+                .take(if r.is_some() { limit } else { usize::MAX })
                 .collect::<Vec<_>>();
             json!({"episodes":eps})
         }
         "search" | "entity" => {
-            let query = a.arg(0)?.trim();
-            if query.is_empty() {
-                return Err(invalid("Empty query"));
-            }
+            let query = a.arg(0)?;
             let max = if op == "entity" { limit.max(20) } else { limit };
             let res=client.call("POST","/search",json!({"group_ids":(!groups.is_empty()).then_some(&groups),"query":query,"max_facts":max}))?;
             let mut facts = res["facts"].as_array().cloned().unwrap_or_default();
             let mut node = None;
             if op == "entity" {
-                let needle = query.to_lowercase();
+                let needle = query.trim().to_lowercase();
                 let mentions = |e: &Value| {
                     ["fact", "name"]
                         .iter()
@@ -426,37 +378,53 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
             for e in eps {
                 println!(
                     "{}\n  Episode: {}\n  Group: {}\n  Source: {}",
-                    s(&e["name"]),
+                    e["name"]
+                        .as_str()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or("(unnamed)"),
                     s(&e["uuid"]),
                     s(&e["group"]),
                     ref_line(e)
                 );
-                if let Some(v) = e["valid_at"].as_str() {
+                if let Some(v) = e["valid_at"].as_str().filter(|v| !v.is_empty()) {
                     println!("  Valid at: {v}");
                 }
-                let text = s(&e["text"]);
-                let mut snippet = text.chars().take(200).collect::<String>();
-                if snippet.len() != text.len() {
-                    snippet.push('…');
-                }
-                println!(
-                    "  Text: {}\n",
-                    snippet.split_whitespace().collect::<Vec<_>>().join(" ")
-                );
+                let mut space = false;
+                let compact = snippet(text(e, "text"), 200)
+                    .chars()
+                    .filter_map(|ch| {
+                        let prev = space;
+                        space = ch.is_whitespace();
+                        if !space {
+                            Some(ch)
+                        } else if prev {
+                            None
+                        } else {
+                            Some(' ')
+                        }
+                    })
+                    .collect::<String>();
+                println!("  Text: {compact}\n");
             }
         }
-        "forget" => println!(
-            "Forgot ref {} in group {g}\n  Episodes deleted: {}\n  Facts deleted: {}",
-            s(&output["ref"]),
-            output["deletedEpisodes"].as_array().unwrap().len(),
-            output["deletedFacts"].as_array().unwrap().len()
-        ),
-        _ => {
-            let facts = output["facts"].as_array().unwrap();
-            if facts.is_empty() {
+        "entity" | "search" => {
+            let facts = items(&output, "facts");
+            if op == "entity" {
+                let entity = text(&output, "entity");
+                let n = facts.len();
+                if n == 0 {
+                    println!("No facts about \"{entity}\" in group {g}");
+                    return Ok(());
+                }
+                println!("{entity}: {n} fact{} in group {g}", plural(n));
+                if let Some(node) = output["node"].as_str() {
+                    println!("  Node: {node}")
+                }
+                println!();
+            } else if facts.is_empty() {
                 println!("No facts found");
             } else {
-                println!("Facts ({})\n", facts.len());
+                println!("Facts ({})\n", facts.len())
             }
             for f in facts {
                 println!(
@@ -469,12 +437,25 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
                         .map(|n| format!(" ({n})"))
                         .unwrap_or_default()
                 );
-                for src in f["sources"].as_array().unwrap() {
-                    println!("  From: {}", ref_line(src));
+                if !text(f, "valid_at").is_empty() || !text(f, "invalid_at").is_empty() {
+                    println!(
+                        "  Valid: {} → {}",
+                        f["valid_at"].as_str().unwrap_or("?"),
+                        f["invalid_at"].as_str().unwrap_or("now")
+                    )
+                }
+                for src in items(f, "sources") {
+                    let suffix = if src["ref"].is_null() {
+                        format!(" (episode {})", text(src, "episode"))
+                    } else {
+                        String::new()
+                    };
+                    println!("  From: {}{suffix}", ref_line(src))
                 }
                 println!();
             }
         }
+        _ => unreachable!(),
     }
     Ok(())
 }

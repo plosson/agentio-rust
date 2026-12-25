@@ -1,0 +1,112 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync} from "node:fs";
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/memory-");
+const token="fixture-key-for-graphiti";
+const rust=["./target/release/agentio"], bun=["bun","../src/index.ts"];
+const ep={uuid:"e-1",group_id:"work",name:"Document",content:"Sam(user): first\n  line",created_at:"today",valid_at:"yesterday",
+  source_description:"ref:doc%201 url:https://example.org/a ref:other",entity_edges:["only","shared","gone"]};
+const rows=[ep,{...ep,uuid:"e-2",content:"(test) Sam(system): preserve",entity_edges:["only","other"]},
+  {...ep,uuid:"e-3",name:"",source_description:"ref:abc%20f%xx",content:"a".repeat(198)+"🌳x",valid_at:null},
+  {...ep,uuid:"e-4",source_description:"url:https://example.org",content:"  start\n  end  "}];
+const f={uuid:"only",name:"Works",fact:"Sam works here",source_node_uuid:"a",target_node_uuid:"b",episodes:["e-1","e-2"],valid_at:"today"};
+const facts=[f,{...f,uuid:"shared",fact:"Sam moved",source_node_uuid:"c",episodes:["e-2","e-3","e-4","unknown"],invalid_at:"tomorrow"},
+  {...f,uuid:"other",name:"",fact:"Dogs bark",episodes:null}];
+let mode="",count=0;
+const calls:any[]=[];
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const u=new URL(req.url),path=u.pathname.replace(/^\/graph/,"");
+  assert.equal(req.headers.get("authorization"),"Bearer "+token);
+  assert.equal(req.headers.get("accept"),"application/json");
+  const body=req.method==="POST"?await req.json():null;
+  calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),body]);
+  const error=(status:number)=>Response.json({detail:"error "+token},{status});
+  if(mode==="retry"&&calls.length<=2)return error(501+calls.length);
+  if(mode==="html")return new Response("<html>error</html>",{status:500});
+  if(mode==="plain")return new Response(" failed\n   "+token,{status:500});
+  if(mode==="bad")return new Response("bad json");
+  if(mode==="validation")return Response.json({detail:[{loc:["body","messages",0],msg:"missing"},{msg:"no"}]},{status:422});
+  if(Number(mode))return error(Number(mode));
+  if(path==="/healthcheck")return Response.json({status:mode==="sick"?"unhealthy":"healthy"});
+  if(path==="/messages")return Response.json({ok:true},{status:202});
+  if(path==="/search")return Response.json({facts:mode==="empty"?[]:facts});
+  if(path==="/get-memory")return Response.json({facts:[{...f,uuid:"nearby",fact:"Airport"},f]});
+  if(path.startsWith("/episodes/")){
+    if(mode==="warn")return error(500);
+    if(mode==="denied")return error(403);
+    if(mode==="object")return Response.json({});
+    return Response.json(mode==="empty"||!path.endsWith("/work")?[]:rows);
+  }
+  if(req.method==="DELETE"){
+    if(mode==="partial"&&(path.endsWith("/only")||path.endsWith("/e-1")))return error(500);
+    if(mode==="abort")return error(401);
+    if(mode==="missing")return error(404);
+    if(mode==="retry-delete"&&calls.filter(c=>c[0]==="DELETE").length===1)return error(504);
+    return Response.json({ok:true});
+  }
+  return Response.json(facts.find(f=>path.endsWith("/"+f.uuid))??null,{status:path.endsWith("/gone")?404:200});
+}});
+const base=server.url.origin+"/graph";
+async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun"){
+  calls.length=0;
+  const env={...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic memory passphrase",
+    AGENTIO_MEMORY_TOKEN:token,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+  const child=Bun.spawn([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
+  const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  assert(!out.includes(token)&&!err.includes(token),"credential exposed");
+  const msg=calls.find(c=>c[1]==="/graph/messages")?.[3]?.messages[0];
+  if(msg){
+    assert.match(msg.uuid,/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+    if(!code)assert(out.includes(msg.uuid));
+    return JSON.parse(JSON.stringify({code,out,err,calls}).replaceAll(msg.uuid,"UUID"));
+  }
+  return {code,out,err,calls:calls.splice(0)};
+}
+for(const side of ["rust","bun"])assert.equal((await run(rust,["vault","init","--no-migrate"],"",side)).code,0);
+async function compare(args:string[],scenario="",input="",ok=true){
+  mode=scenario;
+  const cmd=["memory",...args];
+  const expected=await run(bun,cmd,input),actual=await run(rust,cmd,input);
+  assert.deepEqual(actual,expected,cmd.join(" ")+" "+scenario);
+  assert.equal(expected.code===0,ok,JSON.stringify(expected));
+  count++;
+}
+const setup=["profile","add"];
+await compare([...setup,"main","--url",base+"/","--token-stdin","--group"," work "],"",token+"\n");
+await compare([...setup,"bare","--url",base]);
+await compare([...setup,"reader","--url",base,"--read-only","--group","work"]);
+for(const mode of ["warn","empty","denied","sick","401"])
+  await compare([...setup,"test"+mode,"--url",base,"--group","work"],mode,"",["warn","empty"].includes(mode));
+for(const flags of [["--token-stdin"],["--group","a b"],["--profile","x"],["--url","file:///tmp"]])
+  await compare([...setup,"bad","--url",base,...flags],"","",false);
+const main=["--profile","main"],add=["add","--ref"," doc 1 ",...main],forget=["forget","--ref","doc 1",...main];
+for(const json of [[],["--json"]]){
+  await compare([...add,"--time","2026-03-14","--text"," an idea ","--url","HTTPS://EXAMPLE.ORG/a b",...json]);
+  await compare([...add,"--name"," custom ","--time","2026-03-14T01:00:00+02:00","--text","-",...json],"","via stdin\n");
+  for(const args of [["episodes"],["episodes","--ref","doc 1","--scan","2","--limit","1"],["entity"," Sam "],["entity","Sam","--limit","1"],
+    ["entity","absent"],["search"," Sam ","--group","work","--group","work","--group","demo"],["search","all","--profile","bare"]])
+    await compare([...args,...(args.includes("--profile")?[]:main),...json]);
+  for(const op of [["episodes"],["search","q"],["entity","Sam"]])await compare([...op,...main,...json],"empty");
+  await compare([...forget,...json],"","",false);
+  for(const mode of ["","empty","partial","missing","abort"])await compare([...forget,"--yes",...json],mode,"",!["partial","abort"].includes(mode));
+  await compare([...forget,"--keep-facts","-y",...json]);
+}
+for(const args of [[...add],[...add,"--text","  "],[...add,"--url","ftp://x"],[...add,"--name"," "],[...add,"--time","invalid"],
+  ["entity"," "],["search"," "],["episodes","--ref"," "],["episodes","--group","!"],["episodes","--profile","bare"],
+  ["add","--ref","d","--profile","reader"],["forget","--ref","d","--profile","reader"]])
+  await compare([...args,...(args.includes("--profile")?[]:main)],"","",false);
+for(const scenario of ["html","plain","validation","bad","object","400","401","403","404","429","500","504"])
+  await compare(["episodes",...main,"--json"],scenario,"",false);
+await compare([...add,"--text","exactly once"],"503","",false);
+await compare(["search","Sam",...main],"retry");
+await compare([...forget,"--yes"],"retry-delete");
+for(const [answer,expected] of [["n","Cancelled"],["yes","Forgot ref doc 1"]]){
+  mode="";
+  const result=await run(["script","-qec","./target/release/agentio memory forget --profile main --ref 'doc 1'","/dev/null"],[],answer+"\n","rust");
+  assert.equal(result.code,0,result.err);
+  assert(result.out.includes("Forget 2 episodes for ref doc 1 in group work and 2 facts extracted only from them? (y/n)"),result.out);
+  assert(result.out.includes(expected),result.out);
+  assert.equal(result.calls.filter(c=>c[0]==="DELETE").length,answer==="yes"?4:0);
+}
+server.stop(true);
+console.log("Matched "+count+" Memory CLI cases including requests, output, retries and partial deletions");
