@@ -26,6 +26,14 @@ impl Error {
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
+/// Match node:os.hostname() for machine labels and usage attribution.
+pub(crate) fn hostname() -> String {
+    rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned()
+}
+
 pub fn invalid(s: impl Into<String>) -> Error {
     Error("INVALID_PARAMS", s.into())
 }
@@ -70,6 +78,7 @@ pub struct Args {
     pub flags: HashMap<String, Vec<String>>,
     // The declarative plugin ABI exposes option insertion order and bare optional flags.
     pub supplied: Vec<(String, bool)>,
+    pub(crate) reads: crate::usage::Reads,
 }
 impl Args {
     pub fn get(&self, key: &str) -> Option<&str> {

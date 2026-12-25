@@ -35,6 +35,8 @@ docker run --network none --rm agentio-rust-dev bun tests/sql.ts
 docker run --network none --rm agentio-rust-dev sh tests/sql-terminal.sh
 docker run --network none --rm agentio-rust-dev sh tests/db.sh
 docker run --network none --rm agentio-rust-dev bun tests/usage.ts
+docker run --network none --rm agentio-rust-dev bun tests/usage-reads.ts
+docker run --network none --rm --hostname fixture_invalid agentio-rust-dev bun tests/usage-reads.ts
 docker run --network none --rm agentio-rust-dev sh tests/services.sh
 docker run --network none --rm agentio-rust-dev sh tests/chatgpt.sh
 docker run --network none --rm agentio-rust-dev sh tests/plugins.sh

@@ -1,7 +1,6 @@
 use crate::{cli::*, keys, remote::Hub, store};
 use serde_json::{Value, json};
 use std::{
-    env,
     io::Write,
     path::Path,
     thread,
@@ -59,9 +58,7 @@ pub fn run(home: &Path, a: &Args, cat: &Value) -> Result<()> {
         keys::hub_url(&format!("https://{input}"))?
     };
     let name = a.get("name").map(str::trim).filter(|s| !s.is_empty());
-    let host = env::var("HOSTNAME")
-        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
-        .unwrap_or_else(|_| "agentio".into());
+    let host = hostname();
     let mut body = json!({"name":name.unwrap_or(host.trim()),"nameIsDefault":name.is_none()});
     if let Some(requested) = requested {
         body["scopes"] = json!(requested)

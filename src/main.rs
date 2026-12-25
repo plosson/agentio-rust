@@ -191,7 +191,7 @@ fn run(
             return Err(no_vault());
         }
         eprintln!("Checking profile credentials...\n");
-        return status::reauth(home, options.has("all"), cat);
+        return status::reauth(home, &options, cat);
     }
     if args.first() == Some(&"skill") {
         let options = catalog::parse_hidden(cat, args)?;
@@ -369,7 +369,7 @@ fn run(
         return usage::report(Path::new(path), &a);
     }
     if a.path == ["doctor"] {
-        return status::doctor(&home, path);
+        return status::doctor(&home, path, &a);
     }
     if a.path[0] == "daemon" {
         return daemon::run(&home, path, &a, cat, daemon_password);

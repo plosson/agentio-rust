@@ -89,15 +89,7 @@ pub fn signin(a: &Args, url: &str) -> Result<Value> {
         base: &base,
         token: "",
     };
-    let host = std::env::var("HOSTNAME")
-        .ok()
-        .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
-                .ok()
-                .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_owned())
-        })
-        .unwrap_or_default();
+    let host = crate::cli::hostname();
     let label = format!("agentio on {host}")
         .chars()
         .take(80)

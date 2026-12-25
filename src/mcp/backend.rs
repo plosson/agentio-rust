@@ -169,6 +169,7 @@ impl<'a> Backend<'a> {
     pub fn creds(&mut self, cmd: &str, profile: &str, a: &Args) -> Result<(Value, bool)> {
         match self {
             Self::Local(store) => {
+                crate::usage::local(store, cmd, profile, a);
                 crate::lifecycle::update(
                     store,
                     cmd,
@@ -176,7 +177,6 @@ impl<'a> Backend<'a> {
                     &Value::Null,
                     crate::lifecycle::Refresh::Local,
                 )?;
-                crate::usage::local(store, cmd, profile, a);
                 Ok((
                     store.data["credentials"][cmd][profile].clone(),
                     crate::lifecycle::read_only(&store.data, cmd, profile)?,

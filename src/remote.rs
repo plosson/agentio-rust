@@ -64,16 +64,19 @@ impl Hub {
                 .header("Authorization", auth)
                 .send_json(body),
             "PUT" => agent.put(url).header("Authorization", auth).send_json(body),
-            "POST" => agent
-                .post(url)
-                .header("Authorization", auth)
-                .header(
-                    "X-Agentio-Command",
-                    body["command"].as_str().unwrap_or("unknown"),
-                )
-                .header("X-Agentio-Host", crate::usage::host())
-                .header("X-Agentio-Version", env!("CARGO_PKG_VERSION"))
-                .send_empty(),
+            "POST" => {
+                let mut request = agent.post(url)
+                    .header("Authorization", auth)
+                    .header("X-Agentio-Version", env!("CARGO_PKG_VERSION"));
+                let host = hostname();
+                if crate::usage::header(&host,"host") {
+                    request = request.header("X-Agentio-Host", host);
+                }
+                if let Some(command) = body["command"].as_str().filter(|v| crate::usage::header(v,"command")) {
+                    request = request.header("X-Agentio-Command", command);
+                }
+                request.send_empty()
+            }
             _ => return Err(invalid("Invalid hub method")),
         }
         .map_err(|e| match e {

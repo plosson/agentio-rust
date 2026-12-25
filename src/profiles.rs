@@ -625,6 +625,7 @@ pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     };
     let home = store.home.clone();
     let path = store.path.clone();
+    crate::usage::local(&store, svc, &id, a);
     let existing = store.data["credentials"][svc][&id].clone();
     let mcp = store.data["config"]["mcp"][svc].clone();
     drop(store);

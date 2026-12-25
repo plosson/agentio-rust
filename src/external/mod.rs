@@ -328,13 +328,13 @@ pub fn run(cat: &Value, home: PathBuf, a: &Args) -> Result<()> {
         .ok_or_else(|| config("Malformed profile"))?
         .to_owned();
     command.authorize(&profile, entry["readOnly"] == true, false)?;
+    crate::usage::local(&st, id, &profile, a);
     crate::lifecycle::update(&mut st, id, &profile, cat, crate::lifecycle::Refresh::Local)?;
     command.authorize(
         &profile,
         crate::lifecycle::read_only(&st.data, id, &profile)?,
         false,
     )?;
-    crate::usage::local(&st, id, &profile, a);
     let credentials = st.data["credentials"][id][&profile].clone();
     drop(st);
     command.execute(&profile, credentials)

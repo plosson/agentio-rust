@@ -6,7 +6,12 @@ use sqlx::{
     Connection, Row, SqliteConnection,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
 };
-use std::{path::Path, time::Duration};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 const DAY: i64 = 86400000;
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
  ts INTEGER NOT NULL, service TEXT NOT NULL, profile TEXT NOT NULL, command TEXT NOT NULL,
@@ -113,11 +118,8 @@ fn valid_version(s: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     }) && parts.next().is_none()
 }
-pub fn host() -> String {
-    let s = std::env::var("HOSTNAME")
-        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
-        .unwrap_or_default();
-    clean(s.trim(), "host").to_owned()
+pub fn header(value: &str, kind: &str) -> bool {
+    !value.is_empty() && clean(value, kind) == value
 }
 fn clean<'a>(s: &'a str, kind: &str) -> &'a str {
     if kind == "outcome" {
@@ -191,17 +193,42 @@ pub fn record(path: &Path, e: Event) {
         db.close().await.map_err(error)
     }));
 }
+/// One command may validate, refresh and renew the same profile. Only the
+/// first read contributes to usage, including when that read found nothing.
+#[derive(Clone, Default)]
+pub(crate) struct Reads(Arc<Mutex<HashSet<(String, String)>>>);
+
 pub fn local(store: &Store, svc: &str, profile: &str, a: &Args) {
-    record(
+    local_read(
         &store.path,
+        svc,
+        profile,
+        a,
+        &store.data["credentials"][svc][profile],
+    );
+}
+
+pub(crate) fn local_read(path: &Path, svc: &str, profile: &str, a: &Args, credentials: &Value) {
+    if a.path.is_empty() || a.path[0] == "daemon" {
+        return;
+    }
+    let Ok(mut seen) = a.reads.0.lock() else {
+        return;
+    };
+    if !seen.insert((svc.to_owned(), profile.to_owned())) {
+        return;
+    }
+    drop(seen);
+    record(
+        path,
         Event {
             svc,
             profile,
             command: &a.path.join(" "),
-            host: &host(),
+            host: &hostname(),
             id: "local",
             name: "local",
-            outcome: if store.data["credentials"][svc][profile].is_object() {
+            outcome: if credentials.is_object() {
                 "ok"
             } else {
                 "not_found"

@@ -1,14 +1,15 @@
+import {hostname} from "node:os";
 import { strict as assert } from "node:assert";
 import { mkdtempSync } from "node:fs";
 if(!await Bun.file('/.dockerenv').exists())throw Error('Docker only');
 const home=mkdtempSync('/tmp/kite-cli-');
-const env={...process.env,HOME:home,AGENTIO_HOME:home+'/config',AGENTIO_PASSPHRASE:'docker kite fixture passphrase'};
+const env={...process.env,HOSTNAME:"ignored-override",HOME:home,AGENTIO_HOME:home+'/config',AGENTIO_PASSPHRASE:'docker kite fixture passphrase'};
 const doc={id:"art_a",type:"markdown",version:2,title:"Sample",url:"https://example.test",description:"A note",summary:"An\nexample",summaryVersion:1,updatedAt:"today",content:"hello",workspaceId:"ws"};
 let polls=0,mode="normal",history=0;
 const fixture=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const {origin,pathname,search}=new URL(req.url);
  if(pathname==="/api/auth/device") {
-   if(!(await req.json()).label.startsWith("agentio on "))return new Response(null,{status:400});
+   if((await req.json()).label!=="agentio on "+hostname())return new Response(null,{status:400});
    return Response.json({deviceCode:"code",userCode:"sign-in",verificationUrl:mode==="bad"?"https://example.test/":(mode==="uppercase"?origin.replace("http:", "HTTP:"):origin)+"/verify",expiresInSeconds:mode==="short"?0.25:15,intervalSeconds:1});
  }
  if(pathname==="/api/auth/device/token"){

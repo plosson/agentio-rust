@@ -216,7 +216,7 @@ pub struct Store {
 /// lock. Reopen for mutations so unrelated changes are always preserved.
 pub(crate) struct Snapshot {
     home: PathBuf,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     pw: Zeroizing<String>,
     pub data: Value,
 }

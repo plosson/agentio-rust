@@ -12,10 +12,7 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8(output.stdout).ok()?.trim().into())
 }
 fn tokens(raw: &[u8]) -> Option<Value> {
-    let host = fs::read_to_string("/proc/sys/kernel/hostname")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .or_else(|| output("/bin/hostname", &[]))?;
+    let host = hostname();
     let user = output("/usr/bin/id", &["-un"])?;
     let payload: Value = serde_json::from_slice(raw).ok()?;
     let bytes = |field: &str| -> Option<Vec<u8>> {

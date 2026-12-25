@@ -1,3 +1,4 @@
+import {hostname} from "node:os";
 import {checkPublicHub} from "./public-hub";
 import { strict as assert } from "node:assert";
 import { mkdtempSync, statSync } from "node:fs";
@@ -6,7 +7,7 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 if (!await Bun.file('/.dockerenv').exists()) throw Error('Run only in Docker');
 const dir=mkdtempSync('/tmp/device-'), cli='./target/release/agentio';
-const env={...process.env,HOME:dir,AGENTIO_HOME:dir+'/owner',AGENTIO_PASSPHRASE:'docker fixture password'};
+const env={...process.env,HOSTNAME:"ignored-override",HOME:dir,AGENTIO_HOME:dir+'/owner',AGENTIO_PASSPHRASE:'docker fixture password'};
 const client={...env,AGENTIO_HOME:dir+'/client'};
 function run(...args:string[]){
  const r=Bun.spawnSync([cli,...args],{env});
@@ -69,6 +70,7 @@ try{
    assert.equal(start.event,'code');
    const path='/ui/api/authorize/'+start.userCode;
    const pending=await call(path);
+   if(!replace)assert.equal(pending.name,hostname());
    assert.deepEqual(pending.scopes,['profiles:read']);
    assert.equal(!!pending.replaces,replace);
    await call(path,{approve:true,url},403,{'sec-fetch-site':'same-site'});

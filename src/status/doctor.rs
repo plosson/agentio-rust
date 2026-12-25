@@ -2,7 +2,7 @@
 use super::*;
 use crate::spotify::SignIn;
 
-pub fn doctor(home: &Path, path: Option<&str>) -> Result<()> {
+pub fn doctor(home: &Path, path: Option<&str>, a: &Args) -> Result<()> {
     let path = path.filter(|p| Path::new(p).is_file());
     let data = path.and_then(|p| vault::read(home, p));
     let profiles = data
@@ -13,6 +13,8 @@ pub fn doctor(home: &Path, path: Option<&str>) -> Result<()> {
         let daemon = scope.spawn(|| crate::daemon::client::diagnostic(home));
         let tools = scope.spawn(|| tools(profiles));
         let spotify = spotify_check(
+            path.map(Path::new),
+            a,
             profiles,
             data.as_ref()
                 .map(|d| &d["credentials"]["spotify"])
@@ -52,7 +54,12 @@ pub fn doctor(home: &Path, path: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn spotify_check(profiles: &Value, credentials: &Value) -> Result<(bool, Vec<String>)> {
+fn spotify_check(
+    path: Option<&Path>,
+    a: &Args,
+    profiles: &Value,
+    credentials: &Value,
+) -> Result<(bool, Vec<String>)> {
     let refs = crate::google::items(profiles, "spotify");
     if refs.is_empty() {
         return Ok((false, vec![]));
@@ -65,6 +72,9 @@ fn spotify_check(profiles: &Value, credentials: &Value) -> Result<(bool, Vec<Str
             continue;
         };
         let c = &credentials[name];
+        if let Some(path) = path {
+            crate::usage::local_read(path, "spotify", name, a, c);
+        }
         if crate::google::text(c, "authorizedAt").is_empty() {
             details.push(format!("    {name}: missing authorizedAt"));
             // Bun resets the summary to a warning here even if an earlier

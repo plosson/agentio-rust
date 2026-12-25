@@ -173,7 +173,11 @@ fn collect(
             }
             let missing = match source {
                 Source::Remote(..) => entry["hasCredentials"] != true,
-                Source::Local(st) => st.data["credentials"][id][name].is_null(),
+                Source::Local(st) => {
+                    let stored = &st.data["credentials"][id][name];
+                    crate::usage::local_read(&st.path, id, name, a, stored);
+                    stored.is_null()
+                }
             };
             if missing {
                 row["status"] = "no-creds".into()
@@ -291,16 +295,15 @@ impl TextOutput {
     }
 }
 
-pub fn reauth(home: std::path::PathBuf, all: bool, cat: &Value) -> Result<()> {
-    let a = Args::default();
-    let report = local(Store::open(home.clone(), &a)?, &a, cat)?;
-    renew_invalid(&report, all, |args| {
+pub fn reauth(home: std::path::PathBuf, a: &Args, cat: &Value) -> Result<()> {
+    let report = local(Store::open(home.clone(), a)?, a, cat)?;
+    renew_invalid(&report, a, |args| {
         crate::profiles::renew_local(Store::open(home.clone(), args)?, args, cat)
     })
 }
 fn renew_invalid(
     report: &Value,
-    all: bool,
+    command: &Args,
     mut renew: impl FnMut(&Args) -> Result<()>,
 ) -> Result<()> {
     let mut invalid = Vec::new();
@@ -319,7 +322,7 @@ fn renew_invalid(
         println!("All profiles are valid.");
         return Ok(());
     }
-    let selected = if all || !std::io::stdin().is_terminal() {
+    let selected = if command.has("all") || !std::io::stdin().is_terminal() {
         (0..invalid.len()).collect()
     } else {
         let options = invalid
@@ -331,7 +334,8 @@ fn renew_invalid(
     for index in selected {
         let (svc, name, _) = invalid[index];
         let args = Args {
-            path: vec!["reauth".into()],
+            path: command.path.clone(),
+            reads: command.reads.clone(),
             pos: vec![svc.to_owned(), name.to_owned()],
             ..Args::default()
         };
