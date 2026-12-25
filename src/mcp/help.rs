@@ -6,7 +6,7 @@ const REFRESH: &str =
 pub use crate::dynamic::Command;
 use crate::dynamic::{self, Rows};
 pub(super) fn description(tool: &Value) -> String {
-    let prefix = if tool["held"] == true {
+    let prefix = if js_truthy(&tool["held"]) {
         "[held] "
     } else if tool["access"] == "read" {
         ""

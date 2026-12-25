@@ -261,7 +261,7 @@ async function api(path, options = {}) {
     try { body = await res.json(); } catch { /* no body */ }
   }
   let lost = false;
-  if ((res.status === 503 || res.status === 423) && !PUBLIC_401.includes(path)) {
+  if (res.status === 503 && !PUBLIC_401.includes(path)) {
     lost = true;
     showUnlock(true);
   } else if (res.status === 401 && !PUBLIC_401.includes(path)) {

@@ -1,3 +1,4 @@
+import { decryptVault, encryptVault } from "../../src/vault/crypto";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -46,6 +47,26 @@ try{
   const delta=JSON.parse(await run([cmd,'refresh','--json']));
   assert.deepEqual(delta.held,['write_note']);
   await run([cmd,'write-note'],2);
+  if(cmd==="wiki"){
+   // Older local catalogs can contain numeric values for a held tool.
+   const path=(await Bun.file(env.AGENTIO_HOME+"/vault.path").text()).trim();
+   const original=await Bun.file(path).text();
+   const vault=JSON.parse(await decryptVault(original,env.AGENTIO_PASSPHRASE));
+   const tools=vault.config.mcp[cmd].catalog.tools;
+   tools.find(t=>t.name==="write_note").held=1;
+   tools.find(t=>t.name==="getNote").held=0;
+   await Bun.write(path,await encryptVault(JSON.stringify(vault),env.AGENTIO_PASSPHRASE));
+   const before=calls;
+   for(const args of [[cmd,"tools"],[cmd,"tools","--json"]]){
+    assert.equal(await run(args),await run(args,0,true));
+   }
+   for(const bun of [false,true]){
+    await run([cmd,"write-note"],2,bun);
+    await run([cmd,"call","write_note"],2,bun);
+   }
+   assert.equal(calls,before,"held tools must not reach the server");
+   await Bun.write(path,original);
+  }
   await run([cmd,'refresh','--accept-changes']);
   assert.equal(await run([cmd,'write-note']),'write_note');
   await run([cmd,'profile','remove','--profile','default']);

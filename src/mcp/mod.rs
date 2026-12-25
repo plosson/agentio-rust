@@ -335,12 +335,33 @@ pub fn manage(store: &mut Backend, a: &Args, cat: &Value) -> Result<()> {
     println!("Try: agentio {cmd} tools");
     Ok(())
 }
+// Imported definitions require a boolean hold, but older stored catalogs
+// can contain other JSON values. Apply the same rule as the browser.
+pub(crate) fn catalog_readable(tool: &Value) -> bool {
+    tool["access"] == "read" && !js_truthy(&tool["held"])
+}
+
 fn readable(tool: &Value, c: &Value) -> bool {
-    (tool["access"] == "read" && tool["held"] != true)
+    catalog_readable(tool)
         || items(c, "allowTools")
             .iter()
             .any(|n| n == &tool["name"] || n == &tool["slug"])
 }
+#[test]
+fn catalog_holds_and_profile_exceptions() {
+    for marker in [json!(true), json!(1), json!("held"), json!([]), json!({})] {
+        let tool = json!({"name":"getNote","slug":"get-note","access":"read","held":marker});
+        assert!(!readable(&tool, &Value::Null));
+        for name in ["get-note", "getNote"] {
+            assert!(readable(&tool, &json!({"allowTools":[name]})));
+        }
+    }
+    for marker in [json!(false), json!(0), json!(""), Value::Null] {
+        assert!(catalog_readable(&json!({"access":"read","held":marker})));
+        assert!(!catalog_readable(&json!({"access":"write","held":marker})));
+    }
+}
+
 fn render(v: &Value) -> String {
     let parts = items(v, "content")
         .iter()
@@ -475,8 +496,14 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
         let mut rows = vec![];
         for t in tools {
             let access = if readable(t, cred) { "read" } else { "write" };
-            let held = t["held"] == true;
-            let mut row = json!({"name":t["name"],"command":t["slug"],"access":access,"held":held});
+            let held = js_truthy(&t["held"]);
+            let marker = t
+                .get("held")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or(Value::Bool(false));
+            let mut row =
+                json!({"name":t["name"],"command":t["slug"],"access":access,"held":marker});
             if let Some(desc) = t["description"].as_str() {
                 row["description"] = desc.split('\n').next().unwrap_or("").into()
             }

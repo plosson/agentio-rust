@@ -1,7 +1,17 @@
 use super::*;
 use crate::{google::items, store::Store};
 
+// Shared by the initial page and the services endpoint. Do not include
+// endpoints, tools or profile data in the inline script.
+pub(super) fn metadata(definitions: &Value, extensions: &Value) -> Value {
+    registry(definitions, extensions, false)
+}
+
 pub(super) fn services(data: &Value, extensions: &Value) -> Value {
+    json!({"services":registry(&data["config"]["mcp"],extensions,true)})
+}
+
+fn registry(definitions: &Value, extensions: &Value, include_summary: bool) -> Value {
     let cat = crate::catalog::load();
     let mut out = json!({});
     for service in crate::plugins::REGISTRY {
@@ -23,23 +33,28 @@ pub(super) fn services(data: &Value, extensions: &Value) -> Value {
             out[id]["color"] = color.into()
         }
     }
-    for (id, def) in data["config"]["mcp"].as_object().into_iter().flatten() {
+    for (id, def) in definitions.as_object().into_iter().flatten() {
         if !crate::mcp::registered(id, def, extensions) || out.get(id).is_some() {
+            continue;
+        }
+        out[id] =
+            json!({"displayName":def["displayName"],"addable":true,"session":false,"reauth":true});
+        if !include_summary {
             continue;
         }
         let tools = items(&def["catalog"], "tools");
         let held = tools
             .iter()
-            .filter(|t| t["held"] == true)
+            .filter(|t| crate::cli::js_truthy(&t["held"]))
             .map(|t| &t["slug"])
             .collect::<Vec<_>>();
         let write = tools
             .iter()
-            .filter(|t| t["held"] == true || t["access"] != "read")
+            .filter(|t| !crate::mcp::catalog_readable(t))
             .count();
-        out[id] = json!({"displayName":def["displayName"],"addable":true,"session":false,"reauth":true,"mcp":{"url":def["url"],"tools":tools.len(),"write":write,"held":held,"fetchedAt":crate::google::text(&def["catalog"],"fetchedAt")}});
+        out[id]["mcp"] = json!({"url":def["url"],"tools":tools.len(),"write":write,"held":held,"fetchedAt":crate::google::text(&def["catalog"],"fetchedAt")});
     }
-    json!({"services":out})
+    out
 }
 pub(super) fn profile(
     sessions: &mut sessions::Sessions,

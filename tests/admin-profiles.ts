@@ -1,4 +1,5 @@
 import { encryptVault, decryptVault } from "../../src/vault/crypto";
+import { PAGE_SCRIPT, MODEL_SCRIPT } from "../../src/daemon/ui/assets";
 import { Database } from "bun:sqlite";
 import { strict as assert } from "node:assert";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
@@ -26,6 +27,7 @@ async function exercise(cmd:string[]){
   const mcp={
     workspace:server([tool,{...tool,name:"review",slug:"review",held:true},
       {...tool,name:"publish",slug:"publish",access:"write"}]),
+    legacyhold:server([{...tool,held:1},{...tool,slug:"second",name:"second",held:0}]),
     empty:server([]),duplicate:server([tool,tool]),reserved:server([{...tool,slug:"profile"}]),
     conflict:server([{...tool,slug:"call"}]),malformed:server([{...tool,slug:"bad.name"}]),
     unnamed:server([tool],"  "),blank:server([{...tool,description:"  "}]),
@@ -67,6 +69,26 @@ async function exercise(cmd:string[]){
       return value;
     }
     const unlock=()=>request("unlock","POST",{passphrase:phrase});
+    async function page(session:string,stage:string,compare=true){
+      const response=await fetch(url+"/ui/",{headers:{cookie:session}});
+      assert.equal(response.status,200);
+      const html=await response.text();
+      const script=html.match(/<script nonce="[^"]+">([\s\S]+?)<\/script>/)![1];
+      // Check the served classic script parses, including the embedded names.
+      new Function(script);
+      // The install command is specific to each distribution. The browser
+      // model and all screens following it must match the pinned bundle.
+      const screens=PAGE_SCRIPT.slice(PAGE_SCRIPT.indexOf(MODEL_SCRIPT));
+      assert(script.includes(screens), "admin browser bundle differs from Bun");
+      const metadata=JSON.parse(script.match(/const PLUGIN_METADATA = (.*);/u)![1]);
+      assert(!html.includes("PRIVATE"));
+      assert(!html.includes("https://example.test/mcp"));
+      assert(!html.includes("</script><b>"));
+      for(const entry of Object.values(metadata))assert(!("mcp" in entry));
+      if(compare)events.push({route:"page "+stage,metadata});
+      else assert(!metadata.workspace && !metadata.added && !metadata.escaped && !metadata.legacyhold,stage);
+      return metadata;
+    }
     await request("session");
     await request("profiles");
     await unlock();
@@ -75,12 +97,13 @@ async function exercise(cmd:string[]){
     const hubProfiles=(await request("/v1/profiles")).profiles;
     const flag=hubProfiles.find(p=>p.name==="flag");
     assert(flag && !("description" in flag));
+    await page(cookie,"after unlock");
     const services=(await request("services")).services;
     for(const id of Object.keys(mcp))events.push({route:"service "+id,value:services[id]});
     assert.deepEqual(services.workspace.mcp,{url:"https://example.test/mcp",tools:3,write:2,held:["review"],fetchedAt:"2026-01-01"});
     // The running hub must follow catalog edits made by a separate vault writer.
     const updated=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
-    updated.config.mcp={workspace:server([tool],"Renamed"),added:server([],"Added")};
+    updated.config.mcp={workspace:server([tool],"Renamed"),added:server([],"Added"),escaped:server([],"Lab </script><b> & café")};
     writeFileSync(path,await encryptVault(JSON.stringify(updated),phrase));
     await request("profiles");
     const changed=(await request("services")).services;
@@ -88,6 +111,11 @@ async function exercise(cmd:string[]){
     assert.equal(changed.workspace.mcp.write,0);
     assert.equal(changed.added.mcp.tools,0);
     assert(!changed.empty);
+    await page(cookie,"after catalog change");
+    if(cmd===rust){
+      await page("","anonymous",false);
+      await page("agentio_session=unknown","invalid session",false);
+    }
     for(const query of ["?test=false","?test=%66alse","?test=true&test=false",""])
       await request("status"+query);
     for(const name of ["secrets/one","secrets/missing","uninstalled/retired","secrets/absent",
@@ -146,10 +174,14 @@ async function exercise(cmd:string[]){
     for(const name of ["secrets/stray","secrets/two","secrets/two","uninstalled/retired"])
       await request("profiles/"+name,"DELETE");
     await request("profiles");
+    const oldSession=cookie;
     await request("logout","POST",{});
+    if(cmd===rust)await page(oldSession,"after logout",false);
     await request("session");
     await unlock();
+    const beforeLock=cookie;
     await request("lock","POST",{});
+    if(cmd===rust)await page(beforeLock,"after lock",false);
     await request("session");
     // Deleting a profile preserves its past usage.
     assert.deepEqual(history(),["new name","two"]);

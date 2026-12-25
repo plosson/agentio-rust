@@ -32,6 +32,12 @@ pub(super) fn header<'a>(req: &'a Request, k: &'static str) -> &'a str {
         .map(|h| h.value.as_str())
         .unwrap_or("")
 }
+pub(super) fn session_id(req: &Request) -> &str {
+    header(req, "Cookie")
+        .split(';')
+        .find_map(|p| p.trim().strip_prefix("agentio_session="))
+        .unwrap_or("")
+}
 fn read(req: &mut Request) -> Result<Value> {
     parse_object(req.body(), false)
 }
@@ -259,11 +265,7 @@ impl Admin {
                 ));
             }
         }
-        let sid = header(req, "Cookie")
-            .split(';')
-            .find_map(|p| p.trim().strip_prefix("agentio_session="))
-            .unwrap_or("")
-            .to_string();
+        let sid = session_id(req).to_owned();
         let auth = if let Some(last_seen) = self.sessions.get_mut(&sid) {
             *last_seen = Instant::now();
             true

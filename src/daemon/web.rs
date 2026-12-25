@@ -24,9 +24,9 @@ fn icon(bytes: &[u8], mime: &str) -> Reply {
         .with_header(Header::from_bytes("Content-Security-Policy", "default-src 'none'").unwrap())
 }
 
-fn page(extensions: &Value) -> Reply {
+pub(super) fn page(metadata: Value) -> Reply {
     let nonce = crate::keys::random::<16>();
-    let metadata = dashboard::services(&Value::Null, extensions)["services"]
+    let metadata = metadata
         .to_string()
         .replace('<', "\\u003c")
         .replace('>', "\\u003e")
@@ -207,8 +207,8 @@ fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
                 Some(v @ ("2025-06-18" | "2025-03-26")) => v,
                 _ => "2025-11-25",
             };
-            let metadata = dashboard::services(&Value::Null, extensions);
-            let services = metadata["services"]
+            let metadata = dashboard::metadata(&Value::Null, extensions);
+            let services = metadata
                 .as_object()
                 .unwrap()
                 .iter()
@@ -258,7 +258,6 @@ pub(super) fn route(req: &mut Request, extensions: &Value) -> Option<Reply> {
         "/" if get => {
             Some(empty_response(302).with_header(Header::from_bytes("Location", "/ui").unwrap()))
         }
-        "/ui" | "/ui/" if get => Some(page(extensions)),
         "/ui/icon.svg" if get => Some(icon(SVG.as_bytes(), "image/svg+xml")),
         "/ui/icon.png" | "/favicon.ico" if get => {
             Some(icon(include_bytes!("ui/icon.png"), "image/png"))

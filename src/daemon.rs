@@ -655,6 +655,21 @@ pub fn run(
                 }
                 continue;
             }
+            if req.method().as_str() == "GET"
+                && matches!(req.url().split('?').next(), Some("/ui" | "/ui/"))
+            {
+                // Boot the owner's page with the current registry. Loading a
+                // static page does not renew the browser's idle deadline.
+                let definitions = state
+                    .data
+                    .as_ref()
+                    .filter(|_| state.admin.active(admin::session_id(&req)))
+                    .map(|data| &data["config"]["mcp"])
+                    .unwrap_or(&Value::Null);
+                let metadata = dashboard::metadata(definitions, &state.extensions);
+                let _ = req.respond(web::page(metadata));
+                continue;
+            }
             if let Some(page) = web::route(&mut req, &state.extensions) {
                 let _ = req.respond(page);
                 continue;
