@@ -96,6 +96,27 @@ impl Hub {
         self.request("PUT", &route("secrets", id), body)?;
         Ok(())
     }
+    fn edit_profile(&self, svc: &str, id: &str, to: Option<&str>) -> Result<()> {
+        let path = route(svc, id);
+        let failure = |e: Error| {
+            if e.0 == "PROFILE_NOT_FOUND" {
+                crate::profiles::missing(svc, id)
+            } else {
+                e
+            }
+        };
+        if let Some(to) = to {
+            crate::profiles::validate(to)?;
+            self.request("PATCH", &path, json!({"name":to}))
+                .map_err(failure)?;
+            println!("Renamed profile \"{id}\" to \"{to}\"");
+        } else {
+            self.request("DELETE", &path, Value::Null)
+                .map_err(failure)?;
+            println!("Removed profile \"{id}\"");
+        }
+        Ok(())
+    }
     fn renew(
         &self,
         cat: &Value,
@@ -325,31 +346,29 @@ impl Hub {
             )?,
             ["profile", "reauth"] if manage => return self.renew(cat, &data, &listing, a, &ids),
             ["profile", op @ ("remove" | "rename")] if manage => {
-                let svc = a.arg(0)?;
-                let id = a.arg(1)?;
-                if *op == "rename" {
-                    let to = a.arg(2)?;
-                    crate::profiles::validate(to)?;
-                    self.request("PATCH", &route(svc, id), json!({"name":to}))?;
-                    println!("Renamed profile \"{id}\" to \"{to}\"");
-                } else {
-                    self.request("DELETE", &route(svc, id), Value::Null)?;
-                    println!("Removed profile \"{id}\"");
-                }
+                self.edit_profile(
+                    a.arg(0)?,
+                    a.arg(1)?,
+                    if *op == "rename" {
+                        Some(a.arg(2)?)
+                    } else {
+                        None
+                    },
+                )?;
             }
             [svc, "profile", op @ ("rename" | "remove")] if manage => {
                 let id = a
                     .get("profile")
                     .ok_or_else(|| invalid("Missing --profile"))?;
-                if *op == "rename" {
-                    let to = a.get("to").ok_or_else(|| invalid("Missing --to"))?;
-                    crate::profiles::validate(to)?;
-                    self.request("PATCH", &route(svc, id), json!({"name":to}))?;
-                    println!("Renamed profile \"{id}\" to \"{to}\"");
-                } else {
-                    self.request("DELETE", &route(svc, id), Value::Null)?;
-                    println!("Removed profile \"{id}\"");
-                }
+                self.edit_profile(
+                    svc,
+                    id,
+                    if *op == "rename" {
+                        Some(a.get("to").ok_or_else(|| invalid("Missing --to"))?)
+                    } else {
+                        None
+                    },
+                )?;
             }
             [svc, ..] if cat["external"][svc].is_object() => {
                 let entry = crate::profiles::resolve(&data, svc, a)?;
@@ -403,7 +422,7 @@ fn hub_agent() -> ureq::Agent {
         .build()
         .into()
 }
-fn unreachable_hub(base: &str) -> Error {
+pub(crate) fn unreachable_hub(base: &str) -> Error {
     Error(
         "NETWORK_ERROR",
         format!(
@@ -427,9 +446,19 @@ fn hub_response(
     path: &str,
     mut res: ureq::http::Response<ureq::Body>,
 ) -> Result<Value> {
-    let status = res.status().as_u16();
-    let answer = res.body_mut().read_json::<Value>().unwrap_or(Value::Null);
-    if !(200..300).contains(&status) {
+    check_response(base, method, path, &mut res)?;
+    Ok(res.body_mut().read_json::<Value>().unwrap_or(Value::Null))
+}
+/// Leave successful bodies untouched so session media can stream directly to disk.
+pub(crate) fn check_response(
+    base: &str,
+    method: &str,
+    path: &str,
+    res: &mut ureq::http::Response<ureq::Body>,
+) -> Result<()> {
+    if !res.status().is_success() {
+        let status = res.status().as_u16();
+        let answer = res.body_mut().read_json::<Value>().unwrap_or(Value::Null);
         const CODES: &[&str] = &[
             "AUTH_FAILED",
             "AUTH_EXPIRED",
@@ -511,5 +540,5 @@ fn hub_response(
             ),
         });
     }
-    Ok(answer)
+    Ok(())
 }

@@ -17,10 +17,29 @@ mod output;
 pub use output::filename;
 pub fn phone(v: &str) -> Result<String> {
     let raw = v.trim();
+    if raw.is_empty() {
+        return Err(invalid(
+            "A recipient is required\nSuggestion: Use a phone number such as +33612345678, a JID, or a known name",
+        ));
+    }
+    if let Some((user, server)) = raw.split_once('@') {
+        let user = user.split(':').next().unwrap_or_default();
+        if user.is_empty()
+            || !user
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+            || !matches!(server, "c.us" | "s.whatsapp.net" | "g.us" | "lid")
+        {
+            return Err(invalid(format!(
+                "\"{v}\" is not a WhatsApp JID\nSuggestion: A JID ends in @s.whatsapp.net, @g.us or @lid"
+            )));
+        }
+    }
     let number = raw.strip_prefix('+').unwrap_or(raw);
-    if !number
-        .chars()
-        .all(|c| c.is_ascii_digit() || c.is_whitespace() || "()-.".contains(c))
+    if number.is_empty()
+        || !number
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_whitespace() || "()-.".contains(c))
     {
         return Err(invalid(
             "--phone must be a number in international format\nSuggestion: For example: --phone +33612345678",
@@ -44,7 +63,10 @@ struct Client {
 }
 impl Client {
     fn new(home: &Path) -> Result<Self> {
-        if let Some(h) = Hub::from_home(home)? {
+        Self::target(home, Hub::from_home(home)?)
+    }
+    fn target(home: &Path, hub: Option<Hub>) -> Result<Self> {
+        if let Some(h) = hub {
             return Ok(Self {
                 base: h.url,
                 token: h.token,
@@ -53,7 +75,20 @@ impl Client {
         }
         let v: Value = fs::read(home.join("daemon.json"))
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .filter(|v| {
+                let pid = v["pid"].as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .and_then(rustix::process::Pid::from_raw);
+                let alive = pid.is_some_and(|id| {
+                    matches!(
+                        rustix::process::test_kill_process(id),
+                        Ok(()) | Err(rustix::io::Errno::PERM)
+                    )
+                });
+                alive && v["url"].is_string() && !text(v, "token").is_empty()
+            })
             .ok_or_else(|| {
                 Error(
                     "NETWORK_ERROR",
@@ -61,14 +96,31 @@ impl Client {
                 )
             })?;
         let base = crate::keys::origin(text(&v, "url"))?;
-        if text(&v, "token").is_empty() {
-            return Err(config("Restart the local daemon to enable sessions"));
-        }
         Ok(Self {
             base,
             token: Zeroizing::new(text(&v, "token").to_string()),
             remote: false,
         })
+    }
+    fn error(&self, e: Error) -> Error {
+        if self.remote {
+            return e;
+        }
+        match e.0 {
+            "NETWORK_ERROR" => Error(
+                "NETWORK_ERROR",
+                format!("The agentio daemon is not running at {}\nSuggestion: Run: agentio daemon start", self.base),
+            ),
+            "AUTH_FAILED" => Error(
+                "AUTH_FAILED",
+                "The daemon did not accept its own local token\nSuggestion: Restart it: agentio daemon start".into(),
+            ),
+            "CONFIG_ERROR" if e.1.starts_with("The vault is locked") => Error(
+                "VAULT_LOCKED",
+                format!("The daemon's vault is locked\nSuggestion: Unlock it at {}/ui", self.base),
+            ),
+            _ => e,
+        }
     }
     fn request(
         &self,
@@ -81,7 +133,7 @@ impl Client {
             .timeout_global(Some(Duration::from_secs(if path.ends_with("/media") {
                 255
             } else {
-                60
+                15
             })))
             .http_status_as_error(false)
             .build()
@@ -95,28 +147,9 @@ impl Client {
             "DELETE" => agent.delete(url).header("Authorization", auth).call(),
             _ => return Err(invalid("Invalid daemon request")),
         }
-        .map_err(|_| Error("NETWORK_ERROR", "Cannot reach the session daemon".into()))?;
-        let status = r.status().as_u16();
-        if !(200..300).contains(&status) {
-            let v = r.body_mut().read_json::<Value>().unwrap_or_default();
-            return Err(Error(
-                match status {
-                    400 => "INVALID_PARAMS",
-                    401 => "AUTH_FAILED",
-                    403 => "PERMISSION_DENIED",
-                    404 if v["code"] == "PROFILE_NOT_FOUND" => "PROFILE_NOT_FOUND",
-                    404 => "NOT_FOUND",
-                    423 => "VAULT_LOCKED",
-                    503 if v["code"] == "VAULT_LOCKED" => "VAULT_LOCKED",
-                    429 => "RATE_LIMITED",
-                    _ => "API_ERROR",
-                },
-                v["error"]
-                    .as_str()
-                    .unwrap_or("Session request failed")
-                    .to_owned(),
-            ));
-        }
+        .map_err(|_| self.error(crate::remote::unreachable_hub(&self.base)))?;
+        crate::remote::check_response(&self.base, method, path, &mut r)
+            .map_err(|e| self.error(e))?;
         Ok(r)
     }
     fn call(&self, method: &str, path: &str, b: Value) -> Result<Value> {
@@ -127,23 +160,8 @@ impl Client {
             .read_json()
             .map_err(|_| config("Invalid session response"))
     }
-    fn pair(&self, a: &Args, number: Option<String>) -> Result<()> {
-        let id = if let Some(id) = a.get("profile") {
-            profiles::validate(id)?;
-            id.to_owned()
-        } else {
-            let listing = self.call("GET", "/v1/profiles", Value::Null)?;
-            profiles::available_name(
-                number.as_deref().unwrap_or("whatsapp"),
-                a.has("read-only"),
-                |name| {
-                    items(&listing, "profiles")
-                        .iter()
-                        .any(|p| p["service"] == "whatsapp" && p["name"] == name)
-                },
-            )?
-        };
-        let p = format!("/v1/sessions/whatsapp/{}/pair", enc(&id));
+    fn pair(&self, a: &Args, number: Option<String>, id: &str) -> Result<()> {
+        let p = format!("/v1/sessions/whatsapp/{}/pair", enc(id));
         let mut b = json!({});
         if let Some(s) = &number {
             b["phone"] = json!(s)
@@ -180,6 +198,7 @@ impl Client {
         let mut code_shown = false;
         let start = Instant::now();
         let mut last = String::new();
+        let mut qr_lines = 0;
         while start.elapsed() < Duration::from_secs(185) {
             if interrupted.load(Ordering::Relaxed) {
                 let _ = self.request("DELETE", &p, Value::Null);
@@ -207,7 +226,7 @@ impl Client {
                     }
                     return Ok(());
                 }
-                "expired" => break,
+                "expired" => return expired(a),
                 "error" => {
                     return Err(Error(
                         "API_ERROR",
@@ -232,10 +251,19 @@ impl Client {
                     if a.has("json") {
                         println!("{}", json!({"v":1,"event":k,(k):val}))
                     } else if k == "qr" {
+                        let qr =
+                            qrcode::QrCode::with_error_correction_level(raw, qrcode::EcLevel::L)
+                                .map_err(|_| {
+                                    Error("API_ERROR", "Invalid pairing QR code".into())
+                                })?;
+                        let art = qr.render::<qrcode::render::unicode::Dense1x2>().build();
+                        if qr_lines > 0 && std::io::stderr().is_terminal() {
+                            eprint!("\x1b[{qr_lines}A\x1b[0J")
+                        }
                         eprintln!(
-                            "Scan this in WhatsApp under Linked devices\n{}",
-                            v["art"].as_str().unwrap_or(raw)
-                        )
+                            "{art}\nWaiting for the scan… (the code refreshes; Ctrl-C to stop)"
+                        );
+                        qr_lines = art.lines().count() + 1;
                     } else {
                         eprintln!("Enter this code on the phone: {val}")
                     }
@@ -246,7 +274,14 @@ impl Client {
                     }
                 }
             }
-            for _ in 0..20 {
+            // The first local poll can precede the worker’s first response.
+            // Check again before its next probe can replace the initial code.
+            let ticks = if !self.remote && !code_shown && last.is_empty() {
+                20
+            } else {
+                40
+            };
+            for _ in 0..ticks {
                 if interrupted.load(Ordering::Relaxed) {
                     break;
                 }
@@ -254,37 +289,86 @@ impl Client {
             }
         }
         let _ = self.request("DELETE", &p, Value::Null);
-        let message = "The pairing expired before the phone linked";
-        let suggestion = "Run the command again, and scan or type the code within two minutes";
-        if a.has("json") {
-            println!(
-                "{}",
-                json!({"v":1,"event":"expired","message":message,"suggestion":suggestion})
-            );
-            std::process::exit(2)
-        }
-        Err(Error(
-            "AUTH_FAILED",
-            format!("{message}\nSuggestion: {suggestion}"),
-        ))
+        expired(a)
     }
+}
+fn expired(a: &Args) -> Result<()> {
+    let message = "The pairing expired before the phone linked";
+    let suggestion = "Run the command again, and scan or type the code within two minutes";
+    if a.has("json") {
+        println!(
+            "{}",
+            json!({"v":1,"event":"expired","message":message,"suggestion":suggestion})
+        );
+        std::process::exit(2)
+    }
+    Err(Error(
+        "AUTH_FAILED",
+        format!("{message}\nSuggestion: {suggestion}"),
+    ))
 }
 pub fn edit_profile(home: &Path, id: &str, to: Option<&str>) -> Result<()> {
     let client = Client::new(home)?;
     let path = format!("/v1/profiles/whatsapp/{}", enc(id));
+    let failure = |e: Error| {
+        if e.0 == "PROFILE_NOT_FOUND" {
+            profiles::missing("whatsapp", id)
+        } else {
+            e
+        }
+    };
     if let Some(to) = to {
-        client.request("PATCH", &path, json!({"name":to}))?;
+        client
+            .request("PATCH", &path, json!({"name":to}))
+            .map_err(failure)?;
         println!("Renamed profile \"{id}\" to \"{to}\"");
     } else {
-        client.request("DELETE", &path, Value::Null)?;
+        client
+            .request("DELETE", &path, Value::Null)
+            .map_err(failure)?;
         println!("Removed profile \"{id}\"");
     }
     Ok(())
 }
+// Local profile resolution reads only the vault. Drop its lock before
+// contacting the daemon, which may need to update the same vault.
+fn profile_data(home: &Path, a: &Args, hub: Option<&Hub>) -> Result<Value> {
+    let entries = if let Some(hub) = hub {
+        let listing = hub.request("GET", "/v1/profiles", Value::Null)?;
+        items(&listing, "profiles")
+            .iter()
+            .filter(|v| v["service"] == "whatsapp")
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        let store = crate::store::Store::open(home.to_owned(), a)?;
+        items(&store.data["config"]["profiles"], "whatsapp").to_owned()
+    };
+    Ok(json!({"config":{"profiles":{"whatsapp":entries}}}))
+}
 pub fn run(home: &Path, a: &Args) -> Result<()> {
+    let hub = Hub::from_home(home)?;
+    let listing = hub
+        .as_ref()
+        .map(|h| profile_data(home, a, Some(h)))
+        .transpose()?;
+    let profiles = || listing.map_or_else(|| profile_data(home, a, None), Ok);
+
     if a.path.last().is_some_and(|s| s == "add") {
         let number = a.get("phone").map(phone).transpose()?;
-        return Client::new(home)?.pair(a, number);
+        let id = if let Some(id) = a.get("profile").filter(|s| !s.is_empty()) {
+            profiles::validate(id)?;
+            id.to_owned()
+        } else {
+            let data = profiles()?;
+            let entries = items(&data["config"]["profiles"], "whatsapp");
+            profiles::available_name(
+                number.as_deref().unwrap_or("whatsapp"),
+                a.has("read-only"),
+                |name| entries.iter().any(|e| vault::name(e) == Some(name)),
+            )?
+        };
+        return Client::target(home, hub)?.pair(a, number, &id);
     }
     let op = a.path[1].as_str();
     let count = |key: &str| -> Result<usize> {
@@ -314,24 +398,24 @@ pub fn run(home: &Path, a: &Args) -> Result<()> {
     } else {
         None
     };
-    let client = match Client::new(home) {
-        Ok(client) => client,
-        Err(e @ Error("NETWORK_ERROR", _)) if home.join("vault.path").exists() => {
-            let store = crate::store::Store::open(home.to_owned(), a)?;
-            profiles::resolve(&store.data, "whatsapp", a)?;
-            return Err(e);
-        }
-        Err(e) => return Err(e),
-    };
-    let listing = client.call("GET", "/v1/profiles", Value::Null)?;
-    let profiles = items(&listing, "profiles")
-        .iter()
-        .filter(|v| v["service"] == "whatsapp")
-        .collect::<Vec<_>>();
-    let data = json!({"config":{"profiles":{"whatsapp":profiles}}});
+    let data = profiles()?;
     let entry = profiles::resolve(&data, "whatsapp", a)?;
     let id = vault::name(entry).ok_or_else(|| config("Malformed session profile"))?;
     let ro = entry["readOnly"] == true;
+    if ro && op == "send" {
+        let suggestion = if hub.is_some() {
+            "The profile or the key is read-only on the vault hub; change it there".into()
+        } else {
+            format!(
+                "To modify this profile's access: agentio whatsapp profile update --profile {id} --no-read-only"
+            )
+        };
+        return Err(Error(
+            "PERMISSION_DENIED",
+            format!("Cannot send message: profile \"{id}\" is read-only\nSuggestion: {suggestion}"),
+        ));
+    }
+    let client = Client::target(home, hub)?;
     let p = format!("/v1/sessions/whatsapp/{}", enc(id));
     let b = match op {
         "status" => {
@@ -348,7 +432,7 @@ pub fn run(home: &Path, a: &Args) -> Result<()> {
                 text(&v, "state")
             );
             for (k, label) in [("account", "Account"), ("detail", "Detail")] {
-                if let Some(x) = v[k].as_str() {
+                if let Some(x) = v[k].as_str().filter(|s| !s.is_empty()) {
                     println!("{label}: {x}")
                 }
             }
@@ -356,28 +440,13 @@ pub fn run(home: &Path, a: &Args) -> Result<()> {
         }
         "conversations" => json!({"limit":limit,"unreadOnly":a.has("unread-only")}),
         "contacts" => {
-            if let Some(q) = a.pos.first() {
+            if let Some(q) = a.pos.first().filter(|s| !s.is_empty()) {
                 json!({"query":q})
             } else {
                 json!({})
             }
         }
         "send" => {
-            if ro {
-                let suggestion = if client.remote {
-                    "The profile or the key is read-only on the vault hub; change it there".into()
-                } else {
-                    format!(
-                        "To modify this profile's access: agentio whatsapp profile update --profile {id} --no-read-only"
-                    )
-                };
-                return Err(Error(
-                    "PERMISSION_DENIED",
-                    format!(
-                        "Cannot send message: profile \"{id}\" is read-only\nSuggestion: {suggestion}"
-                    ),
-                ));
-            }
             json!({"to":a.arg(0)?,"text":msg})
         }
         "read" => {

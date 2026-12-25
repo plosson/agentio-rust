@@ -416,6 +416,20 @@ fn main() {
 }
 
 fn cli_main(args: &[&str]) {
+    // Commander aliases share the canonical handler and help page.
+    let mut canonical = args.to_vec();
+    let start = usize::from(args.first() == Some(&"help"));
+    if let Some([service, op, ..]) = args.get(start..) {
+        canonical[start + 1] = match (*service, *op) {
+            ("whatsapp", "chats" | "inbox") => "conversations",
+            ("gtasks", "complete") => "done",
+            ("gtasks", "uncomplete") => "undo",
+            ("gcal", "list") => "events",
+            ("gcal", "event") => "get",
+            _ => op,
+        };
+    }
+    let args = &canonical[..];
     // A successful negative answer reserves exit 1 for Jev scripts.
     let failure = if args.starts_with(&["jev", "yesno"]) {
         6

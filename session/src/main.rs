@@ -284,8 +284,7 @@ async fn main() -> Result<(), Failure> {
     let (live, hist) = (db.clone(), db.clone());
     let mut builder=Bot::builder().with_backend(store)
 .on_qr_code(move |value,_|{let state=qr.clone();async move{
-let art=qrcode::QrCode::new(&value).ok().map(|q|q.render::<qrcode::render::unicode::Dense1x2>().build());
-*state.lock().unwrap()=json!({"state":"pairing","qr":value,"art":art})}})
+*state.lock().unwrap()=json!({"state":"pairing","qr":value})}})
 .on_pair_code(move |value,_|{let state=code.clone();async move{*state.lock().unwrap()=json!({"state":"pairing","code":value})}})
 .on_connected(move |client|{let state=online.clone();let db=live.clone();async move{
 *state.lock().unwrap()=json!({"state":"connected","account":client.pn().map(|j|format!("+{}",j.user))});

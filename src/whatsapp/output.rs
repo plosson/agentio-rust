@@ -88,8 +88,53 @@ fn size(bytes: u64) -> String {
     if i == 0 {
         format!("{bytes} B")
     } else {
-        format!("{n:.1} {}", ["B", "KB", "MB", "GB"][i])
+        format!(
+            "{:.1} {}",
+            (n * 10.).round() / 10.,
+            ["B", "KB", "MB", "GB"][i]
+        )
     }
+}
+// RFC 5987 takes precedence even when a plain fallback is listed first.
+fn suggested(header: &str) -> Option<String> {
+    let mut plain = None;
+    for param in header.split(';') {
+        let Some((key, value)) = param.trim().split_once('=') else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("filename*")
+            && value
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("UTF-8''"))
+        {
+            let value = value[7..].trim();
+            let valid = value.split('%').skip(1).all(|s| {
+                s.as_bytes()
+                    .get(..2)
+                    .is_some_and(|b| b.iter().all(u8::is_ascii_hexdigit))
+            });
+            if valid
+                && !value.is_empty()
+                && let Ok(decoded) = percent_encoding::percent_decode_str(value).decode_utf8()
+            {
+                return Some(decoded.into_owned());
+            }
+        } else if key.eq_ignore_ascii_case("filename") && plain.is_none() {
+            plain = Some(value.trim_matches('"').to_owned());
+        }
+    }
+    plain
+}
+fn absolute(path: &str) -> Result<std::path::PathBuf> {
+    let mut dest = std::path::PathBuf::new();
+    for component in std::env::current_dir()?.join(path).components() {
+        if component == std::path::Component::ParentDir {
+            dest.pop();
+        } else {
+            dest.push(component)
+        }
+    }
+    Ok(dest)
 }
 pub(super) fn download(
     c: &Client,
@@ -106,24 +151,13 @@ pub(super) fn download(
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
     };
-    let name = header("content-disposition")
-        .split(';')
-        .find_map(|x| {
-            let x = x.trim();
-            x.strip_prefix("filename*=UTF-8''")
-                .map(|s| {
-                    percent_encoding::percent_decode_str(s)
-                        .decode_utf8_lossy()
-                        .to_string()
-                })
-                .or_else(|| {
-                    x.strip_prefix("filename=")
-                        .map(|s| s.trim_matches('"').to_owned())
-                })
-        })
-        .unwrap_or_else(|| id.into());
-    let mime = header("content-type").to_owned();
-    let mut dest = std::path::absolute(out.unwrap_or("."))?;
+    let name = suggested(header("content-disposition")).unwrap_or_else(|| id.into());
+    let mime = match header("content-type") {
+        "" => "application/octet-stream",
+        s => s,
+    }
+    .to_owned();
+    let mut dest = absolute(out.unwrap_or("."))?;
     if bulk || dest.is_dir() || out.is_some_and(|s| s.ends_with('/')) {
         let base = name
             .trim_end_matches('/')
@@ -171,6 +205,7 @@ fn who(v: &Value) -> String {
     let handle = v["phone"].as_str().unwrap_or(text(v, "id"));
     let mut name = v["name"]
         .as_str()
+        .filter(|s| !s.is_empty())
         .map(|n| format!("{n} ({handle})"))
         .unwrap_or(handle.into());
     if v["isGroup"] == true {
@@ -183,7 +218,7 @@ pub(super) fn render(c: &Client, p: &str, op: &str, a: &Args, v: &Value) -> Resu
     match op {
         "contacts" => {
             if list.is_empty() {
-                if let Some(q) = a.pos.first() {
+                if let Some(q) = a.pos.first().filter(|s| !s.is_empty()) {
                     println!("No known name matches \"{q}\"")
                 } else {
                     println!("No names known yet")
@@ -232,6 +267,7 @@ pub(super) fn render(c: &Client, p: &str, op: &str, a: &Args, v: &Value) -> Resu
                 text(v, "id"),
                 v["toName"]
                     .as_str()
+                    .filter(|s| !s.is_empty())
                     .map(|n| format!("{n} ({to})"))
                     .unwrap_or(to.into()),
                 when(&v["timestamp"])
@@ -269,7 +305,7 @@ pub(super) fn render(c: &Client, p: &str, op: &str, a: &Args, v: &Value) -> Resu
                 if m.is_object() {
                     let mut parts = ["type", "fileName", "mimetype"]
                         .iter()
-                        .filter_map(|k| m[k].as_str().map(String::from))
+                        .filter_map(|k| m[k].as_str().filter(|s| !s.is_empty()).map(String::from))
                         .collect::<Vec<_>>();
                     if let Some(n) = m["size"].as_u64() {
                         parts.push(size(n))
@@ -277,7 +313,7 @@ pub(super) fn render(c: &Client, p: &str, op: &str, a: &Args, v: &Value) -> Resu
                     println!("    Media: {}", parts.join(", "));
                     if let Some(dir) = a.get("download-media") {
                         total += 1;
-                        let dest = std::path::absolute(dir)?.join(filename(x));
+                        let dest = absolute(dir)?.join(filename(x));
                         if !text(m, "mimetype").is_empty() && dest.exists() {
                             println!("    Saved: {} (already there)", dest.display())
                         } else if let Err(e) = download(c, p, chat, id, Some(dir), true) {

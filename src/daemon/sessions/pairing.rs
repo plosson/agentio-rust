@@ -69,7 +69,7 @@ impl Pending {
             "error" => Ok(Some(json!({"state":"error","message":v["message"]}))),
             _ => {
                 self.waiting = json!({"state":"waiting"});
-                for field in ["qr", "code", "art"] {
+                for field in ["qr", "code"] {
                     if let Some(value) = v[field].as_str() {
                         self.waiting[field] = value.into()
                     }
