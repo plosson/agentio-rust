@@ -397,7 +397,7 @@ impl Admin {
                     self.dirty |= test;
                     let mut report =
                         crate::status::dashboard(cat, &mut st, test, None, &mut |id| {
-                            sessions.health(id)
+                            sessions.health(id, current)
                         })?;
                     dashboard::describe(&mut report, &st.data, cat);
                     return Ok((200, report));
@@ -421,7 +421,7 @@ impl Admin {
                         &mut store,
                         true,
                         Some((&svc, &id)),
-                        &mut |name| sessions.health(name),
+                        &mut |name| sessions.health(name, current),
                     )?,
                 )),
                 ("PATCH", None) => {

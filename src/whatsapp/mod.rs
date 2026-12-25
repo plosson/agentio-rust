@@ -452,14 +452,17 @@ pub fn health(home: &Path, id: &str) -> Result<String> {
         &format!("/v1/sessions/whatsapp/{}", enc(id)),
         Value::Null,
     )?;
+    session_health(&v)
+}
+pub(crate) fn session_health(v: &Value) -> Result<String> {
     if v["state"] == "open" {
-        Ok(text(&v, "account").into())
+        Ok(text(v, "account").into())
     } else {
         Err(Error(
             "AUTH_FAILED",
             format!(
                 "session {}{}",
-                text(&v, "state"),
+                text(v, "state"),
                 v["detail"]
                     .as_str()
                     .map(|s| format!(": {s}"))

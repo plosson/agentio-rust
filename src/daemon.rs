@@ -226,19 +226,11 @@ impl State {
         } else {
             (data, key)
         };
-        if path.starts_with("/v1/sessions/") {
-            return match self.sessions.route(home, req, path, data, key, self.json) {
-                Ok(result) => result,
-                Err(Error(code, msg)) => (
-                    match code {
-                        "PERMISSION_DENIED" => 403,
-                        "PROFILE_NOT_FOUND" | "NOT_FOUND" => 404,
-                        "INVALID_PARAMS" => 400,
-                        _ => 502,
-                    },
-                    json!({"error":msg,"code":code}),
-                ),
-            };
+        if let Some(rest) = path.strip_prefix("/v1/sessions/") {
+            return self
+                .sessions
+                .route(home, req, rest, data, key, self.json)
+                .unwrap_or_else(error_response);
         }
         if let Some(id) = path.strip_prefix("/v1/services/") {
             return definitions::route(
@@ -271,7 +263,7 @@ impl State {
             && matches!(method, "PUT" | "PATCH" | "DELETE")
         {
             if !manages(key) {
-                return error_response(Error("PERMISSION_DENIED","This token may not manage profiles\nSuggestion: Ask the hub owner to allow this key to manage profiles".into()));
+                return error_response(cannot_manage());
             }
             let action = match method {
                 "PUT" => "save",
@@ -691,10 +683,16 @@ pub fn run(
     Ok(())
 }
 
+fn cannot_manage() -> Error {
+    Error("PERMISSION_DENIED","This token may not manage profiles\nSuggestion: Ask the hub owner to allow this key to manage profiles".into())
+}
 fn manages(k: &Value) -> bool {
     k.get("canManageProfiles").unwrap_or(&k["canAddProfiles"]) == true
 }
 fn read_object(req: &mut Request, limit: usize) -> Result<Value> {
+    read_params(req, limit, false)
+}
+fn read_params(req: &mut Request, limit: usize, allow_empty: bool) -> Result<Value> {
     use std::io::Read;
     let mut bytes = Vec::new();
     req.as_reader()
@@ -702,6 +700,9 @@ fn read_object(req: &mut Request, limit: usize) -> Result<Value> {
         .read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(invalid("Request too large"));
+    }
+    if allow_empty && std::str::from_utf8(&bytes).is_ok_and(|s| s.trim().is_empty()) {
+        return Ok(json!({}));
     }
     let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid("Body must be JSON"))?;
     if !body.is_object() {

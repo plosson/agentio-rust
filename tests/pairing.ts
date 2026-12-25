@@ -14,6 +14,10 @@ async function request(path:string,auth:string,method='GET',expected=200){
 const pair=(id:string,...args:[string,string?,number?])=>request('sessions/whatsapp/'+id+'/pair',...args);
 const profile=async(id:string,auth=token)=>(await request('profiles',auth)).profiles.find((p:any)=>p.name===id);
 
+// Management permits pairing, while read-only still prevents message sends.
+assert.deepEqual(await request("sessions/whatsapp/demo/send",MANAGER!,"POST",403),{
+  code:"PERMISSION_DENIED",error:'Cannot send: profile "demo" is read-only'
+});
 // The initiator never polls. A linked device must still be committed and
 // the limited managing key must gain access to the profile it just created.
 await pair('background',MANAGER!,'POST',202);
@@ -30,6 +34,12 @@ assert.equal(committed.length,initial.length+1);
 // Cancelling replacement keeps the old device and clears the provisional store.
 await pair('demo',token,'POST',202);
 assert.equal(stores().length,committed.length+1);
+assert.deepEqual(await request("sessions/whatsapp/demo",token),
+  {state:"closed",detail:"no session for this profile",readOnly:false});
+assert.deepEqual(await pair("demo",token,"POST",400),{
+  code:"INVALID_PARAMS",error:"A pairing is already in progress for whatsapp/demo",
+  suggestion:"Finish it, or wait for it to expire"
+});
 await pair('demo',MANAGER!,'DELETE',404);
 await pair('demo',token,'DELETE',204);
 assert.deepEqual(await pair('demo',token),{state:'error',message:'pairing was cancelled'});

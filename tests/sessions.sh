@@ -29,7 +29,7 @@ import assert from 'node:assert/strict';
 let fresh=true,phone;
 for await(const line of createInterface({input:process.stdin})) {
  const {op,key,params,readOnly}=JSON.parse(line);
- if(!op){phone=JSON.parse(line).phone;assert.match(key,/^[a-f0-9]{64}$/);assert(!process.env.AGENTIO_PASSPHRASE);continue}
+ if(!op){await Bun.write('device.db','synthetic');phone=JSON.parse(line).phone;assert.match(key,/^[a-f0-9]{64}$/);assert(!process.env.AGENTIO_PASSPHRASE);continue}
  if(op==="read" && params.chat==="unknown"){
    console.log(JSON.stringify({code:"NOT_FOUND",error:"No known WhatsApp name"}));continue;
  }
@@ -119,7 +119,7 @@ r status --json > "$HOME/local.json"
 remote status --json > "$HOME/remote.json"
 bun -e 'for(const k of ["local","remote"]){const v=await Bun.file(process.env.HOME+"/"+k+".json").json();const row=v.services.whatsapp[0];if(row.info!=="+12345678"||row.status!=="ok"||(k==="remote"&&(!row.readOnly||!v.hub)))throw Error("Invalid status")}'
 r whatsapp profile add --profile second --phone +12345678 --json > "$HOME/second"
-export MANAGER="$(r key create manager --profiles whatsapp/demo --url "$url" --can-manage-profiles)"
+export MANAGER="$(r key create manager --profiles whatsapp/demo --url "$url" --can-manage-profiles --read-only)"
 timeout 70 bun tests/pairing.ts
 export MANAGER="$(r key create editor --profiles whatsapp/background --url "$url" --can-manage-profiles)"
 timeout 30 bun tests/session-edit.ts

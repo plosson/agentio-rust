@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     collections::VecDeque,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     os::unix::fs::DirBuilderExt,
     process::{Child, Command, Stdio},
     sync::{
@@ -43,8 +43,12 @@ impl Drop for Worker {
         }
     }
 }
+enum Startup<'a> {
+    Resume,
+    Pair(Option<&'a str>),
+}
 impl Worker {
-    fn spawn(home: &Path, c: &Value, phone: Option<&str>) -> Result<Self> {
+    fn spawn(home: &Path, c: &Value, startup: Startup<'_>) -> Result<Self> {
         let storage = text(c, "sessionId");
         let secret = text(c, "sessionKey");
         if [storage, secret]
@@ -54,10 +58,22 @@ impl Worker {
             return Err(config("Pair the WhatsApp profile with this daemon"));
         }
         let dir = home.join("sessions").join(SERVICE).join(storage);
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
+        let phone = match startup {
+            Startup::Resume => {
+                // Opening SQLite creates a new database. Never do that for a lost device.
+                if !dir.join("device.db").is_file() {
+                    return Err(config("The WhatsApp device store is missing"));
+                }
+                None
+            }
+            Startup::Pair(phone) => {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&dir)?;
+                phone
+            }
+        };
         let exe = env::current_exe()?.with_file_name("agentio-session");
         let mut child = Command::new(exe)
             .env_clear()
@@ -228,15 +244,7 @@ impl Job {
             let response = match result {
                 Ok(v) if self.command.op == "status" => (200, status(&v, self.command.ro)),
                 Ok(v) => (200, v),
-                Err(Error(code, msg)) => (
-                    match code {
-                        "PERMISSION_DENIED" => 403,
-                        "NOT_FOUND" => 404,
-                        "INVALID_PARAMS" => 400,
-                        _ => 502,
-                    },
-                    json!({"error":msg,"code":code}),
-                ),
+                Err(e) => error_response(e),
             };
             let _ = self.req.respond(json_response(response.0, response.1));
         });
@@ -249,7 +257,13 @@ fn status(v: &Value, ro: bool) -> Value {
         "pairing" | "logged_out" => "needs_pairing",
         other => other,
     };
-    json!({"state":state,"account":v["account"],"readOnly":ro})
+    let mut result = json!({"state":state,"readOnly":ro});
+    for field in ["account", "detail"] {
+        if let Some(value) = v[field].as_str().filter(|s| !s.is_empty()) {
+            result[field] = value.into();
+        }
+    }
+    result
 }
 fn json_response(code: u16, v: Value) -> Response<std::io::Cursor<Vec<u8>>> {
     Response::from_string(v.to_string())
@@ -413,17 +427,26 @@ impl Sessions {
             permit: self.permits.clone(),
         });
     }
-    pub fn health(&mut self, id: &str) -> Result<String> {
-        let worker = self
-            .active
-            .get_mut(id)
-            .ok_or_else(|| config("session needs_pairing"))?;
-        let v = worker.probe()?;
-        if matches!(text(&v, "state"), "open" | "connected") {
-            Ok(text(&v, "account").into())
+    fn inactive(&self, id: &str, data: &Value) -> (&'static str, &'static str) {
+        let credentials = &data["credentials"][SERVICE][id];
+        if self.pending.contains_key(id) {
+            ("closed", "no session for this profile")
+        } else if credentials["storeKey"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+            || credentials["sessionKey"].is_string()
+        {
+            ("needs_pairing", "the store is missing")
         } else {
-            Err(config(format!("session {}", text(&v, "state"))))
+            ("needs_pairing", "the store does not match its key")
         }
+    }
+    pub fn health(&mut self, id: &str, data: &Value) -> Result<String> {
+        if let Some(worker) = self.active.get_mut(id) {
+            return crate::whatsapp::session_health(&status(&worker.probe()?, false));
+        }
+        let (state, detail) = self.inactive(id, data);
+        Err(config(format!("session {state}: {detail}")))
     }
     pub fn reconcile(&mut self, home: &Path, data: Option<&Value>) {
         self.active.retain(|id, w| {
@@ -442,7 +465,7 @@ impl Sessions {
                 if c["sessionKey"].is_string()
                     && !self.active.contains_key(id)
                     && !self.pending.contains_key(id)
-                    && let Ok(w) = Worker::spawn(home, c, None)
+                    && let Ok(w) = Worker::spawn(home, c, Startup::Resume)
                 {
                     self.active.insert(id.into(), w);
                 }
@@ -458,48 +481,41 @@ impl Sessions {
         key: &Value,
         json: bool,
     ) -> Result<(u16, Value)> {
-        let parts = path.split('/').collect::<Vec<_>>();
-        let ["", "v1", "sessions", "whatsapp", raw, tail @ ..] = parts.as_slice() else {
-            return Err(invalid("Unsupported session route"));
-        };
-        let id = decode_name(raw)?;
-        let op = match tail {
-            [] => "status",
-            [action] => *action,
-            _ => return Err(invalid("Invalid session operation")),
-        };
-        let method = req.method().as_str().to_string();
+        let ProfilePath {
+            service,
+            name,
+            action,
+        } = profile_path(path)?;
+        let method = req.method().as_str().to_owned();
+        let pairing = action == Some("pair");
+        match (method.as_str(), action) {
+            ("GET", None | Some("pair")) | ("DELETE", Some("pair")) | ("POST", Some(_)) => (),
+            _ => return Err(Error("NOT_FOUND", "Not found".into())),
+        }
+        if service != SERVICE {
+            return Err(Error("NOT_FOUND", format!("{service} has no session")));
+        }
+        if pairing && !manages(key) {
+            return Err(cannot_manage());
+        }
+        let id = name.into_owned();
         let entry = items(&data["config"]["profiles"], SERVICE)
             .iter()
             .find(|p| vault::name(p) == Some(&id));
         if entry.is_some() && !allowed(key, SERVICE, &id) {
-            return Err(denied());
+            return Err(Error(
+                "PERMISSION_DENIED",
+                format!("This token is not allowed to use {SERVICE}/{id}"),
+            ));
         }
-        let mut b = if method == "POST" {
-            let mut bytes = vec![];
-            req.as_reader().take(1048577).read_to_end(&mut bytes)?;
-            if bytes.len() > 1048576 {
-                return Err(invalid("Request too large"));
-            }
-            if bytes.iter().all(u8::is_ascii_whitespace) && op != "pair" {
-                json!({})
+        if pairing {
+            let body = if method == "POST" {
+                read_object(req, 1_048_576)?
             } else {
-                let body: Value =
-                    serde_json::from_slice(&bytes).map_err(|_| invalid("Body must be JSON"))?;
-                if !body.is_object() {
-                    return Err(invalid("Body must be a JSON object"));
-                }
-                body
-            }
-        } else {
-            json!({})
-        };
-        if op == "pair" {
-            let result = self.pairing(home, &method, &id, &b, data, key);
-            if matches!(method.as_str(), "POST" | "DELETE")
-                && manages(key)
-                && key["readOnly"] != true
-            {
+                Value::Null
+            };
+            let result = self.pairing(home, &method, &id, &body, data, key);
+            if method != "GET" {
                 let action = if method == "POST" {
                     "pair"
                 } else {
@@ -509,43 +525,60 @@ impl Sessions {
             }
             return result;
         }
-        let entry =
-            entry.ok_or_else(|| Error("PROFILE_NOT_FOUND", "No such session profile".into()))?;
+        let entry = entry.ok_or_else(|| crate::profiles::missing(SERVICE, &id))?;
         let ro = entry["readOnly"] == true || key["readOnly"] == true;
-        if op == "status" && method == "GET" {
-            if !self.active.contains_key(&id) {
-                return Ok((200, status(&json!({"state":"needs_pairing"}), ro)));
-            }
-        } else if method != "POST"
-            || !matches!(op, "contacts" | "conversations" | "send" | "media" | "read")
-        {
-            return Err(Error(
-                "NOT_FOUND",
-                format!("Unknown WhatsApp operation: {op}"),
-            ));
-        }
-        let audit =
-            (op != "status").then(|| Audit::new(json, key, &format!("session.{op}"), SERVICE, &id));
+        let op = action.unwrap_or("status");
         if ro && op == "send" {
-            if let Some(event) = audit {
-                event.log("read_only", None);
-            }
+            Audit::new(json, key, "session.send", SERVICE, &id).log("read_only", None);
             return Err(Error(
                 "PERMISSION_DENIED",
                 format!("Cannot send: profile \"{id}\" is read-only"),
             ));
         }
-        let worker = match validate_operation(op, &mut b, ro)
-            .and_then(|_| self.active.get_mut(&id).ok_or_else(down))
-        {
-            Ok(worker) => worker,
-            Err(e) => {
-                if let Some(event) = audit {
-                    event.log(e.0, None);
-                }
-                return Err(e);
-            }
+        let mut b = if action.is_some() {
+            read_params(req, 1_048_576, true)?
+        } else {
+            json!({})
         };
+        let known = matches!(op, "contacts" | "conversations" | "send" | "media" | "read");
+        let audit = known.then(|| Audit::new(json, key, &format!("session.{op}"), SERVICE, &id));
+        let Some(worker) = self.active.get_mut(&id) else {
+            let (state, detail) = self.inactive(id.as_str(), data);
+            if action.is_none() {
+                return Ok((200, json!({"state":state,"detail":detail,"readOnly":ro})));
+            }
+            let err = if state == "needs_pairing" {
+                Error(
+                    "AUTH_EXPIRED",
+                    format!(
+                        "The {SERVICE} profile \"{id}\" needs pairing: {detail}\nSuggestion: Run: agentio {SERVICE} profile add --profile {id}"
+                    ),
+                )
+            } else {
+                Error(
+                    "API_ERROR",
+                    format!(
+                        "No {SERVICE} session is running for \"{id}\": {detail}\nSuggestion: Check the daemon log"
+                    ),
+                )
+            };
+            if let Some(event) = audit {
+                event.log(err.0, None)
+            }
+            return Err(err);
+        };
+        if action.is_some() && !known {
+            return Err(Error(
+                "NOT_FOUND",
+                format!("Unknown WhatsApp operation: {op}"),
+            ));
+        }
+        if let Err(e) = validate_operation(op, &mut b, ro) {
+            if let Some(event) = audit {
+                event.log(e.0, None)
+            }
+            return Err(e);
+        }
         if worker.queue.len() >= 16 || Arc::strong_count(&self.permits) > 32 {
             return Ok((429, json!({"error":"Session busy","code":"RATE_LIMITED"})));
         }

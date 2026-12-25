@@ -40,7 +40,6 @@ impl Pending {
             k["id"] == self.owner
                 && k["secretHash"] == *hash
                 && manages(k)
-                && k["readOnly"] != true
                 && (!exists || allowed(k, SERVICE, id))
         })
     }
@@ -204,23 +203,36 @@ impl Sessions {
         data: &Value,
         key: &Value,
     ) -> Result<(u16, Value)> {
-        if !manages(key) || key["readOnly"] == true {
-            return Err(denied());
-        }
         let owner = text(key, "id");
         if method == "POST" {
-            if self.pending.contains_key(id) {
-                return Err(invalid("Already pairing this profile"));
+            let phone = body.get("phone").map(pairing_phone).transpose()?;
+            if let Some(flag) = body.get("readOnly") {
+                crate::keys::flag("readOnly", flag)?;
             }
-            let phone = body
-                .get("phone")
-                .map(|v| crate::whatsapp::phone(v.as_str().unwrap_or_default()))
-                .transpose()?;
-            if body.get("readOnly").is_some_and(|v| !v.is_boolean()) {
-                return Err(invalid("Expected readOnly boolean"));
+            crate::profiles::validate(id)?;
+            // The upstream store encodes each non-slug byte as %XX.
+            let length: usize = id
+                .bytes()
+                .map(|b| {
+                    if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-') {
+                        1
+                    } else {
+                        3
+                    }
+                })
+                .sum();
+            if length > 200 {
+                return Err(invalid(format!(
+                    "Profile name \"{id}\" is too long for a session store\nSuggestion: Choose a shorter name"
+                )));
+            }
+            if self.pending.contains_key(id) {
+                return Err(invalid(format!(
+                    "A pairing is already in progress for {SERVICE}/{id}\nSuggestion: Finish it, or wait for it to expire"
+                )));
             }
             let creds = json!({"sessionId":random_key(),"sessionKey":random_key()});
-            let worker = Worker::spawn(home, &creds, phone.as_deref())?;
+            let worker = Worker::spawn(home, &creds, Startup::Pair(phone.as_deref()))?;
             worker.start("status", &Value::Null, true)?;
             let replacing = items(&data["config"]["profiles"], SERVICE)
                 .iter()
@@ -280,4 +292,24 @@ impl Sessions {
             _ => Err(invalid("Invalid pairing request")),
         }
     }
+}
+
+// Pairing accepts E.164 numbers only. Message recipients can also be JIDs.
+fn pairing_phone(value: &Value) -> Result<String> {
+    let number: String = value
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !"()-".contains(*c))
+        .collect();
+    let digits = number.strip_prefix('+').unwrap_or(&number);
+    if !(7..=15).contains(&digits.len())
+        || digits.starts_with('0')
+        || !digits.bytes().all(|c| c.is_ascii_digit())
+    {
+        return Err(invalid(
+            "phone must be a number in international format\nSuggestion: For example: +33612345678",
+        ));
+    }
+    Ok(format!("+{digits}"))
 }
