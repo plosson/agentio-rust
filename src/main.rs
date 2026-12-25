@@ -274,46 +274,8 @@ fn run(
     if a.path == ["status"] {
         return status::run(home, &a, cat, hub);
     }
-    if a.path == ["claude", "ask"] || a.path == ["chatgpt", "ask"] {
-        ask::prepare(&mut a)?
-    }
     if configured {
-        match a.path.first().map(String::as_str) {
-            Some("sql") if a.path == ["sql", "query"] => sql::prepare(&mut a)?,
-            Some("gdrive" | "gdocs" | "gsheets" | "gslides" | "gscript") => {
-                google::files::prepare(&mut a)?
-            }
-            Some("github")
-                if matches!(
-                    a.path.get(1).map(String::as_str),
-                    Some("install" | "uninstall")
-                ) =>
-            {
-                github::repository(&a)?;
-            }
-            Some("discourse") if a.path == ["discourse", "get"] => {
-                discourse::topic_id(&a)?;
-            }
-            Some("elastic") => elastic::prepare(&mut a)?,
-            Some("claude") => claude::prepare(&mut a)?,
-            Some("slack") => slack::prepare(&mut a)?,
-            Some("revolut") => revolut::prepare(&a)?,
-            Some("falco") => falco::prepare(&a)?,
-            Some("picsi") => picsi::prepare(&a)?,
-            Some("recommand") => recommand::prepare(&mut a)?,
-            Some("higgsfield") => higgsfield::validate_args(&a)?,
-            Some("jev") => jev::prepare(&mut a)?,
-            Some("pagerio") => pagerio::prepare(&a)?,
-            Some("notes") => notes::prepare(&mut a)?,
-            Some("metube") => metube::prepare(&a)?,
-            Some("memory") => memory::prepare(&mut a)?,
-            Some("jira" | "confluence") => atlassian::prepare(&mut a)?,
-            Some("gchat") => google::chat::prepare(&mut a)?,
-            Some("gmail") => google::gmail::prepare(&mut a)?,
-            Some("gcal") => google::calendar::validate(&a)?,
-            Some("gtasks") => google::tasks::validate(&a)?,
-            _ => (),
-        }
+        plugins::prepare(&mut a)?;
     }
     if a.path == ["update"] {
         return update::run(&a);
@@ -331,11 +293,19 @@ fn run(
         }
         return external::run(cat, home, &a, hub);
     }
-    if a.path.first().is_some_and(|s| s == "whatsapp")
-        && (a.path.get(1).is_none_or(|s| s != "profile")
-            || a.path.get(2).is_some_and(|s| s == "add"))
-    {
-        return whatsapp::run(&home, &a, hub?);
+    match a.path.first().and_then(|id| plugins::find(id)) {
+        Some(plugins::Service::Session(session))
+            if a.path.get(1).is_none_or(|s| s != "profile")
+                || a.path.get(2).is_some_and(|s| s == "add") =>
+        {
+            return (session.run)(&home, &a, hub?);
+        }
+        Some(plugins::Service::Stateless { run, .. }) => {
+            // Stateless commands need a configured host but never use a
+            // profile. A failed discovery probe must not block their work.
+            return run(&a, &a.path[1]);
+        }
+        _ => (),
     }
     if a.path == ["login"] {
         return login::run(&home, &a, cat);
@@ -352,22 +322,25 @@ fn run(
             let mut backend = mcp::Backend::management(hub, &home, &a, cat)?;
             return mcp::manage(&mut backend, &a, cat);
         }
-        if a.path[0] == "rss" {
-            return rss::run(&a, &a.path[1]);
-        }
         return hub.run(&home, cat, &a);
     }
     // A session profile owns a live worker. Only the daemon can safely
     // rename it or log it out and remove its encrypted store.
     let command = a.path.iter().map(String::as_str).collect::<Vec<_>>();
     match command.as_slice() {
-        ["profile", "rename"] if a.arg(0)? == "whatsapp" => {
-            return whatsapp::edit_profile(&home, a.arg(1)?, Some(a.arg(2)?));
+        ["profile", op @ ("rename" | "remove")]
+            if let Some(session) = plugins::session(a.arg(0)?) =>
+        {
+            let to = if *op == "rename" {
+                Some(a.arg(2)?)
+            } else {
+                None
+            };
+            return (session.edit)(&home, a.arg(1)?, to);
         }
-        ["profile", "remove"] if a.arg(0)? == "whatsapp" => {
-            return whatsapp::edit_profile(&home, a.arg(1)?, None);
-        }
-        ["whatsapp", "profile", op @ ("rename" | "remove")] => {
+        [svc, "profile", op @ ("rename" | "remove")]
+            if let Some(session) = plugins::session(svc) =>
+        {
             let id = a
                 .get("profile")
                 .ok_or_else(|| invalid("Missing --profile"))?;
@@ -376,7 +349,7 @@ fn run(
             } else {
                 None
             };
-            return whatsapp::edit_profile(&home, id, to);
+            return (session.edit)(&home, id, to);
         }
         _ => (),
     }
@@ -404,11 +377,6 @@ fn run(
         store::reset(&home, path)?;
         println!("Vault reset. Run `agentio vault init` to start fresh.");
         return Ok(());
-    }
-    if a.path.first().is_some_and(|s| s == "rss")
-        && (remote || path.is_some_and(|p| Path::new(p).exists()))
-    {
-        return rss::run(&a, &a.path[1]);
     }
     if a.path == ["vault", "export"] {
         return vault::export(home, &a);

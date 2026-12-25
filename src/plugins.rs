@@ -3,6 +3,7 @@
 use crate::profiles::Detail;
 use crate::{cli::*, elastic, memory, notes, profiles, remote::Hub, secrets, store::Store, vault};
 use serde_json::Value;
+use std::path::Path;
 
 pub enum Backend {
     Local(Store),
@@ -61,7 +62,8 @@ enum CommandHandler {
 }
 pub struct Plugin {
     pub id: &'static str,
-    setup: Option<Setup>,
+    setup: Setup,
+    prepare: Option<fn(&mut Args) -> Result<()>>,
     pub(crate) listing: Option<Detail>,
     handler: CommandHandler,
     pub validate: Validate,
@@ -71,6 +73,11 @@ pub struct Plugin {
     pub private_fields: &'static [&'static str],
 }
 impl Plugin {
+    const fn with_prepare(mut self, prepare: fn(&mut Args) -> Result<()>) -> Self {
+        self.prepare = Some(prepare);
+        self
+    }
+
     const fn with_listing(mut self, detail: Detail) -> Self {
         self.listing = Some(detail);
         self
@@ -83,7 +90,8 @@ impl Plugin {
     const fn atlassian(id: &'static str) -> Self {
         Self {
             id,
-            setup: Some(crate::atlassian::setup),
+            setup: crate::atlassian::setup,
+            prepare: Some(crate::atlassian::prepare),
             listing: Some(Detail::Field("siteUrl")),
             validate: crate::atlassian::validate,
             handler: CommandHandler::Service(crate::atlassian::run),
@@ -93,15 +101,11 @@ impl Plugin {
         }
     }
 
-    const fn new(
-        id: &'static str,
-        setup: Option<Setup>,
-        handler: Handler,
-        validate: Validate,
-    ) -> Self {
+    const fn new(id: &'static str, setup: Setup, handler: Handler, validate: Validate) -> Self {
         Self {
             id,
             setup,
+            prepare: None,
             listing: None,
             validate,
             handler: CommandHandler::Service(handler),
@@ -120,7 +124,8 @@ impl Plugin {
         Self {
             id,
             handler: CommandHandler::Service(handler),
-            setup: Some(crate::google::setup),
+            setup: crate::google::setup,
+            prepare: None,
             listing: Some(Detail::Field("email")),
             validate: crate::google::validate,
             private_fields: &["refreshToken", "refresh_token"],
@@ -138,173 +143,322 @@ impl Plugin {
         out
     }
 }
-pub static REGISTRY: &[Plugin] = &[
-    Plugin {
-        id: "secrets",
-        setup: Some(secrets::setup),
-        listing: None,
-        handler: CommandHandler::Profile(secrets::run),
-        validate: secrets::validate,
-        refresh: None,
-        reauthenticate: None,
-        private_fields: &[],
+
+// A session owns live state in the daemon. It never uses the ordinary
+// credential dispatch path or exposes its credentials to a remote CLI.
+pub struct Session {
+    pub id: &'static str,
+    pub run: fn(&Path, &Args, Option<Hub>) -> Result<()>,
+    pub health: fn(&Path, &str) -> Result<String>,
+    pub edit: fn(&Path, &str, Option<&str>) -> Result<()>,
+}
+
+pub enum Service {
+    Profile(Plugin),
+    Stateless {
+        id: &'static str,
+        run: fn(&Args, &str) -> Result<()>,
     },
-    Plugin {
-        id: "falco",
-        setup: Some(crate::falco::setup),
-        listing: Some(Detail::Falco),
-        handler: CommandHandler::Service(crate::falco::run),
-        validate: crate::falco::validate,
-        refresh: Some(crate::falco::refresh),
-        reauthenticate: Some(crate::falco::renew),
-        private_fields: &["refreshToken"],
-    },
-    Plugin {
-        id: "revolut",
-        setup: Some(crate::revolut::setup),
-        listing: Some(Detail::Field("environment")),
-        handler: CommandHandler::Service(crate::revolut::run),
-        validate: crate::revolut::validate,
-        refresh: Some(crate::revolut::refresh),
-        reauthenticate: Some(|a, id, c| crate::revolut::signin(c, Some(id), a.has("no-browser"))),
-        private_fields: &["refreshToken", "privateKey"],
-    },
-    Plugin::new(
-        "picsi",
-        Some(crate::picsi::setup),
-        crate::picsi::run,
-        crate::picsi::validate,
-    )
-    .with_renewal(|a, _, _| crate::picsi::signin(a)),
-    Plugin::new(
-        "kite",
-        Some(crate::kite::setup),
-        crate::kite::run,
-        crate::kite::validate,
-    )
-    .with_listing(Detail::Field("baseUrl"))
-    .with_renewal(crate::kite::renew),
-    Plugin {
-        id: "spotify",
-        setup: Some(crate::spotify::setup),
-        listing: Some(Detail::Spotify),
-        handler: CommandHandler::Service(crate::spotify::run),
-        refresh: Some(crate::spotify::refresh),
-        reauthenticate: Some(crate::spotify::renew),
-        validate: crate::spotify::validate,
-        private_fields: &["refreshToken"],
-    },
-    Plugin {
-        id: "claude",
-        setup: Some(crate::claude::setup),
-        listing: None,
-        handler: CommandHandler::Service(crate::claude::run),
-        refresh: Some(crate::claude::refresh),
-        reauthenticate: Some(crate::claude::renew),
-        validate: crate::claude::validate,
-        private_fields: &["refreshToken"],
-    },
-    Plugin::new(
-        "github",
-        Some(crate::github::setup),
-        crate::github::uninstall,
-        crate::github::validate,
-    )
-    .with_listing(Detail::Github)
-    .with_renewal(crate::github::renew),
-    Plugin::new(
-        "recommand",
-        Some(crate::recommand::setup),
-        crate::recommand::run,
-        crate::recommand::validate,
-    )
-    .with_listing(Detail::Recommand),
-    Plugin::new(
-        "higgsfield",
-        Some(crate::higgsfield::setup),
-        crate::higgsfield::run,
-        crate::higgsfield::validate,
-    ),
-    Plugin::atlassian("jira"),
-    Plugin::atlassian("confluence"),
-    Plugin {
-        id: "dropbox",
-        setup: Some(crate::dropbox::setup),
-        listing: Some(Detail::Field("email")),
-        validate: crate::dropbox::validate,
-        handler: CommandHandler::Service(crate::dropbox::run),
-        refresh: Some(crate::dropbox::refresh),
-        reauthenticate: Some(crate::dropbox::renew),
-        private_fields: &["refreshToken"],
-    },
-    Plugin {
+    Session(Session),
+}
+impl Service {
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::Profile(p) => p.id,
+            Self::Stateless { id, .. } => id,
+            Self::Session(s) => s.id,
+        }
+    }
+    pub fn addable(&self) -> bool {
+        !matches!(self, Self::Stateless { .. })
+    }
+}
+
+fn prepare_prompt(a: &mut Args) -> Result<()> {
+    if a.path.get(1).is_some_and(|op| op == "ask") {
+        crate::ask::prepare(a)?;
+    }
+    Ok(())
+}
+
+// Keep the upstream registration order independent of the order in which
+// profiles happen to be stored in a vault.
+pub static REGISTRY: &[Service] = &[
+    Service::Profile(Plugin {
         id: "chatgpt",
-        setup: Some(crate::ask::chatgpt::setup),
+        setup: crate::ask::chatgpt::setup,
+        prepare: Some(prepare_prompt),
         listing: None,
         validate: crate::ask::validate,
         handler: CommandHandler::Service(crate::ask::chatgpt),
         refresh: Some(crate::ask::chatgpt::refresh),
         reauthenticate: Some(crate::ask::chatgpt::renew),
         private_fields: &["refreshToken"],
+    }),
+    Service::Profile(Plugin {
+        id: "claude",
+        setup: crate::claude::setup,
+        prepare: Some(|a| {
+            prepare_prompt(a)?;
+            crate::claude::prepare(a)
+        }),
+        listing: None,
+        handler: CommandHandler::Service(crate::claude::run),
+        refresh: Some(crate::claude::refresh),
+        reauthenticate: Some(crate::claude::renew),
+        validate: crate::claude::validate,
+        private_fields: &["refreshToken"],
+    }),
+    Service::Profile(Plugin::atlassian("confluence")),
+    Service::Profile(
+        Plugin::new(
+            "discourse",
+            crate::discourse::setup,
+            crate::discourse::run,
+            crate::discourse::validate,
+        )
+        .with_listing(Detail::Field("baseUrl"))
+        .with_prepare(|a| {
+            if a.path == ["discourse", "get"] {
+                crate::discourse::topic_id(a)?;
+            }
+            Ok(())
+        }),
+    ),
+    Service::Profile(Plugin {
+        id: "dropbox",
+        setup: crate::dropbox::setup,
+        prepare: None,
+        listing: Some(Detail::Field("email")),
+        validate: crate::dropbox::validate,
+        handler: CommandHandler::Service(crate::dropbox::run),
+        refresh: Some(crate::dropbox::refresh),
+        reauthenticate: Some(crate::dropbox::renew),
+        private_fields: &["refreshToken"],
+    }),
+    Service::Profile(
+        Plugin::new(
+            "elastic",
+            elastic::setup,
+            elastic::run,
+            crate::elastic::validate,
+        )
+        .with_prepare(crate::elastic::prepare),
+    ),
+    Service::Profile(Plugin {
+        id: "falco",
+        setup: crate::falco::setup,
+        prepare: Some(|a| crate::falco::prepare(a)),
+        listing: Some(Detail::Falco),
+        handler: CommandHandler::Service(crate::falco::run),
+        validate: crate::falco::validate,
+        refresh: Some(crate::falco::refresh),
+        reauthenticate: Some(crate::falco::renew),
+        private_fields: &["refreshToken"],
+    }),
+    Service::Profile(
+        Plugin::google_snake("gcal", crate::google::calendar::run)
+            .with_prepare(|a| crate::google::calendar::validate(a)),
+    ),
+    Service::Profile(
+        Plugin::google("gchat", crate::google::chat::run)
+            .with_listing(Detail::Chat)
+            .with_prepare(crate::google::chat::prepare),
+    ),
+    Service::Profile(
+        Plugin::google("gdocs", crate::google::files::run)
+            .with_prepare(crate::google::files::prepare),
+    ),
+    Service::Profile(
+        Plugin::google("gdrive", crate::google::files::run)
+            .with_listing(Detail::Drive)
+            .with_prepare(crate::google::files::prepare),
+    ),
+    Service::Profile(
+        Plugin::new(
+            "github",
+            crate::github::setup,
+            crate::github::uninstall,
+            crate::github::validate,
+        )
+        .with_listing(Detail::Github)
+        .with_renewal(crate::github::renew)
+        .with_prepare(|a| {
+            if matches!(
+                a.path.get(1).map(String::as_str),
+                Some("install" | "uninstall")
+            ) {
+                crate::github::repository(a)?;
+            }
+            Ok(())
+        }),
+    ),
+    Service::Profile(
+        Plugin::google_snake("gmail", crate::google::gmail::run)
+            .with_prepare(crate::google::gmail::prepare),
+    ),
+    Service::Profile(
+        Plugin::google("gsheets", crate::google::files::run)
+            .with_prepare(crate::google::files::prepare),
+    ),
+    Service::Profile(
+        Plugin::google("gslides", crate::google::files::run)
+            .with_prepare(crate::google::files::prepare),
+    ),
+    Service::Profile(
+        Plugin::google("gscript", crate::google::files::run)
+            .with_prepare(crate::google::files::prepare),
+    ),
+    Service::Profile(
+        Plugin::google_snake("gtasks", crate::google::tasks::run)
+            .with_prepare(|a| crate::google::tasks::validate(a)),
+    ),
+    Service::Profile(
+        Plugin::new(
+            "jev",
+            crate::jev::setup,
+            crate::jev::run,
+            crate::jev::validate,
+        )
+        .with_prepare(crate::jev::prepare),
+    ),
+    Service::Profile(Plugin::atlassian("jira")),
+    Service::Profile(
+        Plugin::new(
+            "kite",
+            crate::kite::setup,
+            crate::kite::run,
+            crate::kite::validate,
+        )
+        .with_listing(Detail::Field("baseUrl"))
+        .with_renewal(crate::kite::renew),
+    ),
+    Service::Profile(
+        Plugin::new("memory", memory::setup, memory::run, memory::validate)
+            .with_listing(Detail::Memory)
+            .with_prepare(crate::memory::prepare),
+    ),
+    Service::Profile(
+        Plugin::new(
+            "metube",
+            crate::metube::setup,
+            crate::metube::run,
+            crate::metube::validate,
+        )
+        .with_prepare(|a| crate::metube::prepare(a)),
+    ),
+    Service::Profile(
+        Plugin::new(
+            "higgsfield",
+            crate::higgsfield::setup,
+            crate::higgsfield::run,
+            crate::higgsfield::validate,
+        )
+        .with_prepare(|a| crate::higgsfield::validate_args(a)),
+    ),
+    Service::Profile(
+        Plugin::new("notes", notes::setup, notes::run, notes::validate)
+            .with_listing(Detail::Field("baseUrl"))
+            .with_prepare(crate::notes::prepare),
+    ),
+    Service::Profile(
+        Plugin::new(
+            "pagerio",
+            crate::pagerio::setup,
+            crate::pagerio::run,
+            crate::pagerio::validate,
+        )
+        .with_prepare(|a| crate::pagerio::prepare(a)),
+    ),
+    Service::Profile(
+        Plugin::new(
+            "picsi",
+            crate::picsi::setup,
+            crate::picsi::run,
+            crate::picsi::validate,
+        )
+        .with_renewal(|a, _, _| crate::picsi::signin(a))
+        .with_prepare(|a| crate::picsi::prepare(a)),
+    ),
+    Service::Profile(
+        Plugin::new(
+            "recommand",
+            crate::recommand::setup,
+            crate::recommand::run,
+            crate::recommand::validate,
+        )
+        .with_listing(Detail::Recommand)
+        .with_prepare(crate::recommand::prepare),
+    ),
+    Service::Profile(Plugin {
+        id: "revolut",
+        setup: crate::revolut::setup,
+        prepare: Some(|a| crate::revolut::prepare(a)),
+        listing: Some(Detail::Field("environment")),
+        handler: CommandHandler::Service(crate::revolut::run),
+        validate: crate::revolut::validate,
+        refresh: Some(crate::revolut::refresh),
+        reauthenticate: Some(|a, id, c| crate::revolut::signin(c, Some(id), a.has("no-browser"))),
+        private_fields: &["refreshToken", "privateKey"],
+    }),
+    Service::Stateless {
+        id: "rss",
+        run: crate::rss::run,
     },
-    Plugin::new(
-        "jev",
-        Some(crate::jev::setup),
-        crate::jev::run,
-        crate::jev::validate,
+    Service::Profile(Plugin {
+        id: "secrets",
+        setup: secrets::setup,
+        prepare: None,
+        listing: None,
+        handler: CommandHandler::Profile(secrets::run),
+        validate: secrets::validate,
+        refresh: None,
+        reauthenticate: None,
+        private_fields: &[],
+    }),
+    Service::Profile(
+        Plugin::new(
+            "slack",
+            crate::slack::setup,
+            crate::slack::run,
+            crate::slack::validate,
+        )
+        .with_listing(Detail::Slack)
+        .with_prepare(crate::slack::prepare),
     ),
-    Plugin::new(
-        "discourse",
-        Some(crate::discourse::setup),
-        crate::discourse::run,
-        crate::discourse::validate,
-    )
-    .with_listing(Detail::Field("baseUrl")),
-    Plugin::new(
-        "pagerio",
-        Some(crate::pagerio::setup),
-        crate::pagerio::run,
-        crate::pagerio::validate,
+    Service::Profile(Plugin {
+        id: "spotify",
+        setup: crate::spotify::setup,
+        prepare: None,
+        listing: Some(Detail::Spotify),
+        handler: CommandHandler::Service(crate::spotify::run),
+        refresh: Some(crate::spotify::refresh),
+        reauthenticate: Some(crate::spotify::renew),
+        validate: crate::spotify::validate,
+        private_fields: &["refreshToken"],
+    }),
+    Service::Profile(
+        Plugin::new(
+            "sql",
+            crate::sql::setup,
+            crate::sql::run,
+            crate::sql::validate,
+        )
+        .with_listing(Detail::Field("displayName"))
+        .with_prepare(|a| {
+            if a.path == ["sql", "query"] {
+                crate::sql::prepare(a)
+            } else {
+                Ok(())
+            }
+        }),
     ),
-    Plugin::new(
-        "elastic",
-        Some(elastic::setup),
-        elastic::run,
-        crate::elastic::validate,
-    ),
-    Plugin::google_snake("gcal", crate::google::calendar::run),
-    Plugin::google("gchat", crate::google::chat::run).with_listing(Detail::Chat),
-    Plugin::google("gdrive", crate::google::files::run).with_listing(Detail::Drive),
-    Plugin::google("gdocs", crate::google::files::run),
-    Plugin::google("gsheets", crate::google::files::run),
-    Plugin::google("gslides", crate::google::files::run),
-    Plugin::google("gscript", crate::google::files::run),
-    Plugin::google_snake("gmail", crate::google::gmail::run),
-    Plugin::google_snake("gtasks", crate::google::tasks::run),
-    Plugin::new("memory", Some(memory::setup), memory::run, memory::validate)
-        .with_listing(Detail::Memory),
-    Plugin::new(
-        "metube",
-        Some(crate::metube::setup),
-        crate::metube::run,
-        crate::metube::validate,
-    ),
-    Plugin::new("notes", Some(notes::setup), notes::run, notes::validate)
-        .with_listing(Detail::Field("baseUrl")),
-    Plugin::new(
-        "sql",
-        Some(crate::sql::setup),
-        crate::sql::run,
-        crate::sql::validate,
-    )
-    .with_listing(Detail::Field("displayName")),
-    Plugin::new(
-        "slack",
-        Some(crate::slack::setup),
-        crate::slack::run,
-        crate::slack::validate,
-    )
-    .with_listing(Detail::Slack),
+    Service::Session(Session {
+        id: "whatsapp",
+        run: crate::whatsapp::run,
+        health: crate::whatsapp::health,
+        edit: crate::whatsapp::edit_profile,
+    }),
 ];
 /// Safe mode skips CLI discovery of plugins from disk, a vault or a hub.
 pub(crate) fn safe_mode() -> bool {
@@ -334,11 +488,34 @@ pub(crate) fn reserved(id: &str) -> bool {
     )
 }
 
+pub fn find(id: &str) -> Option<&'static Service> {
+    REGISTRY.iter().find(|s| s.id() == id)
+}
 pub fn lookup(id: &str) -> Option<&'static Plugin> {
-    REGISTRY.iter().find(|p| p.id == id)
+    match find(id)? {
+        Service::Profile(p) => Some(p),
+        _ => None,
+    }
+}
+pub fn session(id: &str) -> Option<&'static Session> {
+    match find(id)? {
+        Service::Session(s) => Some(s),
+        _ => None,
+    }
+}
+pub fn prepare(a: &mut Args) -> Result<()> {
+    if let Some(prepare) = a
+        .path
+        .first()
+        .and_then(|id| lookup(id))
+        .and_then(|p| p.prepare)
+    {
+        prepare(a)?;
+    }
+    Ok(())
 }
 pub fn configure(a: &Args, svc: &str) -> Result<profiles::SetupResult> {
-    let f = lookup(svc).and_then(|p| p.setup).ok_or_else(|| {
+    let f = lookup(svc).map(|p| p.setup).ok_or_else(|| {
         invalid(format!(
             "Profile setup for {svc} is unavailable in this build"
         ))
@@ -424,5 +601,35 @@ fn renewal_hooks_match_registered_service_capabilities() {
             p["admin"]["reauth"] == true,
             "{id}"
         );
+    }
+}
+
+#[test]
+fn registry_matches_bun_plugin_order_and_contracts() {
+    let cat = crate::catalog::load();
+    let expected = cat["plugins"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, plugin)| plugin["admin"].is_object())
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        REGISTRY.iter().map(Service::id).collect::<Vec<_>>(),
+        expected
+    );
+    let mut ids = std::collections::HashSet::new();
+    for service in REGISTRY {
+        let id = service.id();
+        assert!(ids.insert(id) && !reserved(id), "{id}");
+        let admin = &cat["plugins"][id]["admin"];
+        assert_eq!(service.addable(), admin["addable"] == true, "{id}");
+        assert_eq!(session(id).is_some(), admin["session"] == true, "{id}");
+        if let Some(profile) = lookup(id) {
+            assert!(
+                profile.refresh.is_none() || !profile.private_fields.is_empty(),
+                "{id}"
+            );
+        }
     }
 }

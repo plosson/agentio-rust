@@ -4,10 +4,9 @@ use crate::{google::items, store::Store};
 pub(super) fn services(data: &Value, extensions: &Value) -> Value {
     let cat = crate::catalog::load();
     let mut out = json!({});
-    for (id, p) in cat["plugins"].as_object().into_iter().flatten() {
-        if p["admin"].is_object() {
-            out[id] = p["admin"].clone()
-        }
+    for service in crate::plugins::REGISTRY {
+        let id = service.id();
+        out[id] = cat["plugins"][id]["admin"].clone();
     }
     for (id, plugin) in extensions["external"].as_object().into_iter().flatten() {
         let spec = &plugin["spec"];
@@ -60,7 +59,7 @@ pub(super) fn profile(
             }
             return Err(crate::profiles::missing(svc, id));
         }
-        if svc == "whatsapp" {
+        if crate::plugins::session(svc).is_some() {
             sessions.edit_profile(store, id, None)?;
         } else {
             crate::profiles::mutate_name(&mut store.data, svc, id, None)?;
@@ -72,7 +71,7 @@ pub(super) fn profile(
         let to = to
             .as_str()
             .ok_or_else(|| invalid("name must be a string"))?;
-        if svc == "whatsapp" {
+        if crate::plugins::session(svc).is_some() {
             sessions.edit_profile(store, id, Some(to))?;
         } else {
             crate::profiles::mutate_name(&mut store.data, svc, id, Some(to))?;

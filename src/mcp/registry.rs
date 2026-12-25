@@ -5,10 +5,7 @@ use std::path::Path;
 /// The CLI has the complete command catalog. Daemon workers carry only the
 /// external plugin specs, so check the built-in registry independently.
 pub(crate) fn check_id(id: &str, cat: &Value) -> Result<()> {
-    if crate::plugins::lookup(id).is_some()
-        || matches!(id, "rss" | "whatsapp")
-        || cat["external"].get(id).is_some()
-    {
+    if crate::plugins::find(id).is_some() || cat["external"].get(id).is_some() {
         return Err(invalid(format!("\"{id}\" is already an agentio command")));
     }
     if crate::plugins::reserved(id) || id == "usage" || cat["help"].get(id).is_some() {

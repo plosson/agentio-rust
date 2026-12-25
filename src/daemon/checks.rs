@@ -145,7 +145,7 @@ impl Report {
                 {
                     return Ok(());
                 }
-                if svc == "whatsapp" {
+                if crate::plugins::session(svc).is_some() {
                     match state.sessions.health(id, data) {
                         Ok(rx) => {
                             self.step = Step::Session(rx);

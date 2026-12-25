@@ -365,13 +365,13 @@ impl State {
             if status_only && !credentials.is_object() {
                 return status("no_creds", ro);
             }
-            if svc == "whatsapp" {
+            if crate::plugins::session(&svc).is_some() {
                 if status_only {
                     return status("ok", ro);
                 }
                 return (
                     404,
-                    json!({"error":"whatsapp credentials never leave the daemon","code":"NOT_FOUND","suggestion":"Use agentio whatsapp commands, which run through the daemon"}),
+                    json!({"error":format!("{svc} credentials never leave the daemon"),"code":"NOT_FOUND","suggestion":format!("Use agentio {svc} commands, which run through the daemon")}),
                 );
             }
             if !credentials.is_object() {
@@ -846,9 +846,9 @@ fn write_profile(
     sessions: &mut sessions::Sessions,
 ) -> Result<(u16, Value)> {
     let method = req.method().as_str().to_owned();
-    if svc == "whatsapp" && method == "PUT" {
+    if crate::plugins::session(svc).is_some() && method == "PUT" {
         return Err(invalid(format!(
-            "whatsapp profiles are added by pairing\nSuggestion: Run: agentio whatsapp profile add --profile {id}"
+            "{svc} profiles are added by pairing\nSuggestion: Run: agentio {svc} profile add --profile {id}"
         )));
     }
     let body = if method == "DELETE" {
@@ -897,7 +897,7 @@ fn write_profile(
             ),
         ));
     }
-    if svc == "whatsapp" {
+    if crate::plugins::session(&svc).is_some() {
         let to = if method == "PATCH" {
             Some(
                 body["name"]

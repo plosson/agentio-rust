@@ -189,8 +189,8 @@ fn collect(
             } else if a.has("no-test") {
                 row["status"] = "skipped".into()
             } else {
-                let result = if id == "whatsapp" {
-                    validation(crate::whatsapp::health(home, name))
+                let result = if let Some(session) = crate::plugins::session(id) {
+                    validation((session.health)(home, name))
                 } else {
                     checked(check_profile(id, name, a, cat, source))?
                 };

@@ -489,12 +489,10 @@ pub fn check_service(cat: &Value, data: &Value, a: &Args, mcp_ids: &[&str]) -> R
     {
         return Ok(());
     }
-    let mut known: Vec<&str> = cat["plugins"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(_, p)| p["admin"]["addable"] == true || p["admin"]["session"] == true)
-        .map(|(id, _)| id.as_str())
+    let mut known: Vec<&str> = crate::plugins::REGISTRY
+        .iter()
+        .filter(|s| s.addable())
+        .map(crate::plugins::Service::id)
         .collect();
     known.extend(
         cat["external"]
@@ -511,7 +509,7 @@ pub fn check_service(cat: &Value, data: &Value, a: &Args, mcp_ids: &[&str]) -> R
             known.join(", ")
         )));
     }
-    if a.path[1] == "add" && cat["plugins"][svc]["admin"]["session"] == true {
+    if a.path[1] == "add" && crate::plugins::session(svc).is_some() {
         return Err(invalid(format!(
             "{svc} profiles are added by pairing\nSuggestion: Run: agentio {svc} profile add"
         )));
