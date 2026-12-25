@@ -1,6 +1,5 @@
 use super::*;
 use crate::{keys, login, store::Store};
-use std::io::Read;
 use zeroize::Zeroizing;
 struct Pending {
     started: Instant,
@@ -30,16 +29,7 @@ pub(super) fn header<'a>(req: &'a Request, k: &'static str) -> &'a str {
         .unwrap_or("")
 }
 fn read(req: &mut Request) -> Result<Value> {
-    let mut bytes = Vec::new();
-    req.as_reader().take(65537).read_to_end(&mut bytes)?;
-    if bytes.len() > 65536 {
-        return Err(invalid("Request too large"));
-    }
-    let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid("Body must be JSON"))?;
-    if !body.is_object() {
-        return Err(invalid("Body must be a JSON object"));
-    }
-    Ok(body)
+    read_object(req, 65536)
 }
 fn unknown_code() -> Error {
     Error(
@@ -401,10 +391,7 @@ impl Admin {
                     return Ok((200, crate::usage::dashboard(Path::new(path.trim()))?));
                 }
                 "/ui/api/status" => {
-                    let test = !req
-                        .url()
-                        .split_once('?')
-                        .is_some_and(|(_, q)| q.split('&').any(|kv| kv == "test=false"));
+                    let test = enabled(req.url(), "test");
                     let mut st =
                         Store::open_with(home.to_owned(), &Args::default(), self.password())?;
                     self.dirty |= test;
@@ -419,31 +406,30 @@ impl Admin {
             }
         }
         if let Some(rest) = path.strip_prefix("/ui/api/profiles/") {
-            let fields = rest.split('/').collect::<Vec<_>>();
-            if let [svc, id, tail @ ..] = fields.as_slice() {
-                let svc = decode_name(svc)?;
-                let id = decode_name(id)?;
-                let mut store =
-                    Store::open_with(home.to_owned(), &Args::default(), self.password())?;
-                self.dirty |= method == "GET" && tail == ["status"];
-                return match (method.as_str(), tail) {
-                    ("GET", ["status"]) => Ok((
-                        200,
-                        crate::status::dashboard(
-                            cat,
-                            &mut store,
-                            true,
-                            Some((&svc, &id)),
-                            &mut |name| sessions.health(name),
-                        )?,
-                    )),
-                    ("PATCH", []) => {
-                        dashboard::profile(sessions, &mut store, &svc, &id, Some(read(req)?))
-                    }
-                    ("DELETE", []) => dashboard::profile(sessions, &mut store, &svc, &id, None),
-                    _ => Err(Error("NOT_FOUND", "Not found".into())),
-                };
-            }
+            let ProfilePath {
+                service: svc,
+                name: id,
+                action,
+            } = profile_path(rest)?;
+            let mut store = Store::open_with(home.to_owned(), &Args::default(), self.password())?;
+            self.dirty |= method == "GET" && action == Some("status");
+            return match (method.as_str(), action) {
+                ("GET", Some("status")) => Ok((
+                    200,
+                    crate::status::dashboard(
+                        cat,
+                        &mut store,
+                        true,
+                        Some((&svc, &id)),
+                        &mut |name| sessions.health(name),
+                    )?,
+                )),
+                ("PATCH", None) => {
+                    dashboard::profile(sessions, &mut store, &svc, &id, Some(read(req)?))
+                }
+                ("DELETE", None) => dashboard::profile(sessions, &mut store, &svc, &id, None),
+                _ => Err(Error("NOT_FOUND", "Not found".into())),
+            };
         }
         let mut decision = None;
         if let Some(code) = path.strip_prefix("/ui/api/authorize/") {

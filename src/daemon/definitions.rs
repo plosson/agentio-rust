@@ -30,12 +30,7 @@ pub(super) fn route(
     token: &str,
 ) -> (u16, Value) {
     let unknown = || error_response(Error("NOT_FOUND", "Not found".into()));
-    if !id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        || !id
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        || id == "constructor"
-    {
+    if !is_service_id(id) {
         return unknown();
     }
     let action = match req.method().as_str() {

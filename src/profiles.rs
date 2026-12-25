@@ -292,6 +292,9 @@ pub fn validate(id: &str) -> Result<()> {
 }
 /// Both the owner and the authenticated HTTP API use the same in-vault edit.
 pub fn mutate_name(data: &mut Value, svc: &str, id: &str, to: Option<&str>) -> Result<()> {
+    if let Some(to) = to {
+        validate(to)?;
+    }
     let entries = data["config"]["profiles"][svc]
         .as_array_mut()
         .ok_or_else(|| missing(svc, id))?;
@@ -307,7 +310,6 @@ pub fn mutate_name(data: &mut Value, svc: &str, id: &str, to: Option<&str>) -> R
         prune(data);
         return Ok(());
     };
-    validate(to)?;
     if to == id {
         return Ok(());
     }

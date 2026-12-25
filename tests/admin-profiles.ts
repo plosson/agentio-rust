@@ -1,0 +1,114 @@
+import { encryptVault, decryptVault } from "../../src/vault/crypto";
+import { strict as assert } from "node:assert";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+assert(existsSync("/.dockerenv"));
+const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
+const phrase="temporary dashboard passphrase";
+async function exercise(cmd:string[]){
+  const home=mkdtempSync("/tmp/admin-");
+  const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_KEEPALIVE_HOURS:"0"};
+  function cli(args:string[]){
+    const child=Bun.spawnSync([...rust,...args],{env,timeout:10000});
+    assert.equal(child.exitCode,0,child.stderr.toString());
+    return child.stdout.toString().trim();
+  }
+  cli(["vault","init","--no-migrate"]);
+  const path=readFileSync(home+"/vault.path","utf8").trim();
+  const data={version:1,config:{profiles:{
+    secrets:[{name:"one",readOnly:true,description:"First"},"two",{name:"missing"}],
+    uninstalled:[{name:"retired"}]
+  }},credentials:{secrets:{one:{values:{A:"PRIVATE"}},two:{values:{}},stray:{values:{B:"PRIVATE"}}},
+    uninstalled:{retired:{secret:"PRIVATE"}}}};
+  writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
+  const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{env});
+  const timer=setTimeout(()=>child.kill("SIGKILL"),120000);
+  const exit=once(child,"exit"),lines=createInterface({input:child.stdout!});
+  child.stderr!.resume();
+  const events:any[]=[];
+  try {
+    const {url}=JSON.parse((await once(lines,"line"))[0]);
+    cli(["key","create","fixture","--url",url,"--profiles","secrets/one,secrets/two"]);
+    const manager=cli(["key","create","manager","--url",url,"--profiles","secrets/one","--can-manage-profiles"]);
+    let cookie="";
+    async function request(route:string,method="GET",body?:unknown){
+      const response=await fetch(url+(route.startsWith("/v1/")?"":"/ui/api/")+route,{method,
+        headers:{"content-type":"application/json",cookie,...(route.startsWith("/v1/")?{authorization:"Bearer "+manager}:{})},body:JSON.stringify(body),
+        signal:AbortSignal.timeout(6000)});
+      cookie=response.headers.get("set-cookie")?.split(";")[0]??cookie;
+      const value=response.status===204?null:await response.json();
+      assert(!JSON.stringify(value).includes("PRIVATE"));
+      events.push({method,route,status:response.status,value});
+      return value;
+    }
+    const unlock=()=>request("unlock","POST",{passphrase:phrase});
+    await request("session");
+    await request("profiles");
+    await unlock();
+    assert((await request("session")).authenticated);
+    await request("profiles");
+    await request("services");
+    for(const query of ["?test=false","?test=%66alse","?test=true&test=false",""])
+      await request("status"+query);
+    for(const name of ["secrets/one","secrets/missing","uninstalled/retired","secrets/absent",
+        "secrets/a%2Fb","secrets/constructor","bad.name/one","_/one","constructor/one",
+        "secrets/","secrets/%FF","secrets/%zz","%73ecrets/%6Fne","secrets/one/more"])
+      await request("profiles/"+name+"/status");
+    const api="/v1/profiles/";
+    for(const name of ["bad.name/a","constructor/a","secrets/%zz","secrets/%FF","secrets/a%2Fb",
+        "secrets/one","%73ecrets/%6Fne","secrets/two","uninstalled/retired","secrets/absent","secrets/one/"])
+      await request(api+name);
+    for(const body of [undefined,null,[],{}, {name:42},{name:"/"},{name:"two"}])
+      await request(api+"secrets/one","PATCH",body);
+    for(const body of [undefined,null,[],{}, {readOnly:23},{replaceOnly:23},{credentials:[]},
+        {credentials:{values:{}},replaceOnly:true}])
+      await request(api+"secrets/new","PUT",body);
+    await request(api+"whatsapp/new","PUT");
+    await request(api+"secrets/a%2Fb","PUT",{credentials:{values:{}},replaceOnly:true});
+    await request(api+"secrets/constructor","PUT",{credentials:{values:{}}});
+    await request(api+"secrets/absent","PATCH",{name:"/"});
+    await request(api+"secrets/stray","DELETE");
+    const stillStored=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+    assert(stillStored.credentials.secrets.stray);
+    await request(api+"uninstalled/new","PUT",{credentials:{sample:true}});
+    await request(api+"uninstalled/new","PATCH",{name:"changed"});
+    await request(api+"uninstalled/changed","DELETE");
+    const one="profiles/secrets/one";
+    for(const body of [undefined,null,[],{}, {name:42},{name:""},{name:"/"},{name:"constructor"},
+        {name:"two"},{name:"one"},{description:null},{readOnly:"true"},{description:"x".repeat(220)},
+        {description:"a\nb"},{description:"   Hello   ",readOnly:false},{description:"  "}])
+      await request(one,"PATCH",body);
+    await request("profiles/secrets/absent","PATCH",{name:"/"});
+    await request("profiles/secrets/two","PATCH",{readOnly:true});
+    await request(one,"PATCH",{name:"new name",readOnly:23});
+    await request("profiles");
+    await request("profiles/secrets/new%20name/status");
+    for(const name of ["secrets/stray","secrets/two","secrets/two","uninstalled/retired"])
+      await request("profiles/"+name,"DELETE");
+    await request("profiles");
+    await request("logout","POST",{});
+    await request("session");
+    await unlock();
+    await request("lock","POST",{});
+    await request("session");
+    const saved=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+    assert.equal(saved.credentials.secrets["new name"].values.A,"PRIVATE");
+    events.push({route:"vault",profiles:saved.config.profiles,
+      keys:saved.config.apiKeys.map((k:any)=>k.allowedProfiles),
+      credentials:Object.keys(saved.credentials.secrets).sort()});
+    return events;
+  }finally{
+    child.kill();await exit;clearTimeout(timer);rmSync(home,{recursive:true,force:true});
+  }
+}
+const expected=await exercise(reference),actual=await exercise(rust);
+assert.equal(actual.length,expected.length);
+let failures=0;
+for(const [i,event] of expected.entries()){
+  try {assert.deepEqual(actual[i],event)}
+  catch(e){console.error(i,event.route,String(e).slice(0,500)); failures++;}
+}
+assert.equal(failures,0);
+console.log(expected.length,"dashboard profile comparisons passed");

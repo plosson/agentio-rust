@@ -44,6 +44,22 @@ pub(super) fn profile(
     body: Option<Value>,
 ) -> Result<(u16, Value)> {
     let Some(body) = body else {
+        // An owner can clean up credentials left behind by a removed profile.
+        // No session removal or scope changes apply when the entry is absent.
+        if !items(&store.data["config"]["profiles"], svc)
+            .iter()
+            .any(|entry| vault::name(entry) == Some(id))
+        {
+            if store.data["credentials"]
+                .get_mut(svc)
+                .and_then(Value::as_object_mut)
+                .and_then(|entries| entries.remove(id))
+                .is_some()
+            {
+                store.save()?;
+            }
+            return Err(crate::profiles::missing(svc, id));
+        }
         if svc == "whatsapp" {
             sessions.edit_profile(store, id, None)?;
         } else {

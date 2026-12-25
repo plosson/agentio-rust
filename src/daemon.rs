@@ -255,7 +255,19 @@ impl State {
         if path == "/v1/profiles" && method == "GET" {
             return (200, list(data, key, &self.extensions["services"]));
         }
-        if let ["", "v1", "profiles", svc, id] = path.split('/').collect::<Vec<_>>().as_slice()
+        let profile = match path
+            .strip_prefix("/v1/profiles/")
+            .map(profile_path)
+            .transpose()
+        {
+            Ok(p) => p,
+            Err(e) => return error_response(e),
+        };
+        if let Some(ProfilePath {
+            service: svc,
+            name: id,
+            action: None,
+        }) = &profile
             && matches!(method, "PUT" | "PATCH" | "DELETE")
         {
             if !manages(key) {
@@ -272,26 +284,25 @@ impl State {
                 svc,
                 id,
                 self.admin.password(),
-                &self.extensions,
                 &mut self.sessions,
             );
-            if let (Ok(service), Ok(name)) = (decode_name(svc), decode_name(id)) {
-                Audit::new(self.json, key, action, &service, &name).finish(&result);
-            }
+            Audit::new(self.json, key, action, svc, id).finish(&result);
             return match result {
                 Ok(result) => result,
                 Err(e) => error_response(e),
             };
         }
-        let segments = path.split('/').collect::<Vec<_>>();
-        let query = match (method, segments.as_slice()) {
-            ("GET", ["", "v1", "profiles", svc, id]) => Some((*svc, *id, true)),
-            ("POST", ["", "v1", "profiles", svc, id, "credentials"]) => Some((*svc, *id, false)),
-            _ => None,
-        };
-        if let Some((svc, id, status_only)) = query {
-            let svc = percent_encoding::percent_decode_str(svc).decode_utf8_lossy();
-            let id = percent_encoding::percent_decode_str(id).decode_utf8_lossy();
+        if let Some(ProfilePath {
+            service: svc,
+            name: id,
+            action,
+        }) = profile
+        {
+            let status_only = match (method, action) {
+                ("GET", None) => true,
+                ("POST", Some("credentials")) => false,
+                _ => return error_response(Error("NOT_FOUND", "Not found".into())),
+            };
             let Some(e) = crate::google::items(&data["config"]["profiles"], &svc)
                 .iter()
                 .find(|e| vault::name(e) == Some(id.as_ref()))
@@ -340,10 +351,7 @@ impl State {
                     json!({"code":"NOT_FOUND","error":format!("No credentials stored for {svc}/{id}"),"suggestion":"Add them on the hub host"}),
                 );
             }
-            let refresh = status_only
-                || !raw
-                    .split_once('?')
-                    .is_some_and(|(_, q)| q.split('&').any(|kv| kv == "refresh=false"));
+            let refresh = status_only || enabled(&raw, "refresh");
             if refresh {
                 let result = crate::lifecycle::exchange(
                     &svc,
@@ -686,6 +694,76 @@ pub fn run(
 fn manages(k: &Value) -> bool {
     k.get("canManageProfiles").unwrap_or(&k["canAddProfiles"]) == true
 }
+fn read_object(req: &mut Request, limit: usize) -> Result<Value> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    req.as_reader()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(invalid("Request too large"));
+    }
+    let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid("Body must be JSON"))?;
+    if !body.is_object() {
+        return Err(invalid("Body must be a JSON object"));
+    }
+    Ok(body)
+}
+fn enabled(url: &str, key: &str) -> bool {
+    url.split_once('?')
+        .and_then(|(_, q)| url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == key))
+        .is_none_or(|(_, v)| v != "false")
+}
+
+struct ProfilePath<'a> {
+    service: std::borrow::Cow<'a, str>,
+    name: std::borrow::Cow<'a, str>,
+    action: Option<&'a str>,
+}
+
+fn profile_path(rest: &str) -> Result<ProfilePath<'_>> {
+    fn decode(segment: &str) -> Result<std::borrow::Cow<'_, str>> {
+        let malformed = || Error("API_ERROR", "URI error".into());
+        for (i, _) in segment.match_indices('%') {
+            if !segment
+                .as_bytes()
+                .get(i + 1..i + 3)
+                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+            {
+                return Err(malformed());
+            }
+        }
+        percent_encoding::percent_decode_str(segment)
+            .decode_utf8()
+            .map_err(|_| malformed())
+    }
+    let missing = || Error("NOT_FOUND", "Not found".into());
+    let mut parts = rest.split('/');
+    let svc = parts.next().ok_or_else(missing)?;
+    let id = parts.next().ok_or_else(missing)?;
+    let action = parts.next();
+    if svc.is_empty() || id.is_empty() || action == Some("") || parts.next().is_some() {
+        return Err(missing());
+    }
+    let service = decode(svc)?;
+    if !is_service_id(&service) {
+        return Err(missing());
+    }
+    Ok(ProfilePath {
+        service,
+        name: decode(id)?,
+        action,
+    })
+}
+
+fn is_service_id(id: &str) -> bool {
+    id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        && id != "constructor"
+}
+
 fn decode_name(segment: &str) -> Result<String> {
     let id = percent_encoding::percent_decode_str(segment)
         .decode_utf8()
@@ -700,39 +778,35 @@ fn write_profile(
     svc: &str,
     id: &str,
     pw: Option<&str>,
-    extensions: &Value,
     sessions: &mut sessions::Sessions,
 ) -> Result<(u16, Value)> {
-    use std::io::Read;
     let method = req.method().as_str().to_owned();
-    let body = if method == "DELETE" {
-        Value::Null
-    } else {
-        let mut bytes = Vec::new();
-        req.as_reader().take(1_048_577).read_to_end(&mut bytes)?;
-        if bytes.len() > 1_048_576 {
-            return Err(invalid("Request too large"));
-        }
-        serde_json::from_slice(&bytes).map_err(|_| invalid("Expected JSON"))?
-    };
-    let id = decode_name(id)?;
-    let svc = decode_name(svc)?;
-    // Open under the write lock and authenticate again against the current
-    // key. A cached grant cannot survive revocation or a concurrent rename.
-    let mut store = crate::store::Store::open_with(home.to_owned(), &Args::default(), pw)?;
     if svc == "whatsapp" && method == "PUT" {
         return Err(invalid(format!(
             "whatsapp profiles are added by pairing\nSuggestion: Run: agentio whatsapp profile add --profile {id}"
         )));
     }
-    if !(method == "DELETE"
-        && !crate::google::items(&store.data["config"]["profiles"], &svc).is_empty())
-        && !(svc == "whatsapp" && method != "PUT")
-        && !extensions["external"][&svc]["spec"]["profile"].is_object()
-        && !store.data["config"]["mcp"][&svc].is_object()
-        && crate::plugins::lookup(&svc).is_none()
-    {
-        return Err(invalid("Unknown service"));
+    let body = if method == "DELETE" {
+        Value::Null
+    } else {
+        read_object(req, 1_048_576)?
+    };
+    let id = id.to_owned();
+    let svc = svc.to_owned();
+    // Open under the write lock and authenticate again against the current
+    // key. A cached grant cannot survive revocation or a concurrent rename.
+    let mut store = crate::store::Store::open_with(home.to_owned(), &Args::default(), pw)?;
+    if method == "PUT" {
+        for k in ["readOnly", "replaceOnly"] {
+            if let Some(v) = body.get(k) {
+                crate::keys::flag(k, v)?;
+            }
+        }
+        if body["credentials"].as_object().is_none_or(|m| m.is_empty()) {
+            return Err(invalid("credentials must be a non-empty object"));
+        }
+    } else if method == "PATCH" && !body["name"].is_string() {
+        return Err(invalid("name must be a string"));
     }
     let key = request_key(req, &store.data, &sessions.token)
         .filter(|k| manages(k))
@@ -747,6 +821,9 @@ fn write_profile(
     let index = profiles
         .as_array()
         .and_then(|v| v.iter().position(|e| vault::name(e) == Some(&id)));
+    if index.is_none() && method != "PUT" {
+        return Err(crate::profiles::missing(&svc, &id));
+    }
     if index.is_some() && !allowed(key, &svc, &id) {
         return Err(Error(
             "PERMISSION_DENIED",
@@ -784,14 +861,6 @@ fn write_profile(
             (200, json!({"service":svc,"name":to}))
         }
         "PUT" => {
-            if body["credentials"].as_object().is_none_or(|m| m.is_empty()) {
-                return Err(invalid("credentials must be a non-empty object"));
-            }
-            for k in ["readOnly", "replaceOnly"] {
-                if body.get(k).is_some_and(|v| !v.is_boolean()) {
-                    return Err(invalid(format!("{k} must be true or false")));
-                }
-            }
             if index.is_none() && body["replaceOnly"] == true {
                 return Err(Error(
                     "PROFILE_NOT_FOUND",
@@ -800,6 +869,7 @@ fn write_profile(
                     ),
                 ));
             }
+            crate::profiles::validate(&id)?;
             let list = &mut store.data["config"]["profiles"][&svc];
             if list.is_null() {
                 *list = json!([]);
