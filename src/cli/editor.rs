@@ -15,6 +15,11 @@ enum Feedback {
 struct Line {
     value: Zeroizing<String>,
     cursor: usize,
+    // Readline's kill ring belongs to just this question. Never carry a
+    // password over into a later visible prompt.
+    cuts: Vec<Zeroizing<String>>,
+    current: usize,
+    pasted: bool,
 }
 
 impl Line {
@@ -33,17 +38,94 @@ impl Line {
             self.value.remove(self.cursor);
         }
     }
-    fn escape(&mut self, key: &[u8]) {
+    // Readline groups ASCII word characters separately from punctuation
+    // and non-ASCII text. Both directions include the spaces after a run.
+    fn word(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '_'
+    }
+    fn previous_word(&self) -> usize {
+        let left = self.value[..self.cursor].trim_end_matches(js_space);
+        let Some(last) = left.chars().next_back() else {
+            return 0;
+        };
+        left.trim_end_matches(|c| !js_space(c) && Self::word(c) == Self::word(last))
+            .len()
+    }
+    fn next_word(&self) -> usize {
+        let right = &self.value[self.cursor..];
+        let Some(first) = right.chars().next() else {
+            return self.cursor;
+        };
+        let rest = right.trim_start_matches(|c| !js_space(c) && Self::word(c) == Self::word(first));
+        self.value.len() - rest.trim_start_matches(js_space).len()
+    }
+    fn erase_previous(&mut self) {
+        let start = self.previous_word();
+        self.value.drain(start..self.cursor);
+        self.cursor = start;
+    }
+    fn erase_next(&mut self) {
+        let end = self.next_word();
+        self.value.drain(self.cursor..end);
+    }
+    fn cut(&mut self, range: std::ops::Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let text = &self.value[range.clone()];
+        if self.cuts.first().is_none_or(|s| s.as_str() != text) {
+            self.cuts.insert(0, Zeroizing::new(text.to_owned()));
+            self.cuts.truncate(32);
+        }
+        self.current = 0;
+        self.cursor = range.start;
+        self.value.drain(range);
+    }
+    fn paste(&mut self, cycle: bool) {
+        if self.cuts.is_empty() || (cycle && !self.pasted) {
+            return;
+        }
+        if cycle {
+            let start = self.cursor - self.cuts[self.current].len();
+            self.value.drain(start..self.cursor);
+            self.cursor = start;
+            self.current = (self.current + 1) % self.cuts.len();
+        }
+        let text = &self.cuts[self.current];
+        self.value.insert_str(self.cursor, text);
+        self.cursor += text.len();
+        self.pasted = true;
+    }
+    fn meta(&mut self, key: u8) {
+        if key == b'y' {
+            self.paste(true);
+            return;
+        }
+        self.pasted = false;
         match key {
-            b"C" => self.right(),
-            b"D" => self.left(),
-            b"H" | b"1~" => self.cursor = 0,
-            b"F" | b"4~" => self.cursor = self.value.len(),
-            b"3~" => self.delete(),
+            b'b' => self.cursor = self.previous_word(),
+            b'f' => self.cursor = self.next_word(),
+            b'd' => self.erase_next(),
+            8 | 127 => self.erase_previous(),
+            _ => (),
+        }
+    }
+    fn escape(&mut self, key: &[u8]) {
+        self.pasted = false;
+        match key {
+            b"C" | b"1;2C" => self.right(),
+            b"D" | b"1;2D" => self.left(),
+            b"1;5C" | b"5C" => self.cursor = self.next_word(),
+            b"1;5D" | b"5D" => self.cursor = self.previous_word(),
+            b"H" | b"1~" | b"7~" => self.cursor = 0,
+            b"F" | b"4~" | b"8~" => self.cursor = self.value.len(),
+            b"3~" | b"3;2~" => self.delete(),
+            b"3;3~" | b"3;5~" => self.erase_next(),
             _ => (),
         }
     }
     fn edit(&mut self, byte: u8, input: &mut impl Read) -> Result<()> {
+        self.pasted = false;
         match byte {
             1 => self.cursor = 0,
             5 => self.cursor = self.value.len(),
@@ -54,22 +136,10 @@ impl Line {
                 self.delete();
             }
             4 => self.delete(),
-            11 => self.value.truncate(self.cursor),
-            21 => {
-                self.value.drain(..self.cursor);
-                self.cursor = 0;
-            }
-            23 => {
-                let left = &self.value[..self.cursor];
-                let start = left
-                    .trim_end_matches(js_space)
-                    .rfind(js_space)
-                    .map_or(0, |pos| {
-                        pos + left[pos..].chars().next().unwrap().len_utf8()
-                    });
-                self.value.drain(start..self.cursor);
-                self.cursor = start;
-            }
+            11 => self.cut(self.cursor..self.value.len()),
+            21 => self.cut(0..self.cursor),
+            23 => self.erase_previous(),
+            25 => self.paste(false),
             32..=126 | 194..=244 => {
                 let len = match byte {
                     0..=127 => 1,
@@ -163,20 +233,21 @@ fn edit_line(label: &str, feedback: Feedback) -> Result<Option<String>> {
             b if escaped => {
                 if escape.len() == 1 {
                     if matches!(b, b'[' | b'O') {
-                        escape.push(b)
+                        escape.push(b);
+                        continue;
+                    }
+                    line.meta(b);
+                    escape.clear();
+                } else {
+                    escape.push(b);
+                    if (0x40..=0x7e).contains(&b) {
+                        line.escape(&escape[2..]);
+                        escape.clear();
+                    } else if escape.len() < 16 {
+                        continue;
                     } else {
                         escape.clear()
                     }
-                    continue;
-                }
-                escape.push(b);
-                if (0x40..=0x7e).contains(&b) {
-                    line.escape(&escape[2..]);
-                    escape.clear();
-                } else if escape.len() < 16 {
-                    continue;
-                } else {
-                    escape.clear()
                 }
             }
             b => line.edit(b, &mut input)?,
@@ -185,7 +256,7 @@ fn edit_line(label: &str, feedback: Feedback) -> Result<Option<String>> {
             continue;
         }
         if feedback == Feedback::Visible {
-            if at_end && line.value.len() > before {
+            if !escaped && at_end && line.value.len() > before {
                 // Appending (including paste) only writes the new character.
                 write!(output, "{}", &line.value[before..])?;
             } else {

@@ -8,7 +8,7 @@ Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHR
 const rust="./target/release/agentio",bun="bun ../src/index.ts";
 const key="ad12".repeat(16);
 type Step=[string,string];
-async function choose(binary:string,args:string,steps:Step[],success=true){
+async function choose(binary:string,args:string,steps:Step[],success=true,interrupt=false){
  const p=Bun.spawn(["script","-qec",binary+" "+args,"/dev/null"],{
    env:process.env,stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:9000});
  let i=0,transcript="",start=0;
@@ -28,7 +28,8 @@ async function choose(binary:string,args:string,steps:Step[],success=true){
    const code=await p.exited;
    assert.equal(i,steps.length,binary+" missing "+steps[i]?.[0]+" "+transcript.slice(-250));
    assert.equal(code,success?0:1,binary+" "+transcript.slice(-400));
-   if(!success)assert.match(transcript,/At least one option must be selected/);
+   if(interrupt)assert.match(transcript,/User force closed the prompt with SIGINT/);
+   else if(!success)assert.match(transcript,/At least one option must be selected/);
    return transcript;
  }finally{p.kill()}
 }
@@ -38,7 +39,16 @@ try{
  const names=["first","second","third"];
  await updateVault(v=>{v.config.profiles.notes=names.map(name=>({name}))});
  for(const [index,binary] of [bun,rust].entries()){
-   for(const [keys,expected] of [["2",["first","third"]],["a3",["third"]],["1i",["first"]],["a",[]]] as const){
+   const vault=process.env.AGENTIO_HOME+"/vault.enc";
+   const before=readFileSync(vault);
+   await choose(binary,"sql profile add --interactive",[["Database type","\x03"]],false,true);
+   await choose(binary,"reauth",[["Select profiles to re-authenticate:","\x03"]],false,true);
+   const eof=await choose(binary,"sql profile add --interactive",[["Database type","\x04"]]);
+   assert(!eof.includes("Host [")&&!eof.includes("Database file path"));
+   const stopped=await choose(binary,"reauth",[["Select profiles to re-authenticate:","\x04"]]);
+   assert(!stopped.includes("Skipping notes")&&!stopped.includes("Done."));
+   assert(before.equals(readFileSync(vault)));
+   for(const [keys,expected] of [["\x1b[1;5B ",["first","third"]],["\x1b[1;2B\x1b[1;2A ",["second","third"]],["2",["first","third"]],["a3",["third"]],["1i",["first"]],["a",[]]] as const){
      const result=await choose(binary,"reauth",[["Select profiles to re-authenticate:",keys+"\r"]],!!expected.length);
      assert.deepEqual([...result.matchAll(/Skipping notes \/ (\w+)/g)].map(m=>m[1]),expected);
      if(!expected.length)assert(!result.includes("Done."));

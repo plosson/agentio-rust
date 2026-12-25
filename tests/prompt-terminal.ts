@@ -5,6 +5,18 @@ assert(existsSync("/.dockerenv"));
 
 const rust="./target/release/agentio",phrase="terminal editor test passphrase";
 const cases:[string,string,string|boolean][]=[
+  ["text","team-west  \x17east\r","team-east"],
+  ["text","folder/old.txt\x1bbnew-\r","folder/old.new-txt"],
+  ["text","abc....  xyz\x01\x1bf\x1bfnew-\r","abc....  new-xyz"],
+  ["text","folder/sub\x1b\x7fnew\r","folder/new"],
+  ["text","old field\x01\x1bdnew \r","new field"],
+  ["text","doc.🌿part\x1b[1;5D-\r","doc.🌿-part"],
+  ["text","abc  xyz\x01\x1b[1;5Cnew \r","abc  new xyz"],
+  ["text","àé.txt\x01\x1b[3;5~new.\r","new.txt"],
+  ["text","right\x15left-\x19\r","left-right"],
+  ["text","copy\x01\x0b\x19-\x19\r","copy-copy"],
+  ["text","🌿old\x15x\x15\x19\x1by\r","🌿old"],
+  ["text","end\x1b[7~begin-\x1b[8~!\r","begin-end!"],
   ["text","ac\x1b[Db\r","abc"],
   ["text","àX文\x1b[D\x7fé\r","àé文"],
   ["text","xx-right\x01\x1b[3~\x1b[3~left\x05!\r","left-right!"],

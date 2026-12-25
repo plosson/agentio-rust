@@ -78,10 +78,23 @@ fn choose(
         let mut byte = [0];
         input.read_exact(&mut byte)?;
         match byte[0] {
-            3 | 4 => {
+            3 => {
                 drop(restore);
                 eprintln!();
-                std::process::exit(130);
+                return Err(Error(
+                    "UNKNOWN_ERROR",
+                    "User force closed the prompt with SIGINT".into(),
+                ));
+            }
+            4 => {
+                // Ctrl+D closes an empty readline prompt without committing
+                // the highlighted option. With text it acts as Delete.
+                if !search.is_empty() && last_key.elapsed() < Duration::from_millis(700) {
+                    continue;
+                }
+                drop(restore);
+                eprintln!();
+                std::process::exit(0);
             }
             b'\r' | b'\n' => {
                 let selected = if multiple {
@@ -102,7 +115,7 @@ fn choose(
                 eprintln!();
                 return Ok(selected);
             }
-            b' ' if multiple => {
+            b' ' if multiple && escaped == 0 => {
                 checked[index] = !checked[index];
                 changed = true;
             }
@@ -123,6 +136,9 @@ fn choose(
                 escaped = 2;
                 continue;
             }
+            // Modified arrows include numeric parameters such as 1;5.
+            // Consume them as part of the key, never as checkbox shortcuts.
+            0x20..=0x3f if escaped == 2 => continue,
             b'A' if escaped == 2 => index = index.saturating_sub(1),
             b'B' if escaped == 2 => index = (index + 1).min(choices.len() - 1),
             n @ b'1'..=b'9' if multiple && escaped == 0 => {

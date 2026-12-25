@@ -43,6 +43,9 @@ async function exercise(binary:string){
     const results=[];
     for(const keys of [
       "  fixture-ac  \x1b[D\x1b[D\x1b[Db\r",
+      "fixture-temp\x17value\r",
+      "fixture-end\x1b[1;5Dstart-\r",
+      "hidden\x15fixture-\x19\r",
       "fixture-é\x7fß\r",
       "fixture-old\x01\x0bfixture-new\r",
       "fixture-xy\x1b[D\x1b[3~z\r",
@@ -57,6 +60,6 @@ async function exercise(binary:string){
   }finally{rmSync(home,{recursive:true,force:true})}
 }
 const expected=await exercise("bun ../src/index.ts");
-assert.deepEqual(expected,["  fixture-abc  ","fixture-ß","fixture-new","fixture-xz"]);
+assert.deepEqual(expected,["  fixture-abc  ","fixture-value","fixture-start-end","fixture-hidden","fixture-ß","fixture-new","fixture-xz"]);
 assert.deepEqual(await exercise(rust),expected);
 console.log("Hidden value editing, whitespace, Unicode, empty input, EOF and interrupt matched Bun");

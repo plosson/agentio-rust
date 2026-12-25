@@ -59,6 +59,13 @@ async function run(binary:string){
   await tty("set "+old,[["Vault passphrase",insert]]);
   await tty("passphrase",[[create,remove],[confirm,phrase+"\r"]]);
   assert.equal((await read(old,phrase)).version,1);
+  await tty("set "+old,[["Vault passphrase","four synthetic words for old\x17tests\r"]]);
+  await tty("set "+old,[["Vault passphrase","four synthetic for tests\x1bb\x1bbwords \r"]]);
+  await tty("set "+old,[["Vault passphrase","tests\x15four synthetic words for \x19\r"]]);
+  // Cut text is local to one question. Ctrl+Y must have no effect when
+  // confirming the passphrase in the next question.
+  await tty("passphrase",[[create,"short-secret\x15"+phrase+"\r"],[confirm,"\x19"+phrase+"\r"]]);
+  assert.equal((await read(old,phrase)).version,1);
   const beforeCancel=readFileSync(old);
   await tty("passphrase",[[create,next+"\r"],[confirm,"\x03"]],false);
   assert(beforeCancel.equals(readFileSync(old)),"Cancelled confirmation changed the vault");
