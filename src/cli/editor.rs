@@ -1,7 +1,9 @@
 //! Single-line terminal input for native commands and SDK questions.
 //! Keep visible, masked and completely hidden feedback separate.
 use super::*;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use unicode_normalization::UnicodeNormalization;
+use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -216,7 +218,7 @@ impl Line {
 
 /// Setup uses Inquirer's masked widget even on a pipe. Its progress goes
 /// to stdout and must never include the actual answer.
-pub(super) fn setup_password(label: &str) -> Result<String> {
+pub(crate) fn setup_password(label: &str) -> Result<String> {
     if io::stdin().is_terminal() {
         password(&format!("? {label}: "))
     } else {
@@ -224,8 +226,9 @@ pub(super) fn setup_password(label: &str) -> Result<String> {
     }
 }
 
-struct MaskedPrompt<'a> {
-    label: &'a str,
+struct MaskedPrompt {
+    label: String,
+    raw_prefix: usize,
     base: usize,
     width: usize,
     column: usize,
@@ -233,12 +236,15 @@ struct MaskedPrompt<'a> {
     height: usize,
 }
 
-impl<'a> MaskedPrompt<'a> {
-    fn start(label: &'a str) -> io::Result<Self> {
-        let base = label.chars().count() + 4;
-        write!(io::stdout(), "? {label}\x1b[{base}G")?;
+impl MaskedPrompt {
+    fn start(label: &str) -> io::Result<Self> {
+        let raw_prefix = label.encode_utf16().count() + 3;
+        let label: String = label.nfc().collect();
+        let base = label.width() + 4;
+        write!(io::stdout(), "? {}\x1b[{base}G", label.trim_end())?;
         Ok(Self {
             label,
+            raw_prefix,
             base,
             width: 0,
             column: base,
@@ -247,21 +253,44 @@ impl<'a> MaskedPrompt<'a> {
         })
     }
 
-    fn update(&mut self, width: usize, cursor: usize, submitted: bool) -> io::Result<()> {
+    fn update(&mut self, width: usize, cursor: usize, submitted: Option<&[u8]>) -> io::Result<()> {
         let mut out = io::stdout().lock();
         let column = self.base + cursor;
         if column != self.column {
             write!(out, "\x1b[{column}G")?;
             self.column = column;
         }
-        if width != self.width || submitted {
+        if let Some(mut tail) = submitted {
+            // Readline resets the input on Enter. Remaining keys in this
+            // chunk can move the caret but cannot answer another question.
+            self.column = self.base + width;
             self.draw(&mut out, width, false)?;
-            if submitted {
-                self.draw(&mut out, width, true)?;
-                self.move_down(&mut out)?;
-                write!(out, "\n\x1b[?25h")?;
-                out.flush()?;
+            let mut line = Line::default();
+            while let Some((&byte, rest)) = tail.split_first() {
+                tail = rest;
+                let plain = line.sequence.is_empty() && matches!(byte, 32..=126);
+                if matches!(byte, b'\r' | b'\n') {
+                    line = Line::default();
+                } else if line.key(byte, &mut tail).is_err() {
+                    break;
+                }
+                let column = if plain {
+                    self.column + 1
+                } else {
+                    self.base + width + line.value[..line.cursor].width()
+                };
+                if column != self.column {
+                    write!(out, "\x1b[{column}G")?;
+                    self.column = column;
+                }
             }
+            self.column = self.base + width;
+            self.draw(&mut out, width, true)?;
+            self.move_down(&mut out)?;
+            write!(out, "\n\x1b[?25h")?;
+            out.flush()?;
+        } else if width != self.width {
+            self.draw(&mut out, width, false)?;
         }
         self.width = width;
         Ok(())
@@ -286,7 +315,11 @@ impl<'a> MaskedPrompt<'a> {
             out,
             "\x1b[2K\x1b[G{} {}",
             if done { "✔" } else { "?" },
-            self.label
+            if width == 0 {
+                self.label.trim_end()
+            } else {
+                &self.label
+            }
         )?;
         self.height = 1;
         if width > 0 {
@@ -311,7 +344,7 @@ impl<'a> MaskedPrompt<'a> {
                 room -= n;
             }
         }
-        let length = self.base - 1 + width;
+        let length = self.raw_prefix + width;
         if length.is_multiple_of(COLS) {
             writeln!(out)?;
             self.height += 1;
@@ -320,7 +353,7 @@ impl<'a> MaskedPrompt<'a> {
         if self.rows_below > 0 {
             write!(out, "\x1b[{}A", self.rows_below)?;
         }
-        write!(out, "\x1b[{}G", length + 1)
+        write!(out, "\x1b[{}G", self.column)
     }
 }
 
@@ -431,22 +464,28 @@ fn edit_line(
         if piped.is_some() {
             io::stdout().flush()?;
         }
-        let mut byte = [0];
         // A password is submitted only on Enter. An exhausted pipe or
         // Ctrl+D on an empty line closes the prompt without running the
         // rest of setup, even when the question has a default.
-        if input.read(&mut byte)? == 0 {
+        let chunk = input.fill_buf()?;
+        let Some((&first, rest)) = chunk.split_first() else {
             return Err(Error("PROMPT_CLOSED", String::new()));
+        };
+        if let Some(prompt) = &mut piped
+            && matches!(first, b'\n' | b'\r')
+        {
+            let len = chunk.len();
+            prompt.update(prompt.width, 0, Some(rest))?;
+            input.consume(len);
+        } else {
+            input.consume(1);
         }
         // An incomplete escape sequence must never swallow Enter or Ctrl+C.
         let escaped = !line.sequence.is_empty();
         let before = line.value.len();
         let at_end = line.cursor == before;
-        match byte[0] {
+        match first {
             b'\n' | b'\r' => {
-                if let Some(prompt) = &mut piped {
-                    prompt.update(prompt.width, 0, true)?;
-                }
                 if terminal {
                     write!(output, "\r\n")?;
                 }
@@ -520,7 +559,7 @@ fn edit_line(
         }
         if visible {
             if !escaped
-                && byte[0] != b'\t'
+                && first != b'\t'
                 && at_end
                 && line.value.len() > before
                 && !(has_default && before == 0)
@@ -543,8 +582,8 @@ fn edit_line(
             continue;
         }
         // Long pasted tokens are generally ASCII. Keep that path linear.
-        let (width, cursor) = if !escaped && matches!(byte[0],32..=126 | 194..=244) {
-            let added = if byte[0] >= 240 { 2 } else { 1 };
+        let (width, cursor) = if !escaped && matches!(first,32..=126 | 194..=244) {
+            let added = if first >= 240 { 2 } else { 1 };
             (masked + added, position + added)
         } else {
             (
@@ -553,7 +592,13 @@ fn edit_line(
             )
         };
         if let Some(prompt) = &mut piped {
-            prompt.update(width, cursor, false)?;
+            // The mask counts JS UTF-16 code units, the caret counts screen cells.
+            let cursor = if !escaped && matches!(first, 32..=126) {
+                cursor
+            } else {
+                line.value[..line.cursor].width()
+            };
+            prompt.update(width, cursor, None)?;
             masked = width;
             position = cursor;
             continue;

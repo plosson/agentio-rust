@@ -362,8 +362,7 @@ impl Args {
 /// Shared by the command handlers and the external plugin SDK. A closed
 /// pipe declines the action and leaves the next diagnostic on its own line.
 pub fn confirm(question: &str) -> Result<bool> {
-    let line = setup::question(&format!("{question} (y/n): "), false)?;
-    Ok(matches!(line.to_ascii_lowercase().as_str(), "y" | "yes"))
+    setup::Questions::default().confirm(question)
 }
 
 /// Retain scriptable stdin while hiding interactive credentials from the terminal.

@@ -7,13 +7,41 @@ pub(crate) fn question(label: &str, secret: bool) -> Result<String> {
     if secret {
         return super::editor::password(label);
     }
-    if io::stdin().is_terminal() && io::stderr().is_terminal() {
-        return Ok(super::editor::visible(label)?
-            .trim_matches(js_space)
-            .to_owned());
+    Questions::default().visible(label)
+}
+
+// Bun's password widget closes its readline interface after submission.
+// A subsequent question on an exhausted pipe ends this setup invocation.
+#[derive(Default)]
+pub(crate) struct Questions {
+    after_password: bool,
+}
+
+impl Questions {
+    pub(crate) fn password(&mut self, label: &str) -> Result<String> {
+        let answer = super::editor::setup_password(label)?;
+        self.after_password = !io::stdin().is_terminal();
+        Ok(answer)
     }
-    eprint!("{label}");
-    piped_answer(&mut io::stdin().lock())
+
+    pub(crate) fn confirm(&mut self, label: &str) -> Result<bool> {
+        let line = self.visible(&format!("{label} (y/n): "))?;
+        Ok(matches!(line.to_ascii_lowercase().as_str(), "y" | "yes"))
+    }
+
+    pub(crate) fn visible(&mut self, label: &str) -> Result<String> {
+        if io::stdin().is_terminal() && io::stderr().is_terminal() {
+            return Ok(super::editor::visible(label)?
+                .trim_matches(js_space)
+                .to_owned());
+        }
+        eprint!("{label}");
+        let mut input = io::stdin().lock();
+        if std::mem::take(&mut self.after_password) && input.fill_buf()?.is_empty() {
+            return Err(Error("PROMPT_CLOSED", String::new()));
+        }
+        piped_answer(&mut input)
+    }
 }
 
 // Bun opens a new readline interface for each question. Only a terminated
@@ -125,47 +153,53 @@ pub(crate) fn answer_or_ask(spec: &Value, given: Option<&str>) -> Result<String>
         return check_answer(spec, value);
     }
 
-    let label = text(spec, "label");
-    let kind = text(spec, "kind");
-    let choices = items(spec, "choices");
-    let default = spec["default"].as_str();
-    let answer = match kind {
-        "choice" => {
-            if !io::stdin().is_terminal()
-                && let Some(value) = default
-            {
-                value.into()
-            } else {
-                let initial = choices
-                    .iter()
-                    .position(|v| v["value"].as_str() == default)
+    Questions::default().ask(spec)
+}
+
+impl Questions {
+    pub(crate) fn ask(&mut self, spec: &Value) -> Result<String> {
+        let label = text(spec, "label");
+        let kind = text(spec, "kind");
+        let choices = items(spec, "choices");
+        let default = spec["default"].as_str();
+        let answer = match kind {
+            "choice" => {
+                if !io::stdin().is_terminal()
+                    && let Some(value) = default
+                {
+                    value.into()
+                } else {
+                    let initial = choices
+                        .iter()
+                        .position(|v| v["value"].as_str() == default)
+                        .unwrap_or_default();
+                    let labels = choices
+                        .iter()
+                        .map(|v| text(v, "label").into())
+                        .collect::<Vec<_>>();
+                    let index = select_default(label, &labels, initial)?;
+                    text(&choices[index], "value").to_string()
+                }
+            }
+            "secret" => self.password(label)?,
+            _ => {
+                if let Some(help) = spec["help"].as_str().filter(|s| !s.is_empty()) {
+                    eprintln!("{help}")
+                }
+                let hint = default
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" [{s}]"))
                     .unwrap_or_default();
-                let labels = choices
-                    .iter()
-                    .map(|v| text(v, "label").into())
-                    .collect::<Vec<_>>();
-                let index = select_default(label, &labels, initial)?;
-                text(&choices[index], "value").to_string()
+                self.visible(&format!("? {label}{hint}: "))?
             }
-        }
-        "secret" => super::editor::setup_password(label)?,
-        _ => {
-            if let Some(help) = spec["help"].as_str().filter(|s| !s.is_empty()) {
-                eprintln!("{help}")
-            }
-            let hint = default
-                .filter(|s| !s.is_empty())
-                .map(|s| format!(" [{s}]"))
-                .unwrap_or_default();
-            question(&format!("? {label}{hint}: "), false)?
-        }
-    };
-    let value = if answer.trim_matches(js_space).is_empty() {
-        default.unwrap_or_default()
-    } else {
-        &answer
-    };
-    check_answer(spec, value)
+        };
+        let value = if answer.trim_matches(js_space).is_empty() {
+            default.unwrap_or_default()
+        } else {
+            &answer
+        };
+        check_answer(spec, value)
+    }
 }
 
 fn check_answer(spec: &Value, value: &str) -> Result<String> {

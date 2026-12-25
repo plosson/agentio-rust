@@ -126,6 +126,7 @@ impl Host {
     }
     fn request(&mut self, input: &Value) -> Result<Value> {
         self.send(input)?;
+        let mut questions = crate::cli::setup::Questions::default();
         let mut pending = None;
         loop {
             let mut line = zeroize::Zeroizing::new(String::new());
@@ -154,7 +155,8 @@ impl Host {
                 self.send(&setup::reply(
                     flow.finish(auth, input["options"]["noBrowser"] == true),
                 ))?;
-            } else if let Some(response) = setup::respond(&v, text(input, "action")) {
+            } else if let Some(response) = setup::respond(&mut questions, &v, text(input, "action"))
+            {
                 self.send(&response?)?;
             } else {
                 return Ok(v);

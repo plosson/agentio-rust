@@ -5,6 +5,7 @@ assert(existsSync("/.dockerenv"));
 
 const rust="./target/release/agentio",phrase="terminal editor test passphrase";
 const cases:[string,string,string|boolean][]=[
+  ["raw-secret","  masked-fixtureX\x7f  \r","  masked-fixture  "],
   ["text","team-west  \x17east\r","team-east"],
   ["text","folder/old.txt\x1bbnew-\r","folder/old.new-txt"],
   ["text","abc....  xyz\x01\x1bf\x1bfnew-\r","abc....  new-xyz"],
@@ -37,6 +38,7 @@ async function exercise(binary:string){
     'export default {apiVersion:1,id:"example",displayName:"Example",description:"Visible terminal fixture",',
     'profile:{validate(){return {valid:true}},async setup(_,ctx){',
     'const answer=process.env.MODE==="secret"?await ctx.ask({label:"Edit",kind:"secret",default:"default"}):',
+    'process.env.MODE==="raw-secret"?await ctx.prompt("Edit",{secret:true}):',
     'process.env.MODE==="prompt"?await ctx.prompt("Edit:"):',
     'process.env.MODE==="confirm"?await ctx.confirm("Edit?"):',
     'await ctx.ask({label:"Edit",kind:"text",default:"default"});',
@@ -62,12 +64,15 @@ async function exercise(binary:string){
             await child.stdin.flush();
           }
         }
+        if(mode==="raw-secret")assert(!output.includes("masked-fixture"),"secret echoed to terminal");
         assert(sent,output);
         assert.equal(await child.exited,code,binary+" "+name+" "+output);
       }finally{child.kill()}
     }
     for(const [index,[mode,keys]] of cases.entries())await enter(mode,keys,"row"+index);
     const before=readFileSync(path,"utf8");
+    await enter("raw-secret","\x04","rawclosed");
+    assert.equal(readFileSync(path,"utf8"),before);
     await enter("secret","\x04","closed");
     assert.equal(readFileSync(path,"utf8"),before);
     await enter("text","cancel\x03","cancel",130);
@@ -80,4 +85,4 @@ async function exercise(binary:string){
 const reference=await exercise("bun ../src/index.ts");
 assert.deepEqual(reference,cases.map(([, ,answer])=>answer));
 assert.deepEqual(await exercise(rust),reference);
-console.log("Visible text, prompt and confirmation editing, EOF, interrupt and terminal restoration matched Bun");
+console.log("Text, secret prompt and confirmation editing, EOF, interrupt and terminal restoration matched Bun");

@@ -9,6 +9,8 @@ writeFileSync(file,`
 async function input(ctx){
  const spec=JSON.parse(process.env.FIXTURE);
  if(spec.mode==="context")return Object.keys(ctx).sort();
+ if(spec.mode==="secretPair")return [await ctx.prompt("Secret",{secret:true}),await ctx.confirm("Proceed?")];
+ if(spec.mode==="askPair")return [await ctx.ask({kind:"secret",label:"Secret"}),await ctx.ask({kind:"text",label:"Name",default:"default"})];
  if(spec.mode==="pair")return [await ctx.prompt("Name"),await ctx.confirm("Proceed?")];
  if(spec.mode==="confirm")return ctx.confirm(spec.label);
  if(spec.mode==="prompt")return ctx.prompt(spec.label,{secret:spec.kind==="secret"});
@@ -130,8 +132,50 @@ exit 12
  check(["profile","reauth","example","work","--no-browser"],{kind:"email",label:"Address"},"incorrect\n");
  check(["profile","reauth","example","work","--no-browser"],{kind:"url",label:"Server"},"example.org\n");
  for(const name of ["work","global"])check(["example","info","--json","--profile",name],spec);
- // Inquirer redraws its mask on stdout. Rust keeps prompts on stderr.
- // Compare the committed answer and whether the operation completed.
+ // Check redraws separately from the answer committed to the vault.
+ for(const [label,keys] of [
+   ["鍵","ab\n"],["🏡 Secret","ab\n"],["Name: ","ab\n"],["Cafe\u0301","ab\n"],
+   ["Token","鍵a\n"],["Token","e\u0301a\n"],["Token","ab\x1b[D!\r"],
+   ["Token","x".repeat(90)+"\n"],["Token","\x03"],
+ ]){
+   check(add,{mode:"prompt",kind:"secret",label},keys);
+ }
+ check(["profile","reauth","example","work"],{mode:"prompt",kind:"secret",label:"Token"},"abc\n");
+ // A client waiting for each prompt must still be able to confirm.
+ for(const [index,env] of envs.entries()){
+   const child=Bun.spawn([...(index?[binary]:["bun","../src/index.ts"]),...add],{
+     env:{...env,FIXTURE:JSON.stringify({mode:"secretPair",kind:"secret"})},
+     stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
+   try{
+     async function answer(stream:ReadableStream<Uint8Array>,prompt:string,keys:string){
+       let output="",sent=false;
+       for await(const part of stream){
+         output+=Buffer.from(part).toString();
+         if(!sent && output.includes(prompt)){
+           sent=true;
+           child.stdin.write(keys);
+           await child.stdin.flush();
+         }
+       }
+       assert(sent,prompt);
+       assert(!output.includes("fixture"));
+     }
+     await Promise.all([answer(child.stdout,"Secret","fixture\n"),answer(child.stderr,"Proceed?","y\n")]);
+     assert.equal(await child.exited,0);
+     const data=await decryptVault(readFileSync(env.AGENTIO_HOME+"/vault.enc","utf8"),pass);
+     assert.deepEqual(JSON.parse(data).credentials.example.work.answer,["fixture",true]);
+   }finally{child.kill()}
+ }
+ // A pasted second line must never authorize the next step.
+ for(const mode of ["secretPair","askPair"]){
+   for(const input of ["ab\n","ab\ny\n","ab\r\n","ab\nextra"]){
+     const before=envs.map(env=>readFileSync(env.AGENTIO_HOME+"/vault.enc"));
+     check(add,{mode,kind:"secret"},input);
+     for(const [i,env] of envs.entries()){
+       assert(before[i].equals(readFileSync(env.AGENTIO_HOME+"/vault.enc")),mode+" saved after EOF");
+     }
+   }
+ }
  let masked=0;
  for(const mode of ["ask","prompt","catch"]){
    const spec={mode,kind:"secret",label:"Token",default:"fallback"};
@@ -140,25 +184,31 @@ exit 12
      ["fixture-🌿\x7fvalue\x1b[D!\r","fixture-valu!e"],
      ["\n",mode==="prompt"?"":"fallback"],
    ]){
+     const outputs=[];
      for(const [index,env] of envs.entries()){
        const result=run(add,!!index,spec,keys);
+       outputs.push(result);
        assert.equal(result.status,0,result.err);
        assert(!result.out.includes("fixture")&&!result.err.includes("fixture"));
        assert.match(result.out,/Profile "work" configured!/);
        const data=await decryptVault(readFileSync(env.AGENTIO_HOME+"/vault.enc","utf8"),pass);
        assert.equal(JSON.parse(data).credentials.example.work.answer,expected);
      }
+     assert.deepEqual(outputs[1],outputs[0],mode);
      masked++;
    }
    for(const args of [add,["profile","reauth","example","work"]]){
      for(const input of ["","fixture-unfinished","\x04"]){
+       const outputs=[];
        for(const [index,env] of envs.entries()){
          const path=env.AGENTIO_HOME+"/vault.enc",before=readFileSync(path);
          const result=run(args,!!index,spec,input);
+         outputs.push(result);
          assert.equal(result.status,0,result.err);
          assert.doesNotMatch(result.out+result.err,/fixture|configured!|Error/);
          assert(before.equals(readFileSync(path)),mode+" "+args.join(" ")+" wrote after EOF");
        }
+       assert.deepEqual(outputs[1],outputs[0],mode+" "+args.join(" "));
        masked++;
      }
    }

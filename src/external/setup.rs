@@ -1,5 +1,5 @@
 use super::*;
-use crate::cli::setup::{ask, question};
+use crate::cli::setup::Questions;
 use std::os::unix::process::ExitStatusExt;
 
 // The JS bridge uses its stdin for the host protocol. A terminal child
@@ -41,24 +41,33 @@ fn terminal(command: &Value) -> Result<Value> {
     }
 }
 
-fn answer(msg: &Value, action: &str) -> Result<Value> {
+fn answer(questions: &mut Questions, msg: &Value, action: &str) -> Result<Value> {
     if !matches!(action, "setup" | "reauth") {
         return Err(invalid("Unexpected plugin setup request"));
     }
     if let Some(spec) = msg.get("ask") {
-        return ask(spec).map(Value::from);
+        return questions.ask(spec).map(Value::from);
     }
     if let Some(label) = msg["prompt"].as_str() {
+        if msg["secret"] == true {
+            return questions.password(label).map(Value::from);
+        }
         let space = if label.ends_with(' ') { "" } else { " " };
-        return question(&format!("{label}{space}"), msg["secret"] == true).map(Value::from);
+        return questions
+            .visible(&format!("{label}{space}"))
+            .map(Value::from);
     }
     if let Some(label) = msg["confirm"].as_str() {
-        return crate::cli::confirm(label).map(Value::from);
+        return questions.confirm(label).map(Value::from);
     }
     terminal(&msg["terminal"])
 }
 
-pub(super) fn respond(msg: &Value, action: &str) -> Option<Result<Value>> {
+pub(super) fn respond(
+    questions: &mut Questions,
+    msg: &Value,
+    action: &str,
+) -> Option<Result<Value>> {
     if !["ask", "prompt", "confirm", "terminal"]
         .iter()
         .any(|key| msg.get(key).is_some())
@@ -66,7 +75,7 @@ pub(super) fn respond(msg: &Value, action: &str) -> Option<Result<Value>> {
         return None;
     }
     // Return validation errors to the plugin so it can catch and retry a question.
-    Some(match answer(msg, action) {
+    Some(match answer(questions, msg, action) {
         // EOF ends the invocation. Do not let a plugin mistake it for a
         // validation failure and retry forever or save fallback credentials.
         Err(e @ Error("PROMPT_CLOSED", _)) => Err(e),
