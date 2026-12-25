@@ -64,7 +64,7 @@ docker build --target compatibility -t agentio-rust-compat .
 
 ### Profile status and hub credential maintenance
 
-`agentio status` prints each profile as soon as its check finishes. An interactive terminal shows progress on stderr. Use `--no-test` to skip validation or `--json` for one complete report. Both options suppress the progress indicator.
+`agentio status` prints each profile as soon as its check finishes. Local checks keep the original profile list and order. If another process edits credentials while a check runs, subsequent checks use the updated vault. Switching vaults stops the report. An interactive terminal shows progress on stderr. Use `--no-test` to skip validation or `--json` for one complete report. Both options suppress the progress indicator.
 
 When a provider check reports `getaddrinfo EAI_AGAIN`, the resolver could not resolve the hostname at that moment. Check DNS connectivity before renewing the profile. Google status checks include the fixed validation URL. Google command errors omit request URLs that could reveal search terms or resource names.
 

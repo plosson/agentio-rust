@@ -164,6 +164,7 @@ fn collect(
     let output = (a.path == ["status"] && !a.has("json"))
         .then(|| TextOutput::new(profiles, !a.has("no-test")));
     let mut index = 0;
+    let mut latest = None;
     for id in ids {
         for entry in profiles[id].as_array().into_iter().flatten() {
             let name = vault::name(entry).ok_or_else(|| config("Malformed profile"))?;
@@ -172,6 +173,18 @@ fn collect(
                 .as_ref()
                 .filter(|o| o.progress)
                 .map(|o| Spinner::start(format!("{id} {name} ({index}/{})", o.total)));
+            // The profile list and its labels stay fixed for this report.
+            // Checks use the latest credentials from the same vault, and
+            // never hold its writer lock while calling a provider.
+            let source = match source {
+                Source::Local(initial) if index > 1 && !a.has("no-test") => {
+                    if let Some(updated) = latest.as_ref().unwrap_or(initial).updated()? {
+                        latest = Some(updated);
+                    }
+                    Source::Local(latest.as_ref().unwrap_or(initial))
+                }
+                other => other,
+            };
             let mut row = row(entry, name);
             if matches!(source, Source::Remote(..)) {
                 let fields = row.as_object_mut().unwrap();

@@ -220,6 +220,22 @@ pub(crate) struct Snapshot {
     pub data: Value,
 }
 impl Snapshot {
+    /// A check can take long enough for another writer to replace the
+    /// credentials for a later row. Only decrypt again if the file changed.
+    pub(crate) fn updated(&self) -> Result<Option<Self>> {
+        let pointer = fs::read_to_string(self.home.join("vault.path"))?;
+        if Path::new(pointer.trim()) != self.path {
+            return Err(config("Vault changed during profile check"));
+        }
+        if self.encrypted.is_some_and(|digest| {
+            fs::read(&self.path)
+                .is_ok_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == digest)
+        }) {
+            return Ok(None);
+        }
+        Ok(Some(self.reopen()?.detach()))
+    }
+
     pub fn reopen(&self) -> Result<Store> {
         self.reopen_checked("Vault changed during profile check")
     }
