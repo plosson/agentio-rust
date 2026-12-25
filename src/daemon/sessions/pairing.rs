@@ -167,10 +167,12 @@ fn launch(home: &Path, creds: &Value, phone: Option<&str>) -> Result<Worker> {
     let dir = root.join(text(creds, "sessionId"));
     // Only roll back a directory that this attempt created exclusively.
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    let result = Worker::spawn(home, creds, Startup::Pair(phone)).and_then(|worker| {
-        worker.start("status", &Value::Null, true)?;
-        Ok(worker)
-    });
+    let result = Worker::spawn(home, creds, Startup::Pair(phone))
+        .map_err(|_| down())
+        .and_then(|worker| {
+            worker.start("status", &Value::Null, true)?;
+            Ok(worker)
+        });
     if result.is_err() {
         let _ = fs::remove_dir_all(dir);
     }
@@ -183,7 +185,10 @@ impl Sessions {
         stop_workers(
             home,
             self.pending.drain().map(|(_, p)| p),
-            self.active.drain().map(|(_, w)| w),
+            self.active.drain().map(|(id, w)| {
+                audit::session(self.json, SERVICE, &id, "stopped");
+                w
+            }),
             revoke,
         );
     }
@@ -224,6 +229,16 @@ impl Sessions {
         for (id, status) in ended {
             let p = self.pending.remove(&id).unwrap();
             let paired = status["state"] == "paired";
+            audit::session(
+                self.json,
+                SERVICE,
+                &id,
+                match text(&status, "state") {
+                    "paired" => "paired",
+                    "expired" => "pairing_expired",
+                    _ => "pairing_error",
+                },
+            );
             self.outcomes.insert(
                 id.clone(),
                 Outcome {
@@ -284,7 +299,18 @@ impl Sessions {
             let replacing = items(&data["config"]["profiles"], SERVICE)
                 .iter()
                 .any(|e| vault::name(e) == Some(id));
-            Worker::stop(self.active.remove(id), true);
+            let old = self.active.remove(id);
+            self.stop_profile(id, old);
+            audit::session(
+                self.json,
+                SERVICE,
+                id,
+                if phone.is_some() {
+                    "pairing method=code"
+                } else {
+                    "pairing method=qr"
+                },
+            );
             self.failed.remove(id);
             self.outcomes.remove(id);
             self.pending.insert(
@@ -327,6 +353,7 @@ impl Sessions {
             "DELETE" => {
                 if let Some(p) = self.pending.remove(id) {
                     p.discard(home);
+                    audit::session(self.json, SERVICE, id, "pairing_error");
                     self.outcomes.insert(
                         id.into(),
                         Outcome {

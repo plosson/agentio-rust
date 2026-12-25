@@ -83,12 +83,46 @@ try {
   await save(correct,[]);
   assert.equal((await api()).status,404);
   assert.deepEqual(trace("exits"),["78","0","78","0"]);
+  // The missing store must not be recreated by SQLCipher. Restoring it
+  // should let the daemon retry without an unlock or a new vault write.
+  renameSync(dir+"/device.db",dir+"/device.saved");
   await save(correct);
-  assert.deepEqual(await (await api()).json(),{state:"needs_pairing",detail:"no linked account in the store",readOnly:false});
+  for(let i=0;i<3;i++){
+    assert.deepEqual(await (await api()).json(),{state:"needs_pairing",detail:"the store is missing",readOnly:false});
+    assert(!existsSync(dir+"/device.db"));
+  }
+  // A package replacement may temporarily leave the supervisor without
+  // its worker. No new phone pairing is required to recover.
+  const binary=cli+"-session";
+  renameSync(binary,binary+".old");
+  renameSync(dir+"/device.saved",dir+"/device.db");
+  const closed={state:"closed",detail:"WhatsApp worker unavailable",readOnly:false};
+  assert.deepEqual(await (await api()).json(),closed);
+  const contacts=await api("/contacts","POST");
+  assert.equal(contacts.status,500);
+  assert.deepEqual(await contacts.json(),{code:"API_ERROR",
+    error:'No whatsapp session is running for "test": WhatsApp worker unavailable',
+    suggestion:"Check the daemon log"});
+  assert.deepEqual(trace("starts"),["start","start","start","start"]);
+  renameSync(binary+".old",binary);
+  let status;
+  for(let i=0;i<50;i++){
+    status=await (await api()).json();
+    if(status.state!=="closed")break;
+    await Bun.sleep(100);
+  }
+  assert.deepEqual(status,{state:"needs_pairing",detail:"no linked account in the store",readOnly:false});
+  assert.deepEqual(await (await api("/contacts","POST")).json(),[]);
 } finally {
   child.kill("SIGTERM");
   await child.exited;
 }
 assert.equal(child.exitCode,0);
+const logs=await new Response(child.stderr).text();
+assert.equal(logs.match(/outcome=needs_pairing reason=missing/g)?.length,1);
+assert.match(logs,/ session service=whatsapp profile=test outcome=failed reason=WhatsApp worker unavailable/);
+assert.equal(logs.match(/outcome=needs_pairing reason=key_mismatch/g)?.length,2);
+assert.equal(logs.match(/profile=test outcome=started/g)?.length,3);
+assert(!logs.includes(correct)&&!logs.includes(wrong)&&!logs.includes(sessionId));
 assert.deepEqual(trace("exits"),["78","0","78","0","0"]);
-console.log("Encrypted worker restart suppression, key replacement, removal and shutdown passed");
+console.log("Encrypted worker restart suppression, key replacement, worker recovery, removal and shutdown passed");

@@ -151,7 +151,10 @@ grep -Fq 'action=session.send key=local (local owner) profile=whatsapp/demo outc
 grep -Eq 'action=session.send .*\(reader\) profile=whatsapp/demo outcome=read_only' "$HOME/audit"
 grep -Eq 'action=session.send .*\(writer\) profile=whatsapp/demo outcome=permission_denied' "$HOME/audit"
 grep -Eq 'action=session.media .*profile=whatsapp/demo outcome=api_error' "$HOME/audit"
+for fields in 'demo outcome=pairing method=code' 'demo outcome=paired' 'demo outcome=pairing_error' 'background outcome=pairing method=qr' 'expired outcome=pairing_expired' 'other outcome=stopped logout=true'; do
+  grep -Fq " session service=whatsapp profile=$fields" "$HOME/audit"
+done
 # Pairing can use a phone number as the profile name. Only that label may include it.
-if sed -E 's#profile=whatsapp/[+]12345678(-readonly|-2)? #profile=whatsapp/name #g' "$HOME/audit" |
-  grep -Eq 'agio1[.]|1234567[018]|queued|fixture|action=session.send .*[(]writer[)].*outcome=ok'; then exit 1; fi
+if sed -E 's#profile=(whatsapp/)?[+]12345678(-readonly|-2)? #profile=whatsapp/name #g' "$HOME/audit" |
+  grep -Eq 'agio1[.]|1234567[0128]|ABCD1234|[a-f0-9]{64}|queued|fixture|action=session.send .*[(]writer[)].*outcome=ok'; then exit 1; fi
 echo 'Session result audit and sensitive field checks passed'

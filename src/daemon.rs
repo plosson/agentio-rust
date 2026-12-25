@@ -487,7 +487,7 @@ pub fn run(
         started: Instant::now(),
         data,
         admin: admin::Admin::new(password),
-        sessions: sessions::Sessions::new(),
+        sessions: sessions::Sessions::new(json),
         refresh: Default::default(),
         checks: Default::default(),
         limits: Default::default(),

@@ -21,6 +21,28 @@ fn label(value: &str) -> &str {
     }
 }
 
+fn write(json: bool, subsystem: &str, fields: &str) {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let line = format!("{now} {subsystem} {fields}");
+    if json {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    } else {
+        let _ = writeln!(std::io::stdout(), "{line}");
+    }
+}
+
+pub(super) fn session(json: bool, service: &str, name: &str, outcome: &'static str) {
+    write(
+        json,
+        "session",
+        &format!(
+            "service={} profile={} outcome={outcome}",
+            label(service),
+            label(name)
+        ),
+    );
+}
+
 impl Audit {
     pub fn new(json: bool, key: &Value, action: &str, service: &str, name: &str) -> Self {
         let id = label(key["id"].as_str().unwrap_or_default());
@@ -42,19 +64,17 @@ impl Audit {
         );
     }
     pub fn log(self, outcome: &str, refreshed: Option<bool>) {
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let suffix = refreshed
             .map(|v| format!(" refreshed={v}"))
             .unwrap_or_default();
-        let line = format!(
-            "{now} v1 {} outcome={}{suffix}",
-            self.fields,
-            outcome.to_ascii_lowercase()
+        write(
+            self.json,
+            "v1",
+            &format!(
+                "{} outcome={}{suffix}",
+                self.fields,
+                outcome.to_ascii_lowercase()
+            ),
         );
-        if self.json {
-            let _ = writeln!(std::io::stderr(), "{line}");
-        } else {
-            let _ = writeln!(std::io::stdout(), "{line}");
-        }
     }
 }

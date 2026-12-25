@@ -28,10 +28,17 @@ fn fingerprint(c: &Value) -> [u8; 32] {
     Sha256::digest(text(c, "sessionKey").as_bytes()).into()
 }
 
+#[derive(Clone, Copy)]
+enum StartFailure {
+    Missing,
+    Mismatch,
+    Unavailable,
+}
+
 struct FailedStore {
     storage: String,
     key: [u8; 32],
-    mismatch: bool,
+    reason: StartFailure,
     retry: Instant,
 }
 fn inactive_error(id: &str, state: &str, detail: &str) -> Error {
@@ -51,12 +58,19 @@ fn inactive_error(id: &str, state: &str, detail: &str) -> Error {
         )
     }
 }
-impl FailedStore {
-    fn status(&self) -> (&'static str, &'static str) {
-        if self.mismatch {
-            ("needs_pairing", "the store does not match its key")
-        } else {
-            ("closed", "WhatsApp worker unavailable")
+impl StartFailure {
+    fn status(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Missing => ("needs_pairing", "the store is missing"),
+            Self::Mismatch => ("needs_pairing", "the store does not match its key"),
+            Self::Unavailable => ("closed", "WhatsApp worker unavailable"),
+        }
+    }
+    fn outcome(self) -> &'static str {
+        match self {
+            Self::Missing => "needs_pairing reason=missing",
+            Self::Mismatch => "needs_pairing reason=key_mismatch",
+            Self::Unavailable => "failed reason=WhatsApp worker unavailable",
         }
     }
 }
@@ -83,7 +97,7 @@ impl Drop for Worker {
     }
 }
 enum Startup<'a> {
-    Resume,
+    Resume { id: &'a str, json: bool },
     Pair(Option<&'a str>),
 }
 impl Worker {
@@ -108,27 +122,37 @@ impl Worker {
         }
     }
 
-    fn spawn(home: &Path, c: &Value, startup: Startup<'_>) -> Result<Self> {
+    fn spawn(
+        home: &Path,
+        c: &Value,
+        startup: Startup<'_>,
+    ) -> std::result::Result<Self, StartFailure> {
         let storage = text(c, "sessionId");
         let secret = text(c, "sessionKey");
         if [storage, secret]
             .iter()
             .any(|k| k.len() != 64 || !k.bytes().all(|b| b.is_ascii_hexdigit()))
         {
-            return Err(config("Pair the WhatsApp profile with this daemon"));
+            return Err(StartFailure::Mismatch);
         }
         let dir = home.join("sessions").join(SERVICE).join(storage);
         let phone = match startup {
-            Startup::Resume => {
+            Startup::Resume { .. } => {
                 // Opening SQLite creates a new database. Never do that for a lost device.
-                if !dir.join("device.db").is_file() {
-                    return Err(config("The WhatsApp device store is missing"));
+                match fs::metadata(dir.join("device.db")) {
+                    Ok(m) if m.is_file() => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(StartFailure::Missing);
+                    }
+                    _ => return Err(StartFailure::Unavailable),
                 }
                 None
             }
             Startup::Pair(phone) => phone,
         };
-        let exe = env::current_exe()?.with_file_name("agentio-session");
+        let exe = env::current_exe()
+            .map_err(|_| StartFailure::Unavailable)?
+            .with_file_name("agentio-session");
         let mut child = Command::new(exe)
             .env_clear()
             .current_dir(&dir)
@@ -136,9 +160,13 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| down())?;
+            .map_err(|_| StartFailure::Unavailable)?;
         let output = child.stdout.take().unwrap();
         let init = json!({"key":secret,"phone":phone,"pairing":matches!(startup,Startup::Pair(_)),"offline":cfg!(test)});
+        let resumed = match startup {
+            Startup::Resume { id, json } => Some((id.to_owned(), json)),
+            Startup::Pair(_) => None,
+        };
         let mut stdin = child.stdin.take().unwrap();
         let (input, commands) = channel::<Value>();
         let (tx, answers) = channel();
@@ -149,6 +177,20 @@ impl Worker {
                 return;
             }
             let mut replies = BufReader::new(output).lines();
+            // The child can exit while SQLCipher opens. Report startup only
+            // after the worker has answered a private readiness probe.
+            if let Some((id, json)) = resumed {
+                let probe = json!({"op":"status","params":null,"readOnly":true});
+                if writeln!(stdin, "{probe}").is_err() {
+                    return;
+                }
+                let Some(Ok(line)) = replies.next() else {
+                    return;
+                };
+                if parse_reply(&line).is_ok() {
+                    audit::session(json, SERVICE, &id, "started");
+                }
+            }
             for cmd in commands {
                 if writeln!(stdin, "{cmd}").is_err() {
                     break;
@@ -384,6 +426,7 @@ fn media_response(body: Value) -> Response<std::io::Cursor<Vec<u8>>> {
 mod pairing;
 use pairing::{Outcome, Pending};
 pub struct Sessions {
+    json: bool,
     permits: Arc<()>,
     next: Option<(String, Operation)>,
     pub token: String,
@@ -393,8 +436,9 @@ pub struct Sessions {
     outcomes: HashMap<String, Outcome>,
 }
 impl Sessions {
-    pub fn new() -> Self {
+    pub fn new(json: bool) -> Self {
         Self {
+            json,
             token: crate::keys::random::<32>(),
             permits: Arc::new(()),
             next: None,
@@ -427,7 +471,7 @@ impl Sessions {
         }
         let worker = self.active.remove(id);
         if let Some(new_name) = to {
-            Worker::stop(worker, true);
+            self.stop_profile(id, worker);
             crate::usage::rename(&store.path, SERVICE, id, new_name);
             self.reconcile(&store.home, Some(&store.data));
             return Ok(());
@@ -461,9 +505,16 @@ impl Sessions {
                 }
             }
             Worker::stop([worker], true);
+            audit::session(self.json, SERVICE, id, "stopped logout=true");
         }
         let _ = fs::remove_dir_all(store.home.join("sessions").join(SERVICE).join(old));
         Ok(())
+    }
+    fn stop_profile(&self, id: &str, worker: Option<Worker>) {
+        if let Some(worker) = worker {
+            Worker::stop([worker], true);
+            audit::session(self.json, SERVICE, id, "stopped");
+        }
     }
     pub fn shutdown(&mut self, home: &Path) {
         self.stop_all(home, false);
@@ -504,7 +555,7 @@ impl Sessions {
         if self.pending.contains_key(id) {
             ("closed", "no session for this profile")
         } else if let Some(failure) = self.failed.get(id) {
-            failure.status()
+            failure.reason.status()
         } else if credentials["storeKey"]
             .as_str()
             .is_some_and(|s| !s.is_empty())
@@ -531,12 +582,23 @@ impl Sessions {
         let profiles = items(&d["config"]["profiles"], SERVICE);
         let matches = |id: &str, storage: &str, key: &[u8; 32]| {
             let c = &d["credentials"][SERVICE][id];
-            c["sessionId"] == storage
+            text(c, "sessionId") == storage
                 && &fingerprint(c) == key
                 && profiles.iter().any(|e| vault::name(e) == Some(id))
         };
         self.failed.retain(|id, f| {
-            matches(id, &f.storage, &f.key) && (f.mismatch || f.retry > Instant::now())
+            matches(id, &f.storage, &f.key)
+                && match f.reason {
+                    StartFailure::Mismatch => true,
+                    StartFailure::Missing => home
+                        .join("sessions")
+                        .join(SERVICE)
+                        .join(&f.storage)
+                        .join("device.db")
+                        .try_exists()
+                        .is_ok_and(|exists| !exists),
+                    StartFailure::Unavailable => f.retry > Instant::now(),
+                }
         });
         let mut stale = Vec::new();
         self.active.retain(|id, w| {
@@ -548,12 +610,17 @@ impl Sessions {
                 let failure = FailedStore {
                     storage: w.storage.clone(),
                     key: w.key,
-                    mismatch: exit.code() == Some(78),
+                    reason: if exit.code() == Some(78) {
+                        StartFailure::Mismatch
+                    } else {
+                        StartFailure::Unavailable
+                    },
                     retry: Instant::now() + Duration::from_secs(30),
                 };
                 // Requests arriving while SQLCipher opens must see the
                 // same result as a later request, subject to current grants.
-                let (state, detail) = failure.status();
+                audit::session(self.json, SERVICE, id, failure.reason.outcome());
+                let (state, detail) = failure.reason.status();
                 if let Some((tx, _)) = w.probe.take() {
                     let _ = tx.send(Err(config(format!("session {state}: {detail}"))));
                 }
@@ -579,7 +646,10 @@ impl Sessions {
             true
         });
         Worker::stop(
-            stale.into_iter().filter_map(|id| self.active.remove(&id)),
+            stale.into_iter().filter_map(|id| {
+                audit::session(self.json, SERVICE, &id, "stopped");
+                self.active.remove(&id)
+            }),
             true,
         );
         for entry in profiles {
@@ -591,9 +661,33 @@ impl Sessions {
                 && !self.active.contains_key(id)
                 && !self.failed.contains_key(id)
                 && !self.pending.contains_key(id)
-                && let Ok(w) = Worker::spawn(home, c, Startup::Resume)
             {
-                self.active.insert(id.into(), w);
+                match Worker::spawn(
+                    home,
+                    c,
+                    Startup::Resume {
+                        id,
+                        json: self.json,
+                    },
+                ) {
+                    Ok(w) => {
+                        self.active.insert(id.into(), w);
+                    }
+                    Err(reason) => {
+                        audit::session(self.json, SERVICE, id, reason.outcome());
+                        // A missing executable can be restored while the daemon
+                        // runs. Bound launch attempts even under heavy polling.
+                        self.failed.insert(
+                            id.into(),
+                            FailedStore {
+                                storage: text(c, "sessionId").into(),
+                                key: fingerprint(c),
+                                reason,
+                                retry: Instant::now() + Duration::from_secs(2),
+                            },
+                        );
+                    }
+                }
             }
         }
     }
