@@ -278,7 +278,7 @@ pub static REGISTRY: &[Service] = &[
     }),
     Service::Profile(
         Plugin::google_snake("gcal", crate::google::calendar::run)
-            .with_prepare(|a| crate::google::calendar::validate(a)),
+            .with_prepare(crate::google::calendar::prepare),
     ),
     Service::Profile(
         Plugin::google("gchat", crate::google::chat::run)

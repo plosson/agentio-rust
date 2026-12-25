@@ -1,6 +1,6 @@
 use super::*;
 use chrono::{Days, Local, SecondsFormat};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
 
 fn reminders(a: &Args) -> Result<Vec<Value>> {
     let mut list = Vec::new();
@@ -19,15 +19,29 @@ fn reminders(a: &Args) -> Result<Vec<Value>> {
 }
 
 // The reference checks these before resolving the profile or reading credentials.
-pub fn validate(a: &Args) -> Result<()> {
+pub fn prepare(a: &mut Args) -> Result<()> {
     match a.path.get(1).map(String::as_str) {
         Some("create" | "update") => {
+            let from_pipe = match a.get("description") {
+                None => true,
+                Some("") => a.path[1] == "create",
+                _ => false,
+            };
+            if from_pipe && !std::io::stdin().is_terminal() {
+                let mut bytes = vec![];
+                std::io::stdin().read_to_end(&mut bytes)?;
+                let input = String::from_utf8_lossy(&bytes);
+                let desc = input.trim_matches(js_space);
+                if !desc.is_empty() {
+                    a.flags.insert("description".into(), vec![desc.to_owned()]);
+                }
+            }
             if a.has("attendee") && a.has("add-attendee") {
                 return Err(invalid("Cannot use both --attendee and --add-attendee"));
             }
             reminders(a)?;
             if let Some(raw) = a.get("timezone") {
-                let zone = raw.trim();
+                let zone = raw.trim_matches(js_space);
                 if !zone.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
                     || !zone.split('/').all(|segment| {
                         !segment.is_empty()
@@ -35,6 +49,7 @@ pub fn validate(a: &Args) -> Result<()> {
                                 .bytes()
                                 .all(|c| c.is_ascii_alphanumeric() || b"_-+".contains(&c))
                     })
+                    || zone.eq_ignore_ascii_case("Factory")
                     || jiff_tzdb::get(zone).is_none()
                 {
                     return Err(invalid(format!(
@@ -45,13 +60,19 @@ pub fn validate(a: &Args) -> Result<()> {
         }
         Some("respond") => {
             let status = a.get("status").unwrap_or_default();
-            if !matches!(status, "accepted" | "declined" | "tentative") {
+            let normalized = status.to_ascii_lowercase();
+            if !matches!(normalized.as_str(), "accepted" | "declined" | "tentative") {
                 return Err(invalid(format!(
                     "Invalid status: {status}\nSuggestion: Use: accepted, declined, or tentative"
                 )));
             }
+            a.flags.insert("status".into(), vec![normalized]);
         }
-        Some("freebusy") if a.arg(0)?.split(',').all(|s| s.trim().is_empty()) => {
+        Some("freebusy")
+            if a.arg(0)?
+                .split(',')
+                .all(|s| s.trim_matches(js_space).is_empty()) =>
+        {
             return Err(invalid("At least one calendar ID is required"));
         }
         _ => (),
@@ -60,43 +81,53 @@ pub fn validate(a: &Args) -> Result<()> {
 }
 
 fn range(a: &Args, search: bool) -> Result<(Option<String>, Option<String>)> {
+    #[cfg(test)]
+    let now = std::env::var("GOOGLE_CALENDAR_NOW")
+        .ok()
+        .map(|s| {
+            s.parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+                .with_timezone(&Local)
+        })
+        .unwrap_or_else(Local::now);
+    #[cfg(not(test))]
     let now = Local::now();
     let iso = |t: chrono::DateTime<Local>| t.to_utc().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let invalid_date = || Error("UNKNOWN_ERROR", "Invalid Date".into());
+    let local = |d| dates::local_datetime(d).ok_or_else(invalid_date);
     if a.has("today") || a.has("tomorrow") {
-        use chrono::TimeZone;
         let day = now.date_naive() + Days::new(u64::from(a.has("tomorrow") && !a.has("today")));
-        let midnight = |d: chrono::NaiveDate| {
-            Local
-                .from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
-                .earliest()
-                .map(iso)
-        };
-        return Ok((midnight(day), midnight(day + Days::new(1))));
+        let start = local(day.and_time(chrono::NaiveTime::MIN))?;
+        let end = local(start.naive_local() + Days::new(1))?;
+        return Ok((Some(iso(start)), Some(iso(end))));
     }
     if let Some(n) = a.get("days").filter(|s| !s.is_empty()) {
-        let Some(days) = decimal(n).filter(|n| *n > 0) else {
+        let days = decimal_number(n);
+        if days.is_nan() || days <= 0. {
             return Ok((None, None));
-        };
-        let days = days as u64;
-        let end = now
-            .checked_add_days(Days::new(days))
-            .ok_or_else(|| invalid("Date out of range"))?;
-        return Ok((Some(iso(now)), Some(iso(end))));
+        }
+        let date = now
+            .naive_local()
+            .checked_add_days(Days::new(days as u64))
+            .ok_or_else(invalid_date)?;
+        return Ok((Some(iso(now)), Some(iso(local(date)?))));
     }
-    let from = a
-        .get("from")
-        .filter(|v| !v.is_empty())
-        .map(String::from)
-        .or_else(|| search.then(|| iso(now - Days::new(30))));
-    let to = a
-        .get("to")
-        .filter(|v| !v.is_empty())
-        .map(String::from)
-        .or_else(|| search.then(|| iso(now + Days::new(90))));
-    Ok((from, to))
+    let bound = |flag, default| match a.get(flag).filter(|v| !v.is_empty()) {
+        Some(value) => Ok(Some(value.to_owned())),
+        None if search => local(default).map(iso).map(Some),
+        None => Ok(None),
+    };
+    Ok((
+        bound("from", now.naive_local() - Days::new(30))?,
+        bound("to", now.naive_local() + Days::new(90))?,
+    ))
 }
+
 fn dt(v: &Value) -> &str {
-    v["dateTime"].as_str().unwrap_or_else(|| text(v, "date"))
+    v["dateTime"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| text(v, "date"))
 }
 fn title(v: &Value) -> &str {
     v["summary"]
@@ -211,7 +242,7 @@ fn print_event(e: &Value, created: bool) {
                 }
                 println!(
                     "  {} - {}{suffix}",
-                    text(person, "email"),
+                    js_field(person, "email"),
                     person["responseStatus"]
                         .as_str()
                         .filter(|v| !v.is_empty())
@@ -234,7 +265,7 @@ fn print_event(e: &Value, created: bool) {
                 "Reminders: {}",
                 items(r, "overrides")
                     .iter()
-                    .map(|r| format!("{}:{}m", text(r, "method"), r["minutes"]))
+                    .map(|r| format!("{}:{}m", js_field(r, "method"), js_field(r, "minutes")))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -244,7 +275,7 @@ fn print_event(e: &Value, created: bool) {
     if !created {
         for item in items(&e["conferenceData"], "entryPoints") {
             if item["entryPointType"] == "video" {
-                opt(item, "uri", "Video");
+                println!("Video: {}", js_field(item, "uri"));
             }
         }
     }
@@ -330,23 +361,17 @@ fn event_body(
             body[k] = v.into();
         }
     }
-    if (!a.has("description") || (create && a.get("description") == Some("")))
-        && !std::io::stdin().is_terminal()
-    {
-        let desc = std::io::read_to_string(std::io::stdin())?;
-        if !desc.trim().is_empty() {
-            body["description"] = desc.trim().into();
-        }
-    }
     match a.get("show-as") {
         Some("free") => body["transparency"] = "transparent".into(),
         Some("busy") => body["transparency"] = "opaque".into(),
         _ => (),
     }
     let all_day = a.has("all-day");
-    let start = a.get("from").filter(|v| !v.is_empty());
-    let end = a.get("to").filter(|v| !v.is_empty());
-    let mut tz = a.get("timezone").map(|s| s.trim().to_owned());
+    let start = a.get("from").filter(|v| create || !v.is_empty());
+    let end = a.get("to").filter(|v| create || !v.is_empty());
+    let mut tz = a
+        .get("timezone")
+        .map(|s| s.trim_matches(js_space).to_owned());
     let needs_current = a.has("add-attendee")
         || a.has("rrule")
         || (tz.is_some() && (start.is_none() || end.is_none()))
@@ -378,7 +403,7 @@ fn event_body(
         );
     }
     for (input, k) in [(start, "start"), (end, "end")] {
-        if let Some(v) = input.map(str::trim) {
+        if let Some(v) = input.map(|s| s.trim_matches(js_space)) {
             if all_day || !v.contains('T') {
                 body[k] = json!({"date":v.split('T').next().unwrap()});
             } else {
@@ -540,7 +565,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             let ids = a
                 .arg(0)?
                 .split(',')
-                .map(str::trim)
+                .map(|s| s.trim_matches(js_space))
                 .filter(|s| !s.is_empty())
                 .map(|id| json!({"id":id}))
                 .collect::<Vec<_>>();
@@ -560,7 +585,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             for (id, v) in cal {
                 println!("Calendar: {id}");
                 for e in items(v, "errors") {
-                    opt(e, "reason", "  Error");
+                    println!("  Error: {}", text(e, "reason"));
                 }
                 let busy = items(v, "busy");
                 if busy.is_empty() {
@@ -569,8 +594,8 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 for period in busy {
                     println!(
                         "  Busy: {} - {}",
-                        text(period, "start"),
-                        text(period, "end")
+                        js_field(period, "start"),
+                        js_field(period, "end")
                     );
                 }
                 println!();

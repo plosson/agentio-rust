@@ -1,4 +1,4 @@
-import {mock} from "bun:test";
+import {mock,setSystemTime} from "bun:test";
 import {strict as assert} from "node:assert";
 import {redirect,compareGoogle} from "./google";
 import {calendar} from "@googleapis/calendar";
@@ -26,6 +26,20 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     body.conferenceData.createRequest.requestId="normalized";
   }
   calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  if(path.endsWith("/sparse"))return Response.json({
+    id:"sparse",start:{dateTime:"",date:"2026-03-26"},end:{date:"2026-03-27"},
+    attendees:[{displayName:"guest"}],reminders:{overrides:[{method:"popup"}]},
+    conferenceData:{entryPoints:[{entryPointType:"video"}]}
+  });
+  if(path.endsWith("/unknown"))return Response.json({...event,attendees:[{email:"other@example.org"}]});
+  if(path.endsWith("/all-day"))return Response.json({id:"all-day",start:{date:"2026-03-26"},end:{date:"2026-03-27"}});
+  if(path.endsWith("/freeBusy") && body.items[0].id==="empty")return Response.json({});
+  if(path.endsWith("/freeBusy") && body.items[0].id==="partial")return Response.json({calendars:{partial:{errors:[{}],busy:[{start}]}}});
+  if(path.endsWith("/gateway"))return new Response("Temporarily unavailable",{status:503});
+  if(path.endsWith("/multiple"))return Response.json({error:{errors:[{message:"first"},{message:"second"}]}},{status:400});
+  if(path.endsWith("/expired"))return Response.json({error:"grant expired"},{status:401});
+  if(path.endsWith("/opaque"))return Response.json({},{status:500});
+  if(path.endsWith("/gone"))return Response.json({error:{code:404,message:"gone"}},{status:400});
   if(path.endsWith("/missing"))return Response.json({error:{message:"not found"}},{status:404});
   if(path.endsWith("/blocked"))return Response.json({error:{message:"Calendar inaccessible"}},{status:403});
   if(path.endsWith("/calendarList"))return Response.json({items:[{id:"owner",primary:true,summary:"Work",description:"📅".repeat(42),accessRole:"owner",timeZone:"UTC"},{id:"unnamed"}]});
@@ -43,6 +57,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 const url=server.url.origin;
 redirect(url,[sdk.calendarList,sdk.events,sdk.calendars,sdk.settings,sdk.freebusy]);
 mock.module("@googleapis/calendar",()=>({calendar:()=>sdk}));
+const {isIanaTimeZone}=await import("../../src/plugins/google/gcal/timezone");
+const zones=process.env.GOOGLE_TEST_ZONES!.split(",");
+delete process.env.GOOGLE_TEST_ZONES;
 const {registerGCalCommands}=await import("../../src/plugins/google/gcal/commands");
 const cases=[
   ["calendars","--limit","100000000000000000000"],["calendars","--limit","\ufeff2items"],["calendars","--limit","500"],
@@ -50,7 +67,24 @@ const cases=[
   ["events","--days","0","--from",start],
   ["events","--tomorrow"],
   ["search","planning","--calendar","work@example.org","--from",start,"--to",end],
-  ["get","primary","abc"],
+  ["get","primary","abc"],["get","primary","sparse"],
+  ["get","work+one@example.org","event #1/2"],
+  ["respond","primary","abc","--status","AcCePtEd","--comment","yes"],
+  ["respond","primary","abc","--status","DECLINED"],
+  ["respond","primary","unknown","--status","tentative"],
+  ["freebusy","\ufeffpartial, , second","--from",start,"--to",end],
+  ["freebusy","empty","--from",start,"--to",end],
+  ["update","primary","all-day","--rrule","RRULE:FREQ=DAILY","--all-day"],
+  ["update","primary","all-day","--from",start,"--to",end,"--rrule","RRULE:FREQ=WEEKLY"],
+  ["update","primary","abc","--add-attendee","C@example.org","--add-attendee","c@example.org","--rrule","RRULE:FREQ=DAILY","--rrule","EXDATE:20260329"],
+  ["update","primary","abc","--timezone","\ufeffEurope/Brussels\ufeff","--to","\ufeff"+end],
+  ["create","--summary","Empty","--from","","--to",""],
+  ["create","--summary","Reminder","--from",start,"--to",end,"--reminder","popup:1m","--reminder","email:invalid"],
+  ["create","--summary","Offset","--from",start,"--to",end,"--timezone","europe/london"],
+  ["get","primary","gateway"],["get","primary","multiple"],["get","primary","expired"],
+  ["get","primary","opaque"],["get","primary","gone"],
+  ["update","primary","multiple","--summary","Demo"],["respond","primary","gateway","--status","accepted"],
+  ["create","gateway","--summary","Demo","--from",start,"--to",end,"--rrule","RRULE:FREQ=DAILY"],
   ["get","primary","missing"],["get","primary","blocked"],
   ["create","--summary","Once","--from",start,"--to",end],
   ["create","--summary","Explicit","--from",start,"--to",end,"--rrule","RRULE:FREQ=DAILY","--timezone","Etc/GMT+1"],
@@ -83,9 +117,50 @@ const cases=[
   ["respond","primary","organizer","--status","declined"],
   ["freebusy","first, second","--from",start,"--to",end],
 ];
+let count=0;
+async function check(args:string[],options={}){
+  await compareGoogle(registerGCalCommands,["gcal",...args],url+"/calendar/v3",calls,options);
+  count++;
+}
 try {
-  for(const args of cases){
-    await compareGoogle(registerGCalCommands,["gcal",...args],url+"/calendar/v3",calls);
+  for(const args of cases)await check(args);
+  for(const args of [
+    ["respond","primary","abc","--status","maybe"],
+    ["update","primary","abc","--attendee","a","--add-attendee","b"],
+    ["update","primary","abc","--timezone","Factory"],
+    ["update","primary","abc","--timezone","Mars/Olympus"],
+    ["freebusy","\ufeff, ,","--from",start,"--to",end],
+    ["create","--summary","Demo","--from",start,"--to",end,"--reminder","popup:"],
+  ])await check(args,{invalid:true});
+  for(const args of [
+    ["create","--summary","Demo","--from",start,"--to",end,"--description",""],
+    ["create","--summary","Demo","--from",start,"--to",end,"--description","explicit"],
+    ["update","primary","abc"],["update","primary","abc","--description",""],
+  ])await check(args,{stdin:"\ufeff  Notes\nmore  \ufeff"});
+  for(const args of [
+    ["create","--summary","Demo","--from",start,"--to",end,"--rrule","RRULE:FREQ=WEEKLY"],
+    ["update","primary","abc","--add-attendee","other@example.org"],
+    ["respond","primary","abc","--status","Tentative"],["delete","primary","abc"]
+  ])await check(args,{readOnly:true});
+  // Pin both clocks, including windows that land in a skipped or repeated hour.
+  for(const [zone,instant] of [
+    ["Europe/Brussels","2026-03-28T01:30:00Z"],["Europe/Brussels","2026-10-24T00:30:00Z"],
+    ["Europe/Brussels","2026-02-27T01:30:00Z"],["America/New_York","2026-03-07T07:30:00Z"],
+    ["America/Santiago","2026-09-05T16:30:00Z"],["America/Santiago","2026-09-06T16:30:00Z"],
+    ["Pacific/Apia","2011-12-29T22:30:00Z"],["UTC","2026-12-31T23:59:59.999Z"]
+  ]){
+    process.env.TZ=zone;
+    process.env.GOOGLE_CALENDAR_NOW=instant;
+    setSystemTime(new Date(instant));
+    for(const args of [
+      ["events","--days","1"],["events","--today","--tomorrow"],["events","--tomorrow"],
+      ["events","--days","2days","--from",start],["search","holiday"],
+      ["search","holiday","--to",end],["search","holiday","--from",start],
+    ])await check(args);
   }
-  console.log("Matched "+cases.length+" Google Calendar requests and outputs against Bun");
-} finally {server.stop(true);}
+  console.log("Matched "+count+" Google Calendar requests and outputs against Bun");
+  for(const zone of zones){
+    await check(["update","primary","abc","--timezone",zone],{invalid:!isIanaTimeZone(zone)});
+  }
+  console.log("Matched "+zones.length+" embedded time zone names against Bun");
+} finally {setSystemTime();server.stop(true);}

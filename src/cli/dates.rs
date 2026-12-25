@@ -13,7 +13,7 @@ pub(crate) fn option(raw: &str, flag: &str) -> super::Result<DateTime<Utc>> {
 // Date-only ISO values use UTC. Local date-times use the host time zone,
 // while Z and explicit offsets describe an instant regardless of local time.
 pub(crate) fn absolute_time(raw: &str) -> Option<i64> {
-    use chrono::{Local, NaiveDate, NaiveTime, Timelike};
+    use chrono::{NaiveDate, NaiveTime, Timelike};
     if let Ok(date) = DateTime::parse_from_rfc2822(raw) {
         return Some(date.timestamp_millis());
     }
@@ -83,23 +83,7 @@ pub(crate) fn absolute_time(raw: &str) -> Option<i64> {
     }
     let dt = date.and_time(time);
     if zone.is_empty() {
-        // JS chooses the first occurrence of an overlap and advances a
-        // skipped wall time by the gap, using the pre-transition offset.
-        return match dt.and_local_timezone(Local) {
-            chrono::LocalResult::Single(at) => Some(at.timestamp_millis()),
-            chrono::LocalResult::Ambiguous(a, b) => Some(a.min(b).timestamp_millis()),
-            chrono::LocalResult::None => {
-                let prior = dt
-                    .checked_sub_days(Days::new(1))?
-                    .and_local_timezone(Local)
-                    .single()?;
-                Some(
-                    dt.and_local_timezone(*prior.offset())
-                        .single()?
-                        .timestamp_millis(),
-                )
-            }
-        };
+        return local_datetime(dt).map(|d| d.timestamp_millis());
     }
     if !matches!(zone, "Z" | "z")
         && !(zone.len() == 5 || (zone.len() == 6 && zone.as_bytes()[3] == b':'))
@@ -110,4 +94,27 @@ pub(crate) fn absolute_time(raw: &str) -> Option<i64> {
     DateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f%#z")
         .ok()
         .map(|d| d.timestamp_millis())
+}
+
+// JS chooses the first occurrence of an overlap and advances a skipped
+// wall time by the gap, using the pre-transition offset.
+pub(crate) fn local_datetime(dt: chrono::NaiveDateTime) -> Option<DateTime<chrono::Local>> {
+    use chrono::Local;
+    match dt.and_local_timezone(Local) {
+        // At the exact transition boundary chrono can return the prior
+        // offset. Re-resolve the instant before doing more calendar math.
+        chrono::LocalResult::Single(at) => Some(at.to_utc().with_timezone(&Local)),
+        chrono::LocalResult::Ambiguous(a, b) => Some(a.min(b)),
+        chrono::LocalResult::None => {
+            let prior = dt
+                .checked_sub_days(Days::new(1))?
+                .and_local_timezone(Local)
+                .single()?;
+            Some(
+                dt.and_local_timezone(*prior.offset())
+                    .single()?
+                    .with_timezone(&Local),
+            )
+        }
+    }
 }

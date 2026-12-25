@@ -221,6 +221,10 @@ try{
       [403,{error:{message:"Insufficient permission"}}],
       [429,{error:{message:"Rate limit exceeded"}}],
       [404,{error:{message:"Resource not found"}}],
+      [503,{error:{errors:[{message:"first"},{message:"second"}]}}],
+      [401,{error:"invalid_grant"}],
+      [400,"Request rejected"],
+      [500,{}],
       ...(id==="gchat"?[[200,{},"webhook"]]:[])
     ] as const){
       const credentials=email==="webhook"?{type:"webhook"}:{email,type:"oauth",

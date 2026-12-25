@@ -125,17 +125,26 @@ impl<'a> Client<'a> {
         if status.as_u16() == 204 {
             return Ok(Value::Null);
         }
-        let data = read_api_json(response.body_mut(), 32 * 1024 * 1024);
         if !status.is_success() {
-            let message = data
-                .ok()
-                .and_then(|v| v["error"]["message"].as_str().map(String::from))
-                .filter(|s| !s.is_empty() && safe_message(s, token))
-                .unwrap_or_else(|| format!("Service returned HTTP {}", status.as_u16()));
+            let error = read_api_error(response.body_mut(), token);
+            let code = error["error"]["code"]
+                .as_u64()
+                .filter(|n| (400..=599).contains(n))
+                .map_or(status.as_u16(), |n| n as u16);
+            let message = error["error"]["message"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    if error.is_null() {
+                        format!("Service returned HTTP {}", status.as_u16())
+                    } else {
+                        format!("Request failed with status code {}", status.as_u16())
+                    }
+                });
             return Err((
                 status.as_u16(),
                 Error(
-                    if status.as_u16() == 404 {
+                    if code == 404 {
                         "NOT_FOUND"
                     } else {
                         "API_ERROR"
@@ -144,7 +153,7 @@ impl<'a> Client<'a> {
                 ),
             ));
         }
-        data.map_err(|e| (status.as_u16(), e))
+        read_api_json(response.body_mut(), 32 * 1024 * 1024).map_err(|e| (status.as_u16(), e))
     }
 }
 fn api_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
@@ -168,6 +177,8 @@ fn transfer_errors_hide_reflected_credentials() {
     for data in [
         "Access denied for a+b/c",
         "Access denied for a%2Bb%2Fc",
+        r#"{"error":{"errors":[{"message":"a%2Bb%2Fc"}]}}"#,
+        r#"{"error":"a+b/c"}"#,
         r#"{"error":{"message":"denied a\u002bb\/c"}}"#,
     ] {
         let mut body = ureq::Body::builder().data(data);
@@ -182,16 +193,28 @@ fn read_api_error(body: &mut ureq::Body, token: &str) -> Value {
         return Value::Null;
     };
     let text = api_text(&bytes);
-    let value: Value =
-        serde_json::from_str(&text).unwrap_or_else(|_| json!({"error":{"message":text}}));
+    let mut value: Value =
+        serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.into_owned()));
+    // The SDK prefers the top-level error message, then joins individual
+    // service diagnostics. Keep the original error reasons for Docs probes.
+    if let Some(message) = value.as_str().or_else(|| value["error"].as_str()) {
+        value = json!({"error":{"message":message}});
+    } else if !value["error"]["message"].is_string() {
+        let details = items(&value["error"], "errors")
+            .iter()
+            .filter_map(|detail| detail["message"].as_str())
+            .collect::<Vec<_>>();
+        if !details.is_empty() {
+            value["error"]["message"] = details.join("\n").into();
+        }
+    }
     if value["error"]["message"]
         .as_str()
         .is_some_and(|s| !safe_message(s, token))
     {
-        Value::Null
-    } else {
-        value
+        return Value::Null;
     }
+    if value.is_null() { json!({}) } else { value }
 }
 
 fn app() -> Result<(String, String)> {
@@ -1162,6 +1185,12 @@ mod comparison {
         )
         .unwrap();
         println!("BEGIN OUTPUT");
+        if args.path[0] == "gcal"
+            && let Err(Error(code, msg)) = calendar::prepare(&mut args)
+        {
+            println!("{code}: {msg}\nEND OUTPUT");
+            return;
+        }
         if args.path[0] == "gchat"
             && let Err(Error(code, msg)) = chat::prepare(&mut args)
         {
@@ -1222,7 +1251,7 @@ mod comparison {
                     gmail::execute(&ctx, &client)
                 }
             }
-            "gcal" => calendar::validate(&args).and_then(|_| calendar::execute(&ctx, &client)),
+            "gcal" => calendar::execute(&ctx, &client),
             "gtasks" => tasks::validate(&args).and_then(|_| tasks::execute(&ctx, &client)),
             _ => panic!("unsupported Google fixture"),
         };
@@ -1238,7 +1267,14 @@ mod comparison {
         println!("END OUTPUT");
     }
     fn compare(script: &str) {
-        let status = std::process::Command::new("bun")
+        let mut command = std::process::Command::new("bun");
+        if script == "tests/calendar.ts" {
+            command.env(
+                "GOOGLE_TEST_ZONES",
+                jiff_tzdb::available().collect::<Vec<_>>().join(","),
+            );
+        }
+        let status = command
             .arg(script)
             .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
             .status()
