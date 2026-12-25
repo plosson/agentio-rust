@@ -19,7 +19,7 @@ base=$(cat "$HOME/mock")
 r pagerio profile add --url "$base/p/abcdefghijklmnop"
 compare pagerio send " Hello " --idempotency-key fixture --json
 compare pagerio send Hello --idempotency-key fixture
-printf '%s\ntest\nuser\n' "$base" | r discourse profile add
+bun tests/discourse-setup.ts "$base"
 compare discourse categories
 compare discourse list --category examples --page 2
 compare discourse get 5

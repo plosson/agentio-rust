@@ -1,3 +1,4 @@
+import {setupForum} from "./discourse-setup";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
@@ -47,15 +48,17 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   return new Response("unexpected path",{status:404});
 }});
 const base=server.url.origin+"/forum";
-async function run(client:string[],args:string[],input=""){
+async function run(client:string[],args:string[]){
   calls.length=0;
-  const child=Bun.spawn([...client,...args],{env:process.env,stdin:input?Buffer.from(input):"ignore",
+  const child=Bun.spawn([...client,...args],{env:process.env,stdin:"ignore",
     stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   assert(!out.includes(key)&&!err.includes(key),"credential exposed");
   return {code,out,err,requests:calls.splice(0)};
 }
 assert.equal((await run(rust,["vault","init","--no-migrate"])).code,0);
+const referenceEnv={...process.env,AGENTIO_HOME:home+"/bun"};
+assert.equal(Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env:referenceEnv}).exitCode,0);
 const {discourseProfileAdd}=await import("../../src/plugins/discourse/commands");
 const {checkAnswer}=await import("../../src/plugins/setup-inputs");
 const {loadVault}=await import("../../src/vault/vault");
@@ -68,7 +71,11 @@ async function setup(url:string,scenario="",apiKey=key,user=username){
     result=await discourseProfileAdd({},{ask:async spec=>checkAnswer(spec,answers[i++]),log:s=>messages.push(s)} as any);
   }catch(e){if(!e.code)throw e;expected="Error ["+e.code+"]: "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
   const requests=calls.splice(0);
-  const actual=await run(rust,["discourse","profile","add","--read-only"],answers.join("\n")+"\n");
+  const cli={...await setupForum(answers,["--read-only"],bun,referenceEnv),requests:calls.splice(0)};
+  const actual={...await setupForum(answers,["--read-only"]),requests:calls.splice(0)};
+  assert(!actual.out.includes(key)&&!actual.err.includes(key),"credential exposed");
+  assert(!cli.out.includes(key)&&!cli.err.includes(key),"credential exposed");
+  assert.deepEqual(actual,cli);
   assert.deepEqual(actual.requests,requests);
   for(const s of messages)assert(actual.err.includes(s),s);
   const data=await loadVault();
@@ -79,7 +86,7 @@ async function setup(url:string,scenario="",apiKey=key,user=username){
   }else{
     assert.equal(actual.code,0,actual.err);
     assert.deepEqual(data.credentials.discourse[username],result.credentials);
-    assert.equal(actual.out,'Profile "'+result.suggestedProfileName+'" configured!\n'+result.info+'\nAccess: read-only\n');
+    assert(actual.out.endsWith('Profile "'+result.suggestedProfileName+'" configured!\n'+result.info+'\nAccess: read-only\n'));
   }
   count++;
 }
