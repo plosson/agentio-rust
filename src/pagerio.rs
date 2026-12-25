@@ -1,28 +1,75 @@
 use crate::{cli::*, plugins::Context, profiles};
 use serde_json::{Value, json};
 use std::time::Duration;
-pub(crate) fn validate_url(url: &str) -> Result<()> {
-    let uri = url
-        .parse::<ureq::http::Uri>()
-        .map_err(|_| invalid("Invalid pager URL"))?;
-    if uri.authority().is_none_or(|a| a.as_str().contains('@'))
-        || uri.query().is_some()
-        || url.contains('#')
-        || !matches!(
-            (uri.scheme_str(), uri.host()),
-            (Some("https"), Some(_)) | (Some("http"), Some("localhost" | "127.0.0.1" | "[::1]"))
-        )
-        || !uri
+
+const ADD: &str = "Copy it with the Copy button on the dashboard (https://pagerio.chuut.com), then run: agentio pagerio profile add";
+
+// The URL itself grants send access. Never put it in a diagnostic.
+pub(crate) fn parse_url(input: &str) -> Result<url::Url> {
+    let bad = || {
+        invalid(format!(
+            "That is not a pager URL. It looks like https://pagerio.chuut.com/p/ followed by 16 letters and digits\nSuggestion: {ADD}"
+        ))
+    };
+    let mut url = url::Url::parse(input.trim()).map_err(|_| bad())?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(url.scheme() == "https" || url.scheme() == "http" && local)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some_and(|s| !s.is_empty())
+        || url.fragment().is_some_and(|s| !s.is_empty())
+        || !url
             .path()
             .strip_prefix("/p/")
             .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
     {
-        return Err(invalid("Invalid pager URL"));
+        return Err(bad());
     }
-    Ok(())
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
 }
-pub(crate) fn post(url: &str, input: Option<Value>, key: Option<&str>) -> Result<Value> {
-    validate_url(url)?;
+fn host(url: &url::Url) -> &str {
+    &url[url::Position::BeforeHost..url::Position::AfterPort]
+}
+
+fn failure(status: u16, data: &Value, url: &url::Url) -> Error {
+    let token = &url.path()[3..];
+    let detail = data["error"]["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.replace(url.as_str(), "[pager url]")
+                .replace(token, "[token]")
+        });
+    match status {
+        400 | 413 => invalid(format!(
+            "Pocket Pager refused the page: {}",
+            detail.as_deref().unwrap_or("invalid request")
+        )),
+        404 => Error(
+            "NOT_FOUND",
+            format!("Pocket Pager does not know this pager URL\nSuggestion: {ADD}"),
+        ),
+        429 => Error(
+            "RATE_LIMITED",
+            format!(
+                "Pocket Pager: {}\nSuggestion: Wait a minute, then send again",
+                detail.as_deref().unwrap_or("too many pages")
+            ),
+        ),
+        _ => Error(
+            "API_ERROR",
+            match detail {
+                Some(msg) => format!("Pocket Pager error: {msg}"),
+                None => format!("Pocket Pager answered {status}"),
+            },
+        ),
+    }
+}
+pub(crate) fn post(raw: &str, input: Option<Value>, key: Option<&str>) -> Result<Value> {
+    let url = parse_url(raw)?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(30)))
@@ -30,107 +77,109 @@ pub(crate) fn post(url: &str, input: Option<Value>, key: Option<&str>) -> Result
         .build()
         .into();
     let mut req = agent
-        .post(url)
+        .post(url.as_str())
         .header("Accept", "application/json")
         .header("Content-Type", "application/json");
     if let Some(key) = key {
         req = req.header("Idempotency-Key", key)
     }
+    // A known pager rejects malformed JSON after checking the token. Never send
+    // a valid page during profile setup or a status check.
     let check = input.is_none();
-    let mut response = req
-        .send(
-            input
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "{".into())
-                .as_str(),
+    let body = input.map(|v| v.to_string()).unwrap_or_else(|| "{".into());
+    let mut res = req.send(body.as_bytes()).map_err(|_| {
+        Error(
+            "NETWORK_ERROR",
+            format!(
+                "Cannot reach Pocket Pager at {}\nSuggestion: Check your network and retry",
+                host(&url)
+            ),
         )
-        .map_err(|_| Error("NETWORK_ERROR", "Cannot reach Pocket Pager".into()))?;
-    let status = response.status().as_u16();
-    match status {
-        400 if check => Ok(Value::Null),
-        400 | 413 => Err(invalid("Pocket Pager refused the page: invalid request")),
-        404 => Err(Error(
-            "NOT_FOUND",
-            "Pocket Pager does not know this pager URL".into(),
-        )),
-        429 => Err(Error("RATE_LIMITED", "Pocket Pager: too many pages".into())),
-        200..=299 if !check => response
-            .body_mut()
-            .read_json::<Value>()
-            .ok()
-            .filter(|v| v["id"].is_string() && v["view_url"].is_string())
-            .ok_or_else(|| {
-                Error(
-                    "API_ERROR",
-                    "Pocket Pager accepted the page but its answer could not be read".into(),
-                )
-            }),
-        _ => Err(Error(
-            "API_ERROR",
-            format!("Pocket Pager answered {status}"),
-        )),
+    })?;
+    let status = res.status();
+    if check && status.as_u16() == 400 {
+        return Ok(Value::Null);
     }
+    let data: Value = res.body_mut().read_json().unwrap_or_default();
+    if check || !status.is_success() {
+        return Err(failure(status.as_u16(), &data, &url));
+    }
+    if !data["id"].is_string() || !data["view_url"].is_string() {
+        return Err(Error(
+            "API_ERROR",
+            "Pocket Pager accepted the page but its answer could not be read".into(),
+        ));
+    }
+    Ok(data)
 }
-pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
-    let url = a.get("url").ok_or_else(|| invalid("Missing --url"))?.trim();
-    post(url, None, None)?;
-    let parsed = url::Url::parse(url).map_err(|_| invalid("Invalid pager URL"))?;
-    let host = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
+pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+    let raw = match a.get("url") {
+        Some(s) => s.trim().to_owned(),
+        None => prompt("? Pager URL", true)?,
+    };
+    if raw.is_empty() {
+        return Err(invalid("Pager URL is required"));
+    }
+    let url = parse_url(&raw)?;
+    post(url.as_str(), None, None)?;
     profiles::add(
         store,
         a,
         "pagerio",
         "default",
-        json!({"url":url}),
-        Some(&format!("Connected to Pocket Pager at {host}")),
+        json!({"url":url.as_str()}),
+        Some(&format!("Connected to Pocket Pager at {}", host(&url))),
     )?;
+    Ok(())
+}
+pub fn prepare(a: &Args) -> Result<()> {
+    if a.path != ["pagerio", "send"] {
+        return Ok(());
+    }
+    if a.pos.first().is_some_and(|s| s.trim().is_empty()) {
+        return Err(invalid("The message cannot be empty"));
+    }
+    for key in ["title", "details", "link", "group", "idempotency-key"] {
+        if a.get(key).is_some_and(|s| s.trim().is_empty()) {
+            return Err(invalid(format!("--{key} cannot be empty")));
+        }
+    }
     Ok(())
 }
 pub fn run(ctx: &Context) -> Result<()> {
     let a = ctx.args;
+    ctx.writable("send a page")?;
     let mut body = json!({});
+    if let Some(msg) = a.pos.first() {
+        body["message"] = msg.trim().into()
+    }
     for (flag, k) in [
-        ("message", "message"),
         ("title", "title"),
         ("details", "details"),
         ("link", "url"),
         ("group", "group"),
     ] {
-        if let Some(s) = if flag == "message" {
-            a.pos.first().map(String::as_str)
-        } else {
-            a.get(flag)
-        } {
-            if s.trim().is_empty() {
-                return Err(invalid(format!("{flag} cannot be empty")));
-            }
+        if let Some(s) = a.get(flag) {
             body[k] = s.trim().into()
         }
     }
-    let key = a.get("idempotency-key").map(str::trim);
-    if key == Some("") {
-        return Err(invalid("--idempotency-key cannot be empty"));
-    }
-    ctx.writable("send a page")?;
     let url = ctx.credentials["url"]
         .as_str()
         .ok_or_else(|| config("Missing pager URL"))?;
-    let v = post(url, Some(body), key)?;
+    let v = post(url, Some(body), a.get("idempotency-key").map(str::trim))?;
     if a.has("json") {
         println!("{v:#}")
     } else {
         println!(
             "Page sent\n  ID: {}\n  View: {}",
-            v["id"].as_str().unwrap(),
-            v["view_url"].as_str().unwrap()
+            crate::google::text(&v, "id"),
+            crate::google::text(&v, "view_url")
         )
     }
     Ok(())
 }
-
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let raw = crate::google::text(c, "url");
-    post(raw, None, None)?;
-    let url = url::Url::parse(raw).map_err(|_| invalid("Invalid pager URL"))?;
-    Ok(url[url::Position::BeforeHost..url::Position::AfterPort].into())
+    let url = parse_url(crate::google::text(c, "url"))?;
+    post(url.as_str(), None, None)?;
+    Ok(host(&url).into())
 }

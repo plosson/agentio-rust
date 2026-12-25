@@ -489,12 +489,6 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
     if unlocked && state.data.is_none() {
         return Err(Error("AUTH_FAILED", "Cannot unlock vault".into()));
     }
-    if !unlocked && home.join("passkeys.json").exists() {
-        let dir = home.to_owned();
-        std::thread::spawn(move || {
-            let _ = passkeys::page(&dir, false);
-        });
-    }
     let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(signal, stopping.clone())?;
@@ -516,6 +510,7 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
     } else {
         println!("Daemon API listening on {addr}");
     }
+    passkeys::page_on_boot(home, unlocked, state.json);
     state.sessions.reconcile(home, state.data.as_ref());
     let mut pending = std::collections::VecDeque::new();
     let mut keepalive = keepalive::Keepalive::default();

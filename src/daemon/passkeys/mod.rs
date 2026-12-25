@@ -327,28 +327,59 @@ impl Passkeys {
         Ok(response)
     }
 }
-pub(super) fn page(home: &Path, test: bool) -> Result<()> {
-    let target = &load(home)?["notify"];
+fn page(target: &Value, title: &str, message: &str) -> Result<()> {
     if target.is_null() {
         return Err(Error("NOT_FOUND", "No restart notification is set".into()));
     }
-    let (title, message) = if test {
-        (
-            "agentio test",
-            "Pages like this arrive when the hub restarts locked.",
-        )
-    } else {
-        (
-            "agentio locked",
-            "The hub restarted and needs to be unlocked.",
-        )
-    };
     crate::pagerio::post(
         text(target, "url"),
         Some(json!({"title":title,"message":message,"url":format!("{}/ui",text(target,"hubUrl"))})),
         None,
     )?;
     Ok(())
+}
+
+// The hub can page its owner while the vault is locked. The copy of the
+// target in the passkey store is private, including on failure.
+fn boot_outcome(home: &Path, unlocked: bool) -> String {
+    if unlocked {
+        return "unlocked".into();
+    }
+    let file = match load(home) {
+        Ok(file) => file,
+        Err(e) => return format!("failed reason=store code={}", e.0),
+    };
+    let target = &file["notify"];
+    if target.is_null() {
+        return "no-target".into();
+    }
+    if crate::pagerio::parse_url(text(target, "url")).is_err() {
+        return "failed reason=store".into();
+    }
+    match page(target, "agentio hub restarted", "Tap to unlock the vault.") {
+        Ok(()) => "sent".into(),
+        Err(e) => {
+            let reason = if e.0 == "NETWORK_ERROR" {
+                "network"
+            } else {
+                "pager"
+            };
+            format!("failed reason={reason} code={}", e.0)
+        }
+    }
+}
+
+pub(super) fn page_on_boot(home: &Path, unlocked: bool, json: bool) {
+    let dir = home.to_owned();
+    std::thread::spawn(move || {
+        let outcome = boot_outcome(&dir, unlocked);
+        let line = format!("{} boot-page outcome={outcome}", now());
+        if json {
+            eprintln!("{line}")
+        } else {
+            println!("{line}")
+        }
+    });
 }
 pub(super) fn manage(
     home: &Path,
@@ -378,15 +409,21 @@ pub(super) fn manage(
                 Some(Value::String(id)) => {
                     let url = data["credentials"]["pagerio"][id]["url"]
                         .as_str()
-                        .ok_or_else(|| Error("NOT_FOUND", "Unknown Pagerio profile".into()))?;
-                    crate::pagerio::validate_url(url)?;
+                        .ok_or_else(|| {
+                            Error("NOT_FOUND", "No pagerio profile with that name".into())
+                        })?;
+                    let url = crate::pagerio::parse_url(url)?.to_string();
                     json!({"url":url,"profile":id,"hubUrl":origin})
                 }
-                _ => return Err(invalid("Expected a profile or null")),
+                _ => return Err(invalid("profile must be a string or null")),
             }
         }
         ("POST", "/notify/test") => {
-            page(home, true)?;
+            page(
+                &file["notify"],
+                "agentio test",
+                "Pages like this arrive when the hub restarts locked.",
+            )?;
             return Ok((204, Value::Null));
         }
         ("DELETE", path) => {
