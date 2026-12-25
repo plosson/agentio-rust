@@ -27,7 +27,7 @@ export async function checkPublicHub(url:string) {
   }
   const guide=await (await fetch(url+"/install.md")).text();
   assert(guide.includes("agentio login "+url));
-  assert(guide.includes("plosson/agentio-rust.git"));
+  assert(guide.includes("cargo install --locked --git https://github.com/plosson/agentio-rust.git agentio agentio-session"));
   assert(!guide.includes("docker fixture password"));
   const forwarded=await (await fetch(url+"/install.md",{headers:{"X-Forwarded-Proto":"https"}})).text();
   assert(forwarded.includes("agentio login https://"));

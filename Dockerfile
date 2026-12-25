@@ -32,23 +32,27 @@ RUN mkdir src && echo 'fn main(){}' > src/main.rs && cargo build --locked --rele
 COPY session/src src
 RUN cargo build --locked --release --offline -j 4
 
+FROM session AS source-install-test
+RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+COPY --from=build-base /usr/local/cargo/registry/ /usr/local/cargo/registry/
+WORKDIR /work/source
+COPY Cargo.* catalog.json ./
+COPY src src
+COPY session/Cargo.* session/
+COPY session/src session/src
+COPY tests/source-install.sh /work/source-install.sh
+CMD ["sh", "/work/source-install.sh"]
+
 # Only the downloadable CLI opts into unattended updates. The worker must
 # come from the same package version and is installed next to the CLI.
 FROM build-base AS release-build
-COPY --from=session /work/session/Cargo.toml /tmp/worker.toml
-COPY --from=session /work/session/target/release/agentio-session /tmp/agentio-session
-RUN set -eu; \
-    version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"; \
-    test -n "$version"; grep -Fx "version = \"$version\"" /tmp/worker.toml; \
-    case "$(uname -m)" in aarch64) arch=arm64;; x86_64) arch=x64;; *) exit 1;; esac; \
-    AGENTIO_RELEASE_BUILD=1 cargo build --release --locked --offline; \
-    mkdir /dist; \
-    install -m 755 target/release/agentio "/dist/agentio-linux-$arch"; \
-    install -m 755 /tmp/agentio-session "/dist/agentio-session-linux-$arch"; \
-    cd /dist; sha256sum agentio-* > "SHA256SUMS-linux-$arch"
+COPY --from=session /work/session/Cargo.toml session/Cargo.toml
+COPY --from=session /work/session/target/release/agentio-session session/target/release/agentio-session
+COPY scripts/release.sh scripts/release.sh
+RUN CARGO_NET_OFFLINE=true sh scripts/release.sh --worker-built
 
 FROM scratch AS release
-COPY --from=release-build /dist/ /
+COPY --from=release-build /work/rust/dist/ /
 
 FROM debian:trixie-slim AS release-test
 COPY --from=release / /dist/

@@ -2,6 +2,16 @@
 
 This is an in-progress port of Agentio 3.61.1 at `c7b5aa88176bb0261546d1efd152cd8000030854`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/c7b5aa88176bb0261546d1efd152cd8000030854) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
 
+## Source installation
+
+On macOS or Linux, install a current Rust toolchain, a C compiler, pkg-config and the OpenSSL development files. The following command installs both executables in Cargo’s binary directory. Use an isolated Cargo installation root if you already have another Agentio installation.
+
+```sh
+cargo install --locked --git https://github.com/plosson/agentio-rust.git agentio agentio-session
+```
+
+The daemon looks for `agentio-session` beside `agentio`. The two packages have independent lockfiles because their SQLite libraries use different ABIs.
+
 ## Docker
 
 Run from the repository root. The standalone build uses the checked-in command catalog. It builds two Rust binaries, the CLI and the daemon’s WhatsApp worker. The worker uses SQLCipher and OpenSSL. Its separate Cargo project keeps the SQLite versions used by SQLx and the WhatsApp SDK independent. The final image uses Debian and includes both executables. No host configuration or host binaries are mounted.
@@ -32,6 +42,8 @@ docker build --target release --output type=local,dest=dist .
 docker build --target release-test -t agentio-release-test .
 docker run --network none --rm agentio-release-test
 ```
+
+For a native release build, run `sh scripts/release.sh` from the repository root on the target machine. It checks both package versions, builds with the lockfiles and writes the pair and their SHA-256 manifest to `dist/`. The asset names use `darwin` or `linux` and `arm64` or `x64`, matching the updater. The script does not install binaries or publish releases. The Docker suite tests Linux packaging and a Cargo installation from a disposable Git repository. Native macOS packaging remains unverified.
 
 The optional `compatibility` target adds Bun for explicitly trusted external JavaScript and TypeScript plugins. Both images run the same Rust CLI and WhatsApp worker. Neither image contains the upstream CLI. The reference source is used only for comparisons and catalog generation.
 
@@ -88,7 +100,7 @@ The hub uses the socket peer for address limits. Set `AGENTIO_TRUSTED_IP_HEADER`
 
 The dashboard lists profiles, machines, pending sign-ins and usage. Its daily chart and machine, profile and command totals share one 30-day window and one SQLite snapshot. Up to 16 dashboard status reports can run concurrently. The dashboard authenticates requests immediately. Each report checks the current credentials as it reaches each profile, waits only when that profile is refreshing and retries a failed validation once if a forced refresh returned new credentials. Network calls run without the vault lock. Signing out or locking the vault cancels pending reports and prevents late refresh results from being saved. It shows public account details and service links after sign-in. Browser sessions expire after 30 idle minutes. As in Bun, the browser sends the session cookie to all paths on the hub host. Use a dedicated hostname when reverse proxying the hub. Signing out ends the current session. Locking the vault ends all sessions. The Docker suite opens the interface in headless Chromium and exercises the connection instructions, profile checks and edits, scoped machine approval, usage charts, navigation and locking.
 
-The public `/install.md` guide and `/mcp` discovery endpoint work while the vault is locked. The endpoint exposes a single read-only `install_agentio` tool. It returns instructions for installing the Rust CLI with Cargo and connecting to this hub. It does not install software or grant access. A user still needs to approve the machine. Stored MCP definitions and profile credentials are excluded from public discovery. The Cargo command installs the client. A hub hosting WhatsApp also needs the separate session worker.
+The public `/install.md` guide and `/mcp` discovery endpoint work while the vault is locked. The endpoint exposes a single read-only `install_agentio` tool. It returns instructions for installing the Rust CLI and its session worker with Cargo and connecting to this hub. It does not install software or grant access. A user still needs to approve the machine. Stored MCP definitions and profile credentials are excluded from public discovery. The Cargo command installs the client. A hub hosting WhatsApp also needs the separate session worker.
 
 ## Native scope
 

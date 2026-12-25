@@ -5,8 +5,7 @@ use admin::header;
 use std::io::{Cursor, Read};
 
 type Reply = Response<Cursor<Vec<u8>>>;
-const INSTALL: &str =
-    "cargo install --locked --git https://github.com/plosson/agentio-rust.git agentio";
+const INSTALL: &str = "cargo install --locked --git https://github.com/plosson/agentio-rust.git agentio agentio-session";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SVG: &str = include_str!("ui/icon.svg");
 
@@ -125,7 +124,7 @@ The vault at {origin} keeps the account credentials. Its owner decides which pro
 
 ## 1. Install the Rust CLI
 
-If `agentio --version` already works, skip this step. With Rust and Cargo installed on macOS or Linux, run
+If `agentio --version` already works, skip this step. On macOS or Linux, install Rust, Cargo, pkg-config and the OpenSSL development files. Then install the CLI and its session worker together
 
     {INSTALL}
 

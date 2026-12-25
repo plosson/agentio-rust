@@ -6,3 +6,4 @@
 !catalog.json
 !session/Cargo.*
 !session/src/**
+!scripts/release.sh
