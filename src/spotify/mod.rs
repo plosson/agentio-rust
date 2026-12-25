@@ -17,7 +17,7 @@ fn fold(s: &str) -> String {
 }
 use crate::{
     cli::*,
-    google::{enc, items, text},
+    google::{items, text},
     plugins::Context,
     profiles, services,
 };
@@ -221,7 +221,10 @@ fn reference(raw: &str, allowed: &[&str]) -> Result<(String, String)> {
         .filter(|prefix| prefix.eq_ignore_ascii_case("spotify:"))
         .and_then(|_| s[8..].split_once(':'))
         .filter(|(k, id)| {
-            !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphabetic()) && !id.is_empty()
+            !k.is_empty()
+                && k.bytes().all(|b| b.is_ascii_alphabetic())
+                && !id.is_empty()
+                && !id.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
         }) {
         let k = k.to_ascii_lowercase();
         if k == "local" {
@@ -255,7 +258,10 @@ fn reference(raw: &str, allowed: &[&str]) -> Result<(String, String)> {
                 "Bare Spotify ID requires a known type: {s}\nSuggestion: Pass a URI (spotify:track:…) or an open.spotify.com URL, or use a command that implies the type"
             )));
         }
-        if !(14..=128).contains(&s.len()) || !valid_type(allowed[0]) {
+        if !(14..=128).contains(&s.len())
+            || !s.bytes().all(|b| b.is_ascii_alphanumeric())
+            || !valid_type(allowed[0])
+        {
             return Err(invalid(format!("Malformed Spotify ID: {s}")));
         }
         (allowed[0].to_owned(), s.to_owned(), "ID")
@@ -266,17 +272,23 @@ fn reference(raw: &str, allowed: &[&str]) -> Result<(String, String)> {
             allowed.join(" or ")
         )));
     }
-    // Bare IDs must be base62. Structured IDs may also include unreserved
-    // punctuation, but must remain a single non-traversing path segment.
-    if matches!(id.as_str(), "." | "..")
-        || !id.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || (source != "ID" && matches!(b, b'-' | b'_' | b'.' | b'~'))
-        })
-    {
-        return Err(invalid(format!("Malformed Spotify ID: {s}")));
-    }
     Ok((kind, id))
 }
+
+// A URI sent as data can contain punctuation that would change the endpoint
+// in a path. Keep existing percent escapes intact when constructing a URL.
+fn path_id(id: &str) -> Result<&str> {
+    let dots = id.replace("%2e", ".").replace("%2E", ".");
+    if id.is_empty()
+        || matches!(dots.trim_end_matches(' '), "." | "..")
+        || id.contains(['/', '\\', '?', '#'])
+        || id.chars().any(|c| c.is_ascii_control())
+    {
+        return Err(invalid(format!("Malformed Spotify ID: {id}")));
+    }
+    Ok(id)
+}
+
 fn uris(args: &[String], allowed: &[&str]) -> Result<Vec<String>> {
     let lines = if args == ["-"] {
         read_stdin()?
@@ -439,6 +451,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                     "Local Spotify tracks cannot be fetched from the Web API",
                 ));
             }
+            let id = path_id(&id)?;
             let result = detail(api.get(&format!("/{k}s/{id}"))?, &k)?;
             (k, result)
         }
@@ -452,6 +465,22 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
     render(a, &kind, &result);
     Ok(())
 }
+#[test]
+fn identifiers_in_paths_and_request_data() {
+    for value in [
+        ".", "..", "%2e.", ".%2E", "%2e%2E", "../x", "x\\y", "x?y", "x#z", "x\tz",
+    ] {
+        let uri = format!("spotify:track:{value}");
+        let (_, id) = reference(&uri, &["track"]).unwrap();
+        assert_eq!(id, value);
+        assert!(path_id(&id).is_err());
+    }
+    for value in ["a+b", "épisode", "a%2Fb", "cover.v2", "%2Ecover"] {
+        assert_eq!(path_id(value).unwrap(), value);
+    }
+    assert!(reference("invalid-bare-id-1234", &["track"]).is_err());
+}
+
 #[test]
 fn catalog_and_batches() {
     use tiny_http::{Response, Server};

@@ -182,7 +182,7 @@ pub(super) fn catalog(api: &Api, a: &Args) -> Result<()> {
             "audiobook" => "Chapters",
             _ => return Err(invalid("Unsupported Spotify group")),
         };
-        (format!("/{group}s/{id}/{child}"), title.into())
+        (format!("/{group}s/{}/{child}", path_id(&id)?), title.into())
     };
     let (rows, total) = page(api, a, &path, child.trim_end_matches('s'), false)?;
     render(
@@ -270,7 +270,7 @@ fn playlist_id(api: &Api, input: &str) -> Result<Value> {
     let stub = |id: &str| json!({"id":id,"name":id,"uri":format!("spotify:playlist:{id}")});
     if structured(input) || bare {
         let (_, id) = reference(input, &["playlist"])?;
-        match api.get(&format!("/playlists/{}", enc(&id))) {
+        match api.get(&format!("/playlists/{}", path_id(&id)?)) {
             Ok(v) => return decode::catalog(Some(&v), "playlist"),
             Err(_) if structured(input) => return Ok(stub(&id)),
             Err(_) => (),
@@ -492,12 +492,12 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
     }
     if op == "create" {
         let v=api.required("POST","/me/playlists",json!({"name":a.arg(0)?,"description":a.get("description").unwrap_or(""),"public":a.has("public")&&!a.has("collaborative"),"collaborative":a.has("collaborative")}))?;
-        println!("Created {}  {}", text(&v, "name"), text(&v, "uri"));
+        println!("Created {}  {}", js_field(&v, "name"), js_field(&v, "uri"));
         return Ok(());
     }
     let pl = playlist_id(api, a.arg(0)?)?;
     let uri = text(&pl, "uri");
-    let path = format!("/playlists/{}", enc(&js_field(&pl, "id")));
+    let path = format!("/playlists/{}", path_id(&js_field(&pl, "id"))?);
     let entries = format!("{path}/items");
     let mut list = if matches!(op, "add" | "replace" | "remove") {
         uris(&a.pos[1..], &["track", "episode"])?
@@ -576,7 +576,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                 body["snapshot_id"] = s.into()
             }
             let v = api.required("PUT", &entries, body)?;
-            println!("Reordered. snapshot_id={}", text(&v, "snapshot_id"))
+            println!("Reordered. snapshot_id={}", js_field(&v, "snapshot_id"))
         }
         "add" | "replace" | "remove" | "dedupe" => {
             if op == "dedupe" || a.has("skip-duplicates") {
@@ -608,7 +608,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                 println!("Nothing to add");
                 return Ok(());
             }
-            let mut snapshot = a.get("snapshot").unwrap_or("").to_owned();
+            let mut snapshot = a.get("snapshot").map(Value::from);
             let mut position = a
                 .get("position")
                 .map(|s| page_number(s, "--position", false).map(|n| n - 1.))
@@ -617,8 +617,8 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                 let (method, body) = if matches!(op, "remove" | "dedupe") {
                     let mut b =
                         json!({"tracks":chunk.iter().map(|s|json!({"uri":s})).collect::<Vec<_>>()});
-                    if !snapshot.is_empty() {
-                        b["snapshot_id"] = snapshot.clone().into()
+                    if let Some(value) = snapshot.as_ref().filter(|v| js_truthy(v)) {
+                        b["snapshot_id"] = value.clone()
                     }
                     ("DELETE", b)
                 } else {
@@ -636,8 +636,18 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                         b,
                     )
                 };
-                snapshot = text(&api.required(method, &entries, body)?, "snapshot_id").to_owned();
+                let response = api.required(method, &entries, body)?;
+                snapshot = response.get("snapshot_id").cloned();
+                // Only the initial replacement PUT defaults a nullish snapshot
+                // to an empty string. Subsequent batches are ordinary additions.
+                if method == "PUT" && snapshot.as_ref().is_none_or(Value::is_null) {
+                    snapshot = Some(Value::from(""));
+                }
             }
+            let snapshot = snapshot
+                .as_ref()
+                .map(js_label)
+                .unwrap_or_else(|| "undefined".into());
             println!(
                 "{} {} {}(s). snapshot_id={snapshot}",
                 match op {
@@ -727,7 +737,10 @@ fn library_search(api: &Api, a: &Args) -> Result<Value> {
                 js_truthy(&p["collaborative"]) || (me["id"].is_string() && p["ownerId"] == me["id"])
             }) {
                 eprintln!("Searching playlist {}…", text(p, "name"));
-                let path = format!("/playlists/{}/items", enc(text(p, "id")));
+                let Ok(id) = path_id(text(p, "id")) else {
+                    continue;
+                };
+                let path = format!("/playlists/{id}/items");
                 let Ok((rows, _)) = page(api, a, &path, "entry", true) else {
                     continue;
                 };

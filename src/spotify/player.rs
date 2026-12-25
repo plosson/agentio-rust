@@ -253,9 +253,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
             a.get("device")
         },
     )?;
-    let id = target
-        .and_then(|d| d["id"].as_str())
-        .filter(|s| !s.is_empty());
+    let id = target.and_then(|d| d.get("id")).filter(|v| js_truthy(v));
     if action == "play" && a.get("device").is_some_and(|s| !s.is_empty()) && id.is_none() {
         return Err(Error(
             "NO_ACTIVE_DEVICE",
@@ -263,7 +261,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         ));
     }
     if let Some(s) = id {
-        params.push(("device_id", s.to_string()))
+        params.push(("device_id", js_label(s)))
     }
     match action {
         "play" => {
@@ -315,11 +313,20 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         }
         _ => (),
     }
-    control(
-        method,
-        &query(&format!("/me/player/{action}"), &params),
-        data,
-    )?;
+    // These three controls use encodeURIComponent in the Bun client.
+    // The other controls use URLSearchParams, which encodes spaces as +.
+    let path = format!("/me/player/{action}");
+    let path = if matches!(action, "pause" | "next" | "previous")
+        && let Some(id) = id
+    {
+        format!(
+            "{path}?device_id={}",
+            services::encode_component(&js_label(id))
+        )
+    } else {
+        query(&path, &params)
+    };
+    control(method, &path, data)?;
     eprintln!("{msg}");
     Ok(())
 }

@@ -50,6 +50,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const raw=await req.text();
   calls.push({path,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(req.headers.get("content-type")==="image/jpeg"?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
   const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
+  if(mode.startsWith("device-id:") && path==="/me/player/devices")
+    return Response.json({devices:[{...devices[0],id:JSON.parse(mode.slice(10))}]});
+  if(mode.startsWith("batch:") && req.method!=="GET" && calls.length===3){
+    if(mode==="batch:empty")return new Response(null,{status:204});
+    if(mode==="batch:failed")return fail(409,"snapshot changed");
+    return Response.json({snapshot_id:"changed"});
+  }
+  if(mode.startsWith("write:") && req.method!=="GET"){
+    return Response.json(JSON.parse(mode.slice(6)));
+  }
   if(mode==="same-cursor"){
     return Response.json({artists:{items:[item("artist","page"+calls.length)],cursors:{after:calls.length<3?"same":null}}});
   }
@@ -226,6 +236,13 @@ async function check(argv:string[],scenario="",input="",ro=false){
     if(scenario==="move-cross")assert.equal(requests.at(-1).auth,null);
     if(scenario==="move-loop")assert.equal(requests.length,127);
     if(scenario==="move-retry")assert.equal(requests.length,4);
+    if(scenario.startsWith("batch:")){
+      assert.equal(requests.length,scenario==="batch:success"?4:3);
+      if(argv[1]==="remove"){
+        assert.equal(requests[2].body.snapshot_id,"snapshot2");
+        if(requests.length===4)assert.equal(requests[3].body.snapshot_id,"changed");
+      }
+    }
     if(scenario==="large-quota")assert.equal(requests.length,1);
     if(output){
       assert.deepEqual(existsSync(output)?readFileSync(output):undefined,downloaded);
@@ -487,6 +504,34 @@ try{
     await check(["library","contains",ref]);
   }
   const batch=Array.from({length:105},(_,i)=>"spotify:track:t"+i);
+  for(const scenario of ["batch:empty","batch:failed","batch:success"]){
+    for(const op of ["add","remove","replace"])
+      await check(["playlist",op,list,...batch,...batch,...(op==="replace"?["--yes"]:[])],scenario);
+  }
+  for(const id of ["Café + A!~*()' & ?",42,0,false,null]){
+    for(const args of [["pause"],["next"],["previous"],["play"],["seek","123"],["queue","add",song],["transfer","Café"],["play","--device","Café"]])
+      await check(["player",...args],"device-id:"+JSON.stringify(id));
+  }
+  for(const payload of [{},{snapshot_id:null},{snapshot_id:37},{snapshot_id:"rev"},{snapshot_id:false},{snapshot_id:["a","b"]},{name:null,uri:42},null]){
+    for(const args of [
+      ["create","Mix"],["add",list,song],["remove",list,...batch,"--snapshot","s1"],
+      ["reorder",list,"--from","1","--to","2"],["replace",list,song,"--yes"],
+      ["replace",list,...batch,"--yes"],["dedupe",list]
+    ])await check(["playlist",...args],"write:"+JSON.stringify(payload));
+  }
+  for(const id of ["song:version","a b","a+b","été","demo%20song","a/b","a?b#c","song\nline","song\u2028line","id&x=y"]){
+    const ref="spotify:track:"+id;
+    for(const args of [["library","contains",ref],["player","play",ref],["player","queue","add",ref],
+      ["playlist","add",list,ref],["player","play","--context","spotify:album:"+id,"--offset",ref]])
+      await check(args);
+    if(!/[/?#]/.test(id))await check(["get",ref,"--json"]);
+  }
+  for(const id of ["a+b","été","demo%20song","a%2Fb"]){
+    const base="https://open.spotify.com/intl-be/";
+    await check(["get",base+"track/"+id+"?si=demo","--json"]);
+    await check(["playlist","get",base+"playlist/"+id]);
+    await check(["library","save",base+"episode/"+id]);
+  }
   for(const position of ["2","18446744073709551615"])await check(["playlist","add",list,...batch,"--position",position]);
   for(const op of ["save","remove","contains"])await check(["library",op,...batch]);
   await check(["library","contains",...batch],"fail-later");
