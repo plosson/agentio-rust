@@ -107,7 +107,13 @@ features = ["serde"]
 [dependencies.webauthn-attestation-ca]
 version = "=0.6.3"
 
+[dependencies.aws-lc-rs]
+features = ["non-fips"]
+default-features = false
+version = "1.20"
+
 [dependencies.webauthn-rs-proto]
+path = "../webauthn-rs-proto"
 version = "=0.6.3"
 features = ["origin"]
 

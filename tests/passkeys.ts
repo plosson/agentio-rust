@@ -219,27 +219,35 @@ await daemonTest(async(api,origin)=>{
  await api('passkeys/unlock',{response});
  assert((await api('session')).authenticated);
 });
-{
- // Enroll Ed25519 on both daemons. Exercise the extra PRF prompt on Rust.
- const ed=new SoftAuthenticator({prfAtCreate:cmd===bun});
- const pair=await crypto.subtle.generateKey("Ed25519",true,["sign","verify"]);
+let previous=synced.id;
+for(const algorithm of ["Ed25519","ML-DSA-44","RSASSA-PKCS1-v1_5"]){
+ // Exercise the extra PRF prompt on Rust and single-step enrollment on Bun.
+ const auth=new SoftAuthenticator({prfAtCreate:cmd===bun});
+ const params=algorithm==="RSASSA-PKCS1-v1_5"
+  ? {name:algorithm,modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:"SHA-256"}
+  : algorithm;
+ const pair=await crypto.subtle.generateKey(params,true,["sign","verify"]);
  async function assertion(opts,origin,breaks={}){
-  const response=await ed.get(opts,origin,breaks);
+  const response=await auth.get(opts,origin,breaks);
   const signed=Buffer.concat([
    Buffer.from(response.response.authenticatorData,"base64url"),
    createHash("sha256").update(Buffer.from(response.response.clientDataJSON,"base64url")).digest()
   ]);
-  response.response.signature=Buffer.from(await crypto.subtle.sign("Ed25519",pair.privateKey,signed)).toString("base64url");
+  response.response.signature=Buffer.from(await crypto.subtle.sign(algorithm,pair.privateKey,signed)).toString("base64url");
   return response;
  }
  await daemonTest(async(api,origin)=>{
   await api('unlock',{passphrase:next});
-  const options=await api('passkeys/register/options',{name:"Ed25519",passphrase:next});
-  assert(options.pubKeyCredParams.some(p=>p.alg===-8));
-  const response=await ed.create(options,origin);
-  const x=Buffer.from(await crypto.subtle.exportKey("raw",pair.publicKey));
-  const key=cbor(new Map<Cbor,Cbor>([[1,1],[3,-8],[-1,6],[-2,x]]));
-  const id=Buffer.from(ed.id,'base64url');
+  const options=await api('passkeys/register/options',{name:algorithm,passphrase:next});
+  assert.deepEqual(options.pubKeyCredParams,[-48,-8,-7,-257].map(alg=>({alg,type:"public-key"})));
+  const response=await auth.create(options,origin);
+  const jwk=await crypto.subtle.exportKey("jwk",pair.publicKey) as JsonWebKey & {pub?:string};
+  const key=cbor(new Map<Cbor,Cbor>(algorithm==="Ed25519"
+   ? [[1,1],[3,-8],[-1,6],[-2,Buffer.from(jwk.x!,"base64url")]]
+   : algorithm==="ML-DSA-44"
+   ? [[1,7],[3,-48],[-1,Buffer.from(jwk.pub!,"base64url")]]
+   : [[1,3],[3,-257],[-1,Buffer.from(jwk.n!,"base64url")],[-2,Buffer.from(jwk.e!,"base64url")]]));
+  const id=Buffer.from(auth.id,'base64url');
   const data=Buffer.concat([
    createHash("sha256").update(options.rp.id).digest(),Buffer.from([0x45,0,0,0,1]),
    Buffer.alloc(16),Buffer.from([0,id.length]),id,key
@@ -249,38 +257,41 @@ await daemonTest(async(api,origin)=>{
   ])).toString('base64url');
   let registered=await api('passkeys/register/verify',{response});
   if(cmd===rust){
-   assert.deepEqual(registered.options.allowCredentials.map(k=>k.id),[ed.id]);
+   assert.deepEqual(registered.options.allowCredentials.map(k=>k.id),[auth.id]);
    registered=await api('passkeys/register/finish',{response:await assertion(registered.options,origin)});
   }
-  assert.equal(registered.passkey.id,ed.id);
+  assert.equal(registered.passkey.id,auth.id);
  });
  // Exercise the new key on the other runtime with both algorithms present.
  await daemonTest(async(api,origin)=>{
   const options=()=>api('passkeys/unlock/options',{});
   const opts=await options();
-  assert.deepEqual(opts.allowCredentials.map(k=>k.id),[synced.id,ed.id]);
-  assert.deepEqual(Object.keys(opts.extensions.prf.evalByCredential),[synced.id,ed.id]);
+  assert.deepEqual(opts.allowCredentials.map(k=>k.id),[previous,auth.id]);
+  assert.deepEqual(Object.keys(opts.extensions.prf.evalByCredential),[previous,auth.id]);
   const invalid=await assertion(opts,origin);
-  invalid.response.signature=Buffer.alloc(64).toString("base64url");
+  const signature=Buffer.from(invalid.response.signature,"base64url");
+  signature[0]^=1;
+  invalid.response.signature=signature.toString("base64url");
   await api('passkeys/unlock',{response:invalid},401);
   await api('passkeys/unlock',{response:await assertion(opts,origin)},401);
   await api('passkeys/unlock',{response:await assertion(await options(),origin,{uv:false})},401);
   assert(!(await api('session')).authenticated);
   await api('passkeys/unlock',{response:await assertion(await options(),origin)});
   assert.equal((await api('passkeys')).passkeys.length,2);
-  await api('passkeys/'+synced.id,undefined,204,'DELETE');
+  await api('passkeys/'+previous,undefined,204,'DELETE');
   await api('lock',{},204);
   const only=await options();
-  assert.deepEqual(only.allowCredentials.map(k=>k.id),[ed.id]);
+  assert.deepEqual(only.allowCredentials.map(k=>k.id),[auth.id]);
   await api('passkeys/unlock',{response:await assertion(only,origin)});
  },cmd===bun?rust:bun);
  // Restart on the original daemon and check that the updated counter survives.
  await daemonTest(async(api,origin)=>{
   const options=()=>api('passkeys/unlock/options',{});
-  await api('passkeys/unlock',{response:await assertion(await options(),origin,{counter:ed.counter})},401);
+  await api('passkeys/unlock',{response:await assertion(await options(),origin,{counter:auth.counter})},401);
   await api('passkeys/unlock',{response:await assertion(await options(),origin)});
   assert((await api('session')).authenticated);
  });
+ previous=auth.id;
 }
 console.log(cmd[0],'passkey enrollment, verification, cross-runtime restart, replay, handoff and passphrase recovery passed');
 }

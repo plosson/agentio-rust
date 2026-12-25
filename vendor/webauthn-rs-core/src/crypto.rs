@@ -280,6 +280,16 @@ impl TryFrom<&serde_cbor_2::Value> for COSEKey {
             cose_key.validate()?;
             // return it
             Ok(cose_key)
+        } else if key_type == COSEKeyTypeId::AKP as i128 && type_ == COSEAlgorithm::ML_DSA_44 {
+            let public = m
+                .get(&serde_cbor_2::Value::Integer(-1))
+                .ok_or(WebauthnError::COSEKeyInvalidCBORValue)?;
+            let key = COSEKey {
+                type_,
+                key: COSEKeyType::AKP(cbor_try_bytes!(public)?.to_vec()),
+            };
+            key.validate()?;
+            Ok(key)
         } else if key_type == (COSEKeyTypeId::EC_OKP as i128) && (type_ == COSEAlgorithm::EDDSA) {
             // https://datatracker.ietf.org/doc/html/rfc8152#section-13.2
 
@@ -414,6 +424,7 @@ impl TryFrom<(COSEAlgorithm, &Certificate)> for COSEKey {
             | COSEAlgorithm::PS256
             | COSEAlgorithm::PS384
             | COSEAlgorithm::PS512
+            | COSEAlgorithm::ML_DSA_44
             | COSEAlgorithm::EDDSA
             | COSEAlgorithm::PinUvProtocol
             | COSEAlgorithm::INSECURE_RS1 => {
@@ -435,7 +446,7 @@ enum COSEKeyPublic {
     EcdsaP521(EcdsaP521PublicKey),
     RsaS256(RS256PublicKey),
     Ed25519(ed25519_dalek::VerifyingKey),
-    // Ed448(),
+    MlDsa44(aws_lc_rs::signature::UnparsedPublicKey<Vec<u8>>),
 }
 
 impl COSEKey {
@@ -490,6 +501,16 @@ impl COSEKey {
                     .map(COSEKeyPublic::RsaS256)
                     .map_err(|_err| WebauthnError::RsaParametersInvalid)
             }
+            COSEKeyType::AKP(bytes) => {
+                // FIPS 204 specifies a fixed 1312-byte ML-DSA-44 public key.
+                if self.type_ != COSEAlgorithm::ML_DSA_44 || bytes.len() != 1312 {
+                    return Err(WebauthnError::COSEKeyInvalidType);
+                }
+                Ok(COSEKeyPublic::MlDsa44(aws_lc_rs::signature::UnparsedPublicKey::new(
+                    &aws_lc_rs::signature::ML_DSA_44,
+                    bytes.clone(),
+                )))
+            }
             COSEKeyType::EC_OKP(edk)
                 if self.type_ == COSEAlgorithm::EDDSA && edk.curve == EDDSACurve::ED25519 =>
             {
@@ -513,6 +534,7 @@ impl COSEKey {
         let public_key = self.get_public_key()?;
 
         match public_key {
+            COSEKeyPublic::MlDsa44(key) => Ok(key.verify(verification_data, signature).is_ok()),
             COSEKeyPublic::Ed25519(pub_key) => {
                 let signature = ed25519_dalek::Signature::from_slice(signature)
                     .map_err(|_| WebauthnError::SignatureInvalid)?;

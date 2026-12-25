@@ -252,6 +252,8 @@ pub enum COSEKeyType {
     // EC_Reserved, // should always be invalid.
     /// Identifies this as an RSA key
     RSA(COSERSAKey),
+    /// Algorithm key pair public bytes.
+    AKP(Vec<u8>),
 }
 
 /// The numeric if of the COSEKeyType used in the CBOR fields.
@@ -269,6 +271,8 @@ pub enum COSEKeyTypeId {
     EC_RSA = 3,
     /// Symmetric
     EC_Symmetric = 4,
+    /// Algorithm key pair.
+    AKP = 7,
 }
 
 /// A COSE Key as provided by the Authenticator. You should never need

@@ -3938,6 +3938,7 @@ dependencies = [
 name = "webauthn-rs-core"
 version = "0.6.3"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.21.7",
  "crypto-glue",
  "der-parser",
@@ -3961,8 +3962,6 @@ dependencies = [
 [[package]]
 name = "webauthn-rs-proto"
 version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ded2cec68c9a9f8125c02b2fd5d258d765eb75bba6832db2146bf99f2894c67e"
 dependencies = [
  "base64 0.21.7",
  "serde",

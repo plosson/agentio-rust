@@ -53,12 +53,11 @@ fn credential(k: &Value) -> Result<Option<Credential>> {
         return Ok(None);
     };
     let raw: Cbor = serde_cbor_2::from_slice(&decode(text(k, "publicKey"))?).map_err(|_| fail())?;
-    // Keep unsupported ML-DSA-44 and Ed448 keys available for removal
+    // Keep unsupported Ed448 keys available for removal
     // without preventing use of the other credentials in the same store.
     if let Cbor::Map(fields) = &raw
-        && (fields.get(&Cbor::Integer(3)) == Some(&Cbor::Integer(-48))
-            || (fields.get(&Cbor::Integer(3)) == Some(&Cbor::Integer(-8))
-                && fields.get(&Cbor::Integer(-1)) == Some(&Cbor::Integer(7))))
+        && fields.get(&Cbor::Integer(3)) == Some(&Cbor::Integer(-8))
+        && fields.get(&Cbor::Integer(-1)) == Some(&Cbor::Integer(7))
     {
         return Ok(None);
     }
@@ -388,10 +387,10 @@ impl Passkeys {
                     .map_err(|_| fail())?
                     .user_verification_policy(UserVerificationPolicy::Required)
                     .credential_algorithms(vec![
+                        COSEAlgorithm::ML_DSA_44,
                         COSEAlgorithm::EDDSA,
                         COSEAlgorithm::ES256,
                         COSEAlgorithm::RS256,
-                        COSEAlgorithm::ES384,
                     ])
                     .require_resident_key(true)
                     .exclude_credentials(Some(exclude));
