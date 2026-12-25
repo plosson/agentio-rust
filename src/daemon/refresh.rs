@@ -17,6 +17,25 @@ enum Work {
     Failed(Error),
 }
 
+// Only redacted service failures may be returned verbatim over HTTP.
+// Internal vault errors use the hub's conflict or unavailable responses.
+pub(super) enum Failure {
+    Service(Error),
+    Internal(Error),
+}
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Internal(error)
+    }
+}
+impl Failure {
+    pub fn into_error(self) -> Error {
+        match self {
+            Self::Service(e) | Self::Internal(e) => e,
+        }
+    }
+}
+
 struct Exchange {
     _guard: fs::File,
     original: Value,
@@ -138,11 +157,11 @@ impl Job {
         password: &str,
         data: &mut Value,
         authorize: impl FnOnce(&Value) -> Result<()>,
-    ) -> Result<bool> {
+    ) -> std::result::Result<bool, Failure> {
         let thread = match self.work {
             Work::Running(worker) => worker,
-            Work::Failed(e) => return Err(e),
-            _ => return Err(config("Refresh still pending")),
+            Work::Failed(e) => return Err(e.into()),
+            _ => return Err(config("Refresh still pending").into()),
         };
         let Exchange {
             _guard,
@@ -154,9 +173,9 @@ impl Job {
             .map_err(|_| config("Refresh worker stopped"))?;
         let (svc, name) = (&self.service, &self.name);
         if data["credentials"][svc][name] != old || data["config"]["mcp"][svc] != definition {
-            return Err(Error("API_ERROR", "Profile changed during refresh".into()));
+            return Err(Error("API_ERROR", "Profile changed during refresh".into()).into());
         }
-        let Some(next) = result? else {
+        let Some(next) = result.map_err(Failure::Service)? else {
             return Ok(false);
         };
         let mut store = VaultRef { home, path }.open(Some(password))?;
@@ -231,14 +250,17 @@ impl State {
         let status = req.method().as_str() == "GET";
         let refreshed = match result {
             Ok(v) => v,
-            Err(Error("TOKEN_EXPIRED", _)) if status => {
+            Err(Failure::Service(Error("TOKEN_EXPIRED", _))) if status => {
                 return (200, json!({"status":"needs_reauth","readOnly":ro}));
             }
+            Err(Failure::Service(Error("UNKNOWN_ERROR", message))) => {
+                return error_response(Error("API_ERROR", message));
+            }
             Err(
-                e
-                @ Error("TOKEN_EXPIRED" | "AUTH_EXPIRED" | "PERMISSION_DENIED" | "AUTH_FAILED", _),
-            ) => return error_response(e),
-            Err(Error("API_ERROR", _)) => {
+                Failure::Service(error)
+                | Failure::Internal(error @ Error("PERMISSION_DENIED" | "AUTH_FAILED", _)),
+            ) => return error_response(error),
+            Err(Failure::Internal(Error("API_ERROR", _))) => {
                 return (
                     409,
                     json!({"code":"API_ERROR","error":"Profile changed during refresh"}),

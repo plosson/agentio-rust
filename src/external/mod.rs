@@ -17,6 +17,37 @@ mod oauth;
 mod schema;
 mod setup;
 pub use setup::setup;
+fn exception(v: &Value) -> Option<Error> {
+    let err = v["error"].as_str()?;
+    let code = match text(v, "code") {
+        "INVALID_PARAMS" => "INVALID_PARAMS",
+        "AUTH_FAILED" => "AUTH_FAILED",
+        "NOT_FOUND" => "NOT_FOUND",
+        "NETWORK_ERROR" => "NETWORK_ERROR",
+        "PERMISSION_DENIED" => "PERMISSION_DENIED",
+        "RATE_LIMITED" => "RATE_LIMITED",
+        "CONFIG_ERROR" => "CONFIG_ERROR",
+        "AUTH_EXPIRED" => "AUTH_EXPIRED",
+        "TOKEN_EXPIRED" => "TOKEN_EXPIRED",
+        "PROFILE_NOT_FOUND" => "PROFILE_NOT_FOUND",
+        "READ_ONLY_PROFILE" => "READ_ONLY_PROFILE",
+        "PREMIUM_REQUIRED" => "PREMIUM_REQUIRED",
+        "NO_ACTIVE_DEVICE" => "NO_ACTIVE_DEVICE",
+        "QUOTA_EXCEEDED" => "QUOTA_EXCEEDED",
+        "API_ERROR" => "API_ERROR",
+        _ => "UNKNOWN_ERROR",
+    };
+    Some(Error(
+        code,
+        format!(
+            "{err}{}",
+            v["suggestion"]
+                .as_str()
+                .map(|s| format!("\nSuggestion: {s}"))
+                .unwrap_or_default()
+        ),
+    ))
+}
 fn invoke(path: &Path, mut input: Value) -> Result<Value> {
     input["path"] = json!(path);
     let mut child = Command::new("bun")
@@ -64,35 +95,8 @@ fn invoke(path: &Path, mut input: Value) -> Result<Value> {
                 writeln!(stdin, "{response}")?;
                 continue;
             }
-            if let Some(err) = v["error"].as_str() {
-                let code = match text(&v, "code") {
-                    "INVALID_PARAMS" => "INVALID_PARAMS",
-                    "AUTH_FAILED" => "AUTH_FAILED",
-                    "NOT_FOUND" => "NOT_FOUND",
-                    "NETWORK_ERROR" => "NETWORK_ERROR",
-                    "PERMISSION_DENIED" => "PERMISSION_DENIED",
-                    "RATE_LIMITED" => "RATE_LIMITED",
-                    "CONFIG_ERROR" => "CONFIG_ERROR",
-                    "AUTH_EXPIRED" => "AUTH_EXPIRED",
-                    "TOKEN_EXPIRED" => "TOKEN_EXPIRED",
-                    "PROFILE_NOT_FOUND" => "PROFILE_NOT_FOUND",
-                    "READ_ONLY_PROFILE" => "READ_ONLY_PROFILE",
-                    "PREMIUM_REQUIRED" => "PREMIUM_REQUIRED",
-                    "NO_ACTIVE_DEVICE" => "NO_ACTIVE_DEVICE",
-                    "QUOTA_EXCEEDED" => "QUOTA_EXCEEDED",
-                    "API_ERROR" => "API_ERROR",
-                    _ => "UNKNOWN_ERROR",
-                };
-                return Err(Error(
-                    code,
-                    format!(
-                        "{err}{}",
-                        v["suggestion"]
-                            .as_str()
-                            .map(|s| format!("\nSuggestion: {s}"))
-                            .unwrap_or_default()
-                    ),
-                ));
+            if let Some(error) = exception(&v) {
+                return Err(error);
             }
             return Ok(v["result"].clone());
         }
@@ -287,6 +291,7 @@ pub fn check(cat: &Value, id: &str, profile: &str, c: &Value) -> Result<Value> {
 pub fn refresh(
     cat: &Value,
     id: &str,
+    name: &str,
     c: &Value,
     policy: crate::lifecycle::Refresh,
 ) -> Result<Option<Value>> {
@@ -294,17 +299,24 @@ pub fn refresh(
     if !spec["profile"]["refresh"].is_array() {
         return Ok(None);
     }
-    let result = invoke(
+    let mut result = invoke(
         path,
         json!({"action":"refresh","credentials":c,"buffer":policy.buffer_ms(),"force":policy==crate::lifecycle::Refresh::Forced}),
     )?;
     if result.is_null() {
         return Ok(None);
     }
-    if !result.is_object() {
-        return Err(config("Invalid refreshed credentials"));
+    if let Some(error) = exception(&result["failure"]) {
+        return Err(crate::lifecycle::exchange_failure(id, name, error));
     }
-    Ok(Some(result))
+    if !result["credentials"].is_object() {
+        return Err(crate::lifecycle::exchange_failure(
+            id,
+            name,
+            config("Invalid refreshed credentials"),
+        ));
+    }
+    Ok(Some(result["credentials"].take()))
 }
 pub fn run(
     cat: &Value,
@@ -410,8 +422,8 @@ impl Prepared<'_> {
         Ok(())
     }
     pub fn execute(self, profile: &str, credentials: Value) -> Result<()> {
-        if !credentials.is_object() {
-            return Err(config("Missing plugin credentials"));
+        if !vault::credential_present(&credentials) {
+            return Err(crate::plugins::no_credentials(self.id, profile));
         }
         let v = invoke(
             self.file,

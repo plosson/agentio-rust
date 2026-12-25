@@ -362,7 +362,8 @@ impl State {
                 |value: &str, read_only: bool| (200, json!({"status":value,"readOnly":read_only}));
             let credentials = &data["credentials"][svc.as_ref()][id.as_ref()];
             let external = self.extensions["external"][svc.as_ref()]["spec"]["profile"].is_object();
-            if status_only && !credentials.is_object() {
+            let present = vault::credential_present(credentials);
+            if status_only && !present {
                 return status("no_creds", ro);
             }
             if crate::plugins::session(&svc).is_some() {
@@ -374,7 +375,7 @@ impl State {
                     json!({"error":format!("{svc} credentials never leave the daemon"),"code":"NOT_FOUND","suggestion":format!("Use agentio {svc} commands, which run through the daemon")}),
                 );
             }
-            if !credentials.is_object() {
+            if !present {
                 return (
                     404,
                     json!({"code":"NOT_FOUND","error":format!("No credentials stored for {svc}/{id}"),"suggestion":"Add them on the hub host"}),

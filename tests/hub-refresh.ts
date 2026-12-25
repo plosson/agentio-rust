@@ -22,7 +22,13 @@ async function exercise(cmd:string[]){
       profile:{
         async setup(){return {credentials:{}}},
         async validate(){return {valid:true}},
-        refresh:{secretFields:["privateKey"],applies:c=>c.name!=="static",
+        refresh:{secretFields:["privateKey"],applies(c){
+            if(c.name==="config")throw new CliError("CONFIG_ERROR","Missing setting");
+            if(c.name==="api")throw new CliError("API_ERROR","Provider not responding");
+            if(c.name==="gate")throw Error("Eligibility unavailable");
+            if(c.name==="malformed")throw new CliError("INVALID_PARAMS","Invalid expiry","Repair metadata");
+            return c.name!=="static";
+          },
           isStale:(c,now,buffer)=>buffer===600000&&c.count===0,
           async run(c){
             const root=process.env.HOME+"/";
@@ -45,13 +51,13 @@ async function exercise(cmd:string[]){
   `);
   cli(["vault","init","--no-migrate"]);
   const path=readFileSync(home+"/vault.path","utf8").trim();
-  const names=["static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","slow5","fast","readonly","probe","echo"];
+  const names=["config","api","gate","malformed","static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","slow5","fast","readonly","probe","echo"];
   const data={version:1,config:{profiles:{
     rotator:[...names.map(name=>({name,readOnly:name==="readonly"})),"empty"],
-    retired:["gone","empty"],whatsapp:["device"],secrets:["shared"]
+    retired:["gone","empty"],whatsapp:["device"],secrets:["shared","legacy","absent"]
   }},credentials:{
     rotator:Object.fromEntries(names.map(name=>[name,{name,count:0,privateKey:"PRIVATE original"}])),
-    retired:{gone:{secret:"PRIVATE"}},whatsapp:{device:{storeKey:"PRIVATE"}},secrets:{shared:{values:{}}}
+    retired:{gone:{secret:"PRIVATE"}},whatsapp:{device:{storeKey:"PRIVATE"}},secrets:{shared:{values:{}},legacy:"legacy",absent:false}
   }};
   writeFileSync(home+"/events","");
   writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
@@ -74,7 +80,7 @@ async function exercise(cmd:string[]){
       assert(!JSON.stringify(value).includes("PRIVATE"));
       return {route,status:res.status,value};
     }
-    for(const id of ["retired/gone","retired/empty","whatsapp/device","secrets/shared","rotator/empty",
+    for(const id of ["rotator/config","rotator/api","rotator/gate","rotator/malformed","secrets/legacy","secrets/absent","retired/gone","retired/empty","whatsapp/device","secrets/shared","rotator/empty",
         "rotator/unknown","rotator/static","rotator/expired","rotator/auth","rotator/broken","rotator/readonly"]){
       events.push(await request(id,true),await request(id),await request(id,false,"?refresh=false"));
     }

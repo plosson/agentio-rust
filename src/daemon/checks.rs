@@ -193,7 +193,10 @@ impl Report {
                     .admin
                     .password()
                     .ok_or_else(|| Error("VAULT_LOCKED", "Vault locked".into()))?;
-                match job.finish(home, path, password, data, |_| Ok(())) {
+                match job
+                    .finish(home, path, password, data, |_| Ok(()))
+                    .map_err(|e| e.into_error())
+                {
                     Ok(false) if previous.is_some() => previous.unwrap().0,
                     Ok(changed) => {
                         state.admin.dirty |= changed;

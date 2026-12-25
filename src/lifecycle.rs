@@ -62,26 +62,29 @@ pub fn exchange(
     cat: &Value,
     policy: Refresh,
 ) -> Result<Option<Value>> {
-    let result = if cat["external"][service].is_object() {
-        crate::external::refresh(cat, service, credentials, policy)
-    } else if let Some(update) = plugins::lookup(service).and_then(|p| p.refresh) {
+    if cat["external"][service].is_object() {
+        return crate::external::refresh(cat, service, name, credentials, policy);
+    }
+    let result = if let Some(update) = plugins::lookup(service).and_then(|p| p.refresh) {
         update(credentials, policy)
     } else if crate::mcp::registered(service, definition, cat) {
         crate::mcp::refresh(credentials, policy, crate::google::text(definition, "url"))
     } else {
         return Ok(None);
     };
-    result.map_err(|e| match e.0 {
-        "TOKEN_EXPIRED" | "AUTH_EXPIRED" => e,
-        _ => {
-            let reason = e.1.split("\nSuggestion: ").next().unwrap_or_default();
-            let message =
-                format!("Token refresh failed for {service} profile \"{name}\": {reason}");
-            let help =
-                format!("Re-authenticate with: agentio {service} profile add --profile {name}");
-            Error("TOKEN_EXPIRED", format!("{message}\nSuggestion: {help}"))
-        }
-    })
+    result.map_err(|e| exchange_failure(service, name, e))
+}
+
+/// Only errors from a refresh attempt indicate a failed token exchange.
+/// Eligibility and expiry checks may report unrelated configuration errors.
+pub(crate) fn exchange_failure(service: &str, name: &str, error: Error) -> Error {
+    if matches!(error.0, "TOKEN_EXPIRED" | "AUTH_EXPIRED") {
+        return error;
+    }
+    let reason = error.message();
+    let message = format!("Token refresh failed for {service} profile \"{name}\": {reason}");
+    let help = format!("Re-authenticate with: agentio {service} profile add --profile {name}");
+    Error("TOKEN_EXPIRED", format!("{message}\nSuggestion: {help}"))
 }
 
 /// Only commit an exchange if it still belongs to the same configured

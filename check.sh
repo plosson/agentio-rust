@@ -46,6 +46,7 @@ docker run --network none --rm agentio-rust-dev bun tests/plugin-cli.ts
 docker run --network none --rm agentio-rust-dev bun tests/plugin-setup.ts
 docker run --network none --rm agentio-rust-dev sh tests/lifecycle.sh
 docker run --network none --rm agentio-rust-dev bun tests/hub-refresh.ts
+docker run --network none --rm agentio-rust-dev bun tests/plugin-refresh.ts
 docker run --network none --rm agentio-rust-dev bun tests/status.ts
 docker run --network none --rm agentio-rust-dev bun tests/doctor.ts
 docker run --network none --rm agentio-rust-dev bun tests/oauth-callback.ts

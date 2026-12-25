@@ -15,6 +15,9 @@ async function exchange(message) {
 function fail(code,message,suggestion) {
   throw Object.assign(new Error(message), {code,suggestion});
 }
+function exception(error) {
+  return {error:String(error?.message??error),code:error?.code,suggestion:error?.suggestion};
+}
 try {
   const request = await receive();
   const module = await import(pathToFileURL(request.path).href);
@@ -69,7 +72,11 @@ try {
     case "reauth":result=await profile.reauthenticate(request.credentials ?? null,runContext.profile,setupContext);break;
     case "refresh":{
       const r=profile.refresh, c=runContext.credentials;
-      if(r?.applies(c)&&(request.force||r.isStale(c,Date.now(),request.buffer??300000)))result=await r.run(c);
+      // Deciding whether to refresh is separate from exchanging a credential.
+      if(r?.applies(c)&&(request.force||r.isStale(c,Date.now(),request.buffer??300000))){
+        try { result={credentials:await r.run(c)}; }
+        catch(error) { result={failure:exception(error)}; }
+      }
       break;
     }
     case "run":{
@@ -82,6 +89,6 @@ try {
   }
   send({result});
 } catch(error) {
-  send({error:String(error.message??error),code:error.code,suggestion:error.suggestion});
+  send(exception(error));
 }
 lines.return?.();
