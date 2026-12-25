@@ -1,0 +1,145 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync,mkdirSync,readFileSync,readdirSync,rmSync,writeFileSync} from "node:fs";
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/metube-"),dir=home+"/Downloads";
+const rust=["./target/release/agentio"],bun=["bun","../src/index.ts"];
+const key="fixture-password",auth="Basic "+Buffer.from("user:"+key).toString("base64");
+const video={id:"v",url:"key-v",title:"Video",status:"finished",download_type:"video",format:"mp4",quality:"720",
+  filename:"clips/one !'()*.mp4",folder:"clips",size:1280,percent:100,timestamp:1};
+const audio={...video,id:"a",url:"key-a",title:"Audio",download_type:"audio",format:"mp3",quality:"192",filename:"音/Track #1.mp3",size:123};
+const queued={id:"q",url:"key-q",title:"In progress",status:"downloading",download_type:"video",percent:38.57,speed:1024,eta:4.5,timestamp:3};
+const pending={...queued,id:"p",url:"key-p",percent:null,status:"pending"};
+const failed={id:"fail",url:"fail",title:"Failed",status:"error",download_type:"video",msg:"cannot read",timestamp:2};
+let mode="",count=0,history=0,added:any[]=[];
+const calls:any[]=[];
+const bytes=Buffer.from([0,5,0,9,255,1,3]);
+function rows(){
+  history++;
+  if(mode==="empty")return {};
+  if(mode==="missing"&&history>1)return {done:[{...video,id:"key-q"}]};
+  if(mode==="progress"){
+    if(history>=4)return {done:[{...video,id:"q",url:"key-q"}]};
+    return {queue:[{...queued,percent:history===1?10:history===2?31:38}]};
+  }
+  if(mode==="ambiguous")return {done:[video,{...audio,id:"v"}]};
+  if(mode==="nofile")return {done:[{...video,filename:null}]};
+  if(mode==="badpath")return {done:[{...video,filename:"../invalid"}]};
+  if(mode==="gone"&&history===3)return {};
+  if(mode==="requeue"&&added.length)return {done:added};
+  return {queue:[queued],pending:[pending],done:[video,audio,failed,...added]};
+}
+const cdn=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
+  calls.push(["cdn",req.headers.has("authorization")]);
+  return new Response(bytes);
+}});
+const broken=Bun.listen({hostname:"127.0.0.1",port:0,socket:{
+  data(socket){socket.end("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\npartial")}
+}});
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const u=new URL(req.url);
+  const path=u.pathname.replace(/^\/media\//,"");
+  const body=req.method==="POST"?await req.json():null;
+  const header=req.headers.get("authorization");
+  calls.push([req.method,u.pathname+u.search,header===null?"open":header===auth?"basic":"incorrect",req.headers.get("content-type"),body]);
+  if(mode==="malformed")return new Response("html");
+  if(mode==="html")return new Response("<html>",{status:500});
+  if(mode==="long")return new Response("x".repeat(500),{status:500});
+  if(mode==="denied"&&path==="history")return new Response("missing",{status:401});
+  if(Number(mode))return new Response(" "+mode+": test reason ",{status:Number(mode)});
+  if(path==="version")return Response.json({version:"2","yt-dlp":"fixture"});
+  if(path==="history")return Response.json(rows());
+  if(path==="add"){
+    if(mode==="refused")return Response.json({status:"error",msg:"bad URL"});
+    if(mode==="badrequest")return new Response("400: Invalid link",{status:400});
+    if(mode==="playlist")added.push({...failed,url:"err"}, {...audio,url:"sound"});
+    else if(mode==="requeue")added.push({...video,timestamp:4});
+    else if(mode!=="nothing")added.push({...video,id:"item"+added.length,url:body.url,timestamp:6});
+    return Response.json({status:"ok"});
+  }
+  if(path==="delete")return Response.json(mode==="delete-error"?{status:"error",msg:"busy"}:{status:"ok"});
+  if(path==="redirected")return new Response(bytes);
+  if(path.startsWith("download/")||path.startsWith("audio_download/")){
+    if(mode==="cdn")return Response.redirect(cdn.url.href);
+    if(mode==="truncated")return Response.redirect("http://127.0.0.1:"+broken.port+"/truncated");
+    if(mode==="redirect")return new Response(null,{status:302,headers:{Location:"/media/redirected"}});
+    if(mode==="file404")return new Response("",{status:404});
+    if(mode==="file500")return new Response("500: No file",{status:500});
+    if(mode==="file204")return new Response(null,{status:204});
+    return new Response(bytes);
+  }
+  return new Response("",{status:404});
+}});
+const base=server.url.origin+"/media";
+async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun"){
+  calls.length=0;added=[];history=0;
+  rmSync(dir,{recursive:true,force:true});
+  mkdirSync(dir);
+  writeFileSync(dir+"/one !'()*.mp4","existing");
+  const env={...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic metube passphrase",
+    AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+  const child=Bun.spawn([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
+  const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  for(const secret of [key,auth])assert(!out.includes(secret)&&!err.includes(secret),"credential exposed");
+  assert.equal(readFileSync(dir+"/one !'()*.mp4","utf8"),"existing");
+  const files=readdirSync(dir).sort().map(f=>[f,readFileSync(dir+"/"+f).toString("hex")]);
+  return {code,out,err,calls:calls.splice(0),files};
+}
+for(const side of ["rust","bun"])assert.equal((await run(rust,["vault","init","--no-migrate"],"",side)).code,0);
+const main=["--profile","main"],reader=["--profile","reader"];
+async function compare(args:string[],scenario="",input="",ok=true){
+  mode=scenario;
+  const cmd=["metube",...args,...(args.includes("--profile")?[]:main)];
+  const expected=await run(bun,cmd,input),actual=await run(rust,cmd,input);
+  assert.deepEqual(actual,expected,cmd.join(" ").replaceAll(key,"***")+" "+scenario);
+  assert.equal(expected.code===0,ok,JSON.stringify(expected));
+  count++;
+}
+const setup=["profile","add","--url",base+"///?ignored#anchor"];
+const user=["--username"," user ","--password"," "+key+" "];
+await compare([...setup,...user]);
+await compare([...setup,...user,...reader,"--read-only"]);
+await compare([...setup,"--profile","guest"]);
+await compare(["list","--profile","guest","--json"]);
+for(const mode of ["denied","401","malformed","404"])await compare([...setup,...user,"--profile","bad"],mode,"",false);
+for(const flags of [["--username","","--password","x"],["--username","a","--password"," "],["--url",""],["--url","file:///tmp"]])
+  await compare([...setup,...flags,"--profile","bad"],"","",false);
+for(const json of [[],["--json"]]){
+  for(const args of [["list"],["list","--failed","--queue"],["list","--done"],["status","v"],["status","key-a"],
+    ["status","fail"],["status","q"],["status","v","--follow"],["delete","q","a","fail","p"],["clear","--failed"],
+    ["clear","--done","--failed"],["fetch","v","a"],["fetch","key-v","v","--keep","-o",dir+"/folder/.."],
+    ["fetch","a","--keep",...reader],["get","fixture:1","fixture:2","--audio","--no-wait","--folder"," clips "],
+    ["get","fixture:1","--format","mp4","--quality","720","--keep"]])await compare([...args,...json]);
+  for(const args of [["list"],["clear","--done"]])await compare([...args,...json],"empty");
+  await compare(["status","fail","--follow",...json],"","",false);
+  await compare(["get","fixture:1",...json],"playlist","",false);
+}
+for(const args of [["clear"],["status","notfound"],["fetch","v","q"],["fetch","fail"],["get","fixture:1","--folder"," "],
+  ["delete","q","missing"],["get","fixture:1",...reader],["fetch","v",...reader],["delete","a",...reader],["clear","--done",...reader]])
+  await compare(args,"","",false);
+await compare(["status","v"],"ambiguous","",false);
+await compare(["status","key-v"],"ambiguous");
+await compare(["status","q","--follow","--json"],"missing","",false);
+await compare(["status","q","--follow"],"progress");
+await compare(["fetch","v"],"redirect");
+await compare(["get","fixture:1"],"requeue");
+for(const scenario of ["gone","nothing","refused","badrequest"])await compare(["get","fixture:1"],scenario,"",false);
+for(const scenario of ["nofile","file404","file500","file204","delete-error"])await compare(["fetch","v"],scenario,"",false);
+for(const scenario of ["malformed","html","long","400","401","403","404","429","500"])await compare(["list","--json"],scenario,"",false);
+mode="badpath";
+const result=await run(rust,["metube","fetch","v",...main]);
+assert.notEqual(result.code,0);
+assert.deepEqual(result.calls.map(c=>c[1]),["/media/history"]);
+mode="cdn";
+const redirected=await run(rust,["metube","fetch","v","--keep",...main]);
+assert.equal(redirected.code,0,redirected.err);
+assert.deepEqual(redirected.calls.at(-1),["cdn",false]);
+assert(redirected.files.some(([,hex])=>hex===bytes.toString("hex")));
+mode="truncated";
+const partial=await run(rust,["metube","fetch","v",...main]);
+assert.notEqual(partial.code,0);
+assert(!partial.calls.some(c=>c[1]==="/media/delete"));
+assert.equal(partial.files.length,1,"incomplete transfer left a file");
+broken.stop(true);
+cdn.stop(true);
+server.stop(true);
+console.log("Matched "+count+" MeTube CLI cases including requests, output, progress and saved file bytes");

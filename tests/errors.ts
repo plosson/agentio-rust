@@ -71,7 +71,7 @@ for(const cmd of [
  'gscript put work Code','gscript put work Code --source x --from missing','gscript push','gscript push --id work',
  'gsheets list','gslides list','gscript list','gtasks lists list','jira projects','confluence spaces','discourse list','discourse get abc','discourse get 0x','discourse get +abc --profile missing',
  'dropbox list','revolut accounts','falco peppol list','spotify account --json','kite views --json','memory episodes --json',
- 'picsi account --json','metube list --json','higgsfield list --json','elastic info --json','recommand whoami --json'
+ 'picsi account --json','metube list --json','metube clear','metube clear --profile absent --json','higgsfield list --json','elastic info --json','recommand whoami --json'
 ])compare(cmd);
 for(const id of ['one','two'])assert.equal(run(['secrets','profile','add','--profile',id]).status,0);
 compare('secrets list --json');

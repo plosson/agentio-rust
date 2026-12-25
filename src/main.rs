@@ -226,6 +226,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
             }
             Some("elastic") => elastic::prepare(&mut a)?,
             Some("notes") => notes::prepare(&mut a)?,
+            Some("metube") => metube::prepare(&a)?,
             Some("memory") => memory::prepare(&mut a)?,
             Some("jira" | "confluence") => atlassian::prepare(&mut a)?,
             Some("gchat") => google::chat::prepare(&mut a)?,
