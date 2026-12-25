@@ -188,8 +188,9 @@ fn run(
         }
         return Ok(());
     }
-    let remote = present("AGENTIO_TOKEN")
-        || fs::read_to_string(&token).is_ok_and(|s| !s.trim_matches(js_space).is_empty());
+    // Discovery and dispatch must use the same token snapshot. A malformed
+    // token still selects remote mode and reports its own configuration error.
+    let remote = !matches!(hub, Ok(None));
     let path = vault::read_pointer(&home).ok();
     let path = path.as_deref().filter(|s| !s.is_empty());
     let configured = remote || path.is_some_and(|p| Path::new(p).exists());
@@ -311,7 +312,7 @@ fn run(
         _ => (),
     }
     if a.path == ["login"] {
-        return login::run(&home, &a, cat);
+        return login::run(&home, &a, cat, hub.as_ref().ok().and_then(Option::as_ref));
     }
     if matches!(a.path.first().map(String::as_str), Some("gmail"))
         && matches!(a.path.get(1).map(String::as_str), Some("archive" | "label"))

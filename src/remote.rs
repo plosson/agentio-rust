@@ -1,4 +1,4 @@
-use crate::services::{encode_component, fetch_text};
+use crate::services::{self, encode_component, fetch_text};
 use crate::{cli::*, keys, plugins, vault};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde_json::{Value, json};
@@ -29,19 +29,20 @@ impl Hub {
     }
 
     pub fn from_home(home: &Path) -> Result<Option<Self>> {
-        let (source, token) = if let Ok(t) = env::var("AGENTIO_TOKEN")
-            && !t.trim_matches(js_space).is_empty()
+        if let Ok(token) = env::var("AGENTIO_TOKEN")
+            && !token.trim_matches(js_space).is_empty()
         {
-            ("env", t)
-        } else {
-            match fs::read_to_string(home.join("token")) {
-                Ok(t) if !t.trim_matches(js_space).is_empty() => ("file", t),
-                Ok(_) => return Ok(None),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e.into()),
-            }
+            return Self::parse(&Zeroizing::new(token), "env").map(Some);
+        }
+        let Ok(bytes) = fs::read(home.join("token")) else {
+            return Ok(None);
         };
-        Self::parse(&token, source).map(Some)
+        let bytes = Zeroizing::new(bytes);
+        let token = String::from_utf8_lossy(&bytes);
+        if token.trim_matches(js_space).is_empty() {
+            return Ok(None);
+        }
+        Self::parse(&token, "file").map(Some)
     }
     pub fn parse(token: &str, source: &'static str) -> Result<Self> {
         let token = Zeroizing::new(token.trim_matches(js_space).to_owned());
@@ -59,7 +60,14 @@ impl Hub {
         if secret.is_empty() || meta["v"] != 1 || !meta["kid"].is_string() {
             return Err(malformed());
         }
-        let url = keys::origin(meta["url"].as_str().ok_or_else(malformed)?)?;
+        let base = meta["url"].as_str().ok_or_else(malformed)?;
+        keys::origin(base)?;
+        // A reverse proxy can mount the API under a path in the token.
+        // Query strings and fragments would swallow the appended route.
+        if base.contains(['?', '#', '\\']) {
+            return Err(invalid("Invalid hub URL"));
+        }
+        let url = base.to_owned();
         Ok(Self {
             url,
             token,
@@ -103,21 +111,17 @@ impl Hub {
         Ok(())
     }
     pub(crate) fn request(&self, method: &str, path: &str, body: Value) -> Result<Value> {
-        let agent = &self.agent;
-        let url = format!("{}{path}", self.url);
-        let auth = format!("Bearer {}", *self.token);
-        let res = match method {
-            "GET" => agent.get(url).header("Authorization", auth).call(),
-            "DELETE" => agent.delete(url).header("Authorization", auth).call(),
-            "PATCH" => agent
-                .patch(url)
-                .header("Authorization", auth)
-                .send_json(body),
-            "PUT" => agent.put(url).header("Authorization", auth).send_json(body),
-            _ => return Err(invalid("Invalid hub method")),
+        let mut res = self
+            .http()
+            .fetch(method, path, Some(&body), None, HUB_TIMEOUT)?;
+        Ok(hub_json(res.body_mut()))
+    }
+    fn http(&self) -> HubHttp<'_> {
+        HubHttp {
+            agent: &self.agent,
+            base: &self.url,
+            token: Some(&self.token),
         }
-        .map_err(|e| transport_error(&self.url, e))?;
-        hub_response(&self.url, method, path, res)
     }
     // Credential reads have an empty POST body. Usage metadata travels
     // exclusively in headers, including when reauth skips refresh.
@@ -126,24 +130,7 @@ impl Hub {
         path: &str,
         a: &Args,
     ) -> Result<ureq::http::Response<ureq::Body>> {
-        let mut request = self
-            .agent
-            .post(format!("{}{path}", self.url))
-            .header("Authorization", format!("Bearer {}", *self.token))
-            .header("X-Agentio-Version", env!("CARGO_PKG_VERSION"));
-        let host = hostname();
-        if crate::usage::header(&host, "host") {
-            request = request.header("X-Agentio-Host", host);
-        }
-        let command = a.path.join(" ");
-        if crate::usage::header(&command, "command") {
-            request = request.header("X-Agentio-Command", command);
-        }
-        let mut res = request
-            .send_empty()
-            .map_err(|e| transport_error(&self.url, e))?;
-        check_response(&self.url, "POST", path, &mut res)?;
-        Ok(res)
+        self.http().fetch("POST", path, None, Some(a), HUB_TIMEOUT)
     }
     fn request_credentials(&self, path: &str, a: &Args) -> Result<Value> {
         let mut res = self.credential_response(path, a)?;
@@ -545,32 +532,112 @@ impl crate::profiles::Target for RemoteTarget<'_> {
     }
 }
 
+const HUB_TIMEOUT: Duration = Duration::from_secs(15);
 fn hub_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(15)))
-        .http_status_as_error(false)
-        .build()
-        .into()
+    services::http_agent(HUB_TIMEOUT)
 }
-pub(crate) fn transport_error(base: &str, error: ureq::Error) -> Error {
-    let reason = crate::services::transport_detail(error);
-    Error(
-        "NETWORK_ERROR",
-        format!(
-            "Cannot reach the vault hub at {base}{reason}\nSuggestion: Check the network, and that the hub daemon is running"
-        ),
-    )
+
+pub(crate) struct HubHttp<'a> {
+    pub agent: &'a ureq::Agent,
+    pub base: &'a str,
+    pub token: Option<&'a str>,
 }
-/// Device authentication has no bearer yet, but uses the same response
-/// contract as authenticated requests, including typed hub failures.
+impl HubHttp<'_> {
+    // All hub routes share fetch semantics and typed errors. Even a GET
+    // must stay on the hub origin: its response can supply credentials,
+    // service definitions or device login instructions.
+    pub fn fetch(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        usage: Option<&Args>,
+        timeout: Duration,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        let base = self.base;
+        let offline = |reason: &str| {
+            Error(
+                "NETWORK_ERROR",
+                format!(
+                    "Cannot reach the vault hub at {base}{reason}\nSuggestion: Check the network, and that the hub daemon is running"
+                ),
+            )
+        };
+        let data = body
+            .filter(|_| matches!(method, "POST" | "PATCH" | "PUT"))
+            .map(|v| Zeroizing::new(js_json(v, false)));
+        let usage = usage.map(|args| (hostname(), args.path.join(" ")));
+        let mut res = services::redirect_chain(
+            method,
+            &format!("{base}{path}"),
+            Some(timeout),
+            services::FETCH_REDIRECT_LIMIT,
+            |cause| match cause {
+                services::RedirectFailure::Limit => {
+                    offline(&format!(": {}", services::TOO_MANY_REDIRECTS))
+                }
+                services::RedirectFailure::Timeout => offline(": The operation timed out."),
+                services::RedirectFailure::Invalid => offline(": Invalid redirect"),
+            },
+            |verb, url, authorized, remaining| {
+                if !authorized {
+                    return Err(offline(": Cross-origin hub redirect refused"));
+                }
+                let agent = self.agent;
+                macro_rules! headers {
+                    ($builder:expr) => {{
+                        let mut req = $builder.config().timeout_global(remaining).build();
+                        if let Some(token) = self.token {
+                            req = req.header("Authorization", format!("Bearer {token}"));
+                        }
+                        if let Some((host, command)) = &usage {
+                            req = req.header("X-Agentio-Version", env!("CARGO_PKG_VERSION"));
+                            if crate::usage::header(host, "host") {
+                                req = req.header("X-Agentio-Host", host.as_str());
+                            }
+                            if crate::usage::header(command, "command") {
+                                req = req.header("X-Agentio-Command", command.as_str());
+                            }
+                        }
+                        req
+                    }};
+                }
+                match verb {
+                    "GET" => headers!(agent.get(url)).call(),
+                    "DELETE" => headers!(agent.delete(url)).call(),
+                    "POST" if data.is_none() => headers!(agent.post(url)).send_empty(),
+                    "POST" | "PATCH" | "PUT" => {
+                        let req = match verb {
+                            "POST" => agent.post(url),
+                            "PATCH" => agent.patch(url),
+                            _ => agent.put(url),
+                        };
+                        let data = data
+                            .as_ref()
+                            .ok_or_else(|| invalid("Missing hub request body"))?;
+                        headers!(req)
+                            .header("Content-Type", "application/json")
+                            .send(data.as_bytes())
+                    }
+                    _ => return Err(invalid("Invalid hub method")),
+                }
+                .map_err(|e| offline(services::transport_detail(e)))
+            },
+        )?;
+        check_response(base, method, path, &mut res)?;
+        Ok(res)
+    }
+}
+
 pub fn device_request(base: &str, suffix: &str, body: Value) -> Result<Value> {
     let path = format!("/v1/device{suffix}");
-    let res = hub_agent()
-        .post(format!("{base}{path}"))
-        .send_json(body)
-        .map_err(|e| transport_error(base, e))?;
-    hub_response(base, "POST", &path, res)
+    let mut res = HubHttp {
+        agent: &hub_agent(),
+        base,
+        token: None,
+    }
+    .fetch("POST", &path, Some(&body), None, HUB_TIMEOUT)?;
+    Ok(hub_json(res.body_mut()))
 }
 // A returned grant includes metadata outside the uploaded credentials.
 // Keep the default HTTP limit for errors and other small hub responses.
@@ -590,17 +657,8 @@ fn hub_json(body: &mut ureq::Body) -> Value {
     let bytes = Zeroizing::new(bytes);
     serde_json::from_str(&fetch_text(&bytes)).unwrap_or(Value::Null)
 }
-fn hub_response(
-    base: &str,
-    method: &str,
-    path: &str,
-    mut res: ureq::http::Response<ureq::Body>,
-) -> Result<Value> {
-    check_response(base, method, path, &mut res)?;
-    Ok(hub_json(res.body_mut()))
-}
 /// Leave successful bodies untouched so session media can stream directly to disk.
-pub(crate) fn check_response(
+fn check_response(
     base: &str,
     method: &str,
     path: &str,

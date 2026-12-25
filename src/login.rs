@@ -44,7 +44,7 @@ pub fn scopes(input: &[String]) -> Result<Vec<&'static str>> {
         .filter(|s| input.iter().any(|v| v == s))
         .collect())
 }
-pub fn run(home: &Path, a: &Args, cat: &Value) -> Result<()> {
+pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Hub>) -> Result<()> {
     if crate::present("AGENTIO_TOKEN") {
         return Err(config(
             "AGENTIO_TOKEN is set, so a stored login would be ignored\nSuggestion: Unset AGENTIO_TOKEN first, or keep using it",
@@ -66,8 +66,8 @@ pub fn run(home: &Path, a: &Args, cat: &Value) -> Result<()> {
     if let Some(requested) = requested {
         body["scopes"] = json!(requested)
     }
-    if let Ok(Some(current)) = Hub::from_home(home)
-        && current.url == url
+    if let Some(current) = current
+        && keys::hub_url(&current.url).is_ok_and(|origin| origin == url)
     {
         body["replaces"] = current.token.as_str().into()
     }
@@ -139,7 +139,7 @@ pub fn run(home: &Path, a: &Args, cat: &Value) -> Result<()> {
                 let key = &reply["key"];
                 let id = key["id"].as_str().ok_or_else(unsupported)?;
                 let label = key["name"].as_str().ok_or_else(unsupported)?;
-                if Hub::parse(token, "file")?.url != url {
+                if keys::hub_url(&Hub::parse(token, "file")?.url)? != url {
                     return Err(config("Returned token belongs to a different hub"));
                 }
                 let path = home.join("token");

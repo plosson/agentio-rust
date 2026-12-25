@@ -126,6 +126,11 @@ pub(crate) fn request_following_redirects(
 /// Bun fetch permits 127 requests including the initial request.
 pub(crate) const FETCH_REDIRECT_LIMIT: usize = 126;
 
+pub(crate) const TOO_MANY_REDIRECTS: &str = concat!(
+    "TooManyRedirects: The response redirected too many times. ",
+    "For more information, pass `verbose: true` in the second argument to fetch()"
+);
+
 /// Share the redirect policy across JSON, form and binary requests. The
 /// sender keeps its service-specific headers and serialization on each hop.
 pub(crate) fn follow_redirects(
@@ -141,14 +146,7 @@ pub(crate) fn follow_redirects(
         Some(timeout),
         max_redirects,
         |cause| match cause {
-            RedirectFailure::Limit => Error(
-                "NETWORK_ERROR",
-                concat!(
-                    "TooManyRedirects: The response redirected too many times. ",
-                    "For more information, pass `verbose: true` in the second argument to fetch()"
-                )
-                .into(),
-            ),
+            RedirectFailure::Limit => Error("NETWORK_ERROR", TOO_MANY_REDIRECTS.into()),
             _ => Error("NETWORK_ERROR", "Service request failed".into()),
         },
         |verb, url, authorized, remaining| send(verb, url, authorized, remaining.unwrap()),

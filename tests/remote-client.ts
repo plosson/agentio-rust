@@ -1,5 +1,5 @@
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
+import {existsSync,mkdtempSync,mkdirSync,rmSync,writeFileSync} from "node:fs";
 import {createHash} from "node:crypto";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/remote-client-");
@@ -16,9 +16,25 @@ const failuresToCheck=["proxy","malformed","missing","empty","absent","unknown",
 const definition={v:1,url:"https://example.test/mcp",displayName:"Example",
   catalog:{fetchedAt:"now",fromProfile:name,hash:"test",tools:[]}};
 const hash=createHash("sha256").update(JSON.stringify(definition)).digest("hex");
+let foreignCalls=0;
+const foreign=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){
+ foreignCalls++;
+ return Response.json({profiles:[]});
+}});
 const hub=Bun.serve({hostname:"127.0.0.1",port:0,idleTimeout:30,async fetch(req){
- const path=new URL(req.url).pathname;
- calls.push(req.method+" "+path);
+ const url=new URL(req.url),path=url.pathname.replace(/^\/agent/,"");
+ const body=await req.text();
+ calls.push(req.method+" "+url.pathname+url.search);
+ if(mode.startsWith("via") || mode==="prefix"){
+   calls.push(JSON.stringify({body,type:req.headers.get("content-type"),
+     auth:req.headers.get("authorization")==="Bearer "+token(hub.url.origin+(mode==="prefix"?"/agent":"")),
+     command:req.headers.get("x-agentio-command")}));
+   if(mode.startsWith("via") && !url.search)
+     return new Response(null,{status:Number(mode.slice(3)),headers:{location:path+"?next=1"}});
+ }
+ if(mode==="loop")return new Response(null,{status:308,headers:{location:path}});
+ if(mode==="foreign" || (mode==="foreign-write" && req.method==="PUT"))
+   return new Response(null,{status:307,headers:{location:foreign.url.href}});
  if(path==="/v1/profiles"){
    if(mode==="timeout")await Bun.sleep(20000);
    const profiles=["secrets","whatsapp","custom"].map(service=>({service,name,readOnly:false,hasCredentials:true}));
@@ -33,7 +49,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,idleTimeout:30,async fetch(req)
  if(path.endsWith("/credentials")){
    const reply=mode.replace(/^tools-/,"");
    usage.push(["x-agentio-command","x-agentio-host","x-agentio-version"].map(k=>req.headers.get(k)??""));
-   assert.equal(await req.text(),"");
+   assert.equal(body,"");
    if(reply==="encoded-error")return new Response('\ufeff{"code":"TOKEN_EXPIRED","error":"expired grant"}',{status:401});
    if(reply==="encoded-valid"&&path.startsWith("/v1/profiles/secrets/"))
      return new Response('\ufeff{"credentials":{"values":{"sample":"synthetic"}},"readOnly":false}');
@@ -62,10 +78,18 @@ const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{
 }});
 async function run(args:string[],reference:boolean){
  calls=[];usage=[];
- const base=mode==="offline"?"http://127.0.0.1:1":mode==="reset"?"http://127.0.0.1:"+reset.port:hub.url.origin;
+ const base=mode==="offline"?"http://127.0.0.1:1":mode==="reset"?"http://127.0.0.1:"+reset.port:hub.url.origin+(mode==="prefix"?"/agent":"");
  const config=home+(reference?"/bun":"/rust");
  const env={...process.env,HOME:home,AGENTIO_HOME:config,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",
     AGENTIO_PLUGIN_PATHS:mode.startsWith("encoded-")?plugin:"",AGENTIO_TOKEN:args[0]==="login"?"":token(base)};
+ if(mode.startsWith("file-")){
+   mkdirSync(config,{recursive:true});
+   const file=config+"/token";
+   rmSync(file,{recursive:true,force:true});
+   if(mode==="file-directory")mkdirSync(file);
+   else writeFileSync(file,mode==="file-invalid"?Buffer.from([255]):mode==="file-empty"?" \ufeff ":mode==="file-override"?"invalid":token(base)+"\n");
+   if(mode!=="file-override")env.AGENTIO_TOKEN=" ";
+ }
  const command=reference?["bun","../src/index.ts"]:["./target/release/agentio"];
  const proc=Bun.spawn([...command,...args],{env,stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:24000});
  const [status,out,err]=await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()]);
@@ -132,14 +156,32 @@ try{
    mode="tools-"+reply;
    await check("custom","tools","--profile",name);
  }
+ for(mode of ["prefix","via301","via302","via303","via307","via308"]){
+   await check("profile","list");
+   await check("secrets","list","--profile",name,"--json");
+   await check("secrets","set","KEY","hello 📝","--profile",name);
+   await check("profile","rename","secrets",name,"second");
+   await check("profile","remove","secrets",name);
+ }
+ mode="loop";
+ await check("profile","list");
+ for(mode of ["foreign","foreign-write"]){
+   const result=await run(["secrets","set","KEY","synthetic","--profile",name],false);
+   assert.notEqual(result.status,0);
+   assert.equal(foreignCalls,0);
+ }
  mode="offline";
  await check("login","http://127.0.0.1:1","--no-browser","--name","test","--json");
  await check("profile","list");
  await check("status","--json");
  mode="reset";
  await check("profile","list");
+ for(mode of ["file-directory","file-invalid","file-empty","file-override","file-valid"]){
+   await check("profile","list");
+   await check("vault","status","--json");
+ }
  mode="timeout";
  await check("profile","list");
  assert.equal(failures,0);
  console.log(count+" remote client request, error and permission comparisons passed");
-}finally{reset.stop(true);hub.stop(true);rmSync(home,{recursive:true,force:true})}
+}finally{foreign.stop(true);reset.stop(true);hub.stop(true);rmSync(home,{recursive:true,force:true})}

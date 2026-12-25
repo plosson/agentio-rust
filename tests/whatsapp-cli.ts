@@ -18,8 +18,9 @@ const messages=[
 const failuresByCode={AUTH_FAILED:401,VAULT_LOCKED:503,PROFILE_NOT_FOUND:404,NOT_FOUND:404,PERMISSION_DENIED:403,INVALID_PARAMS:400,API_ERROR:500,TOKEN_EXPIRED:401,NETWORK_ERROR:502,RATE_LIMITED:429};
 let mode="",calls:any[]=[],key="",polls=0;
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
- const path=new URL(req.url).pathname,method=req.method,body=req.body?await req.json():null;
- calls.push([method,path,body,req.headers.get("authorization")==="Bearer "+key]);
+ const url=new URL(req.url),path=url.pathname,method=req.method,raw=await req.text(),body=raw?JSON.parse(raw):null;
+ calls.push([method,path+url.search,raw,req.headers.get("authorization")==="Bearer "+key,req.headers.get("content-type")]);
+ if(mode==="redirect"&&!url.search)return new Response(null,{status:307,headers:{location:path+"?next=1"}});
  const json=Response.json;
  if(path==="/v1/profiles")return json({profiles:profiles.map(p=>({...p,service:"whatsapp"})),canManageProfiles:true,services:[]});
  if(mode in failuresByCode)return json({error:"session failure",code:mode,suggestion:"fixture hint"},{status:failuresByCode[mode]});
@@ -82,6 +83,7 @@ async function check(args:string[],scenario="",ok=true,hub=false,profile="demo",
 const read=["read","Team"],pair=["profile","add"],send=["send","Alice","Hi"],download=["download","Team","doc","--out",out],batch=[...read,"--download-media",out];
 for(const hub of [false,true]){
  await check(["profile","list"],"",true,hub,"");
+ for(const args of [["status"],send,read,batch,download,["profile","rename","--to","other"],["profile","remove"]])await check(args,"redirect",true,hub);
  for(const args of [["status"],["contacts"],["contacts","é"],["contacts",""],["chats","--unread-only"],["inbox","--limit","3"],["conversations"],read,[...read,"--last","2","--no-read-receipts"],send,batch,download,["profile","rename","--to","other"],["profile","remove"]])await check(args,"",true,hub);
  for(const args of [["contacts"],["contacts","Alice"],["conversations"],read])await check(args,"empty",true,hub);
  for(const args of [["profile","remove"],["profile","rename","--to","other"]])await check(args,"PROFILE_NOT_FOUND",false,hub);

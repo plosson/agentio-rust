@@ -114,29 +114,14 @@ impl Client {
         path: &str,
         b: Value,
     ) -> Result<ureq::http::Response<ureq::Body>> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(if path.ends_with("/media") {
-                255
-            } else {
-                15
-            })))
-            .http_status_as_error(false)
-            .build()
-            .into();
-        let url = format!("{}{path}", self.base);
-        let auth = format!("Bearer {}", *self.token);
-        let mut r = match method {
-            "GET" => agent.get(url).header("Authorization", auth).call(),
-            "POST" => agent.post(url).header("Authorization", auth).send_json(b),
-            "PATCH" => agent.patch(url).header("Authorization", auth).send_json(b),
-            "DELETE" => agent.delete(url).header("Authorization", auth).call(),
-            _ => return Err(invalid("Invalid daemon request")),
+        let timeout = Duration::from_secs(if path.ends_with("/media") { 255 } else { 15 });
+        crate::remote::HubHttp {
+            agent: &crate::services::http_agent(timeout),
+            base: &self.base,
+            token: Some(&self.token),
         }
-        .map_err(|e| self.error(crate::remote::transport_error(&self.base, e)))?;
-        crate::remote::check_response(&self.base, method, path, &mut r)
-            .map_err(|e| self.error(e))?;
-        Ok(r)
+        .fetch(method, path, Some(&b), None, timeout)
+        .map_err(|e| self.error(e))
     }
     fn call(&self, method: &str, path: &str, b: Value) -> Result<Value> {
         let bytes = self
