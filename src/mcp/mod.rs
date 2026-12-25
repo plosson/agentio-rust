@@ -8,6 +8,7 @@ pub use definition::parse_definition;
 mod flags;
 mod help;
 mod registry;
+pub(crate) use registry::check_commands;
 pub use registry::register;
 pub(crate) use registry::{available, check_id, registered};
 mod transport;
@@ -38,19 +39,34 @@ fn list_tools(client: &mut Transport<'_>) -> Result<(Vec<Value>, Option<Value>)>
     let mut params = json!({});
     let mut ttl = None;
     for _ in 0..100 {
-        let page = client.request("tools/list", params.clone())?;
-        raw.extend_from_slice(items(&page, "tools"));
+        let page = transport::require_result(
+            client.request("tools/list", params.clone())?,
+            "result.tools",
+        )?;
+        match &page["tools"] {
+            Value::Null => (),
+            Value::Array(tools) => raw.extend_from_slice(tools),
+            Value::String(s) => {
+                raw.extend(s.chars().take(2001).map(|c| Value::String(c.to_string())))
+            }
+            _ => {
+                return Err(Error(
+                    "UNKNOWN_ERROR",
+                    "Spread syntax requires ...iterable[Symbol.iterator] to be a function".into(),
+                ));
+            }
+        }
         if page["ttlMs"].is_number() {
             ttl = Some(page["ttlMs"].clone())
         }
         if raw.len() > 2000 {
             return Err(invalid("Too many MCP tools"));
         }
-        let cursor = text(&page, "nextCursor");
-        if cursor.is_empty() {
+        let cursor = &page["nextCursor"];
+        if !js_truthy(cursor) {
             break;
         }
-        params["cursor"] = cursor.into()
+        params["cursor"] = cursor.clone()
     }
     Ok((raw, ttl))
 }
@@ -74,6 +90,12 @@ fn discover(url: &str, cred: &Value) -> Result<Discovery> {
         modern: client.modern,
     })
 }
+// The hub and its clients must hash the same JSON.stringify bytes,
+// including property enumeration order and decimal notation in schemas.
+pub(crate) fn revision(value: &Value) -> String {
+    format!("{:x}", Sha256::digest(js_json(value, false)))
+}
+
 fn catalog(
     cmd: &str,
     url: &str,
@@ -89,14 +111,15 @@ fn catalog(
         version,
         modern,
     } = discovery;
-    let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&raw).unwrap()));
+    let raw = Value::Array(raw);
+    let hash = revision(&raw);
     let previous = items(&old["catalog"], "tools")
         .iter()
         .map(|t| (text(t, "name"), t))
         .collect::<std::collections::HashMap<_, _>>();
     let mut tools = vec![];
     let mut used = std::collections::HashSet::new();
-    for tool in raw {
+    for tool in raw.as_array().unwrap() {
         let name = text(&tool, "name");
         if name.is_empty() {
             continue;
@@ -183,19 +206,20 @@ fn add(store: &mut Backend, a: &Args, cmd: &str, url: &str) -> Result<()> {
                 .split_once(':')
                 .filter(|(k, _)| !k.is_empty())
                 .ok_or_else(|| invalid(format!(r#"Header must look like "Name: value": {raw}"#)))?;
-            if k.trim().is_empty()
+            let k = k.trim_matches(js_space);
+            if k.is_empty()
                 || matches!(
-                    k.trim().to_ascii_lowercase().as_str(),
+                    k.to_ascii_lowercase().as_str(),
                     "host" | "content-length" | "transfer-encoding"
                 )
             {
                 return Err(invalid("Invalid request header"));
             }
-            cred["headers"][k.trim()] = v.trim().into()
+            cred["headers"][k] = v.trim_matches(js_space).into()
         }
         cred["auth"] = "headers".into()
     }
-    if let Some(token) = a.get("bearer") {
+    if let Some(token) = a.get("bearer").filter(|s| !s.is_empty()) {
         cred["auth"] = "bearer".into();
         cred["bearerToken"] = token.into()
     }
@@ -352,7 +376,7 @@ fn diff(old: &[Value], next: &[Value]) -> Value {
             Some(prev)
                 if ["inputSchema", "annotations", "description"]
                     .iter()
-                    .any(|k| prev[*k].to_string() != t[*k].to_string()) =>
+                    .any(|k| js_json(&prev[*k], false) != js_json(&t[*k], false)) =>
             {
                 d["changed"].as_array_mut().unwrap().push(name.clone())
             }
@@ -556,7 +580,8 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
     let result = client
         .request("tools/call", json!({"name":tool["name"],"arguments":args}))
         .map_err(suggest)?;
-    if result["isError"] == true {
+    let result = transport::require_result(result, "result.isError")?;
+    if js_truthy(&result["isError"]) {
         let msg = render(&result);
         return Err(Error(
             "API_ERROR",
@@ -592,7 +617,7 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
 }
 
 fn authorize(url: &str, a: &Args, cred: &mut Value, existing: &Value) -> Result<()> {
-    if !a.has("bearer") {
+    if cred["auth"] != "bearer" {
         let mut probe = cred.clone();
         probe["_probe"] = true.into();
         match Transport::connect(url, &probe, &Value::Null) {

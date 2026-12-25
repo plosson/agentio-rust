@@ -36,6 +36,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(method==="initialize")return reply({protocolVersion:"2025-03-26",serverInfo:{name:"Legacy"}},{"mcp-session-id":"session-"+(++attempt)});
  if(method==="notifications/initialized")return new Response(null,{status:202});
  if(method==="tools/list"){
+   if(scenario==="bad-flags")return reply({tools:[{name:"numbers",inputSchema:{properties:{"2":{type:"number"}}}}]});
+   if(scenario==="catalog-numeric"||scenario==="catalog-equivalent"){
+     const schema=scenario==="catalog-numeric"?'{"type":"object","properties":{"size":{"type":"number","minimum":1.0,"multipleOf":1e-6,"default":{"3":{},"2":{}}}}}':'{"type":"object","properties":{"size":{"type":"number","minimum":1,"multipleOf":0.000001,"default":{"2":{},"3":{}}}}}';
+     return new Response('{"jsonrpc":"2.0","id":'+id+',"result":{"ttlMs":321,"tools":[{"name":"numbers","inputSchema":'+schema+'}]}}');
+   }
    if(scenario.startsWith("catalog")){
      pages++;
      if(pages<3)return reply({tools:[],nextCursor:"same",ttlMs:321});
@@ -60,6 +65,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(scenario==="sse-bom")return new Response('\ufeffdata: {"method":"notifications/progress"}\r\n\r\ndata: {"method":"notifications/progress","params":{"n":1.0,"3":0.000001,"2":9007199254740993}}\n\ndata: {"id":'+id+'.0,\ndata:\ufeff"result":{"content":[{"type":"text","text":"done"}]}}',{headers:{"content-type":"text/event-stream; charset=utf-8"}});
  if(scenario==="sse-byte")return new Response(new Blob(['data: {"id":'+id+',"result":{"content":[{"type":"text","text":"bad ',new Uint8Array([255]),'"}]}}']),{headers:{"content-type":"text/event-stream"}});
  if(scenario==="coerce")return reply({content:[{type:"text",text:false},{type:"resource_link",uri:null},{type:"resource",resource:{n:1e-6}},{type:"image",mimeType:""},{type:"text"},{type:"resource"},{}]});
+ if(scenario==="absent-result")return Response.json({jsonrpc:"2.0",id});
+ if(scenario==="null-result")return reply(null);
+ if(scenario==="nonboolean-error")return reply({isError:1,content:[{type:"text",text:"server failure"}]});
  if(scenario==="empty")return reply({});
  if(scenario==="failure")return reply({isError:true,content:[{type:"text",text:"failed"}]});
  if(scenario==="failure-empty")return reply({isError:true});
@@ -161,7 +169,7 @@ try {
  await check(["demo","call","findRecord","--input-json",'{"arbitrary":"yes"}',"--json"]);
  await check(["demo","find-record-2"]);
  await check(["demo","tools-tool"]);
- for(const mode of ["bom","bad-byte","bom-error","sse-bom","sse-byte","coerce","http401","http403","http503","http200","rpc-32601","rpc-32602","rpc-32800","sse","sse-empty","empty","mixed","structured","failure","failure-empty"])await check(base,mode);
+ for(const mode of ["absent-result","null-result","nonboolean-error","bom","bad-byte","bom-error","sse-bom","sse-byte","coerce","http401","http403","http503","http200","rpc-32601","rpc-32602","rpc-32800","sse","sse-empty","empty","mixed","structured","failure","failure-empty"])await check(base,mode);
  for(const mode of ["","bom","sse-bom","sse-byte","expired","http404","rpc-32602","sse"])await check(["archive","write-item","--json"],mode);
  await check(["demo","refresh","--json"],"changed");
  await check(["docs","--service","demo","--format","json"]);
@@ -172,10 +180,16 @@ try {
  await check(["demo","new-read"]);
  await check(["mcp","add","very-long-command-name-for-wrap",url,"--bearer","fixture"]);
  await check(["--help"]);
- await check(["mcp","add","metadata",url,"--bearer","fixture"],"catalog");
+ await check(["mcp","add","metadata",url,"--bearer","","--header","\ufeffX-Team: group\ufeff"],"catalog");
  await check(["metadata","tools","--json"]);
  await check(["metadata","refresh","--json"],"catalog-v2");
  await check(["metadata","refresh","--json"],"catalog-order");
+ await check(["metadata","refresh","--json"],"catalog-numeric");
+ await check(["metadata","refresh","--json"],"catalog-equivalent");
+ await check(["mcp","add","invalidflags",url,"--bearer","fixture"],"bad-flags");
+ await check(["invalidflags","refresh","--json"]);
+ await check(["invalidflags","tools"]);
+ await check(["metadata","tools","--json"]);
  const saved=[];
  for(const env of envs){
    const data=JSON.parse(await decryptVault(readFileSync(env.AGENTIO_HOME+"/vault.enc","utf8"),pass));

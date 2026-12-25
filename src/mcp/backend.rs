@@ -18,7 +18,7 @@ fn cached_definition(home: &Path, hub: &Hub, id: &str) -> Option<Definition> {
     let path = plugin_cache::path(home, "mcp", &hub.url, id).ok()?;
     let entry = plugin_cache::read(&path)?;
     let raw = &entry["definition"];
-    let digest = format!("{:x}", Sha256::digest(raw.to_string().as_bytes()));
+    let digest = revision(raw);
     if entry["kind"] != "mcp" || entry["hash"] != digest {
         return None;
     }

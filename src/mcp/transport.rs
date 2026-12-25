@@ -4,7 +4,7 @@ use std::time::Duration;
 const MODERN: &str = "2026-07-28";
 const LEGACY: &str = "2025-11-25";
 pub struct Transport<'a> {
-    url: &'a str,
+    url: url::Url,
     creds: &'a Value,
     agent: ureq::Agent,
     session: Option<String>,
@@ -14,8 +14,8 @@ pub struct Transport<'a> {
     pub info: Value,
 }
 impl<'a> Transport<'a> {
-    pub fn connect(url: &'a str, creds: &'a Value, era: &Value) -> Result<Self> {
-        validate_url(url)?;
+    pub fn connect(url: &str, creds: &'a Value, era: &Value) -> Result<Self> {
+        let url = validate_url(url)?;
         let mut t = Self {
             url,
             creds,
@@ -35,15 +35,15 @@ impl<'a> Transport<'a> {
             if let Some(v) = era["protocolVersion"].as_str() {
                 t.version = v.into();
             }
-            let mut probe = t.discover()?;
-            if matches!(probe["error"]["code"].as_i64(), Some(-32022..=-32020))
+            let (mut status, mut probe) = t.discover()?;
+            if matches!(rpc_code(&probe["error"]), Some(-32022..=-32020))
                 && let Some(version) = probe["error"]["data"]["supported"][0].as_str()
             {
                 t.version = version.into();
-                probe = t.discover()?;
+                (status, probe) = t.discover()?;
             }
-            if probe["result"].is_object() {
-                t.info = probe["result"].take();
+            if (200..300).contains(&status) && !js_truthy(&probe["error"]) {
+                t.info = require_result(decode(probe)?, "attempt.value.supportedVersions")?;
                 if let Some(versions) = t.info["supportedVersions"].as_array()
                     && !versions.iter().any(|v| v == MODERN)
                     && let Some(v) = versions.first().and_then(Value::as_str)
@@ -56,9 +56,9 @@ impl<'a> Transport<'a> {
         t.initialize()?;
         Ok(t)
     }
-    fn discover(&mut self) -> Result<Value> {
+    fn discover(&mut self) -> Result<(u16, Value)> {
         self.id += 1;
-        Ok(self.send("server/discover", json!({}), self.id)?.1)
+        self.send("server/discover", json!({}), self.id)
     }
     fn initialize(&mut self) -> Result<()> {
         self.modern = false;
@@ -70,7 +70,7 @@ impl<'a> Transport<'a> {
             "clientInfo":{"name":"agentio","version":env!("CARGO_PKG_VERSION")}
         });
         let (_, rpc) = self.send("initialize", params, self.id)?;
-        self.info = decode(rpc)?;
+        self.info = require_result(decode(rpc)?, "result.protocolVersion")?;
         self.version = self.info["protocolVersion"]
             .as_str()
             .unwrap_or(LEGACY)
@@ -78,11 +78,40 @@ impl<'a> Transport<'a> {
         self.send("notifications/initialized", Value::Null, 0)?;
         Ok(())
     }
-    fn headers(&self) -> Vec<(String, String)> {
-        let mut h = vec![];
+    // Mirror the reference object spreads. Profile headers override the
+    // defaults, then the current call supplies its negotiated MCP fields.
+    fn headers(
+        &self,
+        method: Option<&str>,
+        params: &Value,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut h = std::collections::BTreeMap::new();
+        if method.is_some() {
+            h.insert("Content-Type".into(), "application/json".into());
+            h.insert(
+                "Accept".into(),
+                "application/json, text/event-stream".into(),
+            );
+        } else if let Some(id) = &self.session {
+            h.insert("Mcp-Session-Id".into(), id.clone());
+        }
         for (k, v) in self.creds["headers"].as_object().into_iter().flatten() {
-            if let Some(v) = v.as_str() {
-                h.push((k.clone(), v.into()))
+            if let Some(value) = v.as_str() {
+                h.insert(k.clone(), value.into());
+            }
+        }
+        if let Some(method) = method {
+            if method != "initialize" {
+                h.insert("MCP-Protocol-Version".into(), self.version.clone());
+            }
+            if self.modern {
+                h.insert("Mcp-Method".into(), method.into());
+                if let Some(name) = params["name"].as_str().filter(|s| !s.is_empty()) {
+                    h.insert("Mcp-Name".into(), name.into());
+                }
+            }
+            if let Some(id) = &self.session {
+                h.insert("Mcp-Session-Id".into(), id.clone());
             }
         }
         let token = match self.creds["auth"].as_str() {
@@ -91,30 +120,17 @@ impl<'a> Transport<'a> {
             _ => None,
         };
         if let Some(token) = token.filter(|s| !s.is_empty()) {
-            h.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
-            h.push(("Authorization".into(), format!("Bearer {token}")))
-        }
-        if let Some(id) = &self.session {
-            h.push(("Mcp-Session-Id".into(), id.clone()))
+            h.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+            h.insert("Authorization".into(), format!("Bearer {token}"));
         }
         h
     }
     fn send(&mut self, method: &str, mut params: Value, id: u32) -> Result<(u16, Value)> {
-        let mut req = self
-            .agent
-            .post(self.url)
-            .header("Accept", "application/json, text/event-stream");
-        if method != "initialize" {
-            req = req.header("MCP-Protocol-Version", &self.version);
-        }
-        for (k, v) in self.headers() {
-            req = req.header(k, v)
+        let mut req = self.agent.post(self.url.as_str());
+        for (k, v) in self.headers(Some(method), &params) {
+            req = req.header(k, v);
         }
         if self.modern {
-            req = req.header("Mcp-Method", method);
-            if let Some(name) = params["name"].as_str() {
-                req = req.header("Mcp-Name", name)
-            }
             params["_meta"] = json!({
                 "io.modelcontextprotocol/protocolVersion":self.version,
                 "io.modelcontextprotocol/clientInfo":{"name":"agentio","version":env!("CARGO_PKG_VERSION")},
@@ -127,11 +143,27 @@ impl<'a> Transport<'a> {
         } else {
             json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
         };
-        let mut response = req
-            .header("Content-Type", "application/json")
-            .send(js_json(&body, false).as_bytes())
-            .map_err(|_| Error("NETWORK_ERROR", "Cannot connect to MCP server".into()))?;
+        let network = |reason: String| {
+            Error(
+                "NETWORK_ERROR",
+                format!("Could not reach the MCP server: {reason}"),
+            )
+        };
+        let mut response = req.send(js_json(&body, false).as_bytes()).map_err(|e| {
+            network(
+                crate::services::fetch_reason(self.url.as_str(), e)
+                    .unwrap_or_else(|| "Connection failed".into()),
+            )
+        })?;
         let status = response.status().as_u16();
+        // fetch(..., {redirect:"error"}) fails before protocol negotiation.
+        // Never send discovery again as legacy initialization on a redirect.
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Err(network(format!(
+                r#"UnexpectedRedirect fetching "{}". For more information, pass `verbose: true` in the second argument to fetch()"#,
+                self.url
+            )));
+        }
         if matches!(status, 401 | 403) {
             if self.creds["_probe"] == true && (status == 401 || self.creds["auth"] == "none") {
                 let header = response
@@ -171,6 +203,7 @@ impl<'a> Transport<'a> {
                 .headers()
                 .get("mcp-session-id")
                 .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
                 .map(String::from)
         }
         let sse = response
@@ -200,9 +233,12 @@ impl<'a> Transport<'a> {
                 },
             )
         })?;
+        if rpc.is_null() {
+            return Err(no_object("null", "message.error"));
+        }
         Ok((status, rpc))
     }
-    pub fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub fn request(&mut self, method: &str, params: Value) -> Result<Option<Value>> {
         self.id += 1;
         let id = self.id;
         let (mut status, mut rpc) = self.send(method, params.clone(), id)?;
@@ -210,7 +246,7 @@ impl<'a> Transport<'a> {
             self.initialize()?;
             (status, rpc) = self.send(method, params, id)?;
         }
-        if !(200..300).contains(&status) && rpc["error"].is_null() {
+        if !(200..300).contains(&status) && !js_truthy(&rpc["error"]) {
             return Err(Error(
                 "API_ERROR",
                 format!("MCP server answered HTTP {status} to {method}"),
@@ -261,13 +297,37 @@ fn read_event(reader: impl BufRead, id: u32) -> Result<Option<Value>> {
     Ok(None)
 }
 
-fn decode(mut rpc: Value) -> Result<Value> {
-    let error = &rpc["error"];
-    if error.is_null() {
-        return Ok(rpc.get_mut("result").map(Value::take).unwrap_or_default());
+// JavaScript treats integral JSON decimals and integers as the same
+// Number. A string containing digits is still a different error code.
+fn rpc_code(error: &Value) -> Option<i64> {
+    let code = error["code"].as_f64()?;
+    (code.fract() == 0.).then_some(code as i64)
+}
+
+fn no_object(value: &str, field: &str) -> Error {
+    Error(
+        "UNKNOWN_ERROR",
+        format!("{value} is not an object (evaluating '{field}')"),
+    )
+}
+
+// Missing and null results are distinct in JSON-RPC. In particular neither
+// completes discovery, initializes a session, or replaces an existing catalog.
+pub(super) fn require_result(result: Option<Value>, field: &str) -> Result<Value> {
+    match result {
+        None => Err(no_object("undefined", field)),
+        Some(Value::Null) => Err(no_object("null", field)),
+        Some(value) => Ok(value),
     }
-    let msg = text(error, "message");
-    Err(match error["code"].as_i64() {
+}
+
+fn decode(mut rpc: Value) -> Result<Option<Value>> {
+    let error = &rpc["error"];
+    if !js_truthy(error) {
+        return Ok(rpc.get_mut("result").map(Value::take));
+    }
+    let msg = js_field(error, "message");
+    Err(match rpc_code(error) {
         Some(-32602) => invalid(format!("MCP server: {msg}")),
         Some(-32601) => Error(
             "NOT_FOUND",
@@ -277,15 +337,21 @@ fn decode(mut rpc: Value) -> Result<Value> {
         ),
         _ => Error(
             "API_ERROR",
-            format!("MCP server error {}: {msg}", error["code"]),
+            format!(
+                "MCP server error {}: {msg}",
+                error["code"]
+                    .as_f64()
+                    .map(decimal_string)
+                    .unwrap_or_else(|| js_field(error, "code"))
+            ),
         ),
     })
 }
 impl Drop for Transport<'_> {
     fn drop(&mut self) {
         if self.session.is_some() {
-            let mut req = self.agent.delete(self.url);
-            for (k, v) in self.headers() {
+            let mut req = self.agent.delete(self.url.as_str());
+            for (k, v) in self.headers(None, &Value::Null) {
                 req = req.header(k, v)
             }
             let _ = req
@@ -297,22 +363,55 @@ impl Drop for Transport<'_> {
     }
 }
 
-pub(super) fn validate_url(url: &str) -> Result<()> {
-    let uri = url
-        .parse::<ureq::http::Uri>()
-        .map_err(|_| invalid(format!("Not a URL: {url}")))?;
-    if uri.scheme().is_none() {
-        return Err(invalid(format!("Not a URL: {url}")));
-    }
-    if uri.authority().is_none_or(|a| a.as_str().contains('@'))
-        || !matches!(
-            (uri.scheme_str(), uri.host()),
-            (Some("https"), Some(_)) | (Some("http"), Some("localhost" | "127.0.0.1" | "[::1]"))
-        )
+pub(super) fn validate_url(url: &str) -> Result<url::Url> {
+    let mut uri = url::Url::parse(url).map_err(|_| invalid(format!("Not a URL: {url}")))?;
+    let local = matches!(uri.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !uri.username().is_empty()
+        || uri.password().is_some()
+        || !(uri.scheme() == "https" || uri.scheme() == "http" && local)
     {
         return Err(invalid(
             "MCP servers must use https (http only for localhost)",
         ));
     }
-    Ok(())
+    uri.set_fragment(None);
+    Ok(uri)
+}
+
+#[test]
+#[ignore = "Loopback subprocess for tests/mcp-transport.ts"]
+fn fixture() {
+    assert!(std::path::Path::new("/.dockerenv").exists());
+    let case: Value = serde_json::from_str(&std::env::var("MCP_TEST_CASE").unwrap()).unwrap();
+    let url = text(&case, "url");
+    assert_eq!(url::Url::parse(url).unwrap().host_str(), Some("127.0.0.1"));
+    let run = || -> Result<Value> {
+        let mut t = Transport::connect(url, &case["credentials"], &case["era"])?;
+        let result = if case["list"] == true {
+            let (tools, ttl) = super::list_tools(&mut t)?;
+            json!({"tools":tools,"ttl":ttl})
+        } else {
+            t.request(
+                "tools/call",
+                json!({"name":"example","arguments":{"q":"value"}}),
+            )?
+            .unwrap_or_default()
+        };
+        Ok(json!({"result":result,"version":t.version,"modern":t.modern}))
+    };
+    let output = run().unwrap_or_else(|Error(code, msg)| json!({"code":code,"message":msg}));
+    println!("OUTPUT {}", js_json(&output, false));
+}
+
+#[test]
+#[ignore = "Docker with the pinned Bun MCP client"]
+fn compare_bun_mcp_transport() {
+    assert!(
+        std::process::Command::new("bun")
+            .arg("tests/mcp-transport.ts")
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    );
 }

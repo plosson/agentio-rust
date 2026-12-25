@@ -28,13 +28,42 @@ pub(crate) fn registered(id: &str, def: &Value, cat: &Value) -> bool {
     if !available(id, cat) || text(def, "displayName").trim_matches(js_space).is_empty() {
         return false;
     }
-    let mut paths = std::collections::HashSet::from(["profile", "tools", "refresh", "call"]);
-    tools.iter().all(|tool| {
+    check_commands(id, tools).is_ok()
+}
+
+// A schema can be valid JSON and still generate a command that the plugin
+// registry cannot load. Reject it on hub writes and skip it on discovery.
+pub(crate) fn check_commands(id: &str, tools: &[Value]) -> Result<()> {
+    let mut paths = std::collections::HashSet::from(["tools", "refresh", "call"]);
+    for tool in tools {
         let slug = text(tool, "slug");
-        crate::plugins::identifier(slug)
-            && paths.insert(slug)
-            && !help::description(tool).is_empty()
-    })
+        if !crate::plugins::identifier(slug) {
+            return Err(invalid(format!(
+                "Plugin {id} has an invalid command path: {slug}"
+            )));
+        }
+        if slug == "profile" {
+            return Err(invalid(format!(
+                r#"Plugin {id} command path "profile" is reserved"#
+            )));
+        }
+        if !paths.insert(slug) {
+            return Err(invalid(format!(
+                "Plugin {id} has duplicate command path: {slug}"
+            )));
+        }
+        if help::description(tool).is_empty() {
+            return Err(invalid(format!(
+                "Plugin {id} command {slug} has no description"
+            )));
+        }
+        if let Some(flag) = flags::invalid_option(tool) {
+            return Err(invalid(format!(
+                "Plugin {id} command {slug} has invalid option flags: {flag}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 // Documentation must remain usable without a passphrase or a reachable hub.

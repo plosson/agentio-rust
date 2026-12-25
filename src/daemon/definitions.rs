@@ -1,16 +1,13 @@
 use super::*;
 use crate::{google::items, mcp};
 
-fn hash(d: &Value) -> String {
-    format!("{:x}", Sha256::digest(d.to_string().as_bytes()))
-}
 pub(super) fn visible(data: &Value, profiles: &[Value]) -> Vec<Value> {
     data["config"]["mcp"]
         .as_object()
         .into_iter()
         .flatten()
         .filter(|(id, _)| profiles.iter().any(|p| p["service"] == **id))
-        .map(|(id, d)| json!({"id":id,"kind":"mcp","hash":hash(d)}))
+        .map(|(id, d)| json!({"id":id,"kind":"mcp","hash":mcp::revision(d)}))
         .collect()
 }
 fn reached(data: &Value, key: &Value, id: &str) -> bool {
@@ -40,7 +37,10 @@ pub(super) fn route(
             if !def.is_object() || !reached(data, key, id) {
                 return error_response(missing(id));
             }
-            return (200, json!({"kind":"mcp","hash":hash(def),"definition":def}));
+            return (
+                200,
+                json!({"kind":"mcp","hash":mcp::revision(def),"definition":def}),
+            );
         }
         "PUT" => "define",
         "DELETE" => "undefine",
@@ -83,6 +83,7 @@ fn read_definition(req: &mut Request, id: &str, extensions: &Value) -> Result<(V
     }
     let definition = mcp::parse_definition(id, &v["definition"])?;
     mcp::check_id(id, extensions)?;
+    mcp::check_commands(id, items(&definition["catalog"], "tools"))?;
     Ok((definition, v["ifHash"].clone()))
 }
 
@@ -107,7 +108,7 @@ fn write(
                 "\"{id}\" is already taken on the hub\nSuggestion: Pick another name"
             )));
         }
-        let previous = current.is_object().then(|| hash(current));
+        let previous = current.is_object().then(|| mcp::revision(current));
         if (used && expected.as_str() != previous.as_deref()) || (!used && !expected.is_null()) {
             return Err(invalid(format!(
                 "{id} changed on the hub since it was read\nSuggestion: Run the command again"
@@ -127,7 +128,7 @@ fn write(
                     .into(),
             ));
         }
-        let digest = hash(&definition);
+        let digest = mcp::revision(&definition);
         if previous.as_ref() != Some(&digest) {
             store.data["config"]["mcp"][id] = definition;
             store.save()?;

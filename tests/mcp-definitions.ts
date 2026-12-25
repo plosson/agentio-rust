@@ -9,7 +9,7 @@ const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
 const phrase="temporary definition passphrase";
 const definition={v:1,url:"https://example.test/one",displayName:"Sample",
   catalog:{fetchedAt:"2026-01-01",fromProfile:"one",hash:"fixture",
-    tools:[{name:"search",slug:"search",inputSchema:{type:"object"},access:"read"}]}};
+    tools:[{name:"search",slug:"search",inputSchema:{type:"object",properties:{cost:{type:"number",multipleOf:1e-6,maximum:1e20}}},access:"read"}]}};
 async function exercise(cmd:string[]){
   const home=mkdtempSync("/tmp/mcp-definitions-");
   const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_KEEPALIVE_HOURS:"0"};
@@ -54,6 +54,21 @@ async function exercise(cmd:string[]){
     const latest=await request(200,undefined,scoped);
     assert.equal(latest.definition.url,change.definition.url);
     await request(200,{...change,ifHash:latest.hash,definition:{...latest.definition,displayName:"New name"}},scoped);
+    const renamed=await request(200);
+    for(const displayName of ["\ufeff","\u0085"]){
+      const update={...change,ifHash:renamed.hash,definition:{...renamed.definition,displayName}};
+      await request(displayName==="\ufeff"?400:200,update);
+    }
+    const revision=await request(200);
+    for(const overrides of [{inputSchema:{properties:{"30":{type:"boolean"}}}},{description:"   "}]){
+      const entry=revision.definition;
+      const tools=[{...entry.catalog.tools[0],...overrides}];
+      await request(400,{...change,ifHash:revision.hash,definition:{...entry,catalog:{...entry.catalog,tools}}});
+    }
+    const numeric={...change,ifHash:revision.hash,definition:{...revision.definition,displayName:"Numeric"}};
+    const wire=JSON.stringify(numeric).replace('"v":1,','"v":1.0,').replace('"multipleOf":0.000001','"multipleOf":1e-6');
+    const changed=await request(200,Buffer.from(wire));
+    assert.equal((await request(200)).hash,changed.hash);
     const saved=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
     assert.deepEqual(saved.credentials.sample,credentials.sample);
     return events;

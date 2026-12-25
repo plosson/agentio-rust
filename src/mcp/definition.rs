@@ -8,7 +8,9 @@ fn bad(field: &str) -> Error {
 
 fn string<'a>(v: &'a Value, field: &str, max: usize, optional: bool) -> Result<&'a str> {
     v.as_str()
-        .filter(|s| s.encode_utf16().count() <= max && (optional || !s.trim().is_empty()))
+        .filter(|s| {
+            s.encode_utf16().count() <= max && (optional || !s.trim_matches(js_space).is_empty())
+        })
         .ok_or_else(|| bad(field))
 }
 
@@ -86,19 +88,13 @@ fn tool(i: usize, v: &Value) -> Result<Value> {
 }
 
 pub fn parse_definition(id: &str, v: &Value) -> Result<Value> {
-    if v.to_string().encode_utf16().count() > 2 * 1024 * 1024 {
+    if js_json(v, false).encode_utf16().count() > 2 * 1024 * 1024 {
         return Err(bad("too large"));
     }
-    if v["v"] != 1 {
+    if v["v"].as_f64() != Some(1.) {
         return Err(bad("v must be 1"));
     }
     let url = string(&v["url"], "url", 2048, false)?;
-    let uri = url::Url::parse(url).map_err(|_| invalid(format!("Not a URL: {url}")))?;
-    if !matches!(uri.scheme(), "http" | "https") {
-        return Err(invalid(
-            "MCP servers must use https (http only for localhost)",
-        ));
-    }
     transport::validate_url(url)?;
     let c = &v["catalog"];
     let raw = c["tools"]

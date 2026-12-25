@@ -97,6 +97,26 @@ pub struct Binding<'a> {
     property: &'a Value,
     required: bool,
 }
+pub(super) fn invalid_option(tool: &Value) -> Option<String> {
+    // Only the first occurrence of a digit-leading flag matters. Reserved
+    // names and collisions receive an alphabetic prefix during binding.
+    for (name, property) in tool["inputSchema"]["properties"].as_object()? {
+        let flag = kebab(name);
+        if !crate::plugins::identifier(&flag) {
+            return Some(
+                Binding {
+                    flag,
+                    name,
+                    property,
+                    required: false,
+                }
+                .syntax(),
+            );
+        }
+    }
+    None
+}
+
 pub fn bindings(tool: &Value) -> Vec<Binding<'_>> {
     let schema = &tool["inputSchema"];
     let mut seen = std::collections::HashSet::new();

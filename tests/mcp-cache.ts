@@ -7,7 +7,7 @@ const home=mkdtempSync("/tmp/mcp-cache-");
 const digest=(s:string)=>createHash("sha256").update(s).digest("hex");
 function entry(version:number){
  const definition={v:1,url:"https://example.test/mcp/"+version,displayName:"Example "+version,
-   catalog:{fetchedAt:"now",fromProfile:"one",hash:"fixture",tools:[]}};
+   catalog:{fetchedAt:"now",fromProfile:"one",hash:"fixture",ttlMs:0.000001,tools:[]}};
  return {kind:"mcp",hash:digest(JSON.stringify(definition)),definition};
 }
 let current=entry(1),visible=true,down=false,calls:string[]=[],count=0;
