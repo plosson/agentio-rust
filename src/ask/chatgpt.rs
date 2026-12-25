@@ -247,7 +247,7 @@ mod tests {
     #[test]
     #[ignore = "Uses pinned Bun reference in the Docker dev image"]
     fn compare_bun() {
-        let output = Command::new("bun")
+        let output = std::process::Command::new("bun")
             .arg("tests/chatgpt.ts")
             .output()
             .unwrap();

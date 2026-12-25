@@ -1,30 +1,29 @@
+mod lifecycle;
+mod oauth;
+pub use lifecycle::{refresh, renew};
+use oauth::sign_in;
 mod artifacts;
 use crate::{
     ask,
     cli::*,
-    google::{items, query, text},
+    google::{items, text},
     plugins::Context,
     profiles, services,
 };
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use ask::external::Tool;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    io::Write,
-    process::{Command, Stdio},
-};
-const CLIENT: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-const CALLBACK: &str = "https://platform.claude.com/oauth/code/callback";
+use std::{io::IsTerminal, process::Command};
 fn kind(token: &str) -> Result<&'static str> {
     if token.starts_with("sk-ant-oat") {
         Ok("oauth")
     } else if token.starts_with("sk-ant-api") {
         Ok("apiKey")
     } else {
-        Err(invalid("This is not a Claude token or API key"))
+        Err(invalid(
+            "This is not a Claude token or API key\nSuggestion: Run `claude setup-token` for a subscription token (sk-ant-oat…), or create an API key (sk-ant-api…) at console.anthropic.com",
+        ))
     }
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
@@ -37,117 +36,95 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
     }
     .into())
 }
-fn exchange(mut c: Value, body: Value) -> Result<Value> {
-    let v = services::request(
-        "POST",
-        "https://platform.claude.com/v1/oauth/token",
-        None,
-        body,
-    )?;
-    if !text(&v, "access_token").starts_with("sk-ant-oat") {
-        return Err(Error("AUTH_FAILED", "Missing Claude account token".into()));
-    }
-    c["kind"] = "account".into();
-    c["token"] = v["access_token"].clone();
-    if !text(&v, "refresh_token").is_empty() {
-        c["refreshToken"] = v["refresh_token"].clone()
-    }
-    if text(&c, "refreshToken").is_empty() {
-        return Err(Error("AUTH_FAILED", "Missing Claude refresh token".into()));
-    }
-    if v["account"]["email_address"].is_string() {
-        c["email"] = v["account"]["email_address"].clone()
-    }
-    c["expiresAt"] = (chrono::Utc::now().timestamp_millis()
-        + v["expires_in"].as_i64().filter(|n| *n > 0).unwrap_or(3600) * 1000)
-        .into();
-    Ok(c)
-}
-pub fn sign_in(c: Value, manual: bool) -> Result<Value> {
-    let verifier = crate::keys::random::<48>();
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let state = crate::keys::random::<32>();
-    let auth=query("https://claude.com/cai/oauth/authorize",&[("code","true".into()),("client_id",CLIENT.into()),("response_type","code".into()),("redirect_uri",CALLBACK.into()),("scope","user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins".into()),("code_challenge",challenge),("code_challenge_method","S256".into()),("state",state.clone())]);
-    eprintln!("Open this address to sign in to Claude:\n{auth}");
-    if !manual {
-        crate::oauth::launch_browser(&auth);
-    }
-    let reply = prompt("Code shown after signing in", true)?;
-    let (code, returned) = reply
-        .split_once('#')
-        .ok_or_else(|| invalid("Paste the whole code, including the part after #"))?;
-    if returned != state || code.is_empty() {
-        return Err(Error(
-            "AUTH_FAILED",
-            "The pasted code belongs to another sign-in".into(),
-        ));
-    }
-    exchange(
-        c,
-        json!({"grant_type":"authorization_code","client_id":CLIENT,"code":code,"code_verifier":verifier,"redirect_uri":CALLBACK,"state":state}),
-    )
-}
-pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
-    if c["kind"] != "account"
-        || !c["refreshToken"].is_string()
-        || !policy.due(c["expiresAt"].as_i64(), true)
-    {
-        return Ok(None);
-    }
-    exchange(
-        c.clone(),
-        json!({"grant_type":"refresh_token","client_id":CLIENT,"refresh_token":c["refreshToken"]}),
-    )
-    .map(Some)
-}
-pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
-    if !c.is_null() && c["kind"] != "account" {
-        let kind = if c["kind"] == "apiKey" {
-            "API key"
-        } else {
-            "setup token"
-        };
-        return Err(invalid(format!(
-            "claude / {id} uses a {kind}; there is no sign-in to renew\nSuggestion: Run: agentio claude profile add --method account --profile {id}"
-        )));
-    }
-    eprintln!("\nSigning in to Claude again for claude / {id}...");
-    let mut next = json!({});
-    if c["model"].is_string() {
-        next["model"] = c["model"].clone();
-    }
-    sign_in(next, a.has("no-browser"))
-}
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    let method = match a.get("method") {
-        Some(s) => s.to_owned(),
-        None if a.has("token") => "paste".into(),
-        None => prompt("Sign-in method (account, setupToken or paste)", false)?,
+    const HINT: &str = "`claude` is not installed here; prompts need it. Install it with `curl -fsSL https://claude.ai/install.sh | bash`.";
+    let method = match a.get("method").map(str::trim) {
+        Some("") => return Err(invalid("How do you want to add Claude? is required")),
+        Some(m @ ("account" | "setupToken" | "paste")) => m,
+        Some(_) => {
+            return Err(invalid(
+                "How do you want to add Claude? must be one of: account, setupToken, paste",
+            ));
+        }
+        None if a.has("token") => "paste",
+        None => {
+            let mut options = vec![(
+                "account",
+                "Sign in with my Claude account in the browser (renews itself)",
+            )];
+            if Tool::Claude.path().is_some() {
+                options.push((
+                    "setupToken",
+                    "Create a subscription token now (runs claude setup-token; lasts a year)",
+                ))
+            } else {
+                eprintln!("{HINT}")
+            }
+            options.push(("paste", "Paste a token or API key I already have"));
+            let labels = options
+                .iter()
+                .map(|(_, label)| label.to_string())
+                .collect::<Vec<_>>();
+            if std::io::stdin().is_terminal() {
+                options[select("How do you want to add Claude?", &labels)?].0
+            } else {
+                "account"
+            }
+        }
     };
     if a.has("token") && method != "paste" {
-        return Err(invalid("--token requires --method paste"));
+        return Err(invalid(format!(
+            "--token cannot be used with --method {method}"
+        )));
     }
-    let mut c = match method.as_str() {
-        "account" => sign_in(json!({}), a.has("no-browser"))?,
-        "setupToken" | "paste" => {
-            if method == "setupToken" {
-                let status = Command::new("claude")
-                    .arg("setup-token")
-                    .env_clear()
-                    .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                    .env("HOME", std::env::var_os("HOME").unwrap_or_default())
-                    .status()?;
-                if !status.success() {
-                    return Err(config("claude setup-token failed"));
+    let mut c = json!({});
+    if method != "account" {
+        if method == "setupToken" {
+            if let Some(path) = Tool::Claude.path() {
+                eprintln!(
+                    "Opening `claude setup-token`; copy the token it shows, then paste it below."
+                );
+                let mut cmd = Command::new(path);
+                for (key, _) in std::env::vars_os() {
+                    if key.to_string_lossy().starts_with("AGENTIO_") {
+                        cmd.env_remove(key);
+                    }
                 }
+                if !cmd.arg("setup-token").status()?.success() {
+                    eprintln!(
+                        "`claude setup-token` did not finish. A token can still be pasted below."
+                    );
+                }
+            } else {
+                eprintln!("{HINT} A token can still be pasted now.")
             }
-            let token = answer(a, "token", "Claude token or API key", true)?;
-            json!({"kind":kind(&token)?,"token":token})
         }
-        _ => return Err(invalid("Invalid Claude sign-in method")),
+        let token = match a.get("token") {
+            Some(t) => t.trim().to_owned(),
+            None => prompt("? Token or API key", true)?,
+        };
+        if token.is_empty() {
+            return Err(invalid("Token or API key is required"));
+        }
+        c = json!({"token":token,"kind":kind(&token)?});
+    }
+    let model = match a.get("model") {
+        Some(m) => m.trim().to_owned(),
+        None => {
+            eprintln!("Such as opus or sonnet; blank for Claude Code's default");
+            eprint!("? Default model: ");
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line)? == 0 {
+                eprintln!()
+            }
+            line.trim().to_owned()
+        }
     };
-    if let Some(model) = a.get("model").filter(|s| !s.trim().is_empty()) {
-        c["model"] = model.trim().into()
+    if !model.is_empty() {
+        c["model"] = model.into()
+    }
+    if method == "account" {
+        c = sign_in(c, a.has("no-browser"))?;
     }
     let info = if c["kind"] == "account" {
         let who = c["email"]
@@ -181,7 +158,7 @@ pub fn run(ctx: &Context) -> Result<()> {
     let prompt = a.arg(0)?.to_owned();
     let token = text(c, "token");
     let dir = tempfile::tempdir()?;
-    let mut cmd = Command::new("claude");
+    let mut cmd = Tool::Claude.command()?;
     cmd.current_dir(dir.path())
         .env_clear()
         .env("HOME", dir.path())
@@ -214,40 +191,57 @@ pub fn run(ctx: &Context) -> Result<()> {
     if let Some(e) = ask::optional(a, "effort")? {
         cmd.args(["--effort", e]);
     }
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| config("Cannot start the claude CLI"))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let sent = std::thread::spawn(move || stdin.write_all(prompt.as_bytes()));
-    let output = child.wait_with_output()?;
-    let sent = sent.join().map_err(|_| config("Cannot write prompt"))?;
-    let v = serde_json::from_slice::<Value>(&output.stdout).unwrap_or_default();
+    let output = Tool::Claude.run(&mut cmd, prompt)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let clean = |s: &str| {
+        let redacted = s.replace(token, "[token]");
+        let units = redacted.trim().encode_utf16().take(500).collect::<Vec<_>>();
+        String::from_utf16_lossy(&units)
+    };
+    let Some(v) = serde_json::from_str::<Value>(stdout.trim())
+        .ok()
+        .filter(|v| v.is_object() || v.is_array())
+    else {
+        let mut detail = clean(&stderr);
+        if detail.is_empty() {
+            detail = clean(&stdout)
+        }
+        return Err(Error(
+            "API_ERROR",
+            if !output.status.success() && !detail.is_empty() {
+                format!("Claude Code failed: {detail}")
+            } else {
+                "Claude Code did not answer with JSON".into()
+            },
+        ));
+    };
     if !output.status.success() || v["is_error"] == true {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = v["result"]
-            .as_str()
-            .unwrap_or(&stderr)
-            .replace(token, "[token]")
-            .chars()
-            .take(500)
-            .collect::<String>();
-        let code = if v["api_error_status"] == 401
+        let mut msg = clean(v["result"].as_str().unwrap_or(&stderr));
+        if msg.is_empty() {
+            msg = "unknown error".into()
+        }
+        let lower = msg.to_lowercase();
+        if v["api_error_status"] == 401
             || ["invalid api key", "oauth token", "authenticat", "/login"]
                 .iter()
-                .any(|s| msg.to_lowercase().contains(s))
+                .any(|s| lower.contains(s))
         {
-            "AUTH_FAILED"
-        } else if v["api_error_status"] == 429 {
-            "RATE_LIMITED"
-        } else {
-            "API_ERROR"
-        };
-        return Err(Error(code, format!("Claude Code failed: {msg}")));
+            return Err(Error(
+                "AUTH_FAILED",
+                format!(
+                    "Claude refused the profile's credentials: {msg}\nSuggestion: Run: agentio claude profile add, with a new token from `claude setup-token` or a new API key"
+                ),
+            ));
+        }
+        if v["api_error_status"] == 429 {
+            return Err(Error(
+                "RATE_LIMITED",
+                format!("Claude's limit is reached: {msg}\nSuggestion: Wait and retry"),
+            ));
+        }
+        return Err(Error("API_ERROR", format!("Claude Code failed: {msg}")));
     }
-    sent?;
     let answer = v["result"]
         .as_str()
         .ok_or_else(|| Error("API_ERROR", "Claude Code answered without a result".into()))?;
@@ -255,7 +249,7 @@ pub fn run(ctx: &Context) -> Result<()> {
         let model = v["modelUsage"].as_object().and_then(|o| o.keys().next());
         println!(
             "{}",
-            json!({"answer":answer,"model":model,"usage":v["usage"],"costUsd":v["total_cost_usd"],"durationMs":v["duration_ms"].as_u64().unwrap_or(0)})
+            json!({"answer":answer,"model":model,"usage":v["usage"],"costUsd":v["total_cost_usd"].as_number(),"durationMs":v["duration_ms"].as_number().cloned().unwrap_or_else(||0.into())})
         )
     } else {
         print!("{answer}");

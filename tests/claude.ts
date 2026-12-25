@@ -1,0 +1,60 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync,writeFileSync,readFileSync,rmSync} from "node:fs";
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/claude-"),stub=home+"/claude",log=home+"/request";
+const rust=["./target/release/agentio"],bun=["bun","../src/index.ts"];
+const api="sk-ant-api-synthetic",oauth="sk-ant-oat-synthetic";
+let count=0;
+function run(client:string[],args:string[],input=""){
+  const env={...process.env,PATH:home+":"+process.env.PATH,HOME:home,AGENTIO_HOME:home+(client===rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic claude vault",NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",
+    ANTHROPIC_API_KEY:"ambient",CLAUDE_CODE_OAUTH_TOKEN:"ambient",ANTHROPIC_AUTH_TOKEN:"ambient",ANTHROPIC_BASE_URL:"https://invalid.invalid",CLAUDE_CODE_USE_VERTEX:"1",CLAUDE_CODE_USE_FOUNDRY:"1",CLAUDE_CODE_USE_BEDROCK:"1"};
+  rmSync(log,{force:true});
+  const proc=Bun.spawnSync([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",timeout:10000});
+  const out=proc.stdout.toString(),err=proc.stderr.toString();
+  assert(![api,oauth].some(t=>out.includes(t)||err.includes(t)));
+  const call=existsSync(log)?JSON.parse(readFileSync(log,"utf8")):null;
+  if(call){assert(call.cwd&&!call.ambient);assert(["api","oauth"].includes(call.kind))}
+  return {code:proc.exitCode,out,err,call};
+}
+for(const client of [rust,bun])assert.equal(run(client,["vault","init","--no-migrate"]).code,0);
+function compare(args:string[],input="",success=false){
+  const cmd=["claude",...args];
+  const expected=run(bun,cmd,input),actual=run(rust,cmd,input);
+  assert.deepEqual(actual,expected);
+  assert.equal(expected.code===0,success,JSON.stringify(expected));
+  count++;
+}
+const setup=["profile","add"];
+for(const method of ["no"," ","account","setupToken"])compare([...setup,"--method",method,"--token",api]);
+for(const value of [" ","bad"])compare([...setup,"--token",value]);
+compare([...setup,"--token"," "+api+" ","--read-only","--model"," sonnet "],"",true);
+compare(["ask","hello","--json"]);
+compare(["ask","hello"]);
+compare([...setup,"--method"," paste ","--token",oauth,"--profile","subscriber"],"",true);
+writeFileSync(stub,`#!/usr/local/bin/bun
+import {writeFileSync,readdirSync} from 'node:fs';
+const e=process.env, args=process.argv.slice(2), input=await Bun.stdin.text();
+const kind=e.ANTHROPIC_API_KEY==="${api}"&&!e.CLAUDE_CODE_OAUTH_TOKEN?"api":e.CLAUDE_CODE_OAUTH_TOKEN==="${oauth}"&&!e.ANTHROPIC_API_KEY?"oauth":"bad";
+const ambient=!!(e.ANTHROPIC_AUTH_TOKEN||e.ANTHROPIC_BASE_URL||e.CLAUDE_CODE_USE_BEDROCK||e.CLAUDE_CODE_USE_VERTEX||e.CLAUDE_CODE_USE_FOUNDRY);
+writeFileSync("${log}",JSON.stringify({kind,ambient,cwd:!readdirSync(".").length,args,input}));
+const {out,err,code}=await Bun.file("${home}/reply").json();
+process.stdout.write(out);process.stderr.write(err);process.exitCode=code;
+`,{mode:0o755});
+const reply=(out:any,err="",code=0)=>writeFileSync(home+"/reply",JSON.stringify({out:typeof out==="string"?out:JSON.stringify(out),err,code}));
+const ask=["ask","test","--profile","default"];
+for(const flag of ["model","effort","system"])compare([...ask,"--"+flag," "]);
+compare(["ask"," "]);
+for(const json of [[],["--json"]]){
+  reply({result:"hello",modelUsage:{z:{},a:{}},usage:{input_tokens:2},duration_ms:4,total_cost_usd:0.02});
+  compare([...ask,...json],"  extra  ",true);
+  compare(["ask","--profile","subscriber","--model"," override ","--system"," own ","--effort"," low ",...json]," only stdin ",true);
+  reply({result:"line\n",total_cost_usd:"bad",duration_ms:"bad"});
+  compare([...ask,...json],"",true);
+  for(const [out,err,code] of [["invalid","",0],["not json","  "+api+" refused  ",1],[api," ",2],["null","",0],[{},"",0],[{result:42},"",0],
+    [{is_error:true,result:" "},"",0],[{result:" failure "},"",1],[{is_error:true}," "+api,0],
+    [{is_error:true,result:"/login "+api},"",0],[{result:"rejected",api_error_status:401},"",1],
+    [{is_error:true,api_error_status:429,result:"later"},"",0],[{is_error:true,result:"ab".repeat(300)},"",0]] as const){
+    reply(out,err,code);compare([...ask,...json]);
+  }
+}
+console.log("Matched",count,"Claude CLI cases including profile setup, prompt execution, usage and errors");

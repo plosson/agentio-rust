@@ -1,10 +1,9 @@
 pub(crate) mod chatgpt;
 use crate::{cli::*, plugins::Context, store};
 use serde_json::{Value, json};
-use std::{
-    io::{IsTerminal, Read, Write},
-    process::{Command, Stdio},
-};
+pub(crate) mod external;
+use external::Tool;
+use std::io::{IsTerminal, Read};
 pub(crate) fn optional<'a>(a: &'a Args, flag: &str) -> Result<Option<&'a str>> {
     match a.get(flag).map(str::trim) {
         Some("") => Err(invalid(format!("--{flag} cannot be empty"))),
@@ -50,7 +49,7 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
     let home = tempfile::tempdir()?;
     let cwd = tempfile::tempdir()?;
     let path = home.path().join("answer.txt");
-    let mut command = Command::new("codex");
+    let mut command = Tool::Codex.command()?;
     command
         .current_dir(cwd.path())
         .env_clear()
@@ -98,17 +97,7 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
             command.arg("-c").arg(format!("{key}={}", json!(v)));
         }
     }
-    let mut child = command
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| config("Cannot launch Codex CLI"))?;
-    let mut pipe = child.stdin.take().unwrap();
-    let sender = std::thread::spawn(move || pipe.write_all(prompt.as_bytes()));
-    let output = child.wait_with_output()?;
-    let sent = sender.join().map_err(|_| config("Cannot send prompt"))?;
+    let output = Tool::Codex.run(command.arg("-"), prompt)?;
     let mut usage = Value::Null;
     let mut error = None;
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -169,7 +158,6 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
         }
         return Err(Error("API_ERROR", format!("Codex failed: {msg}")));
     }
-    sent?;
     let answer = std::fs::read_to_string(path).unwrap_or_default();
     if answer.trim().is_empty() {
         return Err(Error(

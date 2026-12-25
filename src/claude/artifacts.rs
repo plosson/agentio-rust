@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::HashSet;
+use std::io::Write;
 fn error(s: &str) -> Error {
     Error("API_ERROR", s.into())
 }
