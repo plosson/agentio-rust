@@ -171,8 +171,19 @@ impl Hub {
             Ok(value) => Ok(Some(value)),
         }
     }
-    pub fn save_credentials(&self, svc: &str, id: &str, credentials: &Value) -> Result<()> {
-        self.request("PUT", &route(svc, id), json!({"credentials":credentials}))?;
+    pub fn save_profile(
+        &self,
+        svc: &str,
+        id: &str,
+        credentials: &Value,
+        read_only: bool,
+    ) -> Result<()> {
+        let mut body = json!({"credentials":credentials});
+        // Omit an unset flag to preserve restrictions on an existing profile.
+        if read_only {
+            body["readOnly"] = true.into();
+        }
+        self.request("PUT", &route(svc, id), body)?;
         eprintln!("Stored on the vault hub at {}", self.url);
         Ok(())
     }
@@ -468,13 +479,8 @@ impl crate::profiles::Target for RemoteTarget<'_> {
         self.data
     }
     fn persist(&mut self, svc: &str, id: &str, ro: bool) -> Result<()> {
-        let mut body = json!({"credentials":self.data["credentials"][svc][id]});
-        if ro {
-            body["readOnly"] = true.into();
-        }
-        self.hub.request("PUT", &route(svc, id), body)?;
-        eprintln!("Stored on the vault hub at {}", self.hub.url);
-        Ok(())
+        self.hub
+            .save_profile(svc, id, &self.data["credentials"][svc][id], ro)
     }
 }
 

@@ -311,7 +311,7 @@ pub fn run(mut store: Backend, a: &Args) -> Result<()> {
             s.data["credentials"]["secrets"][&id] = next;
             s.save()?
         }
-        Backend::Remote(h, _) => h.save_credentials("secrets", &id, &next)?,
+        Backend::Remote(h, _) => h.save_profile("secrets", &id, &next, false)?,
     }
     eprintln!("{message}");
     Ok(())

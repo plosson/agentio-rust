@@ -156,14 +156,33 @@ pub enum Backend<'a> {
     },
 }
 
+enum Load {
+    Discovery,
+    Read,
+    Remove,
+}
+
 impl<'a> Backend<'a> {
     pub fn remote(hub: Hub, home: &'a Path, cmd: Option<&str>, cat: &Value) -> Result<Self> {
-        Self::load(hub, home, cmd, cat, false)
+        Self::load(hub, home, cmd, cat, Load::Discovery)
     }
-    pub fn remote_list(hub: Hub, home: &'a Path, cat: &Value) -> Result<Self> {
-        Self::load(hub, home, None, cat, true)
+    pub fn management(hub: Hub, home: &'a Path, a: &Args, cat: &Value) -> Result<Self> {
+        let action = a.path[1].as_str();
+        if action != "list" {
+            hub.require_management()?;
+        }
+        let cmd = a.pos.first().map(String::as_str);
+        let mode = match action {
+            "remove" => Load::Remove,
+            "add" => {
+                validate_command(a.arg(0)?)?;
+                Load::Read
+            }
+            _ => Load::Read,
+        };
+        Self::load(hub, home, cmd, cat, mode)
     }
-    fn load(hub: Hub, home: &'a Path, cmd: Option<&str>, cat: &Value, list: bool) -> Result<Self> {
+    fn load(hub: Hub, home: &'a Path, cmd: Option<&str>, cat: &Value, mode: Load) -> Result<Self> {
         let listing = hub.listing()?;
         let mut data = json!({"config":{"profiles":{},"mcp":{}},"credentials":{}});
         for p in items(listing, "profiles") {
@@ -179,14 +198,12 @@ impl<'a> Backend<'a> {
         }
         let mut hashes = json!({});
         let mut stale = false;
-        // A list action re-reads the disk cache after initial discovery.
-        // Entries that failed to download get another attempt.
-        let refreshed;
-        let catalog = if list {
-            refreshed = RemoteCatalog::fetch(&hub, home, cat)?;
-            &refreshed
-        } else {
-            hub.discover(home, cat)?
+        // Add and list retry discovery. Removal is decided by the hub
+        // under its write lock, even if initial discovery was unavailable.
+        let catalog = match mode {
+            Load::Read => &RemoteCatalog::fetch(&hub, home, cat)?,
+            Load::Discovery => hub.discover(home, cat)?,
+            Load::Remove => &RemoteCatalog(Vec::new()),
         };
         for entry in &catalog.0 {
             let id = entry.id.as_str();
@@ -231,6 +248,21 @@ impl<'a> Backend<'a> {
             }
             Self::Local(_) => Ok(()),
         }
+    }
+    pub fn current_definition(&mut self, cmd: &str, url: &str) -> Result<Value> {
+        let Self::Hub { hub, hashes, .. } = self else {
+            return Ok(self.data()["config"]["mcp"][cmd].clone());
+        };
+        let row = match hub.request("GET", &format!("/v1/services/{cmd}"), Value::Null) {
+            Err(Error("NOT_FOUND", _)) if hashes[cmd].is_null() => return Ok(Value::Null),
+            other => other?,
+        };
+        if row["kind"] != "mcp" || !row["hash"].is_string() || row["definition"]["url"] != url {
+            return Err(config("Service definition changed, try again"));
+        }
+        let current = parse_definition(cmd, &row["definition"])?;
+        hashes[cmd] = row["hash"].clone();
+        Ok(current)
     }
     pub fn define(&mut self, cmd: &str, entry: Value) -> Result<()> {
         self.writable()?;
@@ -286,9 +318,13 @@ impl<'a> Backend<'a> {
                     return Err(config("Service definition changed, try again"));
                 }
                 let result = hub.strict_credentials(cmd, profile, a)?;
-                // Listing the cached tool catalog never sends credentials to a server.
-                // Recheck the definition before connecting to its endpoint.
-                if !listing_tools {
+                // Check the destination before sending any authentication
+                // material. A public refresh reads its revision after discovery.
+                let grant = &result["credentials"];
+                let public_refresh = a.path.get(1).is_some_and(|op| op == "refresh")
+                    && grant["auth"] == "none"
+                    && grant["headers"].as_object().is_none_or(|h| h.is_empty());
+                if !listing_tools && !public_refresh {
                     let check = hub.request("GET", &format!("/v1/services/{cmd}"), Value::Null)?;
                     if check["hash"] != hashes[cmd] {
                         return Err(config("Service definition changed, try again"));
@@ -310,17 +346,7 @@ impl Target for Backend<'_> {
         match self {
             Self::Local(s) => s.save(),
             Self::Hub { hub, data, .. } => {
-                let mut body = json!({"credentials":data["credentials"][service][name]});
-                if ro {
-                    body["readOnly"] = true.into();
-                }
-                hub.request(
-                    "PUT",
-                    &format!("/v1/profiles/{service}/{}", crate::google::enc(name)),
-                    body,
-                )?;
-                eprintln!("Stored on the vault hub at {}", hub.url);
-                Ok(())
+                hub.save_profile(service, name, &data["credentials"][service][name], ro)
             }
         }
     }

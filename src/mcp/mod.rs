@@ -28,6 +28,14 @@ pub fn command_name(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
+fn validate_command(cmd: &str) -> Result<()> {
+    if !command_name(cmd) {
+        return Err(invalid(format!(
+            "Command name must be lowercase letters, digits and dashes: {cmd}"
+        )));
+    }
+    Ok(())
+}
 fn list_tools(client: &mut Transport<'_>) -> Result<(Vec<Value>, Option<Value>)> {
     let mut raw = vec![];
     let mut params = json!({});
@@ -49,16 +57,41 @@ fn list_tools(client: &mut Transport<'_>) -> Result<(Vec<Value>, Option<Value>)>
     }
     Ok((raw, ttl))
 }
+// Keep network discovery outside the vault lock. Build the final catalog
+// against the revision that will be used for the conditional write.
+struct Discovery {
+    tools: Vec<Value>,
+    ttl: Option<Value>,
+    info: Value,
+    version: String,
+    modern: bool,
+}
+fn discover(url: &str, cred: &Value) -> Result<Discovery> {
+    let mut client = Transport::connect(url, cred, &Value::Null)?;
+    let (tools, ttl) = list_tools(&mut client)?;
+    Ok(Discovery {
+        tools,
+        ttl,
+        info: client.info.take(),
+        version: std::mem::take(&mut client.version),
+        modern: client.modern,
+    })
+}
 fn catalog(
     cmd: &str,
     url: &str,
-    cred: &Value,
+    discovery: Discovery,
     profile: &str,
     old: &Value,
     accept: bool,
 ) -> Result<Value> {
-    let mut client = Transport::connect(url, cred, &Value::Null)?;
-    let (raw, ttl) = list_tools(&mut client)?;
+    let Discovery {
+        tools: raw,
+        ttl,
+        info,
+        version,
+        modern,
+    } = discovery;
     let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&raw).unwrap()));
     let previous = items(&old["catalog"], "tools")
         .iter()
@@ -125,17 +158,17 @@ fn catalog(
         tools.push(entry)
     }
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let server = &client.info["serverInfo"];
+    let server = &info["serverInfo"];
     let display = old["displayName"]
         .as_str()
         .or(server["title"].as_str())
         .or(server["name"].as_str())
         .unwrap_or(cmd);
-    let mut entry = json!({"v":1,"url":url,"displayName":display,"era":{"kind":if client.modern{"modern"}else{"legacy"},"protocolVersion":client.version,"checkedAt":now},"catalog":{"fetchedAt":now,"fromProfile":profile,"hash":hash}});
+    let mut entry = json!({"v":1,"url":url,"displayName":display,"era":{"kind":if modern{"modern"}else{"legacy"},"protocolVersion":version,"checkedAt":now},"catalog":{"fetchedAt":now,"fromProfile":profile,"hash":hash}});
     if let Some(ttl) = ttl {
         entry["catalog"]["ttlMs"] = ttl;
     }
-    if let Some(v) = client.info.get("instructions") {
+    if let Some(v) = info.get("instructions") {
         entry["catalog"]["instructions"] = v.clone()
     }
     entry["catalog"]["tools"] = Value::Array(tools);
@@ -172,22 +205,23 @@ fn add(store: &mut Backend, a: &Args, cmd: &str, url: &str) -> Result<()> {
     if let Some(tools) = a.flags.get("allow-tool") {
         cred["allowTools"] = json!(tools)
     }
-    let previous = store.data()["config"]["mcp"][cmd].clone();
     let replacing = a
         .get("profile")
         .filter(|name| !name.is_empty())
         .map(|name| (name, store.data()["credentials"][cmd][name].clone()));
-    let entry = store.outside_lock(cmd, || {
+    let discovered = store.outside_lock(cmd, || {
         authorize(url, a, &mut cred, &Value::Null)?;
-        catalog(
-            cmd,
-            url,
-            &cred,
-            a.get("profile").unwrap_or("default"),
-            &previous,
-            true,
-        )
+        discover(url, &cred)
     })?;
+    let previous = store.current_definition(cmd, url)?;
+    let entry = catalog(
+        cmd,
+        url,
+        discovered,
+        a.get("profile").unwrap_or("default"),
+        &previous,
+        true,
+    )?;
     if let Some((name, old)) = replacing
         && store.data()["credentials"][cmd][name] != old
     {
@@ -251,7 +285,9 @@ pub fn manage(store: &mut Backend, a: &Args, cat: &Value) -> Result<()> {
         if matches!(store, Backend::Local(_)) && defs.get(cmd).is_none() {
             return Err(Error("NOT_FOUND", format!("No MCP command {cmd}")));
         }
-        if !items(&store.data()["config"]["profiles"], cmd).is_empty() {
+        if matches!(store, Backend::Local(_))
+            && !items(&store.data()["config"]["profiles"], cmd).is_empty()
+        {
             return Err(invalid(format!(
                 "{cmd} still has profiles\nSuggestion: Remove them first: agentio {cmd} profile remove --profile <name>"
             )));
@@ -260,11 +296,7 @@ pub fn manage(store: &mut Backend, a: &Args, cat: &Value) -> Result<()> {
         println!("Removed {cmd}");
         return Ok(());
     }
-    if !command_name(cmd) {
-        return Err(invalid(format!(
-            "Command name must be lowercase letters, digits and dashes: {cmd}"
-        )));
-    }
+    validate_command(cmd)?;
     if defs.get(cmd).is_some() {
         return Err(invalid(format!(
             "{cmd} already exists\nSuggestion: Add a profile to it: agentio {cmd} profile add --profile <name>"
@@ -276,7 +308,9 @@ pub fn manage(store: &mut Backend, a: &Args, cat: &Value) -> Result<()> {
         )));
     }
 
-    add(store, a, cmd, a.arg(1)?)?;
+    let url = a.arg(1)?;
+    transport::validate_url(url)?;
+    add(store, a, cmd, url)?;
     println!("Try: agentio {cmd} tools");
     Ok(())
 }
@@ -437,13 +471,23 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
         return Ok(());
     }
     if op == "refresh" {
-        let next = store.outside_lock(cmd, || {
-            catalog(cmd, url, cred, profile, def, a.has("accept-changes"))
-        })?;
+        let discovered = store.outside_lock(cmd, || discover(url, cred))?;
+        let current = store.current_definition(cmd, url)?;
+        let next = catalog(
+            cmd,
+            url,
+            discovered,
+            profile,
+            &current,
+            a.has("accept-changes"),
+        )?;
         if let Backend::Local(st) = &store {
             crate::lifecycle::ensure_current(&st.data, cmd, profile, cred, def)?;
         }
-        let delta = diff(tools, items(&next["catalog"], "tools"));
+        let delta = diff(
+            items(&current["catalog"], "tools"),
+            items(&next["catalog"], "tools"),
+        );
         store.define(cmd, next)?;
         if let Backend::Local(st) = store {
             st.save()?;
@@ -583,7 +627,8 @@ pub fn renew(
         next["allowTools"] = c["allowTools"].clone();
     }
     authorize(text(def, "url"), a, &mut next, c)?;
-    let entry = catalog(cmd, text(def, "url"), &next, profile, def, true)?;
+    let url = text(def, "url");
+    let entry = catalog(cmd, url, discover(url, &next)?, profile, def, true)?;
     Ok(profiles::RenewedProfile {
         credentials: next,
         definition: Some(entry),

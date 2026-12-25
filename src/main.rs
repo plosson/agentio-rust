@@ -349,12 +349,7 @@ fn run(
     }
     if let Some(hub) = hub? {
         if a.path[0] == "mcp" {
-            let mut backend = if a.path[1] == "list" {
-                mcp::Backend::remote_list(hub, &home, cat)?
-            } else {
-                hub.require_management()?;
-                mcp::Backend::remote(hub, &home, a.pos.first().map(String::as_str), cat)?
-            };
+            let mut backend = mcp::Backend::management(hub, &home, &a, cat)?;
             return mcp::manage(&mut backend, &a, cat);
         }
         if a.path[0] == "rss" {
