@@ -139,7 +139,11 @@ The admin page supports passphrase and WebAuthn passkey sign-in. Passkeys requir
 
 Kite uses a device sign-in flow and checks the verification URL against the configured server. History reads request `record=false` for documents and canvases. Tests compare document, workspace, sharing, comment, history and readership output with the Bun formatters. A local HTTP fixture also checks CLI output and error handling against Bun.
 
+Falco setup asks for a second factor when requested by the service. When several organizations are available, choose one in an interactive terminal. Refresh rotates both tokens in the vault. Reauthentication validates membership before attempting to revoke the previous token. The Docker suite uses synthetic accounts and scripted answers for Bun prompts.
+
 Falco resolves billing customers by ID, VAT number or name. Invoice and credit note drafts accept individual lines, a JSON file, standard input or an existing document. Use `--dry-run` with create or send to preview the operation. Sending finalizes a draft even when delivery fails. Docker tests compare requests, text output, JSON results and errors against Bun with a simulated billing server.
+
+Falco sync tracks document IDs in a private `.manifest.json` in the output directory. It reports page progress, reuses local XML to produce missing PDFs and returns a failure status after reporting partial downloads. Retrying without `--force` skips completed downloads. The Docker suite compares saved files and manifest entries with Bun across consecutive runs.
 
 Falco preserves embedded PDFs. When a Peppol invoice or credit note contains no PDF, the CLI renders an A4 document with seller and buyer information, line items, VAT, totals and payment instructions. The original XML remains the legal document. Text uses Helvetica with WinAnsi encoding. Unsupported characters appear as question marks and line wrapping can differ from Bun.
 

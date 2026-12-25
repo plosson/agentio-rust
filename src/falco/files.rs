@@ -1,22 +1,48 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
+    collections::HashMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
 };
 use unicode_normalization::UnicodeNormalization;
+fn iso(s: &str) -> bool {
+    s.len() == 10
+        && s.bytes().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+}
+pub(super) fn prepare(a: &Args) -> Result<()> {
+    if let Some(s) = a.get("since")
+        && !iso(s)
+    {
+        return Err(invalid(format!("--since must be YYYY-MM-DD, got: {s}")));
+    }
+    if a.get("include")
+        .is_some_and(|s| s.split(',').all(|v| v.trim().is_empty()))
+    {
+        return Err(invalid("--include needs at least one document type"));
+    }
+    Ok(())
+}
 fn binary(api: &Api, id: &str, billing: bool) -> Result<Vec<u8>> {
-    let id = segment(id)?;
-    let (url, accept) = if billing {
+    let path = segment(id)?;
+    let (url, accept, what) = if billing {
         (
-            format!("{}/billing-documents/src/{id}", api.bill),
-            "application/pdf",
+            format!("{}/billing-documents/src/{path}", api.bill),
+            "application/json",
+            format!("downloading billing document {id}"),
         )
     } else {
         (
-            format!("{}/peppol/document/{id}", api.base),
+            format!("{}/peppol/document/{path}", api.base),
             "application/xml",
+            format!("downloading document {id}"),
         )
     };
     let mut r = http()
@@ -24,14 +50,31 @@ fn binary(api: &Api, id: &str, billing: bool) -> Result<Vec<u8>> {
         .header("Authorization", format!("Bearer {}", api.token))
         .header("Accept", accept)
         .call()
-        .map_err(|_| Error("NETWORK_ERROR", "Falco download failed".into()))?;
-    if !r.status().is_success()
-        || r.headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| s.contains("html"))
-    {
+        .map_err(|_| {
+            Error(
+                "NETWORK_ERROR",
+                format!("Could not reach Falco while {what}: Service request failed"),
+            )
+        })?;
+    if !r.status().is_success() {
+        api.response(r, &path, &what, None)?;
         return Err(malformed());
+    }
+    if r.headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("html"))
+    {
+        return Err(Error(
+            "API_ERROR",
+            if billing {
+                format!("Falco returned a web page instead of a PDF for {id}")
+            } else {
+                format!(
+                    "Falco returned a web page instead of UBL XML for {id}\nSuggestion: The document may not be available yet. Run: agentio falco peppol list"
+                )
+            },
+        ));
     }
     let bytes = r
         .body_mut()
@@ -104,7 +147,8 @@ fn matches(v: &Value, a: &Args, bill: bool) -> bool {
         )
     };
     let when = v[date].as_str().unwrap_or(text(v, fallback));
-    a.get("since").is_none_or(|s| when >= s)
+    a.get("since")
+        .is_none_or(|s| when.get(..10).unwrap_or(when) >= s)
         && a.get(filter).is_none_or(|s| {
             keys.split_whitespace()
                 .any(|k| text(v, k).to_lowercase().contains(&s.to_lowercase()))
@@ -132,7 +176,7 @@ fn basename(v: &Value, bill: bool, id: &str) -> String {
     };
     let date = [date, other]
         .iter()
-        .find_map(|k| text(v, k).get(..10).filter(|s| day(s).is_ok()))
+        .find_map(|k| text(v, k).get(..10).filter(|s| iso(s)))
         .unwrap_or("0000-00-00");
     let party = text(v, name)
         .nfd()
@@ -172,7 +216,6 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
         a.get("output")
             .ok_or_else(|| invalid("Missing output folder"))?,
     );
-    fs::create_dir_all(dir)?;
     if rows.is_empty() {
         println!(
             "{}",
@@ -185,15 +228,17 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
         return Ok(Value::Null);
     }
     let manifest = dir.join(".manifest.json");
-    let mut m = if manifest.exists() {
-        serde_json::from_slice::<Value>(&fs::read(&manifest)?)
-            .map_err(|_| invalid("Invalid manifest"))?
-    } else {
-        json!({"version":1,"entries":{}})
-    };
-    if m["version"] != 1 || !m["entries"].is_object() {
-        return Err(invalid("Invalid manifest"));
-    }
+    let mut entries: std::collections::BTreeMap<String, String> = fs::read(&manifest)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|m| m["version"] == 1)
+        .and_then(|mut m| serde_json::from_value(m["entries"].take()).ok())
+        .unwrap_or_default();
+    // A name can be claimed by an older document outside this sync's filters.
+    let mut owners: HashMap<_, _> = entries
+        .iter()
+        .map(|(id, name)| (name.clone(), id.clone()))
+        .collect();
     let (mut failed, mut wrote, mut skipped, mut renamed, mut extracted, mut rendered) =
         (0, 0, 0, 0, 0, 0);
     for row in rows {
@@ -208,19 +253,14 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
                     format!("{proposed}_{i}")
                 }
             })
-            .find(|s| {
-                !m["entries"]
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .any(|(k, v)| k != id && v == s)
-            })
+            .find(|s| owners.get(s).is_none_or(|owner| owner == id))
             .unwrap();
-        if let Some(old) = m["entries"][id].as_str().filter(|s| *s != target) {
-            if Path::new(old).file_name().and_then(|s| s.to_str()) != Some(old) {
+        if let Some(old) = entries.get(id).filter(|s| **s != target) {
+            owners.remove(old);
+            if Path::new(old).file_name().and_then(|s| s.to_str()) != Some(old.as_str()) {
                 return Err(invalid("Unsafe manifest entry"));
             }
-            let mut changed = false;
+
             for ext in if bill {
                 &["pdf"][..]
             } else {
@@ -230,14 +270,12 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
                 let dst = dir.join(format!("{target}.{ext}"));
                 if src.is_file() && !dst.exists() {
                     fs::rename(src, dst)?;
-                    changed = true
                 }
             }
-            if changed {
-                renamed += 1
-            }
+            renamed += 1;
         }
-        m["entries"][id] = json!(target);
+        owners.insert(target.clone(), id.to_owned());
+        entries.insert(id.to_owned(), target.clone());
         let pdf_path = dir.join(format!("{target}.pdf"));
         let xml = dir.join(format!("{target}.xml"));
         let reuse = !a.has("force")
@@ -253,13 +291,16 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
                 continue;
             }
         }
+        let mut writing_pdf = false;
         let result = (|| -> Result<()> {
             if !reuse {
                 save(if bill { &pdf_path } else { &xml }, &binary(api, id, bill)?)?;
                 wrote += 1;
             }
             if write_pdf {
-                let file = pdf(&fs::read(&xml)?)?;
+                let data = fs::read(&xml)?;
+                writing_pdf = true;
+                let file = pdf(&data)?;
                 save(&pdf_path, &file.bytes)?;
                 if file.embedded {
                     extracted += 1
@@ -271,7 +312,11 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
         })();
         if let Err(e) = result {
             failed += 1;
-            eprintln!("  ✗ {target} — {}", e.1);
+            eprintln!(
+                "  ✗ {target}{} — {}",
+                if writing_pdf { ".pdf" } else { "" },
+                e.1.split("\nSuggestion: ").next().unwrap_or_default()
+            );
         } else {
             let date = if bill {
                 row["SendDate"]
@@ -302,8 +347,8 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
             );
         }
     }
-    m["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
-    save(&manifest, format!("{m:#}\n").as_bytes())?;
+    let m = json!({"version":1,"updated_at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"entries":entries});
+    save(&manifest, format!("{m:#}").as_bytes())?;
     let counts = if bill {
         String::new()
     } else {
@@ -334,7 +379,8 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             path.push(&name)
         }
         if path == Path::new("-") {
-            std::io::stdout().write_all(&bytes)?;
+            let xml = String::from_utf8_lossy(&bytes);
+            std::io::stdout().write_all(xml.trim_start_matches('\u{feff}').as_bytes())?;
             if !bytes.ends_with(b"\n") {
                 println!()
             }
@@ -352,7 +398,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             } else {
                 path.as_mut_os_string().push(".pdf")
             }
-            let file = pdf(&bytes)?;
+            let file = pdf(&bytes).map_err(|e| Error("UNKNOWN_ERROR", e.1))?;
             save(&path, &file.bytes)?;
             let note = if file.embedded {
                 file.name
@@ -369,8 +415,11 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         }
         return Ok(Value::Null);
     }
-    if let Some(s) = a.get("since") {
-        day(s)?;
+    if op.ends_with(" sync") {
+        fs::create_dir_all(
+            a.get("output")
+                .ok_or_else(|| invalid("Missing output folder"))?,
+        )?;
     }
     let bill = op == "invoices sync";
     let mut rows = if bill {
@@ -382,7 +431,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>();
         if types.is_empty() {
-            return Err(invalid("Missing document types"));
+            return Err(invalid("--include needs at least one document type"));
         }
         let mut b = json!({"Offset":0});
         for key in [
@@ -406,7 +455,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             .cloned()
             .collect()
     } else {
-        api.documents(false, op != "peppol list")?
+        api.documents(false, op != "peppol list", op == "peppol sync")?
     };
     rows.retain(|v| matches(v, a, bill));
     if op == "peppol list" {

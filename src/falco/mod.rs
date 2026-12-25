@@ -58,6 +58,9 @@ impl<'a> Api<'a> {
         if token.is_empty() {
             return Err(config("Missing Falco token"));
         }
+        Ok(Self::client(token, org))
+    }
+    fn client(token: &'a str, org: &'a str) -> Self {
         let (base, bill) = (API, BILL);
         #[cfg(test)]
         let (base, bill) = if let Ok(origin) = std::env::var("FALCO_FIXTURE") {
@@ -68,19 +71,42 @@ impl<'a> Api<'a> {
         } else {
             (base, bill)
         };
-        Ok(Self {
+        Self {
             base,
             bill,
             token,
             org,
-        })
+        }
     }
-    fn request(&self, base: &str, m: &str, p: &str, b: Value) -> Result<Value> {
-        services::request(m, &format!("{base}/{p}"), Some(self.token), b)
+    fn me(&self) -> Result<Value> {
+        self.request(
+            self.base,
+            "GET",
+            "user/me",
+            Value::Null,
+            "reading the account",
+        )
     }
     fn billing(&self, m: &str, p: &str, b: Value, what: &str) -> Result<Value> {
-        let mut res = services::request_raw(m, &format!("{}/{p}", self.bill), Some(self.token), b)
+        self.request(self.bill, m, p, b, what)
+    }
+    fn request(&self, base: &str, m: &str, p: &str, b: Value, what: &str) -> Result<Value> {
+        let import_id =
+            (p == "peppol/transfer-falco").then(|| text(&b, "PeppolDocumentId").to_string());
+        let res = services::request_raw(m, &format!("{base}/{p}"), Some(self.token), b)
             .map_err(|e| Error(e.0, format!("Could not reach Falco while {what}: {}", e.1)))?;
+        if m == "PUT" && base == self.base && res.status().is_success() {
+            return Ok(Value::Null);
+        }
+        self.response(res, p, what, import_id.as_deref())
+    }
+    fn response(
+        &self,
+        mut res: ureq::http::Response<ureq::Body>,
+        p: &str,
+        what: &str,
+        import_id: Option<&str>,
+    ) -> Result<Value> {
         let status = res.status().as_u16();
         let body = res
             .body_mut()
@@ -98,6 +124,12 @@ impl<'a> Api<'a> {
         {
             return Ok(Value::Null);
         }
+        if let Some(id) = import_id
+            && status == 400
+            && body.to_ascii_lowercase().contains("already_imported")
+        {
+            return Err(payments::imported(&format!("Peppol document {id}")));
+        }
         if !(200..300).contains(&status) {
             let code = match status {
                 401 => "AUTH_FAILED",
@@ -114,6 +146,12 @@ impl<'a> Api<'a> {
                 msg.push_str("\nSuggestion: Run: agentio reauth")
             }
             return Err(Error(code, msg));
+        }
+        if body.is_empty() && p == "peppol/transfer-falco" {
+            return Err(Error(
+                "API_ERROR",
+                format!("Falco returned an empty body while {what}"),
+            ));
         }
         if body.trim().is_empty() {
             return Ok(Value::Null);
@@ -140,7 +178,7 @@ impl<'a> Api<'a> {
         }
         Ok(org)
     }
-    fn documents(&self, invoices: bool, all: bool) -> Result<Vec<Value>> {
+    fn documents(&self, invoices: bool, all: bool, progress: bool) -> Result<Vec<Value>> {
         let mut q = if invoices {
             vec![
                 ("organizationId", self.org.to_string()),
@@ -170,8 +208,19 @@ impl<'a> Api<'a> {
         let mut rows = vec![];
         let mut seen = std::collections::HashSet::new();
         for i in 0..500 {
-            let v = self.request(self.base, "GET", &query(&p, &q), Value::Null)?;
+            let what = if invoices {
+                "listing invoices"
+            } else {
+                "listing Peppol documents"
+            };
+            let v = self.request(self.base, "GET", &query(&p, &q), Value::Null, what)?;
             let page = v.as_array().ok_or_else(malformed)?;
+            if !all {
+                return Ok(page.clone());
+            }
+            if page.is_empty() {
+                break;
+            }
             let count = rows.len();
             for x in page {
                 let id = x["id"].as_str().ok_or_else(malformed)?;
@@ -179,7 +228,15 @@ impl<'a> Api<'a> {
                     rows.push(x.clone())
                 }
             }
-            if !all || rows.len() == count {
+            if progress {
+                eprintln!(
+                    "  [page {}] +{} (total so far: {})",
+                    i + 1,
+                    rows.len() - count,
+                    rows.len()
+                )
+            }
+            if rows.len() == count {
                 break;
             }
             if i != 0 {
@@ -192,15 +249,28 @@ impl<'a> Api<'a> {
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     let api = Api::from(c)?;
-    let me = api.request(API, "GET", "user/me", Value::Null)?;
+    let me = api.me()?;
     let org = items(&me, "organizations")
         .iter()
         .find(|x| x["id"] == api.org)
-        .ok_or_else(missing)?;
+        .ok_or_else(|| {
+            Error(
+                "AUTH_FAILED",
+                format!(
+                    "{} is no longer a member of organization {}",
+                    text(&me, "email"),
+                    api.org
+                ),
+            )
+        })?;
     Ok(format!("{} — {}", text(&me, "email"), text(org, "name")))
 }
 pub fn prepare(a: &Args) -> Result<()> {
     match a.path.join(" ").as_str() {
+        "falco peppol list" | "falco peppol sync" | "falco invoices sync" => files::prepare(a)?,
+        "falco peppol mark-paid" => {
+            payments::status(a)?;
+        }
         "falco customers search"
             if ["name", "vat"]
                 .iter()

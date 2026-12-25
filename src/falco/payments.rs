@@ -10,7 +10,7 @@ fn resolve(api: &Api, reference: &str, invoice: bool, import: bool) -> Result<Op
         "id invoiceReference documentNumber fiduciaryDocumentId paymentReference"
     };
     let mut hits = api
-        .documents(invoice, true)?
+        .documents(invoice, true, false)?
         .into_iter()
         .filter(|v| keys.split_whitespace().any(|k| v[k] == reference))
         .collect::<Vec<_>>();
@@ -43,7 +43,7 @@ fn resolve(api: &Api, reference: &str, invoice: bool, import: bool) -> Result<Op
                     let name = d["invoiceReference"]
                         .as_str()
                         .or_else(|| {
-                            if import {
+                            if !invoice {
                                 d["documentNumber"].as_str()
                             } else {
                                 None
@@ -97,7 +97,7 @@ fn report(a: &Args, v: &Value) {
 fn confirmation(ok: bool) -> &'static str {
     if ok { " ✓" } else { " (unverified)" }
 }
-fn imported(label: &str) -> Error {
+pub(super) fn imported(label: &str) -> Error {
     invalid(format!(
         "{label} is already imported\nSuggestion: Nothing to do. Run: agentio falco peppol list"
     ))
@@ -122,29 +122,13 @@ fn import(api: &Api, a: &Args, reference: &str) -> Result<()> {
         report(a, &doc);
         return Ok(());
     }
-    let mut res = services::request_raw(
+    let updated = api.request(
+        api.base,
         "POST",
-        &format!("{}/peppol/transfer-falco", api.base),
-        Some(api.token),
+        "peppol/transfer-falco",
         json!({"PeppolDocumentId":id}),
+        &format!("importing Peppol document {id} into the invoice register"),
     )?;
-    let status = res.status().as_u16();
-    let raw = res
-        .body_mut()
-        .with_config()
-        .limit(32 * 1024 * 1024)
-        .read_to_string()
-        .map_err(|_| malformed())?;
-    if status == 400 && raw.to_ascii_lowercase().contains("already_imported") {
-        return Err(imported(&format!("Peppol document {id}")));
-    }
-    if !res.status().is_success() {
-        return Err(failed(
-            status,
-            &format!("importing Peppol document {id} into the invoice register"),
-        ));
-    }
-    let updated:Value=serde_json::from_str(&raw).map_err(|_|Error("API_ERROR",format!("Falco returned an invalid response while importing Peppol document {id} into the invoice register")))?;
     let confirmed = updated["importState"] == "Imported";
     eprintln!(
         "{label}: {} -> {}{}",
@@ -152,10 +136,13 @@ fn import(api: &Api, a: &Args, reference: &str) -> Result<()> {
         updated["importState"].as_str().unwrap_or("?"),
         confirmation(confirmed)
     );
-    let invoice = match api.documents(true, true) {
+    let invoice = match api.documents(true, true, false) {
         Ok(rows) => rows.into_iter().find(|r| r["peppolInvoiceId"] == id),
         Err(e) => {
-            eprintln!("  could not re-read invoice register: {}", e.1);
+            eprintln!(
+                "  could not re-read invoice register: {}",
+                e.1.lines().next().unwrap_or_default()
+            );
             None
         }
     };
@@ -180,25 +167,7 @@ fn import(api: &Api, a: &Args, reference: &str) -> Result<()> {
     }
     Ok(())
 }
-fn failed(status: u16, what: &str) -> Error {
-    let code = match status {
-        401 => "AUTH_FAILED",
-        403 => "PERMISSION_DENIED",
-        404 => "NOT_FOUND",
-        429 => "RATE_LIMITED",
-        _ => "API_ERROR",
-    };
-    let hint = if status == 401 {
-        "\nSuggestion: Run: agentio reauth"
-    } else {
-        ""
-    };
-    Error(
-        code,
-        format!("Falco request failed while {what} (HTTP {status}){hint}"),
-    )
-}
-fn mark(api: &Api, a: &Args, reference: &str) -> Result<()> {
+pub(super) fn status(a: &Args) -> Result<&'static str> {
     let status = match a.get("status").unwrap_or("Paid") {
         "Paid" if !a.has("unpaid") => "Paid",
         "Paid" | "NotPaid" => "NotPaid",
@@ -208,6 +177,10 @@ fn mark(api: &Api, a: &Args, reference: &str) -> Result<()> {
             )));
         }
     };
+    Ok(status)
+}
+fn mark(api: &Api, a: &Args, reference: &str) -> Result<()> {
+    let status = status(a)?;
     let (invoice, doc) = if let Some(row) = resolve(api, reference, true, false)? {
         (true, row)
     } else {
@@ -234,24 +207,21 @@ fn mark(api: &Api, a: &Args, reference: &str) -> Result<()> {
             json!({"Status":status}),
         )
     };
-    let res = services::request_raw(
-        "PUT",
-        &format!("{}/{path}", api.base),
-        Some(api.token),
-        body,
-    )?;
-    if !res.status().is_success() {
-        return Err(failed(
-            res.status().as_u16(),
-            &format!("updating payment status for {id}"),
-        ));
-    }
+    let what = if invoice {
+        format!("updating payment status for {id}")
+    } else {
+        format!("updating Peppol payment status for {id}")
+    };
+    api.request(api.base, "PUT", &path, body, &what)?;
     // A successful PUT commits the operation. Only the subsequent read can
     // confirm visibility. Do not retry the write after a failed read.
-    let updated = match api.documents(invoice, true) {
+    let updated = match api.documents(invoice, true, false) {
         Ok(rows) => rows.into_iter().find(|d| d["id"] == id),
         Err(e) => {
-            eprintln!("  could not re-read to confirm: {}", e.1);
+            eprintln!(
+                "  could not re-read to confirm: {}",
+                e.1.lines().next().unwrap_or_default()
+            );
             None
         }
     };

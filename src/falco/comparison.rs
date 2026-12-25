@@ -2,21 +2,40 @@
 #[ignore = "child process for Docker Falco tests"]
 fn fixture() {
     let args: Vec<String> = serde_json::from_str(&std::env::var("FALCO_CASE").unwrap()).unwrap();
-    assert_eq!(args[0], "falco");
+    assert!(
+        args[0] == "falco"
+            || args.starts_with(&["profile".into(), "reauth".into(), "falco".into()])
+    );
     println!("BEGIN OUTPUT");
     crate::cli_main(&args.iter().map(String::as_str).collect::<Vec<_>>());
     std::process::exit(0)
 }
 
-#[test]
-#[ignore = "uses the pinned Bun source in Docker"]
-fn compare_bun_falco() {
+fn compare(script: &str) {
     assert!(
         std::process::Command::new("bun")
-            .arg("tests/falco-cli.ts")
+            .arg(script)
             .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
             .status()
             .unwrap()
             .success()
     )
+}
+
+#[test]
+#[ignore = "uses the pinned Bun source in Docker"]
+fn compare_bun_falco() {
+    compare("tests/falco-cli.ts")
+}
+
+#[test]
+#[ignore = "uses the pinned Bun source in Docker"]
+fn compare_bun_falco_peppol() {
+    compare("tests/falco-peppol.ts")
+}
+
+#[test]
+#[ignore = "uses the pinned Bun source in Docker"]
+fn compare_bun_falco_auth() {
+    compare("tests/falco-auth.ts")
 }
