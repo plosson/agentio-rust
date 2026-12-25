@@ -240,7 +240,7 @@ impl Admin {
         }
         let method = req.method().as_str().to_string();
         let secure = header(req, "X-Forwarded-Proto") == "https";
-        if method != "GET" {
+        if !matches!(method.as_str(), "GET" | "HEAD") {
             if matches!(header(req, "Sec-Fetch-Site"), "same-site" | "cross-site") {
                 return Err(Error(
                     "PERMISSION_DENIED",
@@ -349,7 +349,7 @@ impl Admin {
                     "/handoff" => {
                         self.passkeys.redeem(&input)?;
                         if data.is_none() {
-                            return Err(Error("VAULT_LOCKED", "Vault locked".into()));
+                            return Err(Error("VAULT_LOCKED", "Vault is locked".into()));
                         }
                     }
                     _ => {
@@ -392,7 +392,7 @@ impl Admin {
             }
             let current = data
                 .as_ref()
-                .ok_or_else(|| Error("VAULT_LOCKED", "Vault locked".into()))?;
+                .ok_or_else(|| Error("VAULT_LOCKED", "Vault is locked".into()))?;
             if method == "POST"
                 && let Some(step) = op.strip_prefix("/register/")
             {
@@ -440,7 +440,7 @@ impl Admin {
         }
         let current = data
             .as_ref()
-            .ok_or_else(|| Error("VAULT_LOCKED", "Vault locked".into()))?;
+            .ok_or_else(|| Error("VAULT_LOCKED", "Vault is locked".into()))?;
         if method == "GET" {
             match path {
                 "/ui/api/authorize" => {

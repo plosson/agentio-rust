@@ -5,17 +5,15 @@ use super::refresh::Job;
 use super::*;
 use std::collections::VecDeque;
 
-fn hours(raw: &str) -> f64 {
+fn hours(raw: &str, json: bool) -> f64 {
     if raw.trim().is_empty() {
         return 168.;
     }
-    let Some(value) = raw
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v >= 0.)
-    else {
-        eprintln!("Ignoring AGENTIO_KEEPALIVE_HOURS={raw:?}: not a number of hours");
+    let Some(value) = crate::cli::numeric_option(raw).filter(|v| v.is_finite() && *v >= 0.) else {
+        super::log(
+            json,
+            &format!(r#"Ignoring AGENTIO_KEEPALIVE_HOURS="{raw}": not a number of hours"#),
+        );
         return 168.;
     };
     if value == 0. {
@@ -23,7 +21,10 @@ fn hours(raw: &str) -> f64 {
     }
     let clamped = value.clamp(1., 336.);
     if clamped != value {
-        eprintln!("AGENTIO_KEEPALIVE_HOURS={value} is outside 1-336, using {clamped}")
+        super::log(
+            json,
+            &format!("AGENTIO_KEEPALIVE_HOURS={value} is outside 1-336, using {clamped}"),
+        )
     }
     clamped
 }
@@ -88,7 +89,10 @@ impl Keepalive {
         };
         if !self.unlocked {
             self.unlocked = true;
-            let h = hours(&env::var("AGENTIO_KEEPALIVE_HOURS").unwrap_or_default());
+            let h = hours(
+                &env::var("AGENTIO_KEEPALIVE_HOURS").unwrap_or_default(),
+                state.json,
+            );
             if h == 0. {
                 super::log(
                     state.json,
@@ -190,6 +194,10 @@ fn interval_limits() {
         ("", 168.),
         (" ", 168.),
         ("0", 0.),
+        ("0x0", 0.),
+        (" 0X18 ", 24.),
+        ("0b10", 2.),
+        ("0o10", 8.),
         ("0.5", 1.),
         ("24.25", 24.25),
         ("-3", 168.),
@@ -198,6 +206,6 @@ fn interval_limits() {
         ("336", 336.),
         ("20000", 336.),
     ] {
-        assert_eq!(hours(raw), expected)
+        assert_eq!(hours(raw, false), expected)
     }
 }

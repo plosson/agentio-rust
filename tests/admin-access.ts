@@ -61,8 +61,19 @@ async function exercise(cmd:string[]){
     const unlock=()=>request("unlock","POST",{passphrase:phrase});
     const start=(args:object)=>request("/v1/device","POST",{name:"fixture",...args});
     const poll=({deviceCode}:any)=>request("/v1/device/token","POST",{deviceCode});
+    async function dashboardRoutes(){
+      // Unknown dashboard pages must use the browser session, even outside /api/.
+      for(const path of ["/ui/api","/ui/missing","/ui/icon.jpg","/ui/api/session"]){
+        for(const method of ["GET","HEAD"]){
+          const res=await fetch(url+path,{method,headers:{cookie,"sec-fetch-site":"cross-site"}});
+          events.push({path,method,status:res.status,value:method==="HEAD"?null:await res.json()});
+        }
+      }
+    }
+    await dashboardRoutes();
     await request("authorize");
     await unlock();
+    await dashboardRoutes();
     const first=cookie;
     secure=true;
     await unlock();
@@ -147,7 +158,7 @@ assert.equal(actual.length,expected.length);
 let failures=0;
 for(const [i,event] of expected.entries()){
   try {assert.deepEqual(actual[i],event)}
-  catch(e){console.error(i,event.route,String(e).slice(0,500)); failures++;}
+  catch(e){console.error(i,event.route??event.path,String(e).slice(0,500)); failures++;}
 }
 assert.equal(failures,0);
 console.log(expected.length,"dashboard access comparisons passed");

@@ -209,7 +209,9 @@ impl State {
         let raw = req.url().to_owned();
         let path = raw.split('?').next().unwrap_or("");
         let method = req.method().as_str();
-        if path.starts_with("/ui/api/") || path == "/v1/device" || path == "/v1/device/token" {
+        // Static UI assets have already been served. Even unknown dashboard
+        // paths use session cookies and must not consume the token failure limit.
+        if path.starts_with("/ui") || path == "/v1/device" || path == "/v1/device/token" {
             return match self.admin.handle(
                 &self.extensions,
                 vault,

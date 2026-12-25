@@ -8,6 +8,7 @@ import time
 import tempfile
 from pathlib import Path
 from selenium import webdriver
+from selenium.common.exceptions import StaleElementReferenceException
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
@@ -45,11 +46,20 @@ try:
         options.add_argument(arg)
     options.set_capability("goog:loggingPrefs", {"browser": "ALL"})
     browser = webdriver.Chrome(service=Service("/usr/bin/chromedriver"), options=options)
-    wait = WebDriverWait(browser, 12)
+    wait = WebDriverWait(browser, 12, ignored_exceptions=(StaleElementReferenceException,))
     def visible(css):
         return wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, css)))
     def click(css):
-        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, css))).click()
+        # Navigation and background refresh can replace a control between
+        # Selenium locating it and dispatching the click. Resolve it again.
+        clickable = EC.element_to_be_clickable((By.CSS_SELECTOR, css))
+        def dispatch(driver):
+            element = clickable(driver)
+            if not element:
+                return False
+            element.click()
+            return True
+        wait.until(dispatch)
     # Wait for background navigation requests before the next browser action.
     browser.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": """
         window.activeCalls = 0;
@@ -175,6 +185,45 @@ try:
     remote_status(client, False)
     renewed = dict(client, AGENTIO_TOKEN=replacement)
     assert remote_status(renewed)["canManageProfiles"]
+
+    # Exercise scope edits from the matrix and follow them through profile CRUD.
+    def profiles():
+        return sorted(row["profile"] for row in remote_status(renewed)["services"]["secrets"])
+
+    def cell(name):
+        return '[data-action="toggle-cell"][data-ref="secrets/' + name + '"]'
+
+    def change_access(name, level):
+        click(cell(name))
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, cell(name)), level))
+
+    browser.get(hub["url"] + "/ui#access")
+    assert visible(cell("demo")).text == "Write"
+    assert visible(cell("later")).text == "None"
+    click(cell("demo"))
+    assert visible(".toast.error a").text == "Revoke instead"
+    assert profiles() == ["demo"]
+    change_access("later", "Write")
+    assert profiles() == ["demo", "later"]
+    change_access("demo", "None")
+    assert profiles() == ["later"]
+    click('th a[href="#profile=secrets%2Flater"]')
+    click('[data-action="start-rename"][data-key="profile:secrets/later"]')
+    field = visible("#rename-input")
+    field.clear()
+    field.send_keys("renamed")
+    click('form[data-submit="rename-profile"] button')
+    visible('[data-action="delete-profile"][data-ref="secrets/renamed"]')
+    assert profiles() == ["renamed"]
+    browser.get(hub["url"] + "/ui#access")
+    change_access("demo", "Write")
+    click('th a[href="#profile=secrets%2Frenamed"]')
+    click('[data-action="delete-profile"]')
+    click("#confirm-ok")
+    wait.until(EC.url_contains("#profiles"))
+    assert profiles() == ["demo"]
+    click('[data-tab="machines"]')
+    click('#list a[href^="#machine="]')
     click('[data-action="revoke-machine"]')
     click("#confirm-ok")
     wait.until(lambda b: "is revoked" in visible("#main").text)
@@ -186,7 +235,7 @@ try:
     assert label not in browser.page_source
     errors = [log for log in browser.get_log("browser") if log["level"] == "SEVERE"]
     assert not errors, errors
-    print("Chromium verified connection steps, usage charts, filters, profile links, unlock, profile test, escaped description, persistence, scoped CLI approval, machine edits, rotation, revocation, navigation and lock")
+    print("Chromium verified connection steps, usage charts, filters, profile links, unlock, profile test, escaped description, persistence, scoped CLI approval, machine edits, rotation, access matrix, profile rename and deletion, revocation, navigation and lock")
 except Exception:
     if browser:
         print(browser.get_log("browser")[-5:])
