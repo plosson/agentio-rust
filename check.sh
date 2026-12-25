@@ -66,6 +66,7 @@ docker run --network none --rm agentio-ui-test
 docker run --network none --rm agentio-ui-test /work/browser-tests --ignored --exact google::gmail::pdf::print_gmail_pdf
 docker run --network none --rm agentio-rust-dev bun tests/passkeys.ts
 docker run --network none --rm agentio-rust-dev bun tests/definitions.ts
+docker run --network none --rm agentio-rust-dev bun tests/plugin-precedence.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp-cli.ts
 docker run --network none --rm agentio-rust-dev bun tests/mcp-grants.ts

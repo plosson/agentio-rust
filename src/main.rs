@@ -117,7 +117,7 @@ fn run(
     if let Some(&cmd) = args.first()
         && !cmd.starts_with('-')
         && cmd != "help"
-        && std::env::var("AGENTIO_SAFE_MODE").as_deref() != Ok("1")
+        && !crate::plugins::safe_mode()
         && cat["help"].get(cmd).is_none()
         && let Some(home) = config_dir()
     {
@@ -404,7 +404,7 @@ fn run(
         }
     }
     let mut store = store::Store::open(home, &a)?;
-    let mcp_ids = profiles::local_mcp(&store.data);
+    let mcp_ids = profiles::local_mcp(&store.data, cat);
     profiles::check_service(cat, &store.data, &a, &mcp_ids)?;
     match command.as_slice() {
         ["profile", "add"] if mcp_ids.contains(&a.arg(0)?) => {

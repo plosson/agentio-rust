@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
@@ -19,7 +19,10 @@ async function exercise(cmd:string[]){
   }
   cli(["vault","init","--no-migrate"]);
   cli(["secrets","profile","add","--profile","one"]);
-  const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{env});
+  const plugin=home+"/fixture.ts";
+  writeFileSync(plugin,`export default {apiVersion:1,id:"fixture",displayName:"External",description:"Offline plugin",
+    brand:{color:"#34bcdf"},commands:[{path:"hello",description:"Say hello",examples:["agentio fixture hello"],run:async()=>({ok:true})}]}`);
+  const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{env:{...env,AGENTIO_PLUGIN_PATHS:plugin}});
   const timer=setTimeout(()=>child.kill("SIGKILL"),60000);
   const exit=once(child,"exit"),lines=createInterface({input:child.stdout!});
   let log="";
@@ -39,6 +42,16 @@ async function exercise(cmd:string[]){
       events.push({method,path,status:response.status,value});
       return value;
     }
+    const unlock=await fetch(url+"/ui/api/unlock",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({passphrase:phrase})});
+    assert.equal(unlock.status,200);
+    const cookie=unlock.headers.get("set-cookie")!.split(";")[0];
+    async function dashboard(){
+      const res=await fetch(url+"/ui/api/services",{headers:{cookie}});
+      const {services}=await res.json();
+      assert.equal(services.fixture.displayName,"External");
+      events.push({method:"GET",path:"/ui/api/services",status:res.status,value:{fixture:services.fixture,sample:services.sample}});
+    }
+    await dashboard();
     const route="services/sample";
     const put=(definition:any,ifHash?:any,key=token)=>request("PUT",route,{kind:"mcp",definition,ifHash},key);
     for(const id of ["bad.name","constructor","gmail","absent","sample"])await request("GET","services/"+id);
@@ -52,7 +65,7 @@ async function exercise(cmd:string[]){
     await request("PUT",route,{kind:"mcp"});
     await put(def,null,reader);
     await request("DELETE",route,undefined,reader);
-    for(const id of ["gmail","docs","profile","vault"])await request("PUT","services/"+id,{kind:"mcp",definition:def});
+    for(const id of ["gmail","docs","profile","vault","config","setup","fixture"])await request("PUT","services/"+id,{kind:"mcp",definition:def});
     for(const change of [{v:2},{url:"http://example.invalid"},{url:"file:///example"},{displayName:""},
       {era:{kind:"future"}},{catalog:[]},{catalog:{...catalog,ttlMs:-1}},{catalog:{...catalog,tools:[tool,tool]}},
       {catalog:{...catalog,fetchedAt:""}},{catalog:{...catalog,hash:23}},{catalog:{...catalog,instructions:false}}])await put({...def,...change});
@@ -63,7 +76,12 @@ async function exercise(cmd:string[]){
     const extra={...def,extra:"discard-me",era:{checkedAt:"now",kind:"modern",protocolVersion:"2025-11-25",extra:"discard-me"},
       catalog:{...catalog,ttlMs:100,instructions:"hello",extra:"discard-me",tools:[{...tool,extra:"discard-me",held:false,
         title:"Search",description:"Find things",annotations:{title:"Title",readOnlyHint:true,extra:"discard-me"}}]}};
+    await dashboard();
+    await put({...def,catalog:{...catalog,tools:[tool,{...tool,name:"change",slug:"change",access:"write"},
+      {...tool,name:"pending",slug:"pending",held:true}]}});
+    await dashboard();
     const first=await put(extra);
+    await dashboard();
     assert.equal(first.kind,"mcp");
     assert.equal(first.id,"sample");
     await request("GET",route);
@@ -80,6 +98,7 @@ async function exercise(cmd:string[]){
     await request("DELETE","profiles/sample/team");
     await request("DELETE",route);
     await request("DELETE",route);
+    await dashboard();
     assert(!log.includes("discard-me")&&!log.includes(token)&&!log.includes(phrase));
     return events;
   } finally {child.kill();await exit;clearTimeout(timer);rmSync(home,{force:true,recursive:true});}

@@ -257,12 +257,16 @@ impl Hub {
                 .push(p.clone());
         }
         let manage = listing["canManageProfiles"] == true;
-        let services = crate::google::items(&listing, "services");
+        let services = if crate::plugins::safe_mode() {
+            &[][..]
+        } else {
+            crate::google::items(&listing, "services")
+        };
         let ids: Vec<_> = services
             .iter()
             .filter(|d| d["kind"] == "mcp")
             .filter_map(|d| d["id"].as_str())
-            .filter(|s| crate::mcp::command_name(s) && cat["help"].get(*s).is_none())
+            .filter(|s| crate::mcp::available(s, cat))
             .collect();
         if matches!(path.as_slice(), [_, "profile", "update"]) {
             return Err(self.local_only("profile update"));
@@ -318,17 +322,15 @@ impl Hub {
                 return Ok(());
             }
             ["status"] => {
-                if std::env::var("AGENTIO_SAFE_MODE").as_deref() != Ok("1") {
-                    for summary in services {
-                        let id = crate::google::text(summary, "id");
-                        if summary["kind"] == "mcp"
-                            && ids.contains(&id)
-                            && !crate::google::items(&data["config"]["profiles"], id).is_empty()
-                            && let Ok(def) =
-                                crate::mcp::remote_definition(&self, home, id, &summary["hash"])
-                        {
-                            data["config"]["mcp"][id] = def;
-                        }
+                for summary in services {
+                    let id = crate::google::text(summary, "id");
+                    if summary["kind"] == "mcp"
+                        && ids.contains(&id)
+                        && !crate::google::items(&data["config"]["profiles"], id).is_empty()
+                        && let Ok(def) =
+                            crate::mcp::remote_definition(&self, home, id, &summary["hash"])
+                    {
+                        data["config"]["mcp"][id] = def;
                     }
                 }
                 return crate::status::remote(

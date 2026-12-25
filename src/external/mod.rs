@@ -178,7 +178,7 @@ pub fn verify(raw: &[String]) -> Result<()> {
     Ok(())
 }
 pub fn register(cat: &mut Value, raw: &[&str]) -> Result<bool> {
-    if env::var("AGENTIO_SAFE_MODE").as_deref() == Ok("1") {
+    if crate::plugins::safe_mode() {
         return Ok(false);
     }
     let Some(paths) = env::var_os("AGENTIO_PLUGIN_PATHS") else {

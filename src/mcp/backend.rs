@@ -95,8 +95,7 @@ impl<'a> Backend<'a> {
             let id = text(summary, "id");
             if cmd.is_some_and(|c| c != id)
                 || summary["kind"] != "mcp"
-                || !command_name(id)
-                || cat["help"].get(id).is_some()
+                || !available(id, cat)
                 || items(&data["config"]["profiles"], id).is_empty()
             {
                 continue;

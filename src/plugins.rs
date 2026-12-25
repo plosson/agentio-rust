@@ -275,6 +275,34 @@ pub static REGISTRY: &[Plugin] = &[
         crate::slack::validate,
     ),
 ];
+/// Safe mode skips CLI discovery of plugins from disk, a vault or a hub.
+pub(crate) fn safe_mode() -> bool {
+    std::env::var("AGENTIO_SAFE_MODE").as_deref() == Ok("1")
+}
+
+/// Names owned by the application, including legacy names without help pages.
+pub(crate) fn reserved(id: &str) -> bool {
+    matches!(
+        id,
+        "config"
+            | "daemon"
+            | "docs"
+            | "doctor"
+            | "key"
+            | "login"
+            | "logout"
+            | "mcp"
+            | "plugin"
+            | "profile"
+            | "reauth"
+            | "setup"
+            | "skill"
+            | "status"
+            | "update"
+            | "vault"
+    )
+}
+
 pub fn lookup(id: &str) -> Option<&'static Plugin> {
     REGISTRY.iter().find(|p| p.id == id)
 }

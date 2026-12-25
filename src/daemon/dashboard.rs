@@ -19,7 +19,7 @@ pub(super) fn services(data: &Value, extensions: &Value) -> Value {
         }
     }
     for (id, def) in data["config"]["mcp"].as_object().into_iter().flatten() {
-        if !crate::mcp::command_name(id) || cat["help"].get(id).is_some() || out.get(id).is_some() {
+        if !crate::mcp::registered(id, def, extensions) || out.get(id).is_some() {
             continue;
         }
         let tools = items(&def["catalog"], "tools");
@@ -32,7 +32,7 @@ pub(super) fn services(data: &Value, extensions: &Value) -> Value {
             .iter()
             .filter(|t| t["held"] == true || t["access"] != "read")
             .count();
-        out[id] = json!({"displayName":def["displayName"],"addable":true,"session":false,"reauth":true,"mcp":{"url":def["url"],"tools":tools.len(),"write":write,"held":held,"fetchedAt":def["catalog"]["fetchedAt"]}});
+        out[id] = json!({"displayName":def["displayName"],"addable":true,"session":false,"reauth":true,"mcp":{"url":def["url"],"tools":tools.len(),"write":write,"held":held,"fetchedAt":crate::google::text(&def["catalog"],"fetchedAt")}});
     }
     json!({"services":out})
 }

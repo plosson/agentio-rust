@@ -9,6 +9,7 @@ mod flags;
 mod help;
 mod registry;
 pub use registry::register;
+pub(crate) use registry::{available, check_id, registered};
 mod transport;
 use crate::{
     cli::*,
@@ -334,7 +335,7 @@ pub fn dynamic(store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
     let cmd = raw[0];
     let definition = store.data()["config"]["mcp"][cmd].clone();
     let def = &definition;
-    if !def.is_object() {
+    if !registered(cmd, def, cat) {
         return crate::cli::routing::root(cat, raw).map(|_| ());
     }
     let tools = items(&def["catalog"], "tools");

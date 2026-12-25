@@ -94,9 +94,8 @@ fn check_profile(id: &str, name: &str, a: &Args, cat: &Value, source: Source<'_>
     let external = cat["external"][id]["spec"]["profile"].is_object();
     let mcp = if plugin.is_none()
         && !external
-        && crate::mcp::command_name(id)
-        && std::env::var("AGENTIO_SAFE_MODE").as_deref() != Ok("1")
-        && cat["help"].get(id).is_none()
+        && crate::mcp::available(id, cat)
+        && !crate::plugins::safe_mode()
     {
         match source {
             Source::Local(st) => &st.data["config"]["mcp"][id],
@@ -360,7 +359,7 @@ pub(crate) fn validate_profile(
     if let Some(plugin) = crate::plugins::lookup(id) {
         return Ok(validation((plugin.validate)(id, c)));
     }
-    if mcp.is_object() && crate::mcp::command_name(id) {
+    if crate::mcp::registered(id, mcp, cat) {
         return Ok(validation(crate::mcp::validate(id, name, mcp, c)));
     }
     Ok(json!({"valid":false,"error":"plugin is not installed in this agentio build"}))

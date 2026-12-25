@@ -635,12 +635,15 @@ pub fn check_service(cat: &Value, data: &Value, a: &Args, mcp_ids: &[&str]) -> R
     }
     Ok(())
 }
-pub fn local_mcp(data: &Value) -> Vec<&str> {
+pub fn local_mcp<'a>(data: &'a Value, cat: &Value) -> Vec<&'a str> {
+    if crate::plugins::safe_mode() {
+        return vec![];
+    }
     data["config"]["mcp"]
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(_, v)| v.is_object())
+        .filter(|(k, v)| crate::mcp::registered(k, v, cat))
         .map(|(k, _)| k.as_str())
         .collect()
 }
@@ -733,7 +736,7 @@ pub fn merge_renewal(existing: &Value, mut replacement: Value) -> Value {
 }
 pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     let svc = a.arg(0)?;
-    let ids = local_mcp(&store.data);
+    let ids = local_mcp(&store.data, cat);
     let Some((hook, id)) = RenewalHook::select(cat, &store.data, a, &ids)? else {
         return Ok(());
     };

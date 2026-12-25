@@ -28,6 +28,7 @@ pub(super) fn route(
     password: Option<&str>,
     json: bool,
     token: &str,
+    extensions: &Value,
 ) -> (u16, Value) {
     let unknown = || error_response(Error("NOT_FOUND", "Not found".into()));
     if !is_service_id(id) {
@@ -49,7 +50,7 @@ pub(super) fn route(
         return error_response(denied());
     }
     let body = if action == "define" {
-        match read_definition(req, id) {
+        match read_definition(req, id, extensions) {
             Ok(value) => Some(value),
             Err(err) => return error_response(err),
         }
@@ -73,7 +74,7 @@ fn missing(id: &str) -> Error {
 }
 
 pub(super) const MAX_BODY: usize = 3 * 2 * 1024 * 1024 + 4096;
-fn read_definition(req: &mut Request, id: &str) -> Result<(Value, Value)> {
+fn read_definition(req: &mut Request, id: &str, extensions: &Value) -> Result<(Value, Value)> {
     // A definition can contain non-ASCII text. Bound the raw body before
     // parsing, then enforce the reference's UTF-16 limit on the definition.
     let mut buf = vec![];
@@ -94,12 +95,7 @@ fn read_definition(req: &mut Request, id: &str) -> Result<(Value, Value)> {
         return Err(invalid("ifHash must be a string"));
     }
     let definition = mcp::parse_definition(id, &v["definition"])?;
-    if crate::plugins::lookup(id).is_some() || matches!(id, "rss" | "whatsapp") {
-        return Err(invalid(format!("\"{id}\" is already an agentio command")));
-    }
-    if crate::catalog::load()["help"].get(id).is_some() || matches!(id, "config" | "setup") {
-        return Err(invalid(format!("Service id is reserved by Agentio: {id}")));
-    }
+    mcp::check_id(id, extensions)?;
     Ok((definition, v["ifHash"].clone()))
 }
 

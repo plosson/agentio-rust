@@ -34,7 +34,7 @@ impl Refresh {
 
 pub fn supported(svc: &str, data: &Value, extensions: &Value) -> bool {
     extensions["external"][svc]["spec"]["profile"]["refresh"].is_array()
-        || data["config"]["mcp"][svc].is_object()
+        || crate::mcp::registered(svc, &data["config"]["mcp"][svc], extensions)
         || crate::plugins::lookup(svc)
             .and_then(|p| p.refresh)
             .is_some()
@@ -52,7 +52,7 @@ pub fn exchange(
         crate::external::refresh(cat, service, credentials, policy)
     } else if let Some(update) = plugins::lookup(service).and_then(|p| p.refresh) {
         update(credentials, policy)
-    } else if definition.is_object() {
+    } else if crate::mcp::registered(service, definition, cat) {
         crate::mcp::refresh(credentials, policy, crate::google::text(definition, "url"))
     } else {
         return Ok(None);

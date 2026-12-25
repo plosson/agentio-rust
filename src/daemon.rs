@@ -286,6 +286,7 @@ impl State {
                 self.admin.password(),
                 self.json,
                 &self.sessions.token,
+                &self.extensions,
             );
         }
         if path == "/v1/profiles" && method == "GET" {

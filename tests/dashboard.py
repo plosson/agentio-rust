@@ -1,6 +1,7 @@
 """Exercise the standalone Rust daemon using a disposable Chromium profile."""
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import time
@@ -116,17 +117,80 @@ try:
             click('[data-action="usage-more"][data-card="profiles"]')
             click('.usage-rows a[href^="#profile="]')
             wait.until(lambda b: label in visible("#main").text)
+    # Apply changes in the owner UI and verify them from the paired CLI.
+    def remote_status(settings, accepted=True):
+        result = subprocess.run([cli, "status", "--no-test", "--json"], env=settings,
+                                capture_output=True, timeout=10)
+        if not accepted:
+            assert result.returncode == 1 and b"vault hub rejected this token" in result.stderr
+            return
+        assert result.returncode == 0
+        return json.loads(result.stdout)
+
+    click('[data-tab="machines"]')
+    click('#list a[href^="#machine="]')
+    click('[data-action="start-rename"]')
+    field = visible("#rename-input")
+    field.clear()
+    field.send_keys("Client <office>")
+    click('form[data-submit="rename-machine"] button')
+    wait.until(lambda b: "Client <office>" in visible("#main h1").text)
+    click('[data-action="edit-scope"]')
+    click('input[name="scope-scope"][value="some"]')
+    click('form[data-submit="save-scope"] .primary')
+    visible('[data-action="edit-scope"]')
+    for change in ("machine-ro", "machine-manage"):
+        selector = 'input[data-change="' + change + '"]'
+        old = browser.find_element(By.CSS_SELECTOR, selector)
+        click("label:has(" + selector + ") > .text")
+        wait.until(EC.staleness_of(old))
+    # Explicit scope must exclude profiles added after the owner saved it.
+    subprocess.run([cli, "secrets", "profile", "add", "--profile", "later"],
+                   env=dict(env, AGENTIO_PASSPHRASE=password), check=True, stdout=subprocess.DEVNULL)
+    changed = remote_status(client)
+    assert [row["profile"] for row in changed["services"]["secrets"]] == ["demo"]
+    assert changed["canManageProfiles"] and not changed["services"]["secrets"][0].get("readOnly", False)
+    click('[data-action="edit-rate"]')
+    field = visible("#rate-input")
+    field.clear()
+    field.send_keys("999999")
+    click('form[data-submit="save-rate"] .primary')
+    visible("#rate-error")
+    field = visible("#rate-input")
+    field.clear()
+    field.send_keys("41")
+    click('form[data-submit="save-rate"] .primary')
+    wait.until(lambda b: "41/min" in visible("#main").text)
+    browser.refresh()
+    wait.until(lambda b: "41/min" in visible("#main").text)
+    assert "Client <office>" in visible("#main h1").text
+    click('[data-action="replace-key"]')
+    click("#confirm-ok")
+    visible('[data-action="key-done"]')
+    replacement = re.search(r"agio1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", visible("#main").text).group()
+    click('[data-action="key-done"]')
+    click("#confirm-ok")
+    visible('[data-action="revoke-machine"]')
+    assert replacement not in browser.page_source
+    remote_status(client, False)
+    renewed = dict(client, AGENTIO_TOKEN=replacement)
+    assert remote_status(renewed)["canManageProfiles"]
+    click('[data-action="revoke-machine"]')
+    click("#confirm-ok")
+    wait.until(lambda b: "is revoked" in visible("#main").text)
+    remote_status(renewed, False)
+    click('[data-tab="settings"]')
     click('[data-action="lock"]')
     click("#confirm-ok")
     visible("#passphrase")
     assert label not in browser.page_source
     errors = [log for log in browser.get_log("browser") if log["level"] == "SEVERE"]
     assert not errors, errors
-    print("Chromium verified connection steps, usage charts, filters, profile links, unlock, profile test, escaped description, persistence, scoped CLI approval, navigation and lock")
+    print("Chromium verified connection steps, usage charts, filters, profile links, unlock, profile test, escaped description, persistence, scoped CLI approval, machine edits, rotation, revocation, navigation and lock")
 except Exception:
     if browser:
         print(browser.get_log("browser")[-5:])
-        print(browser.find_element(By.TAG_NAME, "body").text[:750])
+        print(re.sub(r"agio1[.\w-]+", "[redacted]", browser.find_element(By.TAG_NAME, "body").text)[:750])
     raise
 finally:
     if login and login.poll() is None:

@@ -87,8 +87,10 @@ pub(super) fn validate(p: &Value) -> Result<()> {
     if !identifier(id) {
         return Err(plugin_error(format!("Invalid service id: {id}")));
     }
-    if "config daemon docs doctor key login logout mcp plugin profile reauth setup skill status update vault".split_whitespace().any(|k|k==id){
-        return Err(plugin_error(format!("Service id is reserved by Agentio: {id}")))
+    if crate::plugins::reserved(id) {
+        return Err(plugin_error(format!(
+            "Service id is reserved by Agentio: {id}"
+        )));
     }
     let bad = |reason: &str| plugin_error(format!("Plugin {id} {reason}"));
     for (key, label) in [
