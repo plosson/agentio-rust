@@ -6,6 +6,24 @@ const home=mkdtempSync("/tmp/admin-contention-");
 const passphrase="disposable dashboard fixture";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:passphrase,
   AGENTIO_TOKEN:"",AGENTIO_KEEPALIVE_HOURS:"0",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+// Observe the reference implementation before its first await completes.
+// Force a validation failure after the claim so no real key is issued.
+async function referenceDecision(){
+  const auth=await import("../../src/daemon/device-auth");
+  const {userCode,deviceCode}=auth.startDeviceAuth("fixture",Date.now(),{scopes:["profiles:read"]});
+  const approval=auth.approveDeviceAuth(userCode,{name:"fixture",allowedProfiles:"*"},"bad");
+  const rejected=assert.rejects(approval,{code:"INVALID_PARAMS"});
+  const list=auth.listDeviceAuth();
+  const description=assert.rejects(auth.describeDeviceAuth(userCode),{code:"NOT_FOUND"});
+  const duplicate=assert.rejects(auth.approveDeviceAuth(userCode,{name:"other",allowedProfiles:"*"},"bad"),{code:"NOT_FOUND"});
+  assert.throws(()=>auth.denyDeviceAuth(userCode),{code:"NOT_FOUND"});
+  const response=auth.pollDeviceAuth(deviceCode);
+  await Promise.all([description,duplicate,rejected]);
+  assert.equal((await auth.describeDeviceAuth(userCode)).userCode,userCode);
+  return {requests:await list,response};
+}
+Object.assign(process.env,env);
+const reference=await referenceDecision();
 const cli="./target/release/agentio";
 for(const args of [["vault","init","--no-migrate"],["secrets","profile","add","--profile","demo"]]){
   const p=Bun.spawnSync([cli,...args],{env,stdin:"ignore",timeout:10000});
@@ -39,6 +57,50 @@ try{
   }
   await login();
   let first:Promise<Response>,second:Promise<Response>;
+  const keys="/ui/api/keys",authorize="/ui/api/authorize";
+  const listKeys=async()=> (await (await send(keys)).json()).keys;
+  async function start(extra:object={}){
+    const res=await send("/v1/device","POST",{name:"fixture",scopes:["profiles:read"],...extra});
+    assert.equal(res.status,201);
+    return res.json();
+  }
+  const poll=(deviceCode:string)=>send("/v1/device/token","POST",{deviceCode});
+  const device=await start();
+  const decision=authorize+"/"+device.userCode;
+  await busy(async()=>{
+    first=send(decision,"POST",{approve:true,url,readOnly:false,name:"override"});
+    await Bun.sleep(100);
+    const health=await fetch(url+"/health",{signal:AbortSignal.timeout(1500)});
+    assert.equal(health.status,200);
+    assert.deepEqual((await (await send(authorize)).json()).requests,reference.requests);
+    assert.equal((await send(decision)).status,404);
+    for(const approve of [false,true])assert.equal((await send(decision,"POST",{approve,url})).status,404);
+    assert.deepEqual(await (await poll(device.deviceCode)).json(),reference.response);
+    assert.deepEqual(await listKeys(),[]);
+  });
+  const granted=await first!;
+  assert.equal(granted.status,201);
+  const approved=await granted.json();
+  assert.equal(approved.key.name,"fixture");
+  assert.equal(approved.key.readOnly,true);
+  assert(!("token" in approved));
+  const result=await (await poll(device.deviceCode)).json();
+  assert.equal(result.status,"approved");
+  assert.equal((await poll(device.deviceCode)).status,404);
+  const key=keys+"/"+result.key.id;
+  const replacement=await start({replaces:result.token,nameIsDefault:true});
+  // A queued rotation invalidates the replacement proof before approval.
+  await busy(async()=>{
+    first=send(key+"/rotate","POST",{url});
+    await Bun.sleep(100);
+    second=send(authorize+"/"+replacement.userCode,"POST",{approve:true,url});
+    await Bun.sleep(100);
+    assert.equal((await listKeys()).length,1);
+  });
+  assert.equal((await first!).status,200);
+  assert.equal((await (await second!).json()).replaced,null);
+  assert.equal((await listKeys()).length,2);
+  assert.equal((await (await poll(replacement.deviceCode)).json()).status,"approved");
   await busy(async()=>{
     first=send(path,"PATCH",{description:"queued"});
     await Bun.sleep(100);
@@ -68,6 +130,18 @@ try{
   assert.equal((await second!).status,404);
   assert.equal((await send("/ui/api/profiles/secrets/moved","PATCH",{name:"demo"})).status,200);
   assert.deepEqual((await (await send("/ui/api/profiles")).json()).profiles,rows);
+  // Key scope validation sees the earlier rename even when both were
+  // requested while the same writer held the vault.
+  await busy(async()=>{
+    first=send(path,"PATCH",{name:"moved"});
+    await Bun.sleep(100);
+    second=send(key,"PATCH",{allowedProfiles:["secrets/moved"]});
+    await Bun.sleep(100);
+  });
+  assert.equal((await first!).status,200);
+  assert.equal((await second!).status,200);
+  assert.equal((await send("/ui/api/profiles/secrets/moved","PATCH",{name:"demo"})).status,200);
+  assert.deepEqual((await listKeys()).find(k=>k.id===result.key.id).allowedProfiles,["secrets/demo"]);
   // A different session at the head of the queue must neither delay
   // cancellation nor lose its own edit when this browser signs out.
   const owner=cookie;
@@ -91,11 +165,24 @@ try{
   for(const action of ["logout","lock"]){
     await busy(async()=>{
       const deletion=send(path,"DELETE");
+      const login=await start();
+      const access=[
+        send(keys,"POST",{name:"cancelled",url,allowedProfiles:"*"}),
+        send(key,"PATCH",{name:"cancelled"}),
+        send(key,"DELETE"),
+        send(authorize+"/"+login.userCode,"POST",{approve:true,url}),
+      ];
       await Bun.sleep(100);
       assert.equal((await send("/ui/api/"+action,"POST",{})).status,204);
       assert.equal((await deletion).status,401);
+      for(const res of await Promise.all(access))assert.equal(res.status,401);
+      assert.equal((await (await poll(login.deviceCode)).json()).status,"pending");
     });
     await login();
+    assert.deepEqual((await listKeys()).map(k=>k.name),["fixture","fixture"]);
+    const pending=(await (await send(authorize)).json()).requests;
+    assert.equal(pending.length,1);
+    assert.equal((await send(authorize+"/"+pending[0].userCode,"POST",{approve:false})).status,204);
     assert.deepEqual((await (await send("/ui/api/profiles")).json()).profiles,rows);
   }
   // Even an identical copy opened with the same passphrase is a different vault.
@@ -104,10 +191,16 @@ try{
   const before=readFileSync(file);
   await busy(async()=>{
     const rename=send(path,"PATCH",{name:"unwanted"});
+    const revoke=send(key,"DELETE");
+    const device=await start();
+    const approval=send(authorize+"/"+device.userCode,"POST",{approve:true,url});
     await Bun.sleep(100);
     copyFileSync(file,copy);
     writeFileSync(home+"/vault.path",copy+"\n");
     assert.equal((await rename).status,401);
+    assert.equal((await revoke).status,401);
+    assert.equal((await approval).status,401);
+    assert.equal((await poll(device.deviceCode)).status,404);
   });
   await login();
   assert.deepEqual((await (await send("/ui/api/profiles")).json()).profiles,rows);

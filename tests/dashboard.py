@@ -169,7 +169,21 @@ try:
     visible('form[data-submit="auth-approve"]')
     assert code["userCode"] in visible("#main").text
     assert socket.gethostname() in visible("#main").text
-    click('form[data-submit="auth-approve"] .primary')
+    # A CLI still polling during approval must not block other dashboard
+    # calls or see its key before the vault write succeeds.
+    with open(home + "/vault/rust.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        wait.until(lambda b: b.execute_script("return window.activeCalls === 0"))
+        click('form[data-submit="auth-approve"] .primary')
+        wait.until(lambda b: b.execute_script("return window.activeCalls > 0"))
+        wait.until(lambda b: b.execute_async_script("""
+            const done = arguments[0];
+            Promise.all(["authorize","keys"].map(path =>
+                fetch("/ui/api/"+path, {signal: AbortSignal.timeout(2000)}).then(r => r.json())
+            )).then(([a,k]) => done(a.requests.length === 0 && k.keys.length === 0))
+              .catch(() => done(false));
+        """))
+        assert login.poll() is None
     wait.until(lambda b: "is connected" in visible("#main").text)
     assert login.wait(timeout=12) == 0
     assert "agio1." not in visible("#main").text

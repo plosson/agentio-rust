@@ -68,10 +68,13 @@ pub(super) fn services(data: &Value, extensions: &Value) -> Value {
     json!({"services":services})
 }
 
-pub(super) struct Edit {
-    pub service: String,
-    pub name: String,
-    pub change: Change,
+pub(super) enum Edit {
+    Profile {
+        service: String,
+        name: String,
+        change: Change,
+    },
+    Access(admin::Access),
 }
 
 pub(super) enum Change {
@@ -173,7 +176,7 @@ impl Edits {
                 req,
                 error_response(Error(
                     "RATE_LIMITED",
-                    "Too many pending profile edits".into(),
+                    "Too many pending dashboard edits".into(),
                 )),
             );
         } else {
@@ -209,9 +212,14 @@ impl Edits {
         let (edit, req) = self.0.pop_front().unwrap();
         let reply = match result {
             Ok(Some(mut store)) if store.path == vault.path => {
-                let reply =
-                    edit.change
-                        .apply(&mut state.sessions, &mut store, &edit.service, &edit.name);
+                let reply = match edit {
+                    Edit::Profile {
+                        service,
+                        name,
+                        change,
+                    } => change.apply(&mut state.sessions, &mut store, &service, &name),
+                    Edit::Access(access) => access.apply(&mut state.admin, &mut store),
+                };
                 if reply.is_ok() {
                     state.data = Some(store.data);
                 }

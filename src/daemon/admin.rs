@@ -1,5 +1,6 @@
 use super::*;
 use crate::{keys, login};
+use std::sync::{Arc, Weak};
 use zeroize::Zeroizing;
 struct Pending {
     started: Instant,
@@ -7,6 +8,9 @@ struct Pending {
     answer: Value,
     proof: Option<(String, String)>,
     default_name: bool,
+    // The queued approval owns the only strong reference. A failed write,
+    // cancelled browser or full queue releases the claim automatically.
+    deciding: Weak<()>,
 }
 #[derive(Default)]
 pub(super) struct Admin {
@@ -66,6 +70,33 @@ fn session_cookie(token: &str, secure: bool) -> String {
     format!("agentio_session={token}; HttpOnly; {tls}SameSite=Strict; Path=/{expiry}")
 }
 impl Pending {
+    fn available(&self) -> bool {
+        self.answer["status"] == "pending" && self.deciding.strong_count() == 0
+    }
+
+    fn approve(&mut self, store: &mut crate::store::Store, mut body: Value) -> Result<Value> {
+        // A rotation or revocation may have invalidated the proof while we waited.
+        let old = lookup(&store.data, &self.proof);
+        let replaced = old.as_ref().and_then(|k| k["id"].as_str());
+        if let Some(scopes) = self.view["scopes"].as_array() {
+            let name = old
+                .as_ref()
+                .filter(|_| self.default_name)
+                .map_or(&self.view["name"], |key| &key["name"]);
+            body = json!({
+                "url":body["url"], "name":name, "allowedProfiles":"*",
+                "readOnly":!scopes.iter().any(|s|s=="profiles:write"),
+                "canManageProfiles":scopes.iter().any(|s|s=="profiles:manage")
+            });
+        }
+        let mut issued = keys::create(&mut store.data, &body, replaced)?;
+        store.save()?;
+        let response = json!({"key":issued["key"],"replaced":replaced});
+        issued["status"] = "approved".into();
+        self.answer = issued;
+        Ok(response)
+    }
+
     fn describe(&self, data: &Value) -> Value {
         let mut view = self.view.clone();
         if let Some(old) = lookup(data, &self.proof) {
@@ -224,6 +255,7 @@ impl Admin {
                 answer: json!({"status":"pending"}),
                 proof,
                 default_name,
+                deciding: Weak::new(),
             },
         );
         Ok((201, out))
@@ -455,7 +487,7 @@ impl Admin {
                     let mut pending = self
                         .requests
                         .values()
-                        .filter(|r| r.answer["status"] == "pending")
+                        .filter(|r| r.available())
                         .collect::<Vec<_>>();
                     pending.sort_by_key(|r| r.started);
                     return Ok((
@@ -499,7 +531,7 @@ impl Admin {
                 ("DELETE", None) => dashboard::Change::Delete,
                 _ => return Err(Error("NOT_FOUND", "Not found".into())),
             };
-            self.edit = Some(dashboard::Edit {
+            self.edit = Some(dashboard::Edit::Profile {
                 service: svc.into_owned(),
                 name: id.into_owned(),
                 change,
@@ -508,15 +540,12 @@ impl Admin {
         }
         // Match the route and method before reading a body or opening the vault.
         let missing = || Error("NOT_FOUND", "Not found".into());
-        let mut decision = None;
-        let mut key_id = None;
-        let mut body;
-        if let Some(code) = path.strip_prefix("/ui/api/authorize/") {
+        let access = if let Some(code) = path.strip_prefix("/ui/api/authorize/") {
             if code.is_empty() || code.contains('/') {
                 return Err(missing());
             }
             let code = normalize_code(&decode_segment(code)?);
-            body = match method.as_str() {
+            let body = match method.as_str() {
                 "GET" => Value::Null,
                 "POST" => read(req)?,
                 _ => return Err(missing()),
@@ -524,69 +553,71 @@ impl Admin {
             let request = self
                 .requests
                 .values_mut()
-                .find(|p| p.view["userCode"] == code && p.answer["status"] == "pending")
+                .find(|p| p.view["userCode"] == code && p.available())
                 .ok_or_else(unknown_code)?;
             if method == "GET" {
                 return Ok((200, request.describe(current)));
             }
-            decision = Some(request);
+            if body["approve"] != true {
+                request.answer = json!({"status":"denied"});
+                return Ok((204, Value::Null));
+            }
+            let claim = Arc::new(());
+            request.deciding = Arc::downgrade(&claim);
+            Access::Approve(claim, body)
         } else if let Some(s) = path.strip_prefix("/ui/api/keys/") {
             let id = s.strip_suffix("/rotate").unwrap_or(s);
             if id.contains('/') || id.is_empty() {
                 return Err(missing());
             }
-            key_id = Some(decode_segment(id)?);
-            body = match (method.as_str(), s != id) {
-                ("DELETE", false) => Value::Null,
-                ("PATCH", false) | ("POST", true) => read(req)?,
+            let key = decode_segment(id)?.into_owned();
+            match (method.as_str(), s != id) {
+                ("DELETE", false) => Access::Revoke(key),
+                ("PATCH", false) => Access::Update(key, read(req)?),
+                ("POST", true) => Access::Rotate(key, read(req)?),
                 _ => return Err(missing()),
-            };
+            }
         } else if path == "/ui/api/keys" && method == "POST" {
-            body = read(req)?;
+            Access::Create(read(req)?)
         } else {
             return Err(missing());
-        }
-        if let Some(r) = &mut decision
-            && body["approve"] != true
-        {
-            r.answer = json!({"status":"denied"});
-            return Ok((204, Value::Null));
-        }
-        let mut store = vault.open(self.resident.as_ref().map(|pw| pw.as_str()))?;
-        let mut replaced = Value::Null;
-        if let Some(r) = &decision {
-            let old = lookup(&store.data, &r.proof);
-            if let Some(old) = &old {
-                replaced = old["id"].clone();
-            }
-            if let Some(scopes) = r.view["scopes"].as_array() {
-                let name = if r.default_name && old.is_some() {
-                    &old.as_ref().unwrap()["name"]
-                } else {
-                    &r.view["name"]
-                };
-                body = json!({"url":body["url"],"name":name,"allowedProfiles":"*","readOnly":!scopes.iter().any(|s|s=="profiles:write"),"canManageProfiles":scopes.iter().any(|s|s=="profiles:manage")});
-            }
-        }
-        let (status, mut out) = match (key_id, method.as_str()) {
-            (Some(id), "DELETE") => {
+        };
+        self.edit = Some(dashboard::Edit::Access(access));
+        Ok((202, Value::Null))
+    }
+}
+
+pub(super) enum Access {
+    Create(Value),
+    Update(String, Value),
+    Rotate(String, Value),
+    Revoke(String),
+    Approve(Arc<()>, Value),
+}
+
+impl Access {
+    pub fn apply(self, admin: &mut Admin, store: &mut crate::store::Store) -> Result<(u16, Value)> {
+        let reply = match self {
+            Self::Create(body) => (201, keys::create(&mut store.data, &body, None)?),
+            Self::Update(id, body) => (200, keys::update(&mut store.data, &id, &body)?),
+            Self::Rotate(id, body) => (200, keys::rotate(&mut store.data, &id, &body)?),
+            Self::Revoke(id) => {
                 keys::revoke(&mut store.data, &id)?;
                 (204, Value::Null)
             }
-            (Some(id), "PATCH") => (200, keys::update(&mut store.data, &id, &body)?),
-            (Some(id), "POST") => (200, keys::rotate(&mut store.data, &id, &body)?),
-            (None, "POST") => (
-                201,
-                keys::create(&mut store.data, &body, replaced.as_str())?,
-            ),
-            _ => return Err(missing()),
+            Self::Approve(claim, body) => {
+                let ticket = Arc::downgrade(&claim);
+                let request = admin
+                    .requests
+                    .values_mut()
+                    .find(|r| {
+                        r.deciding.ptr_eq(&ticket) && r.started.elapsed() < Duration::from_secs(600)
+                    })
+                    .ok_or_else(unknown_code)?;
+                return Ok((201, request.approve(store, body)?));
+            }
         };
         store.save()?;
-        self.dirty = true;
-        if let Some(r) = decision {
-            r.answer = json!({"status":"approved","token":out["token"],"key":out["key"]});
-            out = json!({"key":out["key"],"replaced":replaced})
-        }
-        Ok((status, out))
+        Ok(reply)
     }
 }
