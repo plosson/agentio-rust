@@ -28,6 +28,7 @@ struct Worker {
     input: Sender<Value>,
     answers: Receiver<Result<Value>>,
     running: Option<(Job, Instant)>,
+    probe: Option<(Sender<Result<String>>, Instant)>,
     queue: VecDeque<Job>,
     storage: String,
 }
@@ -113,6 +114,7 @@ impl Worker {
             answers,
             storage: storage.into(),
             running: None,
+            probe: None,
             queue: VecDeque::new(),
         })
     }
@@ -121,20 +123,33 @@ impl Worker {
             .send(json!({"op":op,"params":params,"readOnly":ro}))
             .map_err(|_| down())
     }
-    fn probe(&mut self) -> Result<Value> {
-        if self.running.is_some() || !self.queue.is_empty() {
+    fn probe(&mut self) -> Result<Receiver<Result<String>>> {
+        if self.running.is_some() || self.probe.is_some() || !self.queue.is_empty() {
             return Err(config("session busy"));
         }
+        let (tx, rx) = channel();
         self.start("status", &Value::Null, true)?;
-        self.answers
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| {
-                let _ = self.child.kill();
-                down()
-            })?
+        self.probe = Some((tx, Instant::now() + Duration::from_secs(2)));
+        Ok(rx)
     }
 
     fn poll(&mut self, id: &str, data: &Value, token: &str) {
+        if let Some((tx, deadline)) = self.probe.take() {
+            let result = match self.answers.try_recv() {
+                Ok(reply) => {
+                    reply.and_then(|v| crate::whatsapp::session_health(&status(&v, false)))
+                }
+                Err(TryRecvError::Empty) if Instant::now() < deadline => {
+                    self.probe = Some((tx, deadline));
+                    return;
+                }
+                Err(_) => {
+                    let _ = self.child.kill();
+                    Err(down())
+                }
+            };
+            let _ = tx.send(result);
+        }
         while self
             .queue
             .front()
@@ -364,7 +379,7 @@ impl Sessions {
             // Bounded best effort. Never submit queued user operations after deletion.
             if worker.start("logout", &Value::Null, false).is_ok() {
                 let deadline = Instant::now() + Duration::from_secs(3);
-                for _ in 0..=usize::from(worker.running.is_some()) {
+                for _ in 0..=usize::from(worker.running.is_some() || worker.probe.is_some()) {
                     if worker
                         .answers
                         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -400,7 +415,7 @@ impl Sessions {
         if self
             .active
             .values()
-            .any(|w| w.running.is_some() || !w.queue.is_empty())
+            .any(|w| w.running.is_some() || w.probe.is_some() || !w.queue.is_empty())
         {
             Duration::from_millis(20)
         } else if !self.pending.is_empty() {
@@ -441,9 +456,9 @@ impl Sessions {
             ("needs_pairing", "the store does not match its key")
         }
     }
-    pub fn health(&mut self, id: &str, data: &Value) -> Result<String> {
+    pub fn health(&mut self, id: &str, data: &Value) -> Result<Receiver<Result<String>>> {
         if let Some(worker) = self.active.get_mut(id) {
-            return crate::whatsapp::session_health(&status(&worker.probe()?, false));
+            return worker.probe();
         }
         let (state, detail) = self.inactive(id, data);
         Err(config(format!("session {state}: {detail}")))

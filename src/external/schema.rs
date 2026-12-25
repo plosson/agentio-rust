@@ -325,7 +325,6 @@ pub(super) fn register(cat: &mut Value, p: &Value, docs: &mut Vec<Value>) -> Res
         cat["help"][&path] = page.help.into();
         cat["syntax"][&full] = json!([]);
         docs.push(reference(cat, page.metadata));
-        cat["services"].as_array_mut().unwrap().push(json!(id));
     }
     Ok(())
 }

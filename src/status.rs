@@ -129,7 +129,7 @@ fn local(store: &mut Store, a: &Args, cat: &Value) -> Result<Value> {
     let home = store.home.clone();
     let data = store.data["config"]["profiles"].clone();
     let report = json!({"version":env!("CARGO_PKG_VERSION"),"configDir":home,"services":{}});
-    collect(report, &data, &home, a, cat, Some(store), None, None)
+    collect(report, &data, &home, a, cat, Some(store), None)
 }
 pub fn remote(
     hub: &crate::remote::Hub,
@@ -162,7 +162,6 @@ fn remote_report(
         cat,
         None,
         Some(hub),
-        None,
     )?;
     Ok(report)
 }
@@ -174,7 +173,7 @@ fn failure(err: Error) -> Value {
     };
     json!({"valid":false,"error":message})
 }
-fn validation(result: Result<String>) -> Value {
+pub(crate) fn validation(result: Result<String>) -> Value {
     match result {
         Ok(info) if info.is_empty() => json!({"valid":true}),
         Ok(info) => json!({"valid":true,"info":info}),
@@ -208,17 +207,7 @@ fn check_profile(
     if !mcp.is_object() && !external && plugin.is_none() {
         return Ok(json!({"valid":false,"error":"plugin is not installed in this agentio build"}));
     }
-    let validate = |c: &Value| -> Result<Value> {
-        if external {
-            return crate::external::check(cat, id, name, c);
-        }
-        let result = if mcp.is_object() {
-            crate::mcp::validate(id, name, &mcp, c)
-        } else {
-            (plugin.unwrap().validate)(id, c)
-        };
-        Ok(validation(result))
-    };
+    let validate = |c: &Value| validate_profile(id, name, cat, &mcp, c);
     if let Some(hub) = hub {
         return validate(&hub.credentials(id, name, a)?["credentials"]);
     }
@@ -227,10 +216,7 @@ fn check_profile(
     let result = validate(&st.data["credentials"][id][name])?;
     // Only retry a failed validation, never a failed exchange. A server may
     // reject a token early, or explicitly require a new interactive sign-in.
-    if result["valid"] != true
-        && !crate::google::text(&result, "error").contains("re-authenticate")
-        && update(st, id, name, cat, Refresh::Forced)?
-    {
+    if retry(&result) && update(st, id, name, cat, Refresh::Forced)? {
         return validate(&st.data["credentials"][id][name]);
     }
     Ok(result)
@@ -244,7 +230,6 @@ fn collect(
     cat: &Value,
     mut store: Option<&mut Store>,
     hub: Option<&crate::remote::Hub>,
-    mut session: Option<&mut dyn FnMut(&str) -> Result<String>>,
 ) -> Result<Value> {
     let profiles = data
         .as_object()
@@ -261,12 +246,7 @@ fn collect(
                 .as_ref()
                 .filter(|o| o.progress)
                 .map(|o| Spinner::start(format!("{id} {name} ({index}/{})", o.total)));
-            let mut row = json!({"profile":name});
-            for k in ["readOnly", "description"] {
-                if let Some(v) = entry.get(k) {
-                    row[k] = v.clone();
-                }
-            }
+            let mut row = row(entry, name);
             let missing = store.as_ref().map_or_else(
                 || entry["hasCredentials"] == false,
                 |st| st.data["credentials"][id][name].is_null(),
@@ -277,42 +257,11 @@ fn collect(
                 row["status"] = "skipped".into()
             } else {
                 let result = if id == "whatsapp" {
-                    validation(if let Some(check) = session.as_mut() {
-                        check(name)
-                    } else {
-                        crate::whatsapp::health(home, name)
-                    })
+                    validation(crate::whatsapp::health(home, name))
                 } else {
-                    match check_profile(id, name, a, cat, store.as_deref_mut(), hub) {
-                        Ok(result) => result,
-                        Err(err)
-                            if matches!(
-                                err.0,
-                                "AUTH_FAILED"
-                                    | "NETWORK_ERROR"
-                                    | "CONFIG_ERROR"
-                                    | "RATE_LIMITED"
-                                    | "VAULT_LOCKED"
-                                    | "VAULT_NOT_CONFIGURED"
-                                    | "VAULT_CORRUPT"
-                            ) =>
-                        {
-                            return Err(err);
-                        }
-                        Err(err) => failure(err),
-                    }
+                    checked(check_profile(id, name, a, cat, store.as_deref_mut(), hub))?
                 };
-                row["status"] = if result["valid"] == true {
-                    "ok"
-                } else {
-                    "invalid"
-                }
-                .into();
-                for field in ["info", "error"] {
-                    if let Some(value) = result.get(field) {
-                        row[field] = value.clone()
-                    }
-                }
+                apply(&mut row, &result);
             }
             drop(progress);
             if let Some(output) = &output {
@@ -481,40 +430,67 @@ fn renew_invalid(
     Ok(())
 }
 
-pub fn dashboard(
+pub(crate) fn validate_profile(
+    id: &str,
+    name: &str,
     cat: &Value,
-    store: &mut Store,
-    test: bool,
-    only: Option<(&str, &str)>,
-    session: &mut dyn FnMut(&str) -> Result<String>,
+    mcp: &Value,
+    c: &Value,
 ) -> Result<Value> {
-    let mut a = Args::default();
-    if !test {
-        a.flags.insert("no-test".into(), vec![]);
+    if cat["external"][id]["spec"]["profile"].is_object() {
+        return crate::external::check(cat, id, name, c);
     }
-    let home = store.home.clone();
-    let data = if let Some((id, name)) = only {
-        let p = crate::google::items(&store.data["config"]["profiles"], id)
-            .iter()
-            .find(|p| vault::name(p) == Some(name))
-            .ok_or_else(|| crate::profiles::missing(id, name))?;
-        json!({(id):[p]})
-    } else {
-        store.data["config"]["profiles"].clone()
-    };
-    let report = collect(
-        json!({"version":env!("CARGO_PKG_VERSION"),"services":{}}),
-        &data,
-        &home,
-        &a,
-        cat,
-        Some(store),
-        None,
-        Some(session),
-    )?;
-    Ok(if let Some((id, _)) = only {
-        report["services"][id][0].clone()
-    } else {
-        report
+    if let Some(plugin) = crate::plugins::lookup(id) {
+        return Ok(validation((plugin.validate)(id, c)));
+    }
+    if mcp.is_object() && crate::mcp::command_name(id) {
+        return Ok(validation(crate::mcp::validate(id, name, mcp, c)));
+    }
+    Ok(json!({"valid":false,"error":"plugin is not installed in this agentio build"}))
+}
+pub(crate) fn retry(result: &Value) -> bool {
+    result["valid"] != true && !crate::google::text(result, "error").contains("re-authenticate")
+}
+pub(crate) fn checked(result: Result<Value>) -> Result<Value> {
+    Ok(match result {
+        Ok(result) => result,
+        Err(err)
+            if matches!(
+                err.0,
+                "AUTH_FAILED"
+                    | "NETWORK_ERROR"
+                    | "CONFIG_ERROR"
+                    | "RATE_LIMITED"
+                    | "VAULT_LOCKED"
+                    | "VAULT_NOT_CONFIGURED"
+                    | "VAULT_CORRUPT"
+            ) =>
+        {
+            return Err(err);
+        }
+        Err(err) => failure(err),
     })
+}
+pub(crate) fn row(entry: &Value, name: &str) -> Value {
+    let mut row = json!({"profile":name});
+    for k in ["readOnly", "description"] {
+        if let Some(v) = entry.get(k) {
+            row[k] = v.clone();
+        }
+    }
+
+    row
+}
+pub(crate) fn apply(row: &mut Value, result: &Value) {
+    row["status"] = if result["valid"] == true {
+        "ok"
+    } else {
+        "invalid"
+    }
+    .into();
+    for field in ["info", "error"] {
+        if let Some(value) = result.get(field) {
+            row[field] = value.clone()
+        }
+    }
 }

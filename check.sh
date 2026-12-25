@@ -42,6 +42,7 @@ docker run --network none --rm agentio-rust-dev bun tests/session-api.ts
 docker run --network none --rm agentio-rust-dev sh tests/sessions.sh
 docker run --network none --rm agentio-rust-dev bun tests/daemon.ts
 docker run --network none --rm agentio-rust-dev bun tests/admin-profiles.ts
+docker run --network none --rm agentio-rust-dev bun tests/dashboard-check.ts
 docker run --network none --rm agentio-rust-dev bun tests/device.ts
 docker run --network none --rm agentio-rust-dev bun tests/hub-keys.ts
 docker run --network none --rm agentio-rust-dev bun tests/login-errors.ts

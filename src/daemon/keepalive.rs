@@ -55,6 +55,11 @@ pub(super) struct Keepalive {
 }
 
 impl Keepalive {
+    pub fn busy(&self, svc: &str, id: &str) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| job.service == svc && job.name == id)
+    }
     pub fn conflicts(&self, req: &Request) -> bool {
         self.job
             .as_ref()
@@ -148,6 +153,7 @@ impl Keepalive {
             // Let an ordinary credential request run first, then re-read the
             // profile next tick. Never exchange the same rotating token twice.
             if state.refresh.busy(&svc, &id)
+                || state.checks.busy(&svc, &id)
                 || request.is_some_and(|r| Job::conflicts(&svc, &id, r))
             {
                 pass.queue.push_front((svc, id));

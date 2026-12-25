@@ -36,6 +36,22 @@ assert(!await Bun.file('/tmp/unauthorized').exists());
 const unlock=await fetch(url+'/ui/api/unlock',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({passphrase:AGENTIO_PASSPHRASE})});
 assert.equal(unlock.status,200);
 const cookie=unlock.headers.get('set-cookie')!.split(';')[0];
+// A delayed probe shares the device channel with ordinary commands, but
+// it must neither stall the hub nor consume the next command's response.
+await Bun.write('/tmp/pause-probe','pause');
+const probe=fetch(url+'/ui/api/profiles/whatsapp/demo/status',{headers:{cookie}});
+await started('probe');
+const contacts=post('demo/contacts',{});
+try{
+  assert.equal((await fetch(url+'/health',{signal:AbortSignal.timeout(1000)})).status,200);
+}finally{
+  await Bun.write('/tmp/probe.release','ok');
+}
+const status=await (await probe).json();
+assert.equal(status.status,'ok');
+assert.equal(status.info,'+12345678');
+assert.equal((await (await contacts).json())[0].name,'Demo');
+console.log('Nonblocking WhatsApp dashboard probe and command ordering passed');
 const pending=post('demo/media',{chat:'demo',id:'lock'});
 await started('lock');
 const lock=await fetch(url+'/ui/api/lock',{method:'POST',headers:{cookie,'content-type':'application/json'},body:'{}'});

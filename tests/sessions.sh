@@ -29,7 +29,7 @@ import assert from 'node:assert/strict';
 let fresh=true,phone;
 for await(const line of createInterface({input:process.stdin})) {
  const {op,key,params,readOnly}=JSON.parse(line);
- if(!op){await Bun.write('device.db','synthetic');phone=JSON.parse(line).phone;assert.match(key,/^[a-f0-9]{64}$/);assert(!process.env.AGENTIO_PASSPHRASE);continue}
+ if(!op){fresh=!await Bun.file('device.db').exists();await Bun.write('device.db','synthetic');phone=JSON.parse(line).phone;assert.match(key,/^[a-f0-9]{64}$/);assert(!process.env.AGENTIO_PASSPHRASE);continue}
  if(op==="read" && params.chat==="unknown"){
    console.log(JSON.stringify({code:"NOT_FOUND",error:"No known WhatsApp name"}));continue;
  }
@@ -48,7 +48,12 @@ for await(const line of createInterface({input:process.stdin})) {
  let result;
  switch(op){
  case 'logout':await Bun.write('/tmp/logged-out',process.cwd());result=null;break;
- case 'status':result=phone==='+12345670'?{state:'expired'}:fresh||phone==='+12345671'?{state:'pairing',code:'ABCD1234'}:{state:'connected',account:'+12345678'};fresh=false;break;
+ case 'status':
+   if(await Bun.file('/tmp/pause-probe').exists()){
+     await Bun.write('/tmp/probe','started');
+     while(!await Bun.file('/tmp/probe.release').exists())await Bun.sleep(10);
+   }
+   result=phone==='+12345670'?{state:'expired'}:fresh||phone==='+12345671'?{state:'pairing',code:'ABCD1234'}:{state:'connected',account:'+12345678'};fresh=false;break;
  case 'read':assert.equal(params.receipts,!readOnly);result={chat:{id:'demo'},messages:[{id:'one',text:'hello',at:10,fromMe:false,sender:'sample',media:{type:'image',mimetype:'image/png'}}],receiptsSent:readOnly?0:1};break;
  case 'send':if(params.text==='queued')await Bun.write('/tmp/unauthorized','sent');assert.equal(readOnly,false);assert.equal(params.text,'fixture');result={id:'two',to:params.to,timestamp:22};break;
  case 'contacts':result=[{jid:'demo',source:'push',name:'Demo'}];break;

@@ -1,0 +1,155 @@
+import { encryptVault, decryptVault } from "../../src/vault/crypto";
+import { strict as assert } from "node:assert";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+assert(existsSync("/.dockerenv"));
+const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
+const phrase="temporary check passphrase";
+async function exercise(cmd:string[]){
+  const home=mkdtempSync("/tmp/dashboard-check-");
+  const env={AGENTIO_PLUGIN_PATHS:home+"/rotator.ts",...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_KEEPALIVE_HOURS:"0"};
+  function cli(args:string[]){
+    const child=Bun.spawnSync([...rust,...args],{env,timeout:10000});
+    assert.equal(child.exitCode,0,child.stderr.toString());
+    return child.stdout.toString().trim();
+  }
+  writeFileSync(home+"/rotator.ts",`
+    import {CliError} from "/work/src/utils/errors";
+    import {appendFileSync,existsSync} from "node:fs";
+    const root=process.env.HOME+"/";
+    async function record(c,step){
+      appendFileSync(root+"events",c.name+" "+step+" "+c.count+"\\n");
+      if(c.name.startsWith("hold")&&step==="validate"||c.name.startsWith("pause")&&step==="exchange"){
+        const until=Date.now()+10000;
+        while(!existsSync(root+c.name)&&Date.now()<until)await Bun.sleep(20);
+        if(!existsSync(root+c.name))throw Error("Timed out");
+        appendFileSync(root+"events",c.name+" done\\n");
+      }
+    }
+    export default {apiVersion:1,id:"rotator",displayName:"Rotator",description:"Status fixture",
+      profile:{
+        async setup(){return {credentials:{}}},
+        async validate({credentials:c}){
+          await record(c,"validate");
+          if(c.name==="interactive")return {valid:false,error:"re-authenticate first"};
+          if(c.name==="retry"&&c.count===0)return {valid:false,error:"try again"};
+          return {valid:true,info:"healthy "+c.count};
+        },
+        refresh:{secretFields:["privateKey"],applies:c=>c.name!=="static",
+          isStale:(c,now,buffer)=>buffer===300000&&c.count===0&&
+            (c.name.startsWith("pause")||["stale","expired"].includes(c.name)),
+          async run(c){
+            await record(c,"exchange");
+            if(c.name==="expired")throw new CliError("TOKEN_EXPIRED","Expired");
+            return {...c,count:c.count+1};
+          }
+        }
+      },commands:[{path:"show",description:"Show",examples:["agentio rotator show"],async run(){return {}}}]
+    };
+  `);
+  cli(["vault","init","--no-migrate"]);
+  const path=readFileSync(home+"/vault.path","utf8").trim();
+  const names=["holdFirst","stale","retry","expired","interactive","static","pauseProbe","holdLogout","pauseLock"];
+  const data={version:1,config:{profiles:{
+    rotator:[...names.map(name=>({name,readOnly:name==="retry"})),"empty"],
+    retired:["gone"],whatsapp:["device"],secrets:["shared"]
+  }},credentials:{
+    rotator:Object.fromEntries(names.map(name=>[name,{name,count:0,privateKey:"PRIVATE original"}])),
+    retired:{gone:{secret:"PRIVATE"}},whatsapp:{device:{storeKey:"PRIVATE"}},secrets:{shared:{values:{}}}
+  }};
+  writeFileSync(home+"/events","");
+  writeFileSync(home+"/events","");
+  writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
+  const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{env});
+  const timer=setTimeout(()=>child.kill("SIGKILL"),120000);
+  const exit=once(child,"exit"),lines=createInterface({input:child.stdout!});
+  child.stderr!.resume();
+  const events:any[]=[];
+  try {
+    const {url}=JSON.parse((await once(lines,"line"))[0]);
+    const trace=()=>readFileSync(home+"/events","utf8");
+    async function waitFor(line:string){
+      for(let i=0;i<250;i++){if(trace().includes(line))return;await Bun.sleep(20)}
+      throw Error("Did not observe "+line+" in "+trace());
+    }
+    const release=(name:string)=>writeFileSync(home+"/"+name,"ok");
+    let cookie="";
+    async function call(route:string,body?:object,timeout=15000){
+      const res=await fetch(url+"/ui/api/"+route,{method:body?"POST":"GET",
+        headers:{cookie,"content-type":"application/json"},body:JSON.stringify(body),
+        signal:AbortSignal.timeout(timeout)});
+      if(route==="unlock")cookie=res.headers.get("set-cookie")!.split(";")[0];
+      const value=res.status===204?null:await res.json();
+      assert(!JSON.stringify(value).includes("PRIVATE"));
+      return {route,status:res.status,value};
+    }
+    const probe=(name:string)=>call("profiles/rotator/"+name+"/status");
+    const unlock=()=>call("unlock",{passphrase:phrase});
+    await unlock();
+    events.push(await call("status?test=false"));
+    assert.equal(trace(),"");
+    const slow=probe("holdFirst");
+    await waitFor("holdFirst validate");
+    try{
+      const health=await fetch(url+"/health",{signal:AbortSignal.timeout(2000)});
+      assert.equal(health.status,200);
+      events.push(await call("status?test=false",undefined,2000),await probe("static"));
+      const edit=await fetch(url+"/ui/api/profiles/rotator/static",{method:"PATCH",
+        headers:{cookie,"content-type":"application/json"},body:JSON.stringify({description:"Updated while validating"}),
+        signal:AbortSignal.timeout(3000)});
+      assert.equal(edit.status,200);
+      assert(!trace().includes("holdFirst done"));
+    }finally{release("holdFirst")}
+    events.push(await slow);
+    const paused=probe("pauseProbe");
+    await waitFor("pauseProbe exchange");
+    const {token}=JSON.parse(readFileSync(home+"/daemon.json","utf8"));
+    const concurrent=fetch(url+"/v1/profiles/rotator/pauseProbe/credentials",{
+      method:"POST",headers:{authorization:"Bearer "+token},signal:AbortSignal.timeout(10000)});
+    try{
+      events.push(await call("profiles",undefined,2000));
+      assert(!trace().includes("pauseProbe done"));
+    }finally{release("pauseProbe")}
+    events.push(await paused);
+    const response=await concurrent;
+    assert.equal(response.status,200);
+    const {credentials,refreshed}=await response.json();
+    assert.deepEqual(credentials,{name:"pauseProbe",count:1});
+    assert.equal(refreshed,false);
+    assert.equal(trace().match(/pauseProbe exchange/g)?.length,1);
+    if(cmd===rust){
+      const pending=probe("holdLogout");
+      await waitFor("holdLogout validate");
+      await call("logout",{},2000);
+      assert.equal((await pending).status,401);
+      release("holdLogout");
+      await waitFor("holdLogout done");
+      await unlock();
+      const locked=probe("pauseLock");
+      await waitFor("pauseLock exchange");
+      await call("lock",{},2000);
+      assert.equal((await locked).status,401);
+      release("pauseLock");
+      await waitFor("pauseLock done");
+      await unlock();
+      const data=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+      assert.equal(data.credentials.rotator.pauseLock.count,0);
+    }else{
+      release("holdLogout");release("pauseLock");
+    }
+    writeFileSync(home+"/events","");
+    events.push(await call("status"),await probe("stale"),await probe("retry"),await probe("expired"));
+    assert.equal(events.at(-4).value.services.rotator.find((row:any)=>row.profile==="static").description,"Updated while validating");
+    events.push(trace());
+    const stored=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+    for(const name of ["stale","retry","pauseProbe","pauseLock"])assert.equal(stored.credentials.rotator[name].count,1);
+    return events;
+  }finally{
+    child.kill();await exit;clearTimeout(timer);rmSync(home,{recursive:true,force:true});
+  }
+}
+const expected=await exercise(reference),actual=await exercise(rust);
+assert.deepEqual(actual,expected);
+console.log("Dashboard comparison, validation order, forced refresh, responsiveness, logout and locking passed");

@@ -3,6 +3,7 @@ mod admin;
 mod audit;
 pub(crate) mod client;
 use audit::Audit;
+mod checks;
 mod dashboard;
 mod definitions;
 mod keepalive;
@@ -157,6 +158,7 @@ struct State {
     admin: admin::Admin,
     sessions: sessions::Sessions,
     refresh: refresh::Requests,
+    checks: checks::Queue,
     started: Instant,
     data: Option<Value>,
     limits: limits::Limits,
@@ -450,6 +452,7 @@ pub fn run(
         admin: admin::Admin::new(password),
         sessions: sessions::Sessions::new(),
         refresh: Default::default(),
+        checks: Default::default(),
         limits: Default::default(),
         bad_tokens: Default::default(),
     };
@@ -477,13 +480,12 @@ pub fn run(
         let completed = state.refresh.completed(state.data.is_none());
         let request = if completed.is_some() {
             None
-        } else if let Some(i) = pending
-            .iter()
-            .position(|r| !keepalive.conflicts(r) && !state.refresh.conflicts(r))
-        {
+        } else if let Some(i) = pending.iter().position(|r| {
+            !keepalive.conflicts(r) && !state.refresh.conflicts(r) && !state.checks.conflicts(r)
+        }) {
             pending.remove(i)
         } else {
-            let interval = if state.refresh.running.is_empty() {
+            let interval = if state.refresh.running.is_empty() && !state.checks.active() {
                 200
             } else {
                 20
@@ -525,6 +527,11 @@ pub fn run(
             modified = None;
         }
         state.sessions.poll(state.data.as_ref());
+        state.poll_checks(home, Path::new(path), &keepalive);
+        if state.admin.dirty {
+            modified = None;
+            state.admin.dirty = false;
+        }
         let (req, code, body) = if let Some((job, req)) = completed {
             let (code, body) = state.refreshed(home, Path::new(path), job, &req);
             (req, code, body)
@@ -533,7 +540,10 @@ pub fn run(
 
             // Defer only consumers of the in-flight profile. Waiting requests
             // authenticate against current grants when they actually run.
-            if keepalive.conflicts(&req) || state.refresh.conflicts(&req) {
+            if keepalive.conflicts(&req)
+                || state.refresh.conflicts(&req)
+                || state.checks.conflicts(&req)
+            {
                 if pending.len() < 128 {
                     pending.push_back(req)
                 } else {
@@ -552,6 +562,10 @@ pub fn run(
             let (code, body) = state.respond(home, &mut req);
             if was_locked != state.data.is_none() {
                 keepalive.poll(&mut state, home, Path::new(path), None);
+            }
+            if let Some(report) = state.admin.check.take() {
+                state.checks.submit(report, req);
+                continue;
             }
             if let Some(job) = state.refresh.next.take() {
                 state.refresh.running.push((job, req));

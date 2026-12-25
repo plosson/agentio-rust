@@ -42,6 +42,15 @@ impl Job {
                 .is_some()
     }
     pub fn start(service: String, name: String, data: &Value, extensions: &Value) -> Result<Self> {
+        Self::start_with(service, name, data, extensions, Refresh::Hub)
+    }
+    pub fn start_with(
+        service: String,
+        name: String,
+        data: &Value,
+        extensions: &Value,
+        policy: Refresh,
+    ) -> Result<Self> {
         let old = data["credentials"][&service][&name].clone();
         let definition = data["config"]["mcp"][&service].clone();
         let spec = &extensions["external"][&service];
@@ -52,7 +61,7 @@ impl Job {
         };
         let (svc, id) = (service.clone(), name.clone());
         let thread = std::thread::Builder::new().spawn(move || {
-            let result = exchange(&svc, &id, &old, definition.is_object(), &cat, Refresh::Hub)
+            let result = exchange(&svc, &id, &old, definition.is_object(), &cat, policy)
                 .map_err(|e| safe_error(&svc, &cat, &old, e));
             Exchange {
                 original: old,

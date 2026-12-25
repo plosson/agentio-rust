@@ -20,6 +20,7 @@ pub(super) struct Admin {
     devices: super::limits::Limits,
     pub cookie: Option<String>,
     pub dirty: bool,
+    pub check: Option<checks::Report>,
 }
 pub(super) fn header<'a>(req: &'a Request, k: &'static str) -> &'a str {
     req.headers()
@@ -93,6 +94,26 @@ impl Admin {
             resident,
             ..Self::default()
         }
+    }
+    pub fn active(&self, sid: &str) -> bool {
+        self.sessions
+            .get(sid)
+            .is_some_and(|t| t.elapsed() <= Duration::from_secs(30 * 60))
+    }
+    fn check(
+        &mut self,
+        sid: String,
+        data: &Value,
+        cat: &Value,
+        test: bool,
+        only: Option<(&str, &str)>,
+    ) -> Result<(u16, Value)> {
+        let report = checks::Report::new(sid, data, cat, test, only)?;
+        if report.done() {
+            return Ok((200, report.finish(data, cat)));
+        }
+        self.check = Some(report);
+        Ok((202, Value::Null))
     }
     pub fn password(&self) -> Option<&str> {
         self.resident.as_ref().map(|s| s.as_str())
@@ -392,15 +413,7 @@ impl Admin {
                 }
                 "/ui/api/status" => {
                     let test = enabled(req.url(), "test");
-                    let mut st =
-                        Store::open_with(home.to_owned(), &Args::default(), self.password())?;
-                    self.dirty |= test;
-                    let mut report =
-                        crate::status::dashboard(cat, &mut st, test, None, &mut |id| {
-                            sessions.health(id, current)
-                        })?;
-                    dashboard::describe(&mut report, &st.data, cat);
-                    return Ok((200, report));
+                    return self.check(sid, current, cat, test, None);
                 }
                 _ => (),
             }
@@ -411,19 +424,11 @@ impl Admin {
                 name: id,
                 action,
             } = profile_path(rest)?;
+            if method == "GET" && action == Some("status") {
+                return self.check(sid, current, cat, true, Some((&svc, &id)));
+            }
             let mut store = Store::open_with(home.to_owned(), &Args::default(), self.password())?;
-            self.dirty |= method == "GET" && action == Some("status");
             return match (method.as_str(), action) {
-                ("GET", Some("status")) => Ok((
-                    200,
-                    crate::status::dashboard(
-                        cat,
-                        &mut store,
-                        true,
-                        Some((&svc, &id)),
-                        &mut |name| sessions.health(name, current),
-                    )?,
-                )),
                 ("PATCH", None) => {
                     dashboard::profile(sessions, &mut store, &svc, &id, Some(read(req)?))
                 }
