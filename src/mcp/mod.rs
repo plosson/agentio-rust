@@ -168,15 +168,27 @@ fn add(store: &mut Backend, a: &Args, cmd: &str, url: &str) -> Result<()> {
     if let Some(tools) = a.flags.get("allow-tool") {
         cred["allowTools"] = json!(tools)
     }
-    authorize(url, a, &mut cred, &Value::Null)?;
-    let entry = catalog(
-        cmd,
-        url,
-        &cred,
-        a.get("profile").unwrap_or("default"),
-        &store.data()["config"]["mcp"][cmd],
-        true,
-    )?;
+    let previous = store.data()["config"]["mcp"][cmd].clone();
+    let replacing = a
+        .get("profile")
+        .filter(|name| !name.is_empty())
+        .map(|name| (name, store.data()["credentials"][cmd][name].clone()));
+    let entry = store.outside_lock(cmd, || {
+        authorize(url, a, &mut cred, &Value::Null)?;
+        catalog(
+            cmd,
+            url,
+            &cred,
+            a.get("profile").unwrap_or("default"),
+            &previous,
+            true,
+        )
+    })?;
+    if let Some((name, old)) = replacing
+        && store.data()["credentials"][cmd][name] != old
+    {
+        return Err(config("Profile changed during sign-in, try again"));
+    }
     let tools = items(&entry["catalog"], "tools");
     let reads = tools.iter().filter(|t| readable(t, &cred)).count();
     let info = format!(
@@ -384,7 +396,11 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
         .unwrap_or(&Value::Null);
     let bindings = flags::bindings(tool);
     let spec = help::command(cmd, def, cat, &[op])?;
-    let (a, args) = flags::parse(spec.metadata, raw)?;
+    let (a, args) = if matches!(op, "tools" | "refresh") {
+        flags::parse(spec.metadata, raw)?
+    } else {
+        store.outside_lock(cmd, || flags::parse(spec.metadata, raw))?
+    };
     let entry = profiles::resolve(store.data(), cmd, &a)?.clone();
     let profile = vault::name(&entry).ok_or_else(|| config("Malformed MCP profile"))?;
     if op == "refresh" {
@@ -417,7 +433,12 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
         return Ok(());
     }
     if op == "refresh" {
-        let next = catalog(cmd, url, cred, profile, def, a.has("accept-changes"))?;
+        let next = store.outside_lock(cmd, || {
+            catalog(cmd, url, cred, profile, def, a.has("accept-changes"))
+        })?;
+        if let Backend::Local(st) = &store {
+            crate::lifecycle::ensure_current(&st.data, cmd, profile, cred, def)?;
+        }
         let delta = diff(tools, items(&next["catalog"], "tools"));
         store.define(cmd, next)?;
         if let Backend::Local(st) = store {
@@ -470,6 +491,9 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
             &op,
             matches!(store, Backend::Hub { .. }),
         ));
+    }
+    if let Backend::Local(st) = store {
+        st.release();
     }
     let args = flags::arguments(&a, &bindings, args)?;
     let suggest = |e: Error| match e {

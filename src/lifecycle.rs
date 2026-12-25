@@ -90,6 +90,29 @@ pub fn ensure_current(
     Ok(())
 }
 
+// A rotating token must not be exchanged twice. Never wait for this
+// per-profile lock while holding the writer lock needed by its owner.
+pub(crate) fn profile_lock(
+    home: &std::path::Path,
+    service: &str,
+    name: &str,
+) -> Result<std::fs::File> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = home.join("refresh-locks");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&dir)?;
+    let key = Sha256::digest(serde_json::to_vec(&(service, name)).unwrap());
+    Ok(std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .write(true)
+        .open(dir.join(format!("{key:x}")))?)
+}
+
 pub fn update(
     store: &mut crate::store::Store,
     service: &str,
@@ -97,14 +120,48 @@ pub fn update(
     cat: &Value,
     policy: Refresh,
 ) -> Result<bool> {
-    let current = &store.data["credentials"][service][name];
-    let mcp = store.data["config"]["mcp"][service].is_object();
-    let Some(next) = exchange(service, name, current, mcp, cat, policy)? else {
+    use std::fs::TryLockError;
+    if !supported(service, &store.data, cat) {
         return Ok(false);
-    };
+    }
+    let definition = store.data["config"]["mcp"][service].clone();
+    let lock = profile_lock(&store.home, service, name)?;
+    match lock.try_lock() {
+        Ok(()) => (),
+        Err(TryLockError::Error(e)) => return Err(e.into()),
+        Err(TryLockError::WouldBlock) => {
+            let prior = store.data["credentials"][service][name].clone();
+            store.outside_lock(|| Ok(lock.lock()?))?;
+            let current = &store.data["credentials"][service][name];
+            ensure_current(&store.data, service, name, current, &definition)?;
+            if !current.is_object() {
+                return Err(plugins::no_credentials(service, name));
+            }
+            if *current != prior {
+                // A concurrent refresh already replaced the rejected token.
+                return Ok(true);
+            }
+        }
+    }
+    let old = store.data["credentials"][service][name].clone();
+    if !old.is_object() {
+        return Err(plugins::no_credentials(service, name));
+    }
+    let next = store
+        .outside_lock(|| exchange(service, name, &old, definition.is_object(), cat, policy))?;
+    ensure_current(&store.data, service, name, &old, &definition)?;
+    let Some(next) = next else { return Ok(false) };
     store.data["credentials"][service][name] = next;
     store.save()?;
     Ok(true)
+}
+
+pub fn read_only(data: &Value, svc: &str, name: &str) -> Result<bool> {
+    crate::google::items(&data["config"]["profiles"], svc)
+        .iter()
+        .find(|entry| crate::vault::name(entry) == Some(name))
+        .map(|entry| entry["readOnly"] == true)
+        .ok_or_else(|| crate::profiles::missing(svc, name))
 }
 
 #[test]

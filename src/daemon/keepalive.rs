@@ -121,7 +121,8 @@ impl Keepalive {
             return false;
         };
         let mut changed = false;
-        if let Some(job) = self.job.take() {
+        if let Some(mut job) = self.job.take() {
+            job.advance(data, &state.extensions);
             if !job.ready() {
                 self.job = Some(job);
                 return false;
@@ -161,7 +162,7 @@ impl Keepalive {
                 pass.queue.push_front((svc, id));
                 return changed;
             }
-            match Job::start(svc, id, data, &state.extensions) {
+            match Job::start(home, svc, id) {
                 Ok(job) => self.job = Some(job),
                 Err(_) => {
                     pass.failed += 1;

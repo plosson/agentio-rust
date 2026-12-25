@@ -202,7 +202,7 @@ pub(crate) fn validation(result: Result<String>) -> Value {
     }
 }
 fn check_profile(id: &str, name: &str, a: &Args, cat: &Value, source: Source<'_>) -> Result<Value> {
-    use crate::lifecycle::{Refresh, ensure_current, exchange};
+    use crate::lifecycle::{Refresh, ensure_current, update};
     let plugin = crate::plugins::lookup(id);
     let external = cat["external"][id]["spec"]["profile"].is_object();
     let mcp = if plugin.is_none()
@@ -234,19 +234,12 @@ fn check_profile(id: &str, name: &str, a: &Args, cat: &Value, source: Source<'_>
         return validate(&credentials);
     }
     let refresh = |policy, credentials: &mut Value| -> Result<bool> {
-        if policy == Refresh::Forced {
-            // A long validation must not trigger a retry with a credential
-            // that has since been replaced or removed.
-            ensure_current(&snapshot.reopen()?.data, id, name, credentials, definition)?;
-        }
-        let Some(next) = exchange(id, name, credentials, mcp.is_object(), cat, policy)? else {
-            return Ok(false);
-        };
         let mut current = snapshot.reopen()?;
         ensure_current(&current.data, id, name, credentials, definition)?;
-        current.data["credentials"][id][name] = next.clone();
-        current.save()?;
-        *credentials = next;
+        if !update(&mut current, id, name, cat, policy)? {
+            return Ok(false);
+        }
+        *credentials = current.data["credentials"][id][name].clone();
         Ok(true)
     };
     refresh(Refresh::Local, &mut credentials)?;

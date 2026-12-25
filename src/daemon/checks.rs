@@ -10,7 +10,7 @@ use std::{
 
 enum Step {
     Start,
-    Exchange(refresh::Job, Option<Value>),
+    Exchange(refresh::Job, Option<(Value, Value, Value)>),
     Validate(JoinHandle<(Value, Value, Result<Value>)>, bool),
     Session(Receiver<Result<String>>),
 }
@@ -137,10 +137,9 @@ impl Report {
                     self.step = if refresh::Job::supported(svc, data, cat) {
                         Step::Exchange(
                             refresh::Job::start_with(
+                                home,
                                 svc.clone(),
                                 id.clone(),
-                                data,
-                                cat,
                                 Refresh::Local,
                             )?,
                             None,
@@ -161,7 +160,11 @@ impl Report {
                     return Ok(());
                 }
             },
-            Step::Exchange(job, previous) => {
+            Step::Exchange(mut job, previous) => {
+                if let Some((_, old, def)) = &previous {
+                    crate::lifecycle::ensure_current(data, svc, id, old, def)?;
+                }
+                job.advance(data, cat);
                 if !job.ready() {
                     self.step = Step::Exchange(job, previous);
                     return Ok(());
@@ -171,7 +174,7 @@ impl Report {
                     .password()
                     .ok_or_else(|| Error("VAULT_LOCKED", "Vault locked".into()))?;
                 match job.finish(home, path, password, data, |_| Ok(())) {
-                    Ok(false) if previous.is_some() => previous.unwrap(),
+                    Ok(false) if previous.is_some() => previous.unwrap().0,
                     Ok(changed) => {
                         state.admin.dirty |= changed;
                         self.step = validate(data, previous.is_some())?;
@@ -207,14 +210,8 @@ impl Report {
                         return Ok(());
                     }
                     self.step = Step::Exchange(
-                        refresh::Job::start_with(
-                            svc.clone(),
-                            id.clone(),
-                            data,
-                            cat,
-                            Refresh::Forced,
-                        )?,
-                        Some(result.clone()),
+                        refresh::Job::start_with(home, svc.clone(), id.clone(), Refresh::Forced)?,
+                        Some((result.clone(), old, def)),
                     );
                     return Ok(());
                 }

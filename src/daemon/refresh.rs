@@ -7,10 +7,18 @@ use std::thread::JoinHandle;
 pub(super) struct Job {
     pub service: String,
     pub name: String,
-    thread: JoinHandle<Exchange>,
+    work: Work,
+}
+
+enum Work {
+    Waiting(fs::File, Refresh),
+    Acquired(fs::File, Refresh),
+    Running(JoinHandle<Exchange>),
+    Failed(Error),
 }
 
 struct Exchange {
+    _guard: fs::File,
     original: Value,
     definition: Value,
     result: Result<Option<Value>>,
@@ -34,16 +42,48 @@ impl Job {
     pub fn supported(svc: &str, data: &Value, extensions: &Value) -> bool {
         crate::lifecycle::supported(svc, data, extensions)
     }
-    pub fn start(service: String, name: String, data: &Value, extensions: &Value) -> Result<Self> {
-        Self::start_with(service, name, data, extensions, Refresh::Hub)
+    pub fn start(home: &Path, service: String, name: String) -> Result<Self> {
+        Self::start_with(home, service, name, Refresh::Hub)
     }
-    pub fn start_with(
-        service: String,
-        name: String,
+    pub fn start_with(home: &Path, service: String, name: String, policy: Refresh) -> Result<Self> {
+        let lock = crate::lifecycle::profile_lock(home, &service, &name)?;
+        Ok(Self {
+            service,
+            name,
+            work: Self::acquire(lock, policy),
+        })
+    }
+    fn acquire(lock: fs::File, policy: Refresh) -> Work {
+        match lock.try_lock() {
+            Ok(()) => Work::Acquired(lock, policy),
+            Err(fs::TryLockError::WouldBlock) => Work::Waiting(lock, policy),
+            Err(fs::TryLockError::Error(e)) => Work::Failed(e.into()),
+        }
+    }
+    // Leave one event loop iteration between acquisition and dispatch so
+    // the vault snapshot includes any changes made by the previous holder.
+    pub fn advance(&mut self, data: &Value, extensions: &Value) {
+        if matches!(self.work, Work::Running(_) | Work::Failed(_)) {
+            return;
+        }
+        self.work =
+            match std::mem::replace(&mut self.work, Work::Failed(config("Refresh interrupted"))) {
+                Work::Waiting(lock, policy) => Self::acquire(lock, policy),
+                Work::Acquired(lock, policy) => match self.launch(data, extensions, policy, lock) {
+                    Ok(worker) => Work::Running(worker),
+                    Err(e) => Work::Failed(e),
+                },
+                other => other,
+            }
+    }
+    fn launch(
+        &self,
         data: &Value,
         extensions: &Value,
         policy: Refresh,
-    ) -> Result<Self> {
+        lock: fs::File,
+    ) -> Result<JoinHandle<Exchange>> {
+        let (service, name) = (self.service.clone(), self.name.clone());
         let old = data["credentials"][&service][&name].clone();
         let definition = data["config"]["mcp"][&service].clone();
         let spec = &extensions["external"][&service];
@@ -52,24 +92,28 @@ impl Job {
         } else {
             Value::Null
         };
-        let (svc, id) = (service.clone(), name.clone());
+        if !old.is_object() {
+            return Err(Error("API_ERROR", "Profile changed during refresh".into()));
+        }
+        let (svc, id) = (service, name);
         let thread = std::thread::Builder::new().spawn(move || {
             let result = exchange(&svc, &id, &old, definition.is_object(), &cat, policy)
                 .map_err(|e| safe_error(&svc, &cat, &old, e));
             Exchange {
+                _guard: lock,
                 original: old,
                 definition,
                 result,
             }
         })?;
-        Ok(Self {
-            service,
-            name,
-            thread,
-        })
+        Ok(thread)
     }
     pub fn ready(&self) -> bool {
-        self.thread.is_finished()
+        match &self.work {
+            Work::Running(worker) => worker.is_finished(),
+            Work::Failed(_) => true,
+            _ => false,
+        }
     }
     pub fn conflicts(service: &str, name: &str, req: &Request) -> bool {
         let path = req.url().split('?').next().unwrap_or("");
@@ -99,12 +143,17 @@ impl Job {
         data: &mut Value,
         authorize: impl FnOnce(&Value) -> Result<()>,
     ) -> Result<bool> {
+        let thread = match self.work {
+            Work::Running(worker) => worker,
+            Work::Failed(e) => return Err(e),
+            _ => return Err(config("Refresh still pending")),
+        };
         let Exchange {
+            _guard,
             original: old,
             definition,
             result,
-        } = self
-            .thread
+        } = thread
             .join()
             .map_err(|_| config("Refresh worker stopped"))?;
         let (svc, name) = (&self.service, &self.name);

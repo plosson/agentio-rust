@@ -387,12 +387,7 @@ impl State {
                 if self.refresh.running.len() >= 16 {
                     return error_response(Error("RATE_LIMITED", "Refresh queue full".into()));
                 }
-                return match refresh::Job::start(
-                    svc.into_owned(),
-                    id.into_owned(),
-                    data,
-                    &self.extensions,
-                ) {
+                return match refresh::Job::start(vault.home, svc.into_owned(), id.into_owned()) {
                     Ok(job) => {
                         self.refresh.next = Some(job);
                         (202, Value::Null)
@@ -571,6 +566,11 @@ pub fn run(
                 state.admin.lock()
             }
             modified = current;
+        }
+        if let Some(data) = &state.data {
+            for (job, _) in &mut state.refresh.running {
+                job.advance(data, &state.extensions);
+            }
         }
         if completed.is_none() && keepalive.poll(&mut state, home, path, request.as_ref()) {
             modified = None;

@@ -327,6 +327,7 @@ pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
             &Value::Null,
             crate::lifecycle::Refresh::Local,
         )?;
+        read_only |= crate::lifecycle::read_only(&store.data, svc, &id)?;
     }
     let credentials = backend.data()["credentials"][svc][&id].clone();
     if !credentials.is_object() {

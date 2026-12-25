@@ -21,6 +21,12 @@ async function exercise(cmd:string[]){
     const root=process.env.HOME+"/";
     async function record(c,step){
       appendFileSync(root+"events",c.name+" "+step+" "+c.count+"\\n");
+      if(c.name==="holdFirst"&&existsSync(root+"race")){
+        const until=Date.now()+10000;
+        while(!existsSync(root+"resume-"+step)&&Date.now()<until)await Bun.sleep(20);
+        if(!existsSync(root+"resume-"+step))throw Error("Timed out");
+        appendFileSync(root+"events",step+" resumed\\n");
+      }
       if(c.name.startsWith("hold")&&step==="validate"||c.name.startsWith("pause")&&step==="exchange"){
         const until=Date.now()+10000;
         while(!existsSync(root+c.name)&&Date.now()<until)await Bun.sleep(20);
@@ -34,12 +40,12 @@ async function exercise(cmd:string[]){
         async validate({credentials:c}){
           await record(c,"validate");
           if(c.name==="interactive")return {valid:false,error:"re-authenticate first"};
-          if(c.name==="retry"&&c.count===0)return {valid:false,error:"try again"};
+          if((c.name==="retry"||existsSync(root+"race"))&&c.count===0)return {valid:false,error:"try again"};
           return {valid:true,info:"healthy "+c.count};
         },
         refresh:{secretFields:["privateKey"],applies:c=>c.name!=="static",
           isStale:(c,now,buffer)=>buffer===300000&&c.count===0&&
-            (c.name.startsWith("pause")||["stale","expired"].includes(c.name)),
+            (process.env.RACE_OWNER==="1"||c.name.startsWith("pause")||["stale","expired"].includes(c.name)),
           async run(c){
             await record(c,"exchange");
             if(c.name==="expired")throw new CliError("TOKEN_EXPIRED","Expired");
@@ -145,6 +151,26 @@ async function exercise(cmd:string[]){
     events.push(trace());
     const stored=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
     for(const name of ["stale","retry","pauseProbe","pauseLock"])assert.equal(stored.credentials.rotator[name].count,1);
+    if(cmd===rust){
+      // A CLI exchange starts during validation. Its replacement must never
+      // be forced through another exchange on the failed validation's behalf.
+      writeFileSync(home+"/events","");
+      release("race");
+      const check=probe("holdFirst");
+      await waitFor("holdFirst validate");
+      const owner=Bun.spawn([...rust,"rotator","show","--profile","holdFirst"],{
+        env:{...env,RACE_OWNER:"1"},timeout:15000,stderr:"inherit"
+      });
+      await waitFor("holdFirst exchange");
+      release("resume-validate");
+      await waitFor("validate resumed");
+      await Bun.sleep(300);
+      release("resume-exchange");
+      assert.equal(await owner.exited,0);
+      assert.notEqual((await check).status,200);
+      assert.equal(trace().match(/holdFirst exchange/g)?.length,1);
+      console.log("Dashboard discarded a forced refresh after a concurrent CLI rotation");
+    }
     return events;
   }finally{
     child.kill();await exit;clearTimeout(timer);rmSync(home,{recursive:true,force:true});

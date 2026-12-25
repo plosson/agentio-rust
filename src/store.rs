@@ -210,7 +210,7 @@ pub struct Store {
     pub path: PathBuf,
     pub data: Value,
     pw: Zeroizing<String>,
-    _lock: fs::File,
+    lock: Option<fs::File>,
 }
 /// A report can retain a read snapshot without keeping the vault writer
 /// lock. Reopen for mutations so unrelated changes are always preserved.
@@ -442,7 +442,7 @@ impl Store {
             path,
             data,
             pw,
-            _lock: lock,
+            lock: Some(lock),
         };
         if create {
             // Passkeys are bound to a path. Reusing the path must not carry a
@@ -516,7 +516,28 @@ impl Store {
             eprintln!("Set AGENTIO_PASSPHRASE in your environment for future commands.");
         }
     }
+    /// Release the writer lock around network calls or blocking input. On
+    /// return, use only a freshly locked copy of the originally selected vault.
+    pub(crate) fn outside_lock<T>(&mut self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.release();
+        let value = work()?;
+        let current = Self::open_with(self.home.clone(), &Args::default(), Some(&self.pw))?;
+        if current.path != self.path {
+            return Err(config("Vault changed during operation"));
+        }
+        *self = current;
+        Ok(value)
+    }
+
+    /// Final handoff to a service that will perform no more vault writes.
+    pub(crate) fn release(&mut self) {
+        self.lock.take();
+    }
+
     fn write(&self, new: bool) -> Result<()> {
+        if self.lock.is_none() {
+            return Err(config("Cannot write an unlocked vault snapshot"));
+        }
         let plain = Zeroizing::new(
             serde_json::to_vec(&self.data).map_err(|_| config("Unable to serialize vault"))?,
         );
@@ -533,11 +554,11 @@ impl Store {
             home,
             path,
             pw,
-            _lock,
+            lock,
             data,
         } = self;
         drop(data);
-        drop(_lock);
+        drop(lock);
         let input = read()?;
         let current = Self::open_with(home, a, Some(&pw))?;
         if current.path != path {

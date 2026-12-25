@@ -102,6 +102,15 @@ impl<'a> Backend<'a> {
             Self::Hub { data, .. } => data,
         }
     }
+    pub fn outside_lock<T>(&mut self, cmd: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let Self::Local(st) = self else { return work() };
+        let definition = st.data["config"]["mcp"][cmd].clone();
+        let result = st.outside_lock(work)?;
+        if st.data["config"]["mcp"][cmd] != definition {
+            return Err(config("Service definition changed, try again"));
+        }
+        Ok(result)
+    }
     pub fn writable(&self) -> Result<()> {
         if matches!(self, Self::Hub { manage: false, .. }) {
             return Err(Error(
@@ -159,7 +168,10 @@ impl<'a> Backend<'a> {
                     crate::lifecycle::Refresh::Local,
                 )?;
                 crate::usage::local(store, cmd, profile, a);
-                Ok((store.data["credentials"][cmd][profile].clone(), false))
+                Ok((
+                    store.data["credentials"][cmd][profile].clone(),
+                    crate::lifecycle::read_only(&store.data, cmd, profile)?,
+                ))
             }
             Self::Hub { hub, hashes, .. } => {
                 let result = hub.credentials(cmd, profile, a)?;
