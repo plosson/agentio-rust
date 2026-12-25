@@ -89,13 +89,13 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
         json!({"text":raw})
     };
     let is_block = a.has("json") && crate::webhook::rich(&payload);
-    if ctx.credentials["type"] == "webhook" {
+    if let Auth::Webhook(url) = api.auth {
         if a.get("channel").is_some_and(|s| !s.is_empty()) {
             return Err(invalid(
                 "A webhook posts only to its own channel, so it takes no --channel\nSuggestion: Use a user-token profile for --channel: agentio slack send --profile <token profile> --channel <target>",
             ));
         }
-        crate::webhook::Webhook::Slack.send(text(ctx.credentials, "webhookUrl"), payload)?;
+        crate::webhook::Webhook::Slack.send(url, payload)?;
         println!("Message sent")
     } else {
         let key = a.get("channel").unwrap_or_default().trim();

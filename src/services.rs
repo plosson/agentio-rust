@@ -24,18 +24,24 @@ pub fn input(file: &str) -> Result<String> {
     std::io::stdin().read_to_string(&mut s)?;
     Ok(s)
 }
+/// Service clients handle status codes and redirects themselves so a
+/// credential never follows an HTTP redirect implicitly.
+pub(crate) fn http_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
 pub(crate) fn request_raw(
     method: &str,
     url: &str,
     token: Option<&str>,
     body: Value,
 ) -> Result<ureq::http::Response<ureq::Body>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(60)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let agent = http_agent(Duration::from_secs(60));
     macro_rules! auth {
         ($req:expr) => {{
             let req = $req.header("Accept", "application/json");

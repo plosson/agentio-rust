@@ -36,7 +36,7 @@ fn compare_bun() {
         let args = Args::parse(&catalog, &argv).unwrap();
         let server = Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://{}", server.server_addr());
-        let api = Api::new(&base, "fixture");
+        let api = Api::new(&base, Auth::User("fixture"));
         let calls = items(case, "calls").to_vec();
         let worker = std::thread::spawn(move || {
             for step in calls {

@@ -58,14 +58,17 @@ impl Webhook {
         };
         #[cfg(not(test))]
         let target = url;
-        let mut reply = services::request_raw("POST", target.as_ref(), None, payload)
-            .map_err(|_| {
+        let mut reply = services::http_agent(std::time::Duration::from_secs(60))
+            .post(target)
+            .header("Content-Type","application/json")
+            .send_json(payload)
+            .map_err(|error| {
                 if checking {
                     return Error("API_ERROR", "Failed to validate webhook\nSuggestion: Check that the URL is correct and accessible".into());
                 }
-                let service = if self == Self::Slack { "Slack" } else { "Google Chat" };
+                let detail = services::transport_detail(error);
                 Error("NETWORK_ERROR", format!(
-                    "Webhook request failed: Cannot reach {service}\nSuggestion: Verify the webhook URL is correct and accessible"
+                    "Webhook request failed{detail}\nSuggestion: Verify the webhook URL is correct and accessible"
                 ))
             })?;
         if reply.status().is_success() {

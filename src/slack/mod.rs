@@ -39,25 +39,49 @@ pub(crate) fn endpoint(url: &str) -> String {
     url.to_string()
 }
 const BASE: &str = "https://slack.com/api";
+enum Auth<'a> {
+    User(&'a str),
+    Webhook(&'a str),
+    Unknown,
+}
+impl<'a> Auth<'a> {
+    fn from_profile(c: &'a Value) -> Self {
+        if c["type"] == "token" {
+            Self::User(text(c, "token"))
+        } else if c["type"] == "webhook" {
+            Self::Webhook(text(c, "webhookUrl"))
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
 struct Api<'a> {
     base: &'a str,
-    token: &'a str,
+    auth: Auth<'a>,
     agent: ureq::Agent,
 }
 impl<'a> Api<'a> {
-    fn new(base: &'a str, token: &'a str) -> Self {
+    fn new(base: &'a str, auth: Auth<'a>) -> Self {
         Self {
             base,
-            token,
-            agent: ureq::Agent::config_builder()
-                .max_redirects(0)
-                .timeout_global(Some(Duration::from_secs(30)))
-                .http_status_as_error(false)
-                .build()
-                .into(),
+            auth,
+            agent: crate::services::http_agent(Duration::from_secs(30)),
         }
     }
+    // Resolve the credential at the boundary with Slack, after local input
+    // validation. A webhook URL must never become a bearer credential.
+    fn token(&self) -> Result<&str> {
+        match self.auth {
+            Auth::User(token) => Ok(token),
+            Auth::Webhook(_) | Auth::Unknown => Err(invalid(
+                "This Slack profile is a webhook, which can only send messages\nSuggestion: Add a profile with a user token: agentio slack profile add",
+            )),
+        }
+    }
+
     fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let token = self.token()?;
         let mut form = url::form_urlencoded::Serializer::new(String::new());
         for (k, v) in params
             .as_object()
@@ -76,7 +100,7 @@ impl<'a> Api<'a> {
         let url = endpoint(&format!("{}/{method}", self.base));
         for attempt in 0..=3 {
             let mut r=self.agent.post(&url)
-                .header("Authorization",format!("Bearer {}",self.token))
+                .header("Authorization",format!("Bearer {token}"))
                 .header("Content-Type","application/x-www-form-urlencoded")
                 .send(body.as_bytes())
                 .map_err(|_|Error("NETWORK_ERROR",format!("Cannot reach Slack ({method})\nSuggestion: Check your network connection")))?;
@@ -95,23 +119,32 @@ impl<'a> Api<'a> {
                 std::thread::sleep(Duration::from_secs_f64(delay));
                 continue;
             }
-            let data: Value = r
+            let not_json = || {
+                Error(
+                    crate::services::http_code(status),
+                    format!("Slack answered {method} with HTTP {status}, not JSON"),
+                )
+            };
+            let bytes = r
                 .body_mut()
                 .with_config()
                 .limit(32 * 1024 * 1024)
-                .read_json()
-                .map_err(|_| {
-                    Error(
-                        crate::services::http_code(status),
-                        format!("Slack answered {method} with HTTP {status}, not JSON"),
-                    )
-                })?;
+                .read_to_vec()
+                .map_err(|_| not_json())?;
+            // Bun fetch parses a zero-length HTTP body as null. No-content
+            // responses have no body reader, so JSON parsing fails instead.
+            let data: Value = if bytes.is_empty() && !matches!(status, 204 | 205 | 304) {
+                Value::Null
+            } else {
+                serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+                    .map_err(|_| not_json())?
+            };
             if data["ok"] == true {
                 return Ok(data);
             }
             let mut error = errors::response(method, &data);
-            if !self.token.is_empty() {
-                error.1 = error.1.replace(self.token, "[token]")
+            if !token.is_empty() {
+                error.1 = error.1.replace(token, "[token]")
             }
             return Err(error);
         }
@@ -149,7 +182,7 @@ fn ident(id: &str, prefixes: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 pub fn run(ctx: &Context) -> Result<()> {
-    execute(ctx, &Api::new(BASE, text(ctx.credentials, "token")))
+    execute(ctx, &Api::new(BASE, Auth::from_profile(ctx.credentials)))
 }
 fn execute(ctx: &Context, api: &Api) -> Result<()> {
     let op = ctx.op();
@@ -168,11 +201,6 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
     };
     if let Some(action) = operation {
         ctx.writable(&action)?
-    }
-    if op != "send" && ctx.credentials["type"] != "token" {
-        return Err(invalid(
-            "This Slack profile is a webhook, which can only send messages\nSuggestion: Add a profile with a user token: agentio slack profile add",
-        ));
     }
     match ctx.args.path[1].as_str() {
         "send" => send::run(ctx, api),
@@ -217,7 +245,7 @@ mod tests {
             credentials: &json!({"type":"token","token":"fixture"}),
             read_only: false,
         };
-        execute(&ctx, &Api::new(&base, "fixture")).unwrap();
+        execute(&ctx, &Api::new(&base, Auth::User("fixture"))).unwrap();
         worker.join().unwrap();
     }
     #[test]
@@ -332,7 +360,7 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
             .map(|s| format!("#{s}"))
             .unwrap_or_else(|| "webhook".into()));
     }
-    let v = Api::new(BASE, text(c, "token")).call("auth.test", json!({}))?;
+    let v = Api::new(BASE, Auth::from_profile(c)).call("auth.test", json!({}))?;
     Ok(format!("{} @ {}", text(&v, "user"), text(&v, "team")))
 }
 

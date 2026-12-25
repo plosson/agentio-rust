@@ -34,7 +34,7 @@ impl Api<'_> {
         let mut r = self
             .agent
             .get(endpoint(url.as_str()))
-            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Authorization", format!("Bearer {}", self.token()?))
             .call()
             .map_err(|_| offline())?;
         match r.status().as_u16() {
@@ -98,15 +98,10 @@ impl Api<'_> {
             let timeout = Duration::from_secs(600)
                 .checked_sub(start.elapsed())
                 .ok_or_else(offline)?;
-            let agent: ureq::Agent = ureq::Agent::config_builder()
-                .max_redirects(0)
-                .timeout_global(Some(timeout))
-                .http_status_as_error(false)
-                .build()
-                .into();
+            let agent = crate::services::http_agent(timeout);
             let mut request = agent.get(endpoint(url.as_str()));
             if authorized {
-                request = request.header("Authorization", format!("Bearer {}", self.token))
+                request = request.header("Authorization", format!("Bearer {}", self.token()?))
             }
             let r = request.call().map_err(|_| offline())?;
             let status = r.status().as_u16();

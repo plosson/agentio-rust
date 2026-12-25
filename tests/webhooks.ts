@@ -26,11 +26,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="plain")return new Response("ok");
   return Response.json({name:"spaces/demo/messages/m123"});
 }});
+const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
+const refused=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response("")}});
+const unavailable=refused.url.origin;
+refused.stop(true);
 async function run(native:boolean,args:string[],input:string){
   calls.length=0;
   const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","webhook::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/webhook-preload.ts","../src/index.ts",...args];
-  const child=Bun.spawn(cmd,{env:{...process.env,WEBHOOK_FIXTURE:server.url.origin,SLACK_FIXTURE:server.url.origin,WEBHOOK_ARGS:JSON.stringify(args)},
+  const origin=mode==="refused"?unavailable:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
+  const child=Bun.spawn(cmd,{env:{...process.env,WEBHOOK_FIXTURE:origin,SLACK_FIXTURE:server.url.origin,WEBHOOK_ARGS:JSON.stringify(args)},
     stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
   const [code,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   for(const secret of ["slack-secret","chat-secret","fixture-key","xoxp-fixture-example"]){
@@ -75,6 +80,11 @@ try{
       const reply=await compare([...send,"Hello"],"",status);
       assert.equal(reply.requests.length,1);
     }
+    for(const failure of ["refused","reset"]){
+      const reply=await compare([...send,"Hello"],"",failure);
+      assert.notEqual(reply.code,0);
+      assert.equal(reply.requests.length,0);
+    }
     await compare(send," from stdin\n");
     await compare([...send,"--json",file]);
     for(const flags of [["--json","true"],["--json=true"],["--json","--json=true"],["--json=true","--json"]]){
@@ -95,7 +105,7 @@ try{
   await compare(["gchat","send","--profile","demo","--thread","","Hi"]);
   assert.equal((await compare(["status","--json"])).requests.length,0);
   const renew=["profile","reauth","gchat","demo","--no-browser"];
-  for(const [input,scenario] of [["\n",""],[urls.slack+"\n",""],[urls.gchat+"\n","403"],[urls.gchat+"-new\n",""]]){
+  for(const [input,scenario] of [["\n",""],[urls.slack+"\n",""],[urls.gchat+"\n","403"],[urls.gchat+"-new\n",""],[urls.gchat+"-new\n","refused"],[urls.gchat+"-new\n","reset"]]){
     const before=await loadVault();
     const previous=before.credentials.gchat.demo.webhookUrl;
     mode=scenario;
@@ -154,4 +164,4 @@ try{
   }
   console.log("Both terminal webhook selectors, hidden credentials and test deliveries passed");
   console.log("Matched "+count+" Slack and Google Chat webhook sends, failures, status and renewal cases");
-}finally{server.stop(true);rmSync(home,{recursive:true,force:true})}
+}finally{reset.stop(true);server.stop(true);rmSync(home,{recursive:true,force:true})}

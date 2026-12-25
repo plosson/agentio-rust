@@ -359,7 +359,7 @@ mod tests {
         });
         let data = json!({"conversations":[{"id":"C01","name":"team","messages":[{"ts":"1704067201.100000","files":[
         {"id":"F000001","name":"report.pdf"},{"id":"F000002","name":"external","mode":"external"},{"id":"F000003","name":"unsafe","urlPrivateDownload":"https://files.slack.com.invalid/x"}]}]}]});
-        assert!(export(&Api::new(&base, "fixture"), &args, &data).unwrap());
+        assert!(export(&Api::new(&base, Auth::User("fixture")), &args, &data).unwrap());
         worker.join().unwrap();
         let rows: Value =
             serde_json::from_slice(&std::fs::read(tmp.path().join("manifest.json")).unwrap())

@@ -30,7 +30,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     assert.equal(req.headers.get("authorization"),"Bearer "+token);
     calls.push([method,req.method]);
     if(mode==="redirect"&&method!=="/storage/final")return new Response(null,{status:302,headers:{location:"final"}});
-    if(mode==="html")return new Response("<html><body><div class=quip-canvas-content><p>Hi <strong>there</strong></p></div></body></html>",{headers:{"content-type":"text/html"}});
+    if(mode==="html"||mode==="html-file")return new Response("<html><body><div class=quip-canvas-content><p>Hi <strong>there</strong></p></div></body></html>",{headers:{"content-type":"text/html"}});
     if(mode==="signin")return new Response("<html>sign in</html>",{headers:{"content-type":"text/html"}});
     if(Number(mode))return new Response("denied",{status:Number(mode)});
     return new Response(new Uint8Array([0,2,4,255,1]),{headers:{"content-type":"application/octet-stream"}});
@@ -41,6 +41,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(hook)return new Response(mode?"invalid_payload":"ok",{status:mode?400:200});
   const ok=(data={})=>Response.json({ok:true,...data});
   const fail=(error:string)=>Response.json({ok:false,error,needed:"users:read"});
+  if(mode==="empty")return new Response(null,{status:204});
+  if(mode==="empty-forbidden")return new Response("",{status:403});
+  if(mode==="empty-json")return new Response("",{headers:{"content-type":"application/json"}});
+  if(mode==="public-scope"&&method==="conversations.list")return ok({channels:[{id:"C99",name:"public"}]});
+  if(mode==="public-scope"&&method==="conversations.history"&&p.channel==="C99")return fail("missing_scope");
   if(mode==="scope:"+method)return Response.json({ok:false,error:"missing_scope",needed:"files:read"});
   if(mode.startsWith("error:"))return fail(mode.slice(6));
   if(mode==="limit"||mode==="retry"&&calls.length===1)return new Response("later",{status:429,headers:{"retry-after":"0.001"}});
@@ -50,8 +55,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const page=(name:string,rows:any[])=>ok({[name]:p.cursor?rows.slice(2):rows.slice(0,2),response_metadata:{next_cursor:p.cursor?"":"p2"}});
   const root={type:"message",ts:"1704067201.000001",text:"Hi <@U02> &amp; welcome",user:"U01",reply_count:1,
     files:[{id:"F000001",name:"report.bin",size:5,mimetype:"application/octet-stream"}]};
+  if(mode==="linked")Object.assign(root.files[0],{url_private_download:"https://files.slack.com/path"});
   if(mode==="skipped")root.files=["external","hidden_by_limit","tombstone"].map((mode,i)=>({...root.files[0],id:"F00000"+i,mode}));
   const reply={type:"message",ts:"1704067202.000002",thread_ts:root.ts,text:"Hello",user:"U02"};
+  if(mode==="reply-file")Object.assign(reply,{files:[{id:"F000003",name:"report.bin",mode:"external"}]});
   switch(method){
     case "users.conversations":return page("channels",channels.slice(0,2));
     case "conversations.history":return mode==="gone"?fail("channel_not_found"):ok({messages:p.channel==="C01"?[root]:[]});
@@ -63,7 +70,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     case "canvases.edit":case "canvases.delete":return ok();
     case "files.list":return ok({files:[{filetype:"quip",id:"F000002",title:"Report",user:"U01",updated:100,created:80,permalink:"https://team.slack.com/docs/T01/F000002"},
       {filetype:"quip",id:"F000003",title:"Two",user:"U02",updated:110,linked_channel_id:"G02"},{filetype:"txt",id:"F000004"}]});
-    case "files.info":return ok({file:{id:p.file,name:"report.bin",title:"Report",size:5,mimetype:"application/octet-stream",mode:mode==="external"?"external":"hosted",
+    case "files.info":
+      if(mode==="html-file")return ok({file:{id:p.file,name:"page.html",mimetype:"text/html",url_private_download:"https://files.slack.com/path"}});
+      return ok({file:{id:p.file,name:"report.bin",title:"Report",size:5,mimetype:"application/octet-stream",mode:mode==="external"?"external":"hosted",
       filetype:p.file==="F000002"?"quip":"binary",permalink:"https://team.slack.com/files/U01/"+p.file,
       ...mode==="external"?{}:{url_private_download:mode==="foreign"?"https://example.invalid/elsewhere":"https://files.slack.com/path"}}});
     case "auth.test":return ok({team:" Test & Team ",url:"https://team.slack.com/",team_id:"T01",user:"alice",user_id:"U01"});
@@ -146,6 +155,22 @@ await setup("webhook",webhookUrl,"bad");
 await setup("webhook",webhookUrl,"","reports");
 await setup("webhook",webhookUrl);
 const range=["--since","2024-01-01","--until","2024-01-02"];
+// A webhook profile can still reject malformed input before needing a user token.
+for(const args of [
+  ["download","bad"],["download","F000001"],["messages"],["messages",...range],
+  ["attachments","--since","invalid"],["attachments",...range,"--types","unknown"],
+  ["users","get","@"],["channels","get","Bad name"],["channels","create","Bad name"],
+  ["canvases","get","bad"],["canvases","get","F000002"]
+]){
+  await compare([...args,"--json"],"",false,"hook");
+  assert.equal(calls.length,0);
+}
+for(const mode of ["empty","empty-forbidden","empty-json"])await compare(["users","get","U01","--json"],mode,false);
+for(const method of ["auth.test","users.list"])await compare(["attachments",...range,"--out",folder,"--json"],"scope:"+method,false);
+for(const scenario of ["public-scope","linked","reply-file"]){
+  await compare(["attachments",...range,"--out",folder,"--json","--include-public"],scenario);
+}
+await compare(["download","F000001","--json","--out",folder],"html-file");
 for(const scenario of ["signin","scope:files.info","external","foreign","403","404","500","skipped"]){
   for(const flags of [["--json"],[]])await compare(["attachments",...range,"--out",folder,...flags],scenario,scenario==="skipped");
 }
