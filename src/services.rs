@@ -65,6 +65,26 @@ pub(crate) fn request_raw(
     .map_err(|_| Error("NETWORK_ERROR", "Service request failed".into()))
 }
 
+/// Static fetch diagnostics shared by provider requests and the vault hub.
+pub(crate) fn transport_detail(error: ureq::Error) -> &'static str {
+    // Do not include raw errors which can contain bearer headers or paths.
+    match error {
+        ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            ": ECONNREFUSED: Unable to connect. Is the computer able to access the url?"
+        }
+        ureq::Error::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            ": ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()"
+        }
+        ureq::Error::Timeout(_) => ": The operation timed out.",
+        _ => "",
+    }
+}
+
 pub(crate) fn http_code(status: u16) -> &'static str {
     match status {
         401 => "AUTH_FAILED",

@@ -45,6 +45,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(mode==="device-failure" || (mode==="failed-recheck" && calls.length>1))return fail(401,"expired");
     return Response.json({devices:mode==="none"?[]:devices});
   }
+  if(mode==="escaped-premium")return new Response(String.raw`{"error":{"reason":"PREMIUM\u005fREQUIRED"}}`,{status:403});
+  if(mode==="escaped-device")return new Response(String.raw`{"error":"NO_ACTIVE\u005fDEVICE"}`,{status:404});
+  if(mode==="numeric")return Response.json({error:{message:45}},{status:400});
+  if(mode==="list-error")return Response.json({error:["Denied",null,"Unavailable"]},{status:403});
+  if(mode==="fallback")return Response.json({error:{message:0},error_description:"Denied"},{status:403});
+  if(mode.startsWith("json:"))return new Response(mode.slice(5),{headers:{"content-type":"application/json"}});
   if(mode==="bad-query")return fail(400,"bad request");
   if(mode==="allowlist")return Response.json({error:{message:"User not registered"}},{status:403});
   if(mode==="reason-only")return Response.json({error:{reason:"other"}},{status:500});
@@ -108,11 +114,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path==="/me/player/recently-played")return Response.json({items:[{track,context,played_at:"2026-01-01T00:00:00Z"}]});
   return new Response(null,{status:204});
 }});
+const refused=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response("")}});
+const refusedOrigin=refused.url.origin;
+refused.stop(true);
+const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
+const origin=()=>mode==="refused"?refusedOrigin:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
 const originalFetch=globalThis.fetch;
 globalThis.fetch=((input,init)=>{
   const u=new URL(String(input));
   assert.equal(u.origin,"https://api.spotify.com");
-  return originalFetch(server.url.origin+u.pathname+u.search,init);
+  return originalFetch(origin()+u.pathname+u.search,init);
 }) as typeof fetch;
 let count=0, failures=0;
 async function check(argv:string[],scenario="",input="",ro=false){
@@ -130,7 +141,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   finally{console.log=log;console.error=error;process.stdout.write=write}
   const reference=calls.splice(0);
   const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","spotify::comparison::fixture","--ignored","--nocapture"],{
-    env:{...process.env,SPOTIFY_CASE:JSON.stringify(args),SPOTIFY_FIXTURE:server.url.origin+"/v1",...(ro?{SPOTIFY_READ_ONLY:"1"}:{})},
+    env:{...process.env,SPOTIFY_CASE:JSON.stringify(args),SPOTIFY_FIXTURE:origin()+"/v1",...(ro?{SPOTIFY_READ_ONLY:"1"}:{})},
     stdout:"pipe",stderr:"pipe",stdin:input?Buffer.from(input):"ignore"
   });
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
@@ -151,12 +162,12 @@ async function checkValidation(){
   const now=new Date().toISOString(),warn=new Date(Date.now()-175*86400000).toISOString();
   for(const [authorizedAt,scenario] of [[now,""],[warn,"sparse"],[warn,"blank-name"],[now,"forbidden"],
     ["2020-01-01",""],["2020-02-01T04:30:12",""],["2020-02-01T04:30:12+0230",""],
-    ["invalid",""],["invalid","forbidden"],["",""]]){
+    [now,"refused"],[now,"reset"],[now,"json:"],[now,"json:{"],[now,"json:bad"],[now,"json:<html>"],["invalid",""],["invalid","forbidden"],["",""]]){
     mode=scenario;
     const expected=await new SpotifyClient({...credentials(),authorizedAt}).validate();
     const reference=calls.splice(0);
     const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","spotify::comparison::fixture","--ignored","--nocapture"],{
-      env:{...process.env,SPOTIFY_CASE:'["spotify","account"]',SPOTIFY_FIXTURE:server.url.origin+"/v1",SPOTIFY_SIGNED_IN:authorizedAt},
+      env:{...process.env,SPOTIFY_CASE:'["spotify","account"]',SPOTIFY_FIXTURE:origin()+"/v1",SPOTIFY_SIGNED_IN:authorizedAt},
       stdin:"ignore",stdout:"pipe",stderr:"pipe"
     });
     const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
@@ -191,7 +202,7 @@ try{
     for(const op of ["pause","play"])await check(["player",op,"--device",name]);
     await check(["player","transfer",name]);
   }
-  for(const scenario of ["premium","inactive","none","failed-recheck","forbidden","device-failure","throttle","quota","retry"])await check(["player","pause"],scenario);
+  for(const scenario of ["premium","escaped-premium","escaped-device","inactive","none","failed-recheck","forbidden","device-failure","throttle","quota","retry"])await check(["player","pause"],scenario);
   for(const action of [["play","--position","bad"],["play","--offset","0"],["play","bad","--device","absent"],["play","--context","spotify:track:id"],
     ["queue","add","bad"],["queue","add","spotify:album:abc"],["seek","bad"],["volume","101"],["shuffle","yes"],["repeat","all"]])await check(["player",...action]);
   for(const input of ["","spotify:track:abc\n\nspotify:episode:xyz\n"]){
@@ -218,7 +229,8 @@ try{
   for(const args of [
     ["search","Demo","--type","invalid"],["search","Music","--type","track, ,album","--json"],
     ["search","test","--type","track,track","--json"],["search","test","--limit","1x","--offset","0.1"],
-    ["playlist","get","absent"],["playlist","get","spotify:track:id"],["playlist","get","spotify:playlist:missing"],
+    ["playlist","get"," spotify:playlist:mix "],["playlist","get"," https://open.spotify.com/playlist/missing "],
+    ["playlist","get"," spotify:track:id "],["playlist","get","absent"],["playlist","get","spotify:track:id"],["playlist","get","spotify:playlist:missing"],
     ["playlist","export",list],["playlist","export",list,"--format","csv"],["playlist","export",list,"--format","m3u"],
     ["playlist","cover",list],["playlist","list","--collaborative"],["playlist","list","--limit","0"],
     ["library","list","--all","--limit","0"],["library","list","--offset","2x"]
@@ -249,10 +261,12 @@ try{
   for(const args of [["account"],["library","list"],["history"],["playlist","items",list]]){
     await check([...args,"--json"],"sparse");
   }
-  for(const scenario of ["bad-query","allowlist","reason-only","unsupported","empty","throttle"]){
+  for(const scenario of ["refused","reset","numeric","list-error","fallback","bad-query","allowlist","reason-only","unsupported","empty","throttle"]){
     await check(["search","a * ~ & + café","--market","BE"],scenario);
   }
   await check(["library","save",song],"accepted-text");
+  await check(["player","status","--json"],"json:");
+  await check(["library","save",song],"json:");
   for(const ref of ["spotify:track:foo-bar","spotify:track:foo_bar","https://open.spotify.com/intl-be/track/foo-bar","spotify:track:abc.xyz"]){
     await check(["get",ref,"--json"]);
     await check(["library","contains",ref]);
@@ -263,4 +277,4 @@ try{
   for(const op of ["add","remove","replace"])await check(["playlist",op,list,...batch,...(op==="replace"?["--yes"]:[])]);
   assert.equal(failures,0);
   console.log("Matched "+count+" Spotify validation and command cases against Bun");
-}finally{server.stop(true)}
+}finally{reset.stop(true);server.stop(true)}

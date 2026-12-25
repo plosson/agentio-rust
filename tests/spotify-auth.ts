@@ -54,6 +54,10 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(scenario==="forbidden")return Response.json({error:{status:403,message:"Workspace denied"}},{status:403});
   return Response.json({id:"owner",display_name:scenario==="no-scope"?null:"Demo"});
 }});
+const refused=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response("")}});
+const refusedOrigin=refused.url.origin;
+refused.stop(true);
+const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
 let written:any;
 const token="agio1."+Buffer.from(JSON.stringify({v:1,url:provider.url.origin,kid:"fixture"})).toString("base64url")+".demo";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_NO_AUTO_UPDATE:"1",
@@ -78,7 +82,8 @@ async function run(rust:boolean,args:string[],input:string){
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","spotify::auth::tests::cli","--ignored","--nocapture"]:
     ["bun","--preload","./tests/spotify-auth-preload.ts","../src/index.ts",...args];
   const start=Date.now();
-  const child=Bun.spawn(cmd,{env:{...env,AGENTIO_TOKEN:remote?token:"",SPOTIFY_ARGS:JSON.stringify(args)},stdout:"pipe",stderr:"pipe",
+  const endpoint=scenario==="refused"?refusedOrigin:scenario==="reset"?"http://127.0.0.1:"+reset.port:provider.url.origin;
+  const child=Bun.spawn(cmd,{env:{...env,SPOTIFY_AUTH_FIXTURE:endpoint,AGENTIO_TOKEN:remote?token:"",SPOTIFY_ARGS:JSON.stringify(args)},stdout:"pipe",stderr:"pipe",
     stdin:scenario==="callback"||args===setup?"pipe":input?Buffer.from(input):"ignore",timeout:14000});
   let err="",answered=false,identified=false;
   const stderr=(async()=>{
@@ -165,14 +170,14 @@ try{
   }
   await compare(setup,"ok",true);
   const add=[...setup,"--client-id",client,"--read-only"];
-  for(const mode of ["ok","no-scope","invalid","bad","plain","forbidden","omit"]){
+  for(const mode of ["ok","no-scope","invalid","bad","plain","forbidden","omit","refused","reset"]){
     for(const args of [add,renew])await compare(args,mode,["ok","no-scope"].includes(mode));
   }
   await compare(renew,"callback",true);
   await compare(renew,"local-deleted",false);
   await compare(renew,"local-edit",true);
-  for(const mode of ["ok","omit","no-scope","invalid","bad","plain"])await compare(account,mode,["ok","omit","no-scope"].includes(mode),"");
+  for(const mode of ["ok","omit","no-scope","invalid","bad","plain","refused","reset"])await compare(account,mode,["ok","omit","no-scope"].includes(mode),"");
   const busy=Bun.serve({hostname:"127.0.0.1",port:3010,fetch(){return new Response(null,{status:500})}});
   try{await compare(renew,"busy",false);await compare(add,"busy",true)}finally{busy.stop(true)}
   console.log("Matched",count,"Spotify setup, callback, renewal, refresh rotation and failure cases");
-}finally{provider.stop(true)}
+}finally{reset.stop(true);provider.stop(true)}

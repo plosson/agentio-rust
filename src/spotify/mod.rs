@@ -99,7 +99,7 @@ impl Api<'_> {
                 "DELETE" => req!(client.delete(&url)).force_send_body().send_json(&data),
                 _ => return Err(invalid("Unknown Spotify method")),
             }
-            .map_err(|_| Error("NETWORK_ERROR", "Cannot reach Spotify".into()))?;
+            .map_err(|e| errors::network("Spotify", e))?;
             let status = response.status().as_u16();
             if matches!(status, 202 | 204) {
                 return Ok(Value::Null);
@@ -109,24 +109,25 @@ impl Api<'_> {
                     .headers()
                     .get("Retry-After")
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<f64>().ok())
+                    .and_then(numeric_option)
                     .filter(|x| x.is_finite())
                     .unwrap_or(1.);
-                let mut reason = response
+                let reason = response
                     .body_mut()
                     .with_config()
                     .limit(64 * 1024)
                     .read_to_string()
                     .unwrap_or_default();
-                if !self.token.is_empty() {
-                    reason = reason.replace(self.token, "[token]")
-                }
-                let err = errors::api(
+                let mut err = errors::api(
                     status,
                     if method == "COVER" { "PUT" } else { method },
                     path,
                     &reason,
                 );
+                // Providers may JSON-escape a token in the diagnostic.
+                if !self.token.is_empty() {
+                    err.1 = err.1.replace(self.token, "[token]");
+                }
                 if err.0 == "RATE_LIMITED" && attempts < 3 {
                     let Ok(delay) = std::time::Duration::try_from_secs_f64(retry.max(0.)) else {
                         return Err(err);
@@ -148,14 +149,14 @@ impl Api<'_> {
                 .limit(32 * 1024 * 1024)
                 .read_to_string()
                 .map_err(|_| config("Invalid Spotify response"))?;
-            if !json_response {
-                return Ok(if raw.is_empty() {
-                    Value::Null
-                } else {
-                    serde_json::from_str(&raw).unwrap_or(Value::String(raw))
-                });
+            if raw.is_empty() {
+                return Ok(Value::Null);
             }
-            return serde_json::from_str(&raw).map_err(|_| config("Invalid Spotify JSON"));
+            if !json_response {
+                return Ok(serde_json::from_str(&raw).unwrap_or(Value::String(raw)));
+            }
+            return serde_json::from_str(&raw)
+                .map_err(|err| errors::invalid_response(&raw, &err, self.token));
         }
     }
 }

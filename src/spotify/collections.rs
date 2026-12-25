@@ -222,26 +222,32 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
     Ok(())
 }
 fn playlist_id(api: &Api, input: &str) -> Result<Value> {
-    let structured = ["spotify:", "http://", "https://"]
-        .iter()
-        .any(|prefix| input.starts_with(prefix));
+    let structured = |value: &str| {
+        ["spotify:", "http://", "https://"]
+            .iter()
+            .any(|prefix| value.starts_with(prefix))
+    };
     let name = input.trim();
     let bare = (14..=128).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric());
     let stub = |id: &str| json!({"id":id,"name":id,"uri":format!("spotify:playlist:{id}")});
-    if structured || bare {
+    if structured(input) || bare {
         let (_, id) = reference(input, &["playlist"])?;
         match api.get(&format!("/playlists/{}", enc(&id))) {
             Ok(v) => return Ok(map(&v, "playlist")),
-            Err(_) if structured => return Ok(stub(&id)),
+            Err(_) if structured(input) => return Ok(stub(&id)),
             Err(_) => (),
         }
     }
     let (rows, _) = page(api, &Args::default(), "/me/playlists", "playlist", true)?;
-    if bare {
+    // Bun retries structured identifiers after trimming during the name
+    // lookup. A malformed reference can still be an actual playlist name.
+    if (bare || structured(name))
+        && let Ok((kind, id)) = reference(name, &["playlist"])
+    {
         return Ok(rows
             .into_iter()
-            .find(|row| row["id"] == name)
-            .unwrap_or_else(|| stub(name)));
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| json!({"id":id,"name":id,"uri":format!("spotify:{kind}:{id}")})));
     }
     let matches = rows
         .into_iter()

@@ -493,22 +493,7 @@ fn hub_agent() -> ureq::Agent {
         .into()
 }
 pub(crate) fn transport_error(base: &str, error: ureq::Error) -> Error {
-    // Do not include raw errors which can contain bearer headers or paths.
-    let reason = match error {
-        ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-            ": ECONNREFUSED: Unable to connect. Is the computer able to access the url?"
-        }
-        ureq::Error::Io(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
-            ) =>
-        {
-            ": ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()"
-        }
-        ureq::Error::Timeout(_) => ": The operation timed out.",
-        _ => "",
-    };
+    let reason = crate::services::transport_detail(error);
     Error(
         "NETWORK_ERROR",
         format!(
