@@ -1,6 +1,6 @@
+use crate::services::encode_component;
 use crate::{cli::*, keys, plugins, vault};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use std::{env, fs, path::Path, time::Duration};
 use zeroize::Zeroizing;
@@ -9,6 +9,8 @@ pub struct Hub {
     pub url: String,
     pub(crate) token: Zeroizing<String>,
     source: &'static str,
+    agent: ureq::Agent,
+    listing: std::sync::OnceLock<Result<Value>>,
 }
 impl Hub {
     pub fn local_only(&self, command: &str) -> Error {
@@ -50,10 +52,43 @@ impl Hub {
             return Err(malformed());
         }
         let url = keys::origin(meta["url"].as_str().ok_or_else(malformed)?)?;
-        Ok(Self { url, token, source })
+        Ok(Self {
+            url,
+            token,
+            source,
+            agent: hub_agent(),
+            listing: Default::default(),
+        })
+    }
+    // A Hub belongs to one CLI invocation. Dynamic registration, command
+    // validation and dispatch all see the same listing or the same failure.
+    pub(crate) fn listing(&self) -> Result<&Value> {
+        self.listing
+            .get_or_init(|| self.request("GET", "/v1/profiles", Value::Null))
+            .as_ref()
+            .map_err(|e| Error(e.0, e.1.clone()))
+    }
+    pub(crate) fn require_management(&self) -> Result<()> {
+        let listing = self.listing()?;
+        if listing.get("canManageProfiles").is_none() {
+            return Err(config(format!(
+                "The vault hub at {} does not support managing profiles from an agent\nSuggestion: Update the hub to agentio 2.5 or later",
+                self.url
+            )));
+        }
+        if listing["canManageProfiles"] != true {
+            return Err(Error(
+                "PERMISSION_DENIED",
+                format!(
+                    "This token may not manage profiles on the vault hub at {}\nSuggestion: Ask the hub owner to allow this key to manage profiles",
+                    self.url
+                ),
+            ));
+        }
+        Ok(())
     }
     pub(crate) fn request(&self, method: &str, path: &str, body: Value) -> Result<Value> {
-        let agent = hub_agent();
+        let agent = &self.agent;
         let url = format!("{}{path}", self.url);
         let auth = format!("Bearer {}", *self.token);
         let res = match method {
@@ -65,27 +100,25 @@ impl Hub {
                 .send_json(body),
             "PUT" => agent.put(url).header("Authorization", auth).send_json(body),
             "POST" => {
-                let mut request = agent.post(url)
+                let mut request = agent
+                    .post(url)
                     .header("Authorization", auth)
                     .header("X-Agentio-Version", env!("CARGO_PKG_VERSION"));
                 let host = hostname();
-                if crate::usage::header(&host,"host") {
+                if crate::usage::header(&host, "host") {
                     request = request.header("X-Agentio-Host", host);
                 }
-                if let Some(command) = body["command"].as_str().filter(|v| crate::usage::header(v,"command")) {
+                if let Some(command) = body["command"]
+                    .as_str()
+                    .filter(|v| crate::usage::header(v, "command"))
+                {
                     request = request.header("X-Agentio-Command", command);
                 }
                 request.send_empty()
             }
             _ => return Err(invalid("Invalid hub method")),
         }
-        .map_err(|e| match e {
-            ureq::Error::Io(io) if io.kind()==std::io::ErrorKind::ConnectionRefused => Error(
-                "NETWORK_ERROR",
-                format!("Cannot reach the vault hub at {}: ECONNREFUSED: Unable to connect. Is the computer able to access the url?\nSuggestion: Check the network, and that the hub daemon is running",self.url)
-            ),
-            _ => unreachable_hub(&self.url)
-        })?;
+        .map_err(|e| transport_error(&self.url, e))?;
         hub_response(&self.url, method, path, res)
     }
     pub fn credentials(&self, svc: &str, id: &str, a: &Args) -> Result<Value> {
@@ -209,7 +242,7 @@ impl Hub {
     pub fn run(self, home: &Path, cat: &Value, a: &Args) -> Result<()> {
         let path = a.path.iter().map(String::as_str).collect::<Vec<_>>();
         if matches!(path.as_slice(), ["vault", "status"]) {
-            let listing = self.request("GET", "/v1/profiles", Value::Null).ok();
+            let listing = self.listing().ok();
             let manage = listing.and_then(|v| v["canManageProfiles"].as_bool());
             if a.has("json") {
                 let mut out = json!({"v":1,"event":"vault","mode":"remote","hub":self.url,"tokenSource":self.source});
@@ -236,7 +269,7 @@ impl Hub {
         if matches!(path[0], "vault" | "daemon" | "key" | "usage") {
             return Err(self.local_only(&path.join(" ")));
         }
-        let listing = match self.request("GET", "/v1/profiles", Value::Null) {
+        let listing = match self.listing() {
             Err(e) if path == ["doctor"] => {
                 println!(
                     "✗ Hub                — {}",
@@ -267,7 +300,7 @@ impl Hub {
         let services = if crate::plugins::safe_mode() {
             &[][..]
         } else {
-            crate::google::items(&listing, "services")
+            crate::google::items(listing, "services")
         };
         let ids: Vec<_> = services
             .iter()
@@ -283,21 +316,7 @@ impl Hub {
             ["profile", "add" | "remove" | "rename" | "reauth"]
                 | [_, "profile", "add" | "remove" | "rename"]
         ) {
-            if !manage {
-                if listing.get("canManageProfiles").is_none() {
-                    return Err(config(format!(
-                        "The vault hub at {} does not support managing profiles from an agent\nSuggestion: Update the hub to agentio 2.5 or later",
-                        self.url
-                    )));
-                }
-                return Err(Error(
-                    "PERMISSION_DENIED",
-                    format!(
-                        "This token may not manage profiles on the vault hub at {}\nSuggestion: Ask the hub owner to allow this key to manage profiles",
-                        self.url
-                    ),
-                ));
-            }
+            self.require_management()?;
         }
         crate::profiles::check_service(cat, &data, a, &ids)?;
         if matches!(path.as_slice(), ["profile", "add"] | [_, "profile", "add"])
@@ -319,7 +338,7 @@ impl Hub {
             }
 
             ["doctor"] => {
-                let n = crate::google::items(&listing, "profiles").len();
+                let n = crate::google::items(listing, "profiles").len();
                 let rights = if manage { ", can manage profiles" } else { "" };
                 println!(
                     "✓ Hub                — {}, {n} profile(s) allowed for this token{rights}",
@@ -377,7 +396,7 @@ impl Hub {
                 )?;
             }
             ["profile", "reauth"] if manage => {
-                return self.renew(home, cat, &data, &listing, a, &ids);
+                return self.renew(home, cat, &data, listing, a, &ids);
             }
             ["profile", op @ ("remove" | "rename")] if manage => {
                 self.edit_profile(
@@ -421,8 +440,8 @@ impl Hub {
 fn route(svc: &str, id: &str) -> String {
     format!(
         "/v1/profiles/{}/{}",
-        utf8_percent_encode(svc, NON_ALPHANUMERIC),
-        utf8_percent_encode(id, NON_ALPHANUMERIC)
+        encode_component(svc),
+        encode_component(id)
     )
 }
 
@@ -453,11 +472,27 @@ fn hub_agent() -> ureq::Agent {
         .build()
         .into()
 }
-pub(crate) fn unreachable_hub(base: &str) -> Error {
+pub(crate) fn transport_error(base: &str, error: ureq::Error) -> Error {
+    // Do not include raw errors which can contain bearer headers or paths.
+    let reason = match error {
+        ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            ": ECONNREFUSED: Unable to connect. Is the computer able to access the url?"
+        }
+        ureq::Error::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            ": ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()"
+        }
+        ureq::Error::Timeout(_) => ": The operation timed out.",
+        _ => "",
+    };
     Error(
         "NETWORK_ERROR",
         format!(
-            "Cannot reach the vault hub at {base}\nSuggestion: Check the network, and that the hub daemon is running"
+            "Cannot reach the vault hub at {base}{reason}\nSuggestion: Check the network, and that the hub daemon is running"
         ),
     )
 }
@@ -468,7 +503,7 @@ pub fn device_request(base: &str, suffix: &str, body: Value) -> Result<Value> {
     let res = hub_agent()
         .post(format!("{base}{path}"))
         .send_json(body)
-        .map_err(|_| unreachable_hub(base))?;
+        .map_err(|e| transport_error(base, e))?;
     hub_response(base, "POST", &path, res)
 }
 fn hub_response(

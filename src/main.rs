@@ -237,6 +237,14 @@ fn run(
         }
         return Err(no_vault());
     }
+    let hub = remote::Hub::from_home(&home);
+    if !plugins::safe_mode()
+        && let Ok(Some(remote)) = &hub
+    {
+        // The Bun plugin loader obtains the listing before command parsing.
+        // A failed probe never hides syntax errors or prevents local actions.
+        let _ = remote.listing();
+    }
     let mut a = Args::parse(cat, args)?;
     // A replacement process must inherit the original, unread stdin.
     update::maybe(&a.path);
@@ -252,7 +260,7 @@ fn run(
         return Err(no_vault());
     }
     if a.path == ["status"] {
-        return status::run(home, &a, cat);
+        return status::run(home, &a, cat, hub);
     }
     if a.path == ["claude", "ask"] || a.path == ["chatgpt", "ask"] {
         ask::prepare(&mut a)?
@@ -309,13 +317,13 @@ fn run(
         if !configured {
             return Err(no_vault());
         }
-        return external::run(cat, home, &a);
+        return external::run(cat, home, &a, hub);
     }
     if a.path.first().is_some_and(|s| s == "whatsapp")
         && (a.path.get(1).is_none_or(|s| s != "profile")
             || a.path.get(2).is_some_and(|s| s == "add"))
     {
-        return whatsapp::run(&home, &a);
+        return whatsapp::run(&home, &a, hub?);
     }
     if a.path == ["login"] {
         return login::run(&home, &a, cat);
@@ -327,8 +335,11 @@ fn run(
     {
         return google::gmail::dry_run(&a);
     }
-    if let Some(hub) = remote::Hub::from_home(&home)? {
+    if let Some(hub) = hub? {
         if a.path[0] == "mcp" {
+            if a.path[1] != "list" {
+                hub.require_management()?;
+            }
             return mcp::manage(
                 &mut mcp::Backend::remote(hub, &home, a.pos.first().map(String::as_str), cat)?,
                 &a,

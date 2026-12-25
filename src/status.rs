@@ -9,7 +9,12 @@ use std::{io::IsTerminal, path::Path, sync::mpsc, thread, time::Duration};
 mod doctor;
 pub use doctor::{cli_checks, doctor};
 
-pub fn run(home: std::path::PathBuf, a: &Args, cat: &Value) -> Result<()> {
+pub fn run(
+    home: std::path::PathBuf,
+    a: &Args,
+    cat: &Value,
+    hub: Result<Option<crate::remote::Hub>>,
+) -> Result<()> {
     // The status command streams its heading before opening the vault or
     // contacting the hub. Its action catches failures even in JSON mode.
     let human = !a.has("json");
@@ -17,7 +22,7 @@ pub fn run(home: std::path::PathBuf, a: &Args, cat: &Value) -> Result<()> {
         println!("agentio v{}", env!("CARGO_PKG_VERSION"));
     }
     let run = || -> Result<()> {
-        if let Some(hub) = crate::remote::Hub::from_home(&home)? {
+        if let Some(hub) = hub? {
             if human {
                 println!("Hub: {}\n", hub.url);
             }

@@ -71,16 +71,15 @@ pub enum Backend<'a> {
         hub: Hub,
         home: &'a Path,
         data: Value,
-        manage: bool,
         hashes: Value,
     },
 }
 
 impl<'a> Backend<'a> {
     pub fn remote(hub: Hub, home: &'a Path, cmd: Option<&str>, cat: &Value) -> Result<Self> {
-        let listing = hub.request("GET", "/v1/profiles", Value::Null)?;
+        let listing = hub.listing()?;
         let mut data = json!({"config":{"profiles":{},"mcp":{}},"credentials":{}});
-        for p in items(&listing, "profiles") {
+        for p in items(listing, "profiles") {
             let svc = text(p, "service");
             data["config"]["profiles"]
                 .as_object_mut()
@@ -92,7 +91,7 @@ impl<'a> Backend<'a> {
                 .push(p.clone());
         }
         let mut hashes = json!({});
-        for summary in items(&listing, "services") {
+        for summary in items(listing, "services") {
             let id = text(summary, "id");
             if cmd.is_some_and(|c| c != id)
                 || summary["kind"] != "mcp"
@@ -109,7 +108,6 @@ impl<'a> Backend<'a> {
             home,
             data,
             hashes,
-            manage: listing["canManageProfiles"] == true,
         })
     }
     pub fn data(&self) -> &Value {
@@ -128,13 +126,10 @@ impl<'a> Backend<'a> {
         Ok(result)
     }
     pub fn writable(&self) -> Result<()> {
-        if matches!(self, Self::Hub { manage: false, .. }) {
-            return Err(Error(
-                "PERMISSION_DENIED",
-                "Managing services is not permitted".into(),
-            ));
+        match self {
+            Self::Hub { hub, .. } => hub.require_management(),
+            Self::Local(_) => Ok(()),
         }
-        Ok(())
     }
     pub fn define(&mut self, cmd: &str, entry: Value) -> Result<()> {
         self.writable()?;

@@ -1,9 +1,11 @@
 use crate::{
     cli::*,
-    google::{enc, items, text},
+    google::{items, text},
     profiles,
     remote::Hub,
-    services, vault,
+    services,
+    services::encode_component as enc,
+    vault,
 };
 use serde_json::{Value, json};
 use std::{
@@ -132,7 +134,7 @@ impl Client {
             "DELETE" => agent.delete(url).header("Authorization", auth).call(),
             _ => return Err(invalid("Invalid daemon request")),
         }
-        .map_err(|_| self.error(crate::remote::unreachable_hub(&self.base)))?;
+        .map_err(|e| self.error(crate::remote::transport_error(&self.base, e)))?;
         crate::remote::check_response(&self.base, method, path, &mut r)
             .map_err(|e| self.error(e))?;
         Ok(r)
@@ -319,8 +321,8 @@ pub fn edit_profile(home: &Path, id: &str, to: Option<&str>) -> Result<()> {
 // contacting the daemon, which may need to update the same vault.
 fn profile_data(home: &Path, a: &Args, hub: Option<&Hub>) -> Result<Value> {
     let entries = if let Some(hub) = hub {
-        let listing = hub.request("GET", "/v1/profiles", Value::Null)?;
-        items(&listing, "profiles")
+        let listing = hub.listing()?;
+        items(listing, "profiles")
             .iter()
             .filter(|v| v["service"] == "whatsapp")
             .cloned()
@@ -331,8 +333,12 @@ fn profile_data(home: &Path, a: &Args, hub: Option<&Hub>) -> Result<Value> {
     };
     Ok(json!({"config":{"profiles":{"whatsapp":entries}}}))
 }
-pub fn run(home: &Path, a: &Args) -> Result<()> {
-    let hub = Hub::from_home(home)?;
+pub fn run(home: &Path, a: &Args, hub: Option<Hub>) -> Result<()> {
+    if a.path.last().is_some_and(|op| op == "add")
+        && let Some(hub) = &hub
+    {
+        hub.require_management()?;
+    }
     let listing = hub
         .as_ref()
         .map(|h| profile_data(home, a, Some(h)))

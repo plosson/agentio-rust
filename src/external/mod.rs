@@ -306,12 +306,17 @@ pub fn refresh(
     }
     Ok(Some(result))
 }
-pub fn run(cat: &Value, home: PathBuf, a: &Args) -> Result<()> {
+pub fn run(
+    cat: &Value,
+    home: PathBuf,
+    a: &Args,
+    hub: Result<Option<crate::remote::Hub>>,
+) -> Result<()> {
     let id = &a.path[0];
     if !cat["external"][id]["spec"]["profile"].is_object() {
         return prepare(cat, a)?.execute("", json!({}));
     }
-    if let Some(hub) = crate::remote::Hub::from_home(&home)? {
+    if let Some(hub) = hub? {
         return hub.run(&home, cat, a);
     }
     if a.path[1] == "profile" {
