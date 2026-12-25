@@ -1,60 +1,105 @@
 use crate::cli::*;
-use roxmltree::{Document, Node};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use std::time::Duration;
 
-fn fetch(url: &str) -> Option<String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(12)))
-        .build()
-        .into();
-    agent
-        .get(url)
-        .header("User-Agent", "agentio-rss/1.0")
-        .call()
-        .ok()?
-        .body_mut()
-        .with_config()
-        .limit(16 * 1024 * 1024)
-        .read_to_string()
-        .ok()
+mod parse;
+use parse::{Article, Feed};
+
+struct Client(ureq::Agent);
+
+fn parse_error(detail: &str) -> Error {
+    Error(
+        "API_ERROR",
+        format!("Failed to parse feed: {detail}\nSuggestion: Verify the feed URL is valid"),
+    )
 }
-fn advertised(html: &str, base: &str) -> Option<String> {
-    for el in html
-        .split("<link")
-        .skip(1)
-        .filter_map(|s| s.split_once('>').map(|v| v.0))
-    {
-        if !el.contains("alternate")
-            || !(el.contains("application/rss+xml") || el.contains("application/atom+xml"))
-        {
-            continue;
-        }
-        let href = el.split_once("href=")?.1;
-        let quote = href.chars().next()?;
-        if !matches!(quote, '\'' | '"') {
-            continue;
-        }
-        let link = href[1..].split_once(quote)?.0;
-        return Some(if link.starts_with('/') {
-            format!("{}{link}", crate::keys::origin(base).ok()?)
-        } else if link.starts_with("http") {
-            link.into()
-        } else {
-            format!("{base}/{link}")
-        });
+
+impl Client {
+    fn new() -> Self {
+        Self(
+            ureq::Agent::config_builder()
+                .max_redirects(5)
+                .timeout_global(Some(Duration::from_secs(60)))
+                .http_status_as_error(false)
+                .build()
+                .into(),
+        )
     }
-    None
-}
-fn discover(input: &str) -> Result<(String, String)> {
-    let base = input.trim().trim_end_matches('/');
-    let base = if base.starts_with("http://") || base.starts_with("https://") {
-        base.to_owned()
-    } else {
-        format!("https://{base}")
-    };
-    let mut urls = vec![base.clone()];
-    urls.extend(
-        [
+
+    fn fetch(&self, url: &str, html: bool) -> Result<String> {
+        let req = self.0.get(url);
+        let req = if html {
+            req.header("User-Agent", "agentio-rss/1.0")
+                .header("Accept", "*/*")
+        } else {
+            req.header("User-Agent", "rss-parser")
+                .header("Accept", "application/rss+xml")
+        };
+        let mut res=req.call().map_err(|e|match e{
+            ureq::Error::Timeout(_)=>parse_error("Error: Request timed out after 60000ms"),
+            ureq::Error::TooManyRedirects=>parse_error("Error: Too many redirects"),
+            _=>Error("NETWORK_ERROR",format!("Cannot reach feed: {url}\nSuggestion: Check the URL and your internet connection"))
+        })?;
+        let status = res.status();
+        if !status.is_success() {
+            return Err(parse_error(&format!(
+                "Error: Status code {}",
+                status.as_u16()
+            )));
+        }
+        let content_type = res
+            .headers()
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default();
+        let encoding = content_type
+            .split(';')
+            .filter_map(|s| s.split_once('='))
+            .find(|(k, _)| matches!(k.trim(), "charset" | "encoding"))
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let bytes = res
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|_| parse_error("Error: Unable to read response"))?;
+        Ok(match encoding.as_str() {
+            "iso-8859-1" | "latin1" | "binary" if !html => {
+                bytes.into_iter().map(char::from).collect()
+            }
+            "utf16le" | "ucs2" if !html => String::from_utf16_lossy(
+                &bytes
+                    .chunks_exact(2)
+                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => String::from_utf8_lossy(&bytes).into_owned(),
+        })
+    }
+
+    fn read(&self, url: &str) -> Result<Feed> {
+        parse::feed(&self.fetch(url, false)?)
+    }
+
+    fn discover(&self, input: &str) -> Result<String> {
+        let mut base = input.trim().to_owned();
+        if !base.starts_with("http://") && !base.starts_with("https://") {
+            base.insert_str(0, "https://")
+        }
+        if base.ends_with('/') {
+            base.pop();
+        }
+        if self.read(&base).is_ok() {
+            return Ok(base);
+        }
+        if let Ok(html) = self.fetch(&base, true)
+            && let Some(link) = advertised(&html, &base)
+            && self.read(&link).is_ok()
+        {
+            return Ok(link);
+        }
+        for suffix in [
             "feed",
             "feed.xml",
             "rss",
@@ -63,172 +108,207 @@ fn discover(input: &str) -> Result<(String, String)> {
             "index.xml",
             "feed/atom",
             "feed/rss",
-        ]
-        .map(|p| format!("{base}/{p}")),
-    );
-    while !urls.is_empty() {
-        let url = urls.remove(0);
-        let Some(body) = fetch(&url) else { continue };
-        if Document::parse(&body)
-            .is_ok_and(|d| matches!(d.root_element().tag_name().name(), "rss" | "feed" | "RDF"))
-        {
-            return Ok((url, body));
-        }
-        if url == base
-            && let Some(link) = advertised(&body, &base)
-            && link != base
-        {
-            urls.insert(0, link);
-        }
-    }
-    Err(Error(
-        "NOT_FOUND",
-        format!(
-            "Could not find RSS feed for: {input}\nSuggestion: Try providing the direct feed URL instead"
-        ),
-    ))
-}
-fn text<'a>(node: Node<'a, '_>, names: &[&str]) -> Option<&'a str> {
-    names.iter().find_map(|name| {
-        node.children()
-            .find(|c| c.tag_name().name() == *name)
-            .and_then(|n| n.text().or_else(|| n.attribute("href")))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    })
-}
-fn strip_tags(value: &str) -> String {
-    let mut html = false;
-    value
-        .chars()
-        .filter(|c| match c {
-            '<' => {
-                html = true;
-                false
-            }
-            '>' => {
-                html = false;
-                false
-            }
-            _ => !html,
-        })
-        .collect::<String>()
-        .trim()
-        .to_owned()
-}
-pub fn run(a: &Args, op: &str) -> Result<()> {
-    let (url, body) = discover(a.arg(0)?)?;
-    let doc = Document::parse(&body).map_err(|_| invalid("Invalid RSS feed format"))?;
-    let root = doc.root_element();
-    let feed = root
-        .children()
-        .find(|n| n.has_tag_name("channel"))
-        .unwrap_or(root);
-    let title = text(feed, &["title"]).unwrap_or("Untitled Feed");
-    let mut items: Vec<_> = root
-        .descendants()
-        .filter(|n| matches!(n.tag_name().name(), "item" | "entry"))
-        .collect();
-    if op == "info" {
-        println!("Title: {title}\nFeed URL: {url}");
-        for (field, label) in [
-            ("description", "Description"),
-            ("link", "Site"),
-            ("language", "Language"),
-            ("lastBuildDate", "Last Updated"),
         ] {
-            if let Some(v) = text(feed, &[field]) {
-                println!("{label}: {v}");
+            let url = format!("{base}/{suffix}");
+            if self.read(&url).is_ok() {
+                return Ok(url);
             }
         }
-        println!("Articles: {}", items.len());
-        return Ok(());
-    }
-    let list = op == "articles";
-    if list {
-        if let Some(s) = a.get("since") {
-            let since = s
-                .parse::<chrono::NaiveDate>()
-                .map_err(|_| invalid("Invalid date"))?;
-            items.retain(|n| {
-                text(*n, &["pubDate", "published", "updated"]).is_none_or(|s| {
-                    chrono::DateTime::parse_from_rfc2822(s)
-                        .or_else(|_| chrono::DateTime::parse_from_rfc3339(s))
-                        .is_ok_and(|d| d.naive_utc().date() >= since)
-                })
-            });
-        }
-        items.truncate(
-            a.get("limit")
-                .unwrap_or("20")
-                .parse()
-                .map_err(|_| invalid("Invalid limit"))?,
-        );
-        if items.is_empty() {
-            println!("No articles found");
-            return Ok(());
-        }
-        println!("Articles from {title} ({})\n", items.len());
-    } else {
-        let id = a.arg(1)?;
-        items.retain(|n| {
-            text(*n, &["guid", "id", "link", "title"]) == Some(id)
-                || text(*n, &["link"]) == Some(id)
-        });
-        items.truncate(1);
-        if items.is_empty() {
-            return Err(Error("NOT_FOUND", format!("Article not found: {id}")));
-        }
-    }
-    for (i, n) in items.into_iter().enumerate() {
-        let title = text(n, &["title"]).unwrap_or("Untitled");
-        if list {
-            println!("[{}] {title}", i + 1);
-        } else {
-            println!("Title: {title}");
-        }
-        let indent = if list { "    " } else { "" };
-        for (label, v) in [
-            (
-                "Author",
-                text(n, &["creator", "author"]).or_else(|| {
-                    n.descendants()
-                        .find(|n| n.has_tag_name("name"))
-                        .and_then(|n| n.text())
-                }),
+        Err(Error(
+            "NOT_FOUND",
+            format!(
+                "Could not find RSS feed for: {input}\nSuggestion: Try providing the direct feed URL instead"
             ),
-            ("Date", text(n, &["pubDate", "published", "updated"])),
-            ("Link", text(n, &["link"])),
+        ))
+    }
+
+    fn get_info(&self, input: &str) -> Result<(String, Feed)> {
+        let url = self.discover(input)?;
+        let feed = self.read(&url)?;
+        Ok((url, feed))
+    }
+}
+
+fn advertised(html: &str, base: &str) -> Option<String> {
+    // Inspect the original attributes so a relative href keeps its spelling.
+    let lower = html.to_ascii_lowercase();
+    for (offset, _) in lower.match_indices("<link") {
+        let end = offset + lower[offset..].find('>')?;
+        let tag = &lower[offset..end];
+        if !tag.contains("rel=\"alternate\"") && !tag.contains("rel='alternate'") {
+            continue;
+        }
+        let raw = &html[offset..end];
+        if ![
+            "application/rss+xml",
+            "application/atom+xml",
+            "application/feed+json",
+        ]
+        .iter()
+        .any(|ty| raw.contains(ty))
+        {
+            continue;
+        }
+        let Some(pos) = tag.find("href=") else {
+            continue;
+        };
+        let href = &raw[pos + 5..];
+        if !href.starts_with(['\'', '"']) {
+            continue;
+        }
+        let Some((link, _)) = href[1..].split_once(['\'', '"']) else {
+            continue;
+        };
+        if link.is_empty() {
+            continue;
+        }
+        return Some(if link.starts_with('/') {
+            format!(
+                "{}{link}",
+                url::Url::parse(base).ok()?.origin().ascii_serialization()
+            )
+        } else if link.starts_with("http") {
+            link.into()
+        } else {
+            format!("{base}/{link}")
+        });
+    }
+    None
+}
+
+fn date(raw: &str) -> Option<DateTime<Utc>> {
+    let s = raw.trim();
+    if let Ok(d) = DateTime::parse_from_rfc3339(s).or_else(|_| DateTime::parse_from_rfc2822(s)) {
+        return Some(d.to_utc());
+    }
+    let plain = s.split_once(", ").map_or(s, |(_, v)| v);
+    for fmt in ["%d %b %Y %H:%M:%S %z", "%d %b %Y %H:%M %z"] {
+        if let Ok(d) = DateTime::parse_from_str(plain, fmt) {
+            return Some(d.to_utc());
+        }
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%d %b %Y %H:%M:%S GMT",
+    ] {
+        if let Ok(d) = NaiveDateTime::parse_from_str(plain, fmt) {
+            return Some(d.and_utc());
+        }
+    }
+    for fmt in ["%Y-%m-%d", "%m/%d/%Y", "%B %e, %Y", "%d %b %Y"] {
+        if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
+            return Some(d.and_hms_opt(0, 0, 0)?.and_utc());
+        }
+    }
+    None
+}
+
+fn list(mut items: Vec<Article>, a: &Args, title: &str) {
+    if let Some(raw) = a.get("since").filter(|s| !s.is_empty()) {
+        let since = date(raw);
+        items.retain(|item| {
+            item.date.is_empty()
+                || date(&item.date)
+                    .zip(since)
+                    .is_some_and(|(d, cutoff)| d >= cutoff)
+        });
+    }
+    // Array.slice(0, parseInt(limit, 10)) counts negative ends from the tail.
+    let end = decimal_prefix(a.get("limit").unwrap_or("20"))
+        .parse::<f64>()
+        .unwrap_or_default() as isize;
+    items.truncate(if end < 0 {
+        items.len().saturating_sub(end.unsigned_abs())
+    } else {
+        end as usize
+    });
+    if items.is_empty() {
+        println!("No articles found");
+        return;
+    }
+    println!("Articles from {title} ({})\n", items.len());
+    for (i, item) in items.iter().enumerate() {
+        println!("[{}] {}", i + 1, item.title);
+        item.metadata("    ");
+        if !item.description.is_empty() {
+            let mut units = item.description.encode_utf16();
+            let excerpt = String::from_utf16_lossy(&units.by_ref().take(150).collect::<Vec<_>>());
+            println!(
+                "    > {excerpt}{}",
+                if units.next().is_some() { "..." } else { "" }
+            );
+        }
+        println!()
+    }
+}
+
+impl Article {
+    fn metadata(&self, indent: &str) {
+        for (label, v) in [
+            ("Author", &self.author),
+            ("Date", &self.date),
+            ("Link", &self.link),
         ] {
-            if let Some(value) = v {
-                println!("{indent}{label}: {value}");
+            if !v.is_empty() {
+                println!("{indent}{label}: {v}")
             }
         }
-        if list {
-            if let Some(desc) = text(n, &["description", "summary", "content"]) {
-                let d = strip_tags(desc);
-                println!(
-                    "    > {}{}",
-                    d.chars().take(150).collect::<String>(),
-                    if d.chars().count() > 150 { "..." } else { "" }
-                );
+    }
+}
+
+pub fn run(a: &Args, op: &str) -> Result<()> {
+    let client = Client::new();
+    let input = a.arg(0)?;
+    let (url, feed) = client.get_info(input)?;
+    match op {
+        "info" => {
+            println!("Title: {}\nFeed URL: {url}", feed.title);
+            for (label, value) in [
+                ("Description", feed.description),
+                ("Site", feed.link),
+                ("Language", feed.language),
+                ("Last Updated", feed.updated),
+            ] {
+                if !value.is_empty() {
+                    println!("{label}: {value}")
+                }
             }
-            println!();
-        } else {
-            let cats = n
-                .children()
-                .filter(|n| n.has_tag_name("category"))
-                .filter_map(|n| n.text().or_else(|| n.attribute("term")))
-                .collect::<Vec<_>>();
-            if !cats.is_empty() {
-                println!("Categories: {}", cats.join(", "));
+            println!("Articles: {}", feed.items.len())
+        }
+        "articles" => {
+            // The reference obtains feed metadata before independently listing articles.
+            let (_, latest) = client.get_info(input)?;
+            list(latest.items, a, &feed.title)
+        }
+        "get" => {
+            let id = a.arg(1)?;
+            let item=feed.items.iter().find(|item|item.id==id||!item.link.is_empty()&&item.link==id)
+                .ok_or_else(||Error("NOT_FOUND",format!("Article not found: {id}\nSuggestion: Use \"agentio rss articles\" to list available articles")))?;
+            println!("Title: {}", item.title);
+            item.metadata("");
+            if !item.categories.is_empty() {
+                let labels = item
+                    .categories
+                    .iter()
+                    .map(Option::as_deref)
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| Error("UNKNOWN_ERROR", "No default value".into()))?;
+                println!("Categories: {}", labels.join(", "))
             }
             println!(
                 "---\n{}",
-                text(n, &["encoded", "content", "description", "summary"])
-                    .unwrap_or("No content available")
-            );
+                if !item.content.is_empty() {
+                    &item.content
+                } else if !item.description.is_empty() {
+                    &item.description
+                } else {
+                    "No content available"
+                }
+            )
         }
+        _ => return Err(invalid("Unknown RSS command")),
     }
     Ok(())
 }
