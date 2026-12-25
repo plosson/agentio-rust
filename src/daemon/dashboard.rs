@@ -214,13 +214,13 @@ impl Edits {
         {
             return None;
         }
-        let result = Store::try_open(vault.home, password);
+        let result = vault.try_open(password);
         if matches!(result, Ok(None)) {
             return None;
         }
         let (edit, req) = self.0.pop_front().unwrap();
         let reply = match result {
-            Ok(Some(mut store)) if store.path == vault.path => {
+            Ok(Some(mut store)) => {
                 let reply = match edit {
                     Edit::Remote => return Some((req, store)),
                     Edit::Profile {

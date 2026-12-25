@@ -191,18 +191,15 @@ impl Report {
                     crate::lifecycle::ensure_current(data, svc, id, old, def)?;
                 }
                 job.advance(data, cat, json);
-                if !job.ready() {
-                    self.step = Step::Exchange(job, previous);
-                    return Ok(());
-                }
                 let password = state
                     .admin
                     .password()
                     .ok_or_else(|| Error("VAULT_LOCKED", "Vault locked".into()))?;
-                match job
-                    .finish(home, path, password, data, |_| Ok(()))
-                    .map_err(|e| e.into_error())
-                {
+                if !job.ready(VaultRef { home, path }, password) {
+                    self.step = Step::Exchange(job, previous);
+                    return Ok(());
+                }
+                match job.finish(data, |_| Ok(())).map_err(|e| e.into_error()) {
                     Ok(false) if previous.is_some() => previous.unwrap().0,
                     Ok(changed) => {
                         state.admin.dirty |= changed;

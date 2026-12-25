@@ -84,11 +84,9 @@ struct VaultRef<'a> {
     path: &'a Path,
 }
 impl VaultRef<'_> {
-    fn open(self, password: Option<&str>) -> Result<crate::store::Store> {
-        let store =
-            crate::store::Store::open_with(self.home.to_owned(), &Args::default(), password)?;
-        // Store holds the writer lock through the caller's commit.
-        if store.path != self.path {
+    fn try_open(self, password: &str) -> Result<Option<Store>> {
+        let store = Store::try_open(self.home, password)?;
+        if store.as_ref().is_some_and(|s| s.path != self.path) {
             return Err(Error("VAULT_LOCKED", "Vault changed during request".into()));
         }
         Ok(store)
@@ -288,8 +286,8 @@ impl State {
             }
             if due(key) || (mutation && manages(key)) {
                 if !waiting && let Some(password) = self.admin.password() {
-                    match Store::try_open(vault.home, password) {
-                        Ok(Some(store)) if store.path == vault.path => writer = Some(store),
+                    match vault.try_open(password) {
+                        Ok(Some(store)) => writer = Some(store),
                         Ok(None) => (),
                         _ => {
                             return error_response(Error(
@@ -551,7 +549,13 @@ pub fn run(
     let mut keepalive = keepalive::Keepalive::default();
     keepalive.poll(&mut state, home, Path::new(path), None);
     while stopping.load(Ordering::Relaxed) == 0 {
-        let completed = state.refresh.completed(state.data.is_none());
+        let completed = state.refresh.completed(
+            VaultRef {
+                home,
+                path: &selected,
+            },
+            state.admin.password(),
+        );
         let request = if completed.is_some() {
             None
         } else if let Some(i) = pending.iter().position(|r| {
@@ -644,7 +648,7 @@ pub fn run(
             state.admin.dirty = false;
         }
         let (req, code, body) = if let Some((job, req)) = completed {
-            let (code, body) = state.refreshed(home, path, job, &req);
+            let (code, body) = state.refreshed(job, &req);
             (req, code, body)
         } else {
             let (mut req, writer) = if let Some((req, store)) = ready {

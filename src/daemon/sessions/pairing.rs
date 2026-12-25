@@ -21,6 +21,7 @@ pub(super) struct Pending {
     creds: Value,
     read_only: Option<bool>,
     waiting: Value,
+    linked: Option<Value>,
     next_probe: Option<Instant>,
 }
 
@@ -48,6 +49,9 @@ impl Pending {
     fn advance(&mut self) -> Result<Option<Value>> {
         if self.created.elapsed() >= Duration::from_secs(180) {
             return Ok(Some(json!({"state":"expired"})));
+        }
+        if self.linked.is_some() {
+            return Ok(self.linked.take());
         }
         if let Some(next) = self.next_probe {
             if Instant::now() >= next {
@@ -84,8 +88,11 @@ impl Pending {
         }
     }
 
-    fn commit(&self, id: &str, vault: VaultRef<'_>, pw: Option<&str>) -> Result<Value> {
-        let mut store = vault.open(pw)?;
+    fn commit(&self, id: &str, vault: VaultRef<'_>, pw: Option<&str>) -> Result<Option<Value>> {
+        let pw = pw.ok_or_else(|| Error("VAULT_LOCKED", "Vault locked".into()))?;
+        let Some(mut store) = vault.try_open(pw)? else {
+            return Ok(None);
+        };
         if !self.permitted(id, &store.data) {
             return Err(denied());
         }
@@ -119,7 +126,7 @@ impl Pending {
         {
             discard_directory(vault.home.join("sessions").join(SERVICE).join(old));
         }
-        Ok(store.data)
+        Ok(Some(store.data))
     }
     pub(super) fn discard(self, home: &Path) {
         stop_workers(home, [self], [], true);
@@ -207,7 +214,12 @@ impl Sessions {
             };
             if status["state"] == "paired" {
                 match p.commit(id, vault, pw) {
-                    Ok(updated) => {
+                    Ok(None) => {
+                        // The worker already linked. Retry only the commit.
+                        p.linked = Some(status);
+                        continue;
+                    }
+                    Ok(Some(updated)) => {
                         *data = updated;
                         changed = true
                     }
@@ -316,6 +328,7 @@ impl Sessions {
                     creds,
                     created: Instant::now(),
                     read_only: body["readOnly"].as_bool(),
+                    linked: None,
                     waiting: json!({"state":"waiting"}),
                     next_probe: None,
                 },

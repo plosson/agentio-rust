@@ -1,3 +1,4 @@
+import {holdWriter} from "./hold-writer";
 import { encryptVault, decryptVault } from "../../src/vault/crypto";
 import { strict as assert } from "node:assert";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
@@ -55,7 +56,7 @@ async function exercise(cmd:string[]){
   `);
   cli(["vault","init","--no-migrate"]);
   const path=readFileSync(home+"/vault.path","utf8").trim();
-  const names=["config","api","gate","provider","plain","malformed","static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","slow5","fast","readonly","probe","echo"];
+  const names=["config","api","gate","provider","plain","malformed","static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","slow5","slow6","fast","readonly","probe","echo"];
   const data={version:1,config:{profiles:{
     spotify:["legacy","array","flag","unicode"],
     rotator:["legacy","array","flag","upgrade","arrayecho","unicode","tail",...names.map(name=>({name,readOnly:name==="readonly"})),"empty"],
@@ -145,6 +146,19 @@ async function exercise(cmd:string[]){
       assert.match(echo.value.error,/Rejected \[redacted\]/);
       // A caller can lose access, or a profile can change, while the
       // exchange runs. A late result must never overwrite a replacement.
+      const pendingCommit=request("rotator/slow6");
+      await waitFor("slow6 start");
+      await holdWriter(home,async()=>{
+        release("slow6");
+        await waitFor("slow6 done");
+        await Bun.sleep(200);
+        assert.equal((await fetch(url+"/health",{signal:AbortSignal.timeout(1500)})).status,200);
+        assert.equal((await saved()).credentials.rotator.slow6.count,0);
+      });
+      assert.equal((await pendingCommit).value.refreshed,true);
+      assert.equal((await saved()).credentials.rotator.slow6.count,1);
+      assert.equal(trace().match(/slow6 start/g)?.length,1);
+
       const revoked=request("rotator/slow2",false,"",limited);
       await waitFor("slow2 start");
       const {kid}=JSON.parse(Buffer.from(limited.split(".")[1],"base64url").toString());

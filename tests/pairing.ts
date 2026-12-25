@@ -1,3 +1,4 @@
+import {holdWriter} from "./hold-writer";
 import {decryptVault} from "../../src/vault/crypto";
 import assert from 'node:assert/strict';
 import {readdirSync,renameSync} from 'node:fs';
@@ -21,8 +22,14 @@ assert.deepEqual(await request("sessions/whatsapp/demo/send",MANAGER!,"POST",403
 });
 // The initiator never polls. A linked device must still be committed and
 // the limited managing key must gain access to the profile it just created.
-await pair('background',MANAGER!,'POST',202);
-await pair('background',token,'GET',404);
+await holdWriter(AGENTIO_HOME!,async()=>{
+  await pair('background',MANAGER!,'POST',202);
+  await pair('background',token,'GET',404);
+  // The fake worker connects on its second status probe (1250 ms).
+  await Bun.sleep(2000);
+  assert.equal((await fetch(url+'/health',{signal:AbortSignal.timeout(1500)})).status,200);
+  assert.equal(await profile('background'),undefined);
+});
 for(let attempt=0;attempt<80&&!await profile('background');attempt++)await Bun.sleep(125);
 assert.equal((await profile('background',MANAGER)).readOnly,true);
 for(let i=0;i<2;i++){

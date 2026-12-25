@@ -147,12 +147,12 @@ impl Keepalive {
         let mut changed = false;
         if let Some(mut job) = self.job.take() {
             job.advance(data, &state.extensions, state.json);
-            if !job.ready() {
+            if !job.ready(VaultRef { home, path }, password) {
                 self.job = Some(job);
                 return false;
             }
             let profile = format!("{}/{}", job.service, job.name);
-            match job.finish(home, path, password, data, |_| Ok(())) {
+            match job.finish(data, |_| Ok(())) {
                 Ok(true) => {
                     pass.refreshed += 1;
                     changed = true

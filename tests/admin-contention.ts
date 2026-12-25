@@ -1,3 +1,4 @@
+import {holdWriter} from "./hold-writer";
 import {strict as assert} from "node:assert";
 import {copyFileSync,existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 
@@ -44,17 +45,7 @@ try{
     cookie=res.headers.get("set-cookie")!.split(";")[0];
   }
   const path="/ui/api/profiles/secrets/demo";
-  async function busy(test:()=>Promise<void>){
-    const writer=Bun.spawn(["flock",home+"/rust.lock","sh","-c","echo ready; read line"],{
-      env,stdin:"pipe",stdout:"pipe",timeout:12000});
-    try{
-      assert(!(await writer.stdout.getReader().read()).done);
-      await test();
-    }finally{
-      writer.stdin.end("release\n");
-      await writer.exited;
-    }
-  }
+  const busy=(test:()=>Promise<void>)=>holdWriter(home,test);
   await login();
   let first:Promise<Response>,second:Promise<Response>;
   const keys="/ui/api/keys",authorize="/ui/api/authorize";

@@ -15,6 +15,7 @@ enum Work {
     Waiting(fs::File, Refresh),
     Acquired(fs::File, Refresh),
     Running(JoinHandle<Exchange>),
+    Received(Box<Exchange>, Option<Box<Store>>),
     Failed(Error),
 }
 
@@ -91,7 +92,10 @@ impl Job {
     // Leave one event loop iteration between acquisition and dispatch so
     // the vault snapshot includes any changes made by the previous holder.
     pub fn advance(&mut self, data: &Value, extensions: &Value, json: bool) {
-        if matches!(self.work, Work::Running(_) | Work::Failed(_)) {
+        if matches!(
+            self.work,
+            Work::Running(_) | Work::Received(..) | Work::Failed(_)
+        ) {
             return;
         }
         self.work =
@@ -141,10 +145,30 @@ impl Job {
         })?;
         Ok(thread)
     }
-    pub fn ready(&self) -> bool {
-        match &self.work {
-            Work::Running(worker) => worker.is_finished(),
-            Work::Failed(_) => true,
+    // Keep the per-profile guard and provider result while another
+    // process owns the vault. Never repeat a rotating token exchange.
+    pub fn ready(&mut self, vault: VaultRef<'_>, password: &str) -> bool {
+        if matches!(&self.work,Work::Running(worker) if worker.is_finished()) {
+            let Work::Running(worker) = std::mem::replace(
+                &mut self.work,
+                Work::Failed(config("Refresh worker stopped")),
+            ) else {
+                unreachable!()
+            };
+            if let Ok(exchange) = worker.join() {
+                self.work = Work::Received(Box::new(exchange), None);
+            }
+        }
+        match &mut self.work {
+            Work::Received(exchange, writer) if matches!(exchange.result, Ok(Some(_))) => {
+                match vault.try_open(password) {
+                    Ok(None) => return false,
+                    Ok(Some(store)) => *writer = Some(Box::new(store)),
+                    Err(err) => self.work = Work::Failed(err),
+                }
+                true
+            }
+            Work::Received(..) | Work::Failed(_) => true,
             _ => false,
         }
     }
@@ -166,14 +190,11 @@ impl Job {
     }
     pub fn finish(
         self,
-        home: &Path,
-        path: &Path,
-        password: &str,
         data: &mut Value,
         authorize: impl FnOnce(&Value) -> Result<()>,
     ) -> std::result::Result<bool, Failure> {
-        let thread = match self.work {
-            Work::Running(worker) => worker,
+        let (exchange, writer) = match self.work {
+            Work::Received(exchange, writer) => (*exchange, writer),
             Work::Failed(e) => return Err(e.into()),
             _ => return Err(config("Refresh still pending").into()),
         };
@@ -182,9 +203,7 @@ impl Job {
             original: old,
             definition,
             result,
-        } = thread
-            .join()
-            .map_err(|_| config("Refresh worker stopped"))?;
+        } = exchange;
         let (svc, name) = (&self.service, &self.name);
         if data["credentials"][svc][name] != old || data["config"]["mcp"][svc] != definition {
             return Err(Error("API_ERROR", "Profile changed during refresh".into()).into());
@@ -192,7 +211,7 @@ impl Job {
         let Some(next) = result.map_err(Failure::Service)? else {
             return Ok(false);
         };
-        let mut store = VaultRef { home, path }.open(Some(password))?;
+        let mut store = writer.ok_or_else(|| config("Missing refresh writer"))?;
         authorize(&store.data)?;
         crate::lifecycle::ensure_current(&store.data, svc, name, &old, &definition)?;
         store.data["credentials"][svc][name] = next;
@@ -218,21 +237,22 @@ impl Requests {
             .iter()
             .any(|(j, _)| Job::conflicts(&j.service, &j.name, req))
     }
-    pub fn completed(&mut self, locked: bool) -> Option<(Job, Request)> {
-        let i = self.running.iter().position(|(j, _)| locked || j.ready())?;
+    pub fn completed(
+        &mut self,
+        vault: VaultRef<'_>,
+        password: Option<&str>,
+    ) -> Option<(Job, Request)> {
+        let i = self
+            .running
+            .iter_mut()
+            .position(|(j, _)| password.is_none_or(|pw| j.ready(vault, pw)))?;
         Some(self.running.swap_remove(i))
     }
 }
 
 impl State {
-    pub(super) fn refreshed(
-        &mut self,
-        home: &Path,
-        path: &Path,
-        job: Job,
-        req: &Request,
-    ) -> (u16, Value) {
-        let Some((data, password)) = self.data.as_mut().zip(self.admin.password()) else {
+    pub(super) fn refreshed(&mut self, job: Job, req: &Request) -> (u16, Value) {
+        let Some(data) = self.data.as_mut() else {
             return error_response(Error("VAULT_LOCKED", "Vault is locked on the hub".into()));
         };
         let (svc, id) = (job.service.clone(), job.name.clone());
@@ -254,9 +274,7 @@ impl State {
         if let Err(e) = check(data) {
             return error_response(e);
         }
-        let result = job.finish(home, path, password, data, |stored| {
-            check(stored).map(|_| ())
-        });
+        let result = job.finish(data, |stored| check(stored).map(|_| ()));
         let ro = match check(data) {
             Ok(ro) => ro,
             Err(e) => return error_response(e),
