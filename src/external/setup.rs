@@ -1,7 +1,7 @@
 use super::*;
 use crate::cli::setup::{ask, question};
 
-// The JS bridge uses its stdin and stdout for JSON messages. A terminal child
+// The JS bridge uses its stdin for the host protocol. A terminal child
 // must inherit the CLI's actual streams, including when input is piped.
 fn terminal(command: &Value) -> Result<Value> {
     let argv = command

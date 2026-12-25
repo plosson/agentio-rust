@@ -5,10 +5,24 @@ import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 const lines = createInterface({input:process.stdin})[Symbol.asyncIterator]();
 const receive = async () => JSON.parse((await lines.next()).value);
-let send = data => process.stdout.write(JSON.stringify(data)+"\n");
+// The socket can accept only part of a large credential or catalog.
+async function send(data) {
+  const bytes=Buffer.from(JSON.stringify(data)+"\n");
+  for(let offset=0;offset<bytes.length;){
+    try {
+      const n=writeSync(0,bytes,offset,bytes.length-offset);
+      if(!n)throw Error("Plugin channel closed");
+      offset+=n;
+    } catch(error) {
+      if(error.code==="EINTR")continue;
+      if(error.code!=="EAGAIN"&&error.code!=="EWOULDBLOCK")throw error;
+      await Bun.sleep(1);
+    }
+  }
+}
 
 async function exchange(message) {
-  send(message);
+  await send(message);
   const reply=await receive();
   if (reply.error) fail(reply.code,reply.error,reply.suggestion);
   return reply.answer;
@@ -19,11 +33,8 @@ function fail(code,message,suggestion) {
 function exception(error) {
   return {error:String(error?.message??error),code:error?.code,suggestion:error?.suggestion};
 }
-try {
-  const request = await receive();
-  if(request.action==="run") {
-    send = data => writeSync(0,JSON.stringify(data)+"\n");
-  } else console.log = console.error;
+let prepared;
+async function handle(request) {
   const module = await import(pathToFileURL(request.path).href);
   const plugin = module.default ?? module.plugin;
   if (!plugin) throw Error(`External plugin ${request.path} has no default or named "plugin" export`);
@@ -83,7 +94,7 @@ try {
       }
       break;
     }
-    case "run":{
+    case "prepare":{
       const command=commands.find(c=>c.path===request.command);
       const {args,options}=request.input;
       for(const spec of command.arguments??[]){
@@ -94,9 +105,16 @@ try {
         try { stdin=JSON.parse(stdin); }
         catch(error){ fail("INVALID_PARAMS","Invalid JSON on stdin: "+error.message); }
       }
-      send({ready:true});
-      const {profile,credentials}=await receive();
-      const raw=await command.run({args,options,stdin},{...runContext,profile,credentials});
+      prepared={path:request.path,command,input:{args,options,stdin}};
+      return true;
+    }
+    case "run":{
+      if(prepared?.path!==request.path||prepared.command.path!==request.command)
+        throw Error("Plugin command was not prepared");
+      const {command,input}=prepared;
+      prepared=undefined;
+      const {options}=input;
+      const raw=await command.run(input,runContext);
       if(options.json)console.log(JSON.stringify(raw,null,2));
       else if(command.format){
         const rendered=command.format(raw);
@@ -108,8 +126,17 @@ try {
     }
     default:fail("INVALID_PARAMS","Invalid plugin action");
   }
-  send({result});
-} catch(error) {
-  send(exception(error));
+  return result;
 }
-lines.return?.();
+while(true){
+  const line=await lines.next();
+  if(line.done)process.exit(0);
+  try {
+    const request=JSON.parse(line.value);
+    if(request.redirectLogs)console.log=console.error;
+    const result=await handle(request);
+    await send({result});
+  } catch(error) {
+    await send(exception(error));
+  }
+}

@@ -49,31 +49,80 @@ fn exception(v: &Value) -> Option<Error> {
         ),
     ))
 }
-fn host() -> Command {
-    let mut command = Command::new("bun");
-    command
-        .args(["-e", include_str!("host.mjs")])
-        .env_remove("AGENTIO_TOKEN")
-        .env_remove("AGENTIO_PASSPHRASE")
-        .env_remove("AGENTIO_VAULT_KEY");
-    command
+// A CLI invocation imports each trusted module once. The daemon executes
+// hooks on independent worker threads so slow providers cannot block peers.
+thread_local! {
+    static HOST: std::cell::RefCell<Option<Host>> = const { std::cell::RefCell::new(None) };
 }
-fn invoke(path: &Path, mut input: Value) -> Result<Value> {
-    input["path"] = json!(path);
-    let mut child = host()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|_| config("External JavaScript and TypeScript plugins require Bun on PATH"))?;
-    let result = (|| -> Result<Value> {
-        let mut stdin = child.stdin.take().unwrap();
-        writeln!(stdin, "{input}")?;
+
+pub struct Session;
+impl Session {
+    pub fn redirect_logs(&self) {
+        HOST.with_borrow_mut(|slot| {
+            if let Some(host) = slot {
+                host.redirect_logs = true;
+            }
+        });
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        HOST.with_borrow_mut(Option::take);
+    }
+}
+
+struct Host {
+    child: std::process::Child,
+    channel: BufReader<UnixStream>,
+    redirect_logs: bool,
+}
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Host {
+    fn start() -> Result<Self> {
+        // fd 0 carries the private duplex protocol. A hook's stdout and
+        // stderr stay attached, even if it writes JSON or binary output.
+        let (parent, child) = UnixStream::pair()?;
+        let child = Command::new("bun")
+            .args(["-e", include_str!("host.mjs")])
+            .env_remove("AGENTIO_TOKEN")
+            .env_remove("AGENTIO_PASSPHRASE")
+            .env_remove("AGENTIO_VAULT_KEY")
+            .stdin(Stdio::from(OwnedFd::from(child)))
+            .spawn()
+            .map_err(|_| {
+                config("External JavaScript and TypeScript plugins require Bun on PATH")
+            })?;
+        Ok(Self {
+            child,
+            channel: BufReader::new(parent),
+            redirect_logs: false,
+        })
+    }
+    fn send(&mut self, message: &Value) -> Result<()> {
+        let mut bytes = zeroize::Zeroizing::new(
+            serde_json::to_vec(message).map_err(|_| config("Invalid plugin request"))?,
+        );
+        bytes.push(b'\n');
+        self.channel.get_mut().write_all(&bytes)?;
+        Ok(())
+    }
+    fn request(&mut self, input: &Value) -> Result<Value> {
+        self.send(input)?;
         let mut pending = None;
-        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        loop {
+            let mut line = zeroize::Zeroizing::new(String::new());
+            if self.channel.read_line(&mut line)? == 0 {
+                return Err(config("External plugin stopped without returning a result"));
+            }
             let v: Value =
-                serde_json::from_str(&line?).map_err(|_| config("Invalid plugin response"))?;
+                serde_json::from_str(&line).map_err(|_| config("Invalid plugin response"))?;
             if let Some(spec) = v.get("oauthReserve") {
-                if pending.is_some() || !matches!(text(&input, "action"), "setup" | "reauth") {
+                if pending.is_some() || !matches!(text(input, "action"), "setup" | "reauth") {
                     return Err(invalid("Unexpected OAuth setup request"));
                 }
                 let result = oauth::Pending::reserve(spec).map(|flow| {
@@ -81,36 +130,46 @@ fn invoke(path: &Path, mut input: Value) -> Result<Value> {
                     pending = Some(flow);
                     value
                 });
-                writeln!(stdin, "{}", setup::reply(result))?;
-                continue;
-            }
-            if v["oauthCancel"] == true {
+                self.send(&setup::reply(result))?;
+            } else if v["oauthCancel"] == true {
                 pending.take();
-                writeln!(stdin, "{}", setup::reply(Ok(Value::Null)))?;
-                continue;
-            }
-            if let Some(auth) = v["oauthAuthorize"].as_str() {
+                self.send(&setup::reply(Ok(Value::Null)))?;
+            } else if let Some(auth) = v["oauthAuthorize"].as_str() {
                 let flow = pending
                     .take()
                     .ok_or_else(|| invalid("OAuth callback was not reserved"))?;
-                let answer = setup::reply(flow.finish(auth, input["options"]["noBrowser"] == true));
-                writeln!(stdin, "{answer}")?;
-                continue;
+                self.send(&setup::reply(
+                    flow.finish(auth, input["options"]["noBrowser"] == true),
+                ))?;
+            } else if let Some(response) = setup::respond(&v, text(input, "action")) {
+                self.send(&response)?;
+            } else {
+                return Ok(v);
             }
-            if let Some(response) = setup::respond(&v, text(&input, "action")) {
-                writeln!(stdin, "{response}")?;
-                continue;
-            }
-            if let Some(error) = exception(&v) {
-                return Err(error);
-            }
-            return Ok(v["result"].clone());
         }
-        Err(config("External plugin stopped without returning a result"))
-    })();
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+    }
+}
+fn invoke(path: &Path, mut input: Value) -> Result<Value> {
+    input["path"] = json!(path);
+    let mut reply = HOST.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            *slot = Some(Host::start()?);
+        }
+        let host = slot.as_mut().unwrap();
+        if host.redirect_logs {
+            input["redirectLogs"] = json!(true);
+        }
+        let result = host.request(&input);
+        // Discard a broken transport. Never replay a possibly mutating hook.
+        if result.is_err() {
+            slot.take();
+        }
+        result
+    })?;
+    if let Some(error) = exception(&reply) {
+        return Err(error);
+    }
+    Ok(reply["result"].take())
 }
 struct Plugin {
     file: PathBuf,
@@ -363,8 +422,7 @@ pub fn run(
     command.execute(&profile, credentials)
 }
 pub struct Prepared<'a> {
-    child: std::process::Child,
-    channel: BufReader<UnixStream>,
+    file: &'a Path,
     id: &'a str,
     op: String,
     write: bool,
@@ -399,30 +457,16 @@ pub fn prepare<'a>(cat: &'a Value, a: &'a Args) -> Result<Prepared<'a>> {
             input["stdin"] = String::from_utf8_lossy(&bytes).into_owned().into();
         }
     }
-    // A command may write arbitrary bytes to stdout. Use a duplex socket on
-    // fd 0 for control messages and keep its stdout and stderr attached.
-    let (parent, child) = UnixStream::pair()?;
-    let child = host()
-        .stdin(Stdio::from(OwnedFd::from(child)))
-        .spawn()
-        .map_err(|_| config("External JavaScript and TypeScript plugins require Bun on PATH"))?;
-    let mut command = Prepared {
-        child,
-        channel: BufReader::new(parent),
+    let op = text(cmd, "path").to_owned();
+    // Parse before resolving a profile and keep JS values in the same
+    // module instance during credential lookup and any required refresh.
+    invoke(file, json!({"action":"prepare","command":op,"input":input}))?;
+    Ok(Prepared {
+        file,
         id,
-        op: text(cmd, "path").to_owned(),
+        op,
         write: cmd["access"] == "write",
-    };
-    let request = json!({"action":"run","path":file,"command":command.op,"input":input});
-    // Validate input before resolving a profile and fetching credentials.
-    command.exchange(request, "ready")?;
-    Ok(command)
-}
-impl Drop for Prepared<'_> {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+    })
 }
 impl Prepared<'_> {
     pub fn authorize(&self, profile: &str, read_only: bool, remote: bool) -> Result<()> {
@@ -433,29 +477,14 @@ impl Prepared<'_> {
         }
         Ok(())
     }
-    fn exchange(&mut self, message: Value, expected: &str) -> Result<()> {
-        writeln!(self.channel.get_mut(), "{message}")?;
-        let mut line = String::new();
-        if self.channel.read_line(&mut line)? == 0 {
-            return Err(config("External plugin stopped without returning a result"));
-        }
-        let reply: Value =
-            serde_json::from_str(&line).map_err(|_| config("Invalid plugin response"))?;
-        if let Some(error) = exception(&reply) {
-            return Err(error);
-        }
-        if reply[expected] != true {
-            return Err(config("Invalid plugin response"));
-        }
-        Ok(())
-    }
-    pub fn execute(mut self, profile: &str, credentials: Value) -> Result<()> {
+    pub fn execute(self, profile: &str, credentials: Value) -> Result<()> {
         if !vault::credential_present(&credentials) {
             return Err(crate::plugins::no_credentials(self.id, profile));
         }
-        self.exchange(
-            json!({"profile":profile,"credentials":credentials}),
-            "result",
-        )
+        invoke(
+            self.file,
+            json!({"action":"run","command":self.op,"profile":profile,"credentials":credentials}),
+        )?;
+        Ok(())
     }
 }

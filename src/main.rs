@@ -98,6 +98,7 @@ fn run(
     args: &[&str],
     daemon_password: Option<zeroize::Zeroizing<String>>,
 ) -> Result<()> {
+    let plugin_session = external::Session;
     let external = external::register(cat, args)?;
     let home = config_dir();
     let mut hub = match home.as_deref() {
@@ -272,6 +273,9 @@ fn run(
         return Err(no_vault());
     }
     if a.path == ["status"] {
+        if a.has("json") {
+            plugin_session.redirect_logs();
+        }
         return status::run(home, &a, cat, hub);
     }
     if configured {
@@ -362,6 +366,7 @@ fn run(
         return status::doctor(&home, path, &a);
     }
     if a.path[0] == "daemon" {
+        drop(plugin_session);
         return daemon::run(&home, path, &a, cat, daemon_password);
     }
     if a.path == ["vault", "status"] {
