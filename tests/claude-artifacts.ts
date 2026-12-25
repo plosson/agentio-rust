@@ -7,6 +7,13 @@ const secret="failure "+token+" sk-ant-api-other and sk=private";
 for(const tool of ["get_artifact","publish_version","edit_version","delete_artifact"]){
   const payloads=[
     ...[400,401,403,404,429,500,502].map(status=>({status,text:secret})),
+    {text:'\ufeff{"id":1,"result":{"content":[]}}'},
+    {text:'data: \ufeff{"id":1,"result":{"content":[]}}\n\n'},
+    {text:'data: \u0085{"id":1,"result":{"content":[]}}\n\n'},
+    {text:'{"id":1.0,"result":{"content":[]}}'},
+    {text:'{"id":1,"error":{"message":42,"code":-32603.0}}'},
+    {text:'{"id":1,"error":{"message":["invalid",{}]}}'},
+    {text:'{"id":1,"result":{"isError":1,"content":[{"text":123},{"text":{"detail":true}}]}}'},
     {text:"broken"},{text:'{"id":2,"result":{}}'},{text:'{"id":1}'},
     ...[-32603,-32601].map(code=>({text:JSON.stringify({id:1,error:{message:secret,code}})})),
     ...[{}, {content:[null]}, {content:[]},

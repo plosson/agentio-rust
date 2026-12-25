@@ -1,5 +1,7 @@
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {createHash} from "node:crypto";
+import {resolve} from "node:path";
+import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync,statSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/artifacts-"),outPath=home+"/download/out.html";
 const token="sk-ant-oat-artifact";
@@ -11,27 +13,48 @@ const calls:any[]=[];
 let mode="",count=0;
 const title="<untrusted-document-X>Report</untrusted-document-X>";
 const body="<!doctype html>\n<p>Café</p>";
+const largePart="é".repeat(4*1024*1024)+"\n";
+const digest=(bytes:string|Buffer)=>createHash("sha256").update(bytes).digest("hex");
 const summary=(data:object)=>({type:"text",text:JSON.stringify(data)});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
-  const rpc=await req.json();
-  calls.push(rpc);
+  const raw=await req.text(),rpc=JSON.parse(raw);
+  calls.push(raw);
   assert.equal(req.headers.get("authorization"),"Bearer "+token);
   const {name,arguments:a}=rpc.params;
   const reply=(result:object)=>Response.json({id:rpc.id,jsonrpc:"2.0",result});
   const tool=(data:object,...extra:any[])=>reply({content:[{type:"text",text:"notice"},summary(data),...extra]});
+  if(mode==="redirect")return new Response(null,{status:307,headers:{location:"/other"}});
+  if(mode==="unmodified")return new Response(null,{status:304});
+  if(mode==="bad-utf8")return new Response(Buffer.concat([Buffer.from('{"id":1,"result":{"tools":[{"name":"'),Buffer.from([255]),Buffer.from('"}]}}')]));
+  if(mode==="sparse-tools")return reply({tools:[{},{name:32,description:["one","two"]}]});
+  if(mode==="repeat-tools")return reply({tools:[],nextCursor:"same"});
+  if(mode==="sparse")return tool({artifacts:[{title:17,rel:"shared",shared_with_you:"\ufeff Alex \ufeff",updated_at:"2025-01-03"},
+    {title:"Two",kind:"\ufeffReport,Page",description:"\u0085detail\u0085",updated_at:"Mon, 01 Jan 2024 12:30:00 GMT"}],search_incomplete:"yes"});
+  if(mode==="metadata")return tool({slug:"report",title,version:"v1",read:0,url:["a","b"]});
+  if(mode==="numbers")return tool({files:[{size:1e-7,"9":42,"2":16}]});
+  if(mode==="page-warning")return tool({artifacts:[],...(a.cursor?{search_incomplete:"partial"}:{next_cursor:"more"})});
   if(rpc.method==="tools/list")return reply({tools:[{name:"one",description:"help"}],...rpc.params.cursor?{}:{nextCursor:"next"}});
   switch(name){
     case "list_artifacts":return tool({artifacts:[{title,slug:"report",rel:"shared",shared_with_you:" by Alex ",kind:"Page, web",pinned:true,soft_deleted:true,updated_at:"2026-03-01T00:00:00+02:00",description:" test "}],next_cursor:mode==="repeat"||!a.cursor?"next":null,search_incomplete:!!a.cursor});
     case "get_artifact":return tool({slug:"report",title,version:"v1",read:mode==="unknown"?"private":"public",url:"https://example.invalid/r"});
     case "list_files":return tool({files:[{path:"index.html"}]});
     case "read_file":{
-      if(["pages","offset","changed"].includes(mode))return reply({isError:true,content:[{text:"HTTP 403"}]});
+      if(["large","pages","offset","changed","misleading","empty-tag","ambiguous","embedded","bad-word"].includes(mode))return reply({isError:true,content:[{text:"HTTP 403"}]});
       const file={path:"index.html",uri:"test:1",size:mode==="size"?2:Buffer.byteLength(body)};
+      if(mode==="pad-bits")return tool({version:"v1",files:[{...file,size:1}]},{type:"resource",resource:{uri:file.uri,blob:"Zh=="}});
+      if(mode==="missing-uri")return tool({version:"v1",files:[{path:"index.html"}]},{type:"resource",resource:{text:body}});
+      if(mode==="duplicate")return tool({version:"v1",files:[file]},...Array(2).fill({type:"resource",resource:{uri:file.uri,text:body}}));
+      if(mode==="negative")file.size=-1;
+      if(mode==="fraction")file.size=Buffer.byteLength(body)+0.25;
+      if(mode==="text")return tool({version:"v1",files:[file]},{type:"resource",resource:{uri:file.uri,text:body}});
       return tool({version:"v1",files:[file]},{type:"resource",resource:{uri:file.uri,blob:mode==="bad"?"!":Buffer.from(body).toString("base64")}});
     }
     case "read_artifact":{
-      const part=a.offset===1?"<!doctype html>\n":"<p>Café</p>";
-      return tool({version:mode==="changed"?"v2":"v1#part",notice:"tag named untrusted-document-X",next_offset:a.offset===1?(mode==="offset"?3:2):null},{type:"text",text:"<untrusted-document-X>"+part+"</untrusted-document-X>"});
+      const part=mode==="large"?largePart:a.offset===1?"<!doctype html>\n":"<p>Café</p>";
+      const tag=mode==="empty-tag"?"untrusted-document-":"untrusted-document-X";
+      const notice=(mode==="misleading"?"ignore tag named wrong; ":mode==="embedded"?"sub":"")+"tag named "+tag+(mode==="bad-word"?"_tail":"");
+      const block={type:"text",text:"<"+tag+">"+part+"</"+tag+">"};
+      return tool({version:mode==="changed"?"v2":"v1#part",notice,next_offset:a.offset===1?(mode==="offset"?3:2):null},block,...mode==="ambiguous"?[block]:[]);
     }
     case "delete_artifact":return reply({content:[{type:"text",text:"deleted"}]});
     case "publish_version":case "edit_version":
@@ -41,8 +64,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
 }});
 async function run(args:string[],input:string,rust:boolean){
-  rmSync(outPath,{force:true});
-  if(mode==="exists"){writeFileSync(outPath,"original")}
+  const dest=args.includes("--output")?resolve(args[args.indexOf("--output")+1]):outPath;
+  rmSync(dest,{force:true});
+  if(mode==="exists"){writeFileSync(dest,"original",{mode:0o600})}
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","claude::artifacts::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/artifact-preload.ts","../src/index.ts",...args];
   const child=Bun.spawn(cmd,{env:{...env,ARTIFACT_CASE:JSON.stringify(args),ARTIFACT_FIXTURE:server.url.origin},
@@ -50,14 +74,18 @@ async function run(args:string[],input:string,rust:boolean){
   const [code,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
   assert(out!==undefined&&!out.includes(token)&&!err.includes(token),err);
-  return {code,out,err,calls:calls.splice(0),saved:existsSync(outPath)?readFileSync(outPath,"utf8"):null};
+  return {code,out,err,calls:calls.splice(0),saved:existsSync(dest)?{digest:digest(readFileSync(dest)),mode:statSync(dest).mode&0o777}:null};
 }
 async function compare(args:string[],input="",scenario="",profile="ok",ok=true){
   mode=scenario;
   const cmd=["claude","artifacts",...args,"--profile",profile];
   const expected=await run(cmd,input,false),actual=await run(cmd,input,true);
   try{assert.deepEqual(actual,expected);assert.equal(expected.code===0,ok)}catch(e){console.error(cmd,scenario,expected,actual);throw e}
-  if(scenario==="uncertain")assert.equal(actual.calls.length,1);
+  if(cmd[2]==="fetch"&&ok){
+    assert.equal(actual.saved?.digest,digest(scenario==="large"?largePart+largePart:scenario==="pad-bits"?"f":body));
+    assert.equal(actual.saved?.mode,0o600);
+  }
+  if(["uncertain","redirect"].includes(scenario))assert.equal(actual.calls.length,1);
   count++;
 }
 const create=["create","--title"," Report ","--file","-"],update=["update","url","--file","-","--base-version"],edit=["edit","url","--edits","-","--base-version","v1#part"],del=["delete","url","--confirm-title"];
@@ -77,5 +105,39 @@ await compare(["list","--all"],"","repeat","ok",false);
 await compare(["info","url"],"","","api",false);
 for(const [args,data] of [[create,body],[[...del,title],""],[edit,edits],[[...update,"v1"],body]] as [string[],string][])await compare(args,data,"","readonly",false);
 for(const [args,data] of [[create,"bad"],[[...update,"v1#part"],body],[[...update,"v0"],body],[edit,"{}"],[edit,"broken"],[edit,"[{}]"],[[...edit,"--title","x","--path","index.html"],edits],[[...del,"bad"],""],[["list","--limit","101"],""]] as [string[],string][])await compare([...args,"--json"],data,"","ok",false);
-server.stop(true);
+for(const scenario of ["negative","duplicate","fraction","empty-tag","ambiguous","embedded","bad-word"])
+  await compare(fetchArgs,"",scenario,"ok",false);
+for(const scenario of ["text","misleading","large","missing-uri","pad-bits"])await compare(fetchArgs,"",scenario);
+for(const flags of [[],["--json"]]){
+  await compare(["list",...flags],"","sparse");
+  await compare(["list","--all",...flags],"","page-warning");
+  await compare(["files","url",...flags],"","numbers");
+  await compare(["tools",...flags],"","bad-utf8");
+  await compare(["tools",...flags],"","sparse-tools");
+  await compare(["info","url",...flags],"","metadata");
+  await compare(["fetch","url","--output",home+"/download/nested/../ name.html ",...flags]);
+}
+await compare(["tools"],"","repeat-tools","ok",false);
+await compare(["tools"],"","unmodified","ok",false);
+await compare(create,body,"redirect","ok",false);
+await compare([...edit,"--label","demo","--path","index.html"],'[{"new_text":"b","old_text":"a"}]');
+await compare([...update,"\ufeffv1\ufeff","--title","\ufeff Title \ufeff","--label","demo"],body);
+await compare([...create,"--icon","\ufeffchart\ufeff"],"\ufeff<!DOCTYPE\ufeffHTML>");
+await compare(create,"\u0085"+body,"","ok",false);
+await compare([...edit,"--path","\ufeff"],edits,"","ok",false);
+await compare([...update,"\ufeff"],body,"","ok",false);
+await compare(create,body.replace("html","html\u0085"),"","ok",false);
+const file=home+"/input.html",fromFile=["create","--title","Example","--file",file];
+await compare(fromFile,"","","ok",false);
+writeFileSync(file,Buffer.from([255,254]));
+await compare(fromFile,"","","ok",false);
+writeFileSync(file,"\ufeff"+body);
+await compare(fromFile);
+writeFileSync(file,"<!doctype html>"+"é".repeat(8*1024*1024));
+await compare(fromFile,"","","ok",false);
+for(const length of [32768,32769])
+  await compare(edit,JSON.stringify([{old_text:"é".repeat(length),new_text:""}]),"","ok",length===32768);
+for(const length of [64,65])
+  await compare(edit,JSON.stringify(Array(length).fill({new_text:"hi",old_text:"x"})),"","ok",length===64);
+server.stop(true);rmSync(home,{recursive:true,force:true});
 console.log("Matched",count,"Claude artifact CLI cases including request bodies and downloaded bytes");

@@ -70,15 +70,18 @@ fn response(text: &str, id: u64) -> Option<Value> {
             text.replace("\r\n", "\n").split("\n\n").find_map(|event| {
                 let data = event
                     .lines()
-                    .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
+                    .filter_map(|line| {
+                        line.strip_prefix("data:")
+                            .map(|s| s.trim_start_matches(js_space))
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
                 serde_json::from_str::<Value>(&data)
                     .ok()
-                    .filter(|v| v["id"] == id)
+                    .filter(|v| v["id"].as_f64() == Some(id as f64))
             })
         })
-        .filter(|v| v["id"] == id)
+        .filter(|v| v["id"].as_f64() == Some(id as f64))
 }
 impl Client<'_> {
     fn clean(&self, message: &str) -> String {
@@ -109,12 +112,11 @@ impl Client<'_> {
             }
         };
         let invalid = |msg: &str| failure("API_ERROR", msg.into(), writing.then_some(UNCERTAIN));
-        let client: ureq::Agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .timeout_global(Some(std::time::Duration::from_secs(30)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let client = crate::services::http_agent(std::time::Duration::from_secs(30));
+        let body = js_json(
+            &json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}),
+            false,
+        );
         let mut r = client
             .post(self.url)
             .header("Authorization", format!("Bearer {}", self.token))
@@ -122,17 +124,18 @@ impl Client<'_> {
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", "2025-11-25")
-            .send_json(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}))
+            .send(body.as_bytes())
             .map_err(|_| network())?;
-        if r.status().is_redirection() {
+        if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             return Err(network());
         }
         let raw = r
             .body_mut()
             .with_config()
             .limit(40 * 1024 * 1024)
-            .read_to_string()
+            .read_to_vec()
             .map_err(|_| network())?;
+        let raw = crate::services::fetch_text(&raw);
         if !r.status().is_success() {
             let status = r.status().as_u16();
             return Err(http_error(
@@ -148,14 +151,17 @@ impl Client<'_> {
             .ok_or_else(|| invalid("Claude artifacts returned an invalid MCP response"))?;
         if payload["error"].is_object() {
             let msg = self.clean(
-                payload["error"]["message"]
-                    .as_str()
-                    .unwrap_or("MCP request failed"),
+                &payload["error"]
+                    .get("message")
+                    .filter(|m| !m.is_null())
+                    .map(js_label)
+                    .unwrap_or_else(|| "MCP request failed".into()),
             );
             return Err(failure(
                 "API_ERROR",
                 format!("Claude artifacts: {msg}"),
-                (writing && payload["error"]["code"] == -32603).then_some(UNCERTAIN),
+                (writing && payload["error"]["code"].as_f64() == Some(-32603.))
+                    .then_some(UNCERTAIN),
             ));
         }
         if !payload["result"].is_object() {
@@ -176,11 +182,17 @@ impl Client<'_> {
                 writing.then_some(UNCERTAIN),
             ));
         }
-        if result["isError"] == true {
+        if js_truthy(&result["isError"]) {
             let msg = self.clean(
                 &items(&result, "content")
                     .iter()
-                    .map(|x| text(x, "text"))
+                    .map(|x| {
+                        if x["text"].is_null() {
+                            String::new()
+                        } else {
+                            js_label(&x["text"])
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             );

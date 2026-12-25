@@ -4,6 +4,17 @@ mod input;
 pub(crate) use input::prepare;
 mod transport;
 use super::*;
+use base64::{
+    Engine, alphabet,
+    engine::general_purpose::{GeneralPurpose, PAD},
+};
+
+// Bun checks standard alphabet and padding, then decodes like Buffer.from.
+// The unused bits of the final character do not contribute to the bytes.
+const RESOURCE_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    PAD.with_decode_allow_trailing_bits(true),
+);
 use std::collections::HashSet;
 use std::io::Write;
 fn error(s: &str) -> Error {
@@ -88,8 +99,8 @@ impl Client<'_> {
                 } else {
                     out.as_object_mut().unwrap().shift_remove(next);
                 }
-                if page["search_incomplete"] == true {
-                    out["search_incomplete"] = true.into()
+                if js_truthy(&page["search_incomplete"]) {
+                    out["search_incomplete"] = page["search_incomplete"].clone()
                 }
             }
             if !tools && !a.has("all") || text(&page, next).is_empty() {
@@ -115,40 +126,34 @@ impl Client<'_> {
                         self.call("read_artifact", json!({"slug":slug,"offset":offset}))?;
                     let meta = summary(&result)?;
                     same_version(&meta, text(info, "version"))?;
-                    let tag = text(&meta, "notice")
-                        .split_once("tag named ")
-                        .map(|(_, s)| {
-                            s.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                                .next()
-                                .unwrap_or("")
-                        })
-                        .filter(|s| s.starts_with("untrusted-document-"))
-                        .ok_or_else(|| {
-                            error("The artifact service did not identify its document envelope")
-                        })?;
+                    let tag = document_tag(text(&meta, "notice")).ok_or_else(|| {
+                        error("The artifact service did not identify its document envelope")
+                    })?;
+                    let open = format!("<{tag}>");
+                    let close = format!("</{tag}>");
                     let parts = items(&result, "content")
                         .iter()
                         .filter(|x| x["type"] == "text")
-                        .filter_map(|x| {
-                            text(x, "text")
-                                .strip_prefix(&format!("<{tag}>"))?
-                                .strip_suffix(&format!("</{tag}>"))
-                        })
+                        .filter_map(|x| text(x, "text").strip_prefix(&open)?.strip_suffix(&close))
                         .collect::<Vec<_>>();
                     let [part] = parts.as_slice() else {
                         return Err(error(
                             "The artifact document envelope is incomplete or ambiguous",
                         ));
                     };
-                    if buf.len() + part.len() > 16 * 1024 * 1024 {
-                        return Err(error("Artifact exceeds 16 MiB"));
-                    }
+                    // The publish limit applies to input HTML only. Do not
+                    // expose any bytes until all page revisions agree.
+                    buf.try_reserve(part.len())
+                        .map_err(|_| error("Artifact is too large to download"))?;
                     buf.extend_from_slice(part.as_bytes());
                     if meta["next_offset"].is_null() {
                         return Ok(buf);
                     }
                     let next = offset + part.matches('\n').count();
-                    if next <= offset || !part.ends_with('\n') || meta["next_offset"] != next {
+                    if next <= offset
+                        || !part.ends_with('\n')
+                        || meta["next_offset"].as_f64() != Some(next as f64)
+                    {
                         return Err(error(
                             "Claude artifacts returned inconsistent document pagination; no partial file was saved",
                         ));
@@ -162,13 +167,13 @@ impl Client<'_> {
         same_version(&meta, text(info, "version"))?;
         let file = items(&meta, "files")
             .iter()
-            .find(|f| f["path"] == "index.html" && f["uri"].is_string())
+            .find(|f| f["path"] == "index.html")
             .ok_or_else(|| {
                 error("Claude artifacts did not return the complete index.html resource")
             })?;
         let mut resources = items(&result, "content")
             .iter()
-            .filter(|x| x["type"] == "resource" && x["resource"]["uri"] == file["uri"]);
+            .filter(|x| x["type"] == "resource" && x["resource"].get("uri") == file.get("uri"));
         let resource = &resources.next().ok_or_else(|| {
             error("Claude artifacts did not return the complete index.html resource")
         })?["resource"];
@@ -178,7 +183,7 @@ impl Client<'_> {
             ));
         }
         let data = if let Some(blob) = resource["blob"].as_str() {
-            STANDARD
+            RESOURCE_BASE64
                 .decode(blob)
                 .map_err(|_| error("Claude artifacts returned invalid base64 data"))?
         } else {
@@ -189,8 +194,8 @@ impl Client<'_> {
                 .to_vec()
         };
         if file["size"]
-            .as_u64()
-            .is_some_and(|n| n != data.len() as u64)
+            .as_f64()
+            .is_some_and(|n| n != data.len() as f64)
         {
             return Err(error(
                 "The downloaded artifact size does not match the server; no partial file was saved",
@@ -200,31 +205,10 @@ impl Client<'_> {
     }
     fn write(&mut self, a: &Args, op: &str) -> Result<Value> {
         let mut args = json!({});
-        let raw = a
-            .get("artifact-input")
-            .ok_or_else(|| invalid("Missing artifact input"))?;
-        if op == "edit" {
-            args["edits"] = serde_json::from_str(raw)
-                .map_err(|_| invalid("The edits input is not valid JSON"))?;
-        } else {
-            args["content"] = raw.into()
+        if a.prepared.is_null() {
+            return Err(invalid("Missing artifact input"));
         }
-        if let Some(title) = a.get("title") {
-            args["title"] = title.trim().into()
-        }
-        if let Some(path) = a.get("path") {
-            args["path"] = path.into()
-        }
-        if let Some(label) = a.get("label") {
-            args["label"] = label.into()
-        }
-        if op == "create" {
-            let icon = a.get("icon").unwrap_or("document").trim();
-            if icon.is_empty() {
-                return Err(invalid("Artifact icon must not be empty"));
-            }
-            args["icon"] = icon.into()
-        } else {
+        if op != "create" {
             let version = required(a, "base-version")?;
             let info = self.info(a.arg(0)?)?;
             if revision(text(&info, "version"))? != revision(version)? {
@@ -249,6 +233,22 @@ impl Client<'_> {
                 }
             }
         }
+        args[if op == "edit" { "edits" } else { "content" }] = a.prepared.clone();
+        if let Some(title) = a.get("title") {
+            args["title"] = title.trim_matches(js_space).into()
+        }
+        if op == "create" {
+            let icon = a.get("icon").unwrap_or("document").trim_matches(js_space);
+            if icon.is_empty() {
+                return Err(invalid("Artifact icon must not be empty"));
+            }
+            args["icon"] = icon.into()
+        }
+        for field in ["label", "path"] {
+            if let Some(value) = a.get(field) {
+                args[field] = value.into();
+            }
+        }
         let result = self.call(
             if op == "edit" {
                 "edit_version"
@@ -260,9 +260,28 @@ impl Client<'_> {
         Ok(summary(&result).unwrap_or_else(|_| json!({"content":result["content"]})))
     }
 }
+// Only the named transport envelope is removed. An unrelated mention of
+// another tag earlier in the notice must not hide the document.
+fn document_tag(notice: &str) -> Option<&str> {
+    const PREFIX: &str = "untrusted-document-";
+    notice.match_indices("tag named ").find_map(|(i, label)| {
+        if i > 0 && matches!(notice.as_bytes()[i-1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_')
+        {
+            return None;
+        }
+        let tail = &notice[i + label.len()..];
+        let suffix = tail.strip_prefix(PREFIX)?;
+        let n = suffix
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            .count();
+        let tag = tail[..PREFIX.len() + n].trim_end_matches('-');
+        (tag.len() > PREFIX.len() && tail.as_bytes().get(tag.len()) != Some(&b'_')).then_some(tag)
+    })
+}
 fn required<'a>(a: &'a Args, k: &str) -> Result<&'a str> {
     a.get(k)
-        .map(str::trim)
+        .map(|s| s.trim_matches(js_space))
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid(format!("Missing --{k}")))
 }
@@ -332,8 +351,10 @@ fn execute(ctx: &Context, client: &mut Client) -> Result<()> {
                     info["html"] = String::from_utf8_lossy(&data).as_ref().into();
                     info["bytes"] = data.len().into();
                 } else {
-                    let path = std::path::absolute(required(a, "output")?)?;
-                    if !a.has("force") && path.exists() {
+                    let path = paths::resolve(
+                        a.get("output").ok_or_else(|| invalid("Missing --output"))?,
+                    )?;
+                    if !a.has("force") && path.symlink_metadata().is_ok() {
                         return Err(invalid(
                             "The destination already exists\nSuggestion: Choose another file, or pass --force to replace it",
                         ));
@@ -374,14 +395,20 @@ fn execute(ctx: &Context, client: &mut Client) -> Result<()> {
         out.as_object_mut()
             .unwrap()
             .append(result.as_object_mut().unwrap());
-        println!("{out}");
+        println!("{}", js_json(&out, false));
         return Ok(());
     }
     let t = |k| text(&result, k);
+    let label = |row: &Value, k: &str, default: &str| {
+        row.get(k)
+            .filter(|v| !v.is_null())
+            .map(js_label)
+            .unwrap_or_else(|| default.into())
+    };
     match op {
         "tools" => {
             for r in items(&result, "tools") {
-                println!("{}: {}", text(r, "name"), text(r, "description"))
+                println!("{}: {}", js_field(r, "name"), label(r, "description", ""))
             }
         }
         "list" | "search" => {
@@ -392,7 +419,7 @@ fn execute(ctx: &Context, client: &mut Client) -> Result<()> {
                 println!("{}", list_item(r))
             }
             crate::google::opt(&result, "next_cursor", "Next cursor");
-            if result["search_incomplete"] == true {
+            if js_truthy(&result["search_incomplete"]) {
                 eprintln!("The service marked this search incomplete.")
             }
         }
@@ -408,10 +435,10 @@ fn execute(ctx: &Context, client: &mut Client) -> Result<()> {
             display(t("title")),
             t("slug"),
             t("version"),
-            result["read"].as_str().unwrap_or("unknown"),
-            t("url")
+            label(&result, "read", "unknown"),
+            label(&result, "url", "")
         ),
-        _ => println!("{result:#}"),
+        _ => println!("{}", js_json(&result, true)),
     }
     Ok(())
 }

@@ -3,14 +3,20 @@ use std::io::IsTerminal;
 use std::io::Read;
 
 fn input(path: &str) -> Result<String> {
-    let bytes=if path=="-" {
-        if std::io::stdin().is_terminal(){return Err(invalid("Pipe input on stdin when using - as the input file"))}
-        let mut buf=Vec::new();
-        std::io::stdin().read_to_end(&mut buf).map(|_|buf)
-    }else{std::fs::read(path)}.map_err(|_|invalid("Cannot read the artifact input\nSuggestion: Check the input file path, or use - to read stdin"))?;
+    let bytes = if path == "-" {
+        if std::io::stdin().is_terminal() {
+            return Err(invalid("Pipe input on stdin when using - as the input file"));
+        }
+        let mut buf = Vec::new();
+        std::io::stdin().read_to_end(&mut buf).map(|_| buf)
+    } else {
+        std::fs::read(path)
+    }.map_err(|_| invalid(
+        "Cannot read the artifact input\nSuggestion: Check the input file path, or use - to read stdin"
+    ))?;
     String::from_utf8(bytes).map_err(|_| invalid("Artifact input must be valid UTF-8"))
 }
-fn edits(raw: &str) -> Result<()> {
+fn edits(raw: &str) -> Result<Value> {
     let value: Value =
         serde_json::from_str(raw).map_err(|_| invalid("The edits input is not valid JSON"))?;
     let edits = value
@@ -35,14 +41,18 @@ fn edits(raw: &str) -> Result<()> {
             "All old_text strings together must fit within 64 KiB",
         ));
     }
-    Ok(())
+    let ordered: Vec<_> = edits
+        .iter()
+        .map(|edit| json!({"old_text":edit["old_text"],"new_text":edit["new_text"]}))
+        .collect();
+    Ok(Value::Array(ordered))
 }
 fn html(raw: &str) -> Result<()> {
     let valid = raw
-        .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+        .trim_start_matches(js_space)
         .split_once('>')
         .is_some_and(|(s, _)| {
-            let mut parts = s.split_whitespace();
+            let mut parts = s.split(js_space).filter(|s| !s.is_empty());
             parts
                 .next()
                 .is_some_and(|s| s.eq_ignore_ascii_case("<!doctype"))
@@ -80,7 +90,7 @@ pub(crate) fn prepare(a: &mut Args) -> Result<()> {
             return Ok(());
         }
         "edit" | "update" => {
-            let base = a.get("base-version").unwrap_or("").trim();
+            let base = a.get("base-version").unwrap_or("").trim_matches(js_space);
             if base.is_empty() {
                 return Err(invalid("A base version is required"));
             }
@@ -93,10 +103,14 @@ pub(crate) fn prepare(a: &mut Args) -> Result<()> {
         "create" => (),
         _ => return Ok(()),
     }
-    if a.get("title").is_some_and(|s| s.trim().is_empty()) {
+    if a.get("title")
+        .is_some_and(|s| s.trim_matches(js_space).is_empty())
+    {
         return Err(invalid("Artifact title must not be empty"));
     }
-    if a.get("path").is_some_and(|s| s.trim().is_empty()) {
+    if a.get("path")
+        .is_some_and(|s| s.trim_matches(js_space).is_empty())
+    {
         return Err(invalid("The served file path must not be empty"));
     }
     if a.has("title") && a.has("path") {
@@ -104,11 +118,11 @@ pub(crate) fn prepare(a: &mut Args) -> Result<()> {
     }
     let key = if op == "edit" { "edits" } else { "file" };
     let raw = input(a.get(key).unwrap_or_default())?;
-    if op == "edit" {
+    a.prepared = if op == "edit" {
         edits(&raw)?
     } else {
-        html(&raw)?
-    }
-    a.flags.insert("artifact-input".into(), vec![raw]);
+        html(&raw)?;
+        Value::String(raw)
+    };
     Ok(())
 }

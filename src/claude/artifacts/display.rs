@@ -12,11 +12,15 @@ pub(super) fn display(s: &str) -> &str {
     s
 }
 pub(super) fn list_item(row: &Value) -> String {
-    let field = |k| text(row, k).trim();
+    let field = |k| text(row, k).trim_matches(js_space);
     let mut details = Vec::<String>::new();
     match text(row, "rel") {
         "mine" => details.push("mine".into()),
-        "shared" => details.push(format!("shared {}", field("shared_with_you")).trim().into()),
+        "shared" => details.push(
+            format!("shared {}", field("shared_with_you"))
+                .trim_matches(js_space)
+                .into(),
+        ),
         _ => (),
     }
     let kind = if field("type_title").is_empty() {
@@ -27,12 +31,10 @@ pub(super) fn list_item(row: &Value) -> String {
     if !kind.is_empty() {
         details.push(display(kind).into())
     }
-    if let Ok(date) = chrono::DateTime::parse_from_rfc3339(field("updated_at")) {
-        details.push(
-            date.with_timezone(&chrono::Utc)
-                .format("updated %Y-%m-%d %H:%M UTC")
-                .to_string(),
-        )
+    if let Some(date) =
+        dates::absolute_time(field("updated_at")).and_then(chrono::DateTime::from_timestamp_millis)
+    {
+        details.push(date.format("updated %Y-%m-%d %H:%M UTC").to_string())
     }
     if row["pinned"] == true {
         details.push("pinned".into())
@@ -41,8 +43,13 @@ pub(super) fn list_item(row: &Value) -> String {
         details.push("deleted".into())
     }
     let line = details.join(" · ");
+    let title = row
+        .get("title")
+        .filter(|v| !v.is_null())
+        .map(js_label)
+        .unwrap_or_default();
     [
-        display(text(row, "title")),
+        display(&title),
         &line,
         display(field("description")),
         field("slug"),
