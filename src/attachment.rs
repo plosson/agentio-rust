@@ -1,4 +1,5 @@
 //! Naming rules shared by Slack, Google Chat and Gmail downloads.
+use crate::cli::js_space;
 use std::collections::HashSet;
 use unicode_normalization::UnicodeNormalization;
 
@@ -8,7 +9,11 @@ pub(crate) fn safe(raw: &str, sender: bool) -> String {
         .filter(|c| !c.is_ascii_control())
         .map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c })
         .collect::<String>();
-    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = cleaned
+        .split(js_space)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     let name = cleaned.trim_start_matches('.').trim_end_matches([' ', '.']);
     if name.is_empty() {
         return if sender { "unknown" } else { "attachment" }.into();
@@ -32,7 +37,7 @@ pub(crate) fn safe(raw: &str, sender: bool) -> String {
                 }
             })
             .collect::<String>();
-        format!("{}{ext}", stem.trim_end())
+        format!("{}{ext}", stem.trim_end_matches(js_space))
     } else {
         name.to_owned()
     };

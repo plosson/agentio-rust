@@ -11,7 +11,7 @@ const headers=Object.entries({From:"Ada",To:"one@example.org,two@example.org",Cc
 headers.push({name:"SUBJECT",value:"Revised"},{name:"subject",value:""});
 const part=(mimeType:string,data:string)=>({mimeType,body:{data:encoded(data)}});
 const file=(filename:string,attachmentId:string,size=2048)=>({filename,body:{attachmentId,size}});
-const files=[file("../Résumé.pdf","a"),file("_RÉSUMÉ.PDF","b",1234567),file("...","c",1),file("ab\t  c\\d.txt","d"),file("z".repeat(130)+".html","e"),file("skip",""),file("none","no-data")];
+const files=[file("../Résumé.pdf","a"),file("_RÉSUMÉ.PDF","b",1234567),file("...","c",1),file("ab\t  c\\d.txt","d"),file("z".repeat(130)+".html","e"),file("team\ufeffnotes.txt","f"),file("TEAM notes.txt","g"),file("one\u0085two.txt","h"),file("skip",""),file("none","no-data")];
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=decodeURIComponent(u.pathname);

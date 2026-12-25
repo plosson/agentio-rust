@@ -74,6 +74,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       {name:"b",contentName:"no ref"},
       {name:"c",contentName:"ok",attachmentDataRef:{resourceName:"ok"}},
       {name:"d",contentName:"OK",attachmentDataRef:{resourceName:"ok"}},
+      {name:"f",contentName:"team\ufeffnotes.txt",attachmentDataRef:{resourceName:"ok"}},
+      {name:"g",contentName:"TEAM notes.txt",attachmentDataRef:{resourceName:"ok"}},
+      {name:"h",contentName:"one\u0085two.txt",attachmentDataRef:{resourceName:"ok"}},
       {name:"e",contentName:"no export",contentType:"application/vnd.google-apps.form",driveDataRef:{driveFileId:"abc"}}
     ]}]});
     if(path.includes("/denied/"))return fail(403);

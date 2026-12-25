@@ -93,7 +93,7 @@ fn store_response(
     Ok(n)
 }
 pub(super) fn download(api: &Api, a: &Args) -> Result<()> {
-    let id = canvases::file_id(a.arg(0)?.trim())?;
+    let id = canvases::file_id(a.arg(0)?.trim_matches(js_space))?;
     let info = file(&api.call("files.info", json!({"file":id}))?["file"]);
     let path = destination(a.get("out"), text(&info, "name"))?;
     let (n, f) = save(api, &info, &path)?;

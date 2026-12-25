@@ -32,6 +32,11 @@ pub(crate) fn endpoint(url: &str) -> String {
         if let Some(tail) = url.strip_prefix("https://files.slack.com/") {
             return format!("{origin}/storage/{tail}");
         }
+        if let Some(tail) = url.strip_prefix("https://cdn.example.test/") {
+            let cdn = std::env::var("SLACK_CDN_FIXTURE").unwrap();
+            assert!(cdn.starts_with("http://127.0.0.1:"));
+            return format!("{cdn}/{tail}");
+        }
         if url.starts_with("https://hooks.slack.com/") {
             return format!("{origin}/webhook");
         }

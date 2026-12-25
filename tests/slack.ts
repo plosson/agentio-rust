@@ -24,11 +24,43 @@ const channels=[
 ];
 let mode="",count=0;
 const calls:any[]=[];
+let native=false,active=0,peak=0;
+const cdn=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
+  const u=new URL(req.url);
+  calls.push(["cdn",u.pathname+u.search,req.headers.has("authorization")]);
+  if(req.headers.has("authorization"))return new Response(null,{status:403});
+  if(mode==="cdn-chain"&&u.pathname==="/signed")return new Response(null,{status:307,headers:{location:"/finished"}});
+  if(mode==="cdn-return"){
+    const location=native?"https://files.slack.com/returned":server.url.origin+"/storage/returned";
+    return new Response(null,{status:303,headers:{location}});
+  }
+  if(mode==="cdn-denied")return new Response(null,{status:403});
+  return new Response(new Uint8Array([0,8,7,128]));
+}});
+const names=["Report.pdf","report.PDF","a,b.csv","Cafe\u0301.pdf","Café.pdf","../sheet:1.txt","gone"];
+
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const method=new URL(req.url).pathname.replace("/api/",""),hook=method==="/webhook";
+  if(method==="/storage/returned"){
+    calls.push(["return",req.headers.has("authorization")]);
+    if(req.headers.has("authorization"))return new Response(null,{status:403});
+    return new Response("returned");
+  }
   if(method.startsWith("/storage/")){
     assert.equal(req.headers.get("authorization"),"Bearer "+token);
     calls.push([method,req.method]);
+    if(mode.startsWith("cdn")){
+      const origin=native?"https://cdn.example.test":cdn.url.origin.replace("127.0.0.1","localhost");
+      return new Response(null,{status:302,headers:{location:origin+"/signed?file=letter%20one"}});
+    }
+    if(mode==="zero")return new Response(null,{status:204});
+    if(mode==="batch"){
+      const index=Number(method.split("/").pop());
+      peak=Math.max(peak,++active);
+      await Bun.sleep(index?90:320);
+      active--;
+      return new Response(new Uint8Array([index,0,255]),{status:index===2?403:200});
+    }
     if(mode==="redirect"&&method!=="/storage/final")return new Response(null,{status:302,headers:{location:"final"}});
     if(mode==="html"||mode==="html-file")return new Response("<html><body><div class=quip-canvas-content><p>Hi <strong>there</strong></p></div></body></html>",{headers:{"content-type":"text/html"}});
     if(mode==="signin")return new Response("<html>sign in</html>",{headers:{"content-type":"text/html"}});
@@ -55,6 +87,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const page=(name:string,rows:any[])=>ok({[name]:p.cursor?rows.slice(2):rows.slice(0,2),response_metadata:{next_cursor:p.cursor?"":"p2"}});
   const root={type:"message",ts:"1704067201.000001",text:"Hi <@U02> &amp; welcome",user:"U01",reply_count:1,
     files:[{id:"F000001",name:"report.bin",size:5,mimetype:"application/octet-stream"}]};
+  if(mode==="batch")root.files=names.map((name,i)=>({id:"F00000"+i,name,size:3,mimetype:"text/plain",
+    ...i===6?{mode:"tombstone"}:{url_private_download:"https://files.slack.com/"+i}}));
   if(mode==="linked")Object.assign(root.files[0],{url_private_download:"https://files.slack.com/path"});
   if(mode==="skipped")root.files=["external","hidden_by_limit","tombstone"].map((mode,i)=>({...root.files[0],id:"F00000"+i,mode}));
   const reply={type:"message",ts:"1704067202.000002",thread_ts:root.ts,text:"Hello",user:"U02"};
@@ -71,6 +105,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     case "files.list":return ok({files:[{filetype:"quip",id:"F000002",title:"Report",user:"U01",updated:100,created:80,permalink:"https://team.slack.com/docs/T01/F000002"},
       {filetype:"quip",id:"F000003",title:"Two",user:"U02",updated:110,linked_channel_id:"G02"},{filetype:"txt",id:"F000004"}]});
     case "files.info":
+      if(mode.startsWith("name:"))return ok({file:{id:p.file,name:mode.slice(5),url_private_download:"https://files.slack.com/path"}});
+      if(mode==="bad-link")return ok({file:{id:p.file,name:"bad.bin",url_private_download:"not a URL"}});
+      if(mode==="scope-list")return Response.json({ok:false,error:"missing_scope",needed:"files:read,channels:read",provided:"chat:write"});
+      if(mode==="scope-empty")return Response.json({ok:false,error:"missing_scope"});
       if(mode==="html-file")return ok({file:{id:p.file,name:"page.html",mimetype:"text/html",url_private_download:"https://files.slack.com/path"}});
       return ok({file:{id:p.file,name:"report.bin",title:"Report",size:5,mimetype:"application/octet-stream",mode:mode==="external"?"external":"hosted",
       filetype:p.file==="F000002"?"quip":"binary",permalink:"https://team.slack.com/files/U01/"+p.file,
@@ -96,18 +134,27 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 }});
 const folder=home+"/downloads";
 async function run(args:string[],input:string,rust:boolean){
+  native=rust;peak=0;
   calls.length=0;
   rmSync(home+"/config/cache/slack",{force:true,recursive:true});
   rmSync(folder,{force:true,recursive:true});
   mkdirSync(folder);
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","slack::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/slack-preload.ts","../src/index.ts",...args];
-  const child=Bun.spawn(cmd,{env:{...process.env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:server.url.origin},
+  const child=Bun.spawn(cmd,{env:{...process.env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:server.url.origin,SLACK_CDN_FIXTURE:cdn.url.origin},
     stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
-  const [code,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  const [code,text,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  let err=stderr;
+  if(mode==="batch"){
+    // Completions race, but the requests and progress records must all match.
+    const writes=calls.filter(c=>c[0].startsWith("/storage/")).sort();
+    calls.splice(0,calls.length,...calls.filter(c=>!c[0].startsWith("/storage/")),...writes);
+    err=err.split("\n").sort().join("\n");
+    if(!args.includes("--dry-run"))assert.equal(peak,4);
+  }
   const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
   assert(out!==undefined&&![token,webhookUrl].some(s=>out.includes(s)||err.includes(s)),err);
-  return {code,out,err,calls:calls.slice(),saved:readdirSync(folder).map(p=>[p,readFileSync(folder+"/"+p,"hex")])};
+  return {code,out,err,calls:calls.slice(),saved:readdirSync(folder).sort().map(p=>[p,readFileSync(folder+"/"+p,"hex")])};
 }
 async function compare(args:string[],scenario="",ok=true,profile="demo",input=""){
   mode=scenario;
@@ -148,13 +195,34 @@ async function setup(kind:string,secret:string,scenario="",channel=""){
   }
   count++;
 }
+const range=["--since","2024-01-01","--until","2024-01-02"];
+const fetchFile=["download","F000001","--json","--out",folder];
+for(const scenario of ["zero","429","scope-list","scope-empty","bad-link","cdn","cdn-chain","cdn-return","cdn-denied"]){
+  await compare(fetchFile,scenario,["zero","cdn","cdn-chain","cdn-return"].includes(scenario));
+  if(scenario.startsWith("cdn")){
+    if(scenario==="cdn-return")assert.deepEqual(calls.at(-1),["return",false]);
+    assert.deepEqual(calls.filter(c=>c[0]==="cdn"),[["cdn","/signed?file=letter%20one",false],
+       ...scenario==="cdn-chain"?[["cdn","/finished",false]]:[]]);
+  }
+}
+for(const name of ["...","../folder/file.txt","..\\name","  text\ufefffile.txt ","foo\u0085bar","a".repeat(114)+"🍕🍕.pdf"]){
+  await compare(fetchFile,"name:"+name);
+}
+await compare(["download","\ufeffF000001\ufeff","--json","--out",folder]);
+for(const dry of [true,false]){
+  await compare(["attachments",...range,"--out",folder,"--json",...dry?["--dry-run"]:[]],"batch",dry);
+  const manifest=JSON.parse(readFileSync(folder+"/manifest.json","utf8"));
+  assert.deepEqual(manifest.map(e=>e.name),names);
+  assert.deepEqual(manifest.map(e=>e.status),dry?[...Array(6).fill("planned"),"skipped"]:["saved","saved","failed","saved","saved","saved","skipped"]);
+}
+cdn.stop(true);
 for(const secret of ["bad","xoxb-fake","xoxp-","xoxp-abc_invalid",token])await setup("token",secret);
 await setup("token",token,"error:invalid_auth");
 await setup("webhook","https://invalid.example/path");
 await setup("webhook",webhookUrl,"bad");
 await setup("webhook",webhookUrl,"","reports");
 await setup("webhook",webhookUrl);
-const range=["--since","2024-01-01","--until","2024-01-02"];
+
 // A webhook profile can still reject malformed input before needing a user token.
 for(const args of [
   ["download","bad"],["download","F000001"],["messages"],["messages",...range],
