@@ -32,6 +32,8 @@ const pg=[
   "SELECT '{\"a\":true}'::jsonb AS obj, ARRAY['{}'::jsonb,NULL,'[1,2]'::jsonb] AS data, 'hello'::varchar AS label",
 ];
 const my=[
+  "SELECT CAST('11:15:17.120' AS TIME(3)) AS t, CAST('-04:11:12.000' AS TIME(3)) AS negative, CAST('00:00:00' AS TIME(6)) AS t0",
+  "SELECT CAST('838:59:59' AS TIME) AS maximum, CAST('-131:43:02.201000' AS TIME(6)) AS negative, 0.0000 AS zero",
   "SELECT CAST('{\"a\":[1.00,-0.0,9007199254740993],\"z\":1.0,\"1\":1}' AS JSON) AS obj",
 
   "SELECT 485 AS n, 9007199254740993 AS big, 12.3400 AS d, TRUE AS flag",
@@ -47,21 +49,19 @@ try{
     ["mysql","mysql://demo:fixture@my:3306/test",my]
   ] as const){
     run(true,["sql","profile","add","--profile",name],url+"\n");
-    if(name==="postgres"){
-      for(const sql of ["CREATE TEMPORARY TABLE work(id int); INSERT INTO work VALUES (1),(2); SELECT * FROM work ORDER BY id",
-          "SELECT 1 AS one; SELECT 2 AS two", "SELECT 1 AS x; SELECT 2 AS y WHERE FALSE; SELECT 3 AS z",
-          "SELECT 1 as x WHERE FALSE; SELECT 2 as y WHERE FALSE", "SELECT 1 AS x UNION ALL SELECT 2; SELECT 3 AS y"]){
-        for(const limit of ["1","100"]){
-          const args=["sql","query",sql,"--profile",name,"--limit",limit];
-          assert.deepEqual(run(true,args),run(false,args));
-          count++;
-        }
+    for(const sql of ["CREATE TEMPORARY TABLE work(id int); INSERT INTO work VALUES (1),(2); SELECT * FROM work ORDER BY id",
+        "SELECT 1 AS one; SELECT 2 AS two", "SELECT 1 AS x; SELECT 2 AS y WHERE FALSE; SELECT 3 AS z",
+        "SELECT 1 as x WHERE FALSE; SELECT 2 as y WHERE FALSE", "SELECT 1 AS x UNION ALL SELECT 2; SELECT 3 AS y"]){
+      for(const limit of ["1","100"]){
+        const args=["sql","query",sql,"--profile",name,"--limit",limit];
+        assert.deepEqual(run(true,args),run(false,args));
+        count++;
       }
     }
     if(name==="mysql"){
       for(const sql of [
-        "CREATE TABLE typed_rows (i BIGINT, u BIGINT UNSIGNED, f FLOAT, b BINARY(3), t TIMESTAMP(6), j JSON)",
-        "INSERT INTO typed_rows VALUES (2147483648,4294967295,1.34,x'0001ff','2022-01-01 10:20:30.123999','[1,2]'),(-2147483648,4294967296,NULL,NULL,NULL,NULL)"
+        "CREATE TABLE typed_rows (i BIGINT, u BIGINT UNSIGNED, f FLOAT, b BINARY(3), t TIMESTAMP(6), j JSON, flag BIT(1), bits BIT(2), y YEAR, label ENUM('yes','no'), enabled BOOL)",
+        "INSERT INTO typed_rows VALUES (2147483648,4294967295,1.34,x'0001ff','2022-01-01 10:20:30.123999','[1,2]',1,1,2024,'yes',2),(-2147483648,4294967296,NULL,NULL,NULL,NULL,0,3,2000,'no',0)"
       ])run(true,["sql","query",sql,"--profile",name]);
     }
     for(const readOnly of [false,true]){

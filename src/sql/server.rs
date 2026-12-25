@@ -2,7 +2,68 @@
 //! Bun's server drivers, which differs from both SQLite and serde defaults.
 use super::*;
 use chrono::{DateTime, NaiveDate, NaiveTime, SecondsFormat, Utc};
-use sqlx::types::BigDecimal;
+use sqlx::{Either, Executor};
+use std::future::poll_fn;
+
+pub(super) async fn execute<DB: sqlx::Database>(
+    db: &mut DB::Connection,
+    begin: &str,
+    row: fn(&DB::Row) -> Result<Value>,
+    query: &str,
+    readonly: bool,
+    limit: usize,
+) -> Result<(Vec<Value>, usize)>
+where
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+{
+    if readonly {
+        sqlx::raw_sql(begin)
+            .execute(&mut *db)
+            .await
+            .map_err(failure)?;
+    }
+    let result = async {
+        if readonly {
+            // Keep the server-side single-statement guarantee in addition to
+            // the CLI policy. Parse on the same connection without executing.
+            db.prepare(query).await?;
+        }
+        let mut stream = sqlx::raw_sql(query).fetch_many(&mut *db);
+        let mut sets = Vec::new();
+        let mut rows = Vec::new();
+        while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            match item? {
+                Either::Left(_) => sets.push(std::mem::take(&mut rows)),
+                Either::Right(row) => rows.push(row),
+            }
+        }
+        Ok::<_, sqlx::Error>(sets)
+    }
+    .await;
+    if readonly {
+        sqlx::raw_sql("ROLLBACK")
+            .execute(&mut *db)
+            .await
+            .map_err(failure)?;
+    }
+    let mut sets = result.map_err(failure)?;
+    // With multiple statements the outer list contains whole result sets.
+    if sets.len() <= 1 {
+        let rows = sets.pop().unwrap_or_default();
+        let count = rows.len();
+        Ok((
+            rows.iter().take(limit).map(row).collect::<Result<_>>()?,
+            count,
+        ))
+    } else {
+        let count = sets.len();
+        let mut out = Vec::new();
+        for rows in sets.iter().take(limit) {
+            out.push(Value::Array(rows.iter().map(row).collect::<Result<_>>()?));
+        }
+        Ok((out, count))
+    }
+}
 
 pub(super) fn buffer(bytes: Vec<u8>) -> Value {
     json!({"type":"Buffer","data":bytes})
@@ -28,12 +89,15 @@ pub(super) fn number(v: f64) -> Value {
     }
 }
 
-fn float(v: f32) -> Value {
-    // Match the database's shortest decimal rendering of a single precision value.
-    number(v.to_string().parse().unwrap_or(v as f64))
+pub(super) fn mysql(r: &sqlx::mysql::MySqlRow) -> Result<Value> {
+    let mut obj = json!({});
+    for (i, col) in r.columns().iter().enumerate() {
+        obj[col.name()] = mysql_value(r, i)?;
+    }
+    Ok(obj)
 }
 
-pub(super) fn mysql(r: &sqlx::mysql::MySqlRow, i: usize) -> Result<Value> {
+fn mysql_value(r: &sqlx::mysql::MySqlRow, i: usize) -> Result<Value> {
     if r.try_get_raw(i).map_err(failure)?.is_null() {
         return Ok(Value::Null);
     }
@@ -41,19 +105,22 @@ pub(super) fn mysql(r: &sqlx::mysql::MySqlRow, i: usize) -> Result<Value> {
     Ok(match kind {
         "DATE" => date(r.try_get(i).map_err(failure)?),
         "DATETIME" | "TIMESTAMP" => timestamp(r.try_get(i).map_err(failure)?),
-        "TIME" => {
-            let time = r
-                .try_get::<sqlx::mysql::types::MySqlTime, _>(i)
-                .map_err(failure)?
-                .to_string();
-            let digits = time.trim_start_matches('-');
-            if digits.as_bytes().get(1) == Some(&b':') {
-                Value::String(format!(
-                    "{}0{digits}",
-                    if time.starts_with('-') { "-" } else { "" }
-                ))
+        // Text protocol preserves display precision, including trailing zeros.
+        "TIME" | "DECIMAL" => r.try_get_unchecked::<String, _>(i).map_err(failure)?.into(),
+        "YEAR" => r.try_get_unchecked::<u16, _>(i).map_err(failure)?.into(),
+        "BIT" => {
+            let bytes = r.try_get_unchecked::<Vec<u8>, _>(i).map_err(failure)?;
+            // SQLx exposes BIT width only in serialized column metadata.
+            let metadata = serde_json::to_value(r.column(i).type_info()).ok();
+            if metadata
+                .as_ref()
+                .and_then(|v| v.get("max_size"))
+                .and_then(Value::as_u64)
+                == Some(1)
+            {
+                Value::Bool(bytes.first() == Some(&1))
             } else {
-                Value::String(time)
+                buffer(bytes)
             }
         }
         // Bun returns BIGINT as a number only within the corresponding 32-bit range.
@@ -73,15 +140,9 @@ pub(super) fn mysql(r: &sqlx::mysql::MySqlRow, i: usize) -> Result<Value> {
                 value.to_string().into()
             }
         }
-        "DECIMAL" => r
-            .try_get::<BigDecimal, _>(i)
-            .map_err(failure)?
-            .to_plain_string()
-            .into(),
-        "FLOAT" => float(r.try_get(i).map_err(failure)?),
-        "DOUBLE" => number(r.try_get(i).map_err(failure)?),
+        "FLOAT" | "DOUBLE" => number(r.try_get_unchecked(i).map_err(failure)?),
         "JSON" => r.try_get::<Value, _>(i).map_err(failure)?,
-        "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" | "VARBINARY" | "BIT" => {
+        "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" | "VARBINARY" => {
             buffer(r.try_get_unchecked::<Vec<u8>, _>(i).map_err(failure)?)
         }
         _ => common!(r, i, i64, u64, i32, u32, i16, u16, i8, u8, String, Value),

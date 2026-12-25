@@ -6,65 +6,9 @@ use super::{
 };
 use chrono::{DateTime, NaiveDateTime};
 use serde_json::{Value, json};
-use sqlx::{Column, Either, Executor, PgConnection, Row, TypeInfo, ValueRef, postgres::PgRow};
-use std::future::poll_fn;
+use sqlx::{Column, Row, TypeInfo, ValueRef, postgres::PgRow};
 
-pub(super) async fn execute(
-    db: &mut PgConnection,
-    query: &str,
-    readonly: bool,
-    limit: usize,
-) -> Result<(Vec<Value>, usize)> {
-    if readonly {
-        sqlx::raw_sql("BEGIN READ ONLY")
-            .execute(&mut *db)
-            .await
-            .map_err(failure)?;
-    }
-    let result = async {
-        if readonly {
-            // Keep the server-side single-statement guarantee in addition to
-            // the CLI policy. Parse on the same connection without executing.
-            db.prepare(query).await?;
-        }
-        let mut stream = sqlx::raw_sql(query).fetch_many(&mut *db);
-        let mut sets = Vec::new();
-        let mut rows = Vec::new();
-        while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-            match item? {
-                Either::Left(_) => sets.push(std::mem::take(&mut rows)),
-                Either::Right(row) => rows.push(row),
-            }
-        }
-        Ok::<_, sqlx::Error>(sets)
-    }
-    .await;
-    if readonly {
-        sqlx::raw_sql("ROLLBACK")
-            .execute(&mut *db)
-            .await
-            .map_err(failure)?;
-    }
-    let mut sets = result.map_err(failure)?;
-    // With multiple statements the outer list contains whole result sets.
-    if sets.len() <= 1 {
-        let rows = sets.pop().unwrap_or_default();
-        let count = rows.len();
-        Ok((
-            rows.iter().take(limit).map(row).collect::<Result<_>>()?,
-            count,
-        ))
-    } else {
-        let count = sets.len();
-        let mut out = Vec::new();
-        for rows in sets.iter().take(limit) {
-            out.push(Value::Array(rows.iter().map(row).collect::<Result<_>>()?));
-        }
-        Ok((out, count))
-    }
-}
-
-fn row(r: &PgRow) -> Result<Value> {
+pub(super) fn row(r: &PgRow) -> Result<Value> {
     let mut obj = json!({});
     for (i, col) in r.columns().iter().enumerate() {
         let raw = r.try_get_raw(i).map_err(failure)?;

@@ -16,7 +16,9 @@ rpassword = "7"
 rustix = { version = "1", features = ["event", "termios", "process", "system"] }
 tokio = { version = "1", features = ["rt", "net", "time", "sync"] }
 libsqlite3-sys = { version = "0.30.1", default-features = false }
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql", "sqlite", "chrono", "json", "uuid","bigdecimal"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql", "sqlite", "chrono", "json", "uuid"] }
+# Expose column width through SQLx serialized statement metadata for BIT(1).
+sqlx-mysql = { version = "0.8.6", default-features = false, features = ["offline"] }
 url = "2"
 unicode-normalization = "0.1"
 icu_collator = "2"

@@ -50,7 +50,12 @@ fn single(sql: &str) -> Result<()> {
             _ => code.push(c),
         }
     }
-    if code.split(';').filter(|s| !s.trim().is_empty()).count() != 1 {
+    if code
+        .split(';')
+        .filter(|s| !s.trim_matches(js_space).is_empty())
+        .count()
+        != 1
+    {
         return Err(Error(
             "PERMISSION_DENIED",
             "Read-only SQL profiles accept exactly one statement".into(),
@@ -127,15 +132,14 @@ fn sqlite(r: &sqlx::sqlite::SqliteRow, i: usize) -> Result<Value> {
     }
     Ok(value)
 }
-mod server;
-use server::mysql;
 mod postgres;
+mod server;
 // Bun's SQLite driver executes only the first statement. Let SQLite itself
 // handle semicolons in strings, comments and CREATE TRIGGER bodies.
 fn sqlite_statement(sql: &str) -> Result<&str> {
     let mut text = sql;
     loop {
-        text = text.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
+        text = text.trim_start_matches(|c: char| js_space(c) || c == ';');
         if text.starts_with("--") {
             text = text.split_once('\n').map_or("", |(_, tail)| tail);
         } else if let Some(rest) = text.strip_prefix("/*") {
@@ -160,6 +164,45 @@ fn sqlite_statement(sql: &str) -> Result<&str> {
     }
     Ok(text)
 }
+async fn sqlite_query(
+    db: &mut SqliteConnection,
+    query: &str,
+    readonly: bool,
+    limit: usize,
+) -> Result<(Vec<Value>, usize)> {
+    if readonly {
+        sqlx::raw_sql("PRAGMA query_only=ON")
+            .execute(&mut *db)
+            .await
+            .map_err(failure)?;
+    }
+    let statement = sqlite_statement(query)?;
+    // SQLx trims Unicode whitespace before SQLite sees the statement.
+    // Preserve non-ASCII characters that SQLite treats as identifier bytes.
+    let protected;
+    let statement = if statement.starts_with('\u{85}')
+        || statement.ends_with(|c: char| !c.is_ascii() && c.is_whitespace())
+    {
+        protected = format!("/**/{statement}/**/");
+        &protected
+    } else {
+        statement
+    };
+    let rows = sqlx::query(statement)
+        .fetch_all(db)
+        .await
+        .map_err(failure)?;
+    let mut out = Vec::new();
+    for r in rows.iter().take(limit) {
+        let mut obj = json!({});
+        for (i, col) in r.columns().iter().enumerate() {
+            obj[col.name()] = sqlite(r, i)?;
+        }
+        out.push(obj);
+    }
+    Ok((out, rows.len()))
+}
+
 async fn execute(
     url: &str,
     query: &str,
@@ -168,34 +211,6 @@ async fn execute(
 ) -> Result<(Vec<Value>, usize)> {
     if readonly {
         single(query)?
-    }
-    macro_rules! fetch {
-        ($db:ident,$decode:ident,$statement:expr,$begin:expr,$rollback:expr) => {{
-            if readonly {
-                sqlx::raw_sql($begin)
-                    .execute(&mut $db)
-                    .await
-                    .map_err(failure)?;
-            }
-            let statement = $statement;
-            let result = sqlx::query(statement).fetch_all(&mut $db).await;
-            if readonly {
-                sqlx::raw_sql($rollback)
-                    .execute(&mut $db)
-                    .await
-                    .map_err(failure)?;
-            }
-            let rows = result.map_err(failure)?;
-            let mut out = Vec::new();
-            for r in rows.iter().take(limit) {
-                let mut obj = json!({});
-                for (i, col) in r.columns().iter().enumerate() {
-                    obj[col.name()] = $decode(r, i)?
-                }
-                out.push(obj)
-            }
-            Ok((out, rows.len()))
-        }};
     }
     match url.split(':').next().unwrap_or("") {
         "sqlite" | "file" if !url.contains("://:memory:") => {
@@ -211,33 +226,37 @@ async fn execute(
             let mut db = SqliteConnection::connect_with(&opts)
                 .await
                 .map_err(failure)?;
-            fetch!(
-                db,
-                sqlite,
-                sqlite_statement(query)?,
-                "PRAGMA query_only=ON",
-                "PRAGMA query_only=OFF"
-            )
+            sqlite_query(&mut db, query, readonly, limit).await
         }
         "postgres" | "postgresql" => {
             let mut db = PgConnection::connect(url).await.map_err(failure)?;
-            postgres::execute(&mut db, query, readonly, limit).await
+            server::execute::<sqlx::Postgres>(
+                &mut db,
+                "BEGIN READ ONLY",
+                postgres::row,
+                query,
+                readonly,
+                limit,
+            )
+            .await
         }
         "mysql" => {
             let mut db = MySqlConnection::connect(url).await.map_err(failure)?;
-            fetch!(db, mysql, query, "START TRANSACTION READ ONLY", "ROLLBACK")
+            server::execute::<sqlx::MySql>(
+                &mut db,
+                "START TRANSACTION READ ONLY",
+                server::mysql,
+                query,
+                readonly,
+                limit,
+            )
+            .await
         }
         _ if url == ":memory:" || url == "sqlite://:memory:" => {
             let mut db = SqliteConnection::connect("sqlite::memory:")
                 .await
                 .map_err(failure)?;
-            fetch!(
-                db,
-                sqlite,
-                sqlite_statement(query)?,
-                "PRAGMA query_only=ON",
-                "PRAGMA query_only=OFF"
-            )
+            sqlite_query(&mut db, query, readonly, limit).await
         }
         _ => Err(invalid("Expected a PostgreSQL, MySQL or SQLite URL")),
     }
@@ -364,7 +383,7 @@ pub fn prepare(a: &mut Args) -> Result<()> {
         if !std::io::stdin().is_terminal() {
             std::io::stdin().read_to_string(&mut sql)?;
         }
-        let sql = sql.trim();
+        let sql = sql.trim_matches(js_space);
         if sql.is_empty() {
             return Err(invalid(
                 "Query is required. Provide as argument or pipe via stdin.",
@@ -415,7 +434,7 @@ fn normalize_result(value: &mut Value) {
 
 pub fn run(ctx: &Context) -> Result<()> {
     let sql = ctx.args.arg(0)?;
-    if sql.trim().is_empty() {
+    if sql.trim_matches(js_space).is_empty() {
         return Err(invalid("Query is required"));
     }
     let limit = ctx

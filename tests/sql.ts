@@ -30,8 +30,8 @@ assert.equal(add.status,0,add.err);
 const query = "SELECT 1 AS id UNION ALL SELECT 2";
 for(const limit of ["0","-1","1.9","1row","+1","  1","0002","1e2","no","2","9999999999999999999999"])
   check(["query",query,"--limit",limit]);
-for(const input of ["","    ","\nSELECT 2\n",query]) check(["query"],input);
-const queries = ["SELECT 3 AS label, 2 AS '8', 5 AS '2', 4 AS '01'","   ",";","SELECT 1.0 AS n","SELECT 2.5 AS n","SELECT null AS a, true AS b","SELECT 1 AS x, 2 AS x","SELECT x'0041' AS bytes","SELECT 'héllo' AS text","SELECT 12345678901234567 AS n","SELECT 1/0 AS n","SELECT * FROM absent","BAD SQL","SELECT '; commit' AS quoted /* ; */","SELECT 1; SELECT 2"];
+for(const input of ["","    ","\ufeff","\ufeff SELECT 4 \ufeff","\u0085","\nSELECT 2\n",query]) check(["query"],input);
+const queries = ["\ufeff","\u0085","SELECT 3 AS label, 2 AS '8', 5 AS '2', 4 AS '01'","   ",";","SELECT 1.0 AS n","SELECT 2.5 AS n","SELECT null AS a, true AS b","SELECT 1 AS x, 2 AS x","SELECT x'0041' AS bytes","SELECT 'héllo' AS text","SELECT 12345678901234567 AS n","SELECT 1/0 AS n","SELECT * FROM absent","BAD SQL","SELECT '; commit' AS quoted /* ; */","SELECT 1; SELECT 2"];
 for(const sql of queries) check(["query",sql]);
 // Check the database itself. Discarding extra result rows would still allow
 // a trailing write to take effect.
