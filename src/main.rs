@@ -226,6 +226,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
                 discourse::topic_id(&a)?;
             }
             Some("elastic") => elastic::prepare(&mut a)?,
+            Some("claude") => claude::prepare(&mut a)?,
             Some("jev") => jev::prepare(&mut a)?,
             Some("pagerio") => pagerio::prepare(&a)?,
             Some("notes") => notes::prepare(&mut a)?,

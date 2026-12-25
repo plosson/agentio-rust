@@ -8,8 +8,9 @@ use crate::{
     cli::*,
     google::{items, text},
     plugins::Context,
-    profiles, services,
+    profiles,
 };
+pub(crate) use artifacts::prepare;
 use ask::external::Tool;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};

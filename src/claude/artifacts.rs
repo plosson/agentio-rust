@@ -1,3 +1,8 @@
+mod display;
+use display::{display, list_item};
+mod input;
+pub(crate) use input::prepare;
+mod transport;
 use super::*;
 use std::collections::HashSet;
 use std::io::Write;
@@ -10,94 +15,20 @@ struct Client<'a> {
     id: u64,
 }
 impl Client<'_> {
-    fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.id += 1;
-        let client: ureq::Agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .timeout_global(Some(std::time::Duration::from_secs(30)))
-            .http_status_as_error(false)
-            .build()
-            .into();
-        let mut r=client.post(self.url).header("Authorization",format!("Bearer {}",self.token)).header("User-Agent","claude-code/2.1.346 (cli)").header("Accept","application/json, text/event-stream").header("MCP-Protocol-Version","2025-11-25").send_json(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params})).map_err(|_|Error("NETWORK_ERROR","Cannot confirm the artifact request. Check the current version before retrying a write.".into()))?;
-        if !r.status().is_success() {
-            return Err(Error(
-                match r.status().as_u16() {
-                    401 | 403 => "AUTH_FAILED",
-                    429 => "RATE_LIMITED",
-                    404 => "NOT_FOUND",
-                    _ => "API_ERROR",
-                },
-                format!("Claude artifacts answered HTTP {}", r.status()),
-            ));
-        }
-        let raw = r
-            .body_mut()
-            .with_config()
-            .limit(40 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|_| error("Incomplete artifact response"))?;
-        let payload = serde_json::from_str::<Value>(&raw)
-            .ok()
-            .or_else(|| {
-                raw.replace("\r\n", "\n").split("\n\n").find_map(|event| {
-                    let data = event
-                        .lines()
-                        .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    serde_json::from_str::<Value>(&data)
-                        .ok()
-                        .filter(|v| v["id"] == self.id)
-                })
-            })
-            .ok_or_else(|| error("Invalid MCP response"))?;
-        if payload["id"] != self.id || !payload["result"].is_object() {
-            return Err(error("Claude artifacts returned no matching MCP result"));
-        }
-        Ok(payload["result"].clone())
-    }
-    fn call(&mut self, tool: &str, args: Value) -> Result<Value> {
-        let result = self.rpc("tools/call", json!({"name":tool,"arguments":args}))?;
-        if !result["content"].is_array() {
-            return Err(error("Missing artifact content"));
-        }
-        if result["isError"] == true {
-            let msg = items(&result, "content")
-                .iter()
-                .map(|x| text(x, "text"))
-                .collect::<String>();
-            let code = if msg.contains("HTTP 401") || msg.contains("HTTP 403") {
-                "AUTH_FAILED"
-            } else if msg.contains("HTTP 429") {
-                "RATE_LIMITED"
-            } else if tool == "read_file" {
-                "FILE_TOOL_FAILED"
-            } else {
-                "API_ERROR"
-            };
-            return Err(Error(code, format!("Claude artifact tool {tool} failed")));
-        }
-        Ok(result)
-    }
     fn info(&mut self, slug: &str) -> Result<Value> {
         let info = summary(&self.call("get_artifact", json!({"slug":slug}))?)?;
         if ["title", "slug", "version"]
             .iter()
             .any(|k| !info[*k].is_string())
-            || text(&info, "version").is_empty()
         {
-            return Err(error("Incomplete artifact metadata"));
+            return Err(error(
+                "Claude artifacts returned incomplete artifact metadata",
+            ));
         }
         Ok(info)
     }
     fn list(&mut self, a: &Args, tools: bool) -> Result<Value> {
-        let limit = a
-            .get("limit")
-            .unwrap_or("50")
-            .parse::<u64>()
-            .ok()
-            .filter(|n| (1..=100).contains(n))
-            .ok_or_else(|| invalid("Artifact page size must be an integer from 1 to 100"))?;
+        let limit = input::limit(a)?;
         let mut args = if tools {
             json!({})
         } else {
@@ -109,7 +40,7 @@ impl Client<'_> {
         if a.has("shared-only") {
             args["shared_only"] = true.into()
         }
-        if let Some(s) = a.get("cursor") {
+        if let Some(s) = a.get("cursor").filter(|s| !s.is_empty()) {
             args["cursor"] = s.into()
         }
         let (key, next) = if tools {
@@ -124,7 +55,11 @@ impl Client<'_> {
             if let Some(s) = args["cursor"].as_str()
                 && !seen.insert(s.to_owned())
             {
-                return Err(error("Repeated cursor"));
+                return Err(error(if tools {
+                    "Claude artifacts repeated a tool-list cursor"
+                } else {
+                    "Claude artifacts repeated a list cursor"
+                }));
             }
             let page = if tools {
                 self.rpc("tools/list", args.clone())?
@@ -133,7 +68,17 @@ impl Client<'_> {
             };
             let entries = page[key]
                 .as_array()
-                .ok_or_else(|| error("Invalid artifact list"))?;
+                .filter(|rows| tools || rows.iter().all(Value::is_object))
+                .ok_or_else(|| {
+                    error(if tools {
+                        "Claude artifacts returned no tool list"
+                    } else {
+                        "Claude artifacts returned an invalid artifact list"
+                    })
+                })?;
+            if !tools && !page[next].is_null() && !page[next].is_string() {
+                return Err(error("Claude artifacts returned an invalid list cursor"));
+            }
             rows.extend_from_slice(entries);
             if out.is_null() {
                 out = page.clone()
@@ -178,9 +123,12 @@ impl Client<'_> {
                                 .unwrap_or("")
                         })
                         .filter(|s| s.starts_with("untrusted-document-"))
-                        .ok_or_else(|| error("Missing document envelope"))?;
+                        .ok_or_else(|| {
+                            error("The artifact service did not identify its document envelope")
+                        })?;
                     let parts = items(&result, "content")
                         .iter()
+                        .filter(|x| x["type"] == "text")
                         .filter_map(|x| {
                             text(x, "text")
                                 .strip_prefix(&format!("<{tag}>"))?
@@ -188,7 +136,9 @@ impl Client<'_> {
                         })
                         .collect::<Vec<_>>();
                     let [part] = parts.as_slice() else {
-                        return Err(error("Incomplete or ambiguous document envelope"));
+                        return Err(error(
+                            "The artifact document envelope is incomplete or ambiguous",
+                        ));
                     };
                     if buf.len() + part.len() > 16 * 1024 * 1024 {
                         return Err(error("Artifact exceeds 16 MiB"));
@@ -199,7 +149,9 @@ impl Client<'_> {
                     }
                     let next = offset + part.matches('\n').count();
                     if next <= offset || !part.ends_with('\n') || meta["next_offset"] != next {
-                        return Err(error("Inconsistent document pagination"));
+                        return Err(error(
+                            "Claude artifacts returned inconsistent document pagination; no partial file was saved",
+                        ));
                     }
                     offset = next;
                 }
@@ -211,20 +163,28 @@ impl Client<'_> {
         let file = items(&meta, "files")
             .iter()
             .find(|f| f["path"] == "index.html" && f["uri"].is_string())
-            .ok_or_else(|| error("Missing index.html"))?;
+            .ok_or_else(|| {
+                error("Claude artifacts did not return the complete index.html resource")
+            })?;
         let mut resources = items(&result, "content")
             .iter()
             .filter(|x| x["type"] == "resource" && x["resource"]["uri"] == file["uri"]);
-        let resource = &resources.next().ok_or_else(|| error("Missing resource"))?["resource"];
+        let resource = &resources.next().ok_or_else(|| {
+            error("Claude artifacts did not return the complete index.html resource")
+        })?["resource"];
         if resources.next().is_some() {
-            return Err(error("Ambiguous resource"));
+            return Err(error(
+                "Claude artifacts did not return the complete index.html resource",
+            ));
         }
         let data = if let Some(blob) = resource["blob"].as_str() {
-            STANDARD.decode(blob).map_err(|_| error("Invalid base64"))?
+            STANDARD
+                .decode(blob)
+                .map_err(|_| error("Claude artifacts returned invalid base64 data"))?
         } else {
             resource["text"]
                 .as_str()
-                .ok_or_else(|| error("Missing file bytes"))?
+                .ok_or_else(|| error("Claude artifacts returned no file bytes"))?
                 .as_bytes()
                 .to_vec()
         };
@@ -232,76 +192,46 @@ impl Client<'_> {
             .as_u64()
             .is_some_and(|n| n != data.len() as u64)
         {
-            return Err(error("Artifact size mismatch"));
+            return Err(error(
+                "The downloaded artifact size does not match the server; no partial file was saved",
+            ));
         }
         Ok(data)
     }
     fn write(&mut self, a: &Args, op: &str) -> Result<Value> {
         let mut args = json!({});
+        let raw = a
+            .get("artifact-input")
+            .ok_or_else(|| invalid("Missing artifact input"))?;
         if op == "edit" {
-            if a.has("title") && a.has("path") {
-                return Err(invalid("--path cannot be combined with --title"));
-            }
-            let v = serde_json::from_str::<Value>(&services::input(required(a, "edits")?)?)
-                .map_err(|_| invalid("Invalid edits JSON"))?;
-            let edits = v
-                .as_array()
-                .filter(|v| (1..=64).contains(&v.len()))
-                .ok_or_else(|| invalid("Expected 1–64 edits"))?;
-            if edits.iter().any(|e| {
-                text(e, "old_text").is_empty()
-                    || !e["new_text"].is_string()
-                    || e.as_object().is_none_or(|o| o.len() != 2)
-            }) || edits
-                .iter()
-                .map(|e| text(e, "old_text").len())
-                .sum::<usize>()
-                > 65536
-            {
-                return Err(invalid("Invalid artifact edits"));
-            }
-            args["edits"] = v;
+            args["edits"] = serde_json::from_str(raw)
+                .map_err(|_| invalid("The edits input is not valid JSON"))?;
         } else {
-            let html = services::input(required(a, "file")?)?;
-            let valid = html.trim_start().split_once('>').is_some_and(|(s, _)| {
-                let mut parts = s.split_whitespace();
-                parts
-                    .next()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("<!doctype"))
-                    && parts.next().is_some_and(|s| s.eq_ignore_ascii_case("html"))
-            });
-            if !valid || html.len() > 16 * 1024 * 1024 {
-                return Err(invalid(
-                    "Expected a complete HTML document up to 16 MiB beginning with <!DOCTYPE html>",
-                ));
-            }
-            args["content"] = html.into();
+            args["content"] = raw.into()
         }
-        for k in ["title", "path"] {
-            if a.has(k) {
-                args[k] = required(a, k)?.into()
-            }
+        if let Some(title) = a.get("title") {
+            args["title"] = title.trim().into()
+        }
+        if let Some(path) = a.get("path") {
+            args["path"] = path.into()
         }
         if let Some(label) = a.get("label") {
             args["label"] = label.into()
         }
         if op == "create" {
-            args["title"] = required(a, "title")?.into();
-            args["icon"] = if a.has("icon") {
-                required(a, "icon")?
-            } else {
-                "document"
+            let icon = a.get("icon").unwrap_or("document").trim();
+            if icon.is_empty() {
+                return Err(invalid("Artifact icon must not be empty"));
             }
-            .into()
+            args["icon"] = icon.into()
         } else {
             let version = required(a, "base-version")?;
-            if op == "update" && version.ends_with("#part") {
-                return Err(invalid(
-                    "A partial-document version cannot replace the whole page",
+            let info = self.info(a.arg(0)?)?;
+            if revision(text(&info, "version"))? != revision(version)? {
+                return Err(error(
+                    "The artifact has changed since the supplied base version; nothing was published\nSuggestion: Read the current document before making changes and use its version with --base-version",
                 ));
             }
-            let info = self.info(a.arg(0)?)?;
-            same_version(&info, version)?;
             args["slug"] = info["slug"].clone();
             args["base_version"] = version.into();
             match text(&info, "read") {
@@ -312,7 +242,11 @@ impl Client<'_> {
                         args["artifact_title"] = info["title"].clone()
                     }
                 }
-                _ => return Err(error("Cannot verify current artifact visibility")),
+                _ => {
+                    return Err(error(
+                        "The artifact service did not confirm the current visibility; nothing was published",
+                    ));
+                }
             }
         }
         let result = self.call(
@@ -332,11 +266,16 @@ fn required<'a>(a: &'a Args, k: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid(format!("Missing --{k}")))
 }
+fn revision(s: &str) -> Result<&str> {
+    if s.is_empty() {
+        return Err(error("The artifact service returned no version"));
+    }
+    Ok(s.strip_suffix("#part").unwrap_or(s))
+}
 fn same_version(v: &Value, base: &str) -> Result<()> {
-    let version = text(v, "version");
-    if version.is_empty() || version.trim_end_matches("#part") != base.trim_end_matches("#part") {
+    if revision(text(v, "version"))? != revision(base)? {
         return Err(error(
-            "The artifact changed. Read the current document before retrying.",
+            "The artifact changed while downloading; retry to read a single version",
         ));
     }
     Ok(())
@@ -350,7 +289,7 @@ fn summary(v: &Value) -> Result<Value> {
                 .ok()
                 .filter(Value::is_object)
         })
-        .ok_or_else(|| error("Missing artifact summary"))
+        .ok_or_else(|| error("The artifact service returned no JSON summary"))
 }
 pub(super) fn run(ctx: &Context) -> Result<()> {
     let token = text(ctx.credentials, "token");
@@ -359,17 +298,21 @@ pub(super) fn run(ctx: &Context) -> Result<()> {
     {
         return Err(Error(
             "AUTH_FAILED",
-            "Claude artifacts require an account OAuth token".into(),
+            format!(
+                "Claude artifacts require an account OAuth token\nSuggestion: {}",
+                transport::AUTH_HELP
+            ),
         ));
     }
-    execute(
-        ctx,
-        &mut Client {
-            url: "https://api.anthropic.com/api/artifacts/mcp",
-            token,
-            id: 0,
-        },
-    )
+    let url = "https://api.anthropic.com/api/artifacts/mcp";
+    #[cfg(test)]
+    let fixture = std::env::var("ARTIFACT_FIXTURE").ok();
+    #[cfg(test)]
+    let url = fixture
+        .as_deref()
+        .filter(|s| s.starts_with("http://127.0.0.1:"))
+        .unwrap_or(url);
+    execute(ctx, &mut Client { url, token, id: 0 })
 }
 fn execute(ctx: &Context, client: &mut Client) -> Result<()> {
     let a = ctx.args;
@@ -380,20 +323,26 @@ fn execute(ctx: &Context, client: &mut Client) -> Result<()> {
             let mut info = client.info(a.arg(0)?)?;
             if op != "info" {
                 let data = client.read(&info)?;
-                info["bytes"] = data.len().into();
+
                 if op == "get" {
                     if !a.has("json") {
                         std::io::stdout().write_all(&data)?;
                         return Ok(());
                     }
-                    info["html"] = String::from_utf8_lossy(&data).as_ref().into()
+                    info["html"] = String::from_utf8_lossy(&data).as_ref().into();
+                    info["bytes"] = data.len().into();
                 } else {
                     let path = std::path::absolute(required(a, "output")?)?;
                     if !a.has("force") && path.exists() {
-                        return Err(invalid("The destination already exists"));
+                        return Err(invalid(
+                            "The destination already exists\nSuggestion: Choose another file, or pass --force to replace it",
+                        ));
                     }
-                    crate::store::private(&path, &data, !a.has("force"))?;
+                    crate::store::private(&path, &data, !a.has("force")).map_err(|_| {
+                        config(format!("Cannot save the artifact to {}", path.display()))
+                    })?;
                     info["path"] = json!(path);
+                    info["bytes"] = data.len().into();
                     info["sha256"] = format!("{:x}", Sha256::digest(&data)).into()
                 }
             }
@@ -401,11 +350,11 @@ fn execute(ctx: &Context, client: &mut Client) -> Result<()> {
         }
         "files" => summary(&client.call("list_files", json!({"slug":a.arg(0)?}))?)?,
         "delete" => {
-            ctx.writable("delete artifact")?;
+            ctx.writable("delete artifacts")?;
             let info = client.info(a.arg(0)?)?;
             if a.get("confirm-title") != info["title"].as_str() {
                 return Err(invalid(
-                    "The confirmation title does not match the artifact's current title",
+                    "The confirmation title does not match the artifact's current title\nSuggestion: Read its title with agentio claude artifacts info, then pass --confirm-title with that exact title",
                 ));
             }
             let reply = client.call(
@@ -415,7 +364,7 @@ fn execute(ctx: &Context, client: &mut Client) -> Result<()> {
             json!({"slug":info["slug"],"title":info["title"],"deleted":true,"result":reply["content"]})
         }
         "create" | "update" | "edit" => {
-            ctx.writable("publish artifact")?;
+            ctx.writable(&format!("{op} artifacts"))?;
             client.write(a, op)?
         }
         _ => return Err(invalid("Unknown artifact command")),
@@ -440,12 +389,7 @@ fn execute(ctx: &Context, client: &mut Client) -> Result<()> {
                 println!("No artifacts")
             }
             for r in items(&result, "artifacts") {
-                println!("{}", text(r, "title"));
-                for k in ["description", "slug", "url"] {
-                    if !text(r, k).is_empty() {
-                        println!("  {}", text(r, k))
-                    }
-                }
+                println!("{}", list_item(r))
             }
             crate::google::opt(&result, "next_cursor", "Next cursor");
             if result["search_incomplete"] == true {
@@ -454,14 +398,14 @@ fn execute(ctx: &Context, client: &mut Client) -> Result<()> {
         }
         "fetch" => println!(
             "{} saved to {} ({} bytes)",
-            t("title"),
+            display(t("title")),
             t("path"),
             result["bytes"]
         ),
-        "delete" => println!("Deleted {} ({})", t("title"), t("slug")),
+        "delete" => println!("Deleted {} ({})", display(t("title")), t("slug")),
         "info" => println!(
             "{}\n  ID: {}\n  Version: {}\n  Visibility: {}\n  {}",
-            t("title"),
+            display(t("title")),
             t("slug"),
             t("version"),
             result["read"].as_str().unwrap_or("unknown"),
@@ -546,11 +490,12 @@ fn guarded_writes_and_complete_files() {
     .into_iter()
     .enumerate()
     {
-        let args = Args::parse(
+        let mut args = Args::parse(
             &crate::catalog::load(),
             &[&["claude", "artifacts"][..], &argv].concat(),
         )
         .unwrap();
+        prepare(&mut args).unwrap();
         let ctx = Context {
             remote: false,
             args: &args,
@@ -565,4 +510,27 @@ fn guarded_writes_and_complete_files() {
     let info = client.info("example").unwrap();
     assert_eq!(client.read(&info).unwrap(), b"hello");
     worker.join().unwrap();
+}
+
+#[test]
+#[ignore = "subprocess entry point for tests/artifact-cli.ts"]
+fn fixture() {
+    let args: Vec<String> = serde_json::from_str(&std::env::var("ARTIFACT_CASE").unwrap()).unwrap();
+    assert_eq!(&args[..2], ["claude", "artifacts"]);
+    println!("BEGIN OUTPUT");
+    crate::cli_main(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    std::process::exit(0)
+}
+
+#[test]
+#[ignore = "requires Docker and the Bun reference"]
+fn compare_bun_artifact_cli() {
+    assert!(
+        Command::new("bun")
+            .arg("tests/artifact-cli.ts")
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    )
 }

@@ -102,6 +102,7 @@ pub(super) fn exchange(c: Value, body: Value) -> Result<Value> {
         .into();
     let mut res = agent
         .post(ENDPOINT)
+        .header("Content-Type", "application/json")
         .header("Accept", "application/json")
         .send_json(&body)
         .map_err(|_| offline())?;
