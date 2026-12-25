@@ -36,7 +36,8 @@ async function exercise(binary:string){
   writeFileSync(file,[
     'export default {apiVersion:1,id:"example",displayName:"Example",description:"Visible terminal fixture",',
     'profile:{validate(){return {valid:true}},async setup(_,ctx){',
-    'const answer=process.env.MODE==="prompt"?await ctx.prompt("Edit:"):',
+    'const answer=process.env.MODE==="secret"?await ctx.ask({label:"Edit",kind:"secret",default:"default"}):',
+    'process.env.MODE==="prompt"?await ctx.prompt("Edit:"):',
     'process.env.MODE==="confirm"?await ctx.confirm("Edit?"):',
     'await ctx.ask({label:"Edit",kind:"text",default:"default"});',
     'return {credentials:{answer},suggestedProfileName:"demo"}',
@@ -67,6 +68,8 @@ async function exercise(binary:string){
     }
     for(const [index,[mode,keys]] of cases.entries())await enter(mode,keys,"row"+index);
     const before=readFileSync(path,"utf8");
+    await enter("secret","\x04","closed");
+    assert.equal(readFileSync(path,"utf8"),before);
     await enter("text","cancel\x03","cancel",130);
     assert.equal(readFileSync(path,"utf8"),before);
     const data=JSON.parse(await decryptVault(before,phrase));

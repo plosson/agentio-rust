@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
-import {existsSync,mkdtempSync,rmSync} from "node:fs";
+import {existsSync,mkdtempSync,readFileSync,rmSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
 const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
 const root=mkdtempSync("/tmp/sql-setup-");
 
-function run(cmd:string[],args:string[],input?:string){
+function environment(cmd:string[]){
   const home=root+(cmd===rust?"/native":"/reference");
-  const env={...process.env,HOME:home,AGENTIO_HOME:home+"/config",
+  return {...process.env,HOME:home,AGENTIO_HOME:home+"/config",
     AGENTIO_PASSPHRASE:"isolated SQL setup passphrase",NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1"};
+}
+function run(cmd:string[],args:string[],input?:string){
+  const env=environment(cmd);
   const result=Bun.spawnSync([...cmd,...args],{env,stdin:input===undefined?"ignore":Buffer.from(input+"\n"),timeout:10000});
   let out=result.stdout.toString(),err=result.stderr.toString();
   for(const secret of ["fake@secret","fake%40secret","postgres://demo","mysql://demo"]){
@@ -30,6 +33,20 @@ try{
     "sqlite://"+root+"/demo.db","file://"+root+"/demo.db"];
   const file=root+"/demo.db";
   const add=["sql","profile","add","--read-only"];
+  // Closing a masked question differs from submitting a blank answer.
+  // An incomplete URL must never reach SQLite or replace a stored profile.
+  for(const cmd of [reference,rust]){
+    const env=environment(cmd);
+    const path=env.AGENTIO_HOME+"/vault.enc",before=readFileSync(path);
+    for(const input of ["","sqlite://"+file,"\x04","fixture-cancel\x03"]){
+      const child=Bun.spawnSync([...cmd,...add],{env,stdin:input?Buffer.from(input):"ignore",timeout:10000});
+      const result=child.stdout.toString()+child.stderr.toString();
+      assert.equal(child.exitCode,input.endsWith("\x03")?1:0,result);
+      assert.doesNotMatch(result,/fixture-cancel|configured!|Connected to:/);
+      assert(!existsSync(file));
+      assert(before.equals(readFileSync(path)));
+    }
+  }
   for(const url of cases){
     const expected=run(reference,add,url);
     rmSync(file,{force:true});

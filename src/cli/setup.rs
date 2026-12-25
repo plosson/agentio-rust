@@ -4,26 +4,20 @@ use crate::google::{items, text};
 use std::io::{self, IsTerminal};
 
 pub(crate) fn question(label: &str, secret: bool) -> Result<String> {
-    if io::stdin().is_terminal() {
-        if secret {
-            return super::editor::password(label);
-        }
-        if io::stderr().is_terminal() {
-            return Ok(super::editor::visible(label)?
-                .trim_matches(js_space)
-                .to_owned());
-        }
+    if secret {
+        return super::editor::password(label);
+    }
+    if io::stdin().is_terminal() && io::stderr().is_terminal() {
+        return Ok(super::editor::visible(label)?
+            .trim_matches(js_space)
+            .to_owned());
     }
     let mut line = String::new();
     eprint!("{label}");
     if io::stdin().read_line(&mut line)? == 0 {
         eprintln!()
     }
-    if secret {
-        Ok(line.trim_end_matches(['\r', '\n']).into())
-    } else {
-        Ok(line.trim_matches(js_space).into())
-    }
+    Ok(line.trim_matches(js_space).into())
 }
 
 /// Keep watching a sign-in process while waiting for a hidden answer. A

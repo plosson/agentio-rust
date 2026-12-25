@@ -150,7 +150,7 @@ impl Host {
                     flow.finish(auth, input["options"]["noBrowser"] == true),
                 ))?;
             } else if let Some(response) = setup::respond(&v, text(input, "action")) {
-                self.send(&response)?;
+                self.send(&response?)?;
             } else {
                 return Ok(v);
             }

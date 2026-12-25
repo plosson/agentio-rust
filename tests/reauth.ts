@@ -96,6 +96,7 @@ export default {
   profile:{
     async setup(){return {credentials:{},suggestedProfileName:"demo"}},
     async validate(){return {valid:true}},    async reauthenticate(c,p,ctx){
+      if(p==="ask")return {key:await ctx.ask({kind:"secret",label:"Token",default:"unused"})};
       if(p==="switch"){
         writeFileSync(process.env.AGENTIO_HOME+"/vault.path",process.env.HOME+"/other.vault");
       }
@@ -208,6 +209,22 @@ await updateVault(v=>{
 });
 compare('renewable bad/name');
 assert.deepEqual((await snapshot()).credentials.renewable['bad/name'],{value:'unchanged'});
+
+// EOF during bulk renewal must stop before the next hook can run.
+await updateVault(v=>{
+  v.config.profiles={renewable:[{name:'ask'},{name:'next'}]};
+  v.credentials={};
+});
+for(const reference of [true,false]){
+  const path=home+'/config/vault.enc',before=readFileSync(path);
+  const closed=run(bulk,reference);
+  assert.equal(closed.status,0,closed.err);
+  assert.match(closed.err+closed.out,/Token/);
+  assert.doesNotMatch(closed.err+closed.out,/Failed to reauth|Done\./);
+  assert(!existsSync(home+'/unexpected'));
+  assert(readFileSync(path).equals(before));
+}
+comparisons++;
 
 // Both vaults contain the same missing profiles. A switch in the first
 // hook must also prevent the second hook from starting against the copy.

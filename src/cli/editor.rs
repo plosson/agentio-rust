@@ -190,10 +190,11 @@ fn prompt(label: &str, feedback: Feedback) -> Result<String> {
 fn edit_line(label: &str, feedback: Feedback) -> Result<Option<String>> {
     let mut input = io::stdin().lock();
     let mut output = io::stderr().lock();
-    let _restore = super::choice::raw_input()?;
+    let terminal = input.is_terminal();
+    let _restore = terminal.then(super::choice::raw_input).transpose()?;
     let mut line = Line::default();
     write!(output, "{label}")?;
-    let tty = output.is_terminal();
+    let tty = terminal && output.is_terminal();
     if tty && feedback == Feedback::Visible {
         // Save the start of the answer, even for a multi-line question.
         write!(output, "\x1b[s")?;
@@ -204,26 +205,37 @@ fn edit_line(label: &str, feedback: Feedback) -> Result<Option<String>> {
     loop {
         output.flush()?;
         let mut byte = [0];
-        input.read_exact(&mut byte)?;
+        // A password is submitted only on Enter. An exhausted pipe or
+        // Ctrl+D on an empty line closes the prompt without running the
+        // rest of setup, even when the question has a default.
+        if input.read(&mut byte)? == 0 {
+            return Err(Error("PROMPT_CLOSED", String::new()));
+        }
         // An incomplete escape sequence must never swallow Enter or Ctrl+C.
         let escaped = !escape.is_empty();
         let before = line.value.len();
         let at_end = line.cursor == before;
         match byte[0] {
             b'\n' | b'\r' => {
-                write!(output, "\r\n")?;
+                if terminal {
+                    write!(output, "\r\n")?;
+                }
                 return Ok(Some(std::mem::take(&mut *line.value)));
             }
             3 => {
-                write!(output, "\r\n")?;
+                if terminal {
+                    write!(output, "\r\n")?;
+                }
                 return Ok(None);
             }
             4 if line.value.is_empty() => {
-                write!(output, "\r\n")?;
+                if terminal {
+                    write!(output, "\r\n")?;
+                }
                 if feedback != Feedback::Masked {
                     return Ok(Some(String::new()));
                 }
-                return Err(invalid("Input cancelled"));
+                return Err(Error("PROMPT_CLOSED", String::new()));
             }
             27 => {
                 escape.clear();

@@ -10,7 +10,7 @@ async function input(ctx){
  const spec=JSON.parse(process.env.FIXTURE);
  if(spec.mode==="context")return Object.keys(ctx).sort();
  if(spec.mode==="confirm")return ctx.confirm(spec.label);
- if(spec.mode==="prompt")return ctx.prompt(spec.label);
+ if(spec.mode==="prompt")return ctx.prompt(spec.label,{secret:spec.kind==="secret"});
  if(spec.mode==="terminal")return ctx.runInTerminal(["sh","-c","read value; echo out-$value; echo err-$value >&2; exit 7"]);
  if(spec.mode==="catch"){
    try{return await ctx.ask(spec)}catch(e){return {code:e.code,message:e.message}}
@@ -70,6 +70,40 @@ try{
  check(["profile","reauth","example","work","--no-browser"],{kind:"email",label:"Address"},"incorrect\n");
  check(["profile","reauth","example","work","--no-browser"],{kind:"url",label:"Server"},"example.org\n");
  for(const name of ["work","global"])check(["example","info","--json","--profile",name],spec);
+ // Inquirer redraws its mask on stdout. Rust keeps prompts on stderr.
+ // Compare the committed answer and whether the operation completed.
+ let masked=0;
+ for(const mode of ["ask","prompt","catch"]){
+   const spec={mode,kind:"secret",label:"Token",default:"fallback"};
+   for(const [keys,expected] of [
+     ["  fixture-aX\x7fb  \n",mode==="prompt"?"  fixture-ab  ":"fixture-ab"],
+     ["fixture-🌿\x7fvalue\x1b[D!\r","fixture-valu!e"],
+     ["\n",mode==="prompt"?"":"fallback"],
+   ]){
+     for(const [index,env] of envs.entries()){
+       const result=run(add,!!index,spec,keys);
+       assert.equal(result.status,0,result.err);
+       assert(!result.out.includes("fixture")&&!result.err.includes("fixture"));
+       assert.match(result.out,/Profile "work" configured!/);
+       const data=await decryptVault(readFileSync(env.AGENTIO_HOME+"/vault.enc","utf8"),pass);
+       assert.equal(JSON.parse(data).credentials.example.work.answer,expected);
+     }
+     masked++;
+   }
+   for(const args of [add,["profile","reauth","example","work"]]){
+     for(const input of ["","fixture-unfinished","\x04"]){
+       for(const [index,env] of envs.entries()){
+         const path=env.AGENTIO_HOME+"/vault.enc",before=readFileSync(path);
+         const result=run(args,!!index,spec,input);
+         assert.equal(result.status,0,result.err);
+         assert.doesNotMatch(result.out+result.err,/fixture|configured!|Error/);
+         assert(before.equals(readFileSync(path)),mode+" "+args.join(" ")+" wrote after EOF");
+       }
+       masked++;
+     }
+   }
+ }
+ console.log("Matched "+masked+" masked setup and renewal input cases including cancelled vault writes");
  const [b,r]=await Promise.all(envs.map(async env=>JSON.parse(await decryptVault(readFileSync(env.AGENTIO_HOME+"/vault.enc","utf8"),pass))));
  assert.deepEqual(r.credentials.example,b.credentials.example);
  assert.deepEqual(r.config.profiles.example,b.config.profiles.example);

@@ -363,6 +363,9 @@ fn renew_invalid(
             ..Args::default()
         };
         if let Err(e) = renew(&args) {
+            if e.0 == "PROMPT_CLOSED" {
+                return Err(e);
+            }
             eprintln!(
                 "\n  Failed to reauth {svc} / {name}: {}",
                 e.1.split("\nSuggestion: ").next().unwrap_or_default()

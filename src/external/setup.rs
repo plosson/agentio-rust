@@ -37,7 +37,7 @@ fn answer(msg: &Value, action: &str) -> Result<Value> {
     terminal(&msg["terminal"])
 }
 
-pub(super) fn respond(msg: &Value, action: &str) -> Option<Value> {
+pub(super) fn respond(msg: &Value, action: &str) -> Option<Result<Value>> {
     if !["ask", "prompt", "confirm", "terminal"]
         .iter()
         .any(|key| msg.get(key).is_some())
@@ -45,7 +45,12 @@ pub(super) fn respond(msg: &Value, action: &str) -> Option<Value> {
         return None;
     }
     // Return validation errors to the plugin so it can catch and retry a question.
-    Some(reply(answer(msg, action)))
+    Some(match answer(msg, action) {
+        // EOF ends the invocation. Do not let a plugin mistake it for a
+        // validation failure and retry forever or save fallback credentials.
+        Err(e @ Error("PROMPT_CLOSED", _)) => Err(e),
+        result => Ok(reply(result)),
+    })
 }
 
 pub(super) fn reply(answer: Result<Value>) -> Value {

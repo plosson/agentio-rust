@@ -478,6 +478,9 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
     };
     let mut cat = catalog::load();
     if let Err(Error(code, message)) = run(&mut cat, args, daemon_password) {
+        if code == "PROMPT_CLOSED" {
+            return;
+        }
         if code == "MAIL_PARTIAL_FAILURE" {
             std::process::exit(5)
         }
