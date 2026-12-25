@@ -228,7 +228,7 @@ pub(crate) fn local_read(path: &Path, svc: &str, profile: &str, a: &Args, creden
             host: &hostname(),
             id: "local",
             name: "local",
-            outcome: if credentials.is_object() {
+            outcome: if crate::vault::credential_present(credentials) {
                 "ok"
             } else {
                 "not_found"

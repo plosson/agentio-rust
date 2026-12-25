@@ -73,6 +73,13 @@ export default {
   compare("sample show --profile demo",1);
   compare("reauth --all",4);
   compare("doctor",0);
+  // Legacy non-object grants can be present without containing any string values.
+  for(const grant of [false,0,"","legacy",[]]){
+    data.credentials.secrets.two=grant;
+    seed=await encryptVault(JSON.stringify(data),phrase);
+    compare("secrets list --profile two",1);
+  }
+  delete data.credentials.secrets.two;
   profiles.spotify=[{name:"fresh"},{name:"missing"}];
   data.credentials.spotify={fresh:{authorizedAt:new Date().toISOString()}};
   seed=await encryptVault(JSON.stringify(data),phrase);

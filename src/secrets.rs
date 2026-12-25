@@ -1,7 +1,6 @@
 use crate::{cli::*, plugins::Backend, profiles, vault::name};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     fs,
     io::{IsTerminal, Read},
     os::unix::process::ExitStatusExt,
@@ -32,10 +31,25 @@ fn valid(key: &str) -> bool {
             .enumerate()
             .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || i > 0 && b.is_ascii_digit())
 }
-fn dotenv(text: &str) -> Result<BTreeMap<String, String>> {
-    let mut values = BTreeMap::new();
+// Keep the stored insertion order for updates and hub writes. Only the
+// listing and missing-key hints use JavaScript's UTF-16 string ordering.
+type Values = serde_json::Map<String, Value>;
+
+fn sorted_keys(values: &Values) -> Vec<&str> {
+    let mut keys: Vec<_> = values.keys().map(String::as_str).collect();
+    keys.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    keys
+}
+
+// JavaScript treats a BOM as whitespace and U+0085 as ordinary text.
+fn space(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
+}
+
+fn dotenv(text: &str) -> Result<Values> {
+    let mut values = Values::new();
     for (i, s) in text.lines().enumerate() {
-        let line = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        let line = s.trim_matches(space);
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -47,14 +61,14 @@ fn dotenv(text: &str) -> Result<BTreeMap<String, String>> {
         };
         let assignment = line
             .strip_prefix("export")
-            .filter(|s| s.starts_with(char::is_whitespace))
+            .filter(|s| s.starts_with(space))
             .unwrap_or(line);
         let (key, raw) = assignment.split_once('=').ok_or_else(|| fail("no \"=\""))?;
-        let key = key.trim();
+        let key = key.trim_matches(space);
         if !valid(key) {
             return Err(fail("invalid name"));
         }
-        let mut chars = raw.trim_start().chars();
+        let mut chars = raw.trim_start_matches(space).chars();
         let value = if let Some(q @ ('\'' | '"')) = chars.next() {
             let mut v = String::new();
             loop {
@@ -62,8 +76,8 @@ fn dotenv(text: &str) -> Result<BTreeMap<String, String>> {
                 if c == q {
                     let tail = chars.as_str();
                     if !tail.is_empty()
-                        && !(tail.starts_with(char::is_whitespace)
-                            && tail.trim_start().starts_with('#'))
+                        && !(tail.starts_with(space)
+                            && tail.trim_start_matches(space).starts_with('#'))
                     {
                         return Err(fail("text after the closing quote"));
                     }
@@ -86,11 +100,11 @@ fn dotenv(text: &str) -> Result<BTreeMap<String, String>> {
         } else {
             let end = raw
                 .match_indices('#')
-                .find(|(i, _)| raw[..*i].ends_with(char::is_whitespace))
+                .find(|(i, _)| raw[..*i].ends_with(space))
                 .map_or(raw.len(), |(i, _)| i);
-            raw[..end].trim().to_owned()
+            raw[..end].trim_matches(space).to_owned()
         };
-        values.insert(key.into(), value);
+        values.insert(key.into(), value.into());
     }
     Ok(values)
 }
@@ -116,11 +130,11 @@ fn read_value(key: &str) -> Result<String> {
     }
     Ok(value)
 }
-fn run_attached(args: &[String], values: BTreeMap<String, String>) -> Result<()> {
+fn run_attached(args: &[String], values: Values) -> Result<()> {
     let cmd = &args[0];
     let status = Command::new(cmd)
         .args(&args[1..])
-        .envs(values)
+        .envs(values.iter().filter_map(|(k, v)| Some((k, v.as_str()?))))
         .status()
         .map_err(|e| {
             let reason = match e.kind() {
@@ -219,22 +233,24 @@ pub fn run(mut store: Backend, a: &Args) -> Result<()> {
             answer["credentials"].take()
         }
     };
-    if creds.is_null() {
+    if !crate::vault::credential_present(&creds) {
         return Err(crate::plugins::no_credentials("secrets", &id));
     }
-    let mut values: BTreeMap<String, String> = creds["values"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
-        .collect();
-    let missing = |key: &str, values: &BTreeMap<String, String>| {
+    let mut values = match creds {
+        Value::Object(mut grant) => match grant.remove("values") {
+            Some(Value::Object(map)) => map,
+            _ => Values::new(),
+        },
+        _ => Values::new(),
+    };
+    values.retain(|_, v| v.is_string());
+    let missing = |key: &str, values: &Values| {
         let hint = if values.is_empty() {
             "This profile holds no secrets yet".to_owned()
         } else {
             format!(
                 "Secrets in this profile: {}",
-                values.keys().cloned().collect::<Vec<_>>().join(", ")
+                sorted_keys(values).join(", ")
             )
         };
         Error(
@@ -245,23 +261,42 @@ pub fn run(mut store: Backend, a: &Args) -> Result<()> {
     let message = match action {
         "get" => {
             let key = a.arg(0)?;
-            print!("{}", values.get(key).ok_or_else(|| missing(key, &values))?);
+            print!(
+                "{}",
+                values
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| missing(key, &values))?
+            );
             return Ok(());
         }
         "list" => {
+            let mut keys = sorted_keys(&values);
             if a.has("json") {
                 let out = if a.has("reveal") {
-                    json!({"values":values})
+                    // Object.fromEntries enumerates array-index keys first.
+                    // Such names may occur in imported legacy profiles.
+                    keys.sort_by_key(|k| {
+                        k.parse::<u32>()
+                            .ok()
+                            .filter(|n| n.to_string() == *k)
+                            .unwrap_or(u32::MAX)
+                    });
+                    let sorted: Values = keys
+                        .into_iter()
+                        .map(|k| (k.to_owned(), values[k].clone()))
+                        .collect();
+                    json!({"values":sorted})
                 } else {
-                    json!({"keys":values.keys().collect::<Vec<_>>()})
+                    json!({"keys":keys})
                 };
                 println!("{out:#}");
             } else if values.is_empty() {
                 eprintln!("No secrets in this profile");
             } else {
-                for (k, v) in values {
+                for k in keys {
                     if a.has("reveal") {
-                        println!("{k}={v}");
+                        println!("{k}={}", values[k].as_str().unwrap_or_default());
                     } else {
                         println!("{k}");
                     }
@@ -281,7 +316,7 @@ pub fn run(mut store: Backend, a: &Args) -> Result<()> {
                 .cloned()
                 .or(input)
                 .ok_or_else(|| invalid("Missing value"))?;
-            let replaced = values.insert(key.into(), value).is_some();
+            let replaced = values.insert(key.into(), value.into()).is_some();
             format!(
                 "{} {key} in profile \"{id}\"",
                 if replaced { "Replaced" } else { "Added" }
@@ -289,7 +324,7 @@ pub fn run(mut store: Backend, a: &Args) -> Result<()> {
         }
         "unset" => {
             let k = a.arg(0)?;
-            values.remove(k).ok_or_else(|| missing(k, &values))?;
+            values.shift_remove(k).ok_or_else(|| missing(k, &values))?;
             format!("Removed {k} from profile \"{id}\"")
         }
         "import" => {
@@ -308,7 +343,7 @@ pub fn run(mut store: Backend, a: &Args) -> Result<()> {
     let next = json!({"values":values});
     match store {
         Backend::Local(mut s) => {
-            s.data["credentials"]["secrets"][&id] = next;
+            profiles::put(&mut s.data, "secrets", &id, next, None, None)?;
             s.save()?
         }
         Backend::Remote(h, _) => h.save_profile("secrets", &id, &next, false)?,

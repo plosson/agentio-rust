@@ -145,11 +145,7 @@ impl Hub {
     }
     pub fn strict_credentials(&self, svc: &str, id: &str, a: &Args) -> Result<Value> {
         self.strict_read(svc, id, self.credentials(svc, id, a))?
-            .filter(|reply| {
-                // getFreshCredentials treats all falsy grants as absent.
-                let grant = &reply["credentials"];
-                grant != false && grant != "" && grant.as_f64() != Some(0.0)
-            })
+            .filter(|reply| vault::credential_present(&reply["credentials"]))
             .ok_or_else(|| crate::plugins::no_credentials(svc, id))
     }
     // A profile may exist before its first sign-in. Only an explicit
