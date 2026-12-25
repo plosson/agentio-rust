@@ -30,12 +30,12 @@ impl Hub {
 
     pub fn from_home(home: &Path) -> Result<Option<Self>> {
         let (source, token) = if let Ok(t) = env::var("AGENTIO_TOKEN")
-            && !t.trim().is_empty()
+            && !t.trim_matches(js_space).is_empty()
         {
             ("env", t)
         } else {
             match fs::read_to_string(home.join("token")) {
-                Ok(t) if !t.trim().is_empty() => ("file", t),
+                Ok(t) if !t.trim_matches(js_space).is_empty() => ("file", t),
                 Ok(_) => return Ok(None),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e.into()),
@@ -44,7 +44,7 @@ impl Hub {
         Self::parse(&token, source).map(Some)
     }
     pub fn parse(token: &str, source: &'static str) -> Result<Self> {
-        let token = Zeroizing::new(token.trim().to_owned());
+        let token = Zeroizing::new(token.trim_matches(js_space).to_owned());
         let malformed = || {
             config(
                 "Malformed AGENTIO_TOKEN\nSuggestion: Paste the token exactly as the hub showed it",

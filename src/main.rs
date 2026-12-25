@@ -57,15 +57,17 @@ use std::{
 
 fn config_dir() -> Option<PathBuf> {
     if let Ok(dir) = env::var("AGENTIO_HOME")
-        && !dir.trim().is_empty()
+        && !dir.trim_matches(js_space).is_empty()
     {
-        return Some(env::current_dir().ok()?.join(dir.trim()));
+        return cli::paths::resolve(dir.trim_matches(js_space)).ok();
     }
-    Some(PathBuf::from(env::var_os("HOME")?).join(".config/agentio"))
+    Some(cli::paths::normalized(
+        PathBuf::from(env::var_os("HOME")?).join(".config/agentio"),
+    ))
 }
 
 fn present(key: &str) -> bool {
-    env::var(key).is_ok_and(|s| !s.trim().is_empty())
+    env::var(key).is_ok_and(|s| !s.trim_matches(js_space).is_empty())
 }
 
 fn confirm_wipe(a: &Args, message: &str) -> Result<bool> {
@@ -188,11 +190,10 @@ fn run(
         }
         return Ok(());
     }
-    let remote =
-        present("AGENTIO_TOKEN") || fs::read_to_string(&token).is_ok_and(|s| !s.trim().is_empty());
-    let pointer = home.join("vault.path");
-    let path = fs::read_to_string(&pointer).ok();
-    let path = path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let remote = present("AGENTIO_TOKEN")
+        || fs::read_to_string(&token).is_ok_and(|s| !s.trim_matches(js_space).is_empty());
+    let path = vault::read_pointer(&home).ok();
+    let path = path.as_deref().filter(|s| !s.is_empty());
     let configured = remote || path.is_some_and(|p| Path::new(p).exists());
     if args.is_empty() || args == ["--"] {
         if !configured {

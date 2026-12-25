@@ -1,0 +1,64 @@
+import {strict as assert} from "node:assert";
+import {existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync} from "node:fs";
+import {resolve} from "node:path";
+import {encryptVault} from "../../src/vault/crypto";
+
+assert(existsSync("/.dockerenv"));
+const phrase="temporary path fixture passphrase";
+const encrypted=await encryptVault(JSON.stringify({version:1,config:{profiles:{secrets:[{name:"one"}]}},
+  credentials:{secrets:{one:{values:{DEMO:"synthetic"}}}}}),phrase);
+const rust=[resolve("./target/release/agentio")],bun=["bun",resolve("../src/index.ts")];
+function exercise(cmd:string[]){
+  const home=mkdtempSync("/tmp/vault-paths-"),config=home+"/config";
+  mkdirSync(config);
+  const env={...process.env,HOME:home,AGENTIO_HOME:config,AGENTIO_PASSPHRASE:phrase,NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1"};
+  const results:any[]=[];
+  const clean=(s:string)=>s.replaceAll(home,"<home>");
+  function run(...args:string[]){
+    const child=Bun.spawnSync([...cmd,...args],{env,cwd:home,stdin:"ignore",timeout:10000});
+    results.push({command:args.map(clean),status:child.exitCode,out:clean(child.stdout.toString()),err:clean(child.stderr.toString())});
+  }
+  const pointer=config+"/vault.path",file=home+"/primary.enc";
+  const status=()=>run("vault","status","--json");
+  try{
+    writeFileSync(file,encrypted);
+    writeFileSync(pointer,file+"\n");
+    for(const dir of ["./missing/../config",home+"/missing/../config/","\uFEFF "+config+" \uFEFF",config+"\u0085"]){
+      env.AGENTIO_HOME=dir;
+      status();
+    }
+    env.AGENTIO_HOME=config;
+    for(const value of ["\uFEFF  ","\u0085"]){
+      writeFileSync(config+"/token",value);
+      status();
+      rmSync(config+"/token");
+      env.AGENTIO_TOKEN=value;
+      status();
+      delete env.AGENTIO_TOKEN;
+    }
+    assert(!existsSync(home+"/missing"));
+    for(const path of ["\uFEFF"+file+" \r\n",file+"\u0085","\uFEFF\n"]){
+      writeFileSync(pointer,path);
+      status();
+    }
+    writeFileSync(pointer,"\uFEFF "+file+"\n");
+    writeFileSync(file,"\uFEFF"+encrypted+"\r\n");
+    status();
+    run("status","--no-test","--json");
+    run("secrets","get","DEMO");
+    run("vault","set",file);
+    run("vault","reset","--force");
+    results.push({removed:!existsSync(file)});
+    run("vault","init","--no-migrate","--path",home+"/missing/../outside/");
+    status();
+    results.push({pointer:clean(readFileSync(pointer,"utf8")),createdIntermediate:existsSync(home+"/missing")});
+    run("vault","reset","--force");
+    return results;
+  }finally{rmSync(home,{recursive:true,force:true})}
+}
+const expected=exercise(bun),actual=exercise(rust);
+assert.equal(expected[0].status,0);
+assert.equal(JSON.parse(expected[0].out).profiles,1);
+assert(expected.some(r=>r.out.trim()==="synthetic"));
+assert.deepEqual(actual,expected);
+console.log(expected.length,"vault path, configuration directory and encrypted file comparisons passed");

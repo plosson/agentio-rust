@@ -25,6 +25,10 @@ async function exercise(binary:string[],home:string){
   }
   await run("bootstrap",["vault","import","--merge"],seed);
   assert.deepEqual(await read(),seed);
+  writeFileSync(out,"\uFEFF"+await encrypted(seed)+"\r\n");
+  await run("import BOM",["vault","import",out,"--merge"]);
+  assert.deepEqual(await read(),seed);
+  rmSync(out);
   await run("same rename",["profile","rename","secrets","demo","demo"]);
   await run("same metadata",["secrets","profile","update","--profile","demo","--no-read-only"]);
   await run("same credentials",["secrets","profile","add","--profile","demo"]);

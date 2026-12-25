@@ -120,7 +120,7 @@ fn decode(s: &str, pw: &str, stored: bool) -> Result<Value> {
             format!("{msg}\nSuggestion: Restore from backup or run: agentio vault reset"),
         )
     };
-    let plain = crypto::open(s.trim(), pw).map_err(|err| match err {
+    let plain = crypto::open(s.trim_matches(js_space), pw).map_err(|err| match err {
         crypto::OpenError::Malformed => corrupt("Vault file is malformed"),
         crypto::OpenError::Authentication => {
             let hint = if stored {
@@ -171,13 +171,12 @@ fn remove_file(path: &Path) -> Result<()> {
 
 pub fn reset(home: &Path, expected: Option<&str>) -> Result<()> {
     let _lock = writer_lock(home)?;
-    let pointer = home.join("vault.path");
-    let current = match fs::read_to_string(&pointer) {
+    let current = match vault::read_pointer(home) {
         Ok(s) => Some(s),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    if current.as_deref().map(str::trim).filter(|s| !s.is_empty()) != expected {
+    if current.as_deref().filter(|s| !s.is_empty()) != expected {
         return Err(config("Vault changed while waiting for confirmation"));
     }
     if let Some(path) = expected.map(Path::new) {
@@ -221,8 +220,8 @@ impl Snapshot {
     /// A check can take long enough for another writer to replace the
     /// credentials for a later row. Only decrypt again if the file changed.
     pub(crate) fn updated(&self) -> Result<Option<Self>> {
-        let pointer = fs::read_to_string(self.home.join("vault.path"))?;
-        if Path::new(pointer.trim()) != self.path {
+        let pointer = vault::read_pointer(&self.home)?;
+        if Path::new(&pointer) != self.path {
             return Err(config("Vault changed during profile check"));
         }
         if self.encrypted.is_some_and(|digest| {
@@ -266,8 +265,7 @@ impl Store {
     ) -> Result<Self> {
         if let (Some(plain), Some(cipher)) = (persisted, encrypted) {
             let lock = writer_lock(home)?;
-            if fs::read_to_string(home.join("vault.path"))
-                .is_ok_and(|s| Path::new(s.trim()) == path)
+            if vault::read_pointer(home).is_ok_and(|s| Path::new(&s) == path)
                 && fs::read(path)
                     .is_ok_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == cipher)
                 && Self::digest(data)? == plain
@@ -312,8 +310,8 @@ impl Store {
             .transpose()?;
         let lock = writer_lock(&home)?;
         let read_pointer = || -> Result<Option<PathBuf>> {
-            match fs::read_to_string(&pointer) {
-                Ok(s) => Ok(Some(PathBuf::from(s.trim()))),
+            match vault::read_pointer(&home) {
+                Ok(s) => Ok(Some(PathBuf::from(s))),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e.into()),
             }
@@ -382,7 +380,7 @@ impl Store {
             ));
         }
         if path.is_dir() || path.as_os_str().to_string_lossy().ends_with('/') {
-            path.push("agentio.vault");
+            path = paths::normalized(path.join("agentio.vault"));
             if create {
                 println!("Path is a directory; using {}", path.display());
             }

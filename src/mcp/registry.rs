@@ -43,8 +43,8 @@ fn definitions(home: &Path, cat: &Value, hub: Option<&Hub>) -> Option<Value> {
     let mut snapshot = match hub {
         Some(hub) => hub.discover(home, cat).ok()?.snapshot(),
         None => {
-            let path = std::fs::read_to_string(home.join("vault.path")).ok()?;
-            let mut data = vault::read(home, path.trim())?;
+            let path = vault::read_pointer(home).ok()?;
+            let mut data = vault::read(home, &path)?;
             data.get_mut("config")?.get_mut("mcp")?.take()
         }
     };

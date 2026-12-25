@@ -1,12 +1,20 @@
-use crate::crypto;
+use crate::{cli::js_space, crypto};
 use serde_json::{Value, json};
 use std::{env, fs, io::IsTerminal, path::Path};
 use zeroize::Zeroizing;
 
 pub use crate::passphrase::get as stored_password;
+/// Read the same selected path for CLI commands, background workers and
+/// passkeys. The pointer is text shared with Bun, including its trim rules.
+/// Keep a missing file distinct from an existing, empty pointer.
+pub(crate) fn read_pointer(home: &Path) -> std::io::Result<String> {
+    let path = fs::read_to_string(home.join("vault.path"))?;
+    Ok(path.trim_matches(js_space).to_owned())
+}
+
 pub fn read(home: &Path, path: &str) -> Option<Value> {
     let pw = stored_password(home)?;
-    let plain = crypto::decrypt(fs::read_to_string(path).ok()?.trim(), &pw)?;
+    let plain = crypto::decrypt(fs::read_to_string(path).ok()?.trim_matches(js_space), &pw)?;
     let data: Value = serde_json::from_slice(&plain).ok()?;
     (data["version"] == 1 && data["config"]["profiles"].is_object()).then_some(data)
 }
@@ -225,7 +233,7 @@ pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
             "No configuration source provided\nSuggestion: Provide a file path or set AGENTIO_CONFIG environment variable",
         ))?
     };
-    let value: Value = crypto::decrypt(blob.trim(), &key)
+    let value: Value = crypto::decrypt(blob.trim_matches(js_space), &key)
         .and_then(|plain| serde_json::from_slice(&plain).ok())
         .ok_or_else(|| Error("AUTH_FAILED",
             "Failed to decrypt configuration\nSuggestion: Check that you are using the correct encryption key".into(),

@@ -6,8 +6,7 @@ use aes_gcm::{
 use hkdf::Hkdf;
 
 pub(super) fn load(home: &Path) -> Result<Value> {
-    let pointer = fs::read_to_string(home.join("vault.path"))?;
-    let path = pointer.trim();
+    let path = vault::read_pointer(home)?;
     match fs::read(home.join("passkeys.json")) {
         Ok(raw) => {
             let bad = || config("passkeys.json is unreadable");
@@ -101,7 +100,11 @@ fn shared_passkey_edits_are_serialized() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let path = home.join("test.vault");
-    fs::write(home.join("vault.path"), path.as_os_str().as_encoded_bytes()).unwrap();
+    fs::write(
+        home.join("vault.path"),
+        format!("\u{feff} {}\r\n", path.display()),
+    )
+    .unwrap();
     let vault = VaultRef { home, path: &path };
     let barrier = std::sync::Barrier::new(8);
     std::thread::scope(|scope| {

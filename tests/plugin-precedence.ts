@@ -29,6 +29,8 @@ async function exercise(reference:boolean){
   const env={...process.env,HOME:home,AGENTIO_HOME:dir,AGENTIO_TOKEN:"",AGENTIO_PASSPHRASE:phrase,
     AGENTIO_PLUGIN_PATHS:file,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
   assert.equal(Bun.spawnSync([binary,"vault","init","--no-migrate"],{env}).exitCode,0);
+  // Docs and command dispatch must agree on the selected vault.
+  writeFileSync(dir+"/vault.path","\uFEFF"+path+"\r\n");
   const load=async()=>JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
   const data=await load();
   const tool={name:"search",slug:"search",access:"read",inputSchema:{type:"object"}};

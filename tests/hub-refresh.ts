@@ -189,7 +189,7 @@ async function exercise(cmd:string[]){
       await Bun.sleep(125);
       const before=readFileSync(path),copy=home+"/copy.enc";
       writeFileSync(copy,before);
-      writeFileSync(home+"/vault.path",copy+"\n");
+      writeFileSync(home+"/vault.path","\uFEFF "+copy+"\r\n");
       await unlock();
       assert.equal((await changing).status,503);
       assert.equal((await waiting).status,503);

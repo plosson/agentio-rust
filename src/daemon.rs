@@ -460,7 +460,6 @@ pub fn run(
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register_usize(signal, stopping.clone(), signal as usize)?;
     }
-    let pointer = home.join("vault.path");
     let mut selected = Path::new(path).to_owned();
     let mut modified = stamp(&selected);
     let data = if let Some(pw) = password.as_deref() {
@@ -540,8 +539,8 @@ pub fn run(
         if stopping.load(Ordering::Relaxed) != 0 {
             break;
         }
-        let target = fs::read_to_string(&pointer).unwrap_or_default();
-        let path = Path::new(target.trim());
+        let target = vault::read_pointer(home).unwrap_or_default();
+        let path = Path::new(&target);
         if path != selected {
             // A new vault is a new authentication boundary. Never carry the
             // previous browser sessions, device approvals or workers across it.
