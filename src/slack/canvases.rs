@@ -1,22 +1,30 @@
 use super::*;
+use crate::services;
 use std::io::IsTerminal;
 pub(super) fn file_id(raw: &str) -> Result<String> {
     if raw.len() >= 7 && ident(raw, "F") {
         return Ok(raw.into());
     }
-    let url = url::Url::parse(raw).map_err(|_| invalid("Expected a Slack file ID or URL"))?;
+    let url = url::Url::parse(raw).map_err(|_| invalid(format!("\"{raw}\" is neither a Slack file id (F…) nor a link to a Slack file\nSuggestion: File ids are in: agentio slack messages --json (files[].id)")))?;
     if url.scheme() != "https"
         || !url
             .host_str()
             .is_some_and(|s| s == "slack.com" || s.ends_with(".slack.com"))
     {
-        return Err(invalid("Expected a Slack URL"));
+        return Err(invalid(format!(
+            "{} is not a Slack address\nSuggestion: Give a file id (F…) or a slack.com file link",
+            url.host_str().unwrap_or_default()
+        )));
     }
     url.path()
         .split(['/', '-'])
         .find(|s| s.len() >= 7 && ident(s, "F"))
         .map(String::from)
-        .ok_or_else(|| invalid("Invalid file URL"))
+        .ok_or_else(|| {
+            invalid(format!(
+                "No file id in {raw}\nSuggestion: Give a file id (F…) or a slack.com file link"
+            ))
+        })
 }
 fn channel_ids(api: &Api, key: &str) -> Result<(Value, Vec<String>)> {
     let c = api.channel(key)?;
@@ -62,16 +70,21 @@ fn resolve(api: &Api, key: &str) -> Result<String> {
     }
     if !key.starts_with('#') && !ident(key, "CG") {
         return Err(invalid(format!(
-            r#""{key}" is not a canvas id, a canvas link or a #channel"#
+            "\"{key}\" is not a canvas id, a canvas link or a #channel\nSuggestion: Canvas ids start with F; see: agentio slack canvases list"
         )));
     }
     let (channel, ids) = channel_ids(api, key)?;
     let name = text(&channel, "name");
     match ids.as_slice() {
         [id] => Ok(id.clone()),
-        [] => Err(Error("NOT_FOUND", format!("#{name} has no canvas"))),
+        [] => Err(Error(
+            "NOT_FOUND",
+            format!(
+                "#{name} has no canvas\nSuggestion: Create one with: agentio slack canvases create --channel {name}"
+            ),
+        )),
         _ => Err(invalid(format!(
-            "#{name} has {} canvases: {}",
+            "#{name} has {} canvases: {}\nSuggestion: Give one by id, or see them with: agentio slack canvases list --channel {name}",
             ids.len(),
             ids.join(", ")
         ))),
@@ -87,14 +100,8 @@ fn info(api: &Api, id: &str) -> Result<Value> {
 fn canvas(raw: &Value) -> Value {
     let mut v =
         json!({"id":raw["id"],"title":raw["title"].as_str().unwrap_or_else(||text(raw,"name"))});
-    for (k, field) in [
-        ("user", "owner"),
-        ("permalink", "link"),
-        ("linked_channel_id", "channelId"),
-    ] {
-        if let Some(s) = raw[k].as_str().filter(|s| !s.is_empty()) {
-            v[field] = s.into()
-        }
+    if !text(raw, "user").is_empty() {
+        v["owner"] = raw["user"].clone()
     }
     for k in ["created", "updated"] {
         if raw[k] != 0
@@ -103,13 +110,20 @@ fn canvas(raw: &Value) -> Value {
             v[k] = s.into()
         }
     }
+    for (field, key) in [("permalink", "link"), ("linked_channel_id", "channelId")] {
+        if !text(raw, field).is_empty() {
+            v[key] = raw[field].clone()
+        }
+    }
     v
 }
 fn enrich(api: &Api, rows: &mut [Value]) -> Result<()> {
     use std::collections::{HashMap, HashSet};
-    let owners: HashSet<String> = rows
+    let mut seen = HashSet::new();
+    let owners: Vec<String> = rows
         .iter()
         .filter_map(|v| v["owner"].as_str().map(String::from))
+        .filter(|id| seen.insert(id.clone()))
         .collect();
     let mut names = HashMap::new();
     let users = if owners.len() >= 3 {
@@ -222,54 +236,136 @@ fn list(api: &Api, a: &Args) -> Result<()> {
     }
     Ok(())
 }
-fn content(path: Option<&String>) -> Result<Value> {
-    let raw = if path.is_none() && std::io::stdin().is_terminal() {
-        String::new()
-    } else {
-        services::input(path.map_or("-", String::as_str))?
+pub(super) fn prepare(a: &mut Args) -> Result<()> {
+    let Some(op) = a.path.get(2).map(String::as_str) else {
+        return Ok(());
     };
-    Ok(json!({"type":"markdown","markdown":raw}))
-}
-fn access(api: &Api, id: &str, a: &Args, grant: bool) -> Result<()> {
-    let mut users = vec![];
-    let mut channels = vec![];
-    let level = a.get("level").unwrap_or("read");
-    if !matches!(level, "read" | "write" | "owner") {
-        return Err(invalid("Unknown canvas access level"));
-    }
-    for input in a.flags[if grant { "to" } else { "from" }]
-        .iter()
-        .flat_map(|x| x.split(','))
-        .map(str::trim)
-    {
-        if input.starts_with('#') || ident(input, "CG") {
-            channels.push(api.channel(input)?["id"].clone())
-        } else if ident(input, "UW") {
-            users.push(json!(input))
-        } else {
-            users.push(api.member(input)?["id"].clone())
-        }
-    }
-    for (field, mut ids) in [("user_ids", users), ("channel_ids", channels)] {
-        ids.sort_by_key(Value::to_string);
-        ids.dedup();
-        for chunk in ids.chunks(20) {
-            let mut params = json!({"canvas_id":id,(field):chunk});
-            if grant {
-                params["access_level"] = level.into()
+    match op {
+        "create" | "set" => {
+            let channel = a.get("channel").is_some_and(|s| !s.is_empty());
+            if op == "create" {
+                if channel && a.pos.len() > 1 {
+                    return Err(invalid(
+                        "A channel canvas takes no title\nSuggestion: agentio slack canvases create --channel <channel> [file]",
+                    ));
+                }
+                if !channel && a.pos.first().is_none_or(|s| s.trim().is_empty()) {
+                    return Err(invalid(
+                        "A title is required\nSuggestion: agentio slack canvases create \"<title>\" [file]",
+                    ));
+                }
             }
-            api.call(
-                if grant {
-                    "canvases.access.set"
-                } else {
-                    "canvases.access.delete"
-                },
-                params,
-            )?;
+            let markdown = if let Some(file) = a.pos.get(if channel { 0 } else { 1 }) {
+                std::fs::read_to_string(file).map_err(|_| {
+                    invalid(format!(
+                        "Cannot read {file}\nSuggestion: Check that the file exists and is readable"
+                    ))
+                })?
+            } else if std::io::stdin().is_terminal() {
+                if op == "set" {
+                    return Err(invalid(
+                        "No Markdown was given\nSuggestion: Give a Markdown file, or pipe Markdown on stdin",
+                    ));
+                }
+                String::new()
+            } else {
+                services::input("-")?
+            };
+            if op == "set" && markdown.trim().is_empty() && !a.has("force") {
+                return Err(invalid(
+                    "The Markdown is empty, which would clear the canvas\nSuggestion: Pass --force to clear it",
+                ));
+            }
+            a.flags.insert("markdown".into(), vec![markdown]);
         }
+        "rename" if a.arg(1)?.trim().is_empty() => {
+            return Err(invalid("The title cannot be empty"));
+        }
+        "share" => {
+            if let Some(level) = a.get("level")
+                && !matches!(level, "read" | "write" | "owner")
+            {
+                return Err(invalid(format!(
+                    "Unknown --level: {}\nSuggestion: Use one of: read, write, owner",
+                    if level.is_empty() { "(empty)" } else { level }
+                )));
+            }
+        }
+        "delete" if !a.has("yes") && !std::io::stdin().is_terminal() => {
+            return Err(invalid(
+                "Deleting a canvas needs confirmation\nSuggestion: Pass --yes to delete without a question",
+            ));
+        }
+        _ => (),
     }
     Ok(())
 }
+
+fn access(api: &Api, id: &str, a: &Args, grant: bool) -> Result<String> {
+    let mut users = Vec::<String>::new();
+    let mut channels = Vec::<String>::new();
+    let level = a.get("level").unwrap_or("read");
+    let inputs = a
+        .flags
+        .get(if grant { "to" } else { "from" })
+        .into_iter()
+        .flatten();
+    for key in inputs
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (group, target) = if key.starts_with('#') || ident(key, "CG") {
+            (&mut channels, text(&api.channel(key)?, "id").to_owned())
+        } else if ident(key, "UW") {
+            (&mut users, key.to_owned())
+        } else if key.contains('@') {
+            (&mut users, text(&api.member(key)?, "id").to_owned())
+        } else {
+            return Err(invalid(format!(
+                "\"{key}\" is neither a user (U…, or an email address) nor a channel (#name, C…)"
+            )));
+        };
+        if !group.contains(&target) {
+            group.push(target)
+        }
+    }
+    if users.is_empty() && channels.is_empty() {
+        return Err(invalid("No users or channels were given"));
+    }
+    let mut changed = vec![];
+    let (method, action) = if grant {
+        ("canvases.access.set", "shared with")
+    } else {
+        ("canvases.access.delete", "unshared from")
+    };
+    for (field, ids) in [("user_ids", users), ("channel_ids", channels)] {
+        for batch in ids.chunks(20) {
+            let mut params = json!({"canvas_id":id,(field):batch});
+            if grant {
+                params["access_level"] = level.into()
+            }
+            if let Err(Error(code, msg)) = api.call(method, params) {
+                if changed.is_empty() {
+                    return Err(Error(code, msg));
+                }
+                let (message, hint) = msg.split_at(msg.find("\nSuggestion: ").unwrap_or(msg.len()));
+                return Err(Error(
+                    code,
+                    format!("{message}. Already {action}: {}{hint}", changed.join(", ")),
+                ));
+            }
+            changed.extend_from_slice(batch);
+        }
+    }
+    let names = changed.join(", ");
+    Ok(if grant {
+        format!("Shared ({level}) with {names}:")
+    } else {
+        format!("Unshared from {names}:")
+    })
+}
+
 pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
     let op = a.path[2].as_str();
@@ -287,11 +383,7 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
             let raw = info(api, &id)?;
             let mut v = canvas(&raw);
             let url = text(&raw, "url_private_download");
-            if !url.starts_with("https://files.slack.com/") {
-                return Err(config("Invalid Slack canvas download URL"));
-            }
-            let html =
-                String::from_utf8(api.download(url)?).map_err(|_| config("Invalid canvas HTML"))?;
+            let html = api.canvas_html(url)?;
             let (md, unconverted) = markdown::markdown(&html, text(&v, "title"))?;
             if a.has("json") {
                 v["markdown"] = md.into();
@@ -311,49 +403,51 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
             return Ok(());
         }
         "create" => {
-            let (method, mut body, index) = if let Some(key) = a.get("channel") {
-                if a.pos.len() > 1 {
-                    return Err(invalid("A channel canvas takes no title"));
-                }
+            let (method, mut body) = if let Some(key) = a.get("channel").filter(|s| !s.is_empty()) {
                 (
                     "conversations.canvases.create",
                     json!({"channel_id":api.channel(key)?["id"]}),
-                    0,
                 )
             } else {
-                ("canvases.create", json!({"title":a.arg(0)?}), 1)
+                ("canvases.create", json!({"title":a.arg(0)?.trim()}))
             };
-            let md = content(a.pos.get(index))?;
-            if md["markdown"] != "" {
-                body["document_content"] = md
+            if let Some(md) = a.get("markdown").filter(|m| !m.is_empty()) {
+                body["document_content"] = json!({"type":"markdown","markdown":md})
             }
             id = text(&api.call(method, body)?, "canvas_id").to_owned();
-            "Created"
+            "Created".to_owned()
         }
         "set" | "rename" => {
             let change = if op == "set" {
-                let md = content(a.pos.get(1))?;
-                if text(&md, "markdown").trim().is_empty() && !a.has("force") {
-                    return Err(invalid("Pass --force to clear the canvas"));
-                }
-                json!({"operation":"replace","document_content":md})
+                json!({"operation":"replace","document_content":{"type":"markdown","markdown":a.get("markdown").ok_or_else(||invalid("No Markdown was given"))?}})
             } else {
-                json!({"operation":"rename","title_content":{"type":"markdown","markdown":a.arg(1)?}})
+                json!({"operation":"rename","title_content":{"type":"markdown","markdown":a.arg(1)?.trim()}})
             };
             api.call("canvases.edit", json!({"canvas_id":id,"changes":[change]}))?;
-            if op == "set" { "Updated" } else { "Renamed" }
-        }
-        "share" | "unshare" => {
-            access(api, &id, a, op == "share")?;
-            if op == "share" { "Shared" } else { "Unshared" }
-        }
-        "delete" => {
-            if !a.has("yes") {
-                return Err(invalid("Deleting a canvas needs confirmation. Pass --yes"));
+            if op == "set" {
+                "Updated".into()
+            } else {
+                "Renamed".into()
             }
-            original = Some(info(api, &id)?);
+        }
+        "share" | "unshare" => access(api, &id, a, op == "share")?,
+        "delete" => {
+            let target = info(api, &id)?;
+            if !a.has("yes") {
+                let c = canvas(&target);
+                let name = c["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id);
+                let reply = prompt(
+                    &format!("Delete canvas \"{name}\"? This cannot be undone (y/N)"),
+                    false,
+                )?;
+                if !matches!(reply.to_ascii_lowercase().as_str(), "y" | "yes") {
+                    eprintln!("Cancelled");
+                    return Ok(());
+                }
+            }
+            original = Some(target);
             api.call("canvases.delete", json!({"canvas_id":id}))?;
-            "Deleted"
+            "Deleted".into()
         }
         _ => return Err(invalid("Unknown canvas operation")),
     };
@@ -364,7 +458,12 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
     if a.has("json") {
         println!("{:#}", json!({"canvas":v}))
     } else {
-        println!("{verb} {id} \"{}\"", text(&v, "title"));
+        let title = text(&v, "title");
+        if title.is_empty() {
+            println!("{verb} {id}")
+        } else {
+            println!("{verb} {id} \"{title}\"")
+        }
         if let Some(url) = v["link"].as_str() {
             println!("  {url}")
         }

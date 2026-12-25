@@ -8,10 +8,17 @@ pub(super) fn file(f: &Value) -> Value {
         .find(|s| !s.is_empty())
         .unwrap_or_else(|| text(f, "id"));
     let mut v = json!({"id":f["id"],"name":name});
-    if f["size"].is_number() {
-        v["size"] = f["size"].clone()
-    }
-    for k in ["mimetype", "permalink", "mode", "url_private_download"] {
+    for k in [
+        "mimetype",
+        "size",
+        "url_private_download",
+        "permalink",
+        "mode",
+    ] {
+        if k == "size" && f[k].is_number() {
+            v[k] = f[k].clone();
+            continue;
+        }
         if let Some(s) = f[k]
             .as_str()
             .filter(|s| !s.is_empty() && (k != "mode" || *s != "hosted"))
@@ -53,7 +60,7 @@ fn save(api: &Api, f: &Value, path: &Path) -> Result<(u64, Value)> {
             format!("Slack offers no download for {}{mode}", text(&full, "name")),
         )
     })?;
-    let response = api.download_response(url)?;
+    let response = api.download_response(url, text(&full, "name"))?;
     let bytes = store_response(&full, path, response)?;
     Ok((bytes, full))
 }
@@ -72,7 +79,9 @@ fn store_response(
     {
         return Err(Error(
             "PERMISSION_DENIED",
-            format!("Slack answered with its sign-in page instead of {name}"),
+            format!(
+                "Slack answered with its sign-in page instead of {name}\nSuggestion: Add files:read under User Token Scopes in your Slack app, reinstall it, then run: agentio slack profile add"
+            ),
         ));
     }
     let dir = path.parent().unwrap_or(Path::new("."));
@@ -154,17 +163,21 @@ pub(super) fn export(api: &Api, a: &Args, data: &Value) -> Result<bool> {
                 );
                 let name = unique(&base, &mut used);
                 let path = absolute.join(name);
-                let mut e = json!({"conversationId":c["id"],"conversation":c["name"],"messageTs":m["ts"],"time":time,"fileId":f["id"],"name":f["name"],"savedPath":path,"status":"planned"});
+                let mut e = json!({"conversationId":c["id"],"conversation":c["name"],"messageTs":m["ts"],"time":time});
                 for k in ["user", "userName", "realName", "permalink"] {
                     if let Some(v) = m.get(k) {
                         e[k] = v.clone()
                     }
                 }
-                for k in ["size", "mimetype"] {
+                e["fileId"] = f["id"].clone();
+                e["name"] = f["name"].clone();
+                for k in ["mimetype", "size"] {
                     if let Some(v) = f.get(k) {
                         e[k] = v.clone()
                     }
                 }
+                e["savedPath"] = json!(path);
+                e["status"] = "planned".into();
                 let i = entries.len();
                 if let Some(reason) = skip_reason(f) {
                     e["status"] = "skipped".into();
@@ -357,6 +370,9 @@ mod tests {
         );
         assert_eq!(rows[0]["status"], "failed");
         assert_eq!(rows[1]["status"], "skipped");
-        assert_eq!(rows[2]["error"], "Unexpected Slack file host");
+        assert_eq!(
+            rows[2]["error"],
+            "Refusing to send the Slack token to files.slack.com.invalid"
+        );
     }
 }

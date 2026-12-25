@@ -2,14 +2,42 @@ use crate::{
     cli::*,
     google::{items, opt, text},
     plugins::Context,
-    profiles, services,
+    profiles,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
+mod errors;
+mod send;
+mod setup;
+pub(crate) fn prepare(a: &mut Args) -> Result<()> {
+    match a.path.get(1).map(String::as_str) {
+        Some("send") => send::prepare(a),
+        Some("canvases") => canvases::prepare(a),
+        _ => Ok(()),
+    }
+}
+pub use setup::setup;
 mod canvases;
 mod channels;
 mod markdown;
 mod messages;
+// Only the test binary can redirect fixture requests to loopback.
+fn endpoint(url: &str) -> String {
+    #[cfg(test)]
+    if let Ok(origin) = std::env::var("SLACK_FIXTURE") {
+        assert!(origin.starts_with("http://127.0.0.1:"));
+        if let Some(tail) = url.strip_prefix("https://slack.com/") {
+            return format!("{origin}/{tail}");
+        }
+        if let Some(tail) = url.strip_prefix("https://files.slack.com/") {
+            return format!("{origin}/storage/{tail}");
+        }
+        if url.starts_with("https://hooks.slack.com/") {
+            return format!("{origin}/webhook");
+        }
+    }
+    url.to_string()
+}
 const BASE: &str = "https://slack.com/api";
 struct Api<'a> {
     base: &'a str,
@@ -23,117 +51,76 @@ impl<'a> Api<'a> {
             token,
             agent: ureq::Agent::config_builder()
                 .max_redirects(0)
-                .timeout_global(Some(Duration::from_secs(60)))
+                .timeout_global(Some(Duration::from_secs(30)))
                 .http_status_as_error(false)
                 .build()
                 .into(),
         }
     }
     fn call(&self, method: &str, params: Value) -> Result<Value> {
-        let fields = params
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in params
             .as_object()
             .ok_or_else(|| invalid("Invalid Slack parameters"))?
-            .iter()
-            .filter(|(_, v)| !v.is_null())
-            .map(|(k, v)| {
-                (
-                    k.to_owned(),
-                    v.as_str()
-                        .map(String::from)
+        {
+            if !v.is_null() {
+                form.append_pair(
+                    k,
+                    &v.as_str()
+                        .map(str::to_owned)
                         .unwrap_or_else(|| v.to_string()),
-                )
-            })
-            .collect::<Vec<_>>();
-        let pairs = fields
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect::<Vec<_>>();
+                );
+            }
+        }
+        let body = form.finish();
+        let url = endpoint(&format!("{}/{method}", self.base));
         for attempt in 0..=3 {
-            let mut r = self
-                .agent
-                .post(format!("{}/{method}", self.base))
-                .header("Authorization", format!("Bearer {}", self.token))
-                .send_form(pairs.iter().copied())
-                .map_err(|_| Error("NETWORK_ERROR", format!("Cannot reach Slack ({method})")))?;
-            if r.status() == 429 {
+            let mut r=self.agent.post(&url)
+                .header("Authorization",format!("Bearer {}",self.token))
+                .header("Content-Type","application/x-www-form-urlencoded")
+                .send(body.as_bytes())
+                .map_err(|_|Error("NETWORK_ERROR",format!("Cannot reach Slack ({method})\nSuggestion: Check your network connection")))?;
+            let status = r.status().as_u16();
+            if status == 429 {
                 if attempt == 3 {
                     break;
                 }
                 let delay = r
                     .headers()
                     .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(1)
-                    .clamp(1, 30);
-                std::thread::sleep(Duration::from_secs(delay));
+                    .and_then(|v| numeric_option(v.to_str().ok()?))
+                    .filter(|v| v.is_finite() && *v > 0.)
+                    .unwrap_or(1.)
+                    .min(60.);
+                std::thread::sleep(Duration::from_secs_f64(delay));
                 continue;
             }
-            if !r.status().is_success() {
-                return Err(Error(
-                    "API_ERROR",
-                    format!("Slack returned HTTP {}", r.status()),
-                ));
-            }
-            let v: Value = r
+            let data: Value = r
                 .body_mut()
                 .with_config()
                 .limit(32 * 1024 * 1024)
                 .read_json()
-                .map_err(|_| config("Invalid Slack response"))?;
-            if v["ok"] == true {
-                return Ok(v);
+                .map_err(|_| {
+                    Error(
+                        errors::http(status),
+                        format!("Slack answered {method} with HTTP {status}, not JSON"),
+                    )
+                })?;
+            if data["ok"] == true {
+                return Ok(data);
             }
-            let msg = text(&v, "error");
-            if matches!(
-                method,
-                "conversations.history" | "conversations.replies" | "search.messages"
-            ) {
-                match msg {
-                    "thread_not_found" => {
-                        return Err(Error(
-                            "SLACK_GONE",
-                            "The thread is gone, perhaps deleted".into(),
-                        ));
-                    }
-                    "channel_not_found" => {
-                        return Err(Error(
-                            "SLACK_GONE",
-                            "No channel with this id is visible to you".into(),
-                        ));
-                    }
-                    "not_in_channel" => {
-                        return Err(Error(
-                            "SLACK_NOT_MEMBER",
-                            "You must be a member of the channel to do this".into(),
-                        ));
-                    }
-                    "missing_scope" => {
-                        return Err(Error(
-                            "SLACK_SCOPE",
-                            format!(
-                                "The Slack token lacks the {} scope for {method}",
-                                v["needed"].as_str().unwrap_or("unknown")
-                            ),
-                        ));
-                    }
-                    _ => (),
-                }
+            let mut error = errors::response(method, &data);
+            if !self.token.is_empty() {
+                error.1 = error.1.replace(self.token, "[token]")
             }
-            let code = match msg {
-                "invalid_auth" | "not_authed" | "token_revoked" | "token_expired" => "AUTH_FAILED",
-                "missing_scope" | "not_allowed_token_type" | "not_in_channel" => {
-                    "PERMISSION_DENIED"
-                }
-                "user_not_found" | "users_not_found" | "channel_not_found" | "file_not_found" => {
-                    "NOT_FOUND"
-                }
-                "ratelimited" => "RATE_LIMITED",
-                _ => "API_ERROR",
-            };
-            return Err(Error(code, format!("Slack {method}: {msg}")));
+            return Err(error);
         }
-        Err(Error("RATE_LIMITED", "Slack rate limit reached".into()))
+        Err(Error(
+            "RATE_LIMITED",
+            format!(
+                "Slack rate limit reached on {method}\nSuggestion: Wait a minute and try again"
+            ),
+        ))
     }
     fn pages(&self, method: &str, key: &str, mut params: Value) -> Result<Vec<Value>> {
         let mut rows = vec![];
@@ -152,183 +139,43 @@ impl<'a> Api<'a> {
             params["cursor"] = next.into()
         }
     }
-    fn download_response(&self, url: &str) -> Result<ureq::http::Response<ureq::Body>> {
-        let uri = url
-            .parse::<ureq::http::Uri>()
-            .map_err(|_| invalid("Invalid file URL"))?;
-        if uri.scheme_str() != Some("https")
-            || !uri
-                .host()
-                .is_some_and(|s| s == "slack.com" || s.ends_with(".slack.com"))
-        {
-            return Err(invalid("Unexpected Slack file host"));
-        }
-        let r = self
-            .agent
-            .get(url)
-            .header("Authorization", format!("Bearer {}", self.token))
-            .call()
-            .map_err(|_| Error("NETWORK_ERROR", "Slack download failed".into()))?;
-        if !r.status().is_success() {
-            return Err(Error(
-                "API_ERROR",
-                format!("Slack download failed ({})", r.status()),
-            ));
-        }
-        Ok(r)
-    }
-    fn download(&self, url: &str) -> Result<Vec<u8>> {
-        self.download_response(url)?
-            .body_mut()
-            .with_config()
-            .limit(512 * 1024 * 1024)
-            .read_to_vec()
-            .map_err(|_| config("Cannot read Slack file"))
-    }
 }
+mod download;
 fn ident(id: &str, prefixes: &str) -> bool {
-    id.len() >= 2
+    id.len() >= 3
         && prefixes.as_bytes().contains(&id.as_bytes()[0])
         && id
             .bytes()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-}
-pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
-    let ask = |prompt: &str| -> Result<String> {
-        let v = crate::cli::prompt(prompt, matches!(prompt, "Slack user token" | "Webhook URL"))?;
-        Ok(v.trim().into())
-    };
-    let (cred, default) = if a.has("token") || ask("Profile type (token or webhook)")? == "token" {
-        let token = ask("Slack user token")?;
-        if !token.starts_with("xoxp-") {
-            return Err(invalid("Expected a Slack user token"));
-        }
-        let auth = Api::new(BASE, &token).call("auth.test", json!({}))?;
-        let name = text(&auth, "team")
-            .to_ascii_lowercase()
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("-");
-        (
-            json!({"type":"token","token":token,"teamId":auth["team_id"],"teamName":auth["team"],"userName":auth["user"]}),
-            name,
-        )
-    } else {
-        let url = ask("Webhook URL")?;
-        if !url.starts_with("https://hooks.slack.com/") {
-            return Err(invalid("Invalid Slack webhook URL"));
-        }
-        let name = ask("Channel name")?;
-        (
-            json!({"type":"webhook","webhookUrl":url,"channelName":name}),
-            if name.is_empty() {
-                "webhook".into()
-            } else {
-                name
-            },
-        )
-    };
-    let info = if cred["type"] == "webhook" {
-        String::from("Test with: agentio slack send \"Hello from agentio\"")
-    } else {
-        format!(
-            "Signed in as {} in {}. Test with: agentio slack users list",
-            text(&cred, "userName"),
-            text(&cred, "teamName")
-        )
-    };
-    profiles::add(store, a, "slack", &default, cred, Some(&info))?;
-    Ok(())
-}
-fn send(ctx: &Context, api: &Api) -> Result<()> {
-    let a = ctx.args;
-    let mut payload = if let Some(source) = a.get("json") {
-        if !a.pos.is_empty() {
-            return Err(invalid("Pass a message or --json"));
-        }
-        serde_json::from_str::<Value>(&services::input(if source == "true" {
-            "-"
-        } else {
-            source
-        })?)
-        .ok()
-        .filter(Value::is_object)
-        .ok_or_else(|| invalid("Invalid JSON payload"))?
-    } else {
-        let msg = if let Some(s) = a.pos.first() {
-            s.clone()
-        } else {
-            services::input("-")?.trim().to_owned()
-        };
-        if msg.is_empty() {
-            return Err(invalid("Missing message"));
-        }
-        json!({"text":msg.replace("\\!","!")})
-    };
-    if ctx.credentials["type"] == "webhook" {
-        if a.has("channel") {
-            return Err(invalid("A webhook takes no --channel"));
-        }
-        let url = text(ctx.credentials, "webhookUrl");
-        if !url.starts_with("https://hooks.slack.com/") {
-            return Err(config("Invalid webhook URL"));
-        }
-        services::request("POST", url, None, payload)?;
-        println!("Message sent")
-    } else {
-        let key = a
-            .get("channel")
-            .ok_or_else(|| invalid("Missing --channel"))?
-            .trim();
-        let (id, label) = if ident(key, "CGD") {
-            (key.to_owned(), String::new())
-        } else if key.contains('@') || ident(key, "UW") {
-            let user = api.member(key)?;
-            let opened = api.call("conversations.open", json!({"users":user["id"]}))?;
-            (
-                text(&opened["channel"], "id").into(),
-                format!(" (@{})", text(&user, "name")),
-            )
-        } else {
-            let c = api.channel(key)?;
-            (text(&c, "id").into(), format!(" (#{})", text(&c, "name")))
-        };
-        payload["channel"] = id.into();
-        let res = api.call("chat.postMessage", payload)?;
-        println!("Message sent\nChannel: {}{label}", text(&res, "channel"));
-        opt(&res, "ts", "Timestamp")
-    }
-    if a.has("json") {
-        println!("Type: Block Kit payload")
-    }
-    Ok(())
 }
 pub fn run(ctx: &Context) -> Result<()> {
     execute(ctx, &Api::new(BASE, text(ctx.credentials, "token")))
 }
 fn execute(ctx: &Context, api: &Api) -> Result<()> {
     let op = ctx.op();
-    if op != "send" && api.token.is_empty() {
-        return Err(invalid("Use a Slack user-token profile"));
+    let operation = match op.as_str() {
+        "send" => Some("send message".to_string()),
+        "channels invite" => Some("invite to a channel".into()),
+        "channels uninvite" => Some("uninvite from a channel".into()),
+        "channels set" => Some("change a channel".into()),
+        "canvases set" => Some("change a canvas".into()),
+        "channels create" | "channels archive" | "channels unarchive" | "channels leave" => {
+            Some(format!("{} a channel", ctx.args.path[2]))
+        }
+        "canvases create" | "canvases rename" | "canvases share" | "canvases unshare"
+        | "canvases delete" => Some(format!("{} a canvas", ctx.args.path[2])),
+        _ => None,
+    };
+    if let Some(action) = operation {
+        ctx.writable(&action)?
     }
-    if !matches!(
-        op.as_str(),
-        "users list"
-            | "users get"
-            | "channels list"
-            | "channels get"
-            | "channels members"
-            | "canvases list"
-            | "canvases get"
-            | "messages"
-            | "attachments"
-            | "download"
-    ) {
-        ctx.writable(&op)?
+    if op != "send" && api.token.is_empty() {
+        return Err(invalid(
+            "This Slack profile is a webhook, which can only send messages\nSuggestion: Add a profile with a user token: agentio slack profile add",
+        ));
     }
     match ctx.args.path[1].as_str() {
-        "send" => send(ctx, api),
+        "send" => send::run(ctx, api),
         "users" | "channels" => channels::run(ctx, api),
         "canvases" => canvases::run(ctx, api),
         _ => messages::run(ctx, api),
@@ -487,4 +334,27 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
     }
     let v = Api::new(BASE, text(c, "token")).call("auth.test", json!({}))?;
     Ok(format!("{} @ {}", text(&v, "user"), text(&v, "team")))
+}
+
+#[test]
+#[ignore = "subprocess entry point for tests/slack.ts"]
+fn fixture() {
+    let args: Vec<String> = serde_json::from_str(&std::env::var("SLACK_CASE").unwrap()).unwrap();
+    assert_eq!(args[0], "slack");
+    println!("BEGIN OUTPUT");
+    crate::cli_main(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    std::process::exit(0)
+}
+
+#[test]
+#[ignore = "requires the pinned Bun reference in Docker"]
+fn compare_bun_slack() {
+    assert!(
+        std::process::Command::new("bun")
+            .arg("tests/slack.ts")
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    )
 }

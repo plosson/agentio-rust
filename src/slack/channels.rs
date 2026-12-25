@@ -8,11 +8,11 @@ fn user(v: &Value) -> Value {
         ("email", "email"),
         ("title", "title"),
     ] {
-        if let Some(s) = p[field]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or(v[field].as_str())
-        {
+        if let Some(s) = p[field].as_str().filter(|s| !s.is_empty()).or_else(|| {
+            v[field]
+                .as_str()
+                .filter(|s| field == "real_name" && !s.is_empty())
+        }) {
             u[key] = s.into()
         }
     }
@@ -41,7 +41,9 @@ fn channel(v: &Value) -> Value {
     if let Some(n) = v.get("num_members") {
         c["numMembers"] = n.clone()
     }
-    if let Some(t) = iso(&v["created"]) {
+    if v["created"] != 0
+        && let Some(t) = iso(&v["created"])
+    {
         c["created"] = t.into()
     }
     c
@@ -55,26 +57,20 @@ impl Api<'_> {
             .collect())
     }
     pub(super) fn member(&self, key: &str) -> Result<Value> {
-        let key = key.trim_start_matches('@');
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(invalid(
+                "A user id or email address is required\nSuggestion: See: agentio slack users list",
+            ));
+        }
         let data = if ident(key, "UW") {
             self.call("users.info", json!({"user":key}))?
-        } else if key.contains('@') {
+        } else if is_user(key) {
             self.call("users.lookupByEmail", json!({"email":key}))?
         } else {
-            let list = self.users()?;
-            for k in ["name", "displayName"] {
-                let hits = list
-                    .iter()
-                    .filter(|u| u["deleted"] != true && text(u, k).eq_ignore_ascii_case(key))
-                    .collect::<Vec<_>>();
-                if hits.len() > 1 {
-                    return Err(invalid("Ambiguous Slack user"));
-                }
-                if let Some(u) = hits.first() {
-                    return Ok((*u).clone());
-                }
-            }
-            return Err(Error("NOT_FOUND", "Slack user not found".into()));
+            return Err(invalid(format!(
+                "\"{key}\" is neither a Slack user id (U…) nor an email address"
+            )));
         };
         Ok(user(&data["user"]))
     }
@@ -82,22 +78,54 @@ impl Api<'_> {
         Ok(self.pages("conversations.list","channels",json!({"types":if private{"private_channel"}else{"public_channel,private_channel"},"exclude_archived":!archived}))?.iter().map(channel).collect())
     }
     pub(super) fn channel(&self, key: &str) -> Result<Value> {
-        let id = if ident(key, "CG") {
-            key.to_string()
-        } else {
-            let c = self
-                .channels(false, true)?
-                .into_iter()
-                .find(|c| c["name"] == key.trim_start_matches('#'))
-                .ok_or_else(|| Error("NOT_FOUND", format!("Channel not found: {key}")))?;
-            text(&c, "id").to_owned()
-        };
-        Ok(channel(
-            &self.call("conversations.info", json!({"channel":id}))?["channel"],
-        ))
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(invalid(
+                "A channel id or name is required\nSuggestion: See: agentio slack channels list",
+            ));
+        }
+        if ident(key, "CG") {
+            return Ok(channel(
+                &self.call(
+                    "conversations.info",
+                    json!({"channel":key,"include_num_members":true}),
+                )?["channel"],
+            ));
+        }
+        let name = channel_name(key)?;
+        self.channels(false,true)?.into_iter().find(|c|c["name"]==name)
+            .ok_or_else(||Error("NOT_FOUND",format!("No channel named #{name} is visible to you\nSuggestion: Private channels are visible only to their members; see: agentio slack channels list")))
     }
 }
-fn print_user(v: &Value) {
+pub(super) fn is_user(key: &str) -> bool {
+    ident(key, "UW")
+        || key.split_once('@').is_some_and(|(a, b)| {
+            !a.is_empty() && !b.is_empty() && !b.contains('@') && !key.contains(char::is_whitespace)
+        })
+}
+fn channel_name(input: &str) -> Result<&str> {
+    let s = input.trim();
+    let name = s.strip_prefix('#').unwrap_or(s);
+    if name.is_empty() {
+        return Err(invalid("A channel name is required"));
+    }
+    let n = name.encode_utf16().count();
+    if n > 80 {
+        return Err(invalid(format!(
+            "A channel name has at most 80 characters, not {n}"
+        )));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        return Err(invalid(format!(
+            "\"{name}\" is not a valid channel name\nSuggestion: Use only lowercase letters, digits, hyphens and underscores, such as team-design"
+        )));
+    }
+    Ok(name)
+}
+fn user_flags(v: &Value) -> String {
     let mut flags = vec![];
     if v["isOwner"] == true {
         flags.push("owner")
@@ -113,13 +141,18 @@ fn print_user(v: &Value) {
             flags.push(label)
         }
     }
-    print!(
-        "{}",
-        v["realName"].as_str().unwrap_or_else(|| text(v, "name"))
-    );
-    if !flags.is_empty() {
-        print!(" [{}]", flags.join(", "))
+    if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", flags.join(", "))
     }
+}
+fn print_user(v: &Value) {
+    print!(
+        "{}{}",
+        v["realName"].as_str().unwrap_or_else(|| text(v, "name")),
+        user_flags(v)
+    );
     println!(
         "\n  ID: {}\n  Display name: {}",
         text(v, "id"),
@@ -152,76 +185,8 @@ fn print_channel(c: &Value) {
     opt(c, "topic", "  Topic");
     opt(c, "purpose", "  Purpose")
 }
-fn members(api: &Api, a: &Args, c: &Value, op: &str) -> Result<Value> {
-    let ids = api.pages(
-        "conversations.members",
-        "members",
-        json!({"channel":c["id"]}),
-    )?;
-    if op == "members" {
-        let users = api
-            .users()?
-            .into_iter()
-            .filter(|u| ids.contains(&u["id"]))
-            .collect::<Vec<_>>();
-        if !a.has("json") {
-            println!("Members of #{} ({})\n", text(c, "name"), users.len());
-            for u in &users {
-                println!(
-                    "{}  {}",
-                    text(u, "id"),
-                    u["realName"].as_str().unwrap_or_else(|| text(u, "name"))
-                )
-            }
-        }
-        return Ok(json!({"channel":c,"members":users}));
-    }
-    let mut selected = vec![];
-    let mut skipped = vec![];
-    let invite = op == "invite";
-    for key in a.pos[1..].iter().flat_map(|v| v.split(',')) {
-        let u = api.member(key.trim())?;
-        if u["deleted"] == true || u["isBot"] == true {
-            return Err(invalid("Expected an active Slack member"));
-        }
-        if ids.contains(&u["id"]) == invite {
-            skipped.push(u)
-        } else if !selected.contains(&u) {
-            selected.push(u)
-        }
-    }
-    if invite && !selected.is_empty() {
-        api.call("conversations.invite",json!({"channel":c["id"],"users":selected.iter().map(|u|text(u,"id")).collect::<Vec<_>>().join(",")}))?;
-    } else if !invite {
-        for u in &selected {
-            api.call(
-                "conversations.kick",
-                json!({"channel":c["id"],"user":u["id"]}),
-            )?;
-        }
-    }
-    if !a.has("json") {
-        if selected.is_empty() {
-            println!("Nothing was changed")
-        } else {
-            println!(
-                "{} #{}: {}",
-                if invite {
-                    "Invited to"
-                } else {
-                    "Uninvited from"
-                },
-                text(c, "name"),
-                selected
-                    .iter()
-                    .map(|u| text(u, "name"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        }
-    }
-    Ok(json!({"channel":c,"changed":selected,"skipped":skipped}))
-}
+mod changes;
+use changes::*;
 pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
     let json = a.has("json");
@@ -269,51 +234,16 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
             }
             json!({"channels":channels})
         }
-        (_, "leave") => {
-            let mut rows = vec![];
-            let mut seen = std::collections::HashSet::new();
-            let channels = a
-                .pos
-                .iter()
-                .map(|key| api.channel(key))
-                .collect::<Result<Vec<_>>>()?;
-            for c in channels {
-                if !seen.insert(c["id"].clone()) {
-                    continue;
-                }
-                let changed = c["isMember"] == true;
-                if changed {
-                    api.call("conversations.leave", json!({"channel":c["id"]}))?;
-                }
-                if !json {
-                    if changed {
-                        println!("Left #{} ({})", text(&c, "name"), text(&c, "id"))
-                    } else {
-                        println!("Skipped #{}: not a member", text(&c, "name"))
-                    }
-                }
-                rows.push(json!({"channel":c,"changed":changed}))
-            }
-            json!({"results":rows})
-        }
+        (_, "leave") => leave(api, a)?,
+        (_, "invite" | "uninvite" | "members") => members(api, a, op)?,
         _ => {
-            let name = a.arg(0)?;
-            let mut c = if op == "create" {
-                channel(
-                    &api.call(
-                        "conversations.create",
-                        json!({"name":name.trim_start_matches('#'),"is_private":a.has("private")}),
-                    )?["channel"],
-                )
-            } else {
-                api.channel(name)?
-            };
+            let mut c = resolve(api, a, op)?;
             match op {
-                "invite" | "uninvite" | "members" => members(api, a, &c, op)?,
                 "archive" | "unarchive" => {
                     let changed = (c["isArchived"] == true) != (op == "archive");
                     if changed {
                         api.call(&format!("conversations.{op}"), json!({"channel":c["id"]}))?;
+                        c["isArchived"] = (op == "archive").into();
                     }
                     if !json {
                         if changed {
@@ -338,24 +268,6 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
                     json!({"channel":c,"changed":changed})
                 }
                 "create" | "set" | "get" => {
-                    if op == "set" && !["name", "topic", "purpose"].iter().any(|k| a.has(k)) {
-                        return Err(invalid("Choose --name, --topic or --purpose"));
-                    }
-                    for (k, method) in [
-                        ("name", "rename"),
-                        ("topic", "setTopic"),
-                        ("purpose", "setPurpose"),
-                    ] {
-                        if let Some(v) = a.get(k)
-                            && c[k] != v
-                        {
-                            api.call(
-                                &format!("conversations.{method}"),
-                                json!({"channel":c["id"],(k):v}),
-                            )?;
-                            c[k] = v.into()
-                        }
-                    }
                     if !json {
                         if op == "create" {
                             println!("Created")

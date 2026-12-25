@@ -28,38 +28,6 @@ fn read(value: &str) -> Result<String> {
     Ok(body.into_owned())
 }
 
-fn json_error(raw: &str, e: &serde_json::Error) -> String {
-    let s = raw.trim();
-    let msg = e.to_string();
-    let mut chars = s.chars();
-    let ch = chars.next();
-    if msg.starts_with("trailing characters") {
-        "Unable to parse JSON string".into()
-    } else if msg.starts_with("trailing comma") && s.ends_with('}') {
-        "Property name must be a string literal".into()
-    } else if msg.starts_with("key must be a string") || s == "{" {
-        "Expected '}'".into()
-    } else if ch.is_some_and(|c| c.is_ascii_alphabetic()) {
-        let word = s
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .next()
-            .unwrap_or_default();
-        format!("Unexpected identifier \"{word}\"")
-    } else if s == "-" || msg.starts_with("invalid number") {
-        "Invalid number".into()
-    } else if e.is_eof() {
-        "Unexpected EOF".into()
-    } else if let Some(c) = raw
-        .lines()
-        .nth(e.line().saturating_sub(1))
-        .and_then(|line| line.chars().nth(e.column().saturating_sub(1)))
-    {
-        format!("Unexpected token '{c}'")
-    } else {
-        "Unable to parse JSON string".into()
-    }
-}
-
 fn object(raw: &str, source: &str) -> Result<Value> {
     let value: Value = serde_json::from_str(raw).map_err(|e| {
         invalid(format!(

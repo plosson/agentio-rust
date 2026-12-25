@@ -1,0 +1,215 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,readdirSync,mkdirSync} from "node:fs";
+assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+const home=mkdtempSync("/tmp/slack-"),token="xoxp-synthetic-slack",webhookUrl="https://hooks.slack.com/services/fixture/secret";
+Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHRASE:"synthetic slack fixture password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
+const init=Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:{...process.env}});
+assert.equal(init.exitCode,0,init.stderr.toString());
+const {updateVault}=await import("../../src/vault/vault");
+await updateVault(v=>{
+  v.config.profiles.slack=[{name:"demo"},{name:"hook"},{name:"reader",readOnly:true}];
+  const creds={type:"token",token,teamName:"Fixture",userName:"alice",teamId:"T01"};
+  v.credentials.slack={demo:creds,reader:creds,hook:{type:"webhook",webhookUrl,channelName:"news"}};
+});
+const users=[
+  {id:"U01",name:"alice",profile:{real_name:"Alice",email:"alice@example.org",title:"Owner",display_name:"Ali"},is_admin:true,is_owner:true},
+  {id:"U02",name:"bob",is_restricted:true,real_name:"Bob",profile:{display_name:"Team",email:"bob@example.org"}},
+  {id:"W03",name:"cam",profile:{display_name:"Team",email:"cam@example.org"}},
+  {id:"USLACKBOT",name:"slackbot"},{id:"U04",name:"old",deleted:true}
+];
+const channels=[
+  {id:"C01",name:"news",is_member:true,num_members:3,created:1700000000,topic:{value:"welcome"},purpose:{value:"events"}},
+  {id:"G02",name:"secret",is_private:true,is_member:true},
+  {id:"C03",name:"archive",is_archived:true}
+];
+let mode="",count=0;
+const calls:any[]=[];
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const method=new URL(req.url).pathname.replace("/api/",""),hook=method==="/webhook";
+  if(method.startsWith("/storage/")){
+    assert.equal(req.headers.get("authorization"),"Bearer "+token);
+    calls.push([method,req.method]);
+    if(mode==="redirect"&&method!=="/storage/final")return new Response(null,{status:302,headers:{location:"final"}});
+    if(mode==="html")return new Response("<html><body><div class=quip-canvas-content><p>Hi <strong>there</strong></p></div></body></html>",{headers:{"content-type":"text/html"}});
+    if(mode==="signin")return new Response("<html>sign in</html>",{headers:{"content-type":"text/html"}});
+    if(Number(mode))return new Response("denied",{status:Number(mode)});
+    return new Response(new Uint8Array([0,2,4,255,1]),{headers:{"content-type":"application/octet-stream"}});
+  }
+  const raw=await req.text(),p=hook?JSON.parse(raw):Object.fromEntries(new URLSearchParams(raw));
+  calls.push([method,req.method,req.headers.get("content-type"),p]);
+  assert.equal(req.headers.get("authorization"),hook?null:"Bearer "+token);
+  if(hook)return new Response(mode?"invalid_payload":"ok",{status:mode?400:200});
+  const ok=(data={})=>Response.json({ok:true,...data});
+  const fail=(error:string)=>Response.json({ok:false,error,needed:"users:read"});
+  if(mode.startsWith("error:"))return fail(mode.slice(6));
+  if(mode==="limit"||mode==="retry"&&calls.length===1)return new Response("later",{status:429,headers:{"retry-after":"0.001"}});
+  if(mode==="http")return new Response("bad",{status:403});
+  if(mode==="partial"&&["conversations.leave","conversations.kick","conversations.setPurpose"].includes(method)
+      &&(p.channel==="G02"||p.user==="U02"||method.endsWith("setPurpose")))return fail("restricted_action");
+  const page=(name:string,rows:any[])=>ok({[name]:p.cursor?rows.slice(2):rows.slice(0,2),response_metadata:{next_cursor:p.cursor?"":"p2"}});
+  const root={type:"message",ts:"1704067201.000001",text:"Hi <@U02> &amp; welcome",user:"U01",reply_count:1,
+    files:[{id:"F000001",name:"report.bin",size:5,mimetype:"application/octet-stream"}]};
+  const reply={type:"message",ts:"1704067202.000002",thread_ts:root.ts,text:"Hello",user:"U02"};
+  switch(method){
+    case "users.conversations":return page("channels",channels.slice(0,2));
+    case "conversations.history":return mode==="gone"?fail("channel_not_found"):ok({messages:p.channel==="C01"?[root]:[]});
+    case "conversations.replies":return mode==="lost"?fail("thread_not_found"):ok({messages:[root,reply]});
+    case "search.messages":return mode==="scope"?fail("missing_scope"):ok({messages:{matches:[{...reply,channel:{id:"C01"}}],paging:{pages:1}}});
+
+    case "canvases.create":case "conversations.canvases.create":return ok({canvas_id:"F000002"});
+    case "canvases.access.set":case "canvases.access.delete":return mode==="access"&&p.channel_ids?fail("missing_scope"):ok();
+    case "canvases.edit":case "canvases.delete":return ok();
+    case "files.list":return ok({files:[{filetype:"quip",id:"F000002",title:"Report",user:"U01",updated:100,created:80,permalink:"https://team.slack.com/docs/T01/F000002"},
+      {filetype:"quip",id:"F000003",title:"Two",user:"U02",updated:110,linked_channel_id:"G02"},{filetype:"txt",id:"F000004"}]});
+    case "files.info":return ok({file:{id:p.file,name:"report.bin",title:"Report",size:5,mimetype:"application/octet-stream",mode:mode==="external"?"external":"hosted",
+      filetype:p.file==="F000002"?"quip":"binary",permalink:"https://team.slack.com/files/U01/"+p.file,
+      ...mode==="external"?{}:{url_private_download:mode==="foreign"?"https://example.invalid/elsewhere":"https://files.slack.com/path"}}});
+    case "auth.test":return ok({team:" Test & Team ",url:"https://team.slack.com/",team_id:"T01",user:"alice",user_id:"U01"});
+    case "users.list":return page("members",users);
+    case "users.info":case "users.lookupByEmail":{
+      const user=users.find(u=>u.id===p.user||p.email&&p.email.toLowerCase()===u.profile?.email);
+      return user?ok({user}):fail(p.email?"users_not_found":"user_not_found");
+    }
+    case "conversations.list":return page("channels",channels.filter(c=>(p.exclude_archived==="false"||!c.is_archived)&&(p.types!=="private_channel"||c.is_private)));
+    case "conversations.info":if(!p.include_num_members)return ok({channel:{properties:mode==="none"?{}:{canvas:{file_id:"F000002"},tabs:[{type:"canvas",data:{file_id:mode==="many"?"F000003":"F000002"}}]}}});
+      return channels.some(c=>c.id===p.channel)?ok({channel:channels.find(c=>c.id===p.channel)}):fail("channel_not_found");
+    case "conversations.open":return ok({channel:{id:"D01"}});
+    case "chat.postMessage":return ok({channel:p.channel,ts:"171.123"});
+    case "conversations.create":return ok({channel:{id:"C09",name:p.name,is_member:true,is_private:p.is_private==="true"}});
+    case "conversations.rename":return ok({channel:{...channels[0],name:p.name}});
+    case "conversations.members":return page("members",["U02","U01","U09"]);
+    case "conversations.setTopic":case "conversations.setPurpose":case "conversations.invite":case "conversations.kick":
+    case "conversations.leave":case "conversations.archive":case "conversations.unarchive":return ok();
+    default:throw Error(method);
+  }
+}});
+const folder=home+"/downloads";
+async function run(args:string[],input:string,rust:boolean){
+  calls.length=0;
+  rmSync(home+"/config/cache/slack",{force:true,recursive:true});
+  rmSync(folder,{force:true,recursive:true});
+  mkdirSync(folder);
+  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","slack::fixture","--ignored","--nocapture"]:
+    ["bun","--preload","./tests/slack-preload.ts","../src/index.ts",...args];
+  const child=Bun.spawn(cmd,{env:{...process.env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:server.url.origin},
+    stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
+  const [code,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
+  assert(out!==undefined&&![token,webhookUrl].some(s=>out.includes(s)||err.includes(s)),err);
+  return {code,out,err,calls:calls.slice(),saved:readdirSync(folder).map(p=>[p,readFileSync(folder+"/"+p,"hex")])};
+}
+async function compare(args:string[],scenario="",ok=true,profile="demo",input=""){
+  mode=scenario;
+  const cmd=["slack",...args,"--profile",profile];
+  const expected=await run(cmd,input,false),actual=await run(cmd,input,true);
+  try{assert.deepEqual(actual,expected);assert.equal(expected.code===0,ok)}
+  catch(e){console.error(cmd,scenario,expected,actual);throw e}
+  count++;
+}
+// Compare setup with the reference plugin using a synthetic terminal context.
+// Prompt decoration differs, so compare service calls, logs and vault records.
+const {slackProfileAdd}=await import("../../src/plugins/slack/commands");
+const {checkAnswer}=await import("../../src/plugins/setup-inputs");
+const {clearVaultCache,loadVault}=await import("../../src/vault/vault");
+process.env.SLACK_FIXTURE=server.url.origin;
+await import("./slack-preload");
+async function setup(kind:string,secret:string,scenario="",channel=""){
+  calls.length=0;mode=scenario;
+  const logs:string[]=[];
+  const context={fetch:globalThis.fetch,log:(s:string)=>logs.push(s),
+    ask:async(spec:any)=>checkAnswer(spec,spec.kind==="secret"?secret:channel)};
+  let result:any,failure:any;
+  try{result=await slackProfileAdd({kind} as any,context as any)}catch(e){failure=e}
+  const expected=calls.slice();
+  const actual=await run(["slack","profile","add",...kind==="token"?["--token"]:[]],secret+"\n"+channel+"\n",true);
+  assert.deepEqual(actual.calls,expected);
+  for(const log of logs)assert(actual.err.includes(log),log);
+  if(failure){
+    assert.notEqual(actual.code,0);
+    assert(actual.err.includes("Error ["+failure.code+"]: "+failure.message),actual.err);
+    if(failure.suggestion)assert(actual.err.includes("Suggestion: "+failure.suggestion));
+  }else{
+    assert.equal(actual.code,0,actual.err);
+    assert(actual.out.includes(result.info));
+    clearVaultCache();
+    const vault=await loadVault();
+    assert.deepEqual(vault.credentials.slack[result.suggestedProfileName],JSON.parse(JSON.stringify(result.credentials)));
+  }
+  count++;
+}
+for(const secret of ["bad","xoxb-fake","xoxp-","xoxp-abc_invalid",token])await setup("token",secret);
+await setup("token",token,"error:invalid_auth");
+await setup("webhook","https://invalid.example/path");
+await setup("webhook",webhookUrl,"bad");
+await setup("webhook",webhookUrl,"","reports");
+await setup("webhook",webhookUrl);
+const range=["--since","2024-01-01","--until","2024-01-02"];
+for(const flags of [["--json"],[]]){
+  for(const options of [[],["--raw"],["--channel","#news","--channel","C01"],["--include-public"],["--types","private,channel,private"]])
+    await compare(["messages",...range,...options,...flags]);
+  for(const scenario of ["gone","lost","scope"])await compare(["messages",...range,...flags],scenario);
+  for(const args of [[],["--since","invalid"],["--since","2099-01-01"],["--since","2024-01-02","--until","2024-01-01"],
+    [...range,"--types","bad"],[...range,"--include-public","--types","dm"],[...range,"--channel","#missing"]])
+    await compare(["messages",...args,...flags],"",false);
+  for(const options of [[],["--dry-run"]])await compare(["attachments",...range,"--out",folder,...options,...flags]);
+}
+const canvas="F000002",doc=home+"/example.md";
+writeFileSync(doc,"# Report\n\nBody\n");
+for(const flags of [[],["--json"]]){
+  const canvasCase=(args:string[],scenario="",ok=true,input="")=>compare(["canvases",...args,...flags],scenario,ok,"demo",input);
+  await canvasCase(["get",canvas],"html");
+  await canvasCase(["list"]);
+  await canvasCase(["list","--mine"]);
+  await canvasCase(["list","--channel","news"]);
+  await canvasCase(["create"," New ",""+doc]);
+  await canvasCase(["create","--channel","news"],"",true,"# Report\n");
+  await canvasCase(["set",canvas,doc]);
+  await canvasCase(["set",canvas,"--force"]);
+  await canvasCase(["rename","#news"," Report "]);
+  await canvasCase(["share",canvas,"--to","U02,U01","U02","#news","--level","write"]);
+  await canvasCase(["unshare",canvas,"--from","bob@example.org","C01"]);
+  await canvasCase(["delete",canvas,"--yes"]);
+  await canvasCase(["share",canvas,"--to","U02","#news"],"access",false);
+  for(const name of ["none","many"])await canvasCase(["get","#news"],name,false);
+  for(const args of [["create"],["create","hello","missing"],["create","title","file","--channel","news"],["rename",canvas," "],
+    ["get","bad"],["share",canvas,"--to","bad"],["share",canvas,"--to","U01","--level","bad"],["set",canvas],["delete",canvas]])await canvasCase(args,"",false);
+}
+await compare(["canvases","share",canvas,"--to",...Array.from({length:24},(_,i)=>"U"+(100+i))]);
+const download=["download","F000001","--out",folder,"--json"];
+await compare(download);
+await compare(["download","https://files.slack.com/files-pri/T01-F000001/download/report.bin","--out",folder+"/custom"]);
+await compare(download,"redirect");
+for(const scenario of ["external","foreign","signin","401","403","404","500"])await compare(download,scenario,false);
+for(const value of ["not-a-file","https://example.invalid/F000001","https://slack.com/test"])await compare(["download",value,"--json"],"",false);
+for(const scenario of ["external","foreign","redirect","401","403","404","500",""])await compare(["canvases","get","F000002","--json"],scenario,false);
+for(const flags of [[],["--json"]]){
+  for(const args of [["users","list"],["users","list","--include-deleted","--include-bots"],["users","get"," U01 "],["users","get","bob@example.org"],
+    ["channels","list"],["channels","list","--private-only","--include-archived"],["channels","get","#news"],["channels","get","C01"],["channels","members","news"],
+    ["channels","invite","news","U01","W03"],["channels","invite","C01","U01","bob@example.org","W03","U01","cam@example.org"],
+    ["channels","uninvite","C01","U02","W03"],["channels","uninvite","news","W03"],["channels","create"," #abc ","--private","--topic","new","--purpose","x"],
+    ["channels","set","#news","--name","#new-name","--topic","new","--purpose",""],["channels","archive","C01"],["channels","unarchive","C03"],
+    ["channels","archive","C03"],["channels","leave","C01","news","C03","C01"]])await compare([...args,...flags]);
+  for(const args of [["users","get","@"],["users","get"," "],["users","get","U99"],["channels","get","unknown"],["channels","get","C99"],
+    ["channels","set","news"],["channels","set","C01","--name","Bad"],["channels","create","bad name"],["channels","create","new","--topic","a".repeat(251)],
+    ["channels","invite","news","a,b"],["channels","invite","news","U01","unknown@example.org"],["channels","invite","C03","U01"],["channels","leave","C01","missing"]])await compare([...args,...flags],"",false);
+  for(const args of [["channels","uninvite","news","U01","U02"],["channels","leave","C01","G02"],["channels","create","demo","--topic","hello","--purpose","x"]])await compare([...args,...flags],"partial",false);
+}
+for(const target of ["U01","D01","G02","#news","@Ali","@ALICE","bob@example.org","@slackbot"])await compare(["send","Hello","--channel",target]);
+for(const target of ["@","@Team","@nobody"," ","#wrong"])await compare(["send","Hi","--channel",target],"",false);
+const block=JSON.stringify({channel:"C99",text:"hello",blocks:[{type:"divider"}],unfurl_links:false,extra:null});
+writeFileSync(home+"/block.json",block);
+await compare(["send","--channel","C01","--json"],"",true,"demo",block);
+await compare(["send","--channel","C01","--json",home+"/block.json"]);
+await compare(["send","--channel","C01"],"",true,"demo","  piped\n");
+await compare(["send","Hello"],"",true,"hook");
+await compare(["send","--json"],"",true,"hook",block);
+await compare(["send","Hello"],"hookError",false,"hook");
+await compare(["send","Hello","--channel","news"],"",false,"hook");
+await compare(["users","list","--json"],"",false,"hook");
+for(const args of [["send"],["send","hello"],["send","--json"],["send","hello","--json"],["send","--json","absent.json"]])await compare(args,"",false);
+for(const value of ["bad","{","[1,]"])await compare(["send","--json"],"",false,"demo",value);
+for(const args of [["send","hello","--channel","C01"],["channels","create","test"],["channels","invite","news","U01"],["channels","set","C01","--topic","ok"]])await compare(args,"",false,"reader");
+for(const err of ["not_authed","invalid_auth","token_revoked","token_expired","account_inactive","not_allowed_token_type","missing_scope","unknown","ratelimited","name_taken","channel_not_found","cant_kick_self","canvas_creation_failed","file_deleted","team_tier_cannot_create_channel_canvases"])await compare(["users","list","--json"],"error:"+err,false);
+for(const scenario of ["retry","limit","http"])await compare(["users","get","U01"],scenario,scenario==="retry");
+server.stop(true);
+console.log("Matched",count,"Slack CLI cases including API calls, partial writes and scope failures");

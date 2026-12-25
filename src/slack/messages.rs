@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 mod attachments;
 use attachments::file;
 fn date(raw: &str, end: bool) -> Result<DateTime<Utc>> {
+    let original = raw;
     let raw = raw.trim();
     let s = if raw.len() == 10 {
         format!("{raw}T{}Z", if end { "23:59:59.999" } else { "00:00:00" })
@@ -16,7 +17,7 @@ fn date(raw: &str, end: bool) -> Result<DateTime<Utc>> {
         .map(|d| d.to_utc())
         .map_err(|_| {
             invalid(format!(
-                "Invalid {} date: {raw}",
+                "Invalid {} date: {original}\nSuggestion: Use YYYY-MM-DD or an ISO 8601 timestamp",
                 if end { "--until" } else { "--since" }
             ))
         })

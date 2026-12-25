@@ -9,7 +9,7 @@ fn thread_from_link(raw: &str) -> Option<String> {
         .then(|| ts.into_owned())
 }
 fn message(m: &Value, source: &str) -> Value {
-    let mut out = json!({"ts":m["ts"],"text":text(m,"text"),"replyCount":m["reply_count"].as_u64().unwrap_or(0),"files":items(m,"files").iter().filter(|f|!text(f,"id").is_empty()).map(file).collect::<Vec<_>>(),"replies":[],"source":source});
+    let mut out = json!({"ts":m["ts"]});
     if let Some(user) = m["user"].as_str().filter(|s| !s.is_empty()) {
         out["user"] = user.into()
     }
@@ -19,6 +19,7 @@ fn message(m: &Value, source: &str) -> Value {
     {
         out["botName"] = bot.into()
     }
+    out["text"] = text(m, "text").into();
     if source == "search" {
         if let Some(ts) = thread_from_link(text(m, "permalink")) {
             out["threadTs"] = ts.into()
@@ -26,6 +27,16 @@ fn message(m: &Value, source: &str) -> Value {
     } else if let Some(ts) = m["thread_ts"].as_str().filter(|s| !s.is_empty()) {
         out["threadTs"] = ts.into()
     }
+    out["replyCount"] = m["reply_count"].as_u64().unwrap_or(0).into();
+    out["files"] = Value::Array(
+        items(m, "files")
+            .iter()
+            .filter(|f| !text(f, "id").is_empty())
+            .map(file)
+            .collect(),
+    );
+    out["replies"] = json!([]);
+    out["source"] = source.into();
     out
 }
 fn reply(m: &Value) -> bool {
@@ -147,7 +158,10 @@ fn history(
                 }
             }
             Err(e) if skippable(&e, row["isMember"] == true) => {
-                eprintln!("Warning: Could not read a thread in {label}: {}", e.1)
+                eprintln!(
+                    "Warning: Could not read a thread in {label}: {}",
+                    e.1.split("\nSuggestion: ").next().unwrap_or_default()
+                )
             }
             Err(e) => return Err(e),
         }
@@ -182,6 +196,7 @@ fn search(
                 break;
             }
             Err(Error("RATE_LIMITED" | "SLACK_SCOPE", msg)) => {
+                let msg = msg.split("\nSuggestion: ").next().unwrap_or_default();
                 eprintln!(
                     "Warning: Search failed ({msg}); replies in threads started before --since may be missing"
                 );
@@ -215,12 +230,13 @@ fn search(
 }
 
 pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
-    let since = a
-        .get("since")
-        .ok_or_else(|| invalid("--since is required"))?;
+    let since = a.get("since").filter(|s| !s.is_empty()).ok_or_else(|| {
+        invalid("--since is required\nSuggestion: For example: --since 2026-10-20")
+    })?;
     let start = date(since, false)?;
     let end = a
         .get("until")
+        .filter(|s| !s.is_empty())
         .map(|v| date(v, true))
         .transpose()?
         .unwrap_or_else(Utc::now);
@@ -258,7 +274,7 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
     }
     if !unknown.is_empty() || types.is_empty() {
         return Err(invalid(format!(
-            "Unknown --types: {}",
+            "Unknown --types: {}\nSuggestion: Use a comma-separated list of: channel, private, dm, group",
             if unknown.is_empty() {
                 "(empty)".into()
             } else {
@@ -268,7 +284,7 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
     }
     if a.has("include-public") && !types.contains(&"public_channel") {
         return Err(invalid(
-            "--include-public reads public channels, which --types leaves out",
+            "--include-public reads public channels, which --types leaves out\nSuggestion: Add channel to --types",
         ));
     }
     let mut rows = vec![];
@@ -322,7 +338,7 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
                 .ok_or_else(|| {
                     Error(
                         "NOT_FOUND",
-                        format!("You are not in a conversation named {}", input.trim()),
+                        format!("You are not in a conversation named {}\nSuggestion: See: agentio slack channels list. Check --types too; for a public channel you are not in, add --include-public", input.trim()),
                     )
                 })?;
             if !picked.contains(c) {
@@ -346,7 +362,10 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
                 threads.insert(text(c, "id").to_string(), set);
             }
             Err(e) if skippable(&e, c["isMember"] == true) => {
-                eprintln!("Warning: Could not read {label}: {}", e.1)
+                eprintln!(
+                    "Warning: Could not read {label}: {}",
+                    e.1.split("\nSuggestion: ").next().unwrap_or_default()
+                )
             }
             Err(e) => return Err(e),
         }
