@@ -55,11 +55,18 @@ for await(const line of createInterface({input:process.stdin})) {
  }
  let result;
  switch(op){
- case 'logout':await Bun.write('/tmp/logged-out',process.cwd());result=null;break;
+ case 'logout':
+   if(!params?.provisional)await Bun.write('/tmp/logged-out',process.cwd());
+   else if(phone==='+12345672')await Bun.write('/tmp/provisional-logout',process.cwd());
+   result=null;break;
  case 'status':
    if(await Bun.file('/tmp/pause-probe').exists()){
      await Bun.write('/tmp/probe','started');
      while(!await Bun.file('/tmp/probe.release').exists())await Bun.sleep(10);
+   }
+   if(phone==='+12345672'){
+     result={state:'pairing',code:'ABCD1234'};
+     await Bun.write('/tmp/provisional-linked',process.cwd());break;
    }
    result=phone==='+12345670'?{state:'expired'}:fresh||phone==='+12345671'?{state:'pairing',code:'ABCD1234'}:{state:'connected',account:'+12345678'};fresh=false;break;
  case 'read':assert.equal(params.receipts,!readOnly);result={chat:{id:'demo'},messages:[{id:'one',text:'hello',at:10,fromMe:false,sender:'sample',media:{type:'image',mimetype:'image/png'}}],receiptsSent:readOnly?0:1};break;

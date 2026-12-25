@@ -126,13 +126,7 @@ impl Worker {
                 }
                 None
             }
-            Startup::Pair(phone) => {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&dir)?;
-                phone
-            }
+            Startup::Pair(phone) => phone,
         };
         let exe = env::current_exe()?.with_file_name("agentio-session");
         let mut child = Command::new(exe)
@@ -472,8 +466,7 @@ impl Sessions {
         Ok(())
     }
     pub fn shutdown(&mut self, home: &Path) {
-        self.clear_pairings(home);
-        Worker::stop(self.active.drain().map(|(_, worker)| worker), false);
+        self.stop_all(home, false);
     }
     pub fn interval(&self) -> Duration {
         if self
@@ -531,9 +524,8 @@ impl Sessions {
     }
     pub fn reconcile(&mut self, home: &Path, data: Option<&Value>) {
         let Some(d) = data else {
-            self.clear_pairings(home);
             self.failed.clear();
-            Worker::stop(self.active.drain().map(|(_, worker)| worker), true);
+            self.stop_all(home, true);
             return;
         };
         let profiles = items(&d["config"]["profiles"], SERVICE);

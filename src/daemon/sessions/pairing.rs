@@ -14,6 +14,7 @@ pub(super) struct Pending {
     // the vault's writer lock before accepting a new device.
     fingerprint: Option<String>,
     previous: Value,
+    previous_key: [u8; 32],
     replacing: bool,
     created: Instant,
     worker: Worker,
@@ -30,6 +31,7 @@ impl Pending {
             .any(|e| vault::name(e) == Some(id));
         if exists != self.replacing
             || data["credentials"][SERVICE][id]["sessionId"] != self.previous
+            || fingerprint(&data["credentials"][SERVICE][id]) != self.previous_key
         {
             return false;
         }
@@ -130,20 +132,60 @@ impl Pending {
         Ok(store.data)
     }
     pub(super) fn discard(self, home: &Path) {
-        let dir = home
-            .join("sessions")
-            .join(SERVICE)
-            .join(&self.worker.storage);
-        drop(self.worker);
+        stop_workers(home, [self], [], true);
+    }
+}
+
+// A phone may have linked since the last status response. Ask each
+// provisional worker to log out before EOF, sharing one shutdown deadline.
+fn stop_workers(
+    home: &Path,
+    pending: impl IntoIterator<Item = Pending>,
+    active: impl IntoIterator<Item = Worker>,
+    revoke: bool,
+) {
+    let mut dirs = Vec::new();
+    let provisional = pending.into_iter().map(|p| {
+        dirs.push(home.join("sessions").join(SERVICE).join(&p.worker.storage));
+        let _ = p
+            .worker
+            .start("logout", &json!({"provisional":true}), false);
+        p.worker
+    });
+    Worker::stop(active.into_iter().chain(provisional), revoke);
+    for dir in dirs {
         let _ = fs::remove_dir_all(dir);
     }
 }
+
+fn launch(home: &Path, creds: &Value, phone: Option<&str>) -> Result<Worker> {
+    let root = home.join("sessions").join(SERVICE);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)?;
+    let dir = root.join(text(creds, "sessionId"));
+    // Only roll back a directory that this attempt created exclusively.
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let result = Worker::spawn(home, creds, Startup::Pair(phone)).and_then(|worker| {
+        worker.start("status", &Value::Null, true)?;
+        Ok(worker)
+    });
+    if result.is_err() {
+        let _ = fs::remove_dir_all(dir);
+    }
+    result
+}
+
 impl Sessions {
-    pub(super) fn clear_pairings(&mut self, home: &Path) {
+    pub(super) fn stop_all(&mut self, home: &Path, revoke: bool) {
         self.outcomes.clear();
-        for (_, p) in self.pending.drain() {
-            p.discard(home)
-        }
+        stop_workers(
+            home,
+            self.pending.drain().map(|(_, p)| p),
+            self.active.drain().map(|(_, w)| w),
+            revoke,
+        );
     }
     pub(in crate::daemon) fn advance_pairings(
         &mut self,
@@ -178,6 +220,7 @@ impl Sessions {
             }
             ended.push((id.clone(), status));
         }
+        let mut abandoned = Vec::new();
         for (id, status) in ended {
             let p = self.pending.remove(&id).unwrap();
             let paired = status["state"] == "paired";
@@ -192,9 +235,10 @@ impl Sessions {
             if paired {
                 self.active.insert(id, p.worker);
             } else {
-                p.discard(home)
+                abandoned.push(p);
             }
         }
+        stop_workers(home, abandoned, [], true);
         changed
     }
 
@@ -236,8 +280,7 @@ impl Sessions {
                 )));
             }
             let creds = json!({"sessionId":random_key(),"sessionKey":random_key()});
-            let worker = Worker::spawn(home, &creds, Startup::Pair(phone.as_deref()))?;
-            worker.start("status", &Value::Null, true)?;
+            let worker = launch(home, &creds, phone.as_deref())?;
             let replacing = items(&data["config"]["profiles"], SERVICE)
                 .iter()
                 .any(|e| vault::name(e) == Some(id));
@@ -250,6 +293,7 @@ impl Sessions {
                     owner: owner.into(),
                     fingerprint: key["secretHash"].as_str().map(String::from),
                     previous: data["credentials"][SERVICE][id]["sessionId"].clone(),
+                    previous_key: fingerprint(&data["credentials"][SERVICE][id]),
                     replacing,
                     worker,
                     creds,

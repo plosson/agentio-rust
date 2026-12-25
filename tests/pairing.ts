@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {readdirSync} from 'node:fs';
+import {readdirSync,renameSync} from 'node:fs';
 
 const {AGENTIO_HOME,HOME,MANAGER}=process.env;
 const {url,token}=await Bun.file(AGENTIO_HOME+'/daemon.json').json();
@@ -30,6 +30,29 @@ for(let i=0;i<2;i++){
 }
 const committed=stores();
 assert.equal(committed.length,initial.length+1);
+
+// A failed launch must leave the existing worker and store untouched.
+const binary=HOME+'/agentio-session';
+renameSync(binary,binary+'.disabled');
+try {
+  assert.equal((await pair('demo',token,'POST',500)).code,'API_ERROR');
+  assert.deepEqual(stores(),committed);
+  assert.equal((await request('sessions/whatsapp/demo',token)).state,'open');
+} finally { renameSync(binary+'.disabled',binary); }
+
+// The phone links after a waiting response but before the next status probe.
+const started=await fetch(url+'/v1/sessions/whatsapp/demo/pair',{
+  method:'POST',headers:{authorization:'Bearer '+token},body:JSON.stringify({phone:'+12345672'})
+});
+assert.equal(started.status,202);
+const linked=Bun.file('/tmp/provisional-linked');
+for(let i=0;i<100&&!await linked.exists();i++)await Bun.sleep(50);
+const provisional=stores().find(id=>!committed.includes(id));
+assert.equal(await linked.text(),AGENTIO_HOME+'/sessions/whatsapp/'+provisional);
+await pair('demo',token,'DELETE',204);
+assert.equal(await Bun.file('/tmp/provisional-logout').text(),await linked.text());
+assert.deepEqual(stores(),committed);
+console.log('Worker launch failure and late device link rollback checks passed');
 
 // Cancelling replacement keeps the old device and clears the provisional store.
 await pair('demo',token,'POST',202);

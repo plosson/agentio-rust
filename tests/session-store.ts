@@ -1,6 +1,6 @@
 // Exercise the daemon and actual SQLCipher worker without connecting a phone.
 import {strict as assert} from "node:assert";
-import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync} from "node:fs";
+import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync} from "node:fs";
 import {encryptVault} from "../../src/vault/crypto";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/device-store-");
@@ -57,7 +57,19 @@ try {
   await Bun.sleep(550);
   await mismatch();
   assert.equal(trace("starts").length,1);
+  // Repairing the key in another client invalidates a concurrent replacement
+  // even when the profile and device directory names stay the same.
+  assert.equal((await api("/pair","POST")).status,202);
+  assert.equal(readdirSync(home+"/sessions/whatsapp").length,2);
   await save(correct);
+  let outcome;
+  for(let i=0;i<50;i++){
+    outcome=await (await api("/pair")).json();
+    if(outcome.state!=="waiting")break;
+    await Bun.sleep(100);
+  }
+  assert.equal(outcome.state,"error");
+  assert.deepEqual(readdirSync(home+"/sessions/whatsapp"),[sessionId]);
   assert.deepEqual(await (await api("/contacts","POST")).json(),[]);
   await save(wrong);
   await mismatch();
