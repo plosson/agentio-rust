@@ -18,7 +18,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url),path=u.pathname.replace(/^\/graph/,"");
   assert.equal(req.headers.get("authorization"),"Bearer "+token);
   assert.equal(req.headers.get("accept"),"application/json");
-  const body=req.method==="POST"?await req.json():null;
+  const body=await req.text();
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),body]);
   const error=(status:number)=>Response.json({detail:"error "+token},{status});
   if(mode==="moved"&&!u.search)return new Response(null,{status:308,headers:{location:u.pathname+"?next=1"}});
@@ -55,7 +55,8 @@ async function run(client:string[],args:string[],input="",side=client===rust?"ru
   const child=Bun.spawn([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   assert(!out.includes(token)&&!err.includes(token),"credential exposed");
-  const msg=calls.find(c=>c[1]==="/graph/messages")?.[3]?.messages[0];
+  const raw=calls.find(c=>c[1]==="/graph/messages")?.[3];
+  const msg=raw && JSON.parse(raw).messages[0];
   if(msg){
     assert.match(msg.uuid,/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
     if(!code)assert(out.includes(msg.uuid));

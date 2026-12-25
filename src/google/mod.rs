@@ -110,7 +110,15 @@ impl<'a> Client<'a> {
         payload: Value,
     ) -> Result<ureq::http::Response<ureq::Body>> {
         let url = format!("{}{path}", self.base);
-        services::request_raw(method, &url, Some(token), payload)
+        services::request_following_redirects(
+            method,
+            &url,
+            Some(token),
+            &payload,
+            "*/*",
+            Duration::from_secs(60),
+            services::FETCH_REDIRECT_LIMIT,
+        )
     }
     fn media(&self, url: &str) -> Result<ureq::http::Response<ureq::Body>> {
         services::request_following_redirects(
@@ -251,11 +259,14 @@ fn oauth_endpoint(url: &str) -> String {
 
 fn account_email(token: &str) -> Result<String> {
     let lookup = || -> Result<String> {
-        let mut res = services::request_raw(
+        let mut res = services::request_following_redirects(
             "GET",
             &oauth_endpoint("https://www.googleapis.com/oauth2/v2/userinfo"),
             Some(token),
-            Value::Null,
+            &Value::Null,
+            "*/*",
+            Duration::from_secs(60),
+            services::FETCH_REDIRECT_LIMIT,
         )?;
         if !res.status().is_success() {
             return Err(config(format!(
@@ -263,10 +274,8 @@ fn account_email(token: &str) -> Result<String> {
                 res.status().as_u16()
             )));
         }
-        let info: Value = res
-            .body_mut()
-            .read_json()
-            .map_err(|_| config("Invalid userinfo response"))?;
+        let info = services::response_json(res.body_mut(), 1024 * 1024)
+            .ok_or_else(|| config("Invalid userinfo response"))?;
         info["email"]
             .as_str()
             .filter(|v| !v.is_empty())
@@ -290,23 +299,27 @@ fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
         ("client_secret", secret.as_str()),
     ];
     params.extend_from_slice(fields);
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut res = agent
-        .post(oauth_endpoint("https://oauth2.googleapis.com/token"))
-        .send_form(params.iter().copied())
-        .map_err(|_| Error("NETWORK_ERROR", "Cannot reach Google OAuth".into()))?;
+    let offline = || Error("NETWORK_ERROR", "Cannot reach Google OAuth".into());
+    let mut res = services::follow_redirects(
+        "POST",
+        &oauth_endpoint("https://oauth2.googleapis.com/token"),
+        Duration::from_secs(30),
+        services::FETCH_REDIRECT_LIMIT,
+        |method, url, authorized, remaining| {
+            let agent = services::http_agent(remaining);
+            match method {
+                "POST" if authorized => agent.post(url).send_form(params.iter().copied()),
+                "GET" => agent.get(url).call(),
+                _ => return Err(offline()),
+            }
+            .map_err(|_| offline())
+        },
+    )?;
+    let data = services::response_json(res.body_mut(), 1024 * 1024);
     if !res.status().is_success() {
         // A failed authorization-code exchange bubbles up as an SDK error.
         // Refresh errors go through the shared credential lifecycle instead.
-        let mut reason = res
-            .body_mut()
-            .read_json::<Value>()
-            .ok()
+        let mut reason = data
             .and_then(|body| {
                 body["error"]
                     .as_str()
@@ -328,10 +341,7 @@ fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
         reason = crate::oauth::redact(reason, crate::oauth::private_fields(&params));
         return Err(Error(kind, reason));
     }
-    let tokens: Value = res
-        .body_mut()
-        .read_json()
-        .map_err(|_| config("Invalid token response"))?;
+    let tokens = data.ok_or_else(|| config("Invalid token response"))?;
     if !tokens["access_token"].is_string() {
         return Err(config("Missing access token"));
     }

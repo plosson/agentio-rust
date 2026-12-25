@@ -105,9 +105,9 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             ));
         }
         for (k, f) in [
-            ("heading", "headingId"),
-            ("snippet", "snippet"),
             ("element-id", "elementId"),
+            ("snippet", "snippet"),
+            ("heading", "headingId"),
         ] {
             if let Some(s) = a.get(k) {
                 b["position"][f] = json!(s)

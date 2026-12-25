@@ -20,7 +20,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(pathname==="/v1/profiles/kite/demo/credentials")return Response.json({credentials:{baseUrl:origin,token:secret},readOnly:false});
   assert.equal(req.headers.get("authorization"),"Bearer "+secret);
   const raw=await req.text();
-  calls.push([req.method,pathname+search,req.headers.get("accept"),req.headers.get("content-type"),raw?JSON.parse(raw):null]);
+  calls.push([req.method,pathname+search,req.headers.get("accept"),req.headers.get("content-type"),raw]);
   if(mode==="cross")return new Response(null,{status:307,headers:{location:other.url.origin.replace("127.0.0.1","localhost")+"/other"}});
   if(mode==="moved"&&pathname!=="/redirected")return new Response(null,{status:307,headers:{location:"/redirected"}});
   if(mode==="redirect"&&pathname!=="/redirected")return new Response(null,{status:307,headers:{location:"/redirected"}});
@@ -77,7 +77,7 @@ try{
       ["share","expiry","art_a","12\ufeffhours"],["share","public","art_a"],["share","private","art_a"],
       ["comments","list","art_a","--since"," 2024-01-02 "],["comments","list","art_a","--since","2024-01-02T03:04"],
       ["comments","list","art_a","--since","Mon, 01 Jan 2024 00:00:00 GMT"],["comments","list","bad","--status","bad"],
-      ["comments","add","art_a","--body","Hello","--heading","intro","--snippet","some text"],
+      ["comments","add","art_a","--body","Hello","--element-id","block","--heading","intro","--snippet","some text"],
       ["comments","add","art_a","--body","\ufeff"],["comments","reply","thr_1","--body","Hello"],
       ["comments","resolve","thr_1"],["comments","reopen","thr_1"],["comments","resolve"," bad id "],
       ["share","show"," bad "],["share","show","\ufeffart_a\ufeff"]

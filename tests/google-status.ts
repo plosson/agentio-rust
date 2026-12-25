@@ -20,20 +20,32 @@ mock.module("../../src/auth/token-store",()=>({
 }));
 const {getFreshCredentials}=await import("../../src/auth/refresh");
 let referenceScope:string;
+let foreignRequests=0;
+const foreign=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){
+  foreignRequests++;
+  return new Response(null,{status:403});
+}});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
-  if(u.pathname==="/token"){
+  const forward=body?.access_token==="redirected";
+  if(u.pathname==="/token" || u.pathname==="/grant"){
     const form=new URLSearchParams(await req.text());
     if(form.has("redirect_uri")){
       const redirect=new URL(form.get("redirect_uri")!);
       assert(["127.0.0.1","localhost"].includes(redirect.hostname));
       form.set("redirect_uri","http://localhost");
     }
-    calls.push([req.method,[...form].sort()]);
+    calls.push([req.method,u.pathname,[...form].sort()]);
+    if(body?.access_token==="foreign")return new Response(null,{status:307,headers:{location:foreign.url.href}});
+    if(forward && u.pathname==="/token")return new Response(null,{status:307,headers:{location:"/grant"}});
+    if(body?.access_token==="prefixed")return new Response("\ufeff"+JSON.stringify(body),{headers:{"content-type":"application/json"}});
     return Response.json(body,{status:tokenStatus});
   }
   calls.push([req.method,decodeURIComponent(u.pathname),[...u.searchParams].sort(),req.headers.get("authorization")]);
-  if(u.pathname==="/oauth2/v2/userinfo")
+  if(forward && u.pathname==="/oauth2/v2/userinfo")return new Response(null,{status:302,headers:{location:"/email"}});
+  if(body?.access_token==="prefixed" && u.pathname==="/oauth2/v2/userinfo")
+    return new Response('\ufeff{"email":"new@example.org"}',{headers:{"content-type":"application/json"}});
+  if(u.pathname==="/oauth2/v2/userinfo" || u.pathname==="/email")
     return Response.json(accountStatus===200?{email:"new@example.org"}:{},{status:accountStatus||200});
   return Response.json(body,{status});
 }});
@@ -180,6 +192,10 @@ async function compareTokens(plugin:any,snake:boolean){
     ["forced",3600,{access_token:"fresh",refresh_token:"ignored",scope:""}],
     ...(plugin.id==="gdrive"?[["signin",1,{access_token:"readonly-account"}] as const]:[]),
     ["signin",1,{access_token:"new-account"}],
+    ["signin",1,{access_token:"redirected"}],
+    ["signin",1,{access_token:"prefixed"}],
+    ["forced",1,{access_token:"redirected"}],
+    ["forced",1,{access_token:"prefixed"}],
     ["signin",1,{access_token:"brief",expires_in:"30.25"}],
     ["signin",1,{access_token:"missing-email"}],
     ["signin",1,{access_token:"denied"}],
@@ -197,7 +213,7 @@ async function compareTokens(plugin:any,snake:boolean){
       expected=await lifecycle.refresh(credentials);
     }
     const requests=calls.splice(0);
-    assert.equal(requests.length,mode==="signin"?2:expected?1:0);
+    assert.equal(requests.length,(mode==="signin"?2:expected?1:0)*(tokens.access_token==="redirected"?2:1));
     const actual=await rust(plugin.id,credentials,mode);
     assert.deepEqual(calls.splice(0),requests);
     if(expected?.[expiry]){
@@ -242,6 +258,10 @@ try{
       count++;
     }
   }
+  body={access_token:"foreign"};
+  const blocked=await rust("gdrive",{refreshToken:"synthetic-refresh"},"forced");
+  assert.equal(blocked.code,"TOKEN_EXPIRED");
+  assert.equal(foreignRequests,0,"OAuth form must never reach a different origin");
   tokenStatus=400;
   body={error:{message:"Denied for synthetic-refresh and test-secret"}};
   const rejected=await rust("gdrive",{refreshToken:"synthetic-refresh"},"forced");
@@ -256,4 +276,4 @@ try{
   assert.equal((await rust("gmail",{access_token:token})).result.error,"Service returned HTTP 403");
   console.log(tokenCases+" Google refresh and reauthentication comparisons passed");
   console.log(count+" Google validation, request and retry comparisons passed, plus token redaction checks");
-}finally{server.stop(true);rmSync(home,{recursive:true,force:true})}
+}finally{foreign.stop(true);server.stop(true);rmSync(home,{recursive:true,force:true})}

@@ -13,7 +13,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url),path=u.pathname.replace(/^\/mac/,"");
   assert.equal(req.headers.get("authorization"),path==="/health"?null:"Bearer "+key);
   assert.equal(req.headers.get("accept"),"application/json");
-  const body=["POST","PATCH"].includes(req.method)?await req.json():null;
+  const body=await req.text();
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),body]);
   if(mode==="moved"){
     if(!u.search)return new Response(null,{status:307,headers:{location:u.pathname+"?next=1"}});

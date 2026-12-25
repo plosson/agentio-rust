@@ -14,7 +14,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=u.pathname;
   const text=await req.text();
   const body=text?JSON.parse(text):null;
-  calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),text,
+    accept:req.headers.get("accept"),contentType:req.headers.get("content-type"),auth:req.headers.get("authorization")});
+  const forward=path.match(/\/via(301|302|303|307|308)(?:\/|$)/);
+  if(forward)return new Response(null,{status:Number(forward[1]),headers:{location:"/tasks/v1/lists/work/tasks/abc"}});
   if(path.includes("/gateway"))return new Response("Try later",{status:503});
   if(path.includes("/failure"))return Response.json({error:{errors:[{message:"first"},{message:"second"}]}},{status:400});
   if(path.includes("/sparse/tasks"))return Response.json({items:[{title:"No ID",notes:"a".repeat(59)+"📝",status:""}]});
@@ -64,6 +67,13 @@ try{
       ["move","work",id,"--previous","before"],["delete","work",id],
       ["update","work",id,"--title","New"],["done","work",id],["undo","work",id]
     ])await check(args);
+  }
+  for(const status of [301,302,303,307,308]){
+    const id="via"+status;
+    await check(["get","work",id]);
+    await check(["add",id,"--title","New 📝","--notes","line\nnext"]);
+    await check(["update","work",id,"--due","","--status","completed"]);
+    await check(["delete","work",id]);
   }
   await check(["move","work","abc","--previous","prev","--parent",""]);
   await check(["move","work","abc"],{invalid:true});

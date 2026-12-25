@@ -169,8 +169,8 @@ fn style(a: &Args, grid: &Value, options: &Value) -> Result<(Vec<Value>, Vec<Str
             "bottom",
             "left",
             "right",
-            "innerVertical",
             "innerHorizontal",
+            "innerVertical",
         ] {
             if style == "all" || !k.starts_with("inner") {
                 b[k] = json!({"style":if style=="none"{"NONE"}else{"SOLID"}})
@@ -239,7 +239,7 @@ pub(super) fn apply(ctx: &Context, api: &Client, path: &str, range: &str) -> Res
         } else {
             start
         };
-        for (i, axis) in ["Column", "Row"].iter().enumerate() {
+        for (i, axis) in [(1, "Row"), (0, "Column")] {
             if let Some(x) = start[i] {
                 grid[format!("start{axis}Index")] = (x - 1).into();
             }

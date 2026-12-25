@@ -137,7 +137,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             "PATCH"
         }
         "add" | "update" => {
-            for field in ["title", "notes", "status"] {
+            for field in ["title", "notes"] {
                 if let Some(v) = a.get(field) {
                     body[field] = v.into();
                 }
@@ -154,6 +154,9 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                         format!("{date}T00:00:00.000Z").into()
                     };
                 }
+            }
+            if let Some(status) = a.get("status") {
+                body["status"] = status.into();
             }
             if op == "add" { "POST" } else { "PATCH" }
         }

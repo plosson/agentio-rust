@@ -24,8 +24,8 @@ const dir=mkdtempSync("/tmp/editors-");
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=decodeURIComponent(u.pathname);
-  const raw=await req.text(),body=raw?JSON.parse(raw):null;
-  calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  const raw=await req.text();
+  calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),raw,auth:req.headers.get("authorization")});
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
   }
@@ -67,6 +67,7 @@ try{
     const source="https://docs.google.com/"+(presentation?"presentation":"spreadsheets")+"/d/work/edit";
     const batch=presentation?'[{"createSlide":{}}]':'[{"addSheet":{}}]';
     await Bun.write(dir+"/requests.json",batch);
+    await check(["batch","work","--requests-json",'[{"example":{"v":[1e-7,1e21,9007199254740993,-0],"9":null,"2":true}}]']);
     for(const args of [
       ["list","--limit","100000000000000000000"],["list","--limit","\ufeff2items"],["list"],["list","--query","name contains 'office'","--limit","103"],
       ["metadata",source],["metadata","https://drive.google.com/open?id=work"],

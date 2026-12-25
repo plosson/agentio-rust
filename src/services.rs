@@ -245,15 +245,15 @@ fn request_with(
         "GET" => auth!(agent.get(url)).call(),
         "PUT" => auth!(agent.put(url))
             .header("Content-Type", "application/json")
-            .send_json(body),
+            .send(js_json(body, false).as_bytes()),
         "POST" if body.is_null() => auth!(agent.post(url)).send_empty(),
         "POST" => auth!(agent.post(url))
             .header("Content-Type", "application/json")
-            .send_json(body),
+            .send(js_json(body, false).as_bytes()),
         "PATCH" if body.is_null() => auth!(agent.patch(url)).send_empty(),
         "PATCH" => auth!(agent.patch(url))
             .header("Content-Type", "application/json")
-            .send_json(body),
+            .send(js_json(body, false).as_bytes()),
         "DELETE" => auth!(agent.delete(url)).call(),
         _ => return Err(invalid("Unsupported HTTP method")),
     }

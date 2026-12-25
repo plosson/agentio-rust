@@ -1,5 +1,5 @@
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
+import {existsSync,mkdtempSync,rmSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/falco-"),token="xoxp-synthetic-falco";
 Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHRASE:"synthetic falco fixture password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
@@ -47,11 +47,29 @@ async function run(args:string[],rust:boolean){
    };
    v.credentials.falco={demo:{...original,...overrides[mode]}};
  });
- const input=[...args[1]==="profile"?[mode==="invalid"?"bad":mode==="bom"?"user@exa\ufeffmple.test":"user@example.test"]:[],"fixture-secret","478291"];
+ const answers=new Map([
+   ["? Email: ",mode==="invalid"?"bad":mode==="bom"?"user@exa\ufeffmple.test":"user@example.test"],
+   ["? Password","fixture-secret"],["? Two-factor code: ","478291"],
+ ]);
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
- ["bun","--preload","./tests/falco-auth-preload.ts","../src/index.ts",...args];
- const child=Bun.spawn(cmd,{env:{...process.env,FALCO_CASE:JSON.stringify(args),FALCO_INPUT:JSON.stringify(input)},stdin:new Blob([input.join("\n")+"\n"]),stdout:"pipe",stderr:"pipe",timeout:10000});
- const [status,text,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+ ["bun","--preload","./tests/falco-preload.ts","../src/index.ts",...args];
+ const child=Bun.spawn(cmd,{env:{...process.env,FALCO_CASE:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
+ // The line reader and masked editor own stdin in turn. Answer each only
+ // once it has actually displayed the prompt, just as a user would.
+ async function capture(stream:ReadableStream<Uint8Array>){
+   let transcript="";
+   for await(const part of stream){
+     transcript+=Buffer.from(part).toString();
+     for(const [prompt,answer] of answers){
+       if(!transcript.includes(prompt))continue;
+       answers.delete(prompt);
+       child.stdin.write(answer+"\n");
+       await child.stdin.flush();
+     }
+   }
+   return transcript;
+ }
+ const [status,text,stderr]=await Promise.all([child.exited,capture(child.stdout),capture(child.stderr)]);
  const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
  assert(stdout!==undefined&&![tokens.access_token,tokens.refresh_token,"fixture-secret","478291"].some(s=>stdout.includes(s)||stderr.includes(s)));
  clearVaultCache();
@@ -64,8 +82,7 @@ async function run(args:string[],rust:boolean){
      }
    }
  }
- const err=stderr.replace(/(\? (?:Email|Password|Two-factor code):)[ \n]/g,"$1\n");
- return {status,stdout,err,calls,credentials,profiles:v.config.profiles.falco};
+ return {status,stdout,err:stderr,calls,credentials,profiles:v.config.profiles.falco};
 }
 async function check(args:string[],scenario:string,ok:boolean){
  mode=scenario;
