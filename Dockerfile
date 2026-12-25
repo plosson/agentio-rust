@@ -12,11 +12,13 @@ COPY catalog.ts rust/catalog.ts
 ENV HOME=/tmp/reference AGENTIO_HOME=/tmp/reference/config NODE_ENV=test AGENTIO_NO_AUTO_UPDATE=1
 RUN bun rust/catalog.ts /work/catalog.json
 
-FROM rust:1-slim AS build-base
+FROM rust:1-slim AS build-deps
 WORKDIR /work/rust
 COPY Cargo.* ./
 RUN mkdir src && echo 'fn main(){}' > src/main.rs && cargo build --locked --release && cargo clean -p agentio --release && rm src/main.rs
 ENV HOME=/tmp/test AGENTIO_HOME=/tmp/test/config NODE_ENV=test AGENTIO_NO_AUTO_UPDATE=1
+
+FROM build-deps AS build-base
 COPY catalog.json ./
 COPY src src
 
@@ -59,13 +61,17 @@ COPY --from=release / /dist/
 COPY tests/release.sh /work/release.sh
 CMD ["sh", "/work/release.sh"]
 
-FROM build AS dev
+FROM build-deps AS dev
+# Keep large reference layers reusable when only Rust sources change.
 COPY --from=session /work/session/target/release/agentio-session /work/rust/target/release/agentio-session
 COPY --from=reference /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=reference /work /work
 COPY --from=upstream /tests/helpers/authenticator.ts /work/tests/helpers/authenticator.ts
 COPY --from=upstream /tests/helpers/fake-baileys.ts /work/tests/helpers/fake-baileys.ts
 COPY --from=upstream /tests/plugins/slack/fixtures/canvas.html /work/tests/plugins/slack/fixtures/canvas.html
+COPY --from=build-base /work/rust/catalog.json ./
+COPY --from=build-base /work/rust/src src
+COPY --from=build /work/rust/target/release/agentio target/release/agentio
 COPY tests tests
 
 # Browser integration tests run offline with disposable daemon and browser profiles.
