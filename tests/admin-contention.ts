@@ -59,6 +59,47 @@ try{
   let first:Promise<Response>,second:Promise<Response>;
   const keys="/ui/api/keys",authorize="/ui/api/authorize";
   const listKeys=async()=> (await (await send(keys)).json()).keys;
+  const manager=await (await send(keys,"POST",{name:"remote",url,allowedProfiles:"*",
+    canManageProfiles:true,requestsPerMinute:5})).json();
+  const management=keys+"/"+manager.key.id;
+  const remote=(path:string,method="GET",body?:unknown,token=manager.token)=>fetch(url+"/v1/"+path,{
+    method,headers:{authorization:"Bearer "+token,"content-type":"application/json"},
+    body:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
+  async function responsive(){
+    await Bun.sleep(100);
+    assert.equal((await fetch(url+"/health",{signal:AbortSignal.timeout(1500)})).status,200);
+  }
+  // The first read must persist lastUsedAt without blocking the server.
+  await busy(async()=>{
+    first=remote("profiles");
+    await responsive();
+    assert(!(await listKeys())[0].lastUsedAt);
+  });
+  assert.equal((await first!).status,200);
+  assert((await listKeys())[0].lastUsedAt);
+  await busy(async()=>{
+    first=remote("profiles/secrets/temp","PUT",{credentials:{values:{}}});
+    await responsive();
+    assert.equal((await remote("profiles")).status,200);
+  });
+  assert.equal((await first!).status,201);
+  await busy(async()=>{
+    first=remote("services/sample","DELETE");
+    await responsive();
+  });
+  assert.equal((await first!).status,404);
+  await busy(async()=>{
+    first=send(management,"PATCH",{canManageProfiles:false});
+    await Bun.sleep(100);
+    second=remote("profiles/secrets/temp","DELETE");
+    await responsive();
+  });
+  assert.equal((await first!).status,200);
+  assert.equal((await second!).status,403);
+  // Exactly five API calls, including the denied delete.
+  assert.equal((await remote("profiles")).status,429);
+  assert.equal((await send("/ui/api/profiles/secrets/temp","DELETE")).status,204);
+  assert.equal((await send(management,"DELETE")).status,204);
   async function start(extra:object={}){
     const res=await send("/v1/device","POST",{name:"fixture",scopes:["profiles:read"],...extra});
     assert.equal(res.status,201);
@@ -100,7 +141,9 @@ try{
   assert.equal((await first!).status,200);
   assert.equal((await (await second!).json()).replaced,null);
   assert.equal((await listKeys()).length,2);
-  assert.equal((await (await poll(replacement.deviceCode)).json()).status,"approved");
+  const issued=await (await poll(replacement.deviceCode)).json();
+  assert.equal(issued.status,"approved");
+  const unusedKeyRead=()=>remote("profiles","GET",undefined,issued.token);
   await busy(async()=>{
     first=send(path,"PATCH",{description:"queued"});
     await Bun.sleep(100);
@@ -145,7 +188,8 @@ try{
   // A different session at the head of the queue must neither delay
   // cancellation nor lose its own edit when this browser signs out.
   const owner=cookie;
-  await login();
+  // Verifying a passphrase only requires a consistent snapshot.
+  await busy(login);
   let surviving:Promise<Response>;
   await busy(async()=>{
     const other=cookie;
@@ -164,6 +208,7 @@ try{
   assert.deepEqual((await (await send("/ui/api/profiles")).json()).profiles,rows);
   for(const action of ["logout","lock"]){
     await busy(async()=>{
+      const read=action==="lock"?unusedKeyRead():null;
       const deletion=send(path,"DELETE");
       const login=await start();
       const access=[
@@ -175,6 +220,7 @@ try{
       await Bun.sleep(100);
       assert.equal((await send("/ui/api/"+action,"POST",{})).status,204);
       assert.equal((await deletion).status,401);
+      if(read)assert.equal((await read).status,503);
       for(const res of await Promise.all(access))assert.equal(res.status,401);
       assert.equal((await (await poll(login.deviceCode)).json()).status,"pending");
     });
@@ -190,6 +236,7 @@ try{
   const copy=home+"/other.enc";
   const before=readFileSync(file);
   await busy(async()=>{
+    const read=unusedKeyRead();
     const rename=send(path,"PATCH",{name:"unwanted"});
     const revoke=send(key,"DELETE");
     const device=await start();
@@ -197,6 +244,7 @@ try{
     await Bun.sleep(100);
     copyFileSync(file,copy);
     writeFileSync(home+"/vault.path",copy+"\n");
+    assert.equal((await read).status,503);
     assert.equal((await rename).status,401);
     assert.equal((await revoke).status,401);
     assert.equal((await approval).status,401);
@@ -205,7 +253,7 @@ try{
   await login();
   assert.deepEqual((await (await send("/ui/api/profiles")).json()).profiles,rows);
   assert(before.equals(readFileSync(file)) && before.equals(readFileSync(copy)));
-  console.log("Dashboard writes preserved other sessions and cancelled on logout, lock and vault switch");
+  console.log("Dashboard and remote writes respected grants, rate limits, logout, lock and vault switch");
 }finally{
   hub.kill();
   await hub.exited;

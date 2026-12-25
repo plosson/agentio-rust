@@ -75,6 +75,7 @@ pub(super) enum Edit {
         change: Change,
     },
     Access(admin::Access),
+    Remote,
 }
 
 pub(super) enum Change {
@@ -160,8 +161,8 @@ impl Change {
     }
 }
 
-// Only parsed operations wait here. No vault snapshot or passphrase survives
-// the wait. The daemon owns the queue and commits one edit at a time.
+// The daemon commits one edit at a time. Waiting requests retain no
+// vault snapshot or passphrase.
 #[derive(Default)]
 pub(super) struct Edits(std::collections::VecDeque<(Edit, Request)>);
 
@@ -174,45 +175,54 @@ impl Edits {
         if self.0.len() >= 128 {
             respond(
                 req,
-                error_response(Error(
-                    "RATE_LIMITED",
-                    "Too many pending dashboard edits".into(),
-                )),
+                error_response(Error("RATE_LIMITED", "Too many pending vault edits".into())),
             );
         } else {
             self.0.push_back((edit, req));
         }
     }
 
-    pub fn poll(&mut self, vault: VaultRef<'_>, state: &mut State) {
-        // A logout or vault switch must cancel even an edit behind another
-        // browser's blocked request.
+    pub fn poll(
+        &mut self,
+        vault: VaultRef<'_>,
+        state: &mut State,
+        keepalive: &keepalive::Keepalive,
+    ) -> Option<(Request, Store)> {
         for i in (0..self.0.len()).rev() {
-            let req = &self.0[i].1;
+            let (edit, req) = &self.0[i];
             if req.cancelled() {
                 self.0.remove(i);
-            } else if !state.admin.active(admin::session_id(req)) {
-                let (_, req) = self.0.remove(i).unwrap();
-                respond(
-                    req,
-                    error_response(Error("AUTH_FAILED", "Unauthorized".into())),
-                );
+                continue;
             }
+            let error = match edit {
+                Edit::Remote if state.data.is_none() => {
+                    Error("VAULT_LOCKED", "Vault is locked on the hub".into())
+                }
+                Edit::Remote => continue,
+                _ if state.admin.active(admin::session_id(req)) => continue,
+                _ => Error("AUTH_FAILED", "Unauthorized".into()),
+            };
+            let (_, req) = self.0.remove(i).unwrap();
+            respond(req, error_response(error));
         }
-        let Some(password) = state.admin.password() else {
-            return;
-        };
-        if !self.active() {
-            return;
+        let password = state.admin.password()?;
+        let (edit, req) = self.0.front()?;
+        if matches!(edit, Edit::Remote)
+            && (keepalive.conflicts(req)
+                || state.refresh.conflicts(req)
+                || state.checks.conflicts(req))
+        {
+            return None;
         }
         let result = Store::try_open(vault.home, password);
         if matches!(result, Ok(None)) {
-            return;
+            return None;
         }
         let (edit, req) = self.0.pop_front().unwrap();
         let reply = match result {
             Ok(Some(mut store)) if store.path == vault.path => {
                 let reply = match edit {
+                    Edit::Remote => return Some((req, store)),
                     Edit::Profile {
                         service,
                         name,
@@ -229,6 +239,7 @@ impl Edits {
             _ => Err(Error("VAULT_LOCKED", "Vault changed during request".into())),
         };
         respond(req, reply.unwrap_or_else(error_response));
+        None
     }
 }
 

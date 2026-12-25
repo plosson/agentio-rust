@@ -17,14 +17,12 @@ fn reached(data: &Value, key: &Value, id: &str) -> bool {
         .any(|p| allowed(key, id, p))
 }
 pub(super) fn route(
-    vault: VaultRef<'_>,
+    writer: Option<Store>,
     req: &mut Request,
     id: &str,
     data: &Value,
     key: &Value,
-    password: Option<&str>,
     json: bool,
-    token: &str,
     extensions: &Value,
 ) -> (u16, Value) {
     let unknown = || error_response(Error("NOT_FOUND", "Not found".into()));
@@ -57,7 +55,7 @@ pub(super) fn route(
     } else {
         None
     };
-    let result = write(vault, req, id, password, token, body);
+    let result = write(writer, id, key, body);
     Audit::new(json, key, action, id, "-").finish(&result);
     result.unwrap_or_else(error_response)
 }
@@ -88,17 +86,12 @@ fn read_definition(req: &mut Request, id: &str, extensions: &Value) -> Result<(V
 }
 
 fn write(
-    vault: VaultRef<'_>,
-    req: &Request,
+    writer: Option<Store>,
     id: &str,
-    password: Option<&str>,
-    token: &str,
+    key: &Value,
     body: Option<(Value, Value)>,
 ) -> Result<(u16, Value)> {
-    let mut store = vault.open(password)?;
-    let key = request_key(req, &store.data, token)
-        .filter(|k| manages(k))
-        .ok_or_else(denied)?;
+    let mut store = writer.ok_or_else(denied)?;
     let current = &store.data["config"]["mcp"][id];
     let used = current.is_object() && !items(&store.data["config"]["profiles"], id).is_empty();
     let hidden = used && !reached(&store.data, key, id);

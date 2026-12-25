@@ -12,7 +12,7 @@ mod passkeys;
 mod refresh;
 mod sessions;
 mod web;
-use crate::{cli::*, vault};
+use crate::{cli::*, store::Store, vault};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -109,30 +109,16 @@ fn touch_due(key: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
         .is_none_or(|last| now.signed_duration_since(last) >= chrono::Duration::minutes(1))
 }
 
-// The request may have raced a key rotation, revocation or a scope change.
-// Reauthenticate under the writer lock and use the fresh vault for dispatch.
-fn touch_key(
-    vault: VaultRef<'_>,
-    request: &Request,
-    pw: Option<&str>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<Value> {
-    let mut store = vault.open(pw)?;
-    let revoked = || Error("AUTH_FAILED", "Unauthorized".into());
-    let key = authenticate(request, &store.data).ok_or_else(revoked)?;
-    if touch_due(key, now) {
-        let id = key["id"].clone();
-        let entry = store.data["config"]["apiKeys"]
-            .as_array_mut()
-            .and_then(|keys| keys.iter_mut().find(|k| k["id"] == id))
-            .ok_or_else(revoked)?;
-        crate::keys::normalize(entry);
-        entry["lastUsedAt"] = now
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            .into();
-        store.save()?;
-    }
-    Ok(store.data)
+fn touch_key(store: &mut Store, id: &Value, now: chrono::DateTime<chrono::Utc>) -> Result<()> {
+    let entry = store.data["config"]["apiKeys"]
+        .as_array_mut()
+        .and_then(|keys| keys.iter_mut().find(|k| k["id"] == *id))
+        .ok_or_else(|| Error("AUTH_FAILED", "Unauthorized".into()))?;
+    crate::keys::normalize(entry);
+    entry["lastUsedAt"] = now
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        .into();
+    store.save()
 }
 
 fn allowed(key: &Value, svc: &str, id: &str) -> bool {
@@ -232,7 +218,13 @@ struct State {
     bad_tokens: limits::Limits,
 }
 impl State {
-    fn respond(&mut self, vault: VaultRef<'_>, req: &mut Request) -> (u16, Value) {
+    fn respond(
+        &mut self,
+        vault: VaultRef<'_>,
+        req: &mut Request,
+        mut writer: Option<Store>,
+        waiting: bool,
+    ) -> (u16, Value) {
         let raw = req.url().to_owned();
         let path = raw.split('?').next().unwrap_or("");
         let method = req.method().as_str();
@@ -261,45 +253,79 @@ impl State {
         if !path.starts_with("/v1/") {
             return missing();
         }
-        let Some(data) = &self.data else {
+        let Some(data) = self.data.as_ref() else {
             return error_response(Error("VAULT_LOCKED", "Vault is locked on the hub".into()));
         };
-        let Some(key) = request_key(req, data, &self.sessions.token) else {
-            if !self.bad_tokens.allow(&limits::client(req), 5) {
+        let mutation = (path.starts_with("/v1/profiles/")
+            && matches!(method, "PUT" | "PATCH" | "DELETE"))
+            || (path.starts_with("/v1/services/") && matches!(method, "PUT" | "DELETE"));
+        let now = chrono::Utc::now();
+        let due = |key: &Value| !std::ptr::eq(key, &*LOCAL_OWNER) && touch_due(key, now);
+        let cached = request_key(req, data, &self.sessions.token);
+        // Charge once on arrival. Resumed requests already passed the limit.
+        if writer.is_none() {
+            let Some(key) = cached else {
+                if !self.bad_tokens.allow(&limits::client(req), 5) {
+                    return (
+                        429,
+                        json!({"code":"RATE_LIMITED","error":"Too many attempts, try again in a minute"}),
+                    );
+                }
+                return (
+                    401,
+                    json!({"code":"AUTH_FAILED","error":"Invalid or missing token","suggestion":"Set AGENTIO_TOKEN to a token from the hub"}),
+                );
+            };
+            let limit = crate::keys::request_limit(key);
+            if !self
+                .limits
+                .allow(key["id"].as_str().unwrap_or_default(), limit)
+            {
                 return (
                     429,
-                    json!({"code":"RATE_LIMITED","error":"Too many attempts, try again in a minute"}),
+                    json!({"code":"RATE_LIMITED","error":format!("More than {limit} requests a minute for this key, try again in a minute")}),
                 );
             }
-            return (
-                401,
-                json!({"code":"AUTH_FAILED","error":"Invalid or missing token","suggestion":"Set AGENTIO_TOKEN to a token from the hub"}),
-            );
-        };
-        let limit = crate::keys::request_limit(key);
-        if !self
-            .limits
-            .allow(key["id"].as_str().unwrap_or_default(), limit)
-        {
-            return (
-                429,
-                json!({"code":"RATE_LIMITED","error":format!("More than {limit} requests a minute for this key, try again in a minute")}),
-            );
+            if due(key) || (mutation && manages(key)) {
+                if !waiting && let Some(password) = self.admin.password() {
+                    match Store::try_open(vault.home, password) {
+                        Ok(Some(store)) if store.path == vault.path => writer = Some(store),
+                        Ok(None) => (),
+                        _ => {
+                            return error_response(Error(
+                                "VAULT_LOCKED",
+                                "Vault unavailable".into(),
+                            ));
+                        }
+                    }
+                }
+                if writer.is_none() {
+                    self.admin.edit = Some(dashboard::Edit::Remote);
+                    return (202, Value::Null);
+                }
+            }
         }
-        let now = chrono::Utc::now();
-        let (data, key) = if !std::ptr::eq(key, &*LOCAL_OWNER) && touch_due(key, now) {
-            let updated = match touch_key(vault, req, self.admin.password(), now) {
-                Ok(updated) => updated,
-                Err(Error("AUTH_FAILED", _)) => return (401, json!({"error":"Unauthorized"})),
-                Err(_) => return (503, json!({"error":"Vault unavailable"})),
+        // Recheck the grant under the writer lock. Rotation, revocation and
+        // changes to scope can all happen between admission and dispatch.
+        let fresh;
+        let (data, key) = if let Some(store) = writer.as_mut() {
+            let Some(key) = request_key(req, &store.data, &self.sessions.token) else {
+                return error_response(Error("AUTH_FAILED", "Unauthorized".into()));
             };
-            let current = self.data.insert(updated);
-            let Some(fresh) = authenticate(req, current) else {
-                return (401, json!({"error":"Unauthorized"}));
-            };
-            (&*current, fresh)
+            let touch = due(key);
+            fresh = key.clone();
+            if touch && let Err(e) = touch_key(store, &fresh["id"], now) {
+                return error_response(e);
+            }
+            if mutation {
+                (data, &fresh)
+            } else {
+                let current = self.data.insert(std::mem::take(&mut store.data));
+                drop(writer.take());
+                (&*current, &fresh)
+            }
         } else {
-            (data, key)
+            (data, cached.expect("authenticated on arrival"))
         };
         if let Some(rest) = path.strip_prefix("/v1/sessions/") {
             return self
@@ -308,17 +334,7 @@ impl State {
                 .unwrap_or_else(error_response);
         }
         if let Some(id) = path.strip_prefix("/v1/services/") {
-            return definitions::route(
-                vault,
-                req,
-                id,
-                data,
-                key,
-                self.admin.password(),
-                self.json,
-                &self.sessions.token,
-                &self.extensions,
-            );
+            return definitions::route(writer, req, id, data, key, self.json, &self.extensions);
         }
         if path == "/v1/profiles" && method == "GET" {
             return (200, list(data, key, &self.extensions["services"]));
@@ -346,14 +362,7 @@ impl State {
                 "PATCH" => "rename",
                 _ => "delete",
             };
-            let result = write_profile(
-                vault,
-                req,
-                svc,
-                id,
-                self.admin.password(),
-                &mut self.sessions,
-            );
+            let result = write_profile(writer, req, svc, id, key, &mut self.sessions);
             Audit::new(self.json, key, action, svc, id).finish(&result);
             return match result {
                 Ok(result) => result,
@@ -600,7 +609,7 @@ pub fn run(
             state.data = state
                 .admin
                 .password()
-                .and_then(|pw| vault.open(Some(pw)).ok().map(|s| s.data));
+                .and_then(|pw| Store::read_snapshot(home, path, pw).ok());
             if state.data.is_none() {
                 state.admin.lock()
             }
@@ -625,7 +634,11 @@ pub fn run(
         state.sessions.poll(state.data.as_ref());
         state.poll_checks(home, path, &keepalive);
         state.admin.poll_deliveries();
-        edits.poll(vault, &mut state);
+        let ready = if completed.is_none() {
+            edits.poll(vault, &mut state, &keepalive)
+        } else {
+            None
+        };
         if state.admin.dirty {
             modified = None;
             state.admin.dirty = false;
@@ -634,7 +647,15 @@ pub fn run(
             let (code, body) = state.refreshed(home, path, job, &req);
             (req, code, body)
         } else {
-            let Some(mut req) = request else { continue };
+            let (mut req, writer) = if let Some((req, store)) = ready {
+                if let Some(incoming) = request {
+                    pending.push_front(incoming);
+                }
+                (req, Some(store))
+            } else {
+                let Some(req) = request else { continue };
+                (req, None)
+            };
 
             // Defer only consumers of the in-flight profile. Waiting requests
             // authenticate against current grants when they actually run.
@@ -672,7 +693,7 @@ pub fn run(
                 continue;
             }
             let was_locked = state.data.is_none();
-            let (code, body) = state.respond(vault, &mut req);
+            let (code, body) = state.respond(vault, &mut req, writer, edits.active());
             if was_locked != state.data.is_none() {
                 keepalive.poll(&mut state, home, path, None);
             }
@@ -873,11 +894,11 @@ fn decode_name(segment: &str) -> Result<String> {
     Ok(id)
 }
 fn write_profile(
-    vault: VaultRef<'_>,
+    writer: Option<Store>,
     req: &mut Request,
     svc: &str,
     id: &str,
-    pw: Option<&str>,
+    key: &Value,
     sessions: &mut sessions::Sessions,
 ) -> Result<(u16, Value)> {
     let method = req.method().as_str().to_owned();
@@ -893,9 +914,7 @@ fn write_profile(
     };
     let id = id.to_owned();
     let svc = svc.to_owned();
-    // Open under the write lock and authenticate again against the current
-    // key. A cached grant cannot survive revocation or a concurrent rename.
-    let mut store = vault.open(pw)?;
+    let mut store = writer.ok_or_else(cannot_manage)?;
     if method == "PUT" {
         for k in ["readOnly", "replaceOnly"] {
             if let Some(v) = body.get(k) {
@@ -908,14 +927,6 @@ fn write_profile(
     } else if method == "PATCH" && !body["name"].is_string() {
         return Err(invalid("name must be a string"));
     }
-    let key = request_key(req, &store.data, &sessions.token)
-        .filter(|k| manages(k))
-        .ok_or_else(|| {
-            Error(
-                "PERMISSION_DENIED",
-                "Managing profiles is not permitted".into(),
-            )
-        })?;
     let kid = key["id"].clone();
     let profiles = &store.data["config"]["profiles"][&svc];
     let index = profiles

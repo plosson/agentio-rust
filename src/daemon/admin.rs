@@ -317,8 +317,10 @@ impl Admin {
                 .as_str()
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| invalid("passphrase is required"))?;
-            let store = self.failures.verify(|| vault.open(Some(pw)))?;
-            *data = Some(store.data);
+            let snapshot = self
+                .failures
+                .verify(|| Store::read_snapshot(vault.home, vault.path, pw))?;
+            *data = Some(snapshot);
             self.resident = Some(Zeroizing::new(pw.into()));
             self.signed_in(secure);
             return Ok((200, json!({"ok":true})));
@@ -411,13 +413,13 @@ impl Admin {
                             &input["response"],
                             self.resident.as_deref().map(String::as_str),
                         )?;
-                        let store = vault.open(Some(&pw))
+                        let snapshot = Store::read_snapshot(vault.home,vault.path,&pw)
                             .map_err(|error| match error {
                                 Error("AUTH_FAILED", _) if self.resident.is_none() => Error("AUTH_FAILED",
                                     "This passkey was set up before the passphrase changed.\nSuggestion: Unlock with the passphrase once; the passkey refreshes the next time you use it.".into()),
                                 other => other,
                             })?;
-                        *data = Some(store.data);
+                        *data = Some(snapshot);
                         self.resident = Some(pw);
                         if let Some(challenge) = challenge {
                             return Ok((200, self.passkeys.mint(challenge)));
@@ -443,7 +445,8 @@ impl Admin {
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| invalid("passphrase is required"))?;
-                    self.failures.verify(|| vault.open(Some(password)))?;
+                    self.failures
+                        .verify(|| Store::read_snapshot(vault.home, vault.path, password))?;
                 }
                 let pw = self
                     .resident

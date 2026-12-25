@@ -335,6 +335,20 @@ impl Store {
         Self::open_locked(home, a, resident, incoming, lock)
     }
 
+    /// Writers atomically replace the file. A read-only reload sees either
+    /// complete version and need not wait for the next writer to finish.
+    pub(crate) fn read_snapshot(home: &Path, path: &Path, password: &str) -> Result<Value> {
+        if !path.is_absolute() || !path.is_file() {
+            return Err(config("Invalid vault path"));
+        }
+        let bytes = fs::read(path)?;
+        let data = decode(&String::from_utf8_lossy(&bytes), password, false)?;
+        if Path::new(&vault::read_pointer(home)?) != path {
+            return Err(Error("VAULT_LOCKED", "Vault changed during request".into()));
+        }
+        Ok(data)
+    }
+
     /// The daemon must keep serving other requests while a CLI owns the lock.
     pub(crate) fn try_open(home: &Path, password: &str) -> Result<Option<Self>> {
         let lock = writer_file(home)?;
