@@ -167,7 +167,7 @@ fn valid_type(t: &str) -> bool {
     )
 }
 fn reference(raw: &str, allowed: &[&str]) -> Result<(String, String)> {
-    let s = raw.trim();
+    let s = raw.trim_matches(js_space);
     if s.is_empty() {
         return Err(invalid("Spotify identifier is empty"));
     }
@@ -236,7 +236,7 @@ fn uris(args: &[String], allowed: &[&str]) -> Result<Vec<String>> {
     let lines = if args == ["-"] {
         crate::services::input("-")?
             .lines()
-            .map(str::trim)
+            .map(|s| s.trim_matches(js_space))
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect()
@@ -332,7 +332,7 @@ fn number(s: &str, zero: bool) -> Result<usize> {
         .ok_or_else(|| invalid(format!("Invalid number: {s}")))
 }
 fn page_number(value: &str, flag: &str, zero: bool) -> Result<usize> {
-    let raw = value.trim_start();
+    let raw = value.trim_start_matches(js_space);
     let sign = usize::from(raw.starts_with(['+', '-']));
     let digits = raw[sign..].bytes().take_while(u8::is_ascii_digit).count();
     let prefix = &raw[..sign + digits];

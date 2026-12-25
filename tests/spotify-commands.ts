@@ -80,10 +80,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path==="/me/library")return new Response(null,{status:204});
   if(path==="/me/following"){
+    if(mode==="artist-cap"){
+      const after=String(Number(u.searchParams.get("after"))+1);
+      return Response.json({artists:{items:Array(50).fill(catalog.artist),cursors:{after}}});
+    }
+    if(mode==="overfull")return Response.json({artists:{items:[catalog.artist,catalog.artist]}});
     const next=u.searchParams.has("after");
     return Response.json({artists:{items:[next?item("artist","extra"):catalog.artist],cursors:next?{}:{after:"cursor"}}});
   }
   if(path==="/me/playlists"){
+    if(mode==="overfull")return Response.json({items:[playlist,playlist]});
     if(req.method==="POST")return Response.json({...playlist,...JSON.parse(raw)});
     return Response.json({items:[playlist,{...playlist,id:"other",name:"Shared",uri:"spotify:playlist:other",collaborative:true,owner:{id:"other"}}],total:2});
   }
@@ -185,7 +191,17 @@ try{
     await check(["player","queue",...flags]);
     await check(["history","--limit","55","--after","2025-01-01","--before","2026-01-01T00:00:00Z",...flags]);
   }
+  await check(["library","list","--type","artists","--limit","10001","--uris-only"],"artist-cap");
+  for(const type of ["artists","playlists"]){
+    await check(["library","list","--type",type,"--limit","1","--json"],"overfull");
+  }
+  await check(["playlist","get","\uFEFFÉté"]);
+  await check(["search","song","--type","\uFEFFtrack,\uFEFFalbum","--limit","\uFEFF2"]);
+  await check(["history","--before","\uFEFF2025-01-01"]);
+  await check(["library","save","-"],"","\uFEFFspotify:track:song\r\n\uFEFFspotify:track:another\n");
   const actions=[
+    ["seek","\uFEFF1:02"],["pause","--device","\uFEFFCafé"],["volume","\u008525"],
+    ["play","\uFEFFspotify:track:song"],
     ["play"],["pause"],["next"],["previous"],["volume","0"],["volume","100"],["volume","25.5"],
     ["seek","1:3"],["seek","75000"],["shuffle","on"],["shuffle","off"],["repeat","track"],["repeat","context"],["repeat","off"],
     ["play","spotify:track:song","https://open.spotify.com/intl-fr/episode/pod?si=demo","--position","0:42"],

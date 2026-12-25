@@ -1,6 +1,6 @@
 use super::*;
 fn time(input: &str) -> Result<i64> {
-    let raw = input.trim();
+    let raw = input.trim_matches(js_space);
     let bad = || {
         invalid(format!(
             "Invalid time: {input}\nSuggestion: Use ISO 8601 (2026-01-01T00:00:00Z) or a relative value like 2h, 1d"
@@ -71,7 +71,7 @@ fn resolve<'a>(rows: &'a [Value], given: Option<&str>) -> Result<Option<&'a Valu
     let Some(name) = given.filter(|s| !s.is_empty()) else {
         return Ok(rows.iter().find(|r| r["is_active"] == true));
     };
-    let name = name.trim();
+    let name = name.trim_matches(js_space);
     if let Some(device) = rows.iter().find(|r| r["id"] == name) {
         return Ok(Some(device));
     }
@@ -104,7 +104,7 @@ fn resolve<'a>(rows: &'a [Value], given: Option<&str>) -> Result<Option<&'a Valu
     }
 }
 fn millis(s: &str) -> Result<usize> {
-    let s = s.trim();
+    let s = s.trim_matches(js_space);
     if !s.bytes().all(|b| b.is_ascii_digit() || b == b':') {
         return Err(invalid("Invalid playback position"));
     }

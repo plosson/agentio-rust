@@ -7,21 +7,23 @@ fn paging(a: &Args) -> Result<(Option<usize>, usize)> {
     let offset = page_number(a.get("offset").unwrap_or("0"), "--offset", true)?;
     Ok((limit, offset))
 }
+const ALL_ITEMS_CAP: usize = 10_000;
 fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Value>, usize)> {
     let max = if k == "entry" { 100 } else { 50 };
     let (requested, mut offset) = if all { (None, 0) } else { paging(a)? };
     let limit = if all || a.has("all") {
-        10000
+        ALL_ITEMS_CAP
     } else {
         requested.unwrap_or(max)
     };
     let mut rows = vec![];
     let mut total = 0;
+    let following = path == "/me/following";
     let mut after = String::new();
+    let mut capped = false;
     while rows.len() < limit {
         let n = max.min(limit - rows.len());
         let mut params = vec![("limit", n.to_string())];
-        let following = path == "/me/following";
         if following {
             params.insert(0, ("type", "artist".into()));
             if !after.is_empty() {
@@ -33,7 +35,7 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
         if let Some(include) = a.get("include") {
             let groups = include
                 .split(',')
-                .map(str::trim)
+                .map(|s| s.trim_matches(js_space))
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(",");
@@ -114,18 +116,25 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
             if next.is_empty() || next == after {
                 break;
             }
+            // Bun caps cursor pagination even for an explicit --limit.
+            if rows.len() >= ALL_ITEMS_CAP {
+                capped = true;
+                break;
+            }
             after = next.into()
         } else if entries.len() < n || (total > 0 && offset >= total) {
             break;
         }
     }
-    if (all || a.has("all")) && rows.len() >= 10000 {
-        eprintln!("Warning: --all stopped at 10000 items")
+    if capped || ((all || a.has("all")) && rows.len() >= ALL_ITEMS_CAP) {
+        eprintln!("Warning: --all stopped at {ALL_ITEMS_CAP} items")
     }
-    rows.truncate(limit);
-    if path == "/me/following" || total == 0 {
+    if following {
+        total = rows.len().min(limit)
+    } else if total == 0 {
         total = rows.len()
     }
+    rows.truncate(limit);
     Ok((rows, total))
 }
 pub(super) fn catalog(api: &Api, a: &Args) -> Result<()> {
@@ -161,7 +170,7 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
         .get("type")
         .unwrap_or("track")
         .split(',')
-        .map(str::trim)
+        .map(|s| s.trim_matches(js_space))
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
     let (limit, mut offset) = paging(a)?;
@@ -227,7 +236,7 @@ fn playlist_id(api: &Api, input: &str) -> Result<Value> {
             .iter()
             .any(|prefix| value.starts_with(prefix))
     };
-    let name = input.trim();
+    let name = input.trim_matches(js_space);
     let bare = (14..=128).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric());
     let stub = |id: &str| json!({"id":id,"name":id,"uri":format!("spotify:playlist:{id}")});
     if structured(input) || bare {
@@ -251,7 +260,7 @@ fn playlist_id(api: &Api, input: &str) -> Result<Value> {
     }
     let matches = rows
         .into_iter()
-        .filter(|v| fold(text(v, "name")) == fold(input.trim()))
+        .filter(|v| fold(text(v, "name")) == fold(name))
         .collect::<Vec<_>>();
     match matches.len() {
         0 => Err(invalid(format!(
@@ -676,7 +685,7 @@ fn library_search(api: &Api, a: &Args) -> Result<Value> {
         .get("type")
         .unwrap_or("tracks,albums,artists,playlists")
         .split(',')
-        .map(str::trim)
+        .map(|s| s.trim_matches(js_space))
         .collect::<HashSet<_>>();
     for (k, title) in [
         ("tracks", "saved tracks"),
