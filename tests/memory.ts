@@ -21,6 +21,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const body=req.method==="POST"?await req.json():null;
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),body]);
   const error=(status:number)=>Response.json({detail:"error "+token},{status});
+  if(mode==="moved"&&!u.search)return new Response(null,{status:308,headers:{location:u.pathname+"?next=1"}});
   if(mode==="retry"&&calls.length<=2)return error(501+calls.length);
   if(mode==="html")return new Response("<html>error</html>",{status:500});
   if(mode==="plain")return new Response(" failed\n   "+token,{status:500});
@@ -80,6 +81,7 @@ for(const mode of ["warn","empty","denied","sick","401"])
 for(const flags of [["--token-stdin"],["--group","a b"],["--profile","x"],["--url","file:///tmp"]])
   await compare([...setup,"bad","--url",base,...flags],"","",false);
 const main=["--profile","main"],add=["add","--ref"," doc 1 ",...main],forget=["forget","--ref","doc 1",...main];
+await compare(["search","Sam",...main],"moved");
 for(const json of [[],["--json"]]){
   await compare([...add,"--time","2026-03-14","--text"," an idea ","--url","HTTPS://EXAMPLE.ORG/a b",...json]);
   await compare([...add,"--text","-",...json],"","\ufeff hello \ufeff");

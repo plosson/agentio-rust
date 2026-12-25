@@ -27,15 +27,22 @@ fn kind(token: &str) -> Result<&'static str> {
         ))
     }
 }
-pub fn validate(_: &str, c: &Value) -> Result<String> {
-    kind(text(c, "token"))?;
-    Ok(match text(c, "kind") {
-        "account" => "account sign-in",
-        "oauth" => "subscription token",
-        "apiKey" => "API key",
-        _ => return Err(config("Invalid Claude profile")),
-    }
-    .into())
+pub fn validate(_: &str, c: &Value) -> Result<Option<String>> {
+    let token=match c.get("token"){
+        Some(Value::String(token))=>token,
+        None | Some(Value::Null)=>return Err(Error("UNKNOWN_ERROR",format!("{} is not an object (evaluating 'token.startsWith')",js_field(c,"token")))),
+        _=>return Err(Error("UNKNOWN_ERROR",r#"token.startsWith is not a function. (In 'token.startsWith("sk-ant-oat")', 'token.startsWith' is undefined)"#.into())),
+    };
+    kind(token)?;
+    Ok(Some(
+        match text(c, "kind") {
+            "account" => "account sign-in",
+            "oauth" => "subscription token",
+            "apiKey" => "API key",
+            _ => return Ok(None),
+        }
+        .into(),
+    ))
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     const HINT: &str = "`claude` is not installed here; prompts need it. Install it with `curl -fsSL https://claude.ai/install.sh | bash`.";
@@ -122,7 +129,7 @@ pub fn run(ctx: &Context) -> Result<()> {
     }
     let a = ctx.args;
     let c = ctx.credentials;
-    validate("claude", c)?;
+    validate("claude", c)?.ok_or_else(|| config("Invalid Claude profile"))?;
     let prompt = a.arg(0)?.to_owned();
     let token = text(c, "token");
     let dir = tempfile::tempdir()?;

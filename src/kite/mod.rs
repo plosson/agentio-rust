@@ -30,7 +30,7 @@ struct Api<'a> {
 }
 impl<'a> Api<'a> {
     fn from(c: &'a Value) -> Result<Self> {
-        let base = text(c, "baseUrl").trim_end_matches('/');
+        let base = services::profile_base(c, "kite")?;
         crate::keys::origin(base)?;
         let token = text(c, "token");
         if token.is_empty() {
@@ -52,7 +52,15 @@ impl<'a> Api<'a> {
     }
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let me = Api::from(c)?.get("/api/auth/me").map_err(|e| {
+    let base = services::profile_base(c, "kite")?;
+    crate::keys::origin(base).map_err(|_| Error("UNKNOWN_ERROR", "Invalid URL".into()))?;
+    let token = js_field(c, "token");
+    let me = Api {
+        base,
+        token: &token,
+    }
+    .get("/api/auth/me")
+    .map_err(|e| {
         if e.0 == "AUTH_EXPIRED" {
             Error(e.0, e.1.replace("\nSuggestion: ", ". "))
         } else {

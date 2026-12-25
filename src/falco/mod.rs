@@ -115,7 +115,7 @@ impl<'a> Api<'a> {
             .read_to_string()
             .map_err(|_| malformed())?;
         let detail = || {
-            body.replace(self.token, "[redacted]")
+            crate::oauth::redact(body.clone(), [self.token])
                 .chars()
                 .take(200)
                 .collect::<String>()
@@ -248,18 +248,20 @@ impl<'a> Api<'a> {
     }
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let api = Api::from(c)?;
+    // The account check does not use an organization-scoped URL. Check
+    // membership against the returned list, even for an incomplete profile.
+    let api = Api::client(text(c, "accessToken"), text(c, "organizationId"));
     let me = api.me()?;
     let org = items(&me, "organizations")
         .iter()
-        .find(|x| x["id"] == api.org)
+        .find(|x| x.get("id") == c.get("organizationId"))
         .ok_or_else(|| {
             Error(
                 "AUTH_FAILED",
                 format!(
                     "{} is no longer a member of organization {}",
                     text(&me, "email"),
-                    api.org
+                    js_field(c, "organizationId")
                 ),
             )
         })?;

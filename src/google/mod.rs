@@ -120,6 +120,7 @@ impl<'a> Client<'a> {
             &Value::Null,
             "*/*",
             Duration::from_secs(120),
+            20,
         )
     }
     fn request_with_status(

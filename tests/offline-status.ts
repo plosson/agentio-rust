@@ -37,3 +37,71 @@ for(const command of commands){
   assert.deepEqual(run(rust,args),expected);
 }
 console.log(services.length+" offline status rows and "+commands.length+" provider command failures matched Bun");
+
+const incomplete=["github","dropbox","falco","jev","revolut"];
+await updateVault(v=>{
+  v.config.profiles={};
+  v.credentials={};
+  for(const id of incomplete){
+    const grants={blank:{},partial:{environment:"sandbox"},empty:{apiKey:"",accessToken:"",environment:"production"},nil:{apiKey:null,accessToken:null}};
+    v.config.profiles[id]=Object.keys(grants).map(name=>({name}));
+    v.credentials[id]=grants;
+  }
+});
+const missing=run(reference,args),checked=run(rust,args);
+assert.equal(missing.code,0,missing.err);
+for(const id of incomplete){
+  const rows=JSON.parse(missing.out).services[id];
+  assert.equal(rows.length,4);
+  assert(rows.every(row=>row.status==="invalid"));
+  assert.deepEqual(JSON.parse(checked.out).services[id],rows,id);
+}
+assert.deepEqual(checked,missing);
+console.log("Matched 20 incomplete account profiles across GitHub, Dropbox, Falco, Jev and Revolut");
+
+const imported={
+  sql:[{},...["",null,":memory:","sqlite://:memory:","sqlite::memory:",
+    "postgres://demo:dummy-password@127.0.0.1:1/db","mysql://demo:dummy-password@127.0.0.1:1/db",
+    "postgresql://demo:dummy-password@site.invalid/db","mysql://demo:dummy-password@site.invalid/db",
+    "https://site.invalid"].map(url=>({url,displayName:"db"}))],
+  claude:[{},{token:null},{token:13},{token:"sk-ant-oat-test"},{token:"sk-ant-api-test",kind:"unknown"},{token:""}],
+  chatgpt:[{},{kind:"invalid"},{kind:"chatgpt",accessToken:"fixture",email:""},{kind:"chatgpt"},{kind:"apiKey"}]
+};
+await updateVault(v=>{
+  v.config.profiles={};
+  v.credentials={};
+  for(const [id,grants] of Object.entries(imported)){
+    v.config.profiles[id]=grants.map((_,i)=>({name:"p"+i}));
+    v.credentials[id]=Object.fromEntries(grants.map((c,i)=>["p"+i,c]));
+  }
+});
+for(const flags of [args,["status"]]){
+  const expected=run(reference,flags);
+  assert.equal(expected.code,0,expected.err);
+  assert.deepEqual(run(rust,flags),expected);
+}
+for(const profile of ["p3","p4"]){
+  const cmd=["chatgpt","ask","test","--profile",profile];
+  const expected=run(reference,cmd);
+  assert.notEqual(expected.code,0);
+  assert.deepEqual(run(rust,cmd),expected);
+}
+console.log("Matched SQL connection diagnostics, legacy ChatGPT and Claude status and missing prompt credentials");
+
+// Exercise multiple incomplete services in one report. A bad row must
+// neither stop validation nor change the order of subsequent profiles.
+const all=[...services,"chatgpt","claude","discourse","elastic","kite","memory","metube","notes","pagerio","recommand","secrets","sql"];
+await updateVault(v=>{
+  v.config.profiles={};
+  v.credentials={};
+  for(const id of all){
+    v.config.profiles[id]=[{name:"blank"},{name:"partial"}];
+    v.credentials[id]={blank:{},partial:{baseUrl:"https://site.invalid",url:"https://site.invalid",
+      type:"token",token:"dummy-static",email:"sample@example.org"}};
+  }
+});
+const mixed=run(reference,args);
+assert.equal(mixed.code,0,mixed.err);
+assert.equal(Object.values(JSON.parse(mixed.out).services).flat().length,all.length*2);
+assert.deepEqual(run(rust,args),mixed);
+console.log("Matched "+all.length*2+" blank and partial profiles in one status report");

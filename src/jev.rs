@@ -23,8 +23,8 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     jev(
-        c,
-        None,
+        &js_field(c, "apiKey"),
+        c["model"].as_str(),
         json!("Hello there"),
         json!({"type":"noul","instructions":"Is this a greeting?"}),
     )?;
@@ -50,7 +50,7 @@ fn api_error(status: u16, data: &Value, key: &str) -> Error {
     .flatten()
     .map(str::trim)
     .find(|s| !s.is_empty())
-    .map(|s| s.replace(key, "[api key]"));
+    .map(|s| crate::oauth::redact_with(s.to_owned(), [key], "[api key]"));
     match status{
         401|403=>Error("AUTH_FAILED","Jev refused the API key\nSuggestion: Create a key at console.typesafe.ai → Settings → Keys, then run: agentio jev profile add".into()),
         400|422=>invalid(format!("Jev refused the question: {}",detail.as_deref().unwrap_or("invalid request"))),
@@ -58,8 +58,8 @@ fn api_error(status: u16, data: &Value, key: &str) -> Error {
         _=>Error("API_ERROR",match detail{Some(msg)=>format!("Jev error ({status}): {msg}"),None=>format!("Jev answered {status}")})
     }
 }
-fn jev(c: &Value, model: Option<&str>, state: Value, q: Value) -> Result<Value> {
-    let model = model.or(c["model"].as_str()).unwrap_or("jev-latest");
+fn jev(key: &str, model: Option<&str>, state: Value, q: Value) -> Result<Value> {
+    let model = model.unwrap_or("jev-latest");
     let payload = json!({"model":model,"state":state,"questions":{"answer":q}});
     let url = "https://api.typesafe.ai/v1/systemone";
     #[cfg(test)]
@@ -69,10 +69,6 @@ fn jev(c: &Value, model: Option<&str>, state: Value, q: Value) -> Result<Value> 
         .as_deref()
         .filter(|s| s.starts_with("http://127.0.0.1:"))
         .unwrap_or(url);
-    let key = c["apiKey"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| config("Missing API key"))?;
     let mut res = services::request_raw("POST", url, Some(key), payload).map_err(|_| {
         Error(
             "NETWORK_ERROR",
@@ -208,7 +204,12 @@ pub fn run(ctx: &Context) -> Result<()> {
         .ok()
         .filter(|v| v.is_array() || v.is_object())
         .unwrap_or_else(|| raw.into());
-    let v = jev(ctx.credentials, optional(a, "model")?, state, q)?;
+    let model = optional(a, "model")?.or(ctx.credentials["model"].as_str());
+    let key = ctx.credentials["apiKey"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| config("Missing API key"))?;
+    let v = jev(key, model, state, q)?;
     let n = v["noul"].as_f64().unwrap_or_default();
     if a.has("json") {
         println!("{v}")

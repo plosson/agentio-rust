@@ -9,7 +9,8 @@ pub(super) struct Api {
 }
 impl Api {
     pub fn new(c: &Value) -> Result<Self> {
-        let url = url::Url::parse(text(c, "url")).map_err(|_| config("Invalid MeTube URL"))?;
+        let url = url::Url::parse(text(c, "url"))
+            .map_err(|_| Error("UNKNOWN_ERROR", "Invalid URL".into()))?;
         let host = url[url::Position::BeforeHost..url::Position::AfterPort].to_owned();
         let auth = c["username"]
             .as_str()
@@ -165,8 +166,8 @@ impl Api {
         Err(network())
     }
     pub fn json(&self, path: &str, data: Value) -> Result<Value> {
-        let v:Value=self.send(path,&data,None)?.with_config().limit(128*1024*1024).read_json()
-            .map_err(|_|Error("API_ERROR",format!("MeTube at {} answered /{path} with something that is not JSON\nSuggestion: Check the profile URL points at MeTube",self.host)))?;
+        let v=crate::services::response_json(&mut self.send(path,&data,None)?,128*1024*1024)
+            .ok_or_else(||Error("API_ERROR",format!("MeTube at {} answered /{path} with something that is not JSON\nSuggestion: Check the profile URL points at MeTube",self.host)))?;
         if !data.is_null() && v["status"] != "ok" {
             let action = if path == "add" {
                 format!("add {}", text(&data, "url"))

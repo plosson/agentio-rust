@@ -55,6 +55,20 @@ impl Context<'_> {
 
 type Setup = fn(&Args) -> Result<profiles::SetupResult>;
 type Validate = fn(&str, &Value) -> Result<String>;
+/// Most clients omit an empty summary. Others distinguish a missing
+/// info field from a present, empty account label in the status JSON.
+pub(crate) enum Validator {
+    Summary(Validate),
+    Optional(fn(&str, &Value) -> Result<Option<String>>),
+}
+impl Validator {
+    pub fn check(&self, id: &str, c: &Value) -> Result<Option<String>> {
+        match self {
+            Self::Summary(check) => check(id, c).map(|s| (!s.is_empty()).then_some(s)),
+            Self::Optional(check) => check(id, c),
+        }
+    }
+}
 type Handler = fn(&Context<'_>) -> Result<()>;
 pub type Reauthenticate = fn(&Args, &str, &Value) -> Result<Value>;
 enum CommandHandler {
@@ -70,7 +84,7 @@ pub struct Plugin {
     pub(crate) listing: Option<Detail>,
     pub(crate) describe: Option<fn(&Value) -> Description>,
     handler: CommandHandler,
-    pub validate: Validate,
+    pub(crate) validate: Validator,
     pub reauthenticate: Option<Reauthenticate>,
     pub refresh: Option<fn(&Value, crate::lifecycle::Refresh) -> Result<Option<Value>>>,
     /// Credentials returned to a scoped agent must omit refresh material.
@@ -102,7 +116,7 @@ impl Plugin {
             prepare: Some(crate::atlassian::prepare),
             listing: Some(Detail::Field("siteUrl")),
             describe: Some(|c| Description::link(text(c, "siteUrl"))),
-            validate: crate::atlassian::validate,
+            validate: Validator::Summary(crate::atlassian::validate),
             handler: CommandHandler::Service(crate::atlassian::run),
             refresh: Some(crate::atlassian::refresh),
             reauthenticate: Some(crate::atlassian::renew),
@@ -117,7 +131,7 @@ impl Plugin {
             prepare: None,
             listing: None,
             describe: None,
-            validate,
+            validate: Validator::Summary(validate),
             handler: CommandHandler::Service(handler),
             refresh: None,
             reauthenticate: None,
@@ -138,7 +152,7 @@ impl Plugin {
             prepare: None,
             listing: Some(Detail::Field("email")),
             describe: Some(|c| Description::account(text(c, "email"))),
-            validate: crate::google::validate,
+            validate: Validator::Summary(crate::google::validate),
             private_fields: &["refreshToken", "refresh_token"],
             refresh: Some(crate::google::refresh_camel),
             reauthenticate: Some(crate::google::renew),
@@ -204,7 +218,7 @@ pub static REGISTRY: &[Service] = &[
         setup: crate::ask::chatgpt::setup,
         prepare: Some(prepare_prompt),
         listing: None,
-        validate: crate::ask::validate,
+        validate: Validator::Optional(crate::ask::validate),
         handler: CommandHandler::Service(crate::ask::chatgpt),
         refresh: Some(crate::ask::chatgpt::refresh),
         reauthenticate: Some(crate::ask::chatgpt::renew),
@@ -222,7 +236,7 @@ pub static REGISTRY: &[Service] = &[
         handler: CommandHandler::Service(crate::claude::run),
         refresh: Some(crate::claude::refresh),
         reauthenticate: Some(crate::claude::renew),
-        validate: crate::claude::validate,
+        validate: Validator::Optional(crate::claude::validate),
         private_fields: &["refreshToken"],
     }),
     Service::Profile(Plugin::atlassian("confluence")),
@@ -248,7 +262,7 @@ pub static REGISTRY: &[Service] = &[
         setup: crate::dropbox::setup,
         prepare: None,
         listing: Some(Detail::Field("email")),
-        validate: crate::dropbox::validate,
+        validate: Validator::Summary(crate::dropbox::validate),
         handler: CommandHandler::Service(crate::dropbox::run),
         refresh: Some(crate::dropbox::refresh),
         reauthenticate: Some(crate::dropbox::renew),
@@ -271,7 +285,7 @@ pub static REGISTRY: &[Service] = &[
         prepare: Some(|a| crate::falco::prepare(a)),
         listing: Some(Detail::Falco),
         handler: CommandHandler::Service(crate::falco::run),
-        validate: crate::falco::validate,
+        validate: Validator::Summary(crate::falco::validate),
         refresh: Some(crate::falco::refresh),
         reauthenticate: Some(crate::falco::renew),
         private_fields: &["refreshToken"],
@@ -436,7 +450,7 @@ pub static REGISTRY: &[Service] = &[
         prepare: Some(|a| crate::revolut::prepare(a)),
         listing: Some(Detail::Revolut),
         handler: CommandHandler::Service(crate::revolut::run),
-        validate: crate::revolut::validate,
+        validate: Validator::Summary(crate::revolut::validate),
         refresh: Some(crate::revolut::refresh),
         reauthenticate: Some(|a, id, c| crate::revolut::signin(c, Some(id), a.has("no-browser"))),
         private_fields: &["refreshToken", "privateKey"],
@@ -452,7 +466,7 @@ pub static REGISTRY: &[Service] = &[
         prepare: None,
         listing: None,
         handler: CommandHandler::Profile(secrets::run),
-        validate: secrets::validate,
+        validate: Validator::Summary(secrets::validate),
         refresh: None,
         reauthenticate: None,
         private_fields: &[],
@@ -477,7 +491,7 @@ pub static REGISTRY: &[Service] = &[
         handler: CommandHandler::Service(crate::spotify::run),
         refresh: Some(crate::spotify::refresh),
         reauthenticate: Some(crate::spotify::renew),
-        validate: crate::spotify::validate,
+        validate: Validator::Summary(crate::spotify::validate),
         private_fields: &["refreshToken"],
     }),
     Service::Profile(

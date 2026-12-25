@@ -460,6 +460,29 @@ pub fn run(ctx: &Context) -> Result<()> {
 }
 
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    block(execute(crate::google::text(c, "url"), "SELECT 1", true, 1))?;
+    // A missing connection string must never select an ambient database.
+    let raw = c["url"]
+        .as_str()
+        .ok_or_else(|| config("Failed to connect to localhost:5432 (DATABASE_URL is not set)"))?;
+    if raw.is_empty() {
+        return Err(config(
+            "Failed to connect to localhost:5432 (the URL is empty)",
+        ));
+    }
+    block(execute(raw, "SELECT 1", true, 1)).map_err(|error| {
+        if error.0 == "INVALID_PARAMS" {
+            // Bun treats an unrecognized scheme as a PostgreSQL host. Only
+            // report a parsed host, never the supplied connection string.
+            if let Ok(url) = url::Url::parse(raw)
+                && let Some(host) = url.host_str()
+            {
+                return config(format!(
+                    "Failed to connect to {host}:{}",
+                    url.port().unwrap_or(5432)
+                ));
+            }
+        }
+        config(connection_detail(raw, error))
+    })?;
     Ok(crate::google::text(c, "displayName").into())
 }

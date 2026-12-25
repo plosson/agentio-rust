@@ -31,7 +31,7 @@ fn issues(data: &Value) -> String {
 }
 impl<'a> Client<'a> {
     pub fn new(c: &'a Value) -> Result<Self> {
-        let base = text(c, "baseUrl").trim_end_matches('/');
+        let base = crate::services::profile_base(c, "notes")?;
         let key = text(c, "apiKey");
         if base.is_empty() {
             return Err(config("Missing Notes URL"));
@@ -42,9 +42,22 @@ impl<'a> Client<'a> {
         Ok(Self { base, key })
     }
 
+    pub fn probe(c: &'a Value, key: &'a str) -> Result<Self> {
+        Ok(Self {
+            base: crate::services::profile_base(c, "notes")?,
+            key,
+        })
+    }
+    fn clean(&self, message: &str) -> String {
+        if self.key.is_empty() {
+            message.into()
+        } else {
+            message.replace(self.key, "[api key]")
+        }
+    }
     fn error(&self, status: u16, data: &Value) -> Error {
         let base = self.base;
-        let msg = text(data, "message").trim().replace(self.key, "[api key]");
+        let msg = self.clean(text(data, "message").trim_matches(js_space));
         let auth = || {
             Error(
                 "AUTH_FAILED",
@@ -62,7 +75,7 @@ impl<'a> Client<'a> {
                 let why=if msg.is_empty(){"Not found"}else{&msg};
                 Error("NOT_FOUND",format!("{why}\nSuggestion: List note ids with: agentio notes list, and folder names with: agentio notes folders"))
             }
-            "ValidationError"=>invalid(format!("The Notes server refused the request: {}",issues(&data["issues"]).replace(self.key,"[api key]"))),
+            "ValidationError"=>invalid(format!("The Notes server refused the request: {}",self.clean(&issues(&data["issues"])))),
             "PlatformUnsupported"=>config("The Notes server is not running on macOS, so it cannot reach Notes.app\nSuggestion: Run apple-notes-api on the Mac that has Notes"),
             _ if status==401=>auth(),
             _ if status==404=>{
@@ -80,15 +93,11 @@ impl<'a> Client<'a> {
     pub fn request(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
         let base = self.base;
         let key = (path != "/health").then_some(self.key);
-        let mut res=crate::services::request_raw(method,&format!("{base}{path}"),key,payload)
+        let mut res=crate::services::request_following_redirects(method,&format!("{base}{path}"),key,&payload,"application/json",std::time::Duration::from_secs(60),crate::services::FETCH_REDIRECT_LIMIT)
             .map_err(|_|Error("NETWORK_ERROR",format!("Cannot reach the Notes server at {base}\nSuggestion: Check the URL, your network or Tailscale, and that the server is running on the Mac")))?;
         let status = res.status();
-        let data: Value = res
-            .body_mut()
-            .with_config()
-            .limit(128 * 1024 * 1024)
-            .read_json()
-            .unwrap_or_default();
+        let data =
+            crate::services::response_json(res.body_mut(), 128 * 1024 * 1024).unwrap_or_default();
         if !status.is_success() {
             return Err(self.error(status.as_u16(), &data));
         }

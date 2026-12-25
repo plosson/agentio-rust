@@ -9,6 +9,43 @@ pub(crate) fn fetch_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
     String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
 }
 
+/// Stored profiles can predate setup validation. These clients strip trailing
+/// slashes before the first request, including during status checks.
+pub(crate) fn profile_base<'a>(credentials: &'a Value, service: &str) -> Result<&'a str> {
+    let single = service == "discourse";
+    let base = credentials.get("baseUrl");
+    match base {
+        Some(Value::String(s)) => Ok(if single {
+            s.strip_suffix('/').unwrap_or(s)
+        } else {
+            s.trim_end_matches('/')
+        }),
+        None | Some(Value::Null) => {
+            let value = if base.is_none() { "undefined" } else { "null" };
+            Err(Error(
+                "UNKNOWN_ERROR",
+                format!("{value} is not an object (evaluating 'credentials.baseUrl.replace')"),
+            ))
+        }
+        _ => {
+            let pattern = if single { r"/\/$/" } else { r"/\/+$/" };
+            Err(Error(
+                "UNKNOWN_ERROR",
+                format!(
+                    r#"credentials.baseUrl.replace is not a function. (In 'credentials.baseUrl.replace({pattern}, "")', 'credentials.baseUrl.replace' is undefined)"#
+                ),
+            ))
+        }
+    }
+}
+
+/// A non-JSON response (for example a proxy's HTML error page) leaves the
+/// caller to interpret the status. Decode bytes like fetch().text() first.
+pub(crate) fn response_json(body: &mut ureq::Body, limit: u64) -> Option<Value> {
+    let bytes = body.with_config().limit(limit).read_to_vec().ok()?;
+    serde_json::from_str(&fetch_text(&bytes)).ok()
+}
+
 pub fn encode_component(r: &str) -> String {
     const ESC: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-')
@@ -66,12 +103,13 @@ pub(crate) fn request_following_redirects(
     body: &Value,
     accept: &str,
     timeout: Duration,
+    max_redirects: usize,
 ) -> Result<ureq::http::Response<ureq::Body>> {
     follow_redirects(
         method,
         raw,
         timeout,
-        20,
+        max_redirects,
         |method, url, authorized, remaining| {
             request_with(
                 &http_agent(remaining),

@@ -15,6 +15,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   assert.equal(req.headers.get("accept"),"application/json");
   const body=["POST","PATCH"].includes(req.method)?await req.json():null;
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),body]);
+  if(mode==="moved"){
+    if(!u.search)return new Response(null,{status:307,headers:{location:u.pathname+"?next=1"}});
+    return Response.json(req.method==="DELETE"?{id:"removed"}:{note});
+  }
   if(mode==="bad")return new Response("html");
   if(mode==="html")return new Response("<html>",{status:500});
   if(Number(mode))return Response.json({},{status:Number(mode)});
@@ -57,6 +61,7 @@ for(const mode of ["missing","empty","PermissionDenied","NotesError","Unauthoriz
 for(const flags of [["--api-key"," "],["--url",""],["--url","file:///tmp"]])
   await compare([...setup,"--profile","bad",...flags],"","",false);
 const create=["create","--title"," Project "],update=["update",id];
+for(const args of [create,[...update,"--title","Changed"],["delete",id]])await compare(args,"moved");
 for(const json of [[],["--json"]]){
   for(const args of [["folders"],["list"],["list","--limit"," 001 "],["search"," +/? ! ~ é ","--folder"," My Folder ","--limit","1000"],
     ["get"," "+id+" "],["get",id,"--format","html"],["get",id,"--format","text"],create,

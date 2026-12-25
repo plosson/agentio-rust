@@ -42,13 +42,17 @@ impl Api<'_> {
         accept: &str,
     ) -> Result<Vec<u8>> {
         let base = text(self.0, "url").trim_end_matches('/');
+        let origin = url::Url::parse(base)
+            .map_err(|_| Error("UNKNOWN_ERROR", "Invalid URL".into()))?
+            .origin()
+            .ascii_serialization();
         let url = format!("{base}/api/{path}");
         let auth = format!(
             "Basic {}",
             STANDARD.encode(format!(
                 "{}:{}",
-                text(self.0, "apiKey"),
-                text(self.0, "apiSecret")
+                js_field(self.0, "apiKey"),
+                js_field(self.0, "apiSecret")
             ))
         );
         let client: ureq::Agent = ureq::Agent::config_builder()
@@ -83,9 +87,6 @@ impl Api<'_> {
             _ => return Err(invalid("Unsupported Recommand method")),
         }
         .map_err(|e| {
-            let origin = url::Url::parse(base)
-                .map(|u| u.origin().ascii_serialization())
-                .unwrap_or_default();
             let msg = if matches!(e, ureq::Error::Timeout(_)) {
                 format!("Recommand at {origin} did not answer within 60 seconds")
             } else {
@@ -134,10 +135,11 @@ impl Api<'_> {
     }
     fn json(&self, method: &str, path: &str, data: Value, key: Option<&str>) -> Result<Value> {
         let bytes = self.send(method, path, data, key, "application/json")?;
-        if bytes.is_empty() {
+        let decoded = services::fetch_text(&bytes);
+        if decoded.is_empty() {
             return Ok(json!({}));
         }
-        let mut v = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
+        let mut v = serde_json::from_str::<Value>(&decoded).map_err(|_| {
             Error(
                 "API_ERROR",
                 format!(
@@ -232,7 +234,7 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
     if c["environment"] != env {
         return Err(config(format!(
             "The key now belongs to a {env} team, not {}",
-            text(c, "environment")
+            js_field(c, "environment")
         )));
     }
     Ok(

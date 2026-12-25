@@ -73,6 +73,7 @@ run_dev bun tests/plugin-refresh.ts
 run_dev bun tests/status.ts
 run_dev bun tests/status-changes.ts
 run_dev bun tests/offline-status.ts
+run_dev bun tests/profile-probes.ts
 run_dev bun tests/daemon-health.ts
 run_dev bun tests/doctor.ts
 run_dev bun tests/oauth-callback.ts

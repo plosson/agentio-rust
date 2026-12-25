@@ -108,14 +108,18 @@ struct Api<'a> {
 }
 impl<'a> Api<'a> {
     fn new(c: &'a Value) -> Result<Self> {
-        Ok(Self {
-            token: c["accessToken"]
-                .as_str()
-                .ok_or_else(|| config("Missing Dropbox access token"))?,
+        let token = c["accessToken"]
+            .as_str()
+            .ok_or_else(|| config("Missing Dropbox access token"))?;
+        Ok(Self::with_token(token))
+    }
+    fn with_token(token: &'a str) -> Self {
+        Self {
+            token,
             rpc: RPC,
             content: CONTENT,
             agent: agent(),
-        })
+        }
     }
     fn send(
         &self,
@@ -535,6 +539,7 @@ mod tests {
 }
 
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let v = Api::new(c)?.rpc("users/get_current_account", Value::Null)?;
+    let v = Api::with_token(&js_field(c, "accessToken"))
+        .rpc("users/get_current_account", Value::Null)?;
     Ok(format!("{} ({})", text(&v, "email"), account_type(&v)))
 }

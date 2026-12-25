@@ -63,6 +63,7 @@ impl Api<'_> {
             &body,
             accept,
             Duration::from_secs(30),
+            services::FETCH_REDIRECT_LIMIT,
         )
         .map_err(|_| offline())
     }
@@ -79,9 +80,7 @@ impl Api<'_> {
             .read_to_vec()
             .map_err(|_| Error("NETWORK_ERROR", "Incomplete response from Kite".into()))?;
         // A proxy can return HTML. Kite uses the status even without a JSON envelope.
-        let text = String::from_utf8_lossy(&data);
-        let data = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
-            .unwrap_or(Value::Null);
+        let data = serde_json::from_str(&services::fetch_text(&data)).unwrap_or(Value::Null);
         Ok(Reply {
             status,
             data,

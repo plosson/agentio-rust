@@ -71,6 +71,16 @@ pub fn prepare(a: &mut Args) -> Result<()> {
 pub fn chatgpt(ctx: &Context) -> Result<()> {
     let a = ctx.args;
     let c = ctx.credentials;
+    if c["kind"] == "chatgpt" && !js_truthy(&c["accessToken"]) {
+        return Err(Error("AUTH_FAILED","This ChatGPT profile has no access token\nSuggestion: Run: agentio profile reauth chatgpt <profile>".into()));
+    }
+    if c["kind"] == "apiKey" && !js_truthy(&c["apiKey"]) {
+        return Err(Error(
+            "AUTH_FAILED",
+            "This ChatGPT profile has no API key\nSuggestion: Run: agentio chatgpt profile add"
+                .into(),
+        ));
+    }
     let model = optional(a, "model")?.or(c["model"].as_str());
     let system = optional(a, "system")?;
     let effort = optional(a, "effort")?;
@@ -208,12 +218,15 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
     }
     Ok(())
 }
-pub fn validate(_: &str, c: &Value) -> Result<String> {
+// The reference status check only enforces fields for recognized kinds.
+// Running a prompt independently requires an actual token or key.
+pub fn validate(_: &str, c: &Value) -> Result<Option<String>> {
     match c["kind"].as_str() {
-        Some("chatgpt") if !crate::google::text(c, "accessToken").is_empty() => {
-            Ok(c["email"].as_str().unwrap_or("ChatGPT sign-in").into())
-        }
-        Some("apiKey") if !crate::google::text(c, "apiKey").is_empty() => Ok("API key".into()),
-        _ => Err(config("No usable credential")),
+        Some("chatgpt") if !js_truthy(&c["accessToken"]) => Err(config("No usable credential")),
+        Some("apiKey") if !js_truthy(&c["apiKey"]) => Err(config("No usable credential")),
+        Some("apiKey") => Ok(Some("API key".into())),
+        _ => Ok(Some(
+            c["email"].as_str().unwrap_or("ChatGPT sign-in").into(),
+        )),
     }
 }

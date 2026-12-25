@@ -8,7 +8,7 @@ mod client;
 use client::Client;
 
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let user = Client::new(text(c, "accessToken"))?.user(API)?;
+    let user = Client::with_token(&js_field(c, "accessToken")).user(API)?;
     Ok(text(&user, "login").into())
 }
 fn sign_in(

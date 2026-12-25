@@ -86,10 +86,13 @@ impl<'a> Client<'a> {
         if token.is_empty() {
             return Err(config("Missing GitHub token"));
         }
-        Ok(Self {
+        Ok(Self::with_token(token))
+    }
+    pub(super) fn with_token(token: &'a str) -> Self {
+        Self {
             agent: agent(),
             token,
-        })
+        }
     }
     pub fn user(&self, base: &str) -> Result<Value> {
         let u = self.request("GET", &format!("{base}/user"), Value::Null)?;

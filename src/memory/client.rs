@@ -4,7 +4,6 @@ use std::time::Duration;
 pub(super) struct Client<'a> {
     pub base: &'a str,
     token: &'a str,
-    agent: ureq::Agent,
 }
 fn detail(data: &Value, raw: &str) -> Option<String> {
     if data.is_null() {
@@ -44,25 +43,28 @@ fn detail(data: &Value, raw: &str) -> Option<String> {
 }
 impl<'a> Client<'a> {
     pub fn new(c: &'a Value) -> Result<Self> {
-        let base = c["baseUrl"]
-            .as_str()
-            .ok_or_else(|| config("Missing server URL"))?
-            .trim_end_matches('/');
+        let base = crate::services::profile_base(c, "memory")?;
         let token = c["token"]
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| config("Missing token"))?;
-        let agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(60)))
-            .http_status_as_error(false)
-            .build()
-            .into();
-        Ok(Self { base, token, agent })
+        Ok(Self { base, token })
+    }
+    pub fn probe(c: &'a Value, token: &'a str) -> Result<Self> {
+        Ok(Self {
+            base: crate::services::profile_base(c, "memory")?,
+            token,
+        })
     }
     fn error(&self, status: u16, data: &Value, raw: &str) -> Error {
         let base = self.base;
-        let message = detail(data, raw).map(|s| s.replace(self.token, "[token]"));
+        let message = detail(data, raw).map(|s| {
+            if self.token.is_empty() {
+                s
+            } else {
+                s.replace(self.token, "[token]")
+            }
+        });
         match status{
             401|403=>Error("AUTH_FAILED",format!("The Graphiti server at {base} refused the token\nSuggestion: Check the proxy's bearer token, then run: agentio memory profile add")),
             404=>Error("NOT_FOUND",format!("{}\nSuggestion: Check the profile URL, and the id (see: agentio memory episodes)",message.unwrap_or_else(||format!("Not found on the Graphiti server at {base}")))),
@@ -77,22 +79,17 @@ impl<'a> Client<'a> {
     }
     pub fn call(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
         let url = format!("{}{path}", self.base);
-        macro_rules! auth {
-            ($req:expr) => {
-                $req.header("Accept", "application/json")
-                    .header("Authorization", format!("Bearer {}", self.token))
-            };
-        }
         let mut attempt = 0;
         loop {
-            let response = match method {
-                "POST" => auth!(self.agent.post(&url))
-                    .header("Content-Type", "application/json")
-                    .send_json(&payload),
-                "DELETE" => auth!(self.agent.delete(&url)).call(),
-                "GET" => auth!(self.agent.get(&url)).call(),
-                _ => return Err(invalid("Unsupported Graphiti method")),
-            };
+            let response = crate::services::request_following_redirects(
+                method,
+                &url,
+                Some(self.token),
+                &payload,
+                "application/json",
+                Duration::from_secs(60),
+                crate::services::FETCH_REDIRECT_LIMIT,
+            );
             // The ingestion queue may already have accepted a message when
             // the connection drops. Never submit the same message twice.
             if path != "/messages"
@@ -112,7 +109,8 @@ impl<'a> Client<'a> {
                 .body_mut()
                 .with_config()
                 .limit(128 * 1024 * 1024)
-                .read_to_string()
+                .read_to_vec()
+                .map(|bytes| crate::services::fetch_text(&bytes).into_owned())
                 .unwrap_or_default();
             let data = serde_json::from_str::<Value>(&raw).unwrap_or_default();
             if !status.is_success() {

@@ -29,8 +29,8 @@ pub(super) fn response(
     sending: bool,
     key: Option<&str>,
 ) -> Error {
-    let v: Value = serde_json::from_slice(raw)
-        .unwrap_or_else(|_| String::from_utf8_lossy(raw).into_owned().into());
+    let decoded = services::fetch_text(raw);
+    let v: Value = serde_json::from_str(&decoded).unwrap_or_else(|_| decoded.into_owned().into());
     let code = text(&v, "code");
     let reason = reason(&v);
     let with_reason = |s: String| match &reason {

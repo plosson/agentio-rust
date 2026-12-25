@@ -111,7 +111,18 @@ impl<'a> Api<'a> {
     }
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let v = Api::from(c)?.get("/accounts")?;
+    let base = base(c).map_err(|_| {
+        Error(
+            "NETWORK_ERROR",
+            "Could not reach the Revolut API: fetch() URL is invalid".into(),
+        )
+    })?;
+    let token = js_field(c, "accessToken");
+    let v = Api {
+        base,
+        token: &token,
+    }
+    .get("/accounts")?;
     let list = v.as_array().ok_or_else(malformed)?;
     let mut currencies = list.iter().map(|x| text(x, "currency")).collect::<Vec<_>>();
     currencies.sort();

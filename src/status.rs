@@ -86,9 +86,12 @@ fn failure(err: Error) -> Value {
     json!({"valid":false,"error":message})
 }
 pub(crate) fn validation(result: Result<String>) -> Value {
+    validation_info(result.map(|s| (!s.is_empty()).then_some(s)))
+}
+fn validation_info(result: Result<Option<String>>) -> Value {
     match result {
-        Ok(info) if info.is_empty() => json!({"valid":true}),
-        Ok(info) => json!({"valid":true,"info":info}),
+        Ok(None) => json!({"valid":true}),
+        Ok(Some(info)) => json!({"valid":true,"info":info}),
         Err(err) => failure(err),
     }
 }
@@ -387,7 +390,7 @@ pub(crate) fn validate_profile(
         return crate::external::check(cat, id, name, &c.to_string());
     }
     if let Some(plugin) = crate::plugins::lookup(id) {
-        return Ok(validation((plugin.validate)(id, c)));
+        return Ok(validation_info(plugin.validate.check(id, c)));
     }
     if crate::mcp::registered(id, mcp, cat) {
         return Ok(validation(crate::mcp::validate(id, name, mcp, c)));

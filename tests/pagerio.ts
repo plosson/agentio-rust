@@ -13,6 +13,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const raw=await req.text();
   calls.push([req.method,u.pathname==="/p/"+token,req.headers.get("content-type"),req.headers.get("accept"),req.headers.get("idempotency-key"),raw]);
+  if(mode.startsWith("redirect:")&&u.pathname.startsWith("/p/"))return new Response(null,{status:Number(mode.slice(9)),headers:{location:"/delivered"}});
+  if(mode==="bom")return new Response('\ufeff{"id":"one","view_url":"https://example.invalid/page/one"}');
+  if(mode==="bad-byte")return new Response(new Blob(['{"error":{"message":"bad ',new Uint8Array([255]),'"}}']),{status:413});
   if(Number(mode))return Response.json({error:{message:"  rejected "+server.url.origin+"/p/"+token+" and "+token+"  "}},{status:Number(mode)});
   if(mode==="plain")return new Response("html",{status:500});
   if(mode==="empty")return new Response(null,{status:204});
@@ -50,6 +53,12 @@ for(const url of ["","invalid",base+"/",base+"a",base.slice(0,-1),base+"?x=3",ba
   "http://example.org/p/"+token,"https://example.org/p/aaaaa_bbb12!4567","http://127.0.0.1:1/p/"+token])
   await compare([...setup,url,"--profile","bad"],"",false);
 for(const scenario of ["404","429","500","accepted"])await compare([...setup,base,"--profile","bad"],scenario,false);
+for(const status of [301,302,303,307,308]){
+  await compare(["send","test",...main,"--idempotency-key","once"],"redirect:"+status);
+}
+await compare(["send","\ufeffhello\ufeff",...main,"--title","\ufefftitle\ufeff","--json"],"bom");
+await compare(["send","test",...main],"bad-byte",false);
+await compare(["send","\ufeff",...main],"",false);
 for(const json of [[],["--json"]]){
   await compare(["send",...main,...json]);
   await compare(["send"," Hello ",...main,...json,"-t"," Title ","--details"," **Body** ","-l"," https://example.org ","-g"," CI ","--idempotency-key"," once "]);

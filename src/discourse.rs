@@ -10,23 +10,23 @@ use std::collections::HashMap;
 struct Client<'a> {
     agent: ureq::Agent,
     base: &'a str,
-    key: &'a str,
-    username: &'a str,
+    key: String,
+    username: String,
 }
 impl<'a> Client<'a> {
-    fn new(c: &'a Value) -> Self {
-        let base = text(c, "baseUrl");
-        Self {
+    fn new(c: &'a Value) -> Result<Self> {
+        let base = crate::services::profile_base(c, "discourse")?;
+        Ok(Self {
             agent: ureq::Agent::config_builder()
                 .max_redirects(0)
                 .timeout_global(Some(std::time::Duration::from_secs(30)))
                 .http_status_as_error(false)
                 .build()
                 .into(),
-            base: base.strip_suffix('/').unwrap_or(base),
-            key: text(c, "apiKey"),
-            username: text(c, "username"),
-        }
+            base,
+            key: js_field(c, "apiKey"),
+            username: js_field(c, "username"),
+        })
     }
     fn get(&self, path: &str) -> Result<Value> {
         let network = |reason: &str| {
@@ -35,26 +35,43 @@ impl<'a> Client<'a> {
                 format!("Failed to connect to Discourse: {reason}"),
             )
         };
-        let mut res = self
-            .agent
-            .get(format!("{}{path}", self.base))
-            .header("Api-Key", self.key)
-            .header("Api-Username", self.username)
-            .header("Content-Type", "application/json")
-            .call()
-            .map_err(|e| {
-                network(
-                    &crate::services::fetch_reason(self.base, e)
-                        .unwrap_or_else(|| "Request failed".into()),
-                )
-            })?;
+        let url = format!("{}{path}", self.base);
+        url::Url::parse(&url).map_err(|_| network("fetch() URL is invalid"))?;
+        let mut res = crate::services::follow_redirects(
+            "GET",
+            &url,
+            std::time::Duration::from_secs(30),
+            crate::services::FETCH_REDIRECT_LIMIT,
+            |_, url, authorized, remaining| {
+                let mut req = self
+                    .agent
+                    .get(url)
+                    .header("Content-Type", "application/json");
+                if authorized {
+                    req = req
+                        .header("Api-Key", &self.key)
+                        .header("Api-Username", &self.username);
+                }
+                req.config()
+                    .timeout_global(Some(remaining))
+                    .build()
+                    .call()
+                    .map_err(|e| {
+                        network(
+                            &crate::services::fetch_reason(url, e)
+                                .unwrap_or_else(|| "Request failed".into()),
+                        )
+                    })
+            },
+        )?;
         let status = res.status().as_u16();
         if !res.status().is_success() {
             let raw = res
                 .body_mut()
                 .with_config()
                 .limit(1024 * 1024)
-                .read_to_string()
+                .read_to_vec()
+                .map(|bytes| crate::services::fetch_text(&bytes).into_owned())
                 .unwrap_or_default();
             let fallback = || format!("Discourse API error: {status}");
             let mut message = match serde_json::from_str::<Value>(&raw) {
@@ -64,7 +81,7 @@ impl<'a> Client<'a> {
                 _ => fallback(),
             };
             if !self.key.is_empty() {
-                message = message.replace(self.key, "[redacted]")
+                message = message.replace(&self.key, "[redacted]")
             }
             return Err(Error(crate::services::http_code(status), message));
         }
@@ -72,16 +89,17 @@ impl<'a> Client<'a> {
             .body_mut()
             .with_config()
             .limit(64 * 1024 * 1024)
-            .read_to_string()
+            .read_to_vec()
+            .map(|bytes| crate::services::fetch_text(&bytes).into_owned())
             .map_err(|_| network("Invalid JSON response"))?;
-        let body = body.strip_prefix('\u{feff}').unwrap_or(&body);
+        let body = body.as_str();
         if body.is_empty() {
             return Ok(Value::Null);
         }
         serde_json::from_str(body).map_err(|e| {
             let mut reason = crate::services::json_parse_error(body, &e);
             if !self.key.is_empty() {
-                reason = reason.replace(self.key, "[redacted]")
+                reason = reason.replace(&self.key, "[redacted]")
             }
             network(&reason)
         })
@@ -138,7 +156,7 @@ pub fn setup(_: &Args) -> Result<profiles::SetupResult> {
     )?;
     eprintln!("Validating credentials...");
     let c = json!({"baseUrl":base,"apiKey":key,"username":user});
-    Client::new(&c).categories().map_err(|e|match e.0{
+    Client::new(&c)?.categories().map_err(|e|match e.0{
         "AUTH_FAILED"=>Error("AUTH_FAILED","Invalid API key or username. Please check your credentials.\nSuggestion: Make sure the API key is active and the username matches".into()),
         "NETWORK_ERROR"=>Error("NETWORK_ERROR",format!("Cannot connect to {base}\nSuggestion: Check the URL and your network connection")),
         _=>e,
@@ -246,7 +264,7 @@ fn topic(t: &Value, categories: &HashMap<i64, &str>, index: Option<usize>) {
     }
 }
 pub fn run(ctx: &Context) -> Result<()> {
-    let client = Client::new(ctx.credentials);
+    let client = Client::new(ctx.credentials)?;
     let a = ctx.args;
     match ctx.op().as_str() {
         "categories" => {
@@ -335,7 +353,7 @@ pub fn run(ctx: &Context) -> Result<()> {
 }
 
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let client = Client::new(c);
+    let client = Client::new(c)?;
     client.categories()?;
     Ok(client.base.into())
 }

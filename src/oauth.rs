@@ -403,14 +403,7 @@ fn compare_browser() {
 /// Account sign-ins use fetch().text() followed by JSON.parse(). A provider
 /// can also return an HTML error page, in which case its status still applies.
 pub(crate) fn token_json(response: &mut ureq::http::Response<ureq::Body>) -> serde_json::Value {
-    response
-        .body_mut()
-        .with_config()
-        .limit(10 * 1024 * 1024)
-        .read_to_vec()
-        .ok()
-        .and_then(|bytes| serde_json::from_str(&crate::services::fetch_text(&bytes)).ok())
-        .unwrap_or_default()
+    crate::services::response_json(response.body_mut(), 10 * 1024 * 1024).unwrap_or_default()
 }
 
 #[cfg(test)]
