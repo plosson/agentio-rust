@@ -122,6 +122,22 @@ await daemonTest(async(api,origin)=>{
  assert.equal(finish.error,'Passkey registration could not be verified');
  assert.equal((await api('passkeys')).passkeys.length,2);
 });
+// A counter outside WebAuthn's range stays visible for removal but cannot
+// wrap to zero. A valid key in the same store can still unlock the vault.
+await daemonTest(async(api,origin)=>{
+ const file=env.AGENTIO_HOME+'/passkeys.json';
+ const saved=await Bun.file(file).text();
+ try {
+  const db=JSON.parse(saved);
+  db.passkeys[0].counter=2**32;
+  await Bun.write(file,JSON.stringify(db).replace('"counter":0','"counter":0.0'));
+  const opts=await api('passkeys/unlock/options',{});
+  assert.deepEqual(opts.allowCredentials.map(k=>k.id),[synced.id]);
+  await api('passkeys/unlock',{response:await synced.get(opts,origin)});
+  assert.equal((await api('passkeys')).passkeys.length,2);
+  assert.equal((await Bun.file(file).json()).passkeys[0].counter,2**32);
+ }finally{await Bun.write(file,saved)}
+},rust);
 // A vault can move between implementations. Exercise both directions with
 // a counting credential and a zero-counter one, then resume on the creator.
 await daemonTest(async(api,origin)=>{

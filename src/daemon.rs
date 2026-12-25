@@ -511,7 +511,7 @@ pub fn run(
         extensions: json!({"services":cat["services"],"external":cat["external"]}),
         started: Instant::now(),
         data,
-        admin: admin::Admin::new(password),
+        admin: admin::Admin::new(password, json),
         sessions: sessions::Sessions::new(json),
         refresh: Default::default(),
         checks: Default::default(),

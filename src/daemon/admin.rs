@@ -10,6 +10,7 @@ struct Pending {
 }
 #[derive(Default)]
 pub(super) struct Admin {
+    json: bool,
     passkeys: passkeys::Passkeys,
     resident: Option<Zeroizing<String>>,
     sessions: HashMap<String, Instant>,
@@ -95,8 +96,9 @@ fn user_code() -> String {
     s
 }
 impl Admin {
-    pub fn new(resident: Option<Zeroizing<String>>) -> Self {
+    pub fn new(resident: Option<Zeroizing<String>>, json: bool) -> Self {
         Self {
+            json,
             resident,
             ..Self::default()
         }
@@ -271,7 +273,7 @@ impl Admin {
         if path == "/ui/api/session" && method == "GET" {
             return Ok((
                 200,
-                json!({"authenticated":auth,"locked":data.is_none(),"passkeys":passkeys::enabled(vault)}),
+                json!({"authenticated":auth,"locked":data.is_none(),"passkeys":passkeys::enabled(vault,self.json)}),
             ));
         }
         if path == "/ui/api/unlock" && method == "POST" {
@@ -394,6 +396,7 @@ impl Admin {
             let current = data
                 .as_ref()
                 .ok_or_else(|| Error("VAULT_LOCKED", "Vault is locked".into()))?;
+            let settings_error = |err| passkeys::settings_error(vault, err);
             if method == "POST"
                 && let Some(step) = op.strip_prefix("/register/")
             {
@@ -415,17 +418,19 @@ impl Admin {
                 return Ok((
                     200,
                     self.passkeys
-                        .register(vault, relying_party()?, &sid, step, &input, pw)?,
+                        .register(vault, relying_party()?, &sid, step, &input, pw)
+                        .map_err(settings_error)?,
                 ));
             }
             if method == "POST" && op == "/notify/test" {
                 if self.deliveries.len() >= 16 {
                     return Err(Error("RATE_LIMITED", "Too many pending test pages".into()));
                 }
-                self.page = Some(passkeys::TestPage::start(vault, sid)?);
+                self.page = Some(passkeys::TestPage::start(vault, sid).map_err(settings_error)?);
                 return Ok((202, Value::Null));
             }
-            return passkeys::manage(vault, origin.as_deref(), &method, op, current, &input);
+            return passkeys::manage(vault, origin.as_deref(), &method, op, current, &input)
+                .map_err(settings_error);
         }
         if !auth {
             return Err(Error("AUTH_FAILED", "Unauthorized".into()));

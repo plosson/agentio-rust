@@ -107,6 +107,7 @@ build_test_image ui-test
 docker run --network none --rm "$image_prefix:ui-test"
 docker run --network none --rm "$image_prefix:ui-test" /work/browser-tests --ignored --exact google::gmail::pdf::print_gmail_pdf
 drop_test_image ui-test
+run_dev bun tests/passkey-store.ts
 run_dev bun tests/passkeys.ts
 run_dev bun tests/definitions.ts
 run_dev bun tests/plugin-precedence.ts

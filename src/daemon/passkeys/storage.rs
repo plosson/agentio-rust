@@ -5,29 +5,47 @@ use aes_gcm::{
 };
 use hkdf::Hkdf;
 
+// Null is an explicit value for lastUsedAt and notify. A missing field
+// means an incomplete file, which must never be repaired by an unrelated edit.
+fn valid_key(k: &Value) -> bool {
+    ["id", "name", "publicKey", "createdAt", "prfSalt", "wrapped"]
+        .iter()
+        .all(|f| k[f].is_string())
+        && k["transports"]
+            .as_array()
+            .is_some_and(|values| values.iter().all(Value::is_string))
+        && k["counter"]
+            .as_f64()
+            .is_some_and(|n| n >= 0. && n.fract() == 0.)
+        && matches!(k.get("lastUsedAt"), Some(Value::Null | Value::String(_)))
+}
+
+fn valid_file(file: &Value) -> bool {
+    file["version"].as_f64() == Some(1.)
+        && file["vaultPath"].is_string()
+        && file["userHandle"].is_string()
+        && file["passkeys"]
+            .as_array()
+            .is_some_and(|keys| keys.iter().all(valid_key))
+        && match file.get("notify") {
+            Some(Value::Null) => true,
+            Some(notify) => ["url", "profile", "hubUrl"]
+                .iter()
+                .all(|f| notify[f].is_string()),
+            None => false,
+        }
+}
+
+pub(super) const UNREADABLE: &str = "passkeys.json is unreadable";
+
 pub(super) fn load(home: &Path) -> Result<Value> {
     let path = vault::read_pointer(home)?;
-    match fs::read(home.join("passkeys.json")) {
+    let store = home.join("passkeys.json");
+    let bad = || config(UNREADABLE);
+    match fs::read(&store) {
         Ok(raw) => {
-            let bad = || config("passkeys.json is unreadable");
             let v: Value = serde_json::from_slice(&raw).map_err(|_| bad())?;
-            if v["version"] != 1
-                || !v["vaultPath"].is_string()
-                || !v["userHandle"].is_string()
-                || !v["passkeys"].is_array()
-                || items(&v, "passkeys").iter().any(|k| {
-                    ["id", "name", "publicKey", "createdAt", "prfSalt", "wrapped"]
-                        .iter()
-                        .any(|f| !k[f].is_string())
-                        || !k["transports"].is_array()
-                        || k["counter"].as_u64().is_none_or(|n| n > u32::MAX as u64)
-                        || !(k["lastUsedAt"].is_null() || k["lastUsedAt"].is_string())
-                })
-                || (!v["notify"].is_null()
-                    && ["url", "profile", "hubUrl"]
-                        .iter()
-                        .any(|f| !v["notify"][f].is_string()))
-            {
+            if !valid_file(&v) {
                 return Err(bad());
             }
             if v["vaultPath"] == path {
@@ -35,7 +53,7 @@ pub(super) fn load(home: &Path) -> Result<Value> {
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
+        Err(_) => return Err(bad()),
     }
     Ok(
         json!({"version":1,"vaultPath":path,"userHandle":random::<32>(),"passkeys":[],"notify":null}),
@@ -58,11 +76,10 @@ pub(super) fn update<T>(
     let mut file = load_for(vault)?;
     let result = edit(&mut file)?;
     crate::cli::paths::test_writable(&vault.home.join("passkeys.json"), "passkey store")?;
-    crate::store::private(
-        &vault.home.join("passkeys.json"),
-        &serde_json::to_vec_pretty(&file).map_err(|_| config("Unable to serialize passkeys"))?,
-        false,
-    )?;
+    let mut bytes =
+        serde_json::to_vec_pretty(&file).map_err(|_| config("Unable to serialize passkeys"))?;
+    bytes.push(b'\n');
+    crate::store::private(&vault.home.join("passkeys.json"), &bytes, false)?;
     Ok(result)
 }
 fn cipher(prf: &[u8], salt: &str) -> Result<Aes256Gcm> {

@@ -42,7 +42,16 @@ fn output(res: &Value) -> Result<Zeroizing<Vec<u8>>> {
     }
     Ok(v)
 }
+// The file format accepts integral JSON numbers. WebAuthn counters are
+// 32-bit, so do not narrow an out-of-range value or offer it for sign-in.
+fn counter_value(k: &Value) -> Option<u32> {
+    let n = k["counter"].as_f64()?;
+    (n.fract() == 0. && (0.0..=u32::MAX as f64).contains(&n)).then_some(n as u32)
+}
 fn credential(k: &Value) -> Result<Option<Credential>> {
+    let Some(counter) = counter_value(k) else {
+        return Ok(None);
+    };
     let raw: Cbor = serde_cbor_2::from_slice(&decode(text(k, "publicKey"))?).map_err(|_| fail())?;
     // Bun can enroll EdDSA and ML-DSA-44 credentials. The verifier
     // can't use them, but they must not prevent use of other passkeys.
@@ -55,7 +64,7 @@ fn credential(k: &Value) -> Result<Option<Credential>> {
     let mut c: Credential = CredentialV3 {
         cred_id: decode(text(k, "id"))?,
         cred: key,
-        counter: k["counter"].as_u64().ok_or_else(fail)? as u32,
+        counter,
         verified: true,
         registration_policy: UserVerificationPolicy::Required,
     }
@@ -199,10 +208,10 @@ fn verify(origin: &str, res: &Value, state: &AuthenticationState, item: &mut Val
         .authenticate_credential(&response, state)
         .map_err(|_| fail())?;
     let counter = result.counter();
-    let old = item["counter"].as_u64().ok_or_else(fail)?;
+    let old = counter_value(item).ok_or_else(fail)?;
     if !result.user_verified()
         || item["id"] != B64.encode(result.cred_id())
-        || ((counter != 0 || old != 0) && u64::from(counter) <= old)
+        || ((counter != 0 || old != 0) && counter <= old)
     {
         return Err(fail());
     }
@@ -210,8 +219,34 @@ fn verify(origin: &str, res: &Value, state: &AuthenticationState, item: &mut Val
     item["backupEligible"] = result.backup_eligible().into();
     Ok(())
 }
-pub(super) fn enabled(vault: VaultRef<'_>) -> bool {
-    load_for(vault).is_ok_and(|f| !items(&f, "passkeys").is_empty())
+// The public sign-in routes share this store with Settings. Only an
+// authenticated owner should receive the path to the file needing repair.
+pub(super) fn settings_error(vault: VaultRef<'_>, mut err: Error) -> Error {
+    if err.0 == "CONFIG_ERROR" && err.1 == storage::UNREADABLE {
+        err.1.push_str(&format!(
+            "\nSuggestion: Fix or delete {}; the passphrase still unlocks the vault",
+            vault.home.join("passkeys.json").display()
+        ));
+    }
+    err
+}
+
+pub(super) fn enabled(vault: VaultRef<'_>, json: bool) -> bool {
+    match load_for(vault) {
+        Ok(file) => !items(&file, "passkeys").is_empty(),
+        Err(err) => {
+            let reason = if err.1 == storage::UNREADABLE {
+                storage::UNREADABLE
+            } else {
+                "unreadable"
+            };
+            log(
+                json,
+                &format!("{} passkeys stage=probe reason={reason}", now()),
+            );
+            false
+        }
+    }
 }
 impl Passkeys {
     pub fn options(&mut self, vault: VaultRef<'_>, origin: &str) -> Result<Value> {
@@ -445,36 +480,43 @@ pub(super) fn manage(
         };
         return Ok((200, json!({"passkeys":keys,"notify":notify})));
     }
-    update(vault, |file| {
-        match (method, op) {
-            ("PUT", "/notify") => {
-                file["notify"] = match body.get("profile") {
-                    Some(Value::Null) => Value::Null,
-                    Some(Value::String(id)) => {
-                        let url = data["credentials"]["pagerio"][id]["url"]
-                            .as_str()
-                            .ok_or_else(|| {
-                                Error("NOT_FOUND", "No pagerio profile with that name".into())
-                            })?;
-                        let url = crate::pagerio::parse_url(url)?.to_string();
-                        let origin = origin
-                            .ok_or_else(|| invalid("The hub address could not be determined"))?;
-                        json!({"url":url,"profile":id,"hubUrl":origin})
-                    }
-                    _ => return Err(invalid("profile must be a string or null")),
+    // Resolve the target against the unlocked vault before touching the store.
+    // The edit itself still reloads the file under its writer lock.
+    match (method, op) {
+        ("PUT", "/notify") => {
+            let notify = match body.get("profile") {
+                Some(Value::Null) => Value::Null,
+                Some(Value::String(id)) => {
+                    let url = data["credentials"]["pagerio"][id]["url"]
+                        .as_str()
+                        .ok_or_else(|| {
+                            Error("NOT_FOUND", "No pagerio profile with that name".into())
+                        })?;
+                    let url = crate::pagerio::parse_url(url)?.to_string();
+                    let origin =
+                        origin.ok_or_else(|| invalid("The hub address could not be determined"))?;
+                    json!({"url":url,"profile":id,"hubUrl":origin})
                 }
-            }
-            ("DELETE", path) => {
-                let id = decode_segment(path.strip_prefix('/').ok_or_else(fail)?)?;
+                _ => return Err(invalid("profile must be a string or null")),
+            };
+            update(vault, |file| {
+                file["notify"] = notify;
+                Ok(())
+            })?;
+        }
+        ("DELETE", path) => {
+            let id = decode_segment(path.strip_prefix('/').ok_or_else(fail)?)?;
+            update(vault, |file| {
                 let keys = file["passkeys"].as_array_mut().unwrap();
                 let index = keys
                     .iter()
                     .position(|k| k["id"] == id.as_ref())
                     .ok_or_else(|| Error("NOT_FOUND", "Passkey not found".into()))?;
                 keys.remove(index);
-            }
-            _ => return Err(Error("NOT_FOUND", "Unknown passkey action".into())),
+                Ok(())
+            })?;
         }
-        Ok((204, Value::Null))
-    })
+        _ => return Err(Error("NOT_FOUND", "Unknown passkey action".into())),
+    }
+    Ok((204, Value::Null))
 }
