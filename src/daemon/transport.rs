@@ -3,7 +3,7 @@
 use http_body_util::{BodyExt, Full};
 use hyper::{
     Method,
-    body::{Bytes, Incoming},
+    body::{Body, Bytes, Incoming},
     server::conn::http1,
     service::service_fn,
 };
@@ -17,7 +17,8 @@ use std::{
     time::Duration,
 };
 use tiny_http::{Header, Response};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use zeroize::Zeroizing;
 
 // Match Bun.serve idleTimeout for long-running session requests.
 const IDLE: Duration = Duration::from_secs(255);
@@ -25,12 +26,54 @@ const IDLE: Duration = Duration::from_secs(255);
 type Reply = Response<Cursor<Vec<u8>>>;
 type Wire = hyper::Response<Full<Bytes>>;
 
+// Bun.serve accepts up to 128 MiB. Charge growing buffers to the whole
+// listener, including requests queued for the vault owner. The first 64 KiB
+// per connection stays available for ordinary traffic under upload pressure.
+const SMALL: usize = 64 * 1024;
+#[derive(Default)]
+struct Upload {
+    bytes: Zeroizing<Vec<u8>>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+impl Upload {
+    fn append(&mut self, data: &[u8], budget: &Arc<Semaphore>) -> Result<(), u16> {
+        let size = self.bytes.len() + data.len();
+        if size > super::MAX_REQUEST_BYTES {
+            return Err(413);
+        }
+        let held = self
+            .permit
+            .as_ref()
+            .map_or(0, OwnedSemaphorePermit::num_permits);
+        if size > SMALL + held {
+            let capacity = size.next_power_of_two();
+            let extra = capacity - SMALL - held;
+            let charge = budget
+                .clone()
+                .try_acquire_many_owned(extra as u32)
+                .map_err(|_| 503u16)?;
+            if let Some(permit) = &mut self.permit {
+                permit.merge(charge);
+            } else {
+                self.permit = Some(charge);
+            }
+        }
+        if size > self.bytes.capacity() {
+            // Reserve in powers of two so Vec's growth never outruns the permit.
+            let additional = size.next_power_of_two() - self.bytes.len();
+            self.bytes.reserve_exact(additional);
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(())
+    }
+}
+
 pub(super) struct Request {
     url: String,
     method: Method,
     headers: Vec<Header>,
     peer: SocketAddr,
-    body: Cursor<Vec<u8>>,
+    body: Upload,
     reply: oneshot::Sender<Reply>,
 }
 impl Request {
@@ -43,8 +86,8 @@ impl Request {
     pub fn headers(&self) -> &[Header] {
         &self.headers
     }
-    pub fn as_reader(&mut self) -> &mut Cursor<Vec<u8>> {
-        &mut self.body
+    pub fn body(&self) -> &[u8] {
+        &self.body.bytes
     }
     pub fn respond(self, reply: Reply) -> Result<(), Reply> {
         self.reply.send(reply)
@@ -65,6 +108,7 @@ async fn handle(
     req: hyper::Request<Incoming>,
     peer: SocketAddr,
     queue: mpsc::SyncSender<Request>,
+    budget: Arc<Semaphore>,
 ) -> Result<Wire, Infallible> {
     let (meta, mut body) = req.into_parts();
     let mut headers = Vec::new();
@@ -79,16 +123,11 @@ async fn handle(
         .path_and_query()
         .map_or("/", |v| v.as_str())
         .to_owned();
-    // Preserve each route's own oversized-body error and authorization
-    // order by retaining at most one byte past its largest accepted input.
-    let cap = if url.starts_with("/v1/services/") {
-        super::definitions::MAX_BODY
-    } else if url.starts_with("/v1/") {
-        1_048_576
-    } else {
-        65536
-    };
-    let mut bytes = Vec::new();
+    if body.size_hint().lower() > super::MAX_REQUEST_BYTES as u64 {
+        return Ok(error(413));
+    }
+    let public_mcp = meta.uri.path() == "/mcp";
+    let mut upload = Upload::default();
     loop {
         let frame = match tokio::time::timeout(IDLE, body.frame()).await {
             Ok(Some(Ok(frame))) => frame,
@@ -97,8 +136,19 @@ async fn handle(
             Err(_) => return Ok(error(408)),
         };
         if let Ok(data) = frame.into_data() {
-            bytes.extend_from_slice(&data[..data.len().min(cap + 1 - bytes.len())]);
-            if bytes.len() > cap {
+            // The public MCP endpoint has its own smaller JSON-RPC
+            // error response. Keep one extra byte for that handler.
+            let chunk = if public_mcp {
+                &data[..data
+                    .len()
+                    .min(super::web::MCP_LIMIT + 1 - upload.bytes.len())]
+            } else {
+                &data
+            };
+            if let Err(status) = upload.append(chunk, &budget) {
+                return Ok(error(status));
+            }
+            if public_mcp && upload.bytes.len() > super::web::MCP_LIMIT {
                 break;
             }
         }
@@ -111,7 +161,7 @@ async fn handle(
             method: meta.method,
             headers,
             peer,
-            body: Cursor::new(bytes),
+            body: upload,
             reply,
         })
         .is_err()
@@ -157,6 +207,7 @@ impl Server {
             .spawn(move || {
                 runtime.spawn(async move {
                     let connections = Arc::new(Semaphore::new(512));
+                    let budget = Arc::new(Semaphore::new(2 * super::MAX_REQUEST_BYTES));
                     loop {
                         let Ok((stream, peer)) = listener.accept().await else {
                             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -166,9 +217,12 @@ impl Server {
                             continue;
                         };
                         let queue = queue.clone();
+                        let budget = budget.clone();
                         tokio::spawn(async move {
                             let _slot = slot;
-                            let service = service_fn(move |req| handle(req, peer, queue.clone()));
+                            let service = service_fn(move |req| {
+                                handle(req, peer, queue.clone(), budget.clone())
+                            });
                             let _ = http1::Builder::new()
                                 .timer(TokioTimer::new())
                                 .header_read_timeout(IDLE)
@@ -205,4 +259,27 @@ impl Drop for Server {
             let _ = worker.join();
         }
     }
+}
+
+#[test]
+fn upload_budget_tracks_fragments_and_releases_on_drop() {
+    let budget = Arc::new(Semaphore::new(3 * SMALL));
+    let chunk = vec![1; SMALL];
+    let mut first = Upload::default();
+    first.append(&chunk[..40000], &budget).unwrap();
+    first.append(&chunk[40000..], &budget).unwrap();
+    assert_eq!(budget.available_permits(), 3 * SMALL);
+    first.append(&[2], &budget).unwrap();
+    assert_eq!(budget.available_permits(), 2 * SMALL);
+    first.append(&chunk, &budget).unwrap();
+    assert_eq!(budget.available_permits(), 0);
+    let mut second = Upload::default();
+    second.append(&chunk, &budget).unwrap();
+    assert_eq!(second.append(&[3], &budget), Err(503));
+    assert_eq!(second.bytes.len(), SMALL);
+    drop(first);
+    second.append(&[3], &budget).unwrap();
+    assert_eq!(second.bytes[SMALL], 3);
+    drop(second);
+    assert_eq!(budget.available_permits(), 3 * SMALL);
 }

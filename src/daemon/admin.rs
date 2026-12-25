@@ -32,7 +32,7 @@ pub(super) fn header<'a>(req: &'a Request, k: &'static str) -> &'a str {
         .unwrap_or("")
 }
 fn read(req: &mut Request) -> Result<Value> {
-    read_object(req, 65536)
+    parse_object(req.body(), false)
 }
 fn unknown_code() -> Error {
     Error(

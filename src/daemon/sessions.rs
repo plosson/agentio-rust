@@ -733,7 +733,7 @@ impl Sessions {
         }
         if pairing {
             let body = if method == "POST" {
-                read_object(req, 1_048_576)?
+                parse_object(req.body(), false)?
             } else {
                 Value::Null
             };
@@ -759,7 +759,7 @@ impl Sessions {
             ));
         }
         let mut b = if action.is_some() {
-            read_params(req, 1_048_576, true)?
+            parse_object(req.body(), true)?
         } else {
             json!({})
         };

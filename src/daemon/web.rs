@@ -2,7 +2,8 @@
 //! In particular the MCP bootstrap tool never opens or enumerates the vault.
 use super::*;
 use admin::header;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
+pub(super) const MCP_LIMIT: usize = 65536;
 
 type Reply = Response<Cursor<Vec<u8>>>;
 const INSTALL: &str = "cargo install --locked --git https://github.com/plosson/agentio-rust.git agentio agentio-session";
@@ -168,11 +169,11 @@ fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
             json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}),
         )
     };
-    let mut bytes = vec![];
-    if req.as_reader().take(65537).read_to_end(&mut bytes).is_err() || bytes.len() > 65536 {
+    let bytes = req.body();
+    if bytes.len() > MCP_LIMIT {
         return failure(413, &Value::Null, -32600, "Request too large");
     }
-    let Ok(v) = serde_json::from_str::<Value>(&crate::services::fetch_text(&bytes)) else {
+    let Ok(v) = serde_json::from_str::<Value>(&crate::services::fetch_text(bytes)) else {
         return failure(400, &Value::Null, -32700, "Parse error");
     };
     if v.is_array() {

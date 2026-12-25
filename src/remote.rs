@@ -147,7 +147,9 @@ impl Hub {
     }
     fn request_credentials(&self, path: &str, a: &Args) -> Result<Value> {
         let mut res = self.credential_response(path, a)?;
-        let answer = hub_json(res.body_mut());
+        let answer = grant_bytes(res.body_mut())
+            .and_then(|b| serde_json::from_str::<Value>(&fetch_text(&b)).ok())
+            .unwrap_or_default();
         // A null or unparseable response is a protocol failure. Only an
         // envelope can report that no grant is stored. Preserve the CLI
         // diagnostic emitted by Bun when accessing the missing envelope.
@@ -182,11 +184,7 @@ impl Hub {
             Some(res) => res,
             None => return Ok(None),
         };
-        let bytes = Zeroizing::new(
-            res.body_mut()
-                .read_to_vec()
-                .map_err(|_| invalid_envelope())?,
-        );
+        let bytes = grant_bytes(res.body_mut()).ok_or_else(invalid_envelope)?;
         let mut envelope: std::collections::HashMap<String, Box<RawValue>> =
             serde_json::from_str(&fetch_text(&bytes)).map_err(|_| invalid_envelope())?;
         let Some(json) = envelope.remove("credentials") else {
@@ -574,6 +572,16 @@ pub fn device_request(base: &str, suffix: &str, body: Value) -> Result<Value> {
         .map_err(|e| transport_error(base, e))?;
     hub_response(base, "POST", &path, res)
 }
+// A returned grant includes metadata outside the uploaded credentials.
+// Keep the default HTTP limit for errors and other small hub responses.
+fn grant_bytes(body: &mut ureq::Body) -> Option<Zeroizing<Vec<u8>>> {
+    body.with_config()
+        .limit((crate::daemon::MAX_REQUEST_BYTES + 1024 * 1024) as u64)
+        .read_to_vec()
+        .ok()
+        .map(Zeroizing::new)
+}
+
 // hubCall and hubFailure both return null for missing or malformed JSON.
 fn hub_json(body: &mut ureq::Body) -> Value {
     let Ok(bytes) = body.read_to_vec() else {

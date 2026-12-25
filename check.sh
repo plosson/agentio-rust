@@ -68,6 +68,7 @@ run_dev bun tests/plugin-setup.ts
 run_dev sh tests/lifecycle.sh
 run_dev bun tests/daemon-hooks.ts
 run_dev bun tests/hub-refresh.ts
+run_dev bun tests/hub-transfer.ts
 run_dev bun tests/plugin-refresh.ts
 run_dev bun tests/status.ts
 run_dev bun tests/status-changes.ts

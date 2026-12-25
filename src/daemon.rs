@@ -27,6 +27,8 @@ mod transport;
 use tiny_http::{Header, Response};
 use transport::{Request, Server};
 
+pub(crate) const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
+
 fn token_proof(token: &str) -> Option<(String, String)> {
     let mut parts = token.trim().split('.');
     if parts.next()? != "agio1" {
@@ -772,20 +774,6 @@ fn cannot_manage() -> Error {
 fn manages(k: &Value) -> bool {
     k.get("canManageProfiles").unwrap_or(&k["canAddProfiles"]) == true
 }
-fn read_object(req: &mut Request, limit: usize) -> Result<Value> {
-    read_params(req, limit, false)
-}
-fn read_params(req: &mut Request, limit: usize, allow_empty: bool) -> Result<Value> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    req.as_reader()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(invalid("Request too large"));
-    }
-    parse_object(&bytes, allow_empty)
-}
 fn parse_object(bytes: &[u8], allow_empty: bool) -> Result<Value> {
     let text = crate::services::fetch_text(bytes);
     if allow_empty && text.trim_matches(js_space).is_empty() {
@@ -871,10 +859,10 @@ fn write_profile(
             "{svc} profiles are added by pairing\nSuggestion: Run: agentio {svc} profile add --profile {id}"
         )));
     }
-    let body = if method == "DELETE" {
+    let mut body = if method == "DELETE" {
         Value::Null
     } else {
-        read_object(req, 1_048_576)?
+        parse_object(req.body(), false)?
     };
     let id = id.to_owned();
     let svc = svc.to_owned();
@@ -953,7 +941,7 @@ fn write_profile(
                 &mut store.data,
                 &svc,
                 &id,
-                body["credentials"].clone(),
+                body["credentials"].take(),
                 body["readOnly"].as_bool(),
                 None,
             )?;
