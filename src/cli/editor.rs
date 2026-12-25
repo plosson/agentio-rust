@@ -7,6 +7,7 @@ use zeroize::Zeroizing;
 #[derive(Clone, Copy, PartialEq)]
 enum Feedback {
     Visible,
+    Confirm,
     Masked,
     Hidden,
 }
@@ -162,7 +163,42 @@ impl Line {
 }
 
 pub(super) fn password(label: &str) -> Result<String> {
-    edit_line(label, Feedback::Masked)?.ok_or_else(|| {
+    validated_password(label, |_| Ok(()))
+}
+
+pub(crate) fn validated_password(
+    label: &str,
+    validate: impl Fn(&str) -> Result<()>,
+) -> Result<String> {
+    validated(label, Feedback::Masked, None, validate)
+}
+
+/// Confirmation with a negative default. Tab toggles the editable answer.
+/// Plain service confirmations use the ordinary readline prompt instead.
+pub(crate) fn confirm_default_no(label: &str) -> Result<bool> {
+    let answer = validated(label, Feedback::Confirm, None, |_| Ok(()))?;
+    Ok(affirmative(&answer))
+}
+
+fn affirmative(answer: &str) -> bool {
+    answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+}
+
+pub(crate) fn input_default(
+    label: &str,
+    default: &str,
+    validate: impl Fn(&str) -> Result<()>,
+) -> Result<String> {
+    validated(label, Feedback::Visible, Some(default), validate)
+}
+
+fn validated(
+    label: &str,
+    feedback: Feedback,
+    default: Option<&str>,
+    validate: impl Fn(&str) -> Result<()>,
+) -> Result<String> {
+    edit_line(label, feedback, default, validate)?.ok_or_else(|| {
         Error(
             "UNKNOWN_ERROR",
             "User force closed the prompt with SIGINT".into(),
@@ -181,24 +217,46 @@ pub(super) fn visible(label: &str) -> Result<String> {
 fn prompt(label: &str, feedback: Feedback) -> Result<String> {
     // Exit only after the terminal and the input buffer have been restored
     // and cleared by the editor's drop guards.
-    match edit_line(label, feedback)? {
+    match edit_line(label, feedback, None, |_| Ok(()))? {
         Some(answer) => Ok(answer),
         None => std::process::exit(130),
     }
 }
 
-fn edit_line(label: &str, feedback: Feedback) -> Result<Option<String>> {
+fn edit_line(
+    label: &str,
+    feedback: Feedback,
+    mut default: Option<&str>,
+    validate: impl Fn(&str) -> Result<()>,
+) -> Result<Option<String>> {
     let mut input = io::stdin().lock();
     let mut output = io::stderr().lock();
     let terminal = input.is_terminal();
     let _restore = terminal.then(super::choice::raw_input).transpose()?;
     let mut line = Line::default();
-    write!(output, "{label}")?;
+    let has_default = default.is_some();
+    let visible = matches!(feedback, Feedback::Visible | Feedback::Confirm);
     let tty = terminal && output.is_terminal();
-    if tty && feedback == Feedback::Visible {
-        // Save the start of the answer, even for a multi-line question.
-        write!(output, "\x1b[s")?;
-    }
+    let draw =
+        |out: &mut io::StderrLock<'_>, line: &Line, default: Option<&str>| -> io::Result<()> {
+            write!(out, "{label}")?;
+            if tty && visible {
+                write!(out, "\x1b[s")?;
+                if line.value.is_empty()
+                    && let Some(s) = default
+                {
+                    write!(out, "[{s}]\x1b[u")?;
+                } else {
+                    write!(out, "{}", &*line.value)?;
+                }
+            } else if let Some(s) = default {
+                write!(out, "[{s}] ")?;
+            } else if tty && feedback == Feedback::Masked {
+                write!(out, "{}", "*".repeat(line.value.encode_utf16().count()))?;
+            }
+            Ok(())
+        };
+    draw(&mut output, &line, default)?;
     let mut masked = 0;
     let mut position = 0;
     let mut escape = Vec::new();
@@ -220,6 +278,26 @@ fn edit_line(label: &str, feedback: Feedback) -> Result<Option<String>> {
                 if terminal {
                     write!(output, "\r\n")?;
                 }
+                let answer = if line.value.is_empty() {
+                    default.unwrap_or("")
+                } else {
+                    line.value.as_str()
+                };
+                if let Err(Error(_, message)) = validate(answer) {
+                    // Keep the editable line and its private kill ring in this question.
+                    write!(output, "{}\r\n", message.lines().next().unwrap_or_default())?;
+                    line.cursor = line.value.len();
+                    line.pasted = false;
+                    escape.clear();
+                    position = masked;
+                    draw(&mut output, &line, default)?;
+                    continue;
+                }
+                if line.value.is_empty()
+                    && let Some(value) = default
+                {
+                    return Ok(Some(value.to_owned()));
+                }
                 return Ok(Some(std::mem::take(&mut *line.value)));
             }
             3 => {
@@ -232,10 +310,28 @@ fn edit_line(label: &str, feedback: Feedback) -> Result<Option<String>> {
                 if terminal {
                     write!(output, "\r\n")?;
                 }
-                if feedback != Feedback::Masked {
+                if matches!(feedback, Feedback::Visible | Feedback::Hidden) && !has_default {
                     return Ok(Some(String::new()));
                 }
                 return Err(Error("PROMPT_CLOSED", String::new()));
+            }
+            8 | 127 if !escaped && line.value.is_empty() && default.is_some() => {
+                default = None;
+            }
+            b'\t' if !escaped && feedback == Feedback::Confirm => {
+                let next = if line.value.starts_with(['y', 'Y']) {
+                    "No"
+                } else {
+                    "Yes"
+                };
+                line.value.clear();
+                line.value.push_str(next);
+                line.cursor = line.value.len();
+                line.pasted = false;
+            }
+            b'\t' if !escaped && line.value.is_empty() && default.is_some() => {
+                line.value.push_str(default.take().unwrap());
+                line.cursor = line.value.len();
             }
             27 => {
                 escape.clear();
@@ -267,14 +363,24 @@ fn edit_line(label: &str, feedback: Feedback) -> Result<Option<String>> {
         if !tty || feedback == Feedback::Hidden {
             continue;
         }
-        if feedback == Feedback::Visible {
-            if !escaped && at_end && line.value.len() > before {
+        if visible {
+            if !escaped
+                && byte[0] != b'\t'
+                && at_end
+                && line.value.len() > before
+                && !(has_default && before == 0)
+            {
                 // Appending (including paste) only writes the new character.
                 write!(output, "{}", &line.value[before..])?;
             } else {
                 // Let the terminal place the cursor for wide and combining
                 // characters instead of counting bytes or code points.
                 write!(output, "\x1b[u\x1b[J{}", &*line.value)?;
+                if line.value.is_empty()
+                    && let Some(s) = default
+                {
+                    write!(output, "[{s}]\x1b[u")?;
+                }
                 if line.cursor != line.value.len() {
                     write!(output, "\x1b[u{}", &line.value[..line.cursor])?;
                 }

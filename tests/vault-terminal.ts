@@ -36,7 +36,7 @@ async function run(binary:string){
         }
       }
       const code=await child.exited;
-      for(const secret of [phrase,next,"short-secret"])assert(!transcript.includes(secret),"Passphrase was echoed");
+      for(const secret of [phrase,phrase.slice(0,12),next,"short-secret"])assert(!transcript.includes(secret),"Passphrase was echoed");
       assert.equal(index,steps.length,binary+" "+args.split(" ")[0]+" waiting for "+steps[index]?.[0]);
       assert.equal(code===0,success,binary+" "+args.split(" ")[0]+" exit "+code);
       return transcript;
@@ -44,6 +44,34 @@ async function run(binary:string){
   }
   const create="Create a passphrase",confirm="Confirm passphrase";
   const location="Vault file location";
+  await tty("init --no-migrate",[[location,"\x03"]],false);
+  await tty("init --no-migrate",[[location,"\x04"]]);
+  assert(!existsSync(file("vault.path"))&&!existsSync(file("vault.enc")));
+  // Correct invalid values without retyping the part that was already right.
+  const suffix=home.slice(1)+"/fixed.enc";
+  const prefix=phrase.slice(0,12);
+  await tty("init --no-migrate",[
+    [location,suffix+"\r"],["Path must be absolute","\x01/\r"],
+    [create,prefix+"\r"],["Passphrase must be at least",phrase.slice(12)+"\r"],
+    [confirm,phrase+"\r"]]);
+  assert.equal(pointer(),home+"/fixed.enc");
+  assert.equal((await read(pointer(),phrase)).version,1);
+  const beforeReset=readFileSync(pointer());
+  await tty("reset",[["Continue?","\x03"]],false);
+  await tty("reset",[["Continue?","\x04"]]);
+  await tty("reset",[["Continue?","y\t\r"]]);
+  assert(beforeReset.equals(readFileSync(pointer())));
+  await tty("reset",[["Continue?","\t\r"]]);
+  assert(!existsSync(file("vault.path"))&&!existsSync(home+"/fixed.enc"));
+  // Tab inserts the proposed location as editable text. Backspace on
+  // an empty line dismisses that proposal, so Enter needs a new path.
+  await tty("init --no-migrate",[[location,"\t.custom\r"],[create,phrase+"\r"],[confirm,phrase+"\r"]]);
+  assert.equal(pointer(),file("vault.enc.custom"));
+  await tty("reset --force",[]);
+  await tty("init --no-migrate",[[location,"\x7f\r"],["Path must be absolute",home+"/explicit.enc\r"],
+    [create,phrase+"\r"],[confirm,phrase+"\r"]]);
+  assert.equal(pointer(),home+"/explicit.enc");
+  await tty("reset --force",[]);
   const transcript=await tty("init --no-migrate",[
     [location,"relative\r"],["Path must be absolute","\x15"+home+"/custom.enc\r"],
     [create,"short-secret\r"],["Passphrase must be at least","\x15"+phrase+"\r"],

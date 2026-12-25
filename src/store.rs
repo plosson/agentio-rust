@@ -57,17 +57,14 @@ fn ask_password(new: bool) -> Result<Zeroizing<String>> {
     if !new {
         return ask("Vault passphrase: ");
     }
-    loop {
-        let first = ask("Create a passphrase (min 16 chars): ")?;
-        if let Err(Error(_, message)) = validate_password(&first) {
-            eprintln!("{}", message.lines().next().unwrap_or_default());
-            continue;
-        }
-        if first != ask("Confirm passphrase: ")? {
-            return Err(invalid("Passphrases do not match"));
-        }
-        return Ok(first);
+    let first = Zeroizing::new(validated_password(
+        "Create a passphrase (min 16 chars): ",
+        validate_password,
+    )?);
+    if first != ask("Confirm passphrase: ")? {
+        return Err(invalid("Passphrases do not match"));
     }
+    Ok(first)
 }
 
 fn password(a: &Args, new: bool) -> Result<Zeroizing<String>> {
@@ -374,19 +371,17 @@ impl Store {
             if let Some(path) = a.get("path") {
                 PathBuf::from(path)
             } else if action == "vault init" && std::io::stdin().is_terminal() {
-                loop {
-                    let chosen = prompt(
-                        &format!("Vault file location [{}]", default.display()),
-                        false,
-                    )?;
-                    if chosen.is_empty() {
-                        break default;
-                    }
-                    if Path::new(&chosen).is_absolute() {
-                        break PathBuf::from(chosen);
-                    }
-                    eprintln!("Path must be absolute");
-                }
+                PathBuf::from(input_default(
+                    "Vault file location: ",
+                    &default.to_string_lossy(),
+                    |s| {
+                        if Path::new(s).is_absolute() {
+                            Ok(())
+                        } else {
+                            Err(invalid("Path must be absolute"))
+                        }
+                    },
+                )?)
             } else {
                 default
             }

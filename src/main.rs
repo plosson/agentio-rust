@@ -80,10 +80,7 @@ fn confirm_wipe(a: &Args, message: &str) -> Result<bool> {
             "Refusing to reset without confirmation and no terminal is available to prompt\nSuggestion: Re-run with --force if you are sure",
         ));
     }
-    if matches!(
-        prompt(message, false)?.to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ) {
+    if confirm_default_no(&format!("{message}: "))? {
         return Ok(true);
     }
     eprintln!("Aborted");
