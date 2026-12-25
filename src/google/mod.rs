@@ -218,28 +218,42 @@ fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
         .send_form(params)
         .map_err(|_| Error("NETWORK_ERROR", "Cannot reach Google OAuth".into()))?;
     if !res.status().is_success() {
-        if let Some((_, refresh)) = fields.iter().find(|(k, _)| *k == "refresh_token") {
-            // A rejected refresh is normalized by lifecycle::exchange. Never
-            // forward raw provider responses or reflected grant material.
-            let status = res.status().as_u16();
-            let body = res.body_mut().read_json::<Value>().unwrap_or_default();
-            let mut reason = body["error"]
-                .as_str()
-                .or_else(|| body["error"]["message"].as_str())
-                .filter(|s| !s.trim().is_empty() && s.len() <= 512 && !s.contains(['\n', '\r']))
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("Request failed with status code {status}"));
-            for value in [*refresh, secret.as_str()] {
-                if !value.is_empty() {
-                    reason = reason.replace(value, "[redacted]");
-                }
+        // A failed authorization-code exchange bubbles up as an SDK error.
+        // Refresh errors go through the shared credential lifecycle instead.
+        let mut reason = res
+            .body_mut()
+            .read_json::<Value>()
+            .ok()
+            .and_then(|body| {
+                body["error"]
+                    .as_str()
+                    .or_else(|| body["error"]["message"].as_str())
+                    .filter(|s| {
+                        !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
+                    })
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| {
+                format!("Request failed with status code {}", res.status().as_u16())
+            });
+        // The provider may reflect submitted fields in its error message.
+        let mut kind = "UNKNOWN_ERROR";
+        for &(name, value) in fields
+            .iter()
+            .chain([("client_secret", secret.as_str())].iter())
+        {
+            if name == "refresh_token" {
+                kind = "API_ERROR";
             }
-            return Err(Error("API_ERROR", reason));
+            if matches!(name, "refresh_token" | "code" | "client_secret") && !value.is_empty() {
+                let encoded: String =
+                    url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+                reason = reason
+                    .replace(&encoded, "[redacted]")
+                    .replace(value, "[redacted]");
+            }
         }
-        return Err(Error(
-            "AUTH_EXPIRED",
-            "Google rejected the token exchange. Re-authenticate the profile.".into(),
-        ));
+        return Err(Error(kind, reason));
     }
     let tokens: Value = res
         .body_mut()
@@ -270,15 +284,23 @@ fn merge_tokens(mut c: Value, tokens: &Value, camel: bool) -> Value {
         .filter(|v| !v.is_empty())
         .unwrap_or("Bearer")
         .into();
-    let seconds = tokens["expires_in"]
-        .as_i64()
-        .or_else(|| text(tokens, "expires_in").parse().ok());
-    if let Some(ms) = seconds
-        .filter(|s| *s != 0)
-        .and_then(|s| s.checked_mul(1000))
-        .and_then(|ms| chrono::Utc::now().timestamp_millis().checked_add(ms))
-    {
-        c[expiry] = ms.into();
+    // The SDK applies JavaScript truthiness before converting seconds to
+    // milliseconds. A string "0" means immediate expiry, numeric 0 does not.
+    let seconds = &tokens["expires_in"];
+    let expires = if js_truthy(seconds) {
+        crate::lifecycle::numeric_value(seconds).map(|s| {
+            let ms = chrono::Utc::now().timestamp_millis() as f64 + s * 1000.0;
+            if ms.fract() == 0. && ms.abs() <= 9_007_199_254_740_991. {
+                Value::from(ms as i64)
+            } else {
+                Value::from(ms)
+            }
+        })
+    } else {
+        tokens.get("expiry_date").cloned()
+    };
+    if let Some(value) = expires.filter(js_truthy) {
+        c[expiry] = value;
     } else if let Some(map) = c.as_object_mut() {
         map.remove(expiry);
     }
@@ -1027,6 +1049,15 @@ fn validate_at(id: &str, c: &Value, base: &str) -> Result<String> {
 mod comparison {
     use super::*;
     #[test]
+    #[ignore = "Docker Google renewal CLI subprocess"]
+    fn renewal_cli() {
+        let id = std::env::var("GOOGLE_SERVICE").unwrap();
+        println!("BEGIN OUTPUT");
+        crate::cli_main(&["profile", "reauth", &id, "demo", "--no-browser"]);
+        std::process::exit(0);
+    }
+
+    #[test]
     #[ignore = "Docker Google token subprocess"]
     fn token_fixture() {
         let Ok(input) = std::env::var("GOOGLE_STATUS") else {
@@ -1082,7 +1113,9 @@ mod comparison {
     #[test]
     #[ignore = "Docker with the Bun reference"]
     fn compare_bun_validation() {
-        compare("tests/google-status.ts")
+        // Both suites exercise the Google OAuth callback on localhost:3000.
+        compare("tests/google-status.ts");
+        compare("tests/google-renewal.ts")
     }
 
     #[test]

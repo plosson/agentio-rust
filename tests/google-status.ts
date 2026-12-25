@@ -1,4 +1,3 @@
-import {OAuth2Client} from "google-auth-library";
 import {mock} from "bun:test";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,rmSync} from "node:fs";
@@ -58,19 +57,8 @@ mock.module("@googleapis/tasks",()=>({tasks:()=>task}));
 mock.module("@googleapis/drive",()=>({drive:()=>files}));
 mock.module("@googleapis/chat",()=>({chat:()=>spaces}));
 
-// Retain the Google SDK's grant handling, including its refresh token
-// preservation. Replace the client registration and endpoint with fixtures.
-for(const method of ["refreshTokenNoCache","getTokenAsync"]){
-  const original=OAuth2Client.prototype[method];
-  OAuth2Client.prototype[method]=function(...args){
-    this._clientId="fixture";this._clientSecret="test-secret";
-    this.endpoints={...this.endpoints,oauth2TokenUrl:new URL("/token",server.url)};
-    return original.apply(this,args);
-  };
-}
-const originalFetch=globalThis.fetch;
-globalThis.fetch=((input,...args)=>String(input)==="https://www.googleapis.com/oauth2/v2/userinfo"
-  ?originalFetch(server.url.origin+"/oauth2/v2/userinfo",...args):originalFetch(input,...args)) as typeof fetch;
+process.env.GOOGLE_FIXTURE=server.url.origin;
+await import("./google-oauth-preload");
 
 async function rust(id:string,credentials:any,mode?:string){
   const fixture=mode?"token_fixture":"validation_fixture";
@@ -135,14 +123,64 @@ async function compareTokens(plugin:any,snake:boolean){
     assert.deepEqual(actual,JSON.parse(JSON.stringify(expected)),plugin.id+" "+mode+" "+code);
     tokenCases++;
   }
+  async function signIn(credentials:any){
+    try{
+      return await plugin.profile.reauthenticate(credentials,"demo",{
+        log(){},oauth:async(options)=>{
+          const redirectUri="http://localhost";
+          referenceScope=new URL(options.authorizationUrl(redirectUri)).searchParams.get("scope")!;
+          return {code:"demo",redirectUri};
+        }
+      });
+    }catch(e){
+      if(tokenStatus!==200){
+        assert.equal(e.response.status,tokenStatus);
+        return {code:"UNKNOWN_ERROR",detail:e.message};
+      }
+      if(!e.code||accountStatus===200)throw e;
+      return {code:e.code,detail:e.message+"\nSuggestion: "+e.suggestion};
+    }
+  }
+  for(const [code,response] of [
+    [400,{error:"invalid_grant",error_description:"Code already used"}],
+    [401,{error:"invalid_client"}],
+    [403,{error:{message:"Access denied"}}],
+    [400,{reason:"bad request"}],
+  ] as const){
+    tokenStatus=code;body=response;
+    const expected=await signIn(old);
+    const requests=calls.splice(0);
+    assert.equal(requests.length,1);
+    const actual=await rust(plugin.id,old,"signin");
+    assert.deepEqual(calls.splice(0),requests);
+    assert.deepEqual(actual,expected,plugin.id+" sign-in "+code);
+    tokenCases++;
+  }
+  if(plugin.id==="gmail"){
+    tokenStatus=400;
+    for(const [reason,expected] of [
+      ["Reflected demo and test-secret","Reflected [redacted] and [redacted]"],
+      ["Multiline\nmessage","Request failed with status code 400"]
+    ]){
+      body={error:{message:reason}};
+      const actual=await rust(plugin.id,old,"signin");
+      assert.deepEqual(actual,{code:"UNKNOWN_ERROR",detail:expected});
+      assert.equal(calls.splice(0).length,1);
+    }
+  }
   tokenStatus=200;
   for(const [mode,seconds,tokens] of [
     ["local",1,{access_token:"fresh",expires_in:3600,scope:"new",token_type:"Bearer"}],
+    ["forced",1,{access_token:"brief",expires_in:30.5}],
+    ["forced",1,{access_token:"immediate",expires_in:"0"}],
+    ["forced",1,{access_token:"absolute",expiry_date:1750000000000}],
+    ["forced",1,{access_token:"no-expiry",expires_in:0}],
     ["local",480,{access_token:"unused"}],
     ["hub",480,{access_token:"fresh",expires_in:"7200"}],
     ["forced",3600,{access_token:"fresh",refresh_token:"ignored",scope:""}],
     ...(plugin.id==="gdrive"?[["signin",1,{access_token:"readonly-account"}] as const]:[]),
     ["signin",1,{access_token:"new-account"}],
+    ["signin",1,{access_token:"brief",expires_in:"30.25"}],
     ["signin",1,{access_token:"missing-email"}],
     ["signin",1,{access_token:"denied"}],
     ["signin",1,{access_token:"other",refresh_token:"replacement",scope:"new",expires_in:900}],
@@ -154,18 +192,7 @@ async function compareTokens(plugin:any,snake:boolean){
     let expected=null;
     if(mode==="signin"){
       accountStatus=tokens.access_token==="missing-email"?0:tokens.access_token==="denied"?403:200;
-      try{
-        expected=await plugin.profile.reauthenticate(credentials,"demo",{
-          log(){},oauth:async(options)=>{
-            const redirectUri="http://localhost";
-            referenceScope=new URL(options.authorizationUrl(redirectUri)).searchParams.get("scope")!;
-            return {code:"demo",redirectUri};
-          }
-        });
-      }catch(e){
-        if(!e.code||accountStatus===200)throw e;
-        expected={code:e.code,detail:e.message+"\nSuggestion: "+e.suggestion};
-      }
+      expected=await signIn(credentials);
     }else if(lifecycle.applies(credentials)&&(mode==="forced"||lifecycle.isStale(credentials,start,mode==="hub"?600000:300000))){
       expected=await lifecycle.refresh(credentials);
     }

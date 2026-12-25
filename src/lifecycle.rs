@@ -35,15 +35,18 @@ impl Refresh {
 // Bun compares the stored value numerically. A missing field has a
 // provider-specific default, whereas explicit null is the epoch.
 pub(crate) fn expired(value: &Value, deadline: i64) -> bool {
-    let time = match value {
+    numeric_value(value).is_some_and(|ms| ms <= deadline as f64)
+}
+
+pub(crate) fn numeric_value(value: &Value) -> Option<f64> {
+    match value {
         Value::Null => Some(0.0),
         Value::Bool(v) => Some(u8::from(*v) as f64),
-        Value::String(s) if s.trim().is_empty() => Some(0.0),
+        Value::String(s) if s.trim_matches(js_space).is_empty() => Some(0.0),
         Value::String(s) => numeric_option(s),
         Value::Number(n) => n.as_f64(),
         _ => None,
-    };
-    time.is_some_and(|ms| ms <= deadline as f64)
+    }
 }
 
 /// Bun spreads refreshable credentials into a new object before removing
