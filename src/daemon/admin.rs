@@ -43,7 +43,7 @@ fn unknown_code() -> Error {
 }
 fn normalize_code(code: &str) -> String {
     let mut raw = code
-        .to_ascii_uppercase()
+        .to_uppercase()
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .collect::<String>();
@@ -164,9 +164,6 @@ impl Admin {
         self.requests.clear();
     }
     fn device(&mut self, req: &mut Request, path: &str) -> Result<(u16, Value)> {
-        if req.method().as_str() != "POST" {
-            return Ok((405, json!({})));
-        }
         self.devices.check(
             req,
             40,

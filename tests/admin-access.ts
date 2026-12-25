@@ -51,7 +51,7 @@ async function exercise(cmd:string[]){
           return label;
         }
         if(key==="id" || (key==="replaced" && v))return alias(v,"key");
-        if(key==="createdAt"||key==="expiresAt"){assert(Number.isFinite(Date.parse(v)));return key}
+        if(key==="lastUsedAt"||key==="createdAt"||key==="expiresAt"){assert(Number.isFinite(Date.parse(v)));return key}
         return typeof v==="string"?clean(v):v;
       }));
       events.push({route:clean(route),method,status:response.status,value,
@@ -70,10 +70,23 @@ async function exercise(cmd:string[]){
         }
       }
     }
+    async function fallbackRoutes(token?:string){
+      const headers=token?{authorization:"Bearer "+token}:{};
+      for(const [path,method] of [
+        ["/missing","GET"],["/v1","GET"],["/health","POST"],["/install.md","HEAD"],
+        ["/favicon.ico","PUT"],["/","POST"],["/missing?q=1","GET"],
+        ["/v1/device","GET"],["/v1/device/token","DELETE"],["/v1/unknown","GET"],
+        ["/v1/profiles","POST"],["/v1/device/","POST"]
+      ]){
+        const res=await fetch(url+path,{method,headers,redirect:"manual",signal:AbortSignal.timeout(6000)});
+        events.push({path,method,status:res.status,value:method==="HEAD"?null:await res.json()});
+      }
+    }
     await dashboardRoutes();
     await request("authorize");
     await unlock();
     await dashboardRoutes();
+    await fallbackRoutes();
     const first=cookie;
     secure=true;
     await unlock();
@@ -99,6 +112,8 @@ async function exercise(cmd:string[]){
     assert.deepEqual(list.requests.map((r:any)=>r.userCode),[a.userCode,b.userCode]);
     for(const r of list.requests)assert.equal(Date.parse(r.expiresAt)-Date.parse(r.createdAt),600000);
     const route="authorize/"+a.userCode;
+    // Long s uppercases to S before punctuation is stripped, making this code too long.
+    await request("authorize/%C5%BF"+a.userCode);
     await request(route.replace("-","/"));
     await request(route+"/");
     await request("authorize/");
@@ -141,13 +156,15 @@ async function exercise(cmd:string[]){
       await request(key+suffix,method,[]);
     const manual=await start({});
     await request("authorize/"+manual.userCode,"POST",{approve:true,name:"manual",allowedProfiles:[],url});
-    await poll(manual);
+    const manualKey=await poll(manual);
+    await fallbackRoutes(manualKey.token);
     await request("keys");
     await unlock();
     await request("lock","POST",{});
     cookie=first;
     await request("session");
     await request("authorize");
+    await fallbackRoutes();
     return events;
   }finally{
     child.kill();await exit;clearTimeout(timer);rmSync(home,{recursive:true,force:true});

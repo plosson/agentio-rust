@@ -228,7 +228,9 @@ impl State {
         let method = req.method().as_str();
         // Static UI assets have already been served. Even unknown dashboard
         // paths use session cookies and must not consume the token failure limit.
-        if path.starts_with("/ui") || path == "/v1/device" || path == "/v1/device/token" {
+        if path.starts_with("/ui")
+            || (method == "POST" && matches!(path, "/v1/device" | "/v1/device/token"))
+        {
             return match self.admin.handle(
                 &self.extensions,
                 vault,
@@ -246,6 +248,12 @@ impl State {
                 200,
                 json!({"status":"ok","version":env!("CARGO_PKG_VERSION"),"timestamp":chrono::Utc::now().timestamp_millis(),"uptime":self.started.elapsed().as_millis(),"locked":self.data.is_none()}),
             );
+        }
+        // Unrecognized public URLs never consume the failed-token budget.
+        // Every remaining /v1/ request must authenticate before route lookup.
+        let missing = || error_response(Error("NOT_FOUND", "Not found".into()));
+        if !path.starts_with("/v1/") {
+            return missing();
         }
         let Some(data) = &self.data else {
             return error_response(Error("VAULT_LOCKED", "Vault is locked on the hub".into()));
@@ -434,7 +442,7 @@ impl State {
                 json!({"service":svc,"name":id,"readOnly":key["readOnly"]==true||e["readOnly"]==true,"refreshed":false,"credentials":credentials}),
             );
         }
-        (404, json!({"error":"Not found"}))
+        missing()
     }
 }
 fn log(json: bool, message: &str) {
