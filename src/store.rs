@@ -1,5 +1,6 @@
 use crate::{cli::*, crypto, vault};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::{IsTerminal, Read, Write},
@@ -138,14 +139,7 @@ fn decode(s: &str, pw: &str, stored: bool) -> Result<Value> {
     let v: Value =
         serde_json::from_slice(&plain).map_err(|_| corrupt("Vault contents are not valid JSON"))?;
     if v["version"] != 1 {
-        let version = v
-            .get("version")
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| v.to_string())
-            })
-            .unwrap_or_else(|| "undefined".into());
+        let version = vault::version_label(&v);
         return Err(Error(
             "VAULT_CORRUPT",
             format!(
@@ -211,6 +205,8 @@ pub struct Store {
     pub data: Value,
     pw: Zeroizing<String>,
     lock: Option<fs::File>,
+    // Track the serialized order without retaining a second plaintext vault.
+    persisted: Option<[u8; 32]>,
 }
 /// A report can retain a read snapshot without keeping the vault writer
 /// lock. Reopen for mutations so unrelated changes are always preserved.
@@ -398,42 +394,24 @@ impl Store {
                 result => result?,
             }
         };
-        let before = (incoming.is_some() && !create).then(|| data.clone());
-        if let Some(incoming) = incoming {
+        let persisted = if create {
+            None
+        } else {
+            let mut digest = Sha256::new();
+            serde_json::to_writer(&mut digest, &data)
+                .map_err(|_| config("Unable to serialize vault"))?;
+            Some(digest.finalize().into())
+        };
+        let importing = incoming.is_some();
+        if let Some(mut incoming) = incoming {
             if create {
-                data["config"] = incoming["config"].clone();
-                data["credentials"] = incoming["credentials"].clone();
+                data["config"] = incoming["config"].take();
+                data["credentials"] = incoming["credentials"].take();
             } else if a.has("merge") {
-                for (id, entries) in incoming["config"]["profiles"].as_object().unwrap() {
-                    let dst = data["config"]["profiles"]
-                        .as_object_mut()
-                        .unwrap()
-                        .entry(id)
-                        .or_insert(json!([]))
-                        .as_array_mut()
-                        .ok_or_else(|| config("Malformed profiles"))?;
-                    for e in entries
-                        .as_array()
-                        .ok_or_else(|| config("Malformed export"))?
-                    {
-                        if !dst.iter().any(|p| vault::name(p) == vault::name(e)) {
-                            dst.push(e.clone());
-                        }
-                    }
-                }
-                for (id, creds) in incoming["credentials"].as_object().unwrap() {
-                    for (p, c) in creds
-                        .as_object()
-                        .ok_or_else(|| config("Malformed credentials"))?
-                    {
-                        if data["credentials"][id][p].is_null() {
-                            data["credentials"][id][p] = c.clone();
-                        }
-                    }
-                }
+                vault::merge(&mut data, incoming)?;
             } else {
-                data["config"]["profiles"] = incoming["config"]["profiles"].clone();
-                data["credentials"] = incoming["credentials"].clone();
+                data["config"]["profiles"] = incoming["config"]["profiles"].take();
+                data["credentials"] = incoming["credentials"].take();
                 prune(&mut data);
             }
         }
@@ -443,6 +421,7 @@ impl Store {
             data,
             pw,
             lock: Some(lock),
+            persisted,
         };
         if create {
             // Passkeys are bound to a path. Reusing the path must not carry a
@@ -451,7 +430,7 @@ impl Store {
                 remove_file(&store.home.join("passkeys.json"))?;
             }
         }
-        if create || before.as_ref().is_some_and(|data| data != &store.data) {
+        if create || importing {
             store.write(create)?;
         }
         if create || set {
@@ -504,6 +483,7 @@ impl Store {
             let (current, next) = store.with_input(&Args::default(), || password(a, true))?;
             store = current;
             store.pw = next;
+            store.persisted = None; // Re-encrypt even when the contents are unchanged.
             store.save()?;
             store.remember();
             println!("Passphrase changed");
@@ -534,18 +514,24 @@ impl Store {
         self.lock.take();
     }
 
-    fn write(&self, new: bool) -> Result<()> {
+    fn write(&mut self, new: bool) -> Result<()> {
         if self.lock.is_none() {
             return Err(config("Cannot write an unlocked vault snapshot"));
         }
         let plain = Zeroizing::new(
             serde_json::to_vec(&self.data).map_err(|_| config("Unable to serialize vault"))?,
         );
+        let digest: [u8; 32] = Sha256::digest(&plain).into();
+        if self.persisted == Some(digest) {
+            return Ok(());
+        }
         private(
             &self.path,
             crypto::encrypt(&plain, &self.pw).as_bytes(),
             new,
-        )
+        )?;
+        self.persisted = Some(digest);
+        Ok(())
     }
     /// Release the writer lock for interactive input, then reread the vault
     /// so the following mutation cannot overwrite another client's changes.
@@ -556,6 +542,7 @@ impl Store {
             pw,
             lock,
             data,
+            ..
         } = self;
         drop(data);
         drop(lock);
@@ -569,7 +556,7 @@ impl Store {
     pub fn snapshot(self) -> Value {
         self.data
     }
-    pub fn save(&self) -> Result<()> {
+    pub fn save(&mut self) -> Result<()> {
         self.write(false)
     }
 }

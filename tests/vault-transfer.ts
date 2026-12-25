@@ -1,0 +1,66 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {encryptVault,decryptVault} from "../../src/vault/crypto";
+assert(existsSync("/.dockerenv"));
+const base=mkdtempSync("/tmp/vault-transfer-");
+const pw="synthetic vault transfer fixture",key="a3".repeat(32);
+const encrypted=(v:unknown)=>encryptVault(JSON.stringify(v),key);
+const seed={version:1,config:{profiles:{secrets:["demo"],notes:["local"]},extra:"preserved"},
+  credentials:{secrets:{demo:{values:{}}},notes:{local:{label:"here"}}}};
+let checks=0;
+async function exercise(binary:string[],home:string){
+  const env={...process.env,HOME:home,AGENTIO_HOME:home,NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",
+    AGENTIO_PASSPHRASE:pw,AGENTIO_KEY:key};
+  const vault=home+"/vault.enc",out=home+"/export.enc";
+  const bytes=()=>readFileSync(vault,"utf8");
+  const read=async()=>JSON.parse(await decryptVault(bytes(),pw));
+  const results:Record<string,unknown>={};
+  async function run(label:string,args:string[],input?:unknown){
+    const before=existsSync(vault)?bytes():null;
+    const child=Bun.spawnSync([...binary,...args],{env:{...env,AGENTIO_CONFIG:input===undefined?"":await encrypted(input)},stdin:"ignore",timeout:12000});
+    assert.notEqual(child.exitCode,null);
+    const normalize=(s:Buffer)=>s.toString().replaceAll(home,"HOME").replaceAll(key,"KEY");
+    results[label]={code:child.exitCode,out:normalize(child.stdout),err:normalize(child.stderr),changed:before!==bytes()};
+    if(child.exitCode!==0)assert.equal(before===bytes(),true,label);
+  }
+  await run("bootstrap",["vault","import","--merge"],seed);
+  assert.deepEqual(await read(),seed);
+  await run("same rename",["profile","rename","secrets","demo","demo"]);
+  await run("same metadata",["secrets","profile","update","--profile","demo","--no-read-only"]);
+  await run("same credentials",["secrets","profile","add","--profile","demo"]);
+  const reversed={version:1,config:{profiles:{notes:["local"],secrets:["demo"]}},credentials:seed.credentials};
+  await run("replace order",["vault","import"],reversed);
+  results.order=Object.keys((await read()).config.profiles);
+  await run("replace unchanged",["vault","import"],reversed);
+  const added={version:1,config:{profiles:{unused:null,notes:["local",{name:"other",readOnly:true},"other"],empty:[]}},
+    credentials:{empty:{},notes:{local:{label:"ignored"},other:{label:"new"}}}};
+  await run("merge",["vault","import","--merge"],added);
+  results.merged=await read();
+  await run("merge unchanged",["vault","import","--merge"],added);
+  const legacy={version:1,config:{profiles:{notes:null,secrets:["missing","demo"]}},credentials:{notes:null,secrets:{demo:null}}};
+  writeFileSync(vault,await encryptVault(JSON.stringify(legacy),pw));
+  await run("legacy merge",["vault","import","--merge"],seed);
+  results.legacy=await read();
+  const values={empty:"",off:false,zero:0,absent:null,valid:{},populated:{label:"sample"}};
+  const data={version:1,config:{profiles:{secrets:Object.keys(values)}},credentials:{secrets:values}};
+  writeFileSync(vault,await encryptVault(JSON.stringify(data),pw));
+  const exportArgs=["vault","export","--all","--file",out,"--key",key];
+  await run("filtered export",exportArgs);
+  results.exported=JSON.parse(await decryptVault(readFileSync(out,"utf8"),key));
+  Object.assign(data.config.profiles,{notes:null});
+  writeFileSync(vault,await encryptVault(JSON.stringify(data),pw));
+  await run("null list export",exportArgs);
+  for(const version of [undefined,"unsupported",2,null,{invalid:true},[2,null,3]])await run("version "+version,["vault","import"],{...seed,version});
+  return results;
+}
+try{
+  const bun=await exercise(["bun","../src/index.ts"],base+"/bun");
+  const rust=await exercise(["./target/release/agentio"],base+"/rust");
+  let failures=0;
+  for(const [label,expected] of Object.entries(bun)){
+    checks++;
+    try{assert.deepEqual(rust[label],expected)}catch(e){failures++;console.error(label,String(e).slice(0,320))}
+  }
+  assert.equal(failures,0);
+  console.log(checks+" vault transfer and unchanged-write comparisons passed");
+}finally{rmSync(base,{recursive:true,force:true})}

@@ -139,6 +139,77 @@ fn export_key(s: &str) -> crate::cli::Result<Zeroizing<String>> {
     }
     Ok(Zeroizing::new(s.to_owned()))
 }
+pub(crate) fn version_label(data: &Value) -> String {
+    fn label(v: &Value) -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            Value::Object(_) => "[object Object]".into(),
+            Value::Array(values) => values
+                .iter()
+                .map(|v| if v.is_null() { String::new() } else { label(v) })
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => v.to_string(),
+        }
+    }
+    data.get("version")
+        .map(label)
+        .unwrap_or_else(|| "undefined".into())
+}
+
+/// Merge the profile index and credential maps independently. A profile may
+/// already exist while its credentials are missing, or vice versa.
+pub(crate) fn merge(data: &mut Value, mut incoming: Value) -> crate::cli::Result<()> {
+    use crate::cli::config;
+    let Value::Object(profiles) = incoming["config"]["profiles"].take() else {
+        return Err(config("Malformed export"));
+    };
+    for (svc, entries) in profiles {
+        if entries.is_null() {
+            continue;
+        }
+        let Value::Array(entries) = entries else {
+            return Err(config("Malformed export"));
+        };
+        let dst = &mut data["config"]["profiles"][&svc];
+        if dst.is_null() {
+            *dst = json!([]);
+        }
+        let dst = dst
+            .as_array_mut()
+            .ok_or_else(|| config("Malformed profiles"))?;
+        let mut names: std::collections::HashSet<String> =
+            dst.iter().filter_map(name).map(str::to_owned).collect();
+        for entry in entries {
+            let id = name(&entry).ok_or_else(|| config("Malformed profile"))?;
+            if names.insert(id.to_owned()) {
+                dst.push(entry);
+            }
+        }
+    }
+    let Value::Object(credentials) = incoming["credentials"].take() else {
+        return Err(config("Malformed credentials"));
+    };
+    for (svc, entries) in credentials {
+        let Value::Object(entries) = entries else {
+            return Err(config("Malformed credentials"));
+        };
+        let dst = &mut data["credentials"][&svc];
+        if dst.is_null() {
+            *dst = json!({});
+        }
+        let dst = dst
+            .as_object_mut()
+            .ok_or_else(|| config("Malformed credentials"))?;
+        for (id, value) in entries {
+            if dst.get(&id).is_none_or(Value::is_null) {
+                dst.insert(id, value);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
     use crate::cli::*;
     let key = a.get("key").filter(|s| !s.is_empty()).map(str::to_owned)
@@ -172,13 +243,14 @@ pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
     if value["version"] != 1 {
         return Err(invalid(format!(
             "Unsupported export version: {}\nSuggestion: This version of agentio may not support this export format",
-            value["version"]
+            version_label(&value)
         )));
     }
     if !value["config"]["profiles"].as_object().is_some_and(|p| {
         p.values().all(|a| {
-            a.as_array()
-                .is_some_and(|v| v.iter().all(|entry| name(entry).is_some()))
+            a.is_null()
+                || a.as_array()
+                    .is_some_and(|v| v.iter().all(|entry| name(entry).is_some()))
         })
     }) || !value["credentials"]
         .as_object()
@@ -201,6 +273,9 @@ pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Res
         .as_object()
         .ok_or_else(|| config("Malformed profiles"))?
     {
+        if profiles.is_null() {
+            continue;
+        }
         for entry in profiles
             .as_array()
             .ok_or_else(|| config("Malformed profile list"))?
@@ -245,11 +320,8 @@ pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Res
             .as_array_mut()
             .unwrap()
             .push(entry.clone());
-        if let Some(c) = data["credentials"][svc]
-            .get(profile)
-            .filter(|c| !c.is_null())
-        {
-            out["credentials"][svc][profile] = c.clone()
+        if has_stored(&data, svc, profile) {
+            out["credentials"][svc][profile] = data["credentials"][svc][profile].clone();
         }
     }
     let plain =
