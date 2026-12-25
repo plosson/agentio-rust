@@ -177,7 +177,7 @@ impl Archive {
         })
     }
     pub fn name(&mut self, jid: &str, name: &str, source: &str) -> Result<(), Failure> {
-        if name.trim().is_empty() || identity::normalize(jid).is_none() {
+        if name.trim_matches(js_space).is_empty() || identity::normalize(jid).is_none() {
             return Ok(());
         }
         let id = self.canonical(jid)?;
@@ -257,7 +257,7 @@ impl Archive {
         Ok(rows)
     }
     pub fn group(&mut self, id: &str, subject: &str) -> Result<(), Failure> {
-        if id.ends_with("@g.us") && !subject.trim().is_empty() {
+        if id.ends_with("@g.us") && !subject.trim_matches(js_space).is_empty() {
             self.name(id, subject, "group")?;
             self.sync_chat(id, None, None)?;
         }
@@ -439,7 +439,8 @@ fn fill_summary(item: &mut Value, v: &Value) {
 }
 #[test]
 fn encrypted_identity_merge() -> Result<(), Failure> {
-    let path = "mapping-test.db";
+    let fixture = history_tests::FixtureDb::new("mapping");
+    let path = fixture.path();
     let key = "cd".repeat(32);
     let pn = "32400111222@s.whatsapp.net";
     let lid = "700@lid";
@@ -521,7 +522,8 @@ fn encrypted_identity_merge() -> Result<(), Failure> {
 
 #[test]
 fn legacy_unread_survives_retention() -> Result<(), Failure> {
-    let file = "legacy-history.db";
+    let fixture = history_tests::FixtureDb::new("legacy");
+    let file = fixture.path();
     let key = "ef".repeat(32);
     let chat = "12345678@s.whatsapp.net";
     let mut legacy = SqliteConnection::establish(file)?;

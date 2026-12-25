@@ -3,7 +3,7 @@ import {existsSync} from "node:fs";
 import {parseRecipient,resolveName,phoneOf,isGroupJid} from "../../src/plugins/whatsapp/records";
 
 assert(existsSync("/.dockerenv") && process.env.HOME?.startsWith("/tmp/"));
-const inputs=["+32 (400) 111-222","32400111222:4@c.us","700:3@lid","123-456@g.us","123@s.whatsapp.net","Émilie","bad@server","0012345678"," +1234 ","missing name"];
+const inputs=["+32 (400) 111-222","32400111222:4@c.us","700:3@lid","123-456@g.us","123@s.whatsapp.net","Émilie","bad@server","0012345678"," +1234 ","missing name","\ufeff+12\ufeff345678","\ufeff","\u0085","+12\u0085345678","\ufeff700:3@lid\ufeff"];
 const frames=[{offline:true,key:"0".repeat(63)+"1"},...inputs.map(chat=>({op:"read",params:{chat},readOnly:true}))];
 const child=Bun.spawnSync([process.cwd()+"/target/release/agentio-session"],{
   cwd:process.env.HOME+"/offline",

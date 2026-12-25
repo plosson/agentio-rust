@@ -94,7 +94,8 @@ console.log('Matched '+comparisons+' parser and profile failures, including exit
 
 // Commander prints an uncaught JavaScript exception for these parser errors.
 // Compare its exit status, stdout, error code and diagnostic without engine frames.
-for(const [command,option] of [['whatsapp conversations --limit 0','--limit'],['whatsapp read demo --last 501','--last']]){
+for(const [command,option] of [['whatsapp conversations --limit 0','--limit'],['whatsapp read demo --last 501','--last'],
+ ['whatsapp read demo --last \u00853','--last'],['whatsapp chats --limit 3\u0085','--limit']]){
  const args=command.split(' ');
  const rust=run(args),bun=run(args,true);
  const message=option+' must be a whole number from 1 to 500';

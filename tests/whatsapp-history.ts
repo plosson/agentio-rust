@@ -96,6 +96,27 @@ await check("contacts");
 await check("read",{chat:pn,receipts:false});
 await check("conversations",{unreadOnly:true});
 await resolve("saved");
+// Replay control events alongside visible but unrendered message types.
+// Only actual messages should change unread counts and the preview.
+const extra=[
+  {protocolMessage:{}},{senderKeyDistributionMessage:{}},{reactionMessage:{}},
+  {messageContextInfo:{}},{keepInChatMessage:{}},{pollUpdateMessage:{}},{},
+  {groupInviteMessage:{}},{buttonsResponseMessage:{}},{eventMessage:{},messageContextInfo:{}},
+  {conversation:""},{extendedTextMessage:{text:"test reply"}},
+  {conversation:"plain text",...attachments[0]},
+  {extendedTextMessage:{text:"extended text"},...attachments[0]},
+  {ephemeralMessage:{message:{editedMessage:{message:attachments[0]}}}},
+  {botInvokeMessage:{message:attachments[0]}},
+  {reactionMessage:{}}
+];
+await emit("messages.upsert",{type:"notify",messages:extra.map((message,i)=>({...msg(1000+i,"",group),message}))});
+await check("conversations",{unreadOnly:true});
+await check("read",{chat:group,last:extra.length,receipts:false});
+await check("read",{chat:group,last:extra.length});
+await emit("contacts.upsert",[{id:"111@lid",name:"Lin\ufeff  Yan"},{id:"222@lid",name:"\ufeff"},{id:"333@lid",name:"Jean\u0085Luc"}]);
+await check("contacts",{query:"Lin Yan"});
+await check("contacts",{query:"Jean Luc"});
+await resolve("Lin Yan");
 await session.stop();
 const connections=[];
 for(const code of [0,401,403,440]){

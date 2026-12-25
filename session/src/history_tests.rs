@@ -1,5 +1,25 @@
 use super::*;
 
+// Each migration/reopen test needs a fresh on-disk database, even when
+// the same Docker container runs the suite several times.
+pub(super) struct FixtureDb(String);
+
+impl FixtureDb {
+    pub fn new(name: &str) -> Self {
+        let path = format!("/tmp/agentio-{name}-{}.db", std::process::id());
+        std::fs::File::create_new(&path).unwrap();
+        Self(path)
+    }
+    pub fn path(&self) -> &str {
+        &self.0
+    }
+}
+impl Drop for FixtureDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn session() -> Result<Db, Failure> {
     Ok(Arc::new(Mutex::new(Archive::open_file(
         ":memory:",
@@ -188,7 +208,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 26);
+    assert_eq!(checks, 32);
     Ok(())
 }
 
@@ -226,8 +246,35 @@ fn fixture_message(value: &Value) -> wa::Message {
         m.contact_message = MessageField::some(Default::default());
     } else if value.get("locationMessage").is_some() {
         m.location_message = MessageField::some(Default::default());
-    } else {
-        return wa::Message::text(s(value, "conversation"));
+    }
+    m.conversation = value["conversation"].as_str().map(str::to_owned);
+    if let Some(v) = value.get("extendedTextMessage") {
+        let mut ext = wa::message::ExtendedTextMessage::default();
+        ext.text = Some(s(v, "text").into());
+        m.extended_text_message = MessageField::some(ext);
+    }
+    macro_rules! fields {
+        ($($json:literal => $field:ident),*) => {$(
+            if value.get($json).is_some() {
+                m.$field = MessageField::some(Default::default());
+            }
+        )*};
+    }
+    fields!("protocolMessage"=>protocol_message,"senderKeyDistributionMessage"=>sender_key_distribution_message,
+        "reactionMessage"=>reaction_message,"messageContextInfo"=>message_context_info,
+        "keepInChatMessage"=>keep_in_chat_message,"pollUpdateMessage"=>poll_update_message,
+        "groupInviteMessage"=>group_invite_message,"buttonsResponseMessage"=>buttons_response_message,
+        "eventMessage"=>event_message);
+    for (name, field) in [
+        ("ephemeralMessage", &mut m.ephemeral_message),
+        ("editedMessage", &mut m.edited_message),
+        ("botInvokeMessage", &mut m.bot_invoke_message),
+    ] {
+        if let Some(v) = value.get(name) {
+            let mut wrapper = wa::message::FutureProofMessage::default();
+            wrapper.message = MessageField::some(fixture_message(&v["message"]));
+            *field = MessageField::some(wrapper);
+        }
     }
     m
 }

@@ -367,7 +367,7 @@ fn pairing_phone(value: &Value) -> Result<String> {
         .as_str()
         .unwrap_or_default()
         .chars()
-        .filter(|c| !c.is_whitespace() && !"()-".contains(*c))
+        .filter(|c| !js_space(*c) && !"()-".contains(*c))
         .collect();
     let digits = number.strip_prefix('+').unwrap_or(&number);
     if !(7..=15).contains(&digits.len())

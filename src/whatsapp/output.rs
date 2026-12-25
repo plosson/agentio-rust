@@ -12,7 +12,7 @@ fn clean(s: &str) -> String {
             }
         })
         .collect::<String>();
-    let cleaned = s.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    let cleaned = s.trim_matches(|c: char| c == '.' || js_space(c));
     if cleaned.is_empty() {
         return "file".into();
     }
@@ -42,7 +42,7 @@ pub fn filename(v: &Value) -> String {
         .split(';')
         .next()
         .unwrap_or_default()
-        .trim()
+        .trim_matches(js_space)
         .to_ascii_lowercase();
     let ext = match mime.as_str() {
         "video/3gpp" => "3gp",
@@ -99,7 +99,7 @@ fn size(bytes: u64) -> String {
 fn suggested(header: &str) -> Option<String> {
     let mut plain = None;
     for param in header.split(';') {
-        let Some((key, value)) = param.trim().split_once('=') else {
+        let Some((key, value)) = param.trim_matches(js_space).split_once('=') else {
             continue;
         };
         if key.eq_ignore_ascii_case("filename*")
@@ -107,7 +107,7 @@ fn suggested(header: &str) -> Option<String> {
                 .get(..7)
                 .is_some_and(|s| s.eq_ignore_ascii_case("UTF-8''"))
         {
-            let value = value[7..].trim();
+            let value = value[7..].trim_matches(js_space);
             let valid = value.split('%').skip(1).all(|s| {
                 s.as_bytes()
                     .get(..2)
@@ -344,7 +344,8 @@ fn compare_bun_media_names() {
           ["document","text/plain","..cafe\u0301 note"],["document","application/pdf","invoice.2026-03-01"],
           ["document","application/pdf","../invoice.pdf"],["document","application/zip","a:b*?"],
           ["document","application/octet-stream","...."],["audio","audio/ogg; codecs=opus"],
-          ["image",undefined],["document","text/plain","hello.TXT"]
+          ["image",undefined],["document","text/plain","hello.TXT"],
+          ["document","\ufeffapplication/pdf","\ufeffnotes\ufeff"],["document","text/plain","\u0085file\u0085"]
         ];
         console.log(JSON.stringify(cases.map(([kind,mimetype,fileName])=>{
             const media={type:kind,mimetype,fileName};
@@ -358,7 +359,7 @@ fn compare_bun_media_names() {
         String::from_utf8_lossy(&output.stderr)
     );
     let cases: Vec<(Value, String)> = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(cases.len(), 13);
+    assert_eq!(cases.len(), 15);
     for (record, expected) in cases {
         assert_eq!(filename(&record), expected, "{record}")
     }

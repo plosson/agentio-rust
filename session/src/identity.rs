@@ -17,7 +17,8 @@ pub fn fold(name: &str) -> String {
         .filter(|c| !is_combining_mark(*c))
         .collect::<String>()
         .to_lowercase()
-        .split_whitespace()
+        .split(js_space)
+        .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -62,7 +63,7 @@ fn describe(row: &Value) -> String {
 }
 pub fn target(input: &str, rows: &[Value]) -> Result<Recipient, RecipientError> {
     let invalid = |msg| RecipientError("INVALID_PARAMS", msg);
-    let text = input.trim();
+    let text = input.trim_matches(js_space);
     if text.is_empty() {
         return Err(invalid("A recipient is required\nSuggestion: Use a phone number such as +33612345678, a JID, or a known name".into()));
     }
@@ -78,7 +79,7 @@ pub fn target(input: &str, rows: &[Value]) -> Result<Recipient, RecipientError> 
     if !rest.is_empty()
         && rest
             .chars()
-            .all(|c| c.is_ascii_digit() || c.is_whitespace() || "().-".contains(c))
+            .all(|c| c.is_ascii_digit() || js_space(c) || "().-".contains(c))
     {
         let digits = rest
             .chars()

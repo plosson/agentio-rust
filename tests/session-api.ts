@@ -70,7 +70,7 @@ async function exercise(cmd:string[]){
     await request("secrets/shared/pair","POST","{");
     await request("secrets/shared/read","POST","{");
     for(const body of [undefined,"  ","[]","{",...[
-        {phone:null},{phone:123},{phone:""},{phone:"01234567"},{phone:"123456"},
+        {phone:"+12\ufeff345678",readOnly:null},{phone:"+12\u0085345678",readOnly:null},{phone:null},{phone:123},{phone:""},{phone:"01234567"},{phone:"123456"},
         {phone:"1234567890123456"},{phone:"user@g.us"},{phone:"+12.345678"},
         {phone:"+33 (6) 12-34-56-78",readOnly:null},{readOnly:"true"}].map(v=>JSON.stringify(v))])
       await request("whatsapp/new/pair","POST",body);

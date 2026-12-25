@@ -46,12 +46,12 @@ const started=await fetch(url+'/v1/sessions/whatsapp/demo/pair',{
   method:'POST',headers:{authorization:'Bearer '+token},body:JSON.stringify({phone:'+12345672'})
 });
 assert.equal(started.status,202);
-const linked=Bun.file('/tmp/provisional-linked');
+const linked=Bun.file(HOME+'/provisional-linked');
 for(let i=0;i<100&&!await linked.exists();i++)await Bun.sleep(50);
 const provisional=stores().find(id=>!committed.includes(id));
 assert.equal(await linked.text(),AGENTIO_HOME+'/sessions/whatsapp/'+provisional);
 await pair('demo',token,'DELETE',204);
-assert.equal(await Bun.file('/tmp/provisional-logout').text(),await linked.text());
+assert.equal(await Bun.file(HOME+'/provisional-logout').text(),await linked.text());
 assert.deepEqual(stores(),committed);
 console.log('Worker launch failure and late device link rollback checks passed');
 

@@ -9,9 +9,9 @@ function post(path:string,body:object,auth=token){
   });
 }
 async function started(id:string){
-  while(!await Bun.file('/tmp/'+id).exists())await Bun.sleep(20);
+  while(!await Bun.file(HOME+'/'+id).exists())await Bun.sleep(20);
 }
-for(const [op,body] of [['send',{to:'demo',text:'😀'.repeat(32769)}],['contacts',{query:''}],['read',{chat:'demo',last:-1}],['media',{chat:'demo'}],['conversations',{limit:1.5}]] as const){
+for(const [op,body] of [['send',{to:'demo',text:'😀'.repeat(32769)}],['contacts',{query:''}],['contacts',{query:'\ufeff'}],['send',{to:'demo',text:'\ufeff'}],['read',{chat:'demo',last:-1}],['media',{chat:'demo'}],['conversations',{limit:1.5}]] as const){
   const res=await post('demo/'+op,body);
   assert.equal(res.status,400);
   assert.equal((await res.json()).code,'INVALID_PARAMS');
@@ -29,24 +29,24 @@ assert.equal((await (await post('second/contacts',{})).json())[0].name,'Demo');
 const {kid}=JSON.parse(Buffer.from(WRITER!.split('.')[1],'base64url').toString());
 const revoke=Bun.spawnSync([HOME+'/agentio','key','revoke',kid]);
 assert.equal(revoke.exitCode,0,revoke.stderr.toString());
-await Bun.write('/tmp/hold.release','ok');
+await Bun.write(HOME+'/hold.release','ok');
 assert.equal((await media).status,403);
 assert.equal((await send).status,403);
 assert.equal((await (await read).json())[0].name,'Demo');
-assert(!await Bun.file('/tmp/unauthorized').exists());
+assert(!await Bun.file(HOME+'/unauthorized').exists());
 const unlock=await fetch(url+'/ui/api/unlock',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({passphrase:AGENTIO_PASSPHRASE})});
 assert.equal(unlock.status,200);
 const cookie=unlock.headers.get('set-cookie')!.split(';')[0];
 // A delayed probe shares the device channel with ordinary commands, but
 // it must neither stall the hub nor consume the next command's response.
-await Bun.write('/tmp/pause-probe','pause');
+await Bun.write(HOME+'/pause-probe','pause');
 const probe=fetch(url+'/ui/api/profiles/whatsapp/demo/status',{headers:{cookie}});
 await started('probe');
 const contacts=post('demo/contacts',{});
 try{
   assert.equal((await fetch(url+'/health',{signal:AbortSignal.timeout(1000)})).status,200);
 }finally{
-  await Bun.write('/tmp/probe.release','ok');
+  await Bun.write(HOME+'/probe.release','ok');
 }
 const status=await (await probe).json();
 assert.equal(status.status,'ok');

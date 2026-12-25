@@ -27,8 +27,41 @@ fn caption(label: &str, body: Option<&str>) -> String {
     }
 }
 
+// Match the archive's wrapper list. The SDK's get_base_message also peels
+// bot, status and other envelopes whose contents Bun does not display.
+fn content(mut m: &wa::Message) -> &wa::Message {
+    while let Some(inner) = [
+        &m.ephemeral_message,
+        &m.view_once_message,
+        &m.view_once_message_v2,
+        &m.view_once_message_v2_extension,
+        &m.document_with_caption_message,
+        &m.edited_message,
+    ]
+    .into_iter()
+    .find_map(|field| field.as_option()?.message.as_option())
+    {
+        m = inner;
+    }
+    m
+}
+
 pub fn text(msg: &wa::Message) -> Option<String> {
-    let m = msg.get_base_message();
+    let m = content(msg);
+    if let Some(text) = m
+        .conversation
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            m.extended_text_message
+                .as_option()?
+                .text
+                .as_deref()
+                .filter(|s| !s.is_empty())
+        })
+    {
+        return Some(text.to_owned());
+    }
     if let Some(x) = m.image_message.as_option() {
         return Some(caption("image", x.caption.as_deref()));
     }
@@ -78,15 +111,25 @@ pub fn text(msg: &wa::Message) -> Option<String> {
     {
         return Some(caption("poll", poll.name.as_deref()));
     }
-    m.text_content()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+    // Keep an entry for unrendered messages, including invitations and
+    // interactive replies. Protocol-only events must not increase unread counts.
+    let mut visible = m.clone();
+    visible.protocol_message = Default::default();
+    visible.reaction_message = Default::default();
+    visible.sender_key_distribution_message = Default::default();
+    visible.message_context_info = Default::default();
+    visible.keep_in_chat_message = Default::default();
+    visible.poll_update_message = Default::default();
+    // An explicitly present empty submessage compares equal to an unset
+    // MessageField, but still has a wire tag and counts as a message.
+    use whatsapp_rust::protobuf::Message as _;
+    (visible.encoded_len() > 0).then(|| "[message]".into())
 }
 
 // Keep only the fields required by the SDK download and integrity checks.
 // The public view never contains URLs, hashes or media keys.
 pub fn reference(msg: &wa::Message) -> Option<(Value, wa::Message)> {
-    let m = msg.get_base_message();
+    let m = content(msg);
     macro_rules! field{
         ($field:ident,$ty:ident,$kind:literal)=>{
             if let Some(x)=m.$field.as_option(){
@@ -264,7 +307,7 @@ pub async fn fetch(
     raw: &str,
     id: &str,
 ) -> Result<Value, Failure> {
-    if id.trim().is_empty() {
+    if id.trim_matches(js_space).is_empty() {
         return Err(
             RecipientError("INVALID_PARAMS", "id must be a non-empty string".into()).into(),
         );

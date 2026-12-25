@@ -812,7 +812,7 @@ fn validate_operation(op: &str, body: &mut Value, ro: bool) -> Result<()> {
     let string = |key: &str| {
         body[key]
             .as_str()
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim_matches(js_space).is_empty())
             .ok_or_else(|| invalid(format!("{key} must be a non-empty string")))
     };
     match op {

@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 mod output;
 pub use output::filename;
 pub fn phone(v: &str) -> Result<String> {
-    let raw = v.trim();
+    let raw = v.trim_matches(js_space);
     if raw.is_empty() {
         return Err(invalid(
             "A recipient is required\nSuggestion: Use a phone number such as +33612345678, a JID, or a known name",
@@ -39,7 +39,7 @@ pub fn phone(v: &str) -> Result<String> {
     if number.is_empty()
         || !number
             .chars()
-            .all(|c| c.is_ascii_digit() || c.is_whitespace() || "()-.".contains(c))
+            .all(|c| c.is_ascii_digit() || js_space(c) || "()-.".contains(c))
     {
         return Err(invalid(
             "--phone must be a number in international format\nSuggestion: For example: --phone +33612345678",
@@ -365,7 +365,7 @@ pub fn run(home: &Path, a: &Args, hub: Option<Hub>) -> Result<()> {
     }
     let op = a.path[1].as_str();
     let count = |key: &str| -> Result<usize> {
-        let raw = a.get(key).unwrap_or("20").trim();
+        let raw = a.get(key).unwrap_or("20").trim_matches(js_space);
         raw.parse()
             .ok()
             .filter(|n| raw.bytes().all(|c| c.is_ascii_digit()) && (1..=500).contains(n))

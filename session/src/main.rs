@@ -14,6 +14,10 @@ use std::sync::{Arc, Mutex};
 use tokio::io::AsyncBufReadExt;
 use whatsapp_rust::{download::DownloadLimits, pair_code::PairCodeOptions, prelude::*};
 use whatsapp_rust_sqlite_storage::{SqliteDatabase, SqliteDatabaseConfig};
+// ECMAScript whitespace for recipient names and operation parameters.
+fn js_space(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
+}
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
@@ -175,7 +179,7 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
                 )
                 .into());
             }
-            if r["readOnly"] != false || body.trim().is_empty() {
+            if r["readOnly"] != false || body.trim_matches(js_space).is_empty() {
                 return Err("Cannot send".into());
             }
             let (id, jid) = if recipient.number {
@@ -264,7 +268,7 @@ fn store_event(db: &mut Archive, event: &Event, own: &str) -> Result<(), Failure
             if let Some(n) = a
                 .full_name
                 .as_ref()
-                .filter(|n| !n.trim().is_empty())
+                .filter(|n| !n.trim_matches(js_space).is_empty())
                 .or(a.first_name.as_ref())
             {
                 db.name(pn, n, "contact")?;
@@ -463,8 +467,9 @@ let _=db.add(&chat,json!({"id":ctx.info.id.to_string(),"at":ctx.info.timestamp.a
 }
 #[test]
 fn encrypted_archive() {
+    let fixture = history_tests::FixtureDb::new("archive");
     let key = "ab".repeat(32);
-    let mut archive = Archive::open(&key).unwrap();
+    let mut archive = Archive::open_file(fixture.path(), &key).unwrap();
     let id = "12345678@s.whatsapp.net";
     archive.name(id, "Fixture", "self").unwrap();
     archive
@@ -487,7 +492,7 @@ fn encrypted_archive() {
     assert_eq!(archive.conversations(true, 2).unwrap()[0]["unread"], 3);
     archive.unlink().unwrap();
     drop(archive);
-    let mut db = Archive::open(&key).unwrap();
+    let mut db = Archive::open_file(fixture.path(), &key).unwrap();
     assert!(db.unlinked().unwrap());
     db.reset_complete().unwrap();
     assert!(!db.unlinked().unwrap());

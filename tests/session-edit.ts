@@ -5,7 +5,7 @@ const {HOME,AGENTIO_HOME,MANAGER,AGENTIO_PASSPHRASE}=process.env;
 const {url,token}=await Bun.file(AGENTIO_HOME+"/daemon.json").json();
 const root=AGENTIO_HOME+"/sessions/whatsapp";
 const stores=()=>readdirSync(root).sort();
-const logged="/tmp/logged-out";
+const logged=HOME+"/logged-out";
 const cli=(args:string[],remote=false,ok=true)=>{
   const env=remote?{...process.env,AGENTIO_TOKEN:MANAGER,AGENTIO_HOME:HOME+"/remote"}:{...process.env};
   const r=Bun.spawnSync([HOME+"/agentio",...args],{env,timeout:6000});

@@ -34,6 +34,8 @@ cat > "$HOME/agentio-session" <<'STUB'
 #!/usr/local/bin/bun
 import {createInterface} from 'node:readline';
 import assert from 'node:assert/strict';
+// Worker environment is cleared. The script lives in this run's disposable HOME.
+const home=import.meta.dir;
 let fresh=true,phone;
 for await(const line of createInterface({input:process.stdin})) {
  const {op,key,params,readOnly}=JSON.parse(line);
@@ -56,28 +58,28 @@ for await(const line of createInterface({input:process.stdin})) {
  let result;
  switch(op){
  case 'logout':
-   if(!params?.provisional)await Bun.write('/tmp/logged-out',process.cwd());
-   else if(phone==='+12345672')await Bun.write('/tmp/provisional-logout',process.cwd());
+   if(!params?.provisional)await Bun.write(home+'/logged-out',process.cwd());
+   else if(phone==='+12345672')await Bun.write(home+'/provisional-logout',process.cwd());
    result=null;break;
  case 'status':
-   if(await Bun.file('/tmp/pause-probe').exists()){
-     await Bun.write('/tmp/probe','started');
-     while(!await Bun.file('/tmp/probe.release').exists())await Bun.sleep(10);
+   if(await Bun.file(home+'/pause-probe').exists()){
+     await Bun.write(home+'/probe','started');
+     while(!await Bun.file(home+'/probe.release').exists())await Bun.sleep(10);
    }
    if(phone==='+12345672'){
      result={state:'pairing',code:'ABCD1234'};
-     await Bun.write('/tmp/provisional-linked',process.cwd());break;
+     await Bun.write(home+'/provisional-linked',process.cwd());break;
    }
    result=phone==='+12345670'?{state:'expired'}:fresh||phone==='+12345671'?{state:'pairing',code:'ABCD1234'}:{state:'connected',account:'+12345678'};fresh=false;break;
  case 'read':assert.equal(params.receipts,!readOnly);result={chat:{id:'demo'},messages:[{id:'one',text:'hello',at:10,fromMe:false,sender:'sample',media:{type:'image',mimetype:'image/png'}}],receiptsSent:readOnly?0:1};break;
- case 'send':if(params.text==='queued')await Bun.write('/tmp/unauthorized','sent');assert.equal(readOnly,false);assert.equal(params.text,'fixture');result={id:'two',to:params.to,timestamp:22};break;
+ case 'send':if(params.text==='queued')await Bun.write(home+'/unauthorized','sent');assert.equal(readOnly,false);assert.equal(params.text,'fixture');result={id:'two',to:params.to,timestamp:22};break;
  case 'contacts':result=[{jid:'demo',source:'push',name:'Demo'}];break;
  case 'conversations':result=[{id:'demo',name:'Demo',unread:2}];break;
  case 'media':
    if(params.id==='bad'){result={bytes:'!!!'};break}
    if(params.id==='hold'||params.id==='lock'){
-     await Bun.write('/tmp/'+params.id,'started');
-     while(!await Bun.file('/tmp/'+params.id+'.release').exists())await Bun.sleep(20);
+     await Bun.write(home+'/'+params.id,'started');
+     while(!await Bun.file(home+'/'+params.id+'.release').exists())await Bun.sleep(20);
    }
    result={id:'one',at:10,media:{type:'image',mimetype:'image/png'},bytes:'Zml4dHVyZQ=='};break;
  default:process.exit(1)
