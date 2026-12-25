@@ -7,15 +7,16 @@ import { createInterface } from "node:readline";
 import { SoftAuthenticator } from "../../tests/helpers/authenticator";
 import { unwrapPassphrase } from "../../src/vault/passkey-store";
 if (!await Bun.file('/.dockerenv').exists()) throw Error('Run only in Docker');
-for(const cmd of [['bun','../src/index.ts'],['./target/release/agentio']]){
+const bun=['bun','../src/index.ts'], rust=['./target/release/agentio'];
+for(const cmd of [bun,rust]){
 const dir=mkdtempSync('/tmp/passkeys-'), cli='./target/release/agentio';
 const passphrase='docker passkey fixture password';
 const env={...process.env,AGENTIO_NO_AUTO_UPDATE:'1',NODE_ENV:'test',HOME:dir,AGENTIO_HOME:dir+'/owner',AGENTIO_PASSPHRASE:passphrase};
 const init=Bun.spawnSync([cli,'vault','init','--no-migrate'],{env});
 assert.equal(init.exitCode,0,init.stderr.toString());
 const software=new SoftAuthenticator(), synced=new SoftAuthenticator({prfAtCreate:true,zeroCounter:true});
-async function daemonTest(test){
- const proc=spawn(cmd[0],[...cmd.slice(1),'daemon','start','--host','127.0.0.1','--port','0','--json'],{env:{...env,AGENTIO_PASSPHRASE:''}});
+async function daemonTest(test,server=cmd){
+ const proc=spawn(server[0],[...server.slice(1),'daemon','start','--host','127.0.0.1','--port','0','--json'],{env:{...env,AGENTIO_PASSPHRASE:''}});
  const lines=createInterface({input:proc.stdout});
  const timer=setTimeout(()=>proc.kill(),45000);
  try{
@@ -37,10 +38,19 @@ await daemonTest(async(api,origin)=>{
  await api('unlock',{passphrase});
  for(const [name,auth] of [['one',software],['two',synced]] as const){
   const options=await api('passkeys/register/options',{name,passphrase});
+  assert.equal(options.timeout,60000);
+  assert.equal(options.extensions.credProps,true);
+  assert.deepEqual(options.hints,[]);
+  assert.equal(options.authenticatorSelection.userVerification,"required");
+  assert.equal(options.authenticatorSelection.residentKey,"required");
+  assert.deepEqual(options.excludeCredentials,auth===software?[]:[{type:"public-key",id:software.id,transports:["internal"]}]);
   const response=await auth.create(options,origin);
+  if(auth===synced)response.response.transports=["hybrid","internal"];
   let result=await api('passkeys/register/verify',{response});
   if(auth===software){
    assert(result.options);
+   assert.equal(result.options.timeout,60000);
+   assert.deepEqual(result.options.allowCredentials,[{type:"public-key",id:software.id,transports:["internal"]}]);
    result=await api('passkeys/register/finish',{response:await auth.get(result.options,origin)});
   }
   assert.equal(result.passkey.id,auth.id);
@@ -67,8 +77,27 @@ await daemonTest(async(api,origin)=>{
  await api('lock',{},204);
  assert((await api('session')).passkeys)
 });
+// A vault can move between implementations. Exercise both directions with
+// a counting credential and a zero-counter one, then resume on the creator.
 await daemonTest(async(api,origin)=>{
- const options=()=>api('passkeys/unlock/options',{});
+ for(const auth of [software,synced]){
+  const opts=await api('passkeys/unlock/options',{});
+  await api('passkeys/unlock',{response:await auth.get(opts,origin)});
+  assert((await api('session')).authenticated);
+  await api('lock',{},204);
+ }
+},cmd===bun?rust:bun);
+await daemonTest(async(api,origin)=>{
+ const options=async()=>{
+  const opts=await api('passkeys/unlock/options',{});
+  assert.equal(opts.timeout,60000);
+  assert.equal(opts.userVerification,"required");
+  assert.deepEqual(opts.allowCredentials,[
+   {id:software.id,type:"public-key",transports:["internal"]},
+   {id:synced.id,type:"public-key",transports:["hybrid","internal"]}
+  ]);
+  return opts;
+ };
  const wrong=await software.get(await options(),origin,{origin:'https://other.invalid'});
  await api('passkeys/unlock',{response:wrong},401);
  const noUV=await software.get(await options(),origin,{uv:false});
@@ -127,5 +156,5 @@ await daemonTest(async(api,origin)=>{
  await api('passkeys/unlock',{response});
  assert((await api('session')).authenticated);
 });
-console.log(cmd[0],'passkey enrollment, verification, restart, replay, handoff and passphrase recovery passed');
+console.log(cmd[0],'passkey enrollment, verification, cross-runtime restart, replay, handoff and passphrase recovery passed');
 }

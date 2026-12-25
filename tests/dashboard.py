@@ -233,6 +233,40 @@ try:
     click("#confirm-ok")
     visible("#passphrase")
     assert label not in browser.page_source
+    # WebAuthn requires a domain. Use the same daemon on localhost with a
+    # fresh browser session and a disposable, PRF-capable platform authenticator.
+    browser.execute_cdp_cmd("WebAuthn.enable", {})
+    authenticator = browser.execute_cdp_cmd("WebAuthn.addVirtualAuthenticator", {"options": {
+        "protocol": "ctap2", "ctap2Version": "ctap2_1", "transport": "internal",
+        "hasResidentKey": True, "hasUserVerification": True, "hasPrf": True,
+        "isUserVerified": True, "automaticPresenceSimulation": True
+    }})
+    browser.get(hub["url"].replace("127.0.0.1", "localhost") + "/ui#settings")
+    visible("#passphrase").send_keys(password)
+    click("#unlock-btn")
+    click('[data-tab="settings"]')
+    name = visible("#passkey-name")
+    name.clear()
+    name.send_keys("Docker passkey")
+    visible("#passkey-passphrase").send_keys(password)
+    click("#passkey-add")
+    remove = '[data-action="remove-passkey"][data-name="Docker passkey"]'
+    visible(remove)
+    click('[data-action="lock"]')
+    click("#confirm-ok")
+    click("#passkey-btn")
+    click('[data-tab="settings"]')
+    click(remove)
+    click("#confirm-ok")
+    wait.until(lambda b: "No passkeys yet." in visible("#main").text)
+    click('[data-action="lock"]')
+    click("#confirm-ok")
+    visible("#passphrase")
+    wait.until(lambda b: b.execute_script("return window.activeCalls === 0"))
+    assert not browser.find_element(By.ID, "passkey-btn").is_displayed()
+    browser.execute_cdp_cmd("WebAuthn.removeVirtualAuthenticator", authenticator)
+    browser.execute_cdp_cmd("WebAuthn.disable", {})
+    print("Chromium verified passkey enrollment, vault unlock and removal")
     errors = [log for log in browser.get_log("browser") if log["level"] == "SEVERE"]
     assert not errors, errors
     print("Chromium verified connection steps, usage charts, filters, profile links, unlock, profile test, escaped description, persistence, scoped CLI approval, machine edits, rotation, access matrix, profile rename and deletion, revocation, navigation and lock")

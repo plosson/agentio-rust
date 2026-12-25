@@ -123,11 +123,23 @@ pub(super) fn core(origin: &str) -> Result<WebauthnCore> {
         "agentio",
         host,
         vec![url.clone()],
-        Duration::from_secs(120),
+        Duration::from_secs(60),
         Some(false),
         Some(false),
     ))
 }
+// Browser routing hints are independent of attestation trust. Keep the
+// verifier's credential IDs and attach only the transports saved for each ID.
+fn transport_hints(descriptors: &mut Value, keys: &[Value]) {
+    if let Some(entries) = descriptors.as_array_mut() {
+        for entry in entries {
+            if let Some(k) = keys.iter().find(|k| k["id"] == entry["id"]) {
+                entry["transports"] = k["transports"].clone();
+            }
+        }
+    }
+}
+
 fn assertion_options(origin: &str, keys: &[Value]) -> Result<(Value, AuthenticationState)> {
     let rp = core(origin)?;
     if keys.is_empty() {
@@ -141,7 +153,9 @@ fn assertion_options(origin: &str, keys: &[Value]) -> Result<(Value, Authenticat
     let (opts, state) = rp
         .generate_challenge_authenticate(builder)
         .map_err(|_| fail())?;
-    Ok((json!(opts)["publicKey"].take(), state))
+    let mut options = json!(opts)["publicKey"].take();
+    transport_hints(&mut options["allowCredentials"], keys);
+    Ok((options, state))
 }
 fn client(res: &Value, origin: &str) -> Result<String> {
     if res["type"] != "public-key" || res["id"] != res["rawId"] {
@@ -277,7 +291,9 @@ impl Passkeys {
                     .map_err(|_| fail())?;
                 let mut opts = json!(opts)["publicKey"].take();
                 let salt = random::<32>();
-                opts["extensions"] = json!({"prf":{"eval":{"first":salt}}});
+                transport_hints(&mut opts["excludeCredentials"], items(&file, "passkeys"));
+                opts["hints"] = json!([]);
+                opts["extensions"] = json!({"prf":{"eval":{"first":salt}}, "credProps":true});
                 let init = json!({"name":name,"prfSalt":salt,"userHandle":file["userHandle"],"vaultPath":file["vaultPath"]});
                 self.pending.remove(sid);
                 put(
@@ -304,7 +320,20 @@ impl Passkeys {
                 }
                 k["id"] = res["id"].clone();
                 k["publicKey"] = public_key(res, &c)?.into();
-                k["transports"] = json!(c.transports.unwrap_or_default());
+                // With attestation "none", the verifier drops untrusted hints.
+                // These are only used by the browser to locate an authenticator.
+                k["transports"] = items(&res["response"], "transports")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| {
+                        matches!(
+                            *s,
+                            "ble" | "hybrid" | "internal" | "nfc" | "smart-card" | "usb" | "cable"
+                        )
+                    })
+                    .map(Value::from)
+                    .collect::<Vec<_>>()
+                    .into();
                 k["counter"] = c.counter.into();
                 k["backupEligible"] = c.backup_eligible.into();
                 let results = &res["clientExtensionResults"]["prf"];
