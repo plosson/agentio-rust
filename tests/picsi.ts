@@ -24,7 +24,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    if(mode==="race-download")writeFileSync(out,"existing");
    return new Response(mode==="empty"?new Uint8Array():bytes,{headers:{"Content-Type":mode==="html"?"text/html":"IMAGE/PNG; charset=binary"}});
  }
- assert.equal(req.headers.get("uk"),token);
+ assert.equal(req.headers.get("uk"),mode==="literal"?"true":token);
  const fail=(status:number,code:number,message?:string)=>Response.json({code,message},{status});
  if(path==="/user/info"){
    calls.push([path,req.method]);
@@ -85,11 +85,21 @@ async function run(args:string[],rust:boolean,input=""){
 }
 const commands:string[]=require("../catalog.json").docs.commands.map(c=>c.command).filter(c=>c.startsWith("agentio picsi "));
 const covered=new Set<string>();
-async function compare(args:string[],scenario="",ok=true,profile="demo"){
+async function compare(args:string[],scenario="",ok=true,profile="demo",input=""){
  mode=scenario;
  const cmd=["picsi",...args,...profile?["--profile",profile]:[]];
- const expected=await run(cmd,false),actual=await run(cmd,true);
+ const expected=await run(cmd,false,input),actual=await run(cmd,true,input);
  try{
+   if(input){
+     // Bun repaints a masked prompt on stdout. Rust leaves stdout for the
+     // command result. Check both prompts before comparing the result.
+     const prompt="? Picsi session token";
+     assert(expected.stdout.startsWith(prompt)&&expected.stdout.includes("✔ Picsi session token"));
+     assert(actual.err.startsWith(prompt+": "));
+     assert(![expected.stdout,actual.err].some(s=>s.includes(input.trim())&&input.trim()!==""));
+     expected.stdout=expected.stdout.replace(/^.*?\n\x1b\[\?25h/,"");
+     actual.err=actual.err.slice(prompt.length+2);
+   }
    assert.deepEqual(actual,expected);
    assert.equal(expected.status===0,ok,expected.err);
    if(ok)covered.add(commands.find(c=>("agentio "+cmd.join(" ")+" ").startsWith(c+" "))!);
@@ -132,11 +142,69 @@ async function browser(){
 }
 await browser();
 
+// Exiting the sign-in window must interrupt even a partially typed secret.
+async function closeWindow(){
+ const script=home+"/close",record=home+"/close.args";
+ writeFileSync(script,`#!/bin/sh
+printf "%s" "$1" > "$HOME/close.args"
+sleep 0.3
+`,{mode:0o700});
+ calls.length=0;
+ const args=["picsi","profile","add","--profile","cancelled"];
+ const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","picsi::comparison::fixture","--ignored","--nocapture"],{
+   env:{...env(true),AGENTIO_CHROME:script,PICSI_CASE:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:6000});
+ child.stdin.write(token);
+ child.stdin.flush();
+ const [status,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+ assert.equal(status,2);
+ assert(!out.includes(token)&&!err.includes(token));
+ assert(err.includes("The Picsi sign-in window was closed before sign-in completed"),err);
+ const profile=readFileSync(record,"utf8").replace(/^--user-data-dir=/,"");
+ assert(profile.includes("/agentio-picsi-signin-")&&!existsSync(profile));
+ assert.deepEqual(calls,[]);
+}
+await closeWindow();
+
+// Verify terminal state in the same PTY after both success and Ctrl-C.
+async function terminal(cancel:boolean){
+ calls.length=0;
+ const args=["picsi","profile","add","--profile","tty"];
+ const command=[
+   'before=$(stty -g)',
+   '"$RUST_TEST_BIN" --exact picsi::comparison::fixture --ignored --nocapture',
+   'code=$?',
+   '[ "$(stty -g)" = "$before" ] || exit 99',
+   'exit "$code"',
+ ].join("; ");
+ const child=Bun.spawn(["script","-qec",command,"/dev/null"],{
+   env:{...env(true),AGENTIO_CHROME:home+"/browser",PICSI_CASE:JSON.stringify(args)},
+   stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
+ let transcript="",sent=false;
+ for await(const part of child.stdout){
+   transcript+=new TextDecoder().decode(part);
+   if(!sent&&transcript.includes("? Picsi session token: ")){
+     sent=true;
+     child.stdin.write(token+(cancel?"\x03":"x\x7f\r"));
+     child.stdin.flush();
+   }
+ }
+ assert(!transcript.includes(token),"terminal echoed a secret");
+ assert(sent);
+ assert.equal(await child.exited,cancel?1:0,transcript.slice(-240));
+ assert.deepEqual(calls,cancel?[]:[["/user/info","GET"]]);
+ if(!cancel)assert.equal((await run(["picsi","profile","remove","--profile","tty"],true)).status,0);
+}
+await terminal(true);
+await terminal(false);
+await compare(["profile","add","--token=true"],"literal",true,"literal");
+await compare(["profile","remove"],"",true,"literal");
+
 for(const flag of ["--token","--no-browser"]){
- const imported=await run(["picsi","profile","add","--profile",flag.slice(2),flag],true,token+"\n");
- assert.equal(imported.status,0,imported.err);
- assert.deepEqual(imported.calls,[["/user/info","GET"]]);
- assert.equal((await run(["picsi","profile","remove","--profile",flag.slice(2)],true)).status,0);
+ const name=flag.slice(2);
+ await compare(["profile","add",flag],"",true,name,token+"\n");
+ await compare(["profile","remove"],"",true,name);
+ await compare(["profile","add",flag],"",false,name,"  \n");
+ await compare(["profile","add",flag],"",false,name,"bad value\n");
 }
 await compare([...setup,"--read-only"],"",true,"reader");
 await compare(setup,"expired",false,"bad");

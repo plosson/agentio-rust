@@ -15,6 +15,66 @@ pub(crate) fn question(label: &str, secret: bool) -> Result<String> {
     Ok(line.trim().into())
 }
 
+/// Keep watching a sign-in process while waiting for a hidden answer. A
+/// background reader could consume the next prompt after cancellation.
+pub(crate) fn pending_secret(label: &str, mut check: impl FnMut() -> Result<()>) -> Result<String> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use std::io::BufRead;
+    let stdin = io::stdin();
+    let terminal = stdin.is_terminal();
+    let _restore = terminal.then(super::choice::raw_input).transpose()?;
+    eprint!("? {label}: ");
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    let mut input = stdin.lock();
+    loop {
+        check()?;
+        let mut fds = [PollFd::new(&input, PollFlags::IN)];
+        if poll(
+            &mut fds,
+            Some(&Timespec {
+                tv_sec: 0,
+                tv_nsec: 100_000_000,
+            }),
+        )
+        .map_err(io::Error::from)?
+            == 0
+        {
+            continue;
+        }
+        let chunk = input.fill_buf()?;
+        let mut done = chunk.is_empty();
+        let mut used = 0;
+        for &byte in chunk {
+            used += 1;
+            match byte {
+                b'\n' => done = true,
+                b'\r' if terminal => done = true,
+                3 | 4 if terminal => return Err(invalid("Sign-in cancelled")),
+                8 | 127 if terminal => {
+                    bytes.pop();
+                }
+                21 if terminal => bytes.clear(),
+                _ => bytes.push(byte),
+            }
+            if done {
+                break;
+            }
+            if bytes.len() > 64 * 1024 {
+                return Err(invalid(format!("{label} is too long")));
+            }
+        }
+        input.consume(used);
+        if done {
+            if terminal {
+                eprint!("\r\n");
+            }
+            return std::str::from_utf8(&bytes)
+                .map(|s| s.trim().to_owned())
+                .map_err(|_| invalid(format!("Invalid {label}")));
+        }
+    }
+}
+
 pub(crate) fn ask(spec: &Value) -> Result<String> {
     answer_or_ask(spec, None)
 }

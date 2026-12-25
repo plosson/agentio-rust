@@ -84,6 +84,8 @@ impl Window {
             .args([
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--disable-background-networking",
+                "--disable-extensions",
                 "--disable-sync",
                 "--new-window",
                 "https://www.picsi.ai/studio",
@@ -105,15 +107,30 @@ impl Window {
     }
 }
 pub(super) fn session(a: &Args) -> Result<String> {
-    if let Some(raw) = a.get("token").filter(|v| *v != "true") {
-        return Ok(raw.trim().into());
+    let spec = json!({"label":"Picsi session token", "kind":"secret"});
+    if a.has("token") || a.has("no-browser") {
+        let bare = a
+            .supplied
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "token")
+            .is_some_and(|(_, bare)| *bare);
+        return setup::answer_or_ask(&spec, if bare { None } else { a.get("token") });
     }
-    let _window = if a.has("token") || a.has("no-browser") {
-        None
-    } else {
-        let window = Window::open()?;
-        eprintln!("Paste your Picsi session token here to finish. Do not enter a Discord token.");
-        Some(window)
-    };
-    prompt("Picsi session token", true)
+    let mut window = Window::open()?;
+    eprintln!("Paste your Picsi session token here to finish. Do not enter a Discord token.");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let value = setup::pending_secret(text(&spec, "label"), || {
+        let fail = |reason: &str| Error("AUTH_FAILED", format!("{reason}\nSuggestion: {IMPORT}"));
+        if window.child.try_wait()?.is_some() {
+            return Err(fail(
+                "The Picsi sign-in window was closed before sign-in completed",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(fail("Picsi sign-in timed out"));
+        }
+        Ok(())
+    })?;
+    setup::answer_or_ask(&spec, Some(&value))
 }

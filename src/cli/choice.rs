@@ -2,7 +2,15 @@ use super::*;
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 use std::io::{self, IsTerminal, Read};
 
-struct Restore(Termios);
+pub(super) struct Restore(Termios);
+pub(super) fn raw_input() -> Result<Restore> {
+    let input = io::stdin();
+    let original = tcgetattr(&input).map_err(io::Error::from)?;
+    let mut raw = original.clone();
+    raw.make_raw();
+    tcsetattr(&input, OptionalActions::Now, &raw).map_err(io::Error::from)?;
+    Ok(Restore(original))
+}
 impl Drop for Restore {
     fn drop(&mut self) {
         let _ = tcsetattr(io::stdin(), OptionalActions::Now, &self.0);
@@ -39,11 +47,7 @@ fn choose(
         return Err(invalid("No choices available"));
     }
     let mut input = io::stdin().lock();
-    let original = tcgetattr(&input).map_err(io::Error::from)?;
-    let mut raw = original.clone();
-    raw.make_raw();
-    tcsetattr(&input, OptionalActions::Now, &raw).map_err(io::Error::from)?;
-    let restore = Restore(original);
+    let restore = raw_input()?;
     let mut index = initial.min(choices.len() - 1);
     let mut digits = String::new();
     let clean = |s: &str| s.chars().filter(|ch| !ch.is_control()).collect::<String>();
