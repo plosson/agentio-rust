@@ -201,18 +201,64 @@ pub fn register(cat: &mut Value, raw: &[&str]) -> Result<bool> {
         return Ok(false);
     };
     let mut found = false;
+    let mut docs = vec![];
+    let mut rows = vec![];
+    let mut profiles = vec![];
     for p in load(env::split_paths(&paths))? {
         let id = text(&p.spec, "id");
         if cat["help"].get(id).is_some() {
             return Err(invalid(format!("Duplicate service id: {id}")));
         }
-        schema::register(cat, &p.spec)?;
+        schema::register(cat, &p.spec, &mut docs)?;
+        rows.push((id.to_owned(), text(&p.spec, "description").to_owned()));
+        if p.spec["profile"].is_object() {
+            profiles.push(id.to_owned())
+        }
         cat["external"][id] = json!({"file":p.file,"spec":p.spec});
         if raw.first() == Some(&id) {
             found = true
         }
     }
+    crate::dynamic::install(cat, rows, &profiles, docs);
     Ok(found)
+}
+pub fn show_help(cat: &Value, args: &[&str]) -> Result<bool> {
+    let mut path = args[0].to_owned();
+    let mut rest = &args[1..];
+    let mut explicit = false;
+    while cat["syntax"].get(format!("agentio {path}")).is_none() {
+        let Some((&word, tail)) = rest.split_first() else {
+            if explicit {
+                break;
+            }
+            eprint!("{}", text(&cat["help"], &path));
+            return Err(Error("PARTIAL_FAILURE", String::new()));
+        };
+        rest = tail;
+        if word == "help" {
+            explicit = true;
+            continue;
+        }
+        if word.starts_with('-') {
+            return Ok(false);
+        }
+        let next = format!("{path} {word}");
+        if cat["help"].get(&next).is_none() {
+            let prefix = format!("{path} ");
+            let names = cat["help"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter_map(|s| s.strip_prefix(&prefix))
+                .filter(|s| !s.contains(' '));
+            return Err(unknown_command(word, names.chain(["help"])));
+        }
+        path = next;
+    }
+    if explicit {
+        print!("{}", text(&cat["help"], &path))
+    }
+    Ok(explicit)
 }
 fn camel(k: &str) -> String {
     let mut segments = k.split('-');
@@ -242,7 +288,9 @@ fn options(a: &Args, cat: &Value) -> Value {
                 o[camel(name)] = true.into()
             }
         } else if flag["repeatable"] != true
-            && let Some(v) = flag.get("defaultValue")
+            && let Some(v) = cat["pluginDefaults"][&path]
+                .get(text(flag, "long"))
+                .or_else(|| flag.get("defaultValue"))
         {
             o[camel(k)] = v.clone()
         }
@@ -371,11 +419,14 @@ pub struct Prepared<'a> {
 pub fn prepare<'a>(cat: &'a Value, a: &'a Args) -> Result<Prepared<'a>> {
     let id = &a.path[0];
     let (file, spec) = plugin(cat, id);
-    let op = a.path[1..].join(" ");
     let opts = options(a, cat);
     let cmd = items(spec, "commands")
         .iter()
-        .find(|v| v["path"] == op)
+        .find(|v| {
+            text(v, "path")
+                .split_whitespace()
+                .eq(a.path[1..].iter().map(String::as_str))
+        })
         .ok_or_else(|| invalid("Unknown plugin command"))?;
     let mut args = json!({});
     for (i, d) in items(cmd, "arguments").iter().enumerate() {
@@ -405,6 +456,7 @@ pub fn prepare<'a>(cat: &'a Value, a: &'a Args) -> Result<Prepared<'a>> {
             }
         }
     }
+    let op = text(cmd, "path").to_owned();
     Ok(Prepared {
         file,
         id,

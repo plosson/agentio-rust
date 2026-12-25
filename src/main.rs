@@ -8,6 +8,7 @@ mod compat;
 mod daemon;
 mod discourse;
 mod dropbox;
+mod dynamic;
 mod elastic;
 mod external;
 mod falco;
@@ -107,6 +108,9 @@ fn run(
     ) && let Some(home) = config_dir()
     {
         mcp::register(cat, &home);
+    }
+    if external && external::show_help(cat, args)? {
+        return Ok(());
     }
     if matches!(args, ["reauth"] | ["reauth", "--all"]) {
         let home = config_dir().ok_or_else(|| config("Missing HOME"))?;

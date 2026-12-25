@@ -56,38 +56,6 @@ pub fn register(cat: &mut Value, home: &Path) {
             docs.push(entry.metadata);
         }
     }
-    if rows.is_empty() {
-        return;
-    }
-    let commands = cat["docs"]["commands"].as_array_mut().unwrap();
-    let index = commands
-        .iter()
-        .position(|c| c["group"] == "meta")
-        .unwrap_or(commands.len());
-    commands.splice(index..index, docs);
-    let services = rows
-        .iter()
-        .map(|(id, _)| id.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut pages = vec![];
-    for entry in commands {
-        let Some(op) = text(entry, "command").strip_prefix("agentio profile ") else {
-            continue;
-        };
-        if !matches!(op, "add" | "rename" | "remove" | "reauth") {
-            continue;
-        }
-        let page = format!("profile {op}");
-        let desc = &mut entry["argumentDetails"][0]["description"];
-        if let Some(prefix) = desc.as_str().and_then(|s| s.strip_suffix(')')) {
-            let updated = format!("{prefix}, {services})");
-            *desc = updated.clone().into();
-            pages.push((page, updated));
-        }
-    }
-    for (page, updated) in pages {
-        cat["help"][&page] = help::profile_services(text(&cat["help"], &page), &updated).into();
-    }
-    cat["help"][""] = help::services(text(&cat["help"], ""), rows).into();
+    let ids = rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+    crate::dynamic::install(cat, rows, &ids, docs);
 }

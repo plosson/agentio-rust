@@ -74,6 +74,24 @@ try{
     assert(!output.includes("agentio hidden"));
     assert(output.includes("shared"));
   }
+  const plugin=dir+'/local.ts';
+  const module=(id:string)=>`export default {apiVersion:1,id:"${id}",displayName:"Local",description:"Local extension",
+    profile:{setup(){return {credentials:{}}},validate(){return {valid:true}}},
+    commands:[{path:"items list",description:"Local items",examples:["agentio ${id} items list"],run(){return []}}]}`;
+  await Bun.write(plugin,module("localext"));
+  const mixed={...env,AGENTIO_HOME:dir+'/client',AGENTIO_TOKEN:reader,AGENTIO_PLUGIN_PATHS:plugin};
+  for(const args of [['--help'],['profile','add','--help'],['docs','--format','json'],['skill','--list']]){
+    const output=await run(args,0,false,mixed);
+    assert.equal(output,await run(args,0,true,mixed));
+    assert(output.includes("localext")&&output.includes("shared"));
+    assert(!output.includes("agentio hidden"));
+  }
+  await Bun.write(plugin,module("shared"));
+  for(const args of [['shared','--help'],['skill','shared'],['docs','--service','shared']]){
+    const output=await run(args,0,false,mixed);
+    assert.equal(output,await run(args,0,true,mixed));
+    assert(output.includes("Local")&&!output.includes("get-note"));
+  }
   const get=(id,key)=>fetch(url+'/v1/services/'+id,{headers:{authorization:'Bearer '+key}});
   assert.equal((await get('hidden',reader)).status,404);
   const old=await (await get('shared',token)).json();

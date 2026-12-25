@@ -17,11 +17,14 @@ const other=save(dir+"/a.mjs","export const plugin="+spec.replace('id:"demo"','i
 save(dir+"/skip.d.ts","invalid");save(dir+"/skip.txt","invalid");mkdirSync(dir+"/nested");
 const env={...base,AGENTIO_PLUGIN_PATHS:dir};
 const profile=save(home+"/account.js",`export default {apiVersion:1,id:"account",displayName:"Accounts",description:"Account management",
- profile:{refresh:{secretFields:["private"],applies(){return process.env.TEST_STALE==="1"},isStale(){return true},run(){throw Error("denied write refreshed credentials")}},setup(){return {credentials:{label:"mock"},suggestedProfileName:"primary"}},validate(){return {valid:true}}},
+ profile:{browserSignIn:true,addOptions:[{flags:"--label <value>",description:"Label"}],refresh:{secretFields:["private"],applies(){return process.env.TEST_STALE==="1"},isStale(){return true},run(){throw Error("denied write refreshed credentials")}},setup(){return {credentials:{label:"mock"},suggestedProfileName:"primary"}},validate(){return {valid:true}}},
  commands:[
  {path:"nested edit",description:"Update an item",examples:["agentio account nested edit"],access:"write",run(){return "done"}},
  {path:"info",description:"Inspect account",examples:["agentio account info"],input:"text",run(s,c){return {profile:c.profile,credentials:c.credentials,...s}}},
  {path:"failure",description:"Error code",examples:["agentio account failure NOT_FOUND"],arguments:[{name:"code",description:"Code",required:true}],run(s,c){c.fail(s.args.code,"failure","retry")}},
+ {path:"nested    list",description:"Inspect nested values",examples:["agentio account nested list","agentio account nested list --enabled"],options:[
+    {flags:"--enabled",description:"Enable",defaultValue:false},{flags:"--empty <value>",description:"Empty",defaultValue:""},{flags:"--count <n>",description:"Count",defaultValue:"1"}
+ ],run(s){return s.options}},
  {path:"fail",description:"Error",examples:["agentio account fail"],run(s,c){c.fail("NOT_FOUND","missing","retry")}},
  {path:"unexpected",description:"Error",examples:["agentio account unexpected"],run(){throw Error("oops")}},
  {path:"format",description:"Format",examples:["agentio account format"],run(){return 123},format(v){return "value="+v}}
@@ -68,8 +71,15 @@ try{
  for(const flags of [["--style"],["--style","false"],["--ids","x","y","--tag","a"],["--style","--json"],["--style=two"],["--tag","one","--size","3","--tag","two"]])check(["demo","show","foo",...flags],env);
  for(const input of ["bad","  ","{","true","null","[1,2]"])check(["demo","show","foo","--json"],env,input);
  check(["demo","show","foo"],{...base,AGENTIO_PLUGIN_PATHS:"  "+dir+"  "});
+ const both={...base,AGENTIO_PLUGIN_PATHS:file+":"+profile};
+ for(const path of ["demo","demo show","account","account nested","account nested edit","account nested list","account info","account profile","account profile add","account profile update","account profile remove","account profile list","account profile rename","profile add","profile rename","profile remove","profile reauth"]){
+   check([...path.split(" "),"--help"],both);
+ }
+ for(const args of [[],["--help"],["skill","--list"],["skill","account"],["skill","demo"],["docs","--format","json","--service","demo,account"],["docs","--service","account,demo"],["docs","--format","json"],["docs"]])check(args,both);
+ for(const cmd of ["account","account profile","account nested","account nested nope","demo help show","account nested help edit","account nestde","account profil","account help"])check(cmd.split(" "),both);
  check(["account","info"],configured);
  assert.equal(run(["account","profile","add","--read-only"],true,configured).status,0);
+ for(const flags of [[],["--enabled"],["--json","--count","2"]])check(["account","nested","list",...flags],configured);
  const stale={...configured,TEST_STALE:"1"};
  check(["account","nested","edit"],stale);
  assert.equal(run(["account","nested","edit"],true,stale).status,2);

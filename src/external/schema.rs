@@ -1,4 +1,5 @@
 use super::*;
+use crate::dynamic::{self, Rows};
 fn identifier(id: &str) -> bool {
     id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && id
@@ -15,7 +16,13 @@ fn option(o: &Value) -> Result<Value> {
         .iter()
         .find(|s| s.starts_with("--") && identifier(&s[2..]))
         .ok_or_else(|| invalid(format!("Invalid option flags: {flags}")))?;
-    let mut v = json!({"long":long,"flags":flags,"description":text(o,"description")});
+    let mut v = json!({"flags":flags,"description":text(o,"description")});
+    if o["repeatable"] != true
+        && let Some(val) = o.get("defaultValue")
+    {
+        v["defaultValue"] = val.clone()
+    }
+    v["long"] = json!(long);
     if let Some(short) = parts
         .iter()
         .find(|s| s.starts_with('-') && !s.starts_with("--"))
@@ -34,10 +41,11 @@ fn option(o: &Value) -> Result<Value> {
             v["variadic"] = true.into()
         }
     }
-    for k in ["repeatable", "defaultValue"] {
-        if let Some(x) = o.get(k) {
-            v[k] = x.clone()
-        }
+    if o["repeatable"] == true && v["variadic"] != true {
+        v["repeatable"] = true.into()
+    }
+    if long.starts_with("--no-") {
+        v["negates"] = true.into()
     }
     Ok(v)
 }
@@ -160,100 +168,164 @@ pub(super) fn validate(p: &Value) -> Result<()> {
     }
     Ok(())
 }
-fn add(cat: &mut Value, id: &str, cmd: &Value, opts: Vec<Value>) {
-    let path = format!("{} {}", id, text(cmd, "path"));
-    let full = format!("agentio {path}");
-    let syntax = items(cmd, "arguments");
-    let args = syntax
-        .iter()
-        .map(|d| {
-            let label = format!(
-                "{}{}",
-                text(d, "name"),
-                if d["variadic"] == true { "..." } else { "" }
-            );
-            if d["required"] == true {
-                format!("<{label}>")
-            } else {
-                format!("[{label}]")
-            }
-        })
-        .collect::<Vec<_>>();
-    let desc = text(cmd, "description");
-    let mut help = format!(
-        "Usage: {full} [options] {}\n\n{desc}\n\nOptions:\n",
-        args.join(" ")
-    );
-    for o in &opts {
-        help.push_str(&format!(
-            "  {}  {}\n",
-            text(o, "flags"),
-            text(o, "description")
-        ))
-    }
-    help.push_str("  -h, --help  display help for command\n");
-    for e in items(cmd, "examples") {
-        if let Some(s) = e.as_str() {
-            help.push_str(&format!("\n  {s}\n"))
-        }
-    }
-    cat["help"][&path] = json!(help);
-    cat["syntax"][&full] = json!(syntax);
-    cat["docs"]["commands"].as_array_mut().unwrap().push(json!({"command":full,"group":"service","description":desc,"arguments":args,"argumentDetails":syntax,"options":opts,"output":"text","examples":items(cmd,"examples")}));
+
+// Keep declaration order among siblings while visiting nested groups depth first.
+#[derive(Default)]
+struct Node<'a> {
+    children: Vec<(&'a str, Node<'a>)>,
+    spec: Option<&'a Value>,
 }
-pub(super) fn register(cat: &mut Value, p: &Value) -> Result<()> {
-    let id = text(p, "id");
-    let mut help = format!(
-        "Usage: agentio {id} [options] [command]\n\n{}\n\nCommands:\n",
-        text(p, "description")
-    );
-    let profile = &p["profile"];
-    let prof = option(&json!({"flags":"--profile <name>","description":"Profile name"}))?;
-    for cmd in items(p, "commands") {
-        let mut opts = options(cmd, "options")?;
-        if profile.is_object() {
-            opts.push(prof.clone())
-        }
-        opts.push(option(
-            &json!({"flags":"--json","description":"Output structured JSON"}),
-        )?);
-        add(cat, id, cmd, opts);
-        help.push_str(&format!(
-            "  {}  {}\n",
-            text(cmd, "path"),
-            text(cmd, "description")
-        ))
-    }
-    if profile.is_object() {
-        let mut opts = options(profile, "addOptions")?;
-        opts.extend([prof, option(&json!({"flags":"--read-only"}))?]);
-        if profile["browserSignIn"] == true {
-            opts.push(option(&json!({"flags":"--no-browser"}))?)
-        }
-        add(
-            cat,
-            id,
-            &json!({"description":format!("Add a new {} profile",text(p,"displayName")),"path":"profile add"}),
-            opts,
-        );
-        for op in ["list", "remove", "rename", "update"] {
-            let src = format!("agentio notes profile {op}");
-            if let Some(mut cmd) = items(&cat["docs"], "commands")
+impl<'a> Node<'a> {
+    fn insert(&mut self, cmd: &'a Value) {
+        let mut node = self;
+        for word in text(cmd, "path").split_whitespace() {
+            let index = node
+                .children
                 .iter()
-                .find(|v| v["command"] == src)
-                .cloned()
-            {
-                let dest = format!("agentio {id} profile {op}");
-                cmd["command"] = json!(dest);
-                cat["syntax"][&dest] = cat["syntax"][&src].clone();
-                cat["docs"]["commands"].as_array_mut().unwrap().push(cmd);
-                cat["help"][format!("{id} profile {op}")] =
-                    json!(text(&cat["help"], &format!("notes profile {op}")).replace("notes", id))
+                .position(|(name, _)| *name == word)
+                .unwrap_or_else(|| {
+                    node.children.push((word, Node::default()));
+                    node.children.len() - 1
+                });
+            node = &mut node.children[index].1;
+        }
+        node.spec = Some(cmd)
+    }
+    fn rows(&self) -> Rows {
+        self.children
+            .iter()
+            .map(|(name, child)| {
+                let mut label = name.to_string();
+                let Some(cmd) = child.spec else {
+                    return (label, String::new());
+                };
+                label.push_str(" [options]");
+                for arg in items(cmd, "arguments") {
+                    label.push(' ');
+                    label.push_str(&syntax(arg))
+                }
+                (label, text(cmd, "description").into())
+            })
+            .collect()
+    }
+    fn render(&self, cat: &mut Value, docs: &mut Vec<Value>, path: &str, p: &Value) -> Result<()> {
+        let root = !path.contains(' ');
+        let profile = p["profile"].is_object();
+        let mut rows = self.rows();
+        if root && profile {
+            rows.push((
+                "profile".into(),
+                format!("Manage {} profiles", text(p, "displayName")),
+            ));
+        }
+        let full = format!("agentio {path}");
+        let mut metadata =
+            json!({"command":full,"description":if root{text(p,"description")}else{""}});
+        let mut examples = vec![];
+        if let Some(cmd) = self.spec {
+            let mut opts = options(cmd, "options")?;
+            if profile {
+                opts.push(option(&json!({"flags":"--profile <name>","description":"Profile name (optional if only one profile exists)"}))?)
+            }
+            opts.push(option(
+                &json!({"flags":"--json","description":"Output structured JSON"}),
+            )?);
+            let args = items(cmd, "arguments");
+            let details=args.iter().map(|arg|{
+                let mut d=json!({"name":arg["name"],"description":text(arg,"description"),"required":arg["required"]==true});
+                if arg["variadic"]==true{d["variadic"]=true.into()}
+                d
+            }).collect::<Vec<_>>();
+            metadata = json!({"command":full,"description":text(cmd,"description"),"group":"service","output":"text",
+                "arguments":args.iter().map(syntax).collect::<Vec<_>>(),"argumentDetails":details,"options":opts});
+            examples = items(cmd, "examples")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        let page = dynamic::page(metadata, rows, examples);
+        cat["help"][path] = page.help.into();
+        if self.spec.is_some() {
+            cat["examples"][&full] = page.examples.into();
+            cat["syntax"][&full] = page.metadata["argumentDetails"].clone();
+            docs.push(reference(cat, page.metadata));
+        }
+        for (name, child) in &self.children {
+            child.render(cat, docs, &format!("{path} {name}"), p)?
+        }
+        Ok(())
+    }
+}
+// Keep boolean and empty defaults intact for command execution. The docs
+// contract represents nonempty defaults as text and omits the others.
+fn reference(cat: &mut Value, mut meta: Value) -> Value {
+    let path = text(&meta, "command").to_owned();
+    for opt in meta["options"].as_array_mut().unwrap() {
+        if let Some(value) = opt.get("defaultValue") {
+            cat["pluginDefaults"][&path][text(opt, "long")] = value.clone();
+            if value == "" {
+                opt.as_object_mut().unwrap().shift_remove("defaultValue");
+            } else if !value.is_string() {
+                opt["defaultValue"] = value.to_string().into();
             }
         }
-        help.push_str("  profile  Manage profiles\n");
-        cat["services"].as_array_mut().unwrap().push(json!(id))
     }
-    cat["help"][id] = json!(help);
+    meta
+}
+fn syntax(arg: &Value) -> String {
+    let mut name = text(arg, "name").to_owned();
+    if arg["variadic"] == true {
+        name.push_str("...")
+    }
+    if arg["required"] == true {
+        format!("<{name}>")
+    } else {
+        format!("[{name}]")
+    }
+}
+
+pub(super) fn register(cat: &mut Value, p: &Value, docs: &mut Vec<Value>) -> Result<()> {
+    let id = text(p, "id");
+    let title = text(p, "displayName");
+    let mut root = Node::default();
+    for cmd in items(p, "commands") {
+        root.insert(cmd)
+    }
+    root.render(cat, docs, id, p)?;
+    cat["plugins"][id] = json!({"title":title,"description":p["description"]});
+    let profile = &p["profile"];
+    if profile.is_object() {
+        cat["help"][format!("{id} profile")] = dynamic::profile_group(id, title).help.into();
+        for action in ["list", "update", "rename", "remove"] {
+            let page = dynamic::profile_command(cat, id, title, action)?;
+            let path = format!("{id} profile {action}");
+            cat["help"][&path] = page.help.into();
+            cat["syntax"][format!("agentio {path}")] = json!([]);
+            docs.push(reference(cat, page.metadata));
+        }
+        let mut opts = vec![
+            option(&json!({"flags":"--profile <name>","description":"Profile name"}))?,
+            option(
+                &json!({"flags":"--read-only","description":"Create as read-only profile (blocks write operations)"}),
+            )?,
+        ];
+        if profile["browserSignIn"] == true {
+            opts.push(option(&json!({"flags":"--no-browser","description":"Print the sign-in URL and paste the redirect back, without opening a browser"}))?)
+        }
+        opts.extend(options(profile, "addOptions")?);
+        let path = format!("{id} profile add");
+        let full = format!("agentio {path}");
+        let page = dynamic::page(
+            json!({"command":full,"description":format!("Add a new {title} profile"),
+            "group":"profile","output":"text","arguments":[],"argumentDetails":[],"options":opts}),
+            vec![],
+            vec![],
+        );
+        cat["help"][&path] = page.help.into();
+        cat["syntax"][&full] = json!([]);
+        docs.push(reference(cat, page.metadata));
+        cat["services"].as_array_mut().unwrap().push(json!(id));
+    }
     Ok(())
 }
