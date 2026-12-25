@@ -85,6 +85,7 @@ run_dev bun tests/service-concurrency.ts
 run_dev bun tests/setup-concurrency.ts
 run_dev bun tests/reauth.ts
 run_dev bun tests/choices.ts
+run_dev bun tests/choice-search.ts
 run_dev bun tests/profiles.ts
 run_dev bun tests/profile-list.ts
 run_dev bun tests/secrets.ts

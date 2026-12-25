@@ -48,7 +48,9 @@ try{
    const stopped=await choose(binary,"reauth",[["Select profiles to re-authenticate:","\x04"]]);
    assert(!stopped.includes("Skipping notes")&&!stopped.includes("Done."));
    assert(before.equals(readFileSync(vault)));
-   for(const [keys,expected] of [["\x1b[1;5B ",["first","third"]],["\x1b[1;2B\x1b[1;2A ",["second","third"]],["2",["first","third"]],["a3",["third"]],["1i",["first"]],["a",[]]] as const){
+   for(const [keys,expected] of [["\x1b[1;5B ",["first","third"]],["\x1b[1;2B\x1b[1;2A ",["second","third"]],["2",["first","third"]],["a3",["third"]],["1i",["first"]],["a",[]],
+     ["2\x04",["first","third"]],[" \x04",["second","third"]],["\x013",["third"]],
+     ["\x1b2",["first","third"]],["\x1ba2",["second"]],["\x1bi3",["third"]]] as const){
      const result=await choose(binary,"reauth",[["Select profiles to re-authenticate:",keys+"\r"]],!!expected.length);
      assert.deepEqual([...result.matchAll(/Skipping notes \/ (\w+)/g)].map(m=>m[1]),expected);
      if(!expected.length)assert(!result.includes("Done."));

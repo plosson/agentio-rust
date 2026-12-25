@@ -13,8 +13,15 @@ enum Feedback {
     Hidden,
 }
 
+pub(super) enum Key {
+    Plain(u8),
+    Meta(u8),
+    Sequence(u8),
+}
+
 #[derive(Default)]
-struct Line {
+pub(super) struct Line {
+    sequence: Vec<u8>,
     value: Zeroizing<String>,
     cursor: usize,
     // Readline's kill ring belongs to just this question. Never carry a
@@ -25,6 +32,50 @@ struct Line {
 }
 
 impl Line {
+    pub(super) fn text(&self) -> &str {
+        &self.value
+    }
+    pub(super) fn clear(&mut self) {
+        self.value.clear();
+        self.cursor = 0;
+        self.pasted = false;
+    }
+
+    // Decode an entire key before interpreting a shortcut. Numeric CSI
+    // parameters and UTF-8 continuation bytes are never separate choices.
+    pub(super) fn key(&mut self, byte: u8, input: &mut impl Read) -> Result<Option<Key>> {
+        if byte == 27 {
+            self.sequence.clear();
+            self.sequence.push(byte);
+            return Ok(None);
+        }
+        if self.sequence.is_empty() {
+            self.edit(byte, input)?;
+            return Ok(Some(Key::Plain(byte)));
+        }
+        if self.sequence.len() == 1 {
+            if matches!(byte, b'[' | b'O') {
+                self.sequence.push(byte);
+                return Ok(None);
+            }
+            self.sequence.clear();
+            self.meta(byte);
+            return Ok(Some(Key::Meta(byte)));
+        }
+        self.sequence.push(byte);
+        if (0x40..=0x7e).contains(&byte) {
+            let mut sequence = std::mem::take(&mut self.sequence);
+            self.escape(&sequence[2..]);
+            sequence.clear();
+            self.sequence = sequence;
+            return Ok(Some(Key::Sequence(byte)));
+        }
+        if self.sequence.len() >= 16 {
+            self.sequence.clear();
+        }
+        Ok(None)
+    }
+
     fn left(&mut self) {
         if let Some((pos, _)) = self.value[..self.cursor].char_indices().next_back() {
             self.cursor = pos;
@@ -375,7 +426,6 @@ fn edit_line(
     };
     let mut masked = 0;
     let mut position = 0;
-    let mut escape = Vec::new();
     loop {
         output.flush()?;
         if piped.is_some() {
@@ -389,7 +439,7 @@ fn edit_line(
             return Err(Error("PROMPT_CLOSED", String::new()));
         }
         // An incomplete escape sequence must never swallow Enter or Ctrl+C.
-        let escaped = !escape.is_empty();
+        let escaped = !line.sequence.is_empty();
         let before = line.value.len();
         let at_end = line.cursor == before;
         match byte[0] {
@@ -410,7 +460,7 @@ fn edit_line(
                     write!(output, "{}\r\n", message.lines().next().unwrap_or_default())?;
                     line.cursor = line.value.len();
                     line.pasted = false;
-                    escape.clear();
+                    line.sequence.clear();
                     position = masked;
                     draw(&mut output, &line, default)?;
                     continue;
@@ -459,32 +509,11 @@ fn edit_line(
                 line.value.push_str(default.take().unwrap());
                 line.cursor = line.value.len();
             }
-            27 => {
-                escape.clear();
-                escape.push(27);
-                continue;
-            }
-            b if escaped => {
-                if escape.len() == 1 {
-                    if matches!(b, b'[' | b'O') {
-                        escape.push(b);
-                        continue;
-                    }
-                    line.meta(b);
-                    escape.clear();
-                } else {
-                    escape.push(b);
-                    if (0x40..=0x7e).contains(&b) {
-                        line.escape(&escape[2..]);
-                        escape.clear();
-                    } else if escape.len() < 16 {
-                        continue;
-                    } else {
-                        escape.clear()
-                    }
+            b => {
+                if line.key(b, &mut input)?.is_none() {
+                    continue;
                 }
             }
-            b => line.edit(b, &mut input)?,
         }
         if (!tty && piped.is_none()) || feedback == Feedback::Hidden {
             continue;

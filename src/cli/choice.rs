@@ -1,3 +1,4 @@
+use super::editor::{Key, Line};
 use super::*;
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 use std::io::{self, IsTerminal, Read};
@@ -45,17 +46,24 @@ fn choose(
         ));
     }
     if choices.is_empty() {
-        return Err(invalid("No choices available"));
+        let kind = if multiple { "checkbox" } else { "select" };
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            format!("[{kind} prompt] No selectable choices. All choices are disabled."),
+        ));
     }
     let mut input = io::stdin().lock();
     let restore = raw_input()?;
     let mut index = initial.min(choices.len() - 1);
-    let mut search = Vec::new();
+    let mut search = Line::default();
     let mut last_key = Instant::now();
     let clean = |s: &str| s.chars().filter(|ch| !ch.is_control()).collect::<String>();
     let names = choices.iter().map(|name| clean(name)).collect::<Vec<_>>();
     let mut checked = vec![checked_default.unwrap_or_default(); choices.len()];
-    let mut escaped = 0;
+    let prefixes = names
+        .iter()
+        .map(|name| name.to_lowercase())
+        .collect::<Vec<_>>();
     let hint = if multiple {
         "Space or number to toggle, a for all, i to invert"
     } else {
@@ -77,6 +85,9 @@ fn choose(
         }
         let mut byte = [0];
         input.read_exact(&mut byte)?;
+        if !multiple && last_key.elapsed() >= Duration::from_millis(700) {
+            search.clear();
+        }
         match byte[0] {
             3 => {
                 drop(restore);
@@ -86,12 +97,9 @@ fn choose(
                     "User force closed the prompt with SIGINT".into(),
                 ));
             }
-            4 => {
+            4 if search.text().is_empty() => {
                 // Ctrl+D closes an empty readline prompt without committing
                 // the highlighted option. With text it acts as Delete.
-                if !search.is_empty() && last_key.elapsed() < Duration::from_millis(700) {
-                    continue;
-                }
                 drop(restore);
                 eprintln!();
                 std::process::exit(0);
@@ -115,70 +123,76 @@ fn choose(
                 eprintln!();
                 return Ok(selected);
             }
-            b' ' if multiple && escaped == 0 => {
+            _ => {}
+        }
+        let Some(key) = search.key(byte[0], &mut input)? else {
+            continue;
+        };
+        last_key = Instant::now();
+        match key {
+            Key::Sequence(direction @ (b'A' | b'B')) => {
+                if !multiple {
+                    search.clear();
+                }
+                index = if direction == b'A' {
+                    index.saturating_sub(1)
+                } else {
+                    (index + 1).min(choices.len() - 1)
+                };
+            }
+            Key::Plain(b' ') if multiple => {
                 checked[index] = !checked[index];
                 changed = true;
             }
-            b'a' | b'A' if multiple && escaped == 0 => {
+            Key::Plain(b'a' | b'A' | 1) | Key::Meta(b'a' | b'A') if multiple => {
                 let all = checked.iter().all(|v| *v);
                 checked.fill(!all);
                 changed = true;
             }
-            b'i' | b'I' if multiple && escaped == 0 => {
+            Key::Plain(b'i' | b'I') | Key::Meta(b'i' | b'I') if multiple => {
                 checked.iter_mut().for_each(|v| *v = !*v);
                 changed = true;
             }
-            27 => {
-                escaped = 1;
-                continue;
-            }
-            b'[' | b'O' if escaped == 1 => {
-                escaped = 2;
-                continue;
-            }
-            // Modified arrows include numeric parameters such as 1;5.
-            // Consume them as part of the key, never as checkbox shortcuts.
-            0x20..=0x3f if escaped == 2 => continue,
-            b'A' if escaped == 2 => index = index.saturating_sub(1),
-            b'B' if escaped == 2 => index = (index + 1).min(choices.len() - 1),
-            n @ b'1'..=b'9' if multiple && escaped == 0 => {
+            Key::Plain(n @ b'1'..=b'9') | Key::Meta(n @ b'1'..=b'9') if multiple => {
                 let position = (n - b'1') as usize;
                 if position < choices.len() {
                     index = position;
-                    changed = true;
                     checked[index] = !checked[index];
+                    changed = true;
                 }
             }
-            n if !multiple && escaped == 0 && n >= 32 && n != 127 => {
-                if last_key.elapsed() >= Duration::from_millis(700) {
-                    search.clear();
-                }
-                last_key = Instant::now();
-                search.push(n);
-                if let Ok(prefix) = std::str::from_utf8(&search) {
-                    let prefix = prefix.to_lowercase();
-                    let found = if prefix.bytes().all(|b| b.is_ascii_digit()) {
-                        prefix
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|n| n.checked_sub(1))
-                            .filter(|n| *n < choices.len())
-                    } else {
-                        names
-                            .iter()
-                            .position(|name| name.to_lowercase().starts_with(&prefix))
-                    };
-                    if let Some(position) = found {
-                        index = position
+            Key::Plain(8 | 127) | Key::Meta(8 | 127) if !multiple => search.clear(),
+            _ if !multiple => {
+                let prefix = search.text().to_lowercase();
+                if matches!(key, Key::Plain(b'0'..=b'9'))
+                    && let Some(n) = choice_number(&prefix)
+                {
+                    if n.fract() == 0. && n >= 1. && n <= choices.len() as f64 {
+                        index = n as usize - 1;
                     }
+                } else if let Some(position) =
+                    prefixes.iter().position(|name| name.starts_with(&prefix))
+                {
+                    index = position;
                 }
-                continue;
             }
-            _ => (),
+            _ => {}
         }
-        search.clear();
-        escaped = 0;
     }
+}
+
+// Inquirer uses Number(line) on digit keys. The search is already lowercase.
+fn choice_number(prefix: &str) -> Option<f64> {
+    let value = prefix.trim_matches(js_space);
+    for (marker, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
+        if let Some(digits) = value.strip_prefix(marker) {
+            if digits.starts_with('+') {
+                return None;
+            }
+            return u64::from_str_radix(digits, radix).ok().map(|n| n as f64);
+        }
+    }
+    value.parse().ok()
 }
 
 /// Keep the current selection and its neighbors visible, even in a long list.
