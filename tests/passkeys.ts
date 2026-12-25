@@ -4,7 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { SoftAuthenticator } from "../../tests/helpers/authenticator";
+import { cbor, type Cbor, SoftAuthenticator } from "../../tests/helpers/authenticator";
 import { unwrapPassphrase } from "../../src/vault/passkey-store";
 if (!await Bun.file('/.dockerenv').exists()) throw Error('Run only in Docker');
 const bun=['bun','../src/index.ts'], rust=['./target/release/agentio'];
@@ -156,5 +156,49 @@ await daemonTest(async(api,origin)=>{
  await api('passkeys/unlock',{response});
  assert((await api('session')).authenticated);
 });
+if(cmd===bun){
+ // Enroll a real Ed25519 credential on Bun alongside the remaining ES256 key.
+ const ed=new SoftAuthenticator({prfAtCreate:true});
+ const pair=await crypto.subtle.generateKey("Ed25519",true,["sign","verify"]);
+ await daemonTest(async(api,origin)=>{
+  await api('unlock',{passphrase:next});
+  const options=await api('passkeys/register/options',{name:"Ed25519",passphrase:next});
+  assert(options.pubKeyCredParams.some(p=>p.alg===-8));
+  const response=await ed.create(options,origin);
+  const x=Buffer.from(await crypto.subtle.exportKey("raw",pair.publicKey));
+  const key=cbor(new Map<Cbor,Cbor>([[1,1],[3,-8],[-1,6],[-2,x]]));
+  const id=Buffer.from(ed.id,'base64url');
+  const data=Buffer.concat([
+   createHash("sha256").update(options.rp.id).digest(),Buffer.from([0x45,0,0,0,1]),
+   Buffer.alloc(16),Buffer.from([0,id.length]),id,key
+  ]);
+  response.response.attestationObject=cbor(new Map<Cbor,Cbor>([
+   ["fmt","none"],["attStmt",new Map()],["authData",data]
+  ])).toString('base64url');
+  assert.equal((await api('passkeys/register/verify',{response})).passkey.id,ed.id);
+ });
+ await daemonTest(async(api,origin)=>{
+  const opts=await api('passkeys/unlock/options',{});
+  assert.deepEqual(opts.allowCredentials.map(k=>k.id),[synced.id]);
+  assert.deepEqual(Object.keys(opts.extensions.prf.evalByCredential),[synced.id]);
+  await api('passkeys/unlock',{response:await synced.get(opts,origin)});
+  assert.equal((await api('passkeys')).passkeys.length,2);
+  await api('passkeys/'+synced.id,undefined,204,'DELETE');
+  await api('lock',{},204);
+  assert.match((await api('passkeys/unlock/options',{},400)).error,/supported algorithm/);
+ },rust);
+ // The unsupported key must still work when the vault returns to Bun.
+ await daemonTest(async(api,origin)=>{
+  const opts=await api('passkeys/unlock/options',{});
+  const response=await ed.get(opts,origin);
+  const signed=Buffer.concat([
+   Buffer.from(response.response.authenticatorData,"base64url"),
+   createHash("sha256").update(Buffer.from(response.response.clientDataJSON,"base64url")).digest()
+  ]);
+  response.response.signature=Buffer.from(await crypto.subtle.sign("Ed25519",pair.privateKey,signed)).toString("base64url");
+  await api('passkeys/unlock',{response});
+  assert((await api('session')).authenticated);
+ });
+}
 console.log(cmd[0],'passkey enrollment, verification, cross-runtime restart, replay, handoff and passphrase recovery passed');
 }

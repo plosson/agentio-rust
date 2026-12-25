@@ -42,8 +42,15 @@ fn output(res: &Value) -> Result<Zeroizing<Vec<u8>>> {
     }
     Ok(v)
 }
-fn credential(k: &Value) -> Result<Credential> {
+fn credential(k: &Value) -> Result<Option<Credential>> {
     let raw: Cbor = serde_cbor_2::from_slice(&decode(text(k, "publicKey"))?).map_err(|_| fail())?;
+    // Bun can enroll EdDSA and ML-DSA-44 credentials. The verifier
+    // can't use them, but they must not prevent use of other passkeys.
+    if let Cbor::Map(fields) = &raw
+        && matches!(fields.get(&Cbor::Integer(3)), Some(Cbor::Integer(-8 | -48)))
+    {
+        return Ok(None);
+    }
     let key = COSEKey::try_from(&raw).map_err(|_| fail())?;
     let mut c: Credential = CredentialV3 {
         cred_id: decode(text(k, "id"))?,
@@ -55,7 +62,7 @@ fn credential(k: &Value) -> Result<Credential> {
     .into();
     c.transports = serde_json::from_value(k["transports"].clone()).ok();
     c.backup_eligible = k["backupEligible"] == true;
-    Ok(c)
+    Ok(Some(c))
 }
 // Preserve the verified credential's COSE public key for the Bun vault format.
 fn public_key(res: &Value, c: &Credential) -> Result<String> {
@@ -145,7 +152,15 @@ fn assertion_options(origin: &str, keys: &[Value]) -> Result<(Value, Authenticat
     if keys.is_empty() {
         return Err(Error("NOT_FOUND", "No passkey is registered".into()));
     }
-    let creds = keys.iter().map(credential).collect::<Result<Vec<_>>>()?;
+    let creds = keys
+        .iter()
+        .filter_map(|k| credential(k).transpose())
+        .collect::<Result<Vec<_>>>()?;
+    if creds.is_empty() {
+        return Err(invalid(
+            "No registered passkey uses a supported algorithm. Unlock with the passphrase to register another passkey.",
+        ));
+    }
     let builder = rp
         .new_challenge_authenticate_builder(creds, Some(UserVerificationPolicy::Required))
         .map_err(|_| fail())?
@@ -194,8 +209,10 @@ impl Passkeys {
         let keys = items(&file, "passkeys");
         let (mut opts, state) = assertion_options(origin, keys)?;
         let mut salts = json!({});
-        for k in keys {
-            salts[text(k, "id")] = json!({"first":k["prfSalt"]})
+        for descriptor in items(&opts, "allowCredentials") {
+            let id = text(descriptor, "id");
+            let k = keys.iter().find(|k| k["id"] == id).ok_or_else(fail)?;
+            salts[id] = json!({"first":k["prfSalt"]})
         }
         opts["extensions"] = json!({"prf":{"evalByCredential":salts}});
         put(
