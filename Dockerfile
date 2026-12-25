@@ -17,6 +17,7 @@ WORKDIR /work/rust
 COPY Cargo.* ./
 COPY vendor vendor
 RUN mkdir src && echo 'fn main(){}' > src/main.rs && cargo build --locked --release && cargo clean -p agentio --release && rm src/main.rs
+COPY .cargo/config.toml .cargo/config.toml
 ENV HOME=/tmp/test AGENTIO_HOME=/tmp/test/config NODE_ENV=test AGENTIO_NO_AUTO_UPDATE=1
 
 FROM build-deps AS build-base

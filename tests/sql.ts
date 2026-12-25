@@ -34,7 +34,21 @@ for(const input of ["","    ","\ufeff","\ufeff SELECT 4 \ufeff","\u0085","\nSELE
 const queries = ["\ufeff","\u0085","SELECT 3 AS label, 2 AS '8', 5 AS '2', 4 AS '01'","   ",";","SELECT 1.0 AS n","SELECT 2.5 AS n","SELECT null AS a, true AS b","SELECT 1 AS x, 2 AS x","SELECT x'0041' AS bytes","SELECT 'héllo' AS text","SELECT 12345678901234567 AS n","SELECT 1/0 AS n","SELECT * FROM absent","BAD SQL","SELECT '; commit' AS quoted /* ; */","SELECT 1; SELECT 2"];
 queries.push("SELECT 1e-6 AS v, -1.23e-6 AS n, 1e20 AS u, 1e21 AS h, '1e-6' AS literal",
   "SELECT 1 AS x, 2 AS y, 3 AS x");
+queries.push(
+  "SELECT :name AS a, $test AS b, @var AS c, :name AS again",
+  "SELECT ? AS a, ?1 AS b, ?3 AS c", "SELECT ?0", "SELECT ?40000 AS unset",
+  "SELECT CAST(x'61ff62' AS TEXT) AS invalid, CAST(x'e282' AS TEXT) AS trailing",
+  "SELECT char(0)||'end' AS nul, 'a'||char(0)||'b' AS mid, x'' AS bytes",
+  "SELECT '000' AS v UNION ALL SELECT 1 UNION ALL SELECT x'0001' UNION ALL SELECT 2.5 UNION ALL SELECT NULL",
+  "SELECT missing_password", "SELECT 1e999 AS positive, -1e999 AS negative, -0.0 AS zero",
+  "SELECT sqrt(4) AS root, pow(2,3) AS power, log2(16) AS bits, ceil(1.4) AS c",
+  "SELECT geopoly_area('[[0,0],[4,0],[4,3],[0,0]]') AS area",
+);
 for(const sql of queries) check(["query",sql]);
+for(const sql of [
+  "WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<10000) SELECT x FROM seq",
+  "SELECT 1 AS n UNION ALL SELECT abs(-9223372036854775808)"
+])check(["query",sql,"--limit","1"]);
 // Check the database itself. Discarding extra result rows would still allow
 // a trailing write to take effect.
 function execute(sql:string) {
@@ -42,6 +56,11 @@ function execute(sql:string) {
   assert.equal(result.status, 0, result.err);
   return result.out;
 }
+execute("CREATE TABLE bulk (x INTEGER)");
+const returning=run(true,["sql","query","INSERT INTO bulk VALUES (1),(2),(3) RETURNING x","--limit","1"]);
+assert.equal(returning.status,0,returning.err);
+assert.match(returning.out,/showing first 1 of 3 rows/);
+assert.match(execute("SELECT sum(x) AS total FROM bulk"), /"total": 6/);
 execute("CREATE TABLE t (x INTEGER)");
 execute("CREATE TABLE audit (x INTEGER)");
 execute("CREATE TRIGGER log AFTER INSERT ON t BEGIN INSERT INTO audit VALUES (1); INSERT INTO audit VALUES (2); END;");

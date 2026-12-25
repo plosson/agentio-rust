@@ -1,0 +1,4 @@
+# Match the SQLite functions and parameter limit available to Bun SQL.
+[env]
+LIBSQLITE3_FLAGS = "SQLITE_ENABLE_MATH_FUNCTIONS SQLITE_ENABLE_GEOPOLY"
+SQLITE_MAX_VARIABLE_NUMBER = "250000"

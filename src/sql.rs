@@ -112,6 +112,14 @@ fn failure(e: sqlx::Error) -> Error {
     };
     let msg = db.message();
     if msg.contains("authentication") || msg.contains("password") || msg.contains("Access denied") {
+        // Preserve SQLite's local column diagnostics. Server drivers can
+        // include connection secrets in authentication errors.
+        if db.try_downcast_ref::<sqlx::sqlite::SqliteError>().is_some() {
+            return Error(
+                "AUTH_FAILED",
+                format!("Database authentication failed: {msg}"),
+            );
+        }
         return Error("AUTH_FAILED", "Database authentication failed".into());
     }
     Error("API_ERROR", format!("Query failed: {msg}"))
@@ -140,6 +148,12 @@ fn sqlite(r: &sqlx::sqlite::SqliteRow, i: usize) -> Result<Value> {
                 .map(|(i, b)| (i.to_string(), b.into()))
                 .collect(),
         ));
+    }
+    if raw.type_info().name() == "TEXT" {
+        // SQLite allows arbitrary bytes in TEXT. Bun uses replacement
+        // characters for invalid sequences but keeps embedded NULs.
+        let bytes = r.try_get::<&[u8], _>(i).map_err(failure)?;
+        return Ok(String::from_utf8_lossy(bytes).into_owned().into());
     }
     let value = common!(r, i, i64, f64, String, bool);
     if let Some(n) = value.as_f64()
@@ -206,19 +220,25 @@ async fn sqlite_query(
     } else {
         statement
     };
-    let rows = sqlx::query(statement)
-        .fetch_all(db)
-        .await
-        .map_err(failure)?;
+    // The CLI has no binding arguments. Let SQLite treat unbound names
+    // and numbered placeholders as NULL without SQLx parsing their names.
+    let mut rows = sqlx::raw_sql(statement).fetch(db);
     let mut out = Vec::new();
-    for r in rows.iter().take(limit) {
+    let mut count = 0;
+    while let Some(result) = std::future::poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+        let r = result.map_err(failure)?;
+        count += 1;
+        // Keep stepping for the total, RETURNING side effects and late errors.
+        if count > limit {
+            continue;
+        }
         let mut obj = json!({});
         for (i, col) in r.columns().iter().enumerate() {
-            obj[col.name()] = sqlite(r, i)?;
+            obj[col.name()] = sqlite(&r, i)?;
         }
         out.push(obj);
     }
-    Ok((out, rows.len()))
+    Ok((out, count))
 }
 
 // Bun passes SQLite filenames through literally. SQLx's URL parser would
