@@ -4,10 +4,13 @@ import {existsSync,writeFileSync,mkdtempSync} from "node:fs";
 import {Command} from "commander";
 assert(existsSync("/.dockerenv"));
 
-let mode="", stdin="", readOnly=false;
+let mode="", stdin="", readOnly=false, diagnostics="";
 const credentials=()=>({accessToken:"fixture-bearer",userId:"owner",readOnly,authorizedAt:"2026-01-01T00:00:00.000Z",scopes:[]});
 mock.module("../../src/utils/client-factory",()=>({createClientGetter:({createClient})=>async()=>({client:createClient(credentials()),profile:"demo"})}));
-mock.module("../../src/utils/stdin",()=>({readStdin:async()=>stdin.trim()||null,confirm:async()=>false}));
+mock.module("../../src/utils/stdin",()=>({readStdin:async()=>stdin.trim()||null,confirm:async(question:string)=>{
+  diagnostics+=question+" (y/n): "+(stdin?"":"\n");
+  return ["y","yes"].includes(stdin.trim().toLowerCase());
+}}));
 mock.module("../../src/utils/profile-commands",()=>({createProfileCommands:cmd=>cmd.command("profile")}));
 mock.module("../../src/plugins/profile-host",()=>({addProfileWithSetup:()=>{throw Error("unexpected profile setup")}}));
 mock.module("../../src/utils/command-tree",()=>({addExamples:cmd=>cmd,getExamples:()=>undefined}));
@@ -108,7 +111,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   const program=new Command();
   registerSpotifyCommands(program);
   const log=console.log,error=console.error,write=process.stdout.write;
-  let expected="",diagnostics="";
+  let expected=""; diagnostics="";
   console.log=(s="")=>{expected+=s+"\n"};
   console.error=(s="")=>{diagnostics+=s+"\n"};
   process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
@@ -165,6 +168,9 @@ try{
     await check(["player","play","-"],"",input);
   }
   const list="spotify:playlist:mix",song="spotify:track:song";
+  for(const answer of ["","no\n"," YES \n","y\n"]){
+    for(const op of [["delete",list],["replace",list,song]])await check(["playlist",...op],"",answer);
+  }
   for(const flags of [[],["--json"],["--uris-only"]]){
     await check(["account",...flags]);
     for(const k of Object.keys(catalog))await check(["get",catalog[k].uri,...flags]);

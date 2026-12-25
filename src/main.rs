@@ -384,12 +384,8 @@ fn run(
         return vault::export(home, &a);
     }
     if a.path == ["vault", "clear"] && !a.has("force") {
-        eprint!("This will delete all profiles, credentials, and API keys. Are you sure? (y/n): ");
-        let mut answer = String::new();
-        if std::io::stdin().read_line(&mut answer)? == 0 {
-            eprintln!();
-        }
-        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        if !cli::confirm("This will delete all profiles, credentials, and API keys. Are you sure?")?
+        {
             eprintln!("Aborted");
             return Ok(());
         }
@@ -405,6 +401,9 @@ fn run(
         ["status"] => status::run(&mut store, &a, cat),
         ["vault", "init" | "set" | "passphrase" | "import"] => Ok(()),
         ["vault", "clear"] => {
+            if !a.has("force") && path.map(Path::new) != Some(store.path.as_path()) {
+                return Err(config("Vault changed while waiting for confirmation"));
+            }
             let empty = serde_json::json!({"profiles":{}});
             if store.data["config"] != empty || store.data["credentials"] != serde_json::json!({}) {
                 store.data["config"] = empty;

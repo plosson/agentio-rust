@@ -479,11 +479,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 } else {
                     "file"
                 };
-                let reply = prompt(
-                    &format!("Delete {kind} \"{}\"? (y/n)", remote(&entry)),
-                    false,
-                )?;
-                if !matches!(reply.to_ascii_lowercase().as_str(), "y" | "yes") {
+                if !crate::cli::confirm(&format!("Delete {kind} \"{}\"?", remote(&entry)))? {
                     eprintln!("Cancelled");
                     return Ok(());
                 }

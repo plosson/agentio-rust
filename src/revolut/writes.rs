@@ -3,12 +3,7 @@ fn confirm(a: &Args, msg: String) -> Result<bool> {
     if a.has("force") {
         return Ok(true);
     }
-    let yes = matches!(
-        prompt(&format!("{msg}? (y/n)"), false)?
-            .to_lowercase()
-            .as_str(),
-        "yes" | "y"
-    );
+    let yes = crate::cli::confirm(&format!("{msg}?"))?;
     if !yes {
         eprintln!("Cancelled")
     }

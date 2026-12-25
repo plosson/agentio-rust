@@ -436,11 +436,9 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
             if !a.has("yes") {
                 let c = canvas(&target);
                 let name = c["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id);
-                let reply = prompt(
-                    &format!("Delete canvas \"{name}\"? This cannot be undone (y/N)"),
-                    false,
-                )?;
-                if !matches!(reply.to_ascii_lowercase().as_str(), "y" | "yes") {
+                if !crate::cli::confirm(&format!(
+                    "Delete canvas \"{name}\"? This cannot be undone"
+                ))? {
                     eprintln!("Cancelled");
                     return Ok(());
                 }

@@ -1,0 +1,80 @@
+import {strict as assert} from "node:assert";
+import {existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync} from "node:fs";
+import {decryptVault} from "../../src/vault/crypto";
+assert(existsSync("/.dockerenv"));
+const root=mkdtempSync("/tmp/vault-terminal-");
+const rust="./target/release/agentio",bun="bun ../src/index.ts";
+const phrase="four synthetic words for tests",next="second synthetic passphrase value";
+type Step=[string,string];
+async function run(binary:string){
+  const home=root+(binary===rust?"/rust":"/bun");
+  const config=home+"/config";
+  mkdirSync(config,{recursive:true});
+  const env={...process.env,HOME:home,AGENTIO_HOME:config,NODE_ENV:"test",TERM:"xterm",
+    AGENTIO_NO_AUTO_UPDATE:"1",AGENTIO_PASSPHRASE:""};
+  const file=(name:string)=>config+"/"+name;
+  const pointer=()=>readFileSync(file("vault.path"),"utf8").trim();
+  const read=async(path:string,pw:string)=>JSON.parse(await decryptVault(readFileSync(path,"utf8"),pw));
+  function cli(...args:string[]){
+    const child=Bun.spawnSync([rust,...args],{env,timeout:3500});
+    assert.equal(child.exitCode,0,"Concurrent command failed or blocked on the vault lock");
+  }
+  async function tty(args:string,steps:Step[],success=true){
+    const child=Bun.spawn(["script","-qec",binary+" vault "+args,"/dev/null"],{
+      env,stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:14000});
+    let transcript="",cursor=0,index=0;
+    try{
+      const decoder=new TextDecoder();
+      for await(const part of child.stdout){
+        transcript+=decoder.decode(part,{stream:true});
+        const clean=transcript.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g,"");
+        if(index<steps.length&&clean.includes(steps[index][0],cursor)){
+          const [,keys]=steps[index++];
+          await Bun.sleep(100);
+          cursor=clean.length;
+          child.stdin.write(keys);child.stdin.flush();
+        }
+      }
+      const code=await child.exited;
+      for(const secret of [phrase,next,"short-secret"])assert(!transcript.includes(secret),"Passphrase was echoed");
+      assert.equal(index,steps.length,binary+" "+args.split(" ")[0]+" waiting for "+steps[index]?.[0]);
+      assert.equal(code===0,success,binary+" "+args.split(" ")[0]+" exit "+code);
+      return transcript;
+    }finally{child.kill()}
+  }
+  const create="Create a passphrase",confirm="Confirm passphrase";
+  const location="Vault file location";
+  const transcript=await tty("init --no-migrate",[
+    [location,"relative\r"],["Path must be absolute","\x15"+home+"/custom.enc\r"],
+    [create,"short-secret\r"],["Passphrase must be at least","\x15"+phrase+"\r"],
+    [confirm,phrase+"\r"]]);
+  assert(transcript.includes("Vault created"));
+  assert.equal(pointer(),home+"/custom.enc");
+  assert.equal((await read(pointer(),phrase)).version,1);
+  const old=pointer();
+  const mismatch=await tty("passphrase",[[create,next+"\r"],[confirm,phrase+"\r"]],false);
+  assert(mismatch.includes("Passphrases do not match"));
+  assert.equal((await read(old,phrase)).version,1);
+  await tty("passphrase",[[create,"xxxxxxxxxxxxxxxxxx\r"],
+    ["Passphrase must be at least","\x15"+next+"\r"],[confirm,next+"\r"]]);
+  assert.equal((await read(old,next)).version,1);
+  await tty("set "+old,[["Vault passphrase",next+"\r"]]);
+  await tty("reset",[["Continue?","\r"]]);
+  assert.equal(pointer(),old);
+  await tty("reset",[["Continue?","y\r"]]);
+  assert(!existsSync(old)&&!existsSync(file("vault.path")));
+  await tty("init --no-migrate",[[location,"\r"],[create,phrase+"\r"],[confirm,phrase+"\r"]]);
+  assert.equal(pointer(),file("vault.enc"));
+  cli("secrets","profile","add","--profile","one");
+  cli("secrets","profile","add","--profile","two","--read-only");
+  const key="ab10".repeat(16);
+  await tty("export --file "+home+"/export --key "+key,[
+    ["What would you like to export?","\x1b[B\r"],
+    ["Select profiles to export:","\x1b[B \r"]
+  ]);
+  const exported=await read(home+"/export",key);
+  assert.deepEqual(exported.config.profiles.secrets,[{name:"two",readOnly:true}]);
+  assert.deepEqual(Object.keys(exported.credentials.secrets),["two"]);
+  console.log(binary,"terminal path, retries, confirmation, rotation, set, reset and selective export passed");
+}
+try{await run(bun);await run(rust)}finally{rmSync(root,{recursive:true,force:true})}

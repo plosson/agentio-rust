@@ -241,15 +241,7 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
 }
 
 fn confirm_delete(index: &str, id: &str) -> Result<bool> {
-    eprint!("Delete document \"{id}\" from \"{index}\"? (y/n): ");
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line)? == 0 {
-        eprintln!()
-    }
-    Ok(matches!(
-        line.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+    crate::cli::confirm(&format!("Delete document \"{id}\" from \"{index}\"?"))
 }
 
 pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {

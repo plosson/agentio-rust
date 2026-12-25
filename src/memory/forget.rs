@@ -85,12 +85,7 @@ impl Client<'_> {
                     "{question} Not confirmed\nSuggestion: Pass --yes to forget without a question"
                 )));
             }
-            if !matches!(
-                prompt(&format!("{question} (y/n)"), false)?
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "y" | "yes"
-            ) {
+            if !crate::cli::confirm(&question)? {
                 eprintln!("Cancelled");
                 return Ok(());
             }

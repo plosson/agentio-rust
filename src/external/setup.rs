@@ -115,8 +115,7 @@ fn answer(msg: &Value, action: &str) -> Result<Value> {
         return question(&format!("{label}{space}"), msg["secret"] == true).map(Value::from);
     }
     if let Some(label) = msg["confirm"].as_str() {
-        let value = question(&format!("{label} (y/n): "), false)?;
-        return Ok(matches!(value.to_ascii_lowercase().as_str(), "y" | "yes").into());
+        return crate::cli::confirm(label).map(Value::from);
     }
     terminal(&msg["terminal"])
 }

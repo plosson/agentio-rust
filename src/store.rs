@@ -31,6 +31,47 @@ pub fn private(path: &Path, bytes: &[u8], new: bool) -> Result<()> {
     .map_err(|e| e.error)?;
     Ok(())
 }
+fn validate_password(pw: &str) -> Result<()> {
+    if pw.trim().chars().count() < 16
+        || pw
+            .trim()
+            .chars()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            < 6
+    {
+        return Err(invalid(
+            "Passphrase must be at least 16 characters, with at least 6 different ones\nSuggestion: Four random words, such as \"tidy otter maple crane\", are long enough and easy to type",
+        ));
+    }
+    Ok(())
+}
+
+fn ask_password(new: bool) -> Result<Zeroizing<String>> {
+    let ask = |label: &str| -> Result<Zeroizing<String>> {
+        let config = rpassword::ConfigBuilder::new()
+            .password_feedback_mask('*')
+            .build();
+        Ok(Zeroizing::new(rpassword::prompt_password_with_config(
+            label, config,
+        )?))
+    };
+    if !new {
+        return ask("Vault passphrase: ");
+    }
+    loop {
+        let first = ask("Create a passphrase (min 16 chars): ")?;
+        if let Err(Error(_, message)) = validate_password(&first) {
+            eprintln!("{}", message.lines().next().unwrap_or_default());
+            continue;
+        }
+        if first != ask("Confirm passphrase: ")? {
+            return Err(invalid("Passphrases do not match"));
+        }
+        return Ok(first);
+    }
+}
+
 fn password(a: &Args, new: bool) -> Result<Zeroizing<String>> {
     if a.get("passphrase").is_some_and(|s| !s.is_empty()) && a.has("passphrase-stdin") {
         return Err(invalid(
@@ -56,15 +97,7 @@ fn password(a: &Args, new: bool) -> Result<Zeroizing<String>> {
         {
             value
         } else if std::io::stdin().is_terminal() {
-            let first = rpassword::prompt_password(if new {
-                "Create a passphrase (min 16 chars): "
-            } else {
-                "Vault passphrase: "
-            })?;
-            if new && first != rpassword::prompt_password("Confirm passphrase: ")? {
-                return Err(invalid("Passphrases do not match"));
-            }
-            first
+            return ask_password(new);
         } else {
             return Err(invalid(
                 "A passphrase is required and no terminal is available to prompt\nSuggestion: Use --passphrase-stdin, --passphrase <value>, or set AGENTIO_PASSPHRASE",
@@ -76,18 +109,8 @@ fn password(a: &Args, new: bool) -> Result<Zeroizing<String>> {
             "No passphrase received on stdin\nSuggestion: Pipe it in, e.g. printf %s \"$PW\" | agentio vault set <path> --passphrase-stdin",
         ));
     }
-    if new
-        && (pw.trim().chars().count() < 16
-            || pw
-                .trim()
-                .chars()
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-                < 6)
-    {
-        return Err(invalid(
-            "Passphrase must be at least 16 characters, with at least 6 different ones\nSuggestion: Four random words, such as \"tidy otter maple crane\", are long enough and easy to type",
-        ));
+    if new {
+        validate_password(&pw)?;
     }
     Ok(pw)
 }
@@ -200,11 +223,14 @@ impl Store {
             .then(|| vault::incoming(a))
             .transpose()?;
         let lock = writer_lock(&home)?;
-        let previous = match fs::read_to_string(&pointer) {
-            Ok(s) => Some(PathBuf::from(s.trim())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
+        let read_pointer = || -> Result<Option<PathBuf>> {
+            match fs::read_to_string(&pointer) {
+                Ok(s) => Ok(Some(PathBuf::from(s.trim()))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
+            }
         };
+        let previous = read_pointer()?;
         let create = action == "vault init"
             || (action == "vault import" && previous.as_ref().is_none_or(|p| !p.exists()));
         let set = action == "vault set";
@@ -223,6 +249,14 @@ impl Store {
                 previous.as_ref().unwrap().display()
             )));
         }
+        // A terminal or a pipe can wait indefinitely. While reading it, let
+        // other writers proceed, then check the selected vault again.
+        let lock = if create || set {
+            drop(lock);
+            None
+        } else {
+            Some(lock)
+        };
         let mut path = if set {
             vault::resolve_path(a.arg(0)?)?
         } else if create {
@@ -230,14 +264,18 @@ impl Store {
             if let Some(path) = a.get("path") {
                 PathBuf::from(path)
             } else if action == "vault init" && std::io::stdin().is_terminal() {
-                let chosen = prompt(
-                    &format!("Vault file location [{}]", default.display()),
-                    false,
-                )?;
-                if chosen.is_empty() {
-                    default
-                } else {
-                    PathBuf::from(chosen)
+                loop {
+                    let chosen = prompt(
+                        &format!("Vault file location [{}]", default.display()),
+                        false,
+                    )?;
+                    if chosen.is_empty() {
+                        break default;
+                    }
+                    if Path::new(&chosen).is_absolute() {
+                        break PathBuf::from(chosen);
+                    }
+                    eprintln!("Path must be absolute");
                 }
             } else {
                 default
@@ -290,6 +328,18 @@ impl Store {
                         "Vault is locked — passphrase not found\nSuggestion: Run `agentio vault set <path>` to re-store the passphrase, or set the AGENTIO_PASSPHRASE env var.".into(),
                     )
                 })?
+        };
+        let lock = match lock {
+            Some(lock) => lock,
+            None => {
+                let lock = writer_lock(&home)?;
+                if read_pointer()? != previous
+                    || (create && previous.as_ref().is_some_and(|p| p.exists()))
+                {
+                    return Err(config("Vault changed while waiting for input"));
+                }
+                lock
+            }
         };
         let mut migrated = None;
         let mut data = if action == "vault init"

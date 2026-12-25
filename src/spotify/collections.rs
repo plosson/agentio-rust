@@ -444,12 +444,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         } else {
             format!("Unfollow playlist \"{name}\"? (Spotify cannot truly delete playlists)")
         };
-        if !matches!(
-            prompt(&format!("{question} [y/N]"), false)?
-                .to_lowercase()
-                .as_str(),
-            "y" | "yes"
-        ) {
+        if !crate::cli::confirm(&question)? {
             eprintln!("Cancelled");
             return Ok(());
         }

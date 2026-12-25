@@ -230,6 +230,20 @@ impl Args {
     }
 }
 
+/// Shared by the command handlers and the external plugin SDK. A closed
+/// pipe declines the action and leaves the next diagnostic on its own line.
+pub fn confirm(question: &str) -> Result<bool> {
+    eprint!("{question} (y/n): ");
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line)? == 0 {
+        eprintln!()
+    }
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 /// Retain scriptable stdin while hiding interactive credentials from the terminal.
 pub fn prompt(label: &str, secret: bool) -> Result<String> {
     use std::io::IsTerminal;
