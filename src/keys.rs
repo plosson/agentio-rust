@@ -48,12 +48,12 @@ pub fn scope(key: &Value) -> String {
     {
         s.push_str(", can manage profiles");
     }
-    if let Some(rate) = key.get("requestsPerMinute")
-        && rate != 120
-    {
-        let limit = match rate.as_u64() {
-            None | Some(0) => "unlimited".to_owned(),
-            Some(n) => format!("{n}/min"),
+    let rate = request_limit(key);
+    if rate != DEFAULT_RATE {
+        let limit = if rate == 0 {
+            "unlimited".to_owned()
+        } else {
+            format!("{rate}/min")
         };
         s.push_str(&format!(", {limit} requests"));
     }
@@ -61,6 +61,19 @@ pub fn scope(key: &Value) -> String {
 }
 const DEFAULT_RATE: u64 = 120;
 const MAX_RATE: u64 = 100_000;
+
+// A JSON number may use decimal or exponent notation even for a whole
+// count. Only an explicit null or zero turns off the limiter.
+pub(crate) fn request_limit(key: &Value) -> u64 {
+    match key.get("requestsPerMinute") {
+        None => DEFAULT_RATE,
+        Some(Value::Null) => 0,
+        Some(value) => value
+            .as_f64()
+            .filter(|n| n.fract() == 0. && *n >= 0.)
+            .map_or(DEFAULT_RATE, |n| n as u64),
+    }
+}
 
 pub fn validate_name(value: &Value) -> Result<&str> {
     value
@@ -137,12 +150,11 @@ pub fn view(key: &Value) -> Value {
     if let Some(fields) = out.as_object_mut() {
         fields.remove("secretHash");
         fields.entry("canManageProfiles").or_insert(false.into());
-        let rate = fields
-            .entry("requestsPerMinute")
-            .or_insert(DEFAULT_RATE.into());
-        if rate.as_f64() == Some(0.) {
-            *rate = Value::Null;
-        }
+        let rate = request_limit(key);
+        fields.insert(
+            "requestsPerMinute".into(),
+            if rate == 0 { Value::Null } else { rate.into() },
+        );
     }
     out
 }
@@ -357,4 +369,26 @@ fn issue(k: &mut Value, url: &str) -> String {
     k["hint"] = secret[secret.len() - 4..].into();
     let meta = B64.encode(json!({"v":1,"url":url,"kid":k["id"]}).to_string());
     format!("agio1.{meta}.{secret}")
+}
+
+#[test]
+fn stored_limits_agree_across_views() {
+    for (raw, expected) in [
+        ("{}", DEFAULT_RATE),
+        (r#"{"requestsPerMinute":120.0}"#, DEFAULT_RATE),
+        (r#"{"requestsPerMinute":2.5e1}"#, 25),
+        (r#"{"requestsPerMinute":0.0}"#, 0),
+        (r#"{"requestsPerMinute":null}"#, 0),
+        (r#"{"requestsPerMinute":"bad"}"#, DEFAULT_RATE),
+        (r#"{"requestsPerMinute":false}"#, DEFAULT_RATE),
+    ] {
+        let key: Value = serde_json::from_str(raw).unwrap();
+        let public = view(&key);
+        assert_eq!(request_limit(&key), expected);
+        assert_eq!(request_limit(&public), expected);
+        assert_eq!(public["requestsPerMinute"].is_null(), expected == 0);
+        assert_eq!(scope(&key), scope(&public));
+        assert_eq!(scope(&key).contains("unlimited"), expected == 0);
+        assert_eq!(scope(&key).contains(" requests"), expected != DEFAULT_RATE);
+    }
 }

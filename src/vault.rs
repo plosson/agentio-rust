@@ -12,11 +12,16 @@ pub(crate) fn read_pointer(home: &Path) -> std::io::Result<String> {
     Ok(path.trim_matches(js_space).to_owned())
 }
 
+// The schema version is a JSON number. Keep strings distinct from numbers.
+pub(crate) fn supported_version(data: &Value) -> bool {
+    data["version"].as_f64() == Some(1.)
+}
+
 pub fn read(home: &Path, path: &str) -> Option<Value> {
     let pw = stored_password(home)?;
     let plain = crypto::decrypt(fs::read_to_string(path).ok()?.trim_matches(js_space), &pw)?;
     let data: Value = serde_json::from_slice(&plain).ok()?;
-    (data["version"] == 1 && data["config"]["profiles"].is_object()).then_some(data)
+    (supported_version(&data) && data["config"]["profiles"].is_object()).then_some(data)
 }
 
 /// The Bun vault treats an empty object as stored credentials, but an
@@ -236,7 +241,7 @@ pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
         .ok_or_else(|| Error("AUTH_FAILED",
             "Failed to decrypt configuration\nSuggestion: Check that you are using the correct encryption key".into(),
         ))?;
-    if value["version"] != 1 {
+    if !supported_version(&value) {
         return Err(invalid(format!(
             "Unsupported export version: {}\nSuggestion: This version of agentio may not support this export format",
             version_label(&value)

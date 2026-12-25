@@ -1,8 +1,9 @@
 use super::Request;
 use crate::cli::{Error, Result};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::Ipv6Addr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -10,7 +11,11 @@ const WINDOW: Duration = Duration::from_secs(60);
 const CAPACITY: usize = 1000;
 
 #[derive(Default)]
-pub(super) struct Limits(HashMap<String, (Instant, u64)>);
+pub(super) struct Limits {
+    hits: HashMap<Arc<str>, (Instant, u64)>,
+    // The Bun map evicts in window creation order, even when timestamps tie.
+    windows: VecDeque<Arc<str>>,
+}
 
 impl Limits {
     pub fn allow(&mut self, key: &str, limit: u64) -> bool {
@@ -21,24 +26,25 @@ impl Limits {
         if limit == 0 {
             return true;
         }
-        if let Some((start, hits)) = self.0.get_mut(key) {
-            if now.duration_since(*start) >= WINDOW {
-                *start = now;
-                *hits = 0;
-            }
+        if let Some((start, hits)) = self.hits.get_mut(key)
+            && now.duration_since(*start) < WINDOW
+        {
             *hits = hits.saturating_add(1);
             return *hits <= limit;
         }
-        if self.0.len() >= CAPACITY
-            && let Some(oldest) = self
-                .0
-                .iter()
-                .min_by_key(|(_, v)| v.0)
-                .map(|(k, _)| k.clone())
-        {
-            self.0.remove(&oldest);
+        // Every window has the same length and the clock is monotonic. An
+        // expired key can only occur in this prefix, so renewing it never
+        // leaves a stale queue entry that could evict its new window.
+        while let Some(oldest) = self.windows.front() {
+            if self.hits.len() < CAPACITY && now.duration_since(self.hits[oldest].0) < WINDOW {
+                break;
+            }
+            self.hits.remove(oldest);
+            self.windows.pop_front();
         }
-        self.0.insert(key.to_owned(), (now, 1));
+        let key: Arc<str> = key.into();
+        self.windows.push_back(key.clone());
+        self.hits.insert(key, (now, 1));
         true
     }
 
@@ -58,7 +64,7 @@ impl Limits {
         }
         let result = check();
         if !matches!(result, Err(Error("AUTH_FAILED", _)))
-            && let Some((_, count)) = self.0.get_mut("*")
+            && let Some((_, count)) = self.hits.get_mut("*")
         {
             *count -= 1;
         }
@@ -109,6 +115,24 @@ fn bucket(ip: &str) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn oldest_window_is_evicted_even_when_start_times_tie() {
+        let now = Instant::now();
+        let mut limits = Limits::default();
+        for n in 0..CAPACITY {
+            assert!(limits.hit(&n.to_string(), 1, now));
+        }
+        assert!(!limits.hit("0", 1, now));
+        assert!(limits.hit("new", 1, now));
+        assert!(!limits.hit("1", 1, now));
+        assert!(limits.hit("0", 1, now));
+        assert!(limits.hit("1", 1, now));
+        assert!(limits.hit("2", 1, now + WINDOW));
+        assert!(!limits.hit("2", 1, now + WINDOW));
+        assert_eq!(limits.windows.len(), 1);
+        assert_eq!(limits.hits.len(), 1);
+    }
+
+    #[test]
     fn addresses_and_windows() {
         assert_eq!(bucket("[fe80::2%eth0]"), "fe80:0:0:0::/64");
         assert_eq!(bucket("::ffff:192.0.2.1"), "192.0.2.1");
@@ -122,6 +146,6 @@ mod tests {
         for n in 0..1100 {
             limits.hit(&n.to_string(), 1, now + WINDOW);
         }
-        assert_eq!(limits.0.len(), CAPACITY);
+        assert_eq!(limits.hits.len(), CAPACITY);
     }
 }

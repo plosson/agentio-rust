@@ -133,7 +133,7 @@ fn decode(s: &str, pw: &str, stored: bool) -> Result<Value> {
     })?;
     let v: Value =
         serde_json::from_slice(&plain).map_err(|_| corrupt("Vault contents are not valid JSON"))?;
-    if v["version"] != 1 {
+    if !vault::supported_version(&v) {
         let version = vault::version_label(&v);
         return Err(Error(
             "VAULT_CORRUPT",

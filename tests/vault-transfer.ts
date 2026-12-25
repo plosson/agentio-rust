@@ -29,6 +29,14 @@ async function exercise(binary:string[],home:string){
   await run("import BOM",["vault","import",out,"--merge"]);
   assert.deepEqual(await read(),seed);
   rmSync(out);
+  // Accept equivalent JSON numbers, while refusing strings and other versions.
+  const numeric=(token:string)=>JSON.stringify(seed).replace('"version":1','"version":'+token);
+  writeFileSync(vault,await encryptVault(numeric("1.0"),pw));
+  await run("decimal version",["profile","list"]);
+  writeFileSync(vault,await encryptVault(JSON.stringify(seed),pw));
+  writeFileSync(out,await encryptVault(numeric("1e0"),key));
+  await run("exponent version",["vault","import",out,"--merge"]);
+  rmSync(out);
   await run("same rename",["profile","rename","secrets","demo","demo"]);
   await run("same metadata",["secrets","profile","update","--profile","demo","--no-read-only"]);
   await run("same credentials",["secrets","profile","add","--profile","demo"]);
@@ -54,7 +62,7 @@ async function exercise(binary:string[],home:string){
   Object.assign(data.config.profiles,{notes:null});
   writeFileSync(vault,await encryptVault(JSON.stringify(data),pw));
   await run("null list export",exportArgs);
-  for(const version of [undefined,"unsupported",2,null,{invalid:true},[2,null,3]])await run("version "+version,["vault","import"],{...seed,version});
+  for(const version of [undefined,"unsupported","1",1.5,2,null,{invalid:true},[2,null,3]])await run("version "+version,["vault","import"],{...seed,version});
   return results;
 }
 try{

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import {existsSync,mkdtempSync} from "node:fs";
+import {decryptVault,encryptVault} from "../../src/vault/crypto";
+import {existsSync,mkdtempSync,readFileSync,writeFileSync} from "node:fs";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
 import {createInterface} from "node:readline";
@@ -27,6 +28,17 @@ async function exercise(cmd:string[]){
   const env=init();
   const seed=Bun.spawnSync(["bun","-e",`import {updateVault} from "../src/vault/vault";await updateVault(v=>{v.config.apiKeys=[{id:"legacy",name:"migration",createdAt:"2022-01-01T00:00:00.000Z",hint:"demo",secretHash:"fixture",allowedProfiles:"*",readOnly:false,canAddProfiles:true,requestsPerMinute:0}];});`],{env});
   assert.equal(seed.exitCode,0,seed.stderr.toString());
+  // JSON encoders may write a whole-number limit with a decimal point.
+  // Read the same encrypted fixture through the CLI and the running hub.
+  const limited=cli(rust,env,["key","create","limited","--url","https://example.test","--all","--requests-per-minute","2"]);
+  assert.equal(limited.status,0,limited.err);
+  const vault=readFileSync(env.AGENTIO_HOME+"/vault.path","utf8").trim();
+  const plain=await decryptVault(readFileSync(vault,"utf8"),phrase);
+  const encoded=plain.replace(/"requestsPerMinute":\s*2\b/,'"requestsPerMinute":2.0');
+  assert.notEqual(encoded,plain);
+  writeFileSync(vault,await encryptVault(encoded,phrase));
+  const listing=cli(cmd,env,["key","list"]);
+  assert.equal(listing.status,0,listing.err);
   const hub=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--host","127.0.0.1","--port","0","--json"],{env});
   children.push(hub);
   const lines=createInterface({input:hub.stdout!});
@@ -56,7 +68,13 @@ async function exercise(cmd:string[]){
     {allowedProfiles:[]},{allowedProfiles:["secrets/gone","notes/other"]},{allowedProfiles:[1]}]){
     await call(keys,{...create,...invalid},"POST",400);
   }
-  record((await call(keys)).keys[0]);
+  const initial=(await call(keys)).keys;
+  const limitedKey=initial.find((key:any)=>key.name==="limited");
+  assert.equal(limitedKey.requestsPerMinute,2);
+  for(const status of [200,200,429])await call("/v1/profiles",undefined,"GET",status,limited.out.trim());
+  assert.match(listing.out,/limited .*2\/min requests/);
+  await call(keys+"/"+limitedKey.id,undefined,"DELETE",204);
+  record(initial[0]);
   record(await call(keys+"/legacy",{name:"migrated"},"PATCH"));
   await call(keys+"/legacy",undefined,"DELETE",204);
   const first=await call(keys,create,"POST",201);

@@ -280,9 +280,7 @@ impl State {
                 json!({"code":"AUTH_FAILED","error":"Invalid or missing token","suggestion":"Set AGENTIO_TOKEN to a token from the hub"}),
             );
         };
-        let limit = key
-            .get("requestsPerMinute")
-            .map_or(120, |v| v.as_u64().unwrap_or_default());
+        let limit = crate::keys::request_limit(key);
         if !self
             .limits
             .allow(key["id"].as_str().unwrap_or_default(), limit)
