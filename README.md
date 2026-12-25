@@ -148,6 +148,8 @@ Confluence uses the v2 API for spaces, pages and footer comments, and the v1 API
 
 Jira search follows continuation tokens up to `--limit` and accepts `--limit all`. Truncated results include a token for `--page-token`. Issue comments and changelogs are read separately in pages of 100. Jira retries HTTP 429 and 503 up to four times, respecting `Retry-After` up to 30 seconds. For writes, a lost connection leaves the outcome uncertain and does not trigger an automatic retry.
 
+GitHub sign-in and Actions API requests follow same-origin redirects, including repository moves. Each request has a 60-second deadline across all hops. Rust rejects cross-origin redirects, including public key and identity lookups, so only the configured GitHub endpoint can supply these values.
+
 GitHub Actions installation and removal operate on `AGENTIO_KEY` and `AGENTIO_CONFIG` in that order. Installation encrypts each value with the repository public key. If the second operation fails, the first change remains in place. Docker tests use disposable keys and verify that the Bun client can read an export produced by Rust. No test writes to a real GitHub repository.
 
 Dropbox RPC, file transfers and token exchanges follow redirects under a single 120-second deadline per request. Same-origin 307 and 308 redirects replay the original upload or session chunk. Rust refuses to forward POST bodies across origins and strips both authorization and Dropbox path headers from redirected cross-origin reads. A malformed listing or search page fails before any entries are printed.

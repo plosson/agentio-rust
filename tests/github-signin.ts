@@ -9,12 +9,17 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
   AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
 let scenario="",calls:string[]=[],redirect="";
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
-  const path=new URL(req.url).pathname;
-  calls.push(path);
+  const route=new URL(req.url).pathname;
+  const path=route.replace(/^\/moved\//,"/");
+  calls.push(route);
+  if(scenario==="moved"&&path===route){
+    return new Response(null,{status:path==="/user"?302:307,headers:{location:"/moved"+path}});
+  }
   if(path==="/login/oauth/access_token"){
     const grant=await req.json();
     redirect=grant.redirect_uri;
     assert.deepEqual(grant,{client_id:"demo-id",client_secret:"demo-secret",code,redirect_uri:redirect});
+    if(scenario==="encoded-error")return Response.json({error:"rejected",error_description:"Rejected "+encodeURIComponent(grant.code)});
     if(scenario==="expired")return Response.json({error:"bad_verification_code",error_description:"Code expired"},{status:400});
     if(scenario==="echo-code")return new Response(grant.code);
     if(scenario==="html")return new Response("<html>Unavailable</html>",{status:503});
@@ -24,7 +29,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   assert.equal(path,"/user");
   assert.equal(req.headers.get("authorization"),"Bearer "+access);
-  if(scenario==="denied")return Response.json({message:"Forbidden"},{status:403});
+  if(scenario==="denied-after-move"&&path===route)return new Response(null,{status:301,headers:{location:"/moved/user"}});
+  if(scenario==="denied-after-move"||scenario==="denied")return Response.json({message:"Forbidden"},{status:403});
   if(scenario==="echo-access")return new Response(access);
   if(scenario==="bad-user")return new Response("not JSON");
   return Response.json({login:"tester",email:scenario==="absent"?undefined:"owner@example.org"});
@@ -80,7 +86,7 @@ try{
     const err=stderr.replace(link,url.href);
     assert(![code,access,"demo-secret","old-access"].some(s=>(out+err).includes(s)));
     const after=readFileSync(vault,"utf8");
-    if(!["success","pasted","absent"].includes(scenario)){
+    if(!["success","pasted","absent","moved"].includes(scenario)){
       assert.notEqual(status,0);
       assert(after===before,"failed sign-in changed the vault");
       return {out,err,status,calls};
@@ -94,7 +100,7 @@ try{
     return {out,err,status,calls,profiles,grant};
   }
   let count=0,failed=0;
-  for(const renew of [false,true])for(scenario of ["success","pasted","absent","expired","denied","bad-token","bad-user","refused","reset","html","empty"]){
+  for(const renew of [false,true])for(scenario of ["success","pasted","absent","moved","denied-after-move","expired","denied","bad-token","bad-user","refused","reset","html","empty"]){
     const expected=await run(false,renew);
     try{assert.deepEqual(await run(true,renew),expected);count++}
     catch(e){failed++;console.error(scenario,renew,e.message.slice(0,900))}
@@ -102,6 +108,10 @@ try{
   for(scenario of ["echo-code","echo-access"]){
     assert.match((await run(true,true)).err,/Invalid JSON response/);
   }
+  scenario="encoded-error";
+  const rejected=await run(true,true);
+  assert.match(rejected.err,/Rejected \[redacted\]/);
+  assert(!rejected.err.includes(encodeURIComponent(code)));
   assert.equal(failed,0);
   console.log(count+" GitHub CLI sign-in and vault comparisons passed");
 }finally{reset.stop(true);server.stop(true);rmSync(home,{recursive:true,force:true})}

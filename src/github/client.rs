@@ -1,13 +1,71 @@
 use super::*;
 use std::time::Duration;
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(60)))
-        .http_status_as_error(false)
-        .build()
-        .into()
+use crate::services::{
+    FETCH_REDIRECT_LIMIT, fetch_reason, fetch_text, follow_redirects, http_agent,
+};
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+// A renamed repository may redirect a key lookup, secret update or deletion.
+// Keep the original encrypted body for redirects preserving the method.
+fn send(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: Value,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    let payload = body.to_string();
+    follow_redirects(
+        method,
+        url,
+        TIMEOUT,
+        FETCH_REDIRECT_LIMIT,
+        |verb, target, same_origin, remaining| {
+            // Even a GET may supply a public key or an OAuth identity. Only
+            // trust responses from the configured GitHub endpoint.
+            if !same_origin {
+                return Err(Error(
+                    "NETWORK_ERROR",
+                    "Refusing a cross-origin GitHub redirect".into(),
+                ));
+            }
+            macro_rules! headers {
+                ($builder:expr) => {{
+                    let req = $builder.config().timeout_global(Some(remaining)).build();
+                    if let Some(token) = token {
+                        req.header("Authorization", format!("Bearer {token}"))
+                            .header("Accept", "application/vnd.github+json")
+                            .header("X-GitHub-Api-Version", "2022-11-28")
+                    } else {
+                        req.header("Accept", "application/json")
+                    }
+                }};
+            }
+            match verb {
+                "GET" => headers!(agent.get(target)).call(),
+                "DELETE" => headers!(agent.delete(target)).call(),
+                "PUT" => headers!(agent.put(target))
+                    .header("Content-Type", "application/json")
+                    .send(payload.as_str()),
+                "POST" => headers!(agent.post(target))
+                    .header("Content-Type", "application/json")
+                    .send(payload.as_str()),
+                _ => return Err(invalid("Unsupported GitHub method")),
+            }
+            .map_err(|e| {
+                let fallback = if token.is_some() {
+                    "Request failed"
+                } else {
+                    "Failed to connect to GitHub OAuth"
+                };
+                Error(
+                    "NETWORK_ERROR",
+                    fetch_reason(target, e).unwrap_or_else(|| fallback.into()),
+                )
+            })
+        },
+    )
 }
 fn response(
     mut res: ureq::http::Response<ureq::Body>,
@@ -17,8 +75,9 @@ fn response(
         .body_mut()
         .with_config()
         .limit(4 * 1024 * 1024)
-        .read_to_string()
+        .read_to_vec()
         .map_err(|_| "Invalid JSON response".to_owned())?;
+    let raw = fetch_text(&raw);
     if raw.is_empty() {
         return Err("Unexpected end of JSON input".into());
     }
@@ -31,12 +90,6 @@ fn response(
         }
     })
 }
-fn redact(mut message: String, private: &[&str]) -> String {
-    for value in private.iter().filter(|v| !v.is_empty()) {
-        message = message.replace(value, "[redacted]");
-    }
-    message
-}
 pub(super) fn exchange(
     url: &str,
     id: &str,
@@ -44,20 +97,14 @@ pub(super) fn exchange(
     code: &str,
     redirect: &str,
 ) -> Result<String> {
-    let res = agent()
-        .post(url)
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/json")
-        .send_json(
-            json!({"client_id":id,"client_secret":secret,"code":code,"redirect_uri":redirect}),
-        )
-        .map_err(|e| {
-            Error(
-                "UNKNOWN_ERROR",
-                crate::services::fetch_reason(url, e)
-                    .unwrap_or_else(|| "Failed to connect to GitHub OAuth".into()),
-            )
-        })?;
+    let res = send(
+        &http_agent(TIMEOUT),
+        "POST",
+        url,
+        None,
+        json!({"client_id":id,"client_secret":secret,"code":code,"redirect_uri":redirect}),
+    )
+    .map_err(|e| Error("UNKNOWN_ERROR", e.1))?;
     // The setup context uses fetch directly for the OAuth exchange. Only
     // GitHub API calls wrap transport and parsing errors as NETWORK_ERROR.
     let v = response(res, &[secret, code]).map_err(|msg| Error("UNKNOWN_ERROR", msg))?;
@@ -68,7 +115,7 @@ pub(super) fn exchange(
             .map(|k| text(&v, k))
             .find(|v| !v.is_empty())
             .unwrap_or("Failed to get access token");
-        let reason = redact(reason.into(), &[secret, code, access]);
+        let reason = crate::oauth::redact(reason.into(), [secret, code, access]);
         return Err(Error(
             "AUTH_FAILED",
             format!("{reason}\nSuggestion: Try again: agentio github profile add"),
@@ -90,7 +137,7 @@ impl<'a> Client<'a> {
     }
     pub(super) fn with_token(token: &'a str) -> Self {
         Self {
-            agent: agent(),
+            agent: http_agent(TIMEOUT),
             token,
         }
     }
@@ -102,47 +149,28 @@ impl<'a> Client<'a> {
         Ok(u)
     }
     pub fn request(&self, method: &str, url: &str, body: Value) -> Result<Value> {
-        macro_rules! headers {
-            ($req:expr) => {
-                $req.header("Authorization", format!("Bearer {}", self.token))
-                    .header("Accept", "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2022-11-28")
-            };
-        }
-        let res = match method {
-            "GET" => headers!(self.agent.get(url)).call(),
-            "DELETE" => headers!(self.agent.delete(url)).call(),
-            "PUT" => headers!(self.agent.put(url))
-                .header("Content-Type", "application/json")
-                .send_json(body),
-            _ => return Err(invalid("Unsupported GitHub method")),
-        }
-        .map_err(|e| {
-            let reason =
-                crate::services::fetch_reason(url, e).unwrap_or_else(|| "Request failed".into());
+        let network = |reason: String| {
             Error(
                 "NETWORK_ERROR",
                 format!("Failed to connect to GitHub: {reason}"),
             )
-        })?;
+        };
+        let res =
+            send(&self.agent, method, url, Some(self.token), body).map_err(|e| network(e.1))?;
         let status = res.status();
         if status.as_u16() == 204 {
             return Ok(json!({}));
         }
-        let data = response(res, &[self.token]).map_err(|reason| {
-            Error(
-                "NETWORK_ERROR",
-                format!("Failed to connect to GitHub: {reason}"),
-            )
-        })?;
+        let data = response(res, &[self.token]).map_err(network)?;
         if status.is_success() {
             return Ok(data);
         }
-        let detail = data["message"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Unknown GitHub API error");
-        let detail = redact(detail.into(), &[self.token]);
+        let detail = data
+            .get("message")
+            .filter(|v| js_truthy(v))
+            .map(js_label)
+            .unwrap_or_else(|| "Unknown GitHub API error".into());
+        let detail = crate::oauth::redact(detail, [self.token]);
         let (code, prefix, hint) = match status.as_u16() {
             401 => ("AUTH_FAILED", "GitHub authentication failed", ""),
             403 => (
