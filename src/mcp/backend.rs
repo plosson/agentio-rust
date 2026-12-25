@@ -46,9 +46,9 @@ impl<'a> Backend<'a> {
             {
                 return Err(config("Service changed while loading, try again"));
             }
-            verify(&result["definition"])?;
+            let definition = parse_definition(id, &result["definition"])?;
             hashes[id] = result["hash"].clone();
-            data["config"]["mcp"][id] = result["definition"].clone();
+            data["config"]["mcp"][id] = definition;
         }
         Ok(Self::Hub {
             hub,
@@ -75,7 +75,7 @@ impl<'a> Backend<'a> {
     }
     pub fn define(&mut self, cmd: &str, entry: Value) -> Result<()> {
         self.writable()?;
-        verify(&entry)?;
+        let entry = parse_definition(cmd, &entry)?;
         if let Self::Hub { hub, hashes, .. } = self {
             let answer = hub.request(
                 "PUT",

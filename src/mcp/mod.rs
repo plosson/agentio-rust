@@ -3,7 +3,7 @@ pub use oauth::refresh;
 mod backend;
 pub use backend::Backend;
 mod definition;
-pub use definition::verify;
+pub use definition::parse_definition;
 mod flags;
 mod transport;
 use crate::{
@@ -447,12 +447,12 @@ fn authorize(url: &str, a: &Args, cred: &mut Value, existing: &Value) -> Result<
     Ok(())
 }
 pub fn validate(cmd: &str, profile: &str, def: &Value, c: &Value) -> Result<String> {
-    verify(def)?;
+    parse_definition(cmd, def)?;
     let v = catalog(cmd, text(def, "url"), c, profile, def, false)?;
     Ok(format!("{} tools", items(&v["catalog"], "tools").len()))
 }
 pub fn renew(cmd: &str, profile: &str, def: &Value, c: &Value, a: &Args) -> Result<Value> {
-    verify(def)?;
+    parse_definition(cmd, def)?;
     let mut next = json!({"v":1,"auth":"none","headers":{}});
     if c["headers"].is_object() {
         next["headers"] = c["headers"].clone();

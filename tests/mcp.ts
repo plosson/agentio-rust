@@ -80,7 +80,10 @@ try{
   const put=body=>fetch(url+'/v1/services/shared',{method:'PUT',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(body)});
   assert.equal((await put({...old,ifHash:old.hash})).status,400);
   const latest=await (await get('shared',token)).json();
-  assert.equal((await put({...latest,ifHash:latest.hash,definition:{...latest.definition,credentials:{token:'hidden'}}})).status,400);
+  assert.equal((await put({...latest,ifHash:latest.hash,definition:{...latest.definition,credentials:{token:'hidden'}}})).status,200);
+  const sanitized=await (await get('shared',token)).json();
+  assert.deepEqual(sanitized,latest);
+  assert(!JSON.stringify(sanitized).includes('hidden'));
   await remote(['shared','profile','remove','--profile','default']);
   await remote(['mcp','remove','shared']);
   assert.deepEqual(JSON.parse(await remote(list,0,reader)),[]);
