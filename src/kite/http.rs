@@ -60,8 +60,37 @@ impl Api<'_> {
     pub(super) fn checked(&self, method: &str, path: &str, body: Value) -> Result<Reply> {
         let base = body["baseVersion"].as_u64();
         let res = self.raw(method, path, body)?;
+        let route = path.split('?').next().unwrap_or(path);
+        let unsupported_canvas = || {
+            Error(
+                "API_ERROR",
+                format!(
+                    "Kite at {} does not have canvases yet\nSuggestion: Canvases need Kite 1.4.0 or later. Ask whoever runs it to update.",
+                    self.base
+                ),
+            )
+        };
         if (200..300).contains(&res.status) {
+            // Older servers can return a document for an unrecognized route.
+            // A document version alone must never authorize a canvas edit.
+            if method == "GET"
+                && ((route.ends_with("/canvas/outline") && !res.data["tree"].is_array())
+                    || (route.ends_with("/canvas")
+                        && !res.data["nodes"].is_array()
+                        && !route.contains("/by-slug/")))
+            {
+                return Err(unsupported_canvas());
+            }
             return Ok(res);
+        }
+        if method == "POST"
+            && route == DOC
+            && res.status == 400
+            && text(&res.data["error"], "message")
+                .to_ascii_lowercase()
+                .contains("can be \"markdown\" or \"html\"")
+        {
+            return Err(unsupported_canvas());
         }
         if res.status == 409 && path.ends_with("/canvas/ops") {
             let id = path
@@ -92,13 +121,7 @@ impl Api<'_> {
                     .contains("no such endpoint"))
         {
             if path.contains("/canvas") {
-                return Err(Error(
-                    "API_ERROR",
-                    format!(
-                        "Kite at {} does not have canvases yet\nSuggestion: Canvases need Kite 1.4.0 or later. Ask whoever runs it to update.",
-                        self.base
-                    ),
-                ));
+                return Err(unsupported_canvas());
             }
             if path.contains("/versions") || path.ends_with("/views") {
                 let (feature, since) = if path.contains("/versions") {

@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 mod canvas;
 mod display;
 mod http;
+mod input;
+pub use input::prepare;
 mod social;
 const DOC: &str = "/api/artifacts";
 const WS: &str = "/api/workspaces";
@@ -248,12 +250,6 @@ fn description(a: &Args) -> Result<Value> {
             b[k] = json!(s)
         }
     }
-    if let Some(f) = a.get("summary-file") {
-        if a.has("summary") {
-            return Err(invalid("Pass --summary or --summary-file, not both"));
-        }
-        b["summary"] = json!(std::fs::read_to_string(f)?)
-    }
     Ok(b)
 }
 fn number(s: &str) -> Result<u64> {
@@ -291,14 +287,37 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
             | "canvas versions list"
             | "canvas versions get"
     ) {
-        ctx.writable(op)?
+        let operation = match op {
+            "publish" if a.has("id") => "update a document",
+            "publish" => "publish a document",
+            "delete" => "delete a document",
+            "describe" => "describe a document",
+            "move" => "move a document",
+            "workspaces create" => "create a workspace",
+            "canvas create" => "create a canvas",
+            "canvas restore" => "restore a canvas",
+            "share add" => "share a document",
+            "share remove" => "unshare a document",
+            "share public" => "make a document public",
+            "share private" => "make a document private",
+            "share expiry" => "change when sharing ends",
+            "comments add" => "comment",
+            "comments reply" => "reply to a comment",
+            "comments resolve" => "resolve a comment thread",
+            "comments reopen" => "reopen a comment thread",
+            _ if op.starts_with("canvas ") => "change a canvas",
+            _ => op,
+        };
+        ctx.writable(operation)?
     }
     match op {
         "publish" | "describe" => {
             let mut b = description(a)?;
             if op == "describe" {
                 if b == json!({}) {
-                    return Err(invalid("No description changes supplied"));
+                    return Err(invalid(
+                        "Nothing to change\nSuggestion: Pass --title, --description, --summary or --summary-file",
+                    ));
                 }
                 return Ok(doc(&api.call(
                     "PATCH",
@@ -306,30 +325,8 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
                     b,
                 )?));
             }
-            let file = a.arg(0)?;
-            b["type"] = json!(match file
-                .rsplit('.')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "md" | "markdown" => "markdown",
-                "htm" | "html" => "html",
-                _ =>
-                    return Err(invalid(format!(
-                        "Kite publishes Markdown and HTML only: {file}\nSuggestion: Use a file ending in .md, .markdown, .html or .htm"
-                    ))),
-            });
-            let meta =
-                std::fs::metadata(file).map_err(|_| invalid(format!("File not found: {file}")))?;
-            if meta.is_dir() {
-                return Err(invalid(format!("{file} is a directory, not a file")));
-            }
-            b["content"] = json!(
-                std::fs::read_to_string(file)
-                    .map_err(|_| invalid(format!("Cannot read {file}")))?
-            );
+            b["type"] = a.prepared["type"].clone();
+            b["content"] = a.prepared["content"].clone();
             if let Some(key) = a.get("id") {
                 let p = format!("{DOC}/{}", id(key)?);
                 let v = api.get(&p)?;
@@ -367,7 +364,8 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
                 d["current"] = v["isCurrent"].clone()
             }
             if let Some(f) = a.get("out") {
-                std::fs::write(f, text(&v, "content"))?;
+                std::fs::write(f, text(&v, "content"))
+                    .map_err(|_| invalid(format!("Cannot write {f}")))?;
                 d["file"] = json!(std::path::absolute(f)?)
             }
             Ok(d)
@@ -420,9 +418,6 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
             Ok(json!({"id":key,"workspace":w[if a.has("json"){"id"}else{"name"}]}))
         }
         "delete" => {
-            if !a.has("confirm") {
-                return Err(invalid("Deleting a document requires --confirm"));
-            }
             let key = id(a.arg(0)?)?;
             api.call("DELETE", &format!("{DOC}/{key}?confirm=true"), Value::Null)?;
             Ok(json!({"id":key,"deleted":true}))
@@ -501,7 +496,7 @@ mod tests {
                     "GET",
                     "/api/artifacts/art_A/canvas/outline?depth=1",
                     200,
-                    json!({"version":4}),
+                    json!({"version":4,"tree":[]}),
                     Value::Null,
                 ),
                 (
@@ -565,7 +560,8 @@ mod tests {
             token: "synthetic",
         };
         let run = |s: &str, ro: bool| {
-            let a = Args::parse(&catalog, &s.split_whitespace().collect::<Vec<_>>())?;
+            let mut a = Args::parse(&catalog, &s.split_whitespace().collect::<Vec<_>>())?;
+            prepare(&mut a)?;
             execute(
                 &Context {
                     remote: false,

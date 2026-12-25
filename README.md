@@ -170,7 +170,7 @@ JavaScript and TypeScript plugins require Bun on PATH and explicit paths in `AGE
 
 The admin page supports passphrase and WebAuthn passkey sign-in. Passkeys require a named host, HTTPS or localhost, a browser with WebAuthn JSON support and an authenticator with the PRF extension. Keep the vault passphrase available for recovery. After changing the passphrase, unlock the hub with the new passphrase once. Sign in with each passkey while the hub is unlocked to refresh that passkey. The Docker suite exercises registration, one-time app sign-in, passphrase recovery and restarts against both daemons with a software authenticator. It checks that Bun can decrypt Rust-created passkey records. Physical passkeys and browser-based passkey registration remain unverified.
 
-Kite uses a device sign-in flow and checks the verification URL against the configured server. History reads request `record=false` for documents and canvases. Tests compare document, workspace, sharing, comment, history and readership output with the Bun formatters. A local HTTP fixture also checks CLI output and error handling against Bun.
+Kite checks publish files, canvas changes, version numbers and output paths before requesting credentials. Piped canvas operations and SVG icons are read once. An edit that needs the current canvas version requires a valid outline response before the CLI sends the write. Kite uses a device sign-in flow and checks the verification URL against the configured server. History reads request `record=false` for documents and canvases. Tests compare document, workspace, sharing, comment, history and readership output with the Bun formatters. A local HTTP fixture also checks CLI output and error handling against Bun.
 
 Falco setup asks for a second factor when requested by the service. When several organizations are available, choose one in an interactive terminal. Refresh rotates both tokens in the vault. Reauthentication validates membership before attempting to revoke the previous token. The Docker suite uses synthetic accounts and scripted answers for Bun prompts.
 
@@ -238,6 +238,8 @@ Keep production credentials and vaults out of this development environment.
 ./check.sh
 ./tests/servers.sh
 ```
+
+The dispatch tests invoke all 405 service commands with required arguments against an empty vault and again against a mock hub that denies credential reads. They compare exit status, stdout, stderr and hub request order. Successful service operations are covered separately by provider fixtures.
 
 The first script builds Docker development and Chromium test images, runs Rust tests offline, compares representative commands and vault operations with Bun, exercises local mock APIs, and checks all help pages. It also builds and smoke-tests both runtime images. Tests run with Docker networking disabled and disposable home directories. The build downloads toolchains and dependencies. The second script uses the development image to exercise PostgreSQL 17 and MySQL 8.4 on a separate internal Docker network with no published ports. It removes the database containers and their anonymous volumes on exit.
 

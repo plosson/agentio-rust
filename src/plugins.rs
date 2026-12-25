@@ -333,6 +333,7 @@ pub static REGISTRY: &[Service] = &[
             crate::kite::run,
             crate::kite::validate,
         )
+        .with_prepare(crate::kite::prepare)
         .with_listing(Detail::Field("baseUrl"))
         .with_renewal(crate::kite::renew),
     ),

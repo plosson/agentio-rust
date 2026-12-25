@@ -102,6 +102,8 @@ pub struct Args {
     // The declarative plugin ABI exposes option insertion order and bare optional flags.
     pub supplied: Vec<(String, bool)>,
     pub(crate) reads: crate::usage::Reads,
+    // Input captured once by a service before local or remote profile lookup.
+    pub(crate) prepared: Value,
 }
 impl Args {
     pub fn get(&self, key: &str) -> Option<&str> {

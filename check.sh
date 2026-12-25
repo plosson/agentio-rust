@@ -31,6 +31,9 @@ docker run --network none --rm agentio-rust-dev bun tests/vault-concurrency.ts
 docker run --network none --rm agentio-rust-dev sh tests/terminal.sh
 docker run --network none --rm agentio-rust-dev bun tests/errors.ts
 docker run --network none --rm agentio-rust-dev bun tests/routing.ts
+docker run --network none --rm agentio-rust-dev bun tests/dispatch.ts
+docker run --network none --rm agentio-rust-dev bun tests/dispatch.ts --hub
+docker run --network none --rm agentio-rust-dev bun tests/kite-input.ts
 docker run --network none --rm agentio-rust-dev bun tests/registry.ts
 docker run --network none --rm agentio-rust-dev bun tests/sql-setup.ts
 docker run --network none --rm agentio-rust-dev bun tests/sql.ts

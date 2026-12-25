@@ -4,51 +4,95 @@ mod style;
 fn parse(s: &str) -> Result<Value> {
     serde_json::from_str(s).map_err(|_| invalid("Invalid JSON"))
 }
-fn numeric(s: &str, min: f64, max: f64) -> Result<Value> {
-    let n = s
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|n| n.is_finite() && *n >= min && *n <= max)
-        .ok_or_else(|| invalid(format!("Invalid number: {s}")))?;
-    Ok(if let Ok(i) = s.parse::<i64>() {
-        json!(i)
+fn read_text(file: &str) -> Result<String> {
+    services::input(file).map_err(|_| invalid(format!("Cannot read {file}")))
+}
+pub(super) fn content(a: &Args) -> Result<Value> {
+    let Some(file) = a.pos.first() else {
+        return Ok(json!(r#"{"nodes":[],"edges":[]}"#));
+    };
+    let text = read_text(file)?;
+    let bad = |reason: &str| {
+        invalid(format!(
+            "{file} is not {reason}\nSuggestion: A canvas is JSON Canvas 1.0: {{\"nodes\": [...], \"edges\": [...]}}"
+        ))
+    };
+    let data: Value = serde_json::from_str(&text).map_err(|_| bad("JSON"))?;
+    if !data.is_object()
+        || ["nodes", "edges"]
+            .iter()
+            .any(|k| data.get(k).is_some_and(|x| !x.is_array()))
+    {
+        return Err(bad("a canvas"));
+    }
+    Ok(Value::String(text))
+}
+pub(super) fn numeric(s: &str, what: &str, min: f64) -> Result<Value> {
+    let n = numeric_option(s)
+        .filter(|n| n.is_finite() && *n >= min)
+        .ok_or_else(|| {
+            let hint = if min.is_finite() {
+                format!("Give a number of {min} or more.")
+            } else {
+                "Give a number, like 120 or -40.".into()
+            };
+            invalid(format!("Not a number for {what}: {s}\nSuggestion: {hint}"))
+        })?;
+    Ok(if n.fract() == 0. && n.abs() <= 9007199254740991. {
+        json!(n as i64)
     } else {
         json!(n)
     })
 }
-fn coord(s: &str) -> Result<Value> {
-    numeric(s, f64::MIN, f64::MAX)
-}
-fn side(s: &str) -> Result<Value> {
+fn side(s: &str, flag: &str) -> Result<Value> {
     if !matches!(s, "left" | "right" | "top" | "bottom") {
-        return Err(invalid("Invalid side"));
+        return Err(invalid(format!(
+            "Not a side for {flag}: {s}\nSuggestion: Use one of top, right, bottom, left."
+        )));
     }
     Ok(json!(s))
 }
-fn ops(api: &Api, a: &Args, op: &str, base: &mut Option<u64>) -> Result<Vec<Value>> {
+fn batch(a: &Args) -> Result<Value> {
+    let (source, raw) = match (a.get("ops"), a.pos.get(1)) {
+        (Some(text), None) => ("--ops", text.to_owned()),
+        (None, Some(file)) => (file.as_str(), read_text(file)?),
+        _ => {
+            return Err(invalid(
+                "Give the operations as a file or with --ops, not both or neither",
+            ));
+        }
+    };
+    let example = r#"[{"op":"move","id":"n1","x":0,"y":0}]"#;
+    let data: Value = serde_json::from_str(&raw).map_err(|_| {
+        invalid(format!(
+            "{source} is not JSON\nSuggestion: Give a list of operations, like {example}"
+        ))
+    })?;
+    let embedded = data
+        .get("baseVersion")
+        .map(|_| number(&js_field(&data, "baseVersion")))
+        .transpose()?;
+    let ops = data.as_array().or_else(|| data["ops"].as_array())
+        .filter(|ops| !ops.is_empty() && ops.iter().all(|v| v["op"].is_string()))
+        .ok_or_else(|| {
+            invalid(format!("{source} has no operations\nSuggestion: Give a list of operations, each with an \"op\", like {example}"))
+        })?;
+    let version = a.get("base-version").map(number).transpose()?.or(embedded)
+        .ok_or_else(|| {
+            invalid(format!("A batch needs the version it was planned against\nSuggestion: Pass --base-version, the version outline or get showed (agentio kite canvas outline {})", a.pos[0]))
+        })?;
+    Ok(json!({"baseVersion":version,"ops":ops}))
+}
+pub(super) fn prepare_ops(a: &Args, op: &str) -> Result<Value> {
+    if op == "ops" {
+        return batch(a);
+    }
+    Ok(json!({"ops":ops(a,op)?}))
+}
+fn ops(a: &Args, op: &str) -> Result<Vec<Value>> {
     let mut list = vec![];
     let mut obj = json!({"op":op});
     match op {
-        "ops" => {
-            let v = match (a.get("ops"), a.pos.get(1)) {
-                (Some(s), None) => parse(s)?,
-                (None, Some(f)) => parse(&services::input(f)?)?,
-                _ => return Err(invalid("Provide operations as a file or --ops")),
-            };
-            if base.is_none() {
-                *base = v["baseVersion"].as_u64().filter(|n| *n > 0)
-            }
-            if base.is_none() {
-                return Err(invalid("A batch needs the version it was planned against"));
-            }
-            return v
-                .as_array()
-                .or_else(|| v["ops"].as_array())
-                .filter(|ops| !ops.is_empty() && ops.iter().all(|o| o["op"].is_string()))
-                .cloned()
-                .ok_or_else(|| invalid("Invalid operations"));
-        }
         "delete" => {
             a.arg(1)?;
             return Ok(a.pos[1..]
@@ -60,11 +104,11 @@ fn ops(api: &Api, a: &Args, op: &str, base: &mut Option<u64>) -> Result<Vec<Valu
         "move" | "resize" => {
             obj["id"] = json!(a.arg(1)?);
             if op == "move" {
-                obj["x"] = coord(a.arg(2)?)?;
-                obj["y"] = coord(a.arg(3)?)?
+                obj["x"] = numeric(a.arg(2)?, "x", f64::NEG_INFINITY)?;
+                obj["y"] = numeric(a.arg(3)?, "y", f64::NEG_INFINITY)?
             } else {
-                obj["width"] = numeric(a.arg(2)?, 1., f64::MAX)?;
-                obj["height"] = numeric(a.arg(3)?, 1., f64::MAX)?
+                obj["width"] = numeric(a.arg(2)?, "width", 1.)?;
+                obj["height"] = numeric(a.arg(3)?, "height", 1.)?
             }
         }
         "theme" => obj["set"] = style::theme(a)?,
@@ -81,28 +125,32 @@ fn ops(api: &Api, a: &Args, op: &str, base: &mut Option<u64>) -> Result<Vec<Valu
                 "text" => json!({"type":"text","text":s}),
                 "group" => json!({"type":"group","label":s}),
                 "link" => json!({"type":"link","url":s}),
-                _ => {
-                    let view = a.get("view").unwrap_or("card");
-                    if !matches!(view, "card" | "preview") {
-                        return Err(invalid("Invalid view"));
-                    }
-                    let d = api.get(&reference(s)?)?;
-                    let (w, h) = if view == "card" {
-                        (320, 110)
-                    } else {
-                        (420, 360)
-                    };
-                    json!({"type":"link","url":d["url"],"width":w,"height":h,"kite":{"kind":"kite","ref":d["id"],"view":view}})
-                }
+                _ => json!({}),
             };
+            if let Some(view) = a.get("view")
+                && !matches!(view, "card" | "preview")
+            {
+                return Err(invalid(format!(
+                    "Not a view: {view}\nSuggestion: Use card or preview."
+                )));
+            }
             if let Some(s) = a.get("at") {
-                let (x, y) = s.split_once(',').ok_or_else(|| invalid("Expected x,y"))?;
-                node["x"] = coord(x)?;
-                node["y"] = coord(y)?
+                let mut parts = s.split(',');
+                let x = parts.next().unwrap();
+                let y = parts
+                    .next()
+                    .filter(|_| parts.next().is_none())
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "Not a position: {s}\nSuggestion: Give x,y, like --at 120,-40"
+                        ))
+                    })?;
+                node["x"] = numeric(x, "--at x", f64::NEG_INFINITY)?;
+                node["y"] = numeric(y, "--at y", f64::NEG_INFINITY)?;
             }
             for k in ["width", "height"] {
                 if let Some(s) = a.get(k) {
-                    node[k] = numeric(s, 1., f64::MAX)?
+                    node[k] = numeric(s, &format!("--{k}"), 1.)?
                 }
             }
             if let Some(s) = a.get("color") {
@@ -116,7 +164,7 @@ fn ops(api: &Api, a: &Args, op: &str, base: &mut Option<u64>) -> Result<Vec<Valu
             }
             if let Some(s) = a.get("near") {
                 obj["near"] = json!(s);
-                obj["side"] = side(a.get("side").unwrap_or("right"))?
+                obj["side"] = side(a.get("side").unwrap_or("right"), "--side")?
             }
         }
         "update" | "connect" => {
@@ -131,7 +179,7 @@ fn ops(api: &Api, a: &Args, op: &str, base: &mut Option<u64>) -> Result<Vec<Valu
             ] {
                 if let Some(s) = a.get(k) {
                     set[f] = if k.ends_with("side") {
-                        side(s)?
+                        side(s, &format!("--{k}"))?
                     } else {
                         json!(s)
                     }
@@ -139,7 +187,9 @@ fn ops(api: &Api, a: &Args, op: &str, base: &mut Option<u64>) -> Result<Vec<Valu
             }
             if let Some(s) = a.get("arrow") {
                 if !matches!(s, "start" | "end" | "both" | "none") {
-                    return Err(invalid("Invalid arrow"));
+                    return Err(invalid(format!(
+                        "Not a value for --arrow: {s}\nSuggestion: Use one of end, start, both, none."
+                    )));
                 }
                 for (end, f) in [("start", "fromEnd"), ("end", "toEnd")] {
                     set[f] = json!(if s == end || s == "both" {
@@ -159,10 +209,19 @@ fn ops(api: &Api, a: &Args, op: &str, base: &mut Option<u64>) -> Result<Vec<Valu
             } else {
                 let mut unset = vec![];
                 for k in a.flags.get("unset").into_iter().flatten() {
-                    if matches!(k.as_str(), "icon" | "style") {
-                        set["kite"][k] = Value::Null
+                    if k == "style" {
+                        set["kite"]["style"] = Value::Null;
+                    } else if k == "icon" {
+                        if set["kite"].get("icon").is_none() {
+                            set["kite"]["icon"] = Value::Null;
+                        }
                     } else if let Some(key) = k.strip_prefix("style.") {
-                        if set["kite"]["style"].get(key).is_none() {
+                        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphabetic()) {
+                            return Err(invalid(format!("Not a style key: {key}")));
+                        }
+                        if !set["kite"].get("style").is_some_and(Value::is_null)
+                            && set["kite"]["style"].get(key).is_none()
+                        {
                             set["kite"]["style"][key] = Value::Null
                         }
                     } else {
@@ -172,7 +231,9 @@ fn ops(api: &Api, a: &Args, op: &str, base: &mut Option<u64>) -> Result<Vec<Valu
                 if !unset.is_empty() {
                     obj["unset"] = json!(unset)
                 } else if set == json!({}) {
-                    return Err(invalid("Nothing to change"));
+                    return Err(invalid(
+                        "Nothing to change\nSuggestion: Give --text, --link, --label, --color, --from-side, --to-side, a style or icon flag, or --unset",
+                    ));
                 }
                 obj["id"] = json!(a.arg(1)?);
                 obj["set"] = set
@@ -186,27 +247,18 @@ fn ops(api: &Api, a: &Args, op: &str, base: &mut Option<u64>) -> Result<Vec<Valu
 pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     if op == "create" {
         let mut b = description(a)?;
-        let content = if let Some(f) = a.pos.first() {
-            services::input(f)?
-        } else {
-            json!({"nodes":[],"edges":[]}).to_string()
-        };
-        let v = parse(&content)?;
-        if !v.is_object()
-            || ["nodes", "edges"]
-                .iter()
-                .any(|k| v.get(k).is_some_and(|x| !x.is_array()))
-        {
-            return Err(invalid("Invalid JSON Canvas document"));
-        }
         b["type"] = json!("canvas");
-        b["content"] = json!(content);
+        b["content"] = a.prepared.clone();
         return Ok(doc(&api.call("POST", DOC, b)?));
     }
     let id = api.id(a.arg(0)?)?;
     let path = format!("{DOC}/{id}");
     let p = format!("{path}/canvas");
-    let mut base = a.get("base-version").map(number).transpose()?;
+    let base = a
+        .get("base-version")
+        .map(number)
+        .transpose()?
+        .or_else(|| a.prepared["baseVersion"].as_u64());
     match op {
         "image" => image(api, a, &id, &p),
         "outline" => {
@@ -215,14 +267,18 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 q.push(("frame", f.into()))
             }
             if let Some(n) = a.get("depth") {
-                q.push(("depth", number(n)?.to_string()))
+                q.push(("depth", n.to_owned()))
             }
             let mut v = api.get(&query(&format!("{p}/outline"), &q))?;
             v.as_object_mut()
                 .ok_or_else(|| config("Invalid outline"))?
-                .remove("docId");
-            v["id"] = json!(id);
-            Ok(v)
+                .shift_remove("docId");
+            let mut result = json!({"id":id});
+            result
+                .as_object_mut()
+                .unwrap()
+                .append(v.as_object_mut().unwrap());
+            Ok(result)
         }
         "get" | "versions get" | "restore" => {
             let (mut data, mut meta) = if op == "get" {
@@ -245,19 +301,32 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                             .ok()
                     })
                     .ok_or_else(|| config("Missing canvas version"))?;
-                let own = pick(&v["kite"], "theme assets");
+                let mut own = pick(&v["kite"], "theme assets");
+                own.as_object_mut().unwrap().retain(|_, v| v.is_object());
                 v.as_object_mut()
                     .ok_or_else(|| config("Invalid canvas"))?
-                    .remove("kite");
+                    .shift_remove("kite");
                 if own != json!({}) {
                     v["kite"] = own
                 }
-                (v, json!({"id":id,"version":version}))
+                let mut data = json!({"nodes":[],"edges":[]});
+                data.as_object_mut()
+                    .unwrap()
+                    .append(v.as_object_mut().unwrap());
+                (data, json!({"id":id,"version":version}))
             } else {
                 let n = number(a.arg(1)?)?;
                 let v = api.get(&format!("{path}/versions/{n}?record=false"))?;
                 if v["type"] != "canvas" {
-                    return Err(invalid("This version is not a canvas"));
+                    let hint = if op == "restore" {
+                        "Only a canvas version can be restored here.".into()
+                    } else {
+                        format!("Read it with: agentio kite versions get {id} {n}")
+                    };
+                    return Err(invalid(format!(
+                        "Version {n} of {id} is {}, not a canvas\nSuggestion: {hint}",
+                        text(&v, "type")
+                    )));
                 }
                 if op == "restore" {
                     let version = base
@@ -282,19 +351,48 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 }
             }
             if let Some(f) = a.get("out") {
-                std::fs::write(f, format!("{data:#}\n"))?;
+                std::fs::write(f, format!("{data:#}\n"))
+                    .map_err(|_| invalid(format!("Cannot write {f}")))?;
                 meta = pick(&meta, "id version currentVersion");
                 meta["file"] = json!(std::path::absolute(f)?)
             } else {
-                data.as_object_mut()
+                meta.as_object_mut()
                     .unwrap()
-                    .extend(meta.as_object().unwrap().clone());
-                meta = data
+                    .append(data.as_object_mut().unwrap());
             }
             Ok(meta)
         }
         _ => {
-            let ops = ops(api, a, op, &mut base)?;
+            let mut ops = a.prepared["ops"]
+                .as_array()
+                .cloned()
+                .ok_or_else(|| config("Missing canvas operations"))?;
+            if op == "add"
+                && let Some(link) = a.get("doc")
+            {
+                let doc = api.get(&reference(link)?)?;
+                let view = a.get("view").unwrap_or("card");
+                let add = ops
+                    .last_mut()
+                    .ok_or_else(|| config("Missing canvas add operation"))?;
+                let node = &mut add["node"];
+                node["type"] = json!("link");
+                node["url"] = doc["url"].clone();
+                node["kite"]["kind"] = json!("kite");
+                node["kite"]["ref"] = doc["id"].clone();
+                node["kite"]["view"] = json!(view);
+                let (w, h) = if view == "card" {
+                    (320, 110)
+                } else {
+                    (420, 360)
+                };
+                if node["width"].is_null() {
+                    node["width"] = json!(w)
+                }
+                if node["height"].is_null() {
+                    node["height"] = json!(h)
+                }
+            }
             let version = match base {
                 Some(n) => n,
                 None => api.get(&format!("{p}/outline?depth=1"))?["version"]
@@ -316,19 +414,12 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
 }
 fn image(api: &Api, a: &Args, id: &str, p: &str) -> Result<Value> {
     let mut file = std::path::absolute(a.get("out").unwrap_or("."))?;
-    let ext = Path::new(a.get("out").unwrap_or(""))
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|s| matches!(*s, "png" | "svg"));
-    let format = a.get("format").or(ext).unwrap_or("png");
-    let mime = match format {
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        _ => return Err(invalid("Use png or svg")),
+    let format = a.get("format").unwrap_or("png");
+    let mime = if format == "svg" {
+        "image/svg+xml"
+    } else {
+        "image/png"
     };
-    if ext.is_some_and(|e| e != format) {
-        return Err(invalid("Image format and extension disagree"));
-    }
     let mut q = vec![("format", format.into())];
     for k in ["version", "node", "scale", "padding"] {
         if let Some(v) = a.get(k) {
@@ -337,10 +428,10 @@ fn image(api: &Api, a: &Args, id: &str, p: &str) -> Result<Value> {
                     number(v)?;
                 }
                 "scale" => {
-                    numeric(v, 1., 3.)?;
+                    numeric(v, "--scale", 1.)?;
                 }
                 "padding" => {
-                    numeric(v, 0., 400.)?;
+                    numeric(v, "--padding", 0.)?;
                 }
                 _ => {}
             }
@@ -406,4 +497,27 @@ fn image(api: &Api, a: &Args, id: &str, p: &str) -> Result<Value> {
     Ok(
         json!({"id":id,"version":version,"format":format,"file":file,"origin":origin,"bytes":bytes.len()}),
     )
+}
+
+pub(super) fn image_format(a: &Args) -> Result<String> {
+    let path = a.get("out").unwrap_or("");
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|s| matches!(s.as_str(), "png" | "svg"));
+    let Some(format) = a.get("format") else {
+        return Ok(ext.unwrap_or_else(|| "png".into()));
+    };
+    if !matches!(format, "png" | "svg") {
+        return Err(invalid(format!(
+            "Not an image format: {format}\nSuggestion: Use png or svg."
+        )));
+    }
+    if ext.is_some_and(|e| e != format) {
+        return Err(invalid(format!(
+            "--format {format} does not match {path}\nSuggestion: Name the file .{format}, or leave out --format."
+        )));
+    }
+    Ok(format.into())
 }
