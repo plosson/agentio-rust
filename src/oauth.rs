@@ -1,4 +1,5 @@
 use crate::{cli::*, google::query};
+use std::net::TcpListener;
 /// A token endpoint can echo either the decoded grant or a fragment of
 /// the posted form. Match longer values first when one token prefixes another.
 pub(crate) fn redact<'a>(detail: String, secrets: impl IntoIterator<Item = &'a str>) -> String {
@@ -104,8 +105,8 @@ pub(crate) fn launch_browser(raw: &str) -> bool {
 
 // Reserve the socket while building the authorization URL so another
 // process cannot claim the chosen port between discovery and use.
-pub(crate) fn listen(service: &str, host: &str, port: u16) -> Result<tiny_http::Server> {
-    let bind = |port| tiny_http::Server::http(("127.0.0.1", port));
+pub(crate) fn listen(service: &str, host: &str, port: u16) -> Result<TcpListener> {
+    let bind = |port| TcpListener::bind(("127.0.0.1", port));
     if port == 0 {
         return (3000..=3010).find_map(|p| bind(p).ok()).ok_or_else(|| {
             Error(
@@ -115,7 +116,7 @@ pub(crate) fn listen(service: &str, host: &str, port: u16) -> Result<tiny_http::
         });
     }
     bind(port).map_err(|e|{
-        if e.downcast_ref::<std::io::Error>().is_some_and(|io|io.kind()==std::io::ErrorKind::AddrInUse) {
+        if e.kind()==std::io::ErrorKind::AddrInUse {
             config(format!("{service} sign-in needs port {port} on {host}, and another program is using it\nSuggestion: Stop the program using {host}:{port}, then try again"))
         }else{config(e.to_string())}
     })
@@ -130,7 +131,7 @@ pub fn authorize(
 ) -> Result<(String, String)> {
     let host = "localhost";
     let listener = listen(svc, host, port)?;
-    let port = listener.server_addr().to_ip().unwrap().port();
+    let port = listener.local_addr()?.port();
     let path = if svc == "ChatGPT" {
         "/auth/callback"
     } else {
@@ -141,20 +142,24 @@ pub fn authorize(
     params.push(("redirect_uri", redirect.clone()));
     params.push(("state", state.clone()));
     let auth = query(base, &params);
-    let code = wait(&listener, &redirect, svc, &auth, manual, |raw, pasted| {
+    let code = wait(listener, &redirect, svc, &auth, manual, |raw, pasted| {
         parse_redirect(svc, raw, &redirect, &state, pasted)
     })?;
     Ok((code, redirect))
 }
 
 pub(crate) fn wait<T>(
-    listener: &tiny_http::Server,
+    listener: TcpListener,
     redirect: &str,
     svc: &str,
     auth: &str,
     manual: bool,
     parse: impl FnOnce(&str, bool) -> Result<T>,
 ) -> Result<T> {
+    // Start the accept thread only once the provider URL is ready. Cancelling
+    // a reservation before this point releases its port synchronously.
+    let server =
+        tiny_http::Server::from_listener(listener, None).map_err(|e| config(e.to_string()))?;
     if manual {
         eprintln!("\nOpen this URL in a browser on any machine to authorize {svc}:\n\n  {auth}\n");
     } else {
@@ -168,7 +173,7 @@ pub(crate) fn wait<T>(
         "Waiting for the browser to come back.\nOn a remote machine the redirect lands on this host and your browser cannot\nreach it - approve access anyway, then paste the address bar contents here.\n"
     );
     eprint!("? Redirect URL (or code): ");
-    receive(listener, redirect, parse)
+    receive(&server, redirect, parse)
 }
 
 fn sign_in_failed(message: impl std::fmt::Display) -> Error {
@@ -212,8 +217,12 @@ fn receive<T>(
             if ready > 0 {
                 let mut stdin = input.lock();
                 let bytes = stdin.fill_buf()?;
-                let end = bytes.iter().position(|b| *b == b'\n');
-                let n = end.map_or(bytes.len(), |i| i + 1);
+                // readline accepts CR, LF and CRLF, including a bare CR on an
+                // open pipe. Leave subsequent prompt answers in the stdin buffer.
+                let end = bytes.iter().position(|b| matches!(b, b'\r' | b'\n'));
+                let n = end.map_or(bytes.len(), |i| {
+                    i + 1 + usize::from(bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n'))
+                });
                 pasted.extend_from_slice(&bytes[..n]);
                 stdin.consume(n);
                 if pasted.len() > 64 * 1024 {
@@ -225,7 +234,7 @@ fn receive<T>(
                 if end.is_some() || !reading && !pasted.is_empty() {
                     let raw = std::str::from_utf8(&pasted)
                         .map_err(|_| invalid("Invalid redirect URL"))?
-                        .trim();
+                        .trim_matches(js_space);
                     if raw.is_empty() {
                         return Err(invalid("An authorization code is required"));
                     }
@@ -241,7 +250,12 @@ fn receive<T>(
         let Some(req) = listener.recv_timeout(delay)? else {
             continue;
         };
-        if req.url().split('?').next() == Some(expected.path()) && req.method().as_str() == "GET" {
+        if req.url().split('?').next() == Some(expected.path())
+            && matches!(
+                req.method(),
+                tiny_http::Method::Get | tiny_http::Method::Post
+            )
+        {
             break req;
         }
         let _ = req.respond(tiny_http::Response::from_string("Not found").with_status_code(404));
@@ -300,11 +314,11 @@ pub(crate) fn answer(
     pasted: bool,
 ) -> Result<Answer> {
     if pasted && !raw.starts_with("http://") && !raw.starts_with("https://") {
-        if raw.trim().is_empty() {
+        if raw.trim_matches(js_space).is_empty() {
             return Err(invalid("An authorization code is required"));
         }
         return Ok(Answer {
-            code: raw.trim().to_owned(),
+            code: raw.trim_matches(js_space).to_owned(),
             state: None,
             issuer: None,
         });

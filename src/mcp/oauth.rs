@@ -252,7 +252,7 @@ pub fn signin(url: &str, a: &Args, c: &mut Value, header: &str, existing: &Value
     let listener = previous
         .and_then(|port| crate::oauth::listen("MCP server", "localhost", port).ok())
         .map_or_else(|| crate::oauth::listen("MCP server", "localhost", 0), Ok)?;
-    let port = listener.server_addr().to_ip().unwrap().port();
+    let port = listener.local_addr()?.port();
     let redirect = format!("http://localhost:{port}/callback");
     let client = if a.get("client-id").is_none_or(str::is_empty)
         && existing["issuer"] == meta["issuer"]
@@ -305,7 +305,7 @@ pub fn signin(url: &str, a: &Args, c: &mut Value, header: &str, existing: &Value
     }
     authorize.query_pairs_mut().clear().extend_pairs(params);
     let code = crate::oauth::wait(
-        &listener,
+        listener,
         &redirect,
         "MCP server",
         authorize.as_str(),

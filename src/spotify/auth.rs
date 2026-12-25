@@ -156,7 +156,7 @@ fn signin(client: &str, ro: bool, manual: bool, setup: bool) -> Result<Value> {
         parse(&raw, true)?
     } else {
         let listener = crate::oauth::listen("Spotify", "127.0.0.1", PORT)?;
-        crate::oauth::wait(&listener, &redirect, "Spotify", &auth, manual, parse)?
+        crate::oauth::wait(listener, &redirect, "Spotify", &auth, manual, parse)?
     };
     let mut c = tokens(
         TOKEN_URL,

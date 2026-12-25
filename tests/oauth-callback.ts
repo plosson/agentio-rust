@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import {existsSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
+import {decryptVault} from "../../src/vault/crypto";
+import {readFileSync,existsSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/callback-"),plugin=home+"/fixture.ts";
 const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
@@ -10,15 +11,22 @@ writeFileSync(plugin,`
 export default {apiVersion:1,id:"example",displayName:"Example",description:"Callback fixture",
  profile:{
   browserSignIn:true,
+  async reauthenticate(previous,name,ctx){
+   const {credentials}=await this.setup({},ctx);
+   return {...credentials,previous:previous.code,name};
+  },
   async setup(options,ctx){
    if(process.env.RETRY){
      try{
        await ctx.oauth({serviceName:"Example",port:3000,authorizationUrl(){return "https://example.test/authorize"}});
        throw Error("busy port accepted");
      }catch(e){if(e.code!=="CONFIG_ERROR")throw e}
-     try{
-       await ctx.oauth({serviceName:"Example",authorizationUrl(){throw Error("provider cancelled")}});
-     }catch(e){if(e.message!=="provider cancelled")throw e}
+     for(let i=0;i<12;i++){
+       try{
+         await ctx.oauth({serviceName:"Example",host:"127.0.0.1",port:3002,
+           authorizationUrl(){throw Error("provider cancelled")}});
+       }catch(e){if(e.message!=="provider cancelled")throw e}
+     }
    }
    const answer=await ctx.oauth({serviceName:"Example",expectedState:"expected",
     path:"/auth/return",host:"127.0.0.1",port:process.env.FIXED?3000:undefined,
@@ -35,10 +43,17 @@ const held:Bun.Server[]=[];
 function occupy(port:number){
  held.push(Bun.serve({port,hostname:"127.0.0.1",fetch(){return new Response("occupied",{status:409})}}));
 }
-async function run(cmd:string[],service:string,scenario:string,paste:boolean){
+async function run(cmd:string[],service:string,scenario:string,paste:boolean,renew=false){
  const external=service==="example";
- const args=[service,"profile","add","--profile","demo"];
+ const args=renew?["profile","reauth",service,"demo"]:[service,"profile","add","--profile","demo"];
  if(external&&paste)args.push("--no-browser");
+ async function grant(){
+  const config=env(cmd);
+  const path=readFileSync(config.AGENTIO_HOME+"/vault.path","utf8").trim();
+  const data=JSON.parse(await decryptVault(readFileSync(path,"utf8"),config.AGENTIO_PASSPHRASE));
+  return data.credentials.example.demo;
+ }
+ const before=renew?await grant():null;
  const proc=Bun.spawn([...cmd,...args],{env:{...env(cmd),RETRY:scenario==="retry"?"1":"",FIXED:scenario==="fixed"?"1":""},
   stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:8000});
  let err="",page=null,redirect="",sent=false;
@@ -66,24 +81,39 @@ async function run(cmd:string[],service:string,scenario:string,paste:boolean){
    }
    if(paste){
     const value=scenario==="bare"?"demo-code":scenario==="malformed"?"http://[":url.href;
-    proc.stdin.write(value+"\n");proc.stdin.end();
+    if(scenario==="cr"){
+     proc.stdin.write("renewed-code\r");
+     await proc.stdin.flush();
+    }else{
+     proc.stdin.write(scenario==="bom"?"\ufeff"+value+"\r\n":value+"\n");
+     proc.stdin.end();
+    }
    }else{
     url.hostname="127.0.0.1";
     const noise=await fetch(new URL("/favicon.ico",url));
     assert.equal(noise.status,404);
-    const res=await fetch(url);
+    const res=await fetch(url,{method:renew?"POST":"GET"});
     page=[res.status,res.headers.get("content-type"),await res.text()];
    }
   }
   const status=await proc.exited;
   assert.equal(sent,!["fixed","exhausted"].includes(scenario),err);
-  assert.equal(status===0,["success","bare","retry"].includes(scenario),err);
-  return {status,err,page,redirect,out:await new Response(proc.stdout).text()};
+  assert.equal(status===0,["success","bare","retry","cr","bom"].includes(scenario),err);
+  const after=renew?await grant():null;
+  if(renew){
+   if(status!==0)assert.deepEqual(after,before);
+   else{
+    assert.equal(after.previous,before.code);
+    assert.equal(after.name,"demo");
+    assert.equal(after.code,scenario==="cr"?"renewed-code":"demo+code");
+   }
+  }
+  return {status,err,page,redirect,after,out:await new Response(proc.stdout).text()};
  }finally{proc.kill()}
 }
-async function check(service:string,scenario:string,paste=false){
- const expected=await run(reference,service,scenario,paste);
- const actual=await run(rust,service,scenario,paste);
+async function check(service:string,scenario:string,paste=false,renew=false){
+ const expected=await run(reference,service,scenario,paste,renew);
+ const actual=await run(rust,service,scenario,paste,renew);
  assert.deepEqual(actual,expected);
  count++;
 }
@@ -99,6 +129,8 @@ try{
  }
  await check("example","success");await check("example","success",true);
  await check("example","retry",true);await check("example","bare",true);await check("example","fixed");
+ for(const scenario of ["denied","missing","state","success"])await check("example",scenario,false,true);
+ for(const scenario of ["bom","cr"])await check("example",scenario,true,true);
  for(let port=3002;port<=3010;port++)occupy(port);
  await check("github","exhausted");
  console.log(count+" OAuth listener, callback page, CLI and pasted redirect comparisons passed");

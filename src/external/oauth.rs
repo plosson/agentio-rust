@@ -1,10 +1,10 @@
 use super::*;
-use tiny_http::Server;
+use std::net::TcpListener;
 
 /// Hold the socket while the plugin builds its provider-specific authorization
 /// URL. The plugin never needs access to the listener or the user's stdin.
 pub(super) struct Pending {
-    listener: Server,
+    listener: TcpListener,
     pub redirect: String,
     state: Option<String>,
     service: String,
@@ -34,7 +34,7 @@ impl Pending {
                 .ok_or_else(|| invalid("Invalid OAuth port"))?
         };
         let listener = crate::oauth::listen(&service, host, requested)?;
-        let port = listener.server_addr().to_ip().unwrap().port();
+        let port = listener.local_addr()?.port();
         let redirect = format!("http://{host}:{port}{path}");
         let state = spec["expectedState"].as_str().map(str::to_string);
         Ok(Self {
@@ -47,7 +47,7 @@ impl Pending {
     pub fn finish(self, auth: &str, manual: bool) -> Result<Value> {
         crate::keys::origin(auth)?;
         crate::oauth::wait(
-            &self.listener,
+            self.listener,
             &self.redirect,
             &self.service,
             auth,
