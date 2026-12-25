@@ -145,6 +145,8 @@ Falco checks the invoice register before falling back to the Peppol inbox for pa
 
 Revolut uses a certificate-backed OAuth client. Register the public certificate with Revolut Business and give the matching RSA private key to profile setup. The vault host signs each token request. Refresh keeps the original refresh token, and the hub omits the private key and refresh token from credentials sent to clients.
 
+Picsi validates the output location and both local image files before requesting a processing slot. It can wait for a busy queue and submits each swap once. Result downloads omit account credentials, including across redirects. Files are saved without overwriting existing paths. The Docker suite compares the multipart fields, synthetic bytes and errors with Bun and checks temporary browser profile cleanup with a simulated browser.
+
 The Revolut Docker tests compare CLI output, API requests and saved receipts against Bun. A loopback server verifies the client assertions using a disposable key. The tests distinguish transfers between owned accounts from drafts for counterparties, check cancellation and read-only access, and simulate receipt failures during CSV exports. They do not contact a bank.
 
 Slack supports user tokens and incoming webhooks. Use `agentio slack profile add --token` to connect a user account. Webhook setup sends a test message to the selected channel. User tokens support direct messages, channel administration and canvas editing. Bulk channel changes resolve targets before writing and report partial failures.
@@ -171,7 +173,7 @@ Spotify library search matches names without regard to accents or case. It check
 - Claude prompts require a separate Claude CLI. Profiles support API keys, subscription tokens and renewable account sign-in. Account sign-in checks the state returned with the code and uses PKCE. The Docker suite compares a simulated Claude executable and synthetic OAuth responses against Bun.
 - Both prompt adapters run in temporary directories, pass the prompt through stdin and time out after ten minutes. Rust restricts the child environment to keep vault credentials and ambient provider settings out of these processes.
 - ChatGPT requires a separate Codex CLI for prompts. The Rust client supports API keys and ChatGPT account sign-in, using PKCE and a localhost callback on port 1455. It refreshes account credentials in the vault and gives Codex an isolated temporary home without the refresh token. The Docker suite uses synthetic token exchanges and a simulated Codex executable.
-- Picsi requires an existing session token. Browser sign-in tries the desktop opener on macOS and Linux and prints the URL for headless use.
+- Picsi setup opens a separate Chrome, Chromium or Edge window and prompts for your Picsi session token. Set `AGENTIO_CHROME` to choose a browser. Use `agentio picsi profile add --no-browser` or `--token` to enter the token at a hidden prompt without opening a browser. The Rust client requires explicit token entry and does not automatically capture the browser callback as Bun does.
 
 ### Remaining differences
 

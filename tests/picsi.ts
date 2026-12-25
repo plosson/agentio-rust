@@ -1,0 +1,166 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,symlinkSync,truncateSync,readdirSync} from "node:fs";
+assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+const home=mkdtempSync("/tmp/picsi-"),out=home+"/out.png",source=home+"/Source.JPEG",target=home+"/target.webp";
+const token="synthetic-picsi-session",ticket="synthetic-slot";
+const bytes=Buffer.from([1,0,254,1,55]);
+writeFileSync(source,bytes);
+writeFileSync(target,"target fixture");
+writeFileSync(home+"/empty.png","");
+writeFileSync(home+"/big.png","");
+truncateSync(home+"/big.png",30*1024*1024+1);
+symlinkSync(home+"/missing",home+"/link.jpg");
+const account={uid:123,name:"Pat",email:"pat@example.test",role:"Pro",creditsAll:"410",creditsRemain:" 220 ",token};
+const calls:any[]=[];
+let mode="",count=0,failures=0,start=0;
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+ const path=new URL(req.url).pathname;
+ if(path.startsWith("/files/")){
+   assert.equal(req.headers.get("uk"),null);
+   assert.equal(req.headers.get("authorization"),null);
+   calls.push([path,req.method]);
+   if(mode==="redirect"&&path!=="/files/final")return Response.redirect(server.url.origin+"/files/final",302);
+   if(mode==="gone")return new Response("denied",{status:404});
+   if(mode==="race-download")writeFileSync(out,"existing");
+   return new Response(mode==="empty"?new Uint8Array():bytes,{headers:{"Content-Type":mode==="html"?"text/html":"IMAGE/PNG; charset=binary"}});
+ }
+ assert.equal(req.headers.get("uk"),token);
+ const fail=(status:number,code:number,message?:string)=>Response.json({code,message},{status});
+ if(path==="/user/info"){
+   calls.push([path,req.method]);
+   if(mode==="invalid")return new Response("oops");
+   if(mode==="malformed")return Response.json({code:"0"});
+   if(mode==="anonymous")return Response.json({code:0,data:{}});
+   if(mode==="expired")return fail(200,90401,"Rejected "+token);
+   if(mode==="redirect")return Response.redirect(server.url.origin+"/files/forbidden",302);
+   if(Number(mode))return fail(Number(mode),9);
+   return Response.json({code:0,data:mode==="minimal"?{uid:"demo"}:mode==="unusual"?{uid:7,email:"",creditsRemain:"0x11",creditsAll:-2}:account});
+ }
+ if(path==="/api/morph/token"){
+   const data=await req.json();
+   if(data.count===1)start=data.time;
+   assert.equal(start,data.time);
+   assert(Math.abs(Date.now()-start)<30000);
+   calls.push([path,req.method,req.headers.get("content-type"),data.count]);
+   if(mode==="busy"&&data.count===1)return Response.json({code:9031});
+   if(mode==="no-slot")return Response.json({code:0});
+   if(mode==="slot-error")return fail(403,999,"No credits");
+   const slot={token:ticket,time:"00123",count:"02"};
+   return Response.json({code:0,data:mode==="incomplete"?{token:ticket}:slot});
+ }
+ assert.equal(path,"/api/morph/image");
+ const form=await req.formData(),parts:any[]=[];
+ assert.equal(form.get("token"),ticket);
+ assert(Math.abs(Date.now()-Number(form.get("d_te")))<30000);
+ for(const [k,v] of form.entries()){
+   if(k==="d_te"||k==="token")continue;
+   parts.push([k,typeof v==="string"?v:[v.name,v.type,Buffer.from(await v.arrayBuffer()).toString("hex")]]);
+ }
+ calls.push([path,req.method,parts]);
+ if(mode==="refused")return fail(400,42,"rejected "+ticket+" "+token);
+ if(mode==="submit-redirect")return Response.redirect(server.url.origin+"/files/forbidden",302);
+ if(mode==="submit-busy")return Response.json({code:9031});
+ if(mode==="race")writeFileSync(out,"existing");
+ const outputs:Record<string,string>={inline:"data:image/png;base64,"+bytes.toString("base64"),invalid:"not an address",unsafe:"http://example.test/x",scheme:"data:text/plain;base64,QQ==",missing:""};
+ const output=outputs[mode]??server.url.origin+"/files/result";
+ return Response.json({code:0,data:{output,userInfo:mode==="no-credits"?{creditsAll:9}:account}});
+}});
+const env=(rust:boolean)=>({...process.env,HOME:home,AGENTIO_HOME:home+(rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic picsi password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_CHROME:home+"/absent-browser",PICSI_FIXTURE:server.url.origin});
+for(const rust of [false,true]){
+ const init=Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:env(rust)});
+ assert.equal(init.exitCode,0,init.stderr.toString());
+}
+async function run(args:string[],rust:boolean,input=""){
+ calls.length=0;
+ rmSync(out,{force:true});
+ if(mode==="occupied")writeFileSync(out,"existing");
+ const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","picsi::comparison::fixture","--ignored","--nocapture"]:
+ ["bun","--preload","./tests/picsi-preload.ts","../src/index.ts",...args];
+ const child=Bun.spawn(cmd,{env:{...env(rust),PICSI_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
+ const [status,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+ const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
+ assert(stdout!==undefined&&![token,ticket].some(s=>stdout.includes(s)||err.includes(s)),"credential exposed");
+ assert(!readdirSync(home).some(p=>p.startsWith(".tmp")),"leaked temporary file");
+ return {status,stdout,err,calls:calls.slice(),saved:existsSync(out)?readFileSync(out,"hex"):null};
+}
+const commands:string[]=require("../catalog.json").docs.commands.map(c=>c.command).filter(c=>c.startsWith("agentio picsi "));
+const covered=new Set<string>();
+async function compare(args:string[],scenario="",ok=true,profile="demo"){
+ mode=scenario;
+ const cmd=["picsi",...args,...profile?["--profile",profile]:[]];
+ const expected=await run(cmd,false),actual=await run(cmd,true);
+ try{
+   assert.deepEqual(actual,expected);
+   assert.equal(expected.status===0,ok,expected.err);
+   if(ok)covered.add(commands.find(c=>("agentio "+cmd.join(" ")+" ").startsWith(c+" "))!);
+   assert(actual.calls.filter(c=>c[0]==="/api/morph/image").length<=1);
+ }catch(e){failures++;console.error(args.slice(0,2).join(" "),mode,profile,(e as Error).message.slice(0,1300))}
+ count++;
+}
+const setup=["profile","add","--token",token];
+await compare(["profile","add"],"",false,"missing-browser");
+await compare(setup);
+// A disposable stand-in verifies the separate browser profile and its cleanup.
+// It receives neither vault variables nor the token supplied on the CLI's stdin.
+async function browser(){
+ const script=home+"/browser",record=home+"/browser.args";
+ writeFileSync(script,[
+   "#!/bin/sh","set -eu","if env | grep -q '^AGENTIO_'; then exit 2; fi",
+   'printf "%s\\n" "$@" > "$HOME/browser.tmp"',
+   'mv "$HOME/browser.tmp" "$HOME/browser.args"',
+   "exec sleep 12",
+ ].join("\n"),{mode:0o700});
+ calls.length=0;
+ const args=["picsi","profile","add","--profile","browser"];
+ const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","picsi::comparison::fixture","--ignored","--nocapture"],{
+   env:{...env(true),AGENTIO_CHROME:script,PICSI_CASE:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
+ for(let i=0;i<200&&!existsSync(record)&&child.exitCode===null;i++)await Bun.sleep(25);
+ assert(existsSync(record));
+ const flags=readFileSync(record,"utf8").trim().split("\n");
+ const profile=flags[0].replace(/^--user-data-dir=/,"");
+ assert(profile.includes("/agentio-picsi-signin-")&&existsSync(profile));
+ assert(flags.includes("https://www.picsi.ai/studio"));
+ assert(!flags.some(f=>f.includes("remote-debugging")));
+ child.stdin.write(token+"\n");
+ child.stdin.end();
+ const [status,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+ assert.equal(status,0,stderr);
+ assert(!stdout.includes(token)&&!stderr.includes(token));
+ assert(!existsSync(profile));
+ assert.deepEqual(calls,[["/user/info","GET"]]);
+ assert.equal((await run(["picsi","profile","remove","--profile","browser"],true)).status,0);
+}
+await browser();
+
+for(const flag of ["--token","--no-browser"]){
+ const imported=await run(["picsi","profile","add","--profile",flag.slice(2),flag],true,token+"\n");
+ assert.equal(imported.status,0,imported.err);
+ assert.deepEqual(imported.calls,[["/user/info","GET"]]);
+ assert.equal((await run(["picsi","profile","remove","--profile",flag.slice(2)],true)).status,0);
+}
+await compare([...setup,"--read-only"],"",true,"reader");
+await compare(setup,"expired",false,"bad");
+for(const v of [" ","abc def","abc\ndef","naïve","x".repeat(8193)])await compare(["profile","add","--token",v],"",false,"bad");
+for(const flags of [[],["--json"]]){
+ for(const mode of ["","minimal","unusual"])await compare(["account",...flags],mode);
+ for(const mode of ["invalid","malformed","anonymous","expired","redirect","400","401","403","404","429","502"])await compare(["account",...flags],mode,false);
+}
+const swap=["swap","--source",source,"--target",target,"-o",out];
+await compare(swap);
+await compare([...swap,"--json","--at"," 0.125,100 ","--no-dax","--no-optimize","--fix-hairline","--fix-eyes","--fix-ears","--retain-mouth","--fix-occlusion","--fix-jawline","--shapify","1e3"],"inline");
+for(const mode of ["inline","redirect","no-credits"])await compare([...swap,"--json"],mode);
+for(const mode of ["occupied","incomplete","no-slot","slot-error","refused","submit-redirect","submit-busy","missing","invalid","unsafe","scheme","html","gone","empty","race","race-download"])await compare(swap,mode,false);
+for(const at of ["bad","1,","-1,0","1,2,3","20,101","0,NaN"])await compare([...swap,"--at",at],"",false,"absent");
+for(const n of ["-1","1.5","bad","1001"])await compare([...swap,"--shapify",n],"",false);
+for(const v of [" ",home+"/link.jpg",home+"/absent/result.jpg",source])await compare([...swap,"--output",v],"",false,"absent");
+for(const v of ["absent.png","empty.png","big.png","wrong.gif"])await compare([...swap,"--source",home+"/"+v],"",false);
+await compare(swap,"",false,"reader");
+await compare(["profile","list"],"",true,"");
+await compare(["profile","update","--description","Example"],"",true,"reader");
+await compare(["profile","rename","--to","other"],"",true,"reader");
+await compare(["profile","remove"],"",true,"other");
+await compare(swap,"busy");
+assert.equal(failures,0);
+assert.deepEqual(commands.filter(c=>!covered.has(c)),[]);
+server.stop(true);
+console.log("Matched",count,"Picsi cases across",covered.size,"commands");
