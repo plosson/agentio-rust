@@ -37,3 +37,4 @@ for name in postgres mysql; do
   echo "$name read and write policy checks passed"
 done
 '
+docker run --rm --network "$network" agentio-rust-dev bun tests/sql-servers.ts

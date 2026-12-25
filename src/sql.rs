@@ -127,53 +127,8 @@ fn sqlite(r: &sqlx::sqlite::SqliteRow, i: usize) -> Result<Value> {
     }
     Ok(value)
 }
-fn pg(r: &sqlx::postgres::PgRow, i: usize) -> Result<Value> {
-    use sqlx::types::{BigDecimal, Uuid};
-    if let Ok(v) = r.try_get::<BigDecimal, _>(i) {
-        return Ok(v.to_string().into());
-    }
-    if let Ok(v) = r.try_get::<Uuid, _>(i) {
-        return Ok(v.to_string().into());
-    }
-    if let Ok(v) = r.try_get::<chrono::DateTime<chrono::Utc>, _>(i) {
-        return Ok(v.to_rfc3339().into());
-    }
-    if let Ok(v) = r.try_get::<chrono::NaiveDateTime, _>(i) {
-        return Ok(v.to_string().into());
-    }
-    if let Ok(v) = r.try_get::<chrono::NaiveDate, _>(i) {
-        return Ok(v.to_string().into());
-    }
-    Ok(common!(
-        r,
-        i,
-        i64,
-        i32,
-        i16,
-        f64,
-        f32,
-        bool,
-        String,
-        Value,
-        Vec<String>,
-        Vec<i32>,
-        Vec<i64>
-    ))
-}
-fn mysql(r: &sqlx::mysql::MySqlRow, i: usize) -> Result<Value> {
-    if let Ok(v) = r.try_get::<sqlx::types::BigDecimal, _>(i) {
-        return Ok(v.to_string().into());
-    }
-    if let Ok(v) = r.try_get::<chrono::NaiveDateTime, _>(i) {
-        return Ok(v.to_string().into());
-    }
-    if let Ok(v) = r.try_get::<chrono::NaiveDate, _>(i) {
-        return Ok(v.to_string().into());
-    }
-    Ok(common!(
-        r, i, i64, u64, i32, u32, i16, u16, i8, u8, f64, f32, String, Value
-    ))
-}
+mod server;
+use server::{mysql, pg};
 // Bun's SQLite driver executes only the first statement. Let SQLite itself
 // handle semicolons in strings, comments and CREATE TRIGGER bodies.
 fn sqlite_statement(sql: &str) -> Result<&str> {
