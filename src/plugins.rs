@@ -48,7 +48,7 @@ impl Context<'_> {
     }
 }
 
-type Setup = fn(&mut dyn profiles::Target, &Args) -> Result<()>;
+type Setup = fn(&Args) -> Result<profiles::SetupResult>;
 type Validate = fn(&str, &Value) -> Result<String>;
 type Handler = fn(&Context<'_>) -> Result<()>;
 pub type Reauthenticate = fn(&Args, &str, &Value) -> Result<Value>;
@@ -278,13 +278,13 @@ pub static REGISTRY: &[Plugin] = &[
 pub fn lookup(id: &str) -> Option<&'static Plugin> {
     REGISTRY.iter().find(|p| p.id == id)
 }
-pub fn configure(store: &mut dyn profiles::Target, a: &Args, svc: &str) -> Result<()> {
+pub fn configure(a: &Args, svc: &str) -> Result<profiles::SetupResult> {
     let f = lookup(svc).and_then(|p| p.setup).ok_or_else(|| {
         invalid(format!(
             "Profile setup for {svc} is unavailable in this build"
         ))
     })?;
-    f(store, a)
+    f(a)
 }
 pub(crate) fn no_credentials(svc: &str, id: &str) -> Error {
     Error(

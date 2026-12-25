@@ -8,7 +8,7 @@ fn secret(a: &Args, key: &str, label: &str, required: bool) -> Result<String> {
     )
 }
 
-pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
     let flags = ["es", "kibana", "cloud"]
         .iter()
         .any(|name| a.has(&format!("{name}-url")) || a.has(&format!("{name}-api-key")));
@@ -94,13 +94,9 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
             eprintln!("{label} answers at {url}")
         }
     }
-    crate::profiles::add(
-        store,
-        a,
-        "elastic",
+    Ok(crate::profiles::SetupResult::new(
         "default",
         credentials,
         Some(&format!("Elastic profile saved: {}", labels.join(", "))),
-    )?;
-    Ok(())
+    ))
 }

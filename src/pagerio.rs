@@ -112,19 +112,15 @@ pub(crate) fn post(raw: &str, input: Option<Value>, key: Option<&str>) -> Result
     }
     Ok(data)
 }
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let raw = setup::answer_or_ask(&json!({"label":"Pager URL","kind":"secret"}), a.get("url"))?;
     let url = parse_url(&raw)?;
     post(url.as_str(), None, None)?;
-    profiles::add(
-        store,
-        a,
-        "pagerio",
+    Ok(profiles::SetupResult::new(
         "default",
         json!({"url":url.as_str()}),
         Some(&format!("Connected to Pocket Pager at {}", host(&url))),
-    )?;
-    Ok(())
+    ))
 }
 pub fn prepare(a: &Args) -> Result<()> {
     if a.path != ["pagerio", "send"] {

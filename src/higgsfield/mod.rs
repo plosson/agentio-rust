@@ -24,7 +24,7 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
         Err(e) => Err(e),
     }
 }
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let key = match a.get("key") {
         Some(v) => v.trim().to_owned(),
         None => prompt("? API key", true)?,
@@ -44,15 +44,11 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     let c = json!({"key":key});
     validate("higgsfield", &c)?;
 
-    profiles::add(
-        store,
-        a,
-        "higgsfield",
+    Ok(profiles::SetupResult::new(
         "default",
         c,
         Some(r#"Higgsfield accepted the API key"#),
-    )?;
-    Ok(())
+    ))
 }
 fn outputs(v: &Value) -> Vec<String> {
     let mut urls = Vec::new();

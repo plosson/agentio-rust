@@ -148,6 +148,61 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
     Ok(())
 }
 
+/// Service setup returns the same three fields as the public plugin SDK.
+/// It has no access to the vault or the hub's persistence API.
+pub struct SetupResult {
+    suggested_name: String,
+    pub credentials: Value,
+    info: Option<String>,
+}
+impl SetupResult {
+    pub fn new(name: &str, credentials: Value, info: Option<&str>) -> Self {
+        Self {
+            suggested_name: name.into(),
+            credentials,
+            info: info.map(str::to_owned),
+        }
+    }
+    pub fn save(self, target: &mut dyn Target, svc: &str, a: &Args) -> Result<()> {
+        add(
+            target,
+            a,
+            svc,
+            &self.suggested_name,
+            self.credentials,
+            self.info.as_deref(),
+        )?;
+        Ok(())
+    }
+}
+
+pub fn setup(cat: &Value, svc: &str, a: &Args) -> Result<SetupResult> {
+    if cat["external"][svc].is_object() {
+        crate::external::setup(cat, svc, a)
+    } else {
+        crate::plugins::configure(a, svc)
+    }
+}
+
+pub fn setup_local(cat: &Value, svc: &str, store: Store, a: &Args) -> Result<()> {
+    // Implicit names are allocated from the latest list. For an explicit
+    // replacement, refuse to overwrite a profile rotated or removed during
+    // sign-in. Metadata-only edits survive the subsequent merge.
+    let snapshot = |data: &Value, id: &str| {
+        let exists = crate::google::items(&data["config"]["profiles"], svc)
+            .iter()
+            .any(|entry| name(entry) == Some(id));
+        (exists, data["credentials"][svc][id].clone())
+    };
+    let explicit = a.get("profile").filter(|id| !id.is_empty());
+    let previous = explicit.map(|id| snapshot(&store.data, id));
+    let (mut current, result) = store.with_input(a, || setup(cat, svc, a))?;
+    if explicit.map(|id| snapshot(&current.data, id)) != previous {
+        return Err(config("Profile changed during sign-in"));
+    }
+    result.save(&mut current, svc, a)
+}
+
 /// A service validates its credential and suggests a name. The host chooses
 /// a unique profile and the storage backend controls how it is persisted.
 pub trait Target {
@@ -513,17 +568,6 @@ pub fn list(
     Ok(())
 }
 
-/// Sign-in writes into a temporary target, never a new persistent profile.
-/// Recheck existence and the previous credentials before replacing them.
-struct Renewal(Value);
-impl Target for Renewal {
-    fn data_mut(&mut self) -> &mut Value {
-        &mut self.0
-    }
-    fn persist(&mut self, _: &str, _: &str, _: bool) -> Result<()> {
-        Ok(())
-    }
-}
 pub fn renewal_name(data: &Value, a: &Args) -> Result<String> {
     let svc = a.arg(0)?;
     let mut args = Args::default();
@@ -672,9 +716,7 @@ pub fn renew_via_setup(a: &Args, id: &str, options: &[(&str, &str)]) -> Result<V
     for &(k, v) in options {
         flag(k, v);
     }
-    let mut target = Renewal(json!({}));
-    crate::plugins::configure(&mut target, &args, svc)?;
-    let replacement = target.0["credentials"][svc][id].take();
+    let replacement = crate::plugins::configure(&args, svc)?.credentials;
     if !replacement.is_object() {
         return Err(config("Sign-in returned no credentials"));
     }

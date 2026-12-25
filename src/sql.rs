@@ -1,4 +1,4 @@
-use crate::{cli::*, plugins::Context, profiles};
+use crate::{cli::*, plugins::Context};
 use serde_json::{Value, json};
 use sqlx::{
     Column, Connection, MySqlConnection, PgConnection, Row, SqliteConnection, TypeInfo, ValueRef,
@@ -353,7 +353,7 @@ fn setup_scrubs_driver_diagnostics() {
     );
 }
 
-pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
     let url = if a.has("interactive") {
         interactive_url()?
     } else {
@@ -395,15 +395,11 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     })?;
 
     eprintln!("\nConnected to: {display}\n");
-    profiles::add(
-        store,
-        a,
-        "sql",
+    Ok(crate::profiles::SetupResult::new(
         &display.replace('/', "-"),
         json!({"url":url,"displayName":display}),
         Some(r#"Test with: agentio sql query "SELECT 1""#),
-    )?;
-    Ok(())
+    ))
 }
 // Consume stdin before opening the vault or asking a hub for credentials.
 pub fn prepare(a: &mut Args) -> Result<()> {

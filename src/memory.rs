@@ -98,7 +98,7 @@ fn piped() -> Result<String> {
     }
     Ok(std::io::read_to_string(std::io::stdin())?.trim().to_owned())
 }
-pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
     let token = if a.has("token-stdin") {
         let t = piped()?;
         if t.is_empty() {
@@ -164,8 +164,11 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
             ),
         }
     }
-    crate::profiles::add(store, a, "memory", default, creds, Some(&info))?;
-    Ok(())
+    Ok(crate::profiles::SetupResult::new(
+        default,
+        creds,
+        Some(&info),
+    ))
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     let api = Client::new(c)?;

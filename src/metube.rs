@@ -20,7 +20,7 @@ fn version(v: &Value, key: &str) -> String {
         Some(value) => value.to_string(),
     }
 }
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let base = setup::answer_or_ask(
         &json!({"label":"MeTube server URL","kind":"url","help":"For example https://metube.example.com"}),
         a.get("url"),
@@ -55,8 +55,7 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         .and_then(|s| s.split('.').next())
         .filter(|s| !s.is_empty())
         .unwrap_or("default");
-    profiles::add(store, a, "metube", default, c, Some(&info))?;
-    Ok(())
+    Ok(profiles::SetupResult::new(default, c, Some(&info)))
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     let api = Api::new(c)?;

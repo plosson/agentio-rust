@@ -135,15 +135,10 @@ fn initial_at(
     credentials["siteUrl"] = site["url"].clone();
     Ok(credentials)
 }
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    setup_at(store, a, TOKEN, SITES)
+pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
+    setup_at(a, TOKEN, SITES)
 }
-pub(super) fn setup_at(
-    store: &mut dyn profiles::Target,
-    a: &Args,
-    token: &str,
-    sites: &str,
-) -> Result<()> {
+pub(super) fn setup_at(a: &Args, token: &str, sites: &str) -> Result<profiles::SetupResult> {
     let svc = if a.path[0] == "profile" {
         a.arg(0)?
     } else {
@@ -179,10 +174,7 @@ pub(super) fn setup_at(
         eprintln!("\nAuthorized for site: {site}\n")
     }
     let url = url::Url::parse(site).map_err(|_| config("Invalid site URL"))?;
-    profiles::add(
-        store,
-        a,
-        svc,
+    Ok(profiles::SetupResult::new(
         url.host_str()
             .ok_or_else(|| config("Invalid site hostname"))?,
         c,
@@ -191,6 +183,5 @@ pub(super) fn setup_at(
         } else {
             "Test with: agentio confluence spaces"
         }),
-    )?;
-    Ok(())
+    ))
 }

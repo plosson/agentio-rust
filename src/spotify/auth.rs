@@ -206,7 +206,7 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     eprintln!("  Done ({})", text(&next, "displayName"));
     Ok(profiles::merge_renewal(c, next))
 }
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     eprintln!("\nSpotify Setup\n");
     eprintln!(
         "\nCreate a Spotify app (Development Mode; Premium required for the app owner):\n\n  1. Go to https://developer.spotify.com/dashboard and click Create app.\n  2. Under Redirect URIs, add http://127.0.0.1:3010/callback exactly.\n  3. Under Which API/SDKs are you planning to use, select Web API.\n  4. Copy the Client ID. agentio does not need the client secret.\n  5. To let another person use the app, add their Spotify email under User Management (max 5).\n"
@@ -231,8 +231,7 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         text(&c, "displayName"),
         expiry(&c)?.to_rfc3339_opts(SecondsFormat::Millis, true)
     );
-    profiles::add(store, a, "spotify", &name, c, Some(&info))?;
-    Ok(())
+    Ok(profiles::SetupResult::new(&name, c, Some(&info)))
 }
 pub(crate) fn expiry(c: &Value) -> Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(text(c, "authorizedAt"))

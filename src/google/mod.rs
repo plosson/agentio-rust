@@ -342,7 +342,7 @@ fn setup_choice(label: &str, choices: [(&str, &str); 2]) -> Result<String> {
     }))
 }
 
-pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
     let svc = if a.path[0] == "profile" {
         a.arg(0)?
     } else {
@@ -372,15 +372,11 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
                     eprintln!("Webhook Setup\n");
                 }
                 let url = crate::webhook::Webhook::Chat.ask()?;
-                crate::profiles::add(
-                    store,
-                    a,
-                    svc,
+                return Ok(crate::profiles::SetupResult::new(
                     "webhook",
                     json!({"type":"webhook","webhookUrl":url}),
                     Some("Webhook profile\nTest with: agentio gchat send \"Hello from agentio\""),
-                )?;
-                return Ok(());
+                ));
             }
             "oauth" | "" => {
                 if initial {
@@ -493,8 +489,11 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
             }
         ),
     };
-    crate::profiles::add(store, a, svc, email, credentials, Some(&summary))?;
-    Ok(())
+    Ok(crate::profiles::SetupResult::new(
+        email,
+        credentials,
+        Some(&summary),
+    ))
 }
 
 #[cfg(test)]

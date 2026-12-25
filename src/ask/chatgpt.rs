@@ -184,7 +184,7 @@ pub(crate) fn renew(a: &Args, id: &str, existing: &Value) -> Result<Value> {
     eprintln!("\nSigning in to ChatGPT again for chatgpt / {id}...");
     sign_in(a.has("no-browser"), existing["model"].as_str())
 }
-pub(crate) fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub(crate) fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let key = match a.get("method") {
         Some("apiKey") => true,
         Some("chatgpt") if a.has("api-key") => {
@@ -227,16 +227,11 @@ pub(crate) fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         (c, format!("Signed in to ChatGPT{who}"))
     };
 
-    profiles::add(
-        store,
-        a,
-        "chatgpt",
+    Ok(profiles::SetupResult::new(
         "default",
         c,
         Some(&format!("{summary}; prompts run through codex")),
-    )?;
-
-    Ok(())
+    ))
 }
 
 #[cfg(test)]

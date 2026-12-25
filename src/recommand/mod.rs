@@ -243,7 +243,7 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
         },
     )
 }
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let raw = server_answer(
         "Recommand URL",
         a.get("url").unwrap_or("https://app.recommand.eu"),
@@ -318,10 +318,7 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         .collect::<Vec<_>>()
         .join("-");
 
-    profiles::add(
-        store,
-        a,
-        "recommand",
+    Ok(profiles::SetupResult::new(
         if slug.is_empty() {
             "default"
         } else {
@@ -329,8 +326,7 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         },
         c,
         Some(&format!("Recommand profile saved ({env})")),
-    )?;
-    Ok(())
+    ))
 }
 fn mask(v: &mut Value) {
     match v {

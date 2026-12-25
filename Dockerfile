@@ -1,8 +1,9 @@
-# Only the comparison and compatibility stages need TypeScript sources.
+# Only the comparison stages need the upstream TypeScript sources.
 FROM scratch AS upstream
 ADD https://github.com/PLOSSON/agentio.git#c7b5aa88176bb0261546d1efd152cd8000030854 /
 
-FROM oven/bun:1 AS reference
+FROM oven/bun:1 AS bun-runtime
+FROM bun-runtime AS reference
 WORKDIR /work
 COPY --from=upstream /package.json /bun.lock /bunfig.toml ./
 RUN bun install --frozen-lockfile
@@ -77,20 +78,16 @@ COPY --from=build /work/rust/target/release/agentio /usr/local/bin/agentio
 COPY tests/dashboard.py /work/dashboard.py
 CMD ["python3", "/work/dashboard.py"]
 
-FROM build AS compatibility-build
-RUN cargo build --release --locked --offline --features upstream-plugins
-
-FROM debian:trixie-slim AS compatibility
-COPY --from=reference /usr/local/bin/bun /usr/local/bin/bun
-COPY --from=reference /work /opt/agentio
-COPY --from=compatibility-build /work/rust/target/release/agentio /usr/local/bin/agentio
-ENV HOME=/tmp/home AGENTIO_HOME=/tmp/home/config AGENTIO_NO_AUTO_UPDATE=1
-WORKDIR /workspace
-ENTRYPOINT ["/usr/local/bin/agentio"]
-
-FROM debian:trixie-slim AS standalone
+FROM debian:trixie-slim AS runtime
 COPY --from=session /work/session/target/release/agentio-session /usr/local/bin/agentio-session
 COPY --from=build /work/rust/target/release/agentio /usr/local/bin/agentio
 ENV HOME=/tmp/home AGENTIO_HOME=/tmp/home/config
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/agentio"]
+
+# Bun executes only explicitly loaded external plugins. Both images ship
+# identical Rust binaries, with no upstream source or command dispatcher.
+FROM runtime AS compatibility
+COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun
+
+FROM runtime AS standalone

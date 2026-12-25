@@ -2,11 +2,11 @@ use crate::{
     ask::{optional, stdin},
     cli::*,
     plugins::Context,
-    profiles, services,
+    services,
 };
 use serde_json::{Value, json};
 
-pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
     let key = setup::answer_or_ask(
         &json!({"label":"API key","kind":"secret"}),
         a.get("api-key"),
@@ -24,8 +24,7 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
         .as_str()
         .map(|m| format!("Connected to Jev ({m})"))
         .unwrap_or_else(|| "Connected to Jev".into());
-    profiles::add(store, a, "jev", "default", c, Some(&info))?;
-    Ok(())
+    Ok(crate::profiles::SetupResult::new("default", c, Some(&info)))
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     jev(

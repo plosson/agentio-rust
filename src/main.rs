@@ -3,8 +3,6 @@ mod atlassian;
 mod attachment;
 mod claude;
 mod cli;
-#[cfg(feature = "upstream-plugins")]
-mod compat;
 mod daemon;
 mod discourse;
 mod dropbox;
@@ -440,12 +438,9 @@ fn run(
             Ok(())
         }
         ["profile", "reauth"] => profiles::renew_local(store, &a, cat),
-        ["profile", "add"] if cat["external"][a.arg(0)?].is_object() => {
-            external::setup_local(cat, a.arg(0)?, store, &a)
-        }
-        ["profile", "add"] => plugins::configure(&mut store, &a, a.arg(0)?),
+        ["profile", "add"] => profiles::setup_local(cat, a.arg(0)?, store, &a),
         ["profile", op] => profiles::run(&mut store, &a, a.arg(0)?, op, true),
-        [svc, "profile", "add"] => plugins::configure(&mut store, &a, svc),
+        [svc, "profile", "add"] => profiles::setup_local(cat, svc, store, &a),
         [svc, "profile", op] => profiles::run(&mut store, &a, svc, op, false),
         ["key", op] => keys::run(&mut store, &a, op),
         _ => plugins::dispatch(plugins::Backend::Local(store), &a),
@@ -454,8 +449,6 @@ fn run(
 fn main() {
     let raw: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = raw.iter().map(String::as_str).collect();
-    #[cfg(feature = "upstream-plugins")]
-    compat::dispatch(&args);
     let mut password = None;
     if args.starts_with(&["daemon", "start"]) {
         password = env::var("AGENTIO_PASSPHRASE")

@@ -45,6 +45,7 @@ docker run --network none --rm agentio-rust-dev bun tests/status.ts
 docker run --network none --rm agentio-rust-dev bun tests/oauth-callback.ts
 docker run --network none --rm agentio-rust-dev bun tests/google-setup.ts
 docker run --network none --rm agentio-rust-dev bun tests/service-concurrency.ts
+docker run --network none --rm agentio-rust-dev bun tests/setup-concurrency.ts
 docker run --network none --rm agentio-rust-dev bun tests/reauth.ts
 docker run --network none --rm agentio-rust-dev bun tests/profiles.ts
 docker run --network none --rm agentio-rust-dev bun tests/secrets.ts
@@ -72,21 +73,15 @@ docker run --network none --rm agentio-rust-dev bun tests/help.ts
 docker build -f Dockerfile --target standalone -t agentio-rust .
 docker build -f Dockerfile --target compatibility -t agentio-rust-compat .
 for image in agentio-rust agentio-rust-compat; do
-  docker run --rm --network none --entrypoint sh "$image" -ec '
-    export NODE_ENV=test AGENTIO_PASSPHRASE="synthetic smoke test fixture"
-    r=/usr/local/bin/agentio
-    "$r" vault init --no-migrate
-    "$r" secrets profile add --profile demo
-    "$r" secrets set TEST sample
-    [ "$("$r" secrets get TEST)" = sample ]
-    "$r" profile list
-    "$r" status --no-test --json
-  '
+  target=standalone
+  if [ "$image" = agentio-rust-compat ]; then target=compatibility; fi
+  docker run --rm --network none --entrypoint sh "$image" -ec "$(cat tests/runtime.sh)" sh "$target"
+  hashes=$(docker run --rm --network none --entrypoint sha256sum "$image" /usr/local/bin/agentio /usr/local/bin/agentio-session)
+  if [ "$target" = standalone ]; then
+    native_hashes=$hashes
+  elif [ "$hashes" != "$native_hashes" ]; then
+    echo "Runtime binaries differ" >&2
+    exit 1
+  fi
 done
-docker run --rm --network none --entrypoint sh agentio-rust -ec '! command -v bun && [ ! -e /opt/agentio ]'
-docker run --rm --network none --entrypoint sh agentio-rust-compat -ec '
-  export NODE_ENV=test AGENTIO_PASSPHRASE="synthetic smoke test fixture"
-  r=/usr/local/bin/agentio
-  "$r" vault init --no-migrate
-  if "$r" gmail list; then exit 1; else [ $? = 3 ]; fi
-'
+echo "Both runtime images contain identical Rust CLI and session binaries"

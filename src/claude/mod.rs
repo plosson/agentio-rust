@@ -37,7 +37,7 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
     }
     .into())
 }
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     const HINT: &str = "`claude` is not installed here; prompts need it. Install it with `curl -fsSL https://claude.ai/install.sh | bash`.";
     let method = match a.get("method").map(str::trim) {
         Some("") => return Err(invalid("How do you want to add Claude? is required")),
@@ -146,8 +146,7 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
             }
         )
     };
-    profiles::add(store, a, "claude", "default", c, Some(&info))?;
-    Ok(())
+    Ok(profiles::SetupResult::new("default", c, Some(&info)))
 }
 pub fn run(ctx: &Context) -> Result<()> {
     if ctx.args.path[1] == "artifacts" {

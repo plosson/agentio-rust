@@ -351,44 +351,22 @@ impl Hub {
                 crate::google::items(&data["config"]["profiles"], svc),
                 |id| Ok(self.credentials(svc, id, a)?["credentials"].clone()),
             )?,
-            [svc, "profile", "add"] if manage && cat["external"][svc].is_object() => {
-                crate::external::setup(
-                    cat,
+            [_, "profile", "add"] | ["profile", "add"] if manage => {
+                let svc = if a.path.len() == 2 {
+                    a.arg(0)?
+                } else {
+                    &a.path[0]
+                };
+                let result = crate::profiles::setup(cat, svc, a)?;
+                result.save(
+                    &mut RemoteTarget {
+                        hub: &self,
+                        data: &mut data,
+                    },
                     svc,
-                    &mut RemoteTarget {
-                        hub: &self,
-                        data: &mut data,
-                    },
                     a,
-                )?
+                )?;
             }
-            ["profile", "add"] if manage && cat["external"][a.arg(0)?].is_object() => {
-                crate::external::setup(
-                    cat,
-                    a.arg(0)?,
-                    &mut RemoteTarget {
-                        hub: &self,
-                        data: &mut data,
-                    },
-                    a,
-                )?
-            }
-            [svc, "profile", "add"] if manage => plugins::configure(
-                &mut RemoteTarget {
-                    hub: &self,
-                    data: &mut data,
-                },
-                a,
-                svc,
-            )?,
-            ["profile", "add"] if manage => plugins::configure(
-                &mut RemoteTarget {
-                    hub: &self,
-                    data: &mut data,
-                },
-                a,
-                a.arg(0)?,
-            )?,
             ["profile", "reauth"] if manage => {
                 return self.renew(home, cat, &data, &listing, a, &ids);
             }

@@ -228,7 +228,7 @@ pub fn renew(_: &Args, id: &str, c: &Value) -> Result<Value> {
     eprintln!("  Done ({info})");
     Ok(next)
 }
-pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(_: &Args) -> Result<profiles::SetupResult> {
     let (c, info) = signin()?;
     let mut name = text(&c, "organizationName")
         .to_lowercase()
@@ -241,13 +241,9 @@ pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         .join("-");
     name.truncate(64);
     let name = name.trim_matches('-');
-    profiles::add(
-        t,
-        a,
-        "falco",
+    Ok(profiles::SetupResult::new(
         if name.is_empty() { "falco" } else { name },
         c,
         Some(&info),
-    )?;
-    Ok(())
+    ))
 }

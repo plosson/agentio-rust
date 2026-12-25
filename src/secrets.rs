@@ -8,16 +8,12 @@ use std::{
     process::Command,
 };
 
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    profiles::add(
-        store,
-        a,
-        "secrets",
+pub fn setup(_: &Args) -> Result<profiles::SetupResult> {
+    Ok(profiles::SetupResult::new(
         "default",
         json!({"values":{}}),
         Some("Add secrets with: agentio secrets set <KEY>"),
-    )?;
-    Ok(())
+    ))
 }
 pub fn count(c: &Value) -> String {
     let n = c["values"].as_object().map_or(0, |values| {

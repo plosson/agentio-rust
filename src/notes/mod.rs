@@ -12,7 +12,7 @@ mod markdown;
 mod output;
 use client::Client;
 
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let base = setup::answer_or_ask(
         &json!({"label":"Notes server URL","kind":"url","help":"For example https://mac-mini.example.ts.net"}),
         a.get("url"),
@@ -47,8 +47,11 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
             );
         }
     }
-    profiles::add(store, a, "notes", default, credentials, Some(&info))?;
-    Ok(())
+    Ok(profiles::SetupResult::new(
+        default,
+        credentials,
+        Some(&info),
+    ))
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     let client = Client::new(c)?;

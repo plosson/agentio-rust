@@ -257,7 +257,7 @@ fn authorization_code(input: &str) -> Result<String> {
     }
     u.query_pairs().find(|(k,v)|k=="code"&&!v.is_empty()).map(|(_,code)|code.into_owned()).ok_or_else(||invalid("No \"code\" parameter found in the pasted redirect URL\nSuggestion: Copy the full URL from the browser address bar after approving access"))
 }
-pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     eprintln!("\nRevolut Business Setup\n");
     eprintln!("Prerequisite: in the Revolut Business app, go to Settings > APIs > Business API,");
     eprintln!("upload your X.509 public certificate, and register an OAuth redirect URI.\n");
@@ -321,15 +321,11 @@ pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         )));
     }
 
-    profiles::add(
-        t,
-        a,
-        "revolut",
+    Ok(profiles::SetupResult::new(
         env,
         signin(&c, None, a.has("no-browser"))?,
         Some(r#"Test with: agentio revolut accounts"#),
-    )?;
-    Ok(())
+    ))
 }
 #[test]
 fn signed_client_assertion() {

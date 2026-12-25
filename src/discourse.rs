@@ -100,7 +100,7 @@ impl<'a> Client<'a> {
     }
 }
 
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(_: &Args) -> Result<profiles::SetupResult> {
     let base = setup::ask(
         &json!({"label":"Forum URL","kind":"url","help":"For example https://meta.discourse.org"}),
     )?;
@@ -124,15 +124,11 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         _=>e,
     })?;
     eprintln!("Connected to {base}\nAuthenticated as {user}");
-    profiles::add(
-        store,
-        a,
-        "discourse",
+    Ok(profiles::SetupResult::new(
         &user,
         c,
         Some("Test with: agentio discourse list"),
-    )?;
-    Ok(())
+    ))
 }
 fn strip(mut s: &str, space: bool) -> String {
     let mut out = String::new();

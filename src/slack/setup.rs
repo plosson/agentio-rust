@@ -67,7 +67,7 @@ Slack Webhook Setup
     Ok((credentials, channel))
 }
 
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let token = a.has("token")
         || ask(&json!({
             "label":"Profile type","kind":"choice","default":"webhook",
@@ -90,6 +90,9 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     } else {
         "Test with: agentio slack send \"Hello from agentio\"".into()
     };
-    profiles::add(store, a, "slack", &default, credentials, Some(&info))?;
-    Ok(())
+    Ok(profiles::SetupResult::new(
+        &default,
+        credentials,
+        Some(&info),
+    ))
 }

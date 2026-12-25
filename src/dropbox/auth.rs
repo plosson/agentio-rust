@@ -139,7 +139,7 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     eprintln!("  Done ({})", text(&next, "email"));
     Ok(profiles::merge_renewal(c, next))
 }
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let renewal = a.has("renewal");
     if !renewal {
         eprintln!("\nDropbox Setup\n");
@@ -185,6 +185,9 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         text(&c, "name"),
         text(&c, "email")
     );
-    profiles::add(store, a, "dropbox", text(&info, "email"), c, Some(&summary))?;
-    Ok(())
+    Ok(profiles::SetupResult::new(
+        text(&info, "email"),
+        c,
+        Some(&summary),
+    ))
 }

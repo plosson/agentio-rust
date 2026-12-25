@@ -59,20 +59,16 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     eprintln!("  Done ({})", text(&next, "email"));
     Ok(next)
 }
-pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let url = answer(a, "url", "Kite URL", false)?;
     let c = signin(a, &url)?;
     let parsed = url::Url::parse(text(&c, "baseUrl")).map_err(|_| invalid("Invalid Kite URL"))?;
     let host = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
-    profiles::add(
-        t,
-        a,
-        "kite",
+    Ok(profiles::SetupResult::new(
         text(&c, "email"),
         c.clone(),
         Some(&format!("Signed in to {host} as {}", text(&c, "email"))),
-    )?;
-    Ok(())
+    ))
 }
 pub fn signin(a: &Args, url: &str) -> Result<Value> {
     let u = url.trim().trim_end_matches('/');

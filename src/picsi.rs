@@ -328,10 +328,9 @@ fn authenticate(a: &Args) -> Result<(Value, String)> {
 pub fn signin(a: &Args) -> Result<Value> {
     Ok(authenticate(a)?.0)
 }
-pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let (c, info) = authenticate(a)?;
-    profiles::add(t, a, "picsi", "default", c, Some(&info))?;
-    Ok(())
+    Ok(profiles::SetupResult::new("default", c, Some(&info)))
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     let v = Client::new(text(c, "token"))?.account()?;

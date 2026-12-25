@@ -60,35 +60,21 @@ pub(super) fn reply(answer: Result<Value>) -> Value {
     }
 }
 
-fn collect(cat: &Value, id: &str, a: &Args) -> Result<Value> {
+pub fn setup(cat: &Value, id: &str, a: &Args) -> Result<profiles::SetupResult> {
     let (file, spec) = plugin(cat, id);
     if !spec["profile"].is_object() {
         return Err(invalid("This plugin does not use profiles"));
     }
     let mut opts = options(a, cat);
     opts["noBrowser"] = json!(a.has("no-browser"));
-    let result = invoke(file, json!({"action":"setup","options":opts}))?;
+    let mut result = invoke(file, json!({"action":"setup","options":opts}))?;
     if !result["credentials"].is_object() {
         return Err(config("Invalid setup credentials"));
     }
-    Ok(result)
-}
-fn save(st: &mut dyn profiles::Target, id: &str, a: &Args, mut result: Value) -> Result<()> {
     let credentials = result["credentials"].take();
-    profiles::add(
-        st,
-        a,
-        id,
+    Ok(profiles::SetupResult::new(
         text(&result, "suggestedProfileName"),
         credentials,
         result["info"].as_str(),
-    )?;
-    Ok(())
-}
-pub fn setup(cat: &Value, id: &str, st: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    save(st, id, a, collect(cat, id, a)?)
-}
-pub fn setup_local(cat: &Value, id: &str, st: Store, a: &Args) -> Result<()> {
-    let (mut current, result) = st.with_input(a, || collect(cat, id, a))?;
-    save(&mut current, id, a, result)
+    ))
 }

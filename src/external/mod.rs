@@ -16,7 +16,7 @@ use std::{
 mod oauth;
 mod schema;
 mod setup;
-pub use setup::{setup, setup_local};
+pub use setup::setup;
 fn invoke(path: &Path, mut input: Value) -> Result<Value> {
     input["path"] = json!(path);
     let mut child = Command::new("bun")
@@ -317,7 +317,7 @@ pub fn run(cat: &Value, home: PathBuf, a: &Args) -> Result<()> {
     if a.path[1] == "profile" {
         let mut st = Store::open(home, a)?;
         if a.path[2] == "add" {
-            return setup_local(cat, id, st, a);
+            return profiles::setup_local(cat, id, st, a);
         }
         return profiles::run(&mut st, a, id, &a.path[2], false);
     }

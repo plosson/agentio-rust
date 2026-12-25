@@ -25,11 +25,11 @@ fn invoke() -> Result<Value> {
                 &["profile", "add", &svc, "--no-browser"],
             )?;
             auth::setup_at(
-                &mut store,
                 &args,
                 &token,
                 &format!("{base}/oauth/token/accessible-resources"),
-            )?;
+            )?
+            .save(&mut store, &svc, &args)?;
             let profile = text(&store.0["config"]["profiles"][&svc][0], "name").to_owned();
             Ok(store.0["credentials"][&svc][profile].take())
         }

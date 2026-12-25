@@ -41,7 +41,3 @@ tempfile = "3"
 
 [profile.dev.package."*"]
 opt-level = 3
-
-[features]
-# Only the Docker compatibility image includes the pinned upstream tree.
-upstream-plugins = []

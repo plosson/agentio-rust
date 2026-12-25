@@ -29,7 +29,7 @@ pub fn renew(a: &Args, id: &str, _: &Value) -> Result<Value> {
     eprintln!("  Done ({})", text(&next, "username"));
     Ok(next)
 }
-pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
+pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     if !a.has("renewal") {
         eprintln!("\nGitHub Setup\n");
         eprintln!("This will open your browser to authorize agentio with GitHub.");
@@ -68,15 +68,11 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         };
         eprintln!("\nAuthenticated as: {login}{extra}");
     }
-    profiles::add(
-        store,
-        a,
-        "github",
+    Ok(profiles::SetupResult::new(
         &login,
         credentials,
         Some(r#"Install secrets: agentio github install owner/repo"#),
-    )?;
-    Ok(())
+    ))
 }
 pub fn repository(a: &Args) -> Result<&str> {
     let repo = a.arg(0)?;
