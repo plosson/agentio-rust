@@ -148,12 +148,11 @@ fn decode(s: &str, pw: &str, stored: bool) -> Result<Value> {
     Ok(v)
 }
 
-pub(crate) fn writer_lock(home: &Path) -> Result<fs::File> {
+fn writer_file(home: &Path) -> Result<fs::File> {
     // Reading another fixture must not create a directory or rust.lock
     // beside it. Serialize those readers on the existing directory instead.
     if paths::test_writable(&home.join("rust.lock"), "vault lock").is_err() {
         let lock = fs::File::open(home).or_else(|_| tempfile::tempfile())?;
-        lock.lock()?;
         return Ok(lock);
     }
     directory(home)?;
@@ -162,6 +161,11 @@ pub(crate) fn writer_lock(home: &Path) -> Result<fs::File> {
         .truncate(false)
         .write(true)
         .open(home.join("rust.lock"))?;
+    Ok(lock)
+}
+
+pub(crate) fn writer_lock(home: &Path) -> Result<fs::File> {
+    let lock = writer_file(home)?;
     lock.lock()?;
     Ok(lock)
 }
@@ -324,12 +328,39 @@ impl Store {
         Self::open_with(home, a, None)
     }
     pub fn open_with(home: PathBuf, a: &Args, resident: Option<&str>) -> Result<Self> {
-        let pointer = home.join("vault.path");
-        let action = a.path.join(" ");
-        let incoming = (action == "vault import")
+        let incoming = (a.path == ["vault", "import"])
             .then(|| vault::incoming(a))
             .transpose()?;
         let lock = writer_lock(&home)?;
+        Self::open_locked(home, a, resident, incoming, lock)
+    }
+
+    /// The daemon must keep serving other requests while a CLI owns the lock.
+    pub(crate) fn try_open(home: &Path, password: &str) -> Result<Option<Self>> {
+        let lock = writer_file(home)?;
+        match lock.try_lock() {
+            Ok(()) => Self::open_locked(
+                home.to_owned(),
+                &Args::default(),
+                Some(password),
+                None,
+                lock,
+            )
+            .map(Some),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(err)) => Err(err.into()),
+        }
+    }
+
+    fn open_locked(
+        home: PathBuf,
+        a: &Args,
+        resident: Option<&str>,
+        incoming: Option<Value>,
+        lock: fs::File,
+    ) -> Result<Self> {
+        let pointer = home.join("vault.path");
+        let action = a.path.join(" ");
         let read_pointer = || -> Result<Option<PathBuf>> {
             match vault::read_pointer(&home) {
                 Ok(s) => Ok(Some(PathBuf::from(s))),

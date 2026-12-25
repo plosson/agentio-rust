@@ -68,59 +68,160 @@ pub(super) fn services(data: &Value, extensions: &Value) -> Value {
     json!({"services":services})
 }
 
-pub(super) fn profile(
-    sessions: &mut sessions::Sessions,
-    store: &mut Store,
-    svc: &str,
-    id: &str,
-    body: Option<Value>,
-) -> Result<(u16, Value)> {
-    let Some(body) = body else {
-        if crate::plugins::session(svc).is_some() {
-            sessions.edit_profile(store, id, None)?;
-        } else {
-            crate::profiles::commit_edit(store, svc, id, None)?;
+pub(super) struct Edit {
+    pub service: String,
+    pub name: String,
+    pub change: Change,
+}
+
+pub(super) enum Change {
+    Delete,
+    Rename(String),
+    Update {
+        read_only: Option<bool>,
+        description: Option<String>,
+    },
+}
+
+impl Change {
+    pub fn patch(body: Value) -> Result<Self> {
+        if let Some(to) = body.get("name") {
+            let to = to
+                .as_str()
+                .ok_or_else(|| invalid("name must be a string"))?;
+            crate::profiles::validate(to)?;
+            return Ok(Self::Rename(to.into()));
         }
-        return Ok((204, Value::Null));
-    };
-    if let Some(to) = body.get("name") {
-        let to = to
-            .as_str()
-            .ok_or_else(|| invalid("name must be a string"))?;
-        if crate::plugins::session(svc).is_some() {
-            sessions.edit_profile(store, id, Some(to))?;
+        let description = body
+            .get("description")
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| invalid("description must be a string"))
+            })
+            .transpose()?;
+        let read_only = if description.is_none() || body.get("readOnly").is_some() {
+            Some(crate::keys::flag("readOnly", &body["readOnly"])?)
         } else {
-            crate::profiles::commit_edit(store, svc, id, Some(to))?;
-        }
-        return Ok((200, json!({"service":svc,"name":to})));
-    }
-    let description = body
-        .get("description")
-        .map(|v| {
-            v.as_str()
-                .ok_or_else(|| invalid("description must be a string"))
+            None
+        };
+        let description = description.map(crate::profiles::description).transpose()?;
+        Ok(Self::Update {
+            read_only,
+            description: description.map(str::to_owned),
         })
-        .transpose()?;
-    let read_only = if description.is_none() || body.get("readOnly").is_some() {
-        Some(crate::keys::flag("readOnly", &body["readOnly"])?)
-    } else {
-        None
-    };
-    let description = description.map(crate::profiles::description).transpose()?;
-    let p = store.data["config"]["profiles"][svc]
-        .as_array_mut()
-        .and_then(|v| v.iter_mut().find(|p| vault::name(p) == Some(id)))
-        .ok_or_else(|| crate::profiles::missing(svc, id))?;
-    crate::profiles::edit_entry(p, read_only, description)?;
-    let mut response = json!({"service":svc,"name":id});
-    if let Some(d) = description {
-        response["description"] = d.into()
     }
-    if let Some(flag) = read_only {
-        response["readOnly"] = flag.into()
+
+    fn apply(
+        self,
+        sessions: &mut sessions::Sessions,
+        store: &mut Store,
+        svc: &str,
+        id: &str,
+    ) -> Result<(u16, Value)> {
+        let (read_only, description) = match &self {
+            Self::Update {
+                read_only,
+                description,
+            } => (*read_only, description.as_deref()),
+            edit => {
+                let to = if let Self::Rename(name) = edit {
+                    Some(name.as_str())
+                } else {
+                    None
+                };
+                if crate::plugins::session(svc).is_some() {
+                    sessions.edit_profile(store, id, to)?;
+                } else {
+                    crate::profiles::commit_edit(store, svc, id, to)?;
+                }
+                return Ok(match to {
+                    Some(to) => (200, json!({"service":svc,"name":to})),
+                    None => (204, Value::Null),
+                });
+            }
+        };
+        let p = store.data["config"]["profiles"][svc]
+            .as_array_mut()
+            .and_then(|v| v.iter_mut().find(|p| vault::name(p) == Some(id)))
+            .ok_or_else(|| crate::profiles::missing(svc, id))?;
+        crate::profiles::edit_entry(p, read_only, description)?;
+        let mut response = json!({"service":svc,"name":id});
+        if let Some(d) = description {
+            response["description"] = d.into()
+        }
+        if let Some(flag) = read_only {
+            response["readOnly"] = flag.into()
+        }
+        store.save()?;
+        Ok((200, response))
     }
-    store.save()?;
-    Ok((200, response))
+}
+
+// Only parsed operations wait here. No vault snapshot or passphrase survives
+// the wait. The daemon owns the queue and commits one edit at a time.
+#[derive(Default)]
+pub(super) struct Edits(std::collections::VecDeque<(Edit, Request)>);
+
+impl Edits {
+    pub fn active(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    pub fn submit(&mut self, edit: Edit, req: Request) {
+        if self.0.len() >= 128 {
+            respond(
+                req,
+                error_response(Error(
+                    "RATE_LIMITED",
+                    "Too many pending profile edits".into(),
+                )),
+            );
+        } else {
+            self.0.push_back((edit, req));
+        }
+    }
+
+    pub fn poll(&mut self, vault: VaultRef<'_>, state: &mut State) {
+        // A logout or vault switch must cancel even an edit behind another
+        // browser's blocked request.
+        for i in (0..self.0.len()).rev() {
+            let req = &self.0[i].1;
+            if req.cancelled() {
+                self.0.remove(i);
+            } else if !state.admin.active(admin::session_id(req)) {
+                let (_, req) = self.0.remove(i).unwrap();
+                respond(
+                    req,
+                    error_response(Error("AUTH_FAILED", "Unauthorized".into())),
+                );
+            }
+        }
+        let Some(password) = state.admin.password() else {
+            return;
+        };
+        if !self.active() {
+            return;
+        }
+        let result = Store::try_open(vault.home, password);
+        if matches!(result, Ok(None)) {
+            return;
+        }
+        let (edit, req) = self.0.pop_front().unwrap();
+        let reply = match result {
+            Ok(Some(mut store)) if store.path == vault.path => {
+                let reply =
+                    edit.change
+                        .apply(&mut state.sessions, &mut store, &edit.service, &edit.name);
+                if reply.is_ok() {
+                    state.data = Some(store.data);
+                }
+                reply
+            }
+            Err(err) => Err(err),
+            _ => Err(Error("VAULT_LOCKED", "Vault changed during request".into())),
+        };
+        respond(req, reply.unwrap_or_else(error_response));
+    }
 }
 
 // Browser-visible details are an allowlist, independent of validation and of

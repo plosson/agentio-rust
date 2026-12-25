@@ -1,4 +1,5 @@
 """Exercise the standalone Rust daemon using a disposable Chromium profile."""
+import fcntl
 import json
 import os
 import re
@@ -143,7 +144,19 @@ try:
     assert field.get_property("value") == "Shared inbox"
     field.clear()
     field.send_keys(label)
-    click('form[data-submit="describe-profile"] button')
+    # A CLI can hold the vault while an owner edits a description. Check
+    # the actual form stays pending and a second browser call can complete.
+    with open(home + "/vault/rust.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        wait.until(lambda b: b.execute_script("return window.activeCalls === 0"))
+        click('form[data-submit="describe-profile"] button')
+        wait.until(lambda b: b.execute_script("return window.activeCalls > 0"))
+        assert browser.execute_async_script("""
+            const done = arguments[0];
+            fetch('/ui/api/profiles', {signal: AbortSignal.timeout(2000)})
+                .then(r => r.json()).then(data => done(data.profiles[0].description))
+                .catch(() => done(null));
+        """) == "Shared inbox"
     wait.until(lambda b: label in visible("#main").text)
     browser.refresh()
     wait.until(lambda b: label in visible("#main").text)

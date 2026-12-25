@@ -241,14 +241,10 @@ impl State {
         if path.starts_with("/ui")
             || (method == "POST" && matches!(path, "/v1/device" | "/v1/device/token"))
         {
-            return match self.admin.handle(
-                &self.extensions,
-                vault,
-                req,
-                path,
-                &mut self.data,
-                &mut self.sessions,
-            ) {
+            return match self
+                .admin
+                .handle(&self.extensions, vault, req, path, &mut self.data)
+            {
                 Ok(result) => result,
                 Err(e) => error_response(e),
             };
@@ -542,6 +538,7 @@ pub fn run(
     log(json, "Daemon ready");
     state.sessions.reconcile(home, state.data.as_ref());
     let mut pending = std::collections::VecDeque::new();
+    let mut edits = dashboard::Edits::default();
     let mut keepalive = keepalive::Keepalive::default();
     keepalive.poll(&mut state, home, Path::new(path), None);
     while stopping.load(Ordering::Relaxed) == 0 {
@@ -555,6 +552,7 @@ pub fn run(
         } else {
             let interval = if state.refresh.running.is_empty()
                 && !state.checks.active()
+                && !edits.active()
                 && state.admin.deliveries.is_empty()
             {
                 200
@@ -627,6 +625,7 @@ pub fn run(
         state.sessions.poll(state.data.as_ref());
         state.poll_checks(home, path, &keepalive);
         state.admin.poll_deliveries();
+        edits.poll(vault, &mut state);
         if state.admin.dirty {
             modified = None;
             state.admin.dirty = false;
@@ -679,6 +678,10 @@ pub fn run(
             }
             if let Some(job) = state.admin.page.take() {
                 state.admin.deliveries.push((job, Some(req)));
+                continue;
+            }
+            if let Some(edit) = state.admin.edit.take() {
+                edits.submit(edit, req);
                 continue;
             }
             if let Some(report) = state.admin.check.take() {

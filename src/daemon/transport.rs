@@ -90,6 +90,9 @@ impl Request {
     pub fn mcp_too_large(&self) -> bool {
         self.mcp_too_large
     }
+    pub fn cancelled(&self) -> bool {
+        self.reply.is_closed()
+    }
     pub fn body(&self) -> &[u8] {
         &self.body.bytes
     }

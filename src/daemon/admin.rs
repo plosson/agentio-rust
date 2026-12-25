@@ -22,6 +22,7 @@ pub(super) struct Admin {
     pub cookie: Option<String>,
     pub dirty: bool,
     pub check: Option<checks::Task>,
+    pub edit: Option<dashboard::Edit>,
     pub page: Option<passkeys::TestPage>,
     pub deliveries: Vec<(passkeys::TestPage, Option<Request>)>,
 }
@@ -234,7 +235,6 @@ impl Admin {
         req: &mut Request,
         path: &str,
         data: &mut Option<Value>,
-        sessions: &mut sessions::Sessions,
     ) -> Result<(u16, Value)> {
         self.sessions
             .retain(|_, t| t.elapsed() <= Duration::from_secs(30 * 60));
@@ -494,14 +494,17 @@ impl Admin {
             if method == "GET" && action == Some("status") {
                 return self.check(sid, current, cat, true, Some((&svc, &id)));
             }
-            let mut store = vault.open(self.password())?;
-            return match (method.as_str(), action) {
-                ("PATCH", None) => {
-                    dashboard::profile(sessions, &mut store, &svc, &id, Some(read(req)?))
-                }
-                ("DELETE", None) => dashboard::profile(sessions, &mut store, &svc, &id, None),
-                _ => Err(Error("NOT_FOUND", "Not found".into())),
+            let change = match (method.as_str(), action) {
+                ("PATCH", None) => dashboard::Change::patch(read(req)?)?,
+                ("DELETE", None) => dashboard::Change::Delete,
+                _ => return Err(Error("NOT_FOUND", "Not found".into())),
             };
+            self.edit = Some(dashboard::Edit {
+                service: svc.into_owned(),
+                name: id.into_owned(),
+                change,
+            });
+            return Ok((202, Value::Null));
         }
         // Match the route and method before reading a body or opening the vault.
         let missing = || Error("NOT_FOUND", "Not found".into());
