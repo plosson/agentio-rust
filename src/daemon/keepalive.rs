@@ -41,6 +41,7 @@ fn report(json: bool, message: &str) {
 #[derive(Default)]
 struct Pass {
     queue: VecDeque<(String, String)>,
+    runtime: crate::external::Runtime,
     refreshed: usize,
     fresh: usize,
     skipped: usize,
@@ -185,7 +186,13 @@ impl Keepalive {
                 return changed;
             }
             let profile = format!("{svc}/{id}");
-            match Job::start(home, svc, id) {
+            match Job::start_with(
+                home,
+                svc,
+                id,
+                crate::lifecycle::Refresh::Hub,
+                pass.runtime.clone(),
+            ) {
                 Ok(job) => self.job = Some(job),
                 Err(e) => {
                     pass.failure(state.json, &profile, e.0);

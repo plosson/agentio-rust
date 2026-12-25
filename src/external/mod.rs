@@ -49,11 +49,12 @@ fn exception(v: &Value) -> Option<Error> {
         ),
     ))
 }
-// A CLI invocation imports each trusted module once. The daemon executes
-// hooks on independent worker threads so slow providers cannot block peers.
-#[derive(Default)]
-struct Runtime {
-    host: Option<Host>,
+// A CLI invocation, status report or keepalive pass owns one lazy host.
+// Its sequential workers can move between threads without re-importing the
+// plugin between hooks. Independent operations never wait on this lock.
+#[derive(Clone, Default)]
+pub(crate) struct Runtime {
+    host: std::sync::Arc<std::sync::Mutex<Option<Host>>>,
     redirect_logs: bool,
 }
 thread_local! {
@@ -64,12 +65,10 @@ pub struct Session;
 impl Session {
     // Set the policy before a worker imports its first module. A replacement
     // host after a transport failure must inherit the same output policy.
-    pub fn worker(json: bool) -> Self {
-        let session = Self;
-        if json {
-            session.redirect_logs();
-        }
-        session
+    pub(crate) fn worker(mut runtime: Runtime, json: bool) -> Self {
+        runtime.redirect_logs = json;
+        RUNTIME.set(runtime);
+        Self
     }
     pub fn redirect_logs(&self) {
         RUNTIME.with_borrow_mut(|runtime| runtime.redirect_logs = true);
@@ -160,7 +159,10 @@ impl Host {
 fn invoke(path: &Path, mut input: Value) -> Result<Value> {
     input["path"] = json!(path);
     let mut reply = RUNTIME.with_borrow_mut(|runtime| {
-        let slot = &mut runtime.host;
+        let mut slot = runtime
+            .host
+            .lock()
+            .map_err(|_| config("Plugin worker stopped"))?;
         if slot.is_none() {
             *slot = Some(Host::start()?);
         }

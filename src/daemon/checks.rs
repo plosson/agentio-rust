@@ -21,6 +21,7 @@ pub(super) struct Report {
     single: Option<String>,
     rows: VecDeque<(String, String, usize)>,
     step: Step,
+    runtime: crate::external::Runtime,
 }
 
 impl Report {
@@ -71,6 +72,7 @@ impl Report {
             single: only.map(|(svc, _)| svc.to_owned()),
             rows,
             step: Step::Start,
+            runtime: Default::default(),
         };
         result.skip_missing(data);
         Ok(result)
@@ -132,8 +134,9 @@ impl Report {
             };
             let def = data["config"]["mcp"][&svc].clone();
             let c = data["credentials"][&svc][&id].clone();
+            let runtime = self.runtime.clone();
             let worker = std::thread::Builder::new().spawn(move || {
-                let _session = crate::external::Session::worker(json);
+                let _session = crate::external::Session::worker(runtime, json);
                 let result = status::validate_profile(&svc, &id, &cat, &def, &c);
                 (c, def, result)
             })?;
@@ -163,6 +166,7 @@ impl Report {
                                 svc.clone(),
                                 id.clone(),
                                 Refresh::Local,
+                                self.runtime.clone(),
                             )?,
                             None,
                         )
@@ -235,7 +239,13 @@ impl Report {
                         return Ok(());
                     }
                     self.step = Step::Exchange(
-                        refresh::Job::start_with(home, svc.clone(), id.clone(), Refresh::Forced)?,
+                        refresh::Job::start_with(
+                            home,
+                            svc.clone(),
+                            id.clone(),
+                            Refresh::Forced,
+                            self.runtime.clone(),
+                        )?,
                         Some((result.clone(), old, def)),
                     );
                     return Ok(());

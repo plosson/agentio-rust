@@ -129,21 +129,23 @@ const extra=plugins+"/alpha.ts";
 writeFileSync(extra,readFileSync(plugins+"/rotating.ts","utf8").replaceAll("rotating","alpha"));
 const traces:string[]=[];
 for(const cmd of [["bun","../src/index.ts"],[cli]]){
-  await seed(["stale"]);
+  await seed(["stale","idle"]);
   await updateVault(v=>{
+    v.credentials.rotating.stale.track=true;
+    v.credentials.rotating.idle.track=true;
     v.config.profiles.alpha=[{name:"idle"}];
-    v.credentials.alpha={idle:{name:"idle",count:0,secret:"fixture"}};
+    v.credentials.alpha={idle:{name:"idle",count:0,secret:"fixture",track:true}};
   });
   await run("1",false,async({logs})=>{
     await waitFor(()=>logs().includes("outcome=pass"));
     traces.push(events());
   },cmd);
 }
-assert.equal(traces[0],"idle refresh 0\nstale refresh 0\n");
+assert.equal(traces[0],"idle refresh 0\nidle step-1 0\nstale refresh 0\nstale step-1 0\nidle refresh 0\nidle step-2 0\n");
 assert.equal(traces[1],traces[0]);
 await updateVault(v=>{delete v.config.profiles.alpha;delete v.credentials.alpha});
 unlinkSync(extra);
-console.log("Scheduled plugin refresh order matched Bun");
+console.log("Scheduled refresh order and per-module state matched Bun");
 
 // The pass uses the initial list of authorized profiles. A grant added after
 // the list was read waits for the next pass. A removed grant fails only its row.

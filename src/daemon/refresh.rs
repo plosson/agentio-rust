@@ -8,6 +8,7 @@ pub(super) struct Job {
     pub service: String,
     pub name: String,
     work: Work,
+    runtime: crate::external::Runtime,
 }
 
 enum Work {
@@ -63,13 +64,20 @@ impl Job {
         crate::lifecycle::supported(svc, data, extensions)
     }
     pub fn start(home: &Path, service: String, name: String) -> Result<Self> {
-        Self::start_with(home, service, name, Refresh::Hub)
+        Self::start_with(home, service, name, Refresh::Hub, Default::default())
     }
-    pub fn start_with(home: &Path, service: String, name: String, policy: Refresh) -> Result<Self> {
+    pub fn start_with(
+        home: &Path,
+        service: String,
+        name: String,
+        policy: Refresh,
+        runtime: crate::external::Runtime,
+    ) -> Result<Self> {
         let lock = crate::lifecycle::profile_lock(home, &service, &name)?;
         Ok(Self {
             service,
             name,
+            runtime,
             work: Self::acquire(lock, policy),
         })
     }
@@ -119,8 +127,9 @@ impl Job {
             return Err(Error("API_ERROR", "Profile changed during refresh".into()));
         }
         let (svc, id) = (service, name);
+        let runtime = self.runtime.clone();
         let thread = std::thread::Builder::new().spawn(move || {
-            let _session = crate::external::Session::worker(json);
+            let _session = crate::external::Session::worker(runtime, json);
             let result = exchange(&svc, &id, &old, &definition, &cat, policy)
                 .map_err(|e| safe_error(&svc, &cat, &old, e));
             Exchange {

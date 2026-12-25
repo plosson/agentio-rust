@@ -19,7 +19,14 @@ async function exercise(cmd:string[]){
     import {CliError} from "/work/src/utils/errors";
     import {appendFileSync,existsSync} from "node:fs";
     const root=process.env.HOME+"/";
+    // The full dashboard check runs each plugin's hooks in profile order.
+    // Track module-local state across stale and forced exchanges and retries.
+    let chain=[];
     async function record(c,step){
+      if(existsSync(root+"track")){
+        if(c.name==="holdFirst")chain=[];
+        if(["stale","retry","static"].includes(c.name))chain.push(c.name+" "+step);
+      }
       appendFileSync(root+"events",c.name+" "+step+" "+c.count+"\\n");
       if(c.name==="holdFirst"&&existsSync(root+"race")){
         const until=Date.now()+10000;
@@ -40,6 +47,7 @@ async function exercise(cmd:string[]){
         async validate({credentials:c}){
           if(typeof c==="string"||Array.isArray(c))return {valid:true,info:JSON.stringify(c)};
           await record(c,"validate");
+          if(c.name==="static"&&existsSync(root+"track"))return {valid:true,info:chain.join(", ")};
           if(c.name==="interactive")return {valid:false,error:"re-authenticate first"};
           if((c.name==="retry"||existsSync(root+"race"))&&c.count===0)return {valid:false,error:"try again"};
           return {valid:true,info:"healthy "+c.count};
@@ -66,7 +74,6 @@ async function exercise(cmd:string[]){
     rotator:{legacy:"demo",array:["one","two"],...Object.fromEntries(names.map(name=>[name,{name,count:0,privateKey:"PRIVATE original"}]))},
     retired:{gone:{secret:"PRIVATE"}},whatsapp:{device:{storeKey:"PRIVATE"}},secrets:{shared:{values:{}}}
   }};
-  writeFileSync(home+"/events","");
   writeFileSync(home+"/events","");
   writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
   const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{env});
@@ -148,8 +155,11 @@ async function exercise(cmd:string[]){
       release("holdLogout");release("pauseLock");
     }
     writeFileSync(home+"/events","");
+    release("track");
     events.push(await call("status"),await probe("stale"),await probe("retry"),await probe("expired"));
     assert.equal(events.at(-4).value.services.rotator.find((row:any)=>row.profile==="static").description,"Updated while validating");
+    assert.equal(events.at(-4).value.services.rotator.find((row:any)=>row.profile==="static").info,
+      "stale exchange, stale validate, retry validate, retry exchange, retry validate, static validate");
     events.push(trace());
     const stored=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
     for(const name of ["stale","retry","pauseProbe","pauseLock"])assert.equal(stored.credentials.rotator[name].count,1);

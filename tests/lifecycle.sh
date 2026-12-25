@@ -8,6 +8,7 @@ r() { ./target/release/agentio "$@"; }
 b() { bun ../src/index.ts "$@"; }
 cat >"$AGENTIO_PLUGIN_PATHS/rotating.ts" <<'PLUGIN'
 import {appendFileSync} from "node:fs";
+let refreshStep=0;
 const trace=(c,event)=>appendFileSync(process.env.TRACE,c.name+" "+event+" "+c.count+"\n");
 export default {
   apiVersion:1,id:"rotating",displayName:"Rotating",description:"Test validation and refresh",
@@ -30,6 +31,7 @@ export default {
       isStale(c,now,buffer){return c.count===0 && buffer===600000 && ["slow","idle","blocked"].includes(c.name) || c.name==="stale" && c.count===0 || c.name==="expired" || c.name==="failure"},
       async run(c){
         trace(c,"refresh");
+        if(c.track)trace(c,"step-"+(++refreshStep));
         if(c.name==="slow"||c.name==="blocked"){
           for(let n=0;n<400&&!await Bun.file(process.env.HOME+"/release-"+c.name).exists();n++)await Bun.sleep(50);
           trace(c,"completed");
