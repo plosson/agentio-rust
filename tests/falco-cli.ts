@@ -1,0 +1,94 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
+assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+const home=mkdtempSync("/tmp/falco-"),token="xoxp-synthetic-falco";
+Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHRASE:"synthetic falco fixture password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
+const init=Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:{...process.env}});
+assert.equal(init.exitCode,0,init.stderr.toString());
+const {updateVault}=await import("../../src/vault/vault");
+await updateVault(v=>{
+  v.config.profiles.falco=[{name:"demo"},{name:"reader",readOnly:true}];
+  const creds={accessToken:token,organizationId:"org"};
+  v.credentials.falco={demo:creds,reader:creds};
+});
+const customer={Id:"11111111-2222-3333-4444-555555555555",Name:"Acme",LanguageCode:"nl",EmailAddress:"a@example.test",FiduciaryId:"fid",VatNumber:"BE1234567890",Address1:"Main 1",DueDateFormat:"1M",ExternalReferences:["r"],IsPeppolRecipient:true,Ignored:true};
+const org={id:"org",name:"Vendor",defaultLanguageCode:"nl",invoiceEmail:{contentNL:"Hello"},email:" bills@example.test ",showCountry:true};
+const rows=[{RowType:"Article",ArticleReference:"Work",ArticleDescription:"Tasks",Quantity:"1.50",UnitPriceWithVat:"121.00",UnitPriceWithoutVat:"100.00",VatRate:"0.2100",DiscountRate:"10"}];
+let mode="",calls:any[]=[],sent=false,count=0,failures=0;
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+ const u=new URL(req.url),p=u.pathname.replace(/^\/api.billing\//,""),method=req.method;
+ const body=req.body?await req.json():null;
+ calls.push([method,u.pathname+u.search,body,req.headers.get("authorization")==="Bearer "+token,req.headers.get("accept"),req.headers.get("content-type")]);
+ if(mode.startsWith("http"))return new Response("failure",{status:Number(mode.slice(4))});
+ if(mode==="bad")return new Response("not JSON");
+ if(mode==="empty")return new Response(null,{status:204});
+ const json=Response.json;
+ if(p==="organizations/org/detail")return json(org);
+ if(p==="customers/org/page"||p==="customers/search/")return json({Customers:mode==="pages"&&!body.Offset?Array(50).fill(customer):mode==="many"?[customer,{...customer,Id:"two",Name:"Acme NV"}]:[customer]});
+ if(p==="customers/check-vat-number")return mode==="unknown"?new Response("No result provided for vat",{status:400}):json({...customer,VatNumber:null});
+ if(p==="customers/org")return json(mode==="noid"?{}:{...body,Id:customer.Id});
+ if(p.startsWith("customers/customer/"))return json({...customer,Id:decodeURIComponent(p.split("/")[2]),IsPeppolRecipient:mode!=="unregistered"});
+ if(p.startsWith("customers/update/")||method==="DELETE")return new Response(null,{status:204});
+ if(p==="billing-documents")return json(mode==="noid"?{}:{Id:"doc"});
+ if(p.endsWith("/details"))return json({Id:"doc",Status:sent||mode==="sent"?"Sent":"Draft",Type:mode==="estimate"?"Estimate":mode==="credit"?"CreditNote":"Invoice",CreationDate:"2026-03-01T00:00:00",CustomerId:customer.Id,CustomerName:customer.Name,FinalAmount:"121.00",PaymentStatus:"Open",ReceiverEmailAddress:mode==="noemail"?null:customer.EmailAddress,InvoiceRows:mode==="norows"?[]:rows,IsVatIncluded:true});
+ if(p.startsWith("billing-documents/new-"))return json({NextNumber:mode==="missing"?null:mode==="overflow"?1e9:123,NoNumberLeft:mode==="exhausted"});
+ if(p==="billing-documents/send"){sent=true;return json({HasEmailError:mode==="delivery"})}
+ return new Response("unexpected "+p,{status:500});
+}});
+process.env.FALCO_FIXTURE=server.url.origin;
+async function run(args:string[],rust:boolean,input:string){
+ calls=[];sent=false;
+ const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
+ ["bun","--preload","./tests/falco-preload.ts","../src/index.ts",...args];
+ const child=Bun.spawn(cmd,{env:{...process.env,FALCO_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
+ const [status,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+ const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
+ assert(stdout!==undefined&&!stdout.includes(token)&&!err.includes(token));
+ // The Bun client starts the organization and customer reads concurrently.
+ if(args[2]==="create"&&args[1]==="invoices")calls.sort((a,b)=>Number(a[1].includes("organizations/"))-Number(b[1].includes("organizations/")));
+ return {status,stdout:args.includes("--json")&&stdout.trim()?JSON.parse(stdout):stdout,err,calls};
+}
+async function check(args:string[],scenario="",ok=true,profile="demo",input=""){
+ mode=scenario;
+ const cmd=["falco",...args,"--profile",profile];
+ const expected=await run(cmd,false,input),actual=await run(cmd,true,input);
+ try{
+   assert.deepEqual(actual,expected);
+   assert.equal(expected.status===0,ok,expected.err);
+   assert(actual.calls.every(c=>c[3]));
+ }catch(e){failures++;console.error(args.join(" "),mode,profile,(e as Error).message.slice(0,1000))}
+ count++;
+}
+const c="customers",i="invoices",j="--json",draft=[i,"create","--date","2026-01-31"],line=["--line","Service|day|1.50|12.55|21"],create=[...draft,"--customer","Acme",...line],send=[i,"send","doc"],del=[i,"delete","doc"];
+for(const flags of [[],[j]]){
+ for(const cmd of [[c,"list"],[c,"search","--name","Ac","--vat","BE 123.456-7890"],[c,"get","a/b"],[c,"check-vat","be 123"],[c,"create","--name"," Test "],[c,"update","id","--email","b@x"],[i,"get","doc"],del,create,[...create,"--dry-run"],[...send,"--dry-run"],[...send,"--email","--peppol"]])await check([...cmd,...flags]);
+}
+await check([c,"list","--filter","a",j],"pages");
+await check([c,"create","--from-vat","be 0123","--name","B","--language","FR","--country","nl","--vat-liable","no","--cc","a,b; c","--peppol-id","x",j]);
+await check([c,"update","id","--peppol-id","","--vat","be 123","--memo"," abc ",j]);
+for(const mode of ["http401","http403","http404","http429","http500","bad","empty"])await check([c,"get","abc",j],mode,false);
+for(const cmd of [[c,"check-vat","BE 123"],[c,"create","--from-vat","BE 123"]])await check([...cmd,j],"unknown",false);
+for(const cmd of [[c,"search"],[c,"update","id"],...["name","language","country","vat-liable"].map(f=>[c,"create","--"+f,f==="name"?" ":"bad"]),...["--date","--due-in","--due"].map(f=>[i,"create",f,"bad"]),[...draft,"--due","2025-01-01"],[...draft,"--due","bad","--due-in","bad"]])await check([...cmd,j],"",false,"absent");
+for(const cmd of [[c,"create","--name","X"],[c,"update","id","--name","X"],create,[...create,"--credit-note"],del,send])await check([...cmd,j],"",false,"reader");
+for(const cmd of [[c,"create"],[i,"create"],[...draft,...line],[...draft,"--line","oops"],...[ "|1|2|3","x|a|2|3","x|0|4|5","x|1|0|101","x|1|1.123456789|0"].map(s=>[...draft,"--line",s]),[...draft,"--lines","missing"]])await check([...cmd,j],"",false);
+for(const input of ["","bad","{}","[0]","[{}]",'[{"label":"A"}]','[{"label":"A","quantity":false}]','[{"label":"A","quantity":2,"unitPrice":3,"vat":6,"discount":105}]'])await check([...draft,"--lines","-",j],"",false,"demo",input);
+await check([...create,"--lines","-","--vat-included","--due-in","30JF","--dry-run",j],"",true,"reader",'[{"label":"A","quantity":2,"unitPrice":3,"vat":6,"discount":10}]');
+for(const name of ["Ac","Acme","BE 123.456.7890","Unknown",customer.Id])await check([...draft,"--customer",name,...line,"--dry-run",j],"many",!["Ac","BE 123.456.7890","Unknown"].includes(name));
+for(const mode of ["","norows","estimate"])await check([...draft,"--from","doc","--credit-note",j],mode,!mode);
+for(const mode of ["noid","empty"])await check([c,"create","--name","A","--language","nl",j],mode,false);
+await check([...create,j],"noid",false);
+for(const mode of ["empty","sent"])await check([...del,j],mode,false);
+for(const mode of ["sent","estimate","noemail","unregistered","missing","overflow","exhausted"])await check([...send,"--email","--peppol",j],mode,false);
+await check([...send,"--email","--peppol","--to","other@example.test","--cc","a,b","--message","txt",j],"credit");
+await check([...send,"--email"],"delivery",false);
+await check([...send,"--email",j],"delivery");
+await check([...send,"--dry-run","--peppol",j],"",true,"reader");
+const file=home+"/lines.json";
+writeFileSync(file,JSON.stringify([{label:"Parts",quantity:2,unitPrice:"0.015",vat:21,discount:"0.001",unit:"",details:false}]));
+await check([...draft,"--customer",customer.Id,"--lines",file,"--due","2026-03-01","--comment","test","--footer","footer","--po","ref","--dry-run",j]);
+await check([...create,"--line","second|2|1.50|6","--credit-note","--dry-run",j]);
+await check([...send,"--dry-run","--email"],"noemail",false);
+await check([c,"get","missing"],"http401",false);
+server.stop(true);rmSync(home,{recursive:true,force:true});
+assert.equal(failures,0);
+console.log("Matched "+count+" Falco customer and invoice CLI cases");

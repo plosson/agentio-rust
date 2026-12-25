@@ -139,15 +139,17 @@ The admin page supports passphrase and WebAuthn passkey sign-in. Passkeys requir
 
 Kite uses a device sign-in flow and checks the verification URL against the configured server. History reads request `record=false` for documents and canvases. Tests compare document, workspace, sharing, comment, history and readership output with the Bun formatters. A local HTTP fixture also checks CLI output and error handling against Bun.
 
+Falco resolves billing customers by ID, VAT number or name. Invoice and credit note drafts accept individual lines, a JSON file, standard input or an existing document. Use `--dry-run` with create or send to preview the operation. Sending finalizes a draft even when delivery fails. Docker tests compare requests, text output, JSON results and errors against Bun with a simulated billing server.
+
 Falco preserves embedded PDFs. When a Peppol invoice or credit note contains no PDF, the CLI renders an A4 document with seller and buyer information, line items, VAT, totals and payment instructions. The original XML remains the legal document. Text uses Helvetica with WinAnsi encoding. Unsupported characters appear as question marks and line wrapping can differ from Bun.
 
 Falco checks the invoice register before falling back to the Peppol inbox for payment status changes. After an accepted write it reads the status back. If confirmation fails, the CLI reports the accepted write as unverified. Import checks the returned import state separately from the visibility of the new register entry. Docker tests cover delayed results and failed confirmation reads with synthetic data.
 
 Revolut uses a certificate-backed OAuth client. Register the public certificate with Revolut Business and give the matching RSA private key to profile setup. The vault host signs each token request. Refresh keeps the original refresh token, and the hub omits the private key and refresh token from credentials sent to clients.
 
-Picsi validates the output location and both local image files before requesting a processing slot. It can wait for a busy queue and submits each swap once. Result downloads omit account credentials, including across redirects. Files are saved without overwriting existing paths. The Docker suite compares the multipart fields, synthetic bytes and errors with Bun and checks temporary browser profile cleanup with a simulated browser.
-
 The Revolut Docker tests compare CLI output, API requests and saved receipts against Bun. A loopback server verifies the client assertions using a disposable key. The tests distinguish transfers between owned accounts from drafts for counterparties, check cancellation and read-only access, and simulate receipt failures during CSV exports. They do not contact a bank.
+
+Picsi validates the output location and both local image files before requesting a processing slot. It can wait for a busy queue and submits each swap once. Result downloads omit account credentials, including across redirects. Files are saved without overwriting existing paths. The Docker suite compares the multipart fields, synthetic bytes and errors with Bun and checks temporary browser profile cleanup with a simulated browser.
 
 Slack supports user tokens and incoming webhooks. Use `agentio slack profile add --token` to connect a user account. Webhook setup sends a test message to the selected channel. User tokens support direct messages, channel administration and canvas editing. Bulk channel changes resolve targets before writing and report partial failures.
 

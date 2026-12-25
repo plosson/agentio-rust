@@ -36,7 +36,9 @@ fn due(date: NaiveDate, s: &str) -> Option<NaiveDate> {
 }
 fn reference(kind: &str, n: u64) -> Result<String> {
     if n > 999999999 {
-        return Err(invalid("Invalid document number"));
+        return Err(invalid(format!(
+            "Document number {n} does not fit a structured reference"
+        )));
     }
     let digits = if kind == "invoice" {
         1000000000
@@ -55,9 +57,13 @@ fn get(api: &Api, id: &str) -> Result<Value> {
         "GET",
         &format!("{DOC}/{}/details", segment(id)?),
         Value::Null,
+        &format!("reading billing document {id}"),
     )?;
     if v["Id"] != id {
-        return Err(missing());
+        return Err(Error(
+            "NOT_FOUND",
+            format!("No billing document with ID {id}"),
+        ));
     }
     Ok(v)
 }
@@ -65,19 +71,48 @@ fn kind(v: &Value) -> Result<&'static str> {
     match text(v, "Type") {
         "Invoice" => Ok("invoice"),
         "CreditNote" => Ok("credit-note"),
-        _ => Err(invalid("Expected an invoice or credit note")),
+        _ => Err(invalid(format!(
+            "Document {} is a {}; only invoices and credit notes are handled",
+            text(v, "Id"),
+            text(v, "Type")
+        ))),
     }
 }
-fn create(api: &Api, a: &Args) -> Result<Value> {
-    let date = a
-        .get("date")
-        .map(day)
+fn calendar_day(value: &str, flag: &str) -> Result<NaiveDate> {
+    day(value).ok().filter(|d| d.year() >= 100).ok_or_else(|| {
+        invalid(format!(
+            "{flag} must be a real date as YYYY-MM-DD, not \"{value}\""
+        ))
+    })
+}
+pub(super) fn dates(a: &Args) -> Result<(NaiveDate, Option<NaiveDate>)> {
+    let option = |key: &str| a.get(key).filter(|s| !s.is_empty());
+    let date = option("date")
+        .map(|s| calendar_day(s, "--date"))
         .transpose()?
         .unwrap_or_else(|| chrono::Local::now().date_naive());
-    if a.has("due") && a.has("due-in") {
-        return Err(invalid("Give --due or --due-in"));
+    if option("due").is_some() && option("due-in").is_some() {
+        return Err(invalid("Give --due or --due-in, not both"));
     }
-    let src = if let Some(s) = a.get("from") {
+    let deadline = if let Some(s) = option("due-in") {
+        Some(due(date, s).ok_or_else(|| {
+            invalid(format!(
+                "--due-in must look like 30J, 1M or 30JF, not \"{s}\""
+            ))
+        })?)
+    } else {
+        option("due")
+            .map(|s| calendar_day(s, "--due"))
+            .transpose()?
+    };
+    if deadline.is_some_and(|d| d < date) {
+        return Err(invalid("--due is before the document date"));
+    }
+    Ok((date, deadline))
+}
+fn create(api: &Api, a: &Args) -> Result<Value> {
+    let (date, explicit) = dates(a)?;
+    let src = if let Some(s) = a.get("from").filter(|s| !s.is_empty()) {
         let v = get(api, s)?;
         kind(&v)?;
         v
@@ -88,25 +123,21 @@ fn create(api: &Api, a: &Args) -> Result<Value> {
     let name = a
         .get("customer")
         .or(src["CustomerId"].as_str())
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| invalid("Missing customer"))?;
-    let c = customers::resolve(api, name)?;
-    let o = api.organization()?;
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid("Give --customer, or --from to take that document's customer"))?;
+    let (c, o) = std::thread::scope(|scope| -> Result<_> {
+        let org = scope.spawn(|| api.organization());
+        let customer = customers::resolve(api, name);
+        let organization = org.join().map_err(|_| malformed())?;
+        Ok((customer?, organization?))
+    })?;
     if c["Id"].is_null() || o["id"] != api.org {
         return Err(malformed());
     }
-    let deadline = if let Some(s) = a.get("due") {
-        day(s)?
-    } else if let Some(s) = a.get("due-in") {
-        due(date, s).ok_or_else(|| invalid("Invalid due date format"))?
-    } else {
-        due(date, text(&c, "DueDateFormat"))
-            .or_else(|| due(date, text(&o, "dueDateFormat")))
-            .unwrap_or(date)
-    };
-    if deadline < date {
-        return Err(invalid("Due date before document date"));
-    }
+    let deadline = explicit
+        .or_else(|| due(date, text(&c, "DueDateFormat")))
+        .or_else(|| due(date, text(&o, "dueDateFormat")))
+        .unwrap_or(date);
     let credit = a.has("credit-note");
     let lang = c["LanguageCode"]
         .as_str()
@@ -176,7 +207,13 @@ fn create(api: &Api, a: &Args) -> Result<Value> {
     if a.has("dry-run") {
         return Ok(json!({"dryRun":true,"payload":b}));
     }
-    let created = api.billing("POST", DOC, b)?;
+    let created = api.billing("POST", DOC, b, "creating a billing document")?;
+    if text(&created, "Id").is_empty() {
+        return Err(Error(
+            "API_ERROR",
+            "Falco did not return the new document".into(),
+        ));
+    }
     get(api, text(&created, "Id"))
 }
 pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
@@ -188,19 +225,34 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     if op == "invoices get" {
         return Ok(d);
     }
-    if d["Status"] != "Draft" {
-        return Err(invalid("Only a draft can be sent or deleted"));
-    }
+
     if op == "invoices delete" {
-        api.billing("DELETE", &format!("{DOC}/{}", segment(id)?), Value::Null)?;
+        if d["Status"] != "Draft" {
+            return Err(invalid(format!(
+                "Document {id} is {}, not a draft; only drafts can be deleted",
+                text(&d, "Status")
+            )));
+        }
+        api.billing(
+            "DELETE",
+            &format!("{DOC}/{}", segment(id)?),
+            Value::Null,
+            &format!("deleting billing document {id}"),
+        )?;
         return Ok(json!({"deleted":id}));
     }
     if op != "invoices send" {
         return Err(invalid("Unknown invoice operation"));
     }
     let kind = kind(&d)?;
-    let date = if let Some(s) = d["CreationDate"].as_str() {
-        day(s.get(..10).unwrap_or(""))?
+    if d["Status"] != "Draft" {
+        return Err(invalid(format!(
+            "Document {id} is {}, not a draft; it was already sent",
+            text(&d, "Status")
+        )));
+    }
+    let date = if let Some(s) = d["CreationDate"].as_str().filter(|s| !s.is_empty()) {
+        calendar_day(s.get(..10).unwrap_or(s), "CreationDate")?
     } else {
         chrono::Local::now().date_naive()
     };
@@ -213,21 +265,44 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             date.month()
         ),
         Value::Null,
+        &format!("reading the next {kind} number"),
     )?;
     if info["NoNumberLeft"] == true {
-        return Err(Error("API_ERROR", "No document numbers left".into()));
+        return Err(Error(
+            "API_ERROR",
+            format!(
+                "Falco has no {kind} number left for {}",
+                date.format("%Y-%m")
+            ),
+        ));
     }
-    let n = info["NextNumber"].as_u64().ok_or_else(malformed)?;
+    let number = &info["NextNumber"];
+    if !number.is_number() {
+        return Err(Error(
+            "API_ERROR",
+            format!("Falco did not return the next {kind} number"),
+        ));
+    }
+    let n = number.as_u64().ok_or_else(|| {
+        invalid(format!(
+            "Document number {number} does not fit a structured reference"
+        ))
+    })?;
     let reference = reference(kind, n)?;
     let receiver = a.get("to").unwrap_or(text(&d, "ReceiverEmailAddress"));
     if a.has("email") && receiver.is_empty() {
-        return Err(invalid("Missing recipient email"));
+        return Err(invalid(
+            "The customer has no email address\nSuggestion: Pass --to, or set one with: agentio falco customers update",
+        ));
     }
     if a.has("peppol")
         && text(&d, "ReceiverPeppolIdentifier").is_empty()
-        && customers::get(api, text(&d, "CustomerId"))?["IsPeppolRecipient"] != true
+        && (text(&d, "CustomerId").is_empty()
+            || customers::get(api, text(&d, "CustomerId"))?["IsPeppolRecipient"] != true)
     {
-        return Err(invalid("Customer is not a Peppol recipient"));
+        return Err(invalid(
+            "The customer is not registered as a Peppol recipient\nSuggestion: Set one with: agentio falco customers update <id> --peppol-id <id>",
+        ));
     }
     let mut channels = vec![];
     if a.has("email") {
@@ -291,7 +366,13 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     if let Some(x) = d.get("PaymentStatus") {
         b["PaymentStatus"] = x.clone()
     }
-    let result = api.billing("POST", &format!("{DOC}/send"), b)?;
+    let result = api.billing(
+        "POST",
+        &format!("{DOC}/send"),
+        b,
+        &format!("sending billing document {id}"),
+    )?;
+    let result = if result.is_null() { json!({}) } else { result };
     let mut sent = get(api, id)?;
     if !a.has("json") {
         eprintln!("Sent {summary}{by}.");
@@ -335,15 +416,18 @@ fn bun_draft_parity() {
     let o = data["organization"].clone();
     let worker = std::thread::spawn(move || {
         for _ in 0..4 {
-            for (path, v) in [
+            let mut pending = std::collections::HashMap::from([
                 (format!("/customers/customer/{}", text(&c, "Id")), &c),
                 ("/organizations/org/detail".into(), &o),
-            ] {
+            ]);
+            while !pending.is_empty() {
                 let req = server
                     .recv_timeout(std::time::Duration::from_secs(5))
                     .unwrap()
                     .unwrap();
-                assert_eq!(req.url(), path);
+                let v = pending
+                    .remove(req.url())
+                    .expect("unexpected or repeated draft lookup");
                 assert_eq!(req.method().as_str(), "GET");
                 req.respond(Response::from_string(v.to_string())).unwrap()
             }

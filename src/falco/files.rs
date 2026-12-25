@@ -398,6 +398,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             "POST",
             &format!("billing-documents/period/{}", enc(api.org)),
             b,
+            "listing billing documents",
         )?;
         items(&v, "BillingDocuments")
             .iter()

@@ -61,22 +61,29 @@ struct Line {
     quantity: i128,
     discount: i128,
 }
-fn line(v: &Value, included: bool) -> Result<Line> {
+fn line(v: &Value, included: bool, n: usize) -> Result<Line> {
     let label = text(v, "label").trim();
     let price = round(decimal(&v["unitPrice"])?, 4);
     let quantity = round(decimal(&v["quantity"])?, 4);
     let rate = round(decimal(&v["vat"])?, 2) / 100;
-    let discount = if v["discount"].is_null() {
+    let raw_discount = if v["discount"].is_null() {
         0
     } else {
-        round(decimal(&v["discount"])?, 2) / 100
+        decimal(&v["discount"])?
     };
-    if label.is_empty()
-        || quantity == 0
-        || !(0..=ONE).contains(&rate)
-        || !(0..=ONE).contains(&discount)
-    {
-        return Err(invalid("Invalid line label, quantity, VAT or discount"));
+    let discount = round(raw_discount, 2) / 100;
+    if quantity == 0 {
+        return Err(invalid(format!("Line {n}: the quantity cannot be 0")));
+    }
+    if !(0..=ONE).contains(&rate) {
+        return Err(invalid(format!(
+            "Line {n}: the VAT rate must be between 0 and 100 %"
+        )));
+    }
+    if !(0..=ONE).contains(&discount) {
+        return Err(invalid(format!(
+            "Line {n}: the discount must be between 0 and 100 %"
+        )));
     }
     let gross = price
         .checked_mul(quantity)
@@ -100,7 +107,7 @@ fn line(v: &Value, included: bool) -> Result<Line> {
             round(amount * (ONE + rate) / ONE, 2),
         )
     };
-    let row = json!({"OriginalArticleId":null,"ArticleReference":label,"ArticleDescription":v["details"],"VatRate":fmt(rate,4),"Quantity":fmt(quantity,4),"Unit":v["unit"],"UnitPriceWithVat":fmt(with,4),"UnitPriceWithoutVat":fmt(unit,4),"TotalAmount":fmt(net,2),"TotalAmountWithVat":fmt(total,2),"DiscountRate":if discount==0{Value::Null}else{fmt(discount*100,2)},"DiscountAmount":if discount==0{Value::Null}else{fmt(off,2)},"RowType":"Article","Title":null,"Comment":null,"TotalSum":null,"IndentCount":0,"CostSectionCode":null,"AccountSearchKey":null,"DoNotSaveArticle":true});
+    let row = json!({"OriginalArticleId":null,"ArticleReference":label,"ArticleDescription":v["details"],"VatRate":fmt(rate,4),"Quantity":fmt(quantity,4),"Unit":v["unit"],"UnitPriceWithVat":fmt(with,4),"UnitPriceWithoutVat":fmt(unit,4),"TotalAmount":fmt(net,2),"TotalAmountWithVat":fmt(total,2),"DiscountRate":if raw_discount==0{Value::Null}else{fmt(discount*100,2)},"DiscountAmount":if raw_discount==0{Value::Null}else{fmt(off,2)},"RowType":"Article","Title":null,"Comment":null,"TotalSum":null,"IndentCount":0,"CostSectionCode":null,"AccountSearchKey":null,"DoNotSaveArticle":true});
     Ok(Line {
         row,
         rate,
@@ -112,18 +119,72 @@ fn line(v: &Value, included: bool) -> Result<Line> {
 }
 fn inputs(a: &Args, src: &Value) -> Result<Vec<Value>> {
     let mut list = vec![];
+    let validate = |v: &Value, what: String| {
+        decimal(v).map_err(|_| {
+            let input = v
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| v.to_string());
+            invalid(format!(
+                "{what} must be a number such as 12.50, not \"{input}\""
+            ))
+        })
+    };
     for s in a.flags.get("line").into_iter().flatten() {
-        let parts = s.rsplitn(4, '|').collect::<Vec<_>>();
+        let n = list.len() + 1;
+        let parts = s.rsplitn(4, '|').map(str::trim).collect::<Vec<_>>();
         if parts.len() != 4 {
-            return Err(invalid("Expected label|quantity|unit price|VAT"));
+            return Err(invalid(format!(
+                "--line {n} must be \"label|quantity|unit price|VAT %\", not \"{s}\"\nSuggestion: Example: --line \"Consulting December|10|850|21\""
+            )));
+        }
+        if parts[3].is_empty() {
+            return Err(invalid(format!("--line {n} has no label")));
+        }
+        for (i, k) in [(2, "quantity"), (1, "unit price"), (0, "VAT %")] {
+            validate(&json!(parts[i]), format!("Line {n} {k}"))?;
         }
         list.push(json!({"label":parts[3],"quantity":parts[2],"unitPrice":parts[1],"vat":parts[0]}))
     }
-    if let Some(f) = a.get("lines") {
-        list.extend(
-            serde_json::from_str::<Vec<Value>>(&services::input(f)?)
-                .map_err(|_| invalid("Expected a JSON array of invoice lines"))?,
-        )
+    if let Some(f) = a.get("lines").filter(|s| !s.is_empty()) {
+        let data = services::input(f).map_err(|_| invalid(format!("Cannot read {f}")))?;
+        if data.trim().is_empty() {
+            return Err(invalid("--lines - reads stdin, and nothing was piped"));
+        }
+        let parsed: Value =
+            serde_json::from_str(&data).map_err(|_| invalid("The lines file is not valid JSON"))?;
+        let rows = parsed
+            .as_array()
+            .ok_or_else(|| invalid("The lines file must hold a JSON array of lines"))?;
+        for (i, v) in rows.iter().enumerate() {
+            let n = i + 1;
+            if !v.is_object() && !v.is_array() {
+                return Err(invalid(format!("Line {n} must be an object")));
+            }
+            if text(v, "label").trim().is_empty() {
+                return Err(invalid(format!("Line {n} needs a \"label\"")));
+            }
+            for k in ["quantity", "unitPrice", "vat", "discount"] {
+                let x = &v[k];
+                if x.is_null() {
+                    if k == "discount" {
+                        continue;
+                    }
+                    return Err(invalid(format!("Line {n} needs \"{k}\"")));
+                }
+                if !x.is_string() && !x.is_number() {
+                    return Err(invalid(format!("Line {n} \"{k}\" must be a number")));
+                }
+                validate(x, format!("Line {n} {k}"))?;
+            }
+            let mut row = v.clone();
+            for k in ["unit", "details"] {
+                if text(v, k).is_empty() {
+                    row[k] = Value::Null
+                }
+            }
+            list.push(row)
+        }
     }
     if list.is_empty() {
         for row in items(src, "InvoiceRows")
@@ -144,7 +205,16 @@ fn inputs(a: &Args, src: &Value) -> Result<Vec<Value>> {
             list.push(json!({"label":label,"details":if !text(row,"ArticleReference").is_empty(){row["ArticleDescription"].clone()}else{Value::Null},"quantity":row["Quantity"],"unitPrice":row[price],"vat":fmt(decimal(&row["VatRate"])?*100,6),"unit":row["Unit"],"discount":row["DiscountRate"]}))
         }
     }
-    if list.is_empty() || list.len() > 100000 {
+    if list.is_empty() {
+        if !src.is_null() {
+            return Err(invalid(format!(
+                "Document {} has no lines to copy",
+                text(src, "Id")
+            )));
+        }
+        return Err(invalid("Give at least one --line, --lines, or --from"));
+    }
+    if list.len() > 100000 {
         return Err(invalid("Invalid number of invoice lines"));
     }
     Ok(list)
@@ -154,7 +224,8 @@ pub(super) fn compute(a: &Args, src: &Value) -> Result<Value> {
         || (!a.has("line") && !a.has("lines") && src["IsVatIncluded"] == true);
     let mut lines = inputs(a, src)?
         .iter()
-        .map(|v| line(v, included))
+        .enumerate()
+        .map(|(i, v)| line(v, included, i + 1))
         .collect::<Result<Vec<_>>>()?;
     let mut groups = Vec::<(i128, i128, i128, usize)>::new();
     let mut index = std::collections::HashMap::new();
@@ -192,6 +263,6 @@ pub(super) fn compute(a: &Args, src: &Value) -> Result<Value> {
         total += t
     }
     Ok(
-        json!({"DocumentRows":lines.iter().map(|l|&l.row).collect::<Vec<_>>(),"VatRows":vat,"IsVatIncluded":included,"HasDiscount":lines.iter().any(|l|l.discount!=0),"IntermediateAmount":fmt(net,2),"TotalTax":fmt(total-net,2),"FinalAmount":fmt(total,2)}),
+        json!({"DocumentRows":lines.iter().map(|l|&l.row).collect::<Vec<_>>(),"VatRows":vat,"IsVatIncluded":included,"HasDiscount":lines.iter().any(|l|!l.row["DiscountAmount"].is_null()),"IntermediateAmount":fmt(net,2),"TotalTax":fmt(total-net,2),"FinalAmount":fmt(total,2)}),
     )
 }

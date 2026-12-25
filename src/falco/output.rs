@@ -171,9 +171,16 @@ fn customer(v: &Value, vat: bool) -> Vec<String> {
 fn number(v: &Value, key: &str) -> f64 {
     string(&v[key]).parse().unwrap_or_default()
 }
+fn interpolated(v: &Value, key: &str) -> String {
+    match v.get(key) {
+        None => "undefined".into(),
+        Some(Value::Null) => "null".into(),
+        Some(x) => string(x),
+    }
+}
 fn document(v: &Value) -> Vec<String> {
     let currency = v["CurrencyCode"].as_str().unwrap_or("EUR");
-    let money = |k: &str| format!("{} {currency}", string(&v[k]));
+    let money = |k: &str| format!("{} {currency}", interpolated(v, k));
     let mut out = fields(&[
         ("ID", string(&v["Id"])),
         ("Type", string(&v["Type"])),
@@ -215,9 +222,9 @@ fn document(v: &Value) -> Vec<String> {
         out.push(format!(
             "  {label}  {} × {} (VAT {} %) = {}",
             number(row, "Quantity"),
-            string(&row["UnitPriceWithoutVat"]),
+            interpolated(row, "UnitPriceWithoutVat"),
             number(row, "VatRate") * 100.,
-            string(&row["TotalAmount"])
+            interpolated(row, "TotalAmount")
         ));
     }
     out

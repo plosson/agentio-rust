@@ -7,6 +7,8 @@ use crate::{
 use serde_json::{Value, json};
 mod auth;
 pub use auth::{refresh, renew, setup};
+#[cfg(test)]
+mod comparison;
 mod customers;
 mod files;
 mod invoices;
@@ -37,7 +39,7 @@ fn segment(s: &str) -> Result<String> {
     if matches!(s.trim(), "" | "." | "..") {
         return Err(invalid("Invalid Falco identifier"));
     }
-    Ok(enc(s))
+    Ok(services::encode_component(s))
 }
 fn missing() -> Error {
     Error("NOT_FOUND", "No matching record".into())
@@ -56,9 +58,19 @@ impl<'a> Api<'a> {
         if token.is_empty() {
             return Err(config("Missing Falco token"));
         }
+        let (base, bill) = (API, BILL);
+        #[cfg(test)]
+        let (base, bill) = if let Ok(origin) = std::env::var("FALCO_FIXTURE") {
+            assert!(origin.starts_with("http://127.0.0.1:"));
+            static ENDPOINTS: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+            let pair = ENDPOINTS.get_or_init(|| (origin.clone(), format!("{origin}/api.billing")));
+            (pair.0.as_str(), pair.1.as_str())
+        } else {
+            (base, bill)
+        };
         Ok(Self {
-            base: API,
-            bill: BILL,
+            base,
+            bill,
             token,
             org,
         })
@@ -66,15 +78,67 @@ impl<'a> Api<'a> {
     fn request(&self, base: &str, m: &str, p: &str, b: Value) -> Result<Value> {
         services::request(m, &format!("{base}/{p}"), Some(self.token), b)
     }
-    fn billing(&self, m: &str, p: &str, b: Value) -> Result<Value> {
-        self.request(self.bill, m, p, b)
+    fn billing(&self, m: &str, p: &str, b: Value, what: &str) -> Result<Value> {
+        let mut res = services::request_raw(m, &format!("{}/{p}", self.bill), Some(self.token), b)
+            .map_err(|e| Error(e.0, format!("Could not reach Falco while {what}: {}", e.1)))?;
+        let status = res.status().as_u16();
+        let body = res
+            .body_mut()
+            .with_config()
+            .limit(32 * 1024 * 1024)
+            .read_to_string()
+            .map_err(|_| malformed())?;
+        let detail = || {
+            body.replace(self.token, "[redacted]")
+                .chars()
+                .take(200)
+                .collect::<String>()
+        };
+        if status == 400 && p == "customers/check-vat-number" && body.contains("No result provided")
+        {
+            return Ok(Value::Null);
+        }
+        if !(200..300).contains(&status) {
+            let code = match status {
+                401 => "AUTH_FAILED",
+                403 => "PERMISSION_DENIED",
+                404 => "NOT_FOUND",
+                429 => "RATE_LIMITED",
+                _ => "API_ERROR",
+            };
+            let mut msg = format!("Falco request failed while {what} (HTTP {status})");
+            if !body.trim().is_empty() {
+                msg.push_str(&format!(": {}", detail()))
+            }
+            if status == 401 {
+                msg.push_str("\nSuggestion: Run: agentio reauth")
+            }
+            return Err(Error(code, msg));
+        }
+        if body.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&body).map_err(|_| {
+            Error(
+                "API_ERROR",
+                format!("Falco returned malformed JSON while {what}: {}", detail()),
+            )
+        })
     }
     fn organization(&self) -> Result<Value> {
-        self.billing(
+        let org = self.billing(
             "GET",
             &format!("organizations/{}/detail", enc(self.org)),
             Value::Null,
-        )
+            "reading the billing organization",
+        )?;
+        if org.is_null() {
+            return Err(Error(
+                "NOT_FOUND",
+                format!("No billing settings for organization {}", self.org),
+            ));
+        }
+        Ok(org)
     }
     fn documents(&self, invoices: bool, all: bool) -> Result<Vec<Value>> {
         let mut q = if invoices {
@@ -135,6 +199,25 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
         .ok_or_else(missing)?;
     Ok(format!("{} — {}", text(&me, "email"), text(org, "name")))
 }
+pub fn prepare(a: &Args) -> Result<()> {
+    match a.path.join(" ").as_str() {
+        "falco customers search"
+            if ["name", "vat"]
+                .iter()
+                .all(|k| a.get(k).unwrap_or_default().is_empty()) =>
+        {
+            return Err(invalid("Give --name, --vat, or both"));
+        }
+        "falco customers create" | "falco customers update" => {
+            customers::fields(a)?;
+        }
+        "falco invoices create" => {
+            invoices::dates(a)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
 fn execute(ctx: &Context, api: &Api) -> Result<Value> {
     let a = ctx.args;
     let action = ctx.op();
@@ -147,6 +230,12 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
         ctx.writable(match op {
             "peppol mark-paid" => "mark an invoice as paid",
             "peppol import" => "import a Peppol document into the invoice register",
+            "customers create" => "create a customer",
+            "customers update" => "update a customer",
+            "invoices delete" => "delete a draft",
+            "invoices create" if a.has("credit-note") => "create a draft credit-note",
+            "invoices create" => "create a draft invoice",
+            "invoices send" => "send an invoice",
             _ => op,
         })?
     }
