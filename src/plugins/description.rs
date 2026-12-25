@@ -1,0 +1,141 @@
+//! Optional native profile hooks. Only these two public fields may reach
+//! the dashboard. The host checks lengths and links after running a hook.
+use crate::{
+    cli::{js_field, js_label, js_truthy},
+    google::text,
+};
+use serde_json::Value;
+
+#[derive(Default)]
+pub(crate) struct Description {
+    pub account: String,
+    pub url: String,
+}
+
+impl Description {
+    pub fn account(account: impl Into<String>) -> Self {
+        Self {
+            account: account.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn link(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn both(account: &str, url: &str) -> Self {
+        Self {
+            account: account.into(),
+            url: url.into(),
+        }
+    }
+}
+
+fn joined(left: &Value, right: &Value, sep: &str) -> Description {
+    Description::account(
+        [left, right]
+            .into_iter()
+            .filter(|v| js_truthy(v))
+            .map(js_label)
+            .collect::<Vec<_>>()
+            .join(sep),
+    )
+}
+
+pub fn chatgpt(c: &Value) -> Description {
+    let label = Value::from("API key");
+    let account = if c["kind"] == "apiKey" {
+        &label
+    } else {
+        &c["email"]
+    };
+    joined(account, &c["model"], " · ")
+}
+
+pub fn claude(c: &Value) -> Description {
+    let account = match text(c, "kind") {
+        "account" if !c["email"].is_null() => return joined(&c["email"], &c["model"], " · "),
+        "account" => "Claude account",
+        "oauth" => "subscription",
+        _ => "API key",
+    };
+    joined(&Value::from(account), &c["model"], " · ")
+}
+
+pub fn github(c: &Value) -> Description {
+    let name = text(c, "username");
+    let mut result = Description::account(name);
+    if !name.is_empty() {
+        result.url = format!(
+            "https://github.com/{}",
+            crate::services::encode_component(name)
+        );
+    }
+    result
+}
+
+pub fn higgsfield(c: &Value) -> Description {
+    // Only the identifier before the delimiter is public.
+    let Some((id, _)) = text(c, "key").split_once(':') else {
+        return Description::default();
+    };
+    let units = id.encode_utf16().take(8).collect::<Vec<_>>();
+    let suffix = if id.encode_utf16().nth(8).is_some() {
+        "…"
+    } else {
+        ""
+    };
+    Description::account(format!("key {}{suffix}", String::from_utf16_lossy(&units)))
+}
+
+pub fn elastic(c: &Value) -> Description {
+    let account = c
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let service = if c["elasticsearch"]["url"].is_null() {
+        "kibana"
+    } else {
+        "elasticsearch"
+    };
+    Description::both(&account, text(&c[service], "url"))
+}
+
+pub fn slack(c: &Value) -> Description {
+    if c["type"] == "token" {
+        joined(&c["userName"], &c["teamName"], " @ ")
+    } else {
+        Description::account(text(c, "channelName"))
+    }
+}
+
+pub fn falco(c: &Value) -> Description {
+    if js_truthy(&c["organizationName"]) {
+        Description::account(format!(
+            "{} · {}",
+            js_field(c, "userEmail"),
+            js_label(&c["organizationName"])
+        ))
+    } else {
+        Description::account(text(c, "userEmail"))
+    }
+}
+
+pub fn recommand(c: &Value) -> Description {
+    joined(&c["environment"], &c["teamName"], " · ")
+}
+
+pub fn base_url(c: &Value) -> Description {
+    Description::link(text(c, "baseUrl"))
+}
+
+pub fn fallback(c: &Value, first: &str, second: &str) -> Description {
+    Description::account(text(c, if c[first].is_null() { second } else { first }))
+}

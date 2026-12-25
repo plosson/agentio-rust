@@ -6,7 +6,13 @@ pub(super) fn services(data: &Value, extensions: &Value) -> Value {
     let mut out = json!({});
     for service in crate::plugins::REGISTRY {
         let id = service.id();
-        out[id] = cat["plugins"][id]["admin"].clone();
+        let mut metadata = cat["plugins"][id]["admin"].clone();
+        metadata["addable"] = service.addable().into();
+        metadata["session"] = matches!(service, crate::plugins::Service::Session(_)).into();
+        metadata["reauth"] =
+            matches!(service,crate::plugins::Service::Profile(p) if p.reauthenticate.is_some())
+                .into();
+        out[id] = metadata;
     }
     for (id, plugin) in extensions["external"].as_object().into_iter().flatten() {
         let spec = &plugin["spec"];
@@ -93,7 +99,7 @@ pub(super) fn profile(
 // Browser-visible details are an allowlist, independent of validation and of
 // the credentials returned to an authenticated machine.
 fn link(raw: &str) -> Option<&str> {
-    let raw = raw.trim();
+    let raw = raw.trim_matches(crate::cli::js_space);
     if raw.encode_utf16().count() > 400 {
         return None;
     }
@@ -104,111 +110,17 @@ fn link(raw: &str) -> Option<&str> {
     .then_some(raw)
 }
 fn details(id: &str, c: &Value, brand: &str) -> Value {
-    use crate::google::text;
-    let field = |key| text(c, key);
-    let joined = |a: &str, b: &str, sep: &str| {
-        [a, b]
-            .into_iter()
-            .filter(|v| !v.is_empty())
-            .collect::<Vec<_>>()
-            .join(sep)
-    };
-    let mut own = String::new();
-    let account = if c.is_object() {
-        match id {
-            "gmail" | "gdrive" | "gdocs" | "gsheets" | "gslides" | "gscript" | "gtasks"
-            | "gcal" | "gchat" => field("email").into(),
-            "chatgpt" => joined(
-                if c["kind"] == "apiKey" {
-                    "API key"
-                } else {
-                    field("email")
-                },
-                field("model"),
-                " · ",
-            ),
-            "claude" => joined(
-                match field("kind") {
-                    "account" => c["email"].as_str().unwrap_or("Claude account"),
-                    "oauth" => "subscription",
-                    _ => "API key",
-                },
-                field("model"),
-                " · ",
-            ),
-            "jira" | "confluence" => {
-                own = field("siteUrl").into();
-                String::new()
-            }
-            "discourse" | "kite" | "notes" | "memory" => {
-                own = field("baseUrl").into();
-                match id {
-                    "discourse" => field("username").into(),
-                    "kite" => field("email").into(),
-                    _ => String::new(),
-                }
-            }
-            "metube" => {
-                own = field("url").into();
-                field("username").into()
-            }
-            "github" => {
-                let name = field("username");
-                if !name.is_empty() {
-                    own = format!("https://github.com/{}", crate::google::enc(name))
-                }
-                name.into()
-            }
-            "dropbox" => c["email"].as_str().unwrap_or(field("name")).into(),
-            "picsi" => if field("email").is_empty() {
-                field("name")
-            } else {
-                field("email")
-            }
-            .into(),
-            "spotify" => c["displayName"].as_str().unwrap_or(field("userId")).into(),
-            "sql" => field("displayName").into(),
-            "jev" => field("model").into(),
-            "recommand" => joined(field("environment"), field("teamName"), " · "),
-            "falco" => joined(field("userEmail"), field("organizationName"), " · "),
-            "slack" if c["type"] == "token" => joined(field("userName"), field("teamName"), " @ "),
-            "slack" => field("channelName").into(),
-            "elastic" => {
-                own = c["elasticsearch"]["url"]
-                    .as_str()
-                    .unwrap_or(text(&c["kibana"], "url"))
-                    .into();
-                c.as_object()
-                    .unwrap()
-                    .keys()
-                    .filter(|k| matches!(k.as_str(), "elasticsearch" | "kibana" | "cloud"))
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            }
-            "secrets" => crate::secrets::count(c),
-            "higgsfield" => {
-                if let Some((id, _)) = field("key").split_once(':') {
-                    format!(
-                        "key {}{}",
-                        id.chars().take(8).collect::<String>(),
-                        if id.chars().count() > 8 { "…" } else { "" }
-                    )
-                } else {
-                    String::new()
-                }
-            }
-            _ => String::new(),
-        }
-    } else {
-        String::new()
-    };
+    let description = crate::plugins::lookup(id)
+        .and_then(|plugin| plugin.describe)
+        .filter(|_| crate::cli::js_truthy(c))
+        .map(|describe| describe(c))
+        .unwrap_or_default();
     let mut out = json!({});
-    let account = account.trim();
+    let account = description.account.trim_matches(crate::cli::js_space);
     if !account.is_empty() && account.encode_utf16().count() <= 200 {
         out["account"] = account.into()
     }
-    if let Some(url) = link(&own) {
+    if let Some(url) = link(&description.url) {
         out["url"] = url.into()
     } else if let Some(url) = link(brand) {
         out["url"] = url.into();
@@ -247,10 +159,28 @@ fn compare_bun_profile_details() {
         String::from_utf8_lossy(&result.stderr)
     );
     let fixtures: Vec<Value> = serde_json::from_slice(&result.stdout).unwrap();
-    assert!(fixtures.len() >= 68);
+    let services = fixtures
+        .iter()
+        .map(|row| row["service"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        services,
+        crate::plugins::REGISTRY
+            .iter()
+            .map(crate::plugins::Service::id)
+            .collect()
+    );
+    assert!(fixtures.len() >= 163);
     let cat = crate::catalog::load();
     for row in fixtures {
         let id = row["service"].as_str().unwrap();
+        assert_eq!(
+            crate::plugins::lookup(id)
+                .and_then(|plugin| plugin.describe)
+                .is_some(),
+            row["hasDescription"] == true,
+            "description registration for {id}"
+        );
         let actual = details(
             id,
             &row["credentials"],

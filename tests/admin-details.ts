@@ -9,18 +9,25 @@ const credentials:any={
 };
 const rows=[];
 for(const plugin of SERVICE_PLUGINS){
-  const cases:any[]=[null];
+  const cases:any[]=[null,{}, {token:"PRIVATE",apiKey:"PRIVATE"}];
   switch(plugin.id){
+    case "github":cases.push({username:"dev!'()* /名字"},credentials);break;
+    case "higgsfield":cases.push({key:"🌍🌍🌍🌍ab:PRIVATE"},{key:"short:PRIVATE"},credentials);break;
+    case "dropbox":cases.push({email:null,name:"fallback"},{email:0,name:"ignored"},credentials);break;
+    case "spotify":cases.push({displayName:null,userId:"fallback"},{displayName:false,userId:"ignored"},credentials);break;
+    case "falco":cases.push({organizationName:"only team"},{userEmail:"",organizationName:"missing email"},credentials);break;
+    case "picsi":cases.push({email:"",name:"fallback"},{email:123,name:"ignored"},credentials);break;
+    case "recommand":cases.push({environment:"sandbox",teamName:17},credentials);break;
     case "secrets":cases.push({values:{PRIVATE:"PRIVATE"}},{values:{a:"a",b:"b",c:123}});break;
-    case "elastic":cases.push({elasticsearch:{url:"https://example.test"},kibana:{url:"https://site.test"},cloud:{apiKey:"PRIVATE"}});break;
+    case "elastic":cases.push({kibana:{url:"https://kibana.test"},custom:{value:"PRIVATE"}},{elasticsearch:{url:"https://example.test"},kibana:{url:"https://site.test"},cloud:{apiKey:"PRIVATE"}});break;
     case "pagerio":cases.push({url:"https://example.test/PRIVATE"});break;
-    case "notes":cases.push({baseUrl:"javascript:PRIVATE"},{baseUrl:"https://user:PRIVATE@example.test"},{baseUrl:"https://example.test/"+ "x".repeat(401)},credentials);break;
+    case "notes":cases.push({baseUrl:"\ufeffhttps://example.test/trim\ufeff"},{baseUrl:"javascript:PRIVATE"},{baseUrl:"https://user:PRIVATE@example.test"},{baseUrl:"https://example.test/"+ "x".repeat(401)},credentials);break;
     case "claude":case "chatgpt":cases.push({kind:"apiKey",apiKey:"PRIVATE"},credentials);break;
     case "slack":cases.push({type:"webhook",channelName:"bugs",url:"https://hooks.test/PRIVATE"},credentials);break;
     case "gchat":cases.push({type:"webhook",url:"https://example.test/PRIVATE"},credentials);break;
-    case "gmail":cases.push({email:"x".repeat(201)},credentials);break;
+    case "gmail":cases.push({email:"🌿".repeat(100)},{email:"🌿".repeat(101)},{email:"\ufeff alice \ufeff"},{email:"\u0085alice\u0085"},{email:"x".repeat(201)},credentials);break;
     default:cases.push(credentials);
   }
-  for(const c of cases)rows.push({service:plugin.id,credentials:c,expected:profileDetails(plugin,c)});
+  for(const c of cases)rows.push({service:plugin.id,credentials:c,hasDescription:typeof plugin.profile?.describe==="function",expected:profileDetails(plugin,c)});
 }
 console.log(JSON.stringify(rows));

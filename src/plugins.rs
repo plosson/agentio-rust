@@ -1,7 +1,10 @@
 //! Shared service host. A remote command and a local command resolve the same
 //! profile and invoke the same handler. Credentials are fetched only on use.
+mod description;
+use crate::google::text;
 use crate::profiles::Detail;
 use crate::{cli::*, elastic, memory, notes, profiles, remote::Hub, secrets, store::Store, vault};
+use description::Description;
 use serde_json::Value;
 use std::path::Path;
 
@@ -65,6 +68,7 @@ pub struct Plugin {
     setup: Setup,
     prepare: Option<fn(&mut Args) -> Result<()>>,
     pub(crate) listing: Option<Detail>,
+    pub(crate) describe: Option<fn(&Value) -> Description>,
     handler: CommandHandler,
     pub validate: Validate,
     pub reauthenticate: Option<Reauthenticate>,
@@ -78,6 +82,10 @@ impl Plugin {
         self
     }
 
+    const fn with_description(mut self, describe: fn(&Value) -> Description) -> Self {
+        self.describe = Some(describe);
+        self
+    }
     const fn with_listing(mut self, detail: Detail) -> Self {
         self.listing = Some(detail);
         self
@@ -93,6 +101,7 @@ impl Plugin {
             setup: crate::atlassian::setup,
             prepare: Some(crate::atlassian::prepare),
             listing: Some(Detail::Field("siteUrl")),
+            describe: Some(|c| Description::link(text(c, "siteUrl"))),
             validate: crate::atlassian::validate,
             handler: CommandHandler::Service(crate::atlassian::run),
             refresh: Some(crate::atlassian::refresh),
@@ -107,6 +116,7 @@ impl Plugin {
             setup,
             prepare: None,
             listing: None,
+            describe: None,
             validate,
             handler: CommandHandler::Service(handler),
             refresh: None,
@@ -127,6 +137,7 @@ impl Plugin {
             setup: crate::google::setup,
             prepare: None,
             listing: Some(Detail::Field("email")),
+            describe: Some(|c| Description::account(text(c, "email"))),
             validate: crate::google::validate,
             private_fields: &["refreshToken", "refresh_token"],
             refresh: Some(crate::google::refresh_camel),
@@ -189,6 +200,7 @@ fn prepare_prompt(a: &mut Args) -> Result<()> {
 pub static REGISTRY: &[Service] = &[
     Service::Profile(Plugin {
         id: "chatgpt",
+        describe: Some(description::chatgpt),
         setup: crate::ask::chatgpt::setup,
         prepare: Some(prepare_prompt),
         listing: None,
@@ -200,6 +212,7 @@ pub static REGISTRY: &[Service] = &[
     }),
     Service::Profile(Plugin {
         id: "claude",
+        describe: Some(description::claude),
         setup: crate::claude::setup,
         prepare: Some(|a| {
             prepare_prompt(a)?;
@@ -220,6 +233,7 @@ pub static REGISTRY: &[Service] = &[
             crate::discourse::run,
             crate::discourse::validate,
         )
+        .with_description(|c| Description::both(text(c, "username"), text(c, "baseUrl")))
         .with_listing(Detail::Field("baseUrl"))
         .with_prepare(|a| {
             if a.path == ["discourse", "get"] {
@@ -230,6 +244,7 @@ pub static REGISTRY: &[Service] = &[
     ),
     Service::Profile(Plugin {
         id: "dropbox",
+        describe: Some(|c| description::fallback(c, "email", "name")),
         setup: crate::dropbox::setup,
         prepare: None,
         listing: Some(Detail::Field("email")),
@@ -246,10 +261,12 @@ pub static REGISTRY: &[Service] = &[
             elastic::run,
             crate::elastic::validate,
         )
+        .with_description(description::elastic)
         .with_prepare(crate::elastic::prepare),
     ),
     Service::Profile(Plugin {
         id: "falco",
+        describe: Some(description::falco),
         setup: crate::falco::setup,
         prepare: Some(|a| crate::falco::prepare(a)),
         listing: Some(Detail::Falco),
@@ -284,6 +301,7 @@ pub static REGISTRY: &[Service] = &[
             crate::github::uninstall,
             crate::github::validate,
         )
+        .with_description(description::github)
         .with_listing(Detail::Github)
         .with_renewal(crate::github::renew)
         .with_prepare(|a| {
@@ -323,6 +341,7 @@ pub static REGISTRY: &[Service] = &[
             crate::jev::run,
             crate::jev::validate,
         )
+        .with_description(|c| Description::account(text(c, "model")))
         .with_prepare(crate::jev::prepare),
     ),
     Service::Profile(Plugin::atlassian("jira")),
@@ -333,12 +352,14 @@ pub static REGISTRY: &[Service] = &[
             crate::kite::run,
             crate::kite::validate,
         )
+        .with_description(|c| Description::both(text(c, "email"), text(c, "baseUrl")))
         .with_prepare(crate::kite::prepare)
         .with_listing(Detail::Field("baseUrl"))
         .with_renewal(crate::kite::renew),
     ),
     Service::Profile(
         Plugin::new("memory", memory::setup, memory::run, memory::validate)
+            .with_description(description::base_url)
             .with_listing(Detail::Memory)
             .with_prepare(crate::memory::prepare),
     ),
@@ -349,6 +370,7 @@ pub static REGISTRY: &[Service] = &[
             crate::metube::run,
             crate::metube::validate,
         )
+        .with_description(|c| Description::both(text(c, "username"), text(c, "url")))
         .with_prepare(|a| crate::metube::prepare(a)),
     ),
     Service::Profile(
@@ -358,10 +380,12 @@ pub static REGISTRY: &[Service] = &[
             crate::higgsfield::run,
             crate::higgsfield::validate,
         )
+        .with_description(description::higgsfield)
         .with_prepare(|a| crate::higgsfield::validate_args(a)),
     ),
     Service::Profile(
         Plugin::new("notes", notes::setup, notes::run, notes::validate)
+            .with_description(description::base_url)
             .with_listing(Detail::Field("baseUrl"))
             .with_prepare(crate::notes::prepare),
     ),
@@ -381,6 +405,16 @@ pub static REGISTRY: &[Service] = &[
             crate::picsi::run,
             crate::picsi::validate,
         )
+        .with_description(|c| {
+            Description::account(text(
+                c,
+                if js_truthy(&c["email"]) {
+                    "email"
+                } else {
+                    "name"
+                },
+            ))
+        })
         .with_renewal(|a, _, _| crate::picsi::signin(a))
         .with_prepare(|a| crate::picsi::prepare(a)),
     ),
@@ -391,11 +425,13 @@ pub static REGISTRY: &[Service] = &[
             crate::recommand::run,
             crate::recommand::validate,
         )
+        .with_description(description::recommand)
         .with_listing(Detail::Recommand)
         .with_prepare(crate::recommand::prepare),
     ),
     Service::Profile(Plugin {
         id: "revolut",
+        describe: None,
         setup: crate::revolut::setup,
         prepare: Some(|a| crate::revolut::prepare(a)),
         listing: Some(Detail::Field("environment")),
@@ -411,6 +447,7 @@ pub static REGISTRY: &[Service] = &[
     },
     Service::Profile(Plugin {
         id: "secrets",
+        describe: Some(|c| Description::account(secrets::count(c))),
         setup: secrets::setup,
         prepare: None,
         listing: None,
@@ -427,11 +464,13 @@ pub static REGISTRY: &[Service] = &[
             crate::slack::run,
             crate::slack::validate,
         )
+        .with_description(description::slack)
         .with_listing(Detail::Slack)
         .with_prepare(crate::slack::prepare),
     ),
     Service::Profile(Plugin {
         id: "spotify",
+        describe: Some(|c| description::fallback(c, "displayName", "userId")),
         setup: crate::spotify::setup,
         prepare: None,
         listing: Some(Detail::Spotify),
@@ -448,6 +487,7 @@ pub static REGISTRY: &[Service] = &[
             crate::sql::run,
             crate::sql::validate,
         )
+        .with_description(|c| Description::account(text(c, "displayName")))
         .with_listing(Detail::Field("displayName"))
         .with_prepare(|a| {
             if a.path == ["sql", "query"] {
