@@ -68,6 +68,77 @@ pub fn prepare(a: &mut Args) -> Result<()> {
     a.pos = vec![prompt];
     Ok(())
 }
+/// Both vendor adapters apply the JavaScript limit after removing credentials.
+pub(crate) fn clean_error<'a>(message: &str, secrets: impl IntoIterator<Item = &'a str>) -> String {
+    let mut redacted = message.to_owned();
+    for secret in secrets {
+        if !secret.is_empty() {
+            redacted = redacted.replace(secret, "[token]");
+        }
+    }
+    let units: Vec<_> = redacted
+        .trim_matches(js_space)
+        .encode_utf16()
+        .take(500)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+pub(crate) fn print_answer(
+    a: &Args,
+    answer: &str,
+    model: Option<&str>,
+    usage: &Value,
+    cost: Option<&serde_json::Number>,
+    duration: serde_json::Number,
+) {
+    if a.has("json") {
+        println!(
+            "{}",
+            json!({"answer":answer,"model":model,"usage":usage,"costUsd":cost,"durationMs":duration})
+        );
+    } else {
+        print!("{answer}");
+        if !answer.ends_with('\n') {
+            println!();
+        }
+    }
+}
+
+fn codex_events(stdout: &[u8]) -> Result<(Value, Option<String>)> {
+    let mut usage = Value::Null;
+    let mut error: Option<String> = None;
+    let stdout = stdout.strip_prefix(b"\xef\xbb\xbf").unwrap_or(stdout);
+    for line in String::from_utf8_lossy(stdout).lines() {
+        let Ok(mut event) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if event.is_null() {
+            return Err(Error(
+                "UNKNOWN_ERROR",
+                "null is not an object (evaluating 'event.type')".into(),
+            ));
+        }
+        let message = match event["type"].as_str() {
+            Some("turn.completed") if js_truthy(&event["usage"]) => {
+                usage = event["usage"].take();
+                continue;
+            }
+            Some("error") => event["message"].as_str(),
+            Some("turn.failed") => event["error"]["message"].as_str(),
+            _ => None,
+        };
+        // An empty message overrides stderr on a nonzero exit, but does
+        // not fail a successful run or hide a later diagnostic.
+        if error.as_deref().is_none_or(str::is_empty)
+            && let Some(message) = message
+        {
+            error = Some(message.into());
+        }
+    }
+    Ok((usage, error))
+}
+
 pub fn chatgpt(ctx: &Context) -> Result<()> {
     let a = ctx.args;
     let c = ctx.credentials;
@@ -126,7 +197,7 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
             "-o",
         ])
         .arg(&path);
-    if let Some(model) = model {
+    if let Some(model) = model.filter(|v| !v.is_empty()) {
         command.args(["-m", model]);
     }
     for (key, value) in [
@@ -138,33 +209,17 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
         }
     }
     let output = Tool::Codex.run(command.arg("-"), prompt)?;
-    let mut usage = Value::Null;
-    let mut error = None;
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        match event["type"].as_str() {
-            Some("turn.completed") if event["usage"].is_object() => usage = event["usage"].clone(),
-            Some("error" | "turn.failed") if error.is_none() => {
-                error = event["message"]
-                    .as_str()
-                    .or(event["error"]["message"].as_str())
-                    .map(String::from)
-            }
-            _ => (),
-        }
-    }
-    if !output.status.success() || error.is_some() {
-        let mut msg = error.unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).into_owned());
-        for k in ["accessToken", "apiKey", "idToken", "refreshToken"] {
-            if let Some(s) = c[k].as_str().filter(|v| !v.is_empty()) {
-                msg = msg.replace(s, "[token]")
-            }
-        }
-        let mut msg = msg.trim().chars().take(500).collect::<String>();
+    let (usage, error) = codex_events(&output.stdout)?;
+    if !output.status.success() || error.as_deref().is_some_and(|s| !s.is_empty()) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut msg = clean_error(
+            error.as_deref().unwrap_or(&stderr),
+            ["accessToken", "apiKey", "idToken", "refreshToken"]
+                .into_iter()
+                .filter_map(|k| c[k].as_str()),
+        );
         if msg.is_empty() {
-            msg = format!("exit code {}", output.status.code().unwrap_or(1))
+            msg = format!("exit code {}", child_exit_code(output.status))
         }
         let lower = msg.to_lowercase();
         let http = |code: &str| {
@@ -175,8 +230,12 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
         if http("401")
             || lower.contains("unauthorized")
             || lower
-                .split_once("token")
-                .is_some_and(|(_, tail)| tail.contains("expired") || tail.contains("invalid"))
+                .split(['\r', '\n', '\u{2028}', '\u{2029}'])
+                .any(|line| {
+                    line.split_once("token").is_some_and(|(_, tail)| {
+                        tail.contains("expired") || tail.contains("invalid")
+                    })
+                })
         {
             let suggestion = if c["kind"] == "apiKey" {
                 "Run: agentio chatgpt profile add"
@@ -198,24 +257,22 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
         }
         return Err(Error("API_ERROR", format!("Codex failed: {msg}")));
     }
-    let answer = std::fs::read_to_string(path).unwrap_or_default();
-    if answer.trim().is_empty() {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let answer = String::from_utf8_lossy(&bytes);
+    if answer.trim_matches(js_space).is_empty() {
         return Err(Error(
             "API_ERROR",
             "Codex finished without an answer".into(),
         ));
     }
-    if a.has("json") {
-        println!(
-            "{}",
-            json!({"answer":answer,"model":model,"usage":usage,"costUsd":null,"durationMs":start.elapsed().as_millis()})
-        )
-    } else {
-        print!("{answer}");
-        if !answer.ends_with('\n') {
-            println!()
-        }
-    }
+    print_answer(
+        a,
+        &answer,
+        model,
+        &usage,
+        None,
+        (start.elapsed().as_millis() as u64).into(),
+    );
     Ok(())
 }
 // The reference status check only enforces fields for recognized kinds.

@@ -5,6 +5,14 @@ pub(crate) mod paths;
 pub mod routing;
 pub(crate) mod setup;
 
+/// Bun reports a signal as 128 plus its number, as a shell does.
+pub(crate) fn child_exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or_default())
+}
+
 // Match readStdinRaw and readStdin. An empty pipe is different from a
 // whitespace-only replacement, even when both yield no non-space characters.
 pub(crate) fn read_stdin_raw() -> Result<Option<String>> {

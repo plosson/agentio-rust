@@ -52,7 +52,15 @@ for(const json of [[],["--json"]]){
   compare(["ask","--profile","subscriber","--model"," override ","--system"," own ","--effort"," low ",...json]," only stdin ",true);
   reply({result:"line\n",total_cost_usd:"bad",duration_ms:"bad"});
   compare([...ask,...json],"",true);
+  for(const modelUsage of [{z:{},12:{},2:{}},["model"],"model",{}]){
+    reply({result:"first model",modelUsage});
+    compare([...ask,...json],"",true);
+  }
+  reply('\ufeff{"result":"hello"}\ufeff');
+  compare([...ask,...json],"",true);
   for(const [out,err,code] of [["invalid","",0],["not json","  "+api+" refused  ",1],[api," ",2],["null","",0],[{},"",0],[{result:42},"",0],
+    [{is_error:"true",result:"failed"},"",0],['{"is_error":1,"api_error_status":429.0}',"later",0],
+    [{is_error:true,result:"\ufeff "+api+" failed \ufeff"},"",0],[{is_error:true,result:"\u0085"},"",0],
     [{is_error:true,result:" "},"",0],[{result:" failure "},"",1],[{is_error:true}," "+api,0],
     [{is_error:true,result:"/login "+api},"",0],[{result:"rejected",api_error_status:401},"",1],
     [{is_error:true,api_error_status:429,result:"later"},"",0],[{is_error:true,result:"ab".repeat(300)},"",0]] as const){

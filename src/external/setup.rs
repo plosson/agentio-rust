@@ -1,6 +1,5 @@
 use super::*;
 use crate::cli::setup::Questions;
-use std::os::unix::process::ExitStatusExt;
 
 // The JS bridge uses its stdin for the host protocol. A terminal child
 // must inherit the CLI's actual streams, including when input is piped.
@@ -28,10 +27,7 @@ fn terminal(command: &Value) -> Result<Value> {
         .env_remove("AGENTIO_PASSPHRASE")
         .env_remove("AGENTIO_VAULT_KEY");
     match child.status() {
-        Ok(status) => Ok(status
-            .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or_default())
-            .into()),
+        Ok(status) => Ok(crate::cli::child_exit_code(status).into()),
         // Let the SDK bridge expose a native spawn error to the hook. A
         // helper that cannot start is distinct from a nonzero exit.
         Err(err) => match err.raw_os_error() {

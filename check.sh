@@ -59,6 +59,7 @@ run_dev bun tests/usage-reads.ts
 docker run --network none --rm --hostname fixture_invalid "$image_prefix:dev" bun tests/usage-reads.ts
 run_dev sh tests/services.sh
 run_dev sh tests/chatgpt.sh
+run_dev bun tests/codex-events.ts
 run_dev sh tests/plugins.sh
 run_dev bun tests/plugin-cli.ts
 run_dev bun tests/plugin-io.ts

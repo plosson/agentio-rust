@@ -1,6 +1,6 @@
 use crate::{cli::*, plugins::Backend, profiles, vault::name};
 use serde_json::{Value, json};
-use std::{fs, io::IsTerminal, os::unix::process::ExitStatusExt, process::Command};
+use std::{fs, io::IsTerminal, process::Command};
 
 pub fn setup(_: &Args) -> Result<profiles::SetupResult> {
     Ok(profiles::SetupResult::new(
@@ -143,11 +143,7 @@ fn run_attached(args: &[String], values: Values) -> Result<()> {
                 format!("Cannot run {cmd}: {reason}\nSuggestion: Check the command name and PATH"),
             )
         })?;
-    std::process::exit(
-        status
-            .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or_default()),
-    )
+    std::process::exit(child_exit_code(status))
 }
 pub fn run(mut store: Backend, a: &Args) -> Result<()> {
     let action = a.path[1].as_str();

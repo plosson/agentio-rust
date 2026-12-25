@@ -159,7 +159,10 @@ pub fn run(ctx: &Context) -> Result<()> {
         ask::optional(a, "system")?
             .unwrap_or("You are a helpful assistant. Answer the request directly."),
     ]);
-    if let Some(m) = ask::optional(a, "model")?.or(c["model"].as_str()) {
+    if let Some(m) = ask::optional(a, "model")?
+        .or(c["model"].as_str())
+        .filter(|v| !v.is_empty())
+    {
         cmd.args(["--model", m]);
     }
     if let Some(e) = ask::optional(a, "effort")? {
@@ -168,12 +171,8 @@ pub fn run(ctx: &Context) -> Result<()> {
     let output = Tool::Claude.run(&mut cmd, prompt)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let clean = |s: &str| {
-        let redacted = s.replace(token, "[token]");
-        let units = redacted.trim().encode_utf16().take(500).collect::<Vec<_>>();
-        String::from_utf16_lossy(&units)
-    };
-    let Some(v) = serde_json::from_str::<Value>(stdout.trim())
+    let clean = |s: &str| ask::clean_error(s, [token]);
+    let Some(v) = serde_json::from_str::<Value>(stdout.trim_matches(js_space))
         .ok()
         .filter(|v| v.is_object() || v.is_array())
     else {
@@ -190,13 +189,13 @@ pub fn run(ctx: &Context) -> Result<()> {
             },
         ));
     };
-    if !output.status.success() || v["is_error"] == true {
+    if !output.status.success() || js_truthy(&v["is_error"]) {
         let mut msg = clean(v["result"].as_str().unwrap_or(&stderr));
         if msg.is_empty() {
             msg = "unknown error".into()
         }
         let lower = msg.to_lowercase();
-        if v["api_error_status"] == 401
+        if v["api_error_status"].as_f64() == Some(401.0)
             || ["invalid api key", "oauth token", "authenticat", "/login"]
                 .iter()
                 .any(|s| lower.contains(s))
@@ -208,7 +207,7 @@ pub fn run(ctx: &Context) -> Result<()> {
                 ),
             ));
         }
-        if v["api_error_status"] == 429 {
+        if v["api_error_status"].as_f64() == Some(429.0) {
             return Err(Error(
                 "RATE_LIMITED",
                 format!("Claude's limit is reached: {msg}\nSuggestion: Wait and retry"),
@@ -219,17 +218,31 @@ pub fn run(ctx: &Context) -> Result<()> {
     let answer = v["result"]
         .as_str()
         .ok_or_else(|| Error("API_ERROR", "Claude Code answered without a result".into()))?;
-    if a.has("json") {
-        let model = v["modelUsage"].as_object().and_then(|o| o.keys().next());
-        println!(
-            "{}",
-            json!({"answer":answer,"model":model,"usage":v["usage"],"costUsd":v["total_cost_usd"].as_number(),"durationMs":v["duration_ms"].as_number().cloned().unwrap_or_else(||0.into())})
-        )
-    } else {
-        print!("{answer}");
-        if !answer.ends_with('\n') {
-            println!()
-        }
-    }
+    // Object.keys lists array indices first, then other names in insertion order.
+    let model = match &v["modelUsage"] {
+        Value::Array(values) if !values.is_empty() => Some("0"),
+        Value::String(value) if !value.is_empty() => Some("0"),
+        Value::Object(values) => values
+            .keys()
+            .min_by_key(|key| {
+                key.parse::<u32>()
+                    .ok()
+                    .filter(|n| n.to_string() == **key)
+                    .unwrap_or(u32::MAX)
+            })
+            .map(String::as_str),
+        _ => None,
+    };
+    ask::print_answer(
+        a,
+        answer,
+        model,
+        &v["usage"],
+        v["total_cost_usd"].as_number(),
+        v["duration_ms"]
+            .as_number()
+            .cloned()
+            .unwrap_or_else(|| 0.into()),
+    );
     Ok(())
 }
