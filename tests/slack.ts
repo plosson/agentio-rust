@@ -11,6 +11,7 @@ await updateVault(v=>{
   const creds={type:"token",token,teamName:"Fixture",userName:"alice",teamId:"T01"};
   v.credentials.slack={demo:creds,reader:creds,hook:{type:"webhook",webhookUrl,channelName:"news"}};
 });
+const {writePluginCache}=await import("../../src/config/plugin-cache");
 const users=[
   {id:"U01",name:"alice",profile:{real_name:"Alice",email:"alice@example.org",title:"Owner",display_name:"Ali"},is_admin:true,is_owner:true},
   {id:"U02",name:"bob",is_restricted:true,real_name:"Bob",profile:{display_name:"Team",email:"bob@example.org"}},
@@ -87,12 +88,19 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const page=(name:string,rows:any[])=>ok({[name]:p.cursor?rows.slice(2):rows.slice(0,2),response_metadata:{next_cursor:p.cursor?"":"p2"}});
   const root={type:"message",ts:"1704067201.000001",text:"Hi <@U02> &amp; welcome",user:"U01",reply_count:1,
     files:[{id:"F000001",name:"report.bin",size:5,mimetype:"application/octet-stream"}]};
+  if(mode.startsWith("cache-"))root.text=mode==="cache-incomplete"?"<@U99|unfinished":"<@W9|guest>";
   if(mode==="batch")root.files=names.map((name,i)=>({id:"F00000"+i,name,size:3,mimetype:"text/plain",
     ...i===6?{mode:"tombstone"}:{url_private_download:"https://files.slack.com/"+i}}));
   if(mode==="linked")Object.assign(root.files[0],{url_private_download:"https://files.slack.com/path"});
   if(mode==="skipped")root.files=["external","hidden_by_limit","tombstone"].map((mode,i)=>({...root.files[0],id:"F00000"+i,mode}));
   const reply={type:"message",ts:"1704067202.000002",thread_ts:root.ts,text:"Hello",user:"U02"};
   if(mode==="reply-file")Object.assign(reply,{files:[{id:"F000003",name:"report.bin",mode:"external"}]});
+  if(mode==="renamed"&&method==="users.conversations")
+    return page("channels",[...channels.slice(0,2),{...channels[0],name:"updates"}]);
+  if(mode==="public-renamed"&&method==="conversations.list")
+    return page("channels",[{...channels[0],name:"other"},{id:"C99",name:"public"},{id:"C99",name:"updates"}]);
+  if(mode==="public-renamed"&&method==="conversations.history"&&p.channel==="C99")return fail("missing_scope");
+  if(mode==="member-scope"&&method==="conversations.replies")return fail("missing_scope");
   switch(method){
     case "users.conversations":return page("channels",channels.slice(0,2));
     case "conversations.history":return mode==="gone"?fail("channel_not_found"):ok({messages:p.channel==="C01"?[root]:[]});
@@ -137,6 +145,13 @@ async function run(args:string[],input:string,rust:boolean){
   native=rust;peak=0;
   calls.length=0;
   rmSync(home+"/config/cache/slack",{force:true,recursive:true});
+  if(mode.startsWith("cache-")){
+    const hours=mode==="cache-fresh"?0.5:mode==="cache-expired"?25:2;
+    await writePluginCache("slack","T01:U01","directory",{
+      fetchedAt:new Date(Date.now()-hours*3600000).toISOString(),
+      users:{U01:{name:"cached-alice"},U02:{name:"cached-bob"}}
+    });
+  }
   rmSync(folder,{force:true,recursive:true});
   mkdirSync(folder);
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","slack::fixture","--ignored","--nocapture"]:
@@ -196,6 +211,17 @@ async function setup(kind:string,secret:string,scenario="",channel=""){
   count++;
 }
 const range=["--since","2024-01-01","--until","2024-01-02"];
+for(const flags of [[],["--channel","updates"],["--channel","news","--channel","updates"],
+    ["--types","\uFEFFchannel","--channel","\uFEFF#updates"]]){
+  await compare(["messages",...range,...flags,"--json"],"renamed");
+  await compare(["attachments",...range,...flags,"--out",folder,"--json","--dry-run"],"renamed");
+}
+await compare(["messages",...range,"--include-public","--json"],"public-renamed");
+await compare(["attachments",...range,"--out",folder,"--json","--dry-run"],"member-scope",false);
+for(const scenario of ["cache-fresh","cache-miss","cache-incomplete","cache-expired"]){
+  await compare(["messages",...range,"--json"],scenario);
+  assert.equal(calls.some(c=>c[0]==="users.list"),["cache-miss","cache-expired"].includes(scenario));
+}
 const fetchFile=["download","F000001","--json","--out",folder];
 for(const scenario of ["zero","429","scope-list","scope-empty","bad-link","cdn","cdn-chain","cdn-return","cdn-denied"]){
   await compare(fetchFile,scenario,["zero","cdn","cdn-chain","cdn-return"].includes(scenario));

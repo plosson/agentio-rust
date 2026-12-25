@@ -255,7 +255,7 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
         .get("types")
         .unwrap_or("channel,private,dm,group")
         .split(',')
-        .map(str::trim)
+        .map(|s| s.trim_matches(js_space))
         .filter(|s| !s.is_empty())
     {
         let api_type = match t {
@@ -304,9 +304,10 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
         } else {
             "channel"
         };
-        if (kind == "dm" && c["user"] == "USLACKBOT") || !ids.insert(id.to_string()) {
+        if kind == "dm" && c["user"] == "USLACKBOT" {
             continue;
         }
+        ids.insert(id.to_string());
         let name = [text(&c, "name"), text(&c, "user")]
             .into_iter()
             .find(|s| !s.is_empty())
@@ -323,7 +324,7 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
             "channels",
             json!({"types":"public_channel","exclude_archived":true}),
         )? {
-            if ids.insert(text(&c, "id").into()) {
+            if !ids.contains(text(&c, "id")) {
                 rows.push(json!({"id":c["id"],"name":c["name"],"type":"channel","isMember":false}))
             }
         }
@@ -331,22 +332,28 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
     if let Some(keys) = a.flags.get("channel") {
         let mut picked = vec![];
         for input in keys {
-            let key = input.trim().strip_prefix('#').unwrap_or(input.trim());
+            let input = input.trim_matches(js_space);
+            let key = input.strip_prefix('#').unwrap_or(input);
             let c = rows
                 .iter()
                 .find(|c| c["id"] == key || c["name"] == key)
                 .ok_or_else(|| {
                     Error(
                         "NOT_FOUND",
-                        format!("You are not in a conversation named {}\nSuggestion: See: agentio slack channels list. Check --types too; for a public channel you are not in, add --include-public", input.trim()),
+                        format!("You are not in a conversation named {}\nSuggestion: See: agentio slack channels list. Check --types too; for a public channel you are not in, add --include-public", input),
                     )
                 })?;
-            if !picked.contains(c) {
-                picked.push(c.clone())
-            }
+            picked.push(c.clone());
         }
         rows = picked;
     }
+    // A channel can be renamed between pages. Resolve selectors first, then
+    // retain the last matching metadata without moving the channel.
+    let mut unique = serde_json::Map::new();
+    for row in rows {
+        unique.insert(text(&row, "id").to_owned(), row);
+    }
+    let rows: Vec<_> = unique.into_iter().map(|(_, row)| row).collect();
     let mut threads = HashMap::new();
     for (i, c) in rows.iter().enumerate() {
         let name = text(c, "name");

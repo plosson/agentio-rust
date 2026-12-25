@@ -5,12 +5,22 @@ fn referenced(m: &Value, ids: &mut HashSet<String>) {
     if let Some(id) = m["user"].as_str() {
         ids.insert(id.into());
     }
-    for tag in text(m, "text").split("<@").skip(1) {
-        if let Some((id, _)) = tag.split_once(['|', '>'])
-            && ident(id, "UW")
-        {
-            ids.insert(id.into());
+    let mut tail = text(m, "text");
+    while let Some((_, rest)) = tail.split_once("<@") {
+        tail = rest;
+        let id_len = rest
+            .bytes()
+            .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            .count();
+        let (id, suffix) = rest.split_at(id_len);
+        if id.len() < 2 || !id.starts_with(['U', 'W']) || !suffix.starts_with(['|', '>']) {
+            continue;
         }
+        let Some((_, after)) = suffix.split_once('>') else {
+            break;
+        };
+        ids.insert(id.into());
+        tail = after;
     }
     if m["parent"].is_object() {
         referenced(&m["parent"], ids)
