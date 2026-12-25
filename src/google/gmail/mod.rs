@@ -78,6 +78,11 @@ fn mail_error(Error(code, msg): Error, id: Option<&str>, operation: &str) -> Err
     }
     Error("API_ERROR", format!("{operation}: {msg}"))
 }
+fn message_ids(message: &Value) -> Result<()> {
+    require_id(message)?;
+    require_field(&message["threadId"], "thread ID")
+}
+
 fn fetch(client: &Client, path: &str, id: Option<&str>) -> Result<Value> {
     client
         .request("GET", path, Value::Null)
@@ -129,6 +134,7 @@ fn list(client: &Client, a: &Args) -> Result<()> {
                 enc(text(m, "id"))
             );
             *m = fetch(client, &path, None)?;
+            message_ids(m).map_err(|e| mail_error(e, None, "Gmail API error"))?;
         }
     }
     if a.has("ids-only") {
@@ -252,6 +258,7 @@ fn get(client: &Client, a: &Args, op: &str) -> Result<()> {
     if op == "attachment" {
         return download(client, a, &parts);
     }
+    message_ids(&m).map_err(|e| mail_error(e, None, "Gmail API error"))?;
     let (main, fallback) = if format == "html" {
         ("text/html", "text/plain")
     } else {

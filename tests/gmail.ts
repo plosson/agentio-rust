@@ -27,7 +27,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push({path,method:req.method,query:[...u.searchParams].sort(),body,auth:req.headers.get("authorization")});
   if(path.includes("/missing")||path.includes("/locked")||u.searchParams.get("q")==="bad")
     return Response.json({error:{message:"Fixture failure"}},{status:path.includes("/missing")?404:403});
+  if(path.endsWith("/noid"))return Response.json({threadId:"first"});
+  if(path.endsWith("/nothread"))return Response.json({id:"one",threadId:null});
+  if(body?.name==="No ID"||body?.criteria?.from==="No ID")return Response.json({});
+  if(body?.name==="No name")return Response.json({id:"label"});
+  if(message?.raw?.includes("Subject: No ID"))return Response.json({});
+  if(message?.raw?.includes("Subject: No thread"))return Response.json({id:"sent"});
   if(path.endsWith("/messages")){
+    if(u.searchParams.get("q")==="noid")return Response.json({messages:[{id:"noid",threadId:"first"}]});
     const q=u.searchParams.get("q"),page=u.searchParams.get("pageToken");
     if(q==="paged"||q==="late"||q==="vanished"){
       if(!page)return Response.json({resultSizeEstimate:0,messages:[],nextPageToken:"empty /+?"});
@@ -95,6 +102,7 @@ try{
     ["list","--limit","101"],["list","--limit","11000"],["list","--query","empty"],
     ["search","--query","from:ada"],["search","--query","bad"],["search","--query","unread","--ids-only"],
     ["search","--query","has:attachment","--ids-only","--limit","500"],
+    ["list","--query","noid"],["get","noid"],["get","nothread"],
     ["get","one"],["get","one","--format","html"],["get","one","--body-only"],["get","one","--format","raw"],
     ["get","empty"],["get","html"],["get","missing"],["get","locked"],
     ["mark","one","two","--read"],["mark","one","--unread"],["mark","missing","--read"],["mark","locked","--unread"],
@@ -108,6 +116,8 @@ try{
     ["labels","delete","demo"],["labels","rename","demo","new"],["filters","delete","id"]
   ])await check(args,{readOnly:true});
   for(const args of [
+    ["labels","create","No ID"],["labels","rename","L1","No name"],
+    ["filters","get","noid"],["filters","create","--from","No ID","--forward","b@example.org"],
     ["labels","list"],["labels","create","demo"],["labels","delete","urgent"],["labels","rename","L1","done"],
     ["labels","delete","inbox"],["labels","rename","INBOX","other"],["labels","delete","absent"],
     ["filters","list"],["filters","get","rule"],["filters","get","missing"],["filters","get","locked"],
@@ -152,6 +162,8 @@ try{
   const spec=file("message.json",JSON.stringify({to:" a@example.org ",cc:["two@example.org","three@example.org"],bcc:"bcc@example.org",attachment,subject:"Demo",html:true,body:"-"}));
   const fields=["--to","ada@example.org","--subject","Héllo","--body","Here"];
   for(const args of [
+    ...[["send"],["draft"],["draft","r-demo"]].map(args=>[...args,"--to","test@example.org","--subject","No ID","--body","Body"]),
+    ["send","--to","test@example.org","--subject","No thread","--body","Body"],
     ["send",...fields],["draft",...fields],["draft","r-demo",...fields],["draft","missing",...fields],
     ["send",...fields,"--to","second@example.org","--cc","cc@example.org","--bcc","hidden@example.org","--html"],
     ["send","--reply-to","abcd","--body","Reply"],["draft","--reply-to","abcd","--body","Reply"],

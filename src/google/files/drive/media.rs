@@ -72,6 +72,7 @@ pub(super) fn put(client: &Client, a: &Args) -> Result<()> {
     }
     let file = fs::File::open(path).map_err(|e| failed("open", e))?;
     let result = upload(client, body, ty, file)?;
+    require_id(&result)?;
     println!(
         "Uploaded: {}\n  ID: {}\n  Size: {}\n  Type: {}",
         result["name"]

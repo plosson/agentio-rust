@@ -216,6 +216,7 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
     let mut reply = Document.checked(reply, &format!("{op} document"), drive.token()?)?;
     let data = read_api_json(reply.body_mut(), 10 * 1024 * 1024)
         .map_err(|_| config("Invalid Google response"))?;
+    workspace::required(&data["id"], "ID", &format!("{op} document"))?;
     let name = data["name"]
         .as_str()
         .filter(|s| !s.is_empty())

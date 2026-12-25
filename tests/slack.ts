@@ -255,11 +255,12 @@ assert.equal(calls.filter(c=>c[0].startsWith("/storage/")).length,25);
 const range=["--since","2024-01-01","--until","2024-01-02"];
 const single=["download","F000001","--json","--out",folder];
 const attachments=["attachments",...range,"--out",folder,"--json"];
-for(const file of [undefined,null,{}, {id:"F000001",mode:"hidden_by_limit"}, {name:"no-id.bin",url_private_download:"https://files.slack.com/path"},
+for(const file of [undefined,null,{}, {id:"F000001",mode:"hidden_by_limit"}, {id:null,name:"null-id",url_private_download:"https://files.slack.com/path"}, {name:"no-id.bin",url_private_download:"https://files.slack.com/path"},
   {title:"report",size:"42",url_private_download:"https://files.slack.com/path"},
   {id:"F000001",name:"named.bin",size:0,url_private_download:"https://files.slack.com/path"}]){
   const scenario="info:"+JSON.stringify({file});
-  const available=!!file?.url_private_download;
+  const available=file?.id!=null && !!file?.url_private_download;
+  if(file && file.id==null)await compare(single.filter(a=>a!=="--json"),scenario,false);
   await compare(single,scenario,available);
   await compare(attachments,scenario,available);
 }

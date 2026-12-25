@@ -475,7 +475,10 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
         1
     };
     let mut cat = catalog::load();
-    if let Err(Error(code, message)) = run(&mut cat, args, daemon_password) {
+    if let Err(error) = run(&mut cat, args, daemon_password) {
+        let unlabelled = error.0 == "UNKNOWN_ERROR";
+        let code = error.public_code();
+        let message = error.1;
         if code == "PROMPT_CLOSED" {
             return;
         }
@@ -526,7 +529,7 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
                 out["suggestion"] = s.into();
             }
             println!("{out}");
-        } else if code == "UNKNOWN_ERROR" {
+        } else if unlabelled {
             eprintln!("Error: {message}");
         } else {
             eprintln!("Error [{code}]: {message}");

@@ -177,7 +177,7 @@ fn move_file(client: &Client, row: &Row) -> Result<Value> {
     if !previous.is_empty() {
         params.push(("removeParents", previous))
     }
-    request(
+    file_request(
         client,
         "move file",
         "PATCH",

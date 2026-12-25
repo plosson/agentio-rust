@@ -25,6 +25,11 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
             json!({"title":title}),
             "create presentation",
         )?;
+        workspace::required(
+            &v["presentationId"],
+            "presentation ID",
+            "create presentation",
+        )?;
         Presentation.created(
             text(&v, "presentationId"),
             v["title"]
@@ -44,6 +49,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
     let slides = items(&v, "slides");
     let id = text(&v, "presentationId");
     if ctx.op() == "metadata" {
+        workspace::required(&v["presentationId"], "presentation ID", action)?;
         println!(
             "ID: {id}\nTitle: {}\nURL: https://docs.google.com/presentation/d/{id}\nSlides: {}",
             v["title"]

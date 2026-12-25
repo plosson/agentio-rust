@@ -88,6 +88,7 @@ fn list_scripts(a: &Args, drive: &Client) -> Result<()> {
         "list script projects",
     )?;
     let rows = items(&response, "files");
+    workspace::validate_files(rows, "list script projects")?;
     if rows.is_empty() {
         println!("No {} found", label.to_lowercase());
         return Ok(());
@@ -296,6 +297,12 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                     "get script project metadata",
                 )?
             };
+            let action = if op == "create" {
+                "create script project"
+            } else {
+                "get script project metadata"
+            };
+            workspace::required(&v["scriptId"], "script ID", action)?;
             let sid = text(&v, "scriptId");
             println!("Script ID: {sid}\nTitle: {}", title(&v));
             for (k, l) in [
@@ -318,6 +325,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                     Value::Null,
                     "get script project metadata",
                 )?;
+                workspace::required(&v["scriptId"], "script ID", "get script project metadata")?;
                 eprintln!(
                     "About to delete script project: {} ({})\nPass --force to confirm.",
                     title(&v),

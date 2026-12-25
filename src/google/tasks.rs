@@ -170,6 +170,12 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
     let data = client
         .request(method, &query(&path, &params), body)
         .map_err(|e| api_error(op, a, e))?;
+    match op {
+        "lists list" | "list" => items(&data, "items").iter().try_for_each(require_id),
+        "lists delete" | "delete" | "clear" => Ok(()),
+        _ => require_id(&data),
+    }
+    .map_err(|e| api_error(op, a, e))?;
     let id = js_field(&data, "id");
     let title = text(&data, "title");
     let status = task_status(&data);

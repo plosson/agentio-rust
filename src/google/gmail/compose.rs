@@ -248,6 +248,7 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
         let res = client
             .request("POST", "/messages/send", msg)
             .map_err(|e| mail_error(e, None, "Failed to send email"))?;
+        message_ids(&res).map_err(|e| mail_error(e, None, "Failed to send email"))?;
         println!(
             "Message sent\nID: {}\nThread: {}",
             text(&res, "id"),
@@ -267,6 +268,10 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                 .request("POST", "/drafts", json!({"message":msg}))
                 .map_err(|e| mail_error(e, None, "Failed to create draft"))?
         };
+        require_id(&res).map_err(|e| match draft {
+            Some(id) => draft_error(id, "update", e),
+            None => mail_error(e, None, "Failed to create draft"),
+        })?;
         let id = text(&res, "id");
         let mid = text(&res["message"], "id");
         let tid = res["message"]["threadId"]

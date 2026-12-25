@@ -39,6 +39,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({error:{message:"denied",errors:[{reason}]}},{status:403});
   }
   if(path.startsWith("/upload/")){
+    if(body.markdown==="No ID")return Response.json({name:"Missing"});
     if(path.endsWith("/limited"))return Response.json({error:{message:"rate"}},{status:429});
     return Response.json({id:"work"});
   }
@@ -47,6 +48,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/encoded/export"))return new Response(new Uint8Array([239,187,191,65,255,66,10]),{headers:{"content-type":"text/markdown"}});
   if(path.endsWith("/export") && u.searchParams.get("mimeType")?.includes("wordprocessingml"))return new Response(Uint8Array.from([80,75,3,4,0,255,1,13]));
   if(path.endsWith("/export"))return new Response(sample, {headers:{"content-type":"text/markdown"}});
+  if(path.endsWith("/files") && u.searchParams.get("pageSize")==="13")return Response.json({files:[{id:"first"},{id:null}]});
   if(path.endsWith("/files"))return Response.json({files:[{id:"work",owners:[{emailAddress:"a@example.org"}]},{id:"two",name:"Sample",webViewLink:"https://fixture.invalid/docs",modifiedTime:"2026-03-26"}]});
   if(path.endsWith("/comments")){
     if(path.includes("/complex/"))return Response.json(u.searchParams.has("pageToken")?{comments:[{}]}:{comments:[{resolved:true},{resolved:false}],nextPageToken:"more"});
@@ -90,6 +92,8 @@ try{
     ["structure","work"],["structure","complex","--all-tabs"],
     ["structure","complex","--tab","child"],["structure","complex","--tab","missing"],["structure","empty","--tab","missing"],
     ["batch","work","--requests-json",'[{"insertText":{"text":"Hello"}}]'],
+    ["create","--title","Demo","--content","No ID"],["list","--limit","13"],
+    ["update","work","--content","No ID","--force"],
     ["create","--title","New","--content",sample,"--folder","parent"],
     ["update","complex","--content","New"],
     ["update","complex","--content","New","--force"],

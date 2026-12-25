@@ -26,6 +26,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     body.conferenceData.createRequest.requestId="normalized";
   }
   calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  if(path.endsWith("/noid") || (req.method==="POST" && body.summary==="No ID"))return Response.json({...event,id:null});
+  if(path.endsWith("/badreminder"))return Response.json({...event,reminders:{overrides:[{minutes:null}]}});
+  if(path.endsWith("/badtype"))return Response.json({...event,conferenceData:{entryPoints:[{uri:"video"}]}});
+  if(path.endsWith("/baduri"))return Response.json({...event,conferenceData:{entryPoints:[{entryPointType:"phone"}]}});
+  if(path.endsWith("/broken/events"))return Response.json({items:[event,{summary:"No ID"}]});
+  if(path.endsWith("/calendarList") && u.searchParams.get("maxResults")==="13")return Response.json({items:[{id:"one"},{}]});
+  if(path.endsWith("/freeBusy") && body.items[0].id==="no-start")return Response.json({calendars:{first:{busy:[{start,end}]},second:{busy:[{end}]}}});
   if(path.endsWith("/sparse"))return Response.json({
     id:"sparse",start:{dateTime:"",date:"2026-03-26"},end:{date:"2026-03-27"},
     attendees:[{displayName:"guest"}],reminders:{overrides:[{method:"popup"}]},
@@ -68,6 +75,13 @@ const cases=[
   ["events","--tomorrow"],
   ["search","planning","--calendar","work@example.org","--from",start,"--to",end],
   ["get","primary","abc"],["get","primary","sparse"],
+  ...["noid","badreminder","badtype","baduri"].map(id=>["get","primary",id]),
+  ["calendars","--limit","13"],["events","broken","--from",start,"--to",end],
+  ["search","planning","--calendar","broken","--from",start,"--to",end],
+  ["create","--summary","No ID","--from",start,"--to",end],
+  ["update","primary","baduri","--summary","Updated"],
+  ["respond","primary","noid","--status","accepted"],
+  ["freebusy","no-start","--from",start,"--to",end],
   ["get","work+one@example.org","event #1/2"],
   ["respond","primary","abc","--status","AcCePtEd","--comment","yes"],
   ["respond","primary","abc","--status","DECLINED"],

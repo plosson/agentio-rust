@@ -414,7 +414,7 @@ function usageStacks(rows, days, top) {
   const totals = new Map;
   for (const r of inWindow)
     totals.set(r.service, (totals.get(r.service) ?? 0) + r.count);
-  const services = [...totals.keys()].sort((a, b) => totals.get(b) - totals.get(a) || a.localeCompare(b)).slice(0, Math.max(0, top));
+  const services = [...totals.keys()].sort((a, b) => (totals.get(b) ?? 0) - (totals.get(a) ?? 0) || a.localeCompare(b)).slice(0, Math.max(0, top));
   const order = [...services, OTHER_SERVICES];
   const stacks = days.map((day) => {
     const byPart = new Map;
@@ -424,7 +424,7 @@ function usageStacks(rows, days, top) {
       const part = services.includes(r.service) ? r.service : OTHER_SERVICES;
       byPart.set(part, (byPart.get(part) ?? 0) + r.count);
     }
-    const parts = order.filter((s) => byPart.has(s)).map((service) => ({ service, count: byPart.get(service) }));
+    const parts = order.filter((s) => byPart.has(s)).map((service) => ({ service, count: byPart.get(service) ?? 0 }));
     return { day, total: parts.reduce((n, p) => n + p.count, 0), parts };
   });
   return {
@@ -482,30 +482,34 @@ function fromBase64url(text) {
   return Uint8Array.from(binary, (c) => c.charCodeAt(0));
 }
 const decodeSalts = (input) => Object.fromEntries(Object.entries(input).map(([key, value]) => [key, fromBase64url(value)]));
-function withPrfSalts(json, out) {
-  const prf = json.extensions && json.extensions.prf;
-  if (prf) {
-    const decoded = { ...prf };
-    if (prf.eval)
-      decoded.eval = decodeSalts(prf.eval);
-    if (prf.evalByCredential) {
-      decoded.evalByCredential = Object.fromEntries(Object.entries(prf.evalByCredential).map(([id, salts]) => [id, decodeSalts(salts)]));
-    }
-    out.extensions = { ...json.extensions, prf: decoded };
+function decodeExtensions(input) {
+  const { prf, ...other } = input;
+  if (!prf)
+    return other;
+  const decoded = {};
+  if (prf.eval)
+    decoded.eval = decodeSalts(prf.eval);
+  if (prf.evalByCredential) {
+    decoded.evalByCredential = Object.fromEntries(Object.entries(prf.evalByCredential).map(([id, salts]) => [id, decodeSalts(salts)]));
   }
-  return out;
+  return { ...input, prf: { ...prf, ...decoded } };
+}
+function decodeOptions(json) {
+  const { challenge, extensions, allowCredentials, excludeCredentials, ...rest } = json;
+  const decodeId = (c) => ({ ...c, id: fromBase64url(c.id) });
+  return {
+    ...rest,
+    challenge: fromBase64url(challenge),
+    ...extensions && { extensions: decodeExtensions(extensions) },
+    ...allowCredentials && { allowCredentials: allowCredentials.map(decodeId) },
+    ...excludeCredentials && { excludeCredentials: excludeCredentials.map(decodeId) }
+  };
 }
 function creationOptionsFromJSON(json) {
-  const out = { ...json, challenge: fromBase64url(json.challenge), user: { ...json.user, id: fromBase64url(json.user.id) } };
-  if (json.excludeCredentials)
-    out.excludeCredentials = json.excludeCredentials.map((c) => ({ ...c, id: fromBase64url(c.id) }));
-  return withPrfSalts(json, out);
+  return { ...decodeOptions(json), user: { ...json.user, id: fromBase64url(json.user.id) } };
 }
 function requestOptionsFromJSON(json) {
-  const out = { ...json, challenge: fromBase64url(json.challenge) };
-  if (json.allowCredentials)
-    out.allowCredentials = json.allowCredentials.map((c) => ({ ...c, id: fromBase64url(c.id) }));
-  return withPrfSalts(json, out);
+  return decodeOptions(json);
 }
 function credentialToJSON(credential) {
   const raw = credential.response;
@@ -521,9 +525,15 @@ function credentialToJSON(credential) {
     response.signature = toBase64url(raw.signature);
   if (raw.userHandle)
     response.userHandle = toBase64url(raw.userHandle);
-  const out = { id: credential.id, rawId: toBase64url(credential.rawId), type: credential.type, response, clientExtensionResults: {} };
-  if (credential.authenticatorAttachment)
-    out.authenticatorAttachment = credential.authenticatorAttachment;
+  const clientExtensionResults = {};
+  const out = {
+    id: credential.id,
+    rawId: toBase64url(credential.rawId),
+    type: credential.type,
+    response,
+    clientExtensionResults,
+    ...credential.authenticatorAttachment && { authenticatorAttachment: credential.authenticatorAttachment }
+  };
   const prf = credential.getClientExtensionResults().prf;
   if (prf) {
     out.clientExtensionResults.prf = {};

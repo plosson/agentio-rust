@@ -17,11 +17,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
   }
   if(req.method==="DELETE")return new Response(null,{status:204});
+  if(path.endsWith("/files") && u.searchParams.get("pageSize")==="13")return Response.json({files:[{id:"first"},{id:null}]});
   if(path.endsWith("/files"))return Response.json({files:[{id:"work",parents:["sheet"],modifiedTime:"2025"},{id:"two",name:"Sample"}]});
   if(path.endsWith("/nested/content"))return Response.json({files:[{name:"lib/Utils",type:"SERVER_JS",source:"// helper"}]});
   if(path.endsWith("/duplicates/content"))return Response.json(body??{files:[files[0],{...files[0],type:"HTML"}]});
   if(path.endsWith("/defaults/content"))return Response.json({files:[{name:"Code"},{}]});
   if(path.endsWith("/content"))return Response.json(body??{files:path.includes("/empty/")?[]:path.includes("/unsafe/")?[{name:"../outside",type:"SERVER_JS",source:""}]:files});
+  if(path.endsWith("/noid")||body?.title==="No ID")return Response.json({title:"Missing"});
   if(path.endsWith("/empty"))return Response.json({scriptId:"empty"});
   return Response.json({scriptId:"work",title:"Utility",parentId:"sheet",createTime:"2025",updateTime:"2026",creator:{email:"fixture@example.org"},lastModifyUser:{email:"editor@example.org"}});
 }});
@@ -40,6 +42,7 @@ try{
   for(const args of [
     ["list","--limit","100000000000000000000"],["list","--limit","\ufeff2items"],["list"],["list","--limit","200","--parent","sheet"],["create","--title","Demo"],["create","--title","Demo","--parent","sheet"],
     ["list","--parent",""],["list","--limit","-3"],
+    ["list","--limit","13"],["metadata","noid"],["delete","noid"],["create","--title","No ID"],
     ["metadata","script:demo"],["metadata","https://script.google.com/d/work/edit"],
     ["delete","work"],["delete","work","--force"],["delete","locked","--force"],
     ["get","work","Code.gs"],["get","work","View"],["get","work","Other"],["get","empty","Other"],

@@ -267,6 +267,9 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                     Value::Null,
                 )?;
                 let files = items(&page, "files");
+                if !recursive {
+                    workspace::validate_files(files, "list files")?;
+                }
                 if limit == 0 {
                     // A nonpositive folder limit, including NaN, cannot advance
                     // to the next page. A negative end is relative to this page.
@@ -290,6 +293,9 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                         if rows.len() == limit {
                             truncated = true;
                             break 'walk;
+                        }
+                        if recursive {
+                            require_id(raw)?;
                         }
                         rows.push(f.clone());
                         if !recursive && rows.len() == limit {

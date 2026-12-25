@@ -20,6 +20,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(forward)return new Response(null,{status:Number(forward[1]),headers:{location:"/tasks/v1/lists/work/tasks/abc"}});
   if(path.includes("/gateway"))return new Response("Try later",{status:503});
   if(path.includes("/failure"))return Response.json({error:{errors:[{message:"first"},{message:"second"}]}},{status:400});
+  if(path.endsWith("/noid/move")||body?.title==="No ID")return Response.json({id:null});
+  if(path.endsWith("/@me/lists")&&u.searchParams.get("maxResults")==="13")return Response.json({items:[{id:"valid"},{}]});
   if(path.includes("/sparse/tasks"))return Response.json({items:[{title:"No ID",notes:"a".repeat(59)+"📝",status:""}]});
   if(path.endsWith("/noid"))return Response.json({title:"No ID"});
   if(path.includes("/missing"))return Response.json({error:{message:"not found"}},{status:404});
@@ -46,12 +48,14 @@ async function check(args:string[],options={}){
 try{
   for(const args of [
     ["lists","--limit","100000000000000000000"],["lists","--limit","\ufeff2items"],["lists"],["lists","--limit","3"],["lists","list","--limit","105"],
-    ["list","work"],["list","empty"],["list","@default","--show-hidden","--no-show-completed","--due-min",date,"--due-max",date],
+    ["lists","--limit","13"],["list","work"],["list","empty"],["list","@default","--show-hidden","--no-show-completed","--due-min",date,"--due-max",date],
     ["list","work","--limit","7x","--no-show-completed","--show-completed"],
     ["get","work","abc"],["get","work","blank"],
     ["get","work","missing"],["get","work","blocked"],["list","missing"],["list","blocked"],
   ])await check(args);
   for(const args of [
+    ["lists","create","No ID"],["add","work","--title","No ID"],
+    ["move","work","noid","--parent","team"],["update","work","noid","--title","New"],
     ["lists","create","New work"],["lists","delete","work"],
     ["add","work","--title","New","--due","2026-03-26","--notes","line","--parent","parent","--previous","a/b"],
     ["update","work","abc","--title","New","--status","needsAction","--notes","","--due",""],

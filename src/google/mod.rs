@@ -8,6 +8,19 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+// SDK response fields marked required reject null and missing values,
+// including those in later rows. Check a full page before printing it.
+fn require_field(value: &Value, label: &str) -> Result<()> {
+    if value.is_null() {
+        return Err(Error::required(&format!("{label} in Google response")));
+    }
+    Ok(())
+}
+
+fn require_id(item: &Value) -> Result<()> {
+    require_field(&item["id"], "ID")
+}
+
 // Calendar descriptions and task notes both accept piped text on creation.
 // An explicit empty string on update clears the field and must win over stdin.
 fn prepare_description(a: &mut Args, flag: &str, create: bool) -> Result<()> {
@@ -342,6 +355,7 @@ fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
         return Err(Error(kind, reason));
     }
     let tokens = data.ok_or_else(|| config("Invalid token response"))?;
+    require_field(&tokens["access_token"], "access token")?;
     if !tokens["access_token"].is_string() {
         return Err(config("Missing access token"));
     }
@@ -969,7 +983,7 @@ mod wire_tests {
                 "GET",
                 "/messages/id?format=full",
                 Value::Null,
-                json!({"payload":{"parts":[{"mimeType":"text/plain","body":{"data":"SGk"}}]}}),
+                json!({"id":"id","threadId":"thread","payload":{"parts":[{"mimeType":"text/plain","body":{"data":"SGk"}}]}}),
             )],
         );
         exercise(
@@ -1150,7 +1164,7 @@ mod comparison {
             let handler = crate::plugins::lookup(&id).unwrap().reauthenticate.unwrap();
             match handler(&args, "demo", &credentials) {
                 Ok(next) => next,
-                Err(Error(code, detail)) => json!({"code":code,"detail":detail}),
+                Err(error) => json!({"code":error.public_code(),"detail":error.1}),
             }
         } else {
             let policy = match mode.as_str() {
@@ -1167,7 +1181,7 @@ mod comparison {
                 policy,
             ) {
                 Ok(next) => next.unwrap_or_default(),
-                Err(Error(code, detail)) => json!({"code":code,"detail":detail}),
+                Err(error) => json!({"code":error.public_code(),"detail":error.1}),
             }
         };
         println!("RESULT {result}");
@@ -1189,6 +1203,9 @@ mod comparison {
     #[test]
     #[ignore = "Docker with the Bun reference"]
     fn compare_bun_validation() {
+        let _callback = crate::oauth::CALLBACK_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Both suites exercise the Google OAuth callback on localhost:3000.
         compare("tests/google-status.ts");
         compare("tests/google-renewal.ts")
@@ -1264,8 +1281,8 @@ mod comparison {
         if let Err(Error("MAIL_PARTIAL_FAILURE", _)) = &result {
             std::process::exit(5);
         }
-        if let Err(Error(code, msg)) = result {
-            println!("{code}: {msg}");
+        if let Err(error) = result {
+            println!("{}: {}", error.public_code(), error.1);
         }
         println!("END OUTPUT");
     }

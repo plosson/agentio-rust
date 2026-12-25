@@ -123,7 +123,7 @@ impl<'a> Downloads<'a> {
                 ));
             }
             if js_truthy(&info["mimeType"]) {
-                mime = info["mimeType"].as_str().ok_or_else(||error(r#"mimeType.startsWith is not a function. (In 'mimeType.startsWith("application/vnd.google-apps.")', 'mimeType.startsWith' is undefined)"#))?.to_owned();
+                mime = info["mimeType"].as_str().ok_or_else(||error(r#"mimeType?.startsWith is not a function. (In 'mimeType?.startsWith("application/vnd.google-apps.")', 'mimeType?.startsWith' is undefined)"#))?.to_owned();
             }
         }
         if let Some(ty) = mime.strip_prefix(PREFIX) {

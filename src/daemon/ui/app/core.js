@@ -273,7 +273,7 @@ async function api(path, options = {}) {
       showUnlock(probe.locked);
     }
   }
-  return { ok: res.ok, status: res.status, body, lost, error: (body && body.error) || `The hub answered ${res.status}.`, suggestion: (body && body.suggestion) || '' };
+  return { ok: res.ok, status: res.status, body, lost, error: (body?.error) || `The hub answered ${res.status}.`, suggestion: (body?.suggestion) || '' };
 }
 
 /**
@@ -392,7 +392,7 @@ function go(route) {
 
 function setTabs(route) {
   const tab = tabOf(route);
-  document.querySelectorAll('[data-tab]').forEach((a) => a.classList.toggle('on', a.dataset.tab === tab));
+  for (const a of document.querySelectorAll('[data-tab]')) a.classList.toggle('on', a.dataset.tab === tab);
 }
 
 /** The browser title follows the H1, as "Profiles · agentio". */
@@ -428,7 +428,7 @@ function render() {
   $('hub-host').textContent = location.host;
   // Redrawing replaces every element: put focus, and the caret of a text field, back where they were.
   const active = document.activeElement;
-  const focused = active && active.id;
+  const focused = active?.id;
   const caret = active && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd] : null;
   // The same list keeps its scroll when a row is chosen; another list starts at the top. The scroll is
   // kept in state (main.js stores it): a narrow window hides the list once a row is chosen, and a hidden pane loses it.
@@ -546,7 +546,7 @@ ACTIONS['clear-filter'] = () => { state.ui.filter = ''; render(); };
 
 function toast(message, kind, link) {
   const el = document.createElement('div');
-  el.className = 'toast' + (kind ? ' ' + kind : '');
+  el.className = `toast${kind ? ` ${kind}` : ''}`;
   el.textContent = message;
   if (link) {
     const a = document.createElement('a');

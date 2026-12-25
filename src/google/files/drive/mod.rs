@@ -133,6 +133,17 @@ fn request(client: &Client, op: &str, method: &str, path: &str, payload: Value) 
         .request_with_status(method, path, payload)
         .map_err(|(status, Error(_, msg))| api_error(status, op, &msg))
 }
+fn file_request(
+    client: &Client,
+    op: &str,
+    method: &str,
+    path: &str,
+    payload: Value,
+) -> Result<Value> {
+    let file = request(client, op, method, path, payload)?;
+    workspace::required(&file["id"], "ID", op)?;
+    Ok(file)
+}
 fn permissions(client: &Client, file: &str) -> Result<Vec<Value>> {
     let v = request(
         client,
@@ -143,7 +154,9 @@ fn permissions(client: &Client, file: &str) -> Result<Vec<Value>> {
         ),
         Value::Null,
     )?;
-    Ok(items(&v, "permissions").to_vec())
+    let rows = items(&v, "permissions");
+    workspace::validate_files(rows, "list permissions")?;
+    Ok(rows.to_vec())
 }
 fn target(a: &Args) -> Result<&'static str> {
     let kinds = ["user", "anyone", "group", "domain"]
@@ -214,7 +227,7 @@ fn share(client: &Client, file: &str, a: &Args) -> Result<()> {
     if let Some(msg) = a.get("message") {
         params.push(("emailMessage", msg.into()))
     }
-    let result = request(
+    let result = file_request(
         client,
         "share file",
         "POST",
@@ -273,7 +286,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
         if let Some(parent) = a.get("parent") {
             body["parents"] = json!([id(parent)?])
         }
-        let v = request(
+        let v = file_request(
             client,
             "create folder",
             "POST",
@@ -288,7 +301,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
     let file = id(a.arg(0)?)?;
     let path = format!("/files/{file}");
     let metadata = || {
-        request(
+        file_request(
             client,
             "get file",
             "GET",
@@ -304,7 +317,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             } else {
                 (json!({"trashed":true}), "Trashed")
             };
-            let v = request(
+            let v = file_request(
                 client,
                 &format!("{op} file"),
                 "PATCH",
@@ -322,7 +335,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             if let Some(folder) = a.get("folder").filter(|s| !s.is_empty()) {
                 body["parents"] = json!([folder])
             }
-            let v = request(
+            let v = file_request(
                 client,
                 "copy file",
                 "POST",

@@ -41,6 +41,7 @@ pub(super) fn file(f: &Value) -> Value {
 fn file_info(api: &Api, id: &str) -> Result<Value> {
     let data = api.call("files.info", json!({"file":id}))?;
     match data.get("file") {
+        Some(raw) if !raw.is_null() && raw["id"].is_null() => Err(Error::required("Slack file ID")),
         Some(raw) if !raw.is_null() => Ok(file(raw)),
         other => {
             let value = if other.is_some() { "null" } else { "undefined" };

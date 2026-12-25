@@ -14,6 +14,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const form=new URLSearchParams(await req.text());
     assert.equal(form.get("code"),code);
     assert.equal(form.get("client_secret"),"test-secret");
+    if(scenario==="no-token")return Response.json({refresh_token:"new-refresh"});
     if(scenario==="rejected")return Response.json({error:"invalid_grant"},{status:400});
     return Response.json({access_token:"new-access",...(scenario==="no-refresh"?{}:{refresh_token:"new-refresh"})});
   }
@@ -46,9 +47,9 @@ try{
       const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
       const err=stderr.replace(/https:\/\/accounts\.google\.com\/\S+/,"AUTH-URL");
       assert(![code,"test-secret","old-refresh","new-access","new-refresh"].some(s=>(out+err).includes(s)));
-      assert.deepEqual(calls,scenario==="rejected"?["/token"]:["/token","/oauth2/v2/userinfo"],err);
+      assert.deepEqual(calls,["rejected","no-token"].includes(scenario)?["/token"]:["/token","/oauth2/v2/userinfo"],err);
       const after=readFileSync(vault,"utf8");
-      if(scenario==="rejected"||scenario==="no-email"){
+      if(["rejected","no-token","no-email"].includes(scenario)){
         assert.notEqual(status,0);
         assert(after===seed,"failed sign-in changed the vault");
         return {status,out,err};
@@ -62,7 +63,7 @@ try{
       assert.equal(grant[id==="gmail"?"refresh_token":"refreshToken"],scenario==="no-refresh"?undefined:"new-refresh");
       return {status,out,err,grant};
     }
-    for(scenario of ["rejected","no-email","success","no-refresh"]){
+    for(scenario of ["rejected","no-token","no-email","success","no-refresh"]){
       const expected=await run(false);
       assert.deepEqual(await run(true),expected,id+" "+scenario);
       count++;

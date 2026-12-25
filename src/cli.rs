@@ -77,6 +77,19 @@ pub(crate) fn compare_names(left: &str, right: &str) -> std::cmp::Ordering {
 #[derive(Debug)]
 pub struct Error(pub &'static str, pub String);
 impl Error {
+    // Bun's required() throws a labelled CliError. Ordinary exceptions use
+    // the same public error code but omit the label in text output.
+    pub const MISSING_REQUIRED: &'static str = "MISSING_REQUIRED";
+    pub fn required(field: &str) -> Self {
+        Self(Self::MISSING_REQUIRED, format!("Missing required {field}"))
+    }
+    pub fn public_code(&self) -> &'static str {
+        match self.0 {
+            Self::MISSING_REQUIRED => "UNKNOWN_ERROR",
+            code => code,
+        }
+    }
+
     pub fn message(&self) -> &str {
         self.1
             .split_once("\nSuggestion: ")

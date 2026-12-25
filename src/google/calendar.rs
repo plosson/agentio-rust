@@ -267,6 +267,21 @@ fn print_event(e: &Value, created: bool) {
     }
     opt(e, "htmlLink", "Link");
 }
+fn validate_event(event: &Value) -> Result<()> {
+    require_id(event)?;
+    for attendee in items(event, "attendees") {
+        require_field(&attendee["email"], "attendee email")?;
+    }
+    for reminder in items(&event["reminders"], "overrides") {
+        require_field(&reminder["minutes"], "reminder minutes")?;
+    }
+    for point in items(&event["conferenceData"], "entryPoints") {
+        require_field(&point["entryPointType"], "conference entry point type")?;
+        require_field(&point["uri"], "conference URI")?;
+    }
+    Ok(())
+}
+
 struct CalendarApi<'a> {
     client: &'a Client<'a>,
     op: &'a str,
@@ -276,7 +291,34 @@ impl CalendarApi<'_> {
     fn call(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
         self.client
             .request(method, path, payload)
+            .and_then(|data| {
+                // Update and RSVP read the raw event to build a patch.
+                // Only parse the event returned by the final write.
+                match (self.op, method) {
+                    ("calendars", _) => items(&data, "items").iter().try_for_each(require_id)?,
+                    ("events" | "search", _) => {
+                        items(&data, "items").iter().try_for_each(validate_event)?;
+                    }
+                    ("get", _) | ("create", "POST") => validate_event(&data)?,
+                    ("update" | "respond", "PATCH") => validate_event(&data)?,
+                    ("freebusy", _) => {
+                        for (_, calendar) in data["calendars"].as_object().into_iter().flatten() {
+                            for period in items(calendar, "busy") {
+                                require_field(&period["start"], "busy period start")?;
+                                require_field(&period["end"], "busy period end")?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(data)
+            })
             .map_err(|Error(code, msg)| {
+                if matches!(code, "UNKNOWN_ERROR" | Error::MISSING_REQUIRED)
+                    && matches!(self.op, "update" | "respond")
+                {
+                    return Error(code, msg);
+                }
                 if code == "NOT_FOUND"
                     && let Some(id) = self.event_id
                 {

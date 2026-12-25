@@ -68,6 +68,9 @@ fn signin_cli() {
 #[test]
 #[ignore = "Docker with pinned Bun reference"]
 fn compare_bun_github_signin() {
+    let _callback = crate::oauth::CALLBACK_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     assert!(
         std::process::Command::new("bun")
             .arg("tests/github-signin.ts")

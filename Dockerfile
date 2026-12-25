@@ -1,6 +1,6 @@
 # Only the comparison stages need the upstream TypeScript sources.
 FROM scratch AS upstream
-ADD https://github.com/PLOSSON/agentio.git#c7b5aa88176bb0261546d1efd152cd8000030854 /
+ADD https://github.com/PLOSSON/agentio.git#cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56 /
 
 FROM oven/bun:1 AS bun-runtime
 FROM bun-runtime AS reference

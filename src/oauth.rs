@@ -1,5 +1,10 @@
 use crate::{cli::*, google::query};
 use std::net::TcpListener;
+
+// GitHub may pick port 3000, which Google requires for its callback.
+#[cfg(test)]
+pub(crate) static CALLBACK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A token endpoint can echo either the decoded grant or a fragment of
 /// the posted form. Match longer values first when one token prefixes another.
 pub(crate) fn redact<'a>(detail: String, secrets: impl IntoIterator<Item = &'a str>) -> String {

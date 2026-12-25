@@ -1,6 +1,6 @@
 # Agentio in Rust
 
-This is an in-progress port of Agentio 3.61.1 at `c7b5aa88176bb0261546d1efd152cd8000030854`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/c7b5aa88176bb0261546d1efd152cd8000030854) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
+This is an in-progress port of Agentio 3.61.1 at `cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
 
 ## Source installation
 
@@ -164,6 +164,8 @@ Dropbox RPC, file transfers and token exchanges follow redirects under a single 
 
 Dropbox setup uses an app key and the code Dropbox displays after browser authorization. Uploads through 150 MiB use one request. Larger uploads use 8 MiB chunks and a separate commit. Folder downloads produce ZIP archives. `dropbox delete` asks for confirmation unless you pass `--force`. Docker comparisons cover all 11 file and account commands, read-only profiles, OAuth exchange and refresh.
 
+Google commands check required response fields before using them. For example, Calendar rejects an attendee without an email address, and Gmail rejects a message without its ID or thread ID. If Google omits the access token during reauthentication, the existing vault entry stays intact.
+
 Google JSON requests follow redirects using the original timeout budget. A same-origin 307 or 308 preserves the method and request body, including OAuth forms. A read redirected to another origin drops the bearer token. The client refuses to replay writes across origins or follow an HTTPS downgrade.
 
 The nine Google services share OAuth handling. Gmail, Calendar and Tasks use snake_case grant fields. The other six use camelCase. A failed refresh returns `TOKEN_EXPIRED` and identifies the service and profile to sign in again. A rejected authorization code reports the Google sign-in error. A failed sign-in or email lookup leaves the stored profile unchanged. A routine refresh keeps the current refresh token and uses the existing scope if Google omits it. Signing in again replaces the previous grant, including when the new account returns no refresh token. A revoked grant prompts reauthentication. Docker tests compare validation requests, OAuth scopes, token responses and saved credential fields against Bun with a loopback server and synthetic accounts.
@@ -254,7 +256,7 @@ Slack and Google Chat stage each download and manifest in the destination direct
 
 Slack and Google Chat webhooks send compact JSON with JavaScript number precision and property ordering. Slack API calls and Slack and Google Chat webhooks follow redirects within one request deadline. A 301, 302 or 303 converts a POST to a GET. A 307 or 308 preserves the POST only within the same origin. Slack rate-limit retries start again at the original API endpoint.
 
-Slack file downloads require an initial HTTPS URL on a Slack domain. The CLI follows HTTPS redirects to file storage and drops authorization permanently on the first change of origin. It rejects URLs with embedded credentials or nonstandard ports. Canvas reads require a direct HTML response from `files.slack.com`. Docker tests compare setup, API requests, text and JSON output, downloaded bytes and error handling against Bun.
+If Slack returns a file without an ID, the CLI stops before requesting its contents. Slack file downloads require an initial HTTPS URL on a Slack domain. The CLI follows HTTPS redirects to file storage and drops authorization permanently on the first change of origin. It rejects URLs with embedded credentials or nonstandard ports. Canvas reads require a direct HTML response from `files.slack.com`. Docker tests compare setup, API requests, text and JSON output, downloaded bytes and error handling against Bun.
 
 Slack message collection combines conversation history and search, groups replies under older threads, and resolves authors even with `--raw`. A directory cache scoped to the workspace and account stores names only. Attachment export refreshes missing file links, downloads up to four files concurrently and writes JSON and CSV manifests in message order. Failed entries include the error message, while single downloads also print recovery suggestions. The Docker suite compares both output modes and the exact manifest bytes for dry runs, missing scopes, sign-in pages and skipped files. A separate file server checks that redirects never forward the Slack token. A mixed batch exercises concurrent downloads, duplicate filenames, partial failure and manifest ordering.
 

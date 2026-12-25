@@ -44,6 +44,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
             );
         }
         let v = Spreadsheet.request(api, "POST", "", body, "create spreadsheet")?;
+        workspace::required(&v["spreadsheetId"], "spreadsheet ID", "create spreadsheet")?;
         Spreadsheet.created(
             text(&v, "spreadsheetId"),
             nonempty(&v["properties"], "title", a.arg(0)?),
@@ -53,6 +54,8 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
     }
     if op == "metadata" {
         let v = Spreadsheet.request(api, "GET", path, Value::Null, "get metadata")?;
+        workspace::required(&v["properties"], "spreadsheet properties", "get metadata")?;
+        workspace::required(&v["spreadsheetId"], "spreadsheet ID", "get metadata")?;
         println!(
             "ID: {}\nTitle: {}",
             text(&v, "spreadsheetId"),

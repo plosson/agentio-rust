@@ -113,6 +113,7 @@ async function compareTokens(plugin:any,snake:boolean){
     ["local",{...old,[expiry]:"invalid"},200,fresh],
     ["forced",other,200,fresh],
     ["hub",{...old,...other,[expiry]:1},200,fresh],
+    ["forced",failed,200,{access_token:null}],
     ["local",failed,400,{error:"invalid_grant",error_description:"Rejected grant"}],
     ["hub",failed,401,{error:"invalid_client"}],
     ["forced",failed,403,{error:{message:"Access denied"}}],

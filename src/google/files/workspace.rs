@@ -57,6 +57,17 @@ pub(super) enum Kind {
     Script,
 }
 
+pub(super) fn required(value: &Value, label: &str, action: &str) -> Result<()> {
+    require_field(value, label)
+        .map_err(|Error(_, msg)| Error("API_ERROR", format!("Failed to {action}: {msg}")))
+}
+
+pub(super) fn validate_files(files: &[Value], action: &str) -> Result<()> {
+    files
+        .iter()
+        .try_for_each(|file| required(&file["id"], "ID", action))
+}
+
 type Reply = Response<ureq::Body>;
 impl Kind {
     pub(super) fn checked(self, reply: Reply, op: &str, token: &str) -> Result<Reply> {
@@ -191,6 +202,7 @@ impl Kind {
         );
         let data = self.request(drive, "GET", &path, Value::Null, &format!("list {kind}s"))?;
         let docs = items(&data, "files");
+        validate_files(docs, &format!("list {kind}s"))?;
         if docs.is_empty() {
             println!("No {kind}s found");
             return Ok(());
@@ -245,6 +257,7 @@ impl Kind {
             fields,
             &format!("copy {}", self.noun()),
         )?;
+        required(&res["id"], "ID", &format!("copy {}", self.noun()))?;
         self.created(
             text(&res, "id"),
             res["name"]

@@ -29,10 +29,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
   }
+  if(path.endsWith("/files") && u.searchParams.get("pageSize")==="13")return Response.json({files:[{id:"first"},{id:null}]});
   if(path.endsWith("/files"))return Response.json({files:[{id:"work",owners:[{emailAddress:"a@example.org"}]},{id:"two",name:"Sample",webViewLink:"https://fixture.invalid/deck",modifiedTime:"2026-03-26"}]});
   if(path.endsWith("/forward/export"))return new Response(null,{status:302,headers:{location:"/drive/v3/files/work/export"+u.search}});
   if(path.endsWith("/prefixed"))return new Response("\ufeff"+JSON.stringify(path.includes("presentations")?deck:book),{headers:{"content-type":"application/json"}});
   if(path.endsWith("/export"))return new Response(Uint8Array.from([0,2,255,1,13,9,10]));
+  if(path.endsWith("/noid")||path.endsWith("/noid/copy")||raw.includes('"No ID"'))return Response.json({properties:{}});
+  if(path.endsWith("/noprops"))return Response.json({spreadsheetId:"noprops"});
   if(path.endsWith("/copy"))return Response.json(path.includes("/link/")?{id:"copy",name:"Server",webViewLink:"https://fixture.invalid/copy"}:{id:"copy"});
   if(path.endsWith(":batchUpdate"))return Response.json({replies:[{},{}]});
   if(path.endsWith("/presentations"))return Response.json({presentationId:"new"});
@@ -64,6 +67,8 @@ try{
       await compareGoogle(register,[service,...args],base,calls,options);
       count++;
     }
+    if(!presentation)await check(["metadata","noprops"]);
+    for(const args of [["list","--limit","13"],["metadata","noid"],["create","No ID"],["copy","noid","Copy"]])await check(args);
     const source="https://docs.google.com/"+(presentation?"presentation":"spreadsheets")+"/d/work/edit";
     const batch=presentation?'[{"createSlide":{}}]':'[{"addSheet":{}}]';
     await Bun.write(dir+"/requests.json",batch);

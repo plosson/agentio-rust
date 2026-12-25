@@ -245,7 +245,7 @@ ACTIONS['passkey-handoff'] = (button) => passkeyStep(button, async () => {
   if (!handoff) { passkeyRefused(HANDOFF_INVALID); return false; }
   const res = await passkeyAssertion({ handoff: { challenge: handoff.challenge } }, 'Close this window and use the passphrase in the AgentIO app.');
   if (!res) return false;
-  const callback = handoffCallback({ code: res.body && res.body.code }, handoff.state);
+  const callback = handoffCallback({ code: res.body?.code }, handoff.state);
   if (!callback) { passkeyRefused('The hub did not give a sign-in code. Close this window and try again.'); return false; }
   button.textContent = 'Opening the app…';
   vaultMood('open');

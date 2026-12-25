@@ -53,6 +53,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
   }
+  if(path.endsWith("/noid/permissions")&&req.method==="GET")return Response.json({permissions:[...permissions,{role:"reader"}]});
+  if(path.includes("/noid")||body?.meta?.name==="noid"||body?.name==="noid")return Response.json({name:"Missing"});
+  if(u.searchParams.get("q")?.includes("MALFORMED"))return Response.json({files:[entry,{name:"Missing"}]});
   if(path.startsWith("/upload/")){
     if(body.meta.name==="bom-refused")return new Response("\ufeff"+JSON.stringify({error:{message:"Upload refused"}}),{status:403,headers:{"content-type":"application/json"}});
     if(body.meta.name==="refused-text")return new Response("No access",{status:403});
@@ -153,6 +156,9 @@ try{
     await check(args,{readOnly:true});
   }
   for(const args of [
+    ["list","--query","MALFORMED"],["list","--query","MALFORMED","--recursive","--json"],
+    ["get","noid"],["rename","noid","New"],["trash","noid"],["copy","noid"],["move","noid","folder"],
+    ["mkdir","noid"],["permissions","noid"],["share","noid","--anyone"],
     ["get","doc"],["get","empty"],["get",link,"--json"],["get","empty","--json"],
     ["permissions",link],["permissions","empty"],["unshare","empty","--anyone"],
     ["permissions","failed"],["share","locked","--anyone"],["unshare","missing","--permission-id","abc"],
@@ -194,7 +200,7 @@ try{
     writeFileSync(path,name==="empty.txt"?Buffer.alloc(0):Buffer.from([0,255,0,13,10,128,100]));
     await check(["put",path,...(name.endsWith(".bin")?[]:["--convert"])]);
   }
-  for(const name of ["fallback","bom","bom-refused","refused-text"])await check(["put",csv,"--name",name]);
+  for(const name of ["noid","fallback","bom","bom-refused","refused-text"])await check(["put",csv,"--name",name]);
   await check(["put",csv,"--name","share-refused","--public"]);
   for(const path of [dir+"/absent/document",csv+"/document"]){
     await check(["put",path],{invalid:true});

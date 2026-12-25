@@ -1,5 +1,19 @@
 use super::*;
 
+fn validate_label(label: &Value) -> Result<()> {
+    require_id(label)?;
+    require_field(&label["name"], "label name")
+}
+
+fn all_labels(client: &Client) -> Result<Value> {
+    let data = fetch(client, "/labels", None)?;
+    items(&data, "labels")
+        .iter()
+        .try_for_each(validate_label)
+        .map_err(|e| mail_error(e, None, "Gmail API error"))?;
+    Ok(data)
+}
+
 fn label<'a>(all: &'a [Value], s: &str) -> Result<&'a Value> {
     all.iter()
         .find(|l| l["id"] == s)
@@ -22,7 +36,7 @@ pub(super) fn actions(client: &Client, a: &Args) -> Result<Value> {
     let mut action = json!({});
     for (flag, k) in [("apply", "addLabelIds"), ("remove", "removeLabelIds")] {
         if a.has(flag) {
-            let data = fetch(client, "/labels", None)?;
+            let data = all_labels(client)?;
             action[k] = json!(resolve(items(&data, "labels"), flags(a, flag))?);
         }
     }
@@ -195,6 +209,7 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
         "labels create" => {
             let l=client.request("POST","/labels",json!({"name":a.arg(0)?,"messageListVisibility":"show","labelListVisibility":"labelShow"}))
                 .map_err(|e|mail_error(e,None,"Failed to create label"))?;
+            validate_label(&l).map_err(|e| mail_error(e, None, "Failed to create label"))?;
             println!(
                 "Created label: {}\nID: {}",
                 text(&l, "name"),
@@ -205,13 +220,15 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
         "filters create" => {
             let criteria = criteria(a)?;
             let action = actions(client, a)?;
-            Ok(client
+            let created = client
                 .request(
                     "POST",
                     "/settings/filters",
                     json!({"criteria":criteria,"action":action}),
                 )
-                .map_err(|e| mail_error(e, None, "Failed to create filter"))?)
+                .map_err(|e| mail_error(e, None, "Failed to create filter"))?;
+            require_id(&created).map_err(|e| mail_error(e, None, "Failed to create filter"))?;
+            Ok(created)
         }
         "filters list" => fetch(client, "/settings/filters", None),
         "filters get" => {
@@ -232,8 +249,14 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
         }
         _ => Ok(Value::Null),
     };
-    let labels = fetch(client, "/labels", None);
+    let labels = all_labels(client);
     let filter = filter?;
+    match op {
+        "filters list" => items(&filter, "filter").iter().try_for_each(require_id),
+        "filters get" => require_id(&filter),
+        _ => Ok(()),
+    }
+    .map_err(|e| mail_error(e, None, "Gmail API error"))?;
     let result = labels?;
     let mut all = items(&result, "labels").to_vec();
     all.sort_by(|a, b| {
@@ -292,6 +315,7 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                 let l = client
                     .request("PATCH", &path, json!({"name":a.arg(1)?}))
                     .map_err(|e| mail_error(e, None, "Failed to rename label"))?;
+                validate_label(&l).map_err(|e| mail_error(e, None, "Failed to rename label"))?;
                 println!(
                     "Renamed label: {} -> {}\nID: {id}",
                     a.arg(0)?,
