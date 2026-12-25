@@ -41,6 +41,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const body=req.method==="POST"?await req.json():null;
   const header=req.headers.get("authorization");
   calls.push([req.method,u.pathname+u.search,header===null?"open":header===auth?"basic":"incorrect",req.headers.get("content-type"),body]);
+  if(mode==="chain"&&path==="history"&&Number(u.searchParams.get("n"))<24)
+    return new Response(null,{status:302,headers:{location:"?n="+(Number(u.searchParams.get("n"))+1)}});
+  if(mode==="crossWrite"&&path==="delete")return Response.redirect(cdn.url.href,307);
+  if(mode.startsWith("move")&&path==="delete"){
+    return new Response(null,{status:Number(mode.slice(4)),headers:{location:"moved"}});
+  }
+  if(path==="moved")return Response.json({status:"ok"});
   if(mode==="malformed")return new Response("html");
   if(mode==="html")return new Response("<html>",{status:500});
   if(mode==="long")return new Response("x".repeat(500),{status:500});
@@ -125,6 +132,12 @@ await compare(["get","fixture:1"],"requeue");
 for(const scenario of ["gone","nothing","refused","badrequest"])await compare(["get","fixture:1"],scenario,"",false);
 for(const scenario of ["nofile","file404","file500","file204","delete-error"])await compare(["fetch","v"],scenario,"",false);
 for(const scenario of ["malformed","html","long","400","401","403","404","429","500"])await compare(["list","--json"],scenario,"",false);
+await compare(["list","--json"],"chain");
+for(const status of [301,302,303,307,308])await compare(["delete","v"],"move"+status);
+mode="crossWrite";
+const unsafe=await run(rust,["metube","delete","v",...main]);
+assert.notEqual(unsafe.code,0);
+assert(!unsafe.calls.some(row=>row[0]==="cdn"));
 mode="badpath";
 const result=await run(rust,["metube","fetch","v",...main]);
 assert.notEqual(result.code,0);

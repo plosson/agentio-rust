@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::{FETCH_REDIRECT_LIMIT, RedirectFailure, redirect_chain};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 pub(super) struct Api {
@@ -56,14 +57,14 @@ impl Api {
             .limit(65536)
             .read_to_string()
             .unwrap_or_default();
-        let s = raw.trim();
+        let s = raw.trim_matches(js_space);
         let reason = if s.is_empty() || s.starts_with('<') || s.encode_utf16().count() >= 500 {
             String::new()
         } else {
             let s = if s.as_bytes().get(3) == Some(&b':')
                 && s.as_bytes()[..3].iter().all(u8::is_ascii_digit)
             {
-                s[4..].trim_start()
+                s[4..].trim_start_matches(js_space)
             } else {
                 s
             };
@@ -89,9 +90,8 @@ impl Api {
                 ),
             )
         };
-        let mut target = url::Url::parse(&format!("{}/{path}", self.url)).map_err(|_| network())?;
-        let mut auth = self.auth.as_deref();
-        let mut post = !data.is_null();
+        let target = format!("{}/{path}", self.url);
+        let method = if data.is_null() { "GET" } else { "POST" };
         let timeout = match (title, path) {
             (Some(_), _) => None,
             (_, "add") => Some(600),
@@ -100,70 +100,62 @@ impl Api {
         .map(Duration::from_secs);
         let what = match title {
             Some(name) => format!("download \"{name}\""),
-            None => format!("{} /{path}", if post { "POST" } else { "GET" }),
+            None => format!("{method} /{path}"),
         };
-        for _ in 0..=20 {
-            macro_rules! request {
-                ($req:expr) => {{
-                    let req = $req.config().timeout_global(timeout).build();
-                    if let Some(h) = auth {
-                        req.header("Authorization", h)
-                    } else {
-                        req
-                    }
-                }};
-            }
-            let res = if post {
-                request!(self.agent.post(target.as_str()))
-                    .header("Content-Type", "application/json")
-                    .send_json(data)
-            } else {
-                request!(self.agent.get(target.as_str())).call()
-            }
-            .map_err(|e| {
-                if matches!(e, ureq::Error::Timeout(_)) {
-                    Error(
-                        "NETWORK_ERROR",
-                        format!("MeTube at {host} did not answer /{path} in time"),
-                    )
+        let timed_out = || {
+            Error(
+                "NETWORK_ERROR",
+                format!("MeTube at {host} did not answer /{path} in time"),
+            )
+        };
+        let res = redirect_chain(
+            method,
+            &target,
+            timeout,
+            FETCH_REDIRECT_LIMIT,
+            |cause| match cause {
+                RedirectFailure::Timeout => timed_out(),
+                _ => network(),
+            },
+            |verb, url, authorized, remaining| {
+                macro_rules! request {
+                    ($req:expr) => {{
+                        let req = $req.config().timeout_global(remaining).build();
+                        if authorized && let Some(h) = &self.auth {
+                            req.header("Authorization", h.as_str())
+                        } else {
+                            req
+                        }
+                    }};
+                }
+                if verb == "POST" {
+                    request!(self.agent.post(url))
+                        .header("Content-Type", "application/json")
+                        .send_json(data)
                 } else {
-                    network()
+                    request!(self.agent.get(url)).call()
                 }
-            })?;
-            let status = res.status().as_u16();
-            if matches!(status, 301 | 302 | 303 | 307 | 308)
-                && let Some(location) = res.headers().get("location").and_then(|v| v.to_str().ok())
-            {
-                let next = target.join(location).map_err(|_| network())?;
-                if !matches!(next.scheme(), "http" | "https")
-                    || !next.username().is_empty()
-                    || next.password().is_some()
-                {
-                    return Err(network());
-                }
-                if next.origin() != target.origin() {
-                    auth = None
-                }
-                if matches!(status, 301..=303) {
-                    post = false
-                }
-                target = next;
-                continue;
-            }
-            if !res.status().is_success() {
-                return Err(self.error(res, &what));
-            }
-            if matches!(status, 204 | 205)
-                && let Some(name) = title
-            {
-                return Err(Error(
-                    "API_ERROR",
-                    format!("MeTube sent an empty answer for \"{name}\""),
-                ));
-            }
-            return Ok(res.into_body());
+                .map_err(|e| {
+                    if matches!(e, ureq::Error::Timeout(_)) {
+                        timed_out()
+                    } else {
+                        network()
+                    }
+                })
+            },
+        )?;
+        if !res.status().is_success() {
+            return Err(self.error(res, &what));
         }
-        Err(network())
+        if matches!(res.status().as_u16(), 204 | 205)
+            && let Some(name) = title
+        {
+            return Err(Error(
+                "API_ERROR",
+                format!("MeTube sent an empty answer for \"{name}\""),
+            ));
+        }
+        Ok(res.into_body())
     }
     pub fn json(&self, path: &str, data: Value) -> Result<Value> {
         let v=crate::services::response_json(&mut self.send(path,&data,None)?,128*1024*1024)

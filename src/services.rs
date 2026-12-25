@@ -129,18 +129,66 @@ pub(crate) const FETCH_REDIRECT_LIMIT: usize = 126;
 /// Share the redirect policy across JSON, form and binary requests. The
 /// sender keeps its service-specific headers and serialization on each hop.
 pub(crate) fn follow_redirects(
-    mut method: &str,
+    method: &str,
     raw: &str,
     timeout: Duration,
     max_redirects: usize,
     mut send: impl FnMut(&str, &str, bool, Duration) -> Result<ureq::http::Response<ureq::Body>>,
 ) -> Result<ureq::http::Response<ureq::Body>> {
+    redirect_chain(
+        method,
+        raw,
+        Some(timeout),
+        max_redirects,
+        |cause| match cause {
+            RedirectFailure::Limit => Error(
+                "NETWORK_ERROR",
+                concat!(
+                    "TooManyRedirects: The response redirected too many times. ",
+                    "For more information, pass `verbose: true` in the second argument to fetch()"
+                )
+                .into(),
+            ),
+            _ => Error("NETWORK_ERROR", "Service request failed".into()),
+        },
+        |verb, url, authorized, remaining| send(verb, url, authorized, remaining.unwrap()),
+    )
+}
+
+pub(crate) enum RedirectFailure {
+    Invalid,
+    Timeout,
+    Limit,
+}
+
+// Clients with their own retry or timeout diagnostics supply an error mapper.
+// An unbounded timeout is used only for transfers without a deadline.
+pub(crate) fn redirect_chain<E>(
+    mut method: &str,
+    raw: &str,
+    timeout: Option<Duration>,
+    max_redirects: usize,
+    fail: impl Fn(RedirectFailure) -> E,
+    mut send: impl FnMut(
+        &str,
+        &str,
+        bool,
+        Option<Duration>,
+    ) -> std::result::Result<ureq::http::Response<ureq::Body>, E>,
+) -> std::result::Result<ureq::http::Response<ureq::Body>, E> {
     let mut authorized = true;
-    let offline = || Error("NETWORK_ERROR", "Service request failed".into());
+    let offline = || fail(RedirectFailure::Invalid);
     let mut url = url::Url::parse(raw).map_err(|_| offline())?;
     let start = std::time::Instant::now();
     for _ in 0..=max_redirects {
-        let remaining = timeout.checked_sub(start.elapsed()).ok_or_else(offline)?;
+        let remaining = timeout
+            .map(|limit| {
+                limit
+                    .checked_sub(start.elapsed())
+                    .filter(|t| !t.is_zero())
+                    .ok_or_else(|| fail(RedirectFailure::Timeout))
+            })
+            .transpose()?;
         let response = send(method, url.as_str(), authorized, remaining)?;
         let status = response.status().as_u16();
         if !matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -172,7 +220,7 @@ pub(crate) fn follow_redirects(
         }
         url = next;
     }
-    Err(Error("NETWORK_ERROR","TooManyRedirects: The response redirected too many times. For more information, pass `verbose: true` in the second argument to fetch()".into()))
+    Err(fail(RedirectFailure::Limit))
 }
 
 fn request_with(
@@ -356,4 +404,37 @@ fn redirect_chain_never_restores_credentials_or_replays_foreign_writes() {
             ("GET".to_owned(), source.to_owned(), false)
         ]
     );
+}
+
+#[test]
+fn redirect_deadlines_and_hop_limits() {
+    let source = "https://api.example.test/start";
+    let expired = redirect_chain(
+        "GET",
+        source,
+        Some(Duration::ZERO),
+        1,
+        |cause| cause,
+        |_, _, _, _| panic!("sent after deadline"),
+    );
+    assert!(matches!(expired, Err(RedirectFailure::Timeout)));
+    let mut requests = 0;
+    let looped = redirect_chain(
+        "GET",
+        source,
+        None,
+        FETCH_REDIRECT_LIMIT,
+        |cause| cause,
+        |_, _, _, remaining| {
+            assert!(remaining.is_none());
+            requests += 1;
+            Ok(ureq::http::Response::builder()
+                .status(302)
+                .header("Location", "/again")
+                .body(ureq::Body::builder().data(Vec::new()))
+                .unwrap())
+        },
+    );
+    assert!(matches!(looped, Err(RedirectFailure::Limit)));
+    assert_eq!(requests, 127);
 }

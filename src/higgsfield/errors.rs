@@ -23,7 +23,16 @@ impl From<Error> for Failure {
 }
 impl Failure {
     pub fn network(err: ureq::Error, what: &str) -> Self {
-        let msg = if matches!(err, ureq::Error::Timeout(_)) {
+        Self::transport(what, matches!(err, ureq::Error::Timeout(_)))
+    }
+    pub fn redirect(cause: crate::services::RedirectFailure, what: &str) -> Self {
+        Self::transport(
+            what,
+            matches!(cause, crate::services::RedirectFailure::Timeout),
+        )
+    }
+    fn transport(what: &str, timeout: bool) -> Self {
+        let msg = if timeout {
             format!("Higgsfield did not answer {what} in time")
         } else {
             format!("Cannot reach Higgsfield for {what}\nSuggestion: Check your network")

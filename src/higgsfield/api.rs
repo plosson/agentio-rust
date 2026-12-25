@@ -1,12 +1,13 @@
 use super::*;
+use crate::services::{FETCH_REDIRECT_LIMIT, fetch_text, redirect_chain};
 pub(super) struct Api<'a> {
     pub base: String,
     pub key: &'a str,
 }
-fn agent(timeout: u64) -> ureq::Agent {
+fn agent(timeout: Option<Duration>) -> ureq::Agent {
     ureq::Agent::config_builder()
         .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(timeout)))
+        .timeout_global(timeout)
         .http_status_as_error(false)
         .build()
         .into()
@@ -89,30 +90,48 @@ impl Api<'_> {
     ) -> std::result::Result<Value, Failure> {
         let url = format!("{}{path}", self.base);
         let auth = format!("Key {}", self.key);
-        let agent = agent(30);
-        let mut res = match method {
-            "GET" => agent.get(&url).header("Authorization", &auth).call(),
-            "DELETE" => agent.delete(&url).header("Authorization", &auth).call(),
-            _ => {
-                let mut post = agent.post(&url).header("Authorization", &auth);
-                if let Some(key) = idempotency {
-                    post = post.header("Idempotency-Key", key)
+        let mut res = redirect_chain(
+            method,
+            &url,
+            Some(Duration::from_secs(30)),
+            FETCH_REDIRECT_LIMIT,
+            |cause| Failure::redirect(cause, what),
+            |verb, target, authorized, remaining| {
+                let agent = agent(remaining);
+                match verb {
+                    "GET" => {
+                        let get = agent.get(target);
+                        if authorized {
+                            get.header("Authorization", &auth)
+                        } else {
+                            get
+                        }
+                        .call()
+                    }
+                    "DELETE" => agent.delete(target).header("Authorization", &auth).call(),
+                    _ => {
+                        let mut post = agent.post(target).header("Authorization", &auth);
+                        if let Some(key) = idempotency {
+                            post = post.header("Idempotency-Key", key)
+                        }
+                        if data.is_null() {
+                            post.send_empty()
+                        } else {
+                            post.header("Content-Type", "application/json")
+                                .send_json(data)
+                        }
+                    }
                 }
-                if data.is_null() {
-                    post.send_empty()
-                } else {
-                    post.header("Content-Type", "application/json")
-                        .send_json(data)
-                }
-            }
-        }
-        .map_err(|e| Failure::network(e, what))?;
-        let raw = res
+                .map_err(|e| Failure::network(e, what))
+            },
+        )?;
+        let bytes = res
             .body_mut()
             .with_config()
             .limit(32 * 1024 * 1024)
-            .read_to_string()
+            .read_to_vec()
             .map_err(|e| Failure::network(e, what))?;
+        let raw = fetch_text(&bytes);
         if !res.status().is_success() {
             let header = res
                 .headers()
@@ -239,20 +258,14 @@ impl Api<'_> {
             return Err(Error("API_ERROR", "Higgsfield sent no upload URL".into()));
         }
         let output = text(&ticket, "public_url");
-        let mut put = agent(600).put(transfer_url(text(&ticket, "upload_url"))?);
-        if let Some(fields) = ticket["upload_headers"].as_object() {
-            for (k, v) in fields {
-                put = put.header(
-                    k.as_str(),
-                    v.as_str().ok_or_else(|| config("Invalid upload header"))?,
-                )
-            }
-        } else {
-            put = put.header("Content-Type", mime)
-        }
-        let res = put
-            .send(&file)
-            .map_err(|e| Failure::network(e, "the upload"))?;
+        let res = transfer(
+            text(&ticket, "upload_url"),
+            Some(Upload {
+                file,
+                mime,
+                headers: ticket["upload_headers"].as_object(),
+            }),
+        )?;
         if !res.status().is_success() {
             return Err(Error(
                 "API_ERROR",
@@ -265,38 +278,66 @@ impl Api<'_> {
         Ok(output.into())
     }
 }
-// Follow signed storage redirects without ever sending the API credential.
-// Validate each hop and share the transfer deadline across the chain.
-fn download(raw: &str) -> Result<ureq::http::Response<ureq::Body>> {
-    let start = std::time::Instant::now();
-    let mut url =
-        url::Url::parse(transfer_url(raw)?).map_err(|_| invalid("Invalid transfer URL"))?;
-    let failed = || {
-        Error(
-            "NETWORK_ERROR",
-            "Cannot reach Higgsfield for the download\nSuggestion: Check your network".into(),
-        )
+struct Upload<'a> {
+    file: std::fs::File,
+    mime: &'a str,
+    headers: Option<&'a serde_json::Map<String, Value>>,
+}
+
+// Signed storage never receives the API key. A 303 after a PUT becomes
+// a GET without the file or its content headers. Keep other ticket headers
+// only while the whole redirect chain stays on the storage origin.
+fn transfer(raw: &str, upload: Option<Upload<'_>>) -> Result<ureq::http::Response<ureq::Body>> {
+    use std::io::Seek;
+    let (method, what) = if upload.is_some() {
+        ("PUT", "the upload")
+    } else {
+        ("GET", "the download")
     };
-    for _ in 0..=20 {
-        let remaining = 600u64
-            .checked_sub(start.elapsed().as_secs())
-            .filter(|s| *s > 0)
-            .ok_or_else(failed)?;
-        let res = agent(remaining)
-            .get(transfer_url(url.as_str())?)
-            .call()
-            .map_err(|e| Failure::network(e, "the download"))?;
-        if !matches!(res.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-            return Ok(res);
-        }
-        let Some(location) = res.headers().get("location") else {
-            return Ok(res);
-        };
-        url = url
-            .join(location.to_str().map_err(|_| failed())?)
-            .map_err(|_| failed())?;
-    }
-    Err(failed())
+    redirect_chain(
+        method,
+        transfer_url(raw)?,
+        Some(Duration::from_secs(600)),
+        FETCH_REDIRECT_LIMIT,
+        |cause| Failure::redirect(cause, what).error,
+        |verb, target, authorized, remaining| {
+            let url = transfer_url(target)?;
+            let agent = agent(remaining);
+            let mut get = agent.get(url);
+            if let Some(upload) = &upload {
+                let mut put = agent.put(url);
+                if let Some(fields) = upload.headers {
+                    for (k, v) in fields {
+                        let value = v.as_str().ok_or_else(|| config("Invalid upload header"))?;
+                        if verb == "PUT" {
+                            put = put.header(k.as_str(), value);
+                        } else if authorized
+                            && !matches!(
+                                k.to_ascii_lowercase().as_str(),
+                                "content-encoding"
+                                    | "content-language"
+                                    | "content-location"
+                                    | "content-type"
+                                    | "content-length"
+                            )
+                        {
+                            get = get.header(k.as_str(), value);
+                        }
+                    }
+                } else {
+                    put = put.header("Content-Type", upload.mime);
+                }
+                if verb == "PUT" {
+                    // Replay the original open file on same-origin PUT redirects.
+                    (&upload.file).rewind()?;
+                    return put
+                        .send(&upload.file)
+                        .map_err(|e| Failure::network(e, what).error);
+                }
+            }
+            get.call().map_err(|e| Failure::network(e, what).error)
+        },
+    )
 }
 pub(super) fn save(urls: &[String], id: &str, output: Option<&str>) -> Result<Vec<PathBuf>> {
     if urls.is_empty() {
@@ -349,8 +390,8 @@ pub(super) fn save(urls: &[String], id: &str, output: Option<&str>) -> Result<Ve
         paths.push(path)
     }
     for (u, p) in urls.iter().zip(&paths) {
-        let mut res = download(u)?;
-        if !res.status().is_success() {
+        let mut res = transfer(u, None)?;
+        if !res.status().is_success() || matches!(res.status().as_u16(), 204 | 205) {
             return Err(Error(
                 "API_ERROR",
                 format!("Download of {u} failed ({})", res.status().as_u16()),

@@ -7,19 +7,30 @@ const calls:any[]=[];
 let mode="",count=0,id="",ticket=0,poll=0,submission=0;
 const ids:string[]=[];
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
-  const u=new URL(req.url),path=u.pathname;
+  const u=new URL(req.url),path=u.pathname.replace(/^\/moved/,"");
   const raw=await req.text(),storage=path.startsWith("/storage/");
   const auth=req.headers.get("authorization");
   assert.equal(auth,storage?null:"Key "+key);
   const once=req.headers.get("idempotency-key");
   if(once)ids.push(once);
-  calls.push([req.method,path+u.search,!!once,req.headers.get("content-type"),req.headers.get("x-upload"),raw&&!storage?JSON.parse(raw):raw]);
+  calls.push([req.method,u.pathname+u.search,!!once,req.headers.get("content-type"),req.headers.get("x-upload"),raw&&!storage?JSON.parse(raw):raw]);
   const json=(data:any,status=200)=>Response.json(data,{status,headers:{"retry-after":"0"}});
+  if(mode.startsWith("apiMove")&&!storage&&!u.pathname.startsWith("/moved/")){
+    return new Response(null,{status:Number(mode.slice(7)),headers:{location:"/moved"+path}});
+  }
   if(storage){
+    if(mode.startsWith("putMove")&&!u.pathname.startsWith("/moved/")){
+      return new Response(null,{status:Number(mode.slice(7)),headers:{location:"/moved"+path}});
+    }
+    if(mode==="noContent")return new Response(null,{status:204});
+    if(mode==="chain"&&Number(u.searchParams.get("n"))<23){
+      return new Response(null,{status:307,headers:{location:"?n="+(Number(u.searchParams.get("n"))+1)}});
+    }
     if(req.method==="PUT")return new Response(null,{status:mode==="putFailed"?403:200});
     if(mode==="redirect"&&!path.endsWith("final"))return new Response(null,{status:302,headers:{location:path+"/final"}});
     return new Response("bytes:"+path,{status:mode==="getFailed"?404:200});
   }
+  if(mode==="bom")return new Response("\ufeff"+JSON.stringify({usd:0.25}));
   if(Number(mode)){
     const status=Number(mode);
     if(status===502)return new Response("<html>",{status});
@@ -36,7 +47,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.startsWith("/estimate/"))return json(mode==="price"?{pricing_description:"variable"}:mode==="other"?{extra:1}:{usd:0.25});
   if(path.endsWith("/cancel"))return new Response(null,{status:204});
-  if(req.method==="DELETE")return json({deleted:true});
+  if(req.method==="DELETE"||u.pathname==="/moved/requests/job")return json({deleted:true});
   if(path.endsWith("/status")){
     const request_id=decodeURIComponent(path.split("/")[2]);
     poll++;
@@ -69,7 +80,7 @@ async function run(args:string[],input:string,rust:boolean){
   const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
   assert(out!==undefined&&!out.includes(key)&&!err.includes(key),err);
   assert(new Set(ids).size<=1);
-  if(submission)assert.equal(ids.length,submission);
+  if(submission)assert.equal(ids.length,submission*(mode.startsWith("apiMove")?2:1));
   const folder=env(side).AGENTIO_HOME+"/cache/higgsfield/"+createHash("sha256").update("demo").digest("hex").slice(0,24);
   const cache=folder+"/requests.json";
   if(existsSync(cache)){assert.equal(statSync(cache).mode&0o777,0o600);assert.equal(statSync(folder).mode&0o777,0o700)}
@@ -142,6 +153,17 @@ for(const flags of [[],["--json"]]){
   await compare(["fetch","job","-o",dest+"/job.png",...flags],"exists",false);
   for(const scenario of ["empty","getFailed"])await compare(["fetch","job","-o",dest,...flags],scenario,false);
 }
+for(const status of [301,302,303,307,308]){
+  await compare([...estimate,"--arg","a=1","--json"],"apiMove"+status);
+  await compare(["upload",first,second],"putMove"+status);
+}
+await compare(estimate,"bom");
+await compare(submit,"apiMove307");
+await compare(["cancel","job"],"apiMove308");
+await compare(["delete","job"],"apiMove303");
+await compare(["status","job"],"apiMove301");
+await compare(["fetch","job","-o",dest+"/"],"chain");
+await compare(["fetch","job","-o",dest+"/"],"noContent",false);
 await compare(["run","demo/model","--json"],"failed",false);
 await compare(["list","--json"]);
 server.stop(true);
