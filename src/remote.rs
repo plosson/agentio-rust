@@ -138,6 +138,7 @@ impl Hub {
     }
     fn renew(
         &self,
+        home: &Path,
         cat: &Value,
         data: &Value,
         listing: &Value,
@@ -183,14 +184,17 @@ impl Hub {
         {
             context.as_object_mut().unwrap().remove("clientId");
         }
-        let creds = hook.run(cat, a, &id, &context, def.as_ref().unwrap_or(&Value::Null))?;
+        let renewed = hook.run(cat, a, &id, &context, def.as_ref().unwrap_or(&Value::Null))?;
         if let Some(expected) = definition {
             load_definition(expected)?;
+            if let Some(entry) = renewed.definition {
+                crate::mcp::save_remote_definition(self, home, svc, &expected["hash"], &entry)?;
+            }
         }
         self.request(
             "PUT",
             &path,
-            json!({"credentials":creds,"replaceOnly":true}),
+            json!({"credentials":renewed.credentials,"replaceOnly":true}),
         )?;
         eprintln!("Stored on the vault hub at {}", self.url);
         Ok(())
@@ -385,7 +389,9 @@ impl Hub {
                 a,
                 a.arg(0)?,
             )?,
-            ["profile", "reauth"] if manage => return self.renew(cat, &data, &listing, a, &ids),
+            ["profile", "reauth"] if manage => {
+                return self.renew(home, cat, &data, &listing, a, &ids);
+            }
             ["profile", op @ ("remove" | "rename")] if manage => {
                 self.edit_profile(
                     a.arg(0)?,

@@ -2,7 +2,7 @@ mod oauth;
 pub use oauth::refresh;
 mod backend;
 pub use backend::Backend;
-pub(crate) use backend::remote_definition;
+pub(crate) use backend::{remote_definition, save_remote_definition};
 mod definition;
 pub use definition::parse_definition;
 mod flags;
@@ -544,7 +544,10 @@ fn authorize(url: &str, a: &Args, cred: &mut Value, existing: &Value) -> Result<
         let mut probe = cred.clone();
         probe["_probe"] = true.into();
         match Transport::connect(url, &probe, &Value::Null) {
-            Err(Error("MCP_CHALLENGE", header)) => oauth::signin(url, a, cred, &header, existing)?,
+            Err(Error("MCP_CHALLENGE", header)) => {
+                eprintln!("The server asks for authorization; starting OAuth sign-in.");
+                oauth::signin(url, a, cred, &header, existing)?
+            }
             Err(e) => return Err(e),
             Ok(_) => (),
         }
@@ -557,7 +560,13 @@ pub fn validate(cmd: &str, _profile: &str, def: &Value, c: &Value) -> Result<Str
     let (tools, _) = list_tools(&mut client)?;
     Ok(format!("{} tools", tools.len()))
 }
-pub fn renew(cmd: &str, profile: &str, def: &Value, c: &Value, a: &Args) -> Result<Value> {
+pub fn renew(
+    cmd: &str,
+    profile: &str,
+    def: &Value,
+    c: &Value,
+    a: &Args,
+) -> Result<profiles::RenewedProfile> {
     parse_definition(cmd, def)?;
     let mut next = json!({"v":1,"auth":"none","headers":{}});
     if c["headers"].is_object() {
@@ -570,6 +579,9 @@ pub fn renew(cmd: &str, profile: &str, def: &Value, c: &Value, a: &Args) -> Resu
         next["allowTools"] = c["allowTools"].clone();
     }
     authorize(text(def, "url"), a, &mut next, c)?;
-    validate(cmd, profile, def, &next)?;
-    Ok(next)
+    let entry = catalog(cmd, text(def, "url"), &next, profile, def, true)?;
+    Ok(profiles::RenewedProfile {
+        credentials: next,
+        definition: Some(parse_definition(cmd, &entry)?),
+    })
 }

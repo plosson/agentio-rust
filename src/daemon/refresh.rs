@@ -97,7 +97,7 @@ impl Job {
         }
         let (svc, id) = (service, name);
         let thread = std::thread::Builder::new().spawn(move || {
-            let result = exchange(&svc, &id, &old, definition.is_object(), &cat, policy)
+            let result = exchange(&svc, &id, &old, &definition, &cat, policy)
                 .map_err(|e| safe_error(&svc, &cat, &old, e));
             Exchange {
                 _guard: lock,

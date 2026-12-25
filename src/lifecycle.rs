@@ -44,7 +44,7 @@ pub fn exchange(
     service: &str,
     name: &str,
     credentials: &Value,
-    mcp: bool,
+    definition: &Value,
     cat: &Value,
     policy: Refresh,
 ) -> Result<Option<Value>> {
@@ -52,8 +52,8 @@ pub fn exchange(
         crate::external::refresh(cat, service, credentials, policy)
     } else if let Some(update) = plugins::lookup(service).and_then(|p| p.refresh) {
         update(credentials, policy)
-    } else if mcp {
-        crate::mcp::refresh(credentials, policy)
+    } else if definition.is_object() {
+        crate::mcp::refresh(credentials, policy, crate::google::text(definition, "url"))
     } else {
         return Ok(None);
     };
@@ -147,8 +147,7 @@ pub fn update(
     if !old.is_object() {
         return Err(plugins::no_credentials(service, name));
     }
-    let next = store
-        .outside_lock(|| exchange(service, name, &old, definition.is_object(), cat, policy))?;
+    let next = store.outside_lock(|| exchange(service, name, &old, &definition, cat, policy))?;
     ensure_current(&store.data, service, name, &old, &definition)?;
     let Some(next) = next else { return Ok(false) };
     store.data["credentials"][service][name] = next;

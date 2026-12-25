@@ -48,6 +48,22 @@ pub(crate) fn remote_definition(hub: &Hub, home: &Path, id: &str, hash: &Value) 
     Ok(def)
 }
 
+pub(crate) fn save_remote_definition(
+    hub: &Hub,
+    home: &Path,
+    cmd: &str,
+    hash: &Value,
+    entry: &Value,
+) -> Result<Value> {
+    let answer = hub.request(
+        "PUT",
+        &format!("/v1/services/{cmd}"),
+        json!({"kind":"mcp","ifHash":hash,"definition":entry}),
+    )?;
+    cache_definition(home, hub, cmd, &answer["hash"], entry);
+    Ok(answer["hash"].clone())
+}
+
 pub enum Backend<'a> {
     Local(&'a mut Store),
     Hub {
@@ -127,13 +143,7 @@ impl<'a> Backend<'a> {
             hub, home, hashes, ..
         } = self
         {
-            let answer = hub.request(
-                "PUT",
-                &format!("/v1/services/{cmd}"),
-                json!({"kind":"mcp","ifHash":hashes[cmd],"definition":entry}),
-            )?;
-            hashes[cmd] = answer["hash"].clone();
-            cache_definition(home, hub, cmd, &hashes[cmd], &entry);
+            hashes[cmd] = save_remote_definition(hub, home, cmd, &hashes[cmd], &entry)?;
         }
         self.data_mut()["config"]["mcp"][cmd] = entry;
         Ok(())

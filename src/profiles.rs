@@ -600,6 +600,11 @@ pub fn local_mcp(data: &Value) -> Vec<&str> {
         .map(|(k, _)| k.as_str())
         .collect()
 }
+pub struct RenewedProfile {
+    pub credentials: Value,
+    pub definition: Option<Value>,
+}
+
 pub enum RenewalHook {
     Native(crate::plugins::Reauthenticate),
     External,
@@ -635,13 +640,17 @@ impl RenewalHook {
         id: &str,
         existing: &Value,
         mcp: &Value,
-    ) -> Result<Value> {
+    ) -> Result<RenewedProfile> {
         let svc = a.arg(0)?;
-        match self {
-            Self::Native(hook) => hook(a, id, existing),
-            Self::External => crate::external::reauth(cat, svc, id, existing, a.has("no-browser")),
-            Self::Mcp => crate::mcp::renew(svc, id, mcp, existing, a),
-        }
+        let credentials = match self {
+            Self::Native(hook) => hook(a, id, existing)?,
+            Self::External => crate::external::reauth(cat, svc, id, existing, a.has("no-browser"))?,
+            Self::Mcp => return crate::mcp::renew(svc, id, mcp, existing, a),
+        };
+        Ok(RenewedProfile {
+            credentials,
+            definition: None,
+        })
     }
 }
 
@@ -708,7 +717,12 @@ pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     {
         return Err(config("Profile changed during sign-in"));
     }
-    store.data["credentials"][svc][&id] = replacement;
+    // Publish the catalog and its credentials together, only after the
+    // profile and definition still match the pre-sign-in snapshot.
+    if let Some(definition) = replacement.definition {
+        store.data["config"]["mcp"][svc] = definition;
+    }
+    store.data["credentials"][svc][&id] = replacement.credentials;
     store.save()?;
 
     Ok(())

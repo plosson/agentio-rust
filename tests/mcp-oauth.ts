@@ -41,7 +41,7 @@ const fixture=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
  case '/mcp':{
   if(req.headers.get('authorization')!=='Bearer access'+rotations)return new Response(null,{status:401,headers:{'WWW-Authenticate':'Bearer resource_metadata="'+origin+'/resource", scope="read notes"'}});
   const {id,method}=await req.json();
-  const result=method==='server/discover'?{serverInfo:{name:'Example'}}:method==='tools/list'?{tools:[{name:'read',inputSchema:{type:'object'},annotations:{readOnlyHint:true}}]}:{content:[{type:'text',text:'ok'}]};
+  const result=method==='server/discover'?{serverInfo:{name:'Example'}}:method==='tools/list'?{tools:[{name:exchanges>1?'renewed':'read',inputSchema:{type:'object'},annotations:{readOnlyHint:true}}]}:{content:[{type:'text',text:'ok'}]};
   return Response.json({jsonrpc:'2.0',id,result});
  }
  default:return new Response(null,{status:404});
@@ -112,6 +112,9 @@ try{
   await signin(true,admin);
   assert.equal(registrations,before+1);
   assert.equal(exchanges,2);
+  const updated=await fetch(url+'/v1/services/secure',{headers:{Authorization:'Bearer '+key}});
+  assert.equal((await updated.json()).definition.catalog.tools[0].name,'renewed');
+  assert.equal(await run('secure','renewed'),'ok');
   const response=await fetch(url+'/v1/profiles/secure/default/credentials',{method:'POST',headers:{Authorization:'Bearer '+key}});
   const renewed=(await response.json()).credentials;
   assert.equal(renewed.clientSecret,undefined);
