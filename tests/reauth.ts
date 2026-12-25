@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { rmSync, copyFileSync, readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
@@ -122,15 +122,58 @@ async function snapshot(){
   return loadVault();
 }
 assert.deepEqual((await snapshot()).credentials.renewable.missing,{wasMissing:true,name:'missing',privateKey:'new'});
-const race=Bun.spawn([rust,'profile','reauth','renewable','race'],{env:{...process.env},stderr:'pipe'});
-try {
-  for(let i=0;i<200 && !existsSync(home+'/waiting');i++)await Bun.sleep(25);
-  if(!existsSync(home+'/waiting')){race.kill();throw Error(await new Response(race.stderr).text())}
-  await updateVault(v=>{v.credentials.renewable.race={value:'concurrent'}});
-}finally{writeFileSync(home+'/resume','1')}
-assert.notEqual(await race.exited,0);
-assert.match(await new Response(race.stderr).text(),/Profile changed during sign-in/);
-assert.deepEqual((await snapshot()).credentials.renewable.race,{value:'concurrent'});
+// The local token store presents absent grants as null, but empty
+// objects and arrays are stored credentials. Compare the saved hook result.
+for(const value of [false,0,"",{},[],true,"legacy"]){
+  const args=['profile','reauth','renewable','missing','--no-browser'];
+  async function renew(reference:boolean){
+    await updateVault(v=>{v.credentials.renewable.missing=value});
+    const result=run(args,reference);
+    assert.equal(result.status,0,result.err);
+    return (await snapshot()).credentials.renewable.missing;
+  }
+  const expected=await renew(true);
+  assert.equal(expected.wasMissing,!value);
+  assert.deepEqual(await renew(false),expected);
+  comparisons++;
+}
+// Pause inside the hook and let a second writer update the same vault.
+async function duringRenewal(edit,expectedError?:RegExp){
+  for(const name of ['waiting','resume'])rmSync(home+'/'+name,{force:true});
+  const race=Bun.spawn([rust,'profile','reauth','renewable','race'],{env:{...process.env},stderr:'pipe',timeout:15000});
+  try {
+    for(let i=0;i<200 && !existsSync(home+'/waiting');i++)await Bun.sleep(25);
+    if(!existsSync(home+'/waiting')){race.kill();throw Error(await new Response(race.stderr).text())}
+    await updateVault(edit);
+  }finally{writeFileSync(home+'/resume','1')}
+  const code=await race.exited;
+  const message=await new Response(race.stderr).text();
+  if(expectedError){
+    assert.notEqual(code,0);
+    assert.match(message,expectedError);
+  }else assert.equal(code,0,message);
+  return snapshot();
+}
+const changed=/Profile changed during sign-in/;
+const concurrent=await duringRenewal(v=>{v.credentials.renewable.race={value:'concurrent'}},changed);
+assert.deepEqual(concurrent.credentials.renewable.race,{value:'concurrent'});
+await updateVault(v=>{v.credentials.renewable.race=false});
+const absent=await duringRenewal(v=>{v.credentials.renewable.race=0},changed);
+assert.equal(absent.credentials.renewable.race,0);
+const edited=await duringRenewal(v=>{
+  const profile=v.config.profiles.renewable.find(p=>p.name==='race');
+  profile.readOnly=true;
+  profile.description='edited during sign-in';
+});
+assert.deepEqual(edited.config.profiles.renewable.find(p=>p.name==='race'),
+  {name:'race',readOnly:true,description:'edited during sign-in'});
+assert.equal(edited.credentials.renewable.race.wasMissing,true);
+const deleted=await duringRenewal(v=>{
+  v.config.profiles.renewable=v.config.profiles.renewable.filter(p=>p.name!=='race');
+  delete v.credentials.renewable.race;
+},/Profile "race" no longer exists/);
+assert(!deleted.config.profiles.renewable.some(p=>p.name==='race'));
+assert(!('race' in deleted.credentials.renewable));
 const hub=spawn(rust,['daemon','start','--host','127.0.0.1','--port','0','--json'],{
   env:{...process.env,AGENTIO_KEEPALIVE_HOURS:'0'}
 });

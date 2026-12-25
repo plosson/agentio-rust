@@ -650,23 +650,26 @@ pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     let Some((hook, id)) = RenewalHook::select(cat, &store.data, a, &ids)? else {
         return Ok(());
     };
-    let home = store.home.clone();
-    let path = store.path.clone();
     crate::usage::local(&store, svc, &id, a);
-    let existing = store.data["credentials"][svc][&id].clone();
-    let mcp = store.data["config"]["mcp"][svc].clone();
-    drop(store);
-    let replacement = hook.run(cat, a, &id, &existing, &mcp)?;
-    let mut store = Store::open(home, a)?;
+    let snapshot = store.detach();
+    let existing = &snapshot.data["credentials"][svc][&id];
+    let mcp = &snapshot.data["config"]["mcp"][svc];
+    // Match getCredentials() at the hook boundary. Compare the raw grant
+    // after sign-in so even a change between absent values is detected.
+    let grant = if crate::vault::credential_present(existing) {
+        existing
+    } else {
+        &Value::Null
+    };
+    let replacement = hook.run(cat, a, &id, grant, mcp)?;
+    let mut store = snapshot.reopen_checked("Profile changed during sign-in")?;
     if !crate::google::items(&store.data["config"]["profiles"], svc)
         .iter()
         .any(|e| name(e) == Some(&id))
     {
         return Err(gone(svc, &id));
     }
-    if path != store.path
-        || store.data["config"]["mcp"][svc] != mcp
-        || existing != store.data["credentials"][svc][&id]
+    if &store.data["config"]["mcp"][svc] != mcp || existing != &store.data["credentials"][svc][&id]
     {
         return Err(config("Profile changed during sign-in"));
     }

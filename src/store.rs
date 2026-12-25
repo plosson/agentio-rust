@@ -221,6 +221,9 @@ pub(crate) struct Snapshot {
 }
 impl Snapshot {
     pub fn reopen(&self) -> Result<Store> {
+        self.reopen_checked("Vault changed during profile check")
+    }
+    pub(crate) fn reopen_checked(&self, changed: &str) -> Result<Store> {
         let current = Store::reopen(
             &self.home,
             &self.path,
@@ -230,7 +233,7 @@ impl Snapshot {
             self.encrypted,
         )?;
         if current.path != self.path {
-            return Err(config("Vault changed during profile check"));
+            return Err(config(changed));
         }
         Ok(current)
     }
