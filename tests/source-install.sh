@@ -12,7 +12,7 @@ mkdir -p preload/src
 printf '[package]\nname="preload"\nversion="0.1.0"\nedition="2024"\n' >preload/Cargo.toml
 echo 'fn main() {}' >preload/src/main.rs
 git init -q
-git add Cargo.toml Cargo.lock catalog.json src session preload
+git add Cargo.toml Cargo.lock catalog.json src vendor session preload
 git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm fixture
 cargo install --root "$HOME/cache" --git "file://$PWD" preload
 cargo install --locked --offline --root "$HOME" --git "file://$PWD" agentio agentio-session -j 4

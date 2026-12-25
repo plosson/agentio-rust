@@ -386,7 +386,7 @@ impl Admin {
                         *data = Some(store.data);
                         self.resident = Some(pw);
                         if let Some(challenge) = challenge {
-                            return Ok((200, self.passkeys.mint(challenge)?));
+                            return Ok((200, self.passkeys.mint(challenge)));
                         }
                     }
                 }

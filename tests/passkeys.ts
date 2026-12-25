@@ -63,6 +63,8 @@ await daemonTest(async(api,origin)=>{
   let result=await api('passkeys/register/verify',{response});
   if(auth===software){
    assert(result.options);
+   // Opening another create prompt does not invalidate the pending PRF step.
+   await api('passkeys/register/options',{name:"second tab",passphrase});
    assert.equal(result.options.timeout,60000);
    assert.deepEqual(result.options.allowCredentials,[{type:"public-key",id:software.id,transports:["internal"]}]);
    result=await api('passkeys/register/finish',{response:await auth.get(result.options,origin)});
@@ -217,10 +219,19 @@ await daemonTest(async(api,origin)=>{
  await api('passkeys/unlock',{response});
  assert((await api('session')).authenticated);
 });
-if(cmd===bun){
- // Enroll a real Ed25519 credential on Bun alongside the remaining ES256 key.
- const ed=new SoftAuthenticator({prfAtCreate:true});
+{
+ // Enroll Ed25519 on both daemons. Exercise the extra PRF prompt on Rust.
+ const ed=new SoftAuthenticator({prfAtCreate:cmd===bun});
  const pair=await crypto.subtle.generateKey("Ed25519",true,["sign","verify"]);
+ async function assertion(opts,origin,breaks={}){
+  const response=await ed.get(opts,origin,breaks);
+  const signed=Buffer.concat([
+   Buffer.from(response.response.authenticatorData,"base64url"),
+   createHash("sha256").update(Buffer.from(response.response.clientDataJSON,"base64url")).digest()
+  ]);
+  response.response.signature=Buffer.from(await crypto.subtle.sign("Ed25519",pair.privateKey,signed)).toString("base64url");
+  return response;
+ }
  await daemonTest(async(api,origin)=>{
   await api('unlock',{passphrase:next});
   const options=await api('passkeys/register/options',{name:"Ed25519",passphrase:next});
@@ -236,28 +247,38 @@ if(cmd===bun){
   response.response.attestationObject=cbor(new Map<Cbor,Cbor>([
    ["fmt","none"],["attStmt",new Map()],["authData",data]
   ])).toString('base64url');
-  assert.equal((await api('passkeys/register/verify',{response})).passkey.id,ed.id);
+  let registered=await api('passkeys/register/verify',{response});
+  if(cmd===rust){
+   assert.deepEqual(registered.options.allowCredentials.map(k=>k.id),[ed.id]);
+   registered=await api('passkeys/register/finish',{response:await assertion(registered.options,origin)});
+  }
+  assert.equal(registered.passkey.id,ed.id);
  });
+ // Exercise the new key on the other runtime with both algorithms present.
  await daemonTest(async(api,origin)=>{
-  const opts=await api('passkeys/unlock/options',{});
-  assert.deepEqual(opts.allowCredentials.map(k=>k.id),[synced.id]);
-  assert.deepEqual(Object.keys(opts.extensions.prf.evalByCredential),[synced.id]);
-  await api('passkeys/unlock',{response:await synced.get(opts,origin)});
+  const options=()=>api('passkeys/unlock/options',{});
+  const opts=await options();
+  assert.deepEqual(opts.allowCredentials.map(k=>k.id),[synced.id,ed.id]);
+  assert.deepEqual(Object.keys(opts.extensions.prf.evalByCredential),[synced.id,ed.id]);
+  const invalid=await assertion(opts,origin);
+  invalid.response.signature=Buffer.alloc(64).toString("base64url");
+  await api('passkeys/unlock',{response:invalid},401);
+  await api('passkeys/unlock',{response:await assertion(opts,origin)},401);
+  await api('passkeys/unlock',{response:await assertion(await options(),origin,{uv:false})},401);
+  assert(!(await api('session')).authenticated);
+  await api('passkeys/unlock',{response:await assertion(await options(),origin)});
   assert.equal((await api('passkeys')).passkeys.length,2);
   await api('passkeys/'+synced.id,undefined,204,'DELETE');
   await api('lock',{},204);
-  assert.match((await api('passkeys/unlock/options',{},400)).error,/supported algorithm/);
- },rust);
- // The unsupported key must still work when the vault returns to Bun.
+  const only=await options();
+  assert.deepEqual(only.allowCredentials.map(k=>k.id),[ed.id]);
+  await api('passkeys/unlock',{response:await assertion(only,origin)});
+ },cmd===bun?rust:bun);
+ // Restart on the original daemon and check that the updated counter survives.
  await daemonTest(async(api,origin)=>{
-  const opts=await api('passkeys/unlock/options',{});
-  const response=await ed.get(opts,origin);
-  const signed=Buffer.concat([
-   Buffer.from(response.response.authenticatorData,"base64url"),
-   createHash("sha256").update(Buffer.from(response.response.clientDataJSON,"base64url")).digest()
-  ]);
-  response.response.signature=Buffer.from(await crypto.subtle.sign("Ed25519",pair.privateKey,signed)).toString("base64url");
-  await api('passkeys/unlock',{response});
+  const options=()=>api('passkeys/unlock/options',{});
+  await api('passkeys/unlock',{response:await assertion(await options(),origin,{counter:ed.counter})},401);
+  await api('passkeys/unlock',{response:await assertion(await options(),origin)});
   assert((await api('session')).authenticated);
  });
 }

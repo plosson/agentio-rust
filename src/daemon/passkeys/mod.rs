@@ -11,7 +11,7 @@ use storage::{load, load_for, update, wrap};
 use webauthn_rs_core::{
     WebauthnCore,
     proto::{
-        AuthenticationState, COSEKey, Credential, CredentialV3, RegistrationState,
+        AuthenticationState, COSEAlgorithm, COSEKey, Credential, CredentialV3, RegistrationState,
         UserVerificationPolicy,
     },
 };
@@ -53,10 +53,12 @@ fn credential(k: &Value) -> Result<Option<Credential>> {
         return Ok(None);
     };
     let raw: Cbor = serde_cbor_2::from_slice(&decode(text(k, "publicKey"))?).map_err(|_| fail())?;
-    // Bun can enroll EdDSA and ML-DSA-44 credentials. The verifier
-    // can't use them, but they must not prevent use of other passkeys.
+    // Keep unsupported ML-DSA-44 and Ed448 keys available for removal
+    // without preventing use of the other credentials in the same store.
     if let Cbor::Map(fields) = &raw
-        && matches!(fields.get(&Cbor::Integer(3)), Some(Cbor::Integer(-8 | -48)))
+        && (fields.get(&Cbor::Integer(3)) == Some(&Cbor::Integer(-48))
+            || (fields.get(&Cbor::Integer(3)) == Some(&Cbor::Integer(-8))
+                && fields.get(&Cbor::Integer(-1)) == Some(&Cbor::Integer(7))))
     {
         return Ok(None);
     }
@@ -90,34 +92,61 @@ fn public_key(res: &Value, c: &Credential) -> Result<String> {
     }
     Ok(B64.encode(serde_cbor_2::to_vec(&raw).map_err(|_| fail())?))
 }
+const MAX_CHALLENGES: usize = 1000;
+
 struct Pending<T> {
+    id: String,
     expires: Instant,
     origin: String,
     value: T,
 }
-type Entries<T> = HashMap<String, Pending<T>>;
-fn put<T>(map: &mut Entries<T>, id: String, origin: &str, value: T, seconds: u64) -> Result<()> {
+// Keep insertion order even when several prompts share a timestamp. Starting
+// over in one session moves that session to the back of the eviction queue.
+type Entries<T> = std::collections::VecDeque<Pending<T>>;
+fn put<T>(map: &mut Entries<T>, id: String, origin: &str, value: T, seconds: u64) {
     let now = Instant::now();
-    map.retain(|_, entry| entry.expires > now);
-    if map.len() >= 1000 {
-        return Err(Error("RATE_LIMITED", "Too many passkey challenges".into()));
+    map.retain(|entry| entry.expires > now && entry.id != id);
+    if map.len() >= MAX_CHALLENGES {
+        map.pop_front();
     }
-    map.insert(
+    map.push_back(Pending {
         id,
-        Pending {
-            expires: now + Duration::from_secs(seconds),
-            origin: origin.into(),
-            value,
-        },
-    );
-    Ok(())
+        expires: now + Duration::from_secs(seconds),
+        origin: origin.into(),
+        value,
+    });
 }
 fn take<T>(map: &mut Entries<T>, id: &str, origin: &str) -> Result<T> {
-    map.remove(id)
+    let index = map
+        .iter()
+        .position(|entry| entry.id == id)
+        .ok_or_else(fail)?;
+    map.remove(index)
         .filter(|e| e.expires > Instant::now() && e.origin == origin)
         .map(|e| e.value)
         .ok_or_else(fail)
 }
+
+#[test]
+fn challenge_eviction_and_consumption() {
+    let mut entries = Entries::new();
+    for i in 0..MAX_CHALLENGES {
+        put(&mut entries, i.to_string(), "origin", i, 60);
+    }
+    put(&mut entries, "0".into(), "origin", 42, 60);
+    put(&mut entries, "new".into(), "origin", 43, 60);
+    assert_eq!(entries.len(), MAX_CHALLENGES);
+    assert!(take(&mut entries, "1", "origin").is_err());
+    assert_eq!(take(&mut entries, "0", "origin").unwrap(), 42);
+    assert!(take(&mut entries, "0", "origin").is_err());
+    assert!(take(&mut entries, "2", "different").is_err());
+    assert!(take(&mut entries, "2", "origin").is_err());
+    put(&mut entries, "expired".into(), "origin", 0, 0);
+    put(&mut entries, "next".into(), "origin", 1, 60);
+    assert!(!entries.iter().any(|e| e.id == "expired"));
+    assert_eq!(take(&mut entries, "new", "origin").unwrap(), 43);
+}
+
 #[derive(Default)]
 pub(super) struct Passkeys {
     registration: Entries<(RegistrationState, Value)>,
@@ -266,7 +295,7 @@ impl Passkeys {
             origin,
             state,
             120,
-        )?;
+        );
         Ok(opts)
     }
     pub fn unlock(
@@ -310,10 +339,10 @@ impl Passkeys {
             Ok(pw)
         })
     }
-    pub fn mint(&mut self, challenge: Vec<u8>) -> Result<Value> {
+    pub fn mint(&mut self, challenge: Vec<u8>) -> Value {
         let code = random::<32>();
-        put(&mut self.handoff, code.clone(), "", challenge, 60)?;
-        Ok(json!({"code":code}))
+        put(&mut self.handoff, code.clone(), "", challenge, 60);
+        json!({"code":code})
     }
     pub fn redeem(&mut self, body: &Value) -> Result<()> {
         let missing = || invalid("code and verifier are required");
@@ -358,6 +387,12 @@ impl Passkeys {
                     .new_challenge_register_builder(&user, "owner", "agentio owner")
                     .map_err(|_| fail())?
                     .user_verification_policy(UserVerificationPolicy::Required)
+                    .credential_algorithms(vec![
+                        COSEAlgorithm::EDDSA,
+                        COSEAlgorithm::ES256,
+                        COSEAlgorithm::RS256,
+                        COSEAlgorithm::ES384,
+                    ])
                     .require_resident_key(true)
                     .exclude_credentials(Some(exclude));
                 let (opts, state) = rp
@@ -369,14 +404,13 @@ impl Passkeys {
                 opts["hints"] = json!([]);
                 opts["extensions"] = json!({"prf":{"eval":{"first":salt}}, "credProps":true});
                 let init = json!({"name":name,"prfSalt":salt,"userHandle":file["userHandle"],"vaultPath":file["vaultPath"]});
-                self.pending.remove(sid);
                 put(
                     &mut self.registration,
                     sid.into(),
                     origin,
                     (state, init),
                     300,
-                )?;
+                );
                 return Ok(opts);
             }
             "verify" => {
@@ -422,7 +456,7 @@ impl Passkeys {
                 {
                     let (mut opts, state) = assertion_options(origin, std::slice::from_ref(&k))?;
                     opts["extensions"] = json!({"prf":{"eval":{"first":k["prfSalt"]}}});
-                    put(&mut self.pending, sid.into(), origin, (state, k), 300)?;
+                    put(&mut self.pending, sid.into(), origin, (state, k), 300);
                     return Ok(json!({"options":opts}));
                 }
                 k

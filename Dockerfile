@@ -15,6 +15,7 @@ RUN bun rust/catalog.ts /work/catalog.json
 FROM rust:1-slim AS build-deps
 WORKDIR /work/rust
 COPY Cargo.* ./
+COPY vendor vendor
 RUN mkdir src && echo 'fn main(){}' > src/main.rs && cargo build --locked --release && cargo clean -p agentio --release && rm src/main.rs
 ENV HOME=/tmp/test AGENTIO_HOME=/tmp/test/config NODE_ENV=test AGENTIO_NO_AUTO_UPDATE=1
 
@@ -39,6 +40,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /
 COPY --from=build-base /usr/local/cargo/registry/ /usr/local/cargo/registry/
 WORKDIR /work/source
 COPY Cargo.* catalog.json ./
+COPY vendor vendor
 COPY src src
 COPY session/Cargo.* session/
 COPY session/src session/src
