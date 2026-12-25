@@ -81,7 +81,34 @@ pub fn unknown(op: &str, tools: &[Value]) -> Error {
     )
 }
 
-pub fn show(cmd: &str, def: &Value, cat: &Value, path: &[&str]) -> Result<String> {
+pub struct Command {
+    pub help: String,
+    pub metadata: Value,
+    pub examples: String,
+}
+
+fn option(flags: &str, description: &str) -> Value {
+    let (long, arg) = flags.split_once(' ').unwrap_or((flags, ""));
+    let mut opt = json!({"flags":flags,"description":description,"long":long});
+    if !arg.is_empty() {
+        opt["takesValue"] = if arg.starts_with('[') {
+            "optional"
+        } else {
+            "required"
+        }
+        .into();
+        let name = arg.trim_matches(['<', '>', '[', ']']);
+        opt["valueName"] = name.trim_end_matches("...").into();
+        if name.ends_with("...") {
+            opt["variadic"] = true.into();
+        }
+    }
+    if long.starts_with("--no-") {
+        opt["negates"] = true.into();
+    }
+    opt
+}
+pub fn command(cmd: &str, def: &Value, cat: &Value, path: &[&str]) -> Result<Command> {
     let tools = items(&def["catalog"], "tools");
     let display = text(def, "displayName");
     let mut commands = Rows::new();
@@ -129,7 +156,21 @@ pub fn show(cmd: &str, def: &Value, cat: &Value, path: &[&str]) -> Result<String
         ["profile", action, ..] => {
             let help = profile(cat, display, cmd, action, &mut options)?;
             if !help.is_empty() {
-                return Ok(help);
+                let template = format!("agentio secrets profile {action}");
+                let mut metadata = items(&cat["docs"], "commands")
+                    .iter()
+                    .find(|c| c["command"] == template)
+                    .cloned()
+                    .ok_or_else(|| config("Missing profile template"))?;
+                metadata["command"] = name.into();
+                metadata["description"] = text(&metadata, "description")
+                    .replace("Secrets", display)
+                    .into();
+                return Ok(Command {
+                    help,
+                    metadata,
+                    examples: String::new(),
+                });
             }
             format!("Add a new {display} profile")
         }
@@ -191,6 +232,23 @@ pub fn show(cmd: &str, def: &Value, cat: &Value, path: &[&str]) -> Result<String
         ));
         options.push(("--json".into(), "Output structured JSON".into()));
     }
+    let profile = path.first() == Some(&"profile");
+    let mut metadata = json!({
+        "command":name,"description":desc,"group":if profile{"profile"}else{"service"},
+        "output":"text","arguments":[],"argumentDetails":[],"options":[]
+    });
+    if path == ["call"] {
+        metadata["arguments"] = json!(["<tool>"]);
+        metadata["argumentDetails"] =
+            json!([{"name":"tool","description":"Exact tool name","required":true}]);
+    }
+    for (flags, desc) in &options {
+        let mut opt = option(flags, desc);
+        if profile && matches!(text(&opt, "long"), "--allow-tool" | "--header") {
+            opt["repeatable"] = true.into();
+        }
+        metadata["options"].as_array_mut().unwrap().push(opt);
+    }
     options.push(("-h, --help".into(), "display help for command".into()));
     let width = options
         .iter()
@@ -218,8 +276,92 @@ pub fn show(cmd: &str, def: &Value, cat: &Value, path: &[&str]) -> Result<String
             out.push_str(&format!("  {k:<width$}{}\n", wrap(&v, width + 2)))
         }
     }
+    let examples = if examples.is_empty() {
+        String::new()
+    } else {
+        format!("Examples:\n\n  {}", examples.join("\n  "))
+    };
     if !examples.is_empty() {
-        out.push_str(&format!("\nExamples:\n\n  {}\n", examples.join("\n  ")))
+        out.push_str(&format!("\n{examples}\n"))
     }
-    Ok(out)
+    Ok(Command {
+        help: out,
+        metadata,
+        examples,
+    })
+}
+
+// The embedded Commander help uses a single description column across groups.
+// Reflow the rows if a stored service name widens that column.
+pub fn services(root: &str, services: Rows) -> String {
+    let Some((head, tail)) = root.split_once("\nOptions:\n") else {
+        return root.into();
+    };
+    let Some((groups, footer)) = tail.split_once("\n\nFor agent/LLM usage:") else {
+        return root.into();
+    };
+    let mut out = format!("{head}\nOptions:\n");
+    let old = tail
+        .lines()
+        .next()
+        .and_then(|line| line.find("output the version number"))
+        .unwrap_or(29);
+    let col = services
+        .iter()
+        .map(|(id, _)| id.len() + 4)
+        .max()
+        .unwrap_or(0)
+        .max(old);
+    for (index, group) in groups.split("\n\n").enumerate() {
+        let mut lines = group.lines();
+        let heading = if index == 0 {
+            ""
+        } else {
+            lines.next().unwrap_or_default()
+        };
+        if index > 0 {
+            out.push_str(&format!("\n{heading}\n"))
+        }
+        let mut rows = Rows::new();
+        for line in lines {
+            let Some((name, description)) = line.split_at_checked(old) else {
+                return root.into();
+            };
+            if name.trim().is_empty() {
+                if let Some((_, prev)) = rows.last_mut() {
+                    prev.push(' ');
+                    prev.push_str(description)
+                }
+            } else {
+                rows.push((name.trim().into(), description.into()))
+            }
+        }
+        if heading == "Services" {
+            rows.extend_from_slice(&services)
+        }
+        for (name, description) in rows {
+            out.push_str(&format!(
+                "  {name:<width$}{}\n",
+                wrap(&description, col),
+                width = col - 2
+            ))
+        }
+    }
+    format!("{out}\nFor agent/LLM usage:{footer}")
+}
+
+pub fn profile_services(page: &str, description: &str) -> String {
+    let Some(start) = page.find("Service name (") else {
+        return page.into();
+    };
+    let Some(end) = page[start..].find(')') else {
+        return page.into();
+    };
+    let indent = page[..start].rsplit('\n').next().unwrap_or("").len();
+    format!(
+        "{}{}{}",
+        &page[..start],
+        wrap(description, indent),
+        &page[start + end + 1..]
+    )
 }

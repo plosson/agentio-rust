@@ -1,9 +1,10 @@
 import { strict as assert } from "node:assert";
-import { existsSync, mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { readdirSync, existsSync, mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { decryptVault } from "../../src/vault/crypto";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/mcp-cli-"),pass="disposable MCP CLI vault";
-const binary="./target/release/agentio";
+const binary=resolve("./target/release/agentio");
 const envs=["bun","rust"].map(name=>({...process.env,HOME:home,AGENTIO_HOME:home+"/"+name,
   AGENTIO_PASSPHRASE:pass,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"}));
 for(const env of envs)assert.equal(Bun.spawnSync([binary,"vault","init","--no-migrate"],{env}).exitCode,0);
@@ -56,7 +57,7 @@ const url=server.url.origin;
 function norm(s:string){return s.replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d.\d{3}Z/g,"<timestamp>");}
 async function run(args:string[],rust:boolean,input:string){
  events=[];attempt=0;
- const child=Bun.spawn([...(rust?[binary]:["bun","../src/index.ts"]),...args],{env:envs[Number(rust)],stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
+ const child=Bun.spawn([...(rust?[binary]:["bun",resolve("../src/index.ts")]),...args],{env:envs[Number(rust)],cwd:envs[Number(rust)].AGENTIO_HOME,stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
  const [status,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
  assert(status!==null);
  return {status,out:norm(out),err:norm(err),events};
@@ -90,6 +91,25 @@ try {
    await check(["demo",...(path?path.split(" "):[]),"--help"]);
  }
  for(const args of [[],["profile"],["help","call"],["nope"],["findRecord"]])await check(["demo",...args]);
+ for(const args of [[],["--help"],["skill","--list"],["skill","demo"],["skill","archive"],["docs","--service","demo,archive"],["docs","--service","demo","--format","json"],["docs"],["docs","--format","json"]])await check(args);
+ for(const args of [["skill"],["skill","unknown"],["skill","--bad"],["skill","demo","extra"],["skill","demo","--list"],["docs","--format","bad"],["docs","--format"],["docs","--bad"],["docs","foo"],["docs","--service","missing"],["skill","--list","--all"]])await check(args);
+ for(const action of ["add","rename","remove","reauth"])await check(["profile",action,"--help"]);
+ await check(["skill","--all"]);
+ const dirs=envs.map(env=>env.AGENTIO_HOME+"/claude/skills/");
+ const names=readdirSync(dirs[0]).sort();
+ assert.deepEqual(readdirSync(dirs[1]).sort(),names);
+ assert(names.includes("agentio-demo")&&names.includes("agentio-archive"));
+ for(const name of names){
+   const files=dirs.map(dir=>readFileSync(dir+name+"/SKILL.md","utf8"));
+   assert.equal(files[1],files[0],name);
+ }
+ console.log("Matched "+names.length+" generated skill files");
+ for(const env of envs)env.AGENTIO_PASSPHRASE="unavailable vault passphrase";
+ for(const args of [["--help"],["docs","--service","demo"],["skill","--list"]])await check(args);
+ for(const env of envs)env.AGENTIO_PASSPHRASE=pass;
+ for(const env of envs)env.AGENTIO_SAFE_MODE="1";
+ for(const args of [["--help"],["docs","--service","demo"],["skill","--list"]])await check(args);
+ for(const env of envs)delete env.AGENTIO_SAFE_MODE;
  await check(["demo","write-item"]);
  await check(["demo","call","writeItem","--json"]);
  await check(["demo","call","absent"]);
@@ -114,10 +134,14 @@ try {
  for(const mode of ["http401","http403","http503","http200","rpc-32601","rpc-32602","rpc-32800","sse","sse-empty","empty","mixed","structured","failure","failure-empty"])await check(base,mode);
  for(const mode of ["","expired","http404","rpc-32602","sse"])await check(["archive","write-item","--json"],mode);
  await check(["demo","refresh","--json"],"changed");
+ await check(["docs","--service","demo","--format","json"]);
  await check(["demo","new-read"]);
  await check(["demo","refresh"],"changed");
  await check(["demo","refresh","--accept-changes"],"changed");
+ await check(["docs","--service","demo","--format","json"]);
  await check(["demo","new-read"]);
+ await check(["mcp","add","very-long-command-name-for-wrap",url,"--bearer","fixture"]);
+ await check(["--help"]);
  for(const env of envs){
    const data=JSON.parse(await decryptVault(readFileSync(env.AGENTIO_HOME+"/vault.enc","utf8"),pass));
    if(data.config.mcp.demo.catalog.ttlMs!==2000){failures++;console.error("missing ttl",env.AGENTIO_HOME);}

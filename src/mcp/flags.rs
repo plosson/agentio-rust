@@ -121,25 +121,9 @@ pub fn bindings(tool: &Value) -> Vec<Binding<'_>> {
     }
     result
 }
-pub fn parse(cmd: &str, bindings: &[Binding], raw: &[&str]) -> Result<(Args, Value)> {
-    let mut opt = vec![
-        json!({"long":"--json"}),
-        json!({"long":"--profile","flags":"--profile <name>","takesValue":"required"}),
-    ];
-    match raw[1] {
-        "tools" => (),
-        "refresh" => opt.push(json!({"long":"--accept-changes"})),
-        _ => opt.extend([
-            json!({"long":"--raw"}),
-            json!({"long":"--input-json","flags":"--input-json <json>","takesValue":"required"}),
-        ]),
-    }
-    for binding in bindings {
-        let kind = ty(binding.property);
-        opt.push(json!({"long":format!("--{}",binding.flag),"flags":binding.syntax(),"takesValue":if kind=="boolean"{"optional"}else{"required"},"variadic":kind=="array"}));
-    }
-    let path = format!("agentio {cmd} {}", raw[1]);
-    let cat = json!({"docs":{"commands":[{"command":path,"options":opt}]},"syntax":{(path):if raw[1]=="call"{json!([{"name":"tool","required":true}])}else{json!([])}}});
+pub fn parse(metadata: Value, raw: &[&str]) -> Result<(Args, Value)> {
+    let path = text(&metadata, "command");
+    let cat = json!({"docs":{"commands":[metadata]},"syntax":{(path):metadata["argumentDetails"]}});
     let a = Args::parse(&cat, raw)?;
     let mut args = json!({});
     use std::io::IsTerminal;

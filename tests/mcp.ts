@@ -68,6 +68,12 @@ try{
   const list=['mcp','list','--json'];
   assert.deepEqual(JSON.parse(await remote(list,0,reader)).map(v=>v.cmd),['shared']);
   assert.deepEqual(JSON.parse(await remote(list,0,reader)),JSON.parse(await remote(list,0,reader,true)));
+  for(const args of [['--help'],['docs','--service','hidden,shared','--format','json'],['skill','--list'],['skill','shared']]){
+    const output=await remote(args,0,reader);
+    assert.equal(output,await remote(args,0,reader,true));
+    assert(!output.includes("agentio hidden"));
+    assert(output.includes("shared"));
+  }
   const get=(id,key)=>fetch(url+'/v1/services/'+id,{headers:{authorization:'Bearer '+key}});
   assert.equal((await get('hidden',reader)).status,404);
   const old=await (await get('shared',token)).json();

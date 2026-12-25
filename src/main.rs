@@ -101,6 +101,13 @@ fn run(
         return external::verify(paths);
     }
     let external = external::register(cat, args)?;
+    if matches!(
+        args,
+        [] | ["--help" | "-h"] | ["docs" | "skill", ..] | ["profile", _, "--help" | "-h"]
+    ) && let Some(home) = config_dir()
+    {
+        mcp::register(cat, &home);
+    }
     if matches!(args, ["reauth"] | ["reauth", "--all"]) {
         let home = config_dir().ok_or_else(|| config("Missing HOME"))?;
         if let Some(hub) = remote::Hub::from_home(&home)? {
@@ -141,12 +148,15 @@ fn run(
         );
         return Ok(());
     }
-    if let ["docs", tail @ ..] = args {
-        println!(
-            "{}",
-            catalog::docs(cat, tail)
-                .ok_or_else(|| invalid("Use --format markdown or --format json"))?
-        );
+    if args.first() == Some(&"docs") {
+        let options = catalog::parse_hidden(cat, args)?;
+        let output = catalog::docs(cat, &options).ok_or_else(|| {
+            invalid(format!(
+                "Unknown format: {}\nSuggestion: Use --format markdown or --format json",
+                options.get("format").unwrap_or_default()
+            ))
+        })?;
+        println!("{output}");
         return Ok(());
     }
     let home = config_dir().ok_or_else(|| config("Missing HOME"))?;
@@ -172,10 +182,17 @@ fn run(
     let pointer = home.join("vault.path");
     let path = fs::read_to_string(&pointer).ok();
     let path = path.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    if let ["skill", id] = args
-        && (remote || path.is_some_and(|s| Path::new(s).exists()))
-    {
-        if *id == "--all" {
+    if args.first() == Some(&"skill") {
+        let options = catalog::parse_hidden(cat, args)?;
+        if !remote && !path.is_some_and(|s| Path::new(s).exists()) {
+            return Err(Error(
+                "VAULT_NOT_CONFIGURED",
+                "No vault configured\nSuggestion: Run: agentio vault init".into(),
+            ));
+        }
+        if options.has("list") {
+            println!("{}", catalog::skill(cat, "--list").unwrap());
+        } else if options.has("all") {
             for id in catalog::skill(cat, "--list").unwrap().lines() {
                 let file = format!("claude/skills/agentio-{id}/SKILL.md");
                 fs::create_dir_all(Path::new(&file).parent().unwrap())?;
@@ -183,6 +200,10 @@ fn run(
                 eprintln!("wrote {file}");
             }
         } else {
+            let id = options
+                .pos
+                .first()
+                .ok_or_else(|| invalid("specify a service, --all, or --list"))?;
             println!(
                 "{}",
                 catalog::skill(cat, id).ok_or_else(|| Error(

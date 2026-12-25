@@ -6,6 +6,8 @@ mod definition;
 pub use definition::parse_definition;
 mod flags;
 mod help;
+mod registry;
+pub use registry::register;
 mod transport;
 use crate::{
     cli::*,
@@ -330,7 +332,7 @@ pub fn dynamic(mut store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
         } else {
             &raw[1..raw.len() - 1]
         };
-        let output = help::show(cmd, def, cat, path)?;
+        let output = help::command(cmd, def, cat, path)?.help;
         if implicit {
             eprint!("{output}");
             return Err(Error("PARTIAL_FAILURE", String::new()));
@@ -365,7 +367,8 @@ pub fn dynamic(mut store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
         return Err(help::unknown(op, tools));
     }
     let bindings = flags::bindings(tool);
-    let (a, args) = flags::parse(cmd, &bindings, raw)?;
+    let spec = help::command(cmd, def, cat, &[op])?;
+    let (a, args) = flags::parse(spec.metadata, raw)?;
     let entry = profiles::resolve(store.data(), cmd, &a)?.clone();
     let profile = vault::name(&entry).ok_or_else(|| config("Malformed MCP profile"))?;
     if op == "refresh" {

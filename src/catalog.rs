@@ -1,4 +1,5 @@
-use serde_json::Value;
+use crate::cli::{Args, Result, invalid};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub fn load() -> Value {
@@ -61,25 +62,27 @@ fn render(cmd: &Value, skill: bool) -> String {
     lines.join("\n").trim_end().to_owned()
 }
 
-pub fn docs(catalog: &mut Value, args: &[&str]) -> Option<String> {
-    let mut format = "markdown";
-    let mut filter = None;
-    let mut rest = args;
-    while let Some((&flag, tail)) = rest.split_first() {
-        let (key, value) = if let Some(pair) = flag.split_once('=') {
-            rest = tail;
-            pair
-        } else {
-            let (&v, t) = tail.split_first()?;
-            rest = t;
-            (flag, v)
-        };
-        match key {
-            "--format" => format = value,
-            "--service" => filter = Some(value.split(',').map(str::trim).collect::<Vec<_>>()),
-            _ => return None,
-        }
-    }
+// Hidden commands have syntax in the generated snapshot but are intentionally
+// excluded from the command index they produce.
+pub fn parse_hidden(cat: &Value, raw: &[&str]) -> Result<Args> {
+    let path = format!("agentio {}", raw[0]);
+    let options = match raw[0] {
+        "skill" => json!([{"long":"--list"},{"long":"--all"}]),
+        "docs" => json!([
+            {"long":"--service","flags":"--service <names>","takesValue":"required"},
+            {"long":"--format","flags":"--format <format>","takesValue":"required"}
+        ]),
+        _ => return Err(invalid("Unknown command")),
+    };
+    let schema = json!({"docs":{"commands":[{"command":path,"options":options}]},"syntax":{(path.clone()):cat["syntax"][&path]}});
+    Args::parse(&schema, raw)
+}
+
+pub fn docs(catalog: &mut Value, args: &Args) -> Option<String> {
+    let format = args.get("format").unwrap_or("markdown");
+    let filter = args
+        .get("service")
+        .map(|v| v.split(',').map(str::trim).collect::<Vec<_>>());
     let docs = &mut catalog["docs"];
     let version = docs["version"].as_str()?.to_owned();
     let commands = docs["commands"].as_array_mut()?;
