@@ -171,7 +171,8 @@ try{
     const dir=mkdtempSync("/tmp/chat-files-");
     const snapshot=()=>readdirSync(dir).sort().map(f=>[f,readFileSync(dir+"/"+f).toString("base64")]);
     let expected:string[][]=[];
-    await check([...args,"--out",args[0]==="download"?dir+"/file":dir],{resetFiles(){
+    const dest=args[0]==="download"?dir+"/file":dir+"/../"+dir.split("/").pop()+"/";
+    await check([...args,"--out",dest],{resetFiles(){
       expected=snapshot();
       for(const [name] of expected)unlinkSync(dir+"/"+name);
     }});

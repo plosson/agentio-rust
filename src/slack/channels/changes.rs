@@ -9,7 +9,7 @@ fn keys<'a>(values: &'a [String], label: &str) -> Result<Vec<&'a str>> {
     let mut seen = HashSet::new();
     let keys = values
         .iter()
-        .map(|s| s.trim())
+        .map(|s| s.trim_matches(js_space))
         .filter(|s| seen.insert(*s))
         .collect::<Vec<_>>();
     if keys.is_empty() || keys.contains(&"") {

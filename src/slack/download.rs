@@ -67,7 +67,11 @@ impl Api<'_> {
         r.body_mut()
             .with_config()
             .limit(512 * 1024 * 1024)
-            .read_to_string()
+            .read_to_vec()
+            .map(|bytes| {
+                String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+                    .into_owned()
+            })
             .map_err(|_| offline())
     }
 

@@ -28,7 +28,7 @@ fn target(api: &Api, key: &str) -> Result<(String, String)> {
         return Ok((key.into(), key.into()));
     }
     if key.starts_with('@') || channels::is_user(key) {
-        let key = key.strip_prefix('@').unwrap_or(key).trim();
+        let key = key.strip_prefix('@').unwrap_or(key).trim_matches(js_space);
         if key.is_empty() {
             return Err(invalid("A member handle is required after @"));
         }
@@ -98,7 +98,7 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
         crate::webhook::Webhook::Slack.send(url, payload)?;
         println!("Message sent")
     } else {
-        let key = a.get("channel").unwrap_or_default().trim();
+        let key = a.get("channel").unwrap_or_default().trim_matches(js_space);
         if key.is_empty() {
             return Err(invalid(
                 "A user-token profile needs --channel to know where to post\nSuggestion: Pass --channel with a channel (#name or C…) or a member (@handle, email or U…)",

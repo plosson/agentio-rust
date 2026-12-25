@@ -7,7 +7,7 @@ mod attachments;
 use attachments::file;
 fn date(raw: &str, end: bool) -> Result<DateTime<Utc>> {
     let date = dates::option(raw, if end { "--until" } else { "--since" })?;
-    let raw = raw.trim();
+    let raw = raw.trim_matches(js_space);
     let bare = raw.len() == 10
         && raw.bytes().enumerate().all(|(i, b)| {
             if i == 4 || i == 7 {

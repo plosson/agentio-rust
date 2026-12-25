@@ -168,10 +168,7 @@ pub(super) fn one(ctx: &Context, api: &Client, drive: &Client) -> Result<()> {
     if explicit.is_none() && !ext.is_empty() && !dest.to_lowercase().ends_with(&format!(".{ext}")) {
         dest.push_str(&format!(".{ext}"));
     }
-    if let Some(parent) = Path::new(&dest).parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let n = files::save_download(&mut res.body_mut().as_reader(), &dest)?;
+    let n = crate::attachment::save(Path::new(&dest), res.body_mut().as_reader())?;
     println!("Saved: {dest}\nBytes: {n}");
     opt(&f, "contentType", "Type");
     Ok(())
@@ -190,18 +187,6 @@ const COLUMNS: [&str; 12] = [
     "bytes",
     "error",
 ];
-fn csv(v: &Value) -> String {
-    let s = match v {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        _ => v.to_string(),
-    };
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s
-    }
-}
 fn sender(s: &Value) -> &str {
     if let Some(display) = nonempty(s, "displayName")
         && display != text(s, "name")
@@ -228,7 +213,7 @@ pub(super) struct Export<'a> {
 impl<'a> Export<'a> {
     pub(super) fn new(ctx: &'a Context, api: &'a Client, drive: &'a Client) -> Result<Self> {
         let dir = Path::new(ctx.args.get("out").unwrap_or("gchat-attachments"));
-        fs::create_dir_all(dir)?;
+        crate::attachment::mkdir(dir)?;
         Ok(Self {
             downloads: Downloads::new(ctx, api, drive),
             dir,
@@ -245,11 +230,11 @@ impl<'a> Export<'a> {
             let mut used = self.used.lock().unwrap();
             used.remove(&base.to_lowercase());
             let name = unique(&format!("{base}.{ext}"), &mut used);
-            entry["savedPath"] = json!(self.dir.join(name));
+            entry["savedPath"] = json!(crate::cli::paths::normalized(self.dir.join(name)));
         }
-        let bytes = files::save_download(
-            &mut response.body_mut().as_reader(),
-            text(entry, "savedPath"),
+        let bytes = crate::attachment::save(
+            Path::new(text(entry, "savedPath")),
+            response.body_mut().as_reader(),
         )?;
         entry["bytes"] = bytes.into();
         entry["status"] = "saved".into();
@@ -292,7 +277,7 @@ impl<'a> Export<'a> {
                         "UPLOADED_CONTENT"
                     })
                     .into();
-                entry["savedPath"] = json!(self.dir.join(&base));
+                entry["savedPath"] = json!(crate::cli::paths::normalized(self.dir.join(&base)));
                 entry["status"] = "planned".into();
                 tasks.push((f.clone(), base, entry));
             }
@@ -345,25 +330,7 @@ impl<'a> Export<'a> {
     pub(super) fn finish(self, as_json: bool) -> Result<()> {
         let dir = self.dir;
         let entries = self.entries;
-        let mut body = format!("{}\n", COLUMNS.join(","));
-        for entry in &entries {
-            body.push_str(
-                &COLUMNS
-                    .iter()
-                    .map(|k| csv(&entry[*k]))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
-            body.push('\n');
-        }
-        let jsonfile = dir.join("manifest.json");
-        let csvfile = dir.join("manifest.csv");
-        crate::store::private(
-            &jsonfile,
-            format!("{:#}\n", json!(entries)).as_bytes(),
-            false,
-        )?;
-        crate::store::private(&csvfile, body.as_bytes(), false)?;
+        let (jsonfile, csvfile) = crate::attachment::manifests(dir, &COLUMNS, &entries)?;
         let saved = entries.iter().filter(|e| e["status"] == "saved").count();
         let failures = entries
             .iter()

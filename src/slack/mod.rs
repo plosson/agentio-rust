@@ -167,7 +167,7 @@ impl<'a> Api<'a> {
         loop {
             let data = self.call(method, params.clone())?;
             rows.extend_from_slice(items(&data, key));
-            let next = text(&data["response_metadata"], "next_cursor").trim();
+            let next = text(&data["response_metadata"], "next_cursor");
             if next.is_empty() {
                 return Ok(rows);
             }

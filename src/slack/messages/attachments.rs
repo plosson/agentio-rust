@@ -1,5 +1,5 @@
 use super::*;
-use crate::attachment::{safe, unique};
+use crate::attachment::{mkdir, safe, unique};
 use std::path::{Path, PathBuf};
 
 pub(super) fn file(f: &Value) -> Value {
@@ -37,7 +37,7 @@ fn destination(out: Option<&str>, name: &str) -> Result<PathBuf> {
     let dir = Path::new(out.unwrap_or("."));
     if let Some(s) = out {
         if s.ends_with(['/', '\\']) {
-            std::fs::create_dir_all(dir)?
+            mkdir(dir)?
         } else if !dir.is_dir() {
             return Ok(dir.into());
         }
@@ -84,13 +84,7 @@ fn store_response(
             ),
         ));
     }
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    let n = std::io::copy(&mut response.body_mut().as_reader(), &mut tmp)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(n)
+    crate::attachment::save(path, response.body_mut().as_reader())
 }
 pub(super) fn download(api: &Api, a: &Args) -> Result<()> {
     let id = canvases::file_id(a.arg(0)?.trim_matches(js_space))?;
@@ -128,7 +122,7 @@ fn progress(i: usize, e: &Value) {
 }
 pub(super) fn export(api: &Api, a: &Args, data: &Value) -> Result<bool> {
     let dir = Path::new(a.get("out").unwrap_or("slack-attachments"));
-    std::fs::create_dir_all(dir)?;
+    mkdir(dir)?;
     let (mut scan, mut with, mut saved, mut failed, mut skipped) = (0, 0, 0, 0, 0);
     let mut entries = vec![];
     let mut jobs = vec![];
@@ -248,26 +242,7 @@ pub(super) fn export(api: &Api, a: &Args, data: &Value) -> Result<bool> {
         "bytes",
         "error",
     ];
-    let mut csv = format!("{}\n", fields.join(","));
-    for e in &entries {
-        csv.push_str(
-            &fields
-                .iter()
-                .map(|k| match &e[*k] {
-                    Value::Null => String::new(),
-                    Value::String(s) if !s.contains([',', '"', '\r', '\n']) => s.clone(),
-                    Value::String(s) => format!("\"{}\"", s.replace('"', "\"\"")),
-                    v => v.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-        csv.push('\n')
-    }
-    let j = paths::normalized(dir.join("manifest.json"));
-    let f = paths::normalized(dir.join("manifest.csv"));
-    crate::store::private(&j, format!("{:#}\n", json!(entries)).as_bytes(), false)?;
-    crate::store::private(&f, csv.as_bytes(), false)?;
+    let (j, f) = crate::attachment::manifests(dir, &fields, &entries)?;
     if a.has("json") {
         println!(
             "{:#}",

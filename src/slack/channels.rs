@@ -57,7 +57,7 @@ impl Api<'_> {
             .collect())
     }
     pub(super) fn member(&self, key: &str) -> Result<Value> {
-        let key = key.trim();
+        let key = key.trim_matches(js_space);
         if key.is_empty() {
             return Err(invalid(
                 "A user id or email address is required\nSuggestion: See: agentio slack users list",
@@ -78,7 +78,7 @@ impl Api<'_> {
         Ok(self.pages("conversations.list","channels",json!({"types":if private{"private_channel"}else{"public_channel,private_channel"},"exclude_archived":!archived}))?.iter().map(channel).collect())
     }
     pub(super) fn channel(&self, key: &str) -> Result<Value> {
-        let key = key.trim();
+        let key = key.trim_matches(js_space);
         if key.is_empty() {
             return Err(invalid(
                 "A channel id or name is required\nSuggestion: See: agentio slack channels list",
@@ -100,11 +100,11 @@ impl Api<'_> {
 pub(super) fn is_user(key: &str) -> bool {
     ident(key, "UW")
         || key.split_once('@').is_some_and(|(a, b)| {
-            !a.is_empty() && !b.is_empty() && !b.contains('@') && !key.contains(char::is_whitespace)
+            !a.is_empty() && !b.is_empty() && !b.contains('@') && !key.contains(js_space)
         })
 }
 fn channel_name(input: &str) -> Result<&str> {
-    let s = input.trim();
+    let s = input.trim_matches(js_space);
     let name = s.strip_prefix('#').unwrap_or(s);
     if name.is_empty() {
         return Err(invalid("A channel name is required"));

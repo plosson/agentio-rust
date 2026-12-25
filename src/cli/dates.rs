@@ -18,7 +18,7 @@ pub(crate) fn absolute_time(raw: &str) -> Option<i64> {
         return Some(date.timestamp_millis());
     }
     let strict = raw.contains(['T', 't']);
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_matches(super::js_space);
     if strict && raw != trimmed {
         return None;
     }

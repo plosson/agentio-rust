@@ -1,5 +1,4 @@
 use super::*;
-use crate::services;
 use std::io::IsTerminal;
 pub(super) fn file_id(raw: &str) -> Result<String> {
     if raw.len() >= 7 && ident(raw, "F") {
@@ -64,7 +63,7 @@ fn canvas_id(key: &str) -> Option<String> {
     segments.find(|s| valid(s)).map(String::from)
 }
 fn resolve(api: &Api, key: &str) -> Result<String> {
-    let key = key.trim();
+    let key = key.trim_matches(js_space);
     if let Some(id) = canvas_id(key) {
         return Ok(id);
     }
@@ -249,14 +248,18 @@ pub(super) fn prepare(a: &mut Args) -> Result<()> {
                         "A channel canvas takes no title\nSuggestion: agentio slack canvases create --channel <channel> [file]",
                     ));
                 }
-                if !channel && a.pos.first().is_none_or(|s| s.trim().is_empty()) {
+                if !channel
+                    && a.pos
+                        .first()
+                        .is_none_or(|s| s.trim_matches(js_space).is_empty())
+                {
                     return Err(invalid(
                         "A title is required\nSuggestion: agentio slack canvases create \"<title>\" [file]",
                     ));
                 }
             }
             let markdown = if let Some(file) = a.pos.get(if channel { 0 } else { 1 }) {
-                std::fs::read_to_string(file).map_err(|_| {
+                std::fs::read(file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).map_err(|_| {
                     invalid(format!(
                         "Cannot read {file}\nSuggestion: Check that the file exists and is readable"
                     ))
@@ -269,16 +272,18 @@ pub(super) fn prepare(a: &mut Args) -> Result<()> {
                 }
                 String::new()
             } else {
-                services::input("-")?
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)?;
+                String::from_utf8_lossy(&bytes).into_owned()
             };
-            if op == "set" && markdown.trim().is_empty() && !a.has("force") {
+            if op == "set" && markdown.trim_matches(js_space).is_empty() && !a.has("force") {
                 return Err(invalid(
                     "The Markdown is empty, which would clear the canvas\nSuggestion: Pass --force to clear it",
                 ));
             }
             a.flags.insert("markdown".into(), vec![markdown]);
         }
-        "rename" if a.arg(1)?.trim().is_empty() => {
+        "rename" if a.arg(1)?.trim_matches(js_space).is_empty() => {
             return Err(invalid("The title cannot be empty"));
         }
         "share" => {
@@ -312,7 +317,7 @@ fn access(api: &Api, id: &str, a: &Args, grant: bool) -> Result<String> {
         .flatten();
     for key in inputs
         .flat_map(|v| v.split(','))
-        .map(str::trim)
+        .map(|s| s.trim_matches(js_space))
         .filter(|s| !s.is_empty())
     {
         let (group, target) = if key.starts_with('#') || ident(key, "CG") {
@@ -409,7 +414,10 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
                     json!({"channel_id":api.channel(key)?["id"]}),
                 )
             } else {
-                ("canvases.create", json!({"title":a.arg(0)?.trim()}))
+                (
+                    "canvases.create",
+                    json!({"title":a.arg(0)?.trim_matches(js_space)}),
+                )
             };
             if let Some(md) = a.get("markdown").filter(|m| !m.is_empty()) {
                 body["document_content"] = json!({"type":"markdown","markdown":md})
@@ -421,7 +429,7 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
             let change = if op == "set" {
                 json!({"operation":"replace","document_content":{"type":"markdown","markdown":a.get("markdown").ok_or_else(||invalid("No Markdown was given"))?}})
             } else {
-                json!({"operation":"rename","title_content":{"type":"markdown","markdown":a.arg(1)?.trim()}})
+                json!({"operation":"rename","title_content":{"type":"markdown","markdown":a.arg(1)?.trim_matches(js_space)}})
             };
             api.call("canvases.edit", json!({"canvas_id":id,"changes":[change]}))?;
             if op == "set" {

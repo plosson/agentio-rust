@@ -1,5 +1,5 @@
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,readdirSync,mkdirSync} from "node:fs";
+import {statSync,existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,readdirSync,mkdirSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/slack-"),token="xoxp-synthetic-slack",webhookUrl="https://hooks.slack.com/services/fixture/secret";
 Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHRASE:"synthetic slack fixture password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
@@ -54,6 +54,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       const origin=native?"https://cdn.example.test":cdn.url.origin.replace("127.0.0.1","localhost");
       return new Response(null,{status:302,headers:{location:origin+"/signed?file=letter%20one"}});
     }
+    if(mode==="html-invalid")return new Response(new Blob(["<div class=quip-canvas-content><p>A",new Uint8Array([255]),"B</p></div>"]),{headers:{"content-type":"text/html"}});
     if(mode==="zero")return new Response(null,{status:204});
     if(mode==="batch"){
       const index=Number(method.split("/").pop());
@@ -85,7 +86,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="http")return new Response("bad",{status:403});
   if(mode==="partial"&&["conversations.leave","conversations.kick","conversations.setPurpose"].includes(method)
       &&(p.channel==="G02"||p.user==="U02"||method.endsWith("setPurpose")))return fail("restricted_action");
-  const page=(name:string,rows:any[])=>ok({[name]:p.cursor?rows.slice(2):rows.slice(0,2),response_metadata:{next_cursor:p.cursor?"":"p2"}});
+  const page=(name:string,rows:any[])=>ok({[name]:p.cursor?rows.slice(2):rows.slice(0,2),response_metadata:{next_cursor:p.cursor?"":mode==="cursor"?" p+2= ":"p2"}});
   const root={type:"message",ts:"1704067201.000001",text:"Hi <@U02> &amp; welcome",user:"U01",reply_count:1,
     files:[{id:"F000001",name:"report.bin",size:5,mimetype:"application/octet-stream"}]};
   if(mode.startsWith("cache-"))root.text=mode==="cache-incomplete"?"<@U99|unfinished":"<@W9|guest>";
@@ -154,6 +155,8 @@ async function run(args:string[],input:string,rust:boolean){
   }
   rmSync(folder,{force:true,recursive:true});
   mkdirSync(folder);
+  if(mode==="manifest-dir")mkdirSync(folder+"/manifest.json");
+  if(mode==="blocked")writeFileSync(folder+"/file","original");
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","slack::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/slack-preload.ts","../src/index.ts",...args];
   const child=Bun.spawn(cmd,{env:{...process.env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:server.url.origin,SLACK_CDN_FIXTURE:cdn.url.origin},
@@ -169,7 +172,7 @@ async function run(args:string[],input:string,rust:boolean){
   }
   const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
   assert(out!==undefined&&![token,webhookUrl].some(s=>out.includes(s)||err.includes(s)),err);
-  return {code,out,err,calls:calls.slice(),saved:readdirSync(folder).sort().map(p=>[p,readFileSync(folder+"/"+p,"hex")])};
+  return {code,out,err,calls:calls.slice(),saved:readdirSync(folder).sort().map(p=>[p,statSync(folder+"/"+p).isDirectory()?null:readFileSync(folder+"/"+p,"hex")])};
 }
 async function compare(args:string[],scenario="",ok=true,profile="demo",input=""){
   mode=scenario;
@@ -222,6 +225,21 @@ for(const scenario of ["cache-fresh","cache-miss","cache-incomplete","cache-expi
   await compare(["messages",...range,"--json"],scenario);
   assert.equal(calls.some(c=>c[0]==="users.list"),["cache-miss","cache-expired"].includes(scenario));
 }
+await compare(["attachments",...range,"--out",folder,"--json","--dry-run"],"manifest-dir",false);
+await compare(["download","F000001","--json","--out",folder],"name:"+"文".repeat(100),false);
+for(const path of ["file/nested.bin","file/","file/sub/"]){
+  await compare(["download","F000001","--json","--out",folder+"/"+path],"blocked",false);
+}
+await compare(["attachments",...range,"--out",folder+"/file","--json"],"blocked",false);
+await compare(["canvases","get","F000002","--json"],"html-invalid");
+await compare(["users","list","--json"],"cursor");
+await compare(["users","get","\ufeffU01\ufeff","--json"]);
+await compare(["users","get","a\ufeffb@example.org","--json"],"",false);
+await compare(["send","Hello","--channel","\ufeff@\ufeffAli\ufeff"]);
+await compare(["channels","invite","\ufeffC01","\ufeffU02","U02"]);
+await compare(["channels","create","\ufeffnew\ufeff"]);
+await compare(["messages","--since","2024-01-01","--until","\ufeff2024-01-02\ufeff","--json"]);
+await compare(["messages","--since","\u00852024-01-01","--json"],"",false);
 const fetchFile=["download","F000001","--json","--out",folder];
 for(const scenario of ["zero","429","scope-list","scope-empty","bad-link","cdn","cdn-chain","cdn-return","cdn-denied"]){
   await compare(fetchFile,scenario,["zero","cdn","cdn-chain","cdn-return"].includes(scenario));
@@ -294,6 +312,14 @@ for(const flags of [["--json"],[]]){
   for(const options of [[],["--dry-run"]])await compare(["attachments",...range,"--out",folder,...options,...flags]);
 }
 const canvas="F000002",doc=home+"/example.md";
+writeFileSync(doc,new Uint8Array([65,255,66]));
+await compare(["canvases","create","\ufeffTitle\ufeff",doc,"--json"]);
+await compare(["canvases","set",canvas,doc,"--json"]);
+await compare(["canvases","set",canvas,"--json"],"",false,"demo","\ufeff");
+await compare(["canvases","rename",canvas,"\ufeff","--json"],"",false);
+await compare(["canvases","rename",canvas,"\u0085","--json"]);
+await compare(["canvases","get","\ufeff"+canvas+"\ufeff","--json"],"html");
+await compare(["canvases","share",canvas,"--to","\ufeffU02\ufeff","--json"]);
 writeFileSync(doc,"# Report\n\nBody\n");
 for(const flags of [[],["--json"]]){
   const canvasCase=(args:string[],scenario="",ok=true,input="")=>compare(["canvases",...args,...flags],scenario,ok,"demo",input);
