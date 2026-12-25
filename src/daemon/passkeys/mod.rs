@@ -5,7 +5,7 @@ use crate::{
     keys::random,
 };
 use serde_cbor_2::Value as Cbor;
-use storage::{load, save, wrap};
+use storage::{load, load_for, save, wrap};
 use webauthn_rs_core::{
     WebauthnCore,
     proto::{
@@ -169,12 +169,12 @@ fn verify(origin: &str, res: &Value, state: &AuthenticationState, item: &mut Val
     item["backupEligible"] = result.backup_eligible().into();
     Ok(())
 }
-pub(super) fn enabled(home: &Path) -> bool {
-    load(home).is_ok_and(|f| !items(&f, "passkeys").is_empty())
+pub(super) fn enabled(vault: VaultRef<'_>) -> bool {
+    load_for(vault).is_ok_and(|f| !items(&f, "passkeys").is_empty())
 }
 impl Passkeys {
-    pub fn options(&mut self, home: &Path, origin: &str) -> Result<Value> {
-        let file = load(home)?;
+    pub fn options(&mut self, vault: VaultRef<'_>, origin: &str) -> Result<Value> {
+        let file = load_for(vault)?;
         let keys = items(&file, "passkeys");
         let (mut opts, state) = assertion_options(origin, keys)?;
         let mut salts = json!({});
@@ -193,14 +193,14 @@ impl Passkeys {
     }
     pub fn unlock(
         &mut self,
-        home: &Path,
+        vault: VaultRef<'_>,
         origin: &str,
         res: &Value,
         resident: Option<&str>,
     ) -> Result<Zeroizing<String>> {
         let challenge = client(res, origin)?;
         let state = take(&mut self.authentication, &challenge, origin)?;
-        let mut file = load(home)?;
+        let mut file = load_for(vault)?;
         let item = file["passkeys"]
             .as_array_mut()
             .unwrap()
@@ -217,7 +217,7 @@ impl Passkeys {
             pw = Zeroizing::new(current.into());
         }
         item["lastUsedAt"] = now().into();
-        save(home, &file)?;
+        save(vault.home, &file)?;
         Ok(pw)
     }
     pub fn mint(&mut self, challenge: Vec<u8>) -> Result<Value> {
@@ -240,7 +240,7 @@ impl Passkeys {
 impl Passkeys {
     pub fn register(
         &mut self,
-        home: &Path,
+        vault: VaultRef<'_>,
         origin: &str,
         sid: &str,
         step: &str,
@@ -248,7 +248,7 @@ impl Passkeys {
         pw: &str,
     ) -> Result<Value> {
         let rp = core(origin)?;
-        let mut file = load(home)?;
+        let mut file = load_for(vault)?;
         let res = &body["response"];
         let expired = |_| {
             Error(
@@ -342,7 +342,7 @@ impl Passkeys {
         k["wrapped"] = wrap(pw, &output(res)?, text(&k, "prfSalt"))?.into();
         let response = json!({"passkey":public(&k)});
         file["passkeys"].as_array_mut().unwrap().push(k);
-        save(home, &file)?;
+        save(vault.home, &file)?;
         Ok(response)
     }
 }
@@ -401,14 +401,14 @@ pub(super) fn page_on_boot(home: &Path, unlocked: bool, json: bool) {
     });
 }
 pub(super) fn manage(
-    home: &Path,
+    vault: VaultRef<'_>,
     origin: &str,
     method: &str,
     op: &str,
     data: &Value,
     body: &Value,
 ) -> Result<(u16, Value)> {
-    let mut file = load(home)?;
+    let mut file = load_for(vault)?;
     match (method, op) {
         ("GET", "") => {
             let keys = items(&file, "passkeys")
@@ -456,6 +456,6 @@ pub(super) fn manage(
         }
         _ => return Err(Error("NOT_FOUND", "Unknown passkey action".into())),
     }
-    save(home, &file)?;
+    save(vault.home, &file)?;
     Ok((204, Value::Null))
 }

@@ -21,9 +21,9 @@ async function seed(names:string[]){
   });
   writeFileSync(trace,"");
 }
-async function run(hours:string,locked:boolean,task:(ctx:any)=>Promise<void>){
+async function run(hours:string,locked:boolean,task:(ctx:any)=>Promise<void>,cmd=[cli]){
   let logs="";
-  const child=spawn(cli,["daemon","start","--host","127.0.0.1","--port","0","--json"],{
+  const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--host","127.0.0.1","--port","0","--json"],{
     env:{...process.env,AGENTIO_KEEPALIVE_HOURS:hours,AGENTIO_PASSPHRASE:locked?"":process.env.AGENTIO_PASSPHRASE}
   });
   const lines=createInterface({input:child.stdout});
@@ -122,3 +122,77 @@ await run("1",false,async({logs})=>{
   assert.equal((await loadVault()).credentials.rotating.blocked.count,99);
 });
 console.log("Keepalive schedule, refresh serialization, hub renewal, dashboard metadata and locking checks passed");
+
+// Keep plugin insertion order deliberately different from profile-list order.
+const plugins=process.env.AGENTIO_PLUGIN_PATHS!;
+const extra=plugins+"/alpha.ts";
+writeFileSync(extra,readFileSync(plugins+"/rotating.ts","utf8").replaceAll("rotating","alpha"));
+const traces:string[]=[];
+for(const cmd of [["bun","../src/index.ts"],[cli]]){
+  await seed(["stale"]);
+  await updateVault(v=>{
+    v.config.profiles.alpha=[{name:"idle"}];
+    v.credentials.alpha={idle:{name:"idle",count:0,secret:"fixture"}};
+  });
+  await run("1",false,async({logs})=>{
+    await waitFor(()=>logs().includes("outcome=pass"));
+    traces.push(events());
+  },cmd);
+}
+assert.equal(traces[0],"idle refresh 0\nstale refresh 0\n");
+assert.equal(traces[1],traces[0]);
+await updateVault(v=>{delete v.config.profiles.alpha;delete v.credentials.alpha});
+unlinkSync(extra);
+console.log("Scheduled plugin refresh order matched Bun");
+
+// A pointer switch leaves the old vault file and its timestamp unchanged.
+// Use the same passphrase so decryption alone cannot distinguish the two.
+unlinkSync(home+"/release-blocked");
+await seed(["blocked","idle"]);
+const owner=process.env.AGENTIO_HOME!,other=home+"/second";
+const command=(dir:string,...args:string[])=>{
+  const result=Bun.spawnSync([cli,...args],{env:{...process.env,AGENTIO_HOME:dir},timeout:6000});
+  assert.equal(result.exitCode,0,result.stderr.toString());
+  return result.stdout.toString().trim();
+};
+const pointer=(dir:string)=>readFileSync(dir+"/vault.path","utf8").trim();
+const original=pointer(owner);
+command(other,"vault","init","--no-migrate");
+command(other,"secrets","profile","add","--profile","new");
+const second=pointer(other);
+await run("1",true,async({url,call,unlock,logs})=>{
+  await unlock();
+  await waitFor(()=>events().includes("blocked refresh"));
+  const old=command(owner,"key","create","prior","--url",url,"--all");
+  const next=command(other,"key","create","current","--url",url,"--all");
+  const active=await call("/v1/device",{name:"pending"});
+  const before=readFileSync(original);
+  const oldSession=await call("/ui/api/session");
+  assert(oldSession.authenticated);
+  command(owner,"vault","set",second);
+  const after=await call("/ui/api/session");
+  assert(after.locked && !after.authenticated,"old session survived a vault switch");
+  await unlock();
+  assert.deepEqual((await call("/ui/api/authorize")).requests,[]);
+  const poll=await fetch(url+"/v1/device/token",{method:"POST",body:JSON.stringify({deviceCode:active.deviceCode})});
+  assert.equal(poll.status,404);
+  const profiles=async(token:string)=>fetch(url+"/v1/profiles",{headers:{authorization:"Bearer "+token}});
+  assert.equal((await profiles(old)).status,401);
+  assert.equal((await profiles(next)).status,200);
+  assert.deepEqual((await call("/ui/api/profiles")).profiles.map(p=>p.name),["new"]);
+  writeFileSync(home+"/release-blocked","ok");
+  await waitFor(()=>events().includes("blocked completed"));
+  await waitFor(()=>logs().includes("outcome=pass refreshed=0 fresh=1"));
+  assert(!events().includes("idle refresh"));
+  assert(readFileSync(original).equals(before));
+  const result=await fetch(url+"/v1/profiles/secrets/new/credentials",{
+    method:"POST",headers:{authorization:"Bearer "+next}});
+  assert.equal(result.status,200);
+  assert(existsSync(other+"/usage.db"));
+  command(other,"secrets","profile","add","--profile","later");
+  assert.deepEqual((await call("/ui/api/profiles")).profiles.map(p=>p.name),["new","later"]);
+  command(owner,"vault","set",original);
+  assert((await call("/health")).locked);
+  assert.equal((await profiles(next)).status,503);
+});
+console.log("Live vault switches isolated browser sessions, device approvals, refreshes, API keys and usage");

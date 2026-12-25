@@ -103,14 +103,16 @@ impl Keepalive {
         if self.next.is_some_and(|t| t <= Instant::now()) {
             self.next = None;
             let mut pass = Pass::default();
-            for (svc, entries) in data["config"]["profiles"].as_object().into_iter().flatten() {
-                for name in entries
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(vault::name)
-                {
-                    pass.queue.push_back((svc.clone(), name.to_owned()));
+            if let Some(profiles) = data["config"]["profiles"].as_object() {
+                for svc in vault::service_order(profiles, &state.extensions["services"]) {
+                    for name in profiles[svc]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(vault::name)
+                    {
+                        pass.queue.push_back((svc.clone(), name.to_owned()));
+                    }
                 }
             }
             self.pass = Some(pass);

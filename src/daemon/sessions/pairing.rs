@@ -79,8 +79,8 @@ impl Pending {
         }
     }
 
-    fn commit(&self, id: &str, home: &Path, pw: Option<&str>) -> Result<Value> {
-        let mut store = Store::open_with(home.to_owned(), &Args::default(), pw)?;
+    fn commit(&self, id: &str, vault: VaultRef<'_>, pw: Option<&str>) -> Result<Value> {
+        let mut store = vault.open(pw)?;
         if !self.permitted(id, &store.data) {
             return Err(denied());
         }
@@ -122,7 +122,7 @@ impl Pending {
                 .as_object()
                 .is_some_and(|entries| entries.values().all(|v| v["sessionId"] != old))
         {
-            let _ = fs::remove_dir_all(home.join("sessions").join(SERVICE).join(old));
+            let _ = fs::remove_dir_all(vault.home.join("sessions").join(SERVICE).join(old));
         }
         Ok(store.data)
     }
@@ -144,10 +144,11 @@ impl Sessions {
     }
     pub(in crate::daemon) fn advance_pairings(
         &mut self,
-        home: &Path,
+        vault: VaultRef<'_>,
         data: &mut Value,
         pw: Option<&str>,
     ) -> bool {
+        let home = vault.home;
         self.outcomes
             .retain(|_, o| o.ended.elapsed() < Duration::from_secs(600));
         let mut changed = false;
@@ -164,7 +165,7 @@ impl Sessions {
                 Err(Error(_, msg)) => json!({"state":"error","message":msg}),
             };
             if status["state"] == "paired" {
-                match p.commit(id, home, pw) {
+                match p.commit(id, vault, pw) {
                     Ok(updated) => {
                         *data = updated;
                         changed = true

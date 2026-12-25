@@ -42,7 +42,15 @@ pub(super) fn load(home: &Path) -> Result<Value> {
         json!({"version":1,"vaultPath":path,"userHandle":random::<32>(),"passkeys":[],"notify":null}),
     )
 }
+pub(super) fn load_for(vault: VaultRef<'_>) -> Result<Value> {
+    let file = load(vault.home)?;
+    if Path::new(text(&file, "vaultPath")) != vault.path {
+        return Err(config("Vault changed during passkey operation"));
+    }
+    Ok(file)
+}
 pub(super) fn save(home: &Path, file: &Value) -> Result<()> {
+    let _lock = crate::store::writer_lock(home)?;
     if fs::read_to_string(home.join("vault.path"))?.trim() != text(file, "vaultPath") {
         return Err(config("Vault changed during passkey operation"));
     }

@@ -1,10 +1,7 @@
 //! One exchange at a time per profile, shared by scheduled and on-demand work.
 //! Only the daemon loop can authorize a response or commit a replacement.
 use super::*;
-use crate::{
-    lifecycle::{Refresh, exchange},
-    store::Store,
-};
+use crate::lifecycle::{Refresh, exchange};
 use std::thread::JoinHandle;
 
 pub(super) struct Job {
@@ -121,10 +118,9 @@ impl Job {
         let Some(next) = result? else {
             return Ok(false);
         };
-        let mut store = Store::open_with(home.to_owned(), &Args::default(), Some(password))?;
+        let mut store = VaultRef { home, path }.open(Some(password))?;
         authorize(&store.data)?;
-        if store.path != path
-            || store.data["credentials"][svc][name] != old
+        if store.data["credentials"][svc][name] != old
             || store.data["config"]["mcp"][svc] != definition
             || !crate::google::items(&store.data["config"]["profiles"], svc)
                 .iter()

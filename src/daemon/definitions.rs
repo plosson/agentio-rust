@@ -20,7 +20,7 @@ fn reached(data: &Value, key: &Value, id: &str) -> bool {
         .any(|p| allowed(key, id, p))
 }
 pub(super) fn route(
-    home: &Path,
+    vault: VaultRef<'_>,
     req: &mut Request,
     id: &str,
     data: &Value,
@@ -56,7 +56,7 @@ pub(super) fn route(
     } else {
         None
     };
-    let result = write(home, req, id, password, token, body);
+    let result = write(vault, req, id, password, token, body);
     Audit::new(json, key, action, id, "-").finish(&result);
     result.unwrap_or_else(error_response)
 }
@@ -102,14 +102,14 @@ fn read_definition(req: &mut Request, id: &str) -> Result<(Value, Value)> {
 }
 
 fn write(
-    home: &Path,
+    vault: VaultRef<'_>,
     req: &Request,
     id: &str,
     password: Option<&str>,
     token: &str,
     body: Option<(Value, Value)>,
 ) -> Result<(u16, Value)> {
-    let mut store = crate::store::Store::open_with(home.to_owned(), &Args::default(), password)?;
+    let mut store = vault.open(password)?;
     let key = request_key(req, &store.data, token)
         .filter(|k| manages(k))
         .ok_or_else(denied)?;

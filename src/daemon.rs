@@ -72,6 +72,32 @@ fn request_key<'a>(req: &Request, data: &'a Value, token: &str) -> Option<&'a Va
         authenticate(req, data)
     }
 }
+/// Every operation in one iteration must refer to the same vault, even
+/// when a CLI process changes vault.path while a request is being read.
+#[derive(Clone, Copy)]
+struct VaultRef<'a> {
+    home: &'a Path,
+    path: &'a Path,
+}
+impl VaultRef<'_> {
+    fn open(self, password: Option<&str>) -> Result<crate::store::Store> {
+        let store =
+            crate::store::Store::open_with(self.home.to_owned(), &Args::default(), password)?;
+        // Store holds the writer lock through the caller's commit.
+        if store.path != self.path {
+            return Err(Error("VAULT_LOCKED", "Vault changed during request".into()));
+        }
+        Ok(store)
+    }
+}
+
+// Atomic replacements can have identical modification times.
+fn stamp(path: &Path) -> Option<(u64, u64, std::time::SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino(), m.modified().ok()?))
+}
+
 fn touch_due(key: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
     key["lastUsedAt"]
         .as_str()
@@ -82,12 +108,12 @@ fn touch_due(key: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
 // The request may have raced a key rotation, revocation or a scope change.
 // Reauthenticate under the writer lock and use the fresh vault for dispatch.
 fn touch_key(
-    home: &Path,
+    vault: VaultRef<'_>,
     request: &Request,
     pw: Option<&str>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Value> {
-    let mut store = crate::store::Store::open_with(home.to_owned(), &Args::default(), pw)?;
+    let mut store = vault.open(pw)?;
     let revoked = || Error("AUTH_FAILED", "Unauthorized".into());
     let key = authenticate(request, &store.data).ok_or_else(revoked)?;
     if touch_due(key, now) {
@@ -152,6 +178,14 @@ fn error_response(Error(code, detail): Error) -> (u16, Value) {
     };
     (status, body)
 }
+fn respond(req: Request, (code, body): (u16, Value)) {
+    let _ = req.respond(
+        Response::from_string(body.to_string())
+            .with_status_code(code)
+            .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+            .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
+    );
+}
 struct State {
     json: bool,
     extensions: Value,
@@ -165,14 +199,14 @@ struct State {
     bad_tokens: limits::Limits,
 }
 impl State {
-    fn respond(&mut self, home: &Path, req: &mut Request) -> (u16, Value) {
+    fn respond(&mut self, vault: VaultRef<'_>, req: &mut Request) -> (u16, Value) {
         let raw = req.url().to_owned();
         let path = raw.split('?').next().unwrap_or("");
         let method = req.method().as_str();
         if path.starts_with("/ui/api/") || path == "/v1/device" || path == "/v1/device/token" {
             return match self.admin.handle(
                 &self.extensions,
-                home,
+                vault,
                 req,
                 path,
                 &mut self.data,
@@ -217,7 +251,7 @@ impl State {
         }
         let now = chrono::Utc::now();
         let (data, key) = if !std::ptr::eq(key, &*LOCAL_OWNER) && touch_due(key, now) {
-            let updated = match touch_key(home, req, self.admin.password(), now) {
+            let updated = match touch_key(vault, req, self.admin.password(), now) {
                 Ok(updated) => updated,
                 Err(Error("AUTH_FAILED", _)) => return (401, json!({"error":"Unauthorized"})),
                 Err(_) => return (503, json!({"error":"Vault unavailable"})),
@@ -233,12 +267,12 @@ impl State {
         if let Some(rest) = path.strip_prefix("/v1/sessions/") {
             return self
                 .sessions
-                .route(home, req, rest, data, key, self.json)
+                .route(vault.home, req, rest, data, key, self.json)
                 .unwrap_or_else(error_response);
         }
         if let Some(id) = path.strip_prefix("/v1/services/") {
             return definitions::route(
-                home,
+                vault,
                 req,
                 id,
                 data,
@@ -275,7 +309,7 @@ impl State {
                 _ => "delete",
             };
             let result = write_profile(
-                home,
+                vault,
                 req,
                 svc,
                 id,
@@ -421,6 +455,9 @@ pub fn run(
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register_usize(signal, stopping.clone(), signal as usize)?;
     }
+    let pointer = home.join("vault.path");
+    let mut selected = Path::new(path).to_owned();
+    let mut modified = stamp(&selected);
     let data = if let Some(pw) = password.as_deref() {
         let store = crate::store::Store::open_with(home.to_owned(), &Args::default(), Some(pw))?;
         if store.path != Path::new(path) {
@@ -456,8 +493,6 @@ pub fn run(
         limits: Default::default(),
         bad_tokens: Default::default(),
     };
-    let stamp = || fs::metadata(path).and_then(|m| m.modified()).ok();
-    let mut modified = stamp();
     let info = json!({"url":url,"pid":std::process::id(),"token":state.sessions.token});
     if let Err(Error(_, message)) =
         crate::store::private(&record, format!("{info}\n").as_bytes(), false)
@@ -501,39 +536,61 @@ pub fn run(
         if stopping.load(Ordering::Relaxed) != 0 {
             break;
         }
-        let current = stamp();
+        let target = fs::read_to_string(&pointer).unwrap_or_default();
+        let path = Path::new(target.trim());
+        if path != selected {
+            // A new vault is a new authentication boundary. Never carry the
+            // previous browser sessions, device approvals or workers across it.
+            state.data = None;
+            state.admin.switch_vault();
+            // The very request that observes the switch may unlock the
+            // next vault. Discard old exchanges before dispatching it,
+            // even if both vaults contain an identical copy of a profile.
+            let cancelled =
+                || error_response(Error("VAULT_LOCKED", "Vault changed during request".into()));
+            for (_, req) in state.refresh.running.drain(..) {
+                respond(req, cancelled());
+            }
+            for req in pending.drain(..) {
+                respond(req, cancelled());
+            }
+            state.sessions.reconcile(home, None);
+            keepalive = Default::default();
+            selected = path.to_owned();
+            modified = None;
+            log(json, "Vault selection changed; sign in again to unlock");
+        }
+        let vault = VaultRef { home, path };
+        let current = stamp(path);
         if current != modified || current.is_none() {
-            state.data = state.admin.password().and_then(|pw| {
-                crate::store::Store::open_with(home.to_owned(), &Args::default(), Some(pw))
-                    .ok()
-                    .map(|s| s.data)
-            });
+            state.data = state
+                .admin
+                .password()
+                .and_then(|pw| vault.open(Some(pw)).ok().map(|s| s.data));
             if state.data.is_none() {
                 state.admin.lock()
             }
             modified = current;
         }
-        if completed.is_none()
-            && keepalive.poll(&mut state, home, Path::new(path), request.as_ref())
-        {
+        if completed.is_none() && keepalive.poll(&mut state, home, path, request.as_ref()) {
             modified = None;
         }
         state.sessions.reconcile(home, state.data.as_ref());
         if let Some(data) = state.data.as_mut()
             && state
                 .sessions
-                .advance_pairings(home, data, state.admin.password())
+                .advance_pairings(vault, data, state.admin.password())
         {
             modified = None;
         }
         state.sessions.poll(state.data.as_ref());
-        state.poll_checks(home, Path::new(path), &keepalive);
+        state.poll_checks(home, path, &keepalive);
         if state.admin.dirty {
             modified = None;
             state.admin.dirty = false;
         }
         let (req, code, body) = if let Some((job, req)) = completed {
-            let (code, body) = state.refreshed(home, Path::new(path), job, &req);
+            let (code, body) = state.refreshed(home, path, job, &req);
             (req, code, body)
         } else {
             let Some(mut req) = request else { continue };
@@ -559,9 +616,9 @@ pub fn run(
                 continue;
             }
             let was_locked = state.data.is_none();
-            let (code, body) = state.respond(home, &mut req);
+            let (code, body) = state.respond(vault, &mut req);
             if was_locked != state.data.is_none() {
-                keepalive.poll(&mut state, home, Path::new(path), None);
+                keepalive.poll(&mut state, home, path, None);
             }
             if let Some(report) = state.admin.check.take() {
                 state.checks.submit(report, req);
@@ -616,7 +673,7 @@ pub fn run(
                     .log(&outcome, body["refreshed"].as_bool());
             }
             crate::usage::record(
-                Path::new(path),
+                path,
                 crate::usage::Event {
                     svc: &svc,
                     profile: &profile,
@@ -768,7 +825,7 @@ fn decode_name(segment: &str) -> Result<String> {
     Ok(id)
 }
 fn write_profile(
-    home: &Path,
+    vault: VaultRef<'_>,
     req: &mut Request,
     svc: &str,
     id: &str,
@@ -790,7 +847,7 @@ fn write_profile(
     let svc = svc.to_owned();
     // Open under the write lock and authenticate again against the current
     // key. A cached grant cannot survive revocation or a concurrent rename.
-    let mut store = crate::store::Store::open_with(home.to_owned(), &Args::default(), pw)?;
+    let mut store = vault.open(pw)?;
     if method == "PUT" {
         for k in ["readOnly", "replaceOnly"] {
             if let Some(v) = body.get(k) {

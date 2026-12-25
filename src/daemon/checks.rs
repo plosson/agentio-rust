@@ -257,14 +257,6 @@ impl Queue {
             .any(|j| refresh::Job::conflicts(&j.service, &j.name, req))
     }
 }
-fn respond(req: Request, (code, body): (u16, Value)) {
-    let _ = req.respond(
-        Response::from_string(body.to_string())
-            .with_status_code(code)
-            .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
-            .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
-    );
-}
 impl State {
     pub(super) fn poll_checks(
         &mut self,

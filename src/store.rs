@@ -159,7 +159,7 @@ fn decode(s: &str, pw: &str, stored: bool) -> Result<Value> {
     Ok(v)
 }
 
-fn writer_lock(home: &Path) -> Result<fs::File> {
+pub(crate) fn writer_lock(home: &Path) -> Result<fs::File> {
     directory(home)?;
     let lock = fs::OpenOptions::new()
         .create(true)

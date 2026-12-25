@@ -1,5 +1,5 @@
 use super::*;
-use crate::{keys, login, store::Store};
+use crate::{keys, login};
 use zeroize::Zeroizing;
 struct Pending {
     started: Instant,
@@ -136,6 +136,10 @@ impl Admin {
         self.passkeys = passkeys::Passkeys::default();
         self.sessions.clear();
     }
+    pub fn switch_vault(&mut self) {
+        self.lock();
+        self.requests.clear();
+    }
     fn device(&mut self, req: &mut Request, path: &str) -> Result<(u16, Value)> {
         if req.method().as_str() != "POST" {
             return Ok((405, json!({})));
@@ -198,7 +202,7 @@ impl Admin {
     pub fn handle(
         &mut self,
         cat: &Value,
-        home: &Path,
+        vault: VaultRef<'_>,
         req: &mut Request,
         path: &str,
         data: &mut Option<Value>,
@@ -247,7 +251,7 @@ impl Admin {
         if path == "/ui/api/session" && method == "GET" {
             return Ok((
                 200,
-                json!({"authenticated":auth,"locked":data.is_none(),"passkeys":passkeys::enabled(home)}),
+                json!({"authenticated":auth,"locked":data.is_none(),"passkeys":passkeys::enabled(vault)}),
             ));
         }
         if path == "/ui/api/unlock" && method == "POST" {
@@ -257,9 +261,7 @@ impl Admin {
                 .as_str()
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| invalid("passphrase is required"))?;
-            let store = self
-                .failures
-                .verify(|| Store::open_with(home.to_owned(), &Args::default(), Some(pw)))?;
+            let store = self.failures.verify(|| vault.open(Some(pw)))?;
             *data = Some(store.data);
             self.resident = Some(Zeroizing::new(pw.into()));
             self.signed_in(secure);
@@ -320,7 +322,7 @@ impl Admin {
             }
             if public {
                 match op {
-                    "/unlock/options" => return Ok((200, self.passkeys.options(home, &origin)?)),
+                    "/unlock/options" => return Ok((200, self.passkeys.options(vault, &origin)?)),
                     "/handoff" => {
                         self.passkeys.redeem(&input)?;
                         if data.is_none() {
@@ -344,12 +346,12 @@ impl Admin {
                         };
                         passkeys::core(&origin)?;
                         let pw = self.passkeys.unlock(
-                            home,
+                            vault,
                             &origin,
                             &input["response"],
                             self.resident.as_deref().map(String::as_str),
                         )?;
-                        let store = Store::open_with(home.to_owned(), &Args::default(), Some(&pw))
+                        let store = vault.open(Some(&pw))
                             .map_err(|error| match error {
                                 Error("AUTH_FAILED", _) if self.resident.is_none() => Error("AUTH_FAILED",
                                     "This passkey was set up before the passphrase changed.\nSuggestion: Unlock with the passphrase once; the passkey refreshes the next time you use it.".into()),
@@ -380,9 +382,7 @@ impl Admin {
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| invalid("passphrase is required"))?;
-                    self.failures.verify(|| {
-                        Store::open_with(home.to_owned(), &Args::default(), Some(password))
-                    })?;
+                    self.failures.verify(|| vault.open(Some(password)))?;
                 }
                 let pw = self
                     .resident
@@ -391,10 +391,10 @@ impl Admin {
                 return Ok((
                     200,
                     self.passkeys
-                        .register(home, &origin, &sid, step, &input, pw)?,
+                        .register(vault, &origin, &sid, step, &input, pw)?,
                 ));
             }
-            return passkeys::manage(home, &origin, &method, op, current, &input);
+            return passkeys::manage(vault, &origin, &method, op, current, &input);
         }
         if !auth {
             return Err(Error("AUTH_FAILED", "Unauthorized".into()));
@@ -445,8 +445,7 @@ impl Admin {
                 }
                 "/ui/api/services" => return Ok((200, dashboard::services(current, cat))),
                 "/ui/api/usage" => {
-                    let path = fs::read_to_string(home.join("vault.path"))?;
-                    return Ok((200, crate::usage::dashboard(Path::new(path.trim()))?));
+                    return Ok((200, crate::usage::dashboard(vault.path)?));
                 }
                 "/ui/api/status" => {
                     let test = enabled(req.url(), "test");
@@ -464,7 +463,7 @@ impl Admin {
             if method == "GET" && action == Some("status") {
                 return self.check(sid, current, cat, true, Some((&svc, &id)));
             }
-            let mut store = Store::open_with(home.to_owned(), &Args::default(), self.password())?;
+            let mut store = vault.open(self.password())?;
             return match (method.as_str(), action) {
                 ("PATCH", None) => {
                     dashboard::profile(sessions, &mut store, &svc, &id, Some(read(req)?))
@@ -519,11 +518,7 @@ impl Admin {
             r.answer = json!({"status":"denied"});
             return Ok((204, Value::Null));
         }
-        let mut store = Store::open_with(
-            home.to_owned(),
-            &Args::default(),
-            self.resident.as_ref().map(|s| s.as_str()),
-        )?;
+        let mut store = vault.open(self.resident.as_ref().map(|pw| pw.as_str()))?;
         let mut replaced = Value::Null;
         if let Some(r) = &decision {
             let old = lookup(&store.data, &r.proof);

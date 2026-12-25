@@ -45,7 +45,7 @@ async function exercise(cmd:string[]){
   `);
   cli(["vault","init","--no-migrate"]);
   const path=readFileSync(home+"/vault.path","utf8").trim();
-  const names=["static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","fast","readonly","probe","echo"];
+  const names=["static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","slow5","fast","readonly","probe","echo"];
   const data={version:1,config:{profiles:{
     rotator:[...names.map(name=>({name,readOnly:name==="readonly"})),"empty"],
     retired:["gone","empty"],whatsapp:["device"],secrets:["shared"]
@@ -143,6 +143,28 @@ async function exercise(cmd:string[]){
       await waitFor("slow4 done");
       assert.equal((await saved()).credentials.rotator.slow4.count,0);
       console.log("Revocation, profile replacement and vault lock during refresh passed");
+      const unlock=async()=>{
+        const res=await fetch(url+"/ui/api/unlock",{method:"POST",
+          headers:{"content-type":"application/json"},body:JSON.stringify({passphrase:phrase})});
+        assert.equal(res.status,200);
+      };
+      await unlock();
+      const changing=request("rotator/slow5");
+      await waitFor("slow5 start");
+      const waiting=request("rotator/slow5");
+      await Bun.sleep(125);
+      const before=readFileSync(path),copy=home+"/copy.enc";
+      writeFileSync(copy,before);
+      writeFileSync(home+"/vault.path",copy+"\n");
+      await unlock();
+      assert.equal((await changing).status,503);
+      assert.equal((await waiting).status,503);
+      release("slow5");
+      await waitFor("slow5 done");
+      assert.equal((await request("rotator/slow5",false,"?refresh=false")).value.credentials.count,0);
+      assert(readFileSync(path).equals(before));
+      assert(readFileSync(copy).equals(before));
+      console.log("Vault switch cancelled running and queued refreshes across identical vault copies");
     }
     return events;
   }finally{
