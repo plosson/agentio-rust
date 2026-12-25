@@ -1,9 +1,10 @@
 use crate::{ask::optional, cli::*, plugins::Context, services};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
     let key = setup::answer_or_ask(
-        &json!({"label":"API key","kind":"secret"}),
+        &json!({"label":"API key","kind":"secret","help":"console.typesafe.ai → Settings → Keys"}),
         a.get("api-key"),
     )?;
     let model = setup::answer_or_ask(
@@ -48,7 +49,7 @@ fn api_error(status: u16, data: &Value, key: &str) -> Error {
     ]
     .into_iter()
     .flatten()
-    .map(str::trim)
+    .map(|s| s.trim_matches(js_space))
     .find(|s| !s.is_empty())
     .map(|s| crate::oauth::redact_with(s.to_owned(), [key], "[api key]"));
     match status{
@@ -69,18 +70,46 @@ fn jev(key: &str, model: Option<&str>, state: Value, q: Value) -> Result<Value> 
         .as_deref()
         .filter(|s| s.starts_with("http://127.0.0.1:"))
         .unwrap_or(url);
-    let mut res = services::request_raw("POST", url, Some(key), payload).map_err(|_| {
+    let body = js_json(&payload, false);
+    let timeout = Duration::from_secs(60);
+    let agent = services::http_agent(timeout);
+    let mut res = services::follow_redirects(
+        "POST",
+        url,
+        timeout,
+        services::FETCH_REDIRECT_LIMIT,
+        |method, target, authorized, remaining| {
+            macro_rules! headers {
+                ($req:expr) => {{
+                    let request = $req
+                        .config()
+                        .timeout_global(Some(remaining))
+                        .build()
+                        .header("Accept", "application/json");
+                    if authorized {
+                        request.header("Authorization", format!("Bearer {key}"))
+                    } else {
+                        request
+                    }
+                }};
+            }
+            if method == "POST" {
+                headers!(agent.post(target))
+                    .header("Content-Type", "application/json")
+                    .send(body.as_str())
+            } else {
+                headers!(agent.get(target)).call()
+            }
+            .map_err(|_| Error("NETWORK_ERROR", "Jev request failed".into()))
+        },
+    )
+    .map_err(|_| {
         Error(
             "NETWORK_ERROR",
             "Cannot reach Jev at api.typesafe.ai\nSuggestion: Check your network and retry".into(),
         )
     })?;
-    let reply: Value = res
-        .body_mut()
-        .with_config()
-        .limit(32 * 1024 * 1024)
-        .read_json()
-        .unwrap_or_default();
+    let reply = services::response_json(res.body_mut(), 32 * 1024 * 1024).unwrap_or_default();
     if !res.status().is_success() {
         return Err(api_error(res.status().as_u16(), &reply, key));
     }
@@ -119,6 +148,7 @@ fn question(a: &Args, op: &str) -> Result<(Value, f64)> {
             if opts.len() > 255 {
                 return Err(invalid("A choice takes at most 255 options"));
             }
+            q["criteria"] = json!({});
             for raw in opts {
                 let (key, desc) = raw
                     .split_once('=')
@@ -127,6 +157,11 @@ fn question(a: &Args, op: &str) -> Result<(Value, f64)> {
                     .ok_or_else(|| {
                         invalid(format!("--option must be key=description, not \"{raw}\""))
                     })?;
+                // Assignment to __proto__ on the reference plain object
+                // with a string value does not create an own property.
+                if key == "__proto__" {
+                    continue;
+                }
                 if q["criteria"].get(key).is_some() {
                     return Err(invalid(format!("--option \"{key}\" is given twice")));
                 }
@@ -212,12 +247,15 @@ pub fn run(ctx: &Context) -> Result<()> {
     let v = jev(key, model, state, q)?;
     let n = v["noul"].as_f64().unwrap_or_default();
     if a.has("json") {
-        println!("{v}")
+        println!("{}", js_json(&v, false))
     } else {
         let confidence = fixed_two(v["confidence"].as_f64().unwrap_or_default());
         match op.as_str() {
             "choice" => println!("{} {confidence}", v["choice"].as_str().unwrap()),
-            "score" => println!("{} (confidence {confidence})", v["score"].as_f64().unwrap()),
+            "score" => println!(
+                "{} (confidence {confidence})",
+                decimal_string(v["score"].as_f64().unwrap())
+            ),
             _ => println!(
                 "{} {}",
                 if n >= threshold { "yes" } else { "no" },

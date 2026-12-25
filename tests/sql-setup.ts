@@ -16,12 +16,6 @@ function run(cmd:string[],args:string[],input?:string){
   for(const secret of ["fake@secret","fake%40secret","postgres://demo","mysql://demo"]){
     assert(!out.includes(secret)&&!err.includes(secret),"diagnostics leaked connection material");
   }
-  // Bun's masked password widget redraws on stdout. Rust hides terminal
-  // echo and writes its question on stderr. Compare all other output.
-  if(input!==undefined){
-    out=out.slice(out.lastIndexOf("\x1b[?25h")<0?0:out.lastIndexOf("\x1b[?25h")+6);
-    err=err.replace("? Connection URL: ","");
-  }
   return {status:result.exitCode,out,err};
 }
 try{

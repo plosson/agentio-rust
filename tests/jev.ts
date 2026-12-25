@@ -3,15 +3,26 @@ import {existsSync,mkdtempSync} from "node:fs";
 assert(existsSync("/.dockerenv") && process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/jev-"),key="fixtureSecretJev12345";
 const calls:any[]=[];
-let mode="",count=0;
+let mode="",count=0,failures=0;
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
-  const payload=await req.json();
-  calls.push([req.method,req.headers.get("authorization")==="Bearer "+key,req.headers.get("accept"),req.headers.get("content-type"),payload]);
+  const raw=await req.text();
+  const payload=raw?JSON.parse(raw):null;
+  calls.push([req.method,req.headers.get("authorization")==="Bearer "+key,req.headers.get("accept"),req.headers.get("content-type"),payload,raw,new URL(req.url).pathname]);
+  if(mode.startsWith("redirect")&&new URL(req.url).pathname==="/")
+    return new Response(null,{status:Number(mode.slice(8)),headers:{location:"/next"}});
+  if(mode==="bom-error")return new Response("\ufeff"+JSON.stringify({error:"\ufeff "+key+" rejected \ufeff"}),{status:422});
+  if(mode==="whitespace")return Response.json({error:"\ufeff",message:"useful"},{status:500});
+  if(mode==="bad-detail")return Response.json({detail:[null,1,{msg:"\ufeffone"},{msg:3},{msg:"two\ufeff"}]},{status:422});
+  if(mode==="invalid")return new Response("html");
+  if(mode==="empty")return new Response(null,{status:204});
   if(mode==="plain")return new Response("html",{status:502});
   if(Number(mode))return Response.json(mode==="422"?{detail:[{msg:"first"},{msg:"second"}]}:
     mode==="400"?{}:{error:{message:"  rejected "+key+"  "}},{status:Number(mode)});
-  const type=payload.questions.answer.type;
+  const type=payload?.questions.answer.type??"noul";
   const answer=type==="noul"?{type,noul:0.125}:type==="choice"?{type,choice:"a",confidence:0.875}:{type,score:1,confidence:0.125};
+  if(mode==="bom")return new Response("\ufeff"+JSON.stringify({answers:{answer}}));
+  if(mode==="numeric")return Response.json({answers:{answer:{...answer,score:1e-7,confidence:-0.125,noul:1e21,extra:{"12":true,"1":null}}},usage:{cost:1e-6}});
+  if(mode==="large")return new Response('{"answers":{"answer":{"type":"score","score":9007199254740993,"confidence":1.0}}}');
   if(mode==="wrong")return Response.json({answers:{answer:{type:"score",score:2}}});
   return Response.json({answers:{answer},...mode==="fallback"?{}:{model:"served",usage:{tokens:12}}});
 }});
@@ -31,9 +42,10 @@ async function compare(args:string[],scenario="",input="",status?:number){
   mode=scenario;
   const cmd=["jev",...args];
   const expected=await run(cmd,input,false),actual=await run(cmd,input,true);
-  try{assert.deepEqual(actual,expected)}catch(e){console.error(args,scenario,expected,actual);throw e}
+  try{assert.deepEqual(actual,expected)}catch(e){console.error("FAILED",args.join(" ").replaceAll(key,"[key]"),scenario,e.message.slice(0,550));failures++}
   if(status!==undefined)assert.equal(expected.code,status,JSON.stringify(expected));
   assert(expected.calls.every(c=>c[1]));
+  if(scenario.startsWith("redirect"))assert.equal(expected.calls.length,2);
   count++;
 }
 for(const args of [["yesno"],["yesno","--bad"],["yesno"," "],["yesno","Q","--json"],["yesno","Q","--model"," "],
@@ -44,6 +56,7 @@ const yes=["yesno"," Q ","--state","text"];
 await compare(yes,"","",3);
 await compare(yes,"","extra",6);
 const setup=["profile","add","--api-key",key,"--model"," custom "];
+for(const input of ["","abc","\n","\x04","abc\x03",key+"\n","bad\x15"+key+"\r"])await compare(["profile","add","--model","custom"],"401",input);
 await compare(["profile","add","--api-key"," "]);
 await compare(setup,"401");
 await compare([...setup,"--read-only"],"","",0);
@@ -56,8 +69,17 @@ for(const flags of [[],["--json"]]){
 }
 await compare(["yesno","\ufeff Q \ufeff"],"","\ufeff state \ufeff",1);
 for(const input of ["true","1","null","[invalid","  hello  "])await compare(["yesno","Q"],"",input,1);
+for(const mode of ["redirect301","redirect302","redirect303","redirect307","redirect308","bom","bom-error","whitespace","bad-detail","invalid","empty","numeric"]){
+  await compare(yes,mode);
+  await compare([...yes,"--json"],mode);
+}
+for(const mode of ["numeric","large"])for(const flags of [[],["--json"]])
+  await compare(["score","Q","--level","low","--level","high",...flags],mode,"s");
+await compare(["choice","Q","--option","__proto__=x","--option","other=y"],"","s");
+await compare(["yesno","Q"],"",'{"value":1.0,"7":0.000001,"2":9007199254740993,"data":[-0,1e21]}');
 await compare(["profile","add","--profile","other","--api-key",key,"--model"," "],"","",0);
 await compare([...yes,"--profile","other"],"","",1);
 await compare(["profile","add","--profile","prompt","--api-key",key]);
 server.stop(true);
+assert.equal(failures,0);
 console.log("Matched",count,"Jev CLI cases including typed answers, requests and exit codes");

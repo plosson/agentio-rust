@@ -477,6 +477,8 @@ pub fn json_error(raw: &str, e: &serde_json::Error) -> String {
     }
 }
 
+mod js_json;
+pub(crate) use js_json::js_json;
 mod choice;
 mod editor;
 pub use choice::{checkbox, select, select_default};
@@ -496,7 +498,7 @@ pub fn decimal_prefix(input: &str) -> String {
     decimal_string(decimal_number(input))
 }
 
-/// JavaScript's spelling for a parsed integer, including rounded large values.
+/// JavaScript's decimal and exponent thresholds, including negative zero.
 pub(crate) fn decimal_string(value: f64) -> String {
     if value.is_nan() {
         return "NaN".into();
@@ -505,6 +507,8 @@ pub(crate) fn decimal_string(value: f64) -> String {
     let sign = if value < 0. { "-" } else { "" };
     if !n.is_finite() {
         format!("{sign}Infinity")
+    } else if n > 0. && n < 1e-6 {
+        format!("{sign}{n:e}")
     } else if n >= 1e21 {
         format!("{sign}{n:e}").replace('e', "e+")
     } else {
@@ -608,6 +612,9 @@ fn server_inputs() {
 // formatting uses ties to even. A binary float halfway between cents
 // has a reduced denominator of exactly eight.
 pub fn fixed_two(n: f64) -> String {
+    if n.abs() >= 1e21 {
+        return decimal_string(n);
+    }
     if n == 0.0 {
         return "0.00".into();
     }

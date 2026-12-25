@@ -9,6 +9,7 @@ enum Feedback {
     Visible,
     Confirm,
     Masked,
+    PipedMask,
     Hidden,
 }
 
@@ -162,6 +163,72 @@ impl Line {
     }
 }
 
+/// Setup uses Inquirer's masked widget even on a pipe. Its progress goes
+/// to stdout and must never include the actual answer.
+pub(super) fn setup_password(label: &str) -> Result<String> {
+    if io::stdin().is_terminal() {
+        password(&format!("? {label}: "))
+    } else {
+        validated(label, Feedback::PipedMask, None, |_| Ok(()))
+    }
+}
+
+struct MaskedPrompt<'a> {
+    label: &'a str,
+    base: usize,
+    width: usize,
+    column: usize,
+}
+
+impl<'a> MaskedPrompt<'a> {
+    fn start(label: &'a str) -> io::Result<Self> {
+        let base = label.chars().count() + 4;
+        write!(io::stdout(), "? {label}\x1b[{base}G")?;
+        Ok(Self {
+            label,
+            base,
+            width: 0,
+            column: base,
+        })
+    }
+
+    fn update(&mut self, width: usize, cursor: usize, submitted: bool) -> io::Result<()> {
+        let mut out = io::stdout().lock();
+        let column = self.base + cursor;
+        if column != self.column {
+            write!(out, "\x1b[{column}G")?;
+            self.column = column;
+        }
+        // Keep redraw traffic bounded for long piped tokens.
+        if (width != self.width && width <= 256) || submitted {
+            let mask = if width == 0 {
+                String::new()
+            } else {
+                format!(" {}", "*".repeat(width))
+            };
+            {
+                write!(
+                    out,
+                    "\x1b[2K\x1b[G? {}{mask}\x1b[{}G",
+                    self.label,
+                    self.base + width
+                )?;
+            }
+            if submitted {
+                write!(
+                    out,
+                    "\x1b[2K\x1b[G✔ {}{mask}\x1b[{}G\n\x1b[?25h",
+                    self.label,
+                    self.base + width
+                )?;
+                out.flush()?;
+            }
+        }
+        self.width = width;
+        Ok(())
+    }
+}
+
 pub(super) fn password(label: &str) -> Result<String> {
     validated_password(label, |_| Ok(()))
 }
@@ -256,12 +323,20 @@ fn edit_line(
             }
             Ok(())
         };
-    draw(&mut output, &line, default)?;
+    let mut piped = if feedback == Feedback::PipedMask {
+        Some(MaskedPrompt::start(label)?)
+    } else {
+        draw(&mut output, &line, default)?;
+        None
+    };
     let mut masked = 0;
     let mut position = 0;
     let mut escape = Vec::new();
     loop {
         output.flush()?;
+        if piped.is_some() {
+            io::stdout().flush()?;
+        }
         let mut byte = [0];
         // A password is submitted only on Enter. An exhausted pipe or
         // Ctrl+D on an empty line closes the prompt without running the
@@ -275,6 +350,9 @@ fn edit_line(
         let at_end = line.cursor == before;
         match byte[0] {
             b'\n' | b'\r' => {
+                if let Some(prompt) = &mut piped {
+                    prompt.update(prompt.width, 0, true)?;
+                }
                 if terminal {
                     write!(output, "\r\n")?;
                 }
@@ -301,6 +379,10 @@ fn edit_line(
                 return Ok(Some(std::mem::take(&mut *line.value)));
             }
             3 => {
+                if piped.is_some() {
+                    write!(io::stdout(), "\n\x1b[?25h")?;
+                    io::stdout().flush()?;
+                }
                 if terminal {
                     write!(output, "\r\n")?;
                 }
@@ -360,7 +442,7 @@ fn edit_line(
             }
             b => line.edit(b, &mut input)?,
         }
-        if !tty || feedback == Feedback::Hidden {
+        if (!tty && piped.is_none()) || feedback == Feedback::Hidden {
             continue;
         }
         if visible {
@@ -397,6 +479,12 @@ fn edit_line(
                 line.value[..line.cursor].encode_utf16().count(),
             )
         };
+        if let Some(prompt) = &mut piped {
+            prompt.update(width, cursor, false)?;
+            masked = width;
+            position = cursor;
+            continue;
+        }
         if width != masked {
             if position < masked {
                 write!(output, "\x1b[{}C", masked - position)?

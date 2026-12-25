@@ -148,7 +148,7 @@ pub(crate) fn answer_or_ask(spec: &Value, given: Option<&str>) -> Result<String>
                 text(&choices[index], "value").to_string()
             }
         }
-        "secret" => question(&format!("? {label}: "), true)?,
+        "secret" => super::editor::setup_password(label)?,
         _ => {
             if let Some(help) = spec["help"].as_str().filter(|s| !s.is_empty()) {
                 eprintln!("{help}")

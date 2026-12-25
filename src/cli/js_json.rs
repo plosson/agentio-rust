@@ -1,0 +1,81 @@
+use super::decimal_string;
+use serde_json::Value;
+use std::fmt::Write;
+
+// JSON.stringify enumerates canonical array indices before other keys.
+// Non-index properties retain insertion order, including "4294967295".
+fn index(key: &str) -> u32 {
+    key.parse::<u32>()
+        .ok()
+        .filter(|n| n.to_string() == key)
+        .unwrap_or(u32::MAX)
+}
+
+/// Serialize a JSON value with the reference CLI's object order and Number
+/// precision. SQL prints indented results, while API payloads use compact JSON.
+pub(crate) fn js_json(value: &Value, pretty: bool) -> String {
+    fn render(value: &Value, out: &mut String, pretty: bool, depth: usize) {
+        let (open, close) = match value {
+            Value::Object(_) => ('{', '}'),
+            Value::Array(_) => ('[', ']'),
+            Value::Number(n) => {
+                out.push_str(&decimal_string(n.as_f64().unwrap()));
+                return;
+            }
+            _ => {
+                write!(out, "{value}").unwrap();
+                return;
+            }
+        };
+        out.push(open);
+        let mut first = true;
+        let mut item = |key: Option<&String>, child: &Value| {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            if pretty {
+                write!(out, "\n{:width$}", "", width = 2 * depth + 2).unwrap();
+            }
+            if let Some(key) = key {
+                out.push_str(&serde_json::to_string(key).unwrap());
+                out.push(':');
+                if pretty {
+                    out.push(' ');
+                }
+            }
+            render(child, out, pretty, depth + 1);
+        };
+        match value {
+            Value::Object(map) if !map.keys().map(|k| index(k)).is_sorted() => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_by_key(|(k, _)| index(k));
+                entries.into_iter().for_each(|(k, v)| item(Some(k), v));
+            }
+            Value::Object(map) => map.iter().for_each(|(k, v)| item(Some(k), v)),
+            Value::Array(items) => items.iter().for_each(|v| item(None, v)),
+            _ => unreachable!(),
+        }
+        if pretty && !first {
+            write!(out, "\n{:width$}", "", width = 2 * depth).unwrap();
+        }
+        out.push(close);
+    }
+    let mut out = String::new();
+    render(value, &mut out, pretty, 0);
+    out
+}
+
+#[test]
+fn compact_and_indented_numbers_and_keys() {
+    let v: Value = serde_json::from_str(
+        r#"{"10":-0,"x":1.0,"2":9007199254740993,"01":[1e-7,1e-6,1e20,1e21],"empty":{}}"#,
+    )
+    .unwrap();
+    let compact = r#"{"2":9007199254740992,"10":0,"x":1,"01":[1e-7,0.000001,100000000000000000000,1e+21],"empty":{}}"#;
+    assert_eq!(js_json(&v, false), compact);
+    assert_eq!(
+        js_json(&v, true).split_whitespace().collect::<String>(),
+        compact
+    );
+}
