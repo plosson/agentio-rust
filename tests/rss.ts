@@ -1,8 +1,9 @@
+import sax from "sax";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/rss-");
-const env={...process.env,HOME:home,AGENTIO_HOME:home+"/config",
+const env={TZ:process.env.TZ??"UTC",...process.env,HOME:home,AGENTIO_HOME:home+"/config",
   AGENTIO_PASSPHRASE:"synthetic RSS passphrase",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
 const rust=["./target/release/agentio"],bun=["bun","../src/index.ts"];
 const body="<p>First &amp; second&nbsp; &copy; &#128640;</p><p>Another<br>line</p><ul><li>a</li><li>b</li></ul>";
@@ -37,7 +38,32 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   const u=new URL(req.url);
   calls.push([u.pathname+u.search,req.headers.get("user-agent")!,req.headers.get("accept")!]);
   const xml=(s:string)=>new Response(s,{headers:{"content-type":"application/rss+xml"}});
+  const hop=Number(u.searchParams.get("hop")??0);
+  const redirect=(status:number,location:string)=>new Response(null,{status,headers:{Connection:"close",Location:location}});
   switch(u.pathname){
+    case "/entities":return xml(rss('<item><title>&COPY; &eacute; &AMP;</title><guid>chars</guid><description><![CDATA[&copy; &unknown;]]></description></item>', Object.keys(sax.ENTITIES).map(name=>"&"+name+";").join("|")));
+    case "/multiline":return calls.length===1?xml(rss()):xml(rss("","First\nEmoji 🕊 </other>"));
+    case "/multilineEntity":return calls.length===1?xml(rss()):xml(rss("","First\nEmoji 🕊 &unknown;"));
+    case "/chain":return hop<5?redirect(307,"?hop="+(hop+1)):xml(rss());
+    case "/tooMany":return hop<6?redirect(308,"?hop="+(hop+1)):xml(rss());
+    case "/htmlChain":return hop<8?redirect(302,"?hop="+(hop+1)):new Response('<link rel="alternate" type="application/rss+xml" href="/news">');
+    case "/choices":return redirect(300,"/news");
+    case "/changedLoop":return calls.length===1?xml(rss()):redirect(302,"/changedLoop");
+    case "/extensions":return xml(rss('<item xmlns:blog="urn:blog"><title>Custom</title><blog:tag>one</blog:tag><vendor:score x:key="a">2</vendor:score><dc:creator>Author</dc:creator></item>'));
+    case "/clock":return xml('<feed xmlns="http://www.w3.org/2005/Atom"><title>Dates</title>'+
+      ["2026-03-14T08:30:00","2026-07-14T12:00","2026-03-29T02:30:00","2026-10-25T02:30:00","2026-03-14T24:00:00Z","2026-02-29"].map((date,i)=>"<entry><title>Post "+i+"</title><updated>"+date+"</updated></entry>").join("")+"</feed>");
+    case "/invalidDate":return calls.length===1?xml(rss()):xml('<feed><entry><updated>bad</updated></entry></feed>');
+    case "/brokenTag":return calls.length===1?xml(rss()):xml('<rss version="2.0"><channel><title>Broken</channel></rss>');
+    case "/truncated":return calls.length===1?xml(rss()):xml('<rss version="2.0"><channel>');
+    case "/unescaped":return calls.length===1?xml(rss()):xml(rss("","AT&T News"));
+    case "/bareAmp":return calls.length===1?xml(rss()):xml(rss("","A & B"));
+    case "/unknownEntity":return calls.length===1?xml(rss()):xml(rss("","A &unknown; B"));
+    case "/utf16":return new Response(Buffer.from(rss("","Café 中文"),"utf16le"),{headers:{"content-type":"text/xml; encoding=utf16le"}});
+    case "/ascii":return new Response(Buffer.from(rss("","Café"),"latin1"),{headers:{"content-type":"text/xml; charset=ascii"}});
+    case "/parameter":return new Response(Buffer.from(rss("","Café"),"latin1"),{headers:{"content-type":"text/xml; charset=latin1; other=foo"}});
+    case "/declaration":return xml('<!DOCTYPE rss>'+rss().split("?>")[1]);
+    case "/extensionFeed":return xml(rss("<item><title>Feed</title><custom:thing>yes</custom:thing></item>"));
+
     case "/news":case "/fallback/atom.xml":case "/sub/my-feed":return xml(rss());
     case "/legacy":return xml(rss().replace('version="2.0"','version="0.91"'));
     case "/rdf":return xml(rdf);
@@ -73,6 +99,13 @@ async function compare(path:string,op:string,flags:string[]=[],ok=true){
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
   count++;
 }
+await compare("entities","get",["chars"]);
+for(const path of ["entities","chain","htmlChain","choices","extensions","extensionFeed","clock","utf16","ascii","parameter","declaration"]){
+  await compare(path,"info");
+  await compare(path,"articles");
+}
+for(const path of ["bareAmp","unescaped","multiline","multilineEntity","tooMany","changedLoop","invalidDate","brokenTag","truncated","unknownEntity"])await compare(path,"info",[],false);
+for(const value of ["2026","2026-03","2026-03-14T08:30","2026-03-13T24:00:00Z"])await compare("news","articles",["--since",value]);
 for(const path of ["news","legacy","rdf","atom","empty","unbound","many","changed","relative","sub","absolute","fallback","redirect","latin","news/"]){
   await compare(path,"info");
   await compare(path,"articles");
@@ -85,5 +118,10 @@ for(const value of ["0","1","-1","-100","2.1","3tail","invalid"," +2","1e2","999
 for(const value of ["2026-03-14","2026-03-14T08:00:00Z","2026-03-14T08:00:01Z","2030-01-01","bad",""])await compare("news","articles",["--since",value]);
 await compare("atom","articles",["--since","2026-03-15","--limit","1"]);
 for(const path of ["unknown","missing","broken","badxml","notfeed"])await compare(path,"info",[],false);
+if(env.TZ!=="Europe/Brussels"){
+  env.TZ="Europe/Brussels";
+  await compare("clock","articles");
+  await compare("news","articles",["--since","2026-03-14T08:30"]);
+}
 server.stop(true);
 console.log("Matched "+count+" RSS CLI cases including discovery requests, RSS, RDF, Atom, date filtering and output");

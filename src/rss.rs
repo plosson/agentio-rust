@@ -1,7 +1,11 @@
-use crate::cli::*;
+use crate::{
+    cli::*,
+    services::{FETCH_REDIRECT_LIMIT, RedirectFailure, redirect_chain},
+};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use std::time::Duration;
 
+mod entities;
 mod parse;
 use parse::{Article, Feed};
 
@@ -18,8 +22,7 @@ impl Client {
     fn new() -> Self {
         Self(
             ureq::Agent::config_builder()
-                .max_redirects(5)
-                .timeout_global(Some(Duration::from_secs(60)))
+                .max_redirects(0)
                 .http_status_as_error(false)
                 .build()
                 .into(),
@@ -27,19 +30,60 @@ impl Client {
     }
 
     fn fetch(&self, url: &str, html: bool) -> Result<String> {
-        let req = self.0.get(url);
-        let req = if html {
-            req.header("User-Agent", "agentio-rss/1.0")
-                .header("Accept", "*/*")
-        } else {
-            req.header("User-Agent", "rss-parser")
-                .header("Accept", "application/rss+xml")
+        let timed_out = || parse_error("Error: Request timed out after 60000ms");
+        let network = || {
+            Error(
+                "NETWORK_ERROR",
+                format!(
+                    "Cannot reach feed: {url}\nSuggestion: Check the URL and your internet connection"
+                ),
+            )
         };
-        let mut res=req.call().map_err(|e|match e{
-            ureq::Error::Timeout(_)=>parse_error("Error: Request timed out after 60000ms"),
-            ureq::Error::TooManyRedirects=>parse_error("Error: Too many redirects"),
-            _=>Error("NETWORK_ERROR",format!("Cannot reach feed: {url}\nSuggestion: Check the URL and your internet connection"))
-        })?;
+        // The XML reader uses rss-parser's five redirects and one 60s budget.
+        // Discovering an HTML alternate link is a separate fetch request.
+        let mut res = redirect_chain(
+            "GET",
+            url,
+            (!html).then_some(Duration::from_secs(60)),
+            if html { FETCH_REDIRECT_LIMIT } else { 5 },
+            |cause| match cause {
+                RedirectFailure::Limit => parse_error("Error: Too many redirects"),
+                RedirectFailure::Timeout => timed_out(),
+                RedirectFailure::Invalid => network(),
+            },
+            |_, target, _, remaining| {
+                let req = self
+                    .0
+                    .get(target)
+                    .config()
+                    .timeout_global(remaining)
+                    .build();
+                let req = if html {
+                    req.header("User-Agent", "agentio-rss/1.0")
+                        .header("Accept", "*/*")
+                } else {
+                    req.header("User-Agent", "rss-parser")
+                        .header("Accept", "application/rss+xml")
+                };
+                let mut reply = req.call().map_err(|e| match e {
+                    ureq::Error::Timeout(_) => timed_out(),
+                    _ => network(),
+                })?;
+                // rss-parser follows every 3xx with a nonempty Location.
+                if !html && reply.status().is_redirection() {
+                    if reply
+                        .headers()
+                        .get("location")
+                        .is_some_and(|v| !v.is_empty())
+                    {
+                        *reply.status_mut() = ureq::http::StatusCode::FOUND;
+                    } else {
+                        reply.headers_mut().remove("location");
+                    }
+                }
+                Ok(reply)
+            },
+        )?;
         let status = res.status();
         if !status.is_success() {
             return Err(parse_error(&format!(
@@ -52,12 +96,23 @@ impl Client {
             .get("content-type")
             .and_then(|h| h.to_str().ok())
             .unwrap_or_default();
+        // rss-parser captures up to the next whitespace, including any
+        // punctuation attached to the encoding name.
         let encoding = content_type
-            .split(';')
-            .filter_map(|s| s.split_once('='))
-            .find(|(k, _)| matches!(k.trim(), "charset" | "encoding"))
-            .map(|(_, v)| v.trim().to_ascii_lowercase())
-            .unwrap_or_default();
+            .match_indices(['c', 'e'])
+            .find_map(|(i, _)| {
+                let suffix = &content_type[i..];
+                let after = suffix
+                    .strip_prefix("charset")
+                    .or_else(|| suffix.strip_prefix("encoding"))?;
+                after
+                    .trim_start()
+                    .strip_prefix('=')?
+                    .split_ascii_whitespace()
+                    .next()
+            })
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let bytes = res
             .body_mut()
             .with_config()
@@ -65,6 +120,7 @@ impl Client {
             .read_to_vec()
             .map_err(|_| parse_error("Error: Unable to read response"))?;
         Ok(match encoding.as_str() {
+            "ascii" if !html => bytes.into_iter().map(|b| char::from(b & 0x7f)).collect(),
             "iso-8859-1" | "latin1" | "binary" if !html => {
                 bytes.into_iter().map(char::from).collect()
             }
@@ -83,7 +139,7 @@ impl Client {
     }
 
     fn discover(&self, input: &str) -> Result<String> {
-        let mut base = input.trim().to_owned();
+        let mut base = input.trim_matches(js_space).to_owned();
         if !base.starts_with("http://") && !base.starts_with("https://") {
             base.insert_str(0, "https://")
         }
@@ -177,29 +233,22 @@ fn advertised(html: &str, base: &str) -> Option<String> {
 }
 
 fn date(raw: &str) -> Option<DateTime<Utc>> {
-    let s = raw.trim();
-    if let Ok(d) = DateTime::parse_from_rfc3339(s).or_else(|_| DateTime::parse_from_rfc2822(s)) {
-        return Some(d.to_utc());
+    if let Some(ms) = dates::absolute_time(raw) {
+        return DateTime::from_timestamp_millis(ms);
     }
+    let s = raw.trim_matches(js_space);
     let plain = s.split_once(", ").map_or(s, |(_, v)| v);
     for fmt in ["%d %b %Y %H:%M:%S %z", "%d %b %Y %H:%M %z"] {
         if let Ok(d) = DateTime::parse_from_str(plain, fmt) {
             return Some(d.to_utc());
         }
     }
-    for fmt in [
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M:%S",
-        "%d %b %Y %H:%M:%S GMT",
-    ] {
-        if let Ok(d) = NaiveDateTime::parse_from_str(plain, fmt) {
-            return Some(d.and_utc());
-        }
+    if let Ok(d) = NaiveDateTime::parse_from_str(plain, "%d %b %Y %H:%M:%S GMT") {
+        return Some(d.and_utc());
     }
     for fmt in ["%Y-%m-%d", "%m/%d/%Y", "%B %e, %Y", "%d %b %Y"] {
         if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
-            return Some(d.and_hms_opt(0, 0, 0)?.and_utc());
+            return dates::local_datetime(d.and_hms_opt(0, 0, 0)?).map(|d| d.to_utc());
         }
     }
     None

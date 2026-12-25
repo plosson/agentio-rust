@@ -178,7 +178,7 @@ fn snippet(s: &str) -> String {
             .text()
             .collect();
     }
-    let clean = plain.trim();
+    let clean = plain.trim_matches(js_space);
     if clean.is_empty() {
         s.into()
     } else {
@@ -217,7 +217,7 @@ fn article(n: Node<'_, '_>, atom: bool) -> Result<Article> {
         item.link = field(n, "link");
         item.date = field(n, "pubDate");
         if item.date.is_empty() {
-            item.date = iso(&field(n, "dc:date")).unwrap_or_default()
+            item.date = iso(field(n, "dc:date").trim_matches(js_space)).unwrap_or_default()
         }
         item.categories = n
             .children()
@@ -295,27 +295,113 @@ fn parse_root(root: Node<'_, '_>) -> Result<Feed> {
     Ok(feed)
 }
 
+pub(super) fn bad_xml() -> Error {
+    invalid("Invalid RSS feed format\nSuggestion: The URL may not be an RSS feed")
+}
+
+// xml2js reports zero-based lines and counts UTF-16 units through the
+// offending character. roxmltree points to the start of the token instead.
+fn diagnostic(source: &str, error: roxmltree::Error) -> Error {
+    use roxmltree::Error::*;
+    let pos = error.pos();
+    if matches!(error, UnclosedRootNode) {
+        let line = source.matches('\n').count();
+        let col = source
+            .rsplit('\n')
+            .next()
+            .unwrap_or("")
+            .encode_utf16()
+            .count();
+        return parse_error(&format!(
+            "Error: Unclosed root tag\nLine: {line}\nColumn: {col}\nChar: "
+        ));
+    }
+    let line = pos.row.saturating_sub(1) as usize;
+    let row = source.split('\n').nth(line).unwrap_or_default();
+    let before = row
+        .chars()
+        .take(pos.col.saturating_sub(1) as usize)
+        .map(char::len_utf8)
+        .sum::<usize>();
+    let token = &row[before..];
+    let (message, end) = match error {
+        UnexpectedCloseTag(..) => ("Unexpected close tag", '>'),
+        UnknownEntityReference(..) => ("Invalid character entity", ';'),
+        MalformedEntityReference(..) => {
+            let Some(ch) = token
+                .chars()
+                .skip(1)
+                .find(|c| !c.is_alphanumeric() && !"#._:-".contains(*c))
+            else {
+                return bad_xml();
+            };
+            if ch == ';' {
+                ("Invalid character entity", ch)
+            } else {
+                ("Invalid character in entity name", ch)
+            }
+        }
+        _ => return bad_xml(),
+    };
+    let Some(offset) = token.find(end) else {
+        return bad_xml();
+    };
+    let col = row[..before + offset].encode_utf16().count() + end.len_utf16();
+    parse_error(&format!(
+        "Error: {message}\nLine: {line}\nColumn: {col}\nChar: {end}"
+    ))
+}
+
+fn extensions(source: &str) -> Result<Feed> {
+    // xml2js handles qualified names as literal strings. Add inert bindings
+    // for undeclared publisher prefixes on a wrapper, including attributes.
+    // Scan once instead of reparsing the entire feed for each missing prefix.
+    let mut raw = source.trim_start();
+    if raw.starts_with("<?xml ") {
+        raw = raw.split_once("?>").ok_or_else(bad_xml)?.1;
+    }
+    let mut prefixes = std::collections::BTreeSet::new();
+    for token in raw.split(|c: char| c == '<' || c.is_ascii_whitespace()) {
+        let Some((name, _)) = token.split_once(':') else {
+            continue;
+        };
+        if !matches!(name, "xml" | "xmlns")
+            && name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || "._-".contains(c))
+        {
+            prefixes.insert(name);
+            if prefixes.len() > 256 {
+                return Err(bad_xml());
+            }
+        }
+    }
+    let mut wrapped = String::from("<wrapper");
+    for name in prefixes {
+        wrapped.push_str(&format!(" xmlns:{name}='urn:agentio:rss:{name}'"));
+    }
+    wrapped.push('>');
+    wrapped.push_str(raw);
+    wrapped.push_str("</wrapper>");
+    let doc = Document::parse(&wrapped).map_err(|_| bad_xml())?;
+    parse_root(
+        doc.root_element()
+            .first_element_child()
+            .ok_or_else(bad_xml)?,
+    )
+}
+
 pub(super) fn feed(xml: &str) -> Result<Feed> {
     let source = xml.trim_start_matches('\u{feff}');
-    if source.trim().is_empty() {
+    if source.trim_matches(js_space).is_empty() {
         return Err(parse_error("Error: Unable to parse XML."));
     }
-    let bad = || invalid("Invalid RSS feed format\nSuggestion: The URL may not be an RSS feed");
+    let normalized = entities::normalize(source)?;
+    let source = normalized.as_ref();
     match Document::parse(source) {
         Ok(doc) => parse_root(doc.root_element()),
-        Err(roxmltree::Error::UnknownNamespace(..)) => {
-            // Some publishers omit namespace declarations on their RSS extensions.
-            // Supply bindings on a wrapper without changing the original XML names.
-            let mut raw = source.trim_start();
-            if raw.starts_with("<?xml ") {
-                raw = raw.split_once("?>").ok_or_else(bad)?.1
-            }
-            let wrapped = format!(
-                "<wrapper xmlns:dc='dc' xmlns:content='content' xmlns:atom='atom' xmlns:rdf='rdf' xmlns:itunes='itunes' xmlns:media='media'>{raw}</wrapper>"
-            );
-            let doc = Document::parse(&wrapped).map_err(|_| bad())?;
-            parse_root(doc.root_element().first_element_child().ok_or_else(bad)?)
-        }
-        _ => Err(bad()),
+        Err(roxmltree::Error::UnknownNamespace(..)) => extensions(source),
+        Err(error) => Err(diagnostic(source, error)),
     }
 }
