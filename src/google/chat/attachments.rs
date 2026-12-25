@@ -271,21 +271,12 @@ impl<'a> Export<'a> {
             let m = map_message(raw, users)?;
             let who = sender(&m["sender"]);
             let time = text(&m, "createTime");
-            let date = time
-                .get(..10)
-                .filter(|s| {
-                    s.bytes().enumerate().all(|(i, b)| match i {
-                        4 | 7 => b == b'-',
-                        _ => b.is_ascii_digit(),
-                    })
-                })
-                .unwrap_or("unknown-date");
             for f in items(&m, "attachment") {
                 let name = nonempty(f, "contentName")
                     .or_else(|| text(f, "name").rsplit('/').next().filter(|s| !s.is_empty()))
                     .unwrap_or("attachment");
                 let base = unique(
-                    &format!("{date}_{}_{}", safe(who, true), safe(name, false)),
+                    &crate::attachment::message_filename(time, who, name),
                     self.used.get_mut().unwrap(),
                 );
                 let mut entry = json!({"messageName":m["name"],"createTime":time,"sender":who});

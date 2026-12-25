@@ -252,7 +252,7 @@ Slack supports user tokens and incoming webhooks. Use `agentio slack profile add
 
 Slack message and attachment exports read each selected conversation once. If a channel is renamed between pages, either name can select it. With no filter, the latest name appears in the export. For repeated `--channel` selectors, the last matching name wins. The member directory is cached per workspace and user for a day. Unknown mentions can trigger a refresh after an hour.
 
-Slack validates conversation history and thread replies before requesting the next page. A malformed message or file list stops collection before downloads start. If a single file lookup or download fails during an export, the other files continue. Check `manifest.json` or `manifest.csv` for the failed entries. A partial failure sets exit status 1.
+Slack validates conversation history and thread replies before requesting the next page. A malformed message or file list stops collection before downloads start. Slack keeps up to four downloads in flight and reports progress as each finishes. The manifests preserve message order. If a single file lookup or download fails during an export, the other files continue. Check `manifest.json` or `manifest.csv` for the failed entries. A partial failure sets exit status 1.
 
 Slack and Google Chat stage each download and manifest in the destination directory and replace the target atomically after the write succeeds. A failed transfer preserves an existing file.
 

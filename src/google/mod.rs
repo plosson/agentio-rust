@@ -529,7 +529,8 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
                 if initial {
                     eprintln!("Webhook Setup\n");
                 }
-                let url = crate::webhook::Webhook::Chat.ask()?;
+                let url = crate::webhook::Webhook::Chat
+                    .ask(&mut crate::cli::setup::Questions::default())?;
                 return Ok(crate::profiles::SetupResult::new(
                     "webhook",
                     json!({"type":"webhook","webhookUrl":url}),

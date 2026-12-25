@@ -61,7 +61,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     }
     if(mode==="html-invalid")return new Response(new Blob(["<div class=quip-canvas-content><p>A",new Uint8Array([255]),"B</p></div>"]),{headers:{"content-type":"text/html"}});
     if(mode==="zero")return new Response(null,{status:204});
-    if(mode==="batch"){
+    if(mode==="batch"||mode==="batch-scope"){
       const index=Number(method.split("/").pop());
       peak=Math.max(peak,++active);
       await Bun.sleep(index?90:320);
@@ -119,8 +119,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="bad-replies"&&method==="conversations.replies")return ok({messages:{}});
   if(mode==="bad-search"&&method==="search.messages")return ok({messages:{matches:[{ts:root.ts,channel:{id:"C01"},files:[null]}]}});
   if(mode.startsWith("cache-"))root.text=mode==="cache-incomplete"?"<@U99|unfinished":"<@W9|guest>";
-  if(mode==="batch")root.files=names.map((name,i)=>({id:"F00000"+i,name,size:3,mimetype:"text/plain",
-    ...i===6?{mode:"tombstone"}:{url_private_download:"https://files.slack.com/"+i}}));
+  if(mode==="batch"||mode==="batch-scope")root.files=names.map((name,i)=>({id:"F00000"+i,name,size:3,mimetype:"text/plain",
+    ...i===6?{mode:"tombstone"}:mode==="batch-scope"&&i===4?{}:{url_private_download:"https://files.slack.com/"+i}}));
   if(mode==="linked")Object.assign(root.files[0],{url_private_download:"https://files.slack.com/path"});
   if(mode==="skipped")root.files=["external","hidden_by_limit","tombstone"].map((mode,i)=>({...root.files[0],id:"F00000"+i,mode}));
   const reply={type:"message",ts:"1704067202.000002",thread_ts:root.ts,text:"Hello",user:"U02"};
@@ -143,6 +143,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     case "files.list":return ok({files:[{filetype:"quip",id:"F000002",title:"Report",user:"U01",updated:100,created:80,permalink:"https://team.slack.com/docs/T01/F000002"},
       {filetype:"quip",id:"F000003",title:"Two",user:"U02",updated:110,linked_channel_id:"G02"},{filetype:"txt",id:"F000004"}]});
     case "files.info":
+      if(mode==="batch-scope")return Response.json({ok:false,error:"missing_scope",needed:"files:read",provided:"channels:history"});
       if(mode.startsWith("info:"))return ok(JSON.parse(mode.slice(5)));
       if(mode.startsWith("name:"))return ok({file:{id:p.file,name:mode.slice(5),url_private_download:"https://files.slack.com/path"}});
       if(mode==="bad-link")return ok({file:{id:p.file,name:"bad.bin",url_private_download:"not a URL"}});
@@ -172,7 +173,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
 }});
 const folder=home+"/downloads";
-async function run(args:string[],input:string,rust:boolean){
+async function run(args:string[],input:string,rust:boolean,channel?:string){
   native=rust;peak=0;
   calls.length=0;
   rmSync(home+"/config/cache/slack",{force:true,recursive:true});
@@ -190,10 +191,31 @@ async function run(args:string[],input:string,rust:boolean){
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","slack::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/slack-preload.ts","../src/index.ts",...args];
   const child=Bun.spawn(cmd,{env:{...process.env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:server.url.origin,SLACK_CDN_FIXTURE:cdn.url.origin},
-    stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
-  const [code,text,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+    stdin:channel!==undefined?"pipe":input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
+  async function diagnostics(){
+    if(channel===undefined)return new Response(child.stderr).text();
+    child.stdin.write(input);
+    await child.stdin.flush();
+    let output="",sent=false;
+    for await(const part of child.stderr){
+      output+=Buffer.from(part).toString();
+      if(!sent&&output.includes("? Channel name: ")){
+        sent=true;
+        child.stdin.write(channel+"\n");
+        await child.stdin.end();
+      }
+    }
+    assert(sent,output);
+    return output;
+  }
+  const [code,text,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),diagnostics()]);
   let err=stderr;
-  if(mode==="batch"){
+  if(mode==="batch"||mode==="batch-scope"){
+    // Six downloads must free at least three slots before the seventh
+    // file (a tombstone) is visited. A dry run lists all seven in order.
+    const order=Array.from(err.matchAll(/^\[(\d+)\]/gm),match=>Number(match[1]));
+    if(args.includes("--dry-run"))assert.deepEqual(order,[1,2,3,4,5,6,7]);
+    else assert(order.indexOf(7)>=3,JSON.stringify(order));
     // Completions race, but the requests and progress records must all match.
     const writes=calls.filter(c=>c[0].startsWith("/storage/")).sort();
     calls.splice(0,calls.length,...calls.filter(c=>!c[0].startsWith("/storage/")),...writes);
@@ -227,7 +249,7 @@ async function setup(kind:string,secret:string,scenario="",channel=""){
   let result:any,failure:any;
   try{result=await slackProfileAdd({kind} as any,context as any)}catch(e){failure=e}
   const expected=calls.slice();
-  const actual=await run(["slack","profile","add",...kind==="token"?["--token"]:[]],secret+"\n"+channel+"\n",true);
+  const actual=await run(["slack","profile","add",...kind==="token"?["--token"]:[]],secret+"\n",true,kind==="webhook"&&!failure?channel:undefined);
   assert.deepEqual(actual.calls,expected);
   for(const log of logs)assert(actual.err.includes(log),log);
   if(failure){
@@ -265,12 +287,15 @@ for(const file of [undefined,null,{}, {id:"F000001",mode:"hidden_by_limit"}, {id
   await compare(attachments,scenario,available);
 }
 for(const patch of [{files:null},{files:[]},{files:[{},null]},{files:{}},{files:[{id:"F000001",title:"report",size:"5"}]},
-    {ts:"invalid"},{ts:"1e30"},{ts:" 1704067201 "},{ts:"0"},{ts:"1704067201.999999"}]){
+    {ts:"253402300800"},{ts:"-62167219201"},{ts:"invalid"},{ts:"1e30"},{ts:" 1704067201 "},{ts:"0"},{ts:"1704067201.999999"}]){
   const scenario="history:"+JSON.stringify(patch);
   const malformed=patch.files!==undefined&&patch.files!==null&&(!Array.isArray(patch.files)||patch.files.includes(null));
   await compare(["messages",...range,"--json"],scenario,!malformed);
   await compare([...attachments,"--dry-run"],scenario,!malformed&&!["invalid","1e30"].includes(patch.ts));
 }
+const malformedName={id:"F000001",name:42,url_private_download:"https://files.slack.com/path"};
+await compare(single,"info:"+JSON.stringify({file:malformedName}),false);
+await compare(attachments,"history:"+JSON.stringify({files:[malformedName]}),false);
 for(const kind of ["null","object"]){
   for(const [command,target,key] of [["users","users.list","members"],["channels","conversations.list","channels"],["canvases","files.list","files"]]){
     await compare([command,"list","--json"],"collection:"+target+":"+key+":"+kind,false);
@@ -316,7 +341,7 @@ for(const scenario of ["zero","429","scope-list","scope-empty","bad-link","cdn",
        ...scenario==="cdn-chain"?[["cdn","/finished",false]]:[]]);
   }
 }
-for(const name of ["...","../folder/file.txt","..\\name","  text\ufefffile.txt ","foo\u0085bar","a".repeat(114)+"🍕🍕.pdf"]){
+for(const name of ["...","../folder/file.txt","..\\name","  text\ufefffile.txt ","foo\u0085bar","a".repeat(114)+"🍕🍕.pdf","a".repeat(115)+"🍕.pdf"]){
   await compare(fetchFile,"name:"+name);
 }
 await compare(["download","\ufeffF000001\ufeff","--json","--out",folder]);
@@ -326,11 +351,26 @@ for(const dry of [true,false]){
   assert.deepEqual(manifest.map(e=>e.name),names);
   assert.deepEqual(manifest.map(e=>e.status),dry?[...Array(6).fill("planned"),"skipped"]:["saved","saved","failed","saved","saved","saved","skipped"]);
 }
+await compare(attachments,"batch-scope",false);
+const mixed=JSON.parse(readFileSync(folder+"/manifest.json","utf8"));
+assert.deepEqual(mixed.map(e=>e.status),["saved","saved","failed","saved","failed","saved","skipped"]);
+assert.match(mixed[4].error,/files:read scope for files.info/);
 cdn.stop(true);
 for(const secret of ["bad","xoxb-fake","xoxp-","xoxp-abc_invalid",token])await setup("token",secret);
 await setup("token",token,"error:invalid_auth");
 await setup("webhook","https://invalid.example/path");
 await setup("webhook",webhookUrl,"bad");
+// A closed pipe after the URL must not create a nameless webhook profile.
+mode="";
+const originalVault=readFileSync(home+"/config/vault.enc");
+const pipeArgs=["slack","profile","add","--profile","pipe"];
+for(const input of [webhookUrl+"\n",webhookUrl+"\nreports\n"]){
+  const ref=await run(pipeArgs,input,false);
+  assert(originalVault.equals(readFileSync(home+"/config/vault.enc")));
+  assert.deepEqual(await run(pipeArgs,input,true),ref);
+  assert(originalVault.equals(readFileSync(home+"/config/vault.enc")));
+  count++;
+}
 await setup("webhook",webhookUrl,"","reports");
 await setup("webhook",webhookUrl);
 

@@ -6,6 +6,22 @@ import {redirect,compareGoogle} from "./google";
 
 const api=gmail({version:"v1"}).users;
 const calls:unknown[]=[];
+// A failed filter can reject Promise.all before the independent labels
+// request arrives. Hold the first response until both requests are logged.
+let paired=false, pairs=0, release:(()=>void)|undefined;
+async function pairReads(){
+  if(!paired||calls.length>2)return;
+  if(calls.length===1){
+    await new Promise<void>(resolve=>{
+      const timer=setTimeout(()=>{release=undefined;resolve()},2000);
+      release=()=>{clearTimeout(timer);resolve()};
+    });
+  }else if(release){
+    pairs++;
+    release();
+    release=undefined;
+  }
+}
 const encoded=(s:string)=>Buffer.from(s).toString("base64url");
 const headers=Object.entries({From:"Ada",To:"one@example.org,two@example.org",Cc:"Bob,   Pat",Subject:"First",Date:"Today"}).map(([name,value])=>({name,value}));
 headers.push({name:"SUBJECT",value:"Revised"},{name:"subject",value:""});
@@ -25,6 +41,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     message.raw=mime;
   }
   calls.push({path,method:req.method,query:[...u.searchParams].sort(),body,auth:req.headers.get("authorization")});
+  await pairReads();
   if(path.includes("/missing")||path.includes("/locked")||u.searchParams.get("q")==="bad")
     return Response.json({error:{message:"Fixture failure"}},{status:path.includes("/missing")?404:403});
   if(path.endsWith("/noid"))return Response.json({threadId:"first"});
@@ -89,8 +106,12 @@ redirect(url,[api,api.messages,api.messages.attachments,api.labels,api.threads,a
 mock.module("@googleapis/gmail",()=>({gmail:()=>({users:api})}));
 const {registerGmailCommands}=await import("../../src/plugins/google/gmail/commands");
 let count=0;
-async function check(args:string[],options={}){
+async function check(args:string[],options:Parameters<typeof compareGoogle>[4]={}){
+  paired=(args[0]==="filters"&&["get","list"].includes(args[1]))||
+    (["label","filters"].includes(args[0])&&args.includes("--apply")&&args.includes("--remove")&&!args.includes("--dry-run")&&!options.invalid&&!options.readOnly);
+  pairs=0;
   await compareGoogle(registerGmailCommands,["gmail",...args],url+"/gmail/v1/users/me",calls,options);
+  if(paired)assert.equal(pairs,2,"Bun and Rust must both dispatch concurrent reads for "+args.join(" "));
   count++;
 }
 try{
@@ -125,7 +146,7 @@ try{
     ["filters","create","--from","Ada","--forward","b@example.org"],["filters","create","--query","demo","--apply","absent"],
     ["filters","delete","first","last"],["filters","delete","missing","locked","last"],["draft","delete","first","locked","last"],
     ["label","one","--apply","Urgent"],["label","one","--remove","INBOX"],["label","missing","--remove","INBOX"],
-    ["label","one","--apply","L1","--remove","inbox"],["label","one","--apply","absent"],
+    ["label","one","--apply","L1","--remove","inbox"],["label","one","--apply","absent"],["label","one","--apply","absent","--remove","inbox"],
     ["label","one","two","--apply","Urgent","--chunk-size","1"],["label","single","--thread","--apply","Urgent"],
     ["label","pair","--thread","--remove","INBOX"],["label","missing","--thread","--apply","Urgent"],
     ["archive","retry","two","--max-retries","1"],["archive","retry","two","--max-retries","0"],

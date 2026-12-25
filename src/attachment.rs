@@ -27,18 +27,10 @@ pub(crate) fn safe(raw: &str, sender: bool) -> String {
             .map(|i| &name[i..])
             .filter(|s| s.encode_utf16().count() <= 10)
             .unwrap_or("");
-        let mut budget = limit - ext.encode_utf16().count();
-        let stem = name
-            .chars()
-            .take_while(|c| {
-                if let Some(left) = budget.checked_sub(c.len_utf16()) {
-                    budget = left;
-                    true
-                } else {
-                    false
-                }
-            })
-            .collect::<String>();
+        // JavaScript slices UTF-16 code units. A split surrogate becomes
+        // a replacement character when written as a UTF-8 filesystem path.
+        let budget = limit - ext.encode_utf16().count();
+        let stem = String::from_utf16_lossy(&name.encode_utf16().take(budget).collect::<Vec<_>>());
         format!("{}{ext}", stem.trim_end_matches(js_space))
     } else {
         name.to_owned()
@@ -47,6 +39,19 @@ pub(crate) fn safe(raw: &str, sender: bool) -> String {
         name = name.replace(' ', "-")
     }
     name
+}
+
+pub(crate) fn message_filename(time: &str, sender: &str, filename: &str) -> String {
+    let date = time
+        .get(..10)
+        .filter(|s| {
+            s.bytes().enumerate().all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            })
+        })
+        .unwrap_or("unknown-date");
+    format!("{date}_{}_{}", safe(sender, true), safe(filename, false))
 }
 
 pub(crate) fn unique(base: &str, used: &mut HashSet<String>) -> String {

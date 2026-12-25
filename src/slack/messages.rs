@@ -23,7 +23,12 @@ fn date(raw: &str, end: bool) -> Result<DateTime<Utc>> {
     }
 }
 fn iso(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Millis, true)
+    use chrono::Datelike;
+    if (0..=9999).contains(&t.year()) {
+        t.to_rfc3339_opts(SecondsFormat::Millis, true)
+    } else {
+        format!("{:+07}{}", t.year(), t.format("-%m-%dT%H:%M:%S%.3fZ"))
+    }
 }
 pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;

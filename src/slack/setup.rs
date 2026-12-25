@@ -55,8 +55,9 @@ Slack Webhook Setup
 4. Copy the Webhook URL
 "#
     );
-    let url = Webhook::Slack.ask()?;
-    let channel = ask(
+    let mut questions = crate::cli::setup::Questions::default();
+    let url = Webhook::Slack.ask(&mut questions)?;
+    let channel = questions.ask(
         &json!({"label":"Channel name","kind":"text","required":false,"help":"Only for display; also the default profile name"}),
     )?;
     let mut credentials = json!({"type":"webhook","webhookUrl":url});

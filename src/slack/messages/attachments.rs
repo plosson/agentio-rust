@@ -53,6 +53,10 @@ fn file_info(api: &Api, id: &str) -> Result<Value> {
     }
 }
 
+fn filename(file: &Value) -> Result<&str> {
+    file["name"].as_str().ok_or_else(|| Error("UNKNOWN_ERROR",r#"input.normalize is not a function. (In 'input.normalize("NFC")', 'input.normalize' is undefined)"#.into()))
+}
+
 fn destination(out: Option<&str>, name: &str) -> Result<PathBuf> {
     let dir = Path::new(out.unwrap_or("."));
     if let Some(s) = out {
@@ -112,7 +116,7 @@ fn store_response(
 pub(super) fn download(api: &Api, a: &Args) -> Result<()> {
     let id = canvases::file_id(a.arg(0)?.trim_matches(js_space))?;
     let info = file_info(api, &id)?;
-    let path = destination(a.get("out"), text(&info, "name"))?;
+    let path = destination(a.get("out"), filename(&info)?)?;
     let (n, f) = save(api, &info, &path)?;
     if a.has("json") {
         println!("{:#}", json!({"path":path,"bytes":n,"file":f}))
@@ -143,13 +147,12 @@ fn progress(i: usize, e: &Value) {
         text(e, "status")
     )
 }
-pub(super) fn export(api: &Api, a: &Args, data: &Value) -> Result<bool> {
-    let dir = Path::new(a.get("out").unwrap_or("slack-attachments"));
-    mkdir(dir)?;
-    let (mut scan, mut with, mut saved, mut failed, mut skipped) = (0, 0, 0, 0, 0);
-    let mut entries = vec![];
-    let mut jobs = vec![];
-    let absolute = paths::resolve(dir)?;
+fn visit_files<'a>(
+    data: &'a Value,
+    absolute: &Path,
+    mut visit: impl FnMut(&'a Value, PathBuf, Value),
+) -> Result<(usize, usize)> {
+    let (mut scan, mut with) = (0, 0);
     let mut used = HashSet::new();
     for c in items(data, "conversations") {
         for m in items(c, "messages")
@@ -165,18 +168,13 @@ pub(super) fn export(api: &Api, a: &Args, data: &Value) -> Result<bool> {
             let time = timestamp(m)
                 .map(iso)
                 .ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid Date".into()))?;
-            let sender = m["realName"]
-                .as_str()
-                .or(m["userName"].as_str())
-                .or(m["user"].as_str())
+            let sender = ["realName", "userName", "user"]
+                .into_iter()
+                .filter_map(|key| m[key].as_str())
+                .find(|s| !s.is_empty())
                 .unwrap_or("unknown");
             for f in files {
-                let base = format!(
-                    "{}_{}_{}",
-                    time.get(..10).unwrap_or("unknown"),
-                    safe(sender, true),
-                    safe(text(f, "name"), false)
-                );
+                let base = crate::attachment::message_filename(&time, sender, filename(f)?);
                 let name = unique(&base, &mut used);
                 let path = absolute.join(name);
                 let mut e = json!({"conversationId":c["id"],"conversation":c["name"],"messageTs":m["ts"],"time":time});
@@ -194,58 +192,91 @@ pub(super) fn export(api: &Api, a: &Args, data: &Value) -> Result<bool> {
                 }
                 e["savedPath"] = json!(path);
                 e["status"] = "planned".into();
-                let i = entries.len();
-                if let Some(reason) = skip_reason(f) {
-                    e["status"] = "skipped".into();
-                    e["error"] = reason.into();
-                    skipped += 1;
-                    progress(i, &e);
-                } else if a.has("dry-run") {
-                    progress(i, &e)
-                } else {
-                    jobs.push((i, f, path))
-                }
-                entries.push(e)
+                visit(f, path, e);
             }
         }
     }
-    // Workers download in parallel. The main thread writes entries in message order.
-    let pending = std::sync::Mutex::new(jobs.into_iter());
-    std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let workers = pending.lock().unwrap().len().min(4);
-        for _ in 0..workers {
-            let tx = tx.clone();
-            let pending = &pending;
-            scope.spawn(move || {
-                loop {
-                    let Some((i, f, path)) = pending.lock().unwrap().next() else {
-                        break;
-                    };
-                    if tx.send((i, save(api, f, &path).map(|p| p.0))).is_err() {
-                        break;
+    Ok((scan, with))
+}
+
+fn completed(entries: &mut [Value], (i, result): (usize, Result<u64>)) {
+    let e = &mut entries[i];
+    match result {
+        Ok(n) => {
+            e["status"] = "saved".into();
+            e["bytes"] = n.into();
+        }
+        Err(err) => {
+            e["status"] = "failed".into();
+            e["error"] = err.message().into();
+        }
+    }
+    progress(i, e);
+}
+
+pub(super) fn export(api: &Api, a: &Args, data: &Value) -> Result<bool> {
+    use std::sync::{Mutex, mpsc};
+    const LIMIT: usize = 4;
+    let dir = Path::new(a.get("out").unwrap_or("slack-attachments"));
+    mkdir(dir)?;
+    let absolute = paths::resolve(dir)?;
+    let dry = a.has("dry-run");
+    let mut entries = vec![];
+    let (submit, jobs) = mpsc::channel::<(usize, &Value, PathBuf)>();
+    let jobs = Mutex::new(jobs);
+    let (scan, with) = std::thread::scope(|scope| {
+        let (done, results) = mpsc::channel();
+        if !dry {
+            for _ in 0..LIMIT {
+                let done = done.clone();
+                let jobs = &jobs;
+                scope.spawn(move || {
+                    loop {
+                        let Ok((i, file, path)) = jobs.lock().unwrap().recv() else {
+                            break;
+                        };
+                        let result = save(api, file, &path).map(|p| p.0);
+                        if done.send((i, result)).is_err() {
+                            break;
+                        }
                     }
-                }
-            });
-        }
-        drop(tx);
-        for (i, result) in rx {
-            let e = &mut entries[i];
-            match result {
-                Ok(n) => {
-                    e["status"] = "saved".into();
-                    e["bytes"] = n.into();
-                    saved += 1
-                }
-                Err(err) => {
-                    e["status"] = "failed".into();
-                    e["error"] = err.message().into();
-                    failed += 1
-                }
+                });
             }
-            progress(i, e);
         }
-    });
+        drop(done);
+        // Keep only four downloads outstanding. A slot opens on any
+        // completion, while each manifest row retains its original index.
+        let mut pending = 0;
+        let stats = visit_files(data, &absolute, |f, path, mut entry| {
+            let i = entries.len();
+            if let Some(reason) = skip_reason(f) {
+                entry["status"] = "skipped".into();
+                entry["error"] = reason.into();
+            }
+            entries.push(entry);
+            if dry || entries[i]["status"] == "skipped" {
+                progress(i, &entries[i]);
+                return;
+            }
+            submit.send((i, f, path)).unwrap();
+            pending += 1;
+            if pending == LIMIT {
+                completed(&mut entries, results.recv().unwrap());
+                pending -= 1;
+            }
+        });
+        drop(submit);
+        for result in results {
+            completed(&mut entries, result);
+        }
+        stats
+    })?;
+    let count_status = |status: &str| entries.iter().filter(|e| e["status"] == status).count();
+    let (saved, failed, skipped) = (
+        count_status("saved"),
+        count_status("failed"),
+        count_status("skipped"),
+    );
     let fields = [
         "conversationId",
         "conversation",

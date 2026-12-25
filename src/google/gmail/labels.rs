@@ -34,11 +34,24 @@ pub(super) fn flags<'a>(a: &'a Args, key: &str) -> &'a [String] {
 }
 pub(super) fn actions(client: &Client, a: &Args) -> Result<Value> {
     let mut action = json!({});
-    for (flag, k) in [("apply", "addLabelIds"), ("remove", "removeLabelIds")] {
-        if a.has(flag) {
-            let data = all_labels(client)?;
-            action[k] = json!(resolve(items(&data, "labels"), flags(a, flag))?);
+    let lookup = |flag| {
+        let data = all_labels(client)?;
+        resolve(items(&data, "labels"), flags(a, flag))
+    };
+    match (a.has("apply"), a.has("remove")) {
+        (true, true) => {
+            // Both lookups run before any message or filter mutation.
+            let (add, remove) = std::thread::scope(|scope| {
+                let add = scope.spawn(|| lookup("apply"));
+                let remove = lookup("remove");
+                (add.join().unwrap(), remove)
+            });
+            action["addLabelIds"] = json!(add?);
+            action["removeLabelIds"] = json!(remove?);
         }
+        (true, false) => action["addLabelIds"] = json!(lookup("apply")?),
+        (false, true) => action["removeLabelIds"] = json!(lookup("remove")?),
+        (false, false) => (),
     }
     if let Some(address) = a.get("forward").filter(|s| !s.is_empty()) {
         action["forward"] = address.into();
@@ -203,7 +216,7 @@ fn delete_many(client: &Client, a: &Args, draft: bool) -> Result<()> {
     Ok(())
 }
 pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
-    let filter = match op {
+    let (filter, labels) = match op {
         "archive" | "label" => return batch::run(Some(client), a, op),
         "filters delete" | "draft delete" => return delete_many(client, a, op == "draft delete"),
         "labels create" => {
@@ -228,29 +241,35 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                 )
                 .map_err(|e| mail_error(e, None, "Failed to create filter"))?;
             require_id(&created).map_err(|e| mail_error(e, None, "Failed to create filter"))?;
-            Ok(created)
+            (created, all_labels(client))
         }
-        "filters list" => fetch(client, "/settings/filters", None),
-        "filters get" => {
-            let id = a.arg(0)?;
-            client
-                .request(
-                    "GET",
-                    &format!("/settings/filters/{}", enc(id)),
-                    Value::Null,
-                )
-                .map_err(|e| {
-                    if e.0 == "NOT_FOUND" {
-                        Error("NOT_FOUND", format!("Filter not found: {id}"))
-                    } else {
-                        mail_error(e, None, "Gmail API error")
-                    }
-                })
+        "filters list" | "filters get" => {
+            // The label directory is independent of the requested filters.
+            std::thread::scope(|scope| {
+                let labels = scope.spawn(|| all_labels(client));
+                let filter = if op == "filters list" {
+                    fetch(client, "/settings/filters", None)
+                } else {
+                    let id = a.arg(0)?;
+                    client
+                        .request(
+                            "GET",
+                            &format!("/settings/filters/{}", enc(id)),
+                            Value::Null,
+                        )
+                        .map_err(|e| {
+                            if e.0 == "NOT_FOUND" {
+                                Error("NOT_FOUND", format!("Filter not found: {id}"))
+                            } else {
+                                mail_error(e, None, "Gmail API error")
+                            }
+                        })
+                };
+                Ok::<_, Error>((filter?, labels.join().unwrap()))
+            })?
         }
-        _ => Ok(Value::Null),
+        _ => (Value::Null, all_labels(client)),
     };
-    let labels = all_labels(client);
-    let filter = filter?;
     match op {
         "filters list" => items(&filter, "filter").iter().try_for_each(require_id),
         "filters get" => require_id(&filter),

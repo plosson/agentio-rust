@@ -10,8 +10,8 @@ pub(crate) enum Webhook {
 }
 
 impl Webhook {
-    pub fn ask(self) -> Result<String> {
-        let url = setup::ask(&json!({"label":"Webhook URL","kind":"secret"}))?;
+    pub fn ask(self, questions: &mut setup::Questions) -> Result<String> {
+        let url = questions.ask(&json!({"label":"Webhook URL","kind":"secret"}))?;
         let (prefix, reason) = match self {
             Self::Slack => (
                 "https://hooks.slack.com/",
