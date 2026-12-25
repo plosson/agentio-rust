@@ -98,6 +98,28 @@ fn run(
     args: &[&str],
     daemon_password: Option<zeroize::Zeroizing<String>>,
 ) -> Result<()> {
+    let external = external::register(cat, args)?;
+    let home = config_dir();
+    let mut hub = match home.as_deref() {
+        Some(dir) => remote::Hub::from_home(dir),
+        None => Ok(None),
+    };
+    // Load external plugins first so a hub service cannot shadow them.
+    // Discovery is best effort, including for help and local-only actions.
+    if !plugins::safe_mode()
+        && let Some(dir) = home.as_deref()
+        && let Ok(remote) = &hub
+    {
+        if let Some(client) = remote {
+            let _ = client.discover(dir, cat);
+        }
+        if matches!(
+            args,
+            [] | ["--help" | "-h"] | ["docs" | "skill", ..] | ["profile", _, "--help" | "-h"]
+        ) {
+            mcp::register(cat, dir, remote.as_ref());
+        }
+    }
     if matches!(args, ["--version" | "-V"]) {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -107,32 +129,24 @@ fn run(
         update::maybe(&parsed.path);
         return external::verify(&parsed.pos);
     }
-    let external = external::register(cat, args)?;
-    if matches!(
-        args,
-        [] | ["--help" | "-h"] | ["docs" | "skill", ..] | ["profile", _, "--help" | "-h"]
-    ) && let Some(home) = config_dir()
-    {
-        mcp::register(cat, &home);
-    }
     if let Some(&cmd) = args.first()
         && !cmd.starts_with('-')
         && cmd != "help"
         && !crate::plugins::safe_mode()
         && cat["help"].get(cmd).is_none()
-        && let Some(home) = config_dir()
+        && let Some(home) = home.as_ref()
     {
-        if let Some(hub) = remote::Hub::from_home(&home)? {
+        if let Some(hub) = hub.as_mut().map_err(|e| Error(e.0, e.1.clone()))?.take() {
             // The plugin loader leaves the command unregistered when
             // discovery fails. Explicit hub operations still surface errors.
-            return match mcp::Backend::remote(hub, &home, Some(cmd), cat) {
+            return match mcp::Backend::remote(hub, home, Some(cmd), cat) {
                 Ok(backend) => mcp::dynamic(backend, cat, args),
                 Err(_) => routing::root(cat, args).map(|_| ()),
             };
         }
         if home.join("vault.path").exists() {
             return mcp::dynamic(
-                mcp::Backend::Local(&mut store::Store::open(home, &Args::default())?),
+                mcp::Backend::Local(&mut store::Store::open(home.clone(), &Args::default())?),
                 cat,
                 args,
             );
@@ -153,7 +167,7 @@ fn run(
         println!("{output}");
         return Ok(());
     }
-    let home = config_dir().ok_or_else(|| config("Missing HOME"))?;
+    let home = home.ok_or_else(|| config("Missing HOME"))?;
     let token = home.join("token");
     if args.first() == Some(&"logout") {
         Args::parse(cat, args)?;
@@ -189,7 +203,7 @@ fn run(
     }
     if args.first() == Some(&"reauth") {
         let options = catalog::parse_hidden(cat, args)?;
-        if let Some(hub) = remote::Hub::from_home(&home)? {
+        if let Some(hub) = hub? {
             return Err(hub.local_only("reauth"));
         }
         update::maybe(&options.path);
@@ -242,14 +256,6 @@ fn run(
             std::process::exit(1)
         }
         return Err(no_vault());
-    }
-    let hub = remote::Hub::from_home(&home);
-    if !plugins::safe_mode()
-        && let Ok(Some(remote)) = &hub
-    {
-        // The Bun plugin loader obtains the listing before command parsing.
-        // A failed probe never hides syntax errors or prevents local actions.
-        let _ = remote.listing();
     }
     let mut a = Args::parse(cat, args)?;
     // A replacement process must inherit the original, unread stdin.

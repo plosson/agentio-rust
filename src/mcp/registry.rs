@@ -28,9 +28,9 @@ pub(crate) fn registered(id: &str, def: &Value, cat: &Value) -> bool {
 
 // Documentation must remain usable without a passphrase or a reachable hub.
 // Read a snapshot without acquiring the writer lock or changing saved credentials.
-fn definitions(home: &Path, cat: &Value) -> Option<Value> {
-    let mut snapshot = match Hub::from_home(home).ok()? {
-        Some(hub) => Backend::remote(hub, home, None, cat).ok()?.data()["config"]["mcp"].clone(),
+fn definitions(home: &Path, cat: &Value, hub: Option<&Hub>) -> Option<Value> {
+    let mut snapshot = match hub {
+        Some(hub) => hub.discover(home, cat).ok()?.snapshot(),
         None => {
             let path = std::fs::read_to_string(home.join("vault.path")).ok()?;
             let mut data = vault::read(home, path.trim())?;
@@ -55,11 +55,8 @@ fn commands(id: &str, def: &Value, cat: &Value) -> Result<Vec<help::Command>> {
     }
     Ok(result)
 }
-pub fn register(cat: &mut Value, home: &Path) {
-    if crate::plugins::safe_mode() {
-        return;
-    }
-    let Some(Value::Object(defs)) = definitions(home, cat) else {
+pub fn register(cat: &mut Value, home: &Path, hub: Option<&Hub>) {
+    let Some(Value::Object(defs)) = definitions(home, cat, hub) else {
         return;
     };
     let mut rows = vec![];

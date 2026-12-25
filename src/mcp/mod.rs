@@ -2,7 +2,7 @@ mod oauth;
 pub use oauth::refresh;
 mod backend;
 pub use backend::Backend;
-pub(crate) use backend::{remote_definition, save_remote_definition};
+pub(crate) use backend::{RemoteCatalog, save_remote_definition};
 mod definition;
 pub use definition::parse_definition;
 mod flags;

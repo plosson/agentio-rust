@@ -11,6 +11,7 @@ pub struct Hub {
     source: &'static str,
     agent: ureq::Agent,
     listing: std::sync::OnceLock<Result<Value>>,
+    catalog: std::sync::OnceLock<Result<crate::mcp::RemoteCatalog>>,
 }
 impl Hub {
     pub fn local_only(&self, command: &str) -> Error {
@@ -58,6 +59,7 @@ impl Hub {
             source,
             agent: hub_agent(),
             listing: Default::default(),
+            catalog: Default::default(),
         })
     }
     // A Hub belongs to one CLI invocation. Dynamic registration, command
@@ -65,6 +67,12 @@ impl Hub {
     pub(crate) fn listing(&self) -> Result<&Value> {
         self.listing
             .get_or_init(|| self.request("GET", "/v1/profiles", Value::Null))
+            .as_ref()
+            .map_err(|e| Error(e.0, e.1.clone()))
+    }
+    pub(crate) fn discover(&self, home: &Path, cat: &Value) -> Result<&crate::mcp::RemoteCatalog> {
+        self.catalog
+            .get_or_init(|| crate::mcp::RemoteCatalog::fetch(self, home, cat))
             .as_ref()
             .map_err(|e| Error(e.0, e.1.clone()))
     }
@@ -356,15 +364,13 @@ impl Hub {
                 return Ok(());
             }
             ["status"] => {
-                for summary in services {
-                    let id = crate::google::text(summary, "id");
-                    if summary["kind"] == "mcp"
-                        && ids.contains(&id)
-                        && !crate::google::items(&data["config"]["profiles"], id).is_empty()
-                        && let Ok(def) =
-                            crate::mcp::remote_definition(&self, home, id, &summary["hash"])
-                    {
-                        data["config"]["mcp"][id] = def;
+                if !crate::plugins::safe_mode()
+                    && let Ok(catalog) = self.discover(home, cat)
+                {
+                    // Validation sends credentials to the server, so skip
+                    // cached fallback definitions from a previous revision.
+                    for (id, def) in catalog.current() {
+                        data["config"]["mcp"][id] = def.clone();
                     }
                 }
                 return crate::status::remote(

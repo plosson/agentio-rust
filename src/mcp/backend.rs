@@ -1,8 +1,6 @@
 use super::*;
-use crate::{profiles::Target, remote::Hub};
-use std::path::Path;
-
-use crate::plugin_cache;
+use crate::{plugin_cache, profiles::Target, remote::Hub};
+use std::{collections::HashSet, path::Path};
 
 fn cache_definition(home: &Path, hub: &Hub, id: &str, hash: &Value, definition: &Value) {
     if let Ok(path) = plugin_cache::path(home, "mcp", &hub.url, id) {
@@ -33,13 +31,7 @@ fn cached_definition(home: &Path, hub: &Hub, id: &str) -> Option<Definition> {
 // Only a service advertised by the current token is eligible for recovery.
 // Keep the cached revision separate so discovery cannot authorize a connection
 // or a profile setup against a previously configured server.
-fn load_definition(
-    hub: &Hub,
-    home: &Path,
-    id: &str,
-    hash: &Value,
-    discovery: bool,
-) -> Result<Definition> {
+fn load_definition(hub: &Hub, home: &Path, id: &str, hash: &Value) -> Result<Definition> {
     if !command_name(id) || !hash.is_string() {
         return Err(config("Invalid service summary"));
     }
@@ -48,7 +40,7 @@ fn load_definition(
         other => other,
     };
     let result = match hub.request("GET", &format!("/v1/services/{id}"), Value::Null) {
-        Err(error) if discovery => return cached.ok_or(error),
+        Err(error) => return cached.ok_or(error),
         response => response?,
     };
     if result["kind"] != "mcp" || result["hash"] != *hash {
@@ -62,8 +54,78 @@ fn load_definition(
     })
 }
 
-pub(crate) fn remote_definition(hub: &Hub, home: &Path, id: &str, hash: &Value) -> Result<Value> {
-    Ok(load_definition(hub, home, id, hash, false)?.data)
+struct CatalogEntry {
+    id: String,
+    definition: Definition,
+    stale: bool,
+}
+
+pub(crate) struct RemoteCatalog(Vec<CatalogEntry>);
+
+impl RemoteCatalog {
+    pub(crate) fn fetch(hub: &Hub, home: &Path, cat: &Value) -> Result<Self> {
+        let listing = hub.listing()?;
+        let visible = items(listing, "profiles")
+            .iter()
+            .map(|p| text(p, "service"))
+            .collect::<HashSet<_>>();
+        let mut seen = HashSet::new();
+        let summaries = items(listing, "services")
+            .iter()
+            .filter_map(|summary| {
+                let id = text(summary, "id");
+                (summary["kind"] == "mcp"
+                    && visible.contains(id)
+                    && available(id, cat)
+                    && seen.insert(id))
+                .then_some((id, &summary["hash"]))
+            })
+            .collect::<Vec<_>>();
+        let fetch = |(id, hash): (&str, &Value)| -> Result<CatalogEntry> {
+            let definition = load_definition(hub, home, id, hash)?;
+            Ok(CatalogEntry {
+                id: id.to_owned(),
+                stale: definition.hash != *hash,
+                definition,
+            })
+        };
+        // Concurrent downloads must not reorder command registration. Keep the
+        // number of blocking HTTP workers bounded even for very large hubs.
+        let mut entries = Vec::with_capacity(summaries.len());
+        for batch in summaries.chunks(16) {
+            if let [one] = batch {
+                entries.push(fetch(*one)?);
+                continue;
+            }
+            std::thread::scope(|scope| -> Result<()> {
+                let jobs = batch
+                    .iter()
+                    .map(|&summary| scope.spawn(move || fetch(summary)))
+                    .collect::<Vec<_>>();
+                for job in jobs {
+                    entries.push(job.join().expect("MCP discovery worker")?);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(Self(entries))
+    }
+
+    pub(crate) fn snapshot(&self) -> Value {
+        Value::Object(
+            self.0
+                .iter()
+                .map(|e| (e.id.clone(), e.definition.data.clone()))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn current(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.0
+            .iter()
+            .filter(|e| !e.stale)
+            .map(|e| (e.id.as_str(), &e.definition.data))
+    }
 }
 
 pub(crate) fn save_remote_definition(
@@ -117,25 +179,23 @@ impl<'a> Backend<'a> {
         }
         let mut hashes = json!({});
         let mut stale = false;
-        for summary in items(listing, "services") {
-            let id = text(summary, "id");
-            if cmd.is_some_and(|c| c != id)
-                || summary["kind"] != "mcp"
-                || !available(id, cat)
-                || items(&data["config"]["profiles"], id).is_empty()
-            {
+        // A list action re-reads the disk cache after initial discovery.
+        // Entries that failed to download get another attempt.
+        let refreshed;
+        let catalog = if list {
+            refreshed = RemoteCatalog::fetch(&hub, home, cat)?;
+            &refreshed
+        } else {
+            hub.discover(home, cat)?
+        };
+        for entry in &catalog.0 {
+            let id = entry.id.as_str();
+            if cmd.is_some_and(|c| c != id) {
                 continue;
             }
-            let hash = &summary["hash"];
-            // The list action reads the catalog again after plugin discovery.
-            // This retries failed downloads and normally hits the disk cache.
-            if list {
-                let _ = load_definition(&hub, home, id, hash, true);
-            }
-            let entry = load_definition(&hub, home, id, hash, true)?;
-            stale |= entry.hash != *hash;
-            data["config"]["mcp"][id] = entry.data;
-            hashes[id] = entry.hash;
+            stale |= entry.stale;
+            data["config"]["mcp"][id] = entry.definition.data.clone();
+            hashes[id] = entry.definition.hash.clone();
         }
         Ok(Self::Hub {
             hub,
