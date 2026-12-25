@@ -18,6 +18,7 @@ function compare(command:string){
 }
 assert.equal(run(['vault','init','--no-migrate']).status,0);
 for(const cmd of [
+ "higgsfield run invalid","higgsfield estimate demo//bad --json","higgsfield list --limit 0","higgsfield upload invalid.pdf --json",
  "jev yesno","jev yesno --unknown","jev yesno ok --threshold 1.1 --json","jev choice test","jev score test --level a",
  "elastic search logs --sort bad:none","elastic search logs --fields ,","elastic es POST //bad","elastic es OTHER /","elastic index test --body []","elastic search logs --body bad",
  "notes list --limit +2","notes search query --limit 1001","notes get id --format bad --json","notes create --title name --format html","notes update id --body text --file file",

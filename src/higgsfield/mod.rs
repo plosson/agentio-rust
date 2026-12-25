@@ -1,11 +1,16 @@
 mod api;
+mod body;
+mod errors;
 use crate::{
     cli::*,
-    google::{enc, items, opt, text},
+    google::{items, opt, text},
     plugins::Context,
     profiles,
+    services::encode_component as enc,
 };
 use api::Api;
+pub(crate) use body::validate_args;
+use body::{body, limit, prepare};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,13 +25,21 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
     }
 }
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    let key = answer(a, "key", "API key", true)?;
+    let key = match a.get("key") {
+        Some(v) => v.trim().to_owned(),
+        None => prompt("? API key", true)?,
+    };
+    if key.is_empty() {
+        return Err(invalid("API key is required"));
+    }
     if key.contains(char::is_whitespace)
         || !key
             .split_once(':')
             .is_some_and(|(k, v)| !k.is_empty() && !v.is_empty())
     {
-        return Err(invalid("A Higgsfield API key is \"<key id>:<key secret>\""));
+        return Err(invalid(
+            "A Higgsfield API key is \"<key id>:<key secret>\"\nSuggestion: Create one at https://console.higgsfield.ai",
+        ));
     }
     let c = json!({"key":key});
     validate("higgsfield", &c)?;
@@ -39,115 +52,6 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         c,
         Some(r#"Higgsfield accepted the API key"#),
     )?;
-    Ok(())
-}
-fn expand(file: &str) -> Result<PathBuf> {
-    if let Some(tail) = file.strip_prefix("~/") {
-        Ok(
-            PathBuf::from(std::env::var_os("HOME").ok_or_else(|| config("Missing HOME"))?)
-                .join(tail),
-        )
-    } else {
-        Ok(std::path::absolute(file)?)
-    }
-}
-fn body(a: &Args) -> Result<Value> {
-    let mut data = if let Some(source) = a.get("json-body") {
-        let raw = if source == "-" {
-            crate::services::input("-")?
-        } else {
-            std::fs::read_to_string(expand(source)?)?
-        };
-        serde_json::from_str::<Value>(&raw)
-            .ok()
-            .filter(Value::is_object)
-            .ok_or_else(|| invalid("--json-body must be a JSON object"))?
-    } else {
-        json!({})
-    };
-    let mut groups = std::collections::BTreeMap::<&str, (bool, Vec<Value>)>::new();
-    for pair in a.flags.get("arg").into_iter().flatten() {
-        let (name, s) = pair
-            .split_once('=')
-            .ok_or_else(|| invalid("--arg needs key=value"))?;
-        let name = name.trim();
-        let key = name.strip_suffix("[]").unwrap_or(name);
-        if key.is_empty() {
-            return Err(invalid("--arg needs a key"));
-        }
-        let v = if s.starts_with(['[', '{']) {
-            serde_json::from_str(s).map_err(|_| invalid(format!("Not valid JSON: {s}")))?
-        } else if s.trim() == s && matches!(s.as_bytes().first(), Some(b'0'..=b'9' | b'-'))
-            || matches!(s, "true" | "false" | "null")
-        {
-            serde_json::from_str(s).unwrap_or_else(|_| s.into())
-        } else {
-            s.into()
-        };
-        let g = groups.entry(key).or_default();
-        g.0 |= name != key;
-        g.1.push(v)
-    }
-    for (k, (array, mut values)) in groups {
-        data[k] = if array || values.len() > 1 {
-            Value::Array(values)
-        } else {
-            values.pop().unwrap()
-        }
-    }
-    Ok(data)
-}
-fn mime(s: &str) -> Option<&'static str> {
-    if s.contains("://") {
-        return None;
-    }
-    Some(
-        match Path::new(s)
-            .extension()?
-            .to_str()?
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "jpg" | "jpeg" => "image/jpeg",
-            "png" => "image/png",
-            "webp" => "image/webp",
-            "gif" => "image/gif",
-            "wav" => "audio/wav",
-            "mp4" => "video/mp4",
-            _ => return None,
-        },
-    )
-}
-fn prepare(v: &mut Value, api: &Api, uploads: &mut Vec<Value>) -> Result<()> {
-    match v {
-        Value::String(s) if mime(s).is_some() => {
-            let path = expand(s)?;
-            if !path.is_file() {
-                return Err(invalid(format!("No such file: {s}")));
-            }
-            if let Some(item) = uploads
-                .iter()
-                .find(|x| x["path"] == path.to_string_lossy().as_ref())
-            {
-                *s = text(item, "url").into()
-            } else {
-                let url = api.upload(&path, mime(s).unwrap())?;
-                uploads.push(json!({"path":path,"url":url}));
-                *s = url
-            }
-        }
-        Value::Array(values) => {
-            for x in values {
-                prepare(x, api, uploads)?
-            }
-        }
-        Value::Object(map) => {
-            for x in map.values_mut() {
-                prepare(x, api, uploads)?
-            }
-        }
-        _ => (),
-    }
     Ok(())
 }
 fn outputs(v: &Value) -> Vec<String> {
@@ -187,7 +91,10 @@ impl History {
             for (k, v) in record.as_object().unwrap() {
                 old[k] = v.clone()
             }
-        } else if record["model"].is_string() {
+        } else if ["model", "createdAt", "status"]
+            .iter()
+            .all(|k| !text(&record, k).is_empty())
+        {
             rows.insert(0, record)
         } else {
             return Ok(());
@@ -211,13 +118,7 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
     let json = a.has("json");
     match op.as_str() {
         "list" => {
-            let n = a
-                .get("limit")
-                .unwrap_or("20")
-                .parse::<usize>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| invalid("--limit must be a positive whole number"))?;
+            let n = limit(a)?;
             let mut rows = history.read();
             rows.truncate(n);
             if json {
@@ -246,14 +147,10 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
             ctx.writable(&format!("{op} requests"))?;
             let id = a.arg(0)?;
             let status = if op == "delete" {
-                api.call("DELETE", &format!("/requests/{}", enc(id)), Value::Null)?;
+                api.delete(id)?;
                 "deleted"
             } else {
-                api.call(
-                    "POST",
-                    &format!("/requests/{}/cancel", enc(id)),
-                    Value::Null,
-                )?;
+                api.cancel(id)?;
                 history.update(json!({"requestId":id,"status":"canceled"}))?;
                 "canceled"
             };
@@ -268,9 +165,6 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
         }
         "upload" => {
             ctx.writable("upload files")?;
-            if a.pos.iter().any(|s| mime(s).is_none()) {
-                return Err(invalid("Unsupported media file"));
-            }
             let mut uploaded = vec![];
             prepare(&mut json!(a.pos), api, &mut uploaded)?;
             if json {
@@ -287,16 +181,6 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
     }
     let id = if matches!(op.as_str(), "run" | "estimate") {
         let model = a.arg(0)?.trim().trim_matches('/');
-        if !model.contains('/')
-            || model.split('/').any(|s| {
-                matches!(s, "" | "." | "..")
-                    || !s
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            })
-        {
-            return Err(invalid("Not a model id"));
-        }
         if op == "run" {
             ctx.writable("submit generations")?
         }
@@ -307,7 +191,7 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
             eprintln!("Uploaded {} → {}", text(&x, "path"), text(&x, "url"))
         }
         if op == "estimate" {
-            let result = api.call("POST", &format!("/estimate/{model}"), data)?;
+            let result = api.estimate(model, &data)?;
             if !json && (result["usd"].is_number() || result["usd"].is_string()) {
                 let price = result["usd"]
                     .as_str()
@@ -321,15 +205,16 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
             }
             return Ok(());
         }
-        let result = api.call("SUBMIT", &format!("/{model}"), data)?;
+        let result = api.submit(model, &data)?;
         let id = text(&result, "request_id");
-        if id.is_empty() {
-            return Err(Error("API_ERROR", "Missing request_id".into()));
+        let mut accepted = json!({"requestId":id});
+        if let Some(state) = result.get("status") {
+            accepted["status"] = state.clone()
         }
         history.update(json!({"requestId":id,"model":model,"createdAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"status":result["status"]}))?;
         if a.has("no-wait") {
             if json {
-                println!("{:#}", json!({"requestId":id,"status":result["status"]}))
+                println!("{accepted:#}")
             } else {
                 println!("{id}")
             }
@@ -343,6 +228,12 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
     let wait = op == "run" || a.has("follow") || a.has("wait");
     let v = api.status(&id, wait)?;
     let state = text(&v, "status");
+    if op == "fetch" && matches!(state, "queued" | "in_progress") {
+        return Err(invalid(format!(
+            "Request {id} is {state}\nSuggestion: Wait for it: agentio higgsfield fetch {id} --wait"
+        )));
+    }
+    let id = v["request_id"].as_str().unwrap_or(&id);
     let urls = outputs(&v);
     let mut update = json!({"requestId":id,"status":state});
     let mut view = json!({"requestId":id,"status":state,"outputs":urls});
@@ -350,15 +241,10 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
         view["error"] = v["error"].clone();
         update["error"] = v["error"].clone()
     }
-    if op != "status" {
-        if matches!(state, "queued" | "in_progress") {
-            return Err(invalid(format!("Request {id} is {state}")));
-        }
-        if state == "completed" {
-            let paths = api::save(&urls, &id, a.get("output"))?;
-            view["saved"] = json!(paths);
-            update["outputs"] = json!(paths)
-        }
+    if op != "status" && state == "completed" {
+        let paths = api::save(&urls, &id, a.get("output"))?;
+        view["saved"] = json!(paths);
+        update["outputs"] = json!(paths)
     }
     if v["expires_at"].is_string() {
         view["expiresAt"] = v["expires_at"].clone()
@@ -382,7 +268,21 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
         opt(&view, "expiresAt", "  Expires")
     }
     if failed && (op != "status" || wait) {
-        return Err(Error("API_ERROR", format!("Request {id} {state}")));
+        let why = if text(&v, "error").is_empty() {
+            String::new()
+        } else {
+            format!(": {}", text(&v, "error"))
+        };
+        let msg = match state {
+            "failed" => {
+                format!("Request {id} failed{why}\nSuggestion: Failed requests are not charged")
+            }
+            "nsfw" => format!(
+                "Request {id} was rejected by content moderation (nsfw){why}\nSuggestion: Rejected requests are not charged"
+            ),
+            _ => format!("Request {id} was canceled"),
+        };
+        return Err(Error("API_ERROR", msg));
     }
     Ok(())
 }
@@ -436,7 +336,7 @@ fn retry_and_history() {
     let tmp = tempfile::tempdir().unwrap();
     let history = History(tmp.path().join("requests.json"));
     let api = Api {
-        base: &base,
+        base,
         key: "fixture",
     };
     for argv in [
@@ -478,4 +378,27 @@ fn retry_and_history() {
         ),
         ["a", "b"]
     );
+}
+
+#[test]
+#[ignore = "Docker subprocess for tests/higgsfield.ts"]
+fn fixture() {
+    let args: Vec<String> = serde_json::from_str(&std::env::var("HF_CASE").unwrap()).unwrap();
+    assert_eq!(args[0], "higgsfield");
+    println!("BEGIN OUTPUT");
+    crate::cli_main(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    std::process::exit(0)
+}
+
+#[test]
+#[ignore = "requires the pinned Bun reference in Docker"]
+fn compare_bun_higgsfield() {
+    assert!(
+        std::process::Command::new("bun")
+            .arg("tests/higgsfield.ts")
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    )
 }

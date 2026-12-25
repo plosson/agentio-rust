@@ -307,6 +307,16 @@ fn unknown_option(word: &str, options: &[Value]) -> Error {
     syntax(message)
 }
 
+/// Numeric options whose reference parser uses Number rather than parseInt.
+pub fn numeric_option(input: &str) -> Option<f64> {
+    let raw = input.trim();
+    match raw.get(..2) {
+        Some("0x" | "0X") => u64::from_str_radix(&raw[2..], 16).ok().map(|n| n as f64),
+        Some("0o" | "0O") => u64::from_str_radix(&raw[2..], 8).ok().map(|n| n as f64),
+        Some("0b" | "0B") => u64::from_str_radix(&raw[2..], 2).ok().map(|n| n as f64),
+        _ => raw.parse::<f64>().ok(),
+    }
+}
 mod choice;
 pub use choice::select;
 

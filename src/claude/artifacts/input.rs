@@ -58,14 +58,7 @@ fn html(raw: &str) -> Result<()> {
     Ok(())
 }
 pub(super) fn limit(a: &Args) -> Result<u64> {
-    let raw = a.get("limit").unwrap_or("50").trim();
-    let value = match raw.get(..2) {
-        Some("0x" | "0X") => u64::from_str_radix(&raw[2..], 16).ok().map(|n| n as f64),
-        Some("0o" | "0O") => u64::from_str_radix(&raw[2..], 8).ok().map(|n| n as f64),
-        Some("0b" | "0B") => u64::from_str_radix(&raw[2..], 2).ok().map(|n| n as f64),
-        _ => raw.parse::<f64>().ok(),
-    };
-    value
+    numeric_option(a.get("limit").unwrap_or("50"))
         .filter(|v| v.fract() == 0. && (1.0..=100.0).contains(v))
         .map(|n| n as u64)
         .ok_or_else(|| invalid("Artifact page size must be an integer from 1 to 100"))

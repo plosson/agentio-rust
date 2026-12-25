@@ -67,6 +67,8 @@ The public `/install.md` guide and `/mcp` discovery endpoint work while the vaul
 
 Implemented service handlers include ChatGPT, Claude, Confluence, Discourse, Dropbox, Elastic, Falco, GitHub, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Higgsfield, Jev, Jira, Kite, Memory, MeTube, Notes, Pagerio, Picsi, Recommand, Revolut, RSS, Secrets, Slack, Spotify, SQL and WhatsApp. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
 
+Higgsfield checks a profile key by looking up a nonexistent request. Both `estimate` and `run` upload local media found in the request body, including nested values. Each distinct path is uploaded once per command. Retries reuse the same submission key. The local `list` command reads the last 500 requests recorded for that profile on this machine. Downloads use HTTPS, check all destination names before starting and save each complete file without overwriting existing files.
+
 Claude artifact commands use the artifact MCP endpoint directly with a subscription or account OAuth token. Updates and edits check the base revision and preserve visibility. Downloads verify the revision before saving and can use paginated text when the service refuses a bulk file. If a write cannot be confirmed, check `claude artifacts info` or `claude artifacts list` before retrying. The client never retries a write automatically.
 
 Jev accepts state from stdin or `--state`. It sends JSON objects and arrays as structured data and other input as text. For scripts, `jev yesno` exits with 0 for yes, 1 for no, and at least 2 for errors. Profile setup and validation each send one short question to check the API key and model.
