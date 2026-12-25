@@ -52,11 +52,9 @@ try{
       DROPBOX_FIXTURE:scenario==="refused"?refused:scenario==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin},
       stdout:"pipe",stderr:"pipe",stdin:Buffer.from(scenario==="blank"?"  \n":" "+code+" \n"),timeout:10000});
     const [status,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-    // Compare the prompt label separately from Inquirer's ANSI mask redraws.
-    const prompt="? Code Dropbox shows after you allow access";
-    assert((native?stderr:stdout).includes(prompt));
-    if(!native)assert(stdout.includes("\x1b[?25h"));
-    const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout.slice(stdout.lastIndexOf("\x1b[?25h")+6);
+    const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+    assert(out.includes("? Code Dropbox shows after you allow access"));
+    assert(out.includes("\x1b[?25h"));
     const link=stderr.match(/https:\/\/www\.dropbox\.com\/oauth2\/authorize\?\S+/)?.[0];
     assert(link,stderr);
     const url=new URL(link);
@@ -65,7 +63,7 @@ try{
       assert.deepEqual(calls[0][2],{code,client_id:app,grant_type:"authorization_code"});
     }
     url.searchParams.delete("code_challenge");
-    const err=stderr.replace(link,url.href).replace(prompt+": ","");
+    const err=stderr.replace(link,url.href);
     assert(![code,encodeURIComponent(code),access,refresh,"old-refresh"].some(s=>(stdout+stderr).includes(s)));
     const after=readFileSync(vault,"utf8");
     if(scenario!=="success"){

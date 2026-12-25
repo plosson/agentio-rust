@@ -21,9 +21,10 @@ let pages=0;
 let events:any[]=[],scenario="",attempt=0,count=0,failures=0;
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const legacy=new URL(req.url).pathname==="/legacy";
- const body=req.method==="DELETE"?{}:await req.json();
+ const raw=await req.text();
+ const body=req.method==="DELETE"?{}:JSON.parse(raw);
  const {method,id,params}=body;
- events.push({body,method:req.method,headers:["mcp-method","mcp-name","mcp-protocol-version","mcp-session-id","authorization","x-team"].map(k=>req.headers.get(k))});
+ events.push({body,raw,method:req.method,headers:["mcp-method","mcp-name","mcp-protocol-version","mcp-session-id","authorization","x-team"].map(k=>req.headers.get(k))});
  if(req.method==="DELETE")return new Response(null,{status:204});
  const reply=(result:any,headers={})=>Response.json({jsonrpc:"2.0",id,result},{headers});
  const error=(code:number,message:string,status=200,data?:any)=>Response.json({jsonrpc:"2.0",id,error:{code,message,data}},{status});
@@ -53,6 +54,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(scenario==="expired"&&attempt===1)return new Response(null,{status:404});
  if(scenario.startsWith("http"))return new Response("plain",{status:Number(scenario.slice(4))});
  if(scenario.startsWith("rpc"))return error(Number(scenario.slice(3)),"bad args",scenario==="rpc-32601"?400:200);
+ if(scenario==="bom")return new Response('\ufeff'+JSON.stringify({id,result:{content:[{type:"text",text:"message"}]}}));
+ if(scenario==="bad-byte")return new Response(new Blob(['{"id":'+id+',"result":{"content":[{"type":"text","text":"',new Uint8Array([255]),'"}]}}']));
+ if(scenario==="bom-error")return new Response('\ufeff'+JSON.stringify({id,error:{code:-32602,message:"rejected"}}),{status:400});
+ if(scenario==="sse-bom")return new Response('\ufeffdata: {"method":"notifications/progress"}\r\n\r\ndata: {"method":"notifications/progress","params":{"n":1.0,"3":0.000001,"2":9007199254740993}}\n\ndata: {"id":'+id+'.0,\ndata:\ufeff"result":{"content":[{"type":"text","text":"done"}]}}',{headers:{"content-type":"text/event-stream; charset=utf-8"}});
+ if(scenario==="sse-byte")return new Response(new Blob(['data: {"id":'+id+',"result":{"content":[{"type":"text","text":"bad ',new Uint8Array([255]),'"}]}}']),{headers:{"content-type":"text/event-stream"}});
+ if(scenario==="coerce")return reply({content:[{type:"text",text:false},{type:"resource_link",uri:null},{type:"resource",resource:{n:1e-6}},{type:"image",mimeType:""},{type:"text"},{type:"resource"},{}]});
  if(scenario==="empty")return reply({});
  if(scenario==="failure")return reply({isError:true,content:[{type:"text",text:"failed"}]});
  if(scenario==="failure-empty")return reply({isError:true});
@@ -143,13 +150,19 @@ try {
  await check([...base,"--active","--arg-profile","a","--arg-arg-profile","b","--arg-no-cache","false","--accept-changes","c","--json"]);
  await check([...base,"--record-id","0x20","--cost","1e3","--json"]);
  await check([...base,"--json","--input-json",'{"recordId":1,"extra":2}'],"",'{"team":"stdin","stuff":"ok"}');
- await check([...base,"--json"],"","bad");
+ for(const input of ["bad","  \n","\ufeff",' \ufeff{"team":"x"}\ufeff ', '{"x": [1,]}', '{"x": not}', '{"x":"☃","z":}', '{"n":1.0,"3":0.000001,"2":9007199254740993}', '[1,2]', 'false'])
+   await check([...base,"--json"],"",input);
+ const malformed=home+"/bytes.json";
+ writeFileSync(malformed,Buffer.concat([Buffer.from('{"name":"'),Buffer.from([255]),Buffer.from('"}')]));
+ await check([...base,"--input-json","@"+malformed,"--json"]);
+ for(const flags of [["--cost","\ufeff"],["--cost","\u0085"],["--tags","\ufeff[1,2]"],["--record-id","9007199254740993"],["--cost","0.000001"]])
+   await check([...base,...flags,"--json"]);
  for(const flags of [[],["--json"],["--raw"],["--raw","--json"]])await check([...base,...flags]);
  await check(["demo","call","findRecord","--input-json",'{"arbitrary":"yes"}',"--json"]);
  await check(["demo","find-record-2"]);
  await check(["demo","tools-tool"]);
- for(const mode of ["http401","http403","http503","http200","rpc-32601","rpc-32602","rpc-32800","sse","sse-empty","empty","mixed","structured","failure","failure-empty"])await check(base,mode);
- for(const mode of ["","expired","http404","rpc-32602","sse"])await check(["archive","write-item","--json"],mode);
+ for(const mode of ["bom","bad-byte","bom-error","sse-bom","sse-byte","coerce","http401","http403","http503","http200","rpc-32601","rpc-32602","rpc-32800","sse","sse-empty","empty","mixed","structured","failure","failure-empty"])await check(base,mode);
+ for(const mode of ["","bom","sse-bom","sse-byte","expired","http404","rpc-32602","sse"])await check(["archive","write-item","--json"],mode);
  await check(["demo","refresh","--json"],"changed");
  await check(["docs","--service","demo","--format","json"]);
  await check(["demo","new-read"]);

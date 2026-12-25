@@ -91,14 +91,10 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
  const expected=await run(cmd,false,input),actual=await run(cmd,true,input);
  try{
    if(input){
-     // Bun repaints a masked prompt on stdout. Rust leaves stdout for the
-     // command result. Check both prompts before comparing the result.
-     const prompt="? Picsi session token";
-     assert(expected.stdout.startsWith(prompt)&&expected.stdout.includes("✔ Picsi session token"));
-     assert(actual.err.startsWith(prompt+": "));
-     assert(![expected.stdout,actual.err].some(s=>s.includes(input.trim())&&input.trim()!==""));
-     expected.stdout=expected.stdout.replace(/^.*?\n\x1b\[\?25h/,"");
-     actual.err=actual.err.slice(prompt.length+2);
+     for(const result of [actual,expected]){
+       assert(result.stdout.startsWith("? Picsi session token")&&result.stdout.includes("✔ Picsi session token"));
+       if(input.trim())assert(!(result.stdout+result.err).includes(input.trim()));
+     }
    }
    assert.deepEqual(actual,expected);
    assert.equal(expected.status===0,ok,expected.err);

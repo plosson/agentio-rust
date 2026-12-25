@@ -58,6 +58,7 @@ impl Webhook {
         };
         #[cfg(not(test))]
         let target = url.to_owned();
+        let body = js_json(&payload, false);
         let reply = services::follow_redirects(
             "POST",
             &target,
@@ -71,7 +72,7 @@ impl Webhook {
                     agent
                         .post(destination)
                         .header("Content-Type", "application/json")
-                        .send_json(&payload)
+                        .send(body.as_bytes())
                 }
                 .map_err(|error| {
                     Error(
@@ -184,7 +185,10 @@ pub(crate) fn read_payload(args: &Args, source: &str) -> Result<Value> {
         }
         value
     } else {
-        std::fs::read_to_string(source).map_err(|_|invalid(format!("Failed to read JSON file: {source}\nSuggestion: Check that the file exists and is readable")))?
+        let bytes = std::fs::read(source).map_err(|_| invalid(format!("Failed to read JSON file: {source}\nSuggestion: Check that the file exists and is readable")))?;
+        // Bun readFile(..., "utf-8") replaces malformed sequences and keeps
+        // the initial BOM. Only piped text goes through read_stdin's trim.
+        String::from_utf8_lossy(&bytes).into_owned()
     };
     serde_json::from_str(&raw).map_err(|e| {
         invalid(format!(

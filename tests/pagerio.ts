@@ -14,6 +14,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const raw=await req.text();
   calls.push([req.method,u.pathname==="/p/"+token,req.headers.get("content-type"),req.headers.get("accept"),req.headers.get("idempotency-key"),raw]);
   if(mode.startsWith("redirect:")&&u.pathname.startsWith("/p/"))return new Response(null,{status:Number(mode.slice(9)),headers:{location:"/delivered"}});
+  if(mode==="numbers")return new Response('{"id":"one","view_url":"local","delivery":{"b":1.0,"3":0.000001,"2":9007199254740993,"c":1e21,"zero":-0}}');
   if(mode==="bom")return new Response('\ufeff{"id":"one","view_url":"https://example.invalid/page/one"}');
   if(mode==="bad-byte")return new Response(new Blob(['{"error":{"message":"bad ',new Uint8Array([255]),'"}}']),{status:413});
   if(Number(mode))return Response.json({error:{message:"  rejected "+server.url.origin+"/p/"+token+" and "+token+"  "}},{status:Number(mode)});
@@ -27,18 +28,18 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 }});
 const base=server.url.origin+"/p/"+token;
 const env=(side:string)=>({...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:passphrase,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
-async function run(client:string[],args:string[],side=client===rust?"rust":"bun"){
+async function run(client:string[],args:string[],side=client===rust?"rust":"bun",input=""){
   calls.length=0;
-  const child=Bun.spawn([...client,...args],{env:env(side),stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
+  const child=Bun.spawn([...client,...args],{env:env(side),stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   assert(!out.includes(token)&&!err.includes(token),"pager URL exposed");
   return {code,out,err,calls:calls.splice(0)};
 }
 for(const side of ["rust","bun"])assert.equal((await run(rust,["vault","init","--no-migrate"],side)).code,0);
-async function compare(args:string[],scenario="",ok=true){
+async function compare(args:string[],scenario="",ok=true,input=""){
   mode=scenario;
   const cmd=["pagerio",...args];
-  const expected=await run(bun,cmd),actual=await run(rust,cmd);
+  const expected=await run(bun,cmd,"bun",input),actual=await run(rust,cmd,"rust",input);
   assert.deepEqual(actual,expected,cmd.join(" ").replaceAll(token,"***")+" "+scenario);
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
   if(args[0]==="profile")assert(actual.calls.every(c=>c[5]==="{"));
@@ -53,11 +54,14 @@ for(const url of ["","invalid",base+"/",base+"a",base.slice(0,-1),base+"?x=3",ba
   "http://example.org/p/"+token,"https://example.org/p/aaaaa_bbb12!4567","http://127.0.0.1:1/p/"+token])
   await compare([...setup,url,"--profile","bad"],"",false);
 for(const scenario of ["404","429","500","accepted"])await compare([...setup,base,"--profile","bad"],scenario,false);
+for(const input of ["","\n","invalid\n","x".repeat(270)+"\n",base+"\n"])await compare(["profile","add","--profile","piped"],"",!input||input.startsWith(base),input);
+for(const status of [307,308])await compare([...setup,base,"--profile","hop"+status],"redirect:"+status);
 for(const status of [301,302,303,307,308]){
   await compare(["send","test",...main,"--idempotency-key","once"],"redirect:"+status);
 }
 await compare(["send","\ufeffhello\ufeff",...main,"--title","\ufefftitle\ufeff","--json"],"bom");
 await compare(["send","test",...main],"bad-byte",false);
+await compare(["send","test","--json",...main],"numbers");
 await compare(["send","\ufeff",...main],"",false);
 for(const json of [[],["--json"]]){
   await compare(["send",...main,...json]);

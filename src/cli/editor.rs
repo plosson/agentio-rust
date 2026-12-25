@@ -178,6 +178,8 @@ struct MaskedPrompt<'a> {
     base: usize,
     width: usize,
     column: usize,
+    rows_below: usize,
+    height: usize,
 }
 
 impl<'a> MaskedPrompt<'a> {
@@ -189,6 +191,8 @@ impl<'a> MaskedPrompt<'a> {
             base,
             width: 0,
             column: base,
+            rows_below: 0,
+            height: 1,
         })
     }
 
@@ -199,33 +203,73 @@ impl<'a> MaskedPrompt<'a> {
             write!(out, "\x1b[{column}G")?;
             self.column = column;
         }
-        // Keep redraw traffic bounded for long piped tokens.
-        if (width != self.width && width <= 256) || submitted {
-            let mask = if width == 0 {
-                String::new()
-            } else {
-                format!(" {}", "*".repeat(width))
-            };
-            {
-                write!(
-                    out,
-                    "\x1b[2K\x1b[G? {}{mask}\x1b[{}G",
-                    self.label,
-                    self.base + width
-                )?;
-            }
+        if width != self.width || submitted {
+            self.draw(&mut out, width, false)?;
             if submitted {
-                write!(
-                    out,
-                    "\x1b[2K\x1b[G✔ {}{mask}\x1b[{}G\n\x1b[?25h",
-                    self.label,
-                    self.base + width
-                )?;
+                self.draw(&mut out, width, true)?;
+                self.move_down(&mut out)?;
+                write!(out, "\n\x1b[?25h")?;
                 out.flush()?;
             }
         }
         self.width = width;
         Ok(())
+    }
+
+    fn move_down(&self, out: &mut impl Write) -> io::Result<()> {
+        if self.rows_below > 0 {
+            write!(out, "\x1b[{}B", self.rows_below)?;
+        }
+        Ok(())
+    }
+
+    // Inquirer wraps piped prompts at 80 columns. Keep the mask on its
+    // own line if filling the first row would split it across more rows.
+    fn draw(&mut self, out: &mut impl Write, width: usize, done: bool) -> io::Result<()> {
+        const COLS: usize = 80;
+        self.move_down(out)?;
+        for _ in 1..self.height {
+            write!(out, "\x1b[2K\x1b[1A")?;
+        }
+        write!(
+            out,
+            "\x1b[2K\x1b[G{} {}",
+            if done { "✔" } else { "?" },
+            self.label
+        )?;
+        self.height = 1;
+        if width > 0 {
+            // The final check mark occupies two display columns.
+            let prefix = self.base - 1 + usize::from(done);
+            let fresh = (prefix + width).div_ceil(COLS) > width.div_ceil(COLS);
+            let mut room = if fresh { 0 } else { COLS - prefix % COLS };
+            if !fresh {
+                write!(out, " ")?;
+            }
+            let mut left = width;
+            let stars = "*".repeat(COLS);
+            while left > 0 {
+                if room == 0 {
+                    writeln!(out)?;
+                    self.height += 1;
+                    room = COLS;
+                }
+                let n = room.min(left);
+                write!(out, "{}", &stars[..n])?;
+                left -= n;
+                room -= n;
+            }
+        }
+        let length = self.base - 1 + width;
+        if length.is_multiple_of(COLS) {
+            writeln!(out)?;
+            self.height += 1;
+        }
+        self.rows_below = length / COLS;
+        if self.rows_below > 0 {
+            write!(out, "\x1b[{}A", self.rows_below)?;
+        }
+        write!(out, "\x1b[{}G", length + 1)
     }
 }
 

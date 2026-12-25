@@ -122,13 +122,14 @@ impl<'a> Transport<'a> {
             });
         }
         let notify = method == "notifications/initialized";
-        let mut body = json!({"jsonrpc":"2.0","method":method});
-        if !notify {
-            body["id"] = id.into();
-            body["params"] = params
-        }
+        let body = if notify {
+            json!({"jsonrpc":"2.0","method":method})
+        } else {
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        };
         let mut response = req
-            .send_json(body)
+            .header("Content-Type", "application/json")
+            .send(js_json(&body, false).as_bytes())
             .map_err(|_| Error("NETWORK_ERROR", "Cannot connect to MCP server".into()))?;
         let status = response.status().as_u16();
         if matches!(status, 401 | 403) {
@@ -175,37 +176,15 @@ impl<'a> Transport<'a> {
         let sse = response
             .headers()
             .get("content-type")
-            .is_some_and(|s| s.as_bytes().starts_with(b"text/event-stream"));
-        let reader = response.body_mut().as_reader().take(16 * 1024 * 1024);
-        let mut rpc: Option<Value> = None;
-        if sse && ok {
-            let mut data = String::new();
-            for line in BufReader::new(reader)
-                .lines()
-                .chain(std::iter::once(Ok(String::new())))
-            {
-                let line = line?;
-                if let Some(s) = line.strip_prefix("data:") {
-                    data.push_str(s.trim_start());
-                    data.push('\n')
-                }
-                if line.is_empty() {
-                    if let Ok(v) = serde_json::from_str::<Value>(&data) {
-                        if v["method"] == "notifications/progress" {
-                            eprintln!("progress: {}", v["params"]);
-                        }
-                        if v["id"] == id && (v.get("result").is_some() || v.get("error").is_some())
-                        {
-                            rpc = Some(v);
-                            break;
-                        }
-                    }
-                    data.clear();
-                }
-            }
+            .and_then(|s| s.to_str().ok())
+            .is_some_and(|s| s.contains("text/event-stream"));
+        const LIMIT: u64 = 16 * 1024 * 1024;
+        let rpc = if sse && ok {
+            let reader = response.body_mut().as_reader().take(LIMIT);
+            read_event(BufReader::new(reader), id)?
         } else {
-            rpc = serde_json::from_reader(reader).ok()
-        }
+            crate::services::response_json(response.body_mut(), LIMIT)
+        };
         if !ok {
             return Ok((status, json!({"error":rpc.unwrap_or_default()["error"]})));
         }
@@ -240,6 +219,48 @@ impl<'a> Transport<'a> {
         decode(rpc)
     }
 }
+// Each SSE data block is one JSON-RPC message. Ignore unrelated IDs
+// and notifications, but print progress until the requested reply arrives.
+fn read_event(reader: impl BufRead, id: u32) -> Result<Option<Value>> {
+    let mut data = String::new();
+    for (index, line) in reader
+        .split(b'\n')
+        .chain(std::iter::once(Ok(Vec::new())))
+        .enumerate()
+    {
+        let bytes = line?;
+        let line = if index == 0 {
+            crate::services::fetch_text(&bytes)
+        } else {
+            String::from_utf8_lossy(&bytes)
+        };
+        let line = line.strip_suffix('\r').unwrap_or(&line);
+        if let Some(s) = line.strip_prefix("data:") {
+            data.push_str(s.trim_start_matches(js_space));
+            data.push('\n');
+        }
+        if !line.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(&data) {
+            if v["id"].as_f64() == Some(f64::from(id))
+                && (v.get("result").is_some() || v.get("error").is_some())
+            {
+                return Ok(Some(v));
+            }
+            if v["method"] == "notifications/progress" {
+                let params = v
+                    .get("params")
+                    .map(|v| js_json(v, false))
+                    .unwrap_or_else(|| "undefined".into());
+                eprintln!("progress: {params}");
+            }
+        }
+        data.clear();
+    }
+    Ok(None)
+}
+
 fn decode(mut rpc: Value) -> Result<Value> {
     let error = &rpc["error"];
     if error.is_null() {

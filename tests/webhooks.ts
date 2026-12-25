@@ -18,7 +18,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(mode==="restricted")return Response.json({ok:false,error:"restricted_action"});
     return Response.json({ok:false,error:"missing_scope",needed:mode==="unspecified"?undefined:"users:read,users:read.email"});
   }
-  calls.push([service,req.method,req.headers.get("content-type"),req.method==="GET"?null:await req.json()]);
+  const raw=await req.text();
+  calls.push([service,req.method,req.headers.get("content-type"),raw,req.headers.get("accept")]);
   assert.equal(req.headers.get("authorization"),null);
   if(mode.startsWith("move:")&&calls.length===1)return new Response(null,{status:Number(mode.slice(5)),headers:{location:"/forwarded"}});
   if(mode==="invalid-byte")return new Response(new Blob(["\ufeffbad ",new Uint8Array([255])," text"]),{status:400});
@@ -44,12 +45,8 @@ async function run(native:boolean,args:string[],input:string){
   for(const secret of ["slack-secret","chat-secret","fixture-key","xoxp-fixture-example"]){
     assert(!stdout.includes(secret)&&!stderr.includes(secret),"leaked webhook credential");
   }
-  let out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
-  let err=stderr;
-  if(args[0]==="profile"){
-    out=out.split("\x1b[?25h").at(-1)!;
-    err=err.replace("? Webhook URL: ","");
-  }
+  const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+  const err=stderr;
   return {code,out,err,requests:calls.slice()};
 }
 async function compare(args:string[],input="",scenario=""){
@@ -75,6 +72,9 @@ try{
     v.config.profiles.gchat.push({name:"relay"});
     v.credentials.gchat.relay={type:"webhook",webhookUrl:"https://relay.example/test"};
   });
+  const bytes=home+"/bytes.json",bom=home+"/bom.json";
+  writeFileSync(bytes,Buffer.concat([Buffer.from('{"text":"a'),Buffer.from([255]),Buffer.from('b"}')]));
+  writeFileSync(bom,'\ufeff{"text":"hello"}');
   const file=home+"/payload.json";
   writeFileSync(file,JSON.stringify({text:"rich",cardsV2:[{cardId:"demo"}]}));
   for(const service of ["gchat","slack"]){
@@ -95,7 +95,11 @@ try{
     await compare(send,"\ufeff hello \ufeff");
     await compare([...send,"--json"],'\ufeff {"text":"Hello"}');
     await compare(send," from stdin\n");
-    await compare([...send,"--json",file]);
+    for(const path of [file,bytes,bom])await compare([...send,"--json",path]);
+    for(const input of ['{"value":1.0,"7":0.000001,"2":9007199254740993,"data":[-0,1e21]}','["hello",null,1e-7]',"true",'"message"'])
+      await compare([...send,"--json"],input);
+    for(const bad of ['{"text": not}', '{"a":[1,]}','{"a":1','{"a" 1}','<html>','{"é":}', '"unclosed','[1 2]','{"a":1,'])
+      assert.equal((await compare([...send,"--json"],bad)).requests.length,0);
     for(const flags of [["--json","true"],["--json=true"],["--json","--json=true"],["--json=true","--json"]]){
       await compare([...send,...flags],"{}");
     }
@@ -151,7 +155,7 @@ try{
     assert(!transcript.includes(urls[service]),"terminal echoed a webhook");
     assert.equal(await term.exited,0,transcript);
     assert.equal(answers.length,0);
-    assert.deepEqual(calls,[[service,"POST","application/json",{text:"Test message from agentio"}]]);
+    assert.deepEqual(calls,[[service,"POST","application/json",JSON.stringify({text:"Test message from agentio"}),"*/*"]]);
     clearVaultCache();
     const saved=(await loadVault()).credentials[service][name];
     assert.equal(saved.webhookUrl,urls[service]);

@@ -103,13 +103,9 @@ async function run(native:boolean,seed:string,renew:boolean){
   })();
   const [status]=await Promise.all([child.exited,output,stderr]);
   assert(status!==null&&status>=0&&status<128,"unexpected exit "+status+" "+err);
-  let out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+  const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
   assert(out!==undefined);
   for(const secret of [token,code,encodeURIComponent(code),old,refresh,"sk-ant-oat-fixture"])assert(!(out+err).includes(secret));
-  if(renew&&service==="claude"){
-    out=out.split("\x1b[?25h").at(-1)!;
-    err=err.replace("? Code shown after signing in: ","");
-  }
   const after=readFileSync(vault,"utf8");
   const data=JSON.parse(await decryptVault(after,phrase));
   if(hub){

@@ -36,7 +36,7 @@ fn ty(v: &Value) -> &str {
 }
 fn json_arg(v: &str, flag: &str) -> Result<Value> {
     let s = if let Some(path) = v.strip_prefix('@') {
-        std::fs::read_to_string(path)?
+        String::from_utf8_lossy(&std::fs::read(path)?).into_owned()
     } else {
         v.into()
     };
@@ -52,7 +52,7 @@ fn scalar(v: &str, schema: &Value, flag: &str) -> Result<Value> {
     let out = match ty(schema) {
         kind @ ("integer" | "number") => {
             let integer = kind == "integer";
-            let n = if v.trim().is_empty() {
+            let n = if v.trim_matches(js_space).is_empty() {
                 Some(0.0)
             } else {
                 numeric_option(v)
@@ -127,25 +127,22 @@ pub fn parse(metadata: Value, raw: &[&str]) -> Result<(Args, Value)> {
     let a = Args::parse(&cat, raw)?;
     crate::update::maybe(&a.path);
     let mut args = json!({});
-    use std::io::IsTerminal;
-    if !matches!(raw[1], "tools" | "refresh") && !std::io::stdin().is_terminal() {
-        let mut s = String::new();
-        std::io::stdin().read_to_string(&mut s)?;
-        if !s.trim().is_empty() {
-            match serde_json::from_str::<Value>(&s).map_err(|e| {
-                invalid(format!(
-                    "Invalid JSON on stdin: JSON Parse error: {}",
-                    json_error(&s, &e)
-                ))
-            })? {
-                v @ Value::Object(_) => args = v,
-                Value::Array(values) => {
-                    for (i, v) in values.into_iter().enumerate() {
-                        args[i.to_string()] = v
-                    }
+    if !matches!(raw[1], "tools" | "refresh")
+        && let Some(s) = read_stdin()?
+    {
+        match serde_json::from_str::<Value>(&s).map_err(|e| {
+            invalid(format!(
+                "Invalid JSON on stdin: JSON Parse error: {}",
+                json_error(&s, &e)
+            ))
+        })? {
+            v @ Value::Object(_) => args = v,
+            Value::Array(values) => {
+                for (i, v) in values.into_iter().enumerate() {
+                    args[i.to_string()] = v
                 }
-                _ => (),
             }
+            _ => (),
         }
     }
     Ok((a, args))
@@ -168,7 +165,7 @@ pub fn arguments(a: &Args, bindings: &[Binding], mut args: Value) -> Result<Valu
         if let Some(v) = a.get(flag) {
             let values = &a.flags[flag];
             args[*name] = if ty(property) == "array" {
-                if values.len() == 1 && v.trim_start().starts_with('[') {
+                if values.len() == 1 && v.trim_start_matches(js_space).starts_with('[') {
                     json_arg(v, flag)?
                 } else {
                     let default = json!({"type":"string"});

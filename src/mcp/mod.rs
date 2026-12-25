@@ -321,20 +321,24 @@ fn render(v: &Value) -> String {
     let parts = items(v, "content")
         .iter()
         .map(|p| match text(p, "type") {
-            "text" => text(p, "text").into(),
-            "resource_link" => text(p, "uri").into(),
-            "resource" => p["resource"].to_string(),
-            ty => format!(
-                "[{ty}{}]",
-                p["mimeType"]
-                    .as_str()
-                    .map(|s| format!(" {s}"))
-                    .unwrap_or_default()
-            ),
+            "text" => js_field(p, "text"),
+            "resource_link" => js_field(p, "uri"),
+            "resource" => p
+                .get("resource")
+                .map(|r| js_json(r, false))
+                .unwrap_or_default(),
+            _ => {
+                let ty = js_field(p, "type");
+                if js_truthy(&p["mimeType"]) {
+                    format!("[{ty} {}]", js_label(&p["mimeType"]))
+                } else {
+                    format!("[{ty}]")
+                }
+            }
         })
         .collect::<Vec<_>>();
     if parts.is_empty() && v.get("structuredContent").is_some() {
-        format!("{:#}", v["structuredContent"])
+        js_json(&v["structuredContent"], true)
     } else {
         parts.join("\n")
     }
@@ -564,16 +568,19 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
         ));
     }
     if a.has("raw") && a.has("json") {
-        println!("{:#}", json!({"__raw":result}))
+        println!("{}", js_json(&json!({"__raw":result}), true))
     } else if a.has("raw") {
-        println!("{result:#}")
+        println!("{}", js_json(&result, true))
     } else if a.has("json") {
         println!(
-            "{:#}",
-            result
-                .get("structuredContent")
-                .filter(|v| !v.is_null())
-                .unwrap_or(&result)
+            "{}",
+            js_json(
+                result
+                    .get("structuredContent")
+                    .filter(|v| !v.is_null())
+                    .unwrap_or(&result),
+                true
+            )
         )
     } else {
         let msg = render(&result);

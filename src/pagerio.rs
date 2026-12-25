@@ -192,7 +192,7 @@ pub fn run(ctx: &Context) -> Result<()> {
         a.get("idempotency-key").map(|s| s.trim_matches(js_space)),
     )?;
     if a.has("json") {
-        println!("{v:#}")
+        println!("{}", js_json(&v, true))
     } else {
         println!(
             "Page sent\n  ID: {}\n  View: {}",
