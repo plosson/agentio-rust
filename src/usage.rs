@@ -228,43 +228,70 @@ pub fn rename(path: &Path, svc: &str, from: &str, to: &str) {
         db.close().await.map_err(error)
     }));
 }
-fn query(path: &Path, by: &str, days: i64) -> Result<Vec<Value>> {
-    let key =
-        "(SELECT n.key_name FROM events n WHERE n.key_id=events.key_id ORDER BY n.ts DESC LIMIT 1)";
-    let machine = format!("host || ' · ' || {key}");
+const KEY_NAME: &str =
+    "(SELECT n.key_name FROM events n WHERE n.key_id=events.key_id ORDER BY n.ts DESC LIMIT 1)";
+const UTC_DAY: &str = "strftime('%Y-%m-%d', ts / 1000, 'unixepoch')";
+
+async fn grouped(
+    db: &mut SqliteConnection,
+    by: &str,
+    since: i64,
+    machine_details: bool,
+) -> Result<Vec<Value>> {
+    let machine = format!("host || ' · ' || {KEY_NAME}");
     let (label, group) = match by {
         "machine" => (machine.as_str(), "host,key_id"),
-        "key" => (key, "key_id"),
+        "key" => (KEY_NAME, "key_id"),
         "command" => ("command", "1"),
         "service" => ("service", "1"),
         "profile" => ("service || '/' || profile", "1"),
-        "day" => ("strftime('%Y-%m-%d', ts / 1000, 'unixepoch')", "1"),
+        "day" => (UTC_DAY, "1"),
         _ => return Err(invalid(format!("Invalid --by: {by}"))),
     };
+    let (extra, order) = if machine_details {
+        (
+            format!(",host,key_id,{KEY_NAME}"),
+            "count DESC,1 ASC,key_id ASC",
+        )
+    } else if by == "day" {
+        (String::new(), "1 ASC")
+    } else {
+        (String::new(), "count DESC,1 ASC")
+    };
+    let sql = format!(
+        "SELECT {label}, COUNT(*) AS count,SUM(outcome <> 'ok'),MAX(ts){extra}
+         FROM events WHERE ts>=? GROUP BY {group} ORDER BY {order}"
+    );
+    let rows = sqlx::query(&sql)
+        .bind(since)
+        .fetch_all(db)
+        .await
+        .map_err(error)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let mut row = json!({"group":r.try_get::<String,_>(0).map_err(error)?});
+        if machine_details {
+            for (i, key) in ["host", "keyId", "keyName"].iter().enumerate() {
+                row[*key] = r.try_get::<String, _>(i + 4).map_err(error)?.into();
+            }
+        }
+        for (i, key) in ["count", "failures", "lastSeen"].iter().enumerate() {
+            row[*key] = r.try_get::<i64, _>(i + 1).map_err(error)?.into();
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+fn query(path: &Path, by: &str, days: i64) -> Result<Vec<Value>> {
     let file = path.with_file_name("usage.db");
     if !file.exists() {
         return Ok(vec![]);
     }
-    let order = if by == "day" {
-        "1 ASC"
-    } else {
-        "count DESC,1 ASC"
-    };
-    let sql = format!(
-        "SELECT {label}, COUNT(*) AS count,SUM(outcome <> 'ok'),MAX(ts) FROM events WHERE ts>=? GROUP BY {group} ORDER BY {order}"
-    );
+    let since = chrono::Utc::now().timestamp_millis() - days * DAY;
     crate::sql::block(async {
         let mut db = open(&file).await?;
-        let rows = sqlx::query(&sql)
-            .bind(chrono::Utc::now().timestamp_millis() - days * DAY)
-            .fetch_all(&mut db)
-            .await
-            .map_err(error)?;
-        let mut out = vec![];
-        for r in rows {
-            out.push(json!({"group":r.try_get::<String,_>(0).map_err(error)?,"count":r.try_get::<i64,_>(1).map_err(error)?,"failures":r.try_get::<i64,_>(2).map_err(error)?,"lastSeen":r.try_get::<i64,_>(3).map_err(error)?}))
-        }
-        Ok(out)
+        grouped(&mut db, by, since, false).await
     })
 }
 pub fn report(path: &Path, a: &Args) -> Result<()> {
@@ -320,21 +347,32 @@ pub fn report(path: &Path, a: &Args) -> Result<()> {
 
 pub fn dashboard(path: &Path) -> Result<Value> {
     let file = path.with_file_name("usage.db");
-    let mut out = json!({"daily":[],"machines":[],"profiles":query(path,"profile",30)?,"commands":query(path,"command",30)?});
     if !file.exists() {
-        return Ok(out);
+        return Ok(json!({"daily":[],"machines":[],"profiles":[],"commands":[]}));
     }
     let since = chrono::Utc::now().timestamp_millis() - 30 * DAY;
     crate::sql::block(async {
+        // Keep the chart and all three cards on the same snapshot even if
+        // another CLI records a use or renames a profile during this report.
         let mut db = open(&file).await?;
-        let days=sqlx::query_as::<_,(String,String,i64)>("SELECT strftime('%Y-%m-%d', ts / 1000, 'unixepoch'),service,count(*) FROM events WHERE ts>=? GROUP BY 1,2 ORDER BY 1 ASC,3 DESC,2 ASC").bind(since).fetch_all(&mut db).await.map_err(error)?;
-        out["daily"] = Value::Array(
-            days.into_iter()
-                .map(|(day, service, count)| json!({"day":day,"service":service,"count":count}))
-                .collect(),
+        let mut tx = db.begin().await.map_err(error)?;
+        let sql = format!(
+            "SELECT {UTC_DAY},service,count(*) FROM events
+            WHERE ts>=? GROUP BY 1,2 ORDER BY 1 ASC,3 DESC,2 ASC"
         );
-        let rows=sqlx::query_as::<_,(String,String,String,i64,i64,i64)>("SELECT host,key_id,(SELECT n.key_name FROM events n WHERE n.key_id=events.key_id ORDER BY n.ts DESC LIMIT 1) AS label,count(*),sum(outcome <> 'ok'),max(ts) FROM events WHERE ts>=? GROUP BY host,key_id ORDER BY 4 DESC,host || ' · ' || label,key_id").bind(since).fetch_all(&mut db).await.map_err(error)?;
-        out["machines"]=Value::Array(rows.into_iter().map(|(host,id,name,count,failures,last)|json!({"group":format!("{host} · {name}"),"host":host,"keyId":id,"keyName":name,"count":count,"failures":failures,"lastSeen":last})).collect());
-        Ok(out)
+        let days = sqlx::query_as::<_, (String, String, i64)>(&sql)
+            .bind(since)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(error)?;
+        let daily = days
+            .into_iter()
+            .map(|(day, service, count)| json!({"day":day,"service":service,"count":count}))
+            .collect::<Vec<_>>();
+        let machines = grouped(&mut tx, "machine", since, true).await?;
+        let profiles = grouped(&mut tx, "profile", since, false).await?;
+        let commands = grouped(&mut tx, "command", since, false).await?;
+        tx.commit().await.map_err(error)?;
+        Ok(json!({"daily":daily,"machines":machines,"profiles":profiles,"commands":commands}))
     })
 }

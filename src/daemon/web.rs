@@ -174,7 +174,10 @@ fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
     {
         return failure(413, &Value::Null, -32600, "Request too large");
     }
-    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+    // Match TextDecoder before JSON.parse, including a leading UTF-8 BOM.
+    let text = String::from_utf8_lossy(&bytes);
+    let Ok(v) = serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(&text))
+    else {
         return failure(400, &Value::Null, -32700, "Parse error");
     };
     if v.is_array() {
@@ -220,7 +223,17 @@ fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
                 .collect::<Vec<_>>()
                 .join("\n");
             let instructions = format!(
-                "Use the agentio CLI for service operations. The encrypted vault holds the credentials. Run `agentio status` for authorized profiles and `agentio skill <service>` or `agentio <service> --help` for commands. If `agentio --version` fails or no vault is configured, call `install_agentio` for instructions. Do not run `agentio vault init`.\n\nServices\n{services}\n"
+                r#"agentio is a command-line tool that can give you access to the user's accounts on the services below. Their credentials stay in an encrypted vault; you use them through named profiles.
+
+Always use the `agentio` CLI, from a shell, to work with these services. This MCP server has no tool for them: it exists only so you know agentio is available.
+
+- `agentio status` lists the profiles you may use.
+- `agentio skill <service>` (for example `agentio skill gmail`) or `agentio <service> --help` lists a service's commands.
+- If `agentio --version` fails, or `agentio status` says no vault is configured, call the `install_agentio` tool and follow its steps: it installs agentio if needed and connects this machine to the hub. Do not run `agentio vault init`.
+
+Services (`agentio skill <service>` describes each):
+{services}
+"#
             );
             json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"agentio","version":VERSION,"icons":[{"src":format!("{origin}/ui/icon.png"),"mimeType":"image/png","sizes":["256x256"]},{"src":format!("{origin}/ui/icon.svg"),"mimeType":"image/svg+xml","sizes":["any"]}]},"instructions":instructions})
         }

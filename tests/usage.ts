@@ -72,3 +72,49 @@ try {
   db.close();
 }
 console.log("Usage reports, validation, recovery, pruning and busy writes passed");
+
+// Compare the authenticated report on the same event log, including a key
+// that changed names and two different keys with the same current name.
+Object.assign(process.env,env);
+const {queryDailyByService,queryMachines,queryUsage}=await import("../../src/usage/store");
+const hub=Bun.spawn(["./target/release/agentio","daemon","start","--host","127.0.0.1","--port","0","--json"],{
+  env:{...env,AGENTIO_KEEPALIVE_HOURS:"0"},stdout:"pipe",stderr:"inherit"
+});
+try {
+  const {url}=JSON.parse(new TextDecoder().decode((await hub.stdout.getReader().read()).value));
+  const unlock=await fetch(url+"/ui/api/unlock",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({passphrase:env.AGENTIO_PASSPHRASE})});
+  assert.equal(unlock.status,200);
+  const cookie=unlock.headers.get("set-cookie")!.split(";")[0];
+  const report=async()=>{
+    const res=await fetch(url+"/ui/api/usage",{headers:{cookie},signal:AbortSignal.timeout(5000)});
+    assert.equal(res.status,200);
+    return res.json();
+  };
+  const writer=new Database(file);
+  const insert=writer.prepare("INSERT INTO events VALUES(?, 'notes','fixture','notes list','workstation','c','third','ok',NULL,'1.2.3')");
+  insert.run(now-31*day);
+  const compareReport=async()=>{
+    const range={since:30*day,now:Date.now()};
+    const expected={
+      daily:await queryDailyByService(range),
+      machines:await queryMachines(range),
+      profiles:await queryUsage({...range,by:"profile"}),
+      commands:await queryUsage({...range,by:"command"})
+    };
+    assert.deepEqual(await report(),expected);
+  };
+  await compareReport();
+  let writes=0;
+  const timer=setInterval(()=>{insert.run(Date.now());writes++},1);
+  try {
+    for(let i=0;i<20;i++){
+      const rows=await report();
+      const total=(key:string)=>rows[key].reduce((sum:number,row:any)=>sum+row.count,0);
+      for(const key of ["profiles","commands","machines"])assert.equal(total(key),total("daily"),key);
+    }
+    assert(writes>0);
+  } finally {clearInterval(timer);writer.close()}
+  await compareReport();
+  console.log("Dashboard usage matched Bun and all four views stayed consistent during concurrent writes");
+} finally {hub.kill();await hub.exited}

@@ -1,7 +1,9 @@
 """Exercise the standalone Rust daemon using a disposable Chromium profile."""
 import json
 import os
+import sqlite3
 import subprocess
+import time
 import tempfile
 from pathlib import Path
 from selenium import webdriver
@@ -19,6 +21,15 @@ env = dict(os.environ, HOME=home, AGENTIO_HOME=home + "/vault", AGENTIO_KEEPALIV
 for command in (["vault", "init", "--no-migrate"], ["secrets", "profile", "add", "--profile", "demo"],
                 ["secrets", "set", "PRIVATE_NAME", "PRIVATE_VALUE"]):
     subprocess.run([cli, *command], env=env, check=True, stdout=subprocess.DEVNULL)
+# Seed historical reads for removed machines, plus a failed and an expired use.
+now = int(time.time() * 1000)
+with sqlite3.connect(home + "/vault/usage.db") as db:
+    for i in range(7):
+        db.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   (now - (31 if i == 6 else i) * 86400000, "notes", "old" + str(i),
+                    "notes list", "client", "key" + str(i), "Retired " + str(i),
+                    "error" if i == 2 else "ok", None, "1.0.0"))
+db.close()
 env.pop("AGENTIO_PASSPHRASE")
 daemon = subprocess.Popen([cli, "daemon", "start", "--host", "127.0.0.1", "--port", "0", "--json"],
                           env=env, stdout=subprocess.PIPE, text=True)
@@ -51,6 +62,12 @@ try:
     assert browser.current_url.startswith(hub["url"] + "/ui")
     visible("#passphrase").send_keys(password)
     click("#unlock-btn")
+    assert hub["url"] + "/install.md" in visible(".connect-panel .prompt").text
+    click('[data-action="connect-tab"][data-tab="hand"]')
+    panel = visible(".connect-panel").text
+    assert "plosson/agentio-rust.git" in panel and "agentio login " + hub["url"] in panel
+    click('[data-action="connect-tab"][data-tab="mcp"]')
+    assert hub["url"] + "/mcp" in visible(".connect-panel").text
     click('[data-tab="profiles"]')
     click('#list a[href^="#profile="]')
     click('[data-action="test-one"]')
@@ -84,13 +101,28 @@ try:
         visible('[data-tab="' + tab + '"].on')
         wait.until(lambda b: tab in b.execute_script("return document.querySelector('#main').innerText + document.querySelector('#list').innerText").lower())
         wait.until(lambda b: b.execute_script("return window.activeCalls === 0"))
+        if tab == "usage":
+            stats = " ".join(visible(".usage-stats").text.split())
+            assert "1 of 7" in stats and "7 machines" in stats, stats
+            assert len(browser.find_elements(By.CSS_SELECTOR, ".usage-chart rect")) == 7
+            toggle = '[data-action="usage-more"][data-card="machines"]'
+            assert visible(toggle).text == "Show 2 more"
+            click(toggle)
+            assert "Retired 5" in visible(".usage").text
+            assert "Retired 6" not in visible(".usage").text
+            assert visible(toggle).text == "Show fewer"
+            click(toggle)
+            assert "PRIVATE_" not in browser.page_source
+            click('[data-action="usage-more"][data-card="profiles"]')
+            click('.usage-rows a[href^="#profile="]')
+            wait.until(lambda b: label in visible("#main").text)
     click('[data-action="lock"]')
     click("#confirm-ok")
     visible("#passphrase")
     assert label not in browser.page_source
     errors = [log for log in browser.get_log("browser") if log["level"] == "SEVERE"]
     assert not errors, errors
-    print("Chromium verified unlock, profile test, escaped description, persistence, scoped CLI approval, navigation and lock")
+    print("Chromium verified connection steps, usage charts, filters, profile links, unlock, profile test, escaped description, persistence, scoped CLI approval, navigation and lock")
 except Exception:
     if browser:
         print(browser.get_log("browser")[-5:])

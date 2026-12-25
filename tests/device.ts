@@ -14,7 +14,7 @@ function run(...args:string[]){
  return r.stdout.toString();
 }
 run('vault','init','--no-migrate');
-run('secrets','profile','add','--profile','example');
+run('secrets','profile','add','--profile','private-fixture-profile');
 const daemon=spawn(cli,['daemon','start','--host','127.0.0.1','--port','0','--json'],{env:{...env,AGENTIO_PASSPHRASE:''}});
 const lines=createInterface({input:daemon.stdout});
 const timeout=setTimeout(()=>{daemon.kill();process.exit(1)},90000);
@@ -40,7 +40,7 @@ try{
  const report=await call('/ui/api/status?test=false');
  assert.equal(report.services.secrets[0].status,'skipped');
  assert.equal(report.services.secrets[0].account,'0 secrets');
- const profile='/ui/api/profiles/secrets/example';
+ const profile='/ui/api/profiles/secrets/private-fixture-profile';
  assert.equal((await call(profile+'/status')).info,'0 secrets');
  await call(profile,{name:'temp'},403,{'sec-fetch-site':'cross-site'},'PATCH');
  await call(profile,{description:' Test ',readOnly:true},200,{},'PATCH');
@@ -53,8 +53,8 @@ try{
  assert(saved.readOnly);
  await call(profile,{name:'another'},200,{},'PATCH');
  await call(profile+'/status',undefined,404);
- await call('/ui/api/profiles/secrets/another',{name:'example'},200,{},'PATCH');
- const testKey=await call('/ui/api/keys',{url,name:'temp',allowedProfiles:['secrets/example'],readOnly:true},201);
+ await call('/ui/api/profiles/secrets/another',{name:'private-fixture-profile'},200,{},'PATCH');
+ const testKey=await call('/ui/api/keys',{url,name:'temp',allowedProfiles:['secrets/private-fixture-profile'],readOnly:true},201);
  const keyPath='/ui/api/keys/'+testKey.key.id;
  assert(!testKey.key.secretHash);
  const next=await call(keyPath+'/rotate',{url});
@@ -96,7 +96,7 @@ try{
  await call('/v1/device/token',{deviceCode:d.deviceCode});
  await call('/v1/device/token',{deviceCode:d.deviceCode},404);
  const key=(await stored()).trim();
- await call('/v1/profiles/secrets/example/credentials',{},200,{authorization:'Bearer '+key,'X-Agentio-Command':'secrets list'});
+ await call('/v1/profiles/secrets/private-fixture-profile/credentials',{},200,{authorization:'Bearer '+key,'X-Agentio-Command':'secrets list'});
  const firstUse=(await call('/ui/api/keys')).keys[0].lastUsedAt;
  assert(Number.isFinite(Date.parse(firstUse)));
  await call('/v1/profiles',undefined,200,{authorization:'Bearer '+key});
@@ -104,7 +104,7 @@ try{
  assert(run('key','list').includes('last used '+firstUse));
  const usage=await call('/ui/api/usage');
  assert.equal(usage.daily[0].service,'secrets');
- assert.equal(usage.profiles[0].group,'secrets/example');
+ assert.equal(usage.profiles[0].group,'secrets/private-fixture-profile');
  assert.equal(usage.commands[0].group,'secrets list');
  assert(usage.machines[0].keyId);
  await call(profile,undefined,204,{},'DELETE');

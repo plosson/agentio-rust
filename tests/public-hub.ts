@@ -35,6 +35,7 @@ export async function checkPublicHub(url:string) {
   const rpc=(method:string,params:any={},id:any=1)=>JSON.stringify({jsonrpc:"2.0",id,method,params});
   for(const body of ["{","[]","null","{}",'{"jsonrpc":"2.0","result":{}}',
     '{"jsonrpc":"2.0","method":"notifications/initialized"}',rpc("ping"),rpc("ping",[]),rpc("ping",{},null),
+    "\uFEFF"+rpc("ping"),rpc("initialize",{protocolVersion:"2025-06-18"}),rpc("initialize",{protocolVersion:"future"}),
     rpc("tools/list",{},"call"),rpc("unknown"),rpc("tools/call",{name:"no"}),rpc("tools/call",{name:{}}),
     rpc("tools/call",{name:"install_agentio"}),rpc("initialize",{protocolVersion:"2025-03-26"}),rpc("initialize"),"a".repeat(65537)]){
     const init={method:"POST",body,headers:{"Content-Type":"application/json"}};
@@ -46,10 +47,8 @@ export async function checkPublicHub(url:string) {
     if(expected.result?.instructions){
       assert(actual.result.instructions.includes("install_agentio"));
       assert(actual.result.instructions.includes("gmail (Gmail)"));
-      assert(!actual.result.instructions.includes("example"));
+      assert(!actual.result.instructions.includes("private-fixture-profile"));
       assert(actual.result.instructions.length<=4096);
-      delete actual.result.instructions;
-      delete expected.result.instructions;
     }
     if(expected.result?.content){
       assert.equal(actual.result.content[0].text,guide);
@@ -61,5 +60,5 @@ export async function checkPublicHub(url:string) {
   assert.equal(get.status,405);
   assert.equal(get.headers.get("allow"),"POST");
   assert.equal((await fetch(endpoint,{method:"POST",headers:{origin:"https://other.invalid"},body:rpc("tools/list")})).status,403);
-  console.log("Public UI, per-request nonce, icons, install guide and 17 MCP cases passed");
+  console.log("Public UI, per-request nonce, icons, install guide and 20 MCP cases passed");
 }
