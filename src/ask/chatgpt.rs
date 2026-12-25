@@ -19,34 +19,71 @@ enum Grant<'a> {
     Refresh(&'a str),
 }
 fn exchange(endpoint: &str, grant: Grant<'_>) -> Result<Value> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let request = agent.post(endpoint).header("Accept", "application/json");
-    let (result,secret,help)=match grant{
-        Grant::SignIn{code,redirect,verifier}=>(
-            request.send_form([("grant_type","authorization_code"),("code",code),("redirect_uri",redirect),("client_id",CLIENT),("code_verifier",verifier)]),
-            code,"Run: agentio chatgpt profile add --method chatgpt again"),
-        Grant::Refresh(token)=>(
-            request.send_json(json!({"client_id":CLIENT,"grant_type":"refresh_token","refresh_token":token,"scope":"openid profile email"})),
-            token,"Run: agentio profile reauth chatgpt <profile>")
+    #[cfg(test)]
+    let endpoint = &crate::oauth::account_fixture(endpoint);
+    let (body, content_type, secrets, help) = match grant {
+        Grant::SignIn {
+            code,
+            redirect,
+            verifier,
+        } => {
+            let form = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs([
+                    ("grant_type", "authorization_code"),
+                    ("code", code),
+                    ("redirect_uri", redirect),
+                    ("client_id", CLIENT),
+                    ("code_verifier", verifier),
+                ])
+                .finish();
+            (
+                form,
+                "application/x-www-form-urlencoded",
+                [code, verifier],
+                "Run: agentio chatgpt profile add --method chatgpt again",
+            )
+        }
+        Grant::Refresh(token) => {
+            let data = json!({
+                "client_id": CLIENT, "grant_type": "refresh_token",
+                "refresh_token": token, "scope": "openid profile email"
+            });
+            (
+                data.to_string(),
+                "application/json",
+                [token, ""],
+                "Run: agentio profile reauth chatgpt <profile>",
+            )
+        }
     };
-    let mut response = result.map_err(|_| {
+    let offline = || {
         Error(
             "NETWORK_ERROR",
             "Cannot reach auth.openai.com\nSuggestion: Check your network and retry".into(),
         )
-    })?;
+    };
+    let mut response = crate::services::follow_redirects(
+        "POST",
+        endpoint,
+        Duration::from_secs(30),
+        crate::services::FETCH_REDIRECT_LIMIT,
+        |method, url, _, remaining| {
+            let agent = crate::services::http_agent(remaining);
+            if method == "GET" {
+                agent.get(url).header("Accept", "application/json").call()
+            } else {
+                agent
+                    .post(url)
+                    .header("Accept", "application/json")
+                    .header("Content-Type", content_type)
+                    .send(body.as_bytes())
+            }
+            .map_err(|_| offline())
+        },
+    )
+    .map_err(|_| offline())?;
     let status = response.status();
-    let data: Value = response
-        .body_mut()
-        .with_config()
-        .limit(1024 * 1024)
-        .read_json()
-        .unwrap_or_default();
+    let data = crate::oauth::token_json(&mut response);
     if status.is_success() {
         return Ok(data);
     }
@@ -55,11 +92,10 @@ fn exchange(endpoint: &str, grant: Grant<'_>) -> Result<Value> {
         .find_map(|k| data[*k].as_str())
         .filter(|s| !s.is_empty())
         .map(|s| {
-            if secret.is_empty() {
-                format!(": {s}")
-            } else {
-                format!(": {}", s.replace(secret, "[token]"))
-            }
+            format!(
+                ": {}",
+                crate::oauth::redact_with(s.to_owned(), secrets, "[token]")
+            )
         })
         .unwrap_or_default();
     if matches!(status.as_u16(), 400 | 401) {
@@ -114,14 +150,7 @@ fn credentials(tokens: &Value, previous: &Value) -> Result<Value> {
     let expires = claims(access)["exp"]
         .as_f64()
         .map(|exp| exp * 1000.)
-        .filter(|ms| ms.is_finite())
-        .map(|ms| {
-            if ms.fract() == 0. && ms.abs() < i64::MAX as f64 {
-                json!(ms as i64)
-            } else {
-                json!(ms)
-            }
-        })
+        .map(crate::lifecycle::expiry_millis)
         .unwrap_or_else(|| json!(chrono::Utc::now().timestamp_millis() + 3600000));
     let mut c = previous.clone();
     c["kind"] = "chatgpt".into();
@@ -192,7 +221,10 @@ pub(crate) fn renew(a: &Args, id: &str, existing: &Value) -> Result<Value> {
         )));
     }
     eprintln!("\nSigning in to ChatGPT again for chatgpt / {id}...");
-    sign_in(a.has("no-browser"), existing["model"].as_str())
+    sign_in(
+        a.has("no-browser"),
+        existing["model"].as_str().filter(|s| !s.is_empty()),
+    )
 }
 pub(crate) fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let method = sign_in_method(

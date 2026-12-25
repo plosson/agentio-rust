@@ -56,7 +56,12 @@ pub(crate) fn token_expiry(response: &Value) -> Value {
     let Some(seconds) = response.get("expires_in").and_then(numeric_value) else {
         return Value::Null;
     };
-    let ms = chrono::Utc::now().timestamp_millis() as f64 + seconds * 1000.0;
+    expiry_millis(chrono::Utc::now().timestamp_millis() as f64 + seconds * 1000.0)
+}
+
+/// Preserve sub-millisecond expirations from fractional OAuth lifetimes
+/// and token claims while encoding whole timestamps as JSON integers.
+pub(crate) fn expiry_millis(ms: f64) -> Value {
     if ms.fract() == 0. && ms.abs() <= 9_007_199_254_740_991. {
         Value::from(ms as i64)
     } else {

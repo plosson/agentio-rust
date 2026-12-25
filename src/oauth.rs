@@ -1,7 +1,14 @@
 use crate::{cli::*, google::query};
 /// A token endpoint can echo either the decoded grant or a fragment of
 /// the posted form. Match longer values first when one token prefixes another.
-pub(crate) fn redact<'a>(mut detail: String, secrets: impl IntoIterator<Item = &'a str>) -> String {
+pub(crate) fn redact<'a>(detail: String, secrets: impl IntoIterator<Item = &'a str>) -> String {
+    redact_with(detail, secrets, "[redacted]")
+}
+pub(crate) fn redact_with<'a>(
+    mut detail: String,
+    secrets: impl IntoIterator<Item = &'a str>,
+    placeholder: &str,
+) -> String {
     let mut variants = Vec::new();
     for secret in secrets.into_iter().filter(|v| !v.is_empty()) {
         variants.push(secret.to_owned());
@@ -13,7 +20,7 @@ pub(crate) fn redact<'a>(mut detail: String, secrets: impl IntoIterator<Item = &
     variants.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
     variants.dedup();
     for variant in variants {
-        detail = detail.replace(&variant, "[redacted]");
+        detail = detail.replace(&variant, placeholder);
     }
     detail
 }
@@ -391,4 +398,48 @@ fn compare_browser() {
         }
         assert!(redirect.ends_with("/callback"));
     }
+}
+
+/// Account sign-ins use fetch().text() followed by JSON.parse(). A provider
+/// can also return an HTML error page, in which case its status still applies.
+pub(crate) fn token_json(response: &mut ureq::http::Response<ureq::Body>) -> serde_json::Value {
+    response
+        .body_mut()
+        .with_config()
+        .limit(10 * 1024 * 1024)
+        .read_to_vec()
+        .ok()
+        .and_then(|bytes| serde_json::from_str(&crate::services::fetch_text(&bytes)).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(crate) fn account_fixture(endpoint: &str) -> String {
+    let Ok(origin) = std::env::var("ACCOUNT_FIXTURE") else {
+        return endpoint.into();
+    };
+    assert!(origin.starts_with("http://127.0.0.1:"));
+    format!("{origin}{}", url::Url::parse(endpoint).unwrap().path())
+}
+
+#[test]
+#[ignore = "Docker account sign-in subprocess"]
+fn account_cli() {
+    let args: Vec<String> = serde_json::from_str(&std::env::var("ACCOUNT_ARGS").unwrap()).unwrap();
+    println!("BEGIN OUTPUT");
+    crate::cli_main(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    std::process::exit(0)
+}
+
+#[test]
+#[ignore = "Docker with the pinned Bun reference"]
+fn compare_bun_account_oauth() {
+    assert!(
+        std::process::Command::new("bun")
+            .arg("tests/account-oauth.ts")
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    );
 }

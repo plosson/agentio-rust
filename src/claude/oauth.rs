@@ -15,7 +15,7 @@ fn authorize(challenge: &str, state: &str) -> String {
     url.into()
 }
 fn parse_code<'a>(reply: &'a str, state: &str) -> Result<&'a str> {
-    let (code,returned)=reply.trim().split_once('#')
+    let (code,returned)=reply.trim_matches(js_space).split_once('#')
         .filter(|(code,s)|!code.is_empty()&&!s.is_empty()&&!s.contains('#'))
         .ok_or_else(||invalid("This is not the code platform.claude.com shows\nSuggestion: Paste the whole code, including the part after #"))?;
     if returned != state {
@@ -52,7 +52,7 @@ fn credentials(mut c: Value, v: &Value, now: i64) -> Result<Value> {
         .as_f64()
         .filter(|n| *n > 0.)
         .unwrap_or(3600.);
-    c["expiresAt"] = now.saturating_add((seconds * 1000.) as i64).into();
+    c["expiresAt"] = crate::lifecycle::expiry_millis(now as f64 + seconds * 1000.);
     Ok(c)
 }
 
@@ -67,7 +67,16 @@ fn rejected(status: u16, v: &Value, body: &Value) -> Error {
         .or_else(|| v["error"]["message"].as_str())
         .or_else(|| v["error"].as_str())
         .filter(|msg| !msg.is_empty())
-        .map(|msg| format!(": {}", msg.replace(secret, "[token]")))
+        .map(|msg| {
+            format!(
+                ": {}",
+                crate::oauth::redact_with(
+                    msg.to_owned(),
+                    [secret, text(body, "code_verifier")],
+                    "[token]"
+                )
+            )
+        })
         .unwrap_or_default();
     match status {
         400 | 401 => Error(
@@ -93,22 +102,20 @@ pub(super) fn exchange(c: Value, body: Value) -> Result<Value> {
             "Cannot reach platform.claude.com\nSuggestion: Check your network and retry".into(),
         )
     };
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut res = agent
-        .post(ENDPOINT)
+    #[cfg(test)]
+    let endpoint = crate::oauth::account_fixture(ENDPOINT);
+    #[cfg(not(test))]
+    let endpoint = ENDPOINT;
+    let mut res = crate::services::http_agent(std::time::Duration::from_secs(30))
+        .post(endpoint)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
         .send_json(&body)
         .map_err(|_| offline())?;
-    if res.status().is_redirection() {
+    if matches!(res.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
         return Err(offline());
     }
-    let v: Value = res.body_mut().read_json().unwrap_or_default();
+    let v = crate::oauth::token_json(&mut res);
     if !res.status().is_success() {
         return Err(rejected(res.status().as_u16(), &v, &body));
     }
