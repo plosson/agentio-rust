@@ -54,7 +54,7 @@ async function exercise(cmd:string[]){
         if(key==="lastUsedAt"||key==="createdAt"||key==="expiresAt"){assert(Number.isFinite(Date.parse(v)));return key}
         return typeof v==="string"?clean(v):v;
       }));
-      events.push({route:clean(route),method,status:response.status,value,
+      events.push({route:clean(route),method,status:response.status,type:response.headers.get("content-type"),cache:response.headers.get("cache-control"),value,
         cookie:header?.replace(/agentio_session=[^;]+;/,"agentio_session=ID;")});
       return result;
     }

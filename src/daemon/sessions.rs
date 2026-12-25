@@ -377,7 +377,7 @@ impl Job {
                 Ok(v) => (200, v),
                 Err(e) => error_response(e),
             };
-            let _ = self.req.respond(json_response(response.0, response.1));
+            respond(self.req, response);
         });
     }
 }
@@ -396,19 +396,16 @@ fn status(v: &Value, ro: bool) -> Value {
     }
     result
 }
-fn json_response(code: u16, v: Value) -> Response<std::io::Cursor<Vec<u8>>> {
-    Response::from_string(v.to_string())
-        .with_status_code(code)
-        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
-        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
-}
-fn media_response(body: Value) -> Response<std::io::Cursor<Vec<u8>>> {
+fn media_response(body: Value) -> Reply {
     let Some(bytes) = body["bytes"].as_str().and_then(|encoded| {
         base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .ok()
     }) else {
-        return json_response(502, json!({"error":"Invalid media","code":"API_ERROR"}));
+        return json_response(
+            502,
+            json!({"error":"Invalid media","code":"API_ERROR"}).to_string(),
+        );
     };
     let name = crate::whatsapp::filename(&body);
     let mime = body["media"]["mimetype"]

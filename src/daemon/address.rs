@@ -6,7 +6,7 @@ pub(super) fn resolve(a: &Args) -> Result<(String, u16)> {
             .map(str::to_owned)
             .or_else(|| env::var(var).ok().filter(|v| !v.is_empty()))
             .unwrap_or_else(|| default.to_owned())
-            .trim()
+            .trim_matches(js_space)
             .to_owned()
     };
     let host = option("host", "AGENTIO_DAEMON_HOST", "0.0.0.0");

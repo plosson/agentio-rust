@@ -197,24 +197,27 @@ fn error_response(Error(code, detail): Error) -> (u16, Value) {
     };
     (status, body)
 }
+type Reply = Response<std::io::Cursor<Vec<u8>>>;
+
+fn empty_response(code: u16) -> Reply {
+    Response::from_data(Vec::new()).with_status_code(code)
+}
+
+fn json_response(code: u16, body: String) -> Reply {
+    if code == 204 {
+        return empty_response(code);
+    }
+    Response::from_data(body.into_bytes())
+        .with_status_code(code)
+        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+}
+
 fn respond(req: Request, (code, body): (u16, Value)) {
-    respond_json(
-        req,
-        code,
-        if code == 204 {
-            String::new()
-        } else {
-            body.to_string()
-        },
-    );
+    respond_json(req, code, body.to_string());
 }
 fn respond_json(req: Request, code: u16, body: String) {
-    let _ = req.respond(
-        Response::from_string(body)
-            .with_status_code(code)
-            .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
-            .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
-    );
+    let _ = req.respond(json_response(code, body));
 }
 struct State {
     json: bool,
@@ -744,14 +747,7 @@ pub fn run(
             modified = None;
             state.admin.dirty = false;
         }
-        let mut response = Response::from_string(if code == 204 {
-            String::new()
-        } else {
-            encoded_grant.unwrap_or_else(|| body.to_string())
-        })
-        .with_status_code(code)
-        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
-        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+        let mut response = json_response(code, encoded_grant.unwrap_or_else(|| body.to_string()));
         if let Some(cookie) = state.admin.cookie.take() {
             response.add_header(Header::from_bytes("Set-Cookie", cookie).unwrap())
         }

@@ -63,7 +63,7 @@ async function exercise(cmd:string[]){
       cookie=response.headers.get("set-cookie")?.split(";")[0]??cookie;
       const value=response.status===204?null:await response.json();
       assert(!JSON.stringify(value).includes("PRIVATE"));
-      events.push({method,route,status:response.status,value});
+      events.push({method,route,status:response.status,type:response.headers.get("content-type"),cache:response.headers.get("cache-control"),value});
       return value;
     }
     const unlock=()=>request("unlock","POST",{passphrase:phrase});

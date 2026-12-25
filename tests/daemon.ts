@@ -26,10 +26,11 @@ function compare(args:string[],extra:Record<string,string>={}){
 }
 for(const args of [["status"],["status","--json"],["start","--port","0"],["start","--port","-1","--json"]]) compare(args);
 assert.equal(cli(rust,["vault","init","--no-migrate"],{AGENTIO_PASSPHRASE:phrase}).status,0);
-for(const value of ["65536","-1","abc","80.5","1e3","0x50","","123456","000000","+4","  -2  "]){
+for(const value of ["65536","-1","abc","80.5","1e3","0x50","","123456","000000","+4","  -2  ","\ufeffbad\ufeff","\u0085bad\u0085"]){
   compare(["start","--port",value,"--json"],{AGENTIO_PASSPHRASE:"wrong"});
 }
 compare(["start","--host","  "]);
+compare(["start","--host","\ufeff "],{AGENTIO_PASSPHRASE:"wrong"});
 compare(["start","--json"],{AGENTIO_DAEMON_PORT:"http"});
 compare(["start","--json"],{AGENTIO_DAEMON_HOST:"   "});
 compare(["start","--json","--port","0"],{AGENTIO_PASSPHRASE:"wrong"});
@@ -50,8 +51,54 @@ for(const cmd of [reference,rust]){
   assert(!existsSync(record));
 }
 busy.stop(true);
+// A known oversized MCP body is rejected before upload. This also covers
+// clients that wait for an HTTP response before transmitting the payload.
+async function oversized(base:string){
+  const {hostname,host,port}=new URL(base);
+  const socket=createConnection({host:hostname,port:Number(port)});
+  socket.setTimeout(4000,()=>socket.destroy(new Error("no response to oversized request headers")));
+  try{
+    await once(socket,"connect");
+    let response="";
+    socket.on("data",chunk=>response+=chunk);
+    const done=once(socket,"end");
+    socket.write(["POST /mcp HTTP/1.1","Host: "+host,"Content-Type: application/json",
+      "Connection: close","Content-Length: 65537","",""].join("\r\n"));
+    await done;
+    assert.match(response,/^HTTP\/1\.1 413 /);
+    assert.match(response,/"message":"Request too large"/);
+  }finally{socket.destroy()}
+}
+function headers(r:Response){
+  return Object.fromEntries(["content-type","cache-control","location","allow","x-content-type-options"].map(k=>[k,r.headers.get(k)]));
+}
+async function publicRoutes(base:string){
+  const events=[];
+  for(const [path,method,body] of [
+    ["/","GET"],["/ui","GET"],["/ui/icon.png","GET"],["/ui/icon.svg","GET"],["/install.md","GET"],
+    ["/health","GET"],["/ui/api/session","GET"],["/mcp","GET"],
+    ["/mcp","POST","{"],["/mcp","POST",'{"jsonrpc":"2.0","method":"notifications/initialized"}'],
+    ["/mcp","POST",'{"jsonrpc":"2.0","id":4,"method":"ping"}']
+  ]){
+    const res=await fetch(base+path,{method,body,redirect:"manual",signal:AbortSignal.timeout(6000)});
+    const bytes=await res.arrayBuffer();
+    events.push({path,method,status:res.status,headers:headers(res),empty:!bytes.byteLength});
+  }
+  // Origin and method checks take precedence over the public MCP size limit.
+  for(const [method,origin] of [["POST","https://other.invalid"],["PUT",base]]){
+    const res=await fetch(base+"/mcp",{method,headers:{origin},body:" ".repeat(65537),signal:AbortSignal.timeout(6000)});
+    assert.equal(res.status,method==="PUT"?405:403);
+    events.push({method,status:res.status,headers:headers(res),body:await res.text()});
+  }
+  for(const path of ["/install.md","/mcp"]){
+    const res=await fetch(base+path,{headers:{Host:"bad_host.invalid"},signal:AbortSignal.timeout(6000)});
+    assert.equal(res.status,400);
+    events.push({path,status:res.status,headers:headers(res),body:await res.text()});
+  }
+  return events;
+}
 // Keep a chunked body incomplete while other clients contact the daemon.
-async function slowUpload(base:string){
+async function slowUpload(base:string,size:number){
   const {hostname,host,port}=new URL(base);
   const socket=createConnection({host:hostname,port:Number(port)});
   socket.setTimeout(4000,()=>socket.destroy(new Error("upload timed out")));
@@ -59,7 +106,7 @@ async function slowUpload(base:string){
     await once(socket,"connect");
     const headers=["POST /mcp HTTP/1.1","Host: "+host,"Content-Type: application/json",
       "Connection: close","Transfer-Encoding: chunked"];
-    const data=JSON.stringify({jsonrpc:"2.0",id:9,method:"tools/list"});
+    const data=JSON.stringify({jsonrpc:"2.0",id:9,method:"tools/list"}).padEnd(size);
     let response="";
     socket.on("data",chunk=>response+=chunk);
     const done=once(socket,"end");
@@ -72,13 +119,18 @@ async function slowUpload(base:string){
     assert(responses.every(s=>s==="ok"));
     socket.write([(data.length-1).toString(16),data.slice(1),"0","",""].join("\r\n"));
     await done;
-    assert.match(response,/^HTTP\/1\.1 200 /);
-    assert.match(response,/"name":"install_agentio"/);
+    if(size>65536){
+      assert.match(response,/^HTTP\/1\.1 413 /);
+      assert.match(response,/"message":"Request too large"/);
+    }else{
+      assert.match(response,/^HTTP\/1\.1 200 /);
+      assert.match(response,/"name":"install_agentio"/);
+    }
   }finally{socket.destroy()}
 }
 async function exercise(cmd:string[],mode:string){
   const unlocked=mode==="env";
-  const extra=unlocked?{AGENTIO_PASSPHRASE:phrase,AGENTIO_DAEMON_HOST:" 127.0.0.1 ",AGENTIO_DAEMON_PORT:" 0 "}:{};
+  const extra=unlocked?{AGENTIO_PASSPHRASE:phrase,AGENTIO_DAEMON_HOST:"\ufeff 127.0.0.1 ",AGENTIO_DAEMON_PORT:" 0 \ufeff"}:{};
   const args=unlocked?[]:mode==="default"?["--port","0"]:["--host","127.0.0.1","--port","0"];
   if(mode==="override")Object.assign(extra,{AGENTIO_DAEMON_HOST:"bad host",AGENTIO_DAEMON_PORT:"invalid"});
   if(mode==="unrecorded")mkdirSync(record);
@@ -96,7 +148,11 @@ async function exercise(cmd:string[],mode:string){
     assert.equal(listening.locked,!unlocked);
     const base=listening.url;
     assert.match(base,/^http:\/\/127\.0\.0\.1:\d+$/);
-    if(unlocked)await slowUpload(base);
+    if(unlocked){
+      for(const size of [65536,65537])await slowUpload(base,size);
+      await oversized(base);
+      events.push(...await publicRoutes(base));
+    }
     const health=await (await fetch(base+"/health")).json();
     assert.equal(health.status,"ok");
     assert.equal(health.locked,!unlocked);
@@ -113,7 +169,7 @@ async function exercise(cmd:string[],mode:string){
         const r=await fetch(url+"/v1/"+path,{method,headers:{authorization:"Bearer "+auth,"content-type":"application/json"},
           body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(5000)});
         const result=r.status===204?null:await r.json();
-        events.push([r.status,result]);
+        events.push([r.status,result,headers(r)]);
         return r.status;
       }
       assert.equal(await call("profiles"),unlocked?200:503);

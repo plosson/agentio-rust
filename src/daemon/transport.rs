@@ -1,5 +1,6 @@
 //! Socket I/O runs on one async reactor. Only complete requests enter the
 //! daemon loop, which owns authorization, vault state and all mutations.
+use super::Reply;
 use http_body_util::{BodyExt, Full};
 use hyper::{
     Method,
@@ -10,20 +11,19 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
     convert::Infallible,
-    io::{self, Cursor},
+    io,
     net::{SocketAddr, TcpListener, ToSocketAddrs},
     sync::{Arc, mpsc},
     thread,
     time::Duration,
 };
-use tiny_http::{Header, Response};
+use tiny_http::Header;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use zeroize::Zeroizing;
 
 // Match Bun.serve idleTimeout for long-running session requests.
 const IDLE: Duration = Duration::from_secs(255);
 
-type Reply = Response<Cursor<Vec<u8>>>;
 type Wire = hyper::Response<Full<Bytes>>;
 
 // Bun.serve accepts up to 128 MiB. Charge growing buffers to the whole
@@ -74,6 +74,7 @@ pub(super) struct Request {
     headers: Vec<Header>,
     peer: SocketAddr,
     body: Upload,
+    mcp_too_large: bool,
     reply: oneshot::Sender<Reply>,
 }
 impl Request {
@@ -85,6 +86,9 @@ impl Request {
     }
     pub fn headers(&self) -> &[Header] {
         &self.headers
+    }
+    pub fn mcp_too_large(&self) -> bool {
+        self.mcp_too_large
     }
     pub fn body(&self) -> &[u8] {
         &self.body.bytes
@@ -127,8 +131,11 @@ async fn handle(
         return Ok(error(413));
     }
     let public_mcp = meta.uri.path() == "/mcp";
+    // Keep method and origin checks in the router. For MCP a declared
+    // oversize or a chunk crossing the limit needs no more body reads.
+    let mut mcp_too_large = public_mcp && body.size_hint().lower() > super::web::MCP_LIMIT as u64;
     let mut upload = Upload::default();
-    loop {
+    while !mcp_too_large {
         let frame = match tokio::time::timeout(IDLE, body.frame()).await {
             Ok(Some(Ok(frame))) => frame,
             Ok(None) => break,
@@ -136,20 +143,12 @@ async fn handle(
             Err(_) => return Ok(error(408)),
         };
         if let Ok(data) = frame.into_data() {
-            // The public MCP endpoint has its own smaller JSON-RPC
-            // error response. Keep one extra byte for that handler.
-            let chunk = if public_mcp {
-                &data[..data
-                    .len()
-                    .min(super::web::MCP_LIMIT + 1 - upload.bytes.len())]
-            } else {
-                &data
-            };
-            if let Err(status) = upload.append(chunk, &budget) {
-                return Ok(error(status));
-            }
-            if public_mcp && upload.bytes.len() > super::web::MCP_LIMIT {
+            if public_mcp && data.len() > super::web::MCP_LIMIT - upload.bytes.len() {
+                mcp_too_large = true;
                 break;
+            }
+            if let Err(status) = upload.append(&data, &budget) {
+                return Ok(error(status));
             }
         }
     }
@@ -162,6 +161,7 @@ async fn handle(
             headers,
             peer,
             body: upload,
+            mcp_too_large,
             reply,
         })
         .is_err()

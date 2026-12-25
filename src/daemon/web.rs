@@ -2,10 +2,8 @@
 //! In particular the MCP bootstrap tool never opens or enumerates the vault.
 use super::*;
 use admin::header;
-use std::io::Cursor;
 pub(super) const MCP_LIMIT: usize = 65536;
 
-type Reply = Response<Cursor<Vec<u8>>>;
 const INSTALL: &str = "cargo install --locked --git https://github.com/plosson/agentio-rust.git agentio agentio-session";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SVG: &str = include_str!("ui/icon.svg");
@@ -146,7 +144,7 @@ For a service's commands, run `agentio skill <service>`, for example `agentio sk
     )
 }
 fn json_reply(status: u16, value: Value) -> Reply {
-    response(value.to_string(), "application/json; charset=utf-8").with_status_code(status)
+    json_response(status, value.to_string())
 }
 fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
     if req
@@ -159,9 +157,8 @@ fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
             json!({"error":"Origin not allowed","code":"PERMISSION_DENIED"}),
         );
     }
-    let empty = |status: u16| response(vec![], "application/json").with_status_code(status);
     if req.method().as_str() != "POST" {
-        return empty(405).with_header(Header::from_bytes("Allow", "POST").unwrap());
+        return empty_response(405).with_header(Header::from_bytes("Allow", "POST").unwrap());
     }
     let failure = |status: u16, id: &Value, code: i32, message: &str| {
         json_reply(
@@ -170,7 +167,7 @@ fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
         )
     };
     let bytes = req.body();
-    if bytes.len() > MCP_LIMIT {
+    if req.mcp_too_large() {
         return failure(413, &Value::Null, -32600, "Request too large");
     }
     let Ok(v) = serde_json::from_str::<Value>(&crate::services::fetch_text(bytes)) else {
@@ -188,7 +185,7 @@ fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
         return invalid();
     }
     if v.get("method").is_none() && (v.get("result").is_some() || v.get("error").is_some()) {
-        return empty(202);
+        return empty_response(202);
     }
     let Some(method) = v["method"].as_str() else {
         return invalid();
@@ -197,7 +194,7 @@ fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
         return invalid();
     }
     if v.get("id").is_none() {
-        return empty(202);
+        return empty_response(202);
     }
     if id.is_null() {
         return invalid();
@@ -258,11 +255,9 @@ pub(super) fn route(req: &mut Request, extensions: &Value) -> Option<Reply> {
     let path = req.url().split('?').next()?;
     let get = req.method().as_str() == "GET";
     match path {
-        "/" if get => Some(
-            response(vec![], "text/plain")
-                .with_status_code(302)
-                .with_header(Header::from_bytes("Location", "/ui").unwrap()),
-        ),
+        "/" if get => {
+            Some(empty_response(302).with_header(Header::from_bytes("Location", "/ui").unwrap()))
+        }
         "/ui" | "/ui/" if get => Some(page(extensions)),
         "/ui/icon.svg" if get => Some(icon(SVG.as_bytes(), "image/svg+xml")),
         "/ui/icon.png" | "/favicon.ico" if get => {
@@ -271,7 +266,12 @@ pub(super) fn route(req: &mut Request, extensions: &Value) -> Option<Reply> {
         "/mcp" | "/install.md" if get || path == "/mcp" => {
             let Some(origin) = origin(req) else {
                 return Some(
-                    response("Bad host\n", "text/plain; charset=utf-8").with_status_code(400),
+                    Response::from_data(b"Bad host\n".to_vec())
+                        .with_status_code(400)
+                        .with_header(
+                            Header::from_bytes("Content-Type", "text/plain; charset=utf-8")
+                                .unwrap(),
+                        ),
                 );
             };
             if path == "/mcp" {
