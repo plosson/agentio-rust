@@ -11,19 +11,29 @@ fn tokens(endpoint: &str, mut c: Value, fields: &[(&str, &str)]) -> Result<Value
     let fixture = fixture_url(endpoint);
     #[cfg(test)]
     let endpoint = fixture.as_str();
-    let mut res = http()
-        .post(endpoint)
-        .header("Accept", "application/json")
-        .send_form(fields.iter().copied())
-        .map_err(|e| errors::network("the Spotify token endpoint", endpoint, e))?;
+    let mut res = fetch(
+        "the Spotify token endpoint",
+        "POST",
+        endpoint,
+        |agent, method, url, _| {
+            if method == "GET" {
+                agent.get(url).header("Accept", "application/json").call()
+            } else {
+                agent
+                    .post(url)
+                    .header("Accept", "application/json")
+                    .send_form(fields.iter().copied())
+            }
+        },
+    )?;
     let status = res.status();
     let raw = res
         .body_mut()
         .with_config()
         .limit(1024 * 1024)
-        .read_to_string()
-        .map(response_text)
+        .read_to_vec()
         .map_err(|_| config("Invalid Spotify token response"))?;
+    let raw = services::fetch_text(&raw);
     let parsed = serde_json::from_str::<Value>(&raw);
     let valid_json = parsed.is_ok();
     let v = parsed.unwrap_or_default();
@@ -33,7 +43,7 @@ fn tokens(endpoint: &str, mut c: Value, fields: &[(&str, &str)]) -> Result<Value
             .map(|k| &v[k])
             .find(|value| js_truthy(value))
             .map(js_label)
-            .unwrap_or(raw);
+            .unwrap_or_else(|| raw.into_owned());
         if valid_json
             && (v["error"] == "invalid_grant"
                 || reason.to_ascii_lowercase().contains("invalid_grant"))

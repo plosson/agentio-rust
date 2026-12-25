@@ -1,12 +1,5 @@
 use super::*;
 
-pub(super) fn network(target: &str, url: &str, error: ureq::Error) -> Error {
-    let detail = crate::services::fetch_reason(url, error)
-        .map(|s| format!(": {s}"))
-        .unwrap_or_default();
-    Error("NETWORK_ERROR", format!("Could not reach {target}{detail}"))
-}
-
 pub(super) fn invalid_response(raw: &str, err: &serde_json::Error, token: &str) -> Error {
     let mut message = crate::services::json_parse_error(raw, err);
     if !token.is_empty() {

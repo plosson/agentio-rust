@@ -60,26 +60,47 @@ pub(crate) fn request_raw(
 /// Follow fetch-style redirects only for callers that opt in. A single
 /// deadline covers the entire chain, including the final response body.
 pub(crate) fn request_following_redirects(
-    mut method: &str,
+    method: &str,
     raw: &str,
-    mut token: Option<&str>,
+    token: Option<&str>,
     body: &Value,
     accept: &str,
     timeout: Duration,
 ) -> Result<ureq::http::Response<ureq::Body>> {
+    follow_redirects(
+        method,
+        raw,
+        timeout,
+        20,
+        |method, url, authorized, remaining| {
+            request_with(
+                &http_agent(remaining),
+                method,
+                url,
+                token.filter(|_| authorized),
+                body,
+                accept,
+            )
+        },
+    )
+}
+
+/// Share the redirect policy across JSON, form and binary requests. The
+/// sender keeps its service-specific headers and serialization on each hop.
+pub(crate) fn follow_redirects(
+    mut method: &str,
+    raw: &str,
+    timeout: Duration,
+    max_redirects: usize,
+    mut send: impl FnMut(&str, &str, bool, Duration) -> Result<ureq::http::Response<ureq::Body>>,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    let mut authorized = true;
     let offline = || Error("NETWORK_ERROR", "Service request failed".into());
     let mut url = url::Url::parse(raw).map_err(|_| offline())?;
     let start = std::time::Instant::now();
-    for _ in 0..=20 {
+    for _ in 0..=max_redirects {
         let remaining = timeout.checked_sub(start.elapsed()).ok_or_else(offline)?;
-        let response = request_with(
-            &http_agent(remaining),
-            method,
-            url.as_str(),
-            token,
-            body,
-            accept,
-        )?;
+        let response = send(method, url.as_str(), authorized, remaining)?;
         let status = response.status().as_u16();
         if !matches!(status, 301 | 302 | 303 | 307 | 308) {
             return Ok(response);
@@ -106,11 +127,11 @@ pub(crate) fn request_following_redirects(
             if method != "GET" {
                 return Err(offline());
             }
-            token = None;
+            authorized = false;
         }
         url = next;
     }
-    Err(offline())
+    Err(Error("NETWORK_ERROR","TooManyRedirects: The response redirected too many times. For more information, pass `verbose: true` in the second argument to fetch()".into()))
 }
 
 fn request_with(
@@ -238,5 +259,60 @@ fn transport_diagnostics_omit_private_request_data() {
     assert_eq!(
         fetch_reason(url, io("custom failure: Bearer private")),
         None
+    );
+}
+
+#[test]
+fn redirect_chain_never_restores_credentials_or_replays_foreign_writes() {
+    let source = "https://api.example.test/start";
+    let other = "https://cdn.example.test/file";
+    let response = |status, location: &str| {
+        Ok(ureq::http::Response::builder()
+            .status(status)
+            .header("Location", location)
+            .body(ureq::Body::builder().data(Vec::new()))
+            .unwrap())
+    };
+    let timeout = Duration::from_secs(5);
+    for (verb, status, target) in [
+        ("POST", 307, other),
+        ("PUT", 308, other),
+        ("DELETE", 301, other),
+        ("GET", 302, "http://api.example.test/plain"),
+        ("GET", 302, "https://name:password@api.example.test/next"),
+        ("GET", 302, "file:///unexpected"),
+    ] {
+        let mut sent = 0;
+        let result = follow_redirects(verb, source, timeout, 3, |_, _, _, _| {
+            sent += 1;
+            response(status, target)
+        });
+        assert!(matches!(result, Err(Error("NETWORK_ERROR", _))));
+        assert_eq!(sent, 1);
+    }
+    let mut trace = Vec::new();
+    follow_redirects(
+        "POST",
+        source,
+        timeout,
+        3,
+        |verb, url, authorized, remaining| {
+            assert!(remaining <= timeout);
+            trace.push((verb.to_owned(), url.to_owned(), authorized));
+            match trace.len() {
+                1 => response(303, other),
+                2 => response(307, source),
+                _ => response(200, source),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        trace,
+        [
+            ("POST".to_owned(), source.to_owned(), true),
+            ("GET".to_owned(), other.to_owned(), false),
+            ("GET".to_owned(), source.to_owned(), false)
+        ]
     );
 }

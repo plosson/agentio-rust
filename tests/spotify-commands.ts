@@ -23,6 +23,7 @@ const coverBytes=Buffer.from([255,216,0,254,128,255,217]);
 const images=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   const u=new URL(req.url);
   calls.push({path:u.pathname,query:u.search,method:req.method,auth:req.headers.get("authorization")});
+  if(u.pathname==="/anonymous")return Response.json({id:"owner",display_name:"Anonymous"});
   if(u.pathname==="/redirect")return new Response(null,{status:302,headers:{location:"/cover?size=large"}});
   if(u.pathname==="/expired")return new Response("Expired",{status:403});
   return new Response(coverBytes,{headers:{"Content-Type":"image/jpeg"}});
@@ -47,8 +48,24 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=u.pathname.slice(3);
   const raw=await req.text();
-  calls.push({path,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(path.endsWith("/images")?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
+  calls.push({path,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(req.headers.get("content-type")==="image/jpeg"?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
   const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
+  if(mode.startsWith("move-")){
+    calls.at(-1).mime=req.headers.get("content-type");
+    calls.at(-1).accept=req.headers.get("accept");
+    if(mode==="move-loop")return new Response(null,{status:302,headers:{location:"/v1/me"}});
+    if(mode==="move-cross")return new Response(null,{status:302,headers:{location:images.url.origin+"/anonymous"}});
+    if(path==="/moved"){
+      if(mode==="move-retry" && calls.length===2)return fail(429,"throttle");
+      if(mode==="move-failed")return fail(401,"expired");
+      return Response.json({id:"owner",display_name:"Redirected",snapshot_id:"changed"});
+    }
+    if(path==="/me"||req.method!=="GET")return new Response(null,{
+      status:Number(mode.slice(5))||307,headers:{location:"/v1/moved?from=api"}});
+  }
+  if(mode==="large-error")return Response.json({extra:"x".repeat(70000),error:{message:"Failure after metadata"}},{status:400});
+  if(mode==="large-quota")return fail(429,"x".repeat(70000)+"QUOTA_EXCEEDED");
+  if(mode==="invalid-utf8")return new Response(Buffer.concat([Buffer.from('{"id":"owner","display_name":"A'),Buffer.from([255]),Buffer.from('B"}')]),{headers:{"Content-Type":"application/json"}});
   if(path.endsWith("/images")){
     calls.at(-1).mime=req.headers.get("content-type");
     calls.at(-1).accept=req.headers.get("accept");
@@ -183,6 +200,14 @@ async function check(argv:string[],scenario="",input="",ro=false){
     assert.equal(code,0,err);
     const requests=calls.splice(0);
     assert.deepEqual(requests,reference);
+    if(/^move-\d+$/.test(scenario)){
+      assert.equal(requests.at(-1).path,"/moved");
+      assert.equal(requests.at(-1).auth,"Bearer fixture-bearer");
+    }
+    if(scenario==="move-cross")assert.equal(requests.at(-1).auth,null);
+    if(scenario==="move-loop")assert.equal(requests.length,127);
+    if(scenario==="move-retry")assert.equal(requests.length,4);
+    if(scenario==="large-quota")assert.equal(requests.length,1);
     if(output){
       assert.deepEqual(existsSync(output)?readFileSync(output):undefined,downloaded);
       const expectedBytes=scenario==="cover-refused"?previous:
@@ -324,6 +349,14 @@ try{
     await check(["playlist",...args]);
     await check(["playlist",...args],"","",true);
   }
+  for(const status of [301,302,303,307,308]){
+    const scenario="move-"+status;
+    for(const args of [["account","--json"],["player","next"],["player","play",song],
+      ["playlist","add",list,song],["playlist","remove",list,song],["playlist","cover",list,"--set",cover]])
+      await check(args,scenario);
+  }
+  for(const scenario of ["move-cross","move-loop","move-retry","move-failed","large-quota","large-error","invalid-utf8"])
+    await check(["account","--json"],scenario);
   rmSync(dir,{recursive:true,force:true});
   for(const time of [
     "2025-03-30T02:15","2025-10-26T02:15","2025-03-30T01:15Z","2025-10-26T02:15+01:00",

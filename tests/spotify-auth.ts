@@ -34,6 +34,10 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(scenario==="remote-deleted")return Response.json({code:"PROFILE_NOT_FOUND",error:'Profile "demo" no longer exists for spotify',suggestion:"Add it again with: agentio spotify profile add"},{status:404});
     return Response.json({service:"spotify",name:"demo"});
   }
+  if(path==="/token"&&scenario==="moved"&&!new URL(req.url).search){
+    assert.equal(req.method,"POST");
+    return new Response(null,{status:307,headers:{location:"/token?moved=1"}});
+  }
   if(path==="/token"){
     if(scenario==="local-deleted")writeFileSync(vault,empty);
     if(scenario==="local-edit")writeFileSync(vault,edited);
@@ -213,7 +217,8 @@ try{
     for(const args of [renew,account])await compare(args,mode,false,args===renew?code+"\n":"");
   }
   for(const mode of ["retry-ok","retry-fails","retry-invalid","retry-bad","rotate"])await compare(check,mode,true,"");
-  for(const mode of ["bom","legacy","remote-legacy","spaces","scope-separator","short","omitted"])await compare(renew,mode,true);
+  await compare(account,"moved",true,"");
+  for(const mode of ["moved","bom","legacy","remote-legacy","spaces","scope-separator","short","omitted"])await compare(renew,mode,true);
   for(const mode of ["success","reader","denied","empty","deleted","unavailable"]){
     await compare(renew,"remote-"+mode,mode==="success");
   }

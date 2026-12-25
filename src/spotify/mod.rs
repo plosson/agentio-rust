@@ -18,7 +18,7 @@ use crate::{
     cli::*,
     google::{enc, items, text},
     plugins::Context,
-    profiles,
+    profiles, services,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Days, SecondsFormat, Utc};
@@ -35,20 +35,39 @@ fn query(path: &str, pairs: &[(&str, String)]) -> String {
         .finish();
     format!("{path}?{encoded}")
 }
-// Fetch strips one leading UTF-8 byte order mark when decoding response text.
-fn response_text(mut raw: String) -> String {
-    if raw.starts_with('\u{feff}') {
-        raw.remove(0);
-    }
-    raw
-}
-fn http() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(std::time::Duration::from_secs(60)))
-        .http_status_as_error(false)
-        .build()
-        .into()
+fn fetch(
+    target: &str,
+    method: &str,
+    url: &str,
+    send: impl Fn(
+        &ureq::Agent,
+        &str,
+        &str,
+        bool,
+    ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    services::follow_redirects(
+        method,
+        url,
+        std::time::Duration::from_secs(60),
+        126,
+        |method, url, authorized, remaining| {
+            send(&services::http_agent(remaining), method, url, authorized).map_err(|e| {
+                Error(
+                    "NETWORK_ERROR",
+                    services::fetch_reason(url, e).unwrap_or_default(),
+                )
+            })
+        },
+    )
+    .map_err(|Error(code, detail)| {
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        };
+        Error(code, format!("Could not reach {target}{suffix}"))
+    })
 }
 struct Api<'a> {
     base: &'a str,
@@ -78,43 +97,55 @@ impl Api<'_> {
         let url = format!("{}{path}", self.base);
         #[cfg(test)]
         let url = auth::fixture_url(&url);
-        let client = http();
         let auth = format!("Bearer {}", self.token);
-        macro_rules! req {
-            ($r:expr) => {
-                $r.header("Authorization", &auth)
-                    .header(
-                        "Accept",
-                        if method == "COVER" {
-                            "*/*"
-                        } else {
-                            "application/json"
-                        },
-                    )
-                    .header(
-                        "Content-Type",
-                        if method == "COVER" {
-                            "image/jpeg"
-                        } else {
-                            "application/json"
-                        },
-                    )
-            };
-        }
+        let cover = method == "COVER";
+        let original = if cover { "PUT" } else { method };
         let mut attempts = 0;
         loop {
-            let mut response = match method {
-                "GET" => req!(client.get(&url)).call(),
-                "POST" if data.is_null() => req!(client.post(&url)).send_empty(),
-                "POST" => req!(client.post(&url)).send_json(&data),
-                "PUT" if data.is_null() => req!(client.put(&url)).send_empty(),
-                "PUT" => req!(client.put(&url)).send_json(&data),
-                "COVER" => req!(client.put(&url)).send(data.as_str().unwrap_or_default()),
-                "DELETE" if data.is_null() => req!(client.delete(&url)).call(),
-                "DELETE" => req!(client.delete(&url)).force_send_body().send_json(&data),
-                _ => return Err(invalid("Unknown Spotify method")),
-            }
-            .map_err(|e| errors::network("Spotify", &url, e))?;
+            let mut response = fetch(
+                "Spotify",
+                original,
+                &url,
+                |client, verb, url, authorized| {
+                    macro_rules! req {
+                        ($r:expr) => {{
+                            let req =
+                                $r.header("Accept", if cover { "*/*" } else { "application/json" });
+                            let req = if authorized {
+                                req.header("Authorization", &auth)
+                            } else {
+                                req
+                            };
+                            // A POST converted to GET drops its entity headers.
+                            if verb == original {
+                                req.header(
+                                    "Content-Type",
+                                    if cover {
+                                        "image/jpeg"
+                                    } else {
+                                        "application/json"
+                                    },
+                                )
+                            } else {
+                                req
+                            }
+                        }};
+                    }
+                    match verb {
+                        "GET" => req!(client.get(url)).call(),
+                        "POST" if data.is_null() => req!(client.post(url)).send_empty(),
+                        "POST" => req!(client.post(url)).send_json(&data),
+                        "PUT" if cover => {
+                            req!(client.put(url)).send(data.as_str().unwrap_or_default())
+                        }
+                        "PUT" if data.is_null() => req!(client.put(url)).send_empty(),
+                        "PUT" => req!(client.put(url)).send_json(&data),
+                        "DELETE" if data.is_null() => req!(client.delete(url)).call(),
+                        "DELETE" => req!(client.delete(url)).force_send_body().send_json(&data),
+                        _ => unreachable!("unsupported Spotify method"),
+                    }
+                },
+            )?;
             let status = response.status().as_u16();
             if matches!(status, 202 | 204) {
                 return Ok(Value::Null);
@@ -130,16 +161,10 @@ impl Api<'_> {
                 let reason = response
                     .body_mut()
                     .with_config()
-                    .limit(64 * 1024)
-                    .read_to_string()
-                    .map(response_text)
+                    .limit(32 * 1024 * 1024)
+                    .read_to_vec()
                     .unwrap_or_default();
-                let mut err = errors::api(
-                    status,
-                    if method == "COVER" { "PUT" } else { method },
-                    path,
-                    &reason,
-                );
+                let mut err = errors::api(status, original, path, &services::fetch_text(&reason));
                 // Providers may JSON-escape a token in the diagnostic.
                 if !self.token.is_empty() {
                     err.1 = err.1.replace(self.token, "[token]");
@@ -163,14 +188,16 @@ impl Api<'_> {
                 .body_mut()
                 .with_config()
                 .limit(32 * 1024 * 1024)
-                .read_to_string()
-                .map(response_text)
+                .read_to_vec()
                 .map_err(|_| config("Invalid Spotify response"))?;
+            let raw = services::fetch_text(&raw);
             if raw.is_empty() {
                 return Ok(Value::Null);
             }
             if !json_response {
-                return Ok(serde_json::from_str(&raw).unwrap_or(Value::String(raw)));
+                return Ok(
+                    serde_json::from_str(&raw).unwrap_or_else(|_| Value::String(raw.into_owned()))
+                );
             }
             return serde_json::from_str(&raw)
                 .map_err(|err| errors::invalid_response(&raw, &err, self.token));
