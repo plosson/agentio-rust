@@ -1,7 +1,7 @@
 //! Shared setup questions for native services and the SDK bridge.
 use super::*;
 use crate::google::{items, text};
-use std::io::{self, IsTerminal};
+use std::io::{self, BufRead, IsTerminal};
 
 pub(crate) fn question(label: &str, secret: bool) -> Result<String> {
     if secret {
@@ -12,19 +12,37 @@ pub(crate) fn question(label: &str, secret: bool) -> Result<String> {
             .trim_matches(js_space)
             .to_owned());
     }
-    let mut line = String::new();
     eprint!("{label}");
-    if io::stdin().read_line(&mut line)? == 0 {
-        eprintln!()
+    piped_answer(&mut io::stdin().lock())
+}
+
+// Bun opens a new readline interface for each question. Only a terminated
+// line counts as an answer. Closing the interface drops any additional
+// lines in the same input chunk, so they cannot confirm a later action.
+fn piped_answer(input: &mut impl BufRead) -> Result<String> {
+    let mut line = zeroize::Zeroizing::new(Vec::new());
+    loop {
+        let chunk = input.fill_buf()?;
+        if chunk.is_empty() {
+            eprintln!();
+            return Ok(String::new());
+        }
+        let end = chunk.iter().position(|b| matches!(b, b'\r' | b'\n'));
+        let len = chunk.len();
+        line.extend_from_slice(&chunk[..end.unwrap_or(len)]);
+        input.consume(len);
+        if end.is_some() {
+            return Ok(String::from_utf8_lossy(&line)
+                .trim_matches(js_space)
+                .to_owned());
+        }
     }
-    Ok(line.trim_matches(js_space).into())
 }
 
 /// Keep watching a sign-in process while waiting for a hidden answer. A
 /// background reader could consume the next prompt after cancellation.
 pub(crate) fn pending_secret(label: &str, mut check: impl FnMut() -> Result<()>) -> Result<String> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use std::io::BufRead;
     let stdin = io::stdin();
     let terminal = stdin.is_terminal();
     let _restore = terminal.then(super::choice::raw_input).transpose()?;

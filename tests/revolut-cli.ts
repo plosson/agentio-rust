@@ -101,7 +101,7 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
    if(args[0]==="pay"){
      const writes=actual.calls.filter(c=>c[0]==="POST");
      assert(writes.length<=1);
-     if(!ok&&scenario!=="write-error"||input==="no\n")assert.equal(writes.length,0);
+     if(!ok&&scenario!=="write-error"||["no\n","yes","no\ryes\n"].includes(input))assert.equal(writes.length,0);
      if(writes.length)assert(writes[0][1].endsWith(args[args.indexOf("--to")+1]==="cp"?"/payment-drafts":"/transfer"));
    }
    if(ok)covered.add(commands.find(c=>("agentio "+cmd.join(" ")+" ").startsWith(c+" "))!);
@@ -109,6 +109,8 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
  count++;
 }
 const setup=["profile","add","--environment","sandbox","--client-id","demo client","--private-key",pem,"--redirect-uri","https://example.test:8090/oauth/callback"];
+await compare(setup,"",false,"incomplete",code);
+await compare(setup,"",true,"cr",code+"\rignored\n");
 await compare(setup,"",true,"demo","https://example.test/?code=synthetic%2Bcode\n");
 await compare([...setup,"--read-only"],"",true,"reader",code+"\n");
 await compare([...setup,"--environment","prod"],"",true,"prod",code+"\n");
@@ -172,7 +174,7 @@ const external=[...pay,"--to","cp","--reference","invoice"];
 await compare([...owned,"--force"]);
 await compare([...owned,"--force","--format","json","--reference","internal"]);
 await compare([...pay,"--to","b","--force"],"uuid");
-for(const answer of ["no","Y","yes"])await compare(owned,"",true,"demo",answer+"\n");
+for(const answer of ["no\n","Y\n","yes\n","yes","no\ryes\n","yes\rno\n"])await compare(owned,"",true,"demo",answer);
 for(const extra of [["--to-account","acc"],["--to-card","card"],["--on","2026-01-01"],["--title","Draft"],["--charge-bearer","shared"],["--reason-code","r"],["--currency","usd"]])
  await compare([...owned,...extra],"",false);
 for(const extra of [["--amount","bad"],["--amount","0"],["--amount","-1"],["--amount","Infinity"],["--on","bad"],["--charge-bearer","wrong"]])await compare([...owned,...extra],"",false,"absent");

@@ -72,7 +72,7 @@ for(const args of [["delete","idx","d"],["delete","idx","d","--force"],["index",
   ["kb","POST","/api"],["cloud","DELETE","/project"],["es","PUT","/logs"]])
   await compare([...args,"--profile","reader"],"","",false);
 for(const args of [["search","logs"],["esql","FROM logs"],["es","HEAD","/logs"]])await compare([...args,"--profile","reader"]);
-for(const input of ["n\n","yes\n",""])await compare(["delete","idx","d"],"",input);
+for(const input of ["n\n","yes\n","","yes","yes\rno\n","no\ryes\n","yes\r\n"])await compare(["delete","idx","d"],"",input);
 for(const path of ["/_bulk","/idx/_msearch?pretty","/_bulk/child","/_bulky","/test/_msearchx"])
   await compare(["es","POST",path,"--body","-"],"",'{}\n{"name":"Sam"}\n');
 await compare(["search","idx","--body","-"],"","\ufeff  ",false);

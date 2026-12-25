@@ -356,17 +356,11 @@ pub fn confirm(question: &str) -> Result<bool> {
 /// Retain scriptable stdin while hiding interactive credentials from the terminal.
 pub fn prompt(label: &str, secret: bool) -> Result<String> {
     use std::io::IsTerminal;
-    let mut value = String::new();
-    if !secret && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
-        return setup::question(&format!("{label}: "), false);
-    }
+    let question = format!("{label}: ");
     if secret && std::io::stdin().is_terminal() {
-        value = prompt_hidden(&format!("{label}: "))?;
-    } else {
-        eprint!("{label}: ");
-        std::io::stdin().read_line(&mut value)?;
+        return Ok(prompt_hidden(&question)?.trim_matches(js_space).to_owned());
     }
-    Ok(value.trim_matches(js_space).to_owned())
+    setup::question(&question, false)
 }
 fn syntax(message: String) -> Error {
     Error("CLI_SYNTAX", message)

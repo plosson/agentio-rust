@@ -9,6 +9,7 @@ writeFileSync(file,`
 async function input(ctx){
  const spec=JSON.parse(process.env.FIXTURE);
  if(spec.mode==="context")return Object.keys(ctx).sort();
+ if(spec.mode==="pair")return [await ctx.prompt("Name"),await ctx.confirm("Proceed?")];
  if(spec.mode==="confirm")return ctx.confirm(spec.label);
  if(spec.mode==="prompt")return ctx.prompt(spec.label,{secret:spec.kind==="secret"});
  if(spec.mode==="terminal")return ctx.runInTerminal(["sh","-c","read value; echo out-$value; echo err-$value >&2; exit 7"]);
@@ -28,13 +29,13 @@ export default {apiVersion:1,id:"example",displayName:"Example",description:"Inp
   validate(){return {valid:true}}
  },commands:[{path:"info",description:"Show input",examples:["agentio example info"],run(_,ctx){return JSON.parse(process.env.FIXTURE).mode==="context"?Object.keys(ctx).sort():ctx.credentials}}]
 }`);
-function run(args:string[],rust:boolean,spec:any={},input=""){
+function run(args:string[],rust:boolean,spec:any={},input:string|Buffer=""){
  const env={...envs[Number(rust)],FIXTURE:JSON.stringify(spec)};
  const proc=Bun.spawnSync([...(rust?[binary]:["bun","../src/index.ts"]),...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
  return {status:proc.exitCode,out:proc.stdout.toString(),err:proc.stderr.toString()};
 }
 let count=0,failures=0;
-function check(args:string[],spec:any,input=""){
+function check(args:string[],spec:any,input:string|Buffer=""){
  const b=run(args,false,spec,input),r=run(args,true,spec,input);
  count++;
  if(JSON.stringify(b)!==JSON.stringify(r)){
@@ -48,6 +49,18 @@ try{
  check(["example","profile","add","--profile","sdk"],context);
  check(["profile","reauth","example","sdk"],context);
  check(["example","info","--json","--profile","sdk"],context);
+ // Exercise readline delimiters independently of the masked password editor.
+ for(const input of ["first\rsecond\n","only\r","first\r\nsecond","no newline","\rignored",
+   Buffer.from([97,255,98,10]),Buffer.from([97,226,130])]){
+   check(add,{kind:"text",label:"Name"},input);
+   check(add,{mode:"prompt",label:"Name"},input);
+ }
+ for(const input of ["no\ryes\n","yes\rno\n","yes\r\n","no\nYES","yes"]){
+   check(add,{mode:"confirm",label:"Proceed?"},input);
+ }
+ for(const input of ["first\nyes\n","first\ryes\r","first\r\nyes\r\n"]){
+   check(add,{mode:"pair"},input);
+ }
  const choices=[{value:"blue",label:"Blue"},{value:"red",label:"Red"}];
  const cases:[any,string][]=[
   [{kind:"text"},"\ufeff  text\ufeff\n"],[{kind:"text",default:"default"},"\ufeff\n"],
