@@ -236,7 +236,11 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
     let filter = filter?;
     let result = labels?;
     let mut all = items(&result, "labels").to_vec();
-    all.sort_by_key(|l| (l["type"] != "system", text(l, "name").to_lowercase()));
+    all.sort_by(|a, b| {
+        (a["type"] != "system")
+            .cmp(&(b["type"] != "system"))
+            .then_with(|| crate::cli::compare_names(text(a, "name"), text(b, "name")))
+    });
     match op {
         "labels list" => {
             if all.is_empty() {

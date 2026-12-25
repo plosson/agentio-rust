@@ -49,16 +49,15 @@ pub fn missing(svc: &str, id: &str) -> Error {
 }
 
 pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -> Result<()> {
-    let data = &mut store.data;
-    let (config_data, credentials) = (&data["config"], &data["credentials"]);
     if action == "list" {
         return list(
             svc,
             a,
-            crate::google::items(&config_data["profiles"], svc),
-            |id| Ok(credentials[svc][id].clone()),
+            crate::google::items(&store.data["config"]["profiles"], svc),
+            Listing::Local(store),
         );
     }
+    let data = &mut store.data;
     let profiles = &mut data["config"]["profiles"][svc];
     if profiles.is_null() {
         *profiles = json!([]);
@@ -449,140 +448,8 @@ fn display_name(svc: &str) -> String {
     }
     .into()
 }
-fn details(svc: &str, c: &Value) -> String {
-    let t = |k| crate::google::text(c, k);
-    let suffix = match svc {
-        "github" if !t("username").is_empty() => return format!(" ({})", t("username")),
-        "gchat" => if c["type"] == "webhook" {
-            "webhook"
-        } else {
-            "oauth"
-        }
-        .into(),
-        "gdrive" if c.is_object() => format!(
-            "{} ({})",
-            t("email"),
-            if c["accessLevel"] == "full" {
-                "full"
-            } else {
-                "read-only"
-            }
-        ),
-        "gcal" | "gmail" | "gdocs" | "gsheets" | "gslides" | "gscript" | "gtasks" | "dropbox" => {
-            t("email").into()
-        }
-        "jira" | "confluence" => t("siteUrl").into(),
-        "discourse" | "notes" | "kite" => t("baseUrl").into(),
-        "memory" => format!(
-            "{}{}",
-            t("baseUrl"),
-            c["defaultGroup"]
-                .as_str()
-                .map(|g| format!(" (group {g})"))
-                .unwrap_or_default()
-        ),
-        "recommand" => format!(
-            "{}{}",
-            t("environment"),
-            c["teamName"]
-                .as_str()
-                .map(|s| format!(" · {s}"))
-                .unwrap_or_default()
-        ),
-        "revolut" => t("environment").into(),
-        "sql" => t("displayName").into(),
-        "spotify" => c["displayName"].as_str().unwrap_or(t("userId")).into(),
-        "falco" if c.is_object() => format!(
-            "{} ({})",
-            t("userEmail"),
-            c["organizationName"]
-                .as_str()
-                .unwrap_or(t("organizationId"))
-        ),
-        "slack" if c["type"] == "token" => {
-            format!("{} (token)", c["teamName"].as_str().unwrap_or("user token"))
-        }
-        "slack" => c["channelName"]
-            .as_str()
-            .map(|s| format!("#{s}"))
-            .unwrap_or_else(|| "webhook".into()),
-        _ => String::new(),
-    };
-    if suffix.is_empty() {
-        suffix
-    } else {
-        format!(" - {suffix}")
-    }
-}
-pub fn list(
-    svc: &str,
-    a: &Args,
-    entries: &[Value],
-    credentials: impl Fn(&str) -> Result<Value>,
-) -> Result<()> {
-    if entries.is_empty() {
-        println!(
-            "No {} profiles configured.\nRun: agentio {svc} profile add",
-            display_name(svc)
-        );
-        return Ok(());
-    }
-    let mut sorted: Vec<_> = entries.iter().collect();
-    sorted.sort_by_key(|e| name(e).unwrap_or_default().to_lowercase());
-    let mut failures = vec![];
-    for e in sorted {
-        let id = name(e).ok_or_else(|| config("Malformed profile"))?;
-        let ro = if e["readOnly"] == true {
-            " [read-only]"
-        } else {
-            ""
-        };
-        let desc = e["description"]
-            .as_str()
-            .map(|d| format!(" — {d}"))
-            .unwrap_or_default();
-        let extra = if matches!(
-            svc,
-            "chatgpt"
-                | "claude"
-                | "elastic"
-                | "higgsfield"
-                | "jev"
-                | "metube"
-                | "pagerio"
-                | "picsi"
-                | "secrets"
-                | "whatsapp"
-        ) {
-            String::new()
-        } else {
-            match credentials(id) {
-                Ok(c) => details(svc, &c),
-                Err(Error(code, msg)) => {
-                    failures.push((code, id));
-                    format!(" - ERROR {code}: {msg}")
-                }
-            }
-        };
-        println!("{id}{ro}{extra}{desc}");
-    }
-    if a.has("strict") && !failures.is_empty() {
-        let names = failures
-            .iter()
-            .map(|(_, id)| *id)
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(Error(
-            failures[0].0,
-            format!(
-                "{} of {} {svc} profiles failed: {names}\nSuggestion: Run: agentio profile reauth {svc} <name>",
-                failures.len(),
-                entries.len()
-            ),
-        ));
-    }
-    Ok(())
-}
+mod listing;
+pub(crate) use listing::{Detail, Listing, list};
 
 pub fn renewal_name(data: &Value, a: &Args) -> Result<String> {
     let svc = a.arg(0)?;

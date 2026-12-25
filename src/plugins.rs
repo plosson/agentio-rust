@@ -1,5 +1,6 @@
 //! Shared service host. A remote command and a local command resolve the same
 //! profile and invoke the same handler. Credentials are fetched only on use.
+use crate::profiles::Detail;
 use crate::{cli::*, elastic, memory, notes, profiles, remote::Hub, secrets, store::Store, vault};
 use serde_json::Value;
 
@@ -61,6 +62,7 @@ enum CommandHandler {
 pub struct Plugin {
     pub id: &'static str,
     setup: Option<Setup>,
+    pub(crate) listing: Option<Detail>,
     handler: CommandHandler,
     pub validate: Validate,
     pub reauthenticate: Option<Reauthenticate>,
@@ -69,6 +71,11 @@ pub struct Plugin {
     pub private_fields: &'static [&'static str],
 }
 impl Plugin {
+    const fn with_listing(mut self, detail: Detail) -> Self {
+        self.listing = Some(detail);
+        self
+    }
+
     const fn with_renewal(mut self, renew: Reauthenticate) -> Self {
         self.reauthenticate = Some(renew);
         self
@@ -77,6 +84,7 @@ impl Plugin {
         Self {
             id,
             setup: Some(crate::atlassian::setup),
+            listing: Some(Detail::Field("siteUrl")),
             validate: crate::atlassian::validate,
             handler: CommandHandler::Service(crate::atlassian::run),
             refresh: Some(crate::atlassian::refresh),
@@ -94,6 +102,7 @@ impl Plugin {
         Self {
             id,
             setup,
+            listing: None,
             validate,
             handler: CommandHandler::Service(handler),
             refresh: None,
@@ -106,6 +115,7 @@ impl Plugin {
             id,
             handler: CommandHandler::Service(handler),
             setup: Some(crate::google::setup),
+            listing: Some(Detail::Field("email")),
             validate: crate::google::validate,
             private_fields: &["refreshToken", "refresh_token"],
             refresh: Some(crate::google::refresh),
@@ -126,6 +136,7 @@ pub static REGISTRY: &[Plugin] = &[
     Plugin {
         id: "secrets",
         setup: Some(secrets::setup),
+        listing: None,
         handler: CommandHandler::Profile(secrets::run),
         validate: secrets::validate,
         refresh: None,
@@ -135,6 +146,7 @@ pub static REGISTRY: &[Plugin] = &[
     Plugin {
         id: "falco",
         setup: Some(crate::falco::setup),
+        listing: Some(Detail::Falco),
         handler: CommandHandler::Service(crate::falco::run),
         validate: crate::falco::validate,
         refresh: Some(crate::falco::refresh),
@@ -144,6 +156,7 @@ pub static REGISTRY: &[Plugin] = &[
     Plugin {
         id: "revolut",
         setup: Some(crate::revolut::setup),
+        listing: Some(Detail::Field("environment")),
         handler: CommandHandler::Service(crate::revolut::run),
         validate: crate::revolut::validate,
         refresh: Some(crate::revolut::refresh),
@@ -163,10 +176,12 @@ pub static REGISTRY: &[Plugin] = &[
         crate::kite::run,
         crate::kite::validate,
     )
+    .with_listing(Detail::Field("baseUrl"))
     .with_renewal(crate::kite::renew),
     Plugin {
         id: "spotify",
         setup: Some(crate::spotify::setup),
+        listing: Some(Detail::Spotify),
         handler: CommandHandler::Service(crate::spotify::run),
         refresh: Some(crate::spotify::refresh),
         reauthenticate: Some(crate::spotify::renew),
@@ -176,6 +191,7 @@ pub static REGISTRY: &[Plugin] = &[
     Plugin {
         id: "claude",
         setup: Some(crate::claude::setup),
+        listing: None,
         handler: CommandHandler::Service(crate::claude::run),
         refresh: Some(crate::claude::refresh),
         reauthenticate: Some(crate::claude::renew),
@@ -188,13 +204,15 @@ pub static REGISTRY: &[Plugin] = &[
         crate::github::uninstall,
         crate::github::validate,
     )
+    .with_listing(Detail::Github)
     .with_renewal(crate::github::renew),
     Plugin::new(
         "recommand",
         Some(crate::recommand::setup),
         crate::recommand::run,
         crate::recommand::validate,
-    ),
+    )
+    .with_listing(Detail::Recommand),
     Plugin::new(
         "higgsfield",
         Some(crate::higgsfield::setup),
@@ -206,6 +224,7 @@ pub static REGISTRY: &[Plugin] = &[
     Plugin {
         id: "dropbox",
         setup: Some(crate::dropbox::setup),
+        listing: Some(Detail::Field("email")),
         validate: crate::dropbox::validate,
         handler: CommandHandler::Service(crate::dropbox::run),
         refresh: Some(crate::dropbox::refresh),
@@ -215,6 +234,7 @@ pub static REGISTRY: &[Plugin] = &[
     Plugin {
         id: "chatgpt",
         setup: Some(crate::ask::chatgpt::setup),
+        listing: None,
         validate: crate::ask::validate,
         handler: CommandHandler::Service(crate::ask::chatgpt),
         refresh: Some(crate::ask::chatgpt::refresh),
@@ -232,7 +252,8 @@ pub static REGISTRY: &[Plugin] = &[
         Some(crate::discourse::setup),
         crate::discourse::run,
         crate::discourse::validate,
-    ),
+    )
+    .with_listing(Detail::Field("baseUrl")),
     Plugin::new(
         "pagerio",
         Some(crate::pagerio::setup),
@@ -246,34 +267,38 @@ pub static REGISTRY: &[Plugin] = &[
         crate::elastic::validate,
     ),
     Plugin::google("gcal", crate::google::calendar::run),
-    Plugin::google("gchat", crate::google::chat::run),
-    Plugin::google("gdrive", crate::google::files::run),
+    Plugin::google("gchat", crate::google::chat::run).with_listing(Detail::Chat),
+    Plugin::google("gdrive", crate::google::files::run).with_listing(Detail::Drive),
     Plugin::google("gdocs", crate::google::files::run),
     Plugin::google("gsheets", crate::google::files::run),
     Plugin::google("gslides", crate::google::files::run),
     Plugin::google("gscript", crate::google::files::run),
     Plugin::google("gmail", crate::google::gmail::run),
     Plugin::google("gtasks", crate::google::tasks::run),
-    Plugin::new("memory", Some(memory::setup), memory::run, memory::validate),
+    Plugin::new("memory", Some(memory::setup), memory::run, memory::validate)
+        .with_listing(Detail::Memory),
     Plugin::new(
         "metube",
         Some(crate::metube::setup),
         crate::metube::run,
         crate::metube::validate,
     ),
-    Plugin::new("notes", Some(notes::setup), notes::run, notes::validate),
+    Plugin::new("notes", Some(notes::setup), notes::run, notes::validate)
+        .with_listing(Detail::Field("baseUrl")),
     Plugin::new(
         "sql",
         Some(crate::sql::setup),
         crate::sql::run,
         crate::sql::validate,
-    ),
+    )
+    .with_listing(Detail::Field("displayName")),
     Plugin::new(
         "slack",
         Some(crate::slack::setup),
         crate::slack::run,
         crate::slack::validate,
-    ),
+    )
+    .with_listing(Detail::Slack),
 ];
 /// Safe mode skips CLI discovery of plugins from disk, a vault or a hub.
 pub(crate) fn safe_mode() -> bool {

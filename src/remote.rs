@@ -355,7 +355,7 @@ impl Hub {
                 svc,
                 a,
                 crate::google::items(&data["config"]["profiles"], svc),
-                |id| Ok(self.credentials(svc, id, a)?["credentials"].clone()),
+                crate::profiles::Listing::Remote(&self),
             )?,
             [_, "profile", "add"] | ["profile", "add"] if manage => {
                 let svc = if a.path.len() == 2 {

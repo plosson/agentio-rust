@@ -99,7 +99,9 @@ pub fn profiles(data: &Value, order: &Value, filter: Option<&str>) -> Option<Str
             continue;
         }
         lines.push(format!("{id}:"));
-        entries.sort_by_key(|e| name(e).unwrap_or_default().to_lowercase());
+        entries.sort_by(|a, b| {
+            crate::cli::compare_names(name(a).unwrap_or_default(), name(b).unwrap_or_default())
+        });
         for e in entries {
             let mut line = format!("  {}", name(e)?);
             if e["readOnly"] == true {

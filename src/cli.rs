@@ -5,6 +5,17 @@ pub(crate) mod paths;
 pub mod routing;
 pub(crate) mod setup;
 
+// Bun uses localeCompare for human-facing names. Keep protocol keys and
+// identifiers on their existing bytewise ordering.
+pub(crate) fn compare_names(left: &str, right: &str) -> std::cmp::Ordering {
+    static COLLATOR: std::sync::LazyLock<icu_collator::CollatorBorrowed<'static>> =
+        std::sync::LazyLock::new(|| {
+            icu_collator::Collator::try_new(Default::default(), Default::default())
+                .expect("compiled ICU collation data")
+        });
+    COLLATOR.compare(left, right)
+}
+
 #[derive(Debug)]
 pub struct Error(pub &'static str, pub String);
 impl Error {

@@ -50,7 +50,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/threads/eee"))return Response.json({});
   if(req.method==="DELETE")return new Response(null,{status:204});
   if(path.endsWith("/labels") && req.method==="GET")return Response.json({labels:[
-    {id:"L1",name:"Urgent",type:"user"},{id:"INBOX",name:"INBOX",type:"system"},{id:"L2",name:"Projects"}
+    {id:"L1",name:"Urgent",type:"user"},{id:"INBOX",name:"INBOX",type:"system"},{id:"L2",name:"Projects"},
+    {id:"L3",name:"Équipe",type:"user"},{id:"L4",name:"École",type:"user"},{id:"L5",name:"école",type:"user"}
   ]});
   if(path.includes("/labels"))return Response.json({id:"L1",...body});
   if(path.includes("/settings/filters")){

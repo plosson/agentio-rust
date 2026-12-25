@@ -1,0 +1,95 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync,rmSync} from "node:fs";
+import {Database} from "bun:sqlite";
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/listings-");
+const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
+const names=["Zulu","école","_first","Alpha","alpha","École","eclair","alpha-1","alpha_2","ßeta","Åke","Zoë"];
+const nameOnly=new Set(["chatgpt","claude","elastic","higgsfield","jev","metube","pagerio","picsi","secrets","whatsapp"]);
+const services:string[]=require("../catalog.json").docs.commands.map(c=>c.command)
+  .filter(c=>/^agentio [^ ]+ profile list$/.test(c)).map(c=>c.split(" ")[1]);
+const creds:Record<string,object>={
+  ...Object.fromEntries(services.map(service=>[service,{
+    baseUrl:"https://base.test",siteUrl:"https://site.test",email:"user@example.test",
+    displayName:"Demo",environment:"sandbox",organizationId:"example",userEmail:"owner@example.test",
+    accessLevel:"full",type:"webhook",token:"PRIVATE_FIXTURE"
+  }])),
+  github:{username:"example"},slack:{type:"webhook",channelName:""},
+  spotify:{displayName:"",userId:"listener"},memory:{baseUrl:"https://example.test",defaultGroup:""},
+  recommand:{environment:"production",teamName:""},secrets:{secrets:{hidden:"PRIVATE_FIXTURE"}},
+};
+const profiles=Object.keys(creds).flatMap(service=>names.map((name,i)=>({
+  service,name,readOnly:i===3,hasCredentials:i!==0,description:i===5?"example":undefined
+})));
+let mixed=false,active=0,peak=0,calls:string[]=[];
+const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+ const path=new URL(req.url).pathname;
+ if(path==="/v1/profiles")return Response.json({profiles,canManageProfiles:false});
+ const match=path.match(/^\/v1\/profiles\/([^/]+)\/([^/]+)\/credentials$/);
+ if(!match)return new Response("wrong route",{status:400});
+ const [,svc,raw]=match,name=decodeURIComponent(raw);
+ calls.push([req.method,svc,name,req.headers.get("x-agentio-command")].join(" "));
+ active++;peak=Math.max(peak,active);
+ await Bun.sleep(name==="Alpha"?65:15);
+ active--;
+ const fail=(code:string,status:number)=>Response.json({code,error:"fixture "+name,suggestion:"fixture help"},{status});
+ if(name===names[0])return fail("NOT_FOUND",404);
+ if(mixed&&name==="Alpha")return fail("TOKEN_EXPIRED",403);
+ if(mixed&&name==="école")return fail("RATE_LIMITED",429);
+
+ return Response.json({credentials:creds[svc],readOnly:false});
+}});
+const token="agio1."+Buffer.from(JSON.stringify({v:1,url:hub.url.origin,kid:"fixture"})).toString("base64url")+".demo";
+const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:"disposable listing fixture",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+let count=0;
+async function run(cmd:string[],args:string[],remote:boolean){
+ calls=[];peak=0;
+ const child=Bun.spawn([...cmd,...args],{env:{...env,AGENTIO_TOKEN:remote?token:""},stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
+ const [status,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+ assert(!out.includes("PRIVATE_FIXTURE")&&!err.includes("PRIVATE_FIXTURE"));
+ let events:unknown[]=[];
+ if(existsSync(home+"/usage.db")){
+   const db=new Database(home+"/usage.db");
+   events=db.query("SELECT service,profile,command,outcome FROM events ORDER BY service,profile,command").all();
+   db.run("DELETE FROM events"); db.close();
+ }
+ return {status,out,err,calls:calls.sort(),events,overlap:peak>1};
+}
+async function compare(args:string[],remote:boolean){
+ const expected=await run(reference,args,remote),actual=await run(rust,args,remote);
+ assert.deepEqual(actual,expected);
+ count++;
+ return actual;
+}
+try{
+ const init=Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env});
+ assert.equal(init.exitCode,0,init.stderr.toString());
+ const seed=Bun.spawnSync(["bun","-e",`
+   import {updateVault} from "../src/vault/vault";
+   const credentials=${JSON.stringify(creds)};
+   await updateVault(v=>{
+     for(const {service,hasCredentials,...entry} of ${JSON.stringify(profiles)}){
+       (v.config.profiles[service]??=[]).push(entry);
+       if(hasCredentials)(v.credentials[service]??={})[entry.name]=credentials[service];
+     }
+   });
+ `],{env});
+ assert.equal(seed.exitCode,0,seed.stderr.toString());
+ for(const remote of [false,true]){
+   await compare(["profile","list","github"],remote);
+   for(const service of Object.keys(creds)){
+     const result=await compare([service,"profile","list","--strict"],remote);
+     assert.equal(result.status,0,result.err);
+     const reads=nameOnly.has(service)?0:names.length;
+     assert.equal(remote?result.calls.length:result.events.length,reads);
+     if(remote&&reads)assert(result.overlap);
+   }
+ }
+ mixed=true;
+ for(const flags of [[],["--strict"]]){
+   const result=await compare(["github","profile","list",...flags],true);
+   assert.equal(result.status,flags.length?2:0);
+   assert(result.out.includes("ERROR TOKEN_EXPIRED")&&result.out.includes("ERROR RATE_LIMITED"));
+ }
+ console.log(count,"profile listing comparisons matched including usage, concurrent reads and strict errors");
+}finally{hub.stop(true);rmSync(home,{recursive:true,force:true})}
