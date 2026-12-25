@@ -8,6 +8,7 @@ const envs=["bun","rust"].map(name=>({...process.env,HOME:home,AGENTIO_HOME:home
 writeFileSync(file,`
 async function input(ctx){
  const spec=JSON.parse(process.env.FIXTURE);
+ if(spec.mode==="context")return Object.keys(ctx).sort();
  if(spec.mode==="confirm")return ctx.confirm(spec.label);
  if(spec.mode==="prompt")return ctx.prompt(spec.label);
  if(spec.mode==="terminal")return ctx.runInTerminal(["sh","-c","read value; echo out-$value; echo err-$value >&2; exit 7"]);
@@ -25,7 +26,7 @@ export default {apiVersion:1,id:"example",displayName:"Example",description:"Inp
   },
   async reauthenticate(previous,name,ctx){return {...previous,answer:await input(ctx),name}},
   validate(){return {valid:true}}
- },commands:[{path:"info",description:"Show input",examples:["agentio example info"],run(_,ctx){return ctx.credentials}}]
+ },commands:[{path:"info",description:"Show input",examples:["agentio example info"],run(_,ctx){return JSON.parse(process.env.FIXTURE).mode==="context"?Object.keys(ctx).sort():ctx.credentials}}]
 }`);
 function run(args:string[],rust:boolean,spec:any={},input=""){
  const env={...envs[Number(rust)],FIXTURE:JSON.stringify(spec)};
@@ -43,6 +44,10 @@ function check(args:string[],spec:any,input=""){
 const add=["example","profile","add","--profile","work"];
 try{
  for(const env of envs)assert.equal(Bun.spawnSync([binary,"vault","init","--no-migrate"],{env}).exitCode,0);
+ const context={mode:"context"};
+ check(["example","profile","add","--profile","sdk"],context);
+ check(["profile","reauth","example","sdk"],context);
+ check(["example","info","--json","--profile","sdk"],context);
  const choices=[{value:"blue",label:"Blue"},{value:"red",label:"Red"}];
  const cases:[any,string][]=[
   [{kind:"text"},"  trimmed  \n"],[{kind:"text"},"\n"],[{kind:"text"},""],

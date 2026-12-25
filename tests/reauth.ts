@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
@@ -81,6 +81,9 @@ function compare(s:string,token=''){
 }
 compare('unknown');
 compare('rss');
+compare('notes ');
+compare('claude ');
+compare('gmail ');
 for(const [service,profiles] of Object.entries(creds))
   for(const name of Object.keys(profiles))compare(service+' '+name);
 const plugins=home+'/plugins';
@@ -93,6 +96,10 @@ export default {
   profile:{
     async setup(){return {credentials:{},suggestedProfileName:"demo"}},
     async validate(){return {valid:true}},    async reauthenticate(c,p,ctx){
+      if(p==="switch"){
+        writeFileSync(process.env.AGENTIO_HOME+"/vault.path",process.env.HOME+"/other.vault");
+      }
+      if(p==="next")writeFileSync(process.env.HOME+"/unexpected","1");
       if(p==="race"){
         writeFileSync(process.env.HOME+"/waiting","1");
         while(!existsSync(process.env.HOME+"/resume"))await Bun.sleep(20);
@@ -151,4 +158,28 @@ try{
   clearTimeout(timer);
   hub.kill();
 }
+// A legacy entry can have a name that the profile store no longer accepts.
+await updateVault(v=>{
+  v.config.profiles.renewable=[{name:'bad/name'}];
+  v.credentials.renewable={'bad/name':{value:'unchanged'}};
+});
+compare('renewable bad/name');
+assert.deepEqual((await snapshot()).credentials.renewable['bad/name'],{value:'unchanged'});
+
+// Both vaults contain the same missing profiles. A switch in the first
+// hook must also prevent the second hook from starting against the copy.
+await updateVault(v=>{
+  v.config.profiles={renewable:[{name:'switch'},{name:'next'}]};
+  v.credentials={};
+});
+const original=readFileSync(home+'/config/vault.path','utf8').trim();
+const other=home+'/other.vault';
+copyFileSync(original,other);
+const before=readFileSync(original);
+const switched=run(bulk);
+assert.equal(switched.status,0,switched.err);
+assert.match(switched.err,/Failed to reauth renewable \/ switch: Profile changed during sign-in/);
+assert.match(switched.err,/Failed to reauth renewable \/ next: Vault changed during profile check/);
+assert(!existsSync(home+'/unexpected'));
+for(const path of [original,other])assert(readFileSync(path).equals(before));
 console.log(comparisons+' Bun renewal comparisons, credential replacement, metadata and concurrent update checks passed');

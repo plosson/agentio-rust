@@ -31,7 +31,8 @@ pub fn run(
         if human {
             println!("Config: {}\n", home.display());
         }
-        let report = local(Store::open(home, a)?, a, cat)?;
+        let snapshot = Store::open(home.clone(), a)?.detach();
+        let report = local(&home, &snapshot, a, cat)?;
         if !human {
             println!("{report:#}");
         }
@@ -53,11 +54,9 @@ enum Source<'a> {
     Remote(&'a crate::remote::Hub, &'a Value),
 }
 
-fn local(store: Store, a: &Args, cat: &Value) -> Result<Value> {
-    let home = store.home.clone();
-    let snapshot = store.detach();
+fn local(home: &Path, snapshot: &Snapshot, a: &Args, cat: &Value) -> Result<Value> {
     let report = json!({"version":env!("CARGO_PKG_VERSION"),"configDir":home,"services":{}});
-    collect(report, &home, a, cat, Source::Local(&snapshot))
+    collect(report, home, a, cat, Source::Local(snapshot))
 }
 pub fn remote(
     hub: &crate::remote::Hub,
@@ -301,9 +300,11 @@ impl TextOutput {
 }
 
 pub fn reauth(home: std::path::PathBuf, a: &Args, cat: &Value) -> Result<()> {
-    let report = local(Store::open(home.clone(), a)?, a, cat)?;
+    // Keep the checked vault identity across the selection prompt and every hook.
+    let snapshot = Store::open(home.clone(), a)?.detach();
+    let report = local(&home, &snapshot, a, cat)?;
     renew_invalid(&report, a, |args| {
-        crate::profiles::renew_local(Store::open(home.clone(), args)?, args, cat)
+        crate::profiles::renew_local(snapshot.reopen()?, args, cat)
     })
 }
 fn renew_invalid(

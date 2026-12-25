@@ -22,9 +22,12 @@ try {
   if (!plugin) throw Error(`External plugin ${request.path} has no default or named "plugin" export`);
   if (typeof plugin !== "object" || !("commands" in plugin)) throw Error(`External plugin ${request.path} must use the declarative Agentio plugin contract`);
   const {profile,commands}=plugin;
-  const context = {
+  const runContext = {
     credentials:request.credentials ?? {},profile:request.profile ?? "",
     fetch,log:console.error,fail,signal:new AbortController().signal,
+  };
+  const setupContext = {
+    fetch,log:console.error,fail,
     ask:spec=>exchange({ask:spec}),
     prompt:(label,options)=>exchange({prompt:label,secret:!!options?.secret}),
     confirm:label=>exchange({confirm:label}),
@@ -61,17 +64,17 @@ try {
         profile:profile?{setup:typeof profile.setup==="function",validate:typeof profile.validate==="function",browserSignIn:profile.browserSignIn,addOptions:profile.addOptions,refresh:profile.refresh?(profile.refresh.secretFields??[]):undefined,reauth:typeof profile.reauthenticate==="function"}:null,
         commands:Array.isArray(commands)?commands.map(c=>({...c,run:typeof c?.run==="function"})):null};
       break;
-    case "setup":result=await profile.setup(request.options,context);break;
-    case "validate":result=await profile.validate(context);break;
-    case "reauth":result=await profile.reauthenticate(request.credentials ?? null,context.profile,context);break;
+    case "setup":result=await profile.setup(request.options,setupContext);break;
+    case "validate":result=await profile.validate(runContext);break;
+    case "reauth":result=await profile.reauthenticate(request.credentials ?? null,runContext.profile,setupContext);break;
     case "refresh":{
-      const r=profile.refresh, c=context.credentials;
+      const r=profile.refresh, c=runContext.credentials;
       if(r?.applies(c)&&(request.force||r.isStale(c,Date.now(),request.buffer??300000)))result=await r.run(c);
       break;
     }
     case "run":{
       const command=commands.find(c=>c.path===request.command);
-      const raw=await command.run(request.input,context);
+      const raw=await command.run(request.input,runContext);
       result=!request.input.options.json&&command.format?{formatted:command.format(raw)}:{raw};
       break;
     }

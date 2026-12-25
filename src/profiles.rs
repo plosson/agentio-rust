@@ -453,15 +453,16 @@ pub(crate) use listing::{Detail, Listing, list};
 
 pub fn renewal_name(data: &Value, a: &Args) -> Result<String> {
     let svc = a.arg(0)?;
+    let requested = a.pos.get(1).filter(|id| !id.is_empty());
     let mut args = Args::default();
-    if let Some(id) = a.pos.get(1) {
+    if let Some(id) = requested {
         args.flags.insert("profile".into(), vec![id.clone()]);
     }
     let selected = resolve(data, svc, &args).map_err(|e| {
         if e.0 != "PROFILE_NOT_FOUND" {
             return e;
         }
-        let message = if let Some(id) = a.pos.get(1) {
+        let message = if let Some(id) = requested {
             format!("Profile \"{id}\" not found for {svc}")
         } else {
             format!("No profiles configured for {svc}")
@@ -641,6 +642,7 @@ pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     {
         return Err(config("Profile changed during sign-in"));
     }
+    validate(&id)?;
     // Publish the catalog and its credentials together, only after the
     // profile and definition still match the pre-sign-in snapshot.
     if let Some(definition) = replacement.definition {
