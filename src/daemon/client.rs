@@ -4,10 +4,12 @@ use super::*;
 pub(crate) fn running(home: &Path) -> Option<Value> {
     let record: Value = serde_json::from_slice(&fs::read(home.join("daemon.json")).ok()?).ok()?;
     record["url"].as_str()?;
-    let pid = i32::try_from(record["pid"].as_u64()?)
-        .ok()
-        .filter(|n| *n > 0)?;
-    let id = rustix::process::Pid::from_raw(pid)?;
+    // JSON numbers such as 123.0 are integer PIDs in the Bun client.
+    let pid = record["pid"].as_f64()?;
+    if pid.fract() != 0.0 || !(1.0..=f64::from(i32::MAX)).contains(&pid) {
+        return None;
+    }
+    let id = rustix::process::Pid::from_raw(pid as i32)?;
     matches!(
         rustix::process::test_kill_process(id),
         Ok(()) | Err(rustix::io::Errno::PERM)
@@ -20,7 +22,9 @@ fn health(home: &Path) -> (String, Option<Value>) {
     let url = record["url"].as_str().unwrap_or("http://127.0.0.1:7890");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_millis(1500)))
-        .max_redirects(0)
+        // This public probe sends no daemon token. Keep one timeout for
+        // the complete Fetch redirect chain, including the response body.
+        .max_redirects(126) // Bun stops after 127 requests, counting the first GET.
         .build()
         .into();
     let health = agent
@@ -28,15 +32,19 @@ fn health(home: &Path) -> (String, Option<Value>) {
         .call()
         .ok()
         .filter(|r| r.status().is_success())
-        .and_then(|mut r| r.body_mut().read_json::<Value>().ok())
-        .filter(|v| !v.is_null());
+        .and_then(|mut r| r.body_mut().read_to_vec().ok())
+        .and_then(|bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()
+        })
+        .filter(js_truthy);
     (url.to_owned(), health)
 }
 
 pub(crate) fn diagnostic(home: &Path) -> &'static str {
     match health(home).1 {
         None => "! Daemon             — not running\n    fix: agentio daemon start",
-        Some(v) if v["locked"] == true => "! Daemon             — running, vault locked",
+        Some(v) if js_truthy(&v["locked"]) => "! Daemon             — running, vault locked",
         Some(_) => "✓ Daemon             — running",
     }
 }

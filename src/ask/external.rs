@@ -14,7 +14,7 @@ pub enum Tool {
     Codex,
 }
 impl Tool {
-    fn info(&self) -> (&'static str, &'static str, &'static str) {
+    pub(crate) fn info(&self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Claude => (
                 "claude",

@@ -1,6 +1,6 @@
 //! Collect diagnostics before printing so failures never leave a partial report.
 use super::*;
-use crate::spotify::SignIn;
+use crate::{ask::external::Tool, spotify::SignIn};
 
 pub fn doctor(home: &Path, path: Option<&str>, a: &Args) -> Result<()> {
     let path = path.filter(|p| Path::new(p).is_file());
@@ -124,39 +124,46 @@ pub fn cli_checks(profiles: &Value) {
 fn tools(profiles: &Value) -> Vec<String> {
     thread::scope(|scope| {
         let mut checks = Vec::new();
-        for (service, command, install) in [
-            (
-                "claude",
-                "claude",
-                "curl -fsSL https://claude.ai/install.sh | bash",
-            ),
-            ("chatgpt", "codex", "npm i -g @openai/codex"),
-        ] {
+        for (service, tool) in [("claude", Tool::Claude), ("chatgpt", Tool::Codex)] {
             if crate::google::items(profiles, service).is_empty() {
                 continue;
             }
             checks.push(scope.spawn(move || {
+                let (command, _, install) = tool.info();
                 let title = format!("{command} CLI");
-                let mut process = std::process::Command::new(command);
+                let missing = || format!("! {title:18} — not installed\n    fix: {install}");
+                let Ok(mut process) = tool.command() else {
+                    return missing();
+                };
                 process
                     .arg("--version")
                     .stdin(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
-                for key in ["AGENTIO_TOKEN", "AGENTIO_PASSPHRASE", "AGENTIO_VAULT_KEY"] {
+                for key in [
+                    "AGENTIO_TOKEN",
+                    "AGENTIO_PASSPHRASE",
+                    "AGENTIO_VAULT_KEY",
+                    "AGENTIO_CONFIG",
+                    "AGENTIO_KEY",
+                ] {
                     process.env_remove(key);
                 }
                 match process.output() {
                     Ok(output) => {
                         let text = String::from_utf8_lossy(&output.stdout);
                         let version = text
-                            .trim()
-                            .lines()
+                            .trim_matches(js_space)
+                            .split('\n')
                             .next()
-                            .map(|s| format!(", {s}"))
-                            .unwrap_or_default();
-                        format!("✓ {title:18} — found{version}")
+                            .unwrap_or_default()
+                            .trim_end_matches(js_space);
+                        if version.is_empty() {
+                            format!("✓ {title:18} — found")
+                        } else {
+                            format!("✓ {title:18} — found, {version}")
+                        }
                     }
-                    Err(_) => format!("! {title:18} — not installed\n    fix: {install}"),
+                    Err(_) => missing(),
                 }
             }));
         }

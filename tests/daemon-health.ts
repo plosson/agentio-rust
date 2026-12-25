@@ -1,0 +1,68 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
+
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/daemon-health-");
+const env={...process.env,HOME:home,AGENTIO_HOME:home,NODE_ENV:"test",AGENTIO_TOKEN:"",
+  AGENTIO_PASSPHRASE:"",AGENTIO_NO_AUTO_UPDATE:"1"};
+const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
+const calls:string[]=[],failures:string[]=[];
+let count=0;
+function probe(port:number){
+  return Bun.serve({hostname:"127.0.0.1",port,async fetch(req){
+    const path=new URL(req.url).pathname;
+    calls.push(req.method+" "+path+(req.headers.has("authorization")?" authenticated":""));
+    switch(path){
+      case "/redirect/health":return new Response(null,{status:307,headers:{location:"/locked/health"}});
+      case "/loop/health":return new Response(null,{status:302,headers:{location:"/loop/health"}});
+      case "/locked/health":return Response.json({locked:true,uptime:123,other:"PRIVATE"});
+      case "/unavailable/health":return Response.json({locked:false},{status:503});
+      case "/empty/health":return new Response(null,{status:204});
+      case "/broken/health":return new Response("{");
+      case "/bom/health":return new Response('\ufeff{"locked":true,"uptime":0}');
+      case "/slow/health":await Bun.sleep(2000);break;
+      case "/legacy/health":return Response.json({locked:1,uptime:null});
+      case "/missing/health":return Response.json({});
+      case "/false/health":return Response.json(false);
+      case "/zero/health":return Response.json(0);
+      case "/blank/health":return Response.json("");
+      case "/null/health":return Response.json(null);
+    }
+    return Response.json({locked:false,uptime:45});
+  }});
+}
+const local=probe(7890),custom=probe(0);
+async function compare(label:string,record:string|undefined,commands:string[][]){
+  const path=home+"/daemon.json";
+  if(record===undefined)rmSync(path,{force:true});
+  else writeFileSync(path,record);
+  for(const args of commands){
+    async function run(cmd:string[]){
+      calls.length=0;
+      const child=Bun.spawn([...cmd,...args],{env,stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:6000});
+      const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+      assert(!out.includes("PRIVATE")&&!err.includes("PRIVATE"));
+      assert(!calls.some(s=>s.endsWith(" authenticated")));
+      return {code,out,err,calls:[...calls]};
+    }
+    const expected=await run(reference),actual=await run(rust);
+    count++;
+    try{assert.deepEqual(actual,expected)}catch(e){failures.push(label+" "+args.join(" "));console.error(label,e.message.slice(0,480))}
+  }
+}
+try{
+  const args=[["daemon","status","--json"],["daemon","status"],["doctor"]];
+  const record={pid:process.pid,url:custom.url.origin,token:"PRIVATE"};
+  for(const [label,raw] of Object.entries({
+    absent:undefined,broken:"{",missing:JSON.stringify({url:record.url}),
+    dead:JSON.stringify({...record,pid:2147483647}),
+    fractional:JSON.stringify({...record,pid:process.pid+.5}),
+    decimal:JSON.stringify(record).replace('"pid":'+process.pid,'"pid":'+process.pid+'.0')
+  }))await compare(label,raw,args.slice(0,1));
+  for(const label of ["locked","redirect","unavailable","empty","broken","bom","legacy","missing","false","zero","blank","null","slow"]){
+    await compare(label,JSON.stringify({...record,url:record.url+"/"+label}),label==="slow"?args.slice(0,1):args);
+  }
+  await compare("loop",JSON.stringify({...record,url:record.url+"/loop"}),args.slice(0,1));
+  assert.deepEqual(failures,[]);
+  console.log(count+" daemon discovery, health and doctor comparisons passed");
+}finally{local.stop(true);custom.stop(true);rmSync(home,{recursive:true,force:true})}

@@ -75,6 +75,28 @@ echo timed-out
   for(const label of ["manager","reader","error-VAULT_LOCKED","error-AUTH_FAILED","error-RATE_LIMITED"]){
     await compare(label,{AGENTIO_TOKEN:token});
   }
+  // A found executable may return a nonzero exit code or print no version.
+  for(const [label,output] of [["multiline","\ufeff  build 17\r\nsecond"],["blank","\ufeff \n"],["control","\u0085build 9\u0085"]]){
+    for(const name of ["claude","codex"]){
+      writeFileSync(home+"/"+name,`#!/bin/sh
+[ "$1" = --version ] || exit 2
+printf '%s' '${output}'
+echo ignored >&2
+exit 3
+`,{mode:0o700});
+    }
+    await compare(label);
+    await compare(label,{AGENTIO_TOKEN:token});
+  }
+  // Version probes have no use for vault or hub credentials.
+  for(const name of ["claude","codex"]){
+    writeFileSync(home+"/"+name,`#!/bin/sh
+if env | grep -Eq '^AGENTIO_(PASSPHRASE|TOKEN|VAULT_KEY|KEY|CONFIG)='; then echo exposed; else echo isolated; fi
+`,{mode:0o700});
+  }
+  const probe=Bun.spawnSync([...rust,"doctor"],{env:{...env,AGENTIO_VAULT_KEY:"fixture",AGENTIO_KEY:"fixture",AGENTIO_CONFIG:"fixture"},timeout:8000});
+  assert.equal(probe.exitCode,0);
+  assert.equal(probe.stdout.toString().match(/found, isolated/g)?.length,2);
   assert.equal(failed,0);
   console.log(count+" local and remote doctor reports matched Bun, including Spotify expiry, daemon health and simultaneous CLI checks");
 }finally{hub.stop(true);rmSync(home,{recursive:true,force:true})}
