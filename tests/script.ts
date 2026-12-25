@@ -1,6 +1,6 @@
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
-import {mkdtempSync,writeFileSync,readFileSync,mkdirSync,unlinkSync} from "node:fs";
+import {mkdtempSync,writeFileSync,readFileSync,mkdirSync,unlinkSync,symlinkSync,existsSync} from "node:fs";
 import {drive} from "@googleapis/drive";
 import {script} from "@googleapis/script";
 import {redirect,compareGoogle} from "./google";
@@ -18,6 +18,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(req.method==="DELETE")return new Response(null,{status:204});
   if(path.endsWith("/files"))return Response.json({files:[{id:"work",parents:["sheet"],modifiedTime:"2025"},{id:"two",name:"Sample"}]});
+  if(path.endsWith("/nested/content"))return Response.json({files:[{name:"lib/Utils",type:"SERVER_JS",source:"// helper"}]});
+  if(path.endsWith("/duplicates/content"))return Response.json(body??{files:[files[0],{...files[0],type:"HTML"}]});
+  if(path.endsWith("/defaults/content"))return Response.json({files:[{name:"Code"},{}]});
   if(path.endsWith("/content"))return Response.json(body??{files:path.includes("/empty/")?[]:path.includes("/unsafe/")?[{name:"../outside",type:"SERVER_JS",source:""}]:files});
   if(path.endsWith("/empty"))return Response.json({scriptId:"empty"});
   return Response.json({scriptId:"work",title:"Utility",parentId:"sheet",createTime:"2025",updateTime:"2026",creator:{email:"fixture@example.org"},lastModifyUser:{email:"editor@example.org"}});
@@ -36,13 +39,29 @@ try{
   const dir=mkdtempSync("/tmp/script-"),clasp=dir+"/.clasp.json";
   for(const args of [
     ["list","--limit","100000000000000000000"],["list","--limit","\ufeff2items"],["list"],["list","--limit","200","--parent","sheet"],["create","--title","Demo"],["create","--title","Demo","--parent","sheet"],
+    ["list","--parent",""],["list","--limit","-3"],
+    ["metadata","script:demo"],["metadata","https://script.google.com/d/work/edit"],
     ["delete","work"],["delete","work","--force"],["delete","locked","--force"],
     ["get","work","Code.gs"],["get","work","View"],["get","work","Other"],["get","empty","Other"],
+    ["get","work","src/Code"],["get","work","src/Code.gs"],["get","defaults","Code"],
+    ["put","duplicates","Code","--source","same"],["put","defaults","View","--source","new"],
+    ["put","work","src/Feature","--source","hello"],["put","work","Page.HTML","--source","html"],
     ["put","work","View.gs","--source",""],["put","work","Other.html","--source","Hello"],["put","work","bad.json","--source","{}"]
   ])await check(args);
   for(const id of ["work","empty","locked","missing","failed","expired","limited"])await check(["metadata",id]);
   await check(["put","work","Extra"],{stdin:"  test\n"});
   for(const args of [["put","work","Code"],["put","work","Code","--source","x","--from","missing"],["push",dir],["push",dir,"--id","work"]])await check(args,{invalid:true});
+  await check(["put","work","Extra"],{stdin:"\ufeff  hello \ufeff"});
+  writeFileSync(dir+"/invalid.txt",new Uint8Array([0x61,0xff,0x62]));
+  await check(["put","work","Extra","--from",dir+"/invalid.txt"]);
+  for(const args of [
+    ["put","work","Extra","--from",dir+"/missing"],["put","work","Extra","--from",dir],
+    ["push",dir+"/missing","--id","work"],["push",dir+"/invalid.txt","--id","work"],
+    ["pull","work",dir+"/invalid.txt"]
+  ])await check(args,{invalid:true});
+  writeFileSync(clasp,"{");
+  await check(["push",dir],{invalid:true});
+  await check(["pull","work",dir],{invalid:true});
   writeFileSync(clasp,"{}");
   await check(["push",dir],{invalid:true});
   writeFileSync(clasp,JSON.stringify({scriptId:"other"}));
@@ -54,12 +73,28 @@ try{
   }});
   assert.equal(readFileSync(clasp,"utf8"),JSON.stringify({scriptId:"work",rootDir:"."},null,2)+"\n");
   for(const [i,name] of ["Code.gs","View.html","appsscript.json"].entries())assert.equal(readFileSync(dir+"/"+name,"utf8"),files[i].source);
+  await check(["pull","work",dir+"/unused/.."]);
+  assert(!existsSync(dir+"/unused"));
   await check(["pull","work",dir]);
+  const nested=mkdtempSync("/tmp/nested-");
+  await check(["pull","nested",nested]);
+  assert(!existsSync(nested+"/.clasp.json"));
+  mkdirSync(nested+"/lib");
+  await check(["pull","nested",nested],{resetFiles(){
+    unlinkSync(nested+"/lib/Utils.gs");unlinkSync(nested+"/.clasp.json");
+  }});
+  assert.equal(readFileSync(nested+"/lib/Utils.gs","utf8"),"// helper");
   writeFileSync(dir+"/.ignored.gs","private");
   writeFileSync(dir+"/ignored.txt","notes");
   mkdirSync(dir+"/subdir.gs");
   await check(["push",dir]);
+  writeFileSync(dir+"/Extra.GS",new Uint8Array([0x41,0xff,0x42]));
+  writeFileSync(dir+"/Page.Html","html");
+  symlinkSync("Code.gs",dir+"/Alias.gs");
   await check(["push",dir,"--id","another"]);
+  symlinkSync("missing",dir+"/Missing.gs");
+  await check(["push",dir],{invalid:true});
+  unlinkSync(dir+"/Missing.gs");
   await check(["put","work","Code","--from",dir+"/Code.gs"]);
   for(const args of [["push",dir],["delete","work"],["create","--title","Demo"],["put","work","Code","--source","x"]])await check(args,{readOnly:true});
   console.log("Matched "+count+" Apps Script cases against Bun");

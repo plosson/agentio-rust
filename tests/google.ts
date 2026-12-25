@@ -57,7 +57,7 @@ export async function compareGoogle(
   console.error=(s="")=>{expectedErr+=s+"\n"};
   console.log=(s="")=>{expected+=s+"\n"};
   try {await program.parseAsync(argv,{from:"user"});}
-  catch(e) {if(e!==stopped){if(!e.code)throw e; expected+=(e.syscall && !(e instanceof errors.CliError)?"UNKNOWN_ERROR":e.code)+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";}}
+  catch(e) {if(e!==stopped){const native=e.syscall || (argv[0]==="gscript" && e instanceof SyntaxError);if(!e.code && !native)throw e; expected+=(native && !(e instanceof errors.CliError)?"UNKNOWN_ERROR":e.code)+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";}}
   finally {process.exit=exit;process.stdout.write=write;console.log=log;console.error=error;}
   if(argv[0]==="gchat" && process.exitCode){expectedCode=Number(process.exitCode);process.exitCode=0;}
   const bytes=snapshot();

@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync,writeFileSync } from "node:fs";
 if(!await Bun.file('/.dockerenv').exists())throw Error('Docker only');
 const home=mkdtempSync('/tmp/cli-errors-');
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:'disposable error fixture password'};
@@ -75,6 +75,18 @@ for(const cmd of [
  'dropbox list','revolut accounts','falco peppol list','spotify account --json','kite views --json','memory episodes --json',
  'picsi account --json','metube list --json','metube clear','metube clear --profile absent --json','higgsfield list --json','elastic info --json','recommand whoami --json'
 ])compare(cmd);
+const project=mkdtempSync('/tmp/cli-project-');
+writeFileSync(project+'/.clasp.json','{');
+for(const cmd of [
+  'gscript pull work '+project,'gscript push '+project,
+  'gscript push '+project+'/missing --id work','gscript put work Code --from '+project,
+  'gscript put work Code --from '+project+'/missing','gdocs update work --file '+project,
+  'gslides batch work --file '+project+'/missing','gsheets append work A1 --values-json [1,]',
+])compare(cmd);
+writeFileSync(project+'/.clasp.json',JSON.stringify({scriptId:'work'}));
+writeFileSync(project+'/appsscript.json','{}');
+compare('gscript push '+project);
+compare('gscript pull other '+project);
 for(const id of ['one','two'])assert.equal(run(['secrets','profile','add','--profile',id]).status,0);
 compare('secrets list --json');
 compare('profile reauth secrets');

@@ -77,6 +77,7 @@ run_dev bun tests/doctor.ts
 run_dev bun tests/oauth-callback.ts
 run_dev bun tests/google-setup.ts
 run_dev bun tests/google-credentials.ts
+run_dev bun tests/google-files-cli.ts
 run_dev bun tests/service-concurrency.ts
 run_dev bun tests/setup-concurrency.ts
 run_dev bun tests/reauth.ts

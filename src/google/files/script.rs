@@ -9,37 +9,59 @@ fn kind(path: &Path) -> Option<&'static str> {
         .find(|(e, _)| e.eq_ignore_ascii_case(ext))
         .map(|(_, k)| *k)
 }
-fn stem(path: &Path) -> Result<&str> {
-    path.file_stem()
-        .and_then(|v| v.to_str())
-        .ok_or_else(|| invalid("Invalid script filename"))
+// A name without an extension is already an API name, including any slashes.
+fn bare(name: &str) -> &str {
+    let path = Path::new(name);
+    if path.extension().is_none() {
+        return name;
+    }
+    path.file_stem().and_then(|v| v.to_str()).unwrap_or(name)
 }
-fn save(dir: &Path, name: &str, data: &str) -> Result<()> {
-    if Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name) {
-        return Err(invalid(format!(
+
+fn save(dir: &Path, name: &str, data: &str) -> Result<std::path::PathBuf> {
+    let target = paths::normalized(dir.join(name));
+    let refused = || {
+        invalid(format!(
             "Refusing to write outside {}: {}",
             dir.display(),
             json!(name)
-        )));
+        ))
+    };
+    let relative = target.strip_prefix(dir).map_err(|_| refused())?;
+    if relative.as_os_str().is_empty() {
+        return Err(refused());
     }
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    use io::Write;
-    tmp.write_all(data.as_bytes())?;
-    tmp.persist(dir.join(name))
-        .map_err(|e| config(e.to_string()))?;
-    Ok(())
+    // A project may use subdirectories. Never follow a directory link supplied
+    // by the checkout, and replace the final entry atomically.
+    let mut parent = dir.to_owned();
+    for part in relative.parent().unwrap_or(Path::new("")).components() {
+        parent.push(part);
+        if parent.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            return Err(refused());
+        }
+    }
+    crate::attachment::save_in_existing_dir(&target, data.as_bytes())?;
+    Ok(target)
 }
-fn push(api: &Client, project: &str, files: Vec<Value>) -> Result<()> {
+
+fn file_type(file: &Value) -> &str {
+    file["type"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("SERVER_JS")
+}
+
+fn push(api: &Client, project: &str, files: &[Value]) -> Result<()> {
     let out = Script.request(
         api,
         "PUT",
-        &format!("/{project}/content"),
+        &format!("/{}/content", enc(project)),
         json!({"files":files}),
         "update script content",
     )?;
     println!("Pushed {} file(s) to {project}", items(&out, "files").len());
     for f in items(&out, "files") {
-        println!("  {} ({})", text(f, "name"), text(f, "type"))
+        println!("  {} ({})", text(f, "name"), file_type(f))
     }
     Ok(())
 }
@@ -47,7 +69,7 @@ fn list_scripts(a: &Args, drive: &Client) -> Result<()> {
     let label = "Script projects";
     let kind = "script";
     let mut q = format!("mimeType='application/vnd.google-apps.{kind}' and trashed=false");
-    if let Some(parent) = a.get("parent") {
+    if let Some(parent) = a.get("parent").filter(|p| !p.is_empty()) {
         q.push_str(&format!(" and '{}' in parents", id(parent)?))
     }
     let response = Script.request(
@@ -73,7 +95,7 @@ fn list_scripts(a: &Args, drive: &Client) -> Result<()> {
     println!("{label} ({})\n", rows.len());
     for (i, f) in rows.iter().enumerate() {
         print!("[{}] {}", i + 1, title(f));
-        if let Some(p) = f["parents"][0].as_str() {
+        if let Some(p) = f["parents"][0].as_str().filter(|p| !p.is_empty()) {
             print!("  [bound to {p}]")
         }
         println!("\n    ID: {}", text(f, "id"));
@@ -92,16 +114,16 @@ fn title(v: &Value) -> &str {
 }
 fn directory(a: &Args, n: usize) -> Result<std::path::PathBuf> {
     let path = Path::new(a.pos.get(n).map_or(".", String::as_str));
-    Ok(std::path::absolute(path)?)
+    paths::resolve(path)
 }
 fn pull_target(a: &Args) -> Result<std::path::PathBuf> {
     let dir = directory(a, 1)?;
-    fs::create_dir_all(&dir)?;
+    crate::attachment::mkdir(&dir)?;
     let clasp = dir.join(".clasp.json");
     if !a.has("force") && clasp.exists() {
-        let old = parse(&fs::read_to_string(&clasp)?)?;
-        let existing = text(&old, "scriptId");
-        if !existing.is_empty() && existing != a.arg(0)? {
+        let old = clasp_config(&clasp)?;
+        let existing = js_field(&old, "scriptId");
+        if js_truthy(&old["scriptId"]) && old["scriptId"] != a.arg(0)? {
             return Err(invalid(format!(
                 "{} already points to scriptId {existing}\nSuggestion: Pass --force to overwrite, or pull into a different directory",
                 clasp.display()
@@ -110,6 +132,62 @@ fn pull_target(a: &Args) -> Result<std::path::PathBuf> {
     }
     Ok(dir)
 }
+fn clasp_config(path: &Path) -> Result<Value> {
+    let raw = workspace::input_file(path)?;
+    serde_json::from_str(&raw)
+        .map_err(|e| Error("UNKNOWN_ERROR", services::json_parse_error(&raw, &e)))
+}
+
+fn collect_files(dir: &Path) -> Result<Vec<Value>> {
+    let mut files = Vec::new();
+    let entries =
+        fs::read_dir(dir).map_err(|e| crate::attachment::file_error(dir, "scandir", e))?;
+    for entry in entries {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let name = filename
+            .to_str()
+            .ok_or_else(|| invalid("Invalid script filename"))?;
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let stat =
+            fs::metadata(&path).map_err(|e| crate::attachment::file_error(&path, "stat", e))?;
+        if !stat.is_file() {
+            continue;
+        }
+        let Some(ty) = kind(&path) else { continue };
+        if entry.file_type()?.is_symlink() && !path.canonicalize()?.starts_with(dir.canonicalize()?)
+        {
+            return Err(invalid(format!(
+                "Refusing to upload a file outside {}",
+                dir.display()
+            )));
+        }
+        // Bun lowercases the extension for type lookup, then removes that
+        // exact suffix. Uppercase extensions remain part of the API name.
+        let ext = path
+            .extension()
+            .unwrap()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let name = name.strip_suffix(&format!(".{ext}")).unwrap_or(name);
+        let source = workspace::input_file(path)?;
+        files.push(json!({"name":name,"type":ty,"source":source}));
+    }
+    if !files
+        .iter()
+        .any(|f| f["name"] == "appsscript" && f["type"] == "JSON")
+    {
+        return Err(invalid(format!(
+            "Apps Script API requires an appsscript.json manifest in {}\nSuggestion: Pull the project first, or create appsscript.json manually",
+            dir.display()
+        )));
+    }
+    Ok(files)
+}
+
 pub(super) fn prepare(a: &mut Args) -> Result<()> {
     match a.path.get(1).map(String::as_str) {
         Some("pull") => {
@@ -121,19 +199,21 @@ pub(super) fn prepare(a: &mut Args) -> Result<()> {
                     return Err(invalid("--source and --from are mutually exclusive"));
                 }
                 (Some(_), None) => return Ok(()),
-                (_, Some(p)) => fs::read_to_string(p)?,
+                (_, Some(p)) => workspace::input_file(p)?,
                 _ => {
                     let raw = if io::stdin().is_terminal() {
                         String::new()
                     } else {
-                        io::read_to_string(io::stdin())?
+                        let mut bytes = vec![];
+                        io::stdin().read_to_end(&mut bytes)?;
+                        String::from_utf8_lossy(&bytes).into_owned()
                     };
                     if raw.is_empty() {
                         return Err(invalid(
                             "No content provided\nSuggestion: Pass --source <text>, --from <path>, or pipe content via stdin",
                         ));
                     }
-                    raw.trim().to_owned()
+                    raw.trim_matches(js_space).to_owned()
                 }
             };
             a.flags.insert("source".into(), vec![src]);
@@ -148,23 +228,14 @@ pub(super) fn prepare(a: &mut Args) -> Result<()> {
                         dir.display()
                     )));
                 }
-                let cfg = parse(&fs::read_to_string(clasp)?)?;
+                let cfg = clasp_config(&clasp)?;
                 let project = text(&cfg, "scriptId");
                 if project.is_empty() {
                     return Err(invalid(".clasp.json missing scriptId field"));
                 }
                 a.flags.insert("id".into(), vec![project.into()]);
             }
-            if !dir
-                .join("appsscript.json")
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file())
-            {
-                return Err(invalid(format!(
-                    "Apps Script API requires an appsscript.json manifest in {}\nSuggestion: Pull the project first, or create appsscript.json manually",
-                    dir.display()
-                )));
-            }
+            a.prepared = Value::Array(collect_files(&dir)?);
         }
         _ => (),
     }
@@ -175,13 +246,18 @@ fn content(api: &Client, path: &str) -> Result<Vec<Value>> {
     Ok(items(&response, "files")
         .iter()
         .map(|f| {
-            let ty = f["type"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("SERVER_JS");
+            let ty = file_type(f);
             json!({"name":text(f,"name"),"type":ty,"source":text(f,"source")})
         })
         .collect())
+}
+// Project IDs are opaque SDK path parameters. In particular, never turn a
+// pasted URL into a different target for a destructive operation.
+fn script_id(raw: &str) -> Result<&str> {
+    if matches!(raw, "" | "." | "..") {
+        return Err(invalid("Invalid script ID"));
+    }
+    Ok(raw)
 }
 pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()> {
     let a = ctx.args;
@@ -193,35 +269,23 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
         "put" => ctx.writable("update script content")?,
         "push" => {
             ctx.writable("push script content")?;
-            let dir = directory(a, 0)?;
-            let project = id(a.get("id").unwrap_or_default())?;
-            let mut files = vec![];
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                let p = entry.path();
-                if !entry.file_type()?.is_file()
-                    || entry.file_name().to_string_lossy().starts_with('.')
-                {
-                    continue;
-                }
-                if let Some(k) = kind(&p) {
-                    files.push(json!({"name":stem(&p)?,"type":k,"source":fs::read_to_string(&p)?}))
-                }
-            }
-            if !files
-                .iter()
-                .any(|f| f["name"] == "appsscript" && f["type"] == "JSON")
-            {
-                return Err(invalid(
-                    "Apps Script API requires an appsscript.json manifest",
-                ));
-            }
+            let project = script_id(a.get("id").unwrap_or_default())?;
+            let files = a
+                .prepared
+                .as_array()
+                .filter(|f| !f.is_empty())
+                .ok_or_else(|| invalid("Missing script files"))?;
             return push(api, project, files);
         }
         _ => (),
     }
-    let project = if op == "create" { "" } else { id(a.arg(0)?)? };
-    let path = format!("/{project}/content");
+    let project = if op == "create" {
+        ""
+    } else {
+        script_id(a.arg(0)?)?
+    };
+    let encoded = enc(project);
+    let path = format!("/{encoded}/content");
     match op.as_str() {
         "metadata" | "create" => {
             let v = if op == "create" {
@@ -234,7 +298,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                 Script.request(
                     api,
                     "GET",
-                    &format!("/{project}"),
+                    &format!("/{encoded}"),
                     Value::Null,
                     "get script project metadata",
                 )?
@@ -257,7 +321,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                 let v = Script.request(
                     api,
                     "GET",
-                    &format!("/{project}"),
+                    &format!("/{encoded}"),
                     Value::Null,
                     "get script project metadata",
                 )?;
@@ -271,7 +335,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
             Script.request(
                 drive,
                 "DELETE",
-                &format!("/files/{project}"),
+                &format!("/files/{encoded}"),
                 Value::Null,
                 "delete script project",
             )?;
@@ -289,11 +353,11 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                     .ok_or_else(|| invalid("Unknown script file type"))?
                     .0;
                 let name = format!("{}.{ext}", text(f, "name"));
-                if name == ".clasp.json" {
+                if paths::normalized(dir.join(&name)) == dir.join(".clasp.json") {
                     return Err(invalid("Invalid script name"));
                 }
-                save(&dir, &name, text(f, "source"))?;
-                lines.push(format!("  {} ({ty})", dir.join(name).display()));
+                let target = save(&dir, &name, text(f, "source"))?;
+                lines.push(format!("  {} ({ty})", target.display()));
             }
             save(
                 &dir,
@@ -311,7 +375,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
         }
         "get" | "put" => {
             let p = Path::new(a.arg(1)?);
-            let name = stem(p)?;
+            let name = bare(a.arg(1)?);
             let mut files = content(api, &path)?;
             let found = files.iter().position(|f| f["name"] == name);
             if op == "get" {
@@ -334,8 +398,10 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                 let src = a
                     .get("source")
                     .ok_or_else(|| invalid("No content provided"))?;
-                if let Some(i) = found {
-                    files[i]["source"] = src.into()
+                if found.is_some() {
+                    for file in files.iter_mut().filter(|f| f["name"] == name) {
+                        file["source"] = src.into();
+                    }
                 } else {
                     let ty = kind(p).unwrap_or("SERVER_JS");
                     if ty == "JSON" && name != "appsscript" {
@@ -343,10 +409,56 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                     }
                     files.push(json!({"name":name,"type":ty,"source":src}));
                 }
-                push(api, project, files)?
+                push(api, project, &files)?
             }
         }
         _ => return Err(invalid("Unknown Apps Script command")),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn push_uses_the_validated_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Code.gs");
+        fs::write(&file, "first").unwrap();
+        fs::write(dir.path().join("appsscript.json"), "{}").unwrap();
+        let mut args = Args::parse(
+            &crate::catalog::load(),
+            &[
+                "gscript",
+                "push",
+                dir.path().to_str().unwrap(),
+                "--id",
+                "work",
+            ],
+        )
+        .unwrap();
+        prepare(&mut args).unwrap();
+        fs::write(&file, "second").unwrap();
+        fs::remove_file(dir.path().join("appsscript.json")).unwrap();
+        let files = args.prepared.as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|f| f["source"] == "first"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_links_cannot_escape_the_checkout() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let file = other.path().join("Code.gs");
+        fs::write(&file, "private").unwrap();
+        fs::write(dir.path().join("appsscript.json"), "{}").unwrap();
+        symlink(other.path(), dir.path().join("lib")).unwrap();
+        assert!(save(dir.path(), "lib/Code.gs", "changed").is_err());
+        symlink(&file, dir.path().join("Code.gs")).unwrap();
+        assert!(collect_files(dir.path()).is_err());
+        save(dir.path(), "Code.gs", "public").unwrap();
+        assert_eq!(fs::read_to_string(file).unwrap(), "private");
+    }
 }
