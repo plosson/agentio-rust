@@ -91,7 +91,9 @@ async function exercise(cmd:string[]){
     await request(api+"uninstalled/changed","DELETE");
     const one="profiles/secrets/one";
     for(const body of [undefined,null,[],{}, {name:42},{name:""},{name:"/"},{name:"constructor"},
-        {name:"two"},{name:"one"},{description:null},{readOnly:"true"},{description:"x".repeat(220)},
+        {name:"two"},{name:"one"},{name:"\uFEFF "},{description:null},
+        {description:"\uFEFF"+"😀".repeat(150)+"\uFEFF"},{description:"😀".repeat(150)+"!"},
+        {description:"\u0085 Team \u0085"},{description:"\uFEFF"},{readOnly:"true"},{description:"x".repeat(220)},
         {description:"a\nb"},{description:"   Hello   ",readOnly:false},{description:"  "}])
       await request(one,"PATCH",body);
     await request("profiles/secrets/absent","PATCH",{name:"/"});

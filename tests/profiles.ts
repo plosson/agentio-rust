@@ -67,6 +67,11 @@ try{
   compare(empty);
   compare("secrets profile update --profile flag --no-read-only");
   compare(["secrets","profile","update","--profile","legacy","--description","  "]);
+  compare(["profile","rename","secrets","legacy","\uFEFF"]);
+  for(const label of ["\uFEFF"+"😀".repeat(150),"\u0085example\u0085","\uFEFF"]){
+    compare(["secrets","profile","update","--profile","legacy","--description",label]);
+    compare("profile list --json");
+  }
   compare("profile add secrets --profile legacy");
   for(const cmd of ["profile remove secrets orphan","secrets profile remove --profile stray"])
     assert.equal(compare(cmd).status,3);

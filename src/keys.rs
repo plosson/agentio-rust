@@ -65,7 +65,7 @@ const MAX_RATE: u64 = 100_000;
 pub fn validate_name(value: &Value) -> Result<&str> {
     value
         .as_str()
-        .map(str::trim)
+        .map(|s| s.trim_matches(js_space))
         .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 64)
         .ok_or_else(|| invalid("A key needs a name of 1 to 64 characters"))
 }
@@ -243,7 +243,7 @@ fn input(a: &Args) -> Result<Value> {
     } else if let Some(s) = profiles {
         body["allowedProfiles"] = json!(
             s.split(',')
-                .map(str::trim)
+                .map(|s| s.trim_matches(js_space))
                 .filter(|v| !v.is_empty())
                 .collect::<Vec<_>>()
         );
@@ -260,7 +260,8 @@ fn input(a: &Args) -> Result<Value> {
         }
     }
     if let Some(rate) = a.get("requests-per-minute") {
-        body["requestsPerMinute"] = match rate.trim().to_ascii_lowercase().as_str() {
+        body["requestsPerMinute"] = match rate.trim_matches(js_space).to_ascii_lowercase().as_str()
+        {
             "unlimited" | "none" => Value::Null,
             s if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) => {
                 json!(s.parse::<u64>().unwrap_or(u64::MAX))

@@ -57,7 +57,10 @@ pub fn run(home: &Path, a: &Args, cat: &Value) -> Result<()> {
     } else {
         keys::hub_url(&format!("https://{input}"))?
     };
-    let name = a.get("name").map(str::trim).filter(|s| !s.is_empty());
+    let name = a
+        .get("name")
+        .map(|s| s.trim_matches(js_space))
+        .filter(|s| !s.is_empty());
     let host = hostname();
     let mut body = json!({"name":name.unwrap_or(host.trim()),"nameIsDefault":name.is_none()});
     if let Some(requested) = requested {

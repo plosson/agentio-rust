@@ -330,7 +330,7 @@ pub fn add(
 }
 
 pub fn description(raw: &str) -> Result<&str> {
-    let d = raw.trim();
+    let d = raw.trim_matches(js_space);
     if d.bytes().any(|b| b.is_ascii_control()) {
         return Err(invalid(
             "A profile description must be a single line\nSuggestion: Remove line breaks and tabs",
@@ -346,7 +346,7 @@ pub fn description(raw: &str) -> Result<&str> {
 }
 
 pub fn validate(id: &str) -> Result<()> {
-    if id.trim().is_empty()
+    if id.trim_matches(js_space).is_empty()
         || id.contains('/')
         || matches!(
             id,

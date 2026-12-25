@@ -50,8 +50,8 @@ async function exercise(cmd:string[]){
     events.push(publicFields);
   };
   await call("/ui/api/unlock",{passphrase:phrase});
-  const keys="/ui/api/keys", create={name:"  lab  ",url,allowedProfiles:["secrets/one","secrets/one"]};
-  for(const invalid of [{name:"  "},{name:"😀".repeat(33)},{url:"relative"},{url:"file:///tmp"},
+  const keys="/ui/api/keys", create={name:"\uFEFF  lab  \uFEFF",url,allowedProfiles:["secrets/one","secrets/one"]};
+  for(const invalid of [{name:"\uFEFF"},{name:"  "},{name:"😀".repeat(33)},{url:"relative"},{url:"file:///tmp"},
     {readOnly:"true"},{canManageProfiles:1},{requestsPerMinute:100001},{requestsPerMinute:1.2},
     {allowedProfiles:[]},{allowedProfiles:["secrets/gone","notes/other"]},{allowedProfiles:[1]}]){
     await call(keys,{...create,...invalid},"POST",400);
@@ -61,6 +61,7 @@ async function exercise(cmd:string[]){
   await call(keys+"/legacy",undefined,"DELETE",204);
   const first=await call(keys,create,"POST",201);
   record(first.key);
+  assert.equal(first.key.name,"lab");
   assert.equal(first.key.requestsPerMinute,120);
   assert.deepEqual(first.key.allowedProfiles,["secrets/one"]);
   const path=keys+"/"+first.key.id;
@@ -72,7 +73,7 @@ async function exercise(cmd:string[]){
   await call(path,{name:"not saved",allowedProfiles:["absent"]},"PATCH",400);
   assert.equal((await call(keys)).keys[0].name,"edited");
   const device="/v1/device", auth="/ui/api/authorize";
-  for(const invalid of [{name:""},{nameIsDefault:"yes"},{scopes:[]},{scopes:[3]},{scopes:Array(17).fill("profiles:read")},{scopes:["x","y","x"]}]){
+  for(const invalid of [{name:"\uFEFF"},{name:""},{nameIsDefault:"yes"},{scopes:[]},{scopes:[3]},{scopes:Array(17).fill("profiles:read")},{scopes:["x","y","x"]}]){
     await call(device,{name:"client",...invalid},"POST",400);
   }
   const start=await call(device,{name:"workstation",nameIsDefault:true,replaces:first.token,scopes:["profiles:manage","profiles:read","profiles:read"]},"POST",201);
@@ -132,6 +133,8 @@ try{
     ["create","y","--url","https://example.test","--profiles","notes/absent,secrets/gone"],
     ["update",id],["update",id,"--name","x".repeat(65)],["update",id,"--profiles","bad"],
     ["update",id,"--requests-per-minute","1.5"],["update",id,"--requests-per-minute","100001"],
+    ["update",id,"--profiles","\uFEFFsecrets/one\uFEFF","--requests-per-minute","\uFEFF20","--name","\uFEFFbox"],
+    ["update",id,"--name","\uFEFF"],["update",id,"--requests-per-minute","\u008520"],
     ["update",id,"--requests-per-minute","000"],["update",id,"--requests-per-minute","none"],
     ["update",id,"--profiles","secrets/one,secrets/one","--read-only","--no-read-only","--no-can-manage-profiles","--can-manage-profiles"],
     ["update","bad","--name","demo"],["rotate","bad","--url","https://example.test"],["revoke","bad"],["list"]]){

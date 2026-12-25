@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import socket
 import sqlite3
 import subprocess
 import time
@@ -20,7 +21,8 @@ password = "synthetic dashboard fixture"
 cli = "/usr/local/bin/agentio"
 env = dict(os.environ, HOME=home, AGENTIO_HOME=home + "/vault", AGENTIO_KEEPALIVE_HOURS="0",
            AGENTIO_PASSPHRASE=password, AGENTIO_NO_AUTO_UPDATE="1")
-for command in (["vault", "init", "--no-migrate"], ["secrets", "profile", "add", "--profile", "demo"],
+for command in (["vault", "init", "--no-migrate"], ["profile", "add", "secrets", "--profile", "demo",
+                  "--description", "\ufeff  Shared inbox \ufeff"],
                 ["secrets", "set", "PRIVATE_NAME", "PRIVATE_VALUE"]):
     subprocess.run([cli, *command], env=env, check=True, stdout=subprocess.DEVNULL)
 # Seed historical reads for removed machines, plus a failed and an expired use.
@@ -87,19 +89,23 @@ try:
     assert "PRIVATE_" not in browser.page_source
     click('[data-focus="description-input"]')
     label = "Finance <b>example</b>"
-    visible("#description-input").send_keys(label)
+    field = visible("#description-input")
+    assert field.get_property("value") == "Shared inbox"
+    field.clear()
+    field.send_keys(label)
     click('form[data-submit="describe-profile"] button')
     wait.until(lambda b: label in visible("#main").text)
     browser.refresh()
     wait.until(lambda b: label in visible("#main").text)
     client = dict(env, AGENTIO_HOME=home + "/client")
-    login = subprocess.Popen([cli, "login", hub["url"], "--json", "--scope", "profiles:read"],
+    login = subprocess.Popen([cli, "login", hub["url"], "--json", "--name", "\ufeff ", "--scope", "profiles:read"],
                              env=client, stdout=subprocess.PIPE, text=True)
     code = json.loads(login.stdout.readline())
     assert code["event"] == "code" and code["verifyUrl"].startswith(hub["url"] + "/ui#authorize=")
     browser.get(code["verifyUrl"])
     visible('form[data-submit="auth-approve"]')
     assert code["userCode"] in visible("#main").text
+    assert socket.gethostname() in visible("#main").text
     click('form[data-submit="auth-approve"] .primary')
     wait.until(lambda b: "is connected" in visible("#main").text)
     assert login.wait(timeout=12) == 0
@@ -209,6 +215,17 @@ try:
     assert profiles() == ["later"]
     click('th a[href="#profile=secrets%2Flater"]')
     click('[data-action="start-rename"][data-key="profile:secrets/later"]')
+    field = visible("#rename-input")
+    field.clear()
+    field.send_keys("demo")
+    click('form[data-submit="rename-profile"] button')
+    assert "Profile secrets/demo already exists" in visible("#rename-error").text
+    # Chromium reports the deliberate rejected PATCH as a network error.
+    errors = [log for log in browser.get_log("browser") if log["level"] == "SEVERE"]
+    assert len(errors) == 1 and errors[0]["source"] == "network", errors
+    assert errors[0]["message"].startswith(hub["url"] + "/ui/api/profiles/secrets/later - "), errors
+    assert "400 (Bad Request)" in errors[0]["message"], errors
+    assert profiles() == ["later"]
     field = visible("#rename-input")
     field.clear()
     field.send_keys("renamed")
