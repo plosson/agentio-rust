@@ -125,17 +125,7 @@ fn suggested(header: &str) -> Option<String> {
     }
     plain
 }
-fn absolute(path: &str) -> Result<std::path::PathBuf> {
-    let mut dest = std::path::PathBuf::new();
-    for component in std::env::current_dir()?.join(path).components() {
-        if component == std::path::Component::ParentDir {
-            dest.pop();
-        } else {
-            dest.push(component)
-        }
-    }
-    Ok(dest)
-}
+use crate::cli::paths::resolve as absolute;
 pub(super) fn download(
     c: &Client,
     p: &str,

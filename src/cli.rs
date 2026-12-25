@@ -1,10 +1,19 @@
 use serde_json::Value;
 use std::collections::HashMap;
+pub(crate) mod dates;
+pub(crate) mod paths;
 pub mod routing;
 pub(crate) mod setup;
 
 #[derive(Debug)]
 pub struct Error(pub &'static str, pub String);
+impl Error {
+    pub fn message(&self) -> &str {
+        self.1
+            .split_once("\nSuggestion: ")
+            .map_or(&self.1, |(message, _)| message)
+    }
+}
 pub type Result<T> = std::result::Result<T, Error>;
 pub fn invalid(s: impl Into<String>) -> Error {
     Error("INVALID_PARAMS", s.into())

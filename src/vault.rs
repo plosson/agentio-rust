@@ -15,19 +15,7 @@ pub fn name(entry: &Value) -> Option<&str> {
     entry.as_str().or_else(|| entry["name"].as_str())
 }
 
-pub fn resolve_path(file: &str) -> crate::cli::Result<std::path::PathBuf> {
-    let mut result = std::path::PathBuf::new();
-    for component in env::current_dir()?.join(file).components() {
-        match component {
-            std::path::Component::CurDir => (),
-            std::path::Component::ParentDir => {
-                result.pop();
-            }
-            c => result.push(c.as_os_str()),
-        }
-    }
-    Ok(result)
-}
+pub(crate) use crate::cli::paths::resolve as resolve_path;
 pub fn profile_count(data: &Value) -> usize {
     data["config"]["profiles"]
         .as_object()

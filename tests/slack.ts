@@ -41,6 +41,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(hook)return new Response(mode?"invalid_payload":"ok",{status:mode?400:200});
   const ok=(data={})=>Response.json({ok:true,...data});
   const fail=(error:string)=>Response.json({ok:false,error,needed:"users:read"});
+  if(mode==="scope:"+method)return Response.json({ok:false,error:"missing_scope",needed:"files:read"});
   if(mode.startsWith("error:"))return fail(mode.slice(6));
   if(mode==="limit"||mode==="retry"&&calls.length===1)return new Response("later",{status:429,headers:{"retry-after":"0.001"}});
   if(mode==="http")return new Response("bad",{status:403});
@@ -49,6 +50,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const page=(name:string,rows:any[])=>ok({[name]:p.cursor?rows.slice(2):rows.slice(0,2),response_metadata:{next_cursor:p.cursor?"":"p2"}});
   const root={type:"message",ts:"1704067201.000001",text:"Hi <@U02> &amp; welcome",user:"U01",reply_count:1,
     files:[{id:"F000001",name:"report.bin",size:5,mimetype:"application/octet-stream"}]};
+  if(mode==="skipped")root.files=["external","hidden_by_limit","tombstone"].map((mode,i)=>({...root.files[0],id:"F00000"+i,mode}));
   const reply={type:"message",ts:"1704067202.000002",thread_ts:root.ts,text:"Hello",user:"U02"};
   switch(method){
     case "users.conversations":return page("channels",channels.slice(0,2));
@@ -144,6 +146,25 @@ await setup("webhook",webhookUrl,"bad");
 await setup("webhook",webhookUrl,"","reports");
 await setup("webhook",webhookUrl);
 const range=["--since","2024-01-01","--until","2024-01-02"];
+for(const scenario of ["signin","scope:files.info","external","foreign","403","404","500","skipped"]){
+  for(const flags of [["--json"],[]])await compare(["attachments",...range,"--out",folder,...flags],scenario,scenario==="skipped");
+}
+for(const method of ["conversations.history","conversations.replies","users.conversations"]){
+  await compare(["messages",...range,"--json"],"scope:"+method,false);
+}
+await compare(["download","F000001","--json","--out",folder],"scope:files.info",false);
+await compare(["download","F000001","--json","--out",folder+"/../downloads/"]);
+await compare(["attachments",...range,"--out",folder+"/../downloads/","--json"]);
+for(const since of ["2024-01-01T0:00","2024-1-1T00:00","2024-01-01T00:00:00Z ","2024-01-01T01:02:60Z","2024-01-01T24:00:01Z"]){
+  await compare(["messages","--since",since,"--until","2024-01-02","--json"],"",false);
+}
+for(const since of [" 2024-01-01 ","2024-1-1","2024-01-01Z","2024-01-01T00:00","2024-01-01T02:00:00+0200","2023-02-29","2023-12-31T24:00Z","2023-10-29T02:30:00","2023-03-26T02:30:00","2023-12-31T23:59:59.9999Z","2023-12","2023"]){
+  await compare(["messages","--since",since,"--until","2024-01-02","--json"]);
+}
+for(const until of ["2024-01-02T00:00","2024-01-02T00:00:00.0029Z","2024-02","2024-02-30"]){
+  await compare(["messages","--since","2024-01-01","--until",until,"--json"]);
+}
+
 for(const flags of [["--json"],[]]){
   for(const options of [[],["--raw"],["--channel","#news","--channel","C01"],["--include-public"],["--types","private,channel,private"]])
     await compare(["messages",...range,...options,...flags]);

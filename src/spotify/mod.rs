@@ -5,7 +5,6 @@ mod collections;
 mod errors;
 mod output;
 mod player;
-mod time;
 use output::render;
 fn fold(s: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};

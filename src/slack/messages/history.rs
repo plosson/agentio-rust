@@ -160,7 +160,7 @@ fn history(
             Err(e) if skippable(&e, row["isMember"] == true) => {
                 eprintln!(
                     "Warning: Could not read a thread in {label}: {}",
-                    e.1.split("\nSuggestion: ").next().unwrap_or_default()
+                    e.message()
                 )
             }
             Err(e) => return Err(e),
@@ -362,10 +362,7 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
                 threads.insert(text(c, "id").to_string(), set);
             }
             Err(e) if skippable(&e, c["isMember"] == true) => {
-                eprintln!(
-                    "Warning: Could not read {label}: {}",
-                    e.1.split("\nSuggestion: ").next().unwrap_or_default()
-                )
+                eprintln!("Warning: Could not read {label}: {}", e.message())
             }
             Err(e) => return Err(e),
         }

@@ -188,7 +188,9 @@ Slack supports user tokens and incoming webhooks. Use `agentio slack profile add
 
 Slack file downloads accept HTTPS links on Slack domains and drop authorization when a redirect changes origin. Canvas reads require a direct HTML response from `files.slack.com`. Docker tests compare setup, API requests, text and JSON output, downloaded bytes and error handling against Bun.
 
-Slack message collection combines conversation history and search, groups replies under older threads, and resolves authors even with `--raw`. A directory cache scoped to the workspace and account stores names only. Attachment export refreshes missing file links, downloads up to four files concurrently and writes JSON and CSV manifests in message order. The Docker suite replays the Bun client's Web API calls through a loopback server and compares both output modes and dry-run manifests.
+Slack message collection combines conversation history and search, groups replies under older threads, and resolves authors even with `--raw`. A directory cache scoped to the workspace and account stores names only. Attachment export refreshes missing file links, downloads up to four files concurrently and writes JSON and CSV manifests in message order. Failed entries include the error message, while single downloads also print recovery suggestions. The Docker suite compares both output modes and the exact manifest bytes for dry runs, missing scopes, sign-in pages and skipped files.
+
+Slack and Google Chat share the CLI date parser with Spotify. ISO dates use UTC and timestamps without offsets use the local time zone. A date-only Slack `--until` includes the whole day. Google Chat uses the supplied end instant as an exclusive bound.
 
 Slack canvas reads parse only the canvas HTML, omit repeated title headings and report content that cannot round-trip through Markdown. The Docker suite compares the upstream fixture and edge cases for lists, mentions, code, tables, files and layout warnings.
 

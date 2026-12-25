@@ -127,17 +127,6 @@ fn stdin() -> Result<String> {
     }
     Ok(std::io::read_to_string(std::io::stdin())?.trim().to_owned())
 }
-fn date(raw: &str) -> Option<String> {
-    let s = if raw.len() == 10 {
-        format!("{raw}T00:00:00Z")
-    } else {
-        raw.to_owned()
-    };
-    chrono::DateTime::parse_from_rfc3339(&s).ok().map(|t| {
-        t.to_utc()
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-    })
-}
 pub fn prepare(a: &mut Args) -> Result<()> {
     if let Some(fmt) = a.get("format")
         && !matches!(fmt, "text" | "json")
@@ -148,12 +137,8 @@ pub fn prepare(a: &mut Args) -> Result<()> {
     }
     if a.path == ["gchat", "attachments"] {
         for k in ["since", "until"] {
-            if let Some(raw) = a.get(k).filter(|s| !s.is_empty())
-                && date(raw).is_none()
-            {
-                return Err(invalid(format!(
-                    "Invalid --{k} date: {raw}\nSuggestion: Use YYYY-MM-DD or an ISO 8601 timestamp"
-                )));
+            if let Some(raw) = a.get(k).filter(|s| !s.is_empty()) {
+                dates::option(raw, &format!("--{k}"))?;
             }
         }
     }
@@ -470,9 +455,9 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
     }
     for (k, cmp) in [("since", ">"), ("until", "<")] {
         if let Some(raw) = a.get(k).filter(|s| !s.is_empty()) {
-            let t = date(raw).ok_or_else(|| {
-                api_error((0, invalid("Invalid Date")), "list messages", SPACE_HINT)
-            })?;
+            let t = dates::option(raw, &format!("--{k}"))
+                .map_err(|_| api_error((0, invalid("Invalid Date")), "list messages", SPACE_HINT))?
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             filters.push(format!("createTime {cmp} \"{t}\""));
         }
     }

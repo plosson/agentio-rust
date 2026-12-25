@@ -12,7 +12,7 @@ fn time(input: &str) -> Result<i64> {
         Some(b'h') => 3600000,
         Some(b'd') => 86400000,
         Some(b'w') => 604800000,
-        _ => return super::time::absolute_time(raw).ok_or_else(bad),
+        _ => return crate::cli::dates::absolute_time(raw).ok_or_else(bad),
     };
     let n = &raw[..raw.len() - 1];
     if !n.bytes().all(|b| b.is_ascii_digit()) {

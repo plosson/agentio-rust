@@ -1,31 +1,72 @@
-use super::*;
+use chrono::{DateTime, Days, Utc};
+
+pub(crate) fn option(raw: &str, flag: &str) -> super::Result<DateTime<Utc>> {
+    absolute_time(raw)
+        .and_then(DateTime::from_timestamp_millis)
+        .ok_or_else(|| {
+            super::invalid(format!(
+                "Invalid {flag} date: {raw}\nSuggestion: Use YYYY-MM-DD or an ISO 8601 timestamp"
+            ))
+        })
+}
+
 // Date-only ISO values use UTC. Local date-times use the host time zone,
 // while Z and explicit offsets describe an instant regardless of local time.
-pub(super) fn absolute_time(raw: &str) -> Option<i64> {
+pub(crate) fn absolute_time(raw: &str) -> Option<i64> {
     use chrono::{Local, NaiveDate, NaiveTime, Timelike};
     if let Ok(date) = DateTime::parse_from_rfc2822(raw) {
         return Some(date.timestamp_millis());
     }
-    let (date, clock) = raw
+    let strict = raw.contains(['T', 't']);
+    let trimmed = raw.trim();
+    if strict && raw != trimmed {
+        return None;
+    }
+    let (date, clock) = trimmed
         .split_once(['T', 't', ' '])
-        .map_or((raw, None), |(d, t)| (d, Some(t)));
+        .map_or((trimmed, None), |(d, t)| (d, Some(t)));
+    let utc_suffix = clock.is_none() && date.ends_with(['Z', 'z']);
+    let date = if utc_suffix {
+        &date[..date.len() - 1]
+    } else {
+        date
+    };
     let mut fields = date.split('-');
     let year = fields.next()?;
     if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let month = fields.next().unwrap_or("01").parse().ok()?;
-    let day: u32 = fields.next().unwrap_or("01").parse().ok()?;
+    let month = fields.next().unwrap_or("01");
+    let day = fields.next().unwrap_or("01");
+    let padded = month.len() == 2 && day.len() == 2;
+    if (strict && !padded)
+        || [month, day]
+            .iter()
+            .any(|v| v.len() > 2 || !v.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let month = month.parse().ok()?;
+    let day: u32 = day.parse().ok()?;
     if fields.next().is_some() || !(1..=31).contains(&day) {
         return None;
     }
     // JS normalizes a day inside 1..31 even when the month is shorter.
     let mut date = NaiveDate::from_ymd_opt(year.parse().ok()?, month, 1)?
         .checked_add_days(Days::new(u64::from(day - 1)))?;
-    let Some(clock) = clock else {
+    // Bun parses non-padded and whitespace-wrapped calendar dates
+    // through its local-time fallback.
+    if clock.is_none() && (utc_suffix || (padded && raw == trimmed)) {
         return Some(date.and_time(NaiveTime::MIN).and_utc().timestamp_millis());
-    };
+    }
+    let clock = clock.unwrap_or("00:00");
     let (clock, zone) = clock.split_at(clock.find(['Z', 'z', '+', '-']).unwrap_or(clock.len()));
+    if strict {
+        let whole = clock.split_once('.').map_or(clock, |(time, _)| time);
+        if !matches!(whole.len(), 5 | 8) || whole.split(':').any(|v| v.len() != 2) {
+            return None;
+        }
+    }
     let midnight = clock.starts_with("24:");
     let normalized = clock.replacen("24:", "00:", usize::from(midnight));
     let time = ["%H:%M:%S%.f", "%H:%M"]

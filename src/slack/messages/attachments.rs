@@ -42,7 +42,7 @@ fn destination(out: Option<&str>, name: &str) -> Result<PathBuf> {
             return Ok(dir.into());
         }
     }
-    Ok(std::path::absolute(dir)?.join(safe(name, false)))
+    Ok(paths::resolve(dir)?.join(safe(name, false)))
 }
 fn save(api: &Api, f: &Value, path: &Path) -> Result<(u64, Value)> {
     let full = if f["urlPrivateDownload"].is_string() {
@@ -132,7 +132,7 @@ pub(super) fn export(api: &Api, a: &Args, data: &Value) -> Result<bool> {
     let (mut scan, mut with, mut saved, mut failed, mut skipped) = (0, 0, 0, 0, 0);
     let mut entries = vec![];
     let mut jobs = vec![];
-    let absolute = std::path::absolute(dir)?;
+    let absolute = paths::resolve(dir)?;
     let mut used = HashSet::new();
     for c in items(data, "conversations") {
         for m in items(c, "messages")
@@ -223,7 +223,7 @@ pub(super) fn export(api: &Api, a: &Args, data: &Value) -> Result<bool> {
                 }
                 Err(err) => {
                     e["status"] = "failed".into();
-                    e["error"] = err.1.into();
+                    e["error"] = err.message().into();
                     failed += 1
                 }
             }
@@ -264,8 +264,8 @@ pub(super) fn export(api: &Api, a: &Args, data: &Value) -> Result<bool> {
         );
         csv.push('\n')
     }
-    let j = dir.join("manifest.json");
-    let f = dir.join("manifest.csv");
+    let j = paths::normalized(dir.join("manifest.json"));
+    let f = paths::normalized(dir.join("manifest.csv"));
     crate::store::private(&j, format!("{:#}\n", json!(entries)).as_bytes(), false)?;
     crate::store::private(&f, csv.as_bytes(), false)?;
     if a.has("json") {
