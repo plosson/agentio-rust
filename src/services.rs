@@ -221,7 +221,7 @@ pub(crate) fn redirect_chain<E>(
     Err(fail(RedirectFailure::Limit))
 }
 
-fn request_with(
+pub(crate) fn request_with(
     agent: &ureq::Agent,
     method: &str,
     url: &str,

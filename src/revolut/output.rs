@@ -268,7 +268,7 @@ fn filename(header: &str) -> Option<String> {
             decoded = s;
             decoded.as_ref()
         } else if key.trim().eq_ignore_ascii_case("filename") {
-            value
+            value.trim_matches(js_space)
         } else {
             continue;
         };
@@ -295,6 +295,13 @@ fn size(bytes: u64) -> String {
     }
     format!("{} {unit}", (n * 10.).round() / 10.)
 }
+fn filename_id(id: &str) -> String {
+    if id.contains(['/', '\\', ':']) || id.chars().any(char::is_control) {
+        enc(id)
+    } else {
+        id.to_owned()
+    }
+}
 fn download(
     api: &Api,
     expense: &str,
@@ -302,25 +309,12 @@ fn download(
     dir: &str,
     bulk: bool,
 ) -> Result<std::path::PathBuf> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(std::time::Duration::from_secs(60)))
-        .build()
-        .into();
-    let url = format!(
-        "{}/expenses/{}/receipts/{}/content",
-        api.base,
+    let path = format!(
+        "/expenses/{}/receipts/{}/content",
         segment(expense)?,
         segment(receipt)?
     );
-    let mut r = agent
-        .get(url)
-        .header("Accept", "*/*")
-        .header("Authorization", format!("Bearer {}", api.token))
-        .call()
-        .map_err(|_| Error("NETWORK_ERROR", "Could not reach the Revolut API".into()))?;
-    check_status(&mut r, true, api.token)?;
+    let mut r = api.request("GET", &path, &Value::Null, true)?;
     let header = |k: &str| {
         r.headers()
             .get(k)
@@ -346,10 +340,16 @@ fn download(
         _ => "bin",
     };
     let mut name = filename(header("content-disposition"))
-        .unwrap_or_else(|| format!("{}.{ext}", enc(receipt)));
+        .unwrap_or_else(|| format!("{}.{ext}", filename_id(receipt)));
     if bulk {
-        name = format!("{}-{name}", enc(expense))
+        name = format!("{}-{name}", filename_id(expense))
     }
+    let directory = crate::cli::paths::normalized(dir);
+    let dir = if directory.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        directory.as_path()
+    };
     std::fs::create_dir_all(dir)?;
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
     std::io::copy(
@@ -358,7 +358,7 @@ fn download(
     )?;
     let file = std::path::Path::new(&name);
     for i in 1..=10000 {
-        let path = std::path::Path::new(dir).join(if i == 1 {
+        let path = directory.join(if i == 1 {
             name.clone()
         } else {
             format!(
@@ -408,7 +408,8 @@ pub(super) fn receipts(api: &Api, a: &Args, rows: &[Value], dir: &str, bulk: boo
             {
                 continue;
             }
-            match download(api, text(row, "id"), rid, dir, bulk) {
+            let expense = if bulk { text(row, "id") } else { a.arg(0)? };
+            match download(api, expense, rid, dir, bulk) {
                 Ok(path) => {
                     count += 1;
                     if !bulk {
@@ -432,7 +433,7 @@ pub(super) fn receipts(api: &Api, a: &Args, rows: &[Value], dir: &str, bulk: boo
                     eprintln!(
                         "Failed to download receipt {rid} of expense {}: {}",
                         text(row, "id"),
-                        e.1.lines().next().unwrap_or_default()
+                        e.message()
                     )
                 }
                 Err(e) => return Err(e),

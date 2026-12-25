@@ -5,6 +5,8 @@ use crate::{
     profiles, services,
 };
 use serde_json::{Value, json};
+use std::time::Duration;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 mod auth;
 pub use auth::{refresh, setup, signin};
 #[cfg(test)]
@@ -33,19 +35,10 @@ fn malformed() -> Error {
     Error("API_ERROR", "Unexpected response from Revolut".into())
 }
 fn segment(s: &str) -> Result<String> {
-    if matches!(s.trim(), "" | "." | "..") {
+    if matches!(s.trim_matches(js_space), "" | "." | "..") {
         return Err(invalid("Invalid resource ID"));
     }
     Ok(services::encode_component(s))
-}
-fn status_code(status: u16) -> &'static str {
-    match status {
-        401 => "AUTH_FAILED",
-        403 => "PERMISSION_DENIED",
-        404 => "NOT_FOUND",
-        429 => "RATE_LIMITED",
-        _ => "API_ERROR",
-    }
 }
 fn check_status(
     res: &mut ureq::http::Response<ureq::Body>,
@@ -56,7 +49,7 @@ fn check_status(
     if res.status().is_success() {
         return Ok(());
     }
-    let code = status_code(status);
+    let code = services::http_code(status);
     let hint = match status {
         401 => "\nSuggestion: Run: agentio revolut profile add to re-authorise",
         403 if receipt => {
@@ -68,13 +61,9 @@ fn check_status(
         .body_mut()
         .with_config()
         .limit(64 * 1024)
-        .read_to_string()
+        .read_to_vec()
         .unwrap_or_default();
-    let body = if token.is_empty() {
-        body
-    } else {
-        body.replace(token, "[redacted]")
-    };
+    let body = crate::oauth::redact(services::fetch_text(&body).into_owned(), [token]);
     Err(Error(
         code,
         format!("Revolut API error ({status}): {body}{hint}"),
@@ -91,24 +80,181 @@ impl<'a> Api<'a> {
             token,
         })
     }
-    fn call(&self, m: &str, p: &str, b: Value) -> Result<Value> {
-        let mut res = services::request_raw(m, &format!("{}{p}", self.base), Some(self.token), b)
-            .map_err(|Error(code, msg)| {
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: &Value,
+        receipt: bool,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        let mut res = services::follow_redirects(
+            method,
+            &format!("{}{path}", self.base),
+            REQUEST_TIMEOUT,
+            services::FETCH_REDIRECT_LIMIT,
+            |verb, url, authorized, remaining| {
+                // Receipt storage may be on another origin. Account and
+                // payee data used to construct payments must come from the API.
+                if !authorized && !receipt {
+                    return Err(Error(
+                        "NETWORK_ERROR",
+                        "Cross-origin API redirect refused".into(),
+                    ));
+                }
+                services::request_with(
+                    &services::http_agent(remaining),
+                    verb,
+                    url,
+                    authorized.then_some(self.token),
+                    body,
+                    if receipt { "*/*" } else { "application/json" },
+                )
+            },
+        )
+        .map_err(|Error(code, msg)| {
             Error(code, format!("Could not reach the Revolut API: {msg}"))
         })?;
-        check_status(&mut res, false, self.token)?;
+        check_status(&mut res, receipt, self.token)?;
+        Ok(res)
+    }
+    fn call(&self, m: &str, p: &str, b: Value) -> Result<Value> {
+        self.json(m, p, b, None)
+    }
+    // A missing object must fail before displaying a successful payment or
+    // building a confirmation prompt from an empty record.
+    fn object(&self, op: &str, path: &str, body: Value) -> Result<Value> {
+        let field = match op {
+            "expense" | "receipt" => "raw.spent_amount",
+            "transaction" => "raw.card",
+            "drafts get" | "drafts delete" => "raw.title",
+            "drafts create" => r#"(await this.request("POST", "/payment-drafts", body)).id"#,
+            _ => "raw.id",
+        };
+        let method = if body.is_null() { "GET" } else { "POST" };
+        self.json(method, path, body, Some(field))
+    }
+    fn json(&self, m: &str, p: &str, b: Value, required: Option<&str>) -> Result<Value> {
+        let mut res = self.request(m, p, &b, false)?;
         if res.status() == 204 {
+            if let Some(field) = required {
+                return Err(missing("undefined", field));
+            }
             return Ok(Value::Null);
         }
-        res.body_mut()
+        let bytes = res
+            .body_mut()
             .with_config()
             .limit(32 * 1024 * 1024)
-            .read_json()
-            .map_err(|_| malformed())
+            .read_to_vec()
+            .map_err(|_| malformed())?;
+        let raw = services::fetch_text(&bytes);
+        let value: Value = if raw.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&raw).map_err(|err| {
+                if !self.token.is_empty() && raw.contains(self.token) {
+                    return malformed();
+                }
+                Error("UNKNOWN_ERROR", services::json_parse_error(&raw, &err))
+            })?
+        };
+        if let Some(field) = required
+            && value.is_null()
+        {
+            return Err(missing("null", field));
+        }
+        Ok(value)
     }
     fn get(&self, p: &str) -> Result<Value> {
         self.call("GET", p, Value::Null)
     }
+}
+fn missing(value: &str, field: &str) -> Error {
+    Error(
+        "UNKNOWN_ERROR",
+        format!("{value} is not an object (evaluating '{field}')"),
+    )
+}
+// Two list endpoints also accept a missing array in an envelope.
+// A malformed array must not be reported as a successful empty export.
+fn list_rows<'a>(op: &str, raw: &'a Value) -> Result<&'a [Value]> {
+    let null = |expr: &str| missing("null", expr);
+    let (rows, expression, mapper, first_field) = match op {
+        "accounts" => (
+            raw,
+            r#"(await this.request("GET", "/accounts"))"#,
+            "mapAccount",
+            "raw.id",
+        ),
+        "counterparties list" => (
+            raw,
+            r#"(await this.request("GET", "/counterparties"))"#,
+            "mapCounterparty",
+            "raw.id",
+        ),
+        "transactions" => (
+            raw,
+            r#"(await this.request("GET", `/transactions${query ? `?${query}` : ""}`))"#,
+            "mapTransaction",
+            "raw.card",
+        ),
+        "links list" => (
+            raw,
+            r#"(await this.request("GET", `/payout-links${query ? `?${query}` : ""}`))"#,
+            "mapPayoutLink",
+            "raw.id",
+        ),
+        "expenses" => {
+            if raw.is_null() {
+                return Err(null("raw.expenses"));
+            }
+            let rows = if raw.is_array() {
+                raw
+            } else {
+                &raw["expenses"]
+            };
+            if rows.is_null() {
+                return Ok(&[]);
+            }
+            (
+                rows,
+                "(Array.isArray(raw) ? raw : raw.expenses ?? [])",
+                "mapExpense",
+                "raw.spent_amount",
+            )
+        }
+        "drafts list" => {
+            if raw.is_null() {
+                return Err(null(
+                    r#"(await this.request("GET", `/payment-drafts${query}`)).payment_orders"#,
+                ));
+            }
+            let rows = &raw["payment_orders"];
+            if rows.is_null() {
+                return Ok(&[]);
+            }
+            let rows = rows.as_array().ok_or_else(malformed)?;
+            if rows.iter().any(Value::is_null) {
+                return Err(null("order.id"));
+            }
+            return Ok(rows);
+        }
+        _ => return Err(malformed()),
+    };
+    if rows.is_null() {
+        return Err(null(&format!("{expression}.map")));
+    }
+    let rows = rows.as_array().ok_or_else(|| {
+        let detail = format!(
+            "{expression}.map is not a function. \
+             (In '{expression}.map({mapper})', '{expression}.map' is undefined)"
+        );
+        Error("UNKNOWN_ERROR", detail)
+    })?;
+    if rows.iter().any(Value::is_null) {
+        return Err(null(first_field));
+    }
+    Ok(rows)
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     let base = base(c).map_err(|_| {
@@ -123,7 +269,7 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
         token: &token,
     }
     .get("/accounts")?;
-    let list = v.as_array().ok_or_else(malformed)?;
+    let list = list_rows("accounts", &v)?;
     let mut currencies = list.iter().map(|x| text(x, "currency")).collect::<Vec<_>>();
     currencies.sort();
     currencies.dedup();
@@ -242,7 +388,6 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
             return writes::execute(api, a, op);
         }
     };
-    let raw = api.get(&path)?;
     if matches!(
         op,
         "accounts"
@@ -252,16 +397,11 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
             | "drafts list"
             | "links list"
     ) {
-        let list = if op == "drafts list" {
-            items(&raw, "payment_orders")
-        } else if op == "expenses" && !raw.is_array() {
-            items(&raw, "expenses")
-        } else {
-            raw.as_array().ok_or_else(malformed)?
-        };
+        let raw = api.get(&path)?;
+        let list = list_rows(op, &raw)?;
         Ok(list.iter().map(|v| output::map(op, v)).collect())
     } else {
-        Ok(output::map(op, &raw))
+        Ok(output::map(op, &api.object(op, &path, Value::Null)?))
     }
 }
 pub fn run(ctx: &Context) -> Result<()> {
@@ -294,7 +434,7 @@ pub fn run(ctx: &Context) -> Result<()> {
                 )
             }
         } else {
-            println!("{v:#}")
+            println!("{}", js_json(&v, true))
         }
     }
     if op == "expenses"

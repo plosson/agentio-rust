@@ -11,10 +11,18 @@ const token="fixture-revolut-access",refresh="fixture-revolut-refresh",code="syn
 const accounts=[{id:"a",name:"Team",state:"active",balance:1.125,currency:"EUR"},{id:"b",balance:-1.125,state:"inactive",currency:"EUR"},{id:"c",balance:2,state:"active",currency:"USD"}];
 let mode="",count=0,failures=0;
 const calls:any[]=[];
+let foreignCalls=0;
+const foreign=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+ foreignCalls++;
+ calls.push(["foreign",req.method,req.headers.get("authorization")!==null,await req.text()]);
+ return new Response(new Uint8Array([0,5,255,1]),{headers:{"Content-Type":"application/pdf"}});
+}});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const u=new URL(req.url),path=u.pathname.replace(/^\/(sandbox|production)\/api\/1\.0/,"");
  const raw=await req.text(),headers=req.headers;
  const call=[req.method,u.pathname+u.search,headers.get("accept"),headers.get("content-type")];
+ const redirect=()=>new Response(null,{status:307,headers:{location:u.pathname+"?next=1"}});
+ const other=()=>new Response(null,{status:307,headers:{location:foreign.url.origin.replace("127.0.0.1","localhost")+"/doc"}});
  if(path==="/auth/token"){
    const form=Object.fromEntries(new URLSearchParams(raw));
    const [header,payload,signature]=form.client_assertion.split(".");
@@ -30,6 +38,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    else assert.equal(form.refresh_token,refresh);
    delete form.client_assertion;
    calls.push([...call,form]);
+   if(mode==="grant-redirect"&&!u.search)return redirect();
+   if(mode==="grant-foreign")return other();
+   if(mode==="grant-bom")return new Response("\ufeff"+JSON.stringify({access_token:token,expires_in:3600,refresh_token:refresh}));
+   if(mode==="echo-encoded")return new Response(encodeURIComponent(form.code),{status:400});
    if(mode==="echo-grant")return new Response(form.code||form.refresh_token,{status:400});
    if(mode.startsWith("oauth-"))return new Response("denied",{status:Number(mode.slice(6))});
    if(mode==="invalid-json")return new Response("unexpected");
@@ -41,21 +53,37 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    assert.match(body.request_id,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
    body.request_id="uuid";
  }
- calls.push([...call,body]);
+ calls.push([...call,mode==="uuid"?JSON.stringify(body):raw]);
+ if(mode==="moved"&&!u.searchParams.has("next"))return redirect();
+ if(mode==="foreign-account"&&path==="/accounts")return other();
+ if(mode==="foreign-write"&&req.method==="POST")return other();
+ if(mode==="bom")return new Response("\ufeff"+JSON.stringify(accounts));
+ if(mode==="decimal")return new Response('[{"id":"a","balance":1.0,"currency":"EUR","state":"active"},{"id":"b","balance":0.0000001,"currency":"USD","state":"active"}]');
+ if(mode==="broken")return new Response("<html>outage</html>");
+ if(mode==="blank")return new Response("");
+ if(mode==="bad-text")return new Response(new Uint8Array([239,187,191,65,255,66]),{status:403});
+ if(mode==="list-object")return Response.json({message:"unexpected"});
+ if(mode==="null-row")return Response.json(path==="/payment-drafts"?{payment_orders:[null]}:[null]);
+ if(mode==="no-body")return new Response(null,{status:204});
+ if(mode==="write-null"&&req.method==="POST")return Response.json(null);
+ if(mode==="array-null")return Response.json(null);
+ if(mode==="loop")return redirect();
  if(mode==="echo-token")return new Response(token,{status:403});
  if(Number(mode))return new Response("denied",{status:Number(mode)});
  if(mode==="write-error"&&req.method!=="GET")return new Response("rejected",{status:422});
  if(req.method==="DELETE"||path.endsWith("/cancel"))return new Response(null,{status:204});
  const rows=(...values:any[])=>mode==="empty"?[]:values;
  if(path.startsWith("/expenses/exp/receipts/")){
+   if(mode==="signed")return other();
+   if(mode==="multiline")return new Response("Line 1\nLine 2",{status:403});
    if(mode==="partial"&&path.includes("/pdf/"))return new Response("no access",{status:403});
    if(mode==="receipt-auth")return new Response("expired",{status:401});
    return new Response(new Uint8Array([0,5,255,path.includes("/pdf/")?1:2]),{headers:{
      "Content-Type":path.includes("/pdf/")?"application/pdf":"image/jpeg",
-     ...mode==="fallback"?{}:{"Content-Disposition":"attachment; filename=backup; filename*=UTF-8''%2Ftmp%2FBill%201.pdf"}
+     ...["fallback","space-id"].includes(mode)?{}:mode==="spaced"?{"Content-Disposition":'attachment; filename="  Bill.pdf  "'}:mode==="broken-name"?{"Content-Disposition":"attachment; filename*=UTF-8''%xx; filename=backup.png"}:{"Content-Disposition":"attachment; filename=backup; filename*=UTF-8''%2Ftmp%2FBill%201.pdf"}
    }});
  }
- const exp={...expense,receipt_ids:rows("pdf","image")};
+ const exp={...expense,receipt_ids:mode==="space-id"?["scanned bill"]:rows("pdf","image")};
  switch(path){
    case "/accounts":return Response.json(rows(...accounts));
    case "/transactions":return Response.json(rows(transaction));
@@ -97,11 +125,12 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
  const expected=await run(cmd,input,false),actual=await run(cmd,input,true);
  try{
    assert.deepEqual(actual,expected);
+   if(scenario==="signed")assert.deepEqual(actual.calls.filter(c=>c[0]==="foreign"),[["foreign","GET",false,""],["foreign","GET",false,""]]);
    assert.equal(expected.status===0,ok,expected.err);
    if(args[0]==="pay"){
      const writes=actual.calls.filter(c=>c[0]==="POST");
      assert(writes.length<=1);
-     if(!ok&&scenario!=="write-error"||["no\n","yes","no\ryes\n"].includes(input))assert.equal(writes.length,0);
+     if(!ok&&!["write-error","write-null"].includes(scenario)||["no\n","yes","no\ryes\n"].includes(input))assert.equal(writes.length,0);
      if(writes.length)assert(writes[0][1].endsWith(args[args.indexOf("--to")+1]==="cp"?"/payment-drafts":"/transfer"));
    }
    if(ok)covered.add(commands.find(c=>("agentio "+cmd.join(" ")+" ").startsWith(c+" "))!);
@@ -120,6 +149,27 @@ for(const flag of [["--private-key",home+"/invalid.pem"],["--private-key",home+"
  await compare([...setup,...flag],"",false,"error");
 for(const input of ["https://example.test/?error=denied","https://example.test/","https://"," "])await compare(setup,"",false,"error",input+"\n");
 await compare(["accounts"]);
+for(const scenario of ["grant-bom","grant-redirect"])await compare(setup,scenario,true,scenario,code+"\n");
+for(const scenario of ["moved","bom","decimal"])await compare(["accounts","--format","json"],scenario);
+for(const scenario of ["broken","blank","bad-text","list-object","array-null","loop"])await compare(["accounts"],scenario,false);
+for(const args of [["transactions"],["counterparties","list"],["expenses"],["links","list"],["drafts","list"]]){
+ await compare(args,"array-null",false);
+ await compare(args,"null-row",false);
+ if(!["expenses","drafts"].includes(args[0]))await compare(args,"list-object",false);
+}
+await compare(["transactions","--count","50"],"moved");
+await compare(["drafts","delete","draft","--force"],"moved");
+await compare(["links","cancel","link","--force"],"moved");
+for(const scenario of ["moved","signed","spaced","broken-name"])await compare(["receipt","exp","--output",dir],scenario);
+await compare(["expenses","--format","csv","--receipts",dir],"multiline");
+await compare(["receipt","exp","--output",dir+"/unused/.."],"space-id");
+const beforeGrant=foreignCalls;
+mode="grant-foreign";
+assert.notEqual((await run(["revolut",...setup,"--profile","blocked"],code+"\n",true)).status,0);
+assert.equal(foreignCalls,beforeGrant);
+mode="echo-encoded";
+assert((await run(["revolut",...setup,"--profile","echo"],code+"\n",true)).err.includes("[redacted]"));
+
 for(const scenario of ["","short","omitted","oauth-401","403"]){
  mode=scenario;
  const cmd=["profile","reauth","revolut","demo","--no-browser"];
@@ -152,6 +202,7 @@ for(const args of reads){
  await compare(args);
  await compare([...args,"--format","json"]);
  if(args.length===1||args[1]==="list")await compare(args,"empty");
+ else {await compare(args,"array-null",false);await compare(args,"no-body",false)}
 }
 for(const status of ["400","401","403","404","429","502"])await compare(["accounts"],status,false);
 await compare(["transaction","t/x"]);
@@ -171,6 +222,19 @@ for(const scenario of ["","partial","fallback","empty"])await compare(["expenses
 const pay=["pay","--from","a","--amount","12.50","--currency","eur"];
 const owned=[...pay,"--to","b","--request-id"," stable "];
 const external=[...pay,"--to","cp","--reference","invoice"];
+mode="foreign-write";
+const previous=foreignCalls;
+const refused=await run(["revolut",...owned,"--force","--profile","demo"],"",true);
+assert.notEqual(refused.status,0);
+assert.equal(foreignCalls,previous);
+mode="foreign-account";
+const blocked=await run(["revolut",...owned,"--force","--profile","demo"],"",true);
+assert.notEqual(blocked.status,0);
+assert.equal(foreignCalls,previous);
+assert.equal(blocked.calls.length,1);
+assert.equal(refused.calls.filter(c=>c[0]==="POST").length,1);
+await compare([...owned,"--force","--currency","\ufeffeur\ufeff","--request-id","\ufeffid\ufeff"]);
+await compare([...external,"--charge-bearer","\ufeffshared\ufeff"]);
 await compare([...owned,"--force"]);
 await compare([...owned,"--force","--format","json","--reference","internal"]);
 await compare([...pay,"--to","b","--force"],"uuid");
@@ -188,10 +252,12 @@ await compare([...external,"--to-card","card","--charge-bearer","shared","--forc
 for(const args of [[...owned,"--force"],external]){
  await compare(args,"",false,"reader");
  await compare(args,"write-error",false);
+ await compare(args,"write-null",false);
 }
 const add=["counterparties","add","--bank-country","BE","--currency","EUR"];
 const company=[...add,"--company-name","Example","--iban","synthetic","--bic","demo"];
 await compare(company);
+await compare(company,"write-null",false);
 await compare([...add,"--first-name","Alice","--last-name","Example","--account-no","123","--sort-code","12","--routing-number","45","--phone","123","--email","a@example.org"]);
 await compare(company,"",false,"reader");
 for(const args of [add,[...add,"--first-name","Alice"],[...add,"--company-name","Example"]])await compare(args,"",false,"absent");
@@ -206,5 +272,5 @@ await compare(["profile","rename","--to","other"],"",true,"prod");
 await compare(["profile","remove"],"",true,"other");
 assert.equal(failures,0);
 assert.deepEqual(commands.filter(c=>!covered.has(c)),[]);
-server.stop(true);
+foreign.stop(true);server.stop(true);
 console.log("Matched",count,"Revolut cases across",covered.size,"commands");

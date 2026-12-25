@@ -7,7 +7,7 @@ use chrono::Utc;
 use ring::{rand::SystemRandom, signature};
 use zeroize::Zeroizing;
 fn signing_key(c: &Value) -> Result<signature::RsaKeyPair> {
-    let pem = text(c, "privateKey").trim();
+    let pem = text(c, "privateKey").trim_matches(js_space);
     let bad = || {
         Error(
             "AUTH_FAILED",
@@ -67,52 +67,71 @@ fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
     } else {
         ("refresh_token", "refresh_token", text(c, "refreshToken"))
     };
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(std::time::Duration::from_secs(60)))
-        .build()
-        .into();
-    let mut res = agent
-        .post(format!("{}/auth/token", base(c)?))
-        .header("Accept", "application/json")
-        .send_form([
-            ("grant_type", grant),
-            (k, value),
-            ("client_id", text(c, "clientId")),
-            (
-                "client_assertion_type",
-                "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-            ),
-            ("client_assertion", &jwt),
-        ])
-        .map_err(|_| {
-            Error(
-                "NETWORK_ERROR",
-                "Could not reach the Revolut token endpoint".into(),
-            )
-        })?;
+    let fields = [
+        ("grant_type", grant),
+        (k, value),
+        ("client_id", text(c, "clientId")),
+        (
+            "client_assertion_type",
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        ),
+        ("client_assertion", jwt.as_str()),
+    ];
+    let mut res = services::follow_redirects(
+        "POST",
+        &format!("{}/auth/token", base(c)?),
+        REQUEST_TIMEOUT,
+        services::FETCH_REDIRECT_LIMIT,
+        |method, url, authorized, remaining| {
+            if !authorized {
+                return Err(Error(
+                    "NETWORK_ERROR",
+                    "Cross-origin token redirect refused".into(),
+                ));
+            }
+            let agent = services::http_agent(remaining);
+            match method {
+                "POST" => agent
+                    .post(url)
+                    .header("Accept", "application/json")
+                    .send_form(fields),
+                _ => agent.get(url).header("Accept", "application/json").call(),
+            }
+            .map_err(|e| {
+                Error(
+                    "NETWORK_ERROR",
+                    services::fetch_reason(url, e)
+                        .unwrap_or_else(|| "Service request failed".into()),
+                )
+            })
+        },
+    )
+    .map_err(|Error(code, msg)| {
+        Error(
+            code,
+            format!("Could not reach the Revolut token endpoint: {msg}"),
+        )
+    })?;
     let status = res.status().as_u16();
     let raw = res
         .body_mut()
         .with_config()
         .limit(1024 * 1024)
-        .read_to_string()
+        .read_to_vec()
         .map_err(|_| Error("API_ERROR", "Incomplete Revolut token response".into()))?;
+    let raw = services::fetch_text(&raw);
     // Never echo credentials reflected by a proxy or an error response.
     let diagnostic = || {
-        let mut msg = raw.clone();
-        for secret in [
-            value,
-            jwt.as_str(),
-            text(c, "accessToken"),
-            text(c, "refreshToken"),
-            text(c, "privateKey"),
-        ] {
-            if !secret.is_empty() {
-                msg = msg.replace(secret, "[redacted]")
-            }
-        }
+        let msg = crate::oauth::redact(
+            raw.to_string(),
+            [
+                value,
+                jwt.as_str(),
+                text(c, "accessToken"),
+                text(c, "refreshToken"),
+                text(c, "privateKey"),
+            ],
+        );
         if msg.contains("access_token") || msg.contains("refresh_token") {
             return "[redacted]".to_string();
         }
@@ -125,7 +144,7 @@ fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
             ""
         };
         return Err(Error(
-            status_code(status),
+            services::http_code(status),
             format!(
                 "Revolut token request failed ({status}): {}{hint}",
                 diagnostic()
@@ -237,7 +256,7 @@ pub fn signin(c: &Value, renew: Option<&str>, manual: bool) -> Result<Value> {
     Ok(c)
 }
 fn authorization_code(input: &str) -> Result<String> {
-    let s = input.trim();
+    let s = input.trim_matches(js_space);
     if s.is_empty() {
         return Err(invalid("Authorisation code is required"));
     }
@@ -261,7 +280,7 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         Some(s) => s.to_owned(),
         None => prompt("? Environment (production/sandbox) [production]", false)?,
     };
-    let env = match env.trim().to_ascii_lowercase().as_str() {
+    let env = match env.trim_matches(js_space).to_ascii_lowercase().as_str() {
         "" | "prod" | "production" => "production",
         "sandbox" => "sandbox",
         _ => {
@@ -274,7 +293,7 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     base(&c)?;
     let field = |key: &str, label: &str, message: &str| -> Result<String> {
         let value = match a.get(key).filter(|v| !v.is_empty()) {
-            Some(s) => s.trim().to_owned(),
+            Some(s) => s.trim_matches(js_space).to_owned(),
             None => prompt(label, false)?,
         };
         if value.is_empty() {

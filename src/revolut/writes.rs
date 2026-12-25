@@ -18,7 +18,7 @@ fn fields(a: &Args, v: &mut Value, keys: &str) {
 }
 fn required<'a>(a: &'a Args, k: &str) -> Result<&'a str> {
     a.get(k)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim_matches(js_space).is_empty())
         .ok_or_else(|| invalid(format!("Missing --{k}")))
 }
 fn describe(v: &Value) -> String {
@@ -55,7 +55,7 @@ pub(super) fn payment_options(a: &Args) -> Result<(f64, Option<String>)> {
     let charge = a
         .get("charge-bearer")
         .filter(|s| !s.is_empty())
-        .map(|s| s.trim().to_lowercase());
+        .map(|s| s.trim_matches(js_space).to_lowercase());
     if charge
         .as_deref()
         .is_some_and(|s| !matches!(s, "shared" | "debtor"))
@@ -84,9 +84,11 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
     let (amount, charge) = payment_options(a)?;
     let from = required(a, "from")?;
     let to = required(a, "to")?;
-    let currency = required(a, "currency")?.trim().to_uppercase();
+    let currency = required(a, "currency")?
+        .trim_matches(js_space)
+        .to_uppercase();
     let raw = api.get("/accounts")?;
-    let accounts = raw.as_array().ok_or_else(malformed)?;
+    let accounts = list_rows("accounts", &raw)?;
     let source = accounts
         .iter()
         .find(|x| x["id"] == from)
@@ -131,24 +133,26 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
         }
         let rid = a
             .get("request-id")
-            .map(str::trim)
+            .map(|s| s.trim_matches(js_space))
             .filter(|s| !s.is_empty())
             .map(String::from)
             .unwrap_or_else(crate::memory::uuid);
         let mut b = json!({"request_id":rid,"source_account_id":from,"target_account_id":to,"amount":amount,"currency":currency});
         fields(a, &mut b, "reference");
-        let v = api.call("POST", "/transfer", b).map_err(|Error(k, msg)| {
-            if k == "NETWORK_ERROR" {
-                Error(
-                    k,
-                    format!(
-                        "{msg}. Check the transaction status before retrying. Request ID {rid}"
-                    ),
-                )
-            } else {
-                Error(k, msg)
-            }
-        })?;
+        let v = api
+            .object("transfer", "/transfer", b)
+            .map_err(|Error(k, msg)| {
+                if k == "NETWORK_ERROR" {
+                    Error(
+                        k,
+                        format!(
+                            "{msg}. Check the transaction status before retrying. Request ID {rid}"
+                        ),
+                    )
+                } else {
+                    Error(k, msg)
+                }
+            })?;
         let result = output::map("transfer", &v);
         if a.get("format") != Some("json") {
             println!("{}", display::payment(&result, &summary, true))
@@ -157,7 +161,11 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
     }
     let reference =
         required(a, "reference").map_err(|_| invalid("A payment draft requires --reference"))?;
-    let cp = api.get(&format!("/counterparty/{}", segment(to)?))?;
+    let cp = api.object(
+        "counterparties get",
+        &format!("/counterparty/{}", segment(to)?),
+        Value::Null,
+    )?;
     if cp["id"] != to {
         return Err(malformed());
     }
@@ -179,7 +187,7 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
     if let Some(s) = a.get("on").filter(|s| !s.is_empty()) {
         b["schedule_for"] = json!(s)
     }
-    let v = api.call("POST", "/payment-drafts", b)?;
+    let v = api.object("drafts create", "/payment-drafts", b)?;
     let result = json!({"id":v["id"].as_str().ok_or_else(malformed)?});
     if a.get("format") != Some("json") {
         let when = a
@@ -202,17 +210,18 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         return pay(api, a);
     }
     if op == "counterparties add" {
-        let mut b = json!({});
-        fields(
-            a,
-            &mut b,
-            "company-name bank-country currency iban bic account-no sort-code routing-number email phone",
-        );
+        let mut b = json!({"bank_country":a.get("bank-country"),"currency":a.get("currency")});
+        fields(a, &mut b, "company-name");
         if !b["company_name"].is_string() {
             b["individual_name"] =
                 json!({"first_name":required(a,"first-name")?,"last_name":required(a,"last-name")?})
         }
-        return Ok(output::map(op, &api.call("POST", "/counterparty", b)?));
+        fields(
+            a,
+            &mut b,
+            "iban bic account-no sort-code routing-number email phone",
+        );
+        return Ok(output::map(op, &api.object(op, "/counterparty", b)?));
     }
     let root = match op {
         "counterparties delete" => "counterparty",
@@ -223,7 +232,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     let id = a.arg(0)?;
     let path = format!("/{root}/{}", segment(id)?);
     if !a.has("force") {
-        let v = api.get(&path)?;
+        let v = api.object(op, &path, Value::Null)?;
         let msg = match op {
             "links cancel" => format!(
                 "Cancel the {} {} payout link to {}",
