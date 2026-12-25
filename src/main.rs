@@ -22,6 +22,7 @@ mod mcp;
 mod memory;
 mod metube;
 mod migration;
+mod notes;
 mod oauth;
 mod pagerio;
 mod passphrase;
@@ -223,6 +224,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
             Some("discourse") if a.path == ["discourse", "get"] => {
                 discourse::topic_id(&a)?;
             }
+            Some("notes") => notes::prepare(&mut a)?,
             Some("memory") => memory::prepare(&mut a)?,
             Some("jira" | "confluence") => atlassian::prepare(&mut a)?,
             Some("gchat") => google::chat::prepare(&mut a)?,

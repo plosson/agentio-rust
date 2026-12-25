@@ -1,9 +1,10 @@
+use crate::services::encode_component as encode;
 use crate::{
     cli::*,
     google::{items, text},
 };
 use aes_gcm::aead::{OsRng, rand_core::RngCore};
-use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -27,19 +28,6 @@ fn snippet(s: &str, n: usize) -> String {
         out.push('…')
     }
     out
-}
-fn encode(r: &str) -> String {
-    const ESC: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
-        .remove(b'-')
-        .remove(b'.')
-        .remove(b'_')
-        .remove(b'~')
-        .remove(b'!')
-        .remove(b'\'')
-        .remove(b'(')
-        .remove(b')')
-        .remove(b'*');
-    utf8_percent_encode(r, ESC).to_string()
 }
 fn source(e: &Value) -> Value {
     let desc = text(e, "source_description");

@@ -1,0 +1,87 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync} from "node:fs";
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/notes-");
+const key="fixture-notes-key";
+const rust=["./target/release/agentio"],bun=["bun","../src/index.ts"];
+const id="x-coredata://AB-CD/Note/p1?x=1 &!()'~*";
+const note={name:"Team",id,modified:"today",created:"yesterday",folder:"My notes",
+  body:"plain",bodyHtml:"<strong>bold</strong>",bodyMarkdown:"**bold**"};
+let mode="",count=0;
+const calls:any[]=[];
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const u=new URL(req.url),path=u.pathname.replace(/^\/mac/,"");
+  assert.equal(req.headers.get("authorization"),path==="/health"?null:"Bearer "+key);
+  assert.equal(req.headers.get("accept"),"application/json");
+  const body=["POST","PATCH"].includes(req.method)?await req.json():null;
+  calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),body]);
+  if(mode==="bad")return new Response("html");
+  if(mode==="html")return new Response("<html>",{status:500});
+  if(Number(mode))return Response.json({},{status:Number(mode)});
+  if(path==="/health")return Response.json({ok:mode!=="sick",platform:mode==="linux"?"linux":"darwin",version:mode==="missing"?null:3});
+  if(mode==="ValidationError")return Response.json({error:mode,issues:{formErrors:["bad form"],fieldErrors:{folder:["invalid","missing"],name:["empty"]}}},{status:422});
+  if(mode==="invalid")return Response.json({error:"ValidationError"},{status:400});
+  if(mode==="empty")return Response.json({});
+  if(mode&&mode!=="missing")return Response.json({error:mode,message:" error "+key+" "},{status:500});
+  if(path==="/v1/folders")return Response.json({folders:[{id:"f",name:"Team",account:"Work"},{id:"g",name:"Other",account:""}],total:2});
+  if(req.method==="DELETE")return Response.json({id:"removed"});
+  if(path==="/v1/notes"&&req.method==="GET")return Response.json({notes:[note,{id:"new",name:"",folder:"",modified:""}],total:2});
+  if(path==="/v1/notes"||decodeURIComponent(path)==="/v1/notes/"+id)return Response.json({note});
+  return new Response("unexpected",{status:404});
+}});
+const base=server.url.origin+"/mac";
+async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun"){
+  calls.length=0;
+  const env={...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic notes passphrase",
+    AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+  const child=Bun.spawn([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
+  const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  assert(!out.includes(key)&&!err.includes(key),"credential exposed");
+  return {code,out,err,calls:calls.splice(0)};
+}
+for(const side of ["rust","bun"])assert.equal((await run(rust,["vault","init","--no-migrate"],"",side)).code,0);
+const main=["--profile","main"];
+async function compare(args:string[],scenario="",input="",ok=true){
+  mode=scenario;
+  const cmd=["notes",...args,...(args.includes("--profile")?[]:main)];
+  const expected=await run(bun,cmd,input),actual=await run(rust,cmd,input);
+  assert.deepEqual(actual,expected,cmd.join(" ").replaceAll(key,"***")+" "+scenario);
+  assert.equal(expected.code===0,ok,JSON.stringify(expected));
+  count++;
+}
+const setup=["profile","add","--url",base+"///?ignored#anchor","--api-key"," "+key+" "];
+await compare(setup);
+await compare([...setup,"--profile","reader","--read-only"]);
+for(const mode of ["missing","empty","PermissionDenied","NotesError","Unauthorized","sick","linux","401","bad"])
+  await compare([...setup,"--profile","test"+mode],mode,"",["missing","empty","PermissionDenied","NotesError"].includes(mode));
+for(const flags of [["--api-key"," "],["--url",""],["--url","file:///tmp"]])
+  await compare([...setup,"--profile","bad",...flags],"","",false);
+const create=["create","--title"," Project "],update=["update",id];
+for(const json of [[],["--json"]]){
+  for(const args of [["folders"],["list"],["list","--limit"," 001 "],["search"," +/? ! ~ é ","--folder"," My Folder ","--limit","1000"],
+    ["get"," "+id+" "],["get",id,"--format","html"],["get",id,"--format","text"],create,
+    [...create,"--folder","Work","--body","a\r\n\n\"<&>'\n","--format","text"],
+    [...update,"--title","Changed"],[...update,"--folder","Work"],[...update,"--body",""],["delete",id]])
+    await compare([...args,...json]);
+  for(const args of [["list"],["folders"],["delete"," "+id+" "]])await compare([...args,...json],"empty");
+  for(const args of [create,[...update,"--folder","Work"],["delete",id]])await compare([...args,"--profile","reader",...json],"","",false);
+}
+for(const scenario of ["html","bad","PermissionDenied","LockedNote","NotFound","Unauthorized","PlatformUnsupported","ValidationError",
+  "invalid","NotesError","Unknown","401","403","404","429","500"])await compare(["get",id,"--json"],scenario,"",false);
+for(const args of [["search"," "],["list","--folder"," "],["list","--limit","+1"],["list","--limit","0"],["get"," "],
+  ["get",id,"--format","bad","--json"],["create","--title"," "],update,[...update,"--format","html"],
+  [...update,"--file","-"],[...update,"--file",home],[...update,"--file",home+"/missing"],[...create,"--body","a","--file","b"],
+  [...create,"--body","a","--format","invalid"]])await compare(args,"","",false);
+for(const ext of ["TXT","htm","html","md"]){
+  const file=home+"/input."+ext;
+  await Bun.write(file,"**Test**\r\n\n<&>\n");
+  await compare([...create,"--file",file]);
+}
+await compare([...update,"--file","-","--format","text"],"","  stdin\r\n  text \n");
+for(const body of ["![diagram](https://img.org/a.png)","[search](https://example.org?q=abc&b=2)","- nested\n  - list","https://example.org?q=A&b=C, yes","~~~ts\nconst s = 'x';\n~~~","x`a & b`","a &amp; b","a <b>word</b>","# Heading\n\nA *note* with **strong** & 'quoted' \"text\"","- eggs\n- milk","- [ ] a\n- [x] b",
+  "~~gone~~", "A | B\n:-- | --:\nx | y","A | B\n-- | --\n1|2\n3|4","A|B\n-|-",
+  "## title\n\n1. a\n2. b\n\n> quote\n\n---\n\na  \nb","[link](https://example.org)",
+  "plain\nnext\n\nwww.test.org hi@example.org","<div>raw</div>","~~~js\ncode\n~~~"])
+  await compare([...create,"--body",body]);
+server.stop(true);
+console.log("Matched "+count+" Notes CLI cases including setup, requests, bodies, errors and output");

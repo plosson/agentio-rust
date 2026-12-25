@@ -1,8 +1,6 @@
 //! Shared service host. A remote command and a local command resolve the same
 //! profile and invoke the same handler. Credentials are fetched only on use.
-use crate::{
-    cli::*, elastic, memory, profiles, remote::Hub, secrets, services, store::Store, vault,
-};
+use crate::{cli::*, elastic, memory, notes, profiles, remote::Hub, secrets, store::Store, vault};
 use serde_json::Value;
 
 pub enum Backend {
@@ -254,12 +252,7 @@ pub static REGISTRY: &[Plugin] = &[
         crate::metube::run,
         crate::metube::validate,
     ),
-    Plugin::new(
-        "notes",
-        Some(services::setup_notes),
-        services::run,
-        crate::services::validate,
-    ),
+    Plugin::new("notes", Some(notes::setup), notes::run, notes::validate),
     Plugin::new(
         "sql",
         Some(crate::sql::setup),
