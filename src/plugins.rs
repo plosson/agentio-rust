@@ -125,13 +125,21 @@ impl Plugin {
     }
 
     const fn new(id: &'static str, setup: Setup, handler: Handler, validate: Validate) -> Self {
+        Self::with_validator(id, setup, handler, Validator::Summary(validate))
+    }
+    const fn with_validator(
+        id: &'static str,
+        setup: Setup,
+        handler: Handler,
+        validate: Validator,
+    ) -> Self {
         Self {
             id,
             setup,
             prepare: None,
             listing: None,
             describe: None,
-            validate: Validator::Summary(validate),
+            validate,
             handler: CommandHandler::Service(handler),
             refresh: None,
             reauthenticate: None,
@@ -495,11 +503,11 @@ pub static REGISTRY: &[Service] = &[
         private_fields: &["refreshToken"],
     }),
     Service::Profile(
-        Plugin::new(
+        Plugin::with_validator(
             "sql",
             crate::sql::setup,
             crate::sql::run,
-            crate::sql::validate,
+            Validator::Optional(crate::sql::validate),
         )
         .with_description(|c| Description::account(text(c, "displayName")))
         .with_listing(Detail::Field("displayName"))

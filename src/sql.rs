@@ -437,6 +437,12 @@ fn setup_scrubs_driver_diagnostics() {
     );
 }
 
+// Setup and health checks run this fixed query using the connection's
+// own open mode. Profile restrictions apply to user-supplied SQL.
+fn probe(url: &str) -> Result<()> {
+    block(execute(url, "SELECT 1", false, 1)).map(|_| ())
+}
+
 pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
     let url = if a.has("interactive") {
         interactive_url()?
@@ -466,9 +472,7 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
             ))
         })
         .unwrap_or_else(|| "database".into());
-    // Bun validates with SELECT 1 before applying the profile's query
-    // policy. In particular, SQLite can create the database at this step.
-    block(execute(&url, "SELECT 1", false, 1)).map_err(|e| {
+    probe(&url).map_err(|e| {
         Error(
             "AUTH_FAILED",
             format!(
@@ -536,7 +540,7 @@ pub fn run(ctx: &Context) -> Result<()> {
     Ok(())
 }
 
-pub fn validate(_: &str, c: &Value) -> Result<String> {
+pub fn validate(_: &str, c: &Value) -> Result<Option<String>> {
     // A missing connection string must never select an ambient database.
     let raw = c["url"]
         .as_str()
@@ -546,7 +550,7 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
             "Failed to connect to localhost:5432 (the URL is empty)",
         ));
     }
-    block(execute(raw, "SELECT 1", true, 1)).map_err(|error| {
+    probe(raw).map_err(|error| {
         if error.0 == "INVALID_PARAMS" {
             // Bun treats an unrecognized scheme as a PostgreSQL host. Only
             // report a parsed host, never the supplied connection string.
@@ -561,5 +565,5 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
         }
         config(connection_detail(raw, error))
     })?;
-    Ok(crate::google::text(c, "displayName").into())
+    Ok(c["displayName"].as_str().map(str::to_owned))
 }

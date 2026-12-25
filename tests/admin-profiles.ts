@@ -35,8 +35,16 @@ async function exercise(cmd:string[]){
   };
   const data={version:1,config:{mcp,profiles:{
     secrets:["legacy",{name:"flag",readOnly:false,description:"",extra:7},{name:"one",readOnly:true,description:"First"},"two",{name:"missing"}],
+    sql:[{name:"create",readOnly:true},{name:"existing"},{name:"readonly"},{name:"explicit"},{name:"memory"},{name:"blank"}],
     uninstalled:[{name:"retired"}]
   }},credentials:{secrets:{one:{values:{A:"PRIVATE"}},two:{values:{}},stray:{values:{B:"PRIVATE"}}},
+    sql:{
+      create:{url:"sqlite://"+home+"/create.db",displayName:"Local"},
+      existing:{url:"sqlite://"+home+"/existing.db?mode=rw",displayName:"Existing"},
+      readonly:{url:"sqlite://"+home+"/readonly.db?mode=ro",displayName:"Read only"},
+      explicit:{url:"file://"+home+"/explicit.db?mode=rwc",displayName:"New"},
+      memory:{url:":memory:"},blank:{url:":memory:",displayName:""}
+    },
     uninstalled:{retired:{secret:"PRIVATE"}}}};
   writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
   cli(["secrets","list","--profile","one"]);
@@ -116,8 +124,18 @@ async function exercise(cmd:string[]){
       await page("","anonymous",false);
       await page("agentio_session=unknown","invalid session",false);
     }
-    for(const query of ["?test=false","?test=%66alse","?test=true&test=false",""])
+    // Loading the dashboard must not open databases. Checking one profile
+    // opens only its database. The connection URL controls creation.
+    const files=()=>["create","existing","readonly","explicit"].map(id=>existsSync(home+"/"+id+".db"));
+    for(const query of ["?test=false","?test=%66alse"]){
       await request("status"+query);
+      assert.deepEqual(files(),[false,false,false,false]);
+    }
+    await request("profiles/sql/create/status");
+    events.push({route:"files after single check",value:files()});
+    for(const query of ["?test=true&test=false",""])await request("status"+query);
+    events.push({route:"files after full check",value:files()});
+    if(cmd===reference)assert.deepEqual(files(),[true,false,false,true]);
     for(const name of ["secrets/one","secrets/missing","uninstalled/retired","secrets/absent",
         "secrets/a%2Fb","secrets/constructor","bad.name/one","_/one","constructor/one",
         "secrets/","secrets/%FF","secrets/%zz","%73ecrets/%6Fne","secrets/one/more"])

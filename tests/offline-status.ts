@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {existsSync,mkdtempSync} from "node:fs";
+import {existsSync,mkdtempSync,rmSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
 assert.deepEqual(Object.keys((await import("node:os")).networkInterfaces()),["lo"]);
 const home=mkdtempSync("/tmp/status-checks-");
@@ -58,6 +58,35 @@ for(const id of incomplete){
 }
 assert.deepEqual(checked,missing);
 console.log("Matched 20 incomplete account profiles across GitHub, Dropbox, Falco, Jev and Revolut");
+
+// A probe uses the URL's mode, independently of profile write access.
+// Remove files between clients so both have to open a missing database.
+const modes=["default","rwc","rw","ro"];
+const filename=(mode:string)=>home+"/probe-"+mode+".db";
+await updateVault(v=>{
+  v.config.profiles={sql:modes.map(name=>({name,readOnly:true}))};
+  v.credentials={sql:Object.fromEntries(modes.map(name=>[name,{
+    url:"sqlite://"+filename(name)+(name==="default"?"":"?mode="+name),
+    displayName:name==="default"?"":name
+  }]))};
+});
+function probe(client:string[]){
+  const files=()=>modes.map(name=>existsSync(filename(name)));
+  const skipped=run(client,["status","--json","--no-test"]);
+  assert.equal(skipped.code,0,skipped.err);
+  assert.deepEqual(files(),[false,false,false,false]);
+  const checked=run(client,args);
+  assert.equal(checked.code,0,checked.err);
+  assert.deepEqual(files(),[true,true,false,false]);
+  assert.deepEqual(JSON.parse(checked.out).services.sql.map(row=>row.status),["ok","ok","invalid","invalid"]);
+  const denied=run(client,["sql","query","CREATE TABLE forbidden (x INTEGER)","--profile","default"]);
+  assert.notEqual(denied.code,0);
+  for(const name of modes)rmSync(filename(name),{force:true});
+  return {skipped,checked,denied};
+}
+const referenceProbe=probe(reference);
+assert.deepEqual(probe(rust),referenceProbe);
+console.log("Matched SQL status file creation, skipped checks and read-only rejection");
 
 const imported={
   sql:[{},...["",null,":memory:","sqlite://:memory:","sqlite::memory:",
