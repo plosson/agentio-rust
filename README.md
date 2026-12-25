@@ -76,7 +76,7 @@ docker build --target compatibility -t agentio-rust-compat .
 
 ### Profile status and hub credential maintenance
 
-`agentio status` prints each profile as soon as its check finishes. Local checks keep the original profile list and order. If another process edits credentials while a check runs, subsequent checks use the updated vault. Switching vaults stops the report. An interactive terminal shows progress on stderr. Use `--no-test` to skip validation or `--json` for one complete report. Both options suppress the progress indicator.
+`agentio status` prints each profile as soon as its check finishes. Local checks keep the original profile list and order. If another process edits credentials while a check runs, subsequent checks use the updated vault. Switching vaults stops the report. Session checks use the local daemon or hub selected when the command started, even if a concurrent login changes the token file. An unavailable session appears as one failed row and the report continues. An interactive terminal shows progress on stderr. Use `--no-test` to skip validation or `--json` for one complete report. Both options suppress the progress indicator.
 
 Status checks for Discourse, Kite, Memory, MeTube, Notes, Pocket Pager and Recommand are compared with Bun using complete, incomplete and malformed stored profiles. The Docker suite checks provider requests as well as each reported result. Discourse, Kite, Memory and Notes drop credentials when a redirect crosses origins.
 

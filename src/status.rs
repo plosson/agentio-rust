@@ -34,7 +34,7 @@ pub fn run(
         let snapshot = Store::open(home.clone(), a)?.detach();
         let report = local(&home, &snapshot, a, cat)?;
         if !human {
-            println!("{report:#}");
+            println!("{}", js_json(&report, true));
         }
         Ok(())
     };
@@ -73,7 +73,7 @@ pub fn remote(
     report["services"] = json!({});
     let report = collect(report, home, a, cat, Source::Remote(hub, data))?;
     if a.has("json") {
-        println!("{report:#}");
+        println!("{}", js_json(&report, true));
     }
     Ok(())
 }
@@ -81,10 +81,35 @@ fn failure(err: Error) -> Value {
     let message = if err.0 == "TOKEN_EXPIRED" {
         "refresh token rejected, re-authenticate"
     } else {
-        err.1.split("\nSuggestion: ").next().unwrap_or_default()
+        err.message()
     };
     json!({"valid":false,"error":message})
 }
+// Both the daemon's in-process probe and CLI session calls report one
+// unhealthy row on failure. Other profiles still get their checks.
+pub(crate) fn session_validation(result: Result<Value>) -> Value {
+    let session = match result {
+        Err(err) => return failure(err),
+        Ok(Value::Null) => {
+            return json!({"valid":false,"error":"null is not an object (evaluating 'session.state')"});
+        }
+        Ok(session) => session,
+    };
+    if session["state"] == "open" {
+        let mut row = json!({"valid":true});
+        if js_truthy(&session["account"]) {
+            row["info"] = session["account"].clone();
+        }
+        return row;
+    }
+    let mut error = format!("session {}", js_field(&session, "state"));
+    if js_truthy(&session["detail"]) {
+        error.push_str(": ");
+        error.push_str(&js_label(&session["detail"]));
+    }
+    json!({"valid":false,"error":error})
+}
+
 pub(crate) fn validation(result: Result<String>) -> Value {
     validation_info(result.map(|s| (!s.is_empty()).then_some(s)))
 }
@@ -114,23 +139,24 @@ fn check_profile(id: &str, name: &str, a: &Args, cat: &Value, source: Source<'_>
     if !mcp.is_object() && !external && plugin.is_none() {
         return Ok(json!({"valid":false,"error":"plugin is not installed in this agentio build"}));
     }
-    let validate = |c: &Value| validate_profile(id, name, cat, mcp, c);
+    let validate =
+        |c: &Value, initial_local| validate_profile(id, name, cat, mcp, c, initial_local);
     let snapshot = match source {
         Source::Remote(hub, _) => {
             if external {
                 let grant = hub
                     .sdk_credentials(id, name, a, true)?
                     .ok_or_else(|| crate::plugins::no_credentials(id, name))?;
-                return crate::external::check(cat, id, name, grant.json.get());
+                return crate::external::check(cat, id, name, grant.json.get(), false);
             }
-            return validate(&hub.strict_credentials(id, name, a)?["credentials"]);
+            return validate(&hub.strict_credentials(id, name, a)?["credentials"], false);
         }
         Source::Local(snapshot) => snapshot,
     };
     let mut credentials = snapshot.data["credentials"][id][name].clone();
     let definition = &snapshot.data["config"]["mcp"][id];
     if !crate::lifecycle::supported(id, &snapshot.data, cat) {
-        return validate(&credentials);
+        return validate(&credentials, true);
     }
     let refresh = |policy, credentials: &mut Value| -> Result<bool> {
         let mut current = snapshot.reopen()?;
@@ -142,9 +168,9 @@ fn check_profile(id: &str, name: &str, a: &Args, cat: &Value, source: Source<'_>
         Ok(true)
     };
     refresh(Refresh::Local, &mut credentials)?;
-    let result = validate(&credentials)?;
+    let result = validate(&credentials, true)?;
     if retry(&result) && refresh(Refresh::Forced, &mut credentials)? {
-        return validate(&credentials);
+        return validate(&credentials, false);
     }
     Ok(result)
 }
@@ -211,7 +237,11 @@ fn collect(
                 row["status"] = "skipped".into()
             } else {
                 let result = if let Some(session) = crate::plugins::session(id) {
-                    validation((session.health)(home, name))
+                    let hub = match source {
+                        Source::Remote(hub, _) => Some(hub),
+                        Source::Local(_) => None,
+                    };
+                    session_validation((session.health)(home, name, hub))
                 } else {
                     checked(check_profile(id, name, a, cat, source))?
                 };
@@ -299,11 +329,18 @@ impl TextOutput {
             row["profile"].as_str().unwrap(),
             if row["readOnly"] == true { " [RO]" } else { "" }
         );
+        let detail = |key: &str| {
+            if js_truthy(&row[key]) {
+                js_label(&row[key])
+            } else {
+                String::new()
+            }
+        };
         let (mark, info) = match row["status"].as_str() {
-            Some("ok") => ("ok", row["info"].as_str().unwrap_or("")),
-            Some("invalid") => ("ERR", row["error"].as_str().unwrap_or("")),
-            Some("no-creds") => ("ERR", "no credentials"),
-            _ => ("-", ""),
+            Some("ok") => ("ok", detail("info")),
+            Some("invalid") => ("ERR", detail("error")),
+            Some("no-creds") => ("ERR", "no credentials".to_owned()),
+            _ => ("-", String::new()),
         };
         let desc = crate::profiles::description_suffix(row);
         let sw = self.service_width.saturating_sub(id.encode_utf16().count()) + 2;
@@ -369,10 +406,7 @@ fn renew_invalid(
             if e.0 == "PROMPT_CLOSED" {
                 return Err(e);
             }
-            eprintln!(
-                "\n  Failed to reauth {svc} / {name}: {}",
-                e.1.split("\nSuggestion: ").next().unwrap_or_default()
-            )
+            eprintln!("\n  Failed to reauth {svc} / {name}: {}", e.message())
         }
     }
     println!("\nDone.");
@@ -385,9 +419,10 @@ pub(crate) fn validate_profile(
     cat: &Value,
     mcp: &Value,
     c: &Value,
+    initial_local: bool,
 ) -> Result<Value> {
     if cat["external"][id]["spec"]["profile"].is_object() {
-        return crate::external::check(cat, id, name, &c.to_string());
+        return crate::external::check(cat, id, name, &c.to_string(), initial_local);
     }
     if let Some(plugin) = crate::plugins::lookup(id) {
         return Ok(validation_info(plugin.validate.check(id, c)));
@@ -398,7 +433,9 @@ pub(crate) fn validate_profile(
     Ok(json!({"valid":false,"error":"plugin is not installed in this agentio build"}))
 }
 pub(crate) fn retry(result: &Value) -> bool {
-    result["valid"] != true && !crate::google::text(result, "error").contains("re-authenticate")
+    result["retry"].as_bool().unwrap_or_else(|| {
+        result["valid"] != true && !crate::google::text(result, "error").contains("re-authenticate")
+    })
 }
 pub(crate) fn checked(result: Result<Value>) -> Result<Value> {
     Ok(match result {

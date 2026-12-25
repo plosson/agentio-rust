@@ -23,6 +23,18 @@ export default {apiVersion:1,id:"example",displayName:"Example",description:"Err
     setup(_opts,ctx){reject(ctx)},
     validate(ctx){
       if(ctx.profile==="first"&&process.env.PHASE==="validate")reject(ctx);
+      if(ctx.profile==="first"&&process.env.PHASE==="result"){
+        switch(process.env.FAILURE){
+          case "empty":return;
+          case "null":return null;
+          case "truthy":return {valid:1,info:["demo","team"]};
+          case "object":return {valid:false,error:{message:"problem"}};
+          case "number":return {valid:false,error:42};
+          case "array":return {valid:false,error:["expired"]};
+          case "blank":return {valid:false,error:"",info:null};
+          case "decimal":return {valid:true,info:{label:12.0,amount:1e-8}};
+        }
+      }
       return {valid:ctx.profile==="second",info:ctx.profile};
     },
     reauthenticate(_c,_p,ctx){reject(ctx)},
@@ -53,6 +65,9 @@ function compare(phase:string,kind:string,code:string,args:string[]){
   catch(e){failed++;console.error(phase,kind,code,args.join(" "),JSON.stringify(expected),JSON.stringify(actual))}
 }
 try{
+  for(const kind of ["empty","null","truthy","object","number","array","blank","decimal"]){
+    for(const flags of [[],["--json"]])compare("result",kind,"",["status",...flags]);
+  }
   for(const kind of ["sdk","cli","provider","object","string"]){
     compare("validate",kind,"NETWORK_ERROR",["status","--json"]);
     compare("renew",kind,"AUTH_FAILED",["reauth","--all"]);

@@ -104,7 +104,14 @@ async function handle(request) {
         commands:Array.isArray(commands)?commands.map(c=>({...c,run:typeof c?.run==="function"})):null};
       break;
     case "setup":result=await profile.setup(request.options,setupContext);break;
-    case "validate":result=await profile.validate(runContext);break;
+    case "validate":{
+      result=await profile.validate(runContext);
+      // Read the SDK fields before crossing the JSON boundary, where
+      // undefined and null would otherwise become indistinguishable.
+      const valid=Boolean(result.valid);
+      const retry=!valid && request.initialLocal && !result.error?.includes("re-authenticate");
+      return {valid,info:result.info,error:result.error,retry};
+    }
     case "reauth":result=await profile.reauthenticate(request.credentials ?? null,runContext.profile,setupContext);break;
     case "refresh":{
       const r=profile.refresh, c=runContext.credentials;

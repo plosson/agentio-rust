@@ -123,6 +123,10 @@ impl Client {
         .fetch(method, path, Some(&b), None, timeout)
         .map_err(|e| self.error(e))
     }
+    fn status(&self, path: &str) -> Result<Value> {
+        let mut response = self.request("GET", path, Value::Null)?;
+        Ok(crate::remote::hub_json(response.body_mut()))
+    }
     fn call(&self, method: &str, path: &str, b: Value) -> Result<Value> {
         let bytes = self
             .request(method, path, b)?
@@ -396,21 +400,27 @@ pub fn run(home: &Path, a: &Args, hub: Option<Hub>) -> Result<()> {
     let p = format!("/v1/sessions/whatsapp/{}", enc(id));
     let b = match op {
         "status" => {
-            let v = client.call("GET", &p, Value::Null)?;
+            let v = client.status(&p)?;
+            if v.is_null() {
+                return Err(Error(
+                    "UNKNOWN_ERROR",
+                    "null is not an object (evaluating 'status.readOnly')".into(),
+                ));
+            }
             println!(
                 "Profile: {id}{}\nDaemon: {} ({})\nSession: {}",
-                if v["readOnly"] == true {
+                if js_truthy(&v["readOnly"]) {
                     " [read-only]"
                 } else {
                     ""
                 },
                 client.base,
                 if client.remote { "hub" } else { "this machine" },
-                text(&v, "state")
+                js_field(&v, "state")
             );
             for (k, label) in [("account", "Account"), ("detail", "Detail")] {
-                if let Some(x) = v[k].as_str().filter(|s| !s.is_empty()) {
-                    println!("{label}: {x}")
+                if js_truthy(&v[k]) {
+                    println!("{label}: {}", js_label(&v[k]))
                 }
             }
             return Ok(());
@@ -437,29 +447,12 @@ pub fn run(home: &Path, a: &Args, hub: Option<Hub>) -> Result<()> {
     let v = client.call("POST", &format!("{p}/{op}"), b)?;
     output::render(&client, &p, op, a, &v)
 }
-pub fn health(home: &Path, id: &str) -> Result<String> {
-    let c = Client::new(home)?;
-    let v = c.call(
-        "GET",
-        &format!("/v1/sessions/whatsapp/{}", enc(id)),
-        Value::Null,
-    )?;
-    session_health(&v)
-}
-pub(crate) fn session_health(v: &Value) -> Result<String> {
-    if v["state"] == "open" {
-        Ok(text(v, "account").into())
-    } else {
-        Err(Error(
-            "AUTH_FAILED",
-            format!(
-                "session {}{}",
-                text(v, "state"),
-                v["detail"]
-                    .as_str()
-                    .map(|s| format!(": {s}"))
-                    .unwrap_or_default()
-            ),
-        ))
+pub fn health(home: &Path, id: &str, hub: Option<&Hub>) -> Result<Value> {
+    let path = format!("/v1/sessions/whatsapp/{}", enc(id));
+    // Stay on the target selected for this report, even if a concurrent
+    // login or logout changes the token file after profile discovery.
+    match hub {
+        Some(hub) => hub.request("GET", &path, Value::Null),
+        None => Client::target(home, None)?.status(&path),
     }
 }

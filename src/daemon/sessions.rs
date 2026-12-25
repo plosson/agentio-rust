@@ -85,7 +85,7 @@ struct Worker {
     input: Option<Sender<Value>>,
     answers: Receiver<Result<Value>>,
     running: Option<(Job, Instant)>,
-    probe: Option<(Sender<Result<String>>, Instant)>,
+    probe: Option<(Sender<Result<Value>>, Instant)>,
     queue: VecDeque<Job>,
     storage: String,
 }
@@ -227,7 +227,7 @@ impl Worker {
             .send(json!({"op":op,"params":params,"readOnly":ro}))
             .map_err(|_| down())
     }
-    fn probe(&mut self) -> Result<Receiver<Result<String>>> {
+    fn probe(&mut self) -> Result<Receiver<Result<Value>>> {
         if self.running.is_some() || self.probe.is_some() || !self.queue.is_empty() {
             return Err(config("session busy"));
         }
@@ -240,9 +240,7 @@ impl Worker {
     fn poll(&mut self, id: &str, data: &Value, token: &str) {
         if let Some((tx, deadline)) = self.probe.take() {
             let result = match self.answers.try_recv() {
-                Ok(reply) => {
-                    reply.and_then(|v| crate::whatsapp::session_health(&status(&v, false)))
-                }
+                Ok(reply) => reply.map(|v| status(&v, false)),
                 Err(reason) if Instant::now() < deadline => {
                     let deadline = reply_deadline(reason, deadline);
                     self.probe = Some((tx, deadline));
@@ -567,7 +565,7 @@ impl Sessions {
             ("needs_pairing", "the store does not match its key")
         }
     }
-    pub fn health(&mut self, id: &str, data: &Value) -> Result<Receiver<Result<String>>> {
+    pub fn health(&mut self, id: &str, data: &Value) -> Result<Receiver<Result<Value>>> {
         if let Some(worker) = self.active.get_mut(id) {
             return worker.probe();
         }

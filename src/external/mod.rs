@@ -368,11 +368,11 @@ pub fn reauth(cat: &Value, id: &str, profile: &str, c: &str, manual: bool) -> Re
     }
     Ok(result)
 }
-pub fn check(cat: &Value, id: &str, profile: &str, c: &str) -> Result<Value> {
+pub fn check(cat: &Value, id: &str, profile: &str, c: &str, initial_local: bool) -> Result<Value> {
     let (path, _) = plugin(cat, id);
     invoke(
         path,
-        json!({"action":"validate","credentialsJson":c,"profile":profile}),
+        json!({"action":"validate","credentialsJson":c,"profile":profile,"initialLocal":initial_local}),
     )
 }
 pub fn refresh(

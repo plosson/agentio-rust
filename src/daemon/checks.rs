@@ -12,7 +12,7 @@ enum Step {
     Start,
     Exchange(refresh::Job, Option<(Value, Value, Value)>),
     Validate(JoinHandle<(Value, Value, Result<Value>)>, bool),
-    Session(Receiver<Result<String>>),
+    Session(Receiver<Result<Value>>),
 }
 
 pub(super) struct Report {
@@ -137,7 +137,7 @@ impl Report {
             let runtime = self.runtime.clone();
             let worker = std::thread::Builder::new().spawn(move || {
                 let _session = crate::external::Session::worker(runtime, json);
-                let result = status::validate_profile(&svc, &id, &cat, &def, &c);
+                let result = status::validate_profile(&svc, &id, &cat, &def, &c, !forced);
                 (c, def, result)
             })?;
             Ok(Step::Validate(worker, forced))
@@ -177,7 +177,7 @@ impl Report {
                 }
             }
             Step::Session(rx) => match rx.try_recv() {
-                Ok(result) => status::validation(result),
+                Ok(result) => status::session_validation(result),
                 Err(TryRecvError::Disconnected) => {
                     status::validation(Err(config("WhatsApp worker unavailable")))
                 }

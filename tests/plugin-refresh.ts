@@ -21,7 +21,7 @@ const refresh={
   isStale(c,now,buffer){
     record("stale "+buffer);
     if(c.mode==="stale")throw new CliError("INVALID_PARAMS","Invalid expiry","Repair metadata");
-    return c.mode!=="retry"&&c.mode!=="fresh";
+    return !["retry","fresh","expiredHint","heldList","rejectList","badResult","missingResult","okNumber"].includes(c.mode);
   },
   async run(c){
     record("refresh");
@@ -32,14 +32,26 @@ const refresh={
 };
 export default {apiVersion:1,id:"${id}",displayName:"Fixture",description:"Credential fixture",profile:{
   async setup(){return {credentials:{}}},
-  async validate({credentials:c}){record("validate");return c.mode==="retry"?{valid:false,error:"Rejected"}:{valid:true}},
+  async validate({credentials:c}){
+    record("validate");
+    switch(c.mode){
+      case "retry":return {valid:false,error:"Rejected"};
+      case "expiredHint":return {valid:false,error:"Please re-authenticate now"};
+      case "heldList":return {valid:false,error:["re-authenticate"]};
+      case "rejectList":return {valid:false,error:["re-authenticate now"]};
+      case "badResult":return {valid:false,error:{code:42}};
+      case "missingResult":return;
+      case "okNumber":return {valid:1,info:"already valid"};
+      default:return {valid:true};
+    }
+  },
   ...("${id}"==="rotate"?{refresh}:{})
 },commands:[{path:"show",description:"Inspect",examples:["agentio ${id} show"],async run(_,ctx){
   record("show");return {kind:typeof ctx.credentials,mode:ctx.credentials.mode}
 }}]};`);
 let count=0,failures=0;
 try{
-  for(const [id,modes] of [["fixed",["missing",false,"legacy",[]]],["rotate",["missing",false,"legacy",true,1,[],"applies","stale","static","failed","expired","retry","fresh","due"]]] as const){
+  for(const [id,modes] of [["fixed",["missing",false,"legacy",[]]],["rotate",["missing",false,"legacy",true,1,[],"applies","stale","static","failed","expired","retry","fresh","due","expiredHint","heldList","rejectList","badResult","missingResult","okNumber"]]] as const){
     for(const mode of modes){
       const credentials=mode==="missing"?{}:{demo:typeof mode==="string"&&mode!=="legacy"?{mode}:mode};
       const data={version:1,config:{profiles:{[id]:["demo"]}},credentials:{[id]:credentials}};

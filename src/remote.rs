@@ -650,7 +650,7 @@ fn grant_bytes(body: &mut ureq::Body) -> Option<Zeroizing<Vec<u8>>> {
 }
 
 // hubCall and hubFailure both return null for missing or malformed JSON.
-fn hub_json(body: &mut ureq::Body) -> Value {
+pub(crate) fn hub_json(body: &mut ureq::Body) -> Value {
     let Ok(bytes) = body.read_to_vec() else {
         return Value::Null;
     };
