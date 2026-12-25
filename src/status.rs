@@ -111,9 +111,9 @@ pub(crate) fn session_validation(result: Result<Value>) -> Value {
 }
 
 pub(crate) fn validation(result: Result<String>) -> Value {
-    validation_info(result.map(|s| (!s.is_empty()).then_some(s)))
+    validation_info(result.map(|s| (!s.is_empty()).then(|| Value::String(s))))
 }
-fn validation_info(result: Result<Option<String>>) -> Value {
+pub(crate) fn validation_info(result: Result<Option<Value>>) -> Value {
     match result {
         Ok(None) => json!({"valid":true}),
         Ok(Some(info)) => json!({"valid":true,"info":info}),

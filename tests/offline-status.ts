@@ -88,8 +88,14 @@ const referenceProbe=probe(reference);
 assert.deepEqual(probe(rust),referenceProbe);
 console.log("Matched SQL status file creation, skipped checks and read-only rejection");
 
+// Imported JSON can predate today's credential schema. Compare both the
+// raw info field and its text rendering, including explicit null and false.
+const labels=[null,"",false,0,42,true,[],["demo"],{}];
 const imported={
-  sql:[{},...["",null,":memory:","sqlite://:memory:","sqlite::memory:",
+  slack:labels.map(channelName=>({type:"webhook",channelName})),
+  gdrive:[0,false,42].map(accessToken=>({accessToken})),
+  gmail:[0,false,42].map(access_token=>({access_token})),
+  sql:[{},...labels.map(displayName=>({url:"sqlite://:memory:",displayName})),...["",null,":memory:","sqlite://:memory:","sqlite::memory:",
     "file::memory:","sqlite://:memory:?mode=ro","sqlite://:memory:?cache=shared",
     "sqlite://"+home+"/missing?mode=ro","sqlite://"+home+"/missing?mode=rw",
     "sqlite://"+home+"/missing?mode=bad","mariadb://demo:dummy-password@127.0.0.1:1/db",
@@ -97,7 +103,8 @@ const imported={
     "postgresql://demo:dummy-password@site.invalid/db","mysql://demo:dummy-password@site.invalid/db",
     "https://site.invalid"].map(url=>({url,displayName:"db"}))],
   claude:[{},{token:null},{token:13},{token:"sk-ant-oat-test"},{token:"sk-ant-api-test",kind:"unknown"},{token:""}],
-  chatgpt:[{},{kind:"invalid"},{kind:"chatgpt",accessToken:"fixture",email:""},{kind:"chatgpt"},{kind:"apiKey"}]
+  chatgpt:[{},{kind:"invalid"},{kind:"chatgpt",accessToken:"fixture",email:""},{kind:"chatgpt"},{kind:"apiKey"},
+    ...labels.map(email=>({kind:"chatgpt",accessToken:"fixture",email}))]
 };
 await updateVault(v=>{
   v.config.profiles={};
@@ -127,13 +134,19 @@ await updateVault(v=>{
   v.config.profiles={};
   v.credentials={};
   for(const id of all){
-    v.config.profiles[id]=[{name:"blank"},{name:"partial"}];
-    v.credentials[id]={blank:{},partial:{baseUrl:"https://site.invalid",url:"https://site.invalid",
-      type:"token",token:"dummy-static",email:"sample@example.org"}};
+    const grants={
+      blank:{},
+      partial:{baseUrl:"https://site.invalid",url:"https://site.invalid",
+        type:"token",token:"dummy-static",email:"sample@example.org"},
+      nil:{accessToken:null,token:null,apiKey:null,url:null},
+      malformed:{accessToken:12,apiKey:true,email:10,token:5,url:12,kind:"oauth",type:"oauth"},
+    };
+    v.config.profiles[id]=Object.keys(grants).map(name=>({name}));
+    v.credentials[id]=grants;
   }
 });
 const mixed=run(reference,args);
 assert.equal(mixed.code,0,mixed.err);
-assert.equal(Object.values(JSON.parse(mixed.out).services).flat().length,all.length*2);
+assert.equal(Object.values(JSON.parse(mixed.out).services).flat().length,all.length*4);
 assert.deepEqual(run(rust,args),mixed);
-console.log("Matched "+all.length*2+" blank and partial profiles in one status report");
+console.log("Matched "+all.length*4+" incomplete and malformed profiles in one status report");

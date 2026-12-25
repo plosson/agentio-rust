@@ -6,7 +6,7 @@ pub mod tasks;
 use crate::{cli::*, plugins::Context, services};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 // SDK response fields marked required reject null and missing values,
 // including those in later rows. Check a full page before printing it.
@@ -89,22 +89,26 @@ fn access_field(service: &str) -> &'static str {
 
 pub struct Client<'a> {
     base: &'a str,
-    token: Option<&'a str>,
+    token: Option<Cow<'a, str>>,
 }
 impl<'a> Client<'a> {
     pub fn new(ctx: &'a Context, base: &'a str) -> Self {
         Self::from_credentials(ctx.service, ctx.credentials, base)
     }
     fn from_credentials(service: &str, credentials: &'a Value, base: &'a str) -> Self {
-        let token = credentials[access_field(service)]
-            .as_str()
-            .filter(|s| !s.is_empty());
+        // The SDK tests presence before interpolating the bearer into a
+        // header. Borrow standard grants and convert imported JSON only once.
+        let raw = &credentials[access_field(service)];
+        let token = js_truthy(raw).then(|| match raw {
+            Value::String(s) => Cow::Borrowed(s.as_str()),
+            value => Cow::Owned(js_label(value)),
+        });
         Self { base, token }
     }
     // Like the SDK, report an absent grant at the first authenticated request.
     // This lets argument checks and operation-specific diagnostics run first.
-    fn token(&self) -> Result<&'a str> {
-        self.token.ok_or_else(|| {
+    fn token(&self) -> Result<&str> {
+        self.token.as_deref().ok_or_else(|| {
             Error(
                 "API_ERROR",
                 "No access, refresh token, API key or refresh handler callback is set.".into(),
@@ -1061,7 +1065,7 @@ mod wire_tests {
     }
 }
 
-pub fn validate(id: &str, c: &Value) -> Result<String> {
+pub fn validate(id: &str, c: &Value) -> Result<Option<Value>> {
     let host = match id {
         "gmail" => "https://gmail.googleapis.com",
         "gtasks" => "https://tasks.googleapis.com",
@@ -1071,9 +1075,9 @@ pub fn validate(id: &str, c: &Value) -> Result<String> {
     validate_at(id, c, host)
 }
 
-fn validate_at(id: &str, c: &Value, base: &str) -> Result<String> {
+fn validate_at(id: &str, c: &Value, base: &str) -> Result<Option<Value>> {
     if id == "gchat" && c["type"] == "webhook" {
-        return Ok("webhook".into());
+        return Ok(Some("webhook".into()));
     }
     let path = match id {
         "gmail" => "/gmail/v1/users/me/profile".into(),
@@ -1120,20 +1124,20 @@ fn validate_at(id: &str, c: &Value, base: &str) -> Result<String> {
             }
             err
         })?;
-    let info = match id {
-        "gtasks" => "tasks access ok",
-        "gmail" => v["emailAddress"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .unwrap_or("me"),
-        "gcal" => v["id"].as_str().filter(|v| !v.is_empty()).unwrap_or("me"),
-        "gchat" => c["email"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .unwrap_or("oauth"),
-        _ => text(c, "email"),
+    let label = |value: &Value, fallback: &str| {
+        if js_truthy(value) {
+            value.clone()
+        } else {
+            fallback.into()
+        }
     };
-    Ok(info.to_owned())
+    Ok(match id {
+        "gtasks" => Some("tasks access ok".into()),
+        "gmail" => Some(label(&v["emailAddress"], "me")),
+        "gcal" => Some(label(&v["id"], "me")),
+        "gchat" => Some(label(&c["email"], "oauth")),
+        _ => c.get("email").cloned(),
+    })
 }
 
 #[cfg(test)]
@@ -1195,7 +1199,7 @@ mod comparison {
         };
         let (id, credentials): (String, Value) = serde_json::from_str(&input).unwrap();
         let base = std::env::var("GOOGLE_FIXTURE").unwrap();
-        let result = crate::status::validation(validate_at(&id, &credentials, &base));
+        let result = crate::status::validation_info(validate_at(&id, &credentials, &base));
         println!(
             "RESULT {}",
             json!({"retry":crate::status::retry(&result),"result":result})

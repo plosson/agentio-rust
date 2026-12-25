@@ -411,11 +411,11 @@ mod tests {
 
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     if c["type"] != "token" {
-        return Ok(c["channelName"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("#{s}"))
-            .unwrap_or_else(|| "webhook".into()));
+        return Ok(if js_truthy(&c["channelName"]) {
+            format!("#{}", js_label(&c["channelName"]))
+        } else {
+            "webhook".into()
+        });
     }
     let v = Api::new(BASE, Auth::from_profile(c)).call("auth.test", json!({}))?;
     Ok(format!("{} @ {}", text(&v, "user"), text(&v, "team")))

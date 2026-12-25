@@ -51,7 +51,7 @@ impl<'a> Api<'a> {
         id(text(&self.get(&reference(s)?)?, "id"))
     }
 }
-pub fn validate(_: &str, c: &Value) -> Result<String> {
+pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
     let base = services::profile_base(c, "kite")?;
     crate::keys::origin(base).map_err(|_| Error("UNKNOWN_ERROR", "Invalid URL".into()))?;
     let token = js_field(c, "token");
@@ -68,7 +68,7 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
         }
     })?;
     require_record(&me, "(await this.me()).email")?;
-    Ok(text(&me, "email").to_owned())
+    Ok(me.get("email").cloned())
 }
 fn account_email(c: &Value) -> Result<String> {
     Api::from(c)?.get("/api/auth/me")?["email"]

@@ -214,12 +214,12 @@ mod tests {
     }
 }
 
-pub fn validate(id: &str, c: &Value) -> Result<String> {
+pub fn validate(id: &str, c: &Value) -> Result<Option<Value>> {
     validate_at("https://api.atlassian.com", id, c)
 }
 
-fn validate_at(base: &str, id: &str, c: &Value) -> Result<String> {
-    let root = format!("{base}/ex/{id}/{}", enc(text(c, "cloudId")));
+fn validate_at(base: &str, id: &str, c: &Value) -> Result<Option<Value>> {
+    let root = format!("{base}/ex/{id}/{}", enc(&js_field(c, "cloudId")));
     let agent = client::agent();
     let token = js_field(c, "accessToken");
     let get = |path: &str| {
@@ -235,12 +235,17 @@ fn validate_at(base: &str, id: &str, c: &Value) -> Result<String> {
         let mut me = get("/rest/api/3/myself")?;
         if me.status().is_success() {
             let v = client::decode(me.body_mut(), 4 * 1024 * 1024, &[&token])?;
-            return Ok(["displayName", "emailAddress"]
-                .iter()
-                .map(|k| text(&v, k))
-                .find(|v| !v.is_empty())
-                .unwrap_or_else(|| text(c, "siteUrl"))
-                .to_owned());
+            if v.is_null() {
+                return Err(Error(
+                    "UNKNOWN_ERROR",
+                    "null is not an object (evaluating 'user.displayName')".into(),
+                ));
+            }
+            return Ok([&v["displayName"], &v["emailAddress"]]
+                .into_iter()
+                .find(|value| js_truthy(value))
+                .or_else(|| c.get("siteUrl"))
+                .cloned());
         }
         // Older tokens lack read:me. Only an HTTP failure triggers this fallback.
         get("/rest/api/3/project/search?maxResults=1")?
@@ -253,5 +258,5 @@ fn validate_at(base: &str, id: &str, c: &Value) -> Result<String> {
             format!("API returned {}", response.status().as_u16()),
         ));
     }
-    Ok(text(c, "siteUrl").into())
+    Ok(c.get("siteUrl").cloned())
 }

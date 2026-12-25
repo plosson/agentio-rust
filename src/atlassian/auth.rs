@@ -53,6 +53,12 @@ fn exchange(endpoint: &str, mut credentials: Value, mut grant: Value) -> Result<
             text(&grant, "code"),
         ],
     )?;
+    if data.is_null() {
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            "null is not an object (evaluating 'data.access_token')".into(),
+        ));
+    }
     if text(&data, "access_token").is_empty() {
         return Err(Error("AUTH_FAILED", "Missing Atlassian token".into()));
     }

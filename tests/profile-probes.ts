@@ -25,6 +25,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="cross"&&["discourse","kite","memory","notes"].includes(service)&&!u.search){
     return new Response(null,{status:307,headers:{location:server.url.origin.replace("127.0.0.1","localhost")+path+"?anonymous=1"}});
   }
+  if(service==="kite" && mode.startsWith("email-"))
+    return Response.json({email:JSON.parse(mode.slice(6))});
   if(mode==="nullVersion"&&service==="metube")return Response.json(null);
   if(mode==="denied")return Response.json({message:"denied",errors:["denied"]},{status:401});
   if(mode==="redirect"&&!u.search&&service!=="recommand")return new Response(null,{status:307,headers:{location:path+"?moved=1"}});
@@ -60,7 +62,7 @@ try{
     }
   });
   let checked=0;
-  for(mode of ["skip","ok","denied","redirect","bom","nullVersion"]){
+  for(mode of ["skip","ok","denied","redirect","bom","nullVersion",'email-""',"email-null","email-42"]){
     const args=["status","--json",...mode==="skip"?["--no-test"]:[]];
     const expected=await run(reference,args),actual=await run(rust,args);
     const rows=JSON.parse(expected.out).services;

@@ -465,7 +465,7 @@ fn upload(api: &Client, sid: &str, name: &str) -> Result<Value> {
     let mut data = response.body_mut().read_json::<Value>().unwrap_or_default();
     if !status.is_success() {
         let reason = nonempty(&data["error"], "message")
-            .filter(|s| !api.token.is_some_and(|t| s.contains(t)))
+            .filter(|s| !api.token.as_deref().is_some_and(|t| s.contains(t)))
             .unwrap_or("Upload failed");
         return Err(api_error((status.as_u16(), error(reason)), &op, hint));
     }

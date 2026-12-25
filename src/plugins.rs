@@ -55,16 +55,16 @@ impl Context<'_> {
 
 type Setup = fn(&Args) -> Result<profiles::SetupResult>;
 type Validate = fn(&str, &Value) -> Result<String>;
-/// Most clients omit an empty summary. Others distinguish a missing
-/// info field from a present, empty account label in the status JSON.
+/// Text summaries omit empty strings. Optional values preserve a plugin's
+/// exact JSON label, including explicit null and the empty string.
 pub(crate) enum Validator {
     Summary(Validate),
-    Optional(fn(&str, &Value) -> Result<Option<String>>),
+    Optional(fn(&str, &Value) -> Result<Option<Value>>),
 }
 impl Validator {
-    pub fn check(&self, id: &str, c: &Value) -> Result<Option<String>> {
+    pub fn check(&self, id: &str, c: &Value) -> Result<Option<Value>> {
         match self {
-            Self::Summary(check) => check(id, c).map(|s| (!s.is_empty()).then_some(s)),
+            Self::Summary(check) => check(id, c).map(|s| (!s.is_empty()).then(|| Value::String(s))),
             Self::Optional(check) => check(id, c),
         }
     }
@@ -116,7 +116,7 @@ impl Plugin {
             prepare: Some(crate::atlassian::prepare),
             listing: Some(Detail::Field("siteUrl")),
             describe: Some(|c| Description::link(text(c, "siteUrl"))),
-            validate: Validator::Summary(crate::atlassian::validate),
+            validate: Validator::Optional(crate::atlassian::validate),
             handler: CommandHandler::Service(crate::atlassian::run),
             refresh: Some(crate::atlassian::refresh),
             reauthenticate: Some(crate::atlassian::renew),
@@ -160,7 +160,7 @@ impl Plugin {
             prepare: None,
             listing: Some(Detail::Field("email")),
             describe: Some(|c| Description::account(text(c, "email"))),
-            validate: Validator::Summary(crate::google::validate),
+            validate: Validator::Optional(crate::google::validate),
             private_fields: &["refreshToken", "refresh_token"],
             refresh: Some(crate::google::refresh_camel),
             reauthenticate: Some(crate::google::renew),
@@ -368,11 +368,11 @@ pub static REGISTRY: &[Service] = &[
     ),
     Service::Profile(Plugin::atlassian("jira")),
     Service::Profile(
-        Plugin::new(
+        Plugin::with_validator(
             "kite",
             crate::kite::setup,
             crate::kite::run,
-            crate::kite::validate,
+            Validator::Optional(crate::kite::validate),
         )
         .with_description(|c| Description::both(text(c, "email"), text(c, "baseUrl")))
         .with_prepare(crate::kite::prepare)

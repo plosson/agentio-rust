@@ -540,7 +540,7 @@ pub fn run(ctx: &Context) -> Result<()> {
     Ok(())
 }
 
-pub fn validate(_: &str, c: &Value) -> Result<Option<String>> {
+pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
     // A missing connection string must never select an ambient database.
     let raw = c["url"]
         .as_str()
@@ -565,5 +565,5 @@ pub fn validate(_: &str, c: &Value) -> Result<Option<String>> {
         }
         config(connection_detail(raw, error))
     })?;
-    Ok(c["displayName"].as_str().map(str::to_owned))
+    Ok(c.get("displayName").cloned())
 }

@@ -39,10 +39,7 @@ fn invoke() -> Result<Value> {
             let profile = text(&store.0["config"]["profiles"][&svc][0], "name").to_owned();
             Ok(store.0["credentials"][&svc][profile].take())
         }
-        "validate" => Ok(match validate_at(&base, &svc, &c) {
-            Ok(info) => json!({"valid":true,"info":info}),
-            Err(err) => json!({"valid":false,"error":err.1}),
-        }),
+        "validate" => Ok(crate::status::validation_info(validate_at(&base, &svc, &c))),
         _ => {
             let policy = match op.as_str() {
                 "local" => Refresh::Local,

@@ -281,13 +281,12 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
 }
 // The reference status check only enforces fields for recognized kinds.
 // Running a prompt independently requires an actual token or key.
-pub fn validate(_: &str, c: &Value) -> Result<Option<String>> {
+pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
     match c["kind"].as_str() {
         Some("chatgpt") if !js_truthy(&c["accessToken"]) => Err(config("No usable credential")),
         Some("apiKey") if !js_truthy(&c["apiKey"]) => Err(config("No usable credential")),
         Some("apiKey") => Ok(Some("API key".into())),
-        _ => Ok(Some(
-            c["email"].as_str().unwrap_or("ChatGPT sign-in").into(),
-        )),
+        _ if c["email"].is_null() => Ok(Some("ChatGPT sign-in".into())),
+        _ => Ok(Some(c["email"].clone())),
     }
 }

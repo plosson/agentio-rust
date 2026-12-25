@@ -233,6 +233,10 @@ try{
     for(const [code,data,email="demo@example.org"] of [
       [200,{emailAddress:"mail@example.org",id:"calendar@example.org"}],
       [200,{emailAddress:"",id:""},""],
+      [200,{},null],
+      [200,{emailAddress:42,id:42},42],
+      [200,{},false],
+      [200,{},["demo"]],
       [401,{error:{message:"invalid_grant: sign-in expired"}}],
       [400,{error:{message:"Token has been expired or revoked."}}],
       [403,{error:{message:"Insufficient permission"}}],
@@ -253,8 +257,6 @@ try{
       assert.equal(result.valid,status===200);
       const retry=!result.valid&&!result.error.includes("re-authenticate");
       const actual=await rust(id,credentials);
-      // The status report omits empty info strings.
-      if(!result.info)delete result.info;
       assert.deepEqual({actual,calls:calls.splice(0)},{actual:{result,retry},calls:reference});
       count++;
     }

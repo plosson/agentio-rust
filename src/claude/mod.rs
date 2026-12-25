@@ -26,7 +26,7 @@ fn kind(token: &str) -> Result<&'static str> {
         ))
     }
 }
-pub fn validate(_: &str, c: &Value) -> Result<Option<String>> {
+pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
     let token=match c.get("token"){
         Some(Value::String(token))=>token,
         None | Some(Value::Null)=>return Err(Error("UNKNOWN_ERROR",format!("{} is not an object (evaluating 'token.startsWith')",js_field(c,"token")))),

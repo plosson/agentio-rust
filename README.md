@@ -78,6 +78,8 @@ docker build --target compatibility -t agentio-rust-compat .
 
 `agentio status` prints each profile as soon as its check finishes. Local checks keep the original profile list and order. If another process edits credentials while a check runs, subsequent checks use the updated vault. Switching vaults stops the report. Session checks use the local daemon or hub selected when the command started, even if a concurrent login changes the token file. An unavailable session appears as one failed row and the report continues. An interactive terminal shows progress on stderr. Use `--no-test` to skip validation or `--json` for one complete report. Both options suppress the progress indicator.
 
+In `status --json`, a provider can omit `info` or return an empty label. The report preserves that distinction. For example, a Drive profile with an empty email returns `"info": ""`, while a profile with no email field omits `info`. Use `status` on each row to determine whether the check succeeded.
+
 Status checks for Discourse, Elastic, Kite, Memory, MeTube, Notes, Pocket Pager and Recommand are compared with Bun using complete, incomplete and malformed stored profiles. The Docker suite checks provider requests as well as each reported result. Discourse, Kite, Memory and Notes drop credentials when a redirect crosses origins.
 
 ChatGPT and Claude status checks inspect stored fields locally. As in Bun, an imported profile with an unknown credential type can show `ok`. This does not confirm that a prompt will run. Prompt execution requires a recognized credential type. SQL status checks report connection failures without printing the connection URL or password.
