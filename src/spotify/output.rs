@@ -1,22 +1,28 @@
 use super::*;
 
 fn duration(v: &Value) -> String {
-    let seconds = v.as_u64().unwrap_or(0) / 1000;
+    let seconds = (v.as_f64().unwrap_or_default() / 1000.) as u64;
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 fn names(v: &Value, key: &str) -> String {
     items(v, key)
         .iter()
-        .map(|x| text(x, "name"))
+        .map(|x| {
+            if x["name"].is_null() {
+                String::new()
+            } else {
+                js_label(&x["name"])
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
 fn caption(v: &Value) -> String {
-    let name = text(v, "name");
+    let name = js_field(v, "name");
     if v["artists"].is_array() {
         format!("{name} — {}", names(v, "artists"))
     } else {
-        name.into()
+        name
     }
 }
 fn owner(v: &Value) -> &str {
@@ -27,16 +33,16 @@ fn owner(v: &Value) -> &str {
         .unwrap_or("?")
 }
 fn visibility(v: &Value) -> &str {
-    if v["collaborative"] == true {
+    if js_truthy(&v["collaborative"]) {
         "collaborative"
-    } else if v["public"] == true {
+    } else if js_truthy(&v["public"]) {
         "public"
     } else {
         "private"
     }
 }
 fn yes(v: &Value) -> &str {
-    if v == true { "yes" } else { "no" }
+    if js_truthy(v) { "yes" } else { "no" }
 }
 fn suffix(s: &str) -> String {
     if s.is_empty() {
@@ -46,8 +52,8 @@ fn suffix(s: &str) -> String {
     }
 }
 fn label(k: &str, v: &Value, single: bool) -> String {
-    let name = text(v, "name");
-    let uri = text(v, "uri");
+    let name = js_field(v, "name");
+    let uri = js_field(v, "uri");
     let genres = items(v, "genres")
         .iter()
         .filter_map(Value::as_str)
@@ -88,7 +94,7 @@ fn label(k: &str, v: &Value, single: bool) -> String {
             }
             s
         }
-        _ => name.into(),
+        _ => name,
     };
     label += &format!("  {uri}");
     if single {
@@ -123,18 +129,24 @@ pub(super) fn device(v: &Value) -> String {
         "{} ({}) id={}",
         js_field(v, "name"),
         js_field(v, "type"),
-        v["id"].as_str().unwrap_or("?")
+        if v["id"].is_null() {
+            "?".to_owned()
+        } else {
+            js_label(&v["id"])
+        }
     )
 }
 fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
     let mut out = vec![];
-    let mut emit = |line: String, id: &str| {
+    let mut emit = |line: String, id: Option<String>| {
         if !uris {
             out.push(line)
-        } else if !id.is_empty() {
-            out.push(id.into())
+        } else if let Some(id) = id {
+            out.push(id)
         }
     };
+    // Only some commands filter empty URIs. Lists preserve one line per result.
+    let present = |id: &Value| js_truthy(id).then(|| js_label(id));
     match kind {
         "account" => {
             for (key, prefix) in [
@@ -143,11 +155,11 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
                 ("uri", "URI:          "),
                 ("url", "URL:          "),
             ] {
-                if key != "url" || !text(v, key).is_empty() {
-                    emit(format!("{prefix}{}", text(v, key)), "")
+                if key != "url" || js_truthy(&v[key]) {
+                    emit(format!("{prefix}{}", js_field(v, key)), None)
                 }
             }
-            emit(format!("Read-only:    {}", yes(&v["readOnly"])), "");
+            emit(format!("Read-only:    {}", yes(&v["readOnly"])), None);
             emit(
                 format!(
                     "Scopes:       {}",
@@ -157,17 +169,17 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
                         .collect::<Vec<_>>()
                         .join(" ")
                 ),
-                "",
+                None,
             );
-            emit(format!("Authorized:   {}", text(v, "authorizedAt")), "");
+            emit(format!("Authorized:   {}", text(v, "authorizedAt")), None);
             emit(
                 format!("Sign-in expires: {}", text(v, "signInExpiresAt")),
-                "",
+                None,
             );
         }
         "status" => {
             if v["playing"] == false {
-                emit("Nothing playing".into(), "");
+                emit("Nothing playing".into(), None);
                 return out;
             }
             let item = &v["item"];
@@ -182,7 +194,7 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
             } else {
                 "Paused"
             };
-            emit(format!("{state}: {name}  {uri}"), uri);
+            emit(format!("{state}: {name}  {uri}"), present(&item["uri"]));
             if !v["progressMs"].is_null() && item.get("durationMs").is_some() {
                 emit(
                     format!(
@@ -190,11 +202,11 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
                         duration(&v["progressMs"]),
                         duration(&item["durationMs"])
                     ),
-                    "",
+                    None,
                 );
             }
             if v["device"].is_object() {
-                emit(format!("Device:   {}", device(&v["device"])), "")
+                emit(format!("Device:   {}", device(&v["device"])), None)
             }
             emit(
                 format!(
@@ -206,18 +218,18 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
                     },
                     js_field(v, "repeatState")
                 ),
-                "",
+                None,
             );
             let context = text(&v["context"], "uri");
             if !context.is_empty() {
-                emit(format!("Context:  {context}"), "")
+                emit(format!("Context:  {context}"), None)
             }
         }
         "devices" => {
             if items(v, "devices").is_empty() {
                 emit(
                     "No devices. Open Spotify on a phone, desktop, or web player.".into(),
-                    "",
+                    None,
                 )
             }
             for d in items(v, "devices") {
@@ -226,31 +238,31 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
                     line += " [active]"
                 }
                 if !d["volumePercent"].is_null() {
-                    line += &format!(" vol={}", d["volumePercent"])
+                    line += &format!(" vol={}", js_label(&d["volumePercent"]))
                 }
-                emit(line, text(d, "id"))
+                emit(line, present(&d["id"]))
             }
         }
         "queue" => {
             let now = &v["currentlyPlaying"];
             if now.is_object() {
-                emit("Now:".into(), "");
+                emit("Now:".into(), None);
                 emit(
-                    format!("  {}  {}", caption(now), text(now, "uri")),
-                    text(now, "uri"),
+                    format!("  {}  {}", caption(now), js_field(now, "uri")),
+                    present(&now["uri"]),
                 );
             }
-            emit("Queue:".into(), "");
+            emit("Queue:".into(), None);
             for (i, item) in items(v, "queue").iter().enumerate() {
                 emit(
-                    format!(" {:2}. {}  {}", i + 1, caption(item), text(item, "uri")),
-                    text(item, "uri"),
+                    format!(" {:2}. {}  {}", i + 1, caption(item), js_field(item, "uri")),
+                    Some(js_field(item, "uri")),
                 )
             }
         }
         "hits" => {
             if items(v, "hits").is_empty() {
-                emit("No matches".into(), "")
+                emit("No matches".into(), None)
             }
             for h in items(v, "hits") {
                 let location = text(h, "where");
@@ -264,9 +276,9 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
                         "{}: {}{extra}  {}",
                         text(h, "kind"),
                         text(h, "label"),
-                        text(h, "uri")
+                        js_field(h, "uri")
                     ),
-                    text(h, "uri"),
+                    Some(js_field(h, "uri")),
                 )
             }
         }
@@ -278,15 +290,15 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
                 emit(
                     format!(
                         "{} — {total} items (owner: {}, {}) {}",
-                        text(p, "name"),
+                        js_field(p, "name"),
                         owner(p),
                         visibility(p),
-                        text(p, "uri")
+                        js_field(p, "uri")
                     ),
-                    "",
+                    None,
                 );
             } else if !text(v, "title").is_empty() {
-                emit(text(v, "title").into(), "")
+                emit(text(v, "title").into(), None)
             }
             for (i, row) in rows.iter().enumerate() {
                 let n = offset.saturating_add(i + 1);
@@ -301,11 +313,11 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
                         emit(
                             format!(
                                 "{n:2}. [{}] {}  {}",
-                                text(row, stamp),
+                                js_field(row, stamp),
                                 caption(item),
-                                text(item, "uri")
+                                js_field(item, "uri")
                             ),
-                            text(item, "uri"),
+                            Some(js_field(item, "uri")),
                         )
                     }
                     "entry" => {
@@ -322,12 +334,12 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
                         };
                         emit(
                             format!(" {n:2}. {s}"),
-                            row["uri"].as_str().unwrap_or(text(item, "uri")),
+                            present(&row["uri"]).or_else(|| present(&item["uri"])),
                         );
                     }
                     _ => emit(
                         format!("{n:2}. {}", label(kind, row, false)),
-                        text(row, "uri"),
+                        Some(js_field(row, "uri")),
                     ),
                 }
             }
@@ -335,11 +347,11 @@ fn lines(kind: &str, v: &Value, offset: usize, uris: bool) -> Vec<String> {
             if total > shown {
                 emit(
                     format!("({} more — use --all or --offset {shown})", total - shown),
-                    "",
+                    None,
                 )
             }
         }
-        _ => emit(label(kind, v, true), text(v, "uri")),
+        _ => emit(label(kind, v, true), present(&v["uri"])),
     }
     out
 }

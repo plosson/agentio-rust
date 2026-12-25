@@ -181,12 +181,12 @@ fn signin(client: &str, ro: bool, manual: bool, setup: bool) -> Result<Value> {
         eprintln!("Validating access...")
     }
     let user = Api::new(&c).get("/me")?;
-    c["userId"] = user["id"].clone();
-    c["displayName"] = user["display_name"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(text(&user, "id"))
-        .into();
+    if let Some(id) = user.get("id") {
+        c["userId"] = id.clone()
+    }
+    if let Some(name) = display_name(&user) {
+        c["displayName"] = name.clone()
+    }
     Ok(c)
 }
 pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
@@ -279,11 +279,9 @@ pub(super) fn validate_with(api: &Api, c: &Value) -> Result<String> {
     }
     let v = api.get("/me")?;
     let expires = end?;
-    let mut name = v["display_name"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(text(&v, "id"))
-        .to_owned();
+    let mut name = display_name(&v)
+        .map(js_label)
+        .unwrap_or_else(|| "undefined".into());
     if SignIn::at(expires, now) == SignIn::Warning {
         name.push_str(&format!(
             " ⚠ sign-in expires {}",

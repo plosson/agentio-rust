@@ -107,7 +107,7 @@ pub(super) fn catalog(raw: Option<&Value>, k: &str) -> Result<Value> {
                     .collect::<Result<Vec<_>>>()?;
                 Some(Value::Array(artists))
             }
-            "album" | "show" => v.get(key).filter(|v| v.is_object()).map(metadata),
+            "album" | "show" => v.get(key).filter(|v| js_truthy(v)).map(metadata),
             "owner_id" => v["owner"].get("id").cloned(),
             "owner_name" => v["owner"].get("display_name").cloned(),
             "total_items" => v["tracks"]
@@ -115,7 +115,7 @@ pub(super) fn catalog(raw: Option<&Value>, k: &str) -> Result<Value> {
                 .filter(|v| !v.is_null())
                 .or_else(|| v["items"].get("total"))
                 .cloned(),
-            "resume_point" => v.get(key).filter(|v| v.is_object()).map(|point| {
+            "resume_point" => v.get(key).filter(|v| js_truthy(v)).map(|point| {
                 let mut value = json!({});
                 if let Some(full) = point.get("fully_played") {
                     value["fullyPlayed"] = full.clone()

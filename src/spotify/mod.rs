@@ -336,7 +336,7 @@ fn page_number(value: &str, flag: &str, zero: bool) -> Result<usize> {
     })
 }
 fn writable(ctx: &Context) -> Result<()> {
-    if ctx.credentials["readOnly"] == true {
+    if js_truthy(&ctx.credentials["readOnly"]) {
         let op = match ctx.op().as_str() {
             "playlist create" => "create a playlist",
             "playlist update" => "update a playlist",
@@ -360,6 +360,25 @@ fn writable(ctx: &Context) -> Result<()> {
     }
     ctx.writable(&ctx.op())
 }
+fn folded_name(row: &Value) -> Result<String> {
+    let value = decode::required(row.get("name"), "value.normalize")?;
+    value.as_str().map(fold).ok_or_else(|| Error("UNKNOWN_ERROR",r#"value.normalize is not a function. (In 'value.normalize("NFD")', 'value.normalize' is undefined)"#.into()))
+}
+fn matching_names<'a>(rows: &'a [Value], name: &str) -> Result<Vec<&'a Value>> {
+    let needle = fold(name);
+    let mut found = Vec::new();
+    for row in rows {
+        if folded_name(row)? == needle {
+            found.push(row)
+        }
+    }
+    Ok(found)
+}
+fn display_name(v: &Value) -> Option<&Value> {
+    v.get("display_name")
+        .filter(|s| js_truthy(s))
+        .or_else(|| v.get("id"))
+}
 pub fn run(ctx: &Context) -> Result<()> {
     execute(ctx, &Api::new(ctx.credentials))
 }
@@ -369,15 +388,16 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
     let (kind, result) = match a.path[1].as_str() {
         "account" => {
             let v = api.get("/me")?;
-            let mut out = json!({
-                "id":v["id"],
-                "displayName":v["display_name"].as_str().filter(|s|!s.is_empty()).unwrap_or(text(&v,"id")),
-            });
-            if let Some(uri) = v.get("uri") {
-                out["uri"] = uri.clone()
-            }
-            if let Some(url) = v.pointer("/external_urls/spotify") {
-                out["url"] = url.clone()
+            let mut out = json!({});
+            for (key, value) in [
+                ("id", v.get("id")),
+                ("displayName", display_name(&v)),
+                ("uri", v.get("uri")),
+                ("url", v.pointer("/external_urls/spotify")),
+            ] {
+                if let Some(value) = value {
+                    out[key] = value.clone()
+                }
             }
             for key in ["scopes", "readOnly", "authorizedAt"] {
                 if let Some(value) = c.get(key) {
@@ -390,7 +410,13 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
             ("account".to_owned(), out)
         }
         "get" => {
-            let (k, id) = reference(a.arg(0)?, &a.get("type").into_iter().collect::<Vec<_>>())?;
+            let (k, id) = reference(
+                a.arg(0)?,
+                &a.get("type")
+                    .filter(|s| !s.is_empty())
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            )?;
             if k == "local" {
                 return Err(invalid(
                     "Local Spotify tracks cannot be fetched from the Web API",

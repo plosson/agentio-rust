@@ -89,11 +89,7 @@ fn resolve<'a>(rows: &'a [Value], given: Option<&str>) -> Result<Option<&'a Valu
     if let Some(device) = rows.iter().find(|r| r["id"] == name) {
         return Ok(Some(device));
     }
-    let needle = fold(name);
-    let matches = rows
-        .iter()
-        .filter(|r| fold(text(r, "name")) == needle)
-        .collect::<Vec<_>>();
+    let matches = matching_names(rows, name)?;
     match matches.as_slice() {
         [] => Err(invalid(format!(
             "No device matches \"{name}\"\nSuggestion: Run: agentio spotify player devices"

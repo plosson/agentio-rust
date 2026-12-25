@@ -186,7 +186,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   registerSpotifyCommands(program);
   const log=console.log,error=console.error,write=process.stdout.write;
   let expected=""; diagnostics="";
-  console.log=(s="")=>{expected+=s+"\n"};
+  console.log=(...values)=>{expected+=values.map(String).join(" ")+"\n"};
   console.error=(s="")=>{diagnostics+=s+"\n"};
   process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
   try{await program.parseAsync(args,{from:"user"})}
@@ -235,7 +235,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
 async function checkValidation(){
   const {SpotifyClient}=await import("../../src/plugins/spotify/client");
   const now=new Date().toISOString(),warn=new Date(Date.now()-175*86400000).toISOString();
-  for(const [authorizedAt,scenario] of [[now,""],[warn,"sparse"],[warn,"blank-name"],[now,"forbidden"],
+  for(const [authorizedAt,scenario] of [[now,""],[now,"payload:{}"],[now,'payload:{"id":42}'],[warn,"sparse"],[warn,"blank-name"],[now,"forbidden"],
     ["2020-01-01",""],["2020-02-01T04:30:12",""],["2020-02-01T04:30:12+0230",""],
     [now,"refused"],[now,"reset"],[now,"json:"],[now,"json:{"],[now,"json:bad"],[now,"json:<html>"],["invalid",""],["invalid","forbidden"],["",""]]){
     mode=scenario;
@@ -323,6 +323,42 @@ try{
   // Compare the actual errors from Bun when a provider returns a malformed
   // collection. A playlist edit or device command must fail before writing.
   const payload=(args:string[],body:unknown)=>check(args,"payload:"+JSON.stringify(body));
+  for(const flags of [[],["--json"],["--uris-only"]]){
+    for(const user of [{},{id:"owner",uri:null,display_name:null},{display_name:"Name"},{id:17,display_name:42}]){
+      await payload(["account",...flags],user);
+    }
+    for(const kind of Object.keys(catalog)){
+      await payload(["get",catalog[kind].uri,...flags],{});
+      await payload(["get",catalog[kind].uri,...flags],{name:null,uri:null,duration_ms:61500.5});
+    }
+    await payload(["player","queue",...flags],{currently_playing:{name:"No URI"},queue:[{}, {uri:""}, {uri:null}]});
+    await payload(["player","devices",...flags],{devices:[{id:12,name:2,volume_percent:"20"}]});
+    await payload(["get",song,...flags],{album:"album",artists:[{name:12},{name:null}]});
+    await payload(["get","spotify:episode:pod",...flags],{show:1,resume_point:true});
+    await payload(["search","song",...flags],{tracks:{items:[{name:"Local",uri:""}]}});
+    await payload(["search","song",...flags],{tracks:{items:[{}, {name:"Local",uri:null,duration_ms:62500.5}]}});
+    await payload(["library","list",...flags],{items:[{track:{}},{added_at:null,track:{name:"Two",uri:null}}]});
+    await payload(["history",...flags],{items:[{track:{}},{played_at:null,track:{name:"Two",uri:null}}]});
+    await payload(["playlist","items",list,...flags],{items:[{track:{}},{track:{name:"Two",uri:null}}]});
+    await payload(["playlist","list","--collaborative",...flags],{items:[{name:"A",collaborative:1,uri:"spotify:playlist:a"}]});
+    await payload(["playlist","find","abc",...flags],{items:[{}]});
+    await payload(["library","search","song","--type","artists",...flags],{artists:{items:[{}]}});
+    await payload(["library","search","test","--type","tracks",...flags],{items:[{track:{name:"test"}}]});
+  }
+  for(const row of [{},{name:null},{name:42}]){
+    await payload(["playlist","get","named playlist"],{items:[row]});
+    await payload(["playlist","find","abc"],{items:[row]});
+    await payload(["player","pause","--device","missing"],{devices:[row]});
+  }
+  for(const flags of [[true,false],[1,0],["yes",""],[{},null],{},false,27,"ok"]){
+    await payload(["library","contains",song,"spotify:episode:other"],flags);
+  }
+  await check(["playlist","reorder",list,"--from","1","--to","2","--snapshot",""]);
+  await check(["get",song,"--type","","--json"]);
+  for(const format of ["csv","m3u"]){
+    await payload(["playlist","export",list,"--format",format],{items:[{track:{...track,duration_ms:1555.5}},{track:{...track,duration_ms:-1700}}]});
+    await payload(["playlist","export",list,"--format",format],{items:[{track:{artists:[]}}]});
+  }
   for (const kind of ["tracks","albums","shows","episodes","audiobooks","artists","playlists"]) {
     for (const items of [{},[null],[{}],[{[kind.slice(0,-1)]:null}]])
       await payload(["library","list","--type",kind,"--json"],kind==="artists"?{artists:{items}}:{items});
