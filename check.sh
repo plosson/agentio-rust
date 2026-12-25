@@ -1,114 +1,124 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-docker build -f Dockerfile --target session -t agentio-session .
-docker run --network none --rm agentio-session cargo test --release --offline --locked
-docker build -f Dockerfile --target release-test -t agentio-release-test .
-docker run --network none --rm agentio-release-test
-docker build -f Dockerfile --target source-install-test -t agentio-source-install-test .
-docker run --network none --rm agentio-source-install-test
-docker build -f Dockerfile --target dev -t agentio-rust-dev .
-docker run --rm --network none agentio-rust-dev bun tests/whatsapp-history.ts |
-  docker run --rm -i --network none agentio-session sh -ec 'cat >/tmp/history.json; cargo test --release --offline --locked compare_bun_history -- --ignored'
-docker run --network none --rm agentio-rust-dev sh -ec 'cargo test --release --offline --locked; cargo test --release --offline --locked compare_bun -- --ignored; bun tests/kite-cli.ts; sh tests/browser.sh; sh tests/parity.sh'
-docker run --network none --rm agentio-rust-dev bun tests/spotify-cli.ts
-docker run --network none --rm -e TZ=Europe/Brussels agentio-rust-dev cargo test --release --offline --locked -- --ignored compare_bun_spotify_commands compare_bun_chat slack::compare_bun_slack
-docker run --network none --rm agentio-rust-dev bun tests/atlassian-cli.ts
-docker run --network none --rm agentio-rust-dev bun tests/discourse.ts
-docker run --network none --rm agentio-rust-dev bun tests/memory.ts
-docker run --network none --rm agentio-rust-dev bun tests/notes.ts
-docker run --network none --rm agentio-rust-dev bun tests/elastic.ts
-docker run --network none --rm agentio-rust-dev bun tests/recommand.ts
-docker run --network none --rm agentio-rust-dev bun tests/metube.ts
-docker run --network none --rm agentio-rust-dev bun tests/pagerio.ts
-docker run --network none --rm agentio-rust-dev bun tests/notifications.ts
-docker run --network none --rm agentio-rust-dev bun tests/rss.ts
-docker run --network none --rm agentio-rust-dev bun tests/ask-setup.ts
-docker run --network none --rm agentio-rust-dev bun tests/claude.ts
-docker run --network none --rm agentio-rust-dev bun tests/migration.ts
-docker run --network none --rm agentio-rust-dev bun tests/vault.ts
-docker run --network none --rm agentio-rust-dev bun tests/test-writes.ts
-docker run --network none --rm agentio-rust-dev bun tests/vault-paths.ts
-docker run --network none --rm agentio-rust-dev bun tests/vault-transfer.ts
-docker run --network none --rm agentio-rust-dev bun tests/vault-terminal.ts
-docker run --network none --rm agentio-rust-dev bun tests/vault-concurrency.ts
-docker run --network none --rm agentio-rust-dev sh tests/terminal.sh
-docker run --network none --rm agentio-rust-dev bun tests/errors.ts
-docker run --network none --rm agentio-rust-dev bun tests/routing.ts
-docker run --network none --rm agentio-rust-dev bun tests/dispatch.ts
-docker run --network none --rm agentio-rust-dev bun tests/dispatch.ts --hub
-docker run --network none --rm agentio-rust-dev bun tests/kite-input.ts
-docker run --network none --rm agentio-rust-dev bun tests/registry.ts
-docker run --network none --rm agentio-rust-dev bun tests/sql-setup.ts
-docker run --network none --rm agentio-rust-dev bun tests/sql.ts
-docker run --network none --rm agentio-rust-dev sh tests/sql-terminal.sh
-docker run --network none --rm agentio-rust-dev sh tests/db.sh
-docker run --network none --rm agentio-rust-dev bun tests/usage.ts
-docker run --network none --rm agentio-rust-dev bun tests/usage-reads.ts
-docker run --network none --rm --hostname fixture_invalid agentio-rust-dev bun tests/usage-reads.ts
-docker run --network none --rm agentio-rust-dev sh tests/services.sh
-docker run --network none --rm agentio-rust-dev sh tests/chatgpt.sh
-docker run --network none --rm agentio-rust-dev sh tests/plugins.sh
-docker run --network none --rm agentio-rust-dev bun tests/plugin-cli.ts
-docker run --network none --rm agentio-rust-dev bun tests/plugin-io.ts
-docker run --network none --rm agentio-rust-dev bun tests/plugin-discovery.ts
-docker run --network none --rm agentio-rust-dev bun tests/plugin-hooks.ts
-docker run --network none --rm agentio-rust-dev bun tests/plugin-setup.ts
-docker run --network none --rm agentio-rust-dev sh tests/lifecycle.sh
-docker run --network none --rm agentio-rust-dev bun tests/daemon-hooks.ts
-docker run --network none --rm agentio-rust-dev bun tests/hub-refresh.ts
-docker run --network none --rm agentio-rust-dev bun tests/plugin-refresh.ts
-docker run --network none --rm agentio-rust-dev bun tests/status.ts
-docker run --network none --rm agentio-rust-dev bun tests/status-changes.ts
-docker run --network none --rm agentio-rust-dev bun tests/offline-status.ts
-docker run --network none --rm agentio-rust-dev bun tests/daemon-health.ts
-docker run --network none --rm agentio-rust-dev bun tests/doctor.ts
-docker run --network none --rm agentio-rust-dev bun tests/oauth-callback.ts
-docker run --network none --rm agentio-rust-dev bun tests/google-setup.ts
-docker run --network none --rm agentio-rust-dev bun tests/google-credentials.ts
-docker run --network none --rm agentio-rust-dev bun tests/service-concurrency.ts
-docker run --network none --rm agentio-rust-dev bun tests/setup-concurrency.ts
-docker run --network none --rm agentio-rust-dev bun tests/reauth.ts
-docker run --network none --rm agentio-rust-dev bun tests/choices.ts
-docker run --network none --rm agentio-rust-dev bun tests/profiles.ts
-docker run --network none --rm agentio-rust-dev bun tests/profile-list.ts
-docker run --network none --rm agentio-rust-dev bun tests/secrets.ts
-docker run --network none --rm agentio-rust-dev bun tests/secret-terminal.ts
-docker run --network none --rm agentio-rust-dev bun tests/prompt-terminal.ts
-docker run --network none --rm agentio-rust-dev bun tests/whatsapp-cli.ts
-docker run --network none --rm agentio-rust-dev bun tests/session-api.ts
-docker run --network none --rm agentio-rust-dev sh tests/sessions.sh
-docker run --network none --rm agentio-rust-dev bun tests/session-store.ts
-docker run --network none --rm agentio-rust-dev bun tests/daemon.ts
-docker run --network none --rm agentio-rust-dev bun tests/admin-profiles.ts
-docker run --network none --rm agentio-rust-dev bun tests/admin-access.ts
-docker run --network none --rm agentio-rust-dev bun tests/dashboard-check.ts
-docker run --network none --rm agentio-rust-dev bun tests/device.ts
-docker run --network none --rm agentio-rust-dev bun tests/hub-keys.ts
-docker run --network none --rm agentio-rust-dev bun tests/login-errors.ts
-docker run --network none --rm agentio-rust-dev bun tests/sdk-grant.ts
-docker run --network none --rm agentio-rust-dev bun tests/remote-client.ts
-docker run --network none --rm agentio-rust-dev bun tests/limits.ts
-docker build --target ui-test -t agentio-ui-test .
-docker run --network none --rm agentio-ui-test
-docker run --network none --rm agentio-ui-test /work/browser-tests --ignored --exact google::gmail::pdf::print_gmail_pdf
-docker run --network none --rm agentio-rust-dev bun tests/passkeys.ts
-docker run --network none --rm agentio-rust-dev bun tests/definitions.ts
-docker run --network none --rm agentio-rust-dev bun tests/plugin-precedence.ts
-docker run --network none --rm agentio-rust-dev bun tests/mcp.ts
-docker run --network none --rm agentio-rust-dev bun tests/mcp-cache.ts
-docker run --network none --rm agentio-rust-dev bun tests/mcp-discovery.ts
-docker run --network none --rm agentio-rust-dev bun tests/mcp-management.ts
-docker run --network none --rm agentio-rust-dev bun tests/mcp-definitions.ts
-docker run --network none --rm agentio-rust-dev bun tests/mcp-cli.ts
-docker run --network none --rm agentio-rust-dev bun tests/mcp-grants.ts
-docker run --network none --rm agentio-rust-dev bun tests/mcp-oauth.ts
-docker run --network none --rm agentio-rust-dev bun tests/help.ts
-docker build -f Dockerfile --target standalone -t agentio-rust .
-docker build -f Dockerfile --target compatibility -t agentio-rust-compat .
-for image in agentio-rust agentio-rust-compat; do
-  target=standalone
-  if [ "$image" = agentio-rust-compat ]; then target=compatibility; fi
+. ./tests/images.sh
+trap cleanup_test_images EXIT
+trap 'exit 1' HUP INT TERM
+run_dev() {
+  docker run --network none --rm "$image_prefix:dev" "$@"
+}
+
+build_test_image session
+docker run --network none --rm "$image_prefix:session" cargo test --release --offline --locked
+build_test_image release-test
+docker run --network none --rm "$image_prefix:release-test"
+drop_test_image release-test
+build_test_image source-install-test
+docker run --network none --rm "$image_prefix:source-install-test"
+drop_test_image source-install-test
+build_test_image dev
+run_dev bun tests/whatsapp-history.ts |
+  docker run --rm -i --network none "$image_prefix:session" sh -ec 'cat >/tmp/history.json; cargo test --release --offline --locked compare_bun_history -- --ignored'
+drop_test_image session
+run_dev sh -ec 'cargo test --release --offline --locked; cargo test --release --offline --locked compare_bun -- --ignored; bun tests/kite-cli.ts; sh tests/browser.sh; sh tests/parity.sh'
+run_dev bun tests/spotify-cli.ts
+docker run --network none --rm -e TZ=Europe/Brussels "$image_prefix:dev" cargo test --release --offline --locked -- --ignored compare_bun_spotify_commands compare_bun_chat slack::compare_bun_slack
+run_dev bun tests/atlassian-cli.ts
+run_dev bun tests/discourse.ts
+run_dev bun tests/memory.ts
+run_dev bun tests/notes.ts
+run_dev bun tests/elastic.ts
+run_dev bun tests/recommand.ts
+run_dev bun tests/metube.ts
+run_dev bun tests/pagerio.ts
+run_dev bun tests/notifications.ts
+run_dev bun tests/rss.ts
+run_dev bun tests/ask-setup.ts
+run_dev bun tests/claude.ts
+run_dev bun tests/migration.ts
+run_dev bun tests/vault.ts
+run_dev bun tests/test-writes.ts
+run_dev bun tests/vault-paths.ts
+run_dev bun tests/vault-transfer.ts
+run_dev bun tests/vault-terminal.ts
+run_dev bun tests/vault-concurrency.ts
+run_dev sh tests/terminal.sh
+run_dev bun tests/errors.ts
+run_dev bun tests/routing.ts
+run_dev bun tests/dispatch.ts
+run_dev bun tests/dispatch.ts --hub
+run_dev bun tests/kite-input.ts
+run_dev bun tests/registry.ts
+run_dev bun tests/sql-setup.ts
+run_dev bun tests/sql.ts
+run_dev sh tests/sql-terminal.sh
+run_dev sh tests/db.sh
+run_dev bun tests/usage.ts
+run_dev bun tests/usage-reads.ts
+docker run --network none --rm --hostname fixture_invalid "$image_prefix:dev" bun tests/usage-reads.ts
+run_dev sh tests/services.sh
+run_dev sh tests/chatgpt.sh
+run_dev sh tests/plugins.sh
+run_dev bun tests/plugin-cli.ts
+run_dev bun tests/plugin-io.ts
+run_dev bun tests/plugin-discovery.ts
+run_dev bun tests/plugin-hooks.ts
+run_dev bun tests/plugin-setup.ts
+run_dev sh tests/lifecycle.sh
+run_dev bun tests/daemon-hooks.ts
+run_dev bun tests/hub-refresh.ts
+run_dev bun tests/plugin-refresh.ts
+run_dev bun tests/status.ts
+run_dev bun tests/status-changes.ts
+run_dev bun tests/offline-status.ts
+run_dev bun tests/daemon-health.ts
+run_dev bun tests/doctor.ts
+run_dev bun tests/oauth-callback.ts
+run_dev bun tests/google-setup.ts
+run_dev bun tests/google-credentials.ts
+run_dev bun tests/service-concurrency.ts
+run_dev bun tests/setup-concurrency.ts
+run_dev bun tests/reauth.ts
+run_dev bun tests/choices.ts
+run_dev bun tests/profiles.ts
+run_dev bun tests/profile-list.ts
+run_dev bun tests/secrets.ts
+run_dev bun tests/secret-terminal.ts
+run_dev bun tests/prompt-terminal.ts
+run_dev bun tests/whatsapp-cli.ts
+run_dev bun tests/session-api.ts
+run_dev sh tests/sessions.sh
+run_dev bun tests/session-store.ts
+run_dev bun tests/daemon.ts
+run_dev bun tests/admin-profiles.ts
+run_dev bun tests/admin-access.ts
+run_dev bun tests/dashboard-check.ts
+run_dev bun tests/device.ts
+run_dev bun tests/hub-keys.ts
+run_dev bun tests/login-errors.ts
+run_dev bun tests/sdk-grant.ts
+run_dev bun tests/remote-client.ts
+run_dev bun tests/limits.ts
+build_test_image ui-test
+docker run --network none --rm "$image_prefix:ui-test"
+docker run --network none --rm "$image_prefix:ui-test" /work/browser-tests --ignored --exact google::gmail::pdf::print_gmail_pdf
+drop_test_image ui-test
+run_dev bun tests/passkeys.ts
+run_dev bun tests/definitions.ts
+run_dev bun tests/plugin-precedence.ts
+run_dev bun tests/mcp.ts
+run_dev bun tests/mcp-cache.ts
+run_dev bun tests/mcp-discovery.ts
+run_dev bun tests/mcp-management.ts
+run_dev bun tests/mcp-definitions.ts
+run_dev bun tests/mcp-cli.ts
+run_dev bun tests/mcp-grants.ts
+run_dev bun tests/mcp-oauth.ts
+run_dev bun tests/help.ts
+drop_test_image dev
+for target in standalone compatibility; do
+  build_test_image "$target"
+  image="$image_prefix:$target"
   docker run --rm --network none --entrypoint sh "$image" -ec "$(cat tests/runtime.sh)" sh "$target"
   hashes=$(docker run --rm --network none --entrypoint sha256sum "$image" /usr/local/bin/agentio /usr/local/bin/agentio-session)
   if [ "$target" = standalone ]; then
@@ -117,5 +127,6 @@ for image in agentio-rust agentio-rust-compat; do
     echo "Runtime binaries differ" >&2
     exit 1
   fi
+  drop_test_image "$target"
 done
 echo "Both runtime images contain identical Rust CLI and session binaries"

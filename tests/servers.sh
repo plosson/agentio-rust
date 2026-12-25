@@ -1,11 +1,17 @@
 #!/bin/sh
 # Orchestration only. The CLI and both disposable databases run inside Docker.
 set -eu
+cd "$(dirname "$0")/.."
+. ./tests/images.sh
 network="agentio-sql-tests-$$"
 cleanup() {
   docker rm -fv "$network-pg" "$network-my" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
+  cleanup_test_images
 }
+trap cleanup_test_images EXIT
+trap 'exit 1' HUP INT TERM
+build_test_image dev
 docker network create --internal "$network" >/dev/null
 trap cleanup EXIT
 docker run --network "$network" --name "$network-pg" --network-alias pg -d -e POSTGRES_PASSWORD=fixture -e POSTGRES_DB=test postgres:17 >/dev/null
@@ -15,7 +21,7 @@ for i in $(seq 1 90); do
      docker exec "$network-my" mysqladmin ping --host=127.0.0.1 --silent >/dev/null 2>&1; then break; fi
   sleep 1
 done
-docker run --rm --network "$network" agentio-rust-dev sh -ec '
+docker run --rm --network "$network" "$image_prefix:dev" sh -ec '
 export HOME="$(mktemp -d)" AGENTIO_PASSPHRASE="docker database fixture password"
 export AGENTIO_HOME="$HOME/config"
 r() { ./target/release/agentio "$@"; }
@@ -38,4 +44,4 @@ for name in postgres mysql; do
   echo "$name read and write policy checks passed"
 done
 '
-docker run --rm --network "$network" agentio-rust-dev bun tests/sql-servers.ts
+docker run --rm --network "$network" "$image_prefix:dev" bun tests/sql-servers.ts
