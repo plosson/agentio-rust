@@ -288,14 +288,7 @@ fn merge_tokens(mut c: Value, tokens: &Value, camel: bool) -> Value {
     // milliseconds. A string "0" means immediate expiry, numeric 0 does not.
     let seconds = &tokens["expires_in"];
     let expires = if js_truthy(seconds) {
-        crate::lifecycle::numeric_value(seconds).map(|s| {
-            let ms = chrono::Utc::now().timestamp_millis() as f64 + s * 1000.0;
-            if ms.fract() == 0. && ms.abs() <= 9_007_199_254_740_991. {
-                Value::from(ms as i64)
-            } else {
-                Value::from(ms)
-            }
-        })
+        Some(crate::lifecycle::token_expiry(tokens))
     } else {
         tokens.get("expiry_date").cloned()
     };

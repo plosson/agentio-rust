@@ -45,7 +45,7 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(scenario==="invalid"||scenario==="retry-invalid")return Response.json({error:"invalid_grant"},{status:400});
     if(scenario==="bad"||scenario==="retry-bad")return Response.json({error:"invalid_client",error_description:"Denied"},{status:400});
     if(scenario==="plain")return new Response("Temporarily unavailable",{status:503});
-    return Response.json({access_token:access,expires_in:3600,token_type:"Bearer",
+    return Response.json({access_token:access,expires_in:scenario==="short"?"600.5":scenario==="omitted"?undefined:3600,token_type:"Bearer",
       ...scenario==="omit"?{}:{refresh_token:refresh},
       ...scenario==="no-scope"||scenario==="omit"||scenario.endsWith("legacy")?{}:
         {scope:scenario==="spaces"?"  ":scenario==="scope-separator"?"read\tcustom  playlist-read-private":"user-read-private  playlist-read-private"}});
@@ -165,7 +165,9 @@ async function run(rust:boolean,args:string[],input:string){
     const c=saved.demo??saved.owner;
     assert.equal(c.accessToken,access);
     assert.equal(c.refreshToken,scenario==="omit"?"old-refresh":refresh);
-    assert(c.expiryDate>=start+3600000&&c.expiryDate<=Date.now()+3600000);
+    const lifetime=scenario==="short"?600500:3600000;
+    if(scenario==="omitted")assert.equal(c.expiryDate,null);
+    else assert(c.expiryDate>=start+lifetime&&c.expiryDate<=Date.now()+lifetime);
     delete c.expiryDate;
     if(args===check) {
       if(scenario==="rotate"){
@@ -190,7 +192,7 @@ async function compare(args:string[],mode:string,ok:boolean,input=code+"\n"){
 }
 try{
   for(const mode of ["retry-ok","retry-fails","retry-invalid","retry-bad","rotate"])await compare(check,mode,true,"");
-  for(const mode of ["legacy","remote-legacy","spaces","scope-separator"])await compare(renew,mode,true);
+  for(const mode of ["legacy","remote-legacy","spaces","scope-separator","short","omitted"])await compare(renew,mode,true);
   for(const mode of ["success","reader","denied","empty","deleted","unavailable"]){
     await compare(renew,"remote-"+mode,mode==="success");
   }

@@ -145,16 +145,12 @@ fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
     if code.is_some() && text(&v, "refresh_token").is_empty() {
         return Err(Error("AUTH_FAILED","Revolut did not return a refresh token\nSuggestion: Authorisation codes are single-use and expire within two minutes - request a fresh one".into()));
     }
-    let ttl = v["expires_in"]
-        .as_i64()
-        .filter(|n| (1..=31536000).contains(n))
-        .ok_or_else(bad)?;
     if text(&v, "access_token").is_empty() {
         return Err(bad());
     }
     let mut out = c.clone();
     out["accessToken"] = v["access_token"].clone();
-    out["expiryDate"] = json!(Utc::now().timestamp_millis() + ttl * 1000);
+    out["expiryDate"] = crate::lifecycle::token_expiry(&v);
     if code.is_some() {
         out["refreshToken"] = v["refresh_token"].clone()
     }

@@ -87,13 +87,7 @@ fn exchange(
         return Err(Error("AUTH_FAILED", "Missing Dropbox access token".into()));
     }
     credentials["accessToken"] = v["access_token"].clone();
-    let expires = v["expires_in"]
-        .as_i64()
-        .unwrap_or(14400)
-        .checked_mul(1000)
-        .and_then(|ms| chrono::Utc::now().timestamp_millis().checked_add(ms))
-        .ok_or_else(|| config("Invalid Dropbox token lifetime"))?;
-    credentials["expiryDate"] = expires.into();
+    credentials["expiryDate"] = crate::lifecycle::token_expiry(&v);
     Ok(credentials)
 }
 

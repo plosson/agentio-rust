@@ -60,13 +60,7 @@ fn exchange(endpoint: &str, mut credentials: Value, mut grant: Value) -> Result<
     if !text(&data, "refresh_token").is_empty() {
         credentials["refreshToken"] = data["refresh_token"].clone()
     }
-    let expires = data["expires_in"]
-        .as_i64()
-        .unwrap_or(3600)
-        .checked_mul(1000)
-        .and_then(|ms| chrono::Utc::now().timestamp_millis().checked_add(ms))
-        .ok_or_else(|| config("Invalid Atlassian token lifetime"))?;
-    credentials["expiryDate"] = expires.into();
+    credentials["expiryDate"] = crate::lifecycle::token_expiry(&data);
     Ok(credentials)
 }
 pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
@@ -91,7 +85,17 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     eprintln!("\nRe-authenticating {} / {id}...", a.arg(0)?);
     let next = profiles::renew_via_setup(a, id, &[])?;
     eprintln!("  Done ({})", text(&next, "siteUrl"));
-    Ok(profiles::merge_renewal(c, next))
+    Ok(replace_grant(c, next))
+}
+
+pub(super) fn replace_grant(existing: &Value, next: Value) -> Value {
+    // A new sign-in can select a different site or account. Only a
+    // refresh of the same grant may reuse its previous refresh token.
+    let mut metadata = existing.clone();
+    if let Some(fields) = metadata.as_object_mut() {
+        fields.remove("refreshToken");
+    }
+    profiles::merge_renewal(&metadata, next)
 }
 
 fn initial_at(

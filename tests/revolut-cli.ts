@@ -33,7 +33,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    if(mode==="echo-grant")return new Response(form.code||form.refresh_token,{status:400});
    if(mode.startsWith("oauth-"))return new Response("denied",{status:Number(mode.slice(6))});
    if(mode==="invalid-json")return new Response("unexpected");
-   return Response.json({access_token:token,expires_in:3600,token_type:"bearer",...mode==="no-refresh"?{}:{refresh_token:form.grant_type==="refresh_token"?"ignored":refresh}});
+   return Response.json({access_token:token,expires_in:mode==="short"?"600.5":mode==="omitted"?undefined:3600,token_type:"bearer",...mode==="no-refresh"?{}:{refresh_token:form.grant_type==="refresh_token"?"ignored":refresh}});
  }
  assert.equal(headers.get("authorization"),"Bearer "+token);
  const body=raw?JSON.parse(raw):null;
@@ -118,11 +118,11 @@ for(const flag of [["--private-key",home+"/invalid.pem"],["--private-key",home+"
  await compare([...setup,...flag],"",false,"error");
 for(const input of ["https://example.test/?error=denied","https://example.test/","https://"," "])await compare(setup,"",false,"error",input+"\n");
 await compare(["accounts"]);
-for(const scenario of ["","oauth-401","403"]){
+for(const scenario of ["","short","omitted","oauth-401","403"]){
  mode=scenario;
  const cmd=["profile","reauth","revolut","demo","--no-browser"];
  const expected=await run(cmd,code+"\n",false),actual=await run(cmd,code+"\n",true);
- try{assert.deepEqual(actual,expected);assert.equal(actual.status===0,!scenario)}
+ try{assert.deepEqual(actual,expected);assert.equal(actual.status===0,["","short","omitted"].includes(scenario))}
  catch(e){failures++;console.error("reauth",scenario,(e as Error).message.slice(0,800))}
  count++;
 }

@@ -74,14 +74,7 @@ fn tokens(endpoint: &str, mut c: Value, fields: &[(&str, &str)]) -> Result<Value
     if text(&c, "refreshToken").is_empty() {
         return Err(Error("AUTH_FAILED","Spotify did not return a refresh token\nSuggestion: Retry: agentio spotify profile add".into()));
     }
-    let now = Utc::now().timestamp_millis();
-    c["expiryDate"] = v["expires_in"]
-        .as_i64()
-        .unwrap_or(3600)
-        .checked_mul(1000)
-        .and_then(|ms| now.checked_add(ms))
-        .ok_or_else(|| config("Invalid Spotify token lifetime"))?
-        .into();
+    c["expiryDate"] = crate::lifecycle::token_expiry(&v);
     if let Some(scope) = v["scope"].as_str().filter(|s| !s.is_empty()) {
         c["scopes"] = json!(
             scope

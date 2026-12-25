@@ -20,11 +20,7 @@ fn fixture() {
             } else {
                 auth::refresh_at(&endpoint, &credentials)
             };
-            result.map(|mut v| {
-                let ms = v["expiryDate"].as_i64().unwrap() - chrono::Utc::now().timestamp_millis();
-                v["expiryDate"] = ((ms + 500) / 1000).into();
-                println!("{v}");
-            })
+            result.map(|v| println!("{v}"))
         }
         _ => {
             let args = Args::parse(

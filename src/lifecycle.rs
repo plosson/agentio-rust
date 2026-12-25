@@ -38,7 +38,7 @@ pub(crate) fn expired(value: &Value, deadline: i64) -> bool {
     numeric_value(value).is_some_and(|ms| ms <= deadline as f64)
 }
 
-pub(crate) fn numeric_value(value: &Value) -> Option<f64> {
+fn numeric_value(value: &Value) -> Option<f64> {
     match value {
         Value::Null => Some(0.0),
         Value::Bool(v) => Some(u8::from(*v) as f64),
@@ -46,6 +46,21 @@ pub(crate) fn numeric_value(value: &Value) -> Option<f64> {
         Value::String(s) => numeric_option(s),
         Value::Number(n) => n.as_f64(),
         _ => None,
+    }
+}
+
+/// OAuth providers report lifetimes in seconds. Bun stores Date.now() plus
+/// the numeric lifetime in milliseconds. An omitted or malformed lifetime
+/// becomes JSON null, so a later lookup treats the grant as stale.
+pub(crate) fn token_expiry(response: &Value) -> Value {
+    let Some(seconds) = response.get("expires_in").and_then(numeric_value) else {
+        return Value::Null;
+    };
+    let ms = chrono::Utc::now().timestamp_millis() as f64 + seconds * 1000.0;
+    if ms.fract() == 0. && ms.abs() <= 9_007_199_254_740_991. {
+        Value::from(ms as i64)
+    } else {
+        Value::from(ms)
     }
 }
 

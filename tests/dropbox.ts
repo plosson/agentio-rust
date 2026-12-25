@@ -32,7 +32,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,maxRequestBodySize:200*1024*
     calls.push([path,req.method,auth,Object.fromEntries(new URLSearchParams(await req.text()))]);
     if(Number(mode))return new Response("denied",{status:Number(mode)});
     if(mode==="invalid")return new Response("not JSON");
-    return Response.json({access_token:"new-access",refresh_token:mode==="missing"?undefined:"fresh",expires_in:14400,account_id:"replacement"});
+    return Response.json({access_token:"new-access",refresh_token:mode==="missing"?undefined:"fresh",expires_in:mode==="short"?30.5:mode==="string"?"7200":mode==="omitted"?undefined:mode==="null"?null:mode==="bad-life"?"oops":14400,account_id:"replacement"});
   }
   if(path.startsWith("/content/")){
     const bytes=await req.arrayBuffer();
@@ -77,6 +77,7 @@ function download(path?:string){
 }
 async function check(argv:string[],scenario="",input="",ro=false,hub=false,output?:string){
   mode=scenario; stdin=input; readOnly=ro; remote=hub; diagnostics="";
+  const start=Date.now();
   const token=["initial","refresh"].includes(argv[0]);
   const args=token||argv[0]==="authorize"?argv:["dropbox",...argv];
   const program=new Command();
@@ -89,10 +90,10 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
     if(argv[0]==="authorize")expected=oauth.buildAuthorizeUrl("demo key","challenge")+"\n";
     else if(argv[0]==="initial"){
       const {expiresIn,...data}=await oauth.exchangeCodeForTokens("fixture-code","demo","fixture-verifier");
-      expected=JSON.stringify({...data,appKey:"demo",expiryDate:expiresIn});
+      expected=JSON.stringify({...data,appKey:"demo",expiryDate:Date.now()+expiresIn*1000});
     }else if(argv[0]==="refresh"){
       const {accessToken,expiresIn}=await oauth.refreshDropboxToken("demo","fixture-refresh");
-      expected=JSON.stringify({...credentials,accessToken,expiryDate:expiresIn});
+      expected=JSON.stringify({...credentials,accessToken,expiryDate:Date.now()+expiresIn*1000});
     }else await program.parseAsync(args,{from:"user"});
   }catch(e){if(!e.code)throw e;diagnostics+=e.code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
   finally{console.log=log;console.error=error}
@@ -109,7 +110,14 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
     assert.deepEqual(requests,reference);
     assert.deepEqual(received,bytes);
     assert.equal(err,diagnostics);
-    if(token&&expected)assert.deepEqual(JSON.parse(actual!),JSON.parse(expected));
+    if(token&&expected){
+      const result=JSON.parse(actual!),target=JSON.parse(expected);
+      if(target.expiryDate!==null){
+        assert(Math.abs(result.expiryDate-target.expiryDate)<=Date.now()-start+10);
+        result.expiryDate=target.expiryDate;
+      }
+      assert.deepEqual(result,target);
+    }
     else assert.equal(actual,expected);
   }catch(e){
     failures++;
@@ -154,7 +162,7 @@ for(const answer of ["yes\n","n\n"])for(const kind of ["folder",""])await check(
 await check(["link","file","--temporary"],"","",true);
 for(const scenario of ["existing","empty"])await check(["link","path"],scenario);
 for(const scenario of ["400","401","403","404","429","500","err-path/not_found","err-malformed_path","err-conflict","err-no_write_permission","err-insufficient_space"])await check(["get","file"],scenario);
-for(const op of ["initial","refresh"])for(const scenario of ["","missing","invalid","400","401","403","429","500"])await check([op],scenario);
+for(const op of ["initial","refresh"])for(const scenario of ["","short","string","omitted","null","bad-life","missing","invalid","400","401","403","429","500"])await check([op],scenario);
 server.stop(true);
 assert.equal(failures,0);
 console.log("Matched "+count+" Dropbox operations, transfers and OAuth exchanges");

@@ -8,8 +8,8 @@ const app={clientId:"demo-id",clientSecret:"demo-secret"};
 mock.module("../../src/config/credentials",()=>({JIRA_OAUTH_CONFIG:app,ATLASSIAN_OAUTH_CONFIG:app}));
 const {performJiraOAuthFlow}=await import("../../src/plugins/jira/oauth");
 const {performConfluenceOAuthFlow}=await import("../../src/plugins/confluence/oauth");
-const {jiraCredentialLifecycle}=await import("../../src/plugins/jira/lifecycle");
-const {confluenceCredentialLifecycle}=await import("../../src/plugins/confluence/lifecycle");
+const {jiraCredentialLifecycle,reauthenticateJira}=await import("../../src/plugins/jira/lifecycle");
+const {confluenceCredentialLifecycle,reauthenticateConfluence}=await import("../../src/plugins/confluence/lifecycle");
 const {JiraClient}=await import("../../src/plugins/jira/client");
 const {ConfluenceClient}=await import("../../src/plugins/confluence/client");
 
@@ -22,7 +22,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push([req.method,u.pathname+u.search,req.headers.get("authorization"),grant]);
   if(grant){
     if(mode==="reject")return new Response("denied",{status:400});
-    return Response.json({access_token:"new-access",refresh_token:mode==="retain"?undefined:"new-refresh",expires_in:3600});
+    return Response.json({access_token:"new-access",refresh_token:mode==="retain"?undefined:"new-refresh",expires_in:mode==="short"?75.25:mode==="string"?"7200":mode==="omitted"?undefined:3600});
   }
   if(u.pathname.endsWith("/accessible-resources")){
     if(mode==="forbidden")return new Response("denied",{status:403});
@@ -62,7 +62,7 @@ async function check(svc:string,op:string,scenario=""){
   if(mode==="invalid-expiry")c.expiryDate="invalid";
   let expected:any,url="";
   try{
-    if(op==="setup"){
+    if(op==="setup"||op==="renew"){
       const context=createSetupContext({noBrowser:true});
       context.oauth=async options=>{
         assert.equal(options.serviceName,"Atlassian");
@@ -71,7 +71,10 @@ async function check(svc:string,op:string,scenario=""){
         return {code:"fixture-code",redirectUri};
       };
       if(tty)context.ask=async spec=>spec.choices![1].value;
-      expected=await (jira?performJiraOAuthFlow:performConfluenceOAuthFlow)(context);
+      context.log=()=>{};
+      expected=op==="renew"
+        ?await (jira?reauthenticateJira:reauthenticateConfluence)(c,"demo",context)
+        :await (jira?performJiraOAuthFlow:performConfluenceOAuthFlow)(context);
     }else if(op==="validate"){
       expected=await (jira?new JiraClient(c):new ConfluenceClient(c)).validate();
     }else{
@@ -79,6 +82,7 @@ async function check(svc:string,op:string,scenario=""){
       expected=due&&lifecycle.applies(c)?await lifecycle.refresh(c):null;
     }
     if(expected?.expiryDate)expected.expiryDate=Math.round((expected.expiryDate-Date.now())/1000);
+    if(Number.isNaN(expected?.expiryDate))expected.expiryDate=null;
   }catch(e){
     expected={error:e.code||"UNKNOWN_ERROR",detail:e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")};
   }
@@ -87,14 +91,14 @@ async function check(svc:string,op:string,scenario=""){
   const child=Bun.spawn(tty?["script","-qec",args.join(" "),"/dev/null"]:args,{
     env:{...process.env,AGENTIO_ATLASSIAN_CLIENT_ID:app.clientId,AGENTIO_ATLASSIAN_CLIENT_SECRET:app.clientSecret,
       ATL_INPUT:JSON.stringify(c),ATL_SERVICE:svc,ATL_OP:op,ATL_BASE:server.url.origin},
-    stdin:op==="setup"?Buffer.from("fixture-code\n"+(tty?"\x1b[B\n":"")):"ignore",
+    stdin:op==="setup"||op==="renew"?Buffer.from("fixture-code\n"+(tty?"\x1b[B\n":"")):"ignore",
     stdout:"pipe",stderr:"pipe",timeout:10000
   });
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   assert.equal(code,0,err+out);
   const result=out.match(/RESULT ([^\r\n]+)/);
   assert(result,err+out);
-  assert.deepEqual(JSON.parse(result[1]),expected);
+  assert.deepEqual(JSON.parse(result[1]),JSON.parse(JSON.stringify(expected)));
   assert.deepEqual(calls.splice(0),reference);
   if(op==="setup"){
     const transcript=tty?out:err;
@@ -110,8 +114,9 @@ async function check(svc:string,op:string,scenario=""){
   count++;
 }
 for(const svc of ["jira","confluence"]){
-  for(const mode of ["","none","multiple","reject","forbidden","tty"])await check(svc,"setup",mode);
-  for(const op of ["local","hub","forced"])for(const mode of ["","absent","unset","expired","retain","reject","string-expiry","fractional-expiry","null-expiry","invalid-expiry"])await check(svc,op,mode);
+  for(const mode of ["","short","string","omitted","none","multiple","reject","forbidden","tty"])await check(svc,"setup",mode);
+  for(const mode of ["","retain","reject","none","multiple"])await check(svc,"renew",mode);
+  for(const op of ["local","hub","forced"])for(const mode of ["","short","string","omitted","absent","unset","expired","retain","reject","string-expiry","fractional-expiry","null-expiry","invalid-expiry"])await check(svc,op,mode);
   for(const mode of ["","401","403","404","429","500"])await check(svc,"validate",mode);
 }
 for(const mode of ["fallback","email","site"])await check("jira","validate",mode);

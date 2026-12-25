@@ -18,18 +18,24 @@ fn invoke() -> Result<Value> {
     let c: Value = serde_json::from_str(&std::env::var("ATL_INPUT").unwrap()).unwrap();
     let token = format!("{base}/oauth/token");
     match op.as_str() {
-        "setup" => {
+        "setup" | "renew" => {
             let mut store = Target(json!({}));
-            let args = Args::parse(
+            let mut args = Args::parse(
                 &crate::catalog::load(),
                 &["profile", "add", &svc, "--no-browser"],
             )?;
-            auth::setup_at(
+            if op == "renew" {
+                args.flags.insert("renewal".into(), vec!["true".into()]);
+            }
+            let setup = auth::setup_at(
                 &args,
                 &token,
                 &format!("{base}/oauth/token/accessible-resources"),
-            )?
-            .save(&mut store, &svc, &args)?;
+            )?;
+            if op == "renew" {
+                return Ok(auth::replace_grant(&c, setup.credentials));
+            }
+            setup.save(&mut store, &svc, &args)?;
             let profile = text(&store.0["config"]["profiles"][&svc][0], "name").to_owned();
             Ok(store.0["credentials"][&svc][profile].take())
         }
