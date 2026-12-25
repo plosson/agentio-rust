@@ -122,6 +122,7 @@ impl Report {
         let cat = &state.extensions;
         let credentials = &data["credentials"][svc][id];
         let spec = &cat["external"][svc];
+        let json = state.json;
         let validate = |data: &Value, forced: bool| -> Result<Step> {
             let (svc, id) = (svc.clone(), id.clone());
             let cat = if spec.is_object() {
@@ -132,6 +133,7 @@ impl Report {
             let def = data["config"]["mcp"][&svc].clone();
             let c = data["credentials"][&svc][&id].clone();
             let worker = std::thread::Builder::new().spawn(move || {
+                let _session = crate::external::Session::worker(json);
                 let result = status::validate_profile(&svc, &id, &cat, &def, &c);
                 (c, def, result)
             })?;
@@ -184,7 +186,7 @@ impl Report {
                 if let Some((_, old, def)) = &previous {
                     crate::lifecycle::ensure_current(data, svc, id, old, def)?;
                 }
-                job.advance(data, cat);
+                job.advance(data, cat, json);
                 if !job.ready() {
                     self.step = Step::Exchange(job, previous);
                     return Ok(());

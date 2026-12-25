@@ -578,7 +578,7 @@ pub fn run(
         }
         if let Some(data) = &state.data {
             for (job, _) in &mut state.refresh.running {
-                job.advance(data, &state.extensions);
+                job.advance(data, &state.extensions, state.json);
             }
         }
         if completed.is_none() && keepalive.poll(&mut state, home, path, request.as_ref()) {

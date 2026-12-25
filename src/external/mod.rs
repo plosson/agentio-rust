@@ -51,30 +51,39 @@ fn exception(v: &Value) -> Option<Error> {
 }
 // A CLI invocation imports each trusted module once. The daemon executes
 // hooks on independent worker threads so slow providers cannot block peers.
+#[derive(Default)]
+struct Runtime {
+    host: Option<Host>,
+    redirect_logs: bool,
+}
 thread_local! {
-    static HOST: std::cell::RefCell<Option<Host>> = const { std::cell::RefCell::new(None) };
+    static RUNTIME: std::cell::RefCell<Runtime> = Default::default();
 }
 
 pub struct Session;
 impl Session {
+    // Set the policy before a worker imports its first module. A replacement
+    // host after a transport failure must inherit the same output policy.
+    pub fn worker(json: bool) -> Self {
+        let session = Self;
+        if json {
+            session.redirect_logs();
+        }
+        session
+    }
     pub fn redirect_logs(&self) {
-        HOST.with_borrow_mut(|slot| {
-            if let Some(host) = slot {
-                host.redirect_logs = true;
-            }
-        });
+        RUNTIME.with_borrow_mut(|runtime| runtime.redirect_logs = true);
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        HOST.with_borrow_mut(Option::take);
+        RUNTIME.with_borrow_mut(|runtime| *runtime = Runtime::default());
     }
 }
 
 struct Host {
     child: std::process::Child,
     channel: BufReader<UnixStream>,
-    redirect_logs: bool,
 }
 impl Drop for Host {
     fn drop(&mut self) {
@@ -100,7 +109,6 @@ impl Host {
         Ok(Self {
             child,
             channel: BufReader::new(parent),
-            redirect_logs: false,
         })
     }
     fn send(&mut self, message: &Value) -> Result<()> {
@@ -151,12 +159,13 @@ impl Host {
 }
 fn invoke(path: &Path, mut input: Value) -> Result<Value> {
     input["path"] = json!(path);
-    let mut reply = HOST.with_borrow_mut(|slot| {
+    let mut reply = RUNTIME.with_borrow_mut(|runtime| {
+        let slot = &mut runtime.host;
         if slot.is_none() {
             *slot = Some(Host::start()?);
         }
         let host = slot.as_mut().unwrap();
-        if host.redirect_logs {
+        if runtime.redirect_logs {
             input["redirectLogs"] = json!(true);
         }
         let result = host.request(&input);

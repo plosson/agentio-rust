@@ -1,12 +1,12 @@
 //! Refresh idle profiles on unlock, then wait a full interval after each pass.
 //! The network worker only sees a single profile. The event loop retains the
 //! passphrase, checks the current vault and commits any replacement.
-use super::refresh::Job;
+use super::refresh::{Failure, Job};
 use super::*;
 use std::collections::VecDeque;
 
 fn hours(raw: &str, json: bool) -> f64 {
-    if raw.trim().is_empty() {
+    if raw.trim_matches(crate::cli::js_space).is_empty() {
         return 168.;
     }
     let Some(value) = crate::cli::numeric_option(raw).filter(|v| v.is_finite() && *v >= 0.) else {
@@ -145,22 +145,25 @@ impl Keepalive {
         };
         let mut changed = false;
         if let Some(mut job) = self.job.take() {
-            job.advance(data, &state.extensions);
+            job.advance(data, &state.extensions, state.json);
             if !job.ready() {
                 self.job = Some(job);
                 return false;
             }
             let profile = format!("{}/{}", job.service, job.name);
-            match job
-                .finish(home, path, password, data, |_| Ok(()))
-                .map_err(|e| e.into_error())
-            {
+            match job.finish(home, path, password, data, |_| Ok(())) {
                 Ok(true) => {
                     pass.refreshed += 1;
                     changed = true
                 }
                 Ok(false) => pass.fresh += 1,
-                Err(e) => pass.failure(state.json, &profile, e.0),
+                // A plain plugin exception has no CLI code. Report the
+                // redacted service message, never an internal vault error.
+                Err(Failure::Service(e)) if e.0 == "UNKNOWN_ERROR" => {
+                    let reason = e.message().replace(['\r', '\n'], " ");
+                    pass.failure(state.json, &profile, &reason);
+                }
+                Err(e) => pass.failure(state.json, &profile, e.into_error().0),
             }
         }
         while let Some((svc, id)) = pass.queue.pop_front() {
@@ -213,6 +216,8 @@ fn interval_limits() {
         ("0x0", 0.),
         (" 0X18 ", 24.),
         ("0b10", 2.),
+        ("\u{feff}2\u{feff}", 2.),
+        ("\u{85}2", 168.),
         ("0o10", 8.),
         ("0.5", 1.),
         ("24.25", 24.25),

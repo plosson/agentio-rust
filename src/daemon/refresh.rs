@@ -81,17 +81,19 @@ impl Job {
     }
     // Leave one event loop iteration between acquisition and dispatch so
     // the vault snapshot includes any changes made by the previous holder.
-    pub fn advance(&mut self, data: &Value, extensions: &Value) {
+    pub fn advance(&mut self, data: &Value, extensions: &Value, json: bool) {
         if matches!(self.work, Work::Running(_) | Work::Failed(_)) {
             return;
         }
         self.work =
             match std::mem::replace(&mut self.work, Work::Failed(config("Refresh interrupted"))) {
                 Work::Waiting(lock, policy) => Self::acquire(lock, policy),
-                Work::Acquired(lock, policy) => match self.launch(data, extensions, policy, lock) {
-                    Ok(worker) => Work::Running(worker),
-                    Err(e) => Work::Failed(e),
-                },
+                Work::Acquired(lock, policy) => {
+                    match self.launch(data, extensions, policy, lock, json) {
+                        Ok(worker) => Work::Running(worker),
+                        Err(e) => Work::Failed(e),
+                    }
+                }
                 other => other,
             }
     }
@@ -101,6 +103,7 @@ impl Job {
         extensions: &Value,
         policy: Refresh,
         lock: fs::File,
+        json: bool,
     ) -> Result<JoinHandle<Exchange>> {
         let (service, name) = (self.service.clone(), self.name.clone());
         let old = data["credentials"][&service][&name].clone();
@@ -116,6 +119,7 @@ impl Job {
         }
         let (svc, id) = (service, name);
         let thread = std::thread::Builder::new().spawn(move || {
+            let _session = crate::external::Session::worker(json);
             let result = exchange(&svc, &id, &old, &definition, &cat, policy)
                 .map_err(|e| safe_error(&svc, &cat, &old, e));
             Exchange {

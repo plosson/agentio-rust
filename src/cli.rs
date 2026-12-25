@@ -408,7 +408,7 @@ fn unknown_name<'a>(
 
 /// Numeric options whose reference parser uses Number rather than parseInt.
 pub fn numeric_option(input: &str) -> Option<f64> {
-    let raw = input.trim();
+    let raw = input.trim_matches(js_space);
     match raw.get(..2) {
         Some("0x" | "0X") => u64::from_str_radix(&raw[2..], 16).ok().map(|n| n as f64),
         Some("0o" | "0O") => u64::from_str_radix(&raw[2..], 8).ok().map(|n| n as f64),
