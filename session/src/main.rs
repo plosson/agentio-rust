@@ -422,7 +422,17 @@ let _=db.add(&chat,json!({"id":ctx.info.id.to_string(),"at":ctx.info.timestamp.a
     if !pairing && client.pn().is_none() {
         state.lock().unwrap().missing();
     } else if init_frame["offline"] != true {
-        tokio::spawn(bot.run());
+        let worker = tokio::spawn(bot.run());
+        let connection = state.clone();
+        let archive = db.clone();
+        tokio::spawn(async move {
+            let completion = worker.await.ok();
+            if connection.lock().unwrap().finished(completion.as_ref())
+                && archive.lock().unwrap().unlink().is_err()
+            {
+                eprintln!("WhatsApp logout could not be saved");
+            }
+        });
     }
     while let Some(line) = input.next_line().await? {
         let request: Value = serde_json::from_str(&line)?;
