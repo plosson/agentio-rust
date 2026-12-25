@@ -228,6 +228,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
             Some("elastic") => elastic::prepare(&mut a)?,
             Some("claude") => claude::prepare(&mut a)?,
             Some("slack") => slack::prepare(&mut a)?,
+            Some("revolut") => revolut::prepare(&a)?,
             Some("recommand") => recommand::prepare(&mut a)?,
             Some("higgsfield") => higgsfield::validate_args(&a)?,
             Some("jev") => jev::prepare(&mut a)?,

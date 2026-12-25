@@ -4,7 +4,7 @@ fn confirm(a: &Args, msg: String) -> Result<bool> {
         return Ok(true);
     }
     let yes = matches!(
-        prompt(&format!("{msg}? [y/N]"), false)?
+        prompt(&format!("{msg}? (y/n)"), false)?
             .to_lowercase()
             .as_str(),
         "yes" | "y"
@@ -33,29 +33,34 @@ fn describe(v: &Value) -> String {
         format!(r#""{}""#, text(v, "name"))
     }
 }
-fn pay(api: &Api, a: &Args) -> Result<Value> {
-    let from = required(a, "from")?;
-    let to = required(a, "to")?;
-    let raw_amount = required(a, "amount")?;
-    let amount = raw_amount
-        .trim()
-        .parse::<f64>()
-        .ok()
+pub(super) fn payment_options(a: &Args) -> Result<(f64, Option<String>)> {
+    if let Some(date) = a.get("on").filter(|s| !s.is_empty()) {
+        let valid = date.len() == 10
+            && date.bytes().enumerate().all(|(i, b)| {
+                if i == 4 || i == 7 {
+                    b == b'-'
+                } else {
+                    b.is_ascii_digit()
+                }
+            });
+        if !valid {
+            return Err(invalid(format!(
+                r#"--on must be a date as YYYY-MM-DD, got "{date}""#
+            )));
+        }
+    }
+    let raw_amount = a.get("amount").unwrap_or_default();
+    let amount = numeric_option(raw_amount)
         .filter(|n| n.is_finite() && *n > 0.)
         .ok_or_else(|| {
             invalid(format!(
                 r#"--amount must be a positive number, got "{raw_amount}""#
             ))
         })?;
-    let currency = required(a, "currency")?.trim().to_uppercase();
-    if let Some(date) = a.get("on") {
-        if date.len() != 10 || chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
-            return Err(invalid(format!(
-                r#"--on must be a date as YYYY-MM-DD, got "{date}""#
-            )));
-        }
-    }
-    let charge = a.get("charge-bearer").map(|s| s.trim().to_lowercase());
+    let charge = a
+        .get("charge-bearer")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim().to_lowercase());
     if charge
         .as_deref()
         .is_some_and(|s| !matches!(s, "shared" | "debtor"))
@@ -65,6 +70,26 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
             a.get("charge-bearer").unwrap_or_default()
         )));
     }
+    Ok((amount, charge))
+}
+pub(super) fn validate_counterparty(a: &Args) -> Result<()> {
+    if required(a, "company-name").is_err()
+        && (required(a, "first-name").is_err() || required(a, "last-name").is_err())
+    {
+        return Err(invalid(
+            "A counterparty needs a name\nSuggestion: Pass --company-name, or both --first-name and --last-name",
+        ));
+    }
+    if required(a, "iban").is_err() && required(a, "account-no").is_err() {
+        return Err(invalid("Pass --iban or --account-no"));
+    }
+    Ok(())
+}
+fn pay(api: &Api, a: &Args) -> Result<Value> {
+    let (amount, charge) = payment_options(a)?;
+    let from = required(a, "from")?;
+    let to = required(a, "to")?;
+    let currency = required(a, "currency")?.trim().to_uppercase();
     let raw = api.get("/accounts")?;
     let accounts = raw.as_array().ok_or_else(malformed)?;
     let source = accounts
@@ -72,17 +97,21 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
         .find(|x| x["id"] == from)
         .ok_or_else(|| Error("NOT_FOUND", format!("--from \"{from}\" is not one of your accounts\nSuggestion: Run: agentio revolut accounts")))?;
     if let Some(target) = accounts.iter().find(|x| x["id"] == to) {
-        if a.has("to-account") || a.has("to-card") {
+        if a.get("to-account").is_some_and(|s| !s.is_empty())
+            || a.get("to-card").is_some_and(|s| !s.is_empty())
+        {
             return Err(invalid(
                 "--to-account and --to-card only apply to counterparty payments",
             ));
         }
-        if charge.is_some() || a.has("reason-code") {
+        if charge.is_some() || a.get("reason-code").is_some_and(|s| !s.is_empty()) {
             return Err(invalid(
                 "--charge-bearer and --reason-code only apply to counterparty payments",
             ));
         }
-        if a.has("on") || a.has("title") {
+        if a.get("on").is_some_and(|s| !s.is_empty())
+            || a.get("title").is_some_and(|s| !s.is_empty())
+        {
             return Err(invalid(format!(
                 "--on and --title only apply to counterparty payments\nSuggestion: \"{to}\" is your own account, so the money moves immediately and there is no draft to schedule or name"
             )));
@@ -114,10 +143,16 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
         let mut b = json!({"request_id":rid,"source_account_id":from,"target_account_id":to,"amount":amount,"currency":currency});
         fields(a, &mut b, "reference");
         let v = api.call("POST", "/transfer", b).map_err(|Error(k, msg)| {
-            Error(
-                k,
-                format!("{msg}. Check the transaction status before retrying. Request ID {rid}"),
-            )
+            if k == "NETWORK_ERROR" {
+                Error(
+                    k,
+                    format!(
+                        "{msg}. Check the transaction status before retrying. Request ID {rid}"
+                    ),
+                )
+            } else {
+                Error(k, msg)
+            }
         })?;
         let result = output::map("transfer", &v);
         if a.get("format") != Some("json") {
@@ -132,21 +167,21 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
         return Err(malformed());
     }
     let mut payment = json!({"account_id":from,"receiver":{"counterparty_id":to},"amount":amount,"currency":currency,"reference":reference});
-    if let Some(s) = a.get("to-account") {
+    if let Some(s) = a.get("to-account").filter(|s| !s.is_empty()) {
         payment["receiver"]["account_id"] = json!(s)
     }
-    if let Some(s) = a.get("to-card") {
+    if let Some(s) = a.get("to-card").filter(|s| !s.is_empty()) {
         payment["receiver"]["card_id"] = json!(s)
     }
     if let Some(s) = charge {
         payment["charge_bearer"] = json!(s)
     }
-    if let Some(s) = a.get("reason-code") {
+    if let Some(s) = a.get("reason-code").filter(|s| !s.is_empty()) {
         payment["transfer_reason_code"] = json!(s)
     }
     let mut b = json!({"payments":[payment]});
     fields(a, &mut b, "title");
-    if let Some(s) = a.get("on") {
+    if let Some(s) = a.get("on").filter(|s| !s.is_empty()) {
         b["schedule_for"] = json!(s)
     }
     let v = api.call("POST", "/payment-drafts", b)?;
@@ -154,6 +189,7 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
     if a.get("format") != Some("json") {
         let when = a
             .get("on")
+            .filter(|s| !s.is_empty())
             .map(|d| format!(", scheduled for {d}"))
             .unwrap_or_default();
         let summary = format!(
@@ -178,16 +214,8 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             "company-name bank-country currency iban bic account-no sort-code routing-number email phone",
         );
         if !b["company_name"].is_string() {
-            if required(a, "first-name").is_err() || required(a, "last-name").is_err() {
-                return Err(invalid(
-                    "A counterparty needs a name\nSuggestion: Pass --company-name, or both --first-name and --last-name",
-                ));
-            }
             b["individual_name"] =
                 json!({"first_name":required(a,"first-name")?,"last_name":required(a,"last-name")?})
-        }
-        if b["iban"].is_null() && b["account_no"].is_null() {
-            return Err(invalid("Pass --iban or --account-no"));
         }
         return Ok(output::map(op, &api.call("POST", "/counterparty", b)?));
     }

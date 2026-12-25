@@ -143,7 +143,9 @@ Falco preserves embedded PDFs. When a Peppol invoice or credit note contains no 
 
 Falco checks the invoice register before falling back to the Peppol inbox for payment status changes. After an accepted write it reads the status back. If confirmation fails, the CLI reports the accepted write as unverified. Import checks the returned import state separately from the visibility of the new register entry. Docker tests cover delayed results and failed confirmation reads with synthetic data.
 
-The Revolut comparison runs the Bun client and Rust response mapping on the same fixtures. It checks JSON data, text views, CSV escaping and payment summaries. The mock API tests distinguish transfers between owned accounts from drafts for counterparties, and exercise receipt downloads without contacting a bank.
+Revolut uses a certificate-backed OAuth client. Register the public certificate with Revolut Business and give the matching RSA private key to profile setup. The vault host signs each token request. Refresh keeps the original refresh token, and the hub omits the private key and refresh token from credentials sent to clients.
+
+The Revolut Docker tests compare CLI output, API requests and saved receipts against Bun. A loopback server verifies the client assertions using a disposable key. The tests distinguish transfers between owned accounts from drafts for counterparties, check cancellation and read-only access, and simulate receipt failures during CSV exports. They do not contact a bank.
 
 Slack supports user tokens and incoming webhooks. Use `agentio slack profile add --token` to connect a user account. Webhook setup sends a test message to the selected channel. User tokens support direct messages, channel administration and canvas editing. Bulk channel changes resolve targets before writing and report partial failures.
 

@@ -1,16 +1,24 @@
 use crate::{
     cli::*,
-    google::{enc, items, query, text},
+    google::{enc, items, text},
     plugins::Context,
     profiles, services,
 };
 use serde_json::{Value, json};
 mod auth;
 pub use auth::{refresh, setup, signin};
+#[cfg(test)]
+mod comparison;
 mod display;
 mod output;
 mod writes;
 fn base(c: &Value) -> Result<&'static str> {
+    #[cfg(test)]
+    if let Ok(origin) = std::env::var("REVOLUT_FIXTURE") {
+        assert!(origin.starts_with("http://127.0.0.1:"));
+        static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        return Ok(URL.get_or_init(|| format!("{origin}/{}/api/1.0", text(c, "environment"))));
+    }
     match text(c, "environment") {
         "production" => Ok("https://b2b.revolut.com/api/1.0"),
         "sandbox" => Ok("https://sandbox-b2b.revolut.com/api/1.0"),
@@ -28,20 +36,27 @@ fn segment(s: &str) -> Result<String> {
     if matches!(s.trim(), "" | "." | "..") {
         return Err(invalid("Invalid resource ID"));
     }
-    Ok(enc(s))
+    Ok(services::encode_component(s))
 }
-fn check_status(res: &mut ureq::http::Response<ureq::Body>, receipt: bool) -> Result<()> {
-    let status = res.status().as_u16();
-    if res.status().is_success() {
-        return Ok(());
-    }
-    let code = match status {
+fn status_code(status: u16) -> &'static str {
+    match status {
         401 => "AUTH_FAILED",
         403 => "PERMISSION_DENIED",
         404 => "NOT_FOUND",
         429 => "RATE_LIMITED",
         _ => "API_ERROR",
-    };
+    }
+}
+fn check_status(
+    res: &mut ureq::http::Response<ureq::Body>,
+    receipt: bool,
+    token: &str,
+) -> Result<()> {
+    let status = res.status().as_u16();
+    if res.status().is_success() {
+        return Ok(());
+    }
+    let code = status_code(status);
     let hint = match status {
         401 => "\nSuggestion: Run: agentio revolut profile add to re-authorise",
         403 if receipt => {
@@ -55,6 +70,11 @@ fn check_status(res: &mut ureq::http::Response<ureq::Body>, receipt: bool) -> Re
         .limit(64 * 1024)
         .read_to_string()
         .unwrap_or_default();
+    let body = if token.is_empty() {
+        body
+    } else {
+        body.replace(token, "[redacted]")
+    };
     Err(Error(
         code,
         format!("Revolut API error ({status}): {body}{hint}"),
@@ -73,7 +93,7 @@ impl<'a> Api<'a> {
     }
     fn call(&self, m: &str, p: &str, b: Value) -> Result<Value> {
         let mut res = services::request_raw(m, &format!("{}{p}", self.base), Some(self.token), b)?;
-        check_status(&mut res, false)?;
+        check_status(&mut res, false, self.token)?;
         if res.status() == 204 {
             return Ok(Value::Null);
         }
@@ -104,13 +124,36 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
         }
     ))
 }
+fn limit(a: &Args, key: &str) -> Result<String> {
+    let n = decimal_prefix(a.get(key).unwrap_or("100"));
+    if n == "NaN" || n == "0" || n.starts_with('-') {
+        return Err(invalid(format!("--{key} must be a positive number")));
+    }
+    Ok(n)
+}
+pub(crate) fn prepare(a: &Args) -> Result<()> {
+    match a.path[1..].join(" ").as_str() {
+        "transactions" | "expenses" => {
+            limit(a, "count")?;
+        }
+        "links list" => {
+            limit(a, "limit")?;
+        }
+        "pay" => {
+            writes::payment_options(a)?;
+        }
+        "counterparties add" => writes::validate_counterparty(a)?,
+        _ => (),
+    }
+    Ok(())
+}
 fn execute(ctx: &Context, api: &Api) -> Result<Value> {
     let a = ctx.args;
     let action = ctx.op();
     let op = action.as_str();
     let mut q = Vec::new();
     let mut filter = |k: &'static str| {
-        if let Some(s) = a.get(k) {
+        if let Some(s) = a.get(k).filter(|s| !s.is_empty()) {
             q.push((
                 if k == "created-before" {
                     "created_before"
@@ -131,14 +174,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
         "transactions" | "expenses" | "links list" => {
             let links = op == "links list";
             let key = if links { "limit" } else { "count" };
-            let max = if op == "expenses" { 500 } else { 1000 };
-            let n = a
-                .get(key)
-                .unwrap_or("100")
-                .parse::<usize>()
-                .ok()
-                .filter(|n| (1..=max).contains(n))
-                .ok_or_else(|| invalid(format!("--{key} must be between 1 and {max}")))?;
+            let n = limit(a, key)?;
             if links {
                 filter("created-before")
             } else {
@@ -150,22 +186,25 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
                     filter("type")
                 }
             }
-            q.push((key, n.to_string()));
-            query(
-                if links {
-                    "/payout-links"
-                } else if op == "expenses" {
-                    "/expenses"
-                } else {
-                    "/transactions"
-                },
-                &q,
-            )
+            q.push((key, n));
+            let path = if links {
+                "/payout-links"
+            } else if op == "expenses" {
+                "/expenses"
+            } else {
+                "/transactions"
+            };
+            let mut params = url::form_urlencoded::Serializer::new(String::new());
+            params.extend_pairs(q);
+            format!("{path}?{}", params.finish())
         }
-        "drafts list" => query(
-            "/payment-drafts",
-            &[("source", a.get("source").unwrap_or("api").into())],
-        ),
+        "drafts list" => match a.get("source").unwrap_or("api") {
+            "" => "/payment-drafts".to_owned(),
+            source => format!(
+                "/payment-drafts?source={}",
+                services::encode_component(source)
+            ),
+        },
         "transaction" | "expense" | "receipt" | "counterparties get" | "drafts get"
         | "links get" => {
             let root = match op {
@@ -245,7 +284,7 @@ pub fn run(ctx: &Context) -> Result<()> {
         }
     }
     if op == "expenses"
-        && let Some(dir) = a.get("receipts")
+        && let Some(dir) = a.get("receipts").filter(|s| !s.is_empty())
     {
         output::receipts(&api, a, v.as_array().unwrap(), dir, true)?
     }

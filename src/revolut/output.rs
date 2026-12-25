@@ -14,6 +14,11 @@ fn select(v: &Value, keys: &str) -> Value {
     }
     out
 }
+fn extend(out: &mut Value, v: &Value, keys: &str) {
+    if let Value::Object(map) = select(v, keys) {
+        out.as_object_mut().unwrap().extend(map)
+    }
+}
 fn copy(v: &mut Value, key: &str, x: &Value) {
     if !x.is_null() {
         v[key] = x.clone()
@@ -31,12 +36,18 @@ fn person(v: &Value) -> String {
         .into()
 }
 fn payment(v: &Value) -> Value {
-    let mut out = select(
-        v,
-        "id currency account_id state reason error_message reference transfer_reason_code",
-    );
-    out["amount"] = v["amount"].get("amount").cloned().unwrap_or(json!(0));
-    copy(&mut out, "currency", &v["amount"]["currency"]);
+    let mut out = select(v, "id");
+    out["amount"] = v["amount"]["amount"]
+        .as_number()
+        .cloned()
+        .map(Value::Number)
+        .unwrap_or(json!(0));
+    if v["amount"]["currency"].is_null() {
+        copy(&mut out, "currency", &v["currency"])
+    } else {
+        out["currency"] = v["amount"]["currency"].clone()
+    }
+    copy(&mut out, "accountId", &v["account_id"]);
     for (k, f) in [
         ("counterparty_id", "counterpartyId"),
         ("account_id", "counterpartyAccountId"),
@@ -44,10 +55,18 @@ fn payment(v: &Value) -> Value {
     ] {
         copy(&mut out, f, &v["receiver"][k])
     }
+    extend(
+        &mut out,
+        v,
+        "state reason error_message reference transfer_reason_code",
+    );
     let c = &v["current_charge_options"];
     if c.is_object() {
-        let mut charge = select(c, "rate");
+        let mut charge = json!({});
         for k in ["from", "to", "fee"] {
+            if k == "fee" {
+                copy(&mut charge, "rate", &c["rate"])
+            }
             for f in ["amount", "currency"] {
                 copy(
                     &mut charge,
@@ -74,12 +93,15 @@ pub(super) fn map(op: &str, v: &Value) -> Value {
             out
         }
         "links list" | "links get" => {
-            let mut out = select(
-                v,
-                "id state created_at updated_at counterparty_name request_id expiry_date account_id amount currency url reference transfer_reason_code counterparty_id transaction_id cancellation_reason",
-            );
+            let mut out = select(v, "id state created_at updated_at counterparty_name");
             out["saveCounterparty"] = json!(v["save_counterparty"] == true);
+            extend(&mut out, v, "request_id expiry_date");
             out["payoutMethods"] = json!(items(v, "payout_methods"));
+            extend(
+                &mut out,
+                v,
+                "account_id amount currency url reference transfer_reason_code counterparty_id transaction_id cancellation_reason",
+            );
             out
         }
         "transaction" | "transactions" => {
@@ -98,10 +120,7 @@ pub(super) fn map(op: &str, v: &Value) -> Value {
             out
         }
         "expense" | "expenses" | "receipt" => {
-            let mut out = select(
-                v,
-                "id state expense_date completed_at description category transaction_id currency",
-            );
+            let mut out = select(v, "id state expense_date completed_at");
             let money = if v["spent_amount"].is_object() {
                 &v["spent_amount"]
             } else {
@@ -111,11 +130,17 @@ pub(super) fn map(op: &str, v: &Value) -> Value {
             if amount.is_number() {
                 out["amount"] = amount.clone()
             }
-            copy(&mut out, "currency", &money["currency"]);
+            if !money["currency"].is_null() {
+                out["currency"] = money["currency"].clone()
+            } else {
+                extend(&mut out, v, "currency")
+            }
+            extend(&mut out, v, "description");
+            copy(&mut out, "category", &v["category"]);
             if out["category"].is_null()
                 && let Some(s) = items(v, "splits")
                     .iter()
-                    .find_map(|x| x["category"]["name"].as_str())
+                    .find_map(|x| x["category"]["name"].as_str().filter(|s| !s.is_empty()))
             {
                 out["category"] = json!(s)
             }
@@ -130,6 +155,9 @@ pub(super) fn map(op: &str, v: &Value) -> Value {
                     },
                 ),
             ] {
+                if k == "spender" {
+                    extend(&mut out, v, "transaction_id")
+                }
                 let name = person(x);
                 if !name.is_empty() {
                     out[k] = json!(name)
@@ -292,7 +320,7 @@ fn download(
         .header("Authorization", format!("Bearer {}", api.token))
         .call()
         .map_err(|_| Error("NETWORK_ERROR", "Could not reach the Revolut API".into()))?;
-    check_status(&mut r, true)?;
+    check_status(&mut r, true, api.token)?;
     let header = |k: &str| {
         r.headers()
             .get(k)
@@ -355,7 +383,11 @@ pub(super) fn receipts(api: &Api, a: &Args, rows: &[Value], dir: &str, bulk: boo
         .map(|row| {
             items(row, "receiptIds")
                 .iter()
-                .filter(|r| a.get("receipt").is_none_or(|id| *r == id))
+                .filter(|r| {
+                    a.get("receipt")
+                        .filter(|s| !s.is_empty())
+                        .is_none_or(|id| *r == id)
+                })
                 .count()
         })
         .sum::<usize>();
@@ -370,7 +402,10 @@ pub(super) fn receipts(api: &Api, a: &Args, rows: &[Value], dir: &str, bulk: boo
     let mut failed = 0;
     for row in rows {
         for rid in items(row, "receiptIds").iter().filter_map(Value::as_str) {
-            if a.get("receipt").is_some_and(|s| s != rid) {
+            if a.get("receipt")
+                .filter(|s| !s.is_empty())
+                .is_some_and(|s| s != rid)
+            {
                 continue;
             }
             match download(api, text(row, "id"), rid, dir, bulk) {
@@ -397,7 +432,7 @@ pub(super) fn receipts(api: &Api, a: &Args, rows: &[Value], dir: &str, bulk: boo
                     eprintln!(
                         "Failed to download receipt {rid} of expense {}: {}",
                         text(row, "id"),
-                        e.1
+                        e.1.lines().next().unwrap_or_default()
                     )
                 }
                 Err(e) => return Err(e),
@@ -412,7 +447,7 @@ pub(super) fn receipts(api: &Api, a: &Args, rows: &[Value], dir: &str, bulk: boo
         };
         eprintln!("Downloaded {count} receipt(s) to {dir}{suffix}")
     } else if count == 0 {
-        if let Some(rid) = a.get("receipt") {
+        if let Some(rid) = a.get("receipt").filter(|s| !s.is_empty()) {
             let id = a.arg(0)?;
             return Err(Error(
                 "NOT_FOUND",

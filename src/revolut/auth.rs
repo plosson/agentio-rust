@@ -6,12 +6,7 @@ use base64::{
 use chrono::Utc;
 use ring::{rand::SystemRandom, signature};
 use zeroize::Zeroizing;
-fn assertion(c: &Value) -> Result<String> {
-    let uri = url::Url::parse(text(c, "redirectUri"))
-        .map_err(|_| invalid("Invalid OAuth redirect URI"))?;
-    let host = uri
-        .host_str()
-        .ok_or_else(|| invalid("Missing redirect host"))?;
+fn signing_key(c: &Value) -> Result<signature::RsaKeyPair> {
     let pem = text(c, "privateKey").trim();
     let bad = || {
         Error(
@@ -40,6 +35,15 @@ fn assertion(c: &Value) -> Result<String> {
         signature::RsaKeyPair::from_pkcs8(&bytes)
     }
     .map_err(|_| bad())?;
+    Ok(key)
+}
+fn assertion(c: &Value) -> Result<String> {
+    let uri = url::Url::parse(text(c, "redirectUri"))
+        .map_err(|_| invalid("Invalid OAuth redirect URI"))?;
+    let host = uri
+        .host_str()
+        .ok_or_else(|| invalid("Missing redirect host"))?;
+    let key = signing_key(c)?;
     let claims = json!({"iss":host,"sub":c["clientId"],"aud":"https://revolut.com","exp":Utc::now().timestamp()+3600});
     let data = format!(
         "{}.{}",
@@ -53,7 +57,7 @@ fn assertion(c: &Value) -> Result<String> {
         data.as_bytes(),
         &mut sig,
     )
-    .map_err(|_| bad())?;
+    .map_err(|_| Error("AUTH_FAILED", "Failed to sign the client assertion".into()))?;
     Ok(format!("{data}.{}", B64.encode(sig)))
 }
 fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
@@ -65,6 +69,7 @@ fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
     };
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
+        .http_status_as_error(false)
         .timeout_global(Some(std::time::Duration::from_secs(60)))
         .build()
         .into();
@@ -81,15 +86,70 @@ fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
             ),
             ("client_assertion", &jwt),
         ])
-        .map_err(|_| Error("AUTH_FAILED", "Revolut token exchange failed".into()))?;
+        .map_err(|_| {
+            Error(
+                "NETWORK_ERROR",
+                "Could not reach the Revolut token endpoint".into(),
+            )
+        })?;
+    let status = res.status().as_u16();
+    let raw = res
+        .body_mut()
+        .with_config()
+        .limit(1024 * 1024)
+        .read_to_string()
+        .map_err(|_| Error("API_ERROR", "Incomplete Revolut token response".into()))?;
+    // Never echo credentials reflected by a proxy or an error response.
+    let diagnostic = || {
+        let mut msg = raw.clone();
+        for secret in [
+            value,
+            jwt.as_str(),
+            text(c, "accessToken"),
+            text(c, "refreshToken"),
+            text(c, "privateKey"),
+        ] {
+            if !secret.is_empty() {
+                msg = msg.replace(secret, "[redacted]")
+            }
+        }
+        if msg.contains("access_token") || msg.contains("refresh_token") {
+            return "[redacted]".to_string();
+        }
+        msg
+    };
+    if !res.status().is_success() {
+        let hint = if status == 401 {
+            "\nSuggestion: Check the client ID, the private key, and that the JWT issuer matches your registered redirect URI host"
+        } else {
+            ""
+        };
+        return Err(Error(
+            status_code(status),
+            format!(
+                "Revolut token request failed ({status}): {}{hint}",
+                diagnostic()
+            ),
+        ));
+    }
     let bad = || Error("AUTH_FAILED", "Incomplete Revolut token response".into());
-    let v: Value = res.body_mut().read_json().map_err(|_| bad())?;
+    let v: Value = serde_json::from_str(&raw).map_err(|_| {
+        Error(
+            "API_ERROR",
+            format!(
+                "Revolut returned an unexpected token response: {}",
+                diagnostic()
+            ),
+        )
+    })?;
+    if code.is_some() && text(&v, "refresh_token").is_empty() {
+        return Err(Error("AUTH_FAILED","Revolut did not return a refresh token\nSuggestion: Authorisation codes are single-use and expire within two minutes - request a fresh one".into()));
+    }
     let ttl = v["expires_in"]
         .as_i64()
         .filter(|n| (1..=31536000).contains(n))
         .ok_or_else(bad)?;
-    if text(&v, "access_token").is_empty() || code.is_some() && text(&v, "refresh_token").is_empty()
-    {
+    if text(&v, "access_token").is_empty() {
         return Err(bad());
     }
     let mut out = c.clone();
@@ -129,14 +189,13 @@ pub fn signin(c: &Value, renew: Option<&str>, manual: bool) -> Result<Value> {
     } else {
         ""
     };
-    let url = query(
-        &format!("https://{prefix}business.revolut.com/app-confirm"),
-        &[
-            ("client_id", text(c, "clientId").into()),
-            ("redirect_uri", text(c, "redirectUri").into()),
-            ("response_type", "code".into()),
-        ],
-    );
+    let mut url =
+        url::Url::parse(&format!("https://{prefix}business.revolut.com/app-confirm")).unwrap();
+    url.query_pairs_mut()
+        .append_pair("client_id", text(c, "clientId"))
+        .append_pair("redirect_uri", text(c, "redirectUri"))
+        .append_pair("response_type", "code");
+    let url = url.as_str();
     if let Some(id) = renew {
         eprintln!("\nRe-authenticating revolut / {id}...\n  {url}\n");
     } else {
@@ -149,7 +208,7 @@ pub fn signin(c: &Value, renew: Option<&str>, manual: bool) -> Result<Value> {
         eprintln!("The code expires about two minutes after it is issued.\n");
     }
     if !manual {
-        crate::oauth::launch_browser(&url);
+        crate::oauth::launch_browser(url);
     }
     let code = authorization_code(&prompt(
         "? Paste the redirect URL (or just the code)",
@@ -162,8 +221,15 @@ pub fn signin(c: &Value, renew: Option<&str>, manual: bool) -> Result<Value> {
     if renew.is_none() {
         eprintln!("Validating access...");
     }
-    let info = validate("revolut", &c)
-        .map_err(|e| Error("AUTH_FAILED", format!("Could not read accounts: {}", e.1)))?;
+    let info = validate("revolut", &c).map_err(|e| {
+        Error(
+            "AUTH_FAILED",
+            format!(
+                "Could not read accounts: {}",
+                e.1.split("\nSuggestion: ").next().unwrap_or_default()
+            ),
+        )
+    })?;
     if renew.is_some() {
         eprintln!("  Done ({info})")
     } else {
@@ -210,24 +276,50 @@ pub fn setup(t: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     };
     let mut c = json!({"environment":env});
     base(&c)?;
-    c["clientId"] = json!(answer(a, "client-id", "Client ID", false)?);
-    let f = answer(a, "private-key", "Private key path", false)?;
-    let path = match f.strip_prefix("~/") {
-        Some(s) => std::path::PathBuf::from(
+    let field = |key: &str, label: &str, message: &str| -> Result<String> {
+        let value = match a.get(key).filter(|v| !v.is_empty()) {
+            Some(s) => s.trim().to_owned(),
+            None => prompt(label, false)?,
+        };
+        if value.is_empty() {
+            return Err(invalid(format!("{message} is required")));
+        }
+        Ok(value)
+    };
+    c["clientId"] = field("client-id", "? Client ID", "Client ID")?.into();
+    let f = field(
+        "private-key",
+        "? Path to private key (PEM)",
+        "Private key path",
+    )?;
+    let path = if f == "~" || f.starts_with("~/") {
+        std::path::PathBuf::from(
             std::env::var_os("HOME").ok_or_else(|| config("Missing home directory"))?,
         )
-        .join(s),
-        None => f.into(),
+        .join(f.strip_prefix("~/").unwrap_or(""))
+    } else {
+        f.clone().into()
     };
-    c["privateKey"] = json!(std::fs::read_to_string(path)?);
-    c["redirectUri"] = json!(answer(a, "redirect-uri", "OAuth redirect URI", false)?);
+    c["privateKey"] = std::fs::read_to_string(&path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                invalid(format!(
+                    "Could not read the private key: ENOENT: no such file or directory, open '{}'",
+                    path.display()
+                ))
+            } else {
+                invalid(format!("Could not read the private key: {e}"))
+            }
+        })?
+        .into();
+    signing_key(&c).map_err(|_|invalid(format!("The file \"{f}\" is not a valid PEM private key\nSuggestion: Point --private-key at the key you generated alongside the certificate uploaded to Revolut")))?;
+    c["redirectUri"] = field("redirect-uri", "? OAuth redirect URI", "Redirect URI")?.into();
     if url::Url::parse(text(&c, "redirectUri")).is_err() {
         return Err(invalid(format!(
             "Redirect URI \"{}\" is not a valid URL\nSuggestion: Use the full URI registered with Revolut, e.g. https://example.com/callback",
             text(&c, "redirectUri")
         )));
     }
-    assertion(&c)?;
 
     profiles::add(
         t,
