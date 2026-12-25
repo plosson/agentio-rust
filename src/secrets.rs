@@ -106,7 +106,7 @@ fn dotenv(text: &str) -> Result<Values> {
 
 fn read_value(key: &str) -> Result<String> {
     let value = if std::io::stdin().is_terminal() {
-        rpassword::prompt_password(format!("? Value for {key}: "))?
+        prompt_hidden(&format!("? Value for {key}: "))?
     } else {
         let mut bytes = Vec::new();
         std::io::stdin().read_to_end(&mut bytes)?;

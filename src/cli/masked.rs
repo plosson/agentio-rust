@@ -1,5 +1,6 @@
 //! Setup secrets use the caller's terminal, including when a plugin asks
-//! through the SDK socket. Only the mask and cursor movements go to stderr.
+//! through the SDK socket. The secrets command uses the same editor with
+//! all feedback disabled so even the length stays hidden.
 use super::*;
 use std::io::{self, IsTerminal, Read, Write};
 use zeroize::Zeroizing;
@@ -82,12 +83,30 @@ impl Line {
 }
 
 pub(super) fn read(label: &str) -> Result<String> {
+    edit_line(label, true)?.ok_or_else(|| {
+        Error(
+            "UNKNOWN_ERROR",
+            "User force closed the prompt with SIGINT".into(),
+        )
+    })
+}
+
+pub(crate) fn prompt_hidden(label: &str) -> Result<String> {
+    // Exit only after the terminal and the input buffer have been restored
+    // and cleared by the editor's drop guards.
+    match edit_line(label, false)? {
+        Some(answer) => Ok(answer),
+        None => std::process::exit(130),
+    }
+}
+
+fn edit_line(label: &str, mask: bool) -> Result<Option<String>> {
     let mut input = io::stdin().lock();
     let mut output = io::stderr().lock();
     let _restore = super::choice::raw_input()?;
     let mut line = Line::default();
     write!(output, "{label}")?;
-    let tty = output.is_terminal();
+    let tty = mask && output.is_terminal();
     let mut masked = 0;
     let mut position = 0;
     let mut escape = Vec::new();
@@ -100,17 +119,17 @@ pub(super) fn read(label: &str) -> Result<String> {
         match byte[0] {
             b'\n' | b'\r' => {
                 write!(output, "\r\n")?;
-                return Ok(std::mem::take(&mut *line.value));
+                return Ok(Some(std::mem::take(&mut *line.value)));
             }
             3 => {
                 write!(output, "\r\n")?;
-                return Err(Error(
-                    "UNKNOWN_ERROR",
-                    "User force closed the prompt with SIGINT".into(),
-                ));
+                return Ok(None);
             }
             4 if line.value.is_empty() => {
                 write!(output, "\r\n")?;
+                if !mask {
+                    return Ok(Some(String::new()));
+                }
                 return Err(invalid("Input cancelled"));
             }
             27 => {

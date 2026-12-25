@@ -473,6 +473,7 @@ pub fn json_error(raw: &str, e: &serde_json::Error) -> String {
 mod choice;
 mod masked;
 pub use choice::{checkbox, select, select_default};
+pub(crate) use masked::prompt_hidden;
 
 /// Parse an integer prefix like JavaScript parseInt(input, 10). Keep the
 /// floating-point range until callers have applied service-specific caps.
