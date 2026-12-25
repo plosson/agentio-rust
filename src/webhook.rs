@@ -1,0 +1,194 @@
+//! Incoming webhook setup and delivery for Slack and Google Chat.
+//! An address is a credential. Only the test binary can redirect requests.
+use crate::{cli::*, services};
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Webhook {
+    Slack,
+    Chat,
+}
+
+impl Webhook {
+    pub fn ask(self) -> Result<String> {
+        let url = setup::ask(&json!({"label":"Webhook URL","kind":"secret"}))?;
+        let (prefix, reason) = match self {
+            Self::Slack => (
+                "https://hooks.slack.com/",
+                "Invalid Slack webhook URL\nSuggestion: URL should start with https://hooks.slack.com/",
+            ),
+            Self::Chat => (
+                "https://chat.googleapis.com/",
+                "Not a Google Chat webhook URL\nSuggestion: It starts with https://chat.googleapis.com/",
+            ),
+        };
+        if !url.starts_with(prefix) {
+            return Err(invalid(reason));
+        }
+        self.post(&url, json!({"text":"Test message from agentio"}), true)?;
+        Ok(url)
+    }
+
+    pub fn send(self, url: &str, payload: Value) -> Result<Value> {
+        if !url.starts_with("https://") {
+            return Err(invalid(
+                "Invalid webhook URL - must be HTTPS\nSuggestion: Check the webhook URL configuration",
+            ));
+        }
+        let payload = if payload.is_null() {
+            json!({})
+        } else {
+            payload
+        };
+        self.post(url, payload, false)
+    }
+
+    fn post(self, url: &str, payload: Value, checking: bool) -> Result<Value> {
+        #[cfg(test)]
+        let target = match std::env::var("WEBHOOK_FIXTURE") {
+            Ok(origin) => {
+                assert!(origin.starts_with("http://127.0.0.1:"));
+                format!(
+                    "{origin}/{}",
+                    if self == Self::Chat { "gchat" } else { "slack" }
+                )
+            }
+            Err(_) if self == Self::Slack => crate::slack::endpoint(url),
+            _ => url.into(),
+        };
+        #[cfg(not(test))]
+        let target = url;
+        let mut reply = services::request_raw("POST", target.as_ref(), None, payload)
+            .map_err(|_| {
+                if checking {
+                    return Error("API_ERROR", "Failed to validate webhook\nSuggestion: Check that the URL is correct and accessible".into());
+                }
+                let service = if self == Self::Slack { "Slack" } else { "Google Chat" };
+                Error("NETWORK_ERROR", format!(
+                    "Webhook request failed: Cannot reach {service}\nSuggestion: Verify the webhook URL is correct and accessible"
+                ))
+            })?;
+        if reply.status().is_success() {
+            // Chat may accept the message without returning a message ID.
+            return Ok(if !checking && self == Self::Chat {
+                reply.body_mut().read_json().unwrap_or_default()
+            } else {
+                Value::Null
+            });
+        }
+        let status = reply.status().as_u16();
+        let detail = if checking && self == Self::Chat {
+            String::new()
+        } else {
+            let raw = reply
+                .body_mut()
+                .with_config()
+                .limit(65536)
+                .read_to_string()
+                .unwrap_or_default();
+            // A provider may echo the secret path or a single query value.
+            let mut detail = raw.replace(url, "[webhook]");
+            if let Ok(parsed) = url::Url::parse(url) {
+                for (key, value) in parsed.query_pairs() {
+                    if matches!(key.as_ref(), "key" | "token") && !value.is_empty() {
+                        detail = detail.replace(value.as_ref(), "[redacted]");
+                    }
+                }
+                if self == Self::Slack
+                    && let Some(secret) = parsed
+                        .path_segments()
+                        .and_then(|mut segments| segments.next_back())
+                        .filter(|s| !s.is_empty())
+                {
+                    detail = detail.replace(secret, "[redacted]");
+                }
+            }
+            format!(" {detail}")
+        };
+        if checking {
+            return Err(Error(
+                "API_ERROR",
+                format!(
+                    "Webhook validation failed: {status}{detail}\nSuggestion: Check the webhook URL and try again"
+                ),
+            ));
+        }
+        let (code, actor) = match self {
+            Self::Slack => (services::http_code(status), "app"),
+            Self::Chat => ("API_ERROR", "bot"),
+        };
+        Err(Error(
+            code,
+            format!(
+                "Failed to send message via webhook: {status}{detail}\nSuggestion: Check that the webhook URL is valid and the {actor} has permission to post"
+            ),
+        ))
+    }
+}
+
+/// Both send commands read their JSON argument before opening the vault.
+pub(crate) fn read_payload(args: &Args, source: &str) -> Result<Value> {
+    let service = &args.path[0];
+    let message = args.pos.first().is_some_and(|s| !s.is_empty());
+    if message {
+        return Err(invalid(format!(
+            "Cannot use both text message and --json option\nSuggestion: Use either: agentio {service} send \"text\" OR agentio {service} send --json file.json"
+        )));
+    }
+    // The string "true" can also be the literal name of a JSON file.
+    let bare = args
+        .supplied
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "json")
+        .is_some_and(|(_, bare)| *bare);
+    let raw = if bare {
+        let value = crate::ask::stdin()?;
+        if value.is_empty() {
+            return Err(invalid(format!(
+                "No JSON provided via stdin\nSuggestion: Pipe JSON content: cat message.json | agentio {service} send --json"
+            )));
+        }
+        value
+    } else {
+        std::fs::read_to_string(source).map_err(|_|invalid(format!("Failed to read JSON file: {source}\nSuggestion: Check that the file exists and is readable")))?
+    };
+    serde_json::from_str(&raw).map_err(|e| {
+        invalid(format!(
+            "Invalid JSON: JSON Parse error: {}\nSuggestion: Check that the JSON is valid",
+            json_error(&raw, &e)
+        ))
+    })
+}
+
+pub(crate) fn rich(payload: &Value) -> bool {
+    !matches!(payload, Value::Null | Value::Bool(false))
+        && payload != ""
+        && payload.as_f64() != Some(0.)
+}
+
+#[test]
+#[ignore = "Docker subprocess for webhook comparisons"]
+fn fixture() {
+    let args: Vec<String> = serde_json::from_str(&std::env::var("WEBHOOK_ARGS").unwrap()).unwrap();
+    assert!(matches!(
+        args[0].as_str(),
+        "gchat" | "slack" | "profile" | "status"
+    ));
+    println!("BEGIN OUTPUT");
+    crate::cli_main(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    std::process::exit(0)
+}
+
+#[test]
+#[ignore = "Docker with pinned Bun reference"]
+fn compare_bun_webhooks() {
+    assert!(
+        std::process::Command::new("bun")
+            .arg("tests/webhooks.ts")
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    )
+}

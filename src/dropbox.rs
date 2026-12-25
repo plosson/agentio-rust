@@ -1,3 +1,4 @@
+use crate::services::http_code;
 use crate::{
     cli::*,
     google::{items, opt, text},
@@ -50,15 +51,6 @@ fn account_type(v: &Value) -> &str {
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or("unknown")
-}
-fn http_code(status: u16) -> &'static str {
-    match status {
-        401 => "AUTH_FAILED",
-        403 => "PERMISSION_DENIED",
-        404 => "NOT_FOUND",
-        429 => "RATE_LIMITED",
-        _ => "API_ERROR",
-    }
 }
 fn api_error(status: u16, op: &str, raw: &str) -> Error {
     let parsed = serde_json::from_str::<Value>(raw).unwrap_or_default();

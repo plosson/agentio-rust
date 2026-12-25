@@ -64,3 +64,13 @@ pub(crate) fn request_raw(
     }
     .map_err(|_| Error("NETWORK_ERROR", "Service request failed".into()))
 }
+
+pub(crate) fn http_code(status: u16) -> &'static str {
+    match status {
+        401 => "AUTH_FAILED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        429 => "RATE_LIMITED",
+        _ => "API_ERROR",
+    }
+}

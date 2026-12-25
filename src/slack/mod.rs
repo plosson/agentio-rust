@@ -22,7 +22,7 @@ mod channels;
 mod markdown;
 mod messages;
 // Only the test binary can redirect fixture requests to loopback.
-fn endpoint(url: &str) -> String {
+pub(crate) fn endpoint(url: &str) -> String {
     #[cfg(test)]
     if let Ok(origin) = std::env::var("SLACK_FIXTURE") {
         assert!(origin.starts_with("http://127.0.0.1:"));
@@ -102,7 +102,7 @@ impl<'a> Api<'a> {
                 .read_json()
                 .map_err(|_| {
                     Error(
-                        errors::http(status),
+                        crate::services::http_code(status),
                         format!("Slack answered {method} with HTTP {status}, not JSON"),
                     )
                 })?;
@@ -169,7 +169,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
     if let Some(action) = operation {
         ctx.writable(&action)?
     }
-    if op != "send" && api.token.is_empty() {
+    if op != "send" && ctx.credentials["type"] != "token" {
         return Err(invalid(
             "This Slack profile is a webhook, which can only send messages\nSuggestion: Add a profile with a user token: agentio slack profile add",
         ));
@@ -325,7 +325,7 @@ mod tests {
 }
 
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    if c["type"] == "webhook" {
+    if c["type"] != "token" {
         return Ok(c["channelName"]
             .as_str()
             .filter(|s| !s.is_empty())

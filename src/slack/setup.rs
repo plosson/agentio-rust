@@ -1,5 +1,5 @@
 use super::*;
-use std::io::IsTerminal;
+use crate::{cli::setup::ask, webhook::Webhook};
 
 fn user_profile() -> Result<(Value, String)> {
     eprintln!(
@@ -13,10 +13,7 @@ Slack User Token Setup
 4. Copy the User OAuth Token (starts with xoxp-)
 "#
     );
-    let token = prompt("? User OAuth Token", true)?;
-    if token.is_empty() {
-        return Err(invalid("User OAuth Token is required"));
-    }
+    let token = ask(&json!({"label":"User OAuth Token","kind":"secret"}))?;
     if token.starts_with("xoxb-") {
         return Err(invalid(
             "This is a bot token (xoxb-)\nSuggestion: Admin commands act as you: copy the User OAuth Token (xoxp-) from OAuth & Permissions",
@@ -58,18 +55,10 @@ Slack Webhook Setup
 4. Copy the Webhook URL
 "#
     );
-    let url = prompt("? Webhook URL", true)?;
-    if url.is_empty() {
-        return Err(invalid("Webhook URL is required"));
-    }
-    if !url.starts_with("https://hooks.slack.com/") {
-        return Err(invalid(
-            "Invalid Slack webhook URL\nSuggestion: URL should start with https://hooks.slack.com/",
-        ));
-    }
-    send::webhook(&url, json!({"text":"Test message from agentio"}), true)?;
-    eprintln!("Only for display; also the default profile name");
-    let channel = prompt("? Channel name", false)?;
+    let url = Webhook::Slack.ask()?;
+    let channel = ask(
+        &json!({"label":"Channel name","kind":"text","required":false,"help":"Only for display; also the default profile name"}),
+    )?;
     let mut credentials = json!({"type":"webhook","webhookUrl":url});
     if channel.is_empty() {
         return Ok((credentials, "webhook".into()));
@@ -80,14 +69,13 @@ Slack Webhook Setup
 
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     let token = a.has("token")
-        || std::io::stdin().is_terminal()
-            && select(
-                "Profile type",
-                &[
-                    "Incoming webhook (send messages to one channel)".into(),
-                    "User token (manage and read as you)".into(),
-                ],
-            )? == 1;
+        || ask(&json!({
+            "label":"Profile type","kind":"choice","default":"webhook",
+            "choices":[
+                {"value":"webhook","label":"Incoming webhook (send messages to one channel)"},
+                {"value":"token","label":"User token (manage and read as you)"}
+            ]
+        }))? == "token";
     let (credentials, default) = if token {
         user_profile()?
     } else {

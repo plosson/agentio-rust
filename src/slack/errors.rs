@@ -1,13 +1,4 @@
 use super::*;
-pub(super) fn http(status: u16) -> &'static str {
-    match status {
-        401 => "AUTH_FAILED",
-        403 => "PERMISSION_DENIED",
-        404 => "NOT_FOUND",
-        429 => "RATE_LIMITED",
-        _ => "API_ERROR",
-    }
-}
 pub(super) fn response(method: &str, data: &Value) -> Error {
     let raw = data["error"].as_str().unwrap_or("unknown_error");
     let mut error=match raw{

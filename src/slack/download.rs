@@ -122,7 +122,7 @@ impl Api<'_> {
             }
             if !r.status().is_success() {
                 return Err(Error(
-                    errors::http(status),
+                    crate::services::http_code(status),
                     format!("Slack answered HTTP {status} for {name}"),
                 ));
             }

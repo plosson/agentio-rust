@@ -6,29 +6,7 @@ pub(crate) fn prepare(a: &mut Args) -> Result<()> {
     }
     let message = a.pos.first().filter(|s| !s.is_empty());
     let content = if let Some(source) = a.get("json") {
-        if message.is_some() {
-            return Err(invalid(
-                "Cannot use both text message and --json option\nSuggestion: Use either: agentio slack send \"text\" OR agentio slack send --json file.json",
-            ));
-        }
-        let raw = if source == "true" {
-            let raw = crate::ask::stdin()?;
-            if raw.is_empty() {
-                return Err(invalid(
-                    "No JSON provided via stdin\nSuggestion: Pipe JSON content: cat message.json | agentio slack send --json",
-                ));
-            }
-            raw
-        } else {
-            std::fs::read_to_string(source).map_err(|_|invalid(format!("Failed to read JSON file: {source}\nSuggestion: Check that the file exists and is readable")))?
-        };
-        let value: Value = serde_json::from_str(&raw).map_err(|e| {
-            invalid(format!(
-                "Invalid JSON: JSON Parse error: {}\nSuggestion: Check that the JSON is valid",
-                json_error(&raw, &e)
-            ))
-        })?;
-        value.to_string()
+        crate::webhook::read_payload(a, source)?.to_string()
     } else {
         let text = match message {
             Some(s) => s.clone(),
@@ -43,41 +21,6 @@ pub(crate) fn prepare(a: &mut Args) -> Result<()> {
     };
     a.pos = vec![content];
     Ok(())
-}
-
-pub(super) fn webhook(url: &str, payload: Value, checking: bool) -> Result<()> {
-    if !url.starts_with("https://") {
-        return Err(invalid(
-            "Invalid webhook URL - must be HTTPS\nSuggestion: Check the webhook URL configuration",
-        ));
-    }
-    let mut r=crate::services::request_raw("POST",&endpoint(url),None,payload).map_err(|_|{
-        if checking{Error("API_ERROR","Failed to validate webhook\nSuggestion: Check that the URL is correct and accessible".into())}
-        else{Error("NETWORK_ERROR","Webhook request failed: Cannot reach Slack\nSuggestion: Verify the webhook URL is correct and accessible".into())}
-    })?;
-    if r.status().is_success() {
-        return Ok(());
-    }
-    let status = r.status().as_u16();
-    let detail = r
-        .body_mut()
-        .read_to_string()
-        .unwrap_or_default()
-        .replace(url, "[webhook]");
-    if checking {
-        return Err(Error(
-            "API_ERROR",
-            format!(
-                "Webhook validation failed: {status} {detail}\nSuggestion: Check the webhook URL and try again"
-            ),
-        ));
-    }
-    Err(Error(
-        errors::http(status),
-        format!(
-            "Failed to send message via webhook: {status} {detail}\nSuggestion: Check that the webhook URL is valid and the app has permission to post"
-        ),
-    ))
 }
 
 fn target(api: &Api, key: &str) -> Result<(String, String)> {
@@ -145,25 +88,14 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
     } else {
         json!({"text":raw})
     };
-    let is_block = a.has("json")
-        && !matches!(&payload, Value::Null | Value::Bool(false))
-        && payload != ""
-        && payload != 0;
+    let is_block = a.has("json") && crate::webhook::rich(&payload);
     if ctx.credentials["type"] == "webhook" {
         if a.get("channel").is_some_and(|s| !s.is_empty()) {
             return Err(invalid(
                 "A webhook posts only to its own channel, so it takes no --channel\nSuggestion: Use a user-token profile for --channel: agentio slack send --profile <token profile> --channel <target>",
             ));
         }
-        webhook(
-            text(ctx.credentials, "webhookUrl"),
-            if payload.is_null() {
-                json!({})
-            } else {
-                payload
-            },
-            false,
-        )?;
+        crate::webhook::Webhook::Slack.send(text(ctx.credentials, "webhookUrl"), payload)?;
         println!("Message sent")
     } else {
         let key = a.get("channel").unwrap_or_default().trim();

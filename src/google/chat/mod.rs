@@ -162,28 +162,8 @@ pub fn prepare(a: &mut Args) -> Result<()> {
     }
     let msg = a.pos.first().filter(|s| !s.is_empty());
     if let Some(source) = a.get("json") {
-        if msg.is_some() {
-            return Err(invalid(
-                "Cannot use both text message and --json option\nSuggestion: Use either: agentio gchat send \"text\" OR agentio gchat send --json file.json",
-            ));
-        }
-        let raw = if source == "true" {
-            let s = stdin()?;
-            if s.is_empty() {
-                return Err(invalid(
-                    "No JSON provided via stdin\nSuggestion: Pipe JSON content: cat message.json | agentio gchat send --json",
-                ));
-            }
-            s
-        } else {
-            fs::read_to_string(source).map_err(|_|invalid(format!("Failed to read JSON file: {source}\nSuggestion: Check that the file exists and is readable")))?
-        };
-        serde_json::from_str::<Value>(&raw).map_err(|e| {
-            invalid(format!(
-                "Invalid JSON: {e}\nSuggestion: Check that the JSON is valid"
-            ))
-        })?;
-        a.flags.insert("json".into(), vec![raw]);
+        let body = crate::webhook::read_payload(a, source)?;
+        a.flags.insert("json".into(), vec![body.to_string()]);
     } else if msg.is_none() {
         let text = stdin()?;
         if text.is_empty() && !a.has("attachment") {
@@ -205,6 +185,7 @@ fn send(ctx: &Context, api: Option<&Client>) -> Result<()> {
     } else {
         json!({})
     };
+    let rich = a.has("json") && crate::webhook::rich(&body);
     let (result, sid) = if let Some(api) = api {
         let sid = space(
             api,
@@ -232,39 +213,11 @@ fn send(ctx: &Context, api: Option<&Client>) -> Result<()> {
         if a.has("attachment") {
             return Err(Error("PERMISSION_DENIED","File attachments are not supported for webhook profiles\nSuggestion: Use an OAuth profile to send attachments".into()));
         }
-        if a.has("thread") {
+        if a.get("thread").is_some_and(|id| !id.is_empty()) {
             return Err(Error("PERMISSION_DENIED","Replying in a thread is not supported for webhook profiles\nSuggestion: Use an OAuth profile to reply in a thread".into()));
         }
         let url = text(ctx.credentials, "webhookUrl");
-        if !url.starts_with("https://chat.googleapis.com/") {
-            return Err(invalid("Invalid Google Chat webhook URL"));
-        }
-        let mut reply=services::request_raw("POST",url,None,body).map_err(|_|Error("NETWORK_ERROR","Webhook request failed\nSuggestion: Verify the webhook URL is correct and accessible".into()))?;
-        if !reply.status().is_success() {
-            let status = reply.status().as_u16();
-            let detail = reply
-                .body_mut()
-                .with_config()
-                .limit(65536)
-                .read_to_string()
-                .unwrap_or_default();
-            let detail =
-                if detail.contains(url) || detail.contains("token=") || detail.contains("key=") {
-                    ""
-                } else {
-                    &detail
-                };
-            return Err(Error(
-                "API_ERROR",
-                format!(
-                    "Failed to send message via webhook: {status} {detail}\nSuggestion: Check that the webhook URL is valid and the bot has permission to post"
-                ),
-            ));
-        }
-        (
-            reply.body_mut().read_json::<Value>().unwrap_or_default(),
-            None,
-        )
+        (crate::webhook::Webhook::Chat.send(url, body)?, None)
     };
     println!(
         "Message sent\nID: {}",
@@ -277,7 +230,7 @@ fn send(ctx: &Context, api: Option<&Client>) -> Result<()> {
     if let Some(s) = sid {
         println!("Space: {s}")
     }
-    if a.has("json") {
+    if rich {
         println!("Type: JSON payload")
     }
     Ok(())

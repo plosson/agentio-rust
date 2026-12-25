@@ -44,6 +44,7 @@ mod status;
 mod store;
 mod update;
 mod usage;
+mod webhook;
 use cli::*;
 mod catalog;
 mod crypto;

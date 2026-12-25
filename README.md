@@ -176,7 +176,9 @@ The Revolut Docker tests compare CLI output, API requests and saved receipts aga
 
 Picsi validates the output location and both local image files before requesting a processing slot. It can wait for a busy queue and submits each swap once. Result downloads omit account credentials, including across redirects. Files are saved without overwriting existing paths. The Docker suite compares the multipart fields, synthetic bytes and errors with Bun and checks temporary browser profile cleanup with a simulated browser.
 
-Slack supports user tokens and incoming webhooks. Use `agentio slack profile add --token` to connect a user account. Webhook setup sends a test message to the selected channel. User tokens support direct messages, channel administration and canvas editing. Bulk channel changes resolve targets before writing and report partial failures.
+Slack and Google Chat share webhook setup and delivery in `webhook.rs`. Setup sends one test message to the selected channel or space. Google Chat also sends a test message when you replace the URL with `profile reauth gchat <name>`. A failed check leaves the previous URL in place. Status checks never post messages. Both services accept a JSON file with `send --json <file>` or read JSON from standard input with `send --json`.
+
+Slack supports user tokens and incoming webhooks. Use `agentio slack profile add --token` to connect a user account. User tokens support direct messages, channel administration and canvas editing. Bulk channel changes resolve targets before writing and report partial failures.
 
 Slack file downloads accept HTTPS links on Slack domains and drop authorization when a redirect changes origin. Canvas reads require a direct HTML response from `files.slack.com`. Docker tests compare setup, API requests, text and JSON output, downloaded bytes and error handling against Bun.
 

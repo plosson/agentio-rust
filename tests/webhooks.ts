@@ -1,0 +1,157 @@
+import assert from "node:assert/strict";
+import {existsSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
+assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+const home=mkdtempSync("/tmp/webhooks-");
+Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",NODE_ENV:"test",
+  AGENTIO_PASSPHRASE:"disposable webhook comparison",AGENTIO_NO_AUTO_UPDATE:"1"});
+const urls={slack:"https://hooks.slack.com/services/fixture/slack-secret",
+  gchat:"https://chat.googleapis.com/v1/spaces/fixture/messages?key=fixture-key&token=chat-secret"};
+const calls:any[]=[];
+let mode="",count=0;
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const service=new URL(req.url).pathname.slice(1);
+  if(service.startsWith("api/")){
+    assert.equal(req.headers.get("authorization"),"Bearer xoxp-fixture-example");
+    calls.push([service,req.method,await req.text()]);
+    if(mode==="valid")return Response.json({ok:true,user:"demo",team:"Example",user_id:"U01",team_id:"T01"});
+    if(mode==="revoked")return Response.json({ok:false,error:"token_revoked"});
+    if(mode==="restricted")return Response.json({ok:false,error:"restricted_action"});
+    return Response.json({ok:false,error:"missing_scope",needed:mode==="unspecified"?undefined:"users:read,users:read.email"});
+  }
+  calls.push([service,req.method,req.headers.get("content-type"),await req.json()]);
+  assert.equal(req.headers.get("authorization"),null);
+  if(mode==="partial")return new Response(service==="gchat"?"rejected chat-secret fixture-key":"rejected slack-secret",{status:400});
+  if(mode==="echo")return new Response(urls[service],{status:403});
+  if(Number(mode))return new Response("denied",{status:Number(mode)});
+  if(mode==="plain")return new Response("ok");
+  return Response.json({name:"spaces/demo/messages/m123"});
+}});
+async function run(native:boolean,args:string[],input:string){
+  calls.length=0;
+  const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","webhook::fixture","--ignored","--nocapture"]:
+    ["bun","--preload","./tests/webhook-preload.ts","../src/index.ts",...args];
+  const child=Bun.spawn(cmd,{env:{...process.env,WEBHOOK_FIXTURE:server.url.origin,SLACK_FIXTURE:server.url.origin,WEBHOOK_ARGS:JSON.stringify(args)},
+    stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
+  const [code,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  for(const secret of ["slack-secret","chat-secret","fixture-key","xoxp-fixture-example"]){
+    assert(!stdout.includes(secret)&&!stderr.includes(secret),"leaked webhook credential");
+  }
+  let out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+  let err=stderr;
+  if(args[0]==="profile"){
+    out=out.split("\x1b[?25h").at(-1)!;
+    err=err.replace("? Webhook URL: ","");
+  }
+  return {code,out,err,requests:calls.slice()};
+}
+async function compare(args:string[],input="",scenario=""){
+  mode=scenario;
+  const expected=await run(false,args,input);
+  const actual=await run(true,args,input);
+  assert.deepEqual(actual,expected);
+  count++;
+  return actual;
+}
+try{
+  const init=Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:process.env});
+  assert.equal(init.exitCode,0);
+  const {updateVault,loadVault,clearVaultCache}=await import("../../src/vault/vault");
+  await updateVault(v=>{
+    for(const service of ["slack","gchat"]){
+      const credentials={type:"webhook",webhookUrl:urls[service]};
+      v.config.profiles[service]=[{name:"demo"},{name:"reader",readOnly:true},{name:"broken"}];
+      v.credentials[service]={demo:credentials,reader:credentials,broken:{...credentials,webhookUrl:"http://relay.example"}};
+    }
+    v.config.profiles.slack.push({name:"mixed"});
+    v.credentials.slack.mixed={type:"webhook",webhookUrl:urls.slack,token:"stale"};
+    v.config.profiles.gchat.push({name:"relay"});
+    v.credentials.gchat.relay={type:"webhook",webhookUrl:"https://relay.example/test"};
+  });
+  const file=home+"/payload.json";
+  writeFileSync(file,JSON.stringify({text:"rich",cardsV2:[{cardId:"demo"}]}));
+  for(const service of ["gchat","slack"]){
+    const send=[service,"send","--profile","demo"];
+    for(const status of ["","plain","400","401","403","404","429","500"]){
+      const reply=await compare([...send,"Hello"],"",status);
+      assert.equal(reply.requests.length,1);
+    }
+    await compare(send," from stdin\n");
+    await compare([...send,"--json",file]);
+    for(const flags of [["--json","true"],["--json=true"],["--json","--json=true"],["--json=true","--json"]]){
+      await compare([...send,...flags],"{}");
+    }
+    for(const value of ["null","0","false",'""',"[]","{}","{","not-json","[1,]"]){
+      await compare([...send,"--json"],value);
+    }
+    for(const profile of ["broken","reader"])assert.equal((await compare([service,"send","--profile",profile,"Hi"])).requests.length,0);
+    for(mode of ["echo","partial"]){
+      const redacted=await run(true,[...send,"test"],"");
+      assert.notEqual(redacted.code,0);
+      assert.equal(redacted.requests.length,1);
+    }
+  }
+  assert.equal((await compare(["slack","users","list","--profile","mixed"])).requests.length,0);
+  await compare(["gchat","send","--profile","relay","Hi"]);
+  await compare(["gchat","send","--profile","demo","--thread","","Hi"]);
+  assert.equal((await compare(["status","--json"])).requests.length,0);
+  const renew=["profile","reauth","gchat","demo","--no-browser"];
+  for(const [input,scenario] of [["\n",""],[urls.slack+"\n",""],[urls.gchat+"\n","403"],[urls.gchat+"-new\n",""]]){
+    const before=await loadVault();
+    const previous=before.credentials.gchat.demo.webhookUrl;
+    mode=scenario;
+    const expected=await run(false,renew,input);
+    clearVaultCache();
+    const saved=(await loadVault()).credentials.gchat.demo.webhookUrl;
+    await updateVault(v=>{v.credentials.gchat.demo.webhookUrl=previous});
+    const actual=await run(true,renew,input);
+    assert.deepEqual(actual,expected);
+    clearVaultCache();
+    assert.equal((await loadVault()).credentials.gchat.demo.webhookUrl,saved);
+    assert.equal(saved,actual.code===0?input.trim():previous);
+    count++;
+  }
+  // Drive both native selectors with a pseudo-terminal. The hidden URL
+  // must never appear in the terminal transcript or error output.
+  for(const service of ["slack","gchat"]){
+    calls.length=0;mode="";
+    const name="terminal-"+service;
+    const term=Bun.spawn(["script","-qec",process.env.RUST_TEST_BIN+" --exact webhook::fixture --ignored --nocapture","/dev/null"],{
+      env:{...process.env,WEBHOOK_FIXTURE:server.url.origin,WEBHOOK_ARGS:JSON.stringify([service,"profile","add","--profile",name])},
+      stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
+    const answers=[["Enter to select",service==="slack"?"1\r":"2\r"],["? Webhook URL: ",urls[service]+"\n"]];
+    if(service==="slack")answers.push(["? Channel name: ","reports\n"]);
+    let transcript="";
+    for await(const part of term.stdout){
+      transcript+=new TextDecoder().decode(part);
+      if(answers.length&&transcript.includes(answers[0][0])){
+        const [,value]=answers.shift()!;
+        await Bun.sleep(100);
+        term.stdin.write(value);term.stdin.flush();
+      }
+    }
+    assert(!transcript.includes(urls[service]),"terminal echoed a webhook");
+    assert.equal(await term.exited,0,transcript);
+    assert.equal(answers.length,0);
+    assert.deepEqual(calls,[[service,"POST","application/json",{text:"Test message from agentio"}]]);
+    clearVaultCache();
+    const saved=(await loadVault()).credentials[service][name];
+    assert.equal(saved.webhookUrl,urls[service]);
+    assert.equal(saved.type,"webhook");
+    if(service==="slack")assert.equal(saved.channelName,"reports");
+  }
+  await updateVault(v=>{
+    v.config.profiles.slack.push({name:"account"});
+    v.credentials.slack.account={type:"token",token:"xoxp-fixture-example",teamName:"Example",userName:"demo",teamId:"T01"};
+  });
+  for(const scenario of ["valid","scope","unspecified","restricted","revoked"]){
+    const status=await compare(["status","--json"],"",scenario);
+    assert.deepEqual(status.requests.map(r=>r[0]),["api/auth.test"]);
+    if(scenario!=="valid"){
+      const users=await compare(["slack","users","list","--profile","account","--json"],"",scenario);
+      assert.notEqual(users.code,0);
+      assert.deepEqual(users.requests.map(r=>r[0]),["api/users.list"]);
+    }
+  }
+  console.log("Both terminal webhook selectors, hidden credentials and test deliveries passed");
+  console.log("Matched "+count+" Slack and Google Chat webhook sends, failures, status and renewal cases");
+}finally{server.stop(true);rmSync(home,{recursive:true,force:true})}

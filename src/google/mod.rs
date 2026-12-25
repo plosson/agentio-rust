@@ -336,13 +336,10 @@ fn drive_full_access(a: &Args, ask: impl FnOnce() -> Result<String>) -> Result<b
 // The SDK uses the initial choice without consuming stdin outside a
 // terminal. The next line may already contain the OAuth redirect.
 fn setup_choice(label: &str, choices: [(&str, &str); 2]) -> Result<String> {
-    use std::io::IsTerminal;
-    let index = if std::io::stdin().is_terminal() {
-        select(label, &choices.map(|(_, label)| label.to_owned()))?
-    } else {
-        0
-    };
-    Ok(choices[index].0.into())
+    setup::ask(&json!({
+        "label":label,"kind":"choice","default":choices[0].0,
+        "choices":choices.map(|(value,label)|json!({"value":value,"label":label}))
+    }))
 }
 
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
@@ -374,24 +371,7 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
                 if initial {
                     eprintln!("Webhook Setup\n");
                 }
-                let url = prompt("? Webhook URL", true)?;
-                if !url.starts_with("https://chat.googleapis.com/") {
-                    return Err(invalid(
-                        "Not a Google Chat webhook URL\nSuggestion: It starts with https://chat.googleapis.com/",
-                    ));
-                }
-                let check=services::request_raw("POST",&url,None,json!({"text":"Test message from agentio"}))
-                    .map_err(|_|Error("API_ERROR","Failed to validate webhook\nSuggestion: Check that the URL is correct and accessible".into()))?;
-                if !check.status().is_success() {
-                    return Err(Error(
-                        "API_ERROR",
-                        format!(
-                            "Webhook validation failed: {}\nSuggestion: Check the webhook URL and try again",
-                            check.status().as_u16()
-                        ),
-                    ));
-                }
-
+                let url = crate::webhook::Webhook::Chat.ask()?;
                 crate::profiles::add(
                     store,
                     a,
