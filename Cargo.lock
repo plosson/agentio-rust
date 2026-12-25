@@ -98,6 +98,7 @@ dependencies = [
  "crypto_box",
  "hkdf 0.12.4",
  "jiff-tzdb 0.1.10",
+ "libsqlite3-sys",
  "percent-encoding",
  "pulldown-cmark",
  "qrcode",

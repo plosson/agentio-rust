@@ -103,7 +103,29 @@ macro_rules! common{
     }}
 }
 fn sqlite(r: &sqlx::sqlite::SqliteRow, i: usize) -> Result<Value> {
-    Ok(common!(r, i, i64, f64, String, bool))
+    let raw = r.try_get_raw(i).map_err(failure)?;
+    if raw.is_null() {
+        return Ok(Value::Null);
+    }
+    // Bun represents SQLite blobs as Uint8Array and numbers as JS Number.
+    if raw.type_info().name() == "BLOB" {
+        let bytes = r.try_get::<Vec<u8>, _>(i).map_err(failure)?;
+        return Ok(Value::Object(
+            bytes
+                .into_iter()
+                .enumerate()
+                .map(|(i, b)| (i.to_string(), b.into()))
+                .collect(),
+        ));
+    }
+    let value = common!(r, i, i64, f64, String, bool);
+    if let Some(n) = value.as_f64()
+        && n.fract() == 0.0
+        && n.abs() < 1e21
+    {
+        return Ok(serde_json::from_str(&format!("{n:.0}")).unwrap_or(value));
+    }
+    Ok(value)
 }
 fn pg(r: &sqlx::postgres::PgRow, i: usize) -> Result<Value> {
     use sqlx::types::{BigDecimal, Uuid};
@@ -152,6 +174,36 @@ fn mysql(r: &sqlx::mysql::MySqlRow, i: usize) -> Result<Value> {
         r, i, i64, u64, i32, u32, i16, u16, i8, u8, f64, f32, String, Value
     ))
 }
+// Bun's SQLite driver executes only the first statement. Let SQLite itself
+// handle semicolons in strings, comments and CREATE TRIGGER bodies.
+fn sqlite_statement(sql: &str) -> Result<&str> {
+    let mut text = sql;
+    loop {
+        text = text.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
+        if text.starts_with("--") {
+            text = text.split_once('\n').map_or("", |(_, tail)| tail);
+        } else if let Some(rest) = text.strip_prefix("/*") {
+            text = rest.split_once("*/").map_or("", |(_, tail)| tail);
+        } else {
+            break;
+        }
+    }
+    if text.is_empty() {
+        return Err(Error(
+            "API_ERROR",
+            "Query failed: Query contained no valid SQL statement; likely empty query.".into(),
+        ));
+    }
+    for (i, _) in text.match_indices(';') {
+        let candidate = &text[..=i];
+        let c = std::ffi::CString::new(candidate).map_err(|_| invalid("Invalid SQL text"))?;
+        // SAFETY: sqlite3_complete reads a NUL-terminated string only during this call.
+        if unsafe { libsqlite3_sys::sqlite3_complete(c.as_ptr()) } == 1 {
+            return Ok(candidate);
+        }
+    }
+    Ok(text)
+}
 async fn execute(
     url: &str,
     query: &str,
@@ -162,14 +214,15 @@ async fn execute(
         single(query)?
     }
     macro_rules! fetch {
-        ($db:ident,$decode:ident,$begin:expr,$rollback:expr) => {{
+        ($db:ident,$decode:ident,$statement:expr,$begin:expr,$rollback:expr) => {{
             if readonly {
                 sqlx::raw_sql($begin)
                     .execute(&mut $db)
                     .await
                     .map_err(failure)?;
             }
-            let result = sqlx::query(query).fetch_all(&mut $db).await;
+            let statement = $statement;
+            let result = sqlx::query(statement).fetch_all(&mut $db).await;
             if readonly {
                 sqlx::raw_sql($rollback)
                     .execute(&mut $db)
@@ -202,65 +255,85 @@ async fn execute(
             let mut db = SqliteConnection::connect_with(&opts)
                 .await
                 .map_err(failure)?;
-            fetch!(db, sqlite, "PRAGMA query_only=ON", "PRAGMA query_only=OFF")
+            fetch!(
+                db,
+                sqlite,
+                sqlite_statement(query)?,
+                "PRAGMA query_only=ON",
+                "PRAGMA query_only=OFF"
+            )
         }
         "postgres" | "postgresql" => {
             let mut db = PgConnection::connect(url).await.map_err(failure)?;
-            fetch!(db, pg, "BEGIN READ ONLY", "ROLLBACK")
+            fetch!(db, pg, query, "BEGIN READ ONLY", "ROLLBACK")
         }
         "mysql" => {
             let mut db = MySqlConnection::connect(url).await.map_err(failure)?;
-            fetch!(db, mysql, "START TRANSACTION READ ONLY", "ROLLBACK")
+            fetch!(db, mysql, query, "START TRANSACTION READ ONLY", "ROLLBACK")
         }
         _ if url == ":memory:" || url == "sqlite://:memory:" => {
             let mut db = SqliteConnection::connect("sqlite::memory:")
                 .await
                 .map_err(failure)?;
-            fetch!(db, sqlite, "PRAGMA query_only=ON", "PRAGMA query_only=OFF")
+            fetch!(
+                db,
+                sqlite,
+                sqlite_statement(query)?,
+                "PRAGMA query_only=ON",
+                "PRAGMA query_only=OFF"
+            )
         }
         _ => Err(invalid("Expected a PostgreSQL, MySQL or SQLite URL")),
     }
 }
-fn ask(prompt: &str) -> Result<String> {
-    let value = crate::cli::prompt(prompt, matches!(prompt, "Connection URL" | "Password"))?;
-    Ok(value.trim().into())
+fn interactive_url() -> Result<String> {
+    use crate::services::encode_component;
+    eprintln!("\nSQL Database Setup (Interactive)\n");
+    let choice = select(
+        "Database type",
+        &["PostgreSQL".into(), "MySQL".into(), "SQLite".into()],
+    )?;
+    let required = |label: &str| {
+        let value = prompt(label, false)?;
+        if value.is_empty() {
+            Err(invalid(format!("{label} required")))
+        } else {
+            Ok(value)
+        }
+    };
+    let (scheme, default_port) = match choice {
+        0 => ("postgres", "5432"),
+        1 => ("mysql", "3306"),
+        _ => return Ok(format!("sqlite://{}", required("Database file path")?)),
+    };
+    let host = prompt("Host (localhost)", false)?;
+    let host = if host.is_empty() { "localhost" } else { &host };
+    let port = prompt(&format!("Port ({default_port})"), false)?;
+    let port = if port.is_empty() { default_port } else { &port };
+    let db = encode_component(&required("Database name")?);
+    let mut user = encode_component(&required("Username")?);
+    let password = prompt("Password", true)?;
+    if !password.is_empty() {
+        user.push(':');
+        user.push_str(&encode_component(&password));
+    }
+    Ok(format!("{scheme}://{user}@{host}:{port}/{db}"))
 }
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     let url = if a.has("interactive") {
-        let scheme = ask("Database type (postgres, mysql, sqlite)")?;
-        if scheme == "sqlite" {
-            format!("sqlite://{}", ask("Database file path")?)
-        } else {
-            if !matches!(scheme.as_str(), "postgres" | "postgresql" | "mysql") {
-                return Err(invalid("Invalid database type"));
-            }
-            let host = ask("Host")?;
-            let port = ask("Port")?;
-            let db = ask("Database name")?;
-            let user = ask("Username")?;
-            let pw = ask("Password")?;
-            let host = if host.is_empty() { "localhost" } else { &host };
-            let mut uri = url::Url::parse(&format!("{scheme}://{host}"))
-                .map_err(|_| invalid("Invalid host"))?;
-            if !port.is_empty() {
-                uri.set_port(Some(port.parse().map_err(|_| invalid("Invalid port"))?))
-                    .map_err(|_| invalid("Invalid port"))?
-            }
-            uri.set_username(&user)
-                .map_err(|_| invalid("Invalid user"))?;
-            uri.set_password(Some(&pw))
-                .map_err(|_| invalid("Invalid password"))?;
-            uri.set_path(&db);
-            uri.to_string()
-        }
+        interactive_url()?
     } else {
-        ask("Connection URL")?
+        eprintln!(
+            "\nSQL Database Setup\n\nEnter your database connection URL.\nSupported formats:\n  PostgreSQL: postgres://user:password@host:5432/database\n  MySQL:      mysql://user:password@host:3306/database\n  SQLite:     sqlite:///path/to/database.db\n\nTip: Use --interactive to enter components separately (handles special characters)\n"
+        );
+        prompt("Connection URL", true)?
     };
+    eprintln!("\nValidating connection...");
     let display = url::Url::parse(&url)
         .map(|uri| {
             let user = percent_encoding::percent_decode_str(uri.username()).decode_utf8_lossy();
             let host = uri.host_str().unwrap_or("localhost");
-            let db = uri.path().trim_start_matches('/');
+            let db = uri.path().strip_prefix('/').unwrap_or(uri.path());
             format!(
                 "{}{host}/{}",
                 if user.is_empty() {
@@ -275,6 +348,7 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     block(execute(&url, "SELECT 1", a.has("read-only"), 1))
         .map_err(|_| Error("AUTH_FAILED", format!("Failed to connect to {display}")))?;
 
+    eprintln!("\nConnected to: {display}\n");
     profiles::add(
         store,
         a,
@@ -285,28 +359,45 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     )?;
     Ok(())
 }
+// Consume stdin before opening the vault or asking a hub for credentials.
+pub fn prepare(a: &mut Args) -> Result<()> {
+    if a.pos.first().is_none_or(String::is_empty) {
+        let mut sql = String::new();
+        if !std::io::stdin().is_terminal() {
+            std::io::stdin().read_to_string(&mut sql)?;
+        }
+        let sql = sql.trim();
+        if sql.is_empty() {
+            return Err(invalid(
+                "Query is required. Provide as argument or pipe via stdin.",
+            ));
+        }
+        a.pos = vec![sql.to_owned()];
+    }
+    let limit = decimal_prefix(a.get("limit").unwrap_or("100"))
+        .parse::<f64>()
+        .unwrap_or_default() as usize;
+    if limit == 0 {
+        return Err(invalid("Limit must be a positive number"));
+    }
+    a.flags.insert("limit".into(), vec![limit.to_string()]);
+    Ok(())
+}
 pub fn run(ctx: &Context) -> Result<()> {
-    let a = ctx.args;
-    let mut sql = a.pos.first().cloned().unwrap_or_default();
-    if sql.is_empty() && !std::io::stdin().is_terminal() {
-        std::io::stdin().read_to_string(&mut sql)?;
-    }
+    let sql = ctx.args.arg(0)?;
     if sql.trim().is_empty() {
-        return Err(invalid(
-            "Query is required. Provide as argument or pipe via stdin.",
-        ));
+        return Err(invalid("Query is required"));
     }
-    let limit = a
+    let limit = ctx
+        .args
         .get("limit")
         .unwrap_or("100")
-        .parse::<usize>()
-        .ok()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| invalid("Limit must be a positive number"))?;
+        .parse()
+        .map_err(|_| invalid("Limit must be a positive number"))?;
     let url = ctx.credentials["url"]
         .as_str()
         .ok_or_else(|| config("Missing database URL"))?;
-    let (rows, count) = block(execute(url, &sql, ctx.read_only, limit))?;
+    let (rows, count) = block(execute(url, sql, ctx.read_only, limit))?;
     let mut uuid = [0u8; 16];
     use aes_gcm::aead::{OsRng, rand_core::RngCore};
     OsRng.fill_bytes(&mut uuid);

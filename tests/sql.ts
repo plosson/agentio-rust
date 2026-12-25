@@ -1,0 +1,55 @@
+import { strict as assert } from "node:assert";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+assert(existsSync("/.dockerenv"));
+const home = mkdtempSync("/tmp/sql-cli-");
+const env = { ...process.env, HOME: home, AGENTIO_HOME: home+"/config",
+  AGENTIO_PASSPHRASE:"isolated SQL test passphrase", NODE_ENV:"test", AGENTIO_NO_AUTO_UPDATE:"1" };
+const binary = "./target/release/agentio";
+function run(rust:boolean,args:string[],input="") {
+  const cmd = rust?[binary]:["bun","../src/index.ts"];
+  const child = Bun.spawnSync([...cmd,...args],{env, stdin: input?Buffer.from(input):"ignore", timeout:10000});
+  const out = child.stdout.toString().replaceAll(/untrusted-data-[a-f0-9-]+/g,"untrusted-data-ID");
+  const err = child.stderr.toString();
+  assert(!err.includes("fixture-password")&&!out.includes("fixture-password"));
+  return {status:child.exitCode,out,err};
+}
+let count = 0, failed = 0;
+function check(args:string[],input="") {
+  const expected = run(false,["sql",...args],input);
+  const actual = run(true,["sql",...args],input);
+  try { assert.deepEqual(actual, expected); }
+  catch(e) {failed++; console.error(args.join(" "),(e as Error).message.slice(-600));}
+  count++;
+}
+assert.equal(run(true,["vault","init","--no-migrate"]).status,0);
+check(["query"]);
+check(["query","SELECT 1","--limit","invalid"]);
+const path = home+"/sample.db";
+const add = run(true,["sql","profile","add","--profile","demo"],"sqlite://"+path+"\n");
+assert.equal(add.status,0,add.err);
+const query = "SELECT 1 AS id UNION ALL SELECT 2";
+for(const limit of ["0","-1","1.9","1row","+1","  1","0002","1e2","no","2","9999999999999999999999"])
+  check(["query",query,"--limit",limit]);
+for(const input of ["","    ","\nSELECT 2\n",query]) check(["query"],input);
+const queries = ["   ",";","SELECT 1.0 AS n","SELECT 2.5 AS n","SELECT null AS a, true AS b","SELECT 1 AS x, 2 AS x","SELECT x'0041' AS bytes","SELECT 'héllo' AS text","SELECT 12345678901234567 AS n","SELECT 1/0 AS n","SELECT * FROM absent","BAD SQL","SELECT '; commit' AS quoted /* ; */","SELECT 1; SELECT 2"];
+for(const sql of queries) check(["query",sql]);
+// Check the database itself. Discarding extra result rows would still allow
+// a trailing write to take effect.
+function execute(sql:string) {
+  const result = run(true, ["sql","query",sql]);
+  assert.equal(result.status, 0, result.err);
+  return result.out;
+}
+execute("CREATE TABLE t (x INTEGER)");
+execute("CREATE TABLE audit (x INTEGER)");
+execute("CREATE TRIGGER log AFTER INSERT ON t BEGIN INSERT INTO audit VALUES (1); INSERT INTO audit VALUES (2); END;");
+execute("INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)");
+execute("SELECT 'a;b'; DELETE FROM audit");
+assert.match(execute("SELECT count(*) AS total FROM audit"), /"total": 2/);
+assert.match(execute("SELECT count(*) AS total FROM t"), /"total": 1/);
+assert.equal(run(true,["sql","profile","update","--profile","demo","--read-only"]).status,0);
+for(const sql of [...queries,"BEGIN","PRAGMA query_only","CREATE TABLE foo (x integer)","-- comment","SELECT 1; -- ending","SELECT 1; /* x */ SELECT 2"]) check(["query",sql]);
+check(["profile","add","--interactive"],"sqlite\n");
+rmSync(home,{force:true,recursive:true});
+assert.equal(failed,0);
+console.log("Matched "+count+" SQL CLI cases against Bun");
