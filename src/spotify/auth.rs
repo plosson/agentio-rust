@@ -83,7 +83,12 @@ fn tokens(endpoint: &str, mut c: Value, fields: &[(&str, &str)]) -> Result<Value
         .ok_or_else(|| config("Invalid Spotify token lifetime"))?
         .into();
     if let Some(scope) = v["scope"].as_str().filter(|s| !s.is_empty()) {
-        c["scopes"] = json!(scope.split_whitespace().collect::<Vec<_>>())
+        c["scopes"] = json!(
+            scope
+                .split(' ')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        )
     }
     Ok(c)
 }
@@ -157,7 +162,7 @@ fn signin(client: &str, ro: bool, manual: bool, setup: bool) -> Result<Value> {
     };
     let mut c = tokens(
         TOKEN_URL,
-        json!({"clientId":client,"readOnly":ro,"scopes":[]}),
+        json!({}),
         &[
             ("grant_type", "authorization_code"),
             ("code", &code),
@@ -170,6 +175,11 @@ fn signin(client: &str, ro: bool, manual: bool, setup: bool) -> Result<Value> {
         .to_rfc3339_opts(SecondsFormat::Millis, true)
         .into();
     if setup {
+        c["clientId"] = client.into();
+        c["readOnly"] = ro.into();
+        if c.get("scopes").is_none() {
+            c["scopes"] = json!([]);
+        }
         eprintln!("Validating access...")
     }
     let user = Api::new(&c).get("/me")?;
@@ -188,8 +198,10 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     }
     eprintln!("\nRe-authenticating spotify / {id}...");
     let mut next = signin(client, c["readOnly"] == true, a.has("no-browser"), false)?;
-    if next["scopes"].as_array().is_some_and(Vec::is_empty) && c["scopes"].is_array() {
-        next["scopes"] = c["scopes"].clone();
+    // An empty OAuth scope list leaves the old grant unchanged, including
+    // legacy profiles that don't store scopes or a read-only flag.
+    if next["scopes"].as_array().is_some_and(Vec::is_empty) {
+        next.as_object_mut().unwrap().remove("scopes");
     }
     eprintln!("  Done ({})", text(&next, "displayName"));
     Ok(profiles::merge_renewal(c, next))

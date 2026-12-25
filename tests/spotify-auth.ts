@@ -7,6 +7,7 @@ const home=mkdtempSync("/tmp/spotify-auth-"),phrase="temporary spotify fixture p
 const client="client+id",code="demo+code",access="synthetic-access",refresh="synthetic-refresh";
 const original={clientId:client,accessToken:"old-access",refreshToken:"old-refresh",userId:"old",displayName:"Old",
   scopes:["old-scope"],authorizedAt:new Date(Date.now()-86400000).toISOString(),expiryDate:1,readOnly:true,extra:"preserved"};
+const {readOnly:oldMode,scopes:oldScopes,...legacy}=original;
 let scenario="",calls:any[]=[],count=0;
 const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=new URL(req.url).pathname;
@@ -21,7 +22,7 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       if(scenario==="remote-unavailable")return Response.json({code:"NOT_FOUND",error:"Provider unavailable",suggestion:"Check hub"},{status:404});
       if(scenario==="remote-empty")return Response.json({code:"NOT_FOUND",error:"No credentials stored for spotify/demo"},{status:404});
       if(scenario==="remote-denied")return Response.json({code:"PERMISSION_DENIED",error:"Access refused"},{status:403});
-      const {refreshToken,...credentials}=original;
+      const {refreshToken,...credentials}=scenario==="remote-legacy"?legacy:original;
       return Response.json({service:"spotify",name:"demo",readOnly:true,credentials});
     }
     assert.equal(req.method,"PUT");
@@ -41,16 +42,19 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     delete fields.code_verifier;
     calls.push({path,method:req.method,fields,accept:req.headers.get("accept"),challenge:verifier?createHash("sha256").update(verifier).digest("base64url"):undefined});
     if(verifier)assert.match(verifier,/^[\w-]{86}$/);
-    if(scenario==="invalid")return Response.json({error:"invalid_grant"},{status:400});
-    if(scenario==="bad")return Response.json({error:"invalid_client",error_description:"Denied"},{status:400});
+    if(scenario==="invalid"||scenario==="retry-invalid")return Response.json({error:"invalid_grant"},{status:400});
+    if(scenario==="bad"||scenario==="retry-bad")return Response.json({error:"invalid_client",error_description:"Denied"},{status:400});
     if(scenario==="plain")return new Response("Temporarily unavailable",{status:503});
     return Response.json({access_token:access,expires_in:3600,token_type:"Bearer",
       ...scenario==="omit"?{}:{refresh_token:refresh},
-      ...scenario==="no-scope"||scenario==="omit"?{}:{scope:"user-read-private  playlist-read-private"}});
+      ...scenario==="no-scope"||scenario==="omit"||scenario.endsWith("legacy")?{}:
+        {scope:scenario==="spaces"?"  ":scenario==="scope-separator"?"read\tcustom  playlist-read-private":"user-read-private  playlist-read-private"}});
   }
   assert.equal(path,"/me");
-  assert.equal(req.headers.get("authorization"),"Bearer "+access);
+  const rejected=scenario.startsWith("retry-")&&!calls.length;
+  assert.equal(req.headers.get("authorization"),"Bearer "+(rejected?"old-access":access));
   calls.push({path,method:req.method});
+  if(rejected||scenario==="retry-fails"||(scenario==="rotate"&&calls.length===2))return Response.json({error:{status:401,message:"Token rejected"}},{status:401});
   if(scenario==="forbidden")return Response.json({error:{status:403,message:"Workspace denied"}},{status:403});
   return Response.json({id:"owner",display_name:scenario==="no-scope"?null:"Demo"});
 }});
@@ -67,17 +71,25 @@ assert.equal(Bun.spawnSync([binary,"vault","init","--no-migrate"],{env}).exitCod
 const vault=readFileSync(home+"/vault.path","utf8").trim();
 const seeded=await encryptVault(JSON.stringify({version:1,config:{profiles:{spotify:[{name:"demo",readOnly:true,description:"saved"}]}},
   credentials:{spotify:{demo:original}}}),phrase);
+async function seed(credentials:any){
+  return encryptVault(JSON.stringify({version:1,config:{profiles:{spotify:[{name:"demo"}]}},
+    credentials:{spotify:{demo:credentials}}}),phrase);
+}
+const imported=await seed(legacy);
+const unexpired=await seed({...original,expiryDate:Date.now()+86400000});
 const empty=readFileSync(vault,"utf8");
 const edited=await encryptVault(JSON.stringify({version:1,config:{profiles:{spotify:[{name:"demo",readOnly:true,description:"changed"}]}},
   credentials:{spotify:{demo:original}}}),phrase);
 const setup=["spotify","profile","add","--no-browser"];
 const renew=["profile","reauth","spotify","demo","--no-browser"];
+const check=["status","--json"];
 const account=["spotify","account","--json"];
 async function run(rust:boolean,args:string[],input:string){
   calls=[];
   written=null;
   const remote=scenario.startsWith("remote-");
-  const before=args===account||args===renew?seeded:empty;
+  const before=scenario==="rotate"?seeded:args===check?unexpired:
+    scenario==="legacy"?imported:args===account||args===renew?seeded:empty;
   writeFileSync(vault,before);
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","spotify::auth::tests::cli","--ignored","--nocapture"]:
     ["bun","--preload","./tests/spotify-auth-preload.ts","../src/index.ts",...args];
@@ -132,11 +144,11 @@ async function run(rust:boolean,args:string[],input:string){
   if(scenario==="local-deleted")assert(after===empty,"profile was recreated");
   else if(status!==0||remote)assert.equal(after===before,true,"unexpected local vault change");
   if(remote){
-    assert.equal(!!written,scenario==="remote-success"||scenario==="remote-deleted");
+    assert.equal(!!written,["remote-success","remote-deleted","remote-legacy"].includes(scenario));
     if(written){
       assert.equal(written.refreshToken,refresh);
       assert.equal(written.extra,"preserved");
-      assert.equal(written.readOnly,true);
+      assert.equal(written.readOnly,scenario==="remote-legacy"?undefined:true);
       delete written.expiryDate;
       delete written.authorizedAt;
     }
@@ -144,14 +156,26 @@ async function run(rust:boolean,args:string[],input:string){
   }
   const data=JSON.parse(await decryptVault(after,phrase));
   const saved=data.credentials.spotify??{};
-  if(!status){
+  if(args===check&&["retry-invalid","retry-bad"].includes(scenario)){
+    assert.equal(after===before,true,"failed refresh changed stored grant");
+    assert.deepEqual(calls.map(c=>c.path),["/me","/token"]);
+    assert.equal(JSON.parse(out).services.spotify[0].status,"invalid");
+  }else if(!status){
     if(scenario==="local-edit")assert.equal(data.config.profiles.spotify[0].description,"changed");
     const c=saved.demo??saved.owner;
     assert.equal(c.accessToken,access);
     assert.equal(c.refreshToken,scenario==="omit"?"old-refresh":refresh);
     assert(c.expiryDate>=start+3600000&&c.expiryDate<=Date.now()+3600000);
     delete c.expiryDate;
-    if(args===account)assert.equal(c.authorizedAt,original.authorizedAt);
+    if(args===check) {
+      if(scenario==="rotate"){
+        assert.deepEqual(calls.map(c=>c.path),["/token","/me","/token","/me"]);
+        assert.equal(calls[0].fields.refresh_token,"old-refresh");
+        assert.equal(calls[2].fields.refresh_token,refresh);
+      }else assert.deepEqual(calls.map(c=>c.path),["/me","/token","/me"]);
+      assert.equal(JSON.parse(out).services.spotify[0].status,scenario==="retry-fails"?"invalid":"ok");
+    }
+    if(args===account||args===check)assert.equal(c.authorizedAt,original.authorizedAt);
     else assert(Date.parse(c.authorizedAt)>=start);
     delete c.authorizedAt;
   }
@@ -165,6 +189,8 @@ async function compare(args:string[],mode:string,ok:boolean,input=code+"\n"){
   count++;
 }
 try{
+  for(const mode of ["retry-ok","retry-fails","retry-invalid","retry-bad","rotate"])await compare(check,mode,true,"");
+  for(const mode of ["legacy","remote-legacy","spaces","scope-separator"])await compare(renew,mode,true);
   for(const mode of ["success","reader","denied","empty","deleted","unavailable"]){
     await compare(renew,"remote-"+mode,mode==="success");
   }
