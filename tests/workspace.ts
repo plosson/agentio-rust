@@ -30,6 +30,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
   }
   if(path.endsWith("/files"))return Response.json({files:[{id:"work",owners:[{emailAddress:"a@example.org"}]},{id:"two",name:"Sample",webViewLink:"https://fixture.invalid/deck",modifiedTime:"2026-03-26"}]});
+  if(path.endsWith("/forward/export"))return new Response(null,{status:302,headers:{location:"/drive/v3/files/work/export"+u.search}});
+  if(path.endsWith("/prefixed"))return new Response("\ufeff"+JSON.stringify(path.includes("presentations")?deck:book),{headers:{"content-type":"application/json"}});
   if(path.endsWith("/export"))return new Response(Uint8Array.from([0,2,255,1,13,9,10]));
   if(path.endsWith("/copy"))return Response.json(path.includes("/link/")?{id:"copy",name:"Server",webViewLink:"https://fixture.invalid/copy"}:{id:"copy"});
   if(path.endsWith(":batchUpdate"))return Response.json({replies:[{},{}]});
@@ -77,16 +79,26 @@ try{
     for(const args of [["batch","work"],["batch","work","--requests-json","[]"],["batch","work","--requests-json","{}"],["batch","work","--requests-json",batch,"--file","not-read"]]){
       await check(args,{invalid:true});
     }
+    for(const raw of ["{","[","oops","[1,]"]){
+      await check(["batch","work","--requests-json",raw],{invalid:true});
+    }
+    await check(["batch","work","--requests-json","","--file",dir+"/requests.json"],{invalid:true});
+    await check(["batch","work","--file",dir+"/missing.json"],{invalid:true});
     for(const fmt of presentation?["PPTX","pdf","odp"]:["XLSX","csv","pdf","ods","tsv"]){
       await check(["export","work","--format",fmt,"--output",dir+"/download"]);
     }
-    await check(["export","locked","--output",dir+"/denied"]);
+    await check(["export","work","--output",dir]);
+    await check(["export","work","--output",dir+"/absent/file"]);
+    // A failed export must leave the preceding successful download intact.
+    for(const id of ["forward","locked","missing","expired","limited","failed"])await check(["export",id,"--output",dir+"/denied"]);
+    await check(["metadata","prefixed"]);
     await check(["export","work","--format","gif","--output",dir+"/invalid"],{invalid:true});
     if(presentation){
       for(const args of [["get",source],["get","work","--slide","1"],["get","work","--slide","2x"],["get","work","--slide","-1"],["get","work","--slide","3"],["get","empty"],["metadata","empty"]])await check(args);
     }else{
       for(const args of [
         ["create","Report","--sheets","One, Two"],
+        ["update","work","A:B","\ufeffa|b, c|\u0085d"],
         ["get",source,"First\\!A1:B2","--dimension","COLUMNS","--render","FORMULA"],
         ["get","empty","A1"],["append","empty","A:A","a|b,c|d"],["clear","empty","A1"],
         ["update","work","A:B","a|b, c|d"],["update","work","A1","--values-json","[[true,42,null]]","--input","RAW"],
@@ -102,6 +114,7 @@ try{
         ["format","work","'Jane''s work'!A1:B2","--background","#336699","--bold","--italic","--font-size","16","--align","centre","--valign","center","--wrap","overflow","--text-color","0000ff","--merge","--border","ALL","--clear-format","--number-format","0.00%"]
       ]){await check(args);await check(args,{readOnly:true});}
       for(const args of [
+        ["append","work","A1","--values-json","[1,]"],["format","work","A1","--raw","{"],
         ["update","work","A1"],["append","work","A1","--values-json","{}"],
         ["resize","work","A:C"],["resize","work","A:C","--auto","--size","20"],
         ["format","work","A1","--align","invalid"],["format","work","A1","--wrap","invalid"],

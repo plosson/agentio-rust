@@ -1,6 +1,6 @@
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
-import {existsSync,readFileSync,unlinkSync} from "node:fs";
+import {existsSync,readFileSync,writeFileSync,unlinkSync,statSync} from "node:fs";
 import {Command} from "commander";
 
 if(!await Bun.file("/.dockerenv").exists()) throw Error("Docker only");
@@ -43,6 +43,9 @@ export async function compareGoogle(
   scope=options.scope;
   stdin=options.stdin??"";
   calls.length=0;
+  const output=argv[1]!=="attachment" && argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
+  const snapshot=()=>output && existsSync(output) && statSync(output).isFile()?readFileSync(output):undefined;
+  const original=snapshot();
   let expected="", expectedErr="";
   const write=process.stdout.write;
   if(argv[0]==="gdrive" || (argv[0]==="gscript" && argv[1]==="get"))process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
@@ -54,12 +57,14 @@ export async function compareGoogle(
   console.error=(s="")=>{expectedErr+=s+"\n"};
   console.log=(s="")=>{expected+=s+"\n"};
   try {await program.parseAsync(argv,{from:"user"});}
-  catch(e) {if(e!==stopped){if(!e.code)throw e; expected+=e.code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";}}
+  catch(e) {if(e!==stopped){if(!e.code)throw e; expected+=(e.syscall && !(e instanceof errors.CliError)?"UNKNOWN_ERROR":e.code)+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";}}
   finally {process.exit=exit;process.stdout.write=write;console.log=log;console.error=error;}
   if(argv[0]==="gchat" && process.exitCode){expectedCode=Number(process.exitCode);process.exitCode=0;}
-  const output=argv[1]!=="attachment" && argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
-  const bytes=output && existsSync(output)?readFileSync(output):undefined;
-  if(output && bytes)unlinkSync(output);
+  const bytes=snapshot();
+  // Both implementations must start with the same destination, including
+  // a previous successful export when the next request fails.
+  if(output && original)writeFileSync(output,original);
+  else if(output && bytes)unlinkSync(output);
   options.resetFiles?.();
   const reference=calls.splice(0);
   assert.equal(reference.length===0,readOnly || !!options.invalid,argv.join(" ")+" "+expected);
@@ -69,7 +74,7 @@ export async function compareGoogle(
   });
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   assert.equal(code,expectedCode,argv.join(" ")+err);
-  if(output)assert.deepEqual(existsSync(output)?readFileSync(output):undefined,bytes);
+  if(output)assert.deepEqual(snapshot(),bytes,argv.join(" "));
   const actual=out.split("BEGIN OUTPUT\n")[1]?.split("END OUTPUT")[0];
   // Bun starts three independent inspections concurrently before a Docs upload.
   // Compare that group as a set, while keeping any media write in its original position.

@@ -12,12 +12,14 @@ pub fn prepare(a: &mut Args) -> Result<()> {
                 return Err(invalid("--content and --file are mutually exclusive"));
             }
             let content = if let Some(path) = file {
-                Some(fs::read_to_string(path)?)
+                Some(workspace::input_file(path)?)
             } else if let Some(value) = inline.filter(|v| !create || !v.is_empty()) {
                 Some(value.to_string())
             } else if !io::stdin().is_terminal() {
-                let piped = io::read_to_string(io::stdin())?;
-                (!piped.is_empty()).then(|| piped.trim().to_owned())
+                let mut piped = Vec::new();
+                io::stdin().read_to_end(&mut piped)?;
+                let piped = String::from_utf8_lossy(&piped);
+                (!piped.is_empty()).then(|| piped.trim_matches(crate::cli::js_space).to_owned())
             } else {
                 None
             };
@@ -68,41 +70,9 @@ fn suggestions<'a>(v: &'a Value, ids: &mut HashSet<&'a str>) {
         _ => (),
     }
 }
-fn check_replace(api: &Client, drive: &Client, file: &str, force: bool) -> Result<()> {
-    // Drive can apply media even on a failed upload. Always probe with metadata alone.
-    Document.request(
-        drive,
-        "PATCH",
-        &format!("/files/{file}?fields=id"),
-        json!({}),
-        "check write access to document",
-    )?;
-    if force {
-        return Ok(());
-    }
-    let inspect = "inspect document before update";
-    let doc = Document.request(
-        api,
-        "GET",
-        &format!("/{file}?includeTabsContent=true&suggestionsViewMode=SUGGESTIONS_INLINE"),
-        Value::Null,
-        inspect,
-    )?;
-    let mut tabs = vec![];
-    flatten(items(&doc, "tabs"), 0, &mut tabs);
-    let mut losses = vec![];
-    if tabs.len() > 1 {
-        losses.push(format!("{} tabs (all but one are deleted)", tabs.len()));
-    }
-    let mut ids = HashSet::new();
-    suggestions(&doc, &mut ids);
-    if !ids.is_empty() {
-        losses.push(format!(
-            "{} pending suggestion{} (discarded; 'get' exports them as plain text)",
-            ids.len(),
-            if ids.len() == 1 { "" } else { "s" }
-        ));
-    }
+const INSPECT: &str = "inspect document before update";
+
+fn open_comments(drive: &Client, file: &str) -> Result<usize> {
     let mut open = 0;
     let mut pages = HashSet::new();
     let mut params = vec![
@@ -115,7 +85,7 @@ fn check_replace(api: &Client, drive: &Client, file: &str, force: bool) -> Resul
             "GET",
             &query(&format!("/files/{file}/comments"), &params),
             Value::Null,
-            inspect,
+            INSPECT,
         )?;
         open += items(&v, "comments")
             .iter()
@@ -130,6 +100,59 @@ fn check_replace(api: &Client, drive: &Client, file: &str, force: bool) -> Resul
         }
         params.truncate(2);
         params.push(("pageToken", next.into()));
+    }
+    Ok(open)
+}
+
+fn check_replace(api: &Client, drive: &Client, file: &str, force: bool) -> Result<()> {
+    // Drive can apply media even on a failed upload. Always probe with metadata alone.
+    let probe = || {
+        Document
+            .request(
+                drive,
+                "PATCH",
+                &format!("/files/{file}?fields=id"),
+                json!({}),
+                "check write access to document",
+            )
+            .map(|_| ())
+    };
+    if force {
+        return probe();
+    }
+    // The three checks are independent. Never send media until all have succeeded.
+    let (doc, open) = std::thread::scope(|scope| -> Result<_> {
+        let comments = scope.spawn(|| open_comments(drive, file));
+        let document = scope.spawn(|| {
+            Document.request(
+                api,
+                "GET",
+                &format!("/{file}?includeTabsContent=true&suggestionsViewMode=SUGGESTIONS_INLINE"),
+                Value::Null,
+                INSPECT,
+            )
+        });
+        probe()?;
+        let failed = |_| config("Document inspection failed");
+        Ok((
+            document.join().map_err(failed)??,
+            comments.join().map_err(failed)??,
+        ))
+    })?;
+    let mut tabs = vec![];
+    flatten(items(&doc, "tabs"), 0, &mut tabs);
+    let mut losses = vec![];
+    if tabs.len() > 1 {
+        losses.push(format!("{} tabs (all but one are deleted)", tabs.len()));
+    }
+    let mut ids = HashSet::new();
+    suggestions(&doc, &mut ids);
+    if !ids.is_empty() {
+        losses.push(format!(
+            "{} pending suggestion{} (discarded; 'get' exports them as plain text)",
+            ids.len(),
+            if ids.len() == 1 { "" } else { "s" }
+        ));
     }
     if open > 0 {
         losses.push(format!(
@@ -152,7 +175,7 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
         .get("content")
         .ok_or_else(|| invalid("No content provided"))?;
     if !create {
-        if content.trim().is_empty() && !a.has("force") {
+        if content.trim_matches(crate::cli::js_space).is_empty() && !a.has("force") {
             return Err(invalid(
                 "Markdown content is empty: this would erase the document\nSuggestion: Pass --force to clear the document on purpose",
             ));
@@ -183,12 +206,7 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
         ("multipart", ty, bytes)
     };
     let url = format!("{base}{path}?uploadType={upload_type}&fields=id,name,webViewLink");
-    let agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(120)))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
+    let agent = services::http_agent(Duration::from_secs(120));
     let req = if create {
         agent.post(&url)
     } else {
@@ -200,10 +218,8 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
         .send(body.as_slice())
         .map_err(|_| Error("API_ERROR", "Google upload failed".into()))?;
     let op = if create { "create" } else { "update" };
-    let data: Value = Document
-        .checked(reply, &format!("{op} document"), drive.token()?)?
-        .body_mut()
-        .read_json()
+    let mut reply = Document.checked(reply, &format!("{op} document"), drive.token()?)?;
+    let data = read_api_json(reply.body_mut(), 10 * 1024 * 1024)
         .map_err(|_| config("Invalid Google response"))?;
     let name = data["name"]
         .as_str()
@@ -244,19 +260,33 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                 &format!("{}/files/{file}/export", drive.base),
                 &[("mimeType", mime(&format)?.into())],
             );
-            let reply = services::request_raw("GET", &url, Some(drive.token()?), Value::Null)?;
-            let mut response = Document.checked(
+            let reply = drive.media(&url)?;
+            let mut response = Document.check_response(
                 reply,
                 &format!("export document as {format}"),
                 drive.token()?,
+                format == "docx",
             )?;
-            let mut reader = response.body_mut().as_reader();
+            if format == "markdown" {
+                let bytes = response
+                    .body_mut()
+                    .with_config()
+                    .limit(512 * 1024 * 1024)
+                    .read_to_vec()
+                    .map_err(|_| {
+                        Error("API_ERROR", "Failed to export document as markdown".into())
+                    })?;
+                let content = api_text(&bytes);
+                if let Some(path) = output {
+                    save_download(content.as_bytes(), path)?;
+                } else {
+                    println!("{content}");
+                }
+            } else if let Some(path) = output {
+                save_download(response.body_mut().as_reader(), path)?;
+            }
             if let Some(path) = output {
-                save_download(&mut reader, path)?;
                 println!("Exported to {path}");
-            } else {
-                io::copy(&mut reader, &mut io::stdout())?;
-                println!();
             }
         }
         "structure" | "tabs" => {

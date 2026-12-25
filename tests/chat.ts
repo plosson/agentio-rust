@@ -49,6 +49,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(q.has("fields"))return Response.json({mimeType:"application/vnd.google-apps.document"});
     return new Response(Uint8Array.from([0,2,255,1,13,9,10]));
   }
+  if(path.endsWith("/forward"))return new Response(null,{status:307,headers:{location:"/v1/media/direct?alt=media"}});
   if(path.includes("/media/"))return path.endsWith("/bad")?fail(404):new Response(Uint8Array.from([0,3,7,9]));
   if(path.endsWith("/people:listDirectoryPeople")){
     if(q.get("syncToken")==="expired" && q.has("pageToken"))return fail(410);
@@ -165,7 +166,7 @@ try{
     ...["2024-01-01T00:00","2024-01-01T02:00:00+0200","2023-02-29","2023-12-31T24:00Z","2023-10-29T02:30:00","2023-03-26T02:30:00","2023-12","2023"].map(since=>["attachments","--space","team","--since",since,"--until","2024-01-03","--dry-run"]),
     ["attachments","--space","team","--dry-run"],["attachments","--space","team","--format","json"],
     ["attachments","--space","empty"],["attachments","--space","partial"],["attachments","--space","partial","--format","json"],
-    ["download","media/direct"],["download","bad"],
+    ["download","media/direct"],["download","forward"],["download","bad"],
     ...["one","two","native","none","restricted","missing"].map(id=>["download","spaces/team/messages/m1/attachments/"+id])
   ]){
     const dir=mkdtempSync("/tmp/chat-files-");

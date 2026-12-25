@@ -101,6 +101,16 @@ impl<'a> Client<'a> {
         let url = format!("{}{path}", self.base);
         services::request_raw(method, &url, Some(token), payload)
     }
+    fn media(&self, url: &str) -> Result<ureq::http::Response<ureq::Body>> {
+        services::request_following_redirects(
+            "GET",
+            url,
+            Some(self.token()?),
+            &Value::Null,
+            "*/*",
+            Duration::from_secs(120),
+        )
+    }
     fn request_with_status(
         &self,
         method: &str,
@@ -115,16 +125,12 @@ impl<'a> Client<'a> {
         if status.as_u16() == 204 {
             return Ok(Value::Null);
         }
-        let data = response
-            .body_mut()
-            .with_config()
-            .limit(32 * 1024 * 1024)
-            .read_json::<Value>();
+        let data = read_api_json(response.body_mut(), 32 * 1024 * 1024);
         if !status.is_success() {
             let message = data
                 .ok()
                 .and_then(|v| v["error"]["message"].as_str().map(String::from))
-                .filter(|s| !s.is_empty() && !s.contains(token))
+                .filter(|s| !s.is_empty() && safe_message(s, token))
                 .unwrap_or_else(|| format!("Service returned HTTP {}", status.as_u16()));
             return Err((
                 status.as_u16(),
@@ -138,14 +144,56 @@ impl<'a> Client<'a> {
                 ),
             ));
         }
-        data.map_err(|_| {
-            (
-                status.as_u16(),
-                Error("API_ERROR", "Invalid JSON response".into()),
-            )
-        })
+        data.map_err(|e| (status.as_u16(), e))
     }
 }
+fn api_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+}
+fn read_api_json(body: &mut ureq::Body, limit: u64) -> Result<Value> {
+    let invalid = || Error("API_ERROR", "Invalid JSON response".into());
+    let bytes = body
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|_| invalid())?;
+    serde_json::from_str(&api_text(&bytes)).map_err(|_| invalid())
+}
+fn safe_message(message: &str, token: &str) -> bool {
+    crate::oauth::redact(message.to_owned(), [token]) == message
+}
+
+#[test]
+fn transfer_errors_hide_reflected_credentials() {
+    for data in [
+        "Access denied for a+b/c",
+        "Access denied for a%2Bb%2Fc",
+        r#"{"error":{"message":"denied a\u002bb\/c"}}"#,
+    ] {
+        let mut body = ureq::Body::builder().data(data);
+        assert!(read_api_error(&mut body, "a+b/c").is_null());
+    }
+}
+
+// A proxy or upload endpoint can return a plain-text error instead of
+// the Google JSON envelope. Check for the token after JSON decoding.
+fn read_api_error(body: &mut ureq::Body, token: &str) -> Value {
+    let Ok(bytes) = body.with_config().limit(1024 * 1024).read_to_vec() else {
+        return Value::Null;
+    };
+    let text = api_text(&bytes);
+    let value: Value =
+        serde_json::from_str(&text).unwrap_or_else(|_| json!({"error":{"message":text}}));
+    if value["error"]["message"]
+        .as_str()
+        .is_some_and(|s| !safe_message(s, token))
+    {
+        Value::Null
+    } else {
+        value
+    }
+}
+
 fn app() -> Result<(String, String)> {
     let get = |k| {
         std::env::var(k)

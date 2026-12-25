@@ -42,7 +42,7 @@ fn clean(s: &str, token: &str) -> String {
 impl Api<'_> {
     pub(super) fn send(
         &self,
-        mut method: &str,
+        method: &str,
         path: &str,
         body: Value,
         accept: &str,
@@ -56,53 +56,15 @@ impl Api<'_> {
                 ),
             )
         };
-        let mut url = url::Url::parse(&format!("{}{path}", self.base)).map_err(|_| offline())?;
-        let mut token = (!self.token.is_empty()).then_some(self.token);
-        let start = Instant::now();
-        for _ in 0..=20 {
-            let remaining = Duration::from_secs(30)
-                .checked_sub(start.elapsed())
-                .ok_or_else(offline)?;
-            let response = services::request_with(
-                &services::http_agent(remaining),
-                method,
-                url.as_str(),
-                token,
-                &body,
-                accept,
-            )
-            .map_err(|_| offline())?;
-            let status = response.status().as_u16();
-            if !matches!(status, 301 | 302 | 303 | 307 | 308) {
-                return Ok(response);
-            }
-            let Some(location) = response.headers().get("location") else {
-                return Ok(response);
-            };
-            let next = url
-                .join(location.to_str().map_err(|_| offline())?)
-                .map_err(|_| offline())?;
-            if !matches!(next.scheme(), "http" | "https")
-                || !next.username().is_empty()
-                || next.password().is_some()
-                || (url.scheme() == "https" && next.scheme() == "http")
-            {
-                return Err(offline());
-            }
-            if status == 303 || (matches!(status, 301 | 302) && method == "POST") {
-                method = "GET";
-            }
-            // Never replay document edits or device codes on another site.
-            // A redirected read stays anonymous even if it returns to Kite.
-            if next.origin() != url.origin() {
-                if method != "GET" {
-                    return Err(offline());
-                }
-                token = None;
-            }
-            url = next;
-        }
-        Err(offline())
+        services::request_following_redirects(
+            method,
+            &format!("{}{path}", self.base),
+            (!self.token.is_empty()).then_some(self.token),
+            &body,
+            accept,
+            Duration::from_secs(30),
+        )
+        .map_err(|_| offline())
     }
     pub(super) fn raw(&self, method: &str, path: &str, body: Value) -> Result<Reply> {
         let mut res = self.send(method, path, body, "application/json")?;

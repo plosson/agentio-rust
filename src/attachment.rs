@@ -62,7 +62,7 @@ pub(crate) fn unique(base: &str, used: &mut HashSet<String>) -> String {
     name
 }
 
-fn output_error(path: &Path, op: &str, err: std::io::Error) -> Error {
+pub(crate) fn file_error(path: &Path, op: &str, err: std::io::Error) -> Error {
     use std::io::ErrorKind::*;
     let reason = match err.kind() {
         AlreadyExists if op == "open" => "ENOTDIR: not a directory",
@@ -81,15 +81,24 @@ fn output_error(path: &Path, op: &str, err: std::io::Error) -> Error {
 }
 
 pub(crate) fn mkdir(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir).map_err(|e| output_error(dir, "mkdir", e))
+    std::fs::create_dir_all(dir).map_err(|e| file_error(dir, "mkdir", e))
 }
 
-pub(crate) fn save(path: &Path, mut source: impl std::io::Read) -> Result<u64> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    // Expose the requested output path, never the temporary staging name.
-    let open = |e| output_error(path, "open", e);
-    let write = |e| output_error(path, "write", e);
-    std::fs::create_dir_all(dir).map_err(open)?;
+pub(crate) fn save(path: &Path, source: impl std::io::Read) -> Result<u64> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| file_error(path, "open", e))?;
+    }
+    save_in_existing_dir(path, source)
+}
+
+/// Drive and Workspace exports require an existing destination directory.
+pub(crate) fn save_in_existing_dir(path: &Path, mut source: impl std::io::Read) -> Result<u64> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let open = |e| file_error(path, "open", e);
+    let write = |e| file_error(path, "write", e);
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(open)?;
     let n = std::io::copy(&mut source, &mut tmp).map_err(write)?;
     tmp.as_file().sync_all().map_err(write)?;

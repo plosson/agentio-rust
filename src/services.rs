@@ -51,7 +51,63 @@ pub(crate) fn request_raw(
     )
 }
 
-pub(crate) fn request_with(
+/// Follow fetch-style redirects only for callers that opt in. A single
+/// deadline covers the entire chain, including the final response body.
+pub(crate) fn request_following_redirects(
+    mut method: &str,
+    raw: &str,
+    mut token: Option<&str>,
+    body: &Value,
+    accept: &str,
+    timeout: Duration,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    let offline = || Error("NETWORK_ERROR", "Service request failed".into());
+    let mut url = url::Url::parse(raw).map_err(|_| offline())?;
+    let start = std::time::Instant::now();
+    for _ in 0..=20 {
+        let remaining = timeout.checked_sub(start.elapsed()).ok_or_else(offline)?;
+        let response = request_with(
+            &http_agent(remaining),
+            method,
+            url.as_str(),
+            token,
+            body,
+            accept,
+        )?;
+        let status = response.status().as_u16();
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(response);
+        }
+        let Some(location) = response.headers().get("location") else {
+            return Ok(response);
+        };
+        let next = url
+            .join(location.to_str().map_err(|_| offline())?)
+            .map_err(|_| offline())?;
+        if !matches!(next.scheme(), "http" | "https")
+            || !next.username().is_empty()
+            || next.password().is_some()
+            || (url.scheme() == "https" && next.scheme() == "http")
+        {
+            return Err(offline());
+        }
+        if status == 303 || (matches!(status, 301 | 302) && method == "POST") {
+            method = "GET";
+        }
+        // Never replay request bodies on another site.
+        // A redirected read stays anonymous even if it returns to the original host.
+        if next.origin() != url.origin() {
+            if method != "GET" {
+                return Err(offline());
+            }
+            token = None;
+        }
+        url = next;
+    }
+    Err(offline())
+}
+
+fn request_with(
     agent: &ureq::Agent,
     method: &str,
     url: &str,

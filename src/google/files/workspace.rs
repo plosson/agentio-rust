@@ -2,6 +2,12 @@
 use super::*;
 use ureq::http::Response;
 
+pub(super) fn input_file(path: &str) -> Result<String> {
+    let bytes =
+        fs::read(path).map_err(|e| crate::attachment::file_error(path.as_ref(), "open", e))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub fn prepare(a: &mut Args) -> Result<()> {
     if a.path[0] == "gdrive" {
         return drive::prepare(a);
@@ -17,7 +23,10 @@ pub fn prepare(a: &mut Args) -> Result<()> {
                 return Err(invalid("--requests-json and --file are mutually exclusive"));
             }
             (Some(json), None) => json.to_owned(),
-            (None, Some(path)) => fs::read_to_string(path)?,
+            (None, Some(path)) => match a.get("requests-json") {
+                Some(raw) => raw.to_owned(),
+                None => input_file(path)?,
+            },
         };
         if !parse(&source)?.is_array() {
             return Err(invalid("Input must be a JSON array of Request objects"));
@@ -41,17 +50,26 @@ pub(super) enum Kind {
 
 type Reply = Response<ureq::Body>;
 impl Kind {
-    pub(super) fn checked(self, mut reply: Reply, op: &str, token: &str) -> Result<Reply> {
+    pub(super) fn checked(self, reply: Reply, op: &str, token: &str) -> Result<Reply> {
+        self.check_response(reply, op, token, false)
+    }
+    pub(super) fn check_response(
+        self,
+        mut reply: Reply,
+        op: &str,
+        token: &str,
+        binary: bool,
+    ) -> Result<Reply> {
         let status = reply.status().as_u16();
         if (200..300).contains(&status) {
             return Ok(reply);
         }
-        let error = reply
-            .body_mut()
-            .with_config()
-            .limit(1024 * 1024)
-            .read_json::<Value>()
-            .unwrap_or_default();
+        // The SDK exposes binary failures as status codes, even with a JSON body.
+        let error = if binary {
+            json!({"error":{"message":format!("Request failed with status code {status}")}})
+        } else {
+            read_api_error(reply.body_mut(), token)
+        };
         if self == Kind::Document && op == "check write access to document" {
             let refusal = match error["error"]["errors"][0]["reason"].as_str() {
                 Some("appNotAuthorizedToFile") => Some(concat!(
@@ -85,7 +103,7 @@ impl Kind {
                 "API_ERROR",
                 error["error"]["message"]
                     .as_str()
-                    .filter(|s| !s.is_empty() && !s.contains(token))
+                    .filter(|s| !s.is_empty())
                     .unwrap_or("Google API error"),
             ),
         };
@@ -109,11 +127,7 @@ impl Kind {
         if reply.status() == 204 {
             return Ok(Value::Null);
         }
-        reply
-            .body_mut()
-            .with_config()
-            .limit(32 * 1024 * 1024)
-            .read_json()
+        read_api_json(reply.body_mut(), 32 * 1024 * 1024)
             .map_err(|_| config("Invalid Google response"))
     }
 
@@ -283,9 +297,13 @@ impl Kind {
             &format!("{}/files/{file}/export", drive.base),
             &[("mimeType", mime(&fmt)?.into())],
         );
-        let reply = services::request_raw("GET", &url, Some(drive.token()?), Value::Null)?;
-        let mut response =
-            self.checked(reply, &format!("export {}", self.noun()), drive.token()?)?;
+        let reply = drive.media(&url)?;
+        let mut response = self.check_response(
+            reply,
+            &format!("export {}", self.noun()),
+            drive.token()?,
+            true,
+        )?;
         let size = save_download(&mut response.body_mut().as_reader(), output)?;
         println!("Exported to {output}\n  Format: {fmt}\n  Size: {size} bytes");
         Ok(())

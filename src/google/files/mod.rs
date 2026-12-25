@@ -12,7 +12,15 @@ mod sheets;
 mod slides;
 
 fn parse(s: &str) -> Result<Value> {
-    serde_json::from_str(s).map_err(|e| invalid(format!("Invalid JSON: {e}")))
+    parse_input(s, "JSON")
+}
+fn parse_input(raw: &str, label: &str) -> Result<Value> {
+    serde_json::from_str(raw).map_err(|err| {
+        invalid(format!(
+            "Invalid {label}: {}",
+            services::json_parse_error(raw, &err)
+        ))
+    })
 }
 fn id(raw: &str) -> Result<&str> {
     let s = raw
@@ -53,16 +61,8 @@ pub(super) fn mime(fmt: &str) -> Result<&'static str> {
         _ => return Err(invalid(format!("Unknown format: {fmt}"))),
     })
 }
-pub(super) fn save_download(reader: &mut impl Read, path: &str) -> Result<u64> {
-    let mut tmp = tempfile::NamedTempFile::new_in(
-        std::path::Path::new(path)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(".".as_ref()),
-    )?;
-    let size = io::copy(reader, &mut tmp)?;
-    tmp.persist(path).map_err(|e| config(e.to_string()))?;
-    Ok(size)
+fn save_download(reader: impl Read, path: &str) -> Result<u64> {
+    crate::attachment::save_in_existing_dir(std::path::Path::new(path), reader)
 }
 pub fn run(ctx: &Context) -> Result<()> {
     let base = match ctx.service {

@@ -52,7 +52,8 @@ fn cell(s: &str) -> Result<[Option<i64>; 2]> {
 }
 
 fn color(raw: &str) -> Result<Value> {
-    let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    let s = raw.trim_matches(crate::cli::js_space);
+    let s = s.strip_prefix('#').unwrap_or(s);
     if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid(format!(
             "Invalid hex color: {raw}\nSuggestion: Use format #rrggbb (e.g., #ff0000)"
@@ -91,8 +92,7 @@ fn options(a: &Args) -> Result<Value> {
         opts[field] = value.into();
     }
     if let Some(raw) = a.get("raw").filter(|s| !s.is_empty()) {
-        let v: Value =
-            serde_json::from_str(raw).map_err(|e| invalid(format!("Invalid --raw JSON: {e}")))?;
+        let v = parse_input(raw, "--raw JSON")?;
         if !v.is_object() {
             return Err(invalid("--raw must be a JSON object (CellFormat)"));
         }

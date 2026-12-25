@@ -12,6 +12,7 @@ const complex={tabs:[{...tab,childTabs:[{
   tabProperties:{tabId:"child",title:"More"},
   documentTab:{body:{content:[{suggestedInsertionIds:["x"]},{suggestedDeletionIds:["x"]},{suggestedTextStyleChanges:{y:{}}}]}}
 }]}]};
+let inspections=0;
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=u.pathname;
@@ -25,6 +26,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }else if(type.startsWith("text/markdown")) body={markdown:text};
   else body=text?JSON.parse(text):null;
   calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  if(path.includes("/parallel") && !path.startsWith("/upload/")){
+    const group=Math.floor(inspections++/3);
+    const deadline=Date.now()+2000;
+    while(inspections<3*(group+1) && Date.now()<deadline)await Bun.sleep(5);
+    if(inspections<3*(group+1))return new Response("Sequential inspection",{status:500});
+    if(path.endsWith("/parallel-denied/comments"))return Response.json({error:{message:"Cannot inspect comments"}},{status:403});
+  }
   if(path.endsWith("/missing"))return Response.json({error:{message:"not found"}},{status:404});
   if(path.endsWith("/old")||path.endsWith("/viewer")){
     const reason=path.endsWith("/old")?"appNotAuthorizedToFile":"insufficientFilePermissions";
@@ -34,6 +42,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.endsWith("/limited"))return Response.json({error:{message:"rate"}},{status:429});
     return Response.json({id:"work"});
   }
+  if(path.endsWith("/failed/export"))return Response.json({error:{message:"Export failed"}},{status:500});
+  if(path.endsWith("/forward/export"))return new Response(null,{status:302,headers:{location:"/drive/v3/files/work/export"+u.search}});
+  if(path.endsWith("/encoded/export"))return new Response(new Uint8Array([239,187,191,65,255,66,10]),{headers:{"content-type":"text/markdown"}});
   if(path.endsWith("/export") && u.searchParams.get("mimeType")?.includes("wordprocessingml"))return new Response(Uint8Array.from([80,75,3,4,0,255,1,13]));
   if(path.endsWith("/export"))return new Response(sample, {headers:{"content-type":"text/markdown"}});
   if(path.endsWith("/files"))return Response.json({files:[{id:"work",owners:[{emailAddress:"a@example.org"}]},{id:"two",name:"Sample",webViewLink:"https://fixture.invalid/docs",modifiedTime:"2026-03-26"}]});
@@ -61,10 +72,17 @@ try{
   await Bun.write(dir+"/body.md",sample);
   await Bun.write(dir+"/requests.json","[{}]");
   await Bun.write(dir+"/empty.md","");
+  await Bun.write(dir+"/bad.md",new Uint8Array([65,255,66]));
   for(const args of [
+    ["get","forward"],["get","failed"],["get","failed","--format","docx","--output",dir+"/failed.docx"],
+    ["get","encoded","--output",dir+"/encoded.md"],["get","encoded"],
+    ["get","work","--output",dir],["get","work","--format","docx","--output",dir+"/absent/file"],
     ["get","work","--format","DOCX","--output",dir+"/document.docx"],
     ["get","work","--output",dir+"/document.md"],
     ["update","work","--file",dir+"/body.md"],
+    ["update","work","--file",dir+"/bad.md"],
+    ["update","parallel","--content","New"],
+    ["update","parallel-denied","--content","New"],
     ["update","work","--file",dir+"/empty.md","--force"],
     ["batch","work","--file",dir+"/requests.json"],
     ["list","--query","name contains 'office'","--limit","101"],
@@ -82,11 +100,15 @@ try{
     ...["viewer","old","missing","limited"].map(id=>["update",id,"--content","New","--force"]),
   ])await check(args);
   for(const args of [
+    ["update","work","--content","\ufeff "],
+    ["update","work","--file",dir+"/absent.md"],
+    ["batch","work","--file",dir+"/absent.json"],
     ["create","--title","Empty"],["update","work","--force"],["update","work","--content","   "],
     ["update","work","--content","new","--file","not-read"],["get","work","--format","docx"],
     ["get","work","--format","pdf"],["structure","work","--tab","main","--all-tabs"],
     ["batch","work"],["batch","work","--requests-json","[]"],["batch","work","--requests-json","{}"]
   ])await check(args,{invalid:true});
+  await check(["update","work"],{stdin:"\ufeff "+sample});
   await check(["update","work"],{stdin:sample});
   await check(["update","work","--content","New","--force"],{readOnly:true});
   await check(["create","--title","Test","--content","Test"],{readOnly:true});

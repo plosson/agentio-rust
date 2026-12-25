@@ -15,12 +15,7 @@ fn error(msg: impl Into<String>) -> Error {
     Error("API_ERROR", msg.into())
 }
 fn get(api: &Client, route: &str, drive: bool) -> Result<Reply> {
-    let mut res = services::request_raw(
-        "GET",
-        &format!("{}{route}", api.base),
-        Some(api.token()?),
-        Value::Null,
-    )?;
+    let mut res = api.media(&format!("{}{route}", api.base))?;
     let status = res.status().as_u16();
     if res.status().is_success() {
         return Ok(res);

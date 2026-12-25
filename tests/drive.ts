@@ -7,11 +7,16 @@ const api=drive({version:"v3"});
 const calls:unknown[]=[];
 const entry={id:"doc",name:"Budget",mimeType:"text/plain",size:"2048",parents:["folder"],owners:[{emailAddress:"owner@example.org"}],starred:true,modifiedTime:"2025",webViewLink:"https://example.org/doc",description:"A note"};
 const permissions=[{id:"abc",type:"user",role:"owner",emailAddress:"owner@example.org",displayName:"Owner"},{id:"open",type:"anyone",role:"reader",allowFileDiscovery:true},{id:"org",type:"domain",role:"writer",domain:"example.org"}];
+const storage=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
+  calls.push({path:new URL(req.url).pathname,auth:req.headers.has("authorization")});
+  return new Response(new Uint8Array([0,255,1,13,9,10]));
+}});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=decodeURIComponent(u.pathname);
-  const raw=await req.text();
+  const bytes=Buffer.from(await req.arrayBuffer());
   const type=req.headers.get("content-type")||"";
+  const raw=type.startsWith("multipart/related")?"":bytes.toString("utf8");
   if(path==="/batch/drive/v3"){
     const boundary=type.split("boundary=")[1];
     const parts=raw.split("--"+boundary).slice(1,-1).map(part=>{
@@ -37,15 +42,23 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   let body:any;
   if(type.startsWith("multipart/related")){
     const boundary=type.split("boundary=")[1];
-    const parts=raw.split("--"+boundary).slice(1,3);
-    const [metadata,data]=parts.map(p=>p.slice(p.indexOf("\r\n\r\n")+4,-2));
-    body={meta:JSON.parse(metadata),data,mime:/content-type: ([^\r]+)/i.exec(parts[1])?.[1]};
+    const split=bytes.indexOf("--"+boundary,2);
+    const metadata=bytes.subarray(bytes.indexOf("\r\n\r\n")+4,split-2).toString();
+    const headers=bytes.indexOf("\r\n\r\n",split);
+    const mime=/content-type: ([^\r]+)/i.exec(bytes.subarray(split,headers).toString())?.[1];
+    const data=bytes.subarray(headers+4,bytes.lastIndexOf("\r\n--"+boundary)).toString("base64");
+    body={meta:JSON.parse(metadata),data,mime};
   }else body=raw?JSON.parse(raw):null;
   calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
   }
   if(path.startsWith("/upload/")){
+    if(body.meta.name==="bom-refused")return new Response("\ufeff"+JSON.stringify({error:{message:"Upload refused"}}),{status:403,headers:{"content-type":"application/json"}});
+    if(body.meta.name==="refused-text")return new Response("No access",{status:403});
+    if(body.meta.name==="share-refused")return Response.json({...entry,...body.meta,id:"locked"});
+    if(body.meta.name==="fallback")return Response.json({id:"created",name:"",mimeType:""});
+    if(body.meta.name==="bom")return new Response("\ufeff"+JSON.stringify({...entry,...body.meta}),{headers:{"content-type":"application/json"}});
     if(body.meta.name==="error")return Response.json({error:{message:"Upload refused"}},{status:403});
     return Response.json({...entry,...body.meta});
   }
@@ -76,9 +89,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({files:[entry],nextPageToken:"second"});
   }
   if(path.endsWith("/export")||u.searchParams.get("alt")==="media"){
+    if(path.endsWith("/zero"))return new Response(new Uint8Array());
+    if(path.endsWith("/relocated"))return new Response(null,{status:302,headers:{location:"/drive/v3/files/doc?alt=media"}});
+    if(path.endsWith("/signed"))return new Response(null,{status:307,headers:{location:storage.url.origin.replace("127.0.0.1","localhost")+"/download"}});
     if(path.endsWith("/refused"))return Response.json({error:{message:"Denied"}},{status:403});
     return new Response(new Uint8Array([0,1,2,255,0,13,10]));
   }
+  if(path.endsWith("/prefixed"))return new Response("\ufeff"+JSON.stringify(entry),{headers:{"content-type":"application/json"}});
   for(const kind of ["document","spreadsheet","presentation","drawing","form"]){
     if(path.endsWith("/"+kind))return Response.json({...entry,id:kind,mimeType:"application/vnd.google-apps."+kind});
   }
@@ -172,6 +189,24 @@ try{
   }
   await check(["put",csv,"--type","application/pdf","--convert"],{invalid:true});
   await check(["put",csv],{readOnly:true});
+  for(const name of ["report.DOCX","sheet.XLS","slides.PPT","table.tsv","report.HTM","empty.txt","photo.bin"]){
+    const path=dir+"/"+name;
+    writeFileSync(path,name==="empty.txt"?Buffer.alloc(0):Buffer.from([0,255,0,13,10,128,100]));
+    await check(["put",path,...(name.endsWith(".bin")?[]:["--convert"])]);
+  }
+  for(const name of ["fallback","bom","bom-refused","refused-text"])await check(["put",csv,"--name",name]);
+  await check(["put",csv,"--name","share-refused","--public"]);
+  for(const path of [dir+"/absent/document",csv+"/document"]){
+    await check(["put",path],{invalid:true});
+  }
+  for(const path of [dir,dir+"/absent/document",csv+"/document",dir+"/"+"文".repeat(90)]){
+    await check(["download","doc","--output",path]);
+  }
+  for(const id of ["relocated","signed","prefixed","zero"]){
+    if(existsSync(out))unlinkSync(out);
+    await check(["download",id,"--output",out]);
+    if(id==="signed" && calls.at(-1)?.auth!==false)throw Error("Drive token followed cross-origin redirect");
+  }
   for(const args of [
     ["move"],["move","doc"],["move","--to","dest"],["move","doc","--batch","-"],
     ["move","doc","--to","folder","--chunk","101"],["move","--batch","-"],
@@ -202,4 +237,4 @@ try{
     await check(["shortcut","doc","--parent","root","--dry-run"],{accessLevel});
   }
   console.log("Matched "+count+" Drive cases against Bun");
-} finally{server.stop(true);}
+} finally{server.stop(true);storage.stop(true);}

@@ -5,8 +5,7 @@ use workspace::Kind::Spreadsheet;
 pub(super) fn validate(a: &Args) -> Result<()> {
     if matches!(a.path.get(1).map(String::as_str), Some("update" | "append")) {
         if let Some(raw) = a.get("values-json").filter(|s| !s.is_empty()) {
-            let v: Value = serde_json::from_str(raw)
-                .map_err(|e| invalid(format!("Invalid JSON values: {e}")))?;
+            let v = parse_input(raw, "JSON values")?;
             if !v.is_array() {
                 return Err(invalid("Invalid JSON values: JSON must be a 2D array"));
             }
@@ -40,7 +39,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
             body["sheets"] = Value::Array(
                 titles
                     .split(',')
-                    .map(|s| json!({"properties":{"title":s.trim()}}))
+                    .map(|s| json!({"properties":{"title":s.trim_matches(crate::cli::js_space)}}))
                     .collect(),
             );
         }
@@ -140,7 +139,10 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
                 let raw = a.pos[2..].join(" ");
                 json!(
                     raw.split(',')
-                        .map(|row| row.split('|').map(str::trim).collect::<Vec<_>>())
+                        .map(|row| row
+                            .split('|')
+                            .map(|s| s.trim_matches(crate::cli::js_space))
+                            .collect::<Vec<_>>())
                         .collect::<Vec<_>>()
                 )
             } else {
