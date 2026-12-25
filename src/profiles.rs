@@ -10,7 +10,7 @@ pub fn resolve<'a>(data: &'a Value, svc: &str, a: &Args) -> Result<&'a Value> {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    if let Some(id) = a.get("profile") {
+    if let Some(id) = a.get("profile").filter(|id| !id.is_empty()) {
         return entries
             .iter()
             .find(|p| name(p) == Some(id))
@@ -91,17 +91,11 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
     let mut lines = vec![];
     match action {
         "update" => {
-            let p = &mut entries[index];
-            if p.is_string() {
-                *p = json!({"name":id});
-            }
-            if a.has("read-only") || a.has("no-read-only") {
-                let ro = a.has("read-only");
-                if ro {
-                    p["readOnly"] = true.into();
-                } else {
-                    p.as_object_mut().unwrap().remove("readOnly");
-                }
+            let read_only =
+                (a.has("read-only") || a.has("no-read-only")).then(|| a.has("read-only"));
+            let desc = a.get("description").map(description).transpose()?;
+            edit_entry(&mut entries[index], read_only, desc)?;
+            if let Some(ro) = read_only {
                 lines.push(format!(
                     "Profile \"{id}\" {}",
                     if ro {
@@ -111,13 +105,7 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
                     }
                 ));
             }
-            if let Some(d) = a.get("description") {
-                let d = description(d)?;
-                if d.is_empty() {
-                    p.as_object_mut().unwrap().remove("description");
-                } else {
-                    p["description"] = d.into();
-                }
+            if let Some(d) = desc {
                 lines.push(format!(
                     "Profile \"{id}\" description {}",
                     if d.is_empty() { "cleared" } else { "set" }
@@ -248,6 +236,80 @@ pub fn available_name(
     Ok(id)
 }
 
+/// Apply only stated changes. A no-op keeps a legacy string, an explicit
+/// false flag and any extension fields exactly as the owner stored them.
+pub(crate) fn edit_entry(
+    entry: &mut Value,
+    read_only: Option<bool>,
+    normalized_description: Option<&str>,
+) -> Result<()> {
+    let flag = read_only.filter(|flag| *flag != (entry["readOnly"] == true));
+    let desc = normalized_description.filter(|d| {
+        if d.is_empty() {
+            entry.get("description").is_some()
+        } else {
+            entry["description"] != *d
+        }
+    });
+    if flag.is_none() && desc.is_none() {
+        return Ok(());
+    }
+    if entry.is_string() {
+        *entry = json!({"name":entry});
+    }
+    let fields = entry
+        .as_object_mut()
+        .ok_or_else(|| config("Malformed profile"))?;
+    if let Some(ro) = flag {
+        if ro {
+            fields.insert("readOnly".into(), true.into());
+        } else {
+            fields.remove("readOnly");
+        }
+    }
+    if let Some(d) = desc {
+        if d.is_empty() {
+            fields.remove("description");
+        } else {
+            fields.insert("description".into(), d.into());
+        }
+    }
+    Ok(())
+}
+
+/// Callers check access and replacement policy under the vault lock before
+/// updating the profile index and credentials in the same transaction.
+pub(crate) fn put(
+    data: &mut Value,
+    svc: &str,
+    id: &str,
+    credentials: Value,
+    read_only: Option<bool>,
+    desc: Option<&str>,
+) -> Result<bool> {
+    validate(id)?;
+    let desc = desc.map(description).transpose()?;
+    let list = &mut data["config"]["profiles"][svc];
+    if list.is_null() {
+        *list = json!([]);
+    }
+    let entries = list
+        .as_array_mut()
+        .ok_or_else(|| config("Invalid profile list"))?;
+    let index = entries
+        .iter()
+        .position(|e| name(e) == Some(id))
+        .unwrap_or_else(|| {
+            entries.push(json!({"name":id}));
+            entries.len() - 1
+        });
+    let entry = &mut entries[index];
+    edit_entry(entry, read_only, desc)?;
+    let ro = entry["readOnly"] == true;
+    data["credentials"][svc][id] = credentials;
+    Ok(ro)
+}
+
 pub fn add(
     store: &mut dyn Target,
     a: &Args,
@@ -256,49 +318,23 @@ pub fn add(
     credentials: Value,
     info: Option<&str>,
 ) -> Result<String> {
-    let list = &mut store.data_mut()["config"]["profiles"][svc];
-    if list.is_null() {
-        *list = json!([]);
-    }
-    let entries = list
-        .as_array_mut()
-        .ok_or_else(|| config("Invalid profile list"))?;
+    let data = store.data_mut();
     let id = if let Some(id) = a.get("profile").filter(|id| !id.is_empty()) {
-        validate(id)?;
         id.to_owned()
     } else {
+        let entries = crate::google::items(&data["config"]["profiles"], svc);
         available_name(derived, a.has("read-only"), |id| {
             entries.iter().any(|e| name(e) == Some(id))
         })?
     };
-    // Explicit names replace credentials. Omitted metadata stays with the
-    // profile, including restrictions set by the owner on another machine.
-    let index = entries
-        .iter()
-        .position(|e| name(e) == Some(&id))
-        .unwrap_or_else(|| {
-            entries.push(json!({"name":id}));
-            entries.len() - 1
-        });
-    let entry = &mut entries[index];
-    if entry.is_string() {
-        *entry = json!({"name":id});
-    }
-    let fields = entry
-        .as_object_mut()
-        .ok_or_else(|| config("Malformed profile"))?;
-    if a.has("read-only") {
-        fields.insert("readOnly".into(), true.into());
-    }
-    if let Some(d) = a.get("description") {
-        let d = description(d)?;
-        if d.is_empty() {
-            fields.remove("description");
-        } else {
-            fields.insert("description".into(), d.into());
-        }
-    }
-    store.data_mut()["credentials"][svc][&id] = credentials;
+    put(
+        data,
+        svc,
+        &id,
+        credentials,
+        a.has("read-only").then_some(true),
+        a.get("description"),
+    )?;
     store.persist(svc, &id, a.has("read-only"))?;
     if !a.has("renewal") {
         let log = |line: &str| {
@@ -642,13 +678,19 @@ pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     {
         return Err(config("Profile changed during sign-in"));
     }
-    validate(&id)?;
     // Publish the catalog and its credentials together, only after the
     // profile and definition still match the pre-sign-in snapshot.
     if let Some(definition) = replacement.definition {
         store.data["config"]["mcp"][svc] = definition;
     }
-    store.data["credentials"][svc][&id] = replacement.credentials;
+    put(
+        &mut store.data,
+        svc,
+        &id,
+        replacement.credentials,
+        None,
+        None,
+    )?;
     store.save()?;
 
     Ok(())

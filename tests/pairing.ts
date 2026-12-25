@@ -1,3 +1,4 @@
+import {decryptVault} from "../../src/vault/crypto";
 import assert from 'node:assert/strict';
 import {readdirSync,renameSync} from 'node:fs';
 
@@ -114,4 +115,9 @@ for(const [flag,profile] of [[false,'+12345678'],[true,'+12345678-readonly'],[fa
   assert.deepEqual(events.at(-1),{v:1,event:'paired',profile,number:'+12345678'});
 }
 assert.equal(stores().length,committed.length+3);
+const path=(await Bun.file(AGENTIO_HOME+'/vault.path').text()).trim();
+const saved=JSON.parse(await decryptVault(await Bun.file(path).text(),process.env.AGENTIO_PASSPHRASE!));
+const entries=saved.config.profiles.whatsapp;
+assert.deepEqual(entries.find(p=>p.name==='+12345678'),{name:'+12345678'});
+assert.deepEqual(entries.find(p=>p.name==='+12345678-readonly'),{name:'+12345678-readonly',readOnly:true});
 console.log('Implicit WhatsApp profile collision and read-only naming checks passed');

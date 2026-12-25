@@ -86,6 +86,8 @@ try{
  for(const op of ["info","nested edit","fail","unexpected","format"])for(const flags of [[],["--json"]])check(["account",...op.split(" "),...flags],configured,"  example  \n");
  for(const code of ["AUTH_FAILED","AUTH_EXPIRED","TOKEN_EXPIRED","PROFILE_NOT_FOUND","INVALID_PARAMS","API_ERROR","NETWORK_ERROR","PERMISSION_DENIED","READ_ONLY_PROFILE","PREMIUM_REQUIRED","NO_ACTIVE_DEVICE","RATE_LIMITED","QUOTA_EXCEEDED","NOT_FOUND","CONFIG_ERROR"])check(["account","failure",code,"--json"],configured);
  check(["account","info","--profile","missing"],configured);
+ check(["account","info","--profile",""],configured);
+ check(["account","nested","edit","--profile="],stale);
 }finally{rmSync(home,{recursive:true,force:true})}
 assert.equal(failures,0);
 console.log("Matched "+count+" external plugin verification and command cases");

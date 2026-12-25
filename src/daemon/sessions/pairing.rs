@@ -89,24 +89,14 @@ impl Pending {
         if !self.permitted(id, &store.data) {
             return Err(denied());
         }
-        let profiles = &mut store.data["config"]["profiles"][SERVICE];
-        if profiles.is_null() {
-            *profiles = json!([])
-        }
-        let list = profiles
-            .as_array_mut()
-            .ok_or_else(|| config("Invalid profiles"))?;
-        if let Some(entry) = list.iter_mut().find(|e| vault::name(e) == Some(id)) {
-            if let Some(ro) = self.read_only {
-                if entry.is_string() {
-                    *entry = json!({"name":id})
-                }
-                entry["readOnly"] = ro.into()
-            }
-        } else {
-            list.push(json!({"name":id,"readOnly":self.read_only.unwrap_or(false)}))
-        }
-        store.data["credentials"][SERVICE][id] = self.creds.clone();
+        crate::profiles::put(
+            &mut store.data,
+            SERVICE,
+            id,
+            self.creds.clone(),
+            self.read_only,
+            None,
+        )?;
         if self.fingerprint.is_some()
             && let Some(keys) = store.data["config"]["apiKeys"].as_array_mut()
             && let Some(key) = keys.iter_mut().find(|k| k["id"] == self.owner)

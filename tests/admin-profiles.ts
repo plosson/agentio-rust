@@ -18,7 +18,7 @@ async function exercise(cmd:string[]){
   cli(["vault","init","--no-migrate"]);
   const path=readFileSync(home+"/vault.path","utf8").trim();
   const data={version:1,config:{profiles:{
-    secrets:[{name:"one",readOnly:true,description:"First"},"two",{name:"missing"}],
+    secrets:["legacy",{name:"flag",readOnly:false,extra:7},{name:"one",readOnly:true,description:"First"},"two",{name:"missing"}],
     uninstalled:[{name:"retired"}]
   }},credentials:{secrets:{one:{values:{A:"PRIVATE"}},two:{values:{}},stray:{values:{B:"PRIVATE"}}},
     uninstalled:{retired:{secret:"PRIVATE"}}}};
@@ -31,7 +31,7 @@ async function exercise(cmd:string[]){
   try {
     const {url}=JSON.parse((await once(lines,"line"))[0]);
     cli(["key","create","fixture","--url",url,"--profiles","secrets/one,secrets/two"]);
-    const manager=cli(["key","create","manager","--url",url,"--profiles","secrets/one","--can-manage-profiles"]);
+    const manager=cli(["key","create","manager","--url",url,"--profiles","secrets/one,secrets/legacy,secrets/flag","--can-manage-profiles"]);
     let cookie="";
     async function request(route:string,method="GET",body?:unknown){
       const response=await fetch(url+(route.startsWith("/v1/")?"":"/ui/api/")+route,{method,
@@ -65,6 +65,10 @@ async function exercise(cmd:string[]){
     for(const body of [undefined,null,[],{}, {readOnly:23},{replaceOnly:23},{credentials:[]},
         {credentials:{values:{}},replaceOnly:true}])
       await request(api+"secrets/new","PUT",body);
+    for(const id of ["legacy","flag"]){
+      await request("profiles/secrets/"+id,"PATCH",{description:" ",readOnly:false});
+      await request(api+"secrets/"+id,"PUT",{credentials:{values:{}},readOnly:false});
+    }
     await request(api+"whatsapp/new","PUT");
     await request(api+"secrets/a%2Fb","PUT",{credentials:{values:{}},replaceOnly:true});
     await request(api+"secrets/constructor","PUT",{credentials:{values:{}}});

@@ -97,24 +97,12 @@ pub(super) fn profile(
         .as_array_mut()
         .and_then(|v| v.iter_mut().find(|p| vault::name(p) == Some(id)))
         .ok_or_else(|| crate::profiles::missing(svc, id))?;
-    if p.is_string() {
-        *p = json!({"name":id})
-    }
+    crate::profiles::edit_entry(p, read_only, description)?;
     let mut response = json!({"service":svc,"name":id});
     if let Some(d) = description {
-        if d.is_empty() {
-            p.as_object_mut().unwrap().remove("description");
-        } else {
-            p["description"] = d.into()
-        }
         response["description"] = d.into()
     }
     if let Some(flag) = read_only {
-        if flag {
-            p["readOnly"] = true.into()
-        } else {
-            p.as_object_mut().unwrap().remove("readOnly");
-        }
         response["readOnly"] = flag.into()
     }
     store.save()?;

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import {existsSync,mkdtempSync} from "node:fs";
+import {decryptVault} from "../../src/vault/crypto";
+import {existsSync,mkdtempSync,readFileSync} from "node:fs";
 import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
 import {once} from "node:events";
@@ -29,6 +30,8 @@ const clients=["bun","rust"].map((kind)=>{
   const seed=Bun.spawnSync(["bun","-e",`
     import {updateVault} from "../src/vault/vault";
     await updateVault(v=>{
+      v.config.profiles.secrets=["legacy",{name:"flag",readOnly:false,extra:"keep"}];
+      v.credentials.secrets={legacy:{values:{}},flag:{values:{}}};
       v.config.profiles.retired=[{name:"old"}];
       v.credentials.retired={old:{key:"synthetic"}};
     });`],{env});
@@ -42,7 +45,11 @@ const clients=["bun","rust"].map((kind)=>{
     manager=owner("key","create","manager","--profiles","secrets/demo","--url",url,"--can-manage-profiles");
     reader=owner("key","create","reader","--profiles","secrets/demo","--url",url);
   }
-  return {run,start,owner};
+  async function entries(){
+    const path=readFileSync(env.AGENTIO_HOME+"/vault.path","utf8").trim();
+    return JSON.parse(await decryptVault(readFileSync(path,"utf8"),env.AGENTIO_PASSPHRASE)).config.profiles.secrets;
+  }
+  return {run,start,owner,entries};
 });
 let count=0;
 function compare(command:string|string[],mode="local"){
@@ -53,6 +60,17 @@ function compare(command:string|string[],mode="local"){
   return actual;
 }
 try{
+  const empty=["secrets","list","--profile",""];
+  compare(empty);
+  compare("secrets profile update --profile flag --no-read-only");
+  compare(["secrets","profile","update","--profile","legacy","--description","  "]);
+  compare("profile add secrets --profile legacy");
+  const [bun,rustEntries]=await Promise.all(clients.map(c=>c.entries()));
+  assert.deepEqual(rustEntries,bun);
+  compare("profile remove secrets flag");
+  assert.equal(compare(empty).status,0);
+  compare("profile remove secrets legacy");
+  compare(empty);
   compare(["dropbox","profile","add","--app-key"," "]);
   for(const cmd of [
     "profile list notes","profile list rss","profile add nonexistent","profile rename unknown abc def",
@@ -72,6 +90,7 @@ try{
   ]) compare(cmd);
   await Promise.all(clients.map(c=>c.start()));
   for(const mode of ["reader","manager"]){
+    compare(empty,mode);
     for(const cmd of ["profile list notes","profile list","secrets profile update --profile demo --no-read-only",
       "profile add secrets --profile demo --description changed","profile add secrets --profile demo",
       "profile rename secrets demo constructor","profile remove secrets absent"])compare(cmd,mode);

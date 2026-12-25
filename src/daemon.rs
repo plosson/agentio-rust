@@ -929,33 +929,14 @@ fn write_profile(
             if index.is_none() && body["replaceOnly"] == true {
                 return Err(crate::profiles::gone(&svc, &id));
             }
-            crate::profiles::validate(&id)?;
-            let list = &mut store.data["config"]["profiles"][&svc];
-            if list.is_null() {
-                *list = json!([]);
-            }
-            let entries = list
-                .as_array_mut()
-                .ok_or_else(|| config("Invalid profiles"))?;
-            let index = index.unwrap_or_else(|| {
-                entries.push(json!({"name":id}));
-                entries.len() - 1
-            });
-            let p = &mut entries[index];
-            if p.is_string() {
-                *p = json!({"name":id});
-            }
-            if let Some(flag) = body["readOnly"].as_bool() {
-                if flag {
-                    p["readOnly"] = true.into();
-                } else {
-                    p.as_object_mut()
-                        .ok_or_else(|| config("Invalid profile"))?
-                        .remove("readOnly");
-                }
-            }
-            let ro = p["readOnly"] == true;
-            store.data["credentials"][&svc][&id] = body["credentials"].clone();
+            let ro = crate::profiles::put(
+                &mut store.data,
+                &svc,
+                &id,
+                body["credentials"].clone(),
+                body["readOnly"].as_bool(),
+                None,
+            )?;
             for k in store.data["config"]
                 .get_mut("apiKeys")
                 .and_then(Value::as_array_mut)
