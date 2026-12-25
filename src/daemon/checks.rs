@@ -249,24 +249,106 @@ impl Report {
     }
 }
 
+pub(super) enum Task {
+    Profiles(Box<Report>),
+    Usage(String),
+}
+
+// The worker sees only the database location. Keep authorization and HTTP
+// delivery on the daemon loop, including after logout or a vault switch.
+type Browser = (String, Request);
+
 #[derive(Default)]
-pub(super) struct Queue(VecDeque<(Report, Request)>);
+struct UsageReports {
+    waiting: Vec<Browser>,
+    running: Vec<Browser>,
+    worker: Option<JoinHandle<Result<String>>>,
+}
+
+impl UsageReports {
+    fn poll(&mut self, admin: &admin::Admin, path: &Path) {
+        for requests in [&mut self.running, &mut self.waiting] {
+            for i in (0..requests.len()).rev() {
+                if !admin.active(&requests[i].0) {
+                    let (_, req) = requests.swap_remove(i);
+                    respond(
+                        req,
+                        error_response(Error("AUTH_FAILED", "Unauthorized".into())),
+                    );
+                }
+            }
+        }
+        // Keep the worker slot occupied even if every browser has left.
+        if self.worker.as_ref().is_some_and(|job| !job.is_finished()) {
+            return;
+        }
+        if let Some(worker) = self.worker.take() {
+            let result = worker
+                .join()
+                .unwrap_or_else(|_| Err(config("Usage worker stopped")));
+            let (code, body) = match result {
+                Ok(body) => (200, body),
+                Err(e) => {
+                    let (code, body) = error_response(e);
+                    (code, body.to_string())
+                }
+            };
+            if let Some((_, last)) = self.running.pop() {
+                for (_, req) in self.running.drain(..) {
+                    respond_json(req, code, body.clone());
+                }
+                respond_json(last, code, body);
+            }
+        }
+        // Only share a snapshot among requests received before it began.
+        if !self.waiting.is_empty() {
+            let path = path.to_owned();
+            match std::thread::Builder::new()
+                .spawn(move || crate::usage::dashboard(&path).map(|report| report.to_string()))
+            {
+                Ok(worker) => {
+                    self.worker = Some(worker);
+                    std::mem::swap(&mut self.running, &mut self.waiting);
+                }
+                Err(_) => {
+                    for (_, req) in self.waiting.drain(..) {
+                        respond(req, error_response(config("Cannot start usage worker")));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Queue {
+    profiles: VecDeque<(Report, Request)>,
+    usage: UsageReports,
+}
 impl Queue {
     pub fn active(&self) -> bool {
-        !self.0.is_empty()
+        !self.profiles.is_empty() || self.usage.worker.is_some() || !self.usage.waiting.is_empty()
     }
-    pub fn submit(&mut self, report: Report, req: Request) {
-        if self.0.len() >= 16 {
+    pub fn submit(&mut self, task: Task, req: Request) {
+        // A backlog of usage reads must not displace profile validation.
+        let outstanding = match &task {
+            Task::Profiles(_) => self.profiles.len(),
+            Task::Usage(_) => self.usage.waiting.len() + self.usage.running.len(),
+        };
+        if outstanding >= 16 {
             respond(
                 req,
                 error_response(Error("RATE_LIMITED", "Too many dashboard checks".into())),
             );
-        } else {
-            self.0.push_back((report, req))
+            return;
+        }
+        match task {
+            Task::Profiles(report) => self.profiles.push_back((*report, req)),
+            Task::Usage(sid) => self.usage.waiting.push((sid, req)),
         }
     }
     fn exchanges(&self) -> impl Iterator<Item = &refresh::Job> {
-        self.0.iter().filter_map(|(r, _)| match &r.step {
+        self.profiles.iter().filter_map(|(r, _)| match &r.step {
             Step::Exchange(job, _) => Some(job),
             _ => None,
         })
@@ -286,8 +368,9 @@ impl State {
         path: &Path,
         keepalive: &keepalive::Keepalive,
     ) {
-        for _ in 0..self.checks.0.len() {
-            let (mut report, req) = self.checks.0.pop_front().unwrap();
+        self.checks.usage.poll(&self.admin, path);
+        for _ in 0..self.checks.profiles.len() {
+            let (mut report, req) = self.checks.profiles.pop_front().unwrap();
             match report.poll(self, home, path, keepalive) {
                 Err(e) => respond(req, error_response(e)),
                 Ok(()) if report.done() => respond(
@@ -297,7 +380,7 @@ impl State {
                         report.finish(self.data.as_ref().unwrap(), &self.extensions),
                     ),
                 ),
-                Ok(()) => self.checks.0.push_back((report, req)),
+                Ok(()) => self.checks.profiles.push_back((report, req)),
             }
         }
     }

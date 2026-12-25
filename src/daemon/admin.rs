@@ -21,7 +21,7 @@ pub(super) struct Admin {
     devices: super::limits::Limits,
     pub cookie: Option<String>,
     pub dirty: bool,
-    pub check: Option<checks::Report>,
+    pub check: Option<checks::Task>,
     pub page: Option<passkeys::TestPage>,
     pub deliveries: Vec<(passkeys::TestPage, Option<Request>)>,
 }
@@ -141,7 +141,7 @@ impl Admin {
         if report.done() {
             return Ok((200, report.finish(data, cat)));
         }
-        self.check = Some(report);
+        self.check = Some(checks::Task::Profiles(Box::new(report)));
         Ok((202, Value::Null))
     }
     pub fn password(&self) -> Option<&str> {
@@ -473,7 +473,8 @@ impl Admin {
                 }
                 "/ui/api/services" => return Ok((200, dashboard::services(current, cat))),
                 "/ui/api/usage" => {
-                    return Ok((200, crate::usage::dashboard(vault.path)?));
+                    self.check = Some(checks::Task::Usage(sid));
+                    return Ok((202, Value::Null));
                 }
                 "/ui/api/status" => {
                     let test = enabled(req.url(), "test");

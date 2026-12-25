@@ -198,15 +198,22 @@ fn error_response(Error(code, detail): Error) -> (u16, Value) {
     (status, body)
 }
 fn respond(req: Request, (code, body): (u16, Value)) {
-    let _ = req.respond(
-        Response::from_string(if code == 204 {
+    respond_json(
+        req,
+        code,
+        if code == 204 {
             String::new()
         } else {
             body.to_string()
-        })
-        .with_status_code(code)
-        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
-        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
+        },
+    );
+}
+fn respond_json(req: Request, code: u16, body: String) {
+    let _ = req.respond(
+        Response::from_string(body)
+            .with_status_code(code)
+            .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+            .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
     );
 }
 struct State {

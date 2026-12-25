@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {decryptVault} from "../../src/vault/crypto";
 import {Database} from "bun:sqlite";
-import {existsSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync} from "node:fs";
+import {existsSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, statSync, writeFileSync} from "node:fs";
 
 if (!existsSync("/.dockerenv")) throw Error("Docker only");
 const home = mkdtempSync("/tmp/usage-");
@@ -80,14 +80,14 @@ try {
   assert.equal(readdirSync(home).filter(name=>name.startsWith("usage.db.corrupt-")).length,1);
 } finally {
   db.exec("ROLLBACK");
-  db.close();
+  add.finalize();db.close();
 }
 console.log("Usage reports, validation, recovery, pruning and busy writes passed");
 
 // Compare the authenticated report on the same event log, including a key
 // that changed names and two different keys with the same current name.
 Object.assign(process.env,env);
-const {queryDailyByService,queryMachines,queryUsage}=await import("../../src/usage/store");
+const {queryDailyByService,queryMachines,queryUsage,closeUsageStore}=await import("../../src/usage/store");
 const hub=Bun.spawn(["./target/release/agentio","daemon","start","--host","127.0.0.1","--port","0","--json"],{
   env:{...env,AGENTIO_KEEPALIVE_HOURS:"0"},stdout:"pipe",stderr:"inherit"
 });
@@ -125,7 +125,50 @@ try {
       for(const key of ["profiles","commands","machines"])assert.equal(total(key),total("daily"),key);
     }
     assert(writes>0);
-  } finally {clearInterval(timer);writer.close()}
+  } finally {clearInterval(timer);insert.finalize();writer.close()}
   await compareReport();
+  closeUsageStore();
+  // Pin SQLite behind an exclusive lock. While the report is waiting, the
+  // same browser must still be able to sign out and cancel delivery.
+  const second=await fetch(url+"/ui/api/unlock",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({passphrase:env.AGENTIO_PASSPHRASE})});
+  assert.equal(second.status,200);
+  const other=second.headers.get("set-cookie")!.split(";")[0];
+  const usage=(session:string)=>fetch(url+"/ui/api/usage",{headers:{cookie:session},signal:AbortSignal.timeout(5000)});
+  const blocker=new Database(file);
+  const allowed:Promise<Response>[]=[];
+  try {
+    blocker.exec("PRAGMA busy_timeout=1000; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE");
+    const pending=usage(cookie);
+    // Observe the daemon's own SQLite handle before signing out so this
+    // cannot pass simply because logout reached the server first.
+    const handles="/proc/"+hub.pid+"/fd";
+    const opened=()=>readdirSync(handles).some(fd=>{
+      try{return readlinkSync(handles+"/"+fd)===file}catch{return false}
+    });
+    for(let i=0;i<500&&!opened();i++)await Bun.sleep(2);
+    assert(opened(),"report never opened usage.db");
+    const queued=usage(cookie);
+    for(let i=0;i<4;i++)allowed.push(usage(other));
+    const logout=await fetch(url+"/ui/api/logout",{method:"POST",headers:{cookie,"Content-Type":"application/json"},body:"{}",signal:AbortSignal.timeout(2000)});
+    assert.equal(logout.status,204);
+    for(const denied of await Promise.all([pending,queued])){
+      assert.equal(denied.status,401);
+      assert.deepEqual(await denied.json(),{code:"AUTH_FAILED",error:"Unauthorized"});
+    }
+    blocker.exec("COMMIT");
+  } finally {blocker.close()}
+  const current=await usage(other);
+  assert.equal(current.status,200);
+  const expected=await current.json();
+  assert(expected.daily.length>0);
+  for(const response of await Promise.all(allowed)){
+    assert.equal(response.status,200);
+    assert.deepEqual(await response.json(),expected);
+  }
+  const lock=await fetch(url+"/ui/api/lock",{method:"POST",headers:{cookie:other,"Content-Type":"application/json"},body:"{}"});
+  assert.equal(lock.status,204);
+  assert.equal((await usage(other)).status,401);
+  console.log("Signing out while SQLite was busy cancelled the pending dashboard report");
   console.log("Dashboard usage matched Bun and all four views stayed consistent during concurrent writes");
 } finally {hub.kill();await hub.exited}
