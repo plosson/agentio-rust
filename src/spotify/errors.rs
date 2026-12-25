@@ -95,7 +95,9 @@ pub(super) fn enrich(api: &Api, err: Error) -> Error {
     let Ok(data) = api.get("/me/player/devices") else {
         return err;
     };
-    let devices = items(&data, "devices");
+    let Ok(devices) = decode::devices(&data) else {
+        return err;
+    };
     let list = if devices.is_empty() {
         "  (no devices — open Spotify on a phone, desktop, or web player)".to_owned()
     } else {

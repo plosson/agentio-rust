@@ -250,6 +250,8 @@ Spotify history accepts relative times such as `2h`, ISO dates and timestamps, a
 
 Spotify API and token requests follow redirects within a 60-second deadline per attempt. A redirect to a different origin strips authorization for the rest of the chain. Rust refuses to send a request body to a different origin and rejects HTTPS downgrades. A rate-limit retry starts again at the original endpoint.
 
+Spotify validates each collection page before requesting the next one. Missing or null item arrays count as empty. A malformed array or a missing required saved track, album, episode or show stops the command. Playlist deduplication and additions with `--skip-duplicates` finish reading all pages up to the item cap before writing. A malformed device list stops playback controls before the control request.
+
 Spotify stops fetching followed artists at 10,000 entries even if you request a higher limit. When another page is available at that point, the CLI prints a warning. Spotify library search matches names without regard to accents or case. It checks album names, playlist descriptions and, with `--in-playlists`, items in owned and collaborative playlists. Docker fixtures compare API calls, text, JSON, URI lists and errors against Bun across account, catalog, playlist, library, history and playback commands. They also cover batch failures, rate limits, authorization expiry, refused connections, socket resets and malformed API responses. The CLI distinguishes an unavailable token endpoint from a failed Spotify API request. It redacts the access token from provider errors after decoding JSON. Tests use synthetic metadata, isolated vaults and a loopback API.
 
 ### Service setup

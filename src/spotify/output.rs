@@ -390,7 +390,7 @@ fn compare_bun() {
     assert_eq!(items(&fixtures, "mappings").len(), 8);
     for f in items(&fixtures, "mappings") {
         assert_eq!(
-            detail(f["raw"].clone(), text(f, "kind")),
+            detail(f["raw"].clone(), text(f, "kind")).unwrap(),
             f["expected"],
             "{f}"
         );

@@ -60,11 +60,17 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
         } else {
             &response
         };
-        let entries = items(v, "items");
+        let entries = if following {
+            decode::Array::Following
+        } else {
+            decode::Array::Page
+        }
+        .read(&v["items"])?;
         total = v["total"].as_u64().map_or(total, |x| x as usize);
         for item in entries {
             let row = match (k, path) {
                 ("entry", _) => {
+                    decode::required(Some(item), "raw.track")?;
                     let t = &item["track"];
                     let episode = t["type"] == "episode";
                     let mut row = json!({});
@@ -80,28 +86,44 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
                     }
                     row["track"] = Value::Null;
                     row["episode"] = Value::Null;
-                    row[kind] = map(t, kind);
+                    if js_truthy(t) {
+                        row[kind] = decode::catalog(Some(t), kind)?;
+                    }
                     if let Some(uri) = t.get("uri") {
                         row["uri"] = uri.clone()
                     }
                     row
                 }
                 ("track", _) if path.starts_with("/albums/") => {
-                    let mut track = map(item, "track");
+                    // Album tracks are spread into a new object without the album field.
+                    let empty = json!({});
+                    let mut track =
+                        decode::catalog(Some(if item.is_null() { &empty } else { item }), "track")?;
                     if let Some(fields) = track.as_object_mut() {
                         fields.shift_remove("album");
                     }
                     track
                 }
                 (_, "/me/tracks") => {
+                    decode::required(Some(item), "raw.added_at")?;
                     let mut row = json!({});
                     if let Some(at) = item.get("added_at") {
                         row["addedAt"] = at.clone();
                     }
-                    row["item"] = map(&item["track"], "track");
+                    row["item"] = decode::catalog(item.get("track"), "track")?;
                     row
                 }
-                _ => map(item.get(k).filter(|x| x.is_object()).unwrap_or(item), k),
+                (_, "/me/albums" | "/me/shows" | "/me/episodes" | "/me/audiobooks") => {
+                    decode::required(Some(item), "raw.added_at")?;
+                    let nested = item.get(k);
+                    let value = if k == "audiobook" && item[k].is_null() {
+                        Some(item)
+                    } else {
+                        nested
+                    };
+                    decode::catalog(value, k)?
+                }
+                _ => decode::catalog(Some(item), k)?,
             };
             rows.push(row);
         }
@@ -195,15 +217,16 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
         let v = api.get(&query("/search", &params))?;
         let mut got = 0;
         for &k in &types {
-            let rows = items(&v[format!("{k}s")], "items");
+            let rows = decode::Array::Search.read(&v[format!("{k}s")]["items"])?;
             got = got.max(rows.len());
-            collected.entry(k).or_default().extend(rows.iter().map(|v| {
-                if valid_type(k) && k != "chapter" {
-                    map(v, k)
+            let group = collected.entry(k).or_default();
+            for row in rows {
+                group.push(if valid_type(k) && k != "chapter" {
+                    decode::catalog(Some(row), k)?
                 } else {
-                    v.clone()
-                }
-            }));
+                    row.clone()
+                });
+            }
         }
         if got < n {
             break;
@@ -242,7 +265,7 @@ fn playlist_id(api: &Api, input: &str) -> Result<Value> {
     if structured(input) || bare {
         let (_, id) = reference(input, &["playlist"])?;
         match api.get(&format!("/playlists/{}", enc(&id))) {
-            Ok(v) => return Ok(map(&v, "playlist")),
+            Ok(v) => return decode::catalog(Some(&v), "playlist"),
             Err(_) if structured(input) => return Ok(stub(&id)),
             Err(_) => (),
         }
@@ -447,7 +470,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
     }
     let pl = playlist_id(api, a.arg(0)?)?;
     let uri = text(&pl, "uri");
-    let path = format!("/playlists/{}", enc(text(&pl, "id")));
+    let path = format!("/playlists/{}", enc(&js_field(&pl, "id")));
     let entries = format!("{path}/items");
     let mut list = if matches!(op, "add" | "replace" | "remove") {
         uris(&a.pos[1..], &["track", "episode"])?
@@ -470,7 +493,11 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         }
     }
     match op {
-        "get" => render(a, "playlist", &map(&api.get(&path)?, "playlist")),
+        "get" => render(
+            a,
+            "playlist",
+            &decode::catalog(Some(&api.get(&path)?), "playlist")?,
+        ),
         "items" | "export" => {
             let (rows, total) = page(api, a, &entries, "entry", op == "export")?;
             if op == "export" {
@@ -480,7 +507,10 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                     &a.get("format").unwrap_or("json").to_lowercase(),
                 );
             }
-            let pl = api.get(&path).map(|p| map(&p, "playlist")).unwrap_or(pl);
+            let pl = api
+                .get(&path)
+                .and_then(|p| decode::catalog(Some(&p), "playlist"))
+                .unwrap_or(pl);
             render(
                 a,
                 "entry",

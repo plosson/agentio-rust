@@ -50,6 +50,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const raw=await req.text();
   calls.push({path,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(req.headers.get("content-type")==="image/jpeg"?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
   const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
+  if(mode==="late-invalid"){
+    if(path==="/playlists/mix")return Response.json(playlist);
+    if(u.searchParams.get("offset")==="0")return Response.json({items:Array(100).fill({track}),total:101});
+    return Response.json({items:[null]});
+  }
+  if(mode.startsWith("payload:"))return Response.json(JSON.parse(mode.slice(8)));
   if(mode.startsWith("move-")){
     calls.at(-1).mime=req.headers.get("content-type");
     calls.at(-1).accept=req.headers.get("accept");
@@ -184,7 +190,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   console.error=(s="")=>{diagnostics+=s+"\n"};
   process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
   try{await program.parseAsync(args,{from:"user"})}
-  catch(e){if(!e.code)throw e;diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
+  catch(e){if(!e.code && !((scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError))throw e;diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
   finally{console.log=log;console.error=error;process.stdout.write=write}
   const reference=calls.splice(0);
   const downloaded=output&&existsSync(output)?readFileSync(output):undefined;
@@ -200,6 +206,8 @@ async function check(argv:string[],scenario="",input="",ro=false){
     assert.equal(code,0,err);
     const requests=calls.splice(0);
     assert.deepEqual(requests,reference);
+    if(scenario.startsWith("payload:") || scenario==="late-invalid")assert(requests.every(r=>r.method==="GET"), "Unexpected write after malformed response");
+    if(scenario==="late-invalid")assert.deepEqual(requests.map(r=>r.query.offset),[undefined,"0","100"]);
     if(/^move-\d+$/.test(scenario)){
       assert.equal(requests.at(-1).path,"/moved");
       assert.equal(requests.at(-1).auth,"Bearer fixture-bearer");
@@ -312,6 +320,37 @@ try{
     ["playlist","cover",list],["playlist","list","--collaborative"],["playlist","list","--limit","0"],
     ["library","list","--all","--limit","0"],["library","list","--offset","2x"]
   ])await check(args);
+  // Compare the actual errors from Bun when a provider returns a malformed
+  // collection. A playlist edit or device command must fail before writing.
+  const payload=(args:string[],body:unknown)=>check(args,"payload:"+JSON.stringify(body));
+  for (const kind of ["tracks","albums","shows","episodes","audiobooks","artists","playlists"]) {
+    for (const items of [{},[null],[{}],[{[kind.slice(0,-1)]:null}]])
+      await payload(["library","list","--type",kind,"--json"],kind==="artists"?{artists:{items}}:{items});
+  }
+  for(const items of [{},[null],[{artists:[null]}],[{artists:{}}],[{duration_ms:12.5}]]){
+    await payload(["search","x","--json"],{tracks:{items}});
+    await payload(["top","tracks","--json"],{items});
+    await payload(["album","tracks",catalog.album.uri,"--json"],{items});
+    await payload(["history","--json"],{items});
+    await payload(["player","queue","--json"],{queue:items});
+    await payload(["playlist","items",list,"--json"],{items});
+  }
+  for (const devices of [{},[null]]) {
+    await payload(["player","devices","--json"],{devices});
+    await payload(["player","pause"],{devices});
+  }
+  await check(["playlist","dedupe",list],"late-invalid");
+  await check(["playlist","add",list,"spotify:track:new","--skip-duplicates"],"late-invalid");
+  for (const items of [{},[null],[{track:{artists:[null]}}]])
+    await payload(["playlist","dedupe",list],{items});
+  for (const value of [{artists:[null]},{artists:{}},{duration_ms:27.5}]){
+    await payload(["get",song,"--json"],value);
+    await payload(["player","status","--json"],{item:value});
+    await payload(["history","--json"],{items:[{track:value}]});
+  }
+  await payload(["library","list","--type","audiobooks","--json"],{items:[catalog.audiobook]});
+  await payload(["library","list","--type","audiobooks","--json"],{items:[{audiobook:catalog.audiobook}]});
+  await payload(["library","list","--type","albums","--json"],{items:[{album:catalog.album}]});
   await check(["search","Song","--limit","24","--json"],"pages");
   await check(["playlist","items",list],"no-items");
   await check(["playlist","update",list,"--name","New"],"updated");

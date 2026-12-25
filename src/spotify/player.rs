@@ -37,20 +37,22 @@ pub(super) fn history(api: &Api, a: &Args) -> Result<()> {
         }
     }
     let v = api.get(&query("/me/player/recently-played", &params))?;
-    let rows = items(&v, "items")
+    let rows = decode::Array::History
+        .read(&v["items"])?
         .iter()
         .map(|x| {
+            decode::required(Some(x), "item.played_at")?;
             let mut row = json!({});
             if let Some(at) = x.get("played_at") {
                 row["playedAt"] = at.clone();
             }
-            row["track"] = map(&x["track"], "track");
+            row["track"] = decode::catalog(x.get("track"), "track")?;
             if let Some(uri) = x.pointer("/context/uri") {
                 row["contextUri"] = uri.clone()
             }
-            row
+            Ok(row)
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
     render(a, "history", &json!({"items":rows}));
     Ok(())
 }
@@ -66,12 +68,12 @@ fn device(v: &Value) -> Value {
     result["volumePercent"] = v["volume_percent"].clone();
     result
 }
-fn playable(v: &Value) -> Value {
+fn playable(v: &Value) -> Result<Value> {
     if !js_truthy(v) {
-        return Value::Null;
+        return Ok(Value::Null);
     }
-    map(
-        v,
+    decode::catalog(
+        Some(v),
         if v["type"] == "episode" {
             "episode"
         } else {
@@ -164,7 +166,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 }
             }
         }
-        out["item"] = playable(&v["item"]);
+        out["item"] = playable(&v["item"])?;
         if let Some(t) = v.get("currently_playing_type") {
             out["currentlyPlayingType"] = t.clone()
         }
@@ -173,22 +175,25 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
     }
     if op == "player queue" {
         let v = api.get("/me/player/queue")?;
-        let rows = items(&v, "queue")
-            .iter()
-            .map(playable)
-            .filter(|v| !v.is_null())
-            .collect::<Vec<_>>();
+        let current = playable(&v["currently_playing"])?;
+        let mut rows = vec![];
+        for item in decode::Array::Queue.read(&v["queue"])? {
+            let item = playable(item)?;
+            if !item.is_null() {
+                rows.push(item);
+            }
+        }
         render(
             a,
             "queue",
-            &json!({"currentlyPlaying":playable(&v["currently_playing"]),"queue":rows}),
+            &json!({"currentlyPlaying":current,"queue":rows}),
         );
         return Ok(());
     }
 
     if op == "player devices" {
         let devices = api.get("/me/player/devices")?;
-        let rows = items(&devices, "devices");
+        let rows = decode::devices(&devices)?;
         render(
             a,
             "devices",
@@ -246,7 +251,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         _ => return Err(invalid("Invalid Spotify player command")),
     }
     let devices = api.get("/me/player/devices")?;
-    let rows = items(&devices, "devices");
+    let rows = decode::devices(&devices)?;
     let transfer = op == "player transfer";
     let target = resolve(
         rows,

@@ -3,6 +3,7 @@ pub(crate) use auth::{SignIn, expiry};
 pub use auth::{refresh, renew, setup, validate};
 mod collections;
 mod cover;
+mod decode;
 mod errors;
 mod output;
 mod player;
@@ -301,74 +302,14 @@ fn uris(args: &[String], allowed: &[&str]) -> Result<Vec<String>> {
         })
         .collect()
 }
-fn metadata(v: &Value) -> Value {
-    let mut out = json!({});
-    for k in ["id", "name", "uri"] {
-        if let Some(x) = v.get(k) {
-            out[k] = x.clone()
-        }
-    }
-    out
-}
 // The reference get command passes chapter details through unchanged.
 // The paginated audiobook chapter list uses normalized fields.
-fn detail(raw: Value, k: &str) -> Value {
-    if k == "chapter" { raw } else { map(&raw, k) }
-}
-fn map(v: &Value, k: &str) -> Value {
-    if v.is_null() {
-        return Value::Null;
+fn detail(raw: Value, k: &str) -> Result<Value> {
+    if k == "chapter" {
+        Ok(raw)
+    } else {
+        decode::catalog(Some(&raw), k)
     }
-    let mut out = metadata(v);
-    let keys = match k {
-        "track" => "duration_ms artists album explicit track_number disc_number is_local",
-        "artist" => "genres images",
-        "album" => "artists release_date total_tracks images album_type",
-        "playlist" => {
-            "description public collaborative owner_id owner_name snapshot_id total_items images"
-        }
-        "show" => "publisher description total_episodes images",
-        "episode" => "description duration_ms release_date show resume_point",
-        "audiobook" => "authors narrators description total_chapters images",
-        "chapter" => "chapter_number duration_ms description",
-        _ => "",
-    };
-    for key in keys.split_whitespace() {
-        let field = match key {
-            "duration_ms" => Some(json!(v[key].as_u64().unwrap_or(0))),
-            "artists" => Some(Value::Array(items(v, key).iter().map(metadata).collect())),
-            "album" | "show" => v.get(key).filter(|v| v.is_object()).map(metadata),
-            "owner_id" => v["owner"].get("id").cloned(),
-            "owner_name" => v["owner"].get("display_name").cloned(),
-            "total_items" => v["tracks"]
-                .get("total")
-                .filter(|v| !v.is_null())
-                .or_else(|| v["items"].get("total"))
-                .cloned(),
-            "resume_point" => v.get(key).filter(|v| v.is_object()).map(|point| {
-                let mut value = json!({});
-                if let Some(full) = point.get("fully_played") {
-                    value["fullyPlayed"] = full.clone()
-                }
-                if let Some(ms) = point.get("resume_position_ms") {
-                    value["resumePositionMs"] = ms.clone()
-                }
-                value
-            }),
-            "description" if k == "playlist" && v[key].is_null() => None,
-            _ => v.get(key).cloned(),
-        };
-        if let Some(val) = field {
-            let mut parts = key.split('_');
-            let mut camel = parts.next().unwrap().to_owned();
-            for p in parts {
-                camel.push_str(&p[..1].to_uppercase());
-                camel.push_str(&p[1..])
-            }
-            out[camel] = val
-        }
-    }
-    out
 }
 fn number(s: &str, zero: bool) -> Result<usize> {
     s.parse::<usize>()
@@ -455,7 +396,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                     "Local Spotify tracks cannot be fetched from the Web API",
                 ));
             }
-            let result = detail(api.get(&format!("/{k}s/{id}"))?, &k);
+            let result = detail(api.get(&format!("/{k}s/{id}"))?, &k)?;
             (k, result)
         }
         "search" => return collections::search(api, a),
