@@ -9,8 +9,14 @@ pub(super) fn api(status: u16, method: &str, path: &str, body: &str) -> Error {
     ]
     .into_iter()
     .flatten()
-    .filter_map(Value::as_str)
-    .find(|s| !s.is_empty())
+    .find(|v| !matches!(v, Value::Null | Value::Bool(false)) && v.as_str() != Some(""))
+    .map(|v| {
+        if v.is_object() {
+            "[object Object]"
+        } else {
+            v.as_str().unwrap_or(body)
+        }
+    })
     .unwrap_or(body);
     let lower = body.to_ascii_lowercase();
     let suggestion =
@@ -51,7 +57,7 @@ pub(super) fn api(status: u16, method: &str, path: &str, body: &str) -> Error {
             "This Spotify user is not allowlisted for the app",
             "Add their email under User Management in the Spotify Developer Dashboard (max 5 users)",
         ),
-        403 if path.contains("playlist") => suggestion(
+        403 if path.to_ascii_lowercase().contains("playlist") => suggestion(
             "PERMISSION_DENIED",
             "Spotify only allows reading or changing playlists you own or collaborate on.",
             reason,

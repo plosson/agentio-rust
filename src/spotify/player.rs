@@ -1,31 +1,96 @@
 use super::*;
-fn time(raw: &str) -> Result<i64> {
-    let raw = raw.trim();
-    if let Ok(d) = DateTime::parse_from_rfc3339(raw) {
-        return Ok(d.timestamp_millis());
+// Date-only ISO values use UTC. Local date-times use the host time zone,
+// while Z and explicit offsets describe an instant regardless of local time.
+fn absolute_time(raw: &str) -> Option<i64> {
+    use chrono::{Local, NaiveDate, NaiveTime, Timelike};
+    if let Ok(date) = DateTime::parse_from_rfc2822(raw) {
+        return Some(date.timestamp_millis());
     }
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-        return Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis());
+    let (date, clock) = raw
+        .split_once(['T', 't', ' '])
+        .map_or((raw, None), |(d, t)| (d, Some(t)));
+    let mut fields = date.split('-');
+    let year = fields.next()?;
+    if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    let month = fields.next().unwrap_or("01").parse().ok()?;
+    let day: u32 = fields.next().unwrap_or("01").parse().ok()?;
+    if fields.next().is_some() || !(1..=31).contains(&day) {
+        return None;
+    }
+    // JS normalizes a day inside 1..31 even when the month is shorter.
+    let mut date = NaiveDate::from_ymd_opt(year.parse().ok()?, month, 1)?
+        .checked_add_days(Days::new(u64::from(day - 1)))?;
+    let Some(clock) = clock else {
+        return Some(date.and_time(NaiveTime::MIN).and_utc().timestamp_millis());
+    };
+    let (clock, zone) = clock.split_at(clock.find(['Z', 'z', '+', '-']).unwrap_or(clock.len()));
+    let midnight = clock.starts_with("24:");
+    let normalized = clock.replacen("24:", "00:", usize::from(midnight));
+    let time = ["%H:%M:%S%.f", "%H:%M"]
+        .iter()
+        .find_map(|fmt| NaiveTime::parse_from_str(&normalized, fmt).ok())?;
+    if time.nanosecond() >= 1_000_000_000 {
+        return None; // JS Date rejects leap seconds.
+    }
+    if midnight {
+        if time != NaiveTime::MIN {
+            return None;
+        }
+        date = date.succ_opt()?;
+    }
+    let dt = date.and_time(time);
+    if zone.is_empty() {
+        // JS chooses the first occurrence of an overlap and advances a
+        // skipped wall time by the gap, using the pre-transition offset.
+        return match dt.and_local_timezone(Local) {
+            chrono::LocalResult::Single(at) => Some(at.timestamp_millis()),
+            chrono::LocalResult::Ambiguous(a, b) => Some(a.min(b).timestamp_millis()),
+            chrono::LocalResult::None => {
+                let prior = dt
+                    .checked_sub_days(Days::new(1))?
+                    .and_local_timezone(Local)
+                    .single()?;
+                Some(
+                    dt.and_local_timezone(*prior.offset())
+                        .single()?
+                        .timestamp_millis(),
+                )
+            }
+        };
+    }
+    if !matches!(zone, "Z" | "z")
+        && !(zone.len() == 5 || (zone.len() == 6 && zone.as_bytes()[3] == b':'))
+    {
+        return None;
+    }
+    let iso = format!("{date}T{time}{zone}");
+    DateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f%#z")
+        .ok()
+        .map(|d| d.timestamp_millis())
+}
+fn time(input: &str) -> Result<i64> {
+    let raw = input.trim();
     let bad = || {
         invalid(format!(
-            "Invalid time: {raw}\nSuggestion: Use ISO 8601 (2026-01-01T00:00:00Z) or a relative value like 2h, 1d"
+            "Invalid time: {input}\nSuggestion: Use ISO 8601 (2026-01-01T00:00:00Z) or a relative value like 2h, 1d"
         ))
     };
-    let (n, suffix) = raw
-        .split_at_checked(raw.len().saturating_sub(1))
-        .ok_or_else(bad)?;
-    let scale = match suffix.to_lowercase().as_str() {
-        "s" => 1000,
-        "m" => 60000,
-        "h" => 3600000,
-        "d" => 86400000,
-        "w" => 604800000,
-        _ => return Err(bad()),
+    let scale = match raw.as_bytes().last().map(u8::to_ascii_lowercase) {
+        Some(b's') => 1000,
+        Some(b'm') => 60000,
+        Some(b'h') => 3600000,
+        Some(b'd') => 86400000,
+        Some(b'w') => 604800000,
+        _ => return absolute_time(raw).ok_or_else(bad),
     };
+    let n = &raw[..raw.len() - 1];
+    if !n.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
     n.parse::<i64>()
         .ok()
-        .filter(|n| *n >= 0)
         .and_then(|n| n.checked_mul(scale))
         .and_then(|ms| Utc::now().timestamp_millis().checked_sub(ms))
         .ok_or_else(bad)
@@ -46,9 +111,13 @@ pub(super) fn history(api: &Api, a: &Args) -> Result<()> {
     let rows = items(&v, "items")
         .iter()
         .map(|x| {
-            let mut row = json!({"playedAt":x["played_at"],"track":map(&x["track"],"track")});
-            if x["context"]["uri"].is_string() {
-                row["contextUri"] = x["context"]["uri"].clone()
+            let mut row = json!({});
+            if let Some(at) = x.get("played_at") {
+                row["playedAt"] = at.clone();
+            }
+            row["track"] = map(&x["track"], "track");
+            if let Some(uri) = x.pointer("/context/uri") {
+                row["contextUri"] = uri.clone()
             }
             row
         })

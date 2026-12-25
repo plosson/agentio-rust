@@ -63,7 +63,7 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
         for item in entries {
             let row = match (k, path) {
                 ("entry", _) => {
-                    let t = item.get("track").unwrap_or(&item["item"]);
+                    let t = &item["track"];
                     let episode = t["type"] == "episode";
                     let mut row = json!({});
                     let kind = if episode { "episode" } else { "track" };
@@ -92,7 +92,12 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
                     track
                 }
                 (_, "/me/tracks") => {
-                    json!({"addedAt":item["added_at"],"item":map(&item["track"],"track")})
+                    let mut row = json!({});
+                    if let Some(at) = item.get("added_at") {
+                        row["addedAt"] = at.clone();
+                    }
+                    row["item"] = map(&item["track"], "track");
+                    row
                 }
                 _ => map(item.get(k).filter(|x| x.is_object()).unwrap_or(item), k),
             };

@@ -15,7 +15,7 @@ fn fold(s: &str) -> String {
 }
 use crate::{
     cli::*,
-    google::{enc, items, query, text},
+    google::{enc, items, text},
     plugins::Context,
     profiles,
 };
@@ -28,6 +28,16 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 const BASE: &str = "https://api.spotify.com/v1";
+// Spotify uses URLSearchParams, including in the path shown in API errors.
+fn query(path: &str, pairs: &[(&str, String)]) -> String {
+    if pairs.is_empty() {
+        return path.to_owned();
+    }
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs.iter().map(|(key, value)| (*key, value)))
+        .finish();
+    format!("{path}?{encoded}")
+}
 fn http() -> ureq::Agent {
     ureq::Agent::config_builder()
         .max_redirects(0)
@@ -129,14 +139,23 @@ impl Api<'_> {
                 }
                 return Err(err);
             }
+            let json_response = response
+                .headers()
+                .get("Content-Type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.contains("application/json"));
             let raw = response
                 .body_mut()
                 .with_config()
                 .limit(32 * 1024 * 1024)
                 .read_to_string()
                 .map_err(|_| config("Invalid Spotify response"))?;
-            if raw.is_empty() {
-                return Ok(Value::Null);
+            if !json_response {
+                return Ok(if raw.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&raw).unwrap_or(Value::String(raw))
+                });
             }
             return serde_json::from_str(&raw).map_err(|_| config("Invalid Spotify JSON"));
         }
@@ -203,7 +222,13 @@ fn reference(raw: &str, allowed: &[&str]) -> Result<(String, String)> {
             allowed.join(" or ")
         )));
     }
-    if !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    // Bare IDs must be base62. Structured IDs may also include unreserved
+    // punctuation, but must remain a single non-traversing path segment.
+    if matches!(id.as_str(), "." | "..")
+        || !id.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || (source != "ID" && matches!(b, b'-' | b'_' | b'.' | b'~'))
+        })
+    {
         return Err(invalid(format!("Malformed Spotify ID: {s}")));
     }
     Ok((kind, id))
@@ -362,8 +387,10 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
             let mut out = json!({
                 "id":v["id"],
                 "displayName":v["display_name"].as_str().filter(|s|!s.is_empty()).unwrap_or(text(&v,"id")),
-                "uri":v["uri"],
             });
+            if let Some(uri) = v.get("uri") {
+                out["uri"] = uri.clone()
+            }
             if let Some(url) = v.pointer("/external_urls/spotify") {
                 out["url"] = url.clone()
             }

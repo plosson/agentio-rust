@@ -39,12 +39,21 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=u.pathname.slice(3);
   const raw=await req.text();
-  calls.push({path,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(path.endsWith("/images")?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
+  calls.push({path,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(path.endsWith("/images")?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
   const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
   if(path==="/me/player/devices"){
     if(mode==="device-failure" || (mode==="failed-recheck" && calls.length>1))return fail(401,"expired");
     return Response.json({devices:mode==="none"?[]:devices});
   }
+  if(mode==="bad-query")return fail(400,"bad request");
+  if(mode==="allowlist")return Response.json({error:{message:"User not registered"}},{status:403});
+  if(mode==="reason-only")return Response.json({error:{reason:"other"}},{status:500});
+  if(mode==="unsupported")return new Response("Unsupported region",{status:451});
+  if(mode==="accepted-text")return new Response("OK");
+  if(mode==="sparse" && path==="/me")return Response.json({id:"owner"});
+  if(mode==="sparse" && path==="/me/tracks")return Response.json({items:[{track}]});
+  if(mode==="sparse" && path==="/me/player/recently-played")return Response.json({items:[{track,context:{uri:null}}]});
+  if(mode==="sparse" && path.endsWith("/items"))return Response.json({items:[{item:track,added_at:null}]});
   if(mode==="premium")return fail(403,"PREMIUM_REQUIRED");
   if(mode==="quota")return fail(429,"QUOTA_EXCEEDED");
   if(mode==="throttle" || (mode==="retry" && calls.length<4))return fail(429,"throttle");
@@ -208,6 +217,23 @@ try{
   ]){
     await check(["playlist",...args]);
     await check(["playlist",...args],"","",true);
+  }
+  for(const time of [
+    "2025-03-30T02:15","2025-10-26T02:15","2025-03-30T01:15Z","2025-10-26T02:15+01:00",
+    "2025-02-01T10:20+01","2025-02-01T10:20:60Z","2025-02-01T24:01Z","2025-02-01T10:20:30.123456Z",
+    "2025","2025-02","2025-02-01T10:20","2025-02-01T10:20Z","2025-02-01T10:20:30","2025-02-01 10:20:30","2025-02-01T10:20:30+0100","2025-02-01T10:20:30.987+01:00","2025-02-01T24:00:00Z","2025-02-30","  invalid  ","+1h","Wed, 01 Jan 2025 00:00:00 GMT"]){
+    await check(["history","--after",time,"--json"]);
+  }
+  for(const args of [["account"],["library","list"],["history"],["playlist","items",list]]){
+    await check([...args,"--json"],"sparse");
+  }
+  for(const scenario of ["bad-query","allowlist","reason-only","unsupported","empty","throttle"]){
+    await check(["search","a * ~ & + café","--market","BE"],scenario);
+  }
+  await check(["library","save",song],"accepted-text");
+  for(const ref of ["spotify:track:foo-bar","spotify:track:foo_bar","https://open.spotify.com/intl-be/track/foo-bar","spotify:track:abc.xyz"]){
+    await check(["get",ref,"--json"]);
+    await check(["library","contains",ref]);
   }
   const batch=Array.from({length:105},(_,i)=>"spotify:track:t"+i);
   for(const op of ["save","remove","contains"])await check(["library",op,...batch]);

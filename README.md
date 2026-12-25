@@ -186,6 +186,8 @@ Drive batches move files and create shortcuts using multipart requests. The clie
 
 Spotify sign-in uses PKCE. With `--no-browser`, paste the redirect address or code without opening a listening port. Refresh preserves the original 182-day authorization period and keeps the previous refresh token when Spotify omits a replacement.
 
+Spotify history accepts relative times such as `2h`, ISO dates and timestamps, and RFC 2822 timestamps. Date-only values use UTC. A timestamp without a zone uses local time. At daylight saving transitions the CLI picks the first occurrence of a repeated time and advances skipped times by the size of the gap. Docker comparisons run in UTC and Europe/Brussels.
+
 Spotify library search matches names without regard to accents or case. It checks album names, playlist descriptions and, with `--in-playlists`, items in owned and collaborative playlists. Docker fixtures compare API calls, text, JSON, URI lists and errors against Bun across account, catalog, playlist, library, history and playback commands. They also cover batch failures, rate limits and authorization expiry. Tests use synthetic metadata, isolated vaults and a loopback API.
 
 ### Service setup
