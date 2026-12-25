@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {decryptVault,encryptVault} from "../../src/vault/crypto";
+assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+const home=mkdtempSync("/tmp/github-signin-"),phrase="temporary GitHub fixture passphrase";
+const code="fixture+code/123",access="synthetic-access";
+const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_TOKEN:"",
+  AGENTIO_GITHUB_CLIENT_ID:"demo-id",AGENTIO_GITHUB_CLIENT_SECRET:"demo-secret",
+  AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+let scenario="",calls:string[]=[],redirect="";
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const path=new URL(req.url).pathname;
+  calls.push(path);
+  if(path==="/login/oauth/access_token"){
+    const grant=await req.json();
+    redirect=grant.redirect_uri;
+    assert.deepEqual(grant,{client_id:"demo-id",client_secret:"demo-secret",code,redirect_uri:redirect});
+    if(scenario==="expired")return Response.json({error:"bad_verification_code",error_description:"Code expired"},{status:400});
+    if(scenario==="echo-code")return new Response(grant.code);
+    if(scenario==="html")return new Response("<html>Unavailable</html>",{status:503});
+    if(scenario==="empty")return new Response(null,{status:204});
+    if(scenario==="bad-token")return new Response("not JSON");
+    return Response.json({access_token:access});
+  }
+  assert.equal(path,"/user");
+  assert.equal(req.headers.get("authorization"),"Bearer "+access);
+  if(scenario==="denied")return Response.json({message:"Forbidden"},{status:403});
+  if(scenario==="echo-access")return new Response(access);
+  if(scenario==="bad-user")return new Response("not JSON");
+  return Response.json({login:"tester",email:scenario==="absent"?undefined:"owner@example.org"});
+}});
+const closed=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response()}});
+const refused=closed.url.origin;
+closed.stop(true);
+const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
+try{
+  assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);
+  const vault=readFileSync(home+"/vault.path","utf8").trim(),empty=readFileSync(vault,"utf8");
+  const profile={name:"demo",readOnly:true,description:"preserved"};
+  const seed=await encryptVault(JSON.stringify({version:1,config:{profiles:{github:[profile]}},
+    credentials:{github:{demo:{accessToken:"old-access",username:"old",email:"old@example.org"}}}}),phrase);
+  async function run(native:boolean,renew:boolean){
+    calls=[];redirect="";
+    const before=renew?seed:empty;
+    writeFileSync(vault,before);
+    const args=renew?["profile","reauth","github","demo","--no-browser"]:
+      ["github","profile","add","--read-only"];
+    const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","github::comparison::signin_cli","--ignored","--nocapture"]:
+      ["bun","--preload","./tests/github-signin-preload.ts","../src/index.ts",...args];
+    const pasted=scenario==="pasted";
+    const child=Bun.spawn(cmd,{env:{...env,GH_ARGS:JSON.stringify(args),GH_FIXTURE:scenario==="refused"?refused:scenario==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin},
+      stdout:"pipe",stderr:"pipe",stdin:pasted?"pipe":Buffer.from(code+"\n"),timeout:10000});
+    async function readPrompts(){
+      let log="",answered=false;
+      const decoder=new TextDecoder();
+      for await(const part of child.stderr){
+        log+=decoder.decode(part,{stream:true});
+        if(pasted&&!answered&&log.includes("Redirect URL (or code)")){
+          const auth=new URL(log.match(/https:\/\/github\.com\/login\/oauth\/authorize\?\S+/)![0]);
+          const reply=new URL(auth.searchParams.get("redirect_uri")!);
+          reply.searchParams.set("state",auth.searchParams.get("state")!);
+          reply.searchParams.set("code",code);
+          child.stdin.write(reply.href+"\n");
+          child.stdin.end();
+          answered=true;
+        }
+      }
+      return log+decoder.decode();
+    }
+    const [status,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),readPrompts()]);
+    const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+    const link=stderr.match(/https:\/\/github\.com\/login\/oauth\/authorize\?\S+/)?.[0];
+    assert(link,stderr);
+    const url=new URL(link);
+    const callback=url.searchParams.get("redirect_uri")!;
+    assert.match(callback,/^http:\/\/localhost:30(?:0\d|10)\/callback$/);
+    if(calls.length)assert.equal(redirect,callback);
+    assert(url.searchParams.get("state"));
+    url.searchParams.delete("state");url.searchParams.delete("redirect_uri");
+    const err=stderr.replace(link,url.href);
+    assert(![code,access,"demo-secret","old-access"].some(s=>(out+err).includes(s)));
+    const after=readFileSync(vault,"utf8");
+    if(!["success","pasted","absent"].includes(scenario)){
+      assert.notEqual(status,0);
+      assert(after===before,"failed sign-in changed the vault");
+      return {out,err,status,calls};
+    }
+    assert.equal(status,0,err);
+    const data=JSON.parse(await decryptVault(after,phrase));
+    const profiles=data.config.profiles.github;
+    if(renew)assert.deepEqual(profiles,[profile]);
+    const grant=data.credentials.github[profiles[0].name];
+    assert.equal(grant.accessToken,access);
+    return {out,err,status,calls,profiles,grant};
+  }
+  let count=0,failed=0;
+  for(const renew of [false,true])for(scenario of ["success","pasted","absent","expired","denied","bad-token","bad-user","refused","reset","html","empty"]){
+    const expected=await run(false,renew);
+    try{assert.deepEqual(await run(true,renew),expected);count++}
+    catch(e){failed++;console.error(scenario,renew,e.message.slice(0,900))}
+  }
+  for(scenario of ["echo-code","echo-access"]){
+    assert.match((await run(true,true)).err,/Invalid JSON response/);
+  }
+  assert.equal(failed,0);
+  console.log(count+" GitHub CLI sign-in and vault comparisons passed");
+}finally{reset.stop(true);server.stop(true);rmSync(home,{recursive:true,force:true})}

@@ -9,20 +9,27 @@ fn agent() -> ureq::Agent {
         .build()
         .into()
 }
-fn response(mut res: ureq::http::Response<ureq::Body>) -> Result<Value> {
-    if res.status().as_u16() == 204 {
-        return Ok(json!({}));
-    }
-    res.body_mut()
+fn response(
+    mut res: ureq::http::Response<ureq::Body>,
+    private: &[&str],
+) -> std::result::Result<Value, String> {
+    let raw = res
+        .body_mut()
         .with_config()
         .limit(4 * 1024 * 1024)
-        .read_json()
-        .map_err(|_| {
-            Error(
-                "NETWORK_ERROR",
-                "Failed to connect to GitHub: Invalid JSON response".into(),
-            )
-        })
+        .read_to_string()
+        .map_err(|_| "Invalid JSON response".to_owned())?;
+    if raw.is_empty() {
+        return Err("Unexpected end of JSON input".into());
+    }
+    serde_json::from_str(&raw).map_err(|err| {
+        // A parse error may quote the first identifier of a malformed body.
+        if private.iter().any(|v| !v.is_empty() && raw.contains(v)) {
+            "Invalid JSON response".into()
+        } else {
+            crate::services::json_parse_error(&raw, &err)
+        }
+    })
 }
 fn redact(mut message: String, private: &[&str]) -> String {
     for value in private.iter().filter(|v| !v.is_empty()) {
@@ -44,8 +51,16 @@ pub(super) fn exchange(
         .send_json(
             json!({"client_id":id,"client_secret":secret,"code":code,"redirect_uri":redirect}),
         )
-        .map_err(|_| Error("NETWORK_ERROR", "Failed to connect to GitHub OAuth".into()))?;
-    let v = response(res)?;
+        .map_err(|e| {
+            Error(
+                "UNKNOWN_ERROR",
+                crate::services::fetch_reason(url, e)
+                    .unwrap_or_else(|| "Failed to connect to GitHub OAuth".into()),
+            )
+        })?;
+    // The setup context uses fetch directly for the OAuth exchange. Only
+    // GitHub API calls wrap transport and parsing errors as NETWORK_ERROR.
+    let v = response(res, &[secret, code]).map_err(|msg| Error("UNKNOWN_ERROR", msg))?;
     let access = text(&v, "access_token");
     if access.is_empty() || !text(&v, "error").is_empty() {
         let reason = ["error_description", "error"]
@@ -108,7 +123,15 @@ impl<'a> Client<'a> {
             )
         })?;
         let status = res.status();
-        let data = response(res)?;
+        if status.as_u16() == 204 {
+            return Ok(json!({}));
+        }
+        let data = response(res, &[self.token]).map_err(|reason| {
+            Error(
+                "NETWORK_ERROR",
+                format!("Failed to connect to GitHub: {reason}"),
+            )
+        })?;
         if status.is_success() {
             return Ok(data);
         }

@@ -21,7 +21,11 @@ fn sign_in(
 ) -> Result<Value> {
     let access = client::exchange(endpoint, id, secret, code, redirect)?;
     let user = Client::new(&access)?.user(api)?;
-    Ok(json!({"accessToken":access,"username":user["login"],"email":user["email"]}))
+    let mut credentials = json!({"accessToken":access,"username":user["login"]});
+    if let Some(email) = user.get("email") {
+        credentials["email"] = email.clone();
+    }
+    Ok(credentials)
 }
 pub fn renew(a: &Args, id: &str, _: &Value) -> Result<Value> {
     eprintln!("\nRe-authenticating github / {id}...");
@@ -50,14 +54,19 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         "https://github.com/login/oauth/authorize",
         vec![("client_id", id.clone()), ("scope", "repo".into())],
     )?;
-    let credentials = sign_in(
-        API,
-        "https://github.com/login/oauth/access_token",
-        &id,
-        &secret,
-        &code,
-        &redirect,
-    )?;
+    let endpoints = (API, "https://github.com/login/oauth/access_token");
+    #[cfg(test)]
+    let fixture = std::env::var("GH_FIXTURE").ok().map(|base| {
+        assert!(base.starts_with("http://127.0.0.1:"));
+        let url = format!("{base}/login/oauth/access_token");
+        (base, url)
+    });
+    #[cfg(test)]
+    let endpoints = fixture
+        .as_ref()
+        .map(|(api, token)| (api.as_str(), token.as_str()))
+        .unwrap_or(endpoints);
+    let credentials = sign_in(endpoints.0, endpoints.1, &id, &secret, &code, &redirect)?;
     let login = text(&credentials, "username").to_owned();
     if !a.has("renewal") {
         let email = text(&credentials, "email");

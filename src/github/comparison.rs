@@ -55,3 +55,25 @@ fn compare_bun_github() {
         .unwrap();
     assert!(status.success())
 }
+
+#[test]
+#[ignore = "GitHub sign-in subprocess"]
+fn signin_cli() {
+    let args: Vec<String> = serde_json::from_str(&std::env::var("GH_ARGS").unwrap()).unwrap();
+    println!("BEGIN OUTPUT");
+    crate::cli_main(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    std::process::exit(0)
+}
+
+#[test]
+#[ignore = "Docker with pinned Bun reference"]
+fn compare_bun_github_signin() {
+    assert!(
+        std::process::Command::new("bun")
+            .arg("tests/github-signin.ts")
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    )
+}
