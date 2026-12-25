@@ -1,0 +1,5 @@
+vendor/libsqlite3-sys/** linguist-vendored
+vendor/libsqlite3-sys/sqlite3/* linguist-generated -whitespace
+vendor/libsqlite3-sys/bindgen-bindings/* linguist-generated -whitespace
+vendor/libsqlite3-sys/sqlcipher/* linguist-generated -whitespace
+vendor/libsqlite3-sys/wrapper_ext.h whitespace=-blank-at-eof

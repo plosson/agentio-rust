@@ -4,7 +4,7 @@ use super::*;
 use admin::header;
 pub(super) const MCP_LIMIT: usize = 65536;
 
-const INSTALL: &str = "LIBSQLITE3_FLAGS='SQLITE_ENABLE_MATH_FUNCTIONS SQLITE_ENABLE_GEOPOLY SQLITE_ENABLE_PERCENTILE' SQLITE_MAX_VARIABLE_NUMBER=250000 cargo install --locked --git https://github.com/plosson/agentio-rust.git agentio agentio-session";
+const INSTALL: &str = "cargo install --locked --git https://github.com/plosson/agentio-rust.git agentio agentio-session";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SVG: &str = include_str!("ui/icon.svg");
 

@@ -46,3 +46,7 @@ tempfile = "3"
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# The upstream amalgamation omits UPDATE/DELETE LIMIT from its grammar.
+[patch.crates-io]
+libsqlite3-sys = { path = "vendor/libsqlite3-sys" }

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { strict as assert } from "node:assert";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 assert(existsSync("/.dockerenv"));
@@ -55,8 +56,7 @@ for(const sql of [
   "WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<10000) SELECT x FROM seq",
   "SELECT 1 AS n UNION ALL SELECT abs(-9223372036854775808)"
 ])check(["query",sql,"--limit","1"]);
-// Check the database itself. Discarding extra result rows would still allow
-// a trailing write to take effect.
+// Both inserts must fire the trigger, including both statements in its body.
 function execute(sql:string) {
   const result = run(true, ["sql","query",sql]);
   assert.equal(result.status, 0, result.err);
@@ -71,9 +71,10 @@ execute("CREATE TABLE t (x INTEGER)");
 execute("CREATE TABLE audit (x INTEGER)");
 execute("CREATE TRIGGER log AFTER INSERT ON t BEGIN INSERT INTO audit VALUES (1); INSERT INTO audit VALUES (2); END;");
 execute("INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)");
-execute("SELECT 'a;b'; DELETE FROM audit");
-assert.match(execute("SELECT count(*) AS total FROM audit"), /"total": 2/);
-assert.match(execute("SELECT count(*) AS total FROM t"), /"total": 1/);
+assert.match(execute("SELECT count(*) AS total FROM audit"), /"total": 4/);
+assert.match(execute("SELECT 'a;b' AS text; DELETE FROM audit"), /"text": "a;b"/);
+assert.match(execute("SELECT count(*) AS total FROM audit"), /"total": 0/);
+assert.match(execute("SELECT count(*) AS total FROM t"), /"total": 2/);
 assert.equal(run(true,["sql","profile","update","--profile","demo","--read-only"]).status,0);
 for(const sql of [...queries,"BEGIN","PRAGMA query_only","CREATE TABLE foo (x integer)","-- comment","SELECT 1; -- ending","SELECT 1; /* x */ SELECT 2"]) check(["query",sql]);
 check(["profile","add","--interactive"],"sqlite\n");
@@ -119,6 +120,57 @@ connected("PRAGMA foreign_keys");
 assert.equal(run(true,["sql","profile","update","--profile","connection","--read-only"]).status,0);
 connected("UPDATE t SET x=x");
 connected("SELECT 1 AS start");
+// Independent files let both CLIs run the same writes. Check persisted rows
+// and trigger effects as well as output, especially with a smaller CLI limit.
+const files = [home+"/reference.db",home+"/native.db"];
+for(const [i,file] of files.entries()){
+  const created=run(true,["sql","profile","add","--profile","jobs"+i],"sqlite://"+file+"\n");
+  assert.equal(created.status,0,created.err);
+}
+function jobs(sql:string, ok=true, limit="100"){
+  const results=files.map((_,i)=>run(i===1,["sql","query",sql,"--profile","jobs"+i,"--limit",limit]));
+  assert.equal(results[0].status===0,ok,sql+" "+results[0].err);
+  assert.deepEqual(results[1],results[0],sql);
+  count++;
+  return results[1].out;
+}
+function snapshot(file:string){
+  const db=new Database(file,{readonly:true});
+  try {
+    return [db.query("SELECT id, state FROM jobs ORDER BY id").values(),
+      db.query("SELECT id FROM audit ORDER BY id").values()];
+  } finally {db.close()}
+}
+jobs("CREATE TABLE jobs(id INTEGER PRIMARY KEY, priority INTEGER, state TEXT)");
+jobs("CREATE TABLE audit(id INTEGER)");
+jobs("CREATE TRIGGER removed AFTER DELETE ON jobs BEGIN INSERT INTO audit VALUES(old.id); END");
+jobs("INSERT INTO jobs VALUES(1,8,'new'),(2,7,'new'),(3,9,'new'),(4,7,'new'),(5,1,'new')");
+const changed=jobs("UPDATE jobs SET state='running' WHERE state='new' RETURNING id ORDER BY priority DESC, id LIMIT 2 OFFSET 1",true,"1");
+assert.match(changed,/showing first 1 of 2 rows/);
+jobs("DELETE FROM jobs WHERE state='new' RETURNING id ORDER BY id DESC LIMIT 1");
+jobs("DELETE FROM jobs LIMIT 0");
+jobs("UPDATE jobs SET state='invalid' ORDER BY id",false);
+jobs("DELETE FROM jobs ORDER BY id",false);
+jobs("WITH candidates AS (SELECT id FROM jobs WHERE state='new') UPDATE jobs SET state='retry' WHERE id IN candidates ORDER BY id LIMIT 1,1");
+jobs("DELETE FROM jobs WHERE state='new' LIMIT 1");
+const expected=[[[1,"running"],[2,"running"],[4,"retry"]],[[3],[5]]];
+for(const file of files)assert.deepEqual(snapshot(file),expected);
+jobs("BEGIN; UPDATE jobs SET state='temporary'; DELETE FROM jobs; ROLLBACK");
+jobs("SELECT id FROM jobs ORDER BY id; UPDATE jobs SET state='next' WHERE id=4; SELECT 99 AS extra",true,"2");
+for(const file of files)assert.deepEqual(snapshot(file),[[[1,"running"],[2,"running"],[4,"next"]],[[3],[5]]]);
+jobs("UPDATE jobs SET state='retry' WHERE id=4; SELECT * FROM absent",false);
+jobs("BEGIN; DELETE FROM jobs; BAD SQL; COMMIT",false);
+jobs("UPDATE jobs SET state='running' WHERE id=1; SELECT 42 AS hidden");
+jobs("SELECT id FROM jobs WHERE 0; SELECT 42 AS hidden");
+jobs("SELECT 1; SELECT abs(-9223372036854775808)",false);
+for(const [i,file] of files.entries()){
+  assert.deepEqual(snapshot(file),expected);
+  assert.equal(run(true,["sql","profile","update","--profile","jobs"+i,"--read-only"]).status,0);
+}
+jobs("UPDATE jobs SET state='bad' ORDER BY id LIMIT 1",false);
+jobs("DELETE FROM jobs ORDER BY id DESC LIMIT 1",false);
+jobs("SELECT 1; DELETE FROM jobs LIMIT 1",false);
+for(const file of files)assert.deepEqual(snapshot(file),expected);
 rmSync(home,{force:true,recursive:true});
 assert.equal(failed,0);
 console.log("Matched "+count+" SQL CLI cases against Bun");

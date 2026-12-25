@@ -1,6 +1,5 @@
 **
 !Cargo.*
-!.cargo/config.toml
 !vendor/**
 !catalog.ts
 !src/**

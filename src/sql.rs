@@ -166,9 +166,9 @@ fn sqlite(r: &sqlx::sqlite::SqliteRow, i: usize) -> Result<Value> {
 }
 mod postgres;
 mod server;
-// Bun's SQLite driver executes only the first statement. Let SQLite itself
-// handle semicolons in strings, comments and CREATE TRIGGER bodies.
-fn sqlite_statement(sql: &str) -> Result<&str> {
+// Retain the whole writable script. For a read-only profile, also bound the
+// input to one SQLite statement after checking the CLI's read-only policy.
+fn sqlite_script(sql: &str, readonly: bool) -> Result<&str> {
     let mut text = sql;
     loop {
         text = text.trim_start_matches(|c: char| js_space(c) || c == ';');
@@ -185,6 +185,9 @@ fn sqlite_statement(sql: &str) -> Result<&str> {
             "API_ERROR",
             "Query failed: Query contained no valid SQL statement; likely empty query.".into(),
         ));
+    }
+    if !readonly {
+        return Ok(text);
     }
     for (i, _) in text.match_indices(';') {
         let candidate = &text[..=i];
@@ -208,7 +211,7 @@ async fn sqlite_query(
             .await
             .map_err(failure)?;
     }
-    let statement = sqlite_statement(query)?;
+    let statement = sqlite_script(query, readonly)?;
     // SQLx trims Unicode whitespace before SQLite sees the statement.
     // Preserve non-ASCII characters that SQLite treats as identifier bytes.
     let protected;
@@ -222,11 +225,21 @@ async fn sqlite_query(
     };
     // The CLI has no binding arguments. Let SQLite treat unbound names
     // and numbered placeholders as NULL without SQLx parsing their names.
-    let mut rows = sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).fetch(db);
+    let mut rows = sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).fetch_many(db);
+    let mut first = true;
     let mut out = Vec::new();
     let mut count = 0;
     while let Some(result) = std::future::poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
-        let r = result.map_err(failure)?;
+        // Bun displays only the first statement's rows. Drain the rest so
+        // later writes, transaction boundaries and errors still take effect.
+        let r = match result.map_err(failure)? {
+            sqlx::Either::Left(_) => {
+                first = false;
+                continue;
+            }
+            sqlx::Either::Right(row) if first => row,
+            sqlx::Either::Right(_) => continue,
+        };
         count += 1;
         // Keep stepping for the total, RETURNING side effects and late errors.
         if count > limit {
