@@ -352,7 +352,7 @@ pub fn json_error(raw: &str, e: &serde_json::Error) -> String {
 }
 
 mod choice;
-pub use choice::select;
+pub use choice::{checkbox, select};
 
 /// String form of JavaScript parseInt(input, 10), used for legacy command
 /// options that accept a numeric prefix and send the result to an API.

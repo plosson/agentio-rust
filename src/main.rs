@@ -325,15 +325,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         return daemon::run(&home, path, &a, cat);
     }
     if a.path == ["vault", "status"] {
-        let data = path.and_then(|p| vault::read(&home, p));
-        if path.is_none() && !a.has("json") {
-            return Err(Error(
-                "VAULT_NOT_CONFIGURED",
-                "No vault configured\nSuggestion: Run: agentio vault init".into(),
-            ));
-        }
-        vault::status(path, data.as_ref(), a.has("json"));
-        return Ok(());
+        return vault::status(&home, path, a.has("json"));
     }
     if a.path == ["vault", "reset"] {
         if !confirm_wipe(
@@ -342,17 +334,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         )? {
             return Ok(());
         }
-        for p in path.map(Path::new).into_iter().chain([
-            pointer.as_path(),
-            &home.join("passkeys.json"),
-            &home.join("config.json.bak"),
-            &home.join("tokens.enc.bak"),
-        ]) {
-            if p.exists() {
-                fs::remove_file(p)?;
-            }
-        }
-        passphrase::save(&home, None)?;
+        store::reset(&home, path)?;
         println!("Vault reset. Run `agentio vault init` to start fresh.");
         return Ok(());
     }
@@ -360,6 +342,20 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         && (remote || path.is_some_and(|p| Path::new(p).exists()))
     {
         return rss::run(&a, &a.path[1]);
+    }
+    if a.path == ["vault", "export"] {
+        return vault::export(home, &a);
+    }
+    if a.path == ["vault", "clear"] && !a.has("force") {
+        eprint!("This will delete all profiles, credentials, and API keys. Are you sure? (y/n): ");
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer)? == 0 {
+            eprintln!();
+        }
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            eprintln!("Aborted");
+            return Ok(());
+        }
     }
     let mut store = store::Store::open(home, &a)?;
     let mcp_ids = profiles::local_mcp(&store.data);
@@ -372,18 +368,15 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         ["status"] => status::run(&mut store, &a, cat),
         ["vault", "init" | "set" | "passphrase" | "import"] => Ok(()),
         ["vault", "clear"] => {
-            if !confirm_wipe(
-                &a,
-                "This will delete all profiles, credentials, and API keys. Are you sure? [y/N]",
-            )? {
-                return Ok(());
+            let empty = serde_json::json!({"profiles":{}});
+            if store.data["config"] != empty || store.data["credentials"] != serde_json::json!({}) {
+                store.data["config"] = empty;
+                store.data["credentials"] = serde_json::json!({});
+                store.save()?;
             }
-            store.data = serde_json::json!({"version":1,"config":{"profiles":{}},"credentials":{}});
-            store.save()?;
             println!("Configuration cleared");
             Ok(())
         }
-        ["vault", "export"] => vault::export(&store.data, &a),
         ["profile", "list"] => {
             println!(
                 "{}",

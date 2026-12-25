@@ -12,6 +12,14 @@ impl Drop for Restore {
 /// A single-choice setup prompt. Never consume a piped response meant for a
 /// different step. The terminal is restored before returning or exiting.
 pub fn select(label: &str, choices: &[String]) -> Result<usize> {
+    Ok(choose(label, choices, false)?[0])
+}
+
+pub fn checkbox(label: &str, choices: &[String]) -> Result<Vec<usize>> {
+    choose(label, choices, true)
+}
+
+fn choose(label: &str, choices: &[String], multiple: bool) -> Result<Vec<usize>> {
     if !io::stdin().is_terminal() {
         return Err(invalid(
             "Interactive input required but not running in terminal\nSuggestion: Run this command in an interactive terminal",
@@ -33,9 +41,27 @@ pub fn select(label: &str, choices: &[String]) -> Result<usize> {
     for (i, c) in choices.iter().enumerate() {
         eprint!("  {}. {}\r\n", i + 1, clean(c));
     }
+    let mut checked = vec![false; choices.len()];
+    if multiple {
+        eprint!("  Space toggles a choice, a toggles all, i inverts the selection\r\n");
+    }
     let mut escaped = 0;
     loop {
-        eprint!("\r\x1b[2K❯ {}. {}", index + 1, clean(&choices[index]));
+        let marker = if !multiple {
+            ""
+        } else if checked[index] {
+            "[x] "
+        } else {
+            "[ ] "
+        };
+        eprint!(
+            "\r\x1b[2K❯ {marker}{}. {}",
+            index + 1,
+            clean(&choices[index])
+        );
+        if multiple {
+            eprint!(" ({} selected)", checked.iter().filter(|v| **v).count());
+        }
         let mut byte = [0];
         input.read_exact(&mut byte)?;
         match byte[0] {
@@ -45,10 +71,29 @@ pub fn select(label: &str, choices: &[String]) -> Result<usize> {
                 std::process::exit(130);
             }
             b'\r' | b'\n' => {
+                let selected = if multiple {
+                    checked
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| v.then_some(i))
+                        .collect()
+                } else {
+                    vec![index]
+                };
+                if selected.is_empty() {
+                    eprint!("\r\nSelect at least one profile.\r\n");
+                    continue;
+                }
                 drop(restore);
                 eprintln!();
-                return Ok(index);
+                return Ok(selected);
             }
+            b' ' if multiple => checked[index] = !checked[index],
+            b'a' if multiple => {
+                let all = checked.iter().all(|v| *v);
+                checked.fill(!all);
+            }
+            b'i' if multiple => checked.iter_mut().for_each(|v| *v = !*v),
             27 => {
                 escaped = 1;
                 continue;

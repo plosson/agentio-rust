@@ -15,27 +15,52 @@ pub fn name(entry: &Value) -> Option<&str> {
     entry.as_str().or_else(|| entry["name"].as_str())
 }
 
-pub fn status(path: Option<&str>, data: Option<&Value>, json: bool) -> Option<i32> {
+pub fn resolve_path(file: &str) -> crate::cli::Result<std::path::PathBuf> {
+    let mut result = std::path::PathBuf::new();
+    for component in env::current_dir()?.join(file).components() {
+        match component {
+            std::path::Component::CurDir => (),
+            std::path::Component::ParentDir => {
+                result.pop();
+            }
+            c => result.push(c.as_os_str()),
+        }
+    }
+    Ok(result)
+}
+pub fn profile_count(data: &Value) -> usize {
+    data["config"]["profiles"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter_map(Value::as_array)
+        .map(Vec::len)
+        .sum()
+}
+
+pub fn status(home: &Path, path: Option<&str>, json: bool) -> crate::cli::Result<()> {
+    use crate::cli::{Args, Error};
     let mut report = json!({"v":1,"event":"vault","mode":"local","configured":path.is_some()});
     if let Some(path) = path {
         let exists = Path::new(path).exists();
         report["path"] = path.into();
         report["exists"] = exists.into();
-        if exists && data.is_none() {
-            report["locked"] = true.into();
-        } else if exists {
-            let count: usize = data?["config"]["profiles"]
-                .as_object()?
-                .values()
-                .filter_map(Value::as_array)
-                .map(Vec::len)
-                .sum();
-            report["locked"] = false.into();
-            report["profiles"] = count.into();
+        if exists {
+            match crate::store::Store::open(home.to_owned(), &Args::default()) {
+                Ok(s) => {
+                    report["locked"] = false.into();
+                    report["profiles"] = profile_count(&s.data).into();
+                }
+                Err(Error("VAULT_LOCKED" | "AUTH_FAILED", _)) => report["locked"] = true.into(),
+                Err(Error(code, msg)) => {
+                    report["error"] =
+                        json!({"code":code,"message":msg.lines().next().unwrap_or_default()});
+                }
+            }
         }
         if !json {
             println!("Path: {path}");
-            if exists && data.is_none() {
+            if exists && report["profiles"].is_null() {
                 println!("Exists: yes\nProfiles: unreadable (wrong or missing passphrase)");
             } else if exists {
                 println!("Exists: yes\nProfiles: {}", report["profiles"]);
@@ -44,15 +69,15 @@ pub fn status(path: Option<&str>, data: Option<&Value>, json: bool) -> Option<i3
             }
         }
     } else if !json {
-        eprintln!(
-            "Error [VAULT_NOT_CONFIGURED]: No vault configured\nSuggestion: Run: agentio vault init"
-        );
-        return Some(2);
+        return Err(Error(
+            "VAULT_NOT_CONFIGURED",
+            "No vault configured\nSuggestion: Run: agentio vault init".into(),
+        ));
     }
     if json {
         println!("{report}");
     }
-    Some(0)
+    Ok(())
 }
 
 pub fn service_order<'a>(
@@ -114,10 +139,14 @@ fn export_key(s: &str) -> crate::cli::Result<Zeroizing<String>> {
 }
 pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
     use crate::cli::*;
-    let key=a.get("key").filter(|s|!s.is_empty()).map(str::to_owned).or_else(||env::var("AGENTIO_KEY").ok().filter(|s|!s.is_empty())).ok_or_else(||invalid("No encryption key provided\nSuggestion: Provide --key option or set AGENTIO_KEY environment variable"))?;
+    let key = a.get("key").filter(|s| !s.is_empty()).map(str::to_owned)
+        .or_else(|| env::var("AGENTIO_KEY").ok().filter(|s| !s.is_empty()))
+        .ok_or_else(|| invalid(
+            "No encryption key provided\nSuggestion: Provide --key option or set AGENTIO_KEY environment variable",
+        ))?;
     let key = export_key(&key)?;
-    let blob = if let Some(file) = a.pos.first() {
-        let path = env::current_dir()?.join(file);
+    let blob = if let Some(file) = a.pos.first().filter(|s| !s.is_empty()) {
+        let path = resolve_path(file)?;
         if !path.try_exists()? {
             return Err(Error(
                 "NOT_FOUND",
@@ -129,9 +158,15 @@ pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
         }
         fs::read_to_string(path)?
     } else {
-        env::var("AGENTIO_CONFIG").ok().filter(|s|!s.is_empty()).ok_or_else(||invalid("No configuration source provided\nSuggestion: Provide a file path or set AGENTIO_CONFIG environment variable"))?
+        env::var("AGENTIO_CONFIG").ok().filter(|s| !s.is_empty()).ok_or_else(|| invalid(
+            "No configuration source provided\nSuggestion: Provide a file path or set AGENTIO_CONFIG environment variable",
+        ))?
     };
-    let value:Value=crypto::decrypt(blob.trim(),&key).and_then(|plain|serde_json::from_slice(&plain).ok()).ok_or_else(||Error("AUTH_FAILED","Failed to decrypt configuration\nSuggestion: Check that you are using the correct encryption key".into()))?;
+    let value: Value = crypto::decrypt(blob.trim(), &key)
+        .and_then(|plain| serde_json::from_slice(&plain).ok())
+        .ok_or_else(|| Error("AUTH_FAILED",
+            "Failed to decrypt configuration\nSuggestion: Check that you are using the correct encryption key".into(),
+        ))?;
     if value["version"] != 1 {
         return Err(invalid(format!(
             "Unsupported export version: {}\nSuggestion: This version of agentio may not support this export format",
@@ -151,28 +186,14 @@ pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
     }
     Ok(value)
 }
-fn selected_indices(raw: &str, n: usize) -> crate::cli::Result<std::collections::BTreeSet<usize>> {
-    let bad = || crate::cli::invalid("Select profiles by number, separated by commas");
-    if raw.eq_ignore_ascii_case("all") {
-        return Ok((0..n).collect());
-    }
-    raw.split(',')
-        .map(|part| {
-            part.trim()
-                .parse::<usize>()
-                .ok()
-                .filter(|i| (1..=n).contains(i))
-                .map(|i| i - 1)
-                .ok_or_else(bad)
-        })
-        .collect()
-}
-pub fn export(data: &Value, a: &crate::cli::Args) -> crate::cli::Result<()> {
+pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Result<()> {
     use crate::cli::*;
-    let key = match a.get("key") {
+    let key = match a.get("key").filter(|s| !s.is_empty()) {
         Some(s) => export_key(s)?,
         None => Zeroizing::new(crypto::random_key()),
     };
+    // Take a consistent snapshot, releasing the writer lock before the picker.
+    let data = crate::store::Store::open(home, a)?.snapshot();
     let mut entries = vec![];
     for (svc, profiles) in data["config"]["profiles"]
         .as_object()
@@ -192,23 +213,24 @@ pub fn export(data: &Value, a: &crate::cli::Args) -> crate::cli::Result<()> {
     if entries.is_empty() {
         return Err(Error("NOT_FOUND","No profiles configured\nSuggestion: Add profiles first with: agentio <service> profile add".into()));
     }
-    let choice = if !a.has("all") && std::io::stdin().is_terminal() {
-        for (i, (svc, profile, _)) in entries.iter().enumerate() {
-            eprintln!("  {}. {svc}: {profile}", i + 1)
-        }
-        let answer = prompt(
-            "Profiles to export (all or comma-separated numbers) [all]",
-            false,
-        )?;
-        if answer.is_empty() {
-            "all".to_owned()
-        } else {
-            answer
-        }
+    let selected = if !a.has("all")
+        && std::io::stdin().is_terminal()
+        && select(
+            "What would you like to export?",
+            &[
+                format!("All profiles ({})", entries.len()),
+                "Select specific profiles".into(),
+            ],
+        )? == 1
+    {
+        let options: Vec<_> = entries
+            .iter()
+            .map(|(svc, profile, _)| format!("{svc}: {profile}"))
+            .collect();
+        checkbox("Select profiles to export:", &options)?
     } else {
-        "all".to_owned()
+        (0..entries.len()).collect()
     };
-    let selected = selected_indices(&choice, entries.len())?;
     let count = selected.len();
     let mut out = json!({"version":1,"config":{"profiles":{}},"credentials":{}});
     for i in selected {
@@ -232,32 +254,30 @@ pub fn export(data: &Value, a: &crate::cli::Args) -> crate::cli::Result<()> {
         Zeroizing::new(serde_json::to_vec(&out).map_err(|_| config("Unable to serialize export"))?);
     let encrypted = crypto::encrypt(&plain, &key);
     let noun = if count == 1 { "profile" } else { "profiles" };
-    if let Some(file) = a.get("file") {
-        let dest = env::current_dir()?.join(file);
+    let file = a.get("file").filter(|s| !s.is_empty());
+    if let Some(file) = file {
+        let dest = resolve_path(file)?;
         crate::store::private(&dest, encrypted.as_bytes(), false)?;
         eprintln!("Exported {count} {noun} to {}", dest.display());
     } else {
         eprintln!("Exported {count} {noun}")
     }
     println!("AGENTIO_KEY={}", *key);
-    if !a.has("file") {
+    if file.is_none() {
         println!("AGENTIO_CONFIG={encrypted}")
     }
     Ok(())
 }
 #[test]
-fn export_selection() {
+fn export_path_and_profile_count() {
     assert_eq!(
-        selected_indices("2,1,2", 3)
-            .unwrap()
-            .into_iter()
-            .collect::<Vec<_>>(),
-        [0, 1]
+        resolve_path("/tmp/./here/../export").unwrap(),
+        Path::new("/tmp/export")
     );
-    assert_eq!(selected_indices("all", 3).unwrap().len(), 3);
-    for invalid in ["4", "0", "2,", "bad", ""] {
-        assert!(selected_indices(invalid, 3).is_err())
-    }
+    assert_eq!(
+        profile_count(&json!({"config":{"profiles":{"first":["a",{"name":"b"}],"second":["c"]}}})),
+        3
+    );
 }
 
 /// Only the host can read the entire vault. GitHub receives the portable

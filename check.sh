@@ -19,6 +19,8 @@ docker run --network none --rm agentio-rust-dev bun tests/pagerio.ts
 docker run --network none --rm agentio-rust-dev bun tests/rss.ts
 docker run --network none --rm agentio-rust-dev bun tests/claude.ts
 docker run --network none --rm agentio-rust-dev bun tests/migration.ts
+docker run --network none --rm agentio-rust-dev bun tests/vault.ts
+docker run --network none --rm agentio-rust-dev bun tests/vault-concurrency.ts
 docker run --network none --rm agentio-rust-dev sh tests/terminal.sh
 docker run --network none --rm agentio-rust-dev bun tests/errors.ts
 docker run --network none --rm agentio-rust-dev bun tests/sql.ts

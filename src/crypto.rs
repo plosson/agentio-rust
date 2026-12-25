@@ -17,18 +17,32 @@ fn derive(password: &str, salt: &[u8], log_n: u8) -> Zeroizing<[u8; 32]> {
 }
 
 pub fn decrypt(encoded: &str, password: &str) -> Option<Zeroizing<Vec<u8>>> {
+    open(encoded, password).ok()
+}
+
+pub enum OpenError {
+    Malformed,
+    Authentication,
+}
+
+pub fn open(encoded: &str, password: &str) -> Result<Zeroizing<Vec<u8>>, OpenError> {
+    use OpenError::Malformed;
     let v2 = encoded.strip_prefix(PREFIX);
-    let bytes = STANDARD.decode(v2.unwrap_or(encoded)).ok()?;
-    let (header, body) = bytes.split_at_checked(if v2.is_some() { 3 } else { 0 })?;
+    let bytes = STANDARD
+        .decode(v2.unwrap_or(encoded))
+        .map_err(|_| Malformed)?;
+    let (header, body) = bytes
+        .split_at_checked(if v2.is_some() { 3 } else { 0 })
+        .ok_or(Malformed)?;
     let (log_n, iv_len) = match header {
         [] => (14, 16),
         [n @ 14..=18, 8, 1] => (*n, 12),
-        _ => return None,
+        _ => return Err(Malformed),
     };
-    let (salt, rest) = body.split_at_checked(32)?;
-    let (iv, msg) = rest.split_at_checked(iv_len)?;
+    let (salt, rest) = body.split_at_checked(32).ok_or(Malformed)?;
+    let (iv, msg) = rest.split_at_checked(iv_len).ok_or(Malformed)?;
     if msg.len() <= 16 {
-        return None;
+        return Err(Malformed);
     }
     let key = derive(password, salt, log_n);
     let payload = Payload { msg, aad: header };
@@ -37,7 +51,9 @@ pub fn decrypt(encoded: &str, password: &str) -> Option<Zeroizing<Vec<u8>>> {
     } else {
         AesGcm::<aes_gcm::aes::Aes256, U16>::new((&*key).into()).decrypt(iv.into(), payload)
     };
-    plain.ok().map(Zeroizing::new)
+    plain
+        .map(Zeroizing::new)
+        .map_err(|_| OpenError::Authentication)
 }
 
 pub fn encrypt(msg: &[u8], password: &str) -> String {
