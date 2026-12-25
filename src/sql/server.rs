@@ -92,6 +92,7 @@ pub(super) fn number(v: f64) -> Value {
 pub(super) fn mysql(r: &sqlx::mysql::MySqlRow) -> Result<Value> {
     let mut obj = json!({});
     for (i, col) in r.columns().iter().enumerate() {
+        obj.as_object_mut().unwrap().shift_remove(col.name());
         obj[col.name()] = mysql_value(r, i)?;
     }
     Ok(obj)
@@ -142,7 +143,7 @@ fn mysql_value(r: &sqlx::mysql::MySqlRow, i: usize) -> Result<Value> {
         }
         "FLOAT" | "DOUBLE" => number(r.try_get_unchecked(i).map_err(failure)?),
         "JSON" => r.try_get::<Value, _>(i).map_err(failure)?,
-        "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" | "VARBINARY" => {
+        "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" | "VARBINARY" | "GEOMETRY" => {
             buffer(r.try_get_unchecked::<Vec<u8>, _>(i).map_err(failure)?)
         }
         _ => common!(r, i, i64, u64, i32, u32, i16, u16, i8, u8, String, Value),

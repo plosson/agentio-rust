@@ -13,6 +13,22 @@ function run(native:boolean,args:string[],input=""){
   return {out:child.stdout.toString().replaceAll(/untrusted-data-[a-f0-9-]+/g,"untrusted-data-ID"),err};
 }
 const pg=[
+  "SELECT '0001-01-01'::date AS early, '0099-11-02'::date as late, '0001-01-01 BC'::date AS bc",
+  "SELECT '10000-01-02'::date AS d, '250000-01-01'::timestamp AS future, '300000-01-01'::date AS outside",
+  "SELECT '2020-03-29'::date AS d, '2020-03-29 03:00:00'::timestamp AS dt,'2020-03-29 03:00:00+02'::timestamptz AS at",
+  "SELECT '1969-12-31 23:59:59.999999'::timestamp AS epoch, '2000-01-01 00:00:00.123999'::timestamp AS after",
+  "SELECT ARRAY[1::money,2::money] as fees, ARRAY['a'::name,'test'] as names, ARRAY['now'::regproc] as procs,ARRAY['x'::xml] AS docs",
+  "SELECT '1 2 3'::int2vector AS vec,'1 2'::oidvector AS ids, ARRAY[1::smallint,2] AS vals",
+  "SELECT ARRAY['de03987a-b6ac-4bd9-beca-d97882e68fca'::uuid] as uuids, ARRAY['127.0.0.1'::inet] AS ips, ARRAY['(1,8]'::int4range] AS ranges",
+  "SELECT 1e-6::float AS v, 1e-7::real AS n, 1e20::float AS u, 1e21::float AS h",
+  "SELECT 1 AS x, 2 AS x, 3 AS y, 4 AS x",
+  "SELECT '0002-01-01 BC'::date AS bc, '10000-03-01 01:02:03.456789+04'::timestamptz as future, '275760-09-13 00:00:00'::timestamp as max, '275760-09-13 00:00:00.001'::timestamp as over",
+  "SELECT ARRAY['(1,2)'::tid] as t,ARRAY['1'::xid] as x,ARRAY['42'::cid] as c,ARRAY['1 2'::int2vector] as v, ARRAY['1 2'::oidvector] as o",
+  "SELECT ARRAY['pg_type'::regclass] as a, ARRAY['int4'::regtype] as b,ARRAY['public'::regnamespace] as c, ARRAY['abc'::refcursor] as d,ARRAY['abc'::tsvector] as e,ARRAY['foo'::tsquery] as f, ARRAY['postgres'::regrole] as g",
+  "SELECT ARRAY['{[1,2)}'::int4multirange] as m,ARRAY['0/01234567'::pg_lsn] as l, ARRAY['1:2:'::txid_snapshot] AS snap",
+  "SELECT '2001-02-03 04:05:06.789 BC'::timestamp as a, '0044-01-10 23:59:59+00 BC'::timestamptz as b",
+  "SELECT '4294967295'::xid AS x, '4294967295'::cid AS c, ARRAY['4294967295'::xid] AS ids",
+  "SELECT '[0.000001,1e20,-1e-6,1e-7,1e21,{\"x\":0.000001}]'::json AS nested",
   "SELECT '{\"a\":[1.00,-0.0,9007199254740993],\"z\":1.0,\"1\":1}'::json AS obj, 1 AS \"9\", 2 AS \"3\"",
 
   "SELECT ARRAY[[1,2],[3,4]] AS matrix, ARRAY[ARRAY['foo','hello,there'],ARRAY[NULL,'NULL']] AS names",
@@ -32,6 +48,13 @@ const pg=[
   "SELECT '{\"a\":true}'::jsonb AS obj, ARRAY['{}'::jsonb,NULL,'[1,2]'::jsonb] AS data, 'hello'::varchar AS label",
 ];
 const my=[
+  "SELECT CAST('2020-03-29' AS DATE) AS d, CAST('2020-03-29 03:00:00' AS DATETIME) AS dt",
+  "SELECT CAST('0000-00-00' AS DATE) AS d, CAST('0000-00-00 00:00:00' AS DATETIME) AS dt",
+  "SELECT CAST('0001-02-03' AS DATE) AS d, CAST('0100-01-01' AS DATE) AS d2",
+  "SELECT 1e-6 AS v, 1e-7 AS n, 1e20 AS u, 1e21 AS h",
+  "SELECT 1 AS x, 2 AS x, 3 AS y, 4 AS x",
+  "SELECT ST_GeomFromText('POINT(1 1)') AS shape",
+  "SELECT CAST('hello' AS BINARY(8)) AS raw, x'ff00' AS val, CAST(18446744073709551615 AS UNSIGNED) AS u",
   "SELECT CAST('11:15:17.120' AS TIME(3)) AS t, CAST('-04:11:12.000' AS TIME(3)) AS negative, CAST('00:00:00' AS TIME(6)) AS t0",
   "SELECT CAST('838:59:59' AS TIME) AS maximum, CAST('-131:43:02.201000' AS TIME(6)) AS negative, 0.0000 AS zero",
   "SELECT CAST('{\"a\":[1.00,-0.0,9007199254740993],\"z\":1.0,\"1\":1}' AS JSON) AS obj",

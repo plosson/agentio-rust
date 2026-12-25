@@ -2,21 +2,51 @@
 //! and the server's rendering of ranges, intervals, enums and extension types.
 use super::{
     Error, Result, failure,
-    server::{buffer, date, number, timestamp},
+    server::{buffer, number},
 };
-use chrono::{DateTime, NaiveDateTime};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, SecondsFormat};
 use serde_json::{Value, json};
 use sqlx::{Column, Row, TypeInfo, ValueRef, postgres::PgRow};
 
 pub(super) fn row(r: &PgRow) -> Result<Value> {
     let mut obj = json!({});
     for (i, col) in r.columns().iter().enumerate() {
+        // Bun's server drivers enumerate duplicate names at their last position.
+        obj.as_object_mut().unwrap().shift_remove(col.name());
         let raw = r.try_get_raw(i).map_err(failure)?;
         if raw.is_null() {
             obj[col.name()] = Value::Null;
             continue;
         }
-        let kind = col.type_info().name();
+        // The simple PostgreSQL protocol can return built-in type OIDs
+        // without SQLx resolving their names. Only decode known array OIDs.
+        let kind = match col.type_info().oid().map(|oid| oid.0) {
+            Some(28 | 29) => "OID", // xid, cid
+            Some(1011 | 1012) => "OID[]",
+            // XML, vector, catalog reference, text search and multirange arrays
+            Some(
+                143
+                | 1006
+                | 1008
+                | 1010
+                | 1013
+                | 1034
+                | 2201
+                | 2207..=2211
+                | 2949
+                | 3221
+                | 3643..=3645
+                | 3735
+                | 3770
+                | 4090
+                | 4097
+                | 4192
+                | 6150..=6153
+                | 6155
+                | 6157,
+            ) => "TEXT[]",
+            _ => col.type_info().name(),
+        };
         let text = raw.as_str().map_err(|_| decode_error())?;
         obj[col.name()] = if let Some(inner) = kind.strip_suffix("[]") {
             // Explicit lower bounds such as [2:3]= are absent in JSON.
@@ -46,17 +76,7 @@ fn scalar(kind: &str, s: &str) -> Result<Value> {
         "DATE" | "TIMESTAMP" | "TIMESTAMPTZ" if matches!(s, "infinity" | "-infinity") => {
             Value::Null
         }
-        "DATE" => date(s.parse().map_err(|_| decode_error())?),
-        "TIMESTAMP" => timestamp(
-            NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
-                .map_err(|_| decode_error())?
-                .and_utc(),
-        ),
-        "TIMESTAMPTZ" => timestamp(
-            DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%#z")
-                .map_err(|_| decode_error())?
-                .to_utc(),
-        ),
+        "DATE" | "TIMESTAMP" | "TIMESTAMPTZ" => instant(kind, s)?,
         "JSON" | "JSONB" => serde_json::from_str(s).map_err(|_| decode_error())?,
         "BYTEA" => {
             let hex = s.strip_prefix("\\x").ok_or_else(decode_error)?;
@@ -71,6 +91,47 @@ fn scalar(kind: &str, s: &str) -> Result<Value> {
         }
         _ => s.into(),
     })
+}
+
+// PostgreSQL has no year zero. ECMAScript uses astronomical years and
+// accepts dates beyond chrono's upper bound. Gregorian calendars repeat
+// every 400 years, so convert the offset in a matching cycle, then restore
+// the original year (including a possible UTC rollover).
+fn instant(kind: &str, text: &str) -> Result<Value> {
+    let (text, bc) = text
+        .strip_suffix(" BC")
+        .map_or((text, false), |s| (s, true));
+    let (year, rest) = text.split_once('-').ok_or_else(decode_error)?;
+    let year = year.parse::<i32>().map_err(|_| decode_error())?;
+    let year = if bc { 1 - year } else { year };
+    let cycle = year.div_euclid(400) * 400 - 2000;
+    let local = format!("{}-{rest}", year - cycle);
+    let utc = match kind {
+        "DATE" => local
+            .parse::<NaiveDate>()
+            .map_err(|_| decode_error())?
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc(),
+        "TIMESTAMP" => NaiveDateTime::parse_from_str(&local, "%Y-%m-%d %H:%M:%S%.f")
+            .map_err(|_| decode_error())?
+            .and_utc(),
+        _ => DateTime::parse_from_str(&local, "%Y-%m-%d %H:%M:%S%.f%#z")
+            .map_err(|_| decode_error())?
+            .to_utc(),
+    };
+    let year = utc.year() + cycle;
+    let iso = utc.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let suffix = &iso[4..];
+    if year > 275760 || (year == 275760 && suffix > "-09-13T00:00:00.000Z") {
+        return Ok(Value::Null);
+    }
+    Ok(if (0..10000).contains(&year) {
+        format!("{year:04}{suffix}")
+    } else {
+        format!("{year:+07}{suffix}")
+    }
+    .into())
 }
 
 fn array(
