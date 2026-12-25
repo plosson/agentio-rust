@@ -7,28 +7,14 @@ use crate::{
 use serde_json::{Value, json};
 
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
-    let key = match a.get("api-key") {
-        Some(key) => key.trim().to_owned(),
-        None => {
-            eprintln!("console.typesafe.ai → Settings → Keys");
-            prompt("? API key", true)?
-        }
-    };
-    if key.is_empty() {
-        return Err(invalid("API key is required"));
-    }
-    let model = match a.get("model") {
-        Some(m) => m.trim().to_owned(),
-        None => {
-            eprintln!("Blank for jev-latest");
-            eprint!("? Default model: ");
-            let mut line = String::new();
-            if std::io::stdin().read_line(&mut line)? == 0 {
-                eprintln!()
-            }
-            line.trim().to_owned()
-        }
-    };
+    let key = setup::answer_or_ask(
+        &json!({"label":"API key","kind":"secret"}),
+        a.get("api-key"),
+    )?;
+    let model = setup::answer_or_ask(
+        &json!({"label":"Default model","kind":"text","required":false,"help":"Blank for jev-latest"}),
+        a.get("model"),
+    )?;
     let mut c = json!({"apiKey":key});
     if !model.is_empty() {
         c["model"] = model.into()

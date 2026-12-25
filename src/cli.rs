@@ -1,6 +1,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
 pub mod routing;
+pub(crate) mod setup;
 
 #[derive(Debug)]
 pub struct Error(pub &'static str, pub String);

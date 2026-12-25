@@ -150,16 +150,10 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
         eprintln!("  3. Copy the App key from the Settings tab\n");
         eprintln!("No redirect URI is needed - Dropbox shows the code in the browser.\n");
     }
-    let app = match a.get("app-key") {
-        Some(key) => key.trim().to_owned(),
-        None => {
-            eprintln!("From your app at https://www.dropbox.com/developers/apps (Settings tab)");
-            prompt("? App key", false)?
-        }
-    };
-    if app.is_empty() {
-        return Err(invalid("App key is required"));
-    }
+    let app = setup::answer_or_ask(
+        &json!({"label":"App key","kind":"text","help":"From your app at https://www.dropbox.com/developers/apps (Settings tab)"}),
+        a.get("app-key"),
+    )?;
     let verifier = crate::keys::random::<48>();
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let url = authorize_url(&app, &challenge);
@@ -173,12 +167,8 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     if !a.has("no-browser") {
         crate::oauth::launch_browser(&url);
     }
-    let code = prompt("? Code Dropbox shows after you allow access", true)?;
-    if code.is_empty() {
-        return Err(invalid(
-            "Code Dropbox shows after you allow access is required",
-        ));
-    }
+    let code =
+        setup::ask(&json!({"label":"Code Dropbox shows after you allow access","kind":"secret"}))?;
     if !renewal {
         eprintln!("\nExchanging the authorisation code...")
     }

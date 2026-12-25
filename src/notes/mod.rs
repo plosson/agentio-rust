@@ -13,21 +13,14 @@ mod output;
 use client::Client;
 
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    let raw = match a.get("url") {
-        Some(v) => v.to_owned(),
-        None => {
-            eprintln!("For example https://mac-mini.example.ts.net");
-            prompt("? Notes server URL", false)?
-        }
-    };
-    let base = server_answer("Notes server URL", &raw)?;
-    let key = match a.get("api-key") {
-        Some(v) => v.trim().to_owned(),
-        None => prompt("? API key", true)?,
-    };
-    if key.is_empty() {
-        return Err(invalid("API key is required"));
-    }
+    let base = setup::answer_or_ask(
+        &json!({"label":"Notes server URL","kind":"url","help":"For example https://mac-mini.example.ts.net"}),
+        a.get("url"),
+    )?;
+    let key = setup::answer_or_ask(
+        &json!({"label":"API key","kind":"secret"}),
+        a.get("api-key"),
+    )?;
     let credentials = json!({"baseUrl":base,"apiKey":key});
     let client = Client::new(&credentials)?;
     let version = client.health()?;

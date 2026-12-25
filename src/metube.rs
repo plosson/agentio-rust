@@ -13,18 +13,6 @@ use std::{
 };
 mod client;
 use client::Api;
-fn ask(a: &Args, key: &str, label: &str, help: &str) -> Result<String> {
-    if let Some(s) = a.get(key) {
-        return Ok(s.trim().to_owned());
-    }
-    eprintln!("{help}");
-    eprint!("? {label}: ");
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line)? == 0 {
-        eprintln!()
-    }
-    Ok(line.trim().to_owned())
-}
 fn version(v: &Value, key: &str) -> String {
     match v.get(key) {
         None => "undefined".into(),
@@ -33,29 +21,21 @@ fn version(v: &Value, key: &str) -> String {
     }
 }
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    let raw = ask(
-        a,
-        "url",
-        "MeTube server URL",
-        "For example https://metube.example.com",
+    let base = setup::answer_or_ask(
+        &json!({"label":"MeTube server URL","kind":"url","help":"For example https://metube.example.com"}),
+        a.get("url"),
     )?;
-    let base = server_answer("MeTube server URL", &raw)?;
     let url = url::Url::parse(&base).map_err(|_| invalid("Invalid MeTube URL"))?;
-    let user = ask(
-        a,
-        "username",
-        "Username",
-        "For a server behind HTTP basic auth; leave empty when it has none",
+    let user = setup::answer_or_ask(
+        &json!({"label":"Username","kind":"text","required":false,"help":"For a server behind HTTP basic auth; leave empty when it has none"}),
+        a.get("username"),
     )?;
     let mut c = json!({"url":base});
     if !user.is_empty() {
-        let password = match a.get("password") {
-            Some(s) => s.trim().to_owned(),
-            None => prompt("? Password", true)?,
-        };
-        if password.is_empty() {
-            return Err(invalid("Password is required"));
-        }
+        let password = setup::answer_or_ask(
+            &json!({"label":"Password","kind":"secret"}),
+            a.get("password"),
+        )?;
         c["username"] = user.into();
         c["password"] = password.into();
     } else if a.has("password") {

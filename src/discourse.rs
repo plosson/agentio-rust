@@ -101,8 +101,9 @@ impl<'a> Client<'a> {
 }
 
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    eprintln!("For example https://meta.discourse.org");
-    let base = server_answer("Forum URL", &prompt("? Forum URL", false)?)?;
+    let base = setup::ask(
+        &json!({"label":"Forum URL","kind":"url","help":"For example https://meta.discourse.org"}),
+    )?;
     eprintln!("Create an API key");
     eprintln!("  1. Go to your Discourse admin panel");
     eprintln!("     {base}/admin/api/keys");
@@ -111,15 +112,10 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
     eprintln!("  4. User Level: Choose your user or \"All Users\" for admin access");
     eprintln!("  5. Scope: \"Read\" (or \"Read, Write\" if you plan to create topics later)");
     eprintln!("  6. Click \"Save\" and copy the API key");
-    let key = prompt("? API key", true)?;
-    if key.is_empty() {
-        return Err(invalid("API key is required"));
-    }
-    eprintln!("The user the API key acts as");
-    let user = prompt("? Username", false)?;
-    if user.is_empty() {
-        return Err(invalid("Username is required"));
-    }
+    let key = setup::ask(&json!({"label":"API key","kind":"secret"}))?;
+    let user = setup::ask(
+        &json!({"label":"Username","kind":"text","help":"The user the API key acts as"}),
+    )?;
     eprintln!("Validating credentials...");
     let c = json!({"baseUrl":base,"apiKey":key,"username":user});
     Client::new(&c).categories().map_err(|e|match e.0{

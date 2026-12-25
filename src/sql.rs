@@ -289,36 +289,70 @@ async fn execute(
 fn interactive_url() -> Result<String> {
     use crate::services::encode_component;
     eprintln!("\nSQL Database Setup (Interactive)\n");
-    let choice = select(
-        "Database type",
-        &["PostgreSQL".into(), "MySQL".into(), "SQLite".into()],
+    let scheme = setup::ask(&json!({"label":"Database type","kind":"choice","choices":[
+        {"label":"PostgreSQL","value":"postgres"},{"label":"MySQL","value":"mysql"},{"label":"SQLite","value":"sqlite"}
+    ]}))?;
+    let required = |label: &str| setup::ask(&json!({"label":label,"kind":"text"}));
+    if scheme == "sqlite" {
+        return Ok(format!("sqlite://{}", required("Database file path")?));
+    }
+    let host = setup::ask(&json!({"label":"Host","kind":"text","default":"localhost"}))?;
+    let port = setup::ask(
+        &json!({"label":"Port","kind":"text","default":if scheme=="postgres"{"5432"}else{"3306"},"required":false}),
     )?;
-    let required = |label: &str| {
-        let value = prompt(label, false)?;
-        if value.is_empty() {
-            Err(invalid(format!("{label} required")))
-        } else {
-            Ok(value)
-        }
-    };
-    let (scheme, default_port) = match choice {
-        0 => ("postgres", "5432"),
-        1 => ("mysql", "3306"),
-        _ => return Ok(format!("sqlite://{}", required("Database file path")?)),
-    };
-    let host = prompt("Host (localhost)", false)?;
-    let host = if host.is_empty() { "localhost" } else { &host };
-    let port = prompt(&format!("Port ({default_port})"), false)?;
-    let port = if port.is_empty() { default_port } else { &port };
     let db = encode_component(&required("Database name")?);
     let mut user = encode_component(&required("Username")?);
-    let password = prompt("Password", true)?;
+    let password = setup::ask(&json!({"label":"Password","kind":"secret","required":false}))?;
     if !password.is_empty() {
         user.push(':');
         user.push_str(&encode_component(&password));
     }
     Ok(format!("{scheme}://{user}@{host}:{port}/{db}"))
 }
+// Setup may surface a driver diagnostic, but the connection URL is a
+// secret. Never interpolate parser errors or an unparsed authority.
+fn connection_detail(raw: &str, error: Error) -> String {
+    let Ok(url) = url::Url::parse(raw) else {
+        return if raw.contains("://") {
+            "Invalid URL".into()
+        } else {
+            "Failed to connect to [connection url]:5432".into()
+        };
+    };
+    let mut detail = match error.1.as_str() {
+        "Database connection or decoding failed"
+            if matches!(url.scheme(), "postgres" | "postgresql" | "mysql") =>
+        {
+            let port = url
+                .port()
+                .unwrap_or(if url.scheme() == "mysql" { 3306 } else { 5432 });
+            format!(
+                "Failed to connect to {}:{port}",
+                url.host_str().unwrap_or("localhost")
+            )
+        }
+        msg => msg.strip_prefix("Query failed: ").unwrap_or(msg).to_owned(),
+    };
+    detail = detail.replace(raw, "[connection url]");
+    if let Some(password) = url.password().filter(|v| !v.is_empty()) {
+        detail = detail.replace(password, "[password]");
+        if let Ok(decoded) = percent_encoding::percent_decode_str(password).decode_utf8() {
+            detail = detail.replace(decoded.as_ref(), "[password]");
+        }
+    }
+    detail
+}
+
+#[test]
+fn setup_scrubs_driver_diagnostics() {
+    let raw = "postgres://demo:fake%40pass@example.test/db";
+    let err = invalid(format!("Query failed: {raw} fake%40pass fake@pass"));
+    assert_eq!(
+        connection_detail(raw, err),
+        "[connection url] [password] [password]"
+    );
+}
+
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     let url = if a.has("interactive") {
         interactive_url()?
@@ -326,15 +360,18 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
         eprintln!(
             "\nSQL Database Setup\n\nEnter your database connection URL.\nSupported formats:\n  PostgreSQL: postgres://user:password@host:5432/database\n  MySQL:      mysql://user:password@host:3306/database\n  SQLite:     sqlite:///path/to/database.db\n\nTip: Use --interactive to enter components separately (handles special characters)\n"
         );
-        prompt("Connection URL", true)?
+        setup::ask(&json!({"label":"Connection URL","kind":"secret"}))?
     };
     eprintln!("\nValidating connection...");
     let display = url::Url::parse(&url)
-        .map(|uri| {
-            let user = percent_encoding::percent_decode_str(uri.username()).decode_utf8_lossy();
+        .ok()
+        .and_then(|uri| {
+            let user = percent_encoding::percent_decode_str(uri.username())
+                .decode_utf8()
+                .ok()?;
             let host = uri.host_str().unwrap_or("localhost");
             let db = uri.path().strip_prefix('/').unwrap_or(uri.path());
-            format!(
+            Some(format!(
                 "{}{host}/{}",
                 if user.is_empty() {
                     String::new()
@@ -342,11 +379,20 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
                     format!("{user}@")
                 },
                 if db.is_empty() { "database" } else { db }
-            )
+            ))
         })
-        .unwrap_or_else(|_| "database".into());
-    block(execute(&url, "SELECT 1", a.has("read-only"), 1))
-        .map_err(|_| Error("AUTH_FAILED", format!("Failed to connect to {display}")))?;
+        .unwrap_or_else(|| "database".into());
+    // Bun validates with SELECT 1 before applying the profile's query
+    // policy. In particular, SQLite can create the database at this step.
+    block(execute(&url, "SELECT 1", false, 1)).map_err(|e| {
+        Error(
+            "AUTH_FAILED",
+            format!(
+                "Failed to connect to {display}: {}",
+                connection_detail(&url, e)
+            ),
+        )
+    })?;
 
     eprintln!("\nConnected to: {display}\n");
     profiles::add(

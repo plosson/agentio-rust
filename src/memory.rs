@@ -114,32 +114,22 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
     } else {
         None
     };
-    let raw = match a.get("url") {
-        Some(s) => s.to_owned(),
-        None => {
-            eprintln!("For example https://graphiti.example.com");
-            prompt("? Graphiti server URL", false)?
-        }
-    };
-    let base = server_answer("Graphiti server URL", &raw)?;
-    let token = match token {
-        Some(t) => t,
-        None => {
-            eprintln!("The token the proxy in front of the Graphiti server checks");
-            prompt("? Bearer token", true)?
-        }
-    };
-    if token.trim().is_empty() {
-        return Err(invalid("Bearer token is required"));
-    }
-    let mut creds = json!({"baseUrl":base,"token":token.trim()});
+    let base = setup::answer_or_ask(
+        &json!({"label":"Graphiti server URL","kind":"url","help":"For example https://graphiti.example.com"}),
+        a.get("url"),
+    )?;
+    let token = setup::answer_or_ask(
+        &json!({"label":"Bearer token","kind":"secret"}),
+        token.as_deref(),
+    )?;
+    let mut creds = json!({"baseUrl":base,"token":token});
     if let Some(g) = a.get("group") {
         creds["defaultGroup"] = group(g, "--group")?.into();
     } else if !a.has("url") {
-        eprintln!(
-            "The namespace used when a command has no --group, such as famille; leave empty for none"
-        );
-        let g = prompt("? Default group", false)?;
+        let g = setup::ask(&json!({
+            "label":"Default group","kind":"text","required":false,
+            "help":"The namespace used when a command has no --group, such as famille; leave empty for none"
+        }))?;
         if !g.is_empty() {
             creds["defaultGroup"] = group(&g, "The default group")?.into()
         }

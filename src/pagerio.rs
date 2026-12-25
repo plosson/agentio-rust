@@ -113,13 +113,7 @@ pub(crate) fn post(raw: &str, input: Option<Value>, key: Option<&str>) -> Result
     Ok(data)
 }
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    let raw = match a.get("url") {
-        Some(s) => s.trim().to_owned(),
-        None => prompt("? Pager URL", true)?,
-    };
-    if raw.is_empty() {
-        return Err(invalid("Pager URL is required"));
-    }
+    let raw = setup::answer_or_ask(&json!({"label":"Pager URL","kind":"secret"}), a.get("url"))?;
     let url = parse_url(&raw)?;
     post(url.as_str(), None, None)?;
     profiles::add(

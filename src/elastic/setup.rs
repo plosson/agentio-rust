@@ -1,15 +1,11 @@
 use super::*;
-use std::io::IsTerminal;
+use crate::cli::setup::{answer_or_ask, ask};
 
 fn secret(a: &Args, key: &str, label: &str, required: bool) -> Result<String> {
-    let s = match a.get(key) {
-        Some(s) => s.trim().to_owned(),
-        None => prompt(&format!("? {label}"), true)?,
-    };
-    if required && s.is_empty() {
-        return Err(invalid(format!("{label} is required")));
-    }
-    Ok(s)
+    answer_or_ask(
+        &json!({"label":label,"kind":"secret","required":required}),
+        a.get(key),
+    )
 }
 
 pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
@@ -17,45 +13,41 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
         .iter()
         .any(|name| a.has(&format!("{name}-url")) || a.has(&format!("{name}-api-key")));
     let choice = if flags {
-        None
-    } else if !std::io::stdin().is_terminal() {
-        Some(0) // The connection selector defaults to Elasticsearch.
+        String::new()
     } else {
-        let options = [
-            "Elasticsearch: search and documents, on Elastic Cloud or your own server",
-            "Elastic Cloud API: your deployments and projects",
-            "Kibana: its API",
-            "Several of these, in one profile",
-        ]
-        .map(String::from);
-        Some(select("What do you want to connect?", &options)?)
+        ask(&json!({
+            "label":"What do you want to connect?","kind":"choice","default":"elasticsearch",
+            "choices":[
+                {"value":"elasticsearch","label":"Elasticsearch: search and documents, on Elastic Cloud or your own server"},
+                {"value":"cloud","label":"Elastic Cloud API: your deployments and projects"},
+                {"value":"kibana","label":"Kibana: its API"},
+                {"value":"several","label":"Several of these, in one profile"}
+            ]
+        }))?
     };
     let mut credentials = json!({});
-    for (endpoint, flag, index) in [(Endpoint::Search, "es", 0), (Endpoint::Kibana, "kibana", 2)] {
+    for (endpoint, flag, domain) in [
+        (Endpoint::Search, "es", "es"),
+        (Endpoint::Kibana, "kibana", "kb"),
+    ] {
         let label = endpoint.label();
         let key = format!("{flag}-api-key");
-        let required = choice == Some(index);
-        let raw = match a.get(&format!("{flag}-url")) {
-            Some(s) => s.trim().to_owned(),
-            None if required || choice == Some(3) => {
-                let domain = if flag == "es" { "es" } else { "kb" };
-                if required {
-                    eprintln!("For example https://my-cluster.{domain}.eu-west-1.aws.elastic.cloud")
-                } else {
-                    eprintln!(
-                        "For example https://my-cluster.{domain}.example.com; leave empty to skip"
-                    )
-                }
-                eprint!("? {label} URL: ");
-                let mut line = String::new();
-                if std::io::stdin().read_line(&mut line)? == 0 {
-                    eprintln!()
-                }
-                line.trim().to_owned()
-            }
-            None => String::new(),
+        let required = choice == endpoint.name();
+        let given = a.get(&format!("{flag}-url"));
+        let url = if given.is_some() || required || choice == "several" {
+            let help = if required {
+                format!("For example https://my-cluster.{domain}.eu-west-1.aws.elastic.cloud")
+            } else {
+                format!("For example https://my-cluster.{domain}.example.com; leave empty to skip")
+            };
+            answer_or_ask(
+                &json!({"label":format!("{label} URL"),"kind":"url","required":required,"help":help}),
+                given,
+            )?
+        } else {
+            String::new()
         };
-        if raw.is_empty() && !required {
+        if url.is_empty() {
             if a.has(&key) {
                 return Err(invalid(format!(
                     "{label} API key given without {label} URL\nSuggestion: Add the {label} URL"
@@ -63,16 +55,15 @@ pub fn setup(store: &mut dyn crate::profiles::Target, a: &Args) -> Result<()> {
             }
             continue;
         }
-        let url = server_answer(&format!("{label} URL"), &raw)?;
         let key = secret(a, &key, &format!("{label} API key"), true)?;
         credentials[endpoint.name()] = json!({"url":url,"apiKey":key});
     }
-    let cloud_key = if a.has("cloud-api-key") || matches!(choice, Some(1 | 3)) {
+    let cloud_key = if a.has("cloud-api-key") || matches!(choice.as_str(), "cloud" | "several") {
         secret(
             a,
             "cloud-api-key",
             "Elastic Cloud API key",
-            choice == Some(1),
+            choice == "cloud",
         )?
     } else {
         String::new()
