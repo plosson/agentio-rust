@@ -7,7 +7,10 @@ use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::{IsTerminal, Read, Write},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::Path,
     time::{Duration, Instant},
 };
@@ -235,8 +238,52 @@ pub fn run(a: &Args) -> Result<()> {
 }
 fn due(state: &Value, now: i64) -> bool {
     state["lastCheck"]
-        .as_i64()
-        .is_none_or(|t| t > now || now.saturating_sub(t) >= 86_400_000)
+        .as_f64()
+        .is_none_or(|t| t > now as f64 || now as f64 - t >= 86_400_000.)
+}
+
+// Coordinate with other installations that share this configuration directory.
+// The directory lock still protects the CLI/worker pair across distinct homes.
+struct CheckLock {
+    path: std::path::PathBuf,
+    file: fs::File,
+}
+impl CheckLock {
+    fn acquire(home: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(home)?;
+        let path = home.join("update.lock");
+        let mut pending = NamedTempFile::new_in(home)?;
+        write!(pending, "{}", std::process::id())?;
+        let file = match pending.persist_noclobber(&path) {
+            Ok(f) => f,
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&path)?;
+                if !meta.is_file()
+                    || meta.modified()?.elapsed().unwrap_or_default() < Duration::from_secs(600)
+                {
+                    return Err(e.error);
+                }
+                fs::remove_file(&path)?;
+                e.file.persist_noclobber(&path).map_err(|e| e.error)?
+            }
+            Err(e) => return Err(e.error),
+        };
+        Ok(Self { path, file })
+    }
+}
+impl Drop for CheckLock {
+    fn drop(&mut self) {
+        // A slow update can outlive its lease. Do not remove its successor.
+        if let (Ok(own), Ok(current)) = (self.file.metadata(), fs::symlink_metadata(&self.path))
+            && (own.dev(), own.ino()) == (current.dev(), current.ino())
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 fn executable() -> Result<std::path::PathBuf> {
     #[cfg(test)]
@@ -260,9 +307,12 @@ fn automatic(home: &Path) -> Result<()> {
     if NamedTempFile::new_in(dir).is_err() {
         return Ok(());
     }
+    let Ok(check_lock) = CheckLock::acquire(home) else {
+        return Ok(());
+    };
     crate::store::private(
         &file,
-        json!({"lastCheck":now}).to_string().as_bytes(),
+        format!("{{\"lastCheck\":{now}}}\n").as_bytes(),
         false,
     )?;
     let release = Release::latest(3)?;
@@ -279,6 +329,7 @@ fn automatic(home: &Path) -> Result<()> {
     let assets = release.assets()?;
     eprintln!("Updating agentio {CURRENT} -> {tag}...");
     install(&exe, &assets)?;
+    drop(check_lock);
     drop(guard);
     eprintln!("Updated agentio to {tag}");
     Err(std::process::Command::new(exe)
@@ -287,15 +338,17 @@ fn automatic(home: &Path) -> Result<()> {
         .exec()
         .into())
 }
+fn disabled(path: &[impl AsRef<str>]) -> bool {
+    path.iter()
+        .any(|s| matches!(s.as_ref(), "update" | "daemon"))
+        || ["CI", "AGENTIO_NO_AUTO_UPDATE", "AGENTIO_AUTO_UPDATED"]
+            .iter()
+            .any(|s| env::var_os(s).is_some_and(|v| !v.is_empty()))
+}
 pub fn maybe(path: &[impl AsRef<str>]) {
     if option_env!("AGENTIO_RELEASE_BUILD") != Some("1")
         || env::var("NODE_ENV").as_deref() == Ok("test")
-        || path
-            .iter()
-            .any(|s| matches!(s.as_ref(), "update" | "daemon"))
-        || ["CI", "AGENTIO_NO_AUTO_UPDATE", "AGENTIO_AUTO_UPDATED"]
-            .iter()
-            .any(|s| crate::present(s))
+        || disabled(path)
     {
         return;
     }
@@ -312,6 +365,17 @@ pub fn maybe(path: &[impl AsRef<str>]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn check_lock_preserves_new_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = CheckLock::acquire(dir.path()).unwrap();
+        assert!(CheckLock::acquire(dir.path()).is_err());
+        let path = dir.path().join("update.lock");
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "successor").unwrap();
+        drop(lock);
+        assert_eq!(fs::read_to_string(path).unwrap(), "successor");
+    }
     #[test]
     fn release_policy() {
         assert!(version("v3.10.0").unwrap() > version("3.9.9").unwrap());
@@ -359,8 +423,16 @@ mod comparison {
         let args: Vec<String> = serde_json::from_str(&env::var("UPDATE_ARGS").unwrap()).unwrap();
         println!("BEGIN OUTPUT");
         if args.is_empty() {
-            if let Err(e) = automatic(&home) {
-                eprintln!("agentio: automatic update skipped: {}", e.1)
+            let path: Vec<String> =
+                serde_json::from_str(&env::var("UPDATE_PATH").unwrap_or_else(|_| "[]".into()))
+                    .unwrap();
+            if !disabled(&path)
+                && let Err(e) = automatic(&home)
+            {
+                eprintln!(
+                    "agentio: automatic update skipped: {}",
+                    e.1.lines().next().unwrap_or_default()
+                )
             }
         } else {
             crate::cli_main(&args.iter().map(String::as_str).collect::<Vec<_>>());

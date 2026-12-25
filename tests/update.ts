@@ -1,6 +1,6 @@
 import {strict as assert} from "node:assert";
 import {createHash} from "node:crypto";
-import {existsSync,mkdtempSync,writeFileSync,readFileSync,statSync,rmSync} from "node:fs";
+import {existsSync,mkdtempSync,writeFileSync,readFileSync,statSync,rmSync,utimesSync} from "node:fs";
 import {getCurrentVersion,getPlatform} from "../../src/commands/update";
 
 assert(existsSync("/.dockerenv"));
@@ -22,6 +22,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return new Response(null,{status:302,headers:{location:"https://github.com/"+target+"/releases/tag/"+tag}});
   }
   if(path.startsWith("/api.github.com/")){
+    if(mode==="apiSlow")await Bun.sleep(4000);
     if(mode==="api404")return new Response("",{status:404});
     if(mode==="api500")return new Response("",{status:500});
     if(mode==="apiRate")return new Response("",{status:403,headers:{"x-ratelimit-remaining":"0","x-ratelimit-reset":"1"}});
@@ -54,11 +55,20 @@ function reset(){
   writeFileSync(worker,"old session",{mode:0o700});
   rmSync(state,{force:true});
 }
-async function run(args:string[],reference=false,input="",origin=root,tty=false,concurrent=false){
+const automaticReference=`
+import {maybeAutoUpdate} from "../src/commands/auto-update";
+const unexpected=()=>{throw new Error("unexpected install or relaunch")};
+await maybeAutoUpdate(JSON.parse(process.env.UPDATE_PATH),{
+  now:Date.now,isCompiled:()=>true,execPath:process.env.UPDATE_TEST_EXE,
+  install:unexpected,relaunch:unexpected,exit:unexpected
+});
+`;
+async function run(args:string[],reference=false,input="",origin=root,tty=false,concurrent=false,path=["gmail","list"],overrides={}){
   if(!concurrent)requests.length=0;
   const env={...process.env,HOME:home,AGENTIO_HOME:home,UPDATE_FIXTURE:origin,UPDATE_TEST_EXE:exe,
-    UPDATE_ARGS:JSON.stringify(args),GH_TOKEN:"fallback",GITHUB_TOKEN:"synthetic"};
-  const cmd=reference?["bun","--preload",home+"/mock.ts","../src/index.ts",...args]:
+    UPDATE_ARGS:JSON.stringify(args),GH_TOKEN:"fallback",GITHUB_TOKEN:"synthetic",
+    UPDATE_PATH:JSON.stringify(path),CI:"",AGENTIO_AUTO_UPDATED:"",AGENTIO_NO_AUTO_UPDATE:"",...overrides};
+  const cmd=reference?["bun","--preload",home+"/mock.ts",...(args.length?["../src/index.ts",...args]:["-e",automaticReference])]:
     [process.env.RUST_TEST_BIN!,"--exact","update::comparison::fixture","--ignored","--nocapture"];
   if(mode==="apiFallback")env.GITHUB_TOKEN="";
   const child=tty?["script","-qec",cmd.join(" "),"/dev/null"]:cmd;
@@ -66,6 +76,36 @@ async function run(args:string[],reference=false,input="",origin=root,tty=false,
   const [code,out,err]=await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()]);
   for(const req of requests)assert.equal(req.auth,req.path.startsWith("/api.github.com/")?(mode==="apiFallback"?"Bearer fallback":"Bearer synthetic"):null);
   return {code,out:reference?out:out.replaceAll("\r\n","\n").split("BEGIN OUTPUT\n")[1],err};
+}
+const lock=home+"/update.lock";
+async function policy(reference:boolean,condition:string){
+  reset();
+  rmSync(lock,{force:true});
+  if(condition==="fresh"||condition==="stale"){
+    writeFileSync(lock,"12345");
+    if(condition==="stale"){
+      const old=new Date(Date.now()-3600000);
+      utimesSync(lock,old,old);
+    }
+  }
+  const now=Date.now();
+  const states:Record<string,string>={
+    recent:JSON.stringify({lastCheck:now-60000}),fraction:JSON.stringify({lastCheck:now-1234.5}),
+    old:JSON.stringify({lastCheck:now-86400001}),future:JSON.stringify({lastCheck:now+60000}),
+    string:JSON.stringify({lastCheck:String(now)}),garbage:"not json",empty:"null"
+  };
+  if(states[condition])writeFileSync(state,states[condition]);
+  const overrides=["CI","AGENTIO_AUTO_UPDATED","AGENTIO_NO_AUTO_UPDATE"].includes(condition)?{[condition]:"1"}:{};
+  const path=condition==="daemon"?["daemon","start"]:condition==="update"?["profile","update"]:["gmail","list"];
+  const result=await run([],reference,"",root,false,false,path,overrides);
+  assert.equal(result.code,0,result.err);
+  assert.equal(read(exe),"old cli");
+  const saved=existsSync(state)?read(state):null;
+  if(requests.length){
+    assert(saved?.endsWith("\n"));
+    assert(JSON.parse(saved).lastCheck>=now);
+  }
+  return {err:result.err,methods:requests.map(r=>r.method),lock:existsSync(lock)?read(lock):null,saved:requests.length?"updated":saved===states[condition]?"same":saved};
 }
 try{
   reset();
@@ -123,6 +163,12 @@ try{
   assert(requests[1].path.endsWith("/tags/"+tag));
   reset();
   tag="v"+(major+1)+".0.0";
+  for(const condition of ["fresh","stale","recent","fraction","old","future","string","garbage","empty","CI","AGENTIO_AUTO_UPDATED","AGENTIO_NO_AUTO_UPDATE","daemon","update"]){
+    const expected=await policy(true,condition);
+    assert.deepEqual(await policy(false,condition),expected,condition);
+    count++;
+  }
+  reset();
   const majorCheck=await run([]);
   assert.match(majorCheck.err,/major version/);
   assert.equal(requests.length,1);
@@ -141,6 +187,7 @@ try{
   writeFileSync(state,JSON.stringify({lastCheck:Date.now()+3600000}));
   const auto=await run([]);
   assert.equal(auto.code,23,auto.err);
+  assert(!existsSync(lock));
   assert.match(auto.out,/relaunch:1:--exact/);
   assert.equal(read(worker),"new session");
   reset();
@@ -153,13 +200,16 @@ try{
   assert.deepEqual(requests.map(r=>r.method),["HEAD","GET","GET","GET"]);
   reset();
   tag=newer;
-  mode="slow";
-  const timeout=await run([]);
-  assert.equal(timeout.code,0);
-  assert.match(timeout.err,/automatic update skipped/);
-  assert.equal(read(exe),"old cli");
-  await run([]);
-  assert.equal(requests.length,0);
+  for(mode of ["slow","apiSlow"]){
+    reset();
+    const timeout=await run([]);
+    assert.equal(timeout.code,0);
+    assert.equal(timeout.err,"agentio: automatic update skipped: no answer from GitHub within 3s\n");
+    assert.equal(read(exe),"old cli");
+    assert(!existsSync(lock));
+    await run([]);
+    assert.equal(requests.length,0);
+  }
   reset();
   mode="hold";
   const concurrent=await Promise.all([run([]),run([],false,"",root,false,true)]);

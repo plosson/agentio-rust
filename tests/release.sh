@@ -20,7 +20,15 @@ unset AGENTIO_NO_AUTO_UPDATE
 CI=1 ./agentio logout >/dev/null
 AGENTIO_AUTO_UPDATED=1 ./agentio logout >/dev/null
 test ! -f "$state"
+lock="$AGENTIO_HOME/update.lock"
+echo 12345 > "$lock"
 ./agentio docs --format json >docs.json 2>warning
+test ! -s warning
+test ! -f "$state"
+test "$(cat "$lock")" = 12345
+touch -d "11 minutes ago" "$lock"
+./agentio docs --format json >docs.json 2>warning
+test ! -e "$lock"
 test -s docs.json
 test -s "$state"
 grep -q 'automatic update skipped' warning

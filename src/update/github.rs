@@ -126,7 +126,14 @@ impl Release {
                     format!("no answer from GitHub within {seconds}s"),
                 )
             })?;
-        let data = metadata("latest", remaining)?;
+        let result = metadata("latest", remaining);
+        if start.elapsed() >= timeout {
+            return Err(Error(
+                "NETWORK_ERROR",
+                format!("no answer from GitHub within {seconds}s"),
+            ));
+        }
+        let data = result?;
         let tag = text(&data, "tag_name").to_owned();
         version(&tag)?;
         Ok(Self {
