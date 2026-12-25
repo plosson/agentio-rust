@@ -1,0 +1,199 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync} from "node:fs";
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/recommand-"),outPath=home+"/download/out.bin";
+const key="key_synthetic_recommand",secret="secret_synthetic_recommand";
+const auth="Basic "+Buffer.from(key+":"+secret).toString("base64");
+let mode="",count=0,failures=0;
+const calls:any[]=[];
+const company={name:"Acme",id:"c_1",vatNumber:"BE0100",enterpriseNumber:"0100",isVerified:true,isSmpRecipient:false};
+const customer={name:"Client",address:"Port 1",city:"Gent",postalCode:"9000",country:"BE",peppolAddresses:["0208:0100"],email:"a@b",phone:"123"};
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+ const u=new URL(req.url),path=u.pathname.replace(/^\/base\/api\/(v1\/)?/,"");
+ assert.equal(req.headers.get("authorization"),auth);
+ const raw=await req.text();
+ calls.push([req.method,u.pathname+u.search,req.headers.get("accept"),req.headers.get("content-type"),req.headers.get("idempotency-key"),raw?JSON.parse(raw):null]);
+ const ok=(v={})=>Response.json({success:true,...v});
+ if(mode==="redirect")return Response.redirect(server.url.origin+"/unwanted",302);
+ if(mode==="raw")return new Response(" bad gateway ",{status:502});
+ if(mode==="bad")return new Response("not JSON");
+ if(mode==="array")return Response.json([1,"two"]);
+ if(mode==="empty")return new Response(null,{status:204});
+ if(mode==="unknown"||mode==="category")return Response.json({outcomeUnknown:mode==="unknown",deliveryFailure:{category:"offline",channel:"peppol"}},{status:500});
+ if(/^\d/.test(mode)){
+   const [status,code]=mode.split(":");
+   return Response.json({code,errors:{root:["Refused"],"buyer.name":["missing","again",23]}},{status:Number(status),headers:code?{"retry-after":"4"}:{}});
+ }
+ if(path==="core/auth/verify")return ok();
+ if(path==="playgrounds/current")return mode==="live"?new Response(null,{status:404}):ok({playground:{name:"Équipe Test",id:"p_1",useTestNetwork:mode==="test"}});
+ if(path==="companies"&&req.method==="GET")return ok({companies:mode==="none"?[]:mode==="many"?[company,{id:"c_2",name:"Two"}]:[company]});
+ if(path==="companies/c_1")return ok({company});
+ if(path==="customers/cu_1")return ok({customer});
+ if(path==="documents"||path==="inbox"||path==="documents/d1"){
+   const page=Number(u.searchParams.get("page")||1);
+   const document={id:"d"+page,createdAt:page===1?"2025-01-03T00:00:00Z":"2025-01-01T10:00:00Z",direction:"outgoing",type:"invoice",
+     receiverId:"0208:0100",deliveryStatus:"delivered",parsed:{invoiceNumber:mode==="letters"?"ABC":"INV-0099-A"},xml:mode==="no-xml"?null:"<invoice/>"};
+   if(path==="documents/d1")return ok({document});
+   return ok({documents:mode==="none"?[]:[document],pagination:{page,totalPages:mode==="none"?1:2,total:mode==="none"?0:2}});
+ }
+ if(path.includes("/download-package")||path.includes("/render/"))return new Response(new Uint8Array([0,5,255,1,7]));
+ if(path.endsWith("/generate"))return ok({xml:"<invoice/> \n"});
+ if(path.endsWith("/send"))return ok({documentId:"d1"});
+ if(path.endsWith("/identifiers"))return ok({identifiers:[{id:"id1"}]});
+ return ok({result:{secret:"private-webhook",nested:[{secret:"private-webhook"}]}});
+}});
+const base=server.url.origin+"/base";
+const rust=["./target/release/agentio"],bun=["bun","../src/index.ts"];
+async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun"){
+ calls.length=0;
+ rmSync(outPath,{force:true});
+ const env={...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic recommand passphrase",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+ const child=Bun.spawn([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
+ const [code,bytes,err]=await Promise.all([child.exited,new Response(child.stdout).arrayBuffer(),new Response(child.stderr).text()]);
+ const out=Buffer.from(bytes);
+ for(const s of [key,secret,auth,"private-webhook"])assert(!out.includes(s)&&!err.includes(s),"credential exposed");
+ return {code,out:args.includes("--out")?out.toString("hex"):out.toString(),err,calls:calls.splice(0),saved:existsSync(outPath)?readFileSync(outPath,"hex"):null};
+}
+for(const side of ["rust","bun"])assert.equal((await run(rust,["vault","init","--no-migrate"],"",side)).code,0);
+const commands:string[]=require("../catalog.json").docs.commands.map(c=>c.command).filter(c=>c.startsWith("agentio recommand "));
+const covered=new Set<string>();
+async function compare(args:string[],scenario="",ok=true,profile="demo",input=""){
+ mode=scenario;
+ const cmd=["recommand",...args,...profile?["--profile",profile]:[]];
+ const expected=await run(bun,cmd,input),actual=await run(rust,cmd,input);
+ try{
+   assert.deepEqual(actual,expected);
+   assert.equal(expected.code===0,ok,expected.err);
+   assert(actual.calls.filter(c=>c[1].endsWith("/send")).length<=1);
+ }catch(e){failures++;console.error(args.slice(0,4).join(" "),mode,profile,(e as Error).message.slice(0,950))}
+ if(actual.code===0){
+   const name=commands.find(c=>("agentio "+cmd.join(" ")+" ").startsWith(c+" "));
+   assert(name);
+   covered.add(name);
+ }
+ count++;
+}
+const setup=["profile","add","--url",base+"///?ignored#anchor","--api-key",key,"--api-secret",secret];
+await compare(setup);
+await compare(setup,"test",true,"");
+await compare([...setup,"--url","ftp://invalid.example"],"",false,"bad-url");
+await compare([...setup,"--api-secret"," "],"",false,"bad-secret");
+await compare([...setup,"--api-key"," "],"",false,"bad-key");
+await compare(setup,"live",true,"live");
+await compare([...setup,"--company","c_1","--read-only"],"test",true,"reader");
+await compare(setup,"many",true,"multi");
+await compare(setup,"401",false,"invalid");
+await compare([...setup,"--company"," "],"",false,"blank");
+function readProfiles(side:string){
+ const result=Bun.spawnSync(["bun","-e",`
+   import {loadVault} from "../src/vault/vault";
+   const v=await loadVault();
+   console.log(JSON.stringify({profiles:v.config.profiles.recommand,credentials:v.credentials.recommand}));
+ `],{env:{...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic recommand passphrase",NODE_ENV:"test"}});
+ assert.equal(result.exitCode,0,result.stderr.toString());
+ return JSON.parse(result.stdout.toString());
+}
+const profiles=readProfiles("rust");
+assert.deepEqual(profiles,readProfiles("bun"));
+assert.equal(profiles.credentials["equipe-test"].environment,"test-network");
+assert.equal(profiles.credentials.demo.defaultCompanyId,"c_1");
+assert.equal(profiles.credentials.multi.defaultCompanyId,undefined);
+await compare(["whoami"]);
+await compare(["whoami","--json"],"live",true,"live");
+await compare(["playground","show"],"test");
+await compare(["playground","show"],"live",false,"live");
+await compare(["playground","create","New","--test-network"]);
+for(const mode of ["302","redirect","401","403","403:insufficient_permission","404","409:idempotency_in_progress","422","429","429:limited","500","raw","bad"])await compare(["labels","list","--search","two words"],mode,false);
+for(const mode of ["array","empty"])await compare(["labels","list"],mode);
+for(const args of [["peppol","search","two words"],["peppol","verify","0208:0100","--business-card","--endpoint-details"],["peppol","supports","0208:0100","abc","--process-id","abc"]])await compare(args);
+await compare(["peppol","verify","bad"],"",false);
+const invoice=["send","invoice","--number","INV 1","--customer","cu_1","--line","name=Design, December,price=420.00,vat=21,qty=3"];
+const document=["send","document","--type","invoiceResponse","--body","-","--to","0208:0100"];
+const xml=["send","document","--type","xml","--body","-","--to","0208:0100"];
+for(const code of ["409:idempotency_conflict","409:idempotency_outcome_unknown","409:idempotency_in_progress","category","unknown","422"])
+ await compare(document,code,false,"demo",'{"id":"RESP-1"}');
+await compare(xml,"unknown",false,"demo","<doc/>");
+await compare(xml,"",true,"demo","<doc/>");
+await compare([...xml,"--dry-run"],"",false,"demo","<doc/>");
+await compare([...xml,"--email-html-body-file","-"],"",false,"demo","<doc/>");
+await compare(invoice);
+await compare(invoice,"",false,"live");
+await compare(invoice,"",false,"reader");
+await compare([...invoice,"--yes"],"",true,"live");
+await compare([...invoice,"--dry-run"],"",true,"reader");
+const pdf=home+"/Test.PDF",html=home+"/body.html",bodyFile=home+"/company.json";
+writeFileSync(pdf,new Uint8Array([0,5,21,99,255]));
+writeFileSync(html,"<p>Text</p>\r\n");
+writeFileSync(bodyFile,'{"name":"old","isSmpRecipient":true}');
+const credit=["send","credit-note","--number","CN-2026-03","--customer","cu_1","--invoice-ref","INV-1@2026-01-01","--invoice-ref","other",
+ "--line","name=Refund,unit=C62,quantity=-1,price=10.10,vat=0,category=e,description=Manual,id=A,note=hey"];
+await compare([...credit,"--attach",pdf,"--currency","eur","--buyer-country","fr","--issue-date","2026-03-01","--due-date","2026-04-01","--note"," notes ","--json"]);
+await compare([...invoice,"--dry-run","--json","--email-to","one@example.org","--pdf","always"]);
+await compare([...invoice,"--email-only","--email-to"," a@b ","--email-to","c@d","--email-reply-to","team@b","--email-subject","Subject","--email-html-body-file",html]);
+await compare([...invoice,"--email-to","test@example.org","--email-html-body","test","--pdf","never","--idempotency-key","custom","--doctype-id","doc","--process-id","proc"]);
+await compare([...invoice,"--document","-","--buyer-name","Override","--buyer-ref"," REF ","--po"," PO ","--attach",pdf],"",true,"demo",'{"buyer":{"city":"Mons"},"attachments":[{"id":"other"}]}');
+await compare([...invoice,"--document","-"],"",false,"demo",'{"invoiceNumber":"INV-2"}');
+await compare([...invoice,"--company","be0100"],"many",true,"multi");
+await compare([...invoice,"--company","missing"],"",false);
+await compare(invoice,"many",false,"multi");
+await compare(invoice,"none",false,"multi");
+await compare([...document,"--idempotency-key","override"],"",true,"demo",'{"invoiceNumber":"abc"}');
+await compare(document,"",true,"demo",'{"id":"test 🔑/é"}');
+for(const flags of [["--email-only"],["--email-only","--to","0208:0100"],["--email-to","bad"],["--email-to","a@b","--email-when","bad"],
+ ["--email-subject","none"],["--email-html-body","x","--email-html-body-file",html],["--email-html-body-file","missing"],["--doctype-id","X"],
+ ["--pdf","bad"],["--idempotency-key",'a"b'],["--to","bad"],["--attach","absent.pdf"],["--attach",html],["--currency","x"],["--buyer-country","F"],
+ ["--issue-date","2026/01/01"],["--document","missing"],["--due-date","bad"]])await compare([...invoice,...flags],"",false);
+for(const line of ["bad","unknown=x","name=one","name=one,price=2","price=2,vat=0","name=1,qty=1,quantity=2","name=X,price=1e2,vat=0","name=X,price=1,vat=20%"])
+ await compare(["send","invoice","--number","1","--customer","cu_1","--line",line],"",false);
+for(const flags of [[],["--customer","cu_1"],["--document","-","--email-html-body-file","-"]])await compare(["send","invoice","--number","1",...flags],"",false);
+for(const arg of ["@","aa@bb@cc","aa@bad"])await compare([...credit,"--invoice-ref",arg],"",false);
+for(const flags of [[],["--json"]]){
+ for(const sub of [["list"],["inbox"],["last"],["next-number"],["last","--type","credit-note"],["get","d1"],["get","d1","--xml"],["list","--all","--unread"],
+   ["list","--company","0100","--label","a b","--direction","incoming","--type","invoice","--from","2026-01-01","--to","2026-04-01","--search","two words","--delivery-status","delivered","--limit","11","--page","2"],
+   ["label","d1","l1"],["unlabel","d1","l1"],["mark-read","d1","d2","--unread"],["delete","d1"]])await compare(["documents",...sub,...flags]);
+ await compare(["documents","last",...flags],"none");
+ await compare(["documents","next-number",...flags],"none",flags.length>0);
+ await compare(["documents","next-number",...flags],"letters",flags.length>0);
+ await compare(["companies","list","--vat","BE0100",...flags]);
+ await compare(["companies","get","c_1",...flags]);
+}
+for(const sub of [["download","d1","--pdf","when-missing"],["render","d1","--as","html"],["render","d1"]]){
+ for(const dest of [outPath,"-"])await compare(["documents",...sub,"--out",dest]);
+}
+for(const sub of [["list","--limit","+1"],["list","--page","0"],["list","--direction","bad"],["list","--delivery-status","bad"],["list","--from","bad"],
+ ["last","--type","bad"],["get",".."],["get"," "],["download","d1","--pdf","bad"],["render","d1","--as","bad"]])await compare(["documents",...sub],"",false);
+await compare(["documents","get","d1","--xml"],"no-xml",false);
+for(const group of ["companies","documents"]){
+ await compare([group,"delete","id"],"",false,"live");
+ await compare([group,"delete","id","--yes"],"",true,"live");
+ await compare([group,"delete","id"],"",false,"reader");
+}
+for(const sub of [["list"],["get","c/1"],["create","--body",bodyFile,"--name","New","--country","be","--sends-only"],["update","c_1","--name"," Example ","--postal-code","1000"],["verify","c_1"],["delete","c_1"]])await compare(["companies",...sub]);
+for(const sub of [["update","c_1"],["get",".."],["create","--country","BEL"],["create","--body","{}"]])await compare(["companies",...sub],"",false);
+for(const sub of ["identifiers","document-types","notification-emails"]){
+ for(const cmd of [["list","c_1"],["get","c_1","id1"],["add","c_1","--body",'{"value":1}'],["update","c_1","id1","--body","{}"],["delete","c_1","id1"]])
+  await compare(["companies",sub,...cmd]);
+}
+for(const cmd of [["migrate","c_1","id1","--migration-key"," key "],["schemes","c_1"],["migrations","c_1","id1"]])await compare(["companies","identifiers",...cmd]);
+for(const group of ["customers","labels","suppliers","webhooks"]){
+ const create=["labels","webhooks"].includes(group)?"create":"upsert";
+ for(const cmd of [["list","--search","foo bar","--limit","10","--page","2"],["get","id/1"],[create,"--body",'{"name":"ABC"}'],["delete","id1"]])
+  await compare([group,...cmd,"--json"]);
+ if(create==="create")await compare([group,"update","id1","--body","-"],"",true,"demo",'{"name":"New"}');
+ await compare([group,"get",".."],"",false);
+}
+for(const op of ["label","unlabel"])await compare(["suppliers",op,"s1","l1"]);
+for(const input of ["","bad","[]","{"])await compare(["webhooks","create","--body","-"],"",false,"demo",input);
+await compare(["documents","list","--direction","incoming","--direction","outgoing","--label","a","--label","b"]);
+await compare([...invoice,"--email-to","a@b","--email-html-body-file","-"],"",true,"demo","<div>Hi</div>\n");
+await compare([...invoice,"--email-to","a@b","--email-reply-to","invalid"],"",false);
+await compare(invoice,"",true,"equipe-test");
+for(const cmd of [["send","invoice"],["send","document","--type","bad","--body","missing"],["companies","update","id"],["labels","create","--body","missing"],["documents","render","doc","--as","bad"]])await compare(cmd,"",false,"unconfigured");
+await compare(["profile","update","--description","Billing"],"",true,"multi");
+await compare(["profile","rename","--to","other"],"",true,"multi");
+await compare(["profile","remove"],"",true,"other");
+await compare(["profile","list"],"",true,"");
+assert.equal(failures,0);
+assert.deepEqual(commands.filter(c=>!covered.has(c)),[]);
+server.stop(true);
+console.log("Matched",count,"Recommand CLI cases across",covered.size,"commands including delivery errors, document bodies and downloads");

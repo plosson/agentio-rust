@@ -1,20 +1,35 @@
 mod documents;
+mod errors;
+mod input;
 mod send;
 use crate::{
     cli::*,
-    google::{enc, items, query, text},
+    google::{items, text},
     plugins::Context,
     profiles, services,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+pub use input::prepare;
+use input::*;
 use serde_json::{Value, json};
 use std::path::Path;
-fn segment(raw: &str) -> Result<String> {
+fn segment(raw: &str, what: &str) -> Result<String> {
     let s = raw.trim();
-    if matches!(s, "" | "." | "..") {
-        return Err(invalid("Invalid Recommand id"));
+    if s.is_empty() {
+        return Err(invalid(format!("The {what} cannot be empty")));
     }
-    Ok(enc(s))
+    if matches!(s, "." | "..") {
+        return Err(invalid(format!("\"{s}\" is not a valid {what}")));
+    }
+    Ok(services::encode_component(s))
+}
+fn query(path: &str, pairs: &[(&str, String)]) -> String {
+    if pairs.is_empty() {
+        return path.to_owned();
+    }
+    let mut params = url::form_urlencoded::Serializer::new(String::new());
+    params.extend_pairs(pairs.iter().map(|(k, v)| (*k, v)));
+    format!("{path}?{}", params.finish())
 }
 struct Api<'a>(&'a Value);
 impl Api<'_> {
@@ -57,14 +72,30 @@ impl Api<'_> {
                 if data.is_null() {
                     req.send_empty()
                 } else {
-                    req.send_json(data)
+                    req.header("Content-Type", "application/json")
+                        .send(data.to_string().as_bytes())
                 }
             }
-            "PUT" => headers!(client.put(&url)).send_json(data),
+            "PUT" => headers!(client.put(&url))
+                .header("Content-Type", "application/json")
+                .send(data.to_string().as_bytes()),
             "DELETE" => headers!(client.delete(&url)).call(),
             _ => return Err(invalid("Unsupported Recommand method")),
         }
-        .map_err(|_| Error("NETWORK_ERROR", "Cannot connect to Recommand".into()))?;
+        .map_err(|e| {
+            let origin = url::Url::parse(base)
+                .map(|u| u.origin().ascii_serialization())
+                .unwrap_or_default();
+            let msg = if matches!(e, ureq::Error::Timeout(_)) {
+                format!("Recommand at {origin} did not answer within 60 seconds")
+            } else {
+                format!("Cannot reach Recommand at {origin}")
+            };
+            Error(
+                "NETWORK_ERROR",
+                format!("{msg}\nSuggestion: Check the profile URL and your network"),
+            )
+        })?;
         let code = res.status().as_u16();
         let raw = res
             .body_mut()
@@ -73,43 +104,28 @@ impl Api<'_> {
             .read_to_vec()
             .map_err(|_| Error("API_ERROR", "Incomplete Recommand response".into()))?;
         if !(200..300).contains(&code) {
-            let v = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-            let mut messages = vec![];
-            for (field, values) in v["errors"].as_object().into_iter().flatten() {
-                for msg in values
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    messages.push(if field == "root" {
-                        msg.to_owned()
-                    } else {
-                        format!("{field}: {msg}")
-                    })
-                }
-            }
-            let mut msg = format!("Recommand returned HTTP {code}");
-            if !messages.is_empty() {
-                msg.push_str(": ");
-                msg.push_str(&messages.join("; "))
-            }
-            for secret in [text(self.0, "apiKey"), text(self.0, "apiSecret"), &auth] {
+            let after = res
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok());
+            let mut err = errors::response(
+                code,
+                &raw,
+                after,
+                method == "POST" && path.ends_with("/send") && path.matches('/').count() == 2,
+                key,
+            );
+            for secret in [
+                auth.as_str(),
+                auth.trim_start_matches("Basic "),
+                text(self.0, "apiKey"),
+                text(self.0, "apiSecret"),
+            ] {
                 if !secret.is_empty() {
-                    msg = msg.replace(secret, "[redacted]")
+                    err.1 = err.1.replace(secret, "[redacted]")
                 }
             }
-            return Err(Error(
-                match code {
-                    400 | 422 => "INVALID_PARAMS",
-                    401 => "AUTH_FAILED",
-                    403 => "PERMISSION_DENIED",
-                    404 => "NOT_FOUND",
-                    429 => "RATE_LIMITED",
-                    _ => "API_ERROR",
-                },
-                msg,
-            ));
+            return Err(err);
         }
         Ok(raw)
     }
@@ -121,10 +137,19 @@ impl Api<'_> {
         if bytes.is_empty() {
             return Ok(json!({}));
         }
-        let mut v = serde_json::from_slice::<Value>(&bytes)
-            .map_err(|_| Error("API_ERROR", "Invalid Recommand response".into()))?;
+        let mut v = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
+            Error(
+                "API_ERROR",
+                format!(
+                    "Recommand answered {method} /api/{} with something that is not JSON",
+                    path.split('?').next().unwrap()
+                ),
+            )
+        })?;
         if let Some(o) = v.as_object_mut() {
             o.shift_remove("success");
+        } else {
+            return Ok(json!({"value":v}));
         }
         Ok(v)
     }
@@ -173,12 +198,30 @@ impl Api<'_> {
         {
             return Ok(id.into());
         }
-        Err(invalid("No single company matches. Specify --company <id>"))
+        if let Some(raw) = a.get("company") {
+            return Err(invalid(format!(
+                "No single company matches \"{raw}\"\nSuggestion: Give a company id: agentio recommand companies list"
+            )));
+        }
+        let rows = items(&v, "companies");
+        if rows.is_empty() {
+            return Err(invalid(
+                "The team has no company yet\nSuggestion: Create one: agentio recommand companies create",
+            ));
+        }
+        let options = rows
+            .iter()
+            .map(|c| format!("{} {}", text(c, "id"), text(c, "name")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(invalid(format!(
+            "Several companies: say which with --company\nSuggestion: {options}"
+        )))
     }
     fn confirm(&self, a: &Args, op: &str) -> Result<()> {
         if !matches!(text(self.0, "environment"), "playground" | "test-network") && !a.has("yes") {
             return Err(invalid(format!(
-                "Refusing to {op} on a live Recommand team without --yes"
+                "Refusing to {op} on a live Recommand team without --yes\nSuggestion: This cannot be undone. Check it with --dry-run where the command has one, then add --yes"
             )));
         }
         Ok(())
@@ -192,34 +235,67 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
             text(c, "environment")
         )));
     }
-    Ok(if let Some(name) = p["name"].as_str() {
-        format!("{env} · {name}")
-    } else {
-        env.into()
-    })
-}
-fn required<'a>(a: &'a Args, k: &str) -> Result<&'a str> {
-    a.get(k)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| invalid(format!("Missing --{k}")))
+    Ok(
+        if let Some(name) = p["name"].as_str().filter(|s| !s.is_empty()) {
+            format!("{env} · {name}")
+        } else {
+            env.into()
+        },
+    )
 }
 pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
-    let raw = a
-        .get("url")
-        .unwrap_or("https://app.recommand.eu")
-        .trim_end_matches('/');
-    crate::keys::origin(raw)?;
-    let mut c = json!({"url":raw,"apiKey":answer(a,"api-key","API key",false)?,"apiSecret":answer(a,"api-secret","API secret",true)?});
+    let raw = server_answer(
+        "Recommand URL",
+        a.get("url").unwrap_or("https://app.recommand.eu"),
+    )?;
+    let field = |k, label, secret| {
+        answer(a, k, label, secret).map_err(|e| {
+            if e.1 == format!("{label} required") {
+                invalid(format!("{label} is required"))
+            } else {
+                e
+            }
+        })
+    };
+    let mut c = json!({"url":raw,"apiKey":field("api-key","API key",false)?,"apiSecret":field("api-secret","API secret",true)?});
     let api = Api(&c);
     let (env, p) = api.verify()?;
+    if env == "live" {
+        eprintln!("The key works: a live team")
+    } else {
+        eprintln!(
+            "The key works: playground \"{}\"{}",
+            text(&p, "name"),
+            if env == "test-network" {
+                " on the Peppol Test Network"
+            } else {
+                ""
+            }
+        );
+    }
     let company = if let Some(id) = a.get("company") {
-        Some(api.get(&format!("companies/{}", segment(id)?))?["company"].clone())
+        if id.trim().is_empty() {
+            return Err(invalid("Company id is required"));
+        }
+        Some(api.get(&format!("companies/{}", segment(id, "company id")?))?["company"].clone())
     } else {
         let v = api.get("companies")?;
         let list = items(&v, "companies");
+        if list.len() == 1 {
+            eprintln!("Default company: {}", text(&list[0], "name"))
+        } else {
+            eprintln!(
+                "{} companies: commands that act for one take --company",
+                list.len()
+            )
+        }
         (list.len() == 1).then(|| list[0].clone())
     };
+    if env == "live" {
+        eprintln!(
+            "Live team: sends and deletes need --yes. Prefer a key with only the permissions the agent needs, and --read-only for reading"
+        )
+    }
     c["environment"] = env.into();
     if !p.is_null() {
         c["teamId"] = p["id"].clone();
@@ -231,8 +307,12 @@ pub fn setup(store: &mut dyn profiles::Target, a: &Args) -> Result<()> {
             .ok_or_else(|| config("Missing company id"))?
             .into()
     }
+    use unicode_normalization::UnicodeNormalization;
     let slug = text(&p, "name")
-        .to_ascii_lowercase()
+        .to_lowercase()
+        .nfd()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .collect::<String>()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
@@ -275,27 +355,6 @@ fn print(a: &Args, mut v: Value) {
         println!("{v:#}")
     }
 }
-fn input(a: &Args, k: &str, inline: bool) -> Result<Value> {
-    let Some(raw) = a.get(k) else {
-        return Ok(json!({}));
-    };
-    let s = if inline && raw.trim_start().starts_with('{') {
-        raw.to_owned()
-    } else {
-        services::input(raw)?
-    };
-    serde_json::from_str::<Value>(&s)
-        .ok()
-        .filter(Value::is_object)
-        .ok_or_else(|| invalid(format!("--{k} must be a JSON object")))
-}
-fn code(s: &str, n: usize) -> Result<String> {
-    let s = s.trim();
-    if s.len() != n || !s.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Err(invalid(format!("Expected a {n}-letter code")));
-    }
-    Ok(s.to_ascii_uppercase())
-}
 fn paging(a: &Args, params: &mut Vec<(&'static str, String)>) -> Result<()> {
     for k in ["limit", "page"] {
         if let Some(raw) = a.get(k) {
@@ -303,8 +362,18 @@ fn paging(a: &Args, params: &mut Vec<(&'static str, String)>) -> Result<()> {
                 .trim()
                 .parse::<usize>()
                 .ok()
-                .filter(|n| *n > 0 && (k != "limit" || *n <= 200))
-                .ok_or_else(|| invalid(format!("Invalid --{k}")))?;
+                .filter(|n| {
+                    raw.trim().bytes().all(|b| b.is_ascii_digit())
+                        && *n > 0
+                        && (k != "limit" || *n <= 200)
+                })
+                .ok_or_else(|| {
+                    invalid(if k == "limit" {
+                        "--limit must be a whole number from 1 to 200"
+                    } else {
+                        "--page must be a whole number from 1"
+                    })
+                })?;
             params.push((k, n.to_string()))
         }
     }
@@ -339,7 +408,7 @@ fn collection(ctx: &Context, api: &Api, group: &str, op: &str) -> Result<()> {
             "notification-emails" => ("notification-email-addresses", "notificationEmailAddresses"),
             _ => return Err(invalid("Unknown company collection")),
         };
-        path = format!("companies/{}/{route}", segment(a.arg(0)?)?);
+        path = format!("companies/{}/{route}", segment(a.arg(0)?, "company id")?);
         key = k
     }
     let mut body = Value::Null;
@@ -371,7 +440,17 @@ fn collection(ctx: &Context, api: &Api, group: &str, op: &str) -> Result<()> {
         "get" | "verify" | "update" | "delete" | "migrate" | "migrations" | "label" | "unlabel"
     ) {
         path.push('/');
-        path.push_str(&segment(a.arg(nested as usize)?)?)
+        path.push_str(&segment(
+            a.arg(nested as usize)?,
+            &format!(
+                "{} id",
+                if company {
+                    "company"
+                } else {
+                    group.trim_end_matches('s')
+                }
+            ),
+        )?)
     }
     match op {
         "list" => {
@@ -391,39 +470,16 @@ fn collection(ctx: &Context, api: &Api, group: &str, op: &str) -> Result<()> {
             path = query(&path, &params);
         }
         "create" | "add" | "update" | "upsert" => {
-            body = input(a, "body", !company || nested)?;
-            if company && !nested {
-                fields(
-                    a,
-                    &mut body,
-                    &[
-                        ("name", "name"),
-                        ("address", "address"),
-                        ("postal-code", "postalCode"),
-                        ("city", "city"),
-                        ("vat", "vatNumber"),
-                        ("enterprise-number", "enterpriseNumber"),
-                        ("email", "email"),
-                        ("phone", "phone"),
-                    ],
-                );
-                if let Some(s) = a.get("country") {
-                    body["country"] = code(s, 2)?.into()
-                }
-                if a.has("sends-only") {
-                    body["isSmpRecipient"] = false.into()
-                }
-                if op == "update" && body == json!({}) {
-                    return Err(invalid("Nothing to change"));
-                }
-            }
+            body = prepared(a)?;
         }
-        "label" | "unlabel" => path.push_str(&format!("/labels/{}", segment(a.arg(1)?)?)),
+        "label" | "unlabel" => {
+            path.push_str(&format!("/labels/{}", segment(a.arg(1)?, "label id")?))
+        }
         "delete" if company && !nested => api.confirm(a, "delete a company")?,
         "verify" | "schemes" | "migrations" => path.push_str(&format!("/{op}")),
         "migrate" => {
             path.push_str("/migration");
-            body = json!({"migrationKey":required(a,"migration-key")?})
+            body = json!({"migrationKey":a.get("migration-key")})
         }
         _ => (),
     }
@@ -456,8 +512,12 @@ fn collection(ctx: &Context, api: &Api, group: &str, op: &str) -> Result<()> {
             }
         }
     } else if company && !nested && op == "get" {
-        print(a, v["company"].clone())
-    } else if nested && op == "list" && v.get(key).is_some() {
+        if let Some(company) = v.get("company") {
+            print(a, company.clone())
+        } else {
+            println!("undefined")
+        }
+    } else if nested && op == "list" && !v[key].is_null() {
         print(a, v[key].clone())
     } else {
         print(a, v)
@@ -473,21 +533,24 @@ pub fn run(ctx: &Context) -> Result<()> {
         "whoami" => {
             let (env, p) = api.verify()?;
             let list = api.get("companies")?;
-            let mut companies = items(&list, "companies").to_vec();
-            for c in &mut companies {
-                if let Some(o) = c.as_object_mut() {
-                    o.retain(|k, _| {
-                        matches!(
-                            k.as_str(),
-                            "id" | "name" | "vatNumber" | "isVerified" | "isSmpRecipient"
-                        )
-                    })
-                }
-            }
-            let mut v = json!({"profile":ctx.profile,"environment":env,"defaultCompanyId":ctx.credentials["defaultCompanyId"],"companies":companies});
+            let companies = items(&list, "companies")
+                .iter()
+                .map(|row| {
+                    let mut out = json!({});
+                    for key in ["id", "name", "vatNumber", "isVerified", "isSmpRecipient"] {
+                        if let Some(v) = row.get(key) {
+                            out[key] = v.clone()
+                        }
+                    }
+                    out
+                })
+                .collect::<Vec<_>>();
+            let mut v = json!({"profile":ctx.profile,"environment":env});
             if !p.is_null() {
                 v["team"] = json!({"id":p["id"],"name":p["name"]})
             }
+            v["defaultCompanyId"] = ctx.credentials["defaultCompanyId"].clone();
+            v["companies"] = companies.into();
             v
         }
         "playground" if op == "show" => {
@@ -515,7 +578,9 @@ pub fn run(ctx: &Context) -> Result<()> {
                 "supports" => {
                     let mut v =
                         json!({"peppolAddress":send::address(arg)?,"documentType":a.arg(1)?});
-                    fields(a, &mut v, &[("process-id", "processId")]);
+                    if let Some(id) = a.get("process-id").filter(|s| !s.is_empty()) {
+                        v["processId"] = id.into()
+                    }
                     ("verify-document-support", v)
                 }
                 "verify" => {

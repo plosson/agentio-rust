@@ -31,10 +31,12 @@ fn next(s: &str) -> Option<String> {
         &s[end..]
     ))
 }
-pub(super) fn date(s: &str) -> Result<&str> {
-    let s = s.trim();
+pub(super) fn date<'a>(raw: &'a str, flag: &str) -> Result<&'a str> {
+    let s = raw.trim();
     if s.len() != 10 || chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_err() {
-        return Err(invalid("Expected a date in YYYY-MM-DD format"));
+        return Err(invalid(format!(
+            "--{flag} must be a date as YYYY-MM-DD, not \"{raw}\""
+        )));
     }
     Ok(s)
 }
@@ -57,19 +59,16 @@ fn all(api: &Api, mut params: Vec<(&str, String)>, progress: bool) -> Result<Vec
         if page >= total {
             return Ok(rows);
         }
-        if items(&v, "documents").is_empty() {
-            return Err(config("Empty intermediate page"));
-        }
     }
     unreachable!()
 }
 fn latest(api: &Api, a: &Args, op: &str) -> Result<()> {
-    let id = api.company(a)?;
     let kind = match a.get("type").unwrap_or("invoice") {
         "invoice" => "invoice",
         "credit-note" => "creditNote",
         _ => return Err(invalid("--type must be invoice or credit-note")),
     };
+    let id = api.company(a)?;
     let list = all(
         api,
         vec![
@@ -100,11 +99,11 @@ fn latest(api: &Api, a: &Args, op: &str) -> Result<()> {
         )
     } else {
         let r =
-            last.ok_or_else(|| Error("NOT_FOUND", "No outgoing document of this type yet".into()))?;
+            last.ok_or_else(|| Error("NOT_FOUND", "No outgoing document of this type yet\nSuggestion: Choose the first number yourself".into()))?;
         let next = next.ok_or_else(|| {
             Error(
                 "NOT_FOUND",
-                "The last number has no digits to count on".into(),
+                format!("The last number, {}, has no digits to count on\nSuggestion: Choose the next number yourself",num.unwrap_or("null")),
             )
         })?;
         eprintln!("Last: {} ({})", num.unwrap(), text(r, "createdAt"));
@@ -131,17 +130,22 @@ fn list(api: &Api, a: &Args, inbox: bool) -> Result<()> {
             ("to", "to"),
             ("search", "search"),
         ] {
-            for s in a.flags.get(flag).into_iter().flatten() {
-                if flag == "direction" && !matches!(s.as_str(), "incoming" | "outgoing")
-                    || flag == "delivery-status"
-                        && !matches!(s.as_str(), "pending" | "delivered" | "failed")
+            if let Some(s) = a.get(flag) {
+                if flag == "direction" && !matches!(s, "incoming" | "outgoing")
+                    || flag == "delivery-status" && !matches!(s, "pending" | "delivered" | "failed")
                 {
-                    return Err(invalid(format!("Invalid --{flag}")));
+                    return Err(invalid(if flag == "direction" {
+                        "--direction must be one of: incoming, outgoing"
+                    } else {
+                        "--delivery-status must be one of: pending, delivered, failed"
+                    }));
                 }
-                if matches!(flag, "from" | "to") {
-                    date(s)?;
-                }
-                params.push((k, s.clone()))
+                let value = match flag {
+                    "from" | "to" => date(s, flag)?,
+                    "unread" => "true",
+                    _ => s,
+                };
+                params.push((k, value.to_owned()))
             }
         }
         params.push(("excludeAttachments", "true".into()));
@@ -182,7 +186,7 @@ fn list(api: &Api, a: &Args, inbox: bool) -> Result<()> {
                     "receiverId"
                 }),
                 get("deliveryStatus"),
-                if r["readAt"].is_null() {
+                if text(r, "readAt").is_empty() {
                     "unread"
                 } else {
                     "read"
@@ -208,7 +212,7 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
         return list(api, a, op == "inbox");
     }
     let id = a.arg(0)?;
-    let path = format!("documents/{}", segment(id)?);
+    let path = format!("documents/{}", segment(id, "document id")?);
     let v = match op {
         "get" => {
             let d = api.get(&path)?["document"].clone();
@@ -237,7 +241,7 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
             for id in a
                 .pos
                 .iter()
-                .map(|s| segment(s))
+                .map(|s| segment(s, "document id"))
                 .collect::<Result<Vec<_>>>()?
             {
                 api.call(
@@ -252,7 +256,7 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
             writable(ctx, &format!("{op} document {id}"))?;
             api.call(
                 if op == "label" { "POST" } else { "DELETE" },
-                &format!("{path}/labels/{}", segment(a.arg(1)?)?),
+                &format!("{path}/labels/{}", segment(a.arg(1)?, "label id")?),
                 Value::Null,
             )?
         }
@@ -298,6 +302,9 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
             if out == "-" {
                 std::io::stdout().write_all(&bytes)?
             } else {
+                if let Some(dir) = Path::new(out).parent() {
+                    std::fs::create_dir_all(dir)?
+                }
                 std::fs::write(out, &bytes)?;
                 eprintln!("Wrote {out} ({} bytes)", bytes.len())
             }

@@ -67,6 +67,12 @@ The public `/install.md` guide and `/mcp` discovery endpoint work while the vaul
 
 Implemented service handlers include ChatGPT, Claude, Confluence, Discourse, Dropbox, Elastic, Falco, GitHub, Google Calendar, Chat, Docs, Drive, Gmail, Sheets, Slides, Apps Script, Tasks, Higgsfield, Jev, Jira, Kite, Memory, MeTube, Notes, Pagerio, Picsi, Recommand, Revolut, RSS, Secrets, Slack, Spotify, SQL and WhatsApp. Each handler still needs broader comparison against the reference. Tests use synthetic inputs and loopback fixtures, without live service accounts.
 
+Recommand setup verifies the API key and records whether the team uses a playground, the Peppol Test Network or the live network. A team with one company gets a default company. With several companies, pass `--company` with an ID or a unique VAT or enterprise number.
+
+Live sends and deletion of companies or documents require `--yes`. A send with `--dry-run` submits the document to Recommand for generation without delivering it. Raw XML cannot use that option. For numbered invoices and credit notes, the client derives an idempotency key from the company, document type and number. A failed send is never retried automatically. If the outcome is uncertain, check the document list before deciding whether to retry.
+
+Docker comparisons use separate synthetic vaults and a loopback API for Recommand. They check setup, company and team collections, Peppol lookups, pagination, document numbering, attachment bytes, email options, delivery errors and webhook secret masking. No live Peppol deliveries are exercised.
+
 Higgsfield checks a profile key by looking up a nonexistent request. Both `estimate` and `run` upload local media found in the request body, including nested values. Each distinct path is uploaded once per command. Retries reuse the same submission key. The local `list` command reads the last 500 requests recorded for that profile on this machine. Downloads use HTTPS, check all destination names before starting and save each complete file without overwriting existing files.
 
 Claude artifact commands use the artifact MCP endpoint directly with a subscription or account OAuth token. Updates and edits check the base revision and preserve visibility. Downloads verify the revision before saving and can use paginated text when the service refuses a bulk file. If a write cannot be confirmed, check `claude artifacts info` or `claude artifacts list` before retrying. The client never retries a write automatically.

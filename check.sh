@@ -13,6 +13,7 @@ docker run --network none --rm agentio-rust-dev bun tests/discourse.ts
 docker run --network none --rm agentio-rust-dev bun tests/memory.ts
 docker run --network none --rm agentio-rust-dev bun tests/notes.ts
 docker run --network none --rm agentio-rust-dev bun tests/elastic.ts
+docker run --network none --rm agentio-rust-dev bun tests/recommand.ts
 docker run --network none --rm agentio-rust-dev bun tests/metube.ts
 docker run --network none --rm agentio-rust-dev bun tests/pagerio.ts
 docker run --network none --rm agentio-rust-dev bun tests/rss.ts
