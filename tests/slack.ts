@@ -104,6 +104,20 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const page=(name:string,rows:any[])=>ok({[name]:p.cursor?rows.slice(2):rows.slice(0,2),response_metadata:{next_cursor:p.cursor?"":mode==="cursor"?" p+2= ":"p2"}});
   const root={type:"message",ts:"1704067201.000001",text:"Hi <@U02> &amp; welcome",user:"U01",reply_count:1,
     files:[{id:"F000001",name:"report.bin",size:5,mimetype:"application/octet-stream"}]};
+  if(mode.startsWith("history:"))Object.assign(root,JSON.parse(mode.slice(8)));
+  if(mode.startsWith("collection:")){
+    const [,target,key,kind]=mode.split(":");
+    if(method===target)return ok({[key]:kind==="null"?[null]:{},response_metadata:{next_cursor:p.cursor?"":"later"}});
+  }
+  if(mode==="bad-list"&&method==="users.conversations")return ok({channels:{}});
+  if(mode==="null-list"&&method==="users.conversations")return ok({channels:[null]});
+  if(mode==="null-history"&&method==="conversations.history")return ok({messages:[null]});
+  if(mode==="null-replies"&&method==="conversations.replies")return ok({messages:[null]});
+  if(mode==="null-search"&&method==="search.messages")return ok({messages:{matches:[null]}});
+  if(mode==="search-object"&&method==="search.messages")return ok({messages:{matches:{}}});
+  if(mode==="bad-page"&&method==="conversations.history")return ok({messages:{},response_metadata:{next_cursor:p.cursor?"":"later"}});
+  if(mode==="bad-replies"&&method==="conversations.replies")return ok({messages:{}});
+  if(mode==="bad-search"&&method==="search.messages")return ok({messages:{matches:[{ts:root.ts,channel:{id:"C01"},files:[null]}]}});
   if(mode.startsWith("cache-"))root.text=mode==="cache-incomplete"?"<@U99|unfinished":"<@W9|guest>";
   if(mode==="batch")root.files=names.map((name,i)=>({id:"F00000"+i,name,size:3,mimetype:"text/plain",
     ...i===6?{mode:"tombstone"}:{url_private_download:"https://files.slack.com/"+i}}));
@@ -129,6 +143,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     case "files.list":return ok({files:[{filetype:"quip",id:"F000002",title:"Report",user:"U01",updated:100,created:80,permalink:"https://team.slack.com/docs/T01/F000002"},
       {filetype:"quip",id:"F000003",title:"Two",user:"U02",updated:110,linked_channel_id:"G02"},{filetype:"txt",id:"F000004"}]});
     case "files.info":
+      if(mode.startsWith("info:"))return ok(JSON.parse(mode.slice(5)));
       if(mode.startsWith("name:"))return ok({file:{id:p.file,name:mode.slice(5),url_private_download:"https://files.slack.com/path"}});
       if(mode==="bad-link")return ok({file:{id:p.file,name:"bad.bin",url_private_download:"not a URL"}});
       if(mode==="scope-list")return Response.json({ok:false,error:"missing_scope",needed:"files:read,channels:read",provided:"chat:write"});
@@ -238,6 +253,33 @@ await compare(["users","list","--json"],"invalid-byte");
 await compare(["download","F000001","--json","--out",folder],"many-redirects");
 assert.equal(calls.filter(c=>c[0].startsWith("/storage/")).length,25);
 const range=["--since","2024-01-01","--until","2024-01-02"];
+const single=["download","F000001","--json","--out",folder];
+const attachments=["attachments",...range,"--out",folder,"--json"];
+for(const file of [undefined,null,{}, {id:"F000001",mode:"hidden_by_limit"}, {name:"no-id.bin",url_private_download:"https://files.slack.com/path"},
+  {title:"report",size:"42",url_private_download:"https://files.slack.com/path"},
+  {id:"F000001",name:"named.bin",size:0,url_private_download:"https://files.slack.com/path"}]){
+  const scenario="info:"+JSON.stringify({file});
+  const available=!!file?.url_private_download;
+  await compare(single,scenario,available);
+  await compare(attachments,scenario,available);
+}
+for(const patch of [{files:null},{files:[]},{files:[{},null]},{files:{}},{files:[{id:"F000001",title:"report",size:"5"}]},
+    {ts:"invalid"},{ts:"1e30"},{ts:" 1704067201 "},{ts:"0"},{ts:"1704067201.999999"}]){
+  const scenario="history:"+JSON.stringify(patch);
+  const malformed=patch.files!==undefined&&patch.files!==null&&(!Array.isArray(patch.files)||patch.files.includes(null));
+  await compare(["messages",...range,"--json"],scenario,!malformed);
+  await compare([...attachments,"--dry-run"],scenario,!malformed&&!["invalid","1e30"].includes(patch.ts));
+}
+for(const kind of ["null","object"]){
+  for(const [command,target,key] of [["users","users.list","members"],["channels","conversations.list","channels"],["canvases","files.list","files"]]){
+    await compare([command,"list","--json"],"collection:"+target+":"+key+":"+kind,false);
+  }
+  await compare(attachments,"collection:users.list:members:"+kind,false);
+}
+for(const scenario of ["bad-list","null-list","null-history","null-replies","null-search","search-object","bad-page","bad-replies","bad-search"]){
+  await compare(["messages",...range,"--json"],scenario,false);
+  await compare(attachments,scenario,false);
+}
 for(const flags of [[],["--channel","updates"],["--channel","news","--channel","updates"],
     ["--types","\uFEFFchannel","--channel","\uFEFF#updates"]]){
   await compare(["messages",...range,...flags,"--json"],"renamed");

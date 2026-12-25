@@ -8,7 +8,7 @@ fn thread_from_link(raw: &str) -> Option<String> {
     (!a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|x| x.is_ascii_digit()))
         .then(|| ts.into_owned())
 }
-fn message(m: &Value, source: &str) -> Value {
+fn message(m: &Value, source: &str) -> Result<Value> {
     let mut out = json!({"ts":m["ts"]});
     if let Some(user) = m["user"].as_str().filter(|s| !s.is_empty()) {
         out["user"] = user.into()
@@ -29,15 +29,16 @@ fn message(m: &Value, source: &str) -> Value {
     }
     out["replyCount"] = m["reply_count"].as_u64().unwrap_or(0).into();
     out["files"] = Value::Array(
-        items(m, "files")
+        decode::List::Files
+            .read(&m["files"])?
             .iter()
-            .filter(|f| !text(f, "id").is_empty())
+            .filter(|f| js_truthy(&f["id"]))
             .map(file)
             .collect(),
     );
     out["replies"] = json!([]);
     out["source"] = source.into();
-    out
+    Ok(out)
 }
 fn reply(m: &Value) -> bool {
     m["threadTs"].is_string() && m["threadTs"] != m["ts"]
@@ -89,7 +90,7 @@ impl ThreadSet {
             ) {
                 Ok(data) => {
                     if let Some(row) = items(&data, "messages").first().filter(|r| r["ts"] == ts) {
-                        let found = message(row, "history");
+                        let found = message(row, "history")?;
                         for k in ["user", "botName", "text", "files"] {
                             if let Some(v) = found.get(k) {
                                 parent[if k == "botName" { "userName" } else { k }] = v.clone()
@@ -120,6 +121,20 @@ fn inside(m: &Value, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
         ts * 1000. >= start.timestamp_millis() as f64 && ts * 1000. <= end.timestamp_millis() as f64
     })
 }
+fn message_page(data: &Value, rows: &mut Vec<Value>, parent: Option<&Value>) -> Result<()> {
+    let kind = if parent.is_some() {
+        decode::List::Replies
+    } else {
+        decode::List::History
+    };
+    for m in kind.read(&data["messages"])? {
+        if parent == Some(&m["ts"]) {
+            continue;
+        }
+        rows.push(message(m, "history")?);
+    }
+    Ok(())
+}
 fn history(
     api: &Api,
     row: &Value,
@@ -128,7 +143,15 @@ fn history(
     label: &str,
 ) -> Result<ThreadSet> {
     let id = text(row, "id");
-    let mut entries:Vec<_>=api.pages("conversations.history","messages",json!({"channel":id,"oldest":format!("{:.6}",start.timestamp_millis()as f64/1000.),"latest":format!("{:.6}",end.timestamp_millis()as f64/1000.),"inclusive":true}))?.iter().map(|m|message(m,"history")).collect();
+    let range = json!({
+        "channel":id,
+        "oldest":format!("{:.6}",start.timestamp_millis()as f64/1000.),
+        "latest":format!("{:.6}",end.timestamp_millis()as f64/1000.),
+        "inclusive":true
+    });
+    let mut entries = api.collect_pages("conversations.history", range, |data, rows| {
+        message_page(data, rows, None)
+    })?;
     entries.sort_by(|a, b| text(a, "ts").cmp(text(b, "ts")));
     let mut threads = ThreadSet::default();
     let mut parents = vec![];
@@ -144,17 +167,14 @@ fn history(
         threads.place(m);
     }
     for ts in parents {
-        match api.pages(
+        match api.collect_pages(
             "conversations.replies",
-            "messages",
             json!({"channel":id,"ts":ts}),
+            |data, rows| message_page(data, rows, Some(&ts)),
         ) {
             Ok(replies) => {
-                for r in replies
-                    .iter()
-                    .filter(|m| m["ts"] != ts && inside(m, start, end))
-                {
-                    threads.place(message(r, "history"))
+                for r in replies.into_iter().filter(|m| inside(m, start, end)) {
+                    threads.place(r)
                 }
             }
             Err(e) if skippable(&e, row["isMember"] == true) => {
@@ -205,10 +225,14 @@ fn search(
             Err(e) => return Err(e),
         };
         let res = &data["messages"];
-        for v in items(res, "matches") {
+        for v in decode::matches(&res["matches"])? {
             let id = text(&v["channel"], "id");
+            if id.is_empty() || !v["ts"].is_string() {
+                continue;
+            }
+            let found = message(v, "search")?;
             if threads.contains_key(id) && inside(v, start, end) {
-                matches.push((id.to_owned(), message(v, "search")))
+                matches.push((id.to_owned(), found))
             }
         }
         let total = res["paging"]["pages"].as_u64().unwrap_or(1);

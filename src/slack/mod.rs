@@ -6,6 +6,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::time::Duration;
+mod decode;
 mod errors;
 mod send;
 mod setup;
@@ -192,13 +193,32 @@ impl<'a> Api<'a> {
             ),
         ))
     }
-    fn pages(&self, method: &str, key: &str, mut params: Value) -> Result<Vec<Value>> {
+    fn pages(&self, method: &str, key: &str, params: Value) -> Result<Vec<Value>> {
+        self.collect_pages(method, params, |data, rows| {
+            let page = match method {
+                "users.list" => decode::List::Users.read(&data[key])?,
+                "users.conversations" => decode::List::Conversations.read(&data[key])?,
+                "conversations.list" => decode::List::Channels.read(&data[key])?,
+                _ => items(data, key),
+            };
+            rows.extend_from_slice(page);
+            Ok(())
+        })
+    }
+    // Decode before following the cursor so an invalid page cannot be
+    // silently skipped or trigger further provider requests.
+    fn collect_pages(
+        &self,
+        method: &str,
+        mut params: Value,
+        mut decode: impl FnMut(&Value, &mut Vec<Value>) -> Result<()>,
+    ) -> Result<Vec<Value>> {
         let mut rows = vec![];
         let mut cursors = std::collections::HashSet::new();
         params["limit"] = 200.into();
         loop {
             let data = self.call(method, params.clone())?;
-            rows.extend_from_slice(items(&data, key));
+            decode(&data, &mut rows)?;
             let next = text(&data["response_metadata"], "next_cursor");
             if next.is_empty() {
                 return Ok(rows);

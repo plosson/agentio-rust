@@ -180,7 +180,8 @@ fn list(api: &Api, a: &Args) -> Result<()> {
                 json!({"types":"canvas","count":100,"page":page,"user":owner}),
             )?;
             rows.extend(
-                items(&res, "files")
+                decode::List::Canvases
+                    .read(&res["files"])?
                     .iter()
                     .filter(|v| v["filetype"] == "quip")
                     .map(canvas),

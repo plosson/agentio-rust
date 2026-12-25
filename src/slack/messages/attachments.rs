@@ -3,11 +3,18 @@ use crate::attachment::{mkdir, safe, unique};
 use std::path::{Path, PathBuf};
 
 pub(super) fn file(f: &Value) -> Value {
-    let name = [text(f, "name"), text(f, "title")]
-        .into_iter()
-        .find(|s| !s.is_empty())
-        .unwrap_or_else(|| text(f, "id"));
-    let mut v = json!({"id":f["id"],"name":name});
+    let mut v = json!({});
+    if let Some(id) = f.get("id") {
+        v["id"] = id.clone()
+    }
+    if let Some(name) = ["name", "title"]
+        .iter()
+        .filter_map(|k| f.get(k))
+        .find(|v| js_truthy(v))
+        .or_else(|| f.get("id"))
+    {
+        v["name"] = name.clone();
+    }
     for k in [
         "mimetype",
         "size",
@@ -15,22 +22,34 @@ pub(super) fn file(f: &Value) -> Value {
         "permalink",
         "mode",
     ] {
-        if k == "size" && f[k].is_number() {
-            v[k] = f[k].clone();
-            continue;
-        }
-        if let Some(s) = f[k]
-            .as_str()
-            .filter(|s| !s.is_empty() && (k != "mode" || *s != "hosted"))
-        {
+        let include = match k {
+            "size" => f[k].is_number(),
+            "mode" => js_truthy(&f[k]) && f[k] != "hosted",
+            _ => js_truthy(&f[k]),
+        };
+        if include {
             v[if k == "url_private_download" {
                 "urlPrivateDownload"
             } else {
                 k
-            }] = s.into()
+            }] = f[k].clone()
         }
     }
     v
+}
+
+fn file_info(api: &Api, id: &str) -> Result<Value> {
+    let data = api.call("files.info", json!({"file":id}))?;
+    match data.get("file") {
+        Some(raw) if !raw.is_null() => Ok(file(raw)),
+        other => {
+            let value = if other.is_some() { "null" } else { "undefined" };
+            Err(Error(
+                "UNKNOWN_ERROR",
+                format!("{value} is not an object (evaluating 'raw.id')"),
+            ))
+        }
+    }
 }
 
 fn destination(out: Option<&str>, name: &str) -> Result<PathBuf> {
@@ -48,7 +67,7 @@ fn save(api: &Api, f: &Value, path: &Path) -> Result<(u64, Value)> {
     let full = if f["urlPrivateDownload"].is_string() {
         f.clone()
     } else {
-        file(&api.call("files.info", json!({"file":f["id"]}))?["file"])
+        file_info(api, &js_field(f, "id"))?
     };
     let url = full["urlPrivateDownload"].as_str().ok_or_else(|| {
         let mode = full["mode"]
@@ -57,10 +76,13 @@ fn save(api: &Api, f: &Value, path: &Path) -> Result<(u64, Value)> {
             .unwrap_or_default();
         Error(
             "NOT_FOUND",
-            format!("Slack offers no download for {}{mode}", text(&full, "name")),
+            format!(
+                "Slack offers no download for {}{mode}",
+                js_field(&full, "name")
+            ),
         )
     })?;
-    let response = api.download_response(url, text(&full, "name"))?;
+    let response = api.download_response(url, &js_field(&full, "name"))?;
     let bytes = store_response(&full, path, response)?;
     Ok((bytes, full))
 }
@@ -88,7 +110,7 @@ fn store_response(
 }
 pub(super) fn download(api: &Api, a: &Args) -> Result<()> {
     let id = canvases::file_id(a.arg(0)?.trim_matches(js_space))?;
-    let info = file(&api.call("files.info", json!({"file":id}))?["file"]);
+    let info = file_info(api, &id)?;
     let path = destination(a.get("out"), text(&info, "name"))?;
     let (n, f) = save(api, &info, &path)?;
     if a.has("json") {
@@ -135,14 +157,13 @@ pub(super) fn export(api: &Api, a: &Args, data: &Value) -> Result<bool> {
         {
             scan += 1;
             let files = items(m, "files");
-            if !files.is_empty() {
-                with += 1
+            if files.is_empty() {
+                continue;
             }
-            let time = DateTime::from_timestamp_millis(
-                (text(m, "ts").parse::<f64>().unwrap_or_default() * 1000.) as i64,
-            )
-            .map(iso)
-            .unwrap_or_default();
+            with += 1;
+            let time = timestamp(m)
+                .map(iso)
+                .ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid Date".into()))?;
             let sender = m["realName"]
                 .as_str()
                 .or(m["userName"].as_str())

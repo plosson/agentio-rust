@@ -69,16 +69,27 @@ fn plural(n: usize, word: &str) -> String {
     };
     format!("{n} {suffix}")
 }
+fn timestamp(m: &Value) -> Option<DateTime<Utc>> {
+    let seconds = match m.get("ts")? {
+        Value::Null => 0.,
+        Value::String(s) if s.trim_matches(js_space).is_empty() => 0.,
+        Value::String(s) => numeric_option(s)?,
+        value => value.as_f64()?,
+    };
+    let ms = seconds * 1000.;
+    if !ms.is_finite() || ms.abs() > 8.64e15 {
+        return None;
+    }
+    DateTime::from_timestamp_millis(ms as i64)
+}
 fn when(m: &Value) -> String {
-    DateTime::from_timestamp_millis(
-        (text(m, "ts").parse::<f64>().unwrap_or_default() * 1000.) as i64,
-    )
-    .map(|d| {
-        d.with_timezone(&chrono::Local)
-            .format("%m-%d %H:%M")
-            .to_string()
-    })
-    .unwrap_or_default()
+    timestamp(m)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 fn body(m: &Value, indent: usize) -> String {
     std::iter::once(text(m, "text").to_owned())
