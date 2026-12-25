@@ -1,0 +1,63 @@
+import {strict as assert} from "node:assert";
+import {existsSync, mkdtempSync, readFileSync, rmSync} from "node:fs";
+import {decryptVault} from "../../src/vault/crypto";
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/choices-"), phrase="selection fixture password";
+Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHRASE:phrase,
+ NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",AGENTIO_TOKEN:"",TERM:"xterm"});
+const rust="./target/release/agentio",bun="bun ../src/index.ts";
+const key="ad12".repeat(16);
+type Step=[string,string];
+async function choose(binary:string,args:string,steps:Step[],success=true){
+ const p=Bun.spawn(["script","-qec",binary+" "+args,"/dev/null"],{
+   env:process.env,stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:9000});
+ let i=0,transcript="",start=0;
+ const decoder=new TextDecoder();
+ try{
+   for await(const part of p.stdout){
+     transcript+=decoder.decode(part,{stream:true});
+     const clean=transcript.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g,"");
+     if(i===steps.length||!clean.includes(steps[i][0],start))continue;
+     start=clean.length;
+     await Bun.sleep(125);
+     for(const char of steps[i++][1]){
+       p.stdin.write(char);p.stdin.flush();
+       await Bun.sleep(32);
+     }
+   }
+   const code=await p.exited;
+   assert.equal(i,steps.length,binary+" missing "+steps[i]?.[0]+" "+transcript.slice(-250));
+   assert.equal(code,success?0:1,binary+" "+transcript.slice(-400));
+   if(!success)assert.match(transcript,/At least one option must be selected/);
+   return transcript;
+ }finally{p.kill()}
+}
+try{
+ const init=Bun.spawnSync([rust,"vault","init","--no-migrate"],{env:process.env});assert.equal(init.exitCode,0,init.stderr.toString());
+ const {updateVault}=await import("../../src/vault/vault");
+ const names=["first","second","third"];
+ await updateVault(v=>{v.config.profiles.notes=names.map(name=>({name}))});
+ for(const [index,binary] of [bun,rust].entries()){
+   for(const [keys,expected] of [["2",["first","third"]],["a3",["third"]],["1i",["first"]],["a",[]]] as const){
+     const result=await choose(binary,"reauth",[["Select profiles to re-authenticate:",keys+"\r"]],!!expected.length);
+     assert.deepEqual([...result.matchAll(/Skipping notes \/ (\w+)/g)].map(m=>m[1]),expected);
+     if(!expected.length)assert(!result.includes("Done."));
+   }
+   const path=home+"/export"+index;
+   const args="vault export --file "+path+" --key "+key;
+   const select:Step=["What would you like to export?","sel\r"];
+   await choose(binary,args,[select,["Select profiles to export:","\r"]],false);
+   assert(!existsSync(path));
+   await choose(binary,args,[select,["Select profiles to export:","31\r"]]);
+   const snapshot=JSON.parse(await decryptVault(readFileSync(path,"utf8"),key));
+   assert.deepEqual(snapshot.config.profiles.notes.map(p=>p.name),["first","third"]);
+   const db=home+"/db"+index+".sqlite";
+   await choose(binary,"sql profile add --interactive --profile test"+index,
+     [["Database type","sQl\r"],["Database file path",db+"\r"]]);
+   assert(existsSync(db));
+   const query=Bun.spawnSync([rust,"sql","query","SELECT 42 AS n","--profile","test"+index],{env:process.env});
+   assert.equal(query.exitCode,0);
+   assert.match(query.stdout.toString(),/"n": 42/);
+   console.log(binary,"verified checkbox shortcuts, empty selection, selective export and SQLite setup by name");
+ }
+}finally{rmSync(home,{recursive:true,force:true})}

@@ -12,7 +12,7 @@ pub(crate) fn question(label: &str, secret: bool) -> Result<String> {
     if io::stdin().read_line(&mut line)? == 0 {
         eprintln!()
     }
-    Ok(line.trim().into())
+    Ok(line.trim_matches(js_space).into())
 }
 
 /// Keep watching a sign-in process while waiting for a hidden answer. A
@@ -69,7 +69,7 @@ pub(crate) fn pending_secret(label: &str, mut check: impl FnMut() -> Result<()>)
                 eprint!("\r\n");
             }
             return std::str::from_utf8(&bytes)
-                .map(|s| s.trim().to_owned())
+                .map(|s| s.trim_matches(js_space).to_owned())
                 .map_err(|_| invalid(format!("Invalid {label}")));
         }
     }
@@ -121,16 +121,16 @@ pub(crate) fn answer_or_ask(spec: &Value, given: Option<&str>) -> Result<String>
             question(&format!("? {label}{hint}: "), false)?
         }
     };
-    let value = if answer.trim().is_empty() {
-        default.unwrap_or_default().trim()
+    let value = if answer.trim_matches(js_space).is_empty() {
+        default.unwrap_or_default()
     } else {
-        answer.trim()
+        &answer
     };
     check_answer(spec, value)
 }
 
 fn check_answer(spec: &Value, value: &str) -> Result<String> {
-    let value = value.trim();
+    let value = value.trim_matches(js_space);
     let label = text(spec, "label");
     let kind = text(spec, "kind");
     let choices = items(spec, "choices");
@@ -146,7 +146,7 @@ fn check_answer(spec: &Value, value: &str) -> Result<String> {
             let valid = value
                 .split_once('@')
                 .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@'))
-                && !value.contains(char::is_whitespace);
+                && !value.contains(js_space);
             if !valid {
                 return Err(invalid(format!("{label} must be an email address")));
             }

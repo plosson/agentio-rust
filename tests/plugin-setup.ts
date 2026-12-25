@@ -50,6 +50,9 @@ try{
  check(["example","info","--json","--profile","sdk"],context);
  const choices=[{value:"blue",label:"Blue"},{value:"red",label:"Red"}];
  const cases:[any,string][]=[
+  [{kind:"text"},"\ufeff  text\ufeff\n"],[{kind:"text",default:"default"},"\ufeff\n"],
+  [{kind:"email"},"test@a\ufeffb\n"],[{kind:"email"},"test@a\u0085b\n"],
+  [{kind:"text"},"\u0085text\u0085\n"],[{kind:"url"},"\ufeffexample.org\n"],
   [{kind:"text"},"  trimmed  \n"],[{kind:"text"},"\n"],[{kind:"text"},""],
   [{kind:"text",required:false},"\n"],[{kind:"text",default:"sample",help:"Enter a name."}," \n"],
   [{kind:"text",default:"sample"},"other\n"],[{kind:"file"},"/tmp/example-not-created\n"],
@@ -57,7 +60,7 @@ try{
   ...["Example.org:443/path///?foo#bar","http://127.0.0.1:8080/hello/","ftp://invalid","https://user:pass@example.org","bad host",""].map(v=>[{kind:"url"},v+"\n"]),
   [{kind:"choice",choices,default:"red"},"blue\n"],[{kind:"choice",choices},"blue\n"],[{kind:"choice",choices,default:"invalid"},""],
   [{mode:"prompt",label:"Answer:"}," hello \n"],[{mode:"prompt",label:"Input "}," ok\n"],
-  ...["YES","y","N","no","true",""].map(v=>[{mode:"confirm"},v+"\n"]),
+  ...["YES","y","\ufeffY","\u0085y","N","no","true",""].map(v=>[{mode:"confirm"},v+"\n"]),
   [{mode:"terminal"},"test\n"],[{kind:"email",mode:"catch"},"invalid\n"]
  ] as [any,string][];
  for(const [spec,input] of cases)check(add,{label:"Value",...spec},input);
@@ -112,6 +115,9 @@ try{
  const pick={label:"Color",kind:"choice",choices,default:"red"};
  await interactive("color",pick,"2. Red","\r","red");
  await interactive("changed",pick,"2. Red","\x1b[A\r","blue");
+ const many={...pick,choices:[...choices,...Array.from({length:10},(_,i)=>({label:"Color "+i,value:"c"+i})),{label:"Émeraude",value:"green"}]};
+ await interactive("typed",many,"2. Red","Ém\r","green");
+ await interactive("number",many,"2. Red","11\r","c8");
  await interactive("hidden",{label:"Private",kind:"secret"},"Private: ","fixture-hidden-value\r","fixture-hidden-value");
  console.log("Concurrent profile creation, terminal choice defaults, arrow selection and hidden input passed");
 

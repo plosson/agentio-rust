@@ -320,7 +320,7 @@ pub fn confirm(question: &str) -> Result<bool> {
         eprintln!()
     }
     Ok(matches!(
-        line.trim().to_ascii_lowercase().as_str(),
+        line.trim_matches(js_space).to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
 }
@@ -335,7 +335,7 @@ pub fn prompt(label: &str, secret: bool) -> Result<String> {
         eprint!("{label}: ");
         std::io::stdin().read_line(&mut value)?;
     }
-    Ok(value.trim().to_owned())
+    Ok(value.trim_matches(js_space).to_owned())
 }
 fn syntax(message: String) -> Error {
     Error("CLI_SYNTAX", message)
@@ -481,7 +481,7 @@ pub fn decimal_prefix(input: &str) -> String {
 
 /// Normalize a server URL supplied to a plugin's URL question.
 pub fn server_answer(label: &str, input: &str) -> Result<String> {
-    let s = input.trim();
+    let s = input.trim_matches(js_space);
     if s.is_empty() {
         return Err(invalid(format!("{label} is required")));
     }
@@ -492,7 +492,7 @@ pub fn server_answer(label: &str, input: &str) -> Result<String> {
 /// Direct URL options use service-specific errors. SDK questions collapse
 /// these to the single validation message tied to their input label.
 pub fn server_url(input: &str, service: &str, example: &str) -> Result<String> {
-    let s = input.trim();
+    let s = input.trim_matches(js_space);
     let hint = format!("\nSuggestion: Example: --url {example}");
     if s.is_empty() {
         return Err(invalid(format!("The {service} URL is required{hint}")));
