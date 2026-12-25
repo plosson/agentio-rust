@@ -9,15 +9,13 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 mod client;
+mod facts;
 mod forget;
 mod input;
 use client::Client;
 pub use input::prepare;
 use input::{count, group};
 
-fn reason(e: &Error) -> &str {
-    e.1.split("\nSuggestion: ").next().unwrap_or_default()
-}
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
@@ -32,7 +30,7 @@ fn snippet(s: &str, n: usize) -> String {
 fn source(e: &Value) -> Value {
     let desc = text(e, "source_description");
     let field = |key: &str| {
-        desc.split_whitespace()
+        desc.split(js_space)
             .find_map(|s| s.strip_prefix(key).filter(|v| !v.is_empty()))
     };
     let reference = field("ref:").map(|s| {
@@ -48,8 +46,16 @@ fn source(e: &Value) -> Value {
     });
     json!({"ref":reference,"url":field("url:")})
 }
-fn episode(e: &Value) -> Value {
-    let src = source(e);
+fn episode_content(e: &Value) -> Result<&str> {
+    if e.is_null() {
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            "null is not an object (evaluating 'episode.uuid')".into(),
+        ));
+    }
+    if !e["content"].is_null() && !e["content"].is_string() {
+        return Err(Error("UNKNOWN_ERROR", r#"content.replace is not a function. (In 'content.replace(/^[^\n()]*\((?:user|assistant|system)\): /, "")', 'content.replace' is undefined)"#.into()));
+    }
     let raw = text(e, "content");
     let text = raw
         .split_once('(')
@@ -60,7 +66,30 @@ fn episode(e: &Value) -> Value {
                 .find_map(|s| tail.strip_prefix(s))
         })
         .unwrap_or(raw);
-    json!({"uuid":e["uuid"],"name":e["name"],"group":e["group_id"],"ref":src["ref"],"url":src["url"],"text":text,"created_at":e["created_at"],"valid_at":e["valid_at"],"source_description":e["source_description"].as_str().unwrap_or("")})
+    Ok(text)
+}
+fn episode(e: &Value) -> Result<Value> {
+    let text = episode_content(e)?;
+    let src = source(e);
+    let mut row = json!({});
+    for (field, key) in [("uuid", "uuid"), ("name", "name"), ("group_id", "group")] {
+        if let Some(value) = e.get(field) {
+            row[key] = value.clone();
+        }
+    }
+    row["ref"] = src["ref"].clone();
+    row["url"] = src["url"].clone();
+    row["text"] = text.into();
+    if let Some(created) = e.get("created_at") {
+        row["created_at"] = created.clone();
+    }
+    row["valid_at"] = e["valid_at"].clone();
+    row["source_description"] = e
+        .get("source_description")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!(""));
+    Ok(row)
 }
 fn ref_line(s: &Value) -> String {
     let mut parts = vec![];
@@ -153,7 +182,7 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
             Err(e) if e.0 == "AUTH_FAILED" => return Err(e),
             Err(e) => eprintln!(
                 "Warning: the server answers, but listing group {g} failed: {}",
-                reason(&e)
+                e.message()
             ),
         }
     }
@@ -240,102 +269,31 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
             client.call("POST", "/messages", json!({"group_id":g,"messages":[msg]}))?;
             json!({"uuid":uuid,"name":name,"group":g,"ref":r,"url":url,"source_description":desc,"queued":true})
         }
-        "forget" => return client.forget(g, r.ok_or_else(|| invalid("Missing --ref"))?, scan, a),
+        "forget" => {
+            return client.for_deletion().forget(
+                g,
+                r.ok_or_else(|| invalid("Missing --ref"))?,
+                scan,
+                a,
+            );
+        }
         "episodes" => {
             let eps = client
                 .episodes(g, if r.is_some() { scan.max(limit) } else { limit })?
                 .iter()
                 .map(episode)
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
                 .filter(|e| r.is_none_or(|v| e["ref"] == v))
                 .take(if r.is_some() { limit } else { usize::MAX })
                 .collect::<Vec<_>>();
             json!({"episodes":eps})
         }
-        "search" | "entity" => {
-            let query = a.arg(0)?;
-            let max = if op == "entity" { limit.max(20) } else { limit };
-            let res=client.call("POST","/search",json!({"group_ids":(!groups.is_empty()).then_some(&groups),"query":query,"max_facts":max}))?;
-            let mut facts = res["facts"].as_array().cloned().unwrap_or_default();
-            let mut node = None;
-            if op == "entity" {
-                let needle = query.trim().to_lowercase();
-                let mentions = |e: &Value| {
-                    ["fact", "name"]
-                        .iter()
-                        .any(|k| e[k].as_str().unwrap_or("").to_lowercase().contains(&needle))
-                };
-                facts.retain(mentions);
-                let mut counts = serde_json::Map::new();
-                for f in &facts {
-                    for k in ["source_node_uuid", "target_node_uuid"] {
-                        if let Some(n) = f[k].as_str() {
-                            let total = counts.get(n).and_then(Value::as_u64).unwrap_or(0) + 1;
-                            counts.insert(n.into(), total.into());
-                        }
-                    }
-                }
-                node = counts
-                    .iter()
-                    .rev()
-                    .max_by_key(|(_, n)| n.as_u64())
-                    .map(|(n, _)| n.clone());
-                if let Some(ref n) = node {
-                    let more=client.call("POST","/get-memory",json!({"group_id":g,"max_facts":limit,"center_node_uuid":n,"messages":[{"content":query,"role_type":"user","role":null}]}))?;
-                    let mut seen = HashSet::new();
-                    facts = more["facts"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .chain(&facts)
-                        .filter(|f| {
-                            f["source_node_uuid"] == *n
-                                || f["target_node_uuid"] == *n
-                                || mentions(f)
-                        })
-                        .filter(|f| seen.insert(f["uuid"].clone()))
-                        .take(limit)
-                        .cloned()
-                        .collect();
-                }
-            }
-            let mut known = HashMap::new();
-            if facts
-                .iter()
-                .any(|f| f["episodes"].as_array().is_some_and(|v| !v.is_empty()))
-            {
-                for grp in groups {
-                    for e in client.episodes(grp, scan)? {
-                        if let Some(id) = e["uuid"].as_str() {
-                            known.insert(id.to_owned(), source(&e));
-                        }
-                    }
-                }
-            }
-            for f in &mut facts {
-                if !f["episodes"].is_array() {
-                    f["episodes"] = json!([]);
-                }
-                let refs = f["episodes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|e| {
-                        let s = known.get(e.as_str().unwrap_or("")).unwrap_or(&Value::Null);
-                        json!({"episode":e,"ref":s["ref"],"url":s["url"]})
-                    })
-                    .collect::<Vec<_>>();
-                f["sources"] = json!(refs);
-            }
-            if op == "entity" {
-                json!({"entity":query,"group":g,"node":node,"facts":facts})
-            } else {
-                json!({"facts":facts})
-            }
-        }
+        "search" | "entity" => client.lookup(a.arg(0)?, &groups, limit, scan, op == "entity")?,
         _ => return Err(invalid("Unknown memory command")),
     };
     if a.has("json") {
-        println!("{output:#}");
+        println!("{}", js_json(&output, true));
         return Ok(());
     }
     let s = |v: &Value| v.as_str().unwrap_or("").to_owned();
@@ -359,8 +317,8 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
                         .as_str()
                         .filter(|n| !n.is_empty())
                         .unwrap_or("(unnamed)"),
-                    s(&e["uuid"]),
-                    s(&e["group"]),
+                    js_field(e, "uuid"),
+                    js_field(e, "group"),
                     ref_line(e)
                 );
                 if let Some(v) = e["valid_at"].as_str().filter(|v| !v.is_empty()) {
@@ -371,7 +329,7 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
                     .chars()
                     .filter_map(|ch| {
                         let prev = space;
-                        space = ch.is_whitespace();
+                        space = js_space(ch);
                         if !space {
                             Some(ch)
                         } else if prev {
@@ -406,8 +364,8 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
             for f in facts {
                 println!(
                     "{}\n  Fact: {}{}",
-                    s(&f["fact"]),
-                    s(&f["uuid"]),
+                    js_field(f, "fact"),
+                    js_field(f, "uuid"),
                     f["name"]
                         .as_str()
                         .filter(|n| !n.is_empty())

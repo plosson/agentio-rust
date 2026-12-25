@@ -25,7 +25,7 @@ run_dev bun tests/spotify-cli.ts
 docker run --network none --rm -e TZ=Europe/Brussels "$image_prefix:dev" cargo test --release --offline --locked -- --ignored compare_bun_spotify_commands compare_bun_chat slack::compare_bun_slack
 run_dev bun tests/atlassian-cli.ts
 run_dev bun tests/discourse.ts
-run_dev bun tests/memory.ts
+run_dev env TZ=Europe/Brussels bun tests/memory.ts
 run_dev bun tests/notes.ts
 run_dev bun tests/elastic.ts
 run_dev bun tests/recommand.ts

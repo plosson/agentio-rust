@@ -10,6 +10,26 @@ pub(crate) fn option(raw: &str, flag: &str) -> super::Result<DateTime<Utc>> {
         })
 }
 
+/// Date constructor inputs used for Graphiti timestamps and Recommand
+/// document ordering. Legacy calendar formats use local midnight.
+pub(crate) fn date_millis(raw: &str) -> Option<i64> {
+    absolute_time(raw).or_else(|| {
+        let input = raw.trim_matches(super::js_space);
+        [
+            "%m/%d/%Y",
+            "%Y/%m/%d",
+            "%B %d, %Y",
+            "%d %B %Y",
+            "%b %d, %Y",
+            "%d %b %Y",
+        ]
+        .iter()
+        .find_map(|format| chrono::NaiveDate::parse_from_str(input, format).ok())
+        .and_then(|date| local_datetime(date.and_time(chrono::NaiveTime::MIN)))
+        .map(|t| t.timestamp_millis())
+    })
+}
+
 // Date-only ISO values use UTC. Local date-times use the host time zone,
 // while Z and explicit offsets describe an instant regardless of local time.
 pub(crate) fn absolute_time(raw: &str) -> Option<i64> {

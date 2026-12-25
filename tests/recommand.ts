@@ -41,6 +41,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    const document={id:"d"+page,createdAt:page===1?"2025-01-03T00:00:00Z":"2025-01-01T10:00:00Z",direction:"outgoing",type:"invoice",
      receiverId:"0208:0100",deliveryStatus:"delivered",parsed:{invoiceNumber:mode==="letters"?"ABC":"INV-0099-A"},xml:mode==="no-xml"?null:"<invoice/>"};
    if(mode==="date-only")document.createdAt=page===1?"2025-01-02":"2025-01-03";
+   if(mode==="month-only")document.createdAt=page===1?"2025-01":"2025-02";
+   if(mode==="local-time")document.createdAt=page===1?"2025-03-30T01:15":"2025-03-30T03:45";
+   if(mode==="calendar")document.createdAt=page===1?"March 14, 2026":"03/15/2026";
    if(mode==="fraction")document.createdAt="2025-01-03T00:00:00.000"+page+"Z";
    if(mode==="invalid-first"&&page===1)document.createdAt="invalid";
    if(mode==="sparse"){delete document.receiverId;delete document.deliveryStatus}
@@ -132,7 +135,7 @@ const partial=await compare(["documents","mark-read","d1","..","d2"],"",false);
 assert.deepEqual(partial.calls.map(c=>c[1]),["/base/api/v1/documents/d1/mark-as-read"]);
 await compare(["companies","identifiers","get"," c_1 "," item / 1 "]);
 await compare(["suppliers","label"," supplier "," label / 1 "]);
-for(const mode of ["date-only","fraction","invalid-first","sparse"])await compare(["documents","next-number","--json"],mode);
+for(const mode of ["date-only","month-only","local-time","calendar","fraction","invalid-first","sparse"])await compare(["documents","next-number","--json"],mode);
 for(const date of ["2026-02-29","2026-04-31"])await compare(["documents","list","--from",date]);
 for(const date of ["2026-04-32","2026-12-00","2026-13-01","2026-4-10","2026-00-01"])await compare(["documents","list","--to",date],"",false);
 await compare(["labels","list","--page","9007199254740993"]);

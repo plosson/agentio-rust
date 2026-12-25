@@ -4,30 +4,34 @@ use std::time::Duration;
 pub(super) struct Client<'a> {
     pub base: &'a str,
     token: &'a str,
+    same_origin: bool,
 }
 fn detail(data: &Value, raw: &str) -> Option<String> {
     if data.is_null() {
-        let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = raw
+            .split(js_space)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         if line.is_empty() || line.starts_with('<') {
             return None;
         }
         return Some(snippet(&line, 300));
     }
     match &data["detail"] {
-        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Value::String(s) if !s.trim_matches(js_space).is_empty() => {
+            Some(s.trim_matches(js_space).to_owned())
+        }
         Value::Array(parts) if !parts.is_empty() => Some(
             parts
                 .iter()
                 .map(|p| {
-                    let loc = items(p, "loc")
+                    let parts = items(p, "loc")
                         .iter()
                         .filter(|v| *v != "body")
-                        .map(|v| match v {
-                            Value::String(s) => s.clone(),
-                            _ => v.to_string(),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(".");
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let loc = js_join(&parts, ".");
                     let msg = p["msg"].as_str().unwrap_or("invalid");
                     if loc.is_empty() {
                         msg.to_owned()
@@ -48,23 +52,30 @@ impl<'a> Client<'a> {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| config("Missing token"))?;
-        Ok(Self { base, token })
+        Ok(Self {
+            base,
+            token,
+            same_origin: false,
+        })
     }
     pub fn probe(c: &'a Value, token: &'a str) -> Result<Self> {
         Ok(Self {
             base: crate::services::profile_base(c, "memory")?,
             token,
+            same_origin: false,
         })
+    }
+    pub fn for_deletion(mut self) -> Self {
+        // IDs obtained while planning will later be deleted with credentials.
+        // Never allow an anonymous redirect target to supply that plan.
+        self.same_origin = true;
+        self
     }
     fn error(&self, status: u16, data: &Value, raw: &str) -> Error {
         let base = self.base;
-        let message = detail(data, raw).map(|s| {
-            if self.token.is_empty() {
-                s
-            } else {
-                s.replace(self.token, "[token]")
-            }
-        });
+        let message = detail(data, raw)
+            .filter(|s| !s.is_empty())
+            .map(|s| crate::oauth::redact_with(s, [self.token], "[token]"));
         match status{
             401|403=>Error("AUTH_FAILED",format!("The Graphiti server at {base} refused the token\nSuggestion: Check the proxy's bearer token, then run: agentio memory profile add")),
             404=>Error("NOT_FOUND",format!("{}\nSuggestion: Check the profile URL, and the id (see: agentio memory episodes)",message.unwrap_or_else(||format!("Not found on the Graphiti server at {base}")))),
@@ -81,15 +92,31 @@ impl<'a> Client<'a> {
         let url = format!("{}{path}", self.base);
         let mut attempt = 0;
         loop {
-            let response = crate::services::request_following_redirects(
+            let response = crate::services::follow_redirects(
                 method,
                 &url,
-                Some(self.token),
-                &payload,
-                "application/json",
                 Duration::from_secs(60),
                 crate::services::FETCH_REDIRECT_LIMIT,
+                |verb, target, authorized, remaining| {
+                    if self.same_origin && !authorized {
+                        return Err(Error(
+                            "API_ERROR",
+                            "Refusing a cross-origin redirect while forgetting a document".into(),
+                        ));
+                    }
+                    crate::services::request_with(
+                        &crate::services::http_agent(remaining),
+                        verb,
+                        target,
+                        authorized.then_some(self.token),
+                        &payload,
+                        "application/json",
+                    )
+                },
             );
+            if let Err(e @ Error("API_ERROR", _)) = response {
+                return Err(e);
+            }
             // The ingestion queue may already have accepted a message when
             // the connection drops. Never submit the same message twice.
             if path != "/messages"

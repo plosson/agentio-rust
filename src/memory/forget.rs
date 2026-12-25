@@ -29,9 +29,16 @@ impl Client<'_> {
         let mut edges = Vec::new();
         let mut seen = HashSet::new();
         for row in self.episodes(g, scan)? {
+            if row.is_null() {
+                return Err(Error(
+                    "UNKNOWN_ERROR",
+                    "null is not an object (evaluating 'e.source_description')".into(),
+                ));
+            }
             if source(&row)["ref"] != r {
                 continue;
             }
+            episode_content(&row)?;
             if row["group_id"] != g {
                 return Err(Error(
                     "API_ERROR",
@@ -55,6 +62,12 @@ impl Client<'_> {
                 Err(Error("NOT_FOUND", _)) => continue,
                 result => result?,
             };
+            if !fact.is_object() || fact.get("uuid").is_some_and(|id| id != &edge) {
+                return Err(Error(
+                    "API_ERROR",
+                    "Graphiti returned an unexpected fact while planning deletion".into(),
+                ));
+            }
             if items(&fact, "episodes")
                 .iter()
                 .all(|v| v.as_str().is_some_and(|id| forgotten.contains(id)))
@@ -102,7 +115,7 @@ impl Client<'_> {
                 match self.call("DELETE", &path(kind, &id)?, Value::Null) {
                     Ok(_) | Err(Error("NOT_FOUND", _)) => done.push(id),
                     Err(e) if e.0 == "AUTH_FAILED" => return Err(e),
-                    Err(e) => failed.push(json!({"uuid":id,"kind":kind,"error":reason(&e)})),
+                    Err(e) => failed.push(json!({"uuid":id,"kind":kind,"error":e.message()})),
                 }
             }
         }

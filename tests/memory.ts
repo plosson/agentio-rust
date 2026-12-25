@@ -14,6 +14,11 @@ const facts=[f,{...f,uuid:"shared",fact:"Sam moved",source_node_uuid:"c",episode
   {...f,uuid:"other",name:"",fact:"Dogs bark",episodes:null}];
 let mode="",count=0;
 const calls:any[]=[];
+let foreignCalls=0;
+const foreign=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){
+  foreignCalls++;
+  return Response.json(rows);
+}});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url),path=u.pathname.replace(/^\/graph/,"");
   assert.equal(req.headers.get("authorization"),"Bearer "+token);
@@ -21,8 +26,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const body=await req.text();
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),body]);
   const error=(status:number)=>Response.json({detail:"error "+token},{status});
+  if(mode==="foreign-plan"&&path.startsWith("/episodes/"))return Response.redirect(foreign.url.href,307);
+  if(mode==="foreign-fact"&&path.startsWith("/entity-edge/"))return Response.redirect(foreign.url.href,307);
+  if(mode==="wrong-id"&&path.endsWith("/shared"))return Response.json(f);
+  if(mode==="wrong-group"&&path.startsWith("/episodes/"))return Response.json([{...ep,group_id:"wrong"}]);
   if(mode==="moved"&&!u.search)return new Response(null,{status:308,headers:{location:u.pathname+"?next=1"}});
   if(mode==="retry"&&calls.length<=2)return error(501+calls.length);
+  if(mode==="bom-error")return new Response("\ufeff  failed\ufeff"+token+"\u0085end",{status:500});
+  if(mode==="detail")return Response.json({detail:[{loc:["body",null,["ref",1],{key:"id"}],msg:"missing"}]},{status:422});
   if(mode==="html")return new Response("<html>error</html>",{status:500});
   if(mode==="plain")return new Response(" failed\n   "+token,{status:500});
   if(mode==="bad")return new Response("bad json");
@@ -30,9 +41,25 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(Number(mode))return error(Number(mode));
   if(path==="/healthcheck")return Response.json({status:mode==="sick"?"unhealthy":"healthy"});
   if(path==="/messages")return Response.json({ok:true},{status:202});
+  if(path==="/search"||path==="/get-memory"){
+    if(mode==="object-facts"||mode==="object-around"&&path==="/get-memory")return Response.json({facts:{}});
+    if(mode==="bad-name")return Response.json({facts:[{fact:"different",name:42}]});
+    if(mode==="bad-fact")return Response.json({facts:[{fact:42}]});
+    if(mode==="scalar")return Response.json(false);
+    if(mode==="null-fact")return Response.json({facts:[null]});
+    if(mode==="missing-fact")return Response.json({facts:[{}]});
+    if(mode==="no-node")return Response.json({facts:[{uuid:"u",fact:"Sam",name:"N"}]});
+    if(mode==="primitive")return Response.json({facts:[42,{},false]});
+    if(mode==="decimal")return new Response('{"facts":[{"uuid":"u","fact":"Sam","score":1.0,"extra":{"z":0,"1":-0.0}}]}');
+    if(mode==="duplicate")return Response.json({facts:[f,f,{...f,uuid:"other",name:"Other",episodes:[]}]});
+  }
   if(path==="/search")return Response.json({facts:mode==="empty"?[]:facts});
   if(path==="/get-memory")return Response.json({facts:[{...f,uuid:"nearby",fact:"Airport"},f]});
   if(path.startsWith("/episodes/")){
+    if(mode==="sparse")return Response.json([{}, {uuid:"e",name:null,content:null,source_description:null}]);
+    if(mode==="null-row")return Response.json([null]);
+    if(mode==="number-content")return Response.json([{...ep,content:42}]);
+    if(mode==="spaces")return Response.json([{...ep,source_description:"meta\ufeffref:doc%201\ufeffurl:https://example.org/a",content:"Sam(assistant): hello\ufeff \ufeffworld\u0085!"}]);
     if(mode==="warn")return error(500);
     if(mode==="denied")return error(403);
     if(mode==="object")return Response.json({});
@@ -51,7 +78,7 @@ const base=server.url.origin+"/graph";
 async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun"){
   calls.length=0;
   const env={...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic memory passphrase",
-    AGENTIO_MEMORY_TOKEN:token,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+    AGENTIO_MEMORY_TOKEN:mode==="prompt"?"":token,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
   const child=Bun.spawn([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   assert(!out.includes(token)&&!err.includes(token),"credential exposed");
@@ -76,12 +103,42 @@ async function compare(args:string[],scenario="",input="",ok=true){
 const setup=["profile","add"];
 await compare([...setup,"main","--url",base+"/","--token-stdin","--group"," work "],"",token+"\n");
 await compare([...setup,"bare","--url",base]);
+await compare([...setup,"prompt","--url",base],"prompt",token+"\n");
 await compare([...setup,"reader","--url",base,"--read-only","--group","work"]);
 for(const mode of ["warn","empty","denied","sick","401"])
   await compare([...setup,"test"+mode,"--url",base,"--group","work"],mode,"",["warn","empty"].includes(mode));
 for(const flags of [["--token-stdin"],["--group","a b"],["--profile","x"],["--url","file:///tmp"]])
   await compare([...setup,"bad","--url",base,...flags],"","",false);
 const main=["--profile","main"],add=["add","--ref"," doc 1 ",...main],forget=["forget","--ref","doc 1",...main];
+for(const time of ["2026","2026-03","2026-02-29","2026-03-14T01:00Z","2026-03-14T24:00:00Z","2026-03-14T01:02:03.1234567+0200",
+ "2026-03-14T00:00:00z","2026-03-29T02:30","2026-10-25T02:30","03/14/2026","2026/03/14","March 14, 2026","14 March 2026"])
+  await compare([...add,"--time",time,"--text","meeting"]);
+for(const time of [" 2026-03-14T00:00:00Z ","2026-03-14T24:01Z","2026-03-14T23:59:60Z","2026-00-01","2026-03-32"])
+  await compare([...add,"--time",time,"--text","invalid"],"","",false);
+await compare(["add","--ref","\ufeffa b\ufeff","--name","\ufeffName\ufeff","--url","\ufeffhttps://example.org/\ufeff","--text","ok",...main]);
+await compare(["episodes","--ref","\ufeffdoc 1\ufeff","--scan","\ufeff3\ufeff","--limit","\ufeff1\ufeff",...main],"spaces");
+await compare(["search","x","--group","\ufeffwork\ufeff","--group","work",...main],"spaces");
+await compare(["entity","\ufeffSam\ufeff",...main],"duplicate");
+await compare(["search","\ufeff",...main],"","",false);
+await compare(["episodes","--group","\u0085work",...main],"","",false);
+for(const scenario of ["sparse","spaces","null-row","number-content"])
+  for(const flags of [[],["--json"]])await compare(["episodes",...main,...flags],scenario,"",["sparse","spaces"].includes(scenario));
+for(const scenario of ["primitive","decimal","null-fact","missing-fact"])
+  await compare(["search","x",...main,"--json"],scenario,"",scenario!=="null-fact");
+for(const scenario of ["duplicate","no-node","missing-fact","null-fact"])
+  await compare(["entity","Sam",...main,"--json"],scenario,"",["duplicate","no-node"].includes(scenario));
+for(const scenario of ["bom-error","detail"])await compare(["episodes",...main],scenario,"",false);
+await compare([...forget,"--yes"],"spaces");
+for(const scenario of ["bad-name","bad-fact","object-facts","object-around"])await compare(["entity","Sam",...main],scenario,"",false);
+await compare(["search","Sam",...main],"scalar");
+for(const scenario of ["null-row","number-content"])await compare([...forget,"--yes"],scenario,"",false);
+for(const scenario of ["wrong-id","wrong-group","foreign-plan","foreign-fact"]){
+  mode=scenario;
+  const result=await run(rust,["memory",...forget,"--yes"]);
+  assert.equal(result.code,5,scenario+" "+result.err);
+  assert(!result.calls.some(c=>c[0]==="DELETE"));
+  assert.equal(foreignCalls,0);
+}
 await compare(["search","Sam",...main],"moved");
 for(const json of [[],["--json"]]){
   await compare([...add,"--time","2026-03-14","--text"," an idea ","--url","HTTPS://EXAMPLE.ORG/a b",...json]);
@@ -112,5 +169,5 @@ for(const [answer,expected] of [["n","Cancelled"],["yes","Forgot ref doc 1"]]){
   assert(result.out.includes(expected),result.out);
   assert.equal(result.calls.filter(c=>c[0]==="DELETE").length,answer==="yes"?4:0);
 }
-server.stop(true);
+foreign.stop(true);server.stop(true);
 console.log("Matched "+count+" Memory CLI cases including requests, output, retries and partial deletions");

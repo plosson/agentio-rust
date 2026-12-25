@@ -79,17 +79,7 @@ fn all(api: &Api, mut params: Vec<(&str, String)>, progress: bool) -> Result<Vec
     unreachable!()
 }
 fn created_at(row: &Value) -> f64 {
-    let raw = text(row, "createdAt");
-    chrono::DateTime::parse_from_rfc3339(raw)
-        .map(|d| d.timestamp_millis())
-        .or_else(|_| {
-            chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").map(|d| {
-                d.and_time(chrono::NaiveTime::MIN)
-                    .and_utc()
-                    .timestamp_millis()
-            })
-        })
-        .map_or(f64::NAN, |ms| ms as f64)
+    dates::date_millis(text(row, "createdAt")).map_or(f64::NAN, |ms| ms as f64)
 }
 fn latest(api: &Api, a: &Args, op: &str) -> Result<()> {
     let kind = match a.get("type").unwrap_or("invoice") {
