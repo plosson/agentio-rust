@@ -25,11 +25,37 @@ const calls:any[]=[];
 const file={".tag":"file",name:"fixture.bin",id:"id:5",path_display:"/Folder/fixture.bin",size:2050,rev:"rev1",server_modified:"2026-03-01T10:00:00Z",content_hash:"hash"};
 const folder={".tag":"folder",name:"Folder",path_lower:"/folder"};
 const deleted={".tag":"deleted",name:"old",path_lower:"/old"};
+const other=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  calls.push(["external",req.method,req.headers.get("authorization"),req.headers.get("Dropbox-API-Arg"),(await req.arrayBuffer()).byteLength]);
+  return Response.redirect(server.url.origin+"/moved",302);
+}});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,maxRequestBodySize:200*1024*1024,async fetch(req){
   const path=new URL(req.url).pathname;
   const auth=req.headers.get("authorization");
+  if(mode.startsWith("redirect-") && !(path.endsWith("get_metadata") && mode.includes("download"))){
+    const data=await req.arrayBuffer();
+    const arg=req.headers.get("Dropbox-API-Arg");
+    const mime=req.headers.get("content-type")?.split(";")[0]??null;
+    const value=mime==="application/json"?JSON.parse(new TextDecoder().decode(data)):
+      mime==="application/x-www-form-urlencoded"?Object.fromEntries(new URLSearchParams(new TextDecoder().decode(data))):Bun.hash(data).toString();
+    calls.push([path,req.method,auth,arg?JSON.parse(arg):null,mime,value,data.byteLength]);
+    if(mode==="redirect-loop")return new Response(null,{status:307,headers:{location:"/again"}});
+    if(path!=="/moved"){
+      const location=mode.startsWith("redirect-cross")?other.url.origin+"/cross":"/moved";
+      return new Response(null,{status:Number(mode.split("-").at(-1))||302,headers:{location}});
+    }
+    if(mode.includes("download"))return new Response(new Uint8Array([0,255,1,2]));
+    if(mode.includes("token"))return Response.json({access_token:"new-access",refresh_token:"fresh",expires_in:3600});
+    if(mode==="redirect-error")return new Response("denied",{status:403});
+    return Response.json(file);
+  }
+  if(mode==="bom"&&path!=="/oauth2/token"){
+    calls.push([path,req.method,auth,await req.json()]);
+    return new Response("\ufeff"+JSON.stringify(file));
+  }
   if(path==="/oauth2/token"){
     calls.push([path,req.method,auth,Object.fromEntries(new URLSearchParams(await req.text()))]);
+    if(mode==="bom")return new Response("\ufeff"+JSON.stringify({access_token:"new-access",refresh_token:"fresh",expires_in:3600}));
     if(Number(mode))return new Response("denied",{status:Number(mode)});
     if(mode==="invalid")return new Response("not JSON");
     return Response.json({access_token:"new-access",refresh_token:mode==="missing"?undefined:"fresh",expires_in:mode==="short"?30.5:mode==="string"?"7200":mode==="omitted"?undefined:mode==="null"?null:mode==="bad-life"?"oops":14400,account_id:"replacement"});
@@ -37,6 +63,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,maxRequestBodySize:200*1024*
   if(path.startsWith("/content/")){
     const bytes=await req.arrayBuffer();
     calls.push([path,req.method,auth,JSON.parse(req.headers.get("Dropbox-API-Arg")!),bytes.byteLength,Bun.hash(bytes).toString()]);
+    if(mode==="session-move"&&path.endsWith("append_v2")&&calls.length===2)
+      return new Response(null,{status:307,headers:{location:"/content/replayed/append_v2"}});
     if(mode==="download-error")return new Response("missing",{status:404});
     if(path.includes("/download"))return new Response(new Uint8Array([0,10,255,194,0]));
     if(path.endsWith("/start"))return Response.json({session_id:"session"});
@@ -44,6 +72,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,maxRequestBodySize:200*1024*
     return Response.json(mode==="minimal"?{}:file);
   }
   calls.push([path,req.method,auth,await req.json()]);
+  if(mode==="error-bom")return new Response("\ufeff"+JSON.stringify({error_summary:"\ufeffpath/not_found/...\ufeff"}),{status:409});
+  if(mode==="sizes")return Response.json({entries:[0,1280,2304,1048576,1342177280,1099511627776].map(size=>({...file,size,server_modified:"today"}))});
+  if(mode==="missing-cursor")return Response.json({entries:[file],has_more:path.endsWith("list_folder")});
+  if(mode.startsWith("raw:"))return new Response(mode.slice(4));
+  if(mode==="bad-page")return Response.json(path.endsWith("continue")?{entries:[null]}:{entries:[file],has_more:true,cursor:"next"});
+  if(mode==="echo")return new Response('{"error_summary":"denied fixture-\\u0062earer"}',{status:403});
+  if(mode==="sparse")return Response.json({});
   if(Number(mode))return new Response("  denied  ",{status:Number(mode)});
   if(mode.startsWith("err-"))return Response.json({error_summary:mode.slice(4)+"/..."},{status:409});
   const metadata=mode==="folder"?folder:file;
@@ -75,6 +110,14 @@ function download(path?:string){
   unlinkSync(path);
   return bytes;
 }
+async function rust(args:readonly string[],ro=false,hub=false,input=""){
+  const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","dropbox::comparison::fixture","--ignored","--nocapture"],{
+    env:{...process.env,DROPBOX_ARGS:JSON.stringify(args),DROPBOX_FIXTURE:server.url.origin,...(ro?{DROPBOX_READ_ONLY:"1"}:{}),...(hub?{DROPBOX_REMOTE:"1"}:{})},
+    stdout:"pipe",stderr:"pipe",stdin:input?Buffer.from(input):"ignore"
+  });
+  const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  return {code,out,err};
+}
 async function check(argv:string[],scenario="",input="",ro=false,hub=false,output?:string){
   mode=scenario; stdin=input; readOnly=ro; remote=hub; diagnostics="";
   const start=Date.now();
@@ -95,19 +138,24 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
       const {accessToken,expiresIn}=await oauth.refreshDropboxToken("demo","fixture-refresh");
       expected=JSON.stringify({...credentials,accessToken,expiryDate:Date.now()+expiresIn*1000});
     }else await program.parseAsync(args,{from:"user"});
-  }catch(e){if(!e.code)throw e;diagnostics+=e.code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
+  }catch(e){if(!e.code&&!((scenario.startsWith("raw:")||scenario==="bad-page")&&(e instanceof TypeError||e instanceof SyntaxError)))throw e;diagnostics+=(e.code??"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
   finally{console.log=log;console.error=error}
   const reference=calls.splice(0),bytes=download(output);
-  const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","dropbox::comparison::fixture","--ignored","--nocapture"],{
-    env:{...process.env,DROPBOX_ARGS:JSON.stringify(args),DROPBOX_FIXTURE:server.url.origin,...(ro?{DROPBOX_READ_ONLY:"1"}:{}),...(hub?{DROPBOX_REMOTE:"1"}:{})},
-    stdout:"pipe",stderr:"pipe",stdin:input?Buffer.from(input):"ignore"
-  });
-  const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  const {code,out,err}=await rust(args,ro,hub,input);
   const actual=out.split("BEGIN OUTPUT\n")[1]?.split("END OUTPUT")[0];
   const requests=calls.splice(0),received=download(output);
   try{
     assert.equal(code,0,err);
     assert.deepEqual(requests,reference);
+    if(scenario==="redirect-cross"){
+      assert.deepEqual(requests[1],["external","GET",null,null,0]);
+      assert.equal(requests[2][2],null);
+    }
+    if(scenario==="redirect-loop")assert.equal(requests.length,127);
+    if(scenario==="session-move"){
+      assert.equal(requests[2][0],"/content/replayed/append_v2");
+      assert.deepEqual(requests[1].slice(1),requests[2].slice(1));
+    }
     assert.deepEqual(received,bytes);
     assert.equal(err,diagnostics);
     if(token&&expected){
@@ -127,15 +175,34 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
 }
 const dir=mkdtempSync("/tmp/dbx-"),local=dir+"/input",dest=dir+"/out";
 writeFileSync(local,new Uint8Array([0,1,255,16]));
+for(const status of [301,302,303,307,308]){
+  await check(["get","file"],"redirect-"+status);
+  await check(["put",local,"--path","café/🌲"],"redirect-"+status);
+  await check(["download","file","--output",dest],"redirect-download-"+status,"",false,false,dest);
+  for(const operation of ["initial","refresh"])await check([operation],"redirect-token-"+status);
+}
+for(const mode of ["redirect-cross","redirect-error","redirect-loop","bom","error-bom"])await check(["get","file"],mode);
+for(const operation of ["initial","refresh"])await check([operation],"bom");
+for(const args of [["list"],["get","file"],["account"],["search","--query","test"]]){
+  for(const raw of ["","null","not JSON","{","<html>"])await check(args,"raw:"+raw);
+}
+for(const body of [{},{entries:null,matches:null},{entries:3,matches:3},{entries:[null],matches:[null]}]){
+  for(const args of [["list"],["search","--query","test"]])await check(args,"raw:"+JSON.stringify(body));
+}
+await check(["list"],"bad-page");
+await check(["list"],"sizes");
+await check(["list"],"missing-cursor");
+await check(["account"],"sparse");
+await check(["put",local,"--path","folder/\ufeff"]);
 await check(["authorize"]);
 await check(["account"]);
-for(const path of ["/","."," x/y/ ","id:x/","ns:123/","rev:x/","café/🌲"])await check(["get",path]);
+for(const path of ["/","."," x/y/ ","id:x/","ns:123/","rev:x/","café/🌲","\ufeffroot/\ufeff","\u0085root\u0085"])await check(["get",path]);
 await check(["get","Folder"],"folder");
 await check(["list"]);
 await check(["list","x","--recursive","--folders","--limit","1"]);
 await check(["list","--limit","3000"],"repeat");
 await check(["search","--query","test","--path","folder","--filename-only","--limit","1200"]);
-for(const n of ["0","-1","no","1foo","1.2"]){
+for(const n of ["0","-1","no","1foo","1.2","\ufeff2","\u00852","9".repeat(80)]){
   await check(["list","--limit",n]);
   await check(["search","--query","test","--limit",n]);
 }
@@ -151,7 +218,10 @@ await check(["put",dir+"/missing"]);
 for(const mb of [8,150]){
   truncateSync(local,mb*1024*1024+1);
   await check(["put",local,"--path","large","--overwrite"]);
-  if(mb===150)truncateSync(local,4);
+  if(mb===150){
+    await check(["put",local,"--path","large","--overwrite"],"session-move");
+    truncateSync(local,4);
+  }
 }
 for(const args of [["move","from","to"],["copy","from","to"],["mkdir","path"],["delete","path","--force"],["link","path"],["put",local]]){
   await check(args);
@@ -163,6 +233,31 @@ await check(["link","file","--temporary"],"","",true);
 for(const scenario of ["existing","empty"])await check(["link","path"],scenario);
 for(const scenario of ["400","401","403","404","429","500","err-path/not_found","err-malformed_path","err-conflict","err-no_write_permission","err-insufficient_space"])await check(["get","file"],scenario);
 for(const op of ["initial","refresh"])for(const scenario of ["","short","string","omitted","null","bad-life","missing","invalid","400","401","403","429","500"])await check([op],scenario);
-server.stop(true);
+// Rust additionally protects file paths on redirected reads and refuses
+// to forward file or OAuth bodies to a different origin.
+for(const [scenario,args] of [
+  ["redirect-cross-307",["dropbox","put",local]],
+  ["redirect-cross-308",["refresh"]],
+  ["redirect-cross-302",["dropbox","put",local]],
+  ["echo",["dropbox","get","file"]]
+] as const){
+  mode=scenario;
+  const {code,out,err}=await rust(args);
+  assert.equal(code,0);
+  assert.doesNotMatch(out+err,/fixture-bearer|fixture-refresh/);
+  const trace=calls.splice(0);
+  if(mode==="echo"){
+    assert.match(err,/denied \[redacted\]/);
+  }else if(mode==="redirect-cross-302"){
+    assert.equal(err,"");
+    assert.deepEqual(trace[1],["external","GET",null,null,0]);
+    assert.deepEqual(trace[2].slice(1,4),["GET",null,null]);
+  }else{
+    assert.match(err,/NETWORK_ERROR/);
+    assert.equal(trace.length,1);
+  }
+}
+console.log("Dropbox foreign redirect, body replay and decoded token redaction guards passed");
+server.stop(true);other.stop(true);
 assert.equal(failures,0);
 console.log("Matched "+count+" Dropbox operations, transfers and OAuth exchanges");

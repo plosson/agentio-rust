@@ -21,25 +21,15 @@ fn exchange(
     fields: &[(&str, &str)],
     initial: bool,
 ) -> Result<Value> {
-    let mut response = agent()
-        .post(endpoint)
-        .header("Accept", "application/json")
-        .send_form(fields.iter().copied())
-        .map_err(|error| {
-            let reason = crate::services::fetch_reason(endpoint, error)
-                .unwrap_or_else(|| "Request failed".into());
-            Error(
-                "NETWORK_ERROR",
-                format!("Could not reach the Dropbox token endpoint: {reason}"),
-            )
-        })?;
+    let mut response = post(&agent(), endpoint, None, &Value::Null, Body::Token(fields))?;
     let status = response.status();
     let raw = response
         .body_mut()
         .with_config()
         .limit(1024 * 1024)
-        .read_to_string()
+        .read_to_vec()
         .map_err(|_| Error("API_ERROR", "Invalid Dropbox token response".into()))?;
+    let raw = fetch_text(&raw).into_owned();
     let parsed = serde_json::from_str::<Value>(&raw);
     if !status.is_success() || parsed.is_err() {
         let tokens = parsed

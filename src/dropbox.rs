@@ -1,4 +1,4 @@
-use crate::services::http_code;
+use crate::services::{FETCH_REDIRECT_LIMIT, fetch_text, follow_redirects, http_code};
 use crate::{
     cli::*,
     google::{items, opt, text},
@@ -6,7 +6,11 @@ use crate::{
     profiles,
 };
 use serde_json::{Value, json};
-use std::{io::Read, path::Path, time::Duration};
+use std::{
+    io::{Read, Seek},
+    path::Path,
+    time::Duration,
+};
 const RPC: &str = "https://api.dropboxapi.com/2";
 const CONTENT: &str = "https://content.dropboxapi.com/2";
 fn agent() -> ureq::Agent {
@@ -23,7 +27,7 @@ pub use auth::{refresh, renew, setup};
 mod comparison;
 
 fn normalize(raw: &str) -> String {
-    let name = raw.trim();
+    let name = raw.trim_matches(js_space);
     if ["id:", "rev:", "ns:"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -37,6 +41,54 @@ fn normalize(raw: &str) -> String {
         format!("/{path}")
     }
 }
+// The reference CLI includes the failing expression in malformed response
+// diagnostics. Keep these labels independent of any paths or search terms.
+const SEARCH_MATCHES: &str = r#"(await this.rpc("files/search_v2", {
+      query: options.query,
+      options: {
+        path: normalizeDropboxPath(options.path),
+        max_results: Math.min(Math.max(limit, 1), 1000),
+        filename_only: options.filenameOnly ?? !1
+      }
+    })).matches"#;
+const TAG: &str = r#"raw[".tag"]"#;
+
+fn missing(value: Option<&Value>, expression: &str) -> Error {
+    let kind = if value.is_some() { "null" } else { "undefined" };
+    Error(
+        "UNKNOWN_ERROR",
+        format!("{kind} is not an object (evaluating '{expression}')"),
+    )
+}
+
+fn page_items(page: &Value, search: bool) -> Result<&[Value]> {
+    let (key, expression, mapper, row) = if search {
+        (
+            "matches",
+            SEARCH_MATCHES,
+            "(match) => match.metadata?.metadata",
+            "match.metadata",
+        )
+    } else {
+        ("entries", "page.entries", "mapEntry", TAG)
+    };
+    let entries = page.get(key);
+    let Some(rows) = entries.and_then(Value::as_array) else {
+        let map = format!("{expression}.map");
+        if entries.is_none_or(Value::is_null) {
+            return Err(missing(entries, &map));
+        }
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            format!("{map} is not a function. (In '{map}({mapper})', '{map}' is undefined)"),
+        ));
+    };
+    if let Some(null) = rows.iter().find(|r| r.is_null()) {
+        return Err(missing(Some(null), row));
+    }
+    Ok(rows)
+}
+
 fn entry_type(v: &Value) -> &'static str {
     match text(v, ".tag") {
         "folder" => "folder",
@@ -56,7 +108,7 @@ fn api_error(status: u16, op: &str, raw: &str) -> Error {
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or(raw)
-        .trim();
+        .trim_matches(js_space);
     let code = match status {
         409 if summary.contains("not_found") => "NOT_FOUND",
         409 if summary.contains("conflict") || summary.contains("malformed_path") => {
@@ -94,12 +146,84 @@ fn header(v: &Value) -> String {
         })
         .collect()
 }
+// All Dropbox requests begin as POSTs. Keep arguments and upload sources
+// alive for same-origin 307/308 retries without buffering files in memory.
+#[derive(Clone, Copy)]
 enum Body<'a> {
+    Token(&'a [(&'a str, &'a str)]),
     Rpc,
     Download,
     File(&'a std::fs::File),
     Chunk(&'a [u8]),
 }
+fn post(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    token: Option<&str>,
+    args: &Value,
+    data: Body<'_>,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    let arg = matches!(data, Body::Download | Body::File(_) | Body::Chunk(_)).then(|| header(args));
+    let target = if matches!(data, Body::Token(_)) {
+        "token endpoint"
+    } else {
+        "API"
+    };
+    follow_redirects(
+        "POST",
+        endpoint,
+        Duration::from_secs(120),
+        FETCH_REDIRECT_LIMIT,
+        |method, url, authorized, remaining| {
+            macro_rules! request {
+                ($builder:expr) => {{
+                    let mut req = $builder.config().timeout_global(Some(remaining)).build();
+                    if matches!(data, Body::Token(_)) {
+                        req = req.header("Accept", "application/json");
+                    }
+                    if authorized {
+                        if let Some(token) = token {
+                            req = req.header("Authorization", format!("Bearer {token}"));
+                        }
+                        if let Some(arg) = &arg {
+                            req = req.header("Dropbox-API-Arg", arg.as_str());
+                        }
+                    }
+                    req
+                }};
+            }
+            if method == "GET" {
+                request!(agent.get(url)).call()
+            } else {
+                let req = request!(agent.post(url));
+                match data {
+                    Body::Token(fields) => req.send_form(fields.iter().copied()),
+                    Body::Rpc => req
+                        .header("Content-Type", "application/json")
+                        .send(args.to_string().as_str()),
+                    Body::Download => req.send_empty(),
+                    Body::File(mut file) => {
+                        file.rewind()?;
+                        req.header("Content-Type", "application/octet-stream")
+                            .send(file)
+                    }
+                    Body::Chunk(chunk) => req
+                        .header("Content-Type", "application/octet-stream")
+                        .send(chunk),
+                }
+            }
+            .map_err(|e| {
+                Error(
+                    "NETWORK_ERROR",
+                    crate::services::fetch_reason(url, e)
+                        .unwrap_or_else(|| "Request failed".into()),
+                )
+            })
+        },
+    )
+    .map_err(|Error(code, msg)| Error(code, format!("Could not reach the Dropbox {target}: {msg}")))
+}
+
 struct Api<'a> {
     token: &'a str,
     rpc: &'a str,
@@ -132,44 +256,23 @@ impl<'a> Api<'a> {
         } else {
             self.rpc
         };
-        let req = self
-            .agent
-            .post(format!("{base}/{op}"))
-            .header("Authorization", format!("Bearer {}", self.token));
-        let mut res = match data {
-            Body::Rpc => req.send_json(args),
-            Body::Download => req.header("Dropbox-API-Arg", header(&args)).send_empty(),
-            Body::File(file) => req
-                .header("Dropbox-API-Arg", header(&args))
-                .header("Content-Type", "application/octet-stream")
-                .send(file),
-            Body::Chunk(chunk) => req
-                .header("Dropbox-API-Arg", header(&args))
-                .header("Content-Type", "application/octet-stream")
-                .send(chunk),
-        }
-        .map_err(|e| {
-            let reason =
-                crate::services::fetch_reason(base, e).unwrap_or_else(|| "Request failed".into());
-            Error(
-                "NETWORK_ERROR",
-                format!("Could not reach the Dropbox API: {reason}"),
-            )
-        })?;
+        let mut res = post(
+            &self.agent,
+            &format!("{base}/{op}"),
+            Some(self.token),
+            &args,
+            data,
+        )?;
         if !res.status().is_success() {
             let status = res.status().as_u16();
             let raw = res
                 .body_mut()
                 .with_config()
                 .limit(1024 * 1024)
-                .read_to_string()
+                .read_to_vec()
                 .unwrap_or_default();
-            let raw = if self.token.is_empty() {
-                raw
-            } else {
-                raw.replace(self.token, "[redacted]")
-            };
-            return Err(api_error(status, op, &raw));
+            let Error(code, detail) = api_error(status, op, &fetch_text(&raw));
+            return Err(Error(code, crate::oauth::redact(detail, [self.token])));
         }
         Ok(res)
     }
@@ -179,12 +282,28 @@ impl<'a> Api<'a> {
             .body_mut()
             .with_config()
             .limit(32 * 1024 * 1024)
-            .read_to_string()
+            .read_to_vec()
             .map_err(|_| config("Invalid Dropbox response"))?;
-        if s.is_empty() {
-            return Ok(Value::Null);
+        let s = fetch_text(&s);
+        let value = if s.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str::<Value>(&s).map_err(|e| {
+                let reason = crate::services::json_parse_error(&s, &e);
+                Error("UNKNOWN_ERROR", crate::oauth::redact(reason, [self.token]))
+            })?)
+        };
+        if value.as_ref().is_none_or(Value::is_null) {
+            let expression = match op {
+                "files/get_metadata" => TAG,
+                "files/list_folder" | "files/list_folder/continue" => "page.entries",
+                "files/search_v2" => SEARCH_MATCHES,
+                "users/get_current_account" => "raw.account_id",
+                _ => return Ok(Value::Null),
+            };
+            return Err(missing(value.as_ref(), expression));
         }
-        serde_json::from_str(&s).map_err(|_| config("Invalid Dropbox JSON"))
+        Ok(value.unwrap())
     }
     fn rpc(&self, op: &str, args: Value) -> Result<Value> {
         self.json(op, args, Body::Rpc)
@@ -257,37 +376,31 @@ fn remote(v: &Value) -> &str {
         .unwrap_or_else(|| text(v, "path_lower"))
 }
 fn bytes(n: u64) -> String {
-    let mut size = n as f64;
-    let mut level = 0;
-    while size >= 1024. && level < 3 {
-        size /= 1024.;
-        level += 1
+    if n == 0 {
+        return "0 B".into();
     }
-    format!(
-        "{} {}",
-        format!("{size:.1}").trim_end_matches(".0"),
-        ["B", "KB", "MB", "GB"][level]
-    )
+    let level = n.ilog2() / 10;
+    let unit = ["B", "KB", "MB", "GB"]
+        .get(level as usize)
+        .unwrap_or(&"undefined");
+    // Match toFixed(1), including exact half tenths such as 1.25 KiB.
+    let divisor = 1u128 << (level * 10);
+    let tenths = (n as u128 * 10 + divisor / 2) / divisor;
+    format!("{} {unit}", tenths as f64 / 10.)
 }
 fn list(api: &Api, a: &Args, search: bool) -> Result<()> {
-    let raw = a
-        .get("limit")
-        .unwrap_or(if search { "20" } else { "100" })
-        .trim_start();
-    let raw = raw.strip_prefix('+').unwrap_or(raw);
-    let len = raw.bytes().take_while(u8::is_ascii_digit).count();
-    let limit = raw[..len]
-        .parse::<usize>()
-        .ok()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| invalid("--limit must be a positive number"))?;
+    let limit =
+        decimal_number(a.get("limit").unwrap_or(if search { "20" } else { "100" })) as usize;
+    if limit == 0 {
+        return Err(invalid("--limit must be a positive number"));
+    }
     let mut rows = vec![];
     if search {
         let result=api.rpc("files/search_v2",json!({"query":a.get("query"),"options":{"path":normalize(a.get("path").unwrap_or("")),"max_results":limit.min(1000),"filename_only":a.has("filename-only")}}))?;
-        rows.extend(items(&result, "matches").iter().filter_map(|m| {
+        rows.extend(page_items(&result, true)?.iter().filter_map(|m| {
             m["metadata"]
                 .get("metadata")
-                .filter(|v| v.is_object())
+                .filter(|v| js_truthy(v))
                 .cloned()
         }));
     } else {
@@ -295,18 +408,19 @@ fn list(api: &Api, a: &Args, search: bool) -> Result<()> {
         let mut continuations = 0;
         loop {
             rows.extend(
-                items(&page, "entries")
+                page_items(&page, false)?
                     .iter()
                     .filter(|e| !a.has("folders") || e[".tag"] == "folder")
                     .cloned(),
             );
-            if rows.len() >= limit || page["has_more"] != true || continuations >= 50 {
+            if rows.len() >= limit || !js_truthy(&page["has_more"]) || continuations >= 50 {
                 break;
             }
             continuations += 1;
             page = api.rpc(
                 "files/list_folder/continue",
-                json!({"cursor":page["cursor"]}),
+                page.get("cursor")
+                    .map_or_else(|| json!({}), |cursor| json!({"cursor":cursor})),
             )?
         }
         rows.truncate(limit)
@@ -326,9 +440,14 @@ fn list(api: &Api, a: &Args, search: bool) -> Result<()> {
     for r in rows {
         let ty = entry_type(&r);
         let n = r["size"].as_u64().map(bytes).unwrap_or_else(|| "-".into());
+        let modified = text(&r, "server_modified");
+        let date = if modified.is_empty() {
+            "          ".to_owned()
+        } else {
+            modified.chars().take(10).collect()
+        };
         println!(
-            "{ty:<6} {n:>9}  {:<10}  {}{}",
-            text(&r, "server_modified").get(..10).unwrap_or(""),
+            "{ty:<6} {n:>9}  {date}  {}{}",
             remote(&r),
             if ty == "folder" { "/" } else { "" }
         )
@@ -355,8 +474,8 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
         println!(
             "Account: {}\n  Email: {}{}\n  Type: {}",
             text(&v["name"], "display_name"),
-            text(&v, "email"),
-            if v["email_verified"] == true {
+            js_field(&v, "email"),
+            if js_truthy(&v["email_verified"]) {
                 ""
             } else {
                 " (unverified)"
@@ -364,7 +483,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
             account_type(&v)
         );
         opt(&v, "country", "  Country");
-        opt(&v, "account_id", "  ID");
+        println!("  ID: {}", js_field(&v, "account_id"));
         return Ok(());
     }
     if op == "list" || op == "search" {
@@ -374,7 +493,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
         let file = Path::new(a.arg(0)?);
         let raw = a.get("path").unwrap_or("");
         let mut dest = normalize(raw);
-        if dest.is_empty() || raw.trim().ends_with('/') {
+        if dest.is_empty() || raw.trim_matches(js_space).ends_with('/') {
             dest.push('/');
             dest.push_str(
                 file.file_name()
@@ -541,5 +660,5 @@ mod tests {
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     let v = Api::with_token(&js_field(c, "accessToken"))
         .rpc("users/get_current_account", Value::Null)?;
-    Ok(format!("{} ({})", text(&v, "email"), account_type(&v)))
+    Ok(format!("{} ({})", js_field(&v, "email"), account_type(&v)))
 }
