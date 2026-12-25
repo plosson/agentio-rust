@@ -5,6 +5,29 @@ pub(crate) mod paths;
 pub mod routing;
 pub(crate) mod setup;
 
+// JavaScript treats a BOM as whitespace and U+0085 as ordinary text.
+pub(crate) fn js_space(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
+}
+
+pub(crate) fn js_field(data: &Value, key: &str) -> String {
+    fn label(v: &Value) -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            Value::Object(_) => "[object Object]".into(),
+            Value::Array(values) => values
+                .iter()
+                .map(|v| if v.is_null() { String::new() } else { label(v) })
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => v.to_string(),
+        }
+    }
+    data.get(key)
+        .map(label)
+        .unwrap_or_else(|| "undefined".into())
+}
+
 // Bun uses localeCompare for human-facing names. Keep protocol keys and
 // identifiers on their existing bytewise ordering.
 pub(crate) fn compare_names(left: &str, right: &str) -> std::cmp::Ordering {

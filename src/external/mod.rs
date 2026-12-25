@@ -184,14 +184,15 @@ fn module(path: &Path) -> bool {
         Some("js" | "mjs" | "ts")
     )
 }
-fn load(paths: impl Iterator<Item = PathBuf>) -> Result<Vec<Plugin>> {
+fn load(paths: impl Iterator<Item = PathBuf>, mut ids: HashSet<String>) -> Result<Vec<Plugin>> {
     let mut files = vec![];
     for path in paths {
         let raw = path.to_string_lossy();
-        if raw.trim().is_empty() {
+        let raw = raw.trim_matches(js_space);
+        if raw.is_empty() {
             continue;
         }
-        let path = crate::vault::resolve_path(raw.trim())?;
+        let path = crate::vault::resolve_path(raw)?;
         if module(&path) {
             files.push(path);
             continue;
@@ -216,24 +217,24 @@ fn load(paths: impl Iterator<Item = PathBuf>) -> Result<Vec<Plugin>> {
                 dir.push(file)
             }
         }
-        dir.sort();
+        // JavaScript sorts filenames by UTF-16 code unit, without locale rules.
+        dir.sort_by_cached_key(|p| p.to_string_lossy().encode_utf16().collect::<Vec<_>>());
         files.extend(dir)
     }
-    let mut list = vec![];
-    let mut ids = HashSet::new();
+    // Import all modules before checking the registry. A load failure in
+    // a later file takes precedence over a schema error in an earlier one.
+    let mut list = Vec::with_capacity(files.len());
     for file in files {
         let spec = invoke(&file, json!({"action":"describe"}))?;
-        schema::validate(&spec)?;
-        let id = text(&spec, "id");
-        if !ids.insert(id.to_owned()) {
-            return Err(plugin_error(format!("Duplicate service id: {id}")));
-        }
         list.push(Plugin { file, spec });
+    }
+    for plugin in &list {
+        schema::validate(&plugin.spec, &mut ids)?;
     }
     Ok(list)
 }
 pub fn verify(raw: &[String]) -> Result<()> {
-    let list = load(raw.iter().flat_map(env::split_paths))?;
+    let list = load(raw.iter().flat_map(env::split_paths), HashSet::new())?;
     if list.is_empty() {
         return Err(invalid("No plugin modules found"));
     }
@@ -257,7 +258,11 @@ pub fn register(cat: &mut Value, raw: &[&str]) -> Result<bool> {
     let mut docs = vec![];
     let mut rows = vec![];
     let mut profiles = vec![];
-    for p in load(env::split_paths(&paths))? {
+    let builtins = crate::plugins::REGISTRY
+        .iter()
+        .map(|s| s.id().to_owned())
+        .collect();
+    for p in load(env::split_paths(&paths), builtins)? {
         let id = text(&p.spec, "id");
         if cat["help"].get(id).is_some() {
             return Err(invalid(format!("Duplicate service id: {id}")));
@@ -281,7 +286,7 @@ fn camel(k: &str) -> String {
     for s in segments {
         if let Some(c) = s.chars().next() {
             out.push(c.to_ascii_uppercase());
-            out.push_str(&s[1..])
+            out.push_str(&s[c.len_utf8()..])
         }
     }
     out
@@ -433,11 +438,7 @@ pub fn prepare<'a>(cat: &'a Value, a: &'a Args) -> Result<Prepared<'a>> {
     let opts = options(a, cat);
     let cmd = items(spec, "commands")
         .iter()
-        .find(|v| {
-            text(v, "path")
-                .split_whitespace()
-                .eq(a.path[1..].iter().map(String::as_str))
-        })
+        .find(|v| schema::segments(text(v, "path")).eq(a.path[1..].iter().map(String::as_str)))
         .ok_or_else(|| invalid("Unknown plugin command"))?;
     let mut args = json!({});
     for (i, d) in items(cmd, "arguments").iter().enumerate() {

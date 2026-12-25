@@ -41,15 +41,10 @@ fn sorted_keys(values: &Values) -> Vec<&str> {
     keys
 }
 
-// JavaScript treats a BOM as whitespace and U+0085 as ordinary text.
-fn space(c: char) -> bool {
-    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
-}
-
 fn dotenv(text: &str) -> Result<Values> {
     let mut values = Values::new();
     for (i, s) in text.lines().enumerate() {
-        let line = s.trim_matches(space);
+        let line = s.trim_matches(js_space);
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -61,14 +56,14 @@ fn dotenv(text: &str) -> Result<Values> {
         };
         let assignment = line
             .strip_prefix("export")
-            .filter(|s| s.starts_with(space))
+            .filter(|s| s.starts_with(js_space))
             .unwrap_or(line);
         let (key, raw) = assignment.split_once('=').ok_or_else(|| fail("no \"=\""))?;
-        let key = key.trim_matches(space);
+        let key = key.trim_matches(js_space);
         if !valid(key) {
             return Err(fail("invalid name"));
         }
-        let mut chars = raw.trim_start_matches(space).chars();
+        let mut chars = raw.trim_start_matches(js_space).chars();
         let value = if let Some(q @ ('\'' | '"')) = chars.next() {
             let mut v = String::new();
             loop {
@@ -76,8 +71,8 @@ fn dotenv(text: &str) -> Result<Values> {
                 if c == q {
                     let tail = chars.as_str();
                     if !tail.is_empty()
-                        && !(tail.starts_with(space)
-                            && tail.trim_start_matches(space).starts_with('#'))
+                        && !(tail.starts_with(js_space)
+                            && tail.trim_start_matches(js_space).starts_with('#'))
                     {
                         return Err(fail("text after the closing quote"));
                     }
@@ -100,9 +95,9 @@ fn dotenv(text: &str) -> Result<Values> {
         } else {
             let end = raw
                 .match_indices('#')
-                .find(|(i, _)| raw[..*i].ends_with(space))
+                .find(|(i, _)| raw[..*i].ends_with(js_space))
                 .map_or(raw.len(), |(i, _)| i);
-            raw[..end].trim_matches(space).to_owned()
+            raw[..end].trim_matches(js_space).to_owned()
         };
         values.insert(key.into(), value.into());
     }

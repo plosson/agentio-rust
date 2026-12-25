@@ -144,21 +144,7 @@ fn export_key(s: &str) -> crate::cli::Result<Zeroizing<String>> {
     Ok(Zeroizing::new(s.to_owned()))
 }
 pub(crate) fn version_label(data: &Value) -> String {
-    fn label(v: &Value) -> String {
-        match v {
-            Value::String(s) => s.clone(),
-            Value::Object(_) => "[object Object]".into(),
-            Value::Array(values) => values
-                .iter()
-                .map(|v| if v.is_null() { String::new() } else { label(v) })
-                .collect::<Vec<_>>()
-                .join(","),
-            _ => v.to_string(),
-        }
-    }
-    data.get("version")
-        .map(label)
-        .unwrap_or_else(|| "undefined".into())
+    crate::cli::js_field(data, "version")
 }
 
 /// Merge the profile index and credential maps independently. A profile may

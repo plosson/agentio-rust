@@ -44,6 +44,7 @@ docker run --network none --rm agentio-rust-dev sh tests/chatgpt.sh
 docker run --network none --rm agentio-rust-dev sh tests/plugins.sh
 docker run --network none --rm agentio-rust-dev bun tests/plugin-cli.ts
 docker run --network none --rm agentio-rust-dev bun tests/plugin-io.ts
+docker run --network none --rm agentio-rust-dev bun tests/plugin-discovery.ts
 docker run --network none --rm agentio-rust-dev bun tests/plugin-hooks.ts
 docker run --network none --rm agentio-rust-dev bun tests/plugin-setup.ts
 docker run --network none --rm agentio-rust-dev sh tests/lifecycle.sh

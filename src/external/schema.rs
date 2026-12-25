@@ -1,5 +1,8 @@
 use super::*;
 use crate::dynamic::{self, Rows};
+pub(super) fn segments(path: &str) -> impl Iterator<Item = &str> {
+    path.split(js_space).filter(|s| !s.is_empty())
+}
 fn identifier(id: &str) -> bool {
     id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && id
@@ -14,7 +17,10 @@ fn option(o: &Value) -> Result<Value> {
         .collect::<Vec<_>>();
     let long = parts
         .iter()
-        .find(|s| s.starts_with("--") && identifier(&s[2..]))
+        .find(|s| {
+            s.strip_prefix("--")
+                .is_some_and(|name| name.as_bytes().first().is_some_and(u8::is_ascii_lowercase))
+        })
         .ok_or_else(|| invalid(format!("Invalid option flags: {flags}")))?;
     let mut v = json!({"flags":flags,"description":text(o,"description")});
     if o["repeatable"] != true
@@ -55,11 +61,24 @@ fn options(spec: &Value, key: &str) -> Result<Vec<Value>> {
 fn validate_options(spec: &Value, key: &str, label: &str, setup: bool) -> Result<()> {
     for opt in items(spec, key) {
         let flags = text(opt, "flags");
-        let parsed = option(opt)
-            .map_err(|_| plugin_error(format!("{label} has invalid option flags: {flags}")))?;
-        let long = text(&parsed, "long");
-        if matches!(long, "--profile" | "--json")
-            || setup && matches!(long, "--read-only" | "--no-browser")
+        // The SDK validates a long flag prefix and checks every alias.
+        // Commander parses the value syntax later during registration.
+        let words = flags.split([',', ' ']);
+        if !words.clone().any(|word| {
+            word.strip_prefix("--")
+                .is_some_and(|name| name.as_bytes().first().is_some_and(u8::is_ascii_lowercase))
+        }) {
+            return Err(plugin_error(format!(
+                "{label} has invalid option flags: {}",
+                js_field(opt, "flags")
+            )));
+        }
+        if words
+            .map(|w| w.split('=').next().unwrap_or_default())
+            .any(|long| {
+                matches!(long, "--profile" | "--json")
+                    || setup && matches!(long, "--read-only" | "--no-browser")
+            })
         {
             return Err(plugin_error(format!(
                 "{label} redeclares host option: {flags}"
@@ -68,36 +87,41 @@ fn validate_options(spec: &Value, key: &str, label: &str, setup: bool) -> Result
     }
     Ok(())
 }
-pub(super) fn validate(p: &Value) -> Result<()> {
+pub(super) fn validate(p: &Value, ids: &mut HashSet<String>) -> Result<()> {
     let id = text(p, "id");
     if p["apiVersion"] != 1 {
-        let version = p
-            .get("apiVersion")
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| v.to_string())
-            })
-            .unwrap_or_else(|| "undefined".into());
+        let version = js_field(p, "apiVersion");
         let name = if id.is_empty() { "<unknown>" } else { id };
         return Err(plugin_error(format!(
             "Unsupported plugin API version for {name}: {version}"
         )));
     }
     if !identifier(id) {
-        return Err(plugin_error(format!("Invalid service id: {id}")));
+        return Err(plugin_error(format!(
+            "Invalid service id: {}",
+            js_field(p, "id")
+        )));
     }
     if crate::plugins::reserved(id) {
         return Err(plugin_error(format!(
             "Service id is reserved by Agentio: {id}"
         )));
     }
+    if !ids.insert(id.to_owned()) {
+        return Err(plugin_error(format!("Duplicate service id: {id}")));
+    }
     let bad = |reason: &str| plugin_error(format!("Plugin {id} {reason}"));
     for (key, label) in [
         ("displayName", "display name"),
         ("description", "description"),
     ] {
-        if text(p, key).trim().is_empty() {
+        if p[key].is_null() {
+            return Err(plugin_error(format!(
+                "{} is not an object (evaluating 'plugin.{key}.trim')",
+                js_field(p, key)
+            )));
+        }
+        if text(p, key).trim_matches(js_space).is_empty() {
             return Err(bad(&format!("has no {label}")));
         }
     }
@@ -108,9 +132,10 @@ pub(super) fn validate(p: &Value) -> Result<()> {
     if !profile.is_null() {
         if profile.get("refresh").is_some()
             && (items(profile, "refresh").is_empty()
-                || items(profile, "refresh")
-                    .iter()
-                    .any(|f| f.as_str().is_none_or(|s| s.trim().is_empty())))
+                || items(profile, "refresh").iter().any(|f| {
+                    f.as_str()
+                        .is_none_or(|s| s.trim_matches(js_space).is_empty())
+                }))
         {
             return Err(plugin_error(format!(
                 "Refreshable plugin {id} must declare secret fields"
@@ -129,13 +154,13 @@ pub(super) fn validate(p: &Value) -> Result<()> {
     let mut paths = HashSet::new();
     for cmd in items(p, "commands") {
         let path = text(cmd, "path");
-        if path.trim().is_empty() {
+        if path.trim_matches(js_space).is_empty() {
             return Err(bad("has an empty command path"));
         }
-        if !path.split_whitespace().all(identifier) {
+        if !segments(path).all(identifier) {
             return Err(bad(&format!("has an invalid command path: {path}")));
         }
-        if path.split_whitespace().next() == Some("profile") {
+        if segments(path).next() == Some("profile") {
             return Err(bad("command path \"profile\" is reserved"));
         }
         if !paths.insert(path) {
@@ -143,7 +168,7 @@ pub(super) fn validate(p: &Value) -> Result<()> {
         }
         let label = format!("Plugin {id} command {path}");
         let fail = |reason: &str| plugin_error(format!("{label} {reason}"));
-        if text(cmd, "description").trim().is_empty() {
+        if text(cmd, "description").trim_matches(js_space).is_empty() {
             return Err(fail("has no description"));
         }
         if items(cmd, "examples").is_empty() {
@@ -180,7 +205,7 @@ struct Node<'a> {
 impl<'a> Node<'a> {
     fn insert(&mut self, cmd: &'a Value) {
         let mut node = self;
-        for word in text(cmd, "path").split_whitespace() {
+        for word in segments(text(cmd, "path")) {
             let index = node
                 .children
                 .iter()
