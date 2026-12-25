@@ -99,7 +99,9 @@ fn run(
     if args.starts_with(&["plugin", "verify"])
         && !args.iter().any(|s| matches!(*s, "--help" | "-h"))
     {
-        return external::verify(&Args::parse(cat, args)?.pos);
+        let parsed = Args::parse(cat, args)?;
+        update::maybe(&parsed.path);
+        return external::verify(&parsed.pos);
     }
     let external = external::register(cat, args)?;
     if matches!(
@@ -117,6 +119,7 @@ fn run(
         if let Some(hub) = remote::Hub::from_home(&home)? {
             return Err(hub.local_only("reauth"));
         }
+        update::maybe(&["reauth"]);
         eprintln!("Checking profile credentials...\n");
         return status::reauth(home, args.len() == 2, cat);
     }
@@ -154,6 +157,7 @@ fn run(
     }
     if args.first() == Some(&"docs") {
         let options = catalog::parse_hidden(cat, args)?;
+        update::maybe(&options.path);
         let output = catalog::docs(cat, &options).ok_or_else(|| {
             invalid(format!(
                 "Unknown format: {}\nSuggestion: Use --format markdown or --format json",
@@ -166,6 +170,7 @@ fn run(
     let home = config_dir().ok_or_else(|| config("Missing HOME"))?;
     let token = home.join("token");
     if args == ["logout"] {
+        update::maybe(&["logout"]);
         if token.exists() {
             fs::remove_file(&token)?;
             println!(
@@ -189,6 +194,7 @@ fn run(
     let configured = remote || path.is_some_and(|p| Path::new(p).exists());
     if args.first() == Some(&"skill") {
         let options = catalog::parse_hidden(cat, args)?;
+        update::maybe(&options.path);
         if !configured {
             return Err(Error(
                 "VAULT_NOT_CONFIGURED",
@@ -237,6 +243,8 @@ fn run(
         ));
     }
     let mut a = Args::parse(cat, args)?;
+    // A replacement process must inherit the original, unread stdin.
+    update::maybe(&a.path);
     if a.path == ["claude", "ask"] || a.path == ["chatgpt", "ask"] {
         ask::prepare(&mut a)?
     }
@@ -281,7 +289,6 @@ fn run(
     if a.path == ["update"] {
         return update::run(&a);
     }
-    update::maybe(&home, &a);
     if !remote
         && a.path.last().is_some_and(|op| op == "add")
         && a.path.contains(&"profile".to_string())

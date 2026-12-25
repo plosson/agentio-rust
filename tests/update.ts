@@ -1,0 +1,173 @@
+import {strict as assert} from "node:assert";
+import {createHash} from "node:crypto";
+import {existsSync,mkdtempSync,writeFileSync,readFileSync,statSync,rmSync} from "node:fs";
+import {getCurrentVersion,getPlatform} from "../../src/commands/update";
+
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/update-"),exe=home+"/agentio",worker=exe+"-session",state=home+"/update-check.json";
+const current=getCurrentVersion(),[major,minor]=current.split(".").map(Number);
+const newer="v"+major+"."+(minor+1)+".0";
+const platform=getPlatform(),repo="plosson/agentio-rust";
+const payload='#!/bin/sh\necho "relaunch:$AGENTIO_AUTO_UPDATED:$1"\nexit 23\n';
+let mode="",tag=newer;
+const requests:{path:string,method:string,auth:string|null}[]=[];
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const path=new URL(req.url).pathname.replace("plosson/agentio/","plosson/agentio-rust/");
+  requests.push({path,method:req.method,auth:req.headers.get("authorization")});
+  if(path==="/github.com/"+repo+"/releases/latest"){
+    if(mode==="slow")await Bun.sleep(4000);
+    if(mode==="hold")await Bun.sleep(400);
+    if(mode.startsWith("api"))return new Response(null);
+    const target=mode==="foreign"?"another/project":repo;
+    return new Response(null,{status:302,headers:{location:"https://github.com/"+target+"/releases/tag/"+tag}});
+  }
+  if(path.startsWith("/api.github.com/")){
+    if(mode==="api404")return new Response("",{status:404});
+    if(mode==="api500")return new Response("",{status:500});
+    if(mode==="apiRate")return new Response("",{status:403,headers:{"x-ratelimit-remaining":"0","x-ratelimit-reset":"1"}});
+    const assets=["agentio","agentio-session"].map(bin=>{
+      const name=bin+"-"+platform;
+      const data=bin==="agentio"?payload:"new session";
+      const digest=createHash("sha256").update(data).digest("hex");
+      return {name,digest:"sha256:"+digest,browser_download_url:"https://github.com/"+repo+"/releases/download/"+tag+"/"+name};
+    });
+    if(mode==="missing")assets.pop();
+    if(mode==="wrongUrl")assets[1].browser_download_url="https://example.invalid/session";
+    if(mode==="noDigest")assets[1].digest="";
+    return Response.json({tag_name:mode==="changed"?"v1.0.0":tag,assets});
+  }
+  if(path.endsWith("/agentio-"+platform))return new Response(payload);
+  if(path.endsWith("/agentio-session-"+platform)){
+    if(mode==="gone")return new Response("",{status:404});
+    return new Response(mode==="corrupt"?"corrupt":"new session");
+  }
+  return new Response("unexpected route",{status:500});
+}});
+const root=server.url.origin;
+writeFileSync(home+"/mock.ts",`
+const original=globalThis.fetch;
+globalThis.fetch=(input,init)=>original(process.env.UPDATE_FIXTURE+"/"+String(input).replace("https://",""),init);
+`);
+const read=(path:string)=>readFileSync(path,"utf8");
+function reset(){
+  writeFileSync(exe,"old cli",{mode:0o750});
+  writeFileSync(worker,"old session",{mode:0o700});
+  rmSync(state,{force:true});
+}
+async function run(args:string[],reference=false,input="",origin=root,tty=false,concurrent=false){
+  if(!concurrent)requests.length=0;
+  const env={...process.env,HOME:home,AGENTIO_HOME:home,UPDATE_FIXTURE:origin,UPDATE_TEST_EXE:exe,
+    UPDATE_ARGS:JSON.stringify(args),GH_TOKEN:"fallback",GITHUB_TOKEN:"synthetic"};
+  const cmd=reference?["bun","--preload",home+"/mock.ts","../src/index.ts",...args]:
+    [process.env.RUST_TEST_BIN!,"--exact","update::comparison::fixture","--ignored","--nocapture"];
+  if(mode==="apiFallback")env.GITHUB_TOKEN="";
+  const child=tty?["script","-qec",cmd.join(" "),"/dev/null"]:cmd;
+  const proc=Bun.spawn(child,{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
+  const [code,out,err]=await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()]);
+  for(const req of requests)assert.equal(req.auth,req.path.startsWith("/api.github.com/")?(mode==="apiFallback"?"Bearer fallback":"Bearer synthetic"):null);
+  return {code,out:reference?out:out.replaceAll("\r\n","\n").split("BEGIN OUTPUT\n")[1],err};
+}
+try{
+  reset();
+  let count=0;
+  const check=["update","--check"];
+  for(tag of [newer,"v"+current,"v1.0.0","v"+(major+1)+".0.0"]){
+    for(const flags of [[],["--json"],["--force"]]){
+      const args=[...check,...flags];
+      const expected=await run(args,true);
+      assert.equal(expected.code,0,expected.err);
+      assert.deepEqual(await run(args),expected);
+      assert.deepEqual(requests.map(r=>r.method),["HEAD"]);
+      count++;
+    }
+  }
+  tag=newer;
+  for(mode of ["api","api404","api500","apiFallback"]){
+    for(const flags of [[],["--json"]]){
+      const args=[...check,...flags];
+      const expected=await run(args,true);
+      assert.deepEqual(await run(args),expected);
+      assert.deepEqual(requests.map(r=>r.method),["HEAD","GET"]);
+      count++;
+    }
+  }
+  mode="apiRate";
+  const rate=await run([...check,"--json"]);
+  assert.equal(JSON.parse(rate.out).code,"RATE_LIMITED");
+  assert.match(rate.out,/resets in ~1 min/);
+  mode="foreign";
+  assert.equal((await run(check)).code,0);
+  assert(requests[1].path.endsWith("/releases/latest"));
+  const offline=await run([...check,"--json"],false,"","http://127.0.0.1:1");
+  assert.equal(JSON.parse(offline.out).code,"NETWORK_ERROR");
+  mode="";
+  for(const reply of ["","no\n"]){
+    assert.deepEqual(await run(["update"],false,reply),await run(["update"],true,reply));
+    count++;
+  }
+  for(mode of ["changed","missing","wrongUrl","noDigest","gone","corrupt"]){
+    const failure=await run(["update","-y"]);
+    assert.notEqual(failure.code,0,mode);
+    assert.equal(read(exe),"old cli");
+    assert.equal(read(worker),"old session");
+    if(!["gone","corrupt"].includes(mode))assert.equal(requests.length,2);
+  }
+  mode="";
+  const result=await run(["update"],false," YES \n");
+  assert.equal(result.code,0,result.err);
+  assert.match(result.err,/Downloading update\.\.\.\nInstalling update/);
+  assert.equal(read(exe),payload);
+  assert.equal(read(worker),"new session");
+  assert.equal(statSync(exe).mode&0o777,0o750);
+  assert.equal(statSync(worker).mode&0o777,0o700);
+  assert(requests[1].path.endsWith("/tags/"+tag));
+  reset();
+  tag="v"+(major+1)+".0.0";
+  const majorCheck=await run([]);
+  assert.match(majorCheck.err,/major version/);
+  assert.equal(requests.length,1);
+  assert.equal(read(exe),"old cli");
+  tag=newer;
+  await run([]);
+  assert.equal(requests.length,0);
+  reset();
+  mode="corrupt";
+  const failed=await run([]);
+  assert.equal(failed.code,0);
+  assert.match(failed.err,/automatic update skipped: Release checksum mismatch/);
+  assert.equal(read(exe),"old cli");
+  assert.equal(read(worker),"old session");
+  mode="";
+  writeFileSync(state,JSON.stringify({lastCheck:Date.now()+3600000}));
+  const auto=await run([]);
+  assert.equal(auto.code,23,auto.err);
+  assert.match(auto.out,/relaunch:1:--exact/);
+  assert.equal(read(worker),"new session");
+  reset();
+  mode="api";
+  tag="v"+current;
+  const forced=await run(["update","--force","--yes"],false,"",root,true);
+  assert.equal(forced.code,0,forced.err);
+  assert.match(forced.out,/100%/);
+  assert.match(forced.out,/Successfully updated/);
+  assert.deepEqual(requests.map(r=>r.method),["HEAD","GET","GET","GET"]);
+  reset();
+  tag=newer;
+  mode="slow";
+  const timeout=await run([]);
+  assert.equal(timeout.code,0);
+  assert.match(timeout.err,/automatic update skipped/);
+  assert.equal(read(exe),"old cli");
+  await run([]);
+  assert.equal(requests.length,0);
+  reset();
+  mode="hold";
+  const concurrent=await Promise.all([run([]),run([],false,"",root,false,true)]);
+  assert.deepEqual(concurrent.map(r=>r.code).sort(),[0,23]);
+  assert.equal(requests.filter(r=>r.method==="HEAD").length,1);
+  assert.equal(requests.filter(r=>r.path.includes("/download/")).length,2);
+  console.log(count+" Bun update comparisons and paired binary installation, recovery and relaunch passed");
+}finally{
+  server.stop(true);
+  rmSync(home,{recursive:true,force:true});
+}

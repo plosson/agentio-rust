@@ -25,6 +25,14 @@ docker run --rm --network none --entrypoint sh agentio-rust -ec '
 '
 ```
 
+To package the two Linux binaries for the Docker builder’s architecture, run the following command. The `release` target exports both executables and a SHA-256 manifest to `dist/`. It enables automatic updates in the CLI. The `release-test` target checks the exported files in a clean Debian image.
+
+```sh
+docker build --target release --output type=local,dest=dist .
+docker build --target release-test -t agentio-release-test .
+docker run --network none --rm agentio-release-test
+```
+
 The optional `compatibility` Docker target builds a **hybrid** image with the `upstream-plugins` feature, Bun and the checked-out TypeScript source. Its dispatcher selects the implementation before executing the command. It routes many commands to Bun, including some with a native implementation. It never retries a failed write through another implementation. Passing tests in this image does not establish native parity.
 
 ## Architecture
@@ -141,7 +149,7 @@ Session commands run in order per device. A pending download leaves other device
 
 JavaScript and TypeScript plugins require Bun on PATH and explicit paths in `AGENTIO_PLUGIN_PATHS`. Use `agentio plugin verify <paths...>` to check the plugin contract, command definitions, arguments and reserved flags. Directories are scanned one level deep for `.js`, `.mjs` and `.ts` files, skipping `.d.ts` declarations. For remote profiles, install the same trusted plugin on both the hub and client. The hub refreshes credentials and removes fields declared private by the plugin. Use only trusted modules. Verification imports and executes module code with your account permissions. Set `AGENTIO_SAFE_MODE=1` to skip automatic loading. During local plugin setup, Rust releases the vault writer lock before prompting and reloads the vault before choosing a profile name. Terminal helpers run with the CLI’s input and output streams and without the Agentio token, passphrase or vault key environment variables. For plugin OAuth, Rust reserves a loopback callback before the plugin builds its authorization URL. Browser redirects and pasted responses are accepted while the listener is active. Use `--no-browser` to skip automatic launch. The standalone image omits Bun.
 
-`agentio update` checks GitHub releases for this Rust repository. Installation requires both `agentio-<platform>` and `agentio-session-<platform>` with SHA-256 digests. Both files are verified before installation. Source and container builds skip unattended updates. Distribution builds compiled with `AGENTIO_RELEASE_BUILD=1` check daily for same-major upgrades unless disabled with `AGENTIO_NO_AUTO_UPDATE=1`. No release is required to build from source.
+`agentio update` checks GitHub releases for this Rust repository. Version checks first use the public latest-release redirect, falling back to the GitHub API. For higher API limits, set `GITHUB_TOKEN` or `GH_TOKEN`. These credentials are only sent to the API. Installation fetches metadata for the exact tag and requires both `agentio-<platform>` and `agentio-session-<platform>` with SHA-256 digests. Both files are verified before installation. Source builds and the standalone container skip unattended updates. Distribution builds compiled with `AGENTIO_RELEASE_BUILD=1` check daily for same-major upgrades unless disabled with `AGENTIO_NO_AUTO_UPDATE=1`. No release is required to build from source.
 
 The admin page supports passphrase and WebAuthn passkey sign-in. Passkeys require a named host, HTTPS or localhost, a browser with WebAuthn JSON support and an authenticator with the PRF extension. Keep the vault passphrase available for recovery. After changing the passphrase, unlock the hub with the new passphrase once. Sign in with each passkey while the hub is unlocked to refresh that passkey. The Docker suite exercises registration, one-time app sign-in, passphrase recovery and restarts against both daemons with a software authenticator. It checks that Bun can decrypt Rust-created passkey records. Physical passkeys and browser-based passkey registration remain unverified.
 

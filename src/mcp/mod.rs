@@ -348,12 +348,15 @@ pub fn dynamic(mut store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
             let url = url.to_owned();
             let mut v = vec!["mcp", "add", cmd, url.as_str()];
             v.extend_from_slice(&raw[3..]);
-            return add(&mut store, &Args::parse(cat, &v)?, cmd, &url);
+            let args = Args::parse(cat, &v)?;
+            crate::update::maybe(&[cmd, "profile", "add"]);
+            return add(&mut store, &args, cmd, &url);
         }
         let mut v = raw.to_vec();
         v[0] = "secrets";
         let mut a = Args::parse(cat, &v)?;
         a.path[0] = cmd.into();
+        crate::update::maybe(&a.path);
         return match store {
             Backend::Local(st) => profiles::run(st, &a, cmd, action, false),
             Backend::Hub { hub, home, .. } => hub.run(home, cat, &a),
@@ -369,6 +372,7 @@ pub fn dynamic(mut store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
     let bindings = flags::bindings(tool);
     let spec = help::command(cmd, def, cat, &[op])?;
     let (a, args) = flags::parse(spec.metadata, raw)?;
+    crate::update::maybe(&[cmd, op]);
     let entry = profiles::resolve(store.data(), cmd, &a)?.clone();
     let profile = vault::name(&entry).ok_or_else(|| config("Malformed MCP profile"))?;
     if op == "refresh" {

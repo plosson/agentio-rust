@@ -11,13 +11,15 @@ COPY catalog.ts rust/catalog.ts
 ENV HOME=/tmp/reference AGENTIO_HOME=/tmp/reference/config NODE_ENV=test AGENTIO_NO_AUTO_UPDATE=1
 RUN bun rust/catalog.ts /work/catalog.json
 
-FROM rust:1-slim AS build
+FROM rust:1-slim AS build-base
 WORKDIR /work/rust
 COPY Cargo.* ./
 RUN mkdir src && echo 'fn main(){}' > src/main.rs && cargo build --locked --release && cargo clean -p agentio --release && rm src/main.rs
 ENV HOME=/tmp/test AGENTIO_HOME=/tmp/test/config NODE_ENV=test AGENTIO_NO_AUTO_UPDATE=1
 COPY catalog.json ./
 COPY src src
+
+FROM build-base AS build
 RUN cargo build --release --locked
 
 # Separate binary because the WhatsApp SDK and SQLx use incompatible SQLite ABIs.
@@ -28,6 +30,29 @@ COPY session/Cargo.* ./
 RUN mkdir src && echo 'fn main(){}' > src/main.rs && cargo build --locked --release -j 4 && cargo clean -p agentio-session --release && rm src/main.rs
 COPY session/src src
 RUN cargo build --locked --release --offline -j 4
+
+# Only the downloadable CLI opts into unattended updates. The worker must
+# come from the same package version and is installed next to the CLI.
+FROM build-base AS release-build
+COPY --from=session /work/session/Cargo.toml /tmp/worker.toml
+COPY --from=session /work/session/target/release/agentio-session /tmp/agentio-session
+RUN set -eu; \
+    version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"; \
+    test -n "$version"; grep -Fx "version = \"$version\"" /tmp/worker.toml; \
+    case "$(uname -m)" in aarch64) arch=arm64;; x86_64) arch=x64;; *) exit 1;; esac; \
+    AGENTIO_RELEASE_BUILD=1 cargo build --release --locked --offline; \
+    mkdir /dist; \
+    install -m 755 target/release/agentio "/dist/agentio-linux-$arch"; \
+    install -m 755 /tmp/agentio-session "/dist/agentio-session-linux-$arch"; \
+    cd /dist; sha256sum agentio-* > "SHA256SUMS-linux-$arch"
+
+FROM scratch AS release
+COPY --from=release-build /dist/ /
+
+FROM debian:trixie-slim AS release-test
+COPY --from=release / /dist/
+COPY tests/release.sh /work/release.sh
+CMD ["sh", "/work/release.sh"]
 
 FROM build AS dev
 COPY --from=session /work/session/target/release/agentio-session /work/rust/target/release/agentio-session

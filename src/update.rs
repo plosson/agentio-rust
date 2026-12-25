@@ -6,15 +6,16 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::{Read, Write},
+    io::{IsTerminal, Read, Write},
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const API: &str = "https://api.github.com/repos/plosson/agentio-rust/releases/latest";
+mod github;
+use github::Release;
 fn api(e: impl ToString) -> Error {
     Error("API_ERROR", e.to_string())
 }
@@ -32,11 +33,12 @@ fn platform() -> Result<String> {
     Ok(format!("{os}-{arch}"))
 }
 fn version(v: &str) -> Result<[u64; 3]> {
-    let mut parts = v.trim_start_matches('v').split('.');
+    let mut parts = v.strip_prefix('v').unwrap_or(v).split('.');
     let mut n = [0; 3];
     for digit in &mut n {
         *digit = parts
             .next()
+            .filter(|s| s.bytes().all(|c| c.is_ascii_digit()))
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| api("Invalid release version"))?;
     }
@@ -45,29 +47,21 @@ fn version(v: &str) -> Result<[u64; 3]> {
     }
     Ok(n)
 }
-fn get(url: &str, timeout: u64) -> Result<ureq::Body> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(timeout)))
-        .build()
-        .into();
-    let res = agent
-        .get(url)
-        .header("User-Agent", "agentio-rust-updater")
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::StatusCode(404) => api("No matching Rust release found on GitHub"),
-            _ => api(e),
-        })?;
-    Ok(res.into_body())
-}
-fn latest(timeout: u64) -> Result<Value> {
-    get(API, timeout)?.read_json().map_err(api)
-}
 fn asset<'a>(release: &'a Value, name: &str) -> Result<(&'a str, &'a str)> {
     let entry = items(release, "assets")
         .iter()
         .find(|a| a["name"] == name)
-        .ok_or_else(|| api(format!("Missing release asset {name}")))?;
+        .ok_or_else(|| {
+            let names = items(release, "assets")
+                .iter()
+                .map(|a| text(a, "name"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Error(
+                "NOT_FOUND",
+                format!("No binary found for {name}\nSuggestion: Available assets: {names}"),
+            )
+        })?;
     let url = text(entry, "browser_download_url");
     let expected = format!(
         "https://github.com/plosson/agentio-rust/releases/download/{}/{name}",
@@ -78,14 +72,33 @@ fn asset<'a>(release: &'a Value, name: &str) -> Result<(&'a str, &'a str)> {
     }
     let digest = text(entry, "digest")
         .strip_prefix("sha256:")
+        .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| api("Missing SHA-256 digest"))?;
     Ok((url, digest))
 }
-fn stage(dir: &Path, mut input: impl Read, digest: &str) -> Result<NamedTempFile> {
+fn progress(size: u64, total: u64) {
+    let mb = |n: u64| n as f64 / 1048576.;
+    if total == 0 {
+        eprint!("\r\x1b[K  Downloaded {:.1} MB", mb(size));
+    } else {
+        let percent = (size * 100 / total).min(100);
+        let filled = (percent * 30 / 100) as usize;
+        eprint!(
+            "\r\x1b[K  [{}{}] {percent}% ({:.1}/{:.1} MB)",
+            "█".repeat(filled),
+            "░".repeat(30 - filled),
+            mb(size),
+            mb(total)
+        );
+    }
+}
+fn stage(dir: &Path, mut input: impl Read, digest: &str, total: u64) -> Result<NamedTempFile> {
     let mut temp = NamedTempFile::new_in(dir)?;
     let mut hash = Sha256::new();
     let mut buf = [0; 65536];
     let mut size = 0u64;
+    let show = std::io::stderr().is_terminal();
+    let mut last: Option<Instant> = None;
     loop {
         let n = input.read(&mut buf)?;
         if n == 0 {
@@ -97,8 +110,19 @@ fn stage(dir: &Path, mut input: impl Read, digest: &str) -> Result<NamedTempFile
         }
         hash.update(&buf[..n]);
         temp.write_all(&buf[..n])?;
+        if show && last.is_none_or(|t| t.elapsed() > Duration::from_millis(100)) {
+            progress(size, total);
+            last = Some(Instant::now());
+        }
     }
-    if size == 0 || format!("{:x}", hash.finalize()) != digest {
+    if show {
+        progress(size, total);
+        eprintln!()
+    }
+    if size == 0 {
+        return Err(api("Downloaded file is empty"));
+    }
+    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(digest) {
         return Err(api("Release checksum mismatch"));
     }
     temp.as_file()
@@ -112,6 +136,13 @@ fn replace(exe: &Path, cli: NamedTempFile, worker: NamedTempFile) -> Result<()> 
     let old = backup.path().join("worker");
     if path.try_exists()? {
         fs::hard_link(&path, &old)?
+    }
+    for (target, file) in [(exe, &cli), (path.as_path(), &worker)] {
+        if let Ok(meta) = fs::metadata(target) {
+            file.as_file().set_permissions(fs::Permissions::from_mode(
+                meta.permissions().mode() & 0o777,
+            ))?;
+        }
     }
     worker.persist(&path).map_err(|e| e.error)?;
     if let Err(e) = cli.persist(exe) {
@@ -127,9 +158,14 @@ fn replace(exe: &Path, cli: NamedTempFile, worker: NamedTempFile) -> Result<()> 
 fn install(exe: &Path, release: &Value) -> Result<()> {
     let download = |bin: &str| {
         let (url, sha) = asset(release, &format!("{bin}-{}", platform()?))?;
-        stage(exe.parent().unwrap(), get(url, 180)?.into_reader(), sha)
+        let (body, size) = github::download(url)?;
+        stage(exe.parent().unwrap(), body.into_reader(), sha, size)
     };
-    replace(exe, download("agentio")?, download("agentio-session")?)
+    eprintln!("Downloading update...");
+    let cli = download("agentio")?;
+    let worker = download("agentio-session")?;
+    eprintln!("Installing update...");
+    replace(exe, cli, worker)
 }
 fn lock(dir: &Path) -> Result<fs::File> {
     let f = fs::File::open(dir)?;
@@ -149,8 +185,8 @@ pub fn run(a: &Args) -> Result<()> {
             platform()?
         )
     }
-    let release = latest(30)?;
-    let tag = text(&release, "tag_name").trim_start_matches('v');
+    let release = Release::latest(30)?;
+    let tag = release.version();
     let current = version(CURRENT)?;
     let next = version(tag)?;
     if a.has("json") {
@@ -174,20 +210,26 @@ pub fn run(a: &Args) -> Result<()> {
     if a.has("check") {
         return Ok(());
     }
-    if !a.has("yes")
-        && !matches!(
-            prompt(&format!("Update from {CURRENT} to {tag}? [y/N]"), false)?
-                .to_lowercase()
-                .as_str(),
-            "y" | "yes"
-        )
-    {
-        eprintln!("Update cancelled");
-        return Ok(());
+    let assets = release.assets()?;
+    if !a.has("yes") {
+        eprint!("Update from {CURRENT} to {tag}? [y/N] ");
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer)? == 0 {
+            eprintln!()
+        }
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            eprintln!("Update cancelled");
+            return Ok(());
+        }
     }
-    let exe = env::current_exe()?;
+    let exe = executable()?;
     let _lock = lock(exe.parent().unwrap())?;
-    install(&exe, &release)?;
+    if let Err(e) = install(&exe, &assets) {
+        eprintln!(
+            "\nAutomatic update failed. You can update manually:\n\n  https://github.com/plosson/agentio-rust/releases\n"
+        );
+        return Err(e);
+    }
     println!("Successfully updated to version {tag}");
     Ok(())
 }
@@ -196,8 +238,15 @@ fn due(state: &Value, now: i64) -> bool {
         .as_i64()
         .is_none_or(|t| t > now || now.saturating_sub(t) >= 86_400_000)
 }
+fn executable() -> Result<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = env::var_os("UPDATE_TEST_EXE") {
+        return Ok(path.into());
+    }
+    Ok(env::current_exe()?)
+}
 fn automatic(home: &Path) -> Result<()> {
-    let exe = env::current_exe()?;
+    let exe = executable()?;
     let dir = exe.parent().unwrap();
     let Ok(guard) = lock(dir) else { return Ok(()) };
     let now = chrono::Utc::now().timestamp_millis();
@@ -216,8 +265,8 @@ fn automatic(home: &Path) -> Result<()> {
         json!({"lastCheck":now}).to_string().as_bytes(),
         false,
     )?;
-    let release = latest(3)?;
-    let tag = text(&release, "tag_name");
+    let release = Release::latest(3)?;
+    let tag = release.version();
     let next = version(tag)?;
     let current = version(CURRENT)?;
     if next <= current {
@@ -227,7 +276,9 @@ fn automatic(home: &Path) -> Result<()> {
         eprintln!("agentio {tag} is available (major version). Run: agentio update");
         return Ok(());
     }
-    install(&exe, &release)?;
+    let assets = release.assets()?;
+    eprintln!("Updating agentio {CURRENT} -> {tag}...");
+    install(&exe, &assets)?;
     drop(guard);
     eprintln!("Updated agentio to {tag}");
     Err(std::process::Command::new(exe)
@@ -236,20 +287,25 @@ fn automatic(home: &Path) -> Result<()> {
         .exec()
         .into())
 }
-pub fn maybe(home: &Path, a: &Args) {
+pub fn maybe(path: &[impl AsRef<str>]) {
     if option_env!("AGENTIO_RELEASE_BUILD") != Some("1")
         || env::var("NODE_ENV").as_deref() == Ok("test")
-        || a.path
+        || path
             .iter()
-            .any(|s| matches!(s.as_str(), "update" | "daemon"))
+            .any(|s| matches!(s.as_ref(), "update" | "daemon"))
         || ["CI", "AGENTIO_NO_AUTO_UPDATE", "AGENTIO_AUTO_UPDATED"]
             .iter()
             .any(|s| crate::present(s))
     {
         return;
     }
-    if let Err(e) = automatic(home) {
-        eprintln!("agentio: automatic update skipped: {}", e.1)
+    if let Some(home) = crate::config_dir()
+        && let Err(e) = automatic(&home)
+    {
+        eprintln!(
+            "agentio: automatic update skipped: {}",
+            e.1.lines().next().unwrap_or_default()
+        )
     }
 }
 
@@ -272,8 +328,9 @@ mod tests {
         let cli = d.join("agentio");
         let worker = d.join("agentio-session");
         fs::write(&worker, "original").unwrap();
-        let make = |s: &str| stage(d, s.as_bytes(), &format!("{:x}", Sha256::digest(s))).unwrap();
-        assert!(stage(d, "corrupt".as_bytes(), "abc").is_err());
+        let make =
+            |s: &str| stage(d, s.as_bytes(), &format!("{:x}", Sha256::digest(s)), 0).unwrap();
+        assert!(stage(d, "corrupt".as_bytes(), "abc", 0).is_err());
         fs::create_dir(&cli).unwrap();
         assert!(replace(&cli, make("cli"), make("worker")).is_err());
         assert_eq!(fs::read_to_string(&worker).unwrap(), "original");
@@ -281,5 +338,43 @@ mod tests {
         replace(&cli, make("cli"), make("worker")).unwrap();
         assert_eq!(fs::read_to_string(cli).unwrap(), "cli");
         assert_eq!(fs::read_to_string(worker).unwrap(), "worker");
+    }
+}
+
+#[cfg(test)]
+mod comparison {
+    use super::*;
+    #[test]
+    #[ignore = "spawned only inside the Docker release fixture"]
+    fn fixture() {
+        assert!(Path::new("/.dockerenv").exists());
+        let home = crate::config_dir().unwrap();
+        assert!(home.starts_with("/tmp"));
+        assert_eq!(executable().unwrap(), home.join("agentio"));
+        assert!(
+            env::var("UPDATE_FIXTURE")
+                .unwrap()
+                .starts_with("http://127.0.0.1:")
+        );
+        let args: Vec<String> = serde_json::from_str(&env::var("UPDATE_ARGS").unwrap()).unwrap();
+        println!("BEGIN OUTPUT");
+        if args.is_empty() {
+            if let Err(e) = automatic(&home) {
+                eprintln!("agentio: automatic update skipped: {}", e.1)
+            }
+        } else {
+            crate::cli_main(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+        std::process::exit(0);
+    }
+    #[test]
+    #[ignore = "requires Docker with the pinned Bun reference"]
+    fn compare_bun_update() {
+        let status = std::process::Command::new("bun")
+            .arg("tests/update.ts")
+            .env("RUST_TEST_BIN", env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 }

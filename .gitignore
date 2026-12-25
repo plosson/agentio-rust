@@ -5,3 +5,5 @@
 .DS_Store
 /catalog.json.tmp
 /session/target
+
+/dist/
