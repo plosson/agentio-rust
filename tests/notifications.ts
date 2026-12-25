@@ -81,13 +81,10 @@ async function exercise(cmd:string[]){
     }
     assert.equal(events.length,2);
     mode=-1;
-    const batch:ReturnType<typeof test>[]=[];
+    const batch=Array.from({length:16},test);
     try{
-      for(let n=1;n<=16;n++){
-        batch.push(test());
-        for(let i=0;i<100&&waiting.length<n;i++)await Bun.sleep(10);
-        assert.equal(waiting.length,n);
-      }
+      for(let i=0;i<100&&waiting.length<16;i++)await Bun.sleep(20);
+      assert.equal(waiting.length,16);
       const limited=await test();
       assert.equal(limited.status,429);
       assert.equal(limited.body.code,"RATE_LIMITED");

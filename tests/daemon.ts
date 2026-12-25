@@ -1,5 +1,6 @@
 import {strict as assert} from "node:assert";
 import {existsSync,readFileSync,writeFileSync,mkdtempSync,statSync,rmSync,mkdirSync} from "node:fs";
+import {createConnection} from "node:net";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
 import {createInterface} from "node:readline";
@@ -49,6 +50,32 @@ for(const cmd of [reference,rust]){
   assert(!existsSync(record));
 }
 busy.stop(true);
+// Keep a chunked body incomplete while other clients contact the daemon.
+async function slowUpload(base:string){
+  const {hostname,host,port}=new URL(base);
+  const socket=createConnection({host:hostname,port:Number(port)});
+  socket.setTimeout(4000,()=>socket.destroy(new Error("upload timed out")));
+  try{
+    await once(socket,"connect");
+    const headers=["POST /mcp HTTP/1.1","Host: "+host,"Content-Type: application/json",
+      "Connection: close","Transfer-Encoding: chunked"];
+    const data=JSON.stringify({jsonrpc:"2.0",id:9,method:"tools/list"});
+    let response="";
+    socket.on("data",chunk=>response+=chunk);
+    const done=once(socket,"end");
+    socket.write([...headers,"","1","{",""].join("\r\n"));
+    await Bun.sleep(100);
+    const responses=await Promise.all(Array.from({length:24},async()=>{
+      const res=await fetch(base+"/health",{signal:AbortSignal.timeout(2000)});
+      return (await res.json()).status;
+    }));
+    assert(responses.every(s=>s==="ok"));
+    socket.write([(data.length-1).toString(16),data.slice(1),"0","",""].join("\r\n"));
+    await done;
+    assert.match(response,/^HTTP\/1\.1 200 /);
+    assert.match(response,/"name":"install_agentio"/);
+  }finally{socket.destroy()}
+}
 async function exercise(cmd:string[],mode:string){
   const unlocked=mode==="env";
   const extra=unlocked?{AGENTIO_PASSPHRASE:phrase,AGENTIO_DAEMON_HOST:" 127.0.0.1 ",AGENTIO_DAEMON_PORT:" 0 "}:{};
@@ -69,6 +96,7 @@ async function exercise(cmd:string[],mode:string){
     assert.equal(listening.locked,!unlocked);
     const base=listening.url;
     assert.match(base,/^http:\/\/127\.0\.0\.1:\d+$/);
+    if(unlocked)await slowUpload(base);
     const health=await (await fetch(base+"/health")).json();
     assert.equal(health.status,"ok");
     assert.equal(health.locked,!unlocked);

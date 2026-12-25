@@ -14,12 +14,15 @@ hkdf = "0.12"
 crypto_box = { version = "0.9", features = ["seal"] }
 rpassword = "7"
 rustix = { version = "1", features = ["event", "termios", "process"] }
-tokio = { version = "1", features = ["rt", "net", "time"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync"] }
 libsqlite3-sys = { version = "0.30.1", default-features = false }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql", "sqlite", "chrono", "json", "uuid","bigdecimal"] }
 url = "2"
 unicode-normalization = "0.1"
 tiny_http = "0.12"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 subtle = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 sha2 = "0.10"

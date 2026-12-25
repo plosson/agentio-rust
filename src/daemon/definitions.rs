@@ -72,13 +72,15 @@ fn missing(id: &str) -> Error {
     Error("NOT_FOUND", format!("No service definition \"{id}\""))
 }
 
+pub(super) const MAX_BODY: usize = 3 * 2 * 1024 * 1024 + 4096;
 fn read_definition(req: &mut Request, id: &str) -> Result<(Value, Value)> {
     // A definition can contain non-ASCII text. Bound the raw body before
     // parsing, then enforce the reference's UTF-16 limit on the definition.
-    const MAX_BODY: u64 = 3 * 2 * 1024 * 1024 + 4096;
     let mut buf = vec![];
-    req.as_reader().take(MAX_BODY + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_BODY {
+    req.as_reader()
+        .take(MAX_BODY as u64 + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_BODY {
         return Err(invalid("Invalid MCP definition: too large"));
     }
     let v: Value = serde_json::from_slice(&buf).map_err(|_| invalid("Body must be JSON"))?;

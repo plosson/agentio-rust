@@ -23,7 +23,9 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
-use tiny_http::{Header, Request, Response, Server};
+mod transport;
+use tiny_http::{Header, Response};
+use transport::{Request, Server};
 
 fn token_proof(token: &str) -> Option<(String, String)> {
     let mut parts = token.trim().split('.');
@@ -472,11 +474,7 @@ pub fn run(
     let server = Server::http((host.as_str(), port)).map_err(|e| config(format!(
         "Cannot listen on {host}:{port}: {e}\nSuggestion: Pick another port with --port (0 picks a free one), or stop what is using it"
     )))?;
-    let port = server
-        .server_addr()
-        .to_ip()
-        .ok_or_else(|| config("Missing listen address"))?
-        .port();
+    let port = server.port;
     let url = address::url(&host, port);
     log(json, &format!("Daemon API listening on {host}:{port}"));
     log(json, &format!("Admin UI at {url}/ui"));

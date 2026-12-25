@@ -168,10 +168,7 @@ fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
         )
     };
     let mut bytes = vec![];
-    if req.body_length().is_some_and(|n| n > 65536)
-        || req.as_reader().take(65537).read_to_end(&mut bytes).is_err()
-        || bytes.len() > 65536
-    {
+    if req.as_reader().take(65537).read_to_end(&mut bytes).is_err() || bytes.len() > 65536 {
         return failure(413, &Value::Null, -32600, "Request too large");
     }
     // Match TextDecoder before JSON.parse, including a leading UTF-8 BOM.

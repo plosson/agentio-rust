@@ -1,10 +1,10 @@
+use super::Request;
 use crate::cli::{Error, Result};
 use std::{
     collections::HashMap,
     net::Ipv6Addr,
     time::{Duration, Instant},
 };
-use tiny_http::Request;
 
 const WINDOW: Duration = Duration::from_secs(60);
 const CAPACITY: usize = 1000;
@@ -86,9 +86,7 @@ pub(super) fn client(req: &Request) -> String {
     {
         return bucket(ip);
     }
-    req.remote_addr()
-        .map(|a| bucket(&a.ip().to_string()))
-        .unwrap_or_else(|| "unknown".into())
+    bucket(&req.peer().ip().to_string())
 }
 fn bucket(ip: &str) -> String {
     let bare = ip
