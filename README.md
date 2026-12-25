@@ -51,7 +51,7 @@ The daemon checks idle credentials on unlock, then waits 168 hours after each pa
 
 In JSON mode the daemon writes operational logs to stderr and emits `listening` and `stopped` events on stdout. SIGINT and SIGTERM stop the scheduler, give active session workers up to five seconds to finish, and remove this process’s daemon record.
 
-Use `agentio profile reauth <service> [name]` for one profile. On the vault host, `agentio reauth --all` renews invalid profiles. Remote operators need permission to manage profiles. The plugin registry selects the renewal hook before the CLI requests stored credentials. Services without a hook print manual setup instructions and skip renewal. Renewal reads the old credentials without attempting a refresh and replaces only an existing profile. For dynamically registered MCP clients, remote renewal obtains a new registration because the hub retains the old client secret.
+Use `agentio profile reauth <service> [name]` for one profile. On the vault host, `agentio reauth` shows a checklist of invalid profiles and profiles missing credentials. All start selected. With `--all` or without a terminal, renewal proceeds for all of them without showing the checklist. Remote operators need permission to manage profiles. The plugin registry selects the renewal hook before the CLI requests stored credentials. Services without a hook print manual setup instructions and skip renewal. Renewal reads the old credentials without attempting a refresh and replaces only an existing profile. For dynamically registered MCP clients, remote renewal obtains a new registration because the hub retains the old client secret.
 
 ### Browser administration and connecting machines
 

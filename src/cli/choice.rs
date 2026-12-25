@@ -16,14 +16,20 @@ pub fn select(label: &str, choices: &[String]) -> Result<usize> {
 }
 
 pub fn select_default(label: &str, choices: &[String], initial: usize) -> Result<usize> {
-    Ok(choose(label, choices, false, initial)?[0])
+    Ok(choose(label, choices, None, initial)?[0])
 }
 
-pub fn checkbox(label: &str, choices: &[String]) -> Result<Vec<usize>> {
-    choose(label, choices, true, 0)
+pub fn checkbox(label: &str, choices: &[String], initially_checked: bool) -> Result<Vec<usize>> {
+    choose(label, choices, Some(initially_checked), 0)
 }
 
-fn choose(label: &str, choices: &[String], multiple: bool, initial: usize) -> Result<Vec<usize>> {
+fn choose(
+    label: &str,
+    choices: &[String],
+    checked_default: Option<bool>,
+    initial: usize,
+) -> Result<Vec<usize>> {
+    let multiple = checked_default.is_some();
     if !io::stdin().is_terminal() {
         return Err(invalid(
             "Interactive input required but not running in terminal\nSuggestion: Run this command in an interactive terminal",
@@ -45,7 +51,7 @@ fn choose(label: &str, choices: &[String], multiple: bool, initial: usize) -> Re
     for (i, c) in choices.iter().enumerate() {
         eprint!("  {}. {}\r\n", i + 1, clean(c));
     }
-    let mut checked = vec![false; choices.len()];
+    let mut checked = vec![checked_default.unwrap_or_default(); choices.len()];
     if multiple {
         eprint!("  Space toggles a choice, a toggles all, i inverts the selection\r\n");
     }

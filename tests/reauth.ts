@@ -30,6 +30,37 @@ const bulk=['reauth','--all'];
 const reference=run(bulk,true);
 assert.match(reference.err,/Skipping notes/);
 assert.deepEqual(run(bulk),reference);
+// In a pipe Bun uses the checked defaults. A terminal collects the complete
+// selection before dispatching any profile's renewal hook.
+await updateVault(v=>{v.config.profiles.notes.push({name:'second'})});
+assert.deepEqual(run(['reauth']),run(['reauth'],true));
+for(const binary of ['bun ../src/index.ts',rust]){
+  const term=Bun.spawn(['script','-qec',binary+' reauth','/dev/null'],{
+    env:{...process.env,TERM:'xterm'},stdin:'pipe',stdout:'pipe',stderr:'pipe',timeout:12000});
+  let transcript='',sent=false;
+  try{
+    const decoder=new TextDecoder();
+    for await(const part of term.stdout){
+      transcript+=decoder.decode(part,{stream:true});
+      if(!sent && transcript.includes('Select profiles to re-authenticate:')){
+        assert(!transcript.includes('Skipping notes'));
+        sent=true;
+        await Bun.sleep(125);
+        term.stdin.write(' ');
+        term.stdin.flush();
+        await Bun.sleep(100);
+        term.stdin.write('\r');
+        term.stdin.flush();
+      }
+    }
+    assert.equal(await term.exited,0,transcript);
+    assert(sent);
+    assert.match(transcript,/notes \/ missing \(no credentials\)/);
+    assert.match(transcript,/Skipping notes \/ second/);
+    assert.doesNotMatch(transcript,/Skipping notes \/ missing/);
+  }finally{term.kill()}
+}
+console.log('Interactive renewal selection and nonterminal defaults matched Bun');
 const creds={
   claude:{key:{kind:'apiKey'},setup:{kind:'setupToken'}},
   chatgpt:{key:{kind:'apiKey'}}, notes:{demo:{}}, kite:{demo:{}},
@@ -41,7 +72,7 @@ await updateVault(v=>{
     v.credentials[service]=Object.fromEntries(Object.entries(profiles).filter(([,c])=>c!==null));
   }
 });
-let comparisons=1;
+let comparisons=2;
 function compare(s:string,token=''){
   const args=['profile','reauth',...s.split(' '),'--no-browser'];
   const actual=run(args,false,token), expected=run(args,true,token);

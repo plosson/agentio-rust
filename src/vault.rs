@@ -227,7 +227,7 @@ pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Res
             .iter()
             .map(|(svc, profile, _)| format!("{svc}: {profile}"))
             .collect();
-        checkbox("Select profiles to export:", &options)?
+        checkbox("Select profiles to export:", &options, false)?
     } else {
         (0..entries.len()).collect()
     };

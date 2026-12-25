@@ -385,48 +385,46 @@ fn renew_invalid(
     all: bool,
     mut renew: impl FnMut(&Args) -> Result<()>,
 ) -> Result<()> {
-    let mut found = false;
+    let mut invalid = Vec::new();
     for (svc, rows) in report["services"].as_object().unwrap() {
-        for row in rows
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|r| matches!(r["status"].as_str(), Some("invalid" | "no-creds")))
-        {
-            found = true;
-            let name = crate::google::text(row, "profile");
-            if !all
-                && std::io::IsTerminal::is_terminal(&std::io::stdin())
-                && matches!(
-                    prompt(&format!("Re-authenticate {svc} / {name}? [Y/n]"), false)?
-                        .to_lowercase()
-                        .as_str(),
-                    "n" | "no"
-                )
-            {
-                continue;
-            }
-            let args = Args {
-                path: vec!["reauth".into()],
-                pos: vec![svc.to_owned(), name.to_owned()],
-                ..Args::default()
-            };
-            if let Err(e) = renew(&args) {
-                eprintln!(
-                    "\n  Failed to reauth {svc} / {name}: {}",
-                    e.1.split("\nSuggestion: ").next().unwrap_or_default()
-                )
+        for row in rows.as_array().unwrap() {
+            if matches!(row["status"].as_str(), Some("invalid" | "no-creds")) {
+                let reason = row["error"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("no credentials");
+                invalid.push((svc, crate::google::text(row, "profile"), reason));
             }
         }
     }
-    println!(
-        "{}",
-        if found {
-            "\nDone."
-        } else {
-            "All profiles are valid."
+    if invalid.is_empty() {
+        println!("All profiles are valid.");
+        return Ok(());
+    }
+    let selected = if all || !std::io::stdin().is_terminal() {
+        (0..invalid.len()).collect()
+    } else {
+        let options = invalid
+            .iter()
+            .map(|(svc, name, reason)| format!("{svc} / {name} ({reason})"))
+            .collect::<Vec<_>>();
+        checkbox("Select profiles to re-authenticate:", &options, true)?
+    };
+    for index in selected {
+        let (svc, name, _) = invalid[index];
+        let args = Args {
+            path: vec!["reauth".into()],
+            pos: vec![svc.to_owned(), name.to_owned()],
+            ..Args::default()
+        };
+        if let Err(e) = renew(&args) {
+            eprintln!(
+                "\n  Failed to reauth {svc} / {name}: {}",
+                e.1.split("\nSuggestion: ").next().unwrap_or_default()
+            )
         }
-    );
+    }
+    println!("\nDone.");
     Ok(())
 }
 
