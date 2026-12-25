@@ -5,7 +5,8 @@ assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/remote-client-");
 const name="dev-team_1.2~!'()* +é";
 const token=(url:string)=>"agio1."+Buffer.from(JSON.stringify({v:1,url,kid:"fixture"})).toString("base64url")+".demo";
-let mode="",calls:string[]=[],count=0,failures=0;
+let mode="",calls:string[]=[],usage:string[][]=[],count=0,failures=0;
+const failuresToCheck=["proxy","malformed","missing","empty","absent","unknown","expired","locked","false","zero","blank"];
 const definition={v:1,url:"https://example.test/mcp",displayName:"Example",
   catalog:{fetchedAt:"now",fromProfile:name,hash:"test",tools:[]}};
 const hash=createHash("sha256").update(JSON.stringify(definition)).digest("hex");
@@ -16,10 +17,26 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,idleTimeout:30,async fetch(req)
    if(mode==="timeout")await Bun.sleep(20000);
    const profiles=["secrets","whatsapp","custom"].map(service=>({service,name,readOnly:false,hasCredentials:true}));
    return Response.json({profiles,...mode==="legacy"?{}:{canManageProfiles:mode!=="denied"},
-     services:mode==="dynamic"?[{kind:"mcp",id:"custom",hash}]:[]});
+     services:(mode==="dynamic"||mode.startsWith("tools-"))?[{kind:"mcp",id:"custom",hash}]:[]});
  }
  if(path==="/v1/services/custom")return Response.json({kind:"mcp",hash,definition});
- if(path.endsWith("/credentials"))return Response.json({credentials:{values:{sample:"synthetic"}},readOnly:false});
+ if(path.endsWith("/credentials")){
+   const reply=mode.replace(/^tools-/,"");
+   usage.push(["x-agentio-command","x-agentio-host","x-agentio-version"].map(k=>req.headers.get(k)??""));
+   assert.equal(await req.text(),"");
+   if(reply==="false")return Response.json({credentials:false});
+   if(reply==="zero")return Response.json({credentials:0});
+   if(reply==="blank")return Response.json({credentials:""});
+   if(reply==="proxy")return new Response("html",{status:502});
+   if(reply==="malformed")return new Response("{");
+   if(reply==="missing")return Response.json({});
+   if(reply==="empty")return Response.json({credentials:null});
+   if(reply==="unknown")return Response.json({error:"Service unavailable",suggestion:"Upgrade the hub"},{status:404});
+   if(reply==="absent")return Response.json({error:"No credentials stored for profile"},{status:404});
+   if(reply==="expired")return Response.json({code:"TOKEN_EXPIRED",error:"expired"},{status:401});
+   if(reply==="locked")return Response.json({code:"VAULT_LOCKED"},{status:423});
+   return Response.json({credentials:{values:{sample:"synthetic"}},readOnly:false});
+ }
  if(path.startsWith("/v1/sessions/")&&path.endsWith("/pair"))return Response.json({error:"unexpected pairing attempt"},{status:403});
  if(path.startsWith("/v1/sessions/"))return Response.json({state:"open",account:"+12345678"});
  return Response.json({ok:true});
@@ -28,7 +45,7 @@ const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{
  data(socket){socket.end()}
 }});
 async function run(args:string[],reference:boolean){
- calls=[];
+ calls=[];usage=[];
  const base=mode==="offline"?"http://127.0.0.1:1":mode==="reset"?"http://127.0.0.1:"+reset.port:hub.url.origin;
  const config=home+(reference?"/bun":"/rust");
  const env={...process.env,HOME:home,AGENTIO_HOME:config,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",
@@ -38,7 +55,7 @@ async function run(args:string[],reference:boolean){
  const [status,out,err]=await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()]);
  assert(status!==null);
  assert(!out.includes("agio1.")&&!err.includes("agio1."));
- return {status,out,err,calls};
+ return {status,out,err,calls,usage};
 }
 async function check(...args:string[]){
  const expected=await run(args,true),actual=await run(args,false);
@@ -47,6 +64,12 @@ async function check(...args:string[]){
    assert.deepEqual(expected.calls,["GET /v1/profiles"]);
  }
  if(mode==="dynamic")assert.equal(expected.calls.filter(c=>c==="GET /v1/profiles").length,1);
+ if(failuresToCheck.includes(mode.replace(/^tools-/,""))){
+   assert.notEqual(expected.status,0);
+   assert.equal(expected.calls.length,2);
+   assert.equal(expected.usage.length,1);
+   assert.match(expected.calls[1],/^POST .*\/credentials$/);
+ }
  count++;
  try{assert.deepEqual(actual,expected)}
  catch(e){failures++;console.error(mode,args.join(" "),JSON.stringify({expected,actual}).slice(0,900))}
@@ -60,6 +83,10 @@ try{
    await check("secrets","profile","add","--profile","new");
    await check("profile","remove","secrets",name);
  }
+ for(mode of failuresToCheck){
+   await check("secrets","list","--profile",name,"--json");
+   await check("secrets","set","KEY","sample","--profile",name);
+ }
  mode="allowed";
  await check("secrets","list","--profile",name,"--json");
  await check("whatsapp","status","--profile",name,"--json");
@@ -70,6 +97,10 @@ try{
  await check("custom","profile","list");
  await check("custom","profile","rename","--profile",name,"--to","other");
  await check("custom","profile","remove","--profile",name);
+ for(const reply of [...failuresToCheck,"allowed"]){
+   mode="tools-"+reply;
+   await check("custom","tools","--profile",name);
+ }
  mode="offline";
  await check("login","http://127.0.0.1:1","--no-browser","--name","test","--json");
  await check("profile","list");

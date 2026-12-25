@@ -178,10 +178,14 @@ impl<'a> Backend<'a> {
                 ))
             }
             Self::Hub { hub, hashes, .. } => {
-                let result = hub.credentials(cmd, profile, a)?;
-                let check = hub.request("GET", &format!("/v1/services/{cmd}"), Value::Null)?;
-                if check["hash"] != hashes[cmd] {
-                    return Err(config("Service definition changed, try again"));
+                let result = hub.strict_credentials(cmd, profile, a)?;
+                // Listing the cached tool catalog never sends credentials to a server.
+                // Recheck the definition before connecting to its endpoint.
+                if a.path.get(1).is_none_or(|op| op != "tools") {
+                    let check = hub.request("GET", &format!("/v1/services/{cmd}"), Value::Null)?;
+                    if check["hash"] != hashes[cmd] {
+                        return Err(config("Service definition changed, try again"));
+                    }
                 }
                 Ok((result["credentials"].clone(), result["readOnly"] != false))
             }

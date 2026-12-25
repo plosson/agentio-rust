@@ -214,21 +214,13 @@ pub fn run(mut store: Backend, a: &Args) -> Result<()> {
             s.data["credentials"]["secrets"][&id].clone()
         }
         Backend::Remote(h, _) => {
-            let mut answer = match h.credentials("secrets", &id, a) {
-                Err(Error("NOT_FOUND", s)) if s.starts_with("No credentials stored") => Value::Null,
-                result => result?,
-            };
+            let mut answer = h.strict_credentials("secrets", &id, a)?;
             check(answer["readOnly"] == true, true)?;
             answer["credentials"].take()
         }
     };
     if creds.is_null() {
-        return Err(Error(
-            "AUTH_FAILED",
-            format!(
-                "No credentials found for secrets profile \"{id}\"\nSuggestion: Run: agentio secrets profile add --profile {id}"
-            ),
-        ));
+        return Err(crate::plugins::no_credentials("secrets", &id));
     }
     let mut values: BTreeMap<String, String> = creds["values"]
         .as_object()

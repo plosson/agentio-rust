@@ -99,37 +99,49 @@ impl Hub {
                 .header("Authorization", auth)
                 .send_json(body),
             "PUT" => agent.put(url).header("Authorization", auth).send_json(body),
-            "POST" => {
-                let mut request = agent
-                    .post(url)
-                    .header("Authorization", auth)
-                    .header("X-Agentio-Version", env!("CARGO_PKG_VERSION"));
-                let host = hostname();
-                if crate::usage::header(&host, "host") {
-                    request = request.header("X-Agentio-Host", host);
-                }
-                if let Some(command) = body["command"]
-                    .as_str()
-                    .filter(|v| crate::usage::header(v, "command"))
-                {
-                    request = request.header("X-Agentio-Command", command);
-                }
-                request.send_empty()
-            }
             _ => return Err(invalid("Invalid hub method")),
         }
         .map_err(|e| transport_error(&self.url, e))?;
         hub_response(&self.url, method, path, res)
     }
+    // Credential reads have an empty POST body. Usage metadata travels
+    // exclusively in headers, including when reauth skips refresh.
+    fn request_credentials(&self, path: &str, a: &Args) -> Result<Value> {
+        let mut request = self
+            .agent
+            .post(format!("{}{path}", self.url))
+            .header("Authorization", format!("Bearer {}", *self.token))
+            .header("X-Agentio-Version", env!("CARGO_PKG_VERSION"));
+        let host = hostname();
+        if crate::usage::header(&host, "host") {
+            request = request.header("X-Agentio-Host", host);
+        }
+        let command = a.path.join(" ");
+        if crate::usage::header(&command, "command") {
+            request = request.header("X-Agentio-Command", command);
+        }
+        let res = request
+            .send_empty()
+            .map_err(|e| transport_error(&self.url, e))?;
+        let answer = hub_response(&self.url, "POST", path, res)?;
+        // A null or unparseable response is a protocol failure. Only an
+        // envelope can report that no grant is stored. Preserve the CLI
+        // diagnostic emitted by Bun when accessing the missing envelope.
+        if answer.is_null() {
+            return Err(Error("UNKNOWN_ERROR", r#"null is not an object (evaluating '(await hubCall(hub().url, path, { method: "POST", token: remoteToken(), headers: usageHeaders() })).credentials')"#.into()));
+        }
+        Ok(answer)
+    }
     pub fn credentials(&self, svc: &str, id: &str, a: &Args) -> Result<Value> {
-        self.request(
-            "POST",
-            &format!("{}/credentials", route(svc, id)),
-            json!({"command":a.path.join(" ")}),
-        )
+        self.request_credentials(&format!("{}/credentials", route(svc, id)), a)
     }
     pub fn strict_credentials(&self, svc: &str, id: &str, a: &Args) -> Result<Value> {
         self.strict_read(svc, id, self.credentials(svc, id, a))?
+            .filter(|reply| {
+                // getFreshCredentials treats all falsy grants as absent.
+                let grant = &reply["credentials"];
+                grant != false && grant != "" && grant.as_f64() != Some(0.0)
+            })
             .ok_or_else(|| crate::plugins::no_credentials(svc, id))
     }
     // A profile may exist before its first sign-in. Only an explicit
@@ -208,11 +220,7 @@ impl Hub {
         let def = definition.map(load_definition).transpose()?;
         // Never attempt a refresh before renewal. The rejected refresh token
         // may be precisely why the user is signing in again.
-        let response = self.request(
-            "POST",
-            &format!("{path}/credentials?refresh=false"),
-            json!({"command":"profile reauth"}),
-        );
+        let response = self.request_credentials(&format!("{path}/credentials?refresh=false"), a);
         let mut context = self
             .strict_read(svc, &id, response)?
             .map(|mut row| row["credentials"].take())
