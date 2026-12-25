@@ -1,5 +1,7 @@
+mod address;
 mod admin;
 mod audit;
+pub(crate) mod client;
 use audit::Audit;
 mod dashboard;
 mod definitions;
@@ -49,6 +51,24 @@ fn authenticate<'a>(request: &Request, data: &'a Value) -> Option<&'a Value> {
         .iter()
         .find(|v| v["id"] == id)?;
     bool::from(hash.as_bytes().ct_eq(k["secretHash"].as_str()?.as_bytes())).then_some(k)
+}
+// The private daemon record grants the same owner access as the local
+// vault. This identity is scoped to one process and never stored as an API key.
+static LOCAL_OWNER: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+    json!({
+        "id":"local","name":"local owner","allowedProfiles":"*","readOnly":false,
+        "canManageProfiles":true,"requestsPerMinute":120,"createdAt":"1970-01-01T00:00:00.000Z"
+    })
+});
+fn request_key<'a>(req: &Request, data: &'a Value, token: &str) -> Option<&'a Value> {
+    let auth = admin::header(req, "Authorization")
+        .strip_prefix("Bearer ")?
+        .trim();
+    if bool::from(auth.as_bytes().ct_eq(token.as_bytes())) {
+        Some(&LOCAL_OWNER)
+    } else {
+        authenticate(req, data)
+    }
 }
 fn touch_due(key: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
     key["lastUsedAt"]
@@ -167,17 +187,7 @@ impl State {
         let Some(data) = &self.data else {
             return error_response(Error("VAULT_LOCKED", "Vault is locked on the hub".into()));
         };
-        let local = json!({"id":"local","name":"local owner","allowedProfiles":"*","canManageProfiles":true,"requestsPerMinute":120});
-        let owner = (path.starts_with("/v1/sessions/")
-            || path == "/v1/profiles"
-            || (matches!(method, "PATCH" | "DELETE")
-                && path.starts_with("/v1/profiles/whatsapp/")))
-            && self.sessions.local(req);
-        let Some(key) = (if owner {
-            Some(&local)
-        } else {
-            authenticate(req, data)
-        }) else {
+        let Some(key) = request_key(req, data, &self.sessions.token) else {
             if !self.bad_tokens.allow(&limits::client(req), 5) {
                 return (
                     429,
@@ -202,7 +212,7 @@ impl State {
             );
         }
         let now = chrono::Utc::now();
-        let (data, key) = if !owner && touch_due(key, now) {
+        let (data, key) = if !std::ptr::eq(key, &*LOCAL_OWNER) && touch_due(key, now) {
             let updated = match touch_key(home, req, self.admin.password(), now) {
                 Ok(updated) => updated,
                 Err(Error("AUTH_FAILED", _)) => return (401, json!({"error":"Unauthorized"})),
@@ -231,7 +241,16 @@ impl State {
             };
         }
         if let Some(id) = path.strip_prefix("/v1/services/") {
-            return definitions::route(home, req, id, data, key, self.admin.password(), self.json);
+            return definitions::route(
+                home,
+                req,
+                id,
+                data,
+                key,
+                self.admin.password(),
+                self.json,
+                &self.sessions.token,
+            );
         }
         if path == "/v1/profiles" && method == "GET" {
             return (200, list(data, key, &self.extensions["services"]));
@@ -345,8 +364,8 @@ impl State {
                         ) else {
                             return (503, json!({"error":"Vault unavailable"}));
                         };
-                        let Some(fresh) =
-                            authenticate(req, &store.data).filter(|k| allowed(k, &svc, &id))
+                        let Some(fresh) = request_key(req, &store.data, &self.sessions.token)
+                            .filter(|k| allowed(k, &svc, &id))
                         else {
                             return (403, json!({"error":"Access denied"}));
                         };
@@ -405,116 +424,100 @@ impl State {
         (404, json!({"error":"Not found"}))
     }
 }
-pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()> {
+fn log(json: bool, message: &str) {
+    if json {
+        eprintln!("{message}")
+    } else {
+        println!("{message}")
+    }
+}
+
+pub fn run(
+    home: &Path,
+    path: Option<&str>,
+    a: &Args,
+    cat: &Value,
+    password: Option<zeroize::Zeroizing<String>>,
+) -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     let record = home.join("daemon.json");
+    let json = a.has("json");
     if a.path[1] == "status" {
-        let rec = fs::read(&record)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .unwrap_or_default();
-        let url = rec["url"].as_str().unwrap_or("http://127.0.0.1:7890");
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_millis(1500)))
-            .max_redirects(0)
-            .build()
-            .into();
-        let response = agent
-            .get(format!("{url}/health"))
-            .call()
-            .ok()
-            .and_then(|mut r| r.body_mut().read_json::<Value>().ok());
-        let mut out = json!({"v":1,"event":"daemon","running":response.is_some(),"url":url});
-        if let Some(v) = response {
-            out["locked"] = v["locked"].clone();
-            out["uptime"] = v["uptime"].clone();
-        }
-        if a.has("json") {
-            println!("{out}");
-        } else {
-            if out["running"] != true {
-                println!("! Daemon             — not running\n    fix: agentio daemon start");
-            } else if out["locked"] == true {
-                println!("! Daemon             — running, vault locked");
-            } else {
-                println!("✓ Daemon             — running");
-            }
-        }
+        client::status(home, json);
         return Ok(());
     }
-    let path = path.ok_or_else(|| Error("VAULT_NOT_CONFIGURED", "No vault configured".into()))?;
-    let host = a
-        .get("host")
-        .map(str::to_owned)
-        .or_else(|| env::var("AGENTIO_DAEMON_HOST").ok())
-        .unwrap_or("127.0.0.1".into());
-    let port = a
-        .get("port")
-        .map(str::to_owned)
-        .or_else(|| env::var("AGENTIO_DAEMON_PORT").ok())
-        .unwrap_or("7890".into())
-        .parse::<u16>()
-        .map_err(|_| invalid("Invalid port"))?;
-    let server = Server::http((host.as_str(), port)).map_err(|e| config(e.to_string()))?;
-    let addr = server
+    let path = path.filter(|p| Path::new(p).exists()).ok_or_else(|| {
+        Error(
+            "VAULT_NOT_CONFIGURED",
+            "No vault configured\nSuggestion: Run: agentio vault init".into(),
+        )
+    })?;
+    let (host, port) = address::resolve(a)?;
+    log(
+        json,
+        &format!("agentio-daemon starting (PID {})", std::process::id()),
+    );
+    let stopping = Arc::new(AtomicUsize::new(0));
+    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        signal_hook::flag::register_usize(signal, stopping.clone(), signal as usize)?;
+    }
+    let data = if let Some(pw) = password.as_deref() {
+        let store = crate::store::Store::open_with(home.to_owned(), &Args::default(), Some(pw))?;
+        if store.path != Path::new(path) {
+            return Err(config("Vault changed during startup"));
+        }
+        log(json, "Vault unlocked from AGENTIO_PASSPHRASE");
+        Some(store.snapshot())
+    } else {
+        log(json, "Vault is locked");
+        None
+    };
+    let unlocked = data.is_some();
+    let server = Server::http((host.as_str(), port)).map_err(|e| config(format!(
+        "Cannot listen on {host}:{port}: {e}\nSuggestion: Pick another port with --port (0 picks a free one), or stop what is using it"
+    )))?;
+    let port = server
         .server_addr()
         .to_ip()
-        .ok_or_else(|| config("Missing listen address"))?;
-    let url = format!(
-        "http://{}",
-        if addr.ip().is_unspecified() {
-            format!("127.0.0.1:{}", addr.port())
-        } else {
-            addr.to_string()
-        }
-    );
-    let unlocked = env::var("AGENTIO_PASSPHRASE").is_ok_and(|s| !s.is_empty());
-    let load = || {
-        if unlocked {
-            vault::read(home, path)
-        } else {
-            None
-        }
-    };
+        .ok_or_else(|| config("Missing listen address"))?
+        .port();
+    let url = address::url(&host, port);
+    log(json, &format!("Daemon API listening on {host}:{port}"));
+    log(json, &format!("Admin UI at {url}/ui"));
     let mut state = State {
-        json: a.has("json"),
+        json,
         extensions: json!({"services":cat["services"],"external":cat["external"]}),
         started: Instant::now(),
-        data: load(),
-        admin: admin::Admin::new(home, unlocked),
+        data,
+        admin: admin::Admin::new(password),
         sessions: sessions::Sessions::new(),
         limits: Default::default(),
         bad_tokens: Default::default(),
     };
-    if unlocked && state.data.is_none() {
-        return Err(Error("AUTH_FAILED", "Cannot unlock vault".into()));
-    }
-    let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-        signal_hook::flag::register(signal, stopping.clone())?;
-    }
     let stamp = || fs::metadata(path).and_then(|m| m.modified()).ok();
     let mut modified = stamp();
-    crate::store::private(
-        &record,
-        json!({"pid":std::process::id(),"url":url,"token":state.sessions.token})
-            .to_string()
-            .as_bytes(),
-        false,
-    )?;
-    if a.has("json") {
+    let info = json!({"url":url,"pid":std::process::id(),"token":state.sessions.token});
+    if let Err(Error(_, message)) =
+        crate::store::private(&record, format!("{info}\n").as_bytes(), false)
+    {
+        eprintln!("Could not record the daemon address: {message}");
+    }
+    passkeys::page_on_boot(home, unlocked, json);
+    if json {
         println!(
             "{}",
-            json!({"v":1,"event":"listening","url":url,"locked":state.data.is_none()})
+            json!({"v":1,"event":"listening","url":url,"locked":!unlocked})
         );
-    } else {
-        println!("Daemon API listening on {addr}");
     }
-    passkeys::page_on_boot(home, unlocked, state.json);
+    log(json, "Daemon ready");
     state.sessions.reconcile(home, state.data.as_ref());
     let mut pending = std::collections::VecDeque::new();
     let mut keepalive = keepalive::Keepalive::default();
     keepalive.poll(&mut state, home, Path::new(path), None);
-    while !stopping.load(std::sync::atomic::Ordering::Relaxed) {
+    while stopping.load(Ordering::Relaxed) == 0 {
         let request = if pending.front().is_some_and(|r| !keepalive.conflicts(r)) {
             pending.pop_front()
         } else {
@@ -526,7 +529,7 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
                 )
                 .map_err(|e| config(e.to_string()))?
         };
-        if stopping.load(std::sync::atomic::Ordering::Relaxed) {
+        if stopping.load(Ordering::Relaxed) != 0 {
             break;
         }
         let current = stamp();
@@ -597,7 +600,7 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
             && !svc.is_empty()
             && let Ok(profile) = decode_name(id)
             && let Some(data) = &state.data
-            && let Some(key) = authenticate(&req, data)
+            && let Some(key) = request_key(&req, data, &state.sessions.token)
         {
             let svc = percent_encoding::percent_decode_str(svc).decode_utf8_lossy();
             let outcome = if code == 200 {
@@ -655,6 +658,12 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
         }
         let _ = req.respond(response);
     }
+    let signal = if stopping.load(Ordering::Relaxed) == signal_hook::consts::SIGINT as usize {
+        "SIGINT"
+    } else {
+        "SIGTERM"
+    };
+    log(json, &format!("\nReceived {signal}, shutting down..."));
     drop(server);
     drop(keepalive);
     drop(pending);
@@ -667,10 +676,9 @@ pub fn run(home: &Path, path: Option<&str>, a: &Args, cat: &Value) -> Result<()>
     {
         let _ = fs::remove_file(record);
     }
-    if a.has("json") {
+    log(json, "Daemon stopped");
+    if json {
         println!("{}", json!({"v":1,"event":"stopped"}))
-    } else {
-        println!("Daemon stopped")
     }
     Ok(())
 }
@@ -726,22 +734,14 @@ fn write_profile(
     {
         return Err(invalid("Unknown service"));
     }
-    let owner = json!({"id":"local","allowedProfiles":"*","canManageProfiles":true});
-    let key = if svc == "whatsapp"
-        && matches!(method.as_str(), "PATCH" | "DELETE")
-        && sessions.local(req)
-    {
-        &owner
-    } else {
-        authenticate(req, &store.data)
-            .filter(|k| manages(k))
-            .ok_or_else(|| {
-                Error(
-                    "PERMISSION_DENIED",
-                    "Managing profiles is not permitted".into(),
-                )
-            })?
-    };
+    let key = request_key(req, &store.data, &sessions.token)
+        .filter(|k| manages(k))
+        .ok_or_else(|| {
+            Error(
+                "PERMISSION_DENIED",
+                "Managing profiles is not permitted".into(),
+            )
+        })?;
     let kid = key["id"].clone();
     let profiles = &store.data["config"]["profiles"][&svc];
     let index = profiles
@@ -826,8 +826,9 @@ fn write_profile(
             }
             let ro = p["readOnly"] == true;
             store.data["credentials"][&svc][&id] = body["credentials"].clone();
-            for k in store.data["config"]["apiKeys"]
-                .as_array_mut()
+            for k in store.data["config"]
+                .get_mut("apiKeys")
+                .and_then(Value::as_array_mut)
                 .into_iter()
                 .flatten()
             {

@@ -98,13 +98,9 @@ fn user_code() -> String {
     s
 }
 impl Admin {
-    pub fn new(home: &Path, unlocked: bool) -> Self {
+    pub fn new(resident: Option<Zeroizing<String>>) -> Self {
         Self {
-            resident: if unlocked {
-                vault::stored_password(home)
-            } else {
-                None
-            },
+            resident,
             ..Self::default()
         }
     }

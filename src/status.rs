@@ -9,15 +9,7 @@ pub fn doctor(home: &Path, path: Option<&str>) -> Result<()> {
     } else {
         println!("✗ Vault              — not configured\n    fix: agentio vault init");
     }
-    crate::daemon::run(
-        home,
-        path,
-        &Args {
-            path: vec!["daemon".into(), "status".into()],
-            ..Args::default()
-        },
-        &Value::Null,
-    )?;
+    crate::daemon::client::status(home, false);
     let Some(data) = path.and_then(|p| vault::read(home, p)) else {
         println!("✗ Profiles           — cannot read config");
         std::process::exit(1);

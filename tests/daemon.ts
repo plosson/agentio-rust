@@ -1,0 +1,127 @@
+import {strict as assert} from "node:assert";
+import {existsSync,readFileSync,writeFileSync,mkdtempSync,statSync,rmSync,mkdirSync} from "node:fs";
+import {spawn} from "node:child_process";
+import {once} from "node:events";
+import {createInterface} from "node:readline";
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/daemon-cli-");
+const config=home+"/config",record=config+"/daemon.json",phrase="synthetic daemon passphrase";
+const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
+const env={...process.env,HOME:home,AGENTIO_HOME:config,NODE_ENV:"test",AGENTIO_DAEMON_HOST:"",
+  AGENTIO_DAEMON_PORT:"",AGENTIO_PASSPHRASE:"",AGENTIO_NO_AUTO_UPDATE:"1",AGENTIO_KEEPALIVE_HOURS:"0"};
+const pidLine=/agentio-daemon starting \(PID \d+\)/g;
+let checks=0;
+function cli(cmd:string[],args:string[],extra:Record<string,string>={}){
+  const child=Bun.spawnSync([...cmd,...args],{env:{...env,...extra},stdin:"ignore",timeout:8000});
+  assert(child.exitCode!==null);
+  const out=child.stdout.toString().replace(pidLine,"PID"),err=child.stderr.toString().replace(pidLine,"PID");
+  assert(!out.includes(phrase)&&!err.includes(phrase));
+  return {status:child.exitCode,out,err};
+}
+function compare(args:string[],extra:Record<string,string>={}){
+  const expected=cli(reference,["daemon",...args],extra),actual=cli(rust,["daemon",...args],extra);
+  assert.deepEqual(actual,expected);
+  checks++;
+}
+for(const args of [["status"],["status","--json"],["start","--port","0"],["start","--port","-1","--json"]]) compare(args);
+assert.equal(cli(rust,["vault","init","--no-migrate"],{AGENTIO_PASSPHRASE:phrase}).status,0);
+for(const value of ["65536","-1","abc","80.5","1e3","0x50","","123456","000000","+4","  -2  "]){
+  compare(["start","--port",value,"--json"],{AGENTIO_PASSPHRASE:"wrong"});
+}
+compare(["start","--host","  "]);
+compare(["start","--json"],{AGENTIO_DAEMON_PORT:"http"});
+compare(["start","--json"],{AGENTIO_DAEMON_HOST:"   "});
+compare(["start","--json","--port","0"],{AGENTIO_PASSPHRASE:"wrong"});
+const url="http://127.0.0.1:1";
+for(const rec of ["garbled",{}, {pid:process.pid},{pid:process.pid,url},{pid:2147483647,url},{pid:"abc",url}]){
+  writeFileSync(record,typeof rec==="string"?rec:JSON.stringify(rec),{mode:0o600});
+  compare(["status","--json"]);
+}
+rmSync(record);
+const busy=Bun.serve({hostname:"127.0.0.1",port:0,fetch:()=>new Response("reserved")});
+for(const cmd of [reference,rust]){
+  const r=cli(cmd,["daemon","start","--json","--host","127.0.0.1","--port",String(busy.port)]);
+  assert.equal(r.status,3);
+  const error=JSON.parse(r.out);
+  assert.equal(error.code,"CONFIG_ERROR");
+  assert(error.message.includes("127.0.0.1:"+busy.port));
+  assert.equal(error.suggestion,"Pick another port with --port (0 picks a free one), or stop what is using it");
+  assert(!existsSync(record));
+}
+busy.stop(true);
+async function exercise(cmd:string[],mode:string){
+  const unlocked=mode==="env";
+  const extra=unlocked?{AGENTIO_PASSPHRASE:phrase,AGENTIO_DAEMON_HOST:" 127.0.0.1 ",AGENTIO_DAEMON_PORT:" 0 "}:{};
+  const args=unlocked?[]:mode==="default"?["--port","0"]:["--host","127.0.0.1","--port","0"];
+  if(mode==="override")Object.assign(extra,{AGENTIO_DAEMON_HOST:"bad host",AGENTIO_DAEMON_PORT:"invalid"});
+  if(mode==="unrecorded")mkdirSync(record);
+  const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start",...args,"--json"],{env:{...env,...extra}});
+  const timer=setTimeout(()=>child.kill("SIGKILL"),18000);
+  const exit=once(child,"exit"),lines=createInterface({input:child.stdout!});
+  let log="",stdout="";
+  child.stderr!.on("data",chunk=>log+=chunk);
+  child.stdout!.on("data",chunk=>stdout+=chunk);
+  const events:any[]=[];
+  try {
+    const [line]=await Promise.race([once(lines,"line"),exit.then(()=>{throw Error("unexpected exit "+log)})]);
+    const listening=JSON.parse(line);
+    assert.equal(listening.event,"listening");
+    assert.equal(listening.locked,!unlocked);
+    const base=listening.url;
+    assert.match(base,/^http:\/\/127\.0\.0\.1:\d+$/);
+    const health=await (await fetch(base+"/health")).json();
+    assert.equal(health.status,"ok");
+    assert.equal(health.locked,!unlocked);
+    assert(Number.isInteger(health.uptime)&&health.uptime>=0);
+    if(mode!=="unrecorded"){
+      assert.equal(statSync(record).mode&0o777,0o600);
+      const {url,token,pid}=JSON.parse(readFileSync(record,"utf8"));
+      assert.equal(url,base);assert.equal(pid,child.pid);
+      assert.match(token,/^[a-zA-Z0-9_-]{43}$/);
+      const state=JSON.parse(cli(cmd,["daemon","status","--json"]).out);
+      assert.equal(state.running,true);assert.equal(state.url,base);assert.equal(state.locked,!unlocked);
+      compare(["status"]);
+      async function call(path:string,method="GET",body?:unknown,auth=token){
+        const r=await fetch(url+"/v1/"+path,{method,headers:{authorization:"Bearer "+auth,"content-type":"application/json"},
+          body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(5000)});
+        const result=r.status===204?null:await r.json();
+        events.push([r.status,result]);
+        return r.status;
+      }
+      assert.equal(await call("profiles"),unlocked?200:503);
+      if(unlocked){
+        assert.equal(await call("profiles/secrets/demo","DELETE"),404);
+        assert.equal(await call("profiles/whatsapp/demo","PUT",{}),400);
+        const path="profiles/secrets/example";
+        assert.equal(await call(path,"PUT",{credentials:{values:{A:"test-value"}},readOnly:true}),201);
+        assert.equal(await call(path),200);
+        assert.equal(await call(path+"/credentials","POST"),200);
+        assert.equal(await call(path+"/credentials","POST",undefined,"invalid-owner"),401);
+        assert.equal(await call(path,"PATCH",{name:"renamed"}),200);
+        assert.equal(await call("profiles/secrets/renamed","DELETE"),204);
+      }
+      assert(!log.includes(token)&&!log.includes("test-value"));
+      if(mode==="override")writeFileSync(record,JSON.stringify({pid:process.pid,url}));
+    }
+    const signal=mode==="override"?"SIGINT":"SIGTERM";
+    child.kill(signal);
+    assert.equal((await exit)[0],0);
+    await Bun.sleep(30);
+    assert.deepEqual(stdout.trim().split("\n").map(line=>JSON.parse(line)),[listening,{v:1,event:"stopped"}]);
+    assert(log.includes("Daemon ready")&&log.includes("Daemon stopped")&&log.includes("Received "+signal),log);
+    assert(!log.includes(phrase));
+    assert(log.includes("Daemon API listening on "+(mode==="default"?"0.0.0.0":"127.0.0.1")+":"+new URL(base).port));
+    if(mode==="unrecorded")assert(log.includes("Could not record the daemon address"));
+    if(mode==="override"||mode==="unrecorded"){
+      assert(existsSync(record));rmSync(record,{recursive:true});
+    } else assert(!existsSync(record));
+    return events;
+  } finally {clearTimeout(timer);if(child.exitCode===null)child.kill("SIGKILL");}
+}
+for(const mode of ["default","env","override","unrecorded"]){
+  const expected=await exercise(reference,mode);
+  const actual=await exercise(rust,mode);
+  assert.deepEqual(actual,expected);
+}
+rmSync(home,{recursive:true,force:true});
+console.log("Matched "+checks+" daemon CLI cases and 4 lifecycle scenarios with owner requests");

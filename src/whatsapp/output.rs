@@ -174,7 +174,7 @@ pub(super) fn download(
     let dir = dest
         .parent()
         .ok_or_else(|| invalid("Invalid destination"))?;
-    fs::create_dir_all(dir)?;
+    std::fs::create_dir_all(dir)?;
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
     let bytes = std::io::copy(&mut r.body_mut().as_reader().take(104857601), &mut f)?;
     if bytes > 104857600 {

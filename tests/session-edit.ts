@@ -22,9 +22,13 @@ function removed(before:string[]){
 }
 const before=stores();
 const headers={authorization:"Bearer "+token};
-for(const [method,path] of [["DELETE","profiles/secrets/demo"],["PUT","profiles/whatsapp/demo"],["POST","sessions/whatsapp/demo/logout"]]){
-  const r=await fetch(url+"/v1/"+path,{method,headers,body:method==="DELETE"?undefined:"{}"});
-  assert.equal(r.status,method==="POST"?404:401,path);
+// The local token is the owner, but it cannot create a session by PUT
+// or invoke a private worker method. Invalid tokens must still fail first.
+for(const [method,path,status] of [["DELETE","profiles/secrets/demo",404],["PUT","profiles/whatsapp/demo",400],["POST","sessions/whatsapp/demo/logout",404]] as const){
+  for(const valid of [true,false]){
+    const r=await fetch(url+"/v1/"+path,{method,headers:valid?headers:{authorization:"Bearer invalid"},body:method==="DELETE"?undefined:"{}"});
+    assert.equal(r.status,valid?status:401,path);
+  }
 }
 cli(["profile","rename","whatsapp","background","demo"],false,false);
 cli(["profile","rename","whatsapp","background","renamed"]);

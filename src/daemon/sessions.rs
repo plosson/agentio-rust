@@ -198,10 +198,7 @@ impl Job {
             return false;
         };
         let writable = entry["readOnly"] != true;
-        if local_token(&self.req, token) {
-            return self.command.ro || writable;
-        }
-        authenticate(&self.req, data).is_some_and(|k| {
+        request_key(&self.req, data, token).is_some_and(|k| {
             allowed(k, SERVICE, id) && (self.command.ro || writable && k["readOnly"] != true)
         })
     }
@@ -289,15 +286,6 @@ fn media_response(body: Value) -> Response<std::io::Cursor<Vec<u8>>> {
 }
 mod pairing;
 use pairing::{Outcome, Pending};
-fn local_token(req: &Request, token: &str) -> bool {
-    req.headers().iter().any(|h| {
-        h.field.equiv("Authorization")
-            && h.value
-                .as_str()
-                .strip_prefix("Bearer ")
-                .is_some_and(|s| bool::from(s.as_bytes().ct_eq(token.as_bytes())))
-    })
-}
 pub struct Sessions {
     permits: Arc<()>,
     next: Option<(String, Operation)>,
@@ -309,16 +297,13 @@ pub struct Sessions {
 impl Sessions {
     pub fn new() -> Self {
         Self {
-            token: random_key(),
+            token: crate::keys::random::<32>(),
             permits: Arc::new(()),
             next: None,
             active: HashMap::new(),
             pending: HashMap::new(),
             outcomes: HashMap::new(),
         }
-    }
-    pub fn local(&self, req: &Request) -> bool {
-        local_token(req, &self.token)
     }
     /// The vault edit commits first. A rename keeps the same random storage
     /// ID so reconciliation can reopen it without moving any database files.

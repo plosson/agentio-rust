@@ -30,10 +30,13 @@ fn hours(raw: &str) -> f64 {
     }
     clamped
 }
-fn log(message: &str) {
-    eprintln!(
-        "{} keepalive {message}",
-        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+fn report(json: bool, message: &str) {
+    super::log(
+        json,
+        &format!(
+            "{} keepalive {message}",
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        ),
     )
 }
 
@@ -132,9 +135,12 @@ impl Keepalive {
             self.unlocked = true;
             let h = hours(&env::var("AGENTIO_KEEPALIVE_HOURS").unwrap_or_default());
             if h == 0. {
-                eprintln!("Token keepalive is off (AGENTIO_KEEPALIVE_HOURS=0)")
+                super::log(
+                    state.json,
+                    "Token keepalive is off (AGENTIO_KEEPALIVE_HOURS=0)",
+                )
             } else {
-                eprintln!("Token keepalive every {h}h");
+                super::log(state.json, &format!("Token keepalive every {h}h"));
                 self.gap = Duration::from_secs_f64(h * 3600.);
                 self.next = Some(Instant::now());
             }
@@ -172,7 +178,10 @@ impl Keepalive {
                 Ok(false) => pass.fresh += 1,
                 Err(e) => {
                     pass.failed += 1;
-                    log(&format!("profile={profile} outcome=failed reason={}", e.0))
+                    report(
+                        state.json,
+                        &format!("profile={profile} outcome=failed reason={}", e.0),
+                    )
                 }
             }
         }
@@ -225,10 +234,13 @@ impl Keepalive {
             });
             return changed;
         }
-        log(&format!(
-            "outcome=pass refreshed={} fresh={} skipped={} failed={}",
-            pass.refreshed, pass.fresh, pass.skipped, pass.failed
-        ));
+        report(
+            state.json,
+            &format!(
+                "outcome=pass refreshed={} fresh={} skipped={} failed={}",
+                pass.refreshed, pass.fresh, pass.skipped, pass.failed
+            ),
+        );
         self.pass = None;
         self.next = Some(Instant::now() + self.gap);
         changed

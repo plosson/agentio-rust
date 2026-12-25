@@ -7,7 +7,6 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    fs,
     io::IsTerminal,
     path::Path,
     time::{Duration, Instant},
@@ -73,22 +72,8 @@ impl Client {
                 remote: true,
             });
         }
-        let v: Value = fs::read(home.join("daemon.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .filter(|v| {
-                let pid = v["pid"].as_i64()
-                    .and_then(|n| i32::try_from(n).ok())
-                    .filter(|n| *n > 0)
-                    .and_then(rustix::process::Pid::from_raw);
-                let alive = pid.is_some_and(|id| {
-                    matches!(
-                        rustix::process::test_kill_process(id),
-                        Ok(()) | Err(rustix::io::Errno::PERM)
-                    )
-                });
-                alive && v["url"].is_string() && !text(v, "token").is_empty()
-            })
+        let v = crate::daemon::client::running(home)
+            .filter(|v| !text(v,"token").is_empty())
             .ok_or_else(|| {
                 Error(
                     "NETWORK_ERROR",

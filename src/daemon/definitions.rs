@@ -27,6 +27,7 @@ pub(super) fn route(
     key: &Value,
     password: Option<&str>,
     json: bool,
+    token: &str,
 ) -> (u16, Value) {
     let missing = (
         404,
@@ -50,7 +51,7 @@ pub(super) fn route(
         "DELETE" => "undefine",
         _ => return missing,
     };
-    let result = write(home, req, id, password);
+    let result = write(home, req, id, password, token);
     Audit::new(json, key, action, id, "-").finish(&result);
     match result {
         Ok(v) => v,
@@ -65,7 +66,13 @@ pub(super) fn route(
         ),
     }
 }
-fn write(home: &Path, req: &mut Request, id: &str, password: Option<&str>) -> Result<(u16, Value)> {
+fn write(
+    home: &Path,
+    req: &mut Request,
+    id: &str,
+    password: Option<&str>,
+    token: &str,
+) -> Result<(u16, Value)> {
     if crate::catalog::load()["help"].get(id).is_some() {
         return Err(invalid("Reserved command name"));
     }
@@ -87,7 +94,7 @@ fn write(home: &Path, req: &mut Request, id: &str, password: Option<&str>) -> Re
         _ => return Err(invalid("Unexpected service method")),
     };
     let mut store = crate::store::Store::open_with(home.to_owned(), &Args::default(), password)?;
-    let key = authenticate(req, &store.data)
+    let key = request_key(req, &store.data, token)
         .filter(|k| manages(k))
         .ok_or_else(|| {
             Error(

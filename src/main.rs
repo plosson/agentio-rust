@@ -86,7 +86,11 @@ fn confirm_wipe(a: &Args, message: &str) -> Result<bool> {
     eprintln!("Aborted");
     Ok(false)
 }
-fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
+fn run(
+    cat: &mut serde_json::Value,
+    args: &[&str],
+    daemon_password: Option<zeroize::Zeroizing<String>>,
+) -> Result<()> {
     if matches!(args, ["--version" | "-V"]) {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -322,7 +326,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
         return status::doctor(&home, path);
     }
     if a.path[0] == "daemon" {
-        return daemon::run(&home, path, &a, cat);
+        return daemon::run(&home, path, &a, cat, daemon_password);
     }
     if a.path == ["vault", "status"] {
         return vault::status(&home, path, a.has("json"));
@@ -406,10 +410,27 @@ fn main() {
     let args: Vec<_> = raw.iter().map(String::as_str).collect();
     #[cfg(feature = "upstream-plugins")]
     compat::dispatch(&args);
-    cli_main(&args)
+    let mut password = None;
+    if args.starts_with(&["daemon", "start"]) {
+        password = env::var("AGENTIO_PASSPHRASE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(zeroize::Zeroizing::new);
+        // SAFETY: single-threaded startup, before plugin registration, HTTP
+        // clients or any other worker. Only the daemon's resident copy survives.
+        unsafe {
+            env::remove_var("AGENTIO_PASSPHRASE");
+        }
+    }
+    dispatch_cli(&args, password)
 }
 
+#[cfg(test)]
 fn cli_main(args: &[&str]) {
+    dispatch_cli(args, None)
+}
+
+fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String>>) {
     // Commander aliases share the canonical handler and help page.
     let mut canonical = args.to_vec();
     let start = usize::from(args.first() == Some(&"help"));
@@ -431,7 +452,7 @@ fn cli_main(args: &[&str]) {
         1
     };
     let mut cat = catalog::load();
-    if let Err(Error(code, message)) = run(&mut cat, args) {
+    if let Err(Error(code, message)) = run(&mut cat, args, daemon_password) {
         if code == "MAIL_PARTIAL_FAILURE" {
             std::process::exit(5)
         }
