@@ -14,12 +14,6 @@ impl Backend {
             Self::Remote(_, v) => v,
         }
     }
-    pub fn data_mut(&mut self) -> &mut Value {
-        match self {
-            Self::Local(store) => &mut store.data,
-            Self::Remote(_, v) => v,
-        }
-    }
 }
 pub struct Context<'a> {
     pub args: &'a Args,
@@ -29,7 +23,7 @@ pub struct Context<'a> {
     pub read_only: bool,
     pub remote: bool,
 }
-fn read_only_error(service: &str, profile: &str, op: &str, remote: bool) -> Error {
+pub(crate) fn read_only_error(service: &str, profile: &str, op: &str, remote: bool) -> Error {
     let suggestion = if remote {
         "The profile or the key is read-only on the vault hub; change it there".to_string()
     } else {
@@ -58,10 +52,16 @@ type Setup = fn(&mut dyn profiles::Target, &Args) -> Result<()>;
 type Validate = fn(&str, &Value) -> Result<String>;
 type Handler = fn(&Context<'_>) -> Result<()>;
 pub type Reauthenticate = fn(&Args, &str, &Value) -> Result<Value>;
+enum CommandHandler {
+    Service(Handler),
+    // A profile editor validates input before obtaining credentials and
+    // writes the resulting profile back through its original backend.
+    Profile(fn(Backend, &Args) -> Result<()>),
+}
 pub struct Plugin {
     pub id: &'static str,
     setup: Option<Setup>,
-    handler: Handler,
+    handler: CommandHandler,
     pub validate: Validate,
     pub reauthenticate: Option<Reauthenticate>,
     pub refresh: Option<fn(&Value, crate::lifecycle::Refresh) -> Result<Option<Value>>>,
@@ -78,7 +78,7 @@ impl Plugin {
             id,
             setup: Some(crate::atlassian::setup),
             validate: crate::atlassian::validate,
-            handler: crate::atlassian::run,
+            handler: CommandHandler::Service(crate::atlassian::run),
             refresh: Some(crate::atlassian::refresh),
             reauthenticate: Some(crate::atlassian::renew),
             private_fields: &["refreshToken"],
@@ -95,7 +95,7 @@ impl Plugin {
             id,
             setup,
             validate,
-            handler,
+            handler: CommandHandler::Service(handler),
             refresh: None,
             reauthenticate: None,
             private_fields: &[],
@@ -104,7 +104,7 @@ impl Plugin {
     const fn google(id: &'static str, handler: Handler) -> Self {
         Self {
             id,
-            handler,
+            handler: CommandHandler::Service(handler),
             setup: Some(crate::google::setup),
             validate: crate::google::validate,
             private_fields: &["refreshToken", "refresh_token"],
@@ -124,9 +124,18 @@ impl Plugin {
 }
 pub static REGISTRY: &[Plugin] = &[
     Plugin {
+        id: "secrets",
+        setup: Some(secrets::setup),
+        handler: CommandHandler::Profile(secrets::run),
+        validate: secrets::validate,
+        refresh: None,
+        reauthenticate: None,
+        private_fields: &[],
+    },
+    Plugin {
         id: "falco",
         setup: Some(crate::falco::setup),
-        handler: crate::falco::run,
+        handler: CommandHandler::Service(crate::falco::run),
         validate: crate::falco::validate,
         refresh: Some(crate::falco::refresh),
         reauthenticate: Some(crate::falco::renew),
@@ -135,7 +144,7 @@ pub static REGISTRY: &[Plugin] = &[
     Plugin {
         id: "revolut",
         setup: Some(crate::revolut::setup),
-        handler: crate::revolut::run,
+        handler: CommandHandler::Service(crate::revolut::run),
         validate: crate::revolut::validate,
         refresh: Some(crate::revolut::refresh),
         reauthenticate: Some(|a, id, c| crate::revolut::signin(c, Some(id), a.has("no-browser"))),
@@ -158,7 +167,7 @@ pub static REGISTRY: &[Plugin] = &[
     Plugin {
         id: "spotify",
         setup: Some(crate::spotify::setup),
-        handler: crate::spotify::run,
+        handler: CommandHandler::Service(crate::spotify::run),
         refresh: Some(crate::spotify::refresh),
         reauthenticate: Some(crate::spotify::renew),
         validate: crate::spotify::validate,
@@ -167,7 +176,7 @@ pub static REGISTRY: &[Plugin] = &[
     Plugin {
         id: "claude",
         setup: Some(crate::claude::setup),
-        handler: crate::claude::run,
+        handler: CommandHandler::Service(crate::claude::run),
         refresh: Some(crate::claude::refresh),
         reauthenticate: Some(crate::claude::renew),
         validate: crate::claude::validate,
@@ -198,7 +207,7 @@ pub static REGISTRY: &[Plugin] = &[
         id: "dropbox",
         setup: Some(crate::dropbox::setup),
         validate: crate::dropbox::validate,
-        handler: crate::dropbox::run,
+        handler: CommandHandler::Service(crate::dropbox::run),
         refresh: Some(crate::dropbox::refresh),
         reauthenticate: Some(crate::dropbox::renew),
         private_fields: &["refreshToken"],
@@ -207,7 +216,7 @@ pub static REGISTRY: &[Plugin] = &[
         id: "chatgpt",
         setup: Some(crate::ask::chatgpt::setup),
         validate: crate::ask::validate,
-        handler: crate::ask::chatgpt,
+        handler: CommandHandler::Service(crate::ask::chatgpt),
         refresh: Some(crate::ask::chatgpt::refresh),
         reauthenticate: Some(crate::ask::chatgpt::renew),
         private_fields: &["refreshToken"],
@@ -270,17 +279,6 @@ pub fn lookup(id: &str) -> Option<&'static Plugin> {
     REGISTRY.iter().find(|p| p.id == id)
 }
 pub fn configure(store: &mut dyn profiles::Target, a: &Args, svc: &str) -> Result<()> {
-    if svc == "secrets" {
-        profiles::add(
-            store,
-            a,
-            svc,
-            "default",
-            serde_json::json!({"values":{}}),
-            Some("Add secrets with: agentio secrets set <KEY>"),
-        )?;
-        return Ok(());
-    }
     let f = lookup(svc).and_then(|p| p.setup).ok_or_else(|| {
         invalid(format!(
             "Profile setup for {svc} is unavailable in this build"
@@ -290,13 +288,12 @@ pub fn configure(store: &mut dyn profiles::Target, a: &Args, svc: &str) -> Resul
 }
 pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
     let svc = a.path[0].as_str();
-    let plugin = lookup(svc);
-    if svc != "secrets" && plugin.is_none() {
-        return Err(invalid(format!(
-            "No native handler for {}",
-            a.path.join(" ")
-        )));
-    }
+    let plugin = lookup(svc)
+        .ok_or_else(|| invalid(format!("No native handler for {}", a.path.join(" "))))?;
+    let handler = match plugin.handler {
+        CommandHandler::Profile(run) => return run(backend, a),
+        CommandHandler::Service(run) => run,
+    };
     let entry = profiles::resolve(backend.data(), svc, a)?;
     let id = vault::name(entry)
         .ok_or_else(|| config("Malformed profile"))?
@@ -314,21 +311,6 @@ pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
         data["credentials"][svc][&id] = response["credentials"].clone();
     }
     let remote = matches!(&backend, Backend::Remote(..));
-    if svc == "secrets" {
-        if read_only {
-            let action = match a.path[1].as_str() {
-                "set" => Some("set a secret"),
-                "import" => Some("import secrets"),
-                "unset" => Some("remove a secret"),
-                _ => None,
-            };
-            if let Some(action) = action {
-                return Err(read_only_error(svc, &id, action, remote));
-            }
-        }
-        return secrets::run(backend, a, &a.path[1]);
-    }
-    let plugin = plugin.unwrap();
     if let Backend::Local(store) = &mut backend {
         crate::lifecycle::update(
             store,
@@ -363,7 +345,7 @@ pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
     }
     // Network calls and long-running commands must not hold the vault writer lock.
     drop(backend);
-    (plugin.handler)(&ctx)
+    handler(&ctx)
 }
 
 #[test]

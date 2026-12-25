@@ -305,6 +305,25 @@ impl Store {
             new,
         )
     }
+    /// Release the writer lock for interactive input, then reread the vault
+    /// so the following mutation cannot overwrite another client's changes.
+    pub fn with_input<T>(self, a: &Args, read: impl FnOnce() -> Result<T>) -> Result<(Self, T)> {
+        let Self {
+            home,
+            path,
+            pw,
+            _lock,
+            data,
+        } = self;
+        drop(data);
+        drop(_lock);
+        let input = read()?;
+        let current = Self::open_with(home, a, Some(&pw))?;
+        if current.path != path {
+            return Err(config("Vault changed while waiting for input"));
+        }
+        Ok((current, input))
+    }
     pub fn save(&self) -> Result<()> {
         self.write(false)
     }

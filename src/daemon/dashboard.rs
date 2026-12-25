@@ -202,12 +202,7 @@ fn details(id: &str, c: &Value, brand: &str) -> Value {
                     .collect::<Vec<_>>()
                     .join(" · ")
             }
-            "secrets" => {
-                let n = c["values"].as_object().map_or(0, |values| {
-                    values.values().filter(|v| v.is_string()).count()
-                });
-                format!("{n} secret{}", if n == 1 { "" } else { "s" })
-            }
+            "secrets" => crate::secrets::count(c),
             "higgsfield" => {
                 if let Some((id, _)) = field("key").split_once(':') {
                     format!(

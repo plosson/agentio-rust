@@ -306,7 +306,6 @@ impl State {
                 );
             }
             if !status_only
-                && svc != "secrets"
                 && crate::plugins::lookup(&svc).is_none()
                 && !external
                 && !data["config"]["mcp"][svc.as_ref()].is_object()
@@ -720,7 +719,6 @@ fn write_profile(
     }
     if !(method == "DELETE"
         && !crate::google::items(&store.data["config"]["profiles"], &svc).is_empty())
-        && svc != "secrets"
         && !(svc == "whatsapp" && method != "PUT")
         && !extensions["external"][&svc]["spec"]["profile"].is_object()
         && !store.data["config"]["mcp"][&svc].is_object()
@@ -860,9 +858,7 @@ fn public_credentials(extensions: &Value, svc: &str, credentials: &Value) -> Val
         .map(|p| p.public_credentials(credentials))
         .unwrap_or_else(|| {
             let mut result = credentials.clone();
-            if svc != "secrets"
-                && let Some(obj) = result.as_object_mut()
-            {
+            if let Some(obj) = result.as_object_mut() {
                 for field in
                     crate::google::items(&extensions["external"][svc]["spec"]["profile"], "refresh")
                         .iter()

@@ -86,14 +86,9 @@ impl Hub {
             json!({"command":a.path.join(" ")}),
         )
     }
-    pub fn save(&self, id: &str, creds: &Value, replace: bool, ro: bool) -> Result<()> {
-        let mut body = json!({"credentials":creds});
-        if replace {
-            body["replaceOnly"] = true.into();
-        } else {
-            body["readOnly"] = ro.into();
-        }
-        self.request("PUT", &route("secrets", id), body)?;
+    pub fn save_credentials(&self, svc: &str, id: &str, credentials: &Value) -> Result<()> {
+        self.request("PUT", &route(svc, id), json!({"credentials":credentials}))?;
+        eprintln!("Stored on the vault hub at {}", self.url);
         Ok(())
     }
     fn edit_profile(&self, svc: &str, id: &str, to: Option<&str>) -> Result<()> {

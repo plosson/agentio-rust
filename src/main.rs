@@ -122,7 +122,7 @@ fn run(cat: &mut serde_json::Value, args: &[&str]) -> Result<()> {
             );
         }
     }
-    if matches!(args, [] | [.., "--help" | "-h"] | ["help", ..]) {
+    if !args.contains(&"--") && matches!(args, [] | [.., "--help" | "-h"] | ["help", ..]) {
         let path = match args {
             [] => String::new(),
             ["help", tail @ ..] => tail.join(" "),

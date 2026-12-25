@@ -200,7 +200,7 @@ fn check_profile(
     use crate::lifecycle::{Refresh, update};
     let plugin = crate::plugins::lookup(id);
     let external = cat["external"][id]["spec"]["profile"].is_object();
-    let mcp = if id != "secrets" && plugin.is_none() && !external && crate::mcp::command_name(id) {
+    let mcp = if plugin.is_none() && !external && crate::mcp::command_name(id) {
         if let Some(hub) = hub {
             match hub.request("GET", &format!("/v1/services/{id}"), Value::Null) {
                 Ok(response) => response["definition"].clone(),
@@ -213,19 +213,14 @@ fn check_profile(
     } else {
         Value::Null
     };
-    if id != "secrets" && !mcp.is_object() && !external && plugin.is_none() {
+    if !mcp.is_object() && !external && plugin.is_none() {
         return Ok(json!({"valid":false,"error":"plugin is not installed in this agentio build"}));
     }
     let validate = |c: &Value| -> Result<Value> {
         if external {
             return crate::external::check(cat, id, name, c);
         }
-        let result = if id == "secrets" {
-            let n = c["values"]
-                .as_object()
-                .map_or(0, |m| m.values().filter(|v| v.is_string()).count());
-            Ok(format!("{n} secret{}", if n == 1 { "" } else { "s" }))
-        } else if mcp.is_object() {
+        let result = if mcp.is_object() {
             crate::mcp::validate(id, name, &mcp, c)
         } else {
             (plugin.unwrap().validate)(id, c)
