@@ -925,12 +925,7 @@ fn write_profile(
         }
         "PUT" => {
             if index.is_none() && body["replaceOnly"] == true {
-                return Err(Error(
-                    "PROFILE_NOT_FOUND",
-                    format!(
-                        "Profile \"{id}\" no longer exists for {svc}\nSuggestion: Add it again with: agentio {svc} profile add"
-                    ),
-                ));
+                return Err(crate::profiles::gone(&svc, &id));
             }
             crate::profiles::validate(&id)?;
             let list = &mut store.data["config"]["profiles"][&svc];

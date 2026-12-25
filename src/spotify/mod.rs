@@ -19,13 +19,9 @@ use crate::{
     plugins::Context,
     profiles,
 };
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Days, SecondsFormat, Utc};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 const BASE: &str = "https://api.spotify.com/v1";
 // Spotify uses URLSearchParams, including in the path shown in API errors.
@@ -72,6 +68,8 @@ impl Api<'_> {
     }
     fn call(&self, method: &str, path: &str, data: Value) -> Result<Value> {
         let url = format!("{}{path}", self.base);
+        #[cfg(test)]
+        let url = auth::fixture_url(&url);
         let client = http();
         let auth = format!("Bearer {}", self.token);
         macro_rules! req {

@@ -107,3 +107,25 @@ fn imported_sign_in_dates_and_expiry_boundaries() {
         }
     }
 }
+
+#[test]
+#[ignore = "CLI subprocess for the offline Spotify sign-in comparison"]
+fn cli() {
+    let args: Vec<String> = serde_json::from_str(&std::env::var("SPOTIFY_ARGS").unwrap()).unwrap();
+    println!("BEGIN OUTPUT");
+    crate::cli_main(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    std::process::exit(0)
+}
+
+#[test]
+#[ignore = "Docker with the pinned Bun reference"]
+fn compare_bun_spotify_auth() {
+    assert!(
+        std::process::Command::new("bun")
+            .arg("tests/spotify-auth.ts")
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    );
+}

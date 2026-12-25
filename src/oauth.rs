@@ -1,4 +1,16 @@
 use crate::{cli::*, google::query};
+/// All first-party OAuth clients use the same RFC 7636 S256 pair.
+pub(crate) fn pkce() -> (String, String) {
+    let verifier = crate::keys::random::<64>();
+    let challenge = pkce_challenge(&verifier);
+    (verifier, challenge)
+}
+pub(crate) fn pkce_challenge(verifier: &str) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
 /// The printed URL remains usable on a headless machine. Never pass a URL
 /// through a shell or open a local file supplied by an authorization server.
 pub(crate) fn launch_browser(raw: &str) -> bool {
@@ -65,11 +77,7 @@ pub fn authorize(
     base: &str,
     mut params: Vec<(&str, String)>,
 ) -> Result<(String, String)> {
-    let host = if svc == "Spotify" {
-        "127.0.0.1"
-    } else {
-        "localhost"
-    };
+    let host = "localhost";
     let listener = listen(svc, host, port)?;
     let port = listener.server_addr().to_ip().unwrap().port();
     let path = if svc == "ChatGPT" {

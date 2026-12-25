@@ -1,0 +1,178 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync,readFileSync,writeFileSync} from "node:fs";
+import {createHash} from "node:crypto";
+import {decryptVault,encryptVault} from "../../src/vault/crypto";
+assert(existsSync("/.dockerenv") && process.env.RUST_TEST_BIN);
+const home=mkdtempSync("/tmp/spotify-auth-"),phrase="temporary spotify fixture passphrase";
+const client="client+id",code="demo+code",access="synthetic-access",refresh="synthetic-refresh";
+const original={clientId:client,accessToken:"old-access",refreshToken:"old-refresh",userId:"old",displayName:"Old",
+  scopes:["old-scope"],authorizedAt:new Date(Date.now()-86400000).toISOString(),expiryDate:1,readOnly:true,extra:"preserved"};
+let scenario="",calls:any[]=[],count=0;
+const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const path=new URL(req.url).pathname;
+  if(path.startsWith("/v1/profiles")){
+    assert.equal(req.headers.get("authorization"),"Bearer "+token);
+    if(path==="/v1/profiles")return Response.json({canManageProfiles:scenario!=="remote-reader",
+      profiles:[{service:"spotify",name:"demo",readOnly:true,hasCredentials:true}]});
+    if(path.endsWith("/credentials")){
+      assert.equal(req.method,"POST");
+      assert.equal(new URL(req.url).search,"?refresh=false");
+      assert.equal(req.headers.get("x-agentio-command"),"profile reauth");
+      if(scenario==="remote-unavailable")return Response.json({code:"NOT_FOUND",error:"Provider unavailable",suggestion:"Check hub"},{status:404});
+      if(scenario==="remote-empty")return Response.json({code:"NOT_FOUND",error:"No credentials stored for spotify/demo"},{status:404});
+      if(scenario==="remote-denied")return Response.json({code:"PERMISSION_DENIED",error:"Access refused"},{status:403});
+      const {refreshToken,...credentials}=original;
+      return Response.json({service:"spotify",name:"demo",readOnly:true,credentials});
+    }
+    assert.equal(req.method,"PUT");
+    assert.equal(path,"/v1/profiles/spotify/demo");
+    const payload=await req.json();
+    assert.equal(payload.replaceOnly,true);
+    assert.equal(payload.readOnly,undefined);
+    written=payload.credentials;
+    if(scenario==="remote-deleted")return Response.json({code:"PROFILE_NOT_FOUND",error:'Profile "demo" no longer exists for spotify',suggestion:"Add it again with: agentio spotify profile add"},{status:404});
+    return Response.json({service:"spotify",name:"demo"});
+  }
+  if(path==="/token"){
+    if(scenario==="local-deleted")writeFileSync(vault,empty);
+    if(scenario==="local-edit")writeFileSync(vault,edited);
+    const fields=Object.fromEntries(new URLSearchParams(await req.text()));
+    const verifier=fields.code_verifier;
+    delete fields.code_verifier;
+    calls.push({path,method:req.method,fields,accept:req.headers.get("accept"),challenge:verifier?createHash("sha256").update(verifier).digest("base64url"):undefined});
+    if(verifier)assert.match(verifier,/^[\w-]{86}$/);
+    if(scenario==="invalid")return Response.json({error:"invalid_grant"},{status:400});
+    if(scenario==="bad")return Response.json({error:"invalid_client",error_description:"Denied"},{status:400});
+    if(scenario==="plain")return new Response("Temporarily unavailable",{status:503});
+    return Response.json({access_token:access,expires_in:3600,token_type:"Bearer",
+      ...scenario==="omit"?{}:{refresh_token:refresh},
+      ...scenario==="no-scope"||scenario==="omit"?{}:{scope:"user-read-private  playlist-read-private"}});
+  }
+  assert.equal(path,"/me");
+  assert.equal(req.headers.get("authorization"),"Bearer "+access);
+  calls.push({path,method:req.method});
+  if(scenario==="forbidden")return Response.json({error:{status:403,message:"Workspace denied"}},{status:403});
+  return Response.json({id:"owner",display_name:scenario==="no-scope"?null:"Demo"});
+}});
+let written:any;
+const token="agio1."+Buffer.from(JSON.stringify({v:1,url:provider.url.origin,kid:"fixture"})).toString("base64url")+".demo";
+const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_NO_AUTO_UPDATE:"1",
+  NODE_ENV:"test",SPOTIFY_AUTH_FIXTURE:provider.url.origin};
+const binary="./target/release/agentio";
+assert.equal(Bun.spawnSync([binary,"vault","init","--no-migrate"],{env}).exitCode,0);
+const vault=readFileSync(home+"/vault.path","utf8").trim();
+const seeded=await encryptVault(JSON.stringify({version:1,config:{profiles:{spotify:[{name:"demo",readOnly:true,description:"saved"}]}},
+  credentials:{spotify:{demo:original}}}),phrase);
+const empty=readFileSync(vault,"utf8");
+const edited=await encryptVault(JSON.stringify({version:1,config:{profiles:{spotify:[{name:"demo",readOnly:true,description:"changed"}]}},
+  credentials:{spotify:{demo:original}}}),phrase);
+const setup=["spotify","profile","add","--no-browser"];
+const renew=["profile","reauth","spotify","demo","--no-browser"];
+const account=["spotify","account","--json"];
+async function run(rust:boolean,args:string[],input:string){
+  calls=[];
+  written=null;
+  const remote=scenario.startsWith("remote-");
+  const before=args===account||args===renew?seeded:empty;
+  writeFileSync(vault,before);
+  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","spotify::auth::tests::cli","--ignored","--nocapture"]:
+    ["bun","--preload","./tests/spotify-auth-preload.ts","../src/index.ts",...args];
+  const start=Date.now();
+  const child=Bun.spawn(cmd,{env:{...env,AGENTIO_TOKEN:remote?token:"",SPOTIFY_ARGS:JSON.stringify(args)},stdout:"pipe",stderr:"pipe",
+    stdin:scenario==="callback"||args===setup?"pipe":input?Buffer.from(input):"ignore",timeout:14000});
+  let err="",answered=false,identified=false;
+  const stderr=(async()=>{
+    for await(const part of child.stderr){
+      err+=new TextDecoder().decode(part);
+      if(args===setup&&!identified&&err.includes("? Client ID: ")){
+        identified=true;
+        child.stdin.write(client+"\n");child.stdin.flush();
+      }
+      if(args===setup&&!answered&&err.includes("(or just the code): ")){
+        answered=true;
+        child.stdin.write(code+"\n");child.stdin.end();
+      }
+      if(scenario==="callback"&&!answered&&err.includes("Redirect URL (or code)")){
+        answered=true;
+        const params=new URL(err.match(/https:\/\/accounts\.spotify\.com\/authorize\?\S+/)![0]).searchParams;
+        const url=new URL(params.get("redirect_uri")!);
+        assert.equal(url.href,"http://127.0.0.1:3010/callback");
+        url.searchParams.set("state",params.get("state")!);
+        url.searchParams.set("code",code);
+        assert.equal((await fetch(url)).status,200);
+      }
+    }
+  })();
+  const [status,stdout]=await Promise.all([child.exited,new Response(child.stdout).text(),stderr]);
+  assert(status!==143&&status!==137,"timeout");
+  const out=rust?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+  assert(out!==undefined);
+  assert(![access,refresh,"old-refresh","old-access",code].some(v=>(out+err).includes(v)));
+  const address=err.match(/https:\/\/accounts\.spotify\.com\/authorize\?\S+/)?.[0];
+  if(address){
+    const params=new URL(address).searchParams;
+    assert.equal(params.get("client_id"),client);
+    assert.equal(params.get("redirect_uri"),"http://127.0.0.1:3010/callback");
+    assert.equal(params.get("code_challenge_method"),"S256");
+    assert.match(params.get("state")!,/^[a-f0-9]{32}$/);
+    if(calls.length){
+      assert.equal(calls[0].challenge,params.get("code_challenge"));
+      assert.equal(calls[0].fields.code,code);
+      delete calls[0].challenge;
+    }
+    for(const k of ["code_challenge","state"])params.set(k,"dynamic");
+    err=err.replace(address,params.toString());
+  }
+  const after=readFileSync(vault,"utf8");
+  if(scenario==="local-deleted")assert(after===empty,"profile was recreated");
+  else if(status!==0||remote)assert.equal(after===before,true,"unexpected local vault change");
+  if(remote){
+    assert.equal(!!written,scenario==="remote-success"||scenario==="remote-deleted");
+    if(written){
+      assert.equal(written.refreshToken,refresh);
+      assert.equal(written.extra,"preserved");
+      assert.equal(written.readOnly,true);
+      delete written.expiryDate;
+      delete written.authorizedAt;
+    }
+    return {status,out,err,calls,written};
+  }
+  const data=JSON.parse(await decryptVault(after,phrase));
+  const saved=data.credentials.spotify??{};
+  if(!status){
+    if(scenario==="local-edit")assert.equal(data.config.profiles.spotify[0].description,"changed");
+    const c=saved.demo??saved.owner;
+    assert.equal(c.accessToken,access);
+    assert.equal(c.refreshToken,scenario==="omit"?"old-refresh":refresh);
+    assert(c.expiryDate>=start+3600000&&c.expiryDate<=Date.now()+3600000);
+    delete c.expiryDate;
+    if(args===account)assert.equal(c.authorizedAt,original.authorizedAt);
+    else assert(Date.parse(c.authorizedAt)>=start);
+    delete c.authorizedAt;
+  }
+  return {status,out:out.replace(/Sign-in expires: .*/,"Sign-in expires: <time>"),err,calls,profiles:data.config.profiles.spotify,saved};
+}
+async function compare(args:string[],mode:string,ok:boolean,input=code+"\n"){
+  scenario=mode;
+  const expected=await run(false,args,input),actual=await run(true,args,input);
+  assert.equal(expected.status===0,ok,mode+" "+expected.err);
+  assert.deepEqual(actual,expected);
+  count++;
+}
+try{
+  for(const mode of ["success","reader","denied","empty","deleted","unavailable"]){
+    await compare(renew,"remote-"+mode,mode==="success");
+  }
+  await compare(setup,"ok",true);
+  const add=[...setup,"--client-id",client,"--read-only"];
+  for(const mode of ["ok","no-scope","invalid","bad","plain","forbidden","omit"]){
+    for(const args of [add,renew])await compare(args,mode,["ok","no-scope"].includes(mode));
+  }
+  await compare(renew,"callback",true);
+  await compare(renew,"local-deleted",false);
+  await compare(renew,"local-edit",true);
+  for(const mode of ["ok","omit","no-scope","invalid","bad","plain"])await compare(account,mode,["ok","omit","no-scope"].includes(mode),"");
+  const busy=Bun.serve({hostname:"127.0.0.1",port:3010,fetch(){return new Response(null,{status:500})}});
+  try{await compare(renew,"busy",false);await compare(add,"busy",true)}finally{busy.stop(true)}
+  console.log("Matched",count,"Spotify setup, callback, renewal, refresh rotation and failure cases");
+}finally{provider.stop(true)}

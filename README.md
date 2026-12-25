@@ -198,7 +198,7 @@ Google Drive setup defaults to read-only OAuth access. Use `--full` for write ac
 
 Drive batches move files and create shortcuts using multipart requests. The client matches responses by content ID, retries individual transient failures and checks shortcut parents locally. A dry run performs metadata lookups only.
 
-Spotify sign-in uses PKCE. With `--no-browser`, paste the redirect address or code without opening a listening port. Refresh preserves the original 182-day authorization period and keeps the previous refresh token when Spotify omits a replacement.
+Spotify, Dropbox, ChatGPT, Claude and MCP use the same Rust PKCE helper. For Spotify, `spotify profile add --no-browser` accepts a pasted redirect address or code without opening a port. During `profile reauth spotify --no-browser`, the shared OAuth handler listens on `127.0.0.1:3010` and also accepts pasted input. The Docker suite verifies the challenge, callback, token exchange and saved credentials using a loopback provider. Refresh preserves the original 182-day authorization period and keeps the previous refresh token when Spotify omits a replacement.
 
 `agentio doctor` reports local vault and daemon health or the connected hub’s permissions. It checks the Claude and Codex CLI versions concurrently when their profiles are available. Local Spotify profiles get a warning in the last 14 days of the authorization period. The report lists each expired or missing date. As in Bun 3.61.1, a missing date after an expired profile resets the summary to a warning, so check individual findings as well as the exit code.
 

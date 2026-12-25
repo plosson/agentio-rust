@@ -5,9 +5,7 @@ use crate::{
     plugins::Context,
     profiles,
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{io::Read, path::Path, time::Duration};
 const RPC: &str = "https://api.dropboxapi.com/2";
 const CONTENT: &str = "https://content.dropboxapi.com/2";

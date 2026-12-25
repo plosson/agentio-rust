@@ -7,6 +7,10 @@ fn expired() -> Error {
     Error("AUTH_EXPIRED","Spotify sign-in has expired (Spotify requires signing in again every 6 months).\nSuggestion: Re-authenticate with: agentio profile reauth spotify".into())
 }
 fn tokens(endpoint: &str, mut c: Value, fields: &[(&str, &str)]) -> Result<Value> {
+    #[cfg(test)]
+    let fixture = fixture_url(endpoint);
+    #[cfg(test)]
+    let endpoint = fixture.as_str();
     let mut res = http()
         .post(endpoint)
         .header("Accept", "application/json")
@@ -46,13 +50,7 @@ fn tokens(endpoint: &str, mut c: Value, fields: &[(&str, &str)]) -> Result<Value
                 detail = detail.replace(value, "[redacted]")
             }
         }
-        let code = match status.as_u16() {
-            401 => "AUTH_FAILED",
-            403 => "PERMISSION_DENIED",
-            404 => "NOT_FOUND",
-            429 => "RATE_LIMITED",
-            _ => "API_ERROR",
-        };
+        let code = crate::services::http_code(status.as_u16());
         let hint = if valid_json && status.as_u16() == 400 {
             "\nSuggestion: Authorisation codes are single-use and short-lived — request a fresh one"
         } else {
@@ -111,61 +109,51 @@ fn refresh_at(
         c.clone(),
         &[
             ("grant_type", "refresh_token"),
-            ("client_id", text(c, "clientId")),
             ("refresh_token", text(c, "refreshToken")),
+            ("client_id", text(c, "clientId")),
         ],
     )
     .map(Some)
 }
 const PORT: u16 = 3010;
 const AUTHORIZE_URL: &str = "https://accounts.spotify.com/authorize";
-// Headless Spotify approval uses the registered callback address without
-// opening a local port. The browser may be on another machine.
-fn manual_authorization(mut params: Vec<(&str, String)>) -> Result<(String, String)> {
-    let redirect = format!("http://127.0.0.1:{PORT}/callback");
-    let state = crate::crypto::random_key();
-    params.push(("redirect_uri", redirect.clone()));
-    params.push(("state", state.clone()));
-    eprintln!(
-        "\nOpen this URL in a browser on any machine:\n\n  {}\n",
-        query(AUTHORIZE_URL, &params)
-    );
-    eprintln!(
-        "After approving, the browser is redirected to a 127.0.0.1 address that may fail to load.\nCopy the full address bar contents and paste them here.\n"
-    );
-    let raw = prompt(
-        "? Address the browser was sent to (or just the code)",
-        false,
-    )?;
-    if raw.is_empty() {
-        return Err(invalid(
-            "Address the browser was sent to (or just the code) is required",
-        ));
-    }
-    Ok((
-        crate::oauth::parse_redirect("Spotify", &raw, &redirect, &state, true)?,
-        redirect,
-    ))
-}
-fn signin(client: &str, ro: bool, manual: bool, validate_setup: bool) -> Result<Value> {
+// Setup with --no-browser takes a pasted code without binding a port.
+// Renewal always uses the shared OAuth callback, even on a headless host.
+fn signin(client: &str, ro: bool, manual: bool, setup: bool) -> Result<Value> {
     let scope = if ro {
         READ.into()
     } else {
         format!("{READ} {WRITE}")
     };
-    let verifier = crate::keys::random::<48>();
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let params = vec![
-        ("client_id", client.to_owned()),
-        ("response_type", "code".into()),
-        ("scope", scope),
-        ("code_challenge", challenge),
-        ("code_challenge_method", "S256".into()),
-    ];
-    let (code, redirect) = if manual {
-        manual_authorization(params)?
+    let (verifier, challenge) = crate::oauth::pkce();
+    let redirect = format!("http://127.0.0.1:{PORT}/callback");
+    let state = &crate::crypto::random_key()[..32];
+    let auth = query(
+        AUTHORIZE_URL,
+        &[
+            ("client_id", client.to_owned()),
+            ("response_type", "code".into()),
+            ("redirect_uri", redirect.clone()),
+            ("code_challenge_method", "S256".into()),
+            ("code_challenge", challenge),
+            ("state", state.to_owned()),
+            ("scope", scope),
+        ],
+    );
+    let parse =
+        |raw: &str, pasted| crate::oauth::parse_redirect("Spotify", raw, &redirect, state, pasted);
+    let code = if manual && setup {
+        eprintln!("\nOpen this URL in a browser on any machine:\n\n  {auth}\n");
+        eprintln!(
+            "After approving, the browser is redirected to a 127.0.0.1 address that may fail to load.\nCopy the full address bar contents and paste them here.\n"
+        );
+        let raw = setup::ask(
+            &json!({"label":"Address the browser was sent to (or just the code)", "kind":"text"}),
+        )?;
+        parse(&raw, true)?
     } else {
-        crate::oauth::authorize("Spotify", false, PORT, AUTHORIZE_URL, params)?
+        let listener = crate::oauth::listen("Spotify", "127.0.0.1", PORT)?;
+        crate::oauth::wait(&listener, &redirect, "Spotify", &auth, manual, parse)?
     };
     let mut c = tokens(
         TOKEN_URL,
@@ -173,15 +161,15 @@ fn signin(client: &str, ro: bool, manual: bool, validate_setup: bool) -> Result<
         &[
             ("grant_type", "authorization_code"),
             ("code", &code),
+            ("redirect_uri", &redirect),
             ("client_id", client),
             ("code_verifier", &verifier),
-            ("redirect_uri", &redirect),
         ],
     )?;
     c["authorizedAt"] = Utc::now()
         .to_rfc3339_opts(SecondsFormat::Millis, true)
         .into();
-    if validate_setup {
+    if setup {
         eprintln!("Validating access...")
     }
     let user = Api::new(&c).get("/me")?;
@@ -211,13 +199,13 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     eprintln!(
         "\nCreate a Spotify app (Development Mode; Premium required for the app owner):\n\n  1. Go to https://developer.spotify.com/dashboard and click Create app.\n  2. Under Redirect URIs, add http://127.0.0.1:3010/callback exactly.\n  3. Under Which API/SDKs are you planning to use, select Web API.\n  4. Copy the Client ID. agentio does not need the client secret.\n  5. To let another person use the app, add their Spotify email under User Management (max 5).\n"
     );
-    let id = match a.get("client-id") {
-        Some(value) => value.trim().to_owned(),
-        None => prompt("? Client ID", false)?,
-    };
-    if id.is_empty() {
-        return Err(invalid("Client ID is required"));
-    }
+    let id = setup::answer_or_ask(
+        &json!({
+            "kind":"text", "label":"Client ID",
+            "help":"From your app at https://developer.spotify.com/dashboard (redirect URI http://127.0.0.1:3010/callback)"
+        }),
+        a.get("client-id"),
+    )?;
     if a.has("read-only") {
         eprintln!("\nRequesting read scopes only (--read-only).\n")
     } else {
@@ -297,3 +285,17 @@ pub(super) fn validate_with(api: &Api, c: &Value) -> Result<String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) fn fixture_url(raw: &str) -> String {
+    if let Ok(base) = std::env::var("SPOTIFY_AUTH_FIXTURE") {
+        assert!(base.starts_with("http://127.0.0.1:"));
+        if raw == TOKEN_URL {
+            return format!("{base}/token");
+        }
+        if let Some(path) = raw.strip_prefix(BASE) {
+            return format!("{base}{path}");
+        }
+    }
+    raw.into()
+}

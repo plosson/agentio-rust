@@ -154,8 +154,7 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         &json!({"label":"App key","kind":"text","help":"From your app at https://www.dropbox.com/developers/apps (Settings tab)"}),
         a.get("app-key"),
     )?;
-    let verifier = crate::keys::random::<48>();
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let (verifier, challenge) = crate::oauth::pkce();
     let url = authorize_url(&app, &challenge);
     if !renewal {
         eprintln!("\nAuthorise the app in your browser:")

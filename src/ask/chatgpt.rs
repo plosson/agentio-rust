@@ -4,7 +4,6 @@
 use super::*;
 use crate::{google::text, profiles};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 const CLIENT: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -124,15 +123,12 @@ fn credentials(tokens: &Value, previous: &Value) -> Result<Value> {
     }
     Ok(c)
 }
-fn authorize_params(verifier: &str) -> Vec<(&'static str, String)> {
+fn authorize_params(challenge: String) -> Vec<(&'static str, String)> {
     vec![
         ("response_type", "code".into()),
         ("client_id", CLIENT.into()),
         ("scope", "openid profile email offline_access".into()),
-        (
-            "code_challenge",
-            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
-        ),
+        ("code_challenge", challenge),
         ("code_challenge_method", "S256".into()),
         ("id_token_add_organizations", "true".into()),
         ("codex_cli_simplified_flow", "true".into()),
@@ -140,13 +136,13 @@ fn authorize_params(verifier: &str) -> Vec<(&'static str, String)> {
     ]
 }
 fn sign_in(manual: bool, model: Option<&str>) -> Result<Value> {
-    let verifier = crate::keys::random::<48>();
+    let (verifier, challenge) = crate::oauth::pkce();
     let (code, redirect) = crate::oauth::authorize(
         "ChatGPT",
         manual,
         1455,
         AUTHORIZE,
-        authorize_params(&verifier),
+        authorize_params(challenge),
     )?;
     let tokens = exchange(
         TOKEN,
@@ -251,7 +247,7 @@ mod tests {
             credentials(&data["replacement"], &next).unwrap(),
             data["replaced"]
         );
-        let mut params = authorize_params("sample-verifier");
+        let mut params = authorize_params(crate::oauth::pkce_challenge("sample-verifier"));
         params.push(("state", "fixture".into()));
         params.push(("redirect_uri", "http://localhost:1455/auth/callback".into()));
         let parsed = url::Url::parse(&crate::google::query(AUTHORIZE, &params)).unwrap();

@@ -1,0 +1,11 @@
+import {strict as assert} from "node:assert";
+const origin=process.env.SPOTIFY_AUTH_FIXTURE!;
+assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(origin));
+const real=globalThis.fetch;
+globalThis.fetch=((input,init)=>{
+  const raw=String(input);
+  if(raw.startsWith(origin+"/v1/profiles"))return real(input,init);
+  const path=raw==="https://accounts.spotify.com/api/token"?"/token":raw==="https://api.spotify.com/v1/me"?"/me":null;
+  assert(path,"unexpected provider endpoint");
+  return real(origin+path,init);
+}) as typeof fetch;

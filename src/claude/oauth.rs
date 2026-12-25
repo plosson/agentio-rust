@@ -1,5 +1,4 @@
 use super::*;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 pub(super) const CLIENT: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CALLBACK: &str = "https://platform.claude.com/oauth/code/callback";
 const AGAIN: &str = "Run: agentio claude profile add --method account again";
@@ -116,8 +115,7 @@ pub(super) fn exchange(c: Value, body: Value) -> Result<Value> {
     credentials(c, &v, chrono::Utc::now().timestamp_millis())
 }
 pub(super) fn sign_in(c: Value, manual: bool) -> Result<Value> {
-    let verifier = crate::keys::random::<48>();
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let (verifier, challenge) = crate::oauth::pkce();
     let state = crate::keys::random::<32>();
     let auth = authorize(&challenge, &state);
     if !manual && crate::oauth::launch_browser(&auth) {

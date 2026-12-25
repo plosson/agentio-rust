@@ -32,6 +32,15 @@ pub fn resolve<'a>(data: &'a Value, svc: &str, a: &Args) -> Result<&'a Value> {
         ))),
     }
 }
+pub fn gone(svc: &str, id: &str) -> Error {
+    Error(
+        "PROFILE_NOT_FOUND",
+        format!(
+            "Profile \"{id}\" no longer exists for {svc}\nSuggestion: Add it again with: agentio {svc} profile add"
+        ),
+    )
+}
+
 pub fn missing(svc: &str, id: &str) -> Error {
     Error(
         "PROFILE_NOT_FOUND",
@@ -758,10 +767,7 @@ pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
         .iter()
         .any(|e| name(e) == Some(&id))
     {
-        return Err(Error(
-            "PROFILE_NOT_FOUND",
-            format!("Profile \"{id}\" not found for {svc}"),
-        ));
+        return Err(gone(svc, &id));
     }
     if path != store.path
         || store.data["config"]["mcp"][svc] != mcp

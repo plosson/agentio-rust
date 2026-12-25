@@ -1,8 +1,5 @@
 use super::*;
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::time::Duration;
 use url::Url;
 
@@ -280,8 +277,7 @@ pub fn signin(url: &str, a: &Args, c: &mut Value, header: &str, existing: &Value
     if id.is_empty() {
         return Err(auth("Missing OAuth client ID"));
     }
-    let verifier = crate::crypto::random_key();
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let (verifier, challenge) = crate::oauth::pkce();
     let state = crate::crypto::random_key();
     let resource = resource(&server);
     let mut authorize = endpoint(

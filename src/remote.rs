@@ -93,21 +93,26 @@ impl Hub {
         )
     }
     pub fn strict_credentials(&self, svc: &str, id: &str, a: &Args) -> Result<Value> {
-        match self.credentials(svc, id, a) {
-            Err(Error("NOT_FOUND", reason)) if !reason.starts_with("No credentials stored") => {
-                Err(Error(
-                    "NOT_FOUND",
-                    format!(
-                        "The vault hub at {} cannot hand out {svc}/{id}: {reason}",
-                        self.url
-                    ),
-                ))
+        self.strict_read(svc, id, self.credentials(svc, id, a))?
+            .ok_or_else(|| crate::plugins::no_credentials(svc, id))
+    }
+    // A profile may exist before its first sign-in. Only an explicit
+    // "No credentials stored" response can turn a 404 into an empty grant.
+    fn strict_read(&self, svc: &str, id: &str, response: Result<Value>) -> Result<Option<Value>> {
+        match response {
+            Err(Error("NOT_FOUND", reason)) if reason.starts_with("No credentials stored") => {
+                Ok(None)
             }
-            Err(Error("NOT_FOUND", _)) => Err(crate::plugins::no_credentials(svc, id)),
-            Ok(value) if value["credentials"].is_null() => {
-                Err(crate::plugins::no_credentials(svc, id))
-            }
-            result => result,
+            Err(Error("NOT_FOUND", reason)) => Err(Error(
+                "NOT_FOUND",
+                format!(
+                    "The vault hub at {} cannot hand out {svc}/{id}: {reason}",
+                    self.url
+                ),
+            )),
+            Err(error) => Err(error),
+            Ok(value) if value["credentials"].is_null() => Ok(None),
+            Ok(value) => Ok(Some(value)),
         }
     }
     pub fn save_credentials(&self, svc: &str, id: &str, credentials: &Value) -> Result<()> {
@@ -167,16 +172,15 @@ impl Hub {
         let def = definition.map(load_definition).transpose()?;
         // Never attempt a refresh before renewal. The rejected refresh token
         // may be precisely why the user is signing in again.
-        let old = match self.request(
+        let response = self.request(
             "POST",
             &format!("{path}/credentials?refresh=false"),
             json!({"command":"profile reauth"}),
-        ) {
-            Ok(v) => v,
-            Err(Error("NOT_FOUND", s)) if s.starts_with("No credentials stored") => Value::Null,
-            Err(e) => return Err(e),
-        };
-        let mut context = old["credentials"].clone();
+        );
+        let mut context = self
+            .strict_read(svc, &id, response)?
+            .map(|mut row| row["credentials"].take())
+            .unwrap_or_default();
         // A redacted dynamic registration may require a new client secret.
         if def.is_some()
             && context["clientRegistration"] == "dcr"
