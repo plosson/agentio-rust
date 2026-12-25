@@ -114,6 +114,12 @@ fn check_profile(id: &str, name: &str, a: &Args, cat: &Value, source: Source<'_>
     let validate = |c: &Value| validate_profile(id, name, cat, mcp, c);
     let snapshot = match source {
         Source::Remote(hub, _) => {
+            if external {
+                let grant = hub
+                    .sdk_credentials(id, name, a, true)?
+                    .ok_or_else(|| crate::plugins::no_credentials(id, name))?;
+                return crate::external::check(cat, id, name, grant.json.get());
+            }
             return validate(&hub.strict_credentials(id, name, a)?["credentials"]);
         }
         Source::Local(snapshot) => snapshot,
@@ -364,7 +370,7 @@ pub(crate) fn validate_profile(
     c: &Value,
 ) -> Result<Value> {
     if cat["external"][id]["spec"]["profile"].is_object() {
-        return crate::external::check(cat, id, name, c);
+        return crate::external::check(cat, id, name, &c.to_string());
     }
     if let Some(plugin) = crate::plugins::lookup(id) {
         return Ok(validation((plugin.validate)(id, c)));

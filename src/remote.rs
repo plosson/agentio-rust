@@ -5,6 +5,13 @@ use serde_json::{Value, json};
 use std::{env, fs, path::Path, time::Duration};
 use zeroize::Zeroizing;
 
+fn invalid_envelope() -> Error {
+    Error("UNKNOWN_ERROR", r#"null is not an object (evaluating '(await hubCall(hub().url, path, { method: "POST", token: remoteToken(), headers: usageHeaders() })).credentials')"#.into())
+}
+pub(crate) struct SdkGrant {
+    pub read_only: bool,
+    pub json: Box<serde_json::value::RawValue>,
+}
 pub struct Hub {
     pub url: String,
     pub(crate) token: Zeroizing<String>,
@@ -114,7 +121,11 @@ impl Hub {
     }
     // Credential reads have an empty POST body. Usage metadata travels
     // exclusively in headers, including when reauth skips refresh.
-    fn request_credentials(&self, path: &str, a: &Args) -> Result<Value> {
+    fn credential_response(
+        &self,
+        path: &str,
+        a: &Args,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         let mut request = self
             .agent
             .post(format!("{}{path}", self.url))
@@ -128,15 +139,20 @@ impl Hub {
         if crate::usage::header(&command, "command") {
             request = request.header("X-Agentio-Command", command);
         }
-        let res = request
+        let mut res = request
             .send_empty()
             .map_err(|e| transport_error(&self.url, e))?;
-        let answer = hub_response(&self.url, "POST", path, res)?;
+        check_response(&self.url, "POST", path, &mut res)?;
+        Ok(res)
+    }
+    fn request_credentials(&self, path: &str, a: &Args) -> Result<Value> {
+        let mut res = self.credential_response(path, a)?;
+        let answer = res.body_mut().read_json::<Value>().unwrap_or(Value::Null);
         // A null or unparseable response is a protocol failure. Only an
         // envelope can report that no grant is stored. Preserve the CLI
         // diagnostic emitted by Bun when accessing the missing envelope.
         if answer.is_null() {
-            return Err(Error("UNKNOWN_ERROR", r#"null is not an object (evaluating '(await hubCall(hub().url, path, { method: "POST", token: remoteToken(), headers: usageHeaders() })).credentials')"#.into()));
+            return Err(invalid_envelope());
         }
         Ok(answer)
     }
@@ -148,9 +164,45 @@ impl Hub {
             .filter(|reply| vault::credential_present(&reply["credentials"]))
             .ok_or_else(|| crate::plugins::no_credentials(svc, id))
     }
+    // Keep the credential JSON intact for the SDK. JavaScript accepts
+    // individual escaped UTF-16 units that cannot be held in a Rust String.
+    pub(crate) fn sdk_credentials(
+        &self,
+        svc: &str,
+        id: &str,
+        a: &Args,
+        refresh: bool,
+    ) -> Result<Option<SdkGrant>> {
+        use serde_json::value::RawValue;
+        let mut path = format!("{}/credentials", route(svc, id));
+        if !refresh {
+            path.push_str("?refresh=false");
+        }
+        let mut res = match self.strict_read(svc, id, self.credential_response(&path, a))? {
+            Some(res) => res,
+            None => return Ok(None),
+        };
+        let mut envelope = res
+            .body_mut()
+            .read_json::<std::collections::HashMap<String, Box<RawValue>>>()
+            .map_err(|_| invalid_envelope())?;
+        let Some(json) = envelope.remove("credentials") else {
+            return Ok(None);
+        };
+        if json.get() == "null"
+            || (refresh
+                && !json.get().starts_with(['{', '['])
+                && serde_json::from_str::<Value>(json.get())
+                    .is_ok_and(|v| !vault::credential_present(&v)))
+        {
+            return Ok(None);
+        }
+        let read_only = envelope.get("readOnly").is_none_or(|v| v.get() != "false");
+        Ok(Some(SdkGrant { read_only, json }))
+    }
     // A profile may exist before its first sign-in. Only an explicit
     // "No credentials stored" response can turn a 404 into an empty grant.
-    fn strict_read(&self, svc: &str, id: &str, response: Result<Value>) -> Result<Option<Value>> {
+    fn strict_read<T>(&self, svc: &str, id: &str, response: Result<T>) -> Result<Option<T>> {
         match response {
             Err(Error("NOT_FOUND", reason)) if reason.starts_with("No credentials stored") => {
                 Ok(None)
@@ -163,7 +215,6 @@ impl Hub {
                 ),
             )),
             Err(error) => Err(error),
-            Ok(value) if value["credentials"].is_null() => Ok(None),
             Ok(value) => Ok(Some(value)),
         }
     }
@@ -174,11 +225,12 @@ impl Hub {
         credentials: &Value,
         read_only: bool,
     ) -> Result<()> {
-        let mut body = json!({"credentials":credentials});
+        let mut body = json!({});
         // Omit an unset flag to preserve restrictions on an existing profile.
         if read_only {
             body["readOnly"] = true.into();
         }
+        body["credentials"] = credentials.clone();
         self.request("PUT", &route(svc, id), body)?;
         eprintln!("Stored on the vault hub at {}", self.url);
         Ok(())
@@ -235,19 +287,29 @@ impl Hub {
         let def = definition.map(load_definition).transpose()?;
         // Never attempt a refresh before renewal. The rejected refresh token
         // may be precisely why the user is signing in again.
-        let response = self.request_credentials(&format!("{path}/credentials?refresh=false"), a);
-        let mut context = self
-            .strict_read(svc, &id, response)?
-            .map(|mut row| row["credentials"].take())
-            .unwrap_or_default();
-        // A redacted dynamic registration may require a new client secret.
-        if def.is_some()
-            && context["clientRegistration"] == "dcr"
-            && context["clientSecret"].is_null()
-        {
-            context.as_object_mut().unwrap().remove("clientId");
-        }
-        let renewed = hook.run(cat, a, &id, &context, def.as_ref().unwrap_or(&Value::Null))?;
+        let renewed = if matches!(hook, crate::profiles::RenewalHook::External) {
+            let grant = self.sdk_credentials(svc, &id, a, false)?;
+            let raw = grant.as_ref().map_or("null", |v| v.json.get());
+            crate::profiles::RenewedProfile {
+                credentials: crate::external::reauth(cat, svc, &id, raw, a.has("no-browser"))?,
+                definition: None,
+            }
+        } else {
+            let response =
+                self.request_credentials(&format!("{path}/credentials?refresh=false"), a);
+            let mut context = self
+                .strict_read(svc, &id, response)?
+                .map(|mut row| row["credentials"].take())
+                .unwrap_or_default();
+            // A redacted dynamic registration may require a new client secret.
+            if def.is_some()
+                && context["clientRegistration"] == "dcr"
+                && context["clientSecret"].is_null()
+            {
+                context.as_object_mut().unwrap().remove("clientId");
+            }
+            hook.run(cat, a, &id, &context, def.as_ref().unwrap_or(&Value::Null))?
+        };
         if let Some(expected) = definition {
             load_definition(expected)?;
             if let Some(entry) = renewed.definition {
@@ -257,7 +319,7 @@ impl Hub {
         self.request(
             "PUT",
             &path,
-            json!({"credentials":renewed.credentials,"replaceOnly":true}),
+            json!({"replaceOnly":true,"credentials":renewed.credentials}),
         )?;
         eprintln!("Stored on the vault hub at {}", self.url);
         Ok(())
@@ -449,9 +511,11 @@ impl Hub {
                 let entry = crate::profiles::resolve(&data, svc, a)?;
                 let profile = vault::name(entry).ok_or_else(|| config("Malformed profile"))?;
                 command.authorize(profile, entry["readOnly"] == true, true)?;
-                let answer = self.strict_credentials(svc, profile, a)?;
-                command.authorize(profile, answer["readOnly"] != false, true)?;
-                return command.execute(profile, answer["credentials"].clone());
+                let grant = self
+                    .sdk_credentials(svc, profile, a, true)?
+                    .ok_or_else(|| plugins::no_credentials(svc, profile))?;
+                command.authorize(profile, grant.read_only, true)?;
+                return command.execute_json(profile, grant.json.get());
             }
             _ => return plugins::dispatch(plugins::Backend::Remote(self, data), a),
         }

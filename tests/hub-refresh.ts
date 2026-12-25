@@ -55,12 +55,12 @@ async function exercise(cmd:string[]){
   const path=readFileSync(home+"/vault.path","utf8").trim();
   const names=["config","api","gate","malformed","static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","slow5","fast","readonly","probe","echo"];
   const data={version:1,config:{profiles:{
-    spotify:["legacy","array","flag"],
-    rotator:["legacy","array","flag","upgrade","arrayecho",...names.map(name=>({name,readOnly:name==="readonly"})),"empty"],
+    spotify:["legacy","array","flag","unicode"],
+    rotator:["legacy","array","flag","upgrade","arrayecho","unicode","tail",...names.map(name=>({name,readOnly:name==="readonly"})),"empty"],
     retired:["gone","empty"],whatsapp:["device"],secrets:["shared","legacy","absent"]
   }},credentials:{
-    spotify:{legacy:"demo",array:["one","two"],flag:true},
-    rotator:{legacy:"demo",array:["one","PRIVATE"],flag:5,upgrade:["rotate"],arrayecho:["reject","PRIVATE index"],
+    spotify:{unicode:"🚀λ",legacy:"demo",array:["one","two"],flag:true},
+    rotator:{unicode:"🚀λ",tail:"x🚀",legacy:"demo",array:["one","PRIVATE"],flag:5,upgrade:["rotate"],arrayecho:["reject","PRIVATE index"],
       ...Object.fromEntries(names.map(name=>[name,{name,count:0,privateKey:"PRIVATE original"}]))},
     retired:{gone:{secret:"PRIVATE"}},whatsapp:{device:{storeKey:"PRIVATE"}},secrets:{shared:{values:{}},legacy:"legacy",absent:false}
   }};
@@ -91,6 +91,17 @@ async function exercise(cmd:string[]){
     }
     for(const id of ["rotator/legacy","rotator/flag","rotator/array","spotify/legacy","spotify/flag","spotify/array"]){
       events.push(await request(id,true),await request(id),await request(id,false,"?refresh=false"));
+    }
+    for(const [id,expected] of [
+      ["spotify/unicode",{"0":"\ud83d","1":"\ude80","2":"λ"}],
+      ["rotator/unicode",{"0":"\ud83d","2":"λ"}],
+      ["rotator/tail",{"0":"x","2":"\ude80"}]
+    ] as const){
+      for(const query of ["","?refresh=false"]){
+        const result=await request(id,false,query);
+        assert.deepEqual(result.value.credentials,expected,id+query);
+        events.push(result);
+      }
     }
     const upgrade=await request("rotator/upgrade");
     assert.equal(upgrade.value.refreshed,true);

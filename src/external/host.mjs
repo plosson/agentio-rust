@@ -40,6 +40,7 @@ async function handle(request) {
   if (!plugin) throw Error(`External plugin ${request.path} has no default or named "plugin" export`);
   if (typeof plugin !== "object" || !("commands" in plugin)) throw Error(`External plugin ${request.path} must use the declarative Agentio plugin contract`);
   const {profile,commands}=plugin;
+  if(request.credentialsJson!==undefined)request.credentials=JSON.parse(request.credentialsJson);
   const runContext = {
     credentials:request.credentials ?? {},profile:request.profile ?? "",
     fetch,log:console.error,fail,signal:new AbortController().signal,

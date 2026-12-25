@@ -599,7 +599,9 @@ impl RenewalHook {
         let svc = a.arg(0)?;
         let credentials = match self {
             Self::Native(hook) => hook(a, id, existing)?,
-            Self::External => crate::external::reauth(cat, svc, id, existing, a.has("no-browser"))?,
+            Self::External => {
+                crate::external::reauth(cat, svc, id, &existing.to_string(), a.has("no-browser"))?
+            }
             Self::Mcp => return crate::mcp::renew(svc, id, mcp, existing, a),
         };
         Ok(RenewedProfile {

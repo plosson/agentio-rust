@@ -349,22 +349,22 @@ fn plugin<'a>(cat: &'a Value, id: &str) -> (&'a Path, &'a Value) {
     let p = &cat["external"][id];
     (Path::new(text(p, "file")), &p["spec"])
 }
-pub fn reauth(cat: &Value, id: &str, profile: &str, c: &Value, manual: bool) -> Result<Value> {
+pub fn reauth(cat: &Value, id: &str, profile: &str, c: &str, manual: bool) -> Result<Value> {
     let (path, _) = plugin(cat, id);
     let result = invoke(
         path,
-        json!({"action":"reauth","credentials":c,"profile":profile,"options":{"noBrowser":manual}}),
+        json!({"action":"reauth","credentialsJson":c,"profile":profile,"options":{"noBrowser":manual}}),
     )?;
     if !result.is_object() {
         return Err(config("Invalid replacement credentials"));
     }
     Ok(result)
 }
-pub fn check(cat: &Value, id: &str, profile: &str, c: &Value) -> Result<Value> {
+pub fn check(cat: &Value, id: &str, profile: &str, c: &str) -> Result<Value> {
     let (path, _) = plugin(cat, id);
     invoke(
         path,
-        json!({"action":"validate","credentials":c,"profile":profile}),
+        json!({"action":"validate","credentialsJson":c,"profile":profile}),
     )
 }
 pub fn refresh(
@@ -491,9 +491,12 @@ impl Prepared<'_> {
         if !vault::credential_present(&credentials) {
             return Err(crate::plugins::no_credentials(self.id, profile));
         }
+        self.execute_json(profile, &credentials.to_string())
+    }
+    pub fn execute_json(self, profile: &str, credentials: &str) -> Result<()> {
         invoke(
             self.file,
-            json!({"action":"run","command":self.op,"profile":profile,"credentials":credentials}),
+            json!({"action":"run","command":self.op,"profile":profile,"credentialsJson":credentials}),
         )?;
         Ok(())
     }

@@ -651,6 +651,7 @@ pub fn run(
             }
             (req, code, body)
         };
+        let mut encoded_grant = None;
         if req.method().as_str() == "POST"
             && code != 429
             && let Some(route) = req
@@ -668,6 +669,9 @@ pub fn run(
         {
             let svc = percent_encoding::percent_decode_str(svc).decode_utf8_lossy();
             let outcome = if code == 200 {
+                if let Some(original) = data["credentials"][svc.as_ref()][&profile].as_str() {
+                    encoded_grant = encode_indexed_string(&body, original);
+                }
                 "ok".to_owned()
             } else {
                 body["code"]
@@ -712,7 +716,7 @@ pub fn run(
         let mut response = Response::from_string(if code == 204 {
             String::new()
         } else {
-            body.to_string()
+            encoded_grant.unwrap_or_else(|| body.to_string())
         })
         .with_status_code(code)
         .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
@@ -959,6 +963,39 @@ fn write_profile(
         _ => return Err(invalid("Unknown profile method")),
     };
     Ok(response)
+}
+
+// Object spread splits a JS string into UTF-16 units. Rust strings cannot
+// represent isolated surrogate halves, but JSON can escape them. Only visit
+// indices remaining in the authorized, redacted response.
+fn encode_indexed_string(body: &Value, original: &str) -> Option<String> {
+    use serde_json::value::RawValue;
+    let visible = body["credentials"].as_object()?;
+    if !original.chars().any(|c| c.len_utf16() == 2) {
+        return None;
+    }
+    let mut fields = std::collections::BTreeMap::new();
+    for (index, unit) in original.encode_utf16().enumerate() {
+        let Some(value) = visible.get(&index.to_string()) else {
+            continue;
+        };
+        let raw = if char::from_u32(u32::from(unit)).is_none() {
+            format!(r#""\u{unit:04x}""#)
+        } else {
+            value.to_string()
+        };
+        fields.insert(index, RawValue::from_string(raw).ok()?);
+    }
+    let mut envelope = std::collections::BTreeMap::new();
+    for (key, value) in body.as_object()? {
+        let raw = if key == "credentials" {
+            serde_json::value::to_raw_value(&fields)
+        } else {
+            serde_json::value::to_raw_value(value)
+        };
+        envelope.insert(key, raw.ok()?);
+    }
+    serde_json::to_string(&envelope).ok()
 }
 
 fn public_credentials(extensions: &Value, svc: &str, credentials: &Value) -> Value {
