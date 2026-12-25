@@ -1,8 +1,9 @@
 use crate::{
     cli::*,
-    google::{enc, items, query, text},
+    google::{items, text},
     plugins::Context,
     profiles, services,
+    services::encode_component as enc,
 };
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -14,6 +15,15 @@ pub use input::prepare;
 mod social;
 const DOC: &str = "/api/artifacts";
 const WS: &str = "/api/workspaces";
+fn query(path: &str, pairs: &[(&str, String)]) -> String {
+    if pairs.is_empty() {
+        return path.to_owned();
+    }
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs.iter().map(|(k, v)| (*k, v)))
+        .finish();
+    format!("{path}?{query}")
+}
 struct Api<'a> {
     base: &'a str,
     token: &'a str,
@@ -35,15 +45,25 @@ impl<'a> Api<'a> {
         self.call("GET", p, Value::Null)
     }
     fn id(&self, s: &str) -> Result<String> {
-        if s.trim().starts_with("art_") {
+        if s.trim_matches(js_space).starts_with("art_") {
             return id(s);
         }
         id(text(&self.get(&reference(s)?)?, "id"))
     }
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let me = Api::from(c)?.get("/api/auth/me")?;
-    me["email"]
+    let me = Api::from(c)?.get("/api/auth/me").map_err(|e| {
+        if e.0 == "AUTH_EXPIRED" {
+            Error(e.0, e.1.replace("\nSuggestion: ", ". "))
+        } else {
+            e
+        }
+    })?;
+    require_record(&me, "(await this.me()).email")?;
+    Ok(text(&me, "email").to_owned())
+}
+fn account_email(c: &Value) -> Result<String> {
+    Api::from(c)?.get("/api/auth/me")?["email"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(String::from)
@@ -78,7 +98,7 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     ))
 }
 pub fn signin(a: &Args, url: &str) -> Result<Value> {
-    let u = url.trim().trim_end_matches('/');
+    let u = url.trim_matches(js_space).trim_end_matches('/');
     let base = if u.contains("://") {
         u.into()
     } else {
@@ -176,7 +196,7 @@ pub fn signin(a: &Args, url: &str) -> Result<Value> {
             (200,"approved")=>{
                 if text(v,"token").is_empty(){return Err(Error("API_ERROR","Kite approved the sign-in but sent no token\nSuggestion: Run agentio kite profile add again.".into()))}
                 let mut c=json!({"baseUrl":base,"token":v["token"],"expiresAt":text(v,"expiresAt")});
-                c["email"]=json!(validate("kite",&c)?);
+                c["email"]=json!(account_email(&c)?);
                 return Ok(c)
             }
             (403,"denied")=>return Err(Error("AUTH_FAILED","Sign-in was refused in the browser.".into())),
@@ -187,8 +207,8 @@ pub fn signin(a: &Args, url: &str) -> Result<Value> {
     }
     Err(expired())
 }
-fn id(s: &str) -> Result<String> {
-    let s = s.trim();
+fn id(input: &str) -> Result<String> {
+    let s = input.trim_matches(js_space);
     if s.len() > 4
         && s.starts_with("art_")
         && s.bytes()
@@ -197,14 +217,14 @@ fn id(s: &str) -> Result<String> {
         Ok(s.into())
     } else {
         Err(invalid(format!(
-            "Expected a document id (art_…), got: {s}\nSuggestion: Run: agentio kite get <link> --json to learn its id"
+            "Expected a document id (art_…), got: {input}\nSuggestion: Run: agentio kite get <link> --json to learn its id"
         )))
     }
 }
-fn reference(s: &str) -> Result<String> {
-    let s = s.trim();
+fn reference(input: &str) -> Result<String> {
+    let s = input.trim_matches(js_space);
     if s.starts_with("art_") {
-        return Ok(format!("{DOC}/{}", id(s)?));
+        return Ok(format!("{DOC}/{}", enc(s)));
     }
     let slug = match s.rsplit_once("/a/") {
         Some((_, tail)) => tail.split(['?', '#']).next().unwrap_or_default(),
@@ -214,7 +234,7 @@ fn reference(s: &str) -> Result<String> {
     .trim_end_matches('/');
     if matches!(slug, "" | "." | "..") || slug.contains('/') {
         return Err(invalid(format!(
-            "Not a Kite document id or link: {s}\nSuggestion: Pass an id (art_…) or a link like https://kite.example.com/a/<slug>"
+            "Not a Kite document id or link: {input}\nSuggestion: Pass an id (art_…) or a link like https://kite.example.com/a/<slug>"
         )));
     }
     Ok(format!("{DOC}/by-slug/{}", enc(slug)))
@@ -228,21 +248,39 @@ fn pick(v: &Value, keys: &str) -> Value {
     }
     out
 }
-fn doc(v: &Value) -> Value {
+// Kite treats non-JSON responses as null. Lists allow this, but a
+// successful command that promises a record must not fabricate one.
+fn require_record(v: &Value, field: &str) -> Result<()> {
+    if v.is_null() {
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            format!("null is not an object (evaluating '{field}')"),
+        ));
+    }
+    Ok(())
+}
+fn doc(v: &Value) -> Result<Value> {
+    require_record(v, "raw.id")?;
     let mut d = pick(v, "id url title");
     for k in ["description", "summary", "summaryVersion"] {
         d[k] = v[k].clone()
     }
-    d["type"] = v["type"].clone();
-    d["version"] = v["version"].clone();
-    d["updated"] = v["updatedAt"].clone();
-    d
+    for (field, key) in [
+        ("type", "type"),
+        ("version", "version"),
+        ("updatedAt", "updated"),
+    ] {
+        if let Some(value) = v.get(field) {
+            d[key] = value.clone()
+        }
+    }
+    Ok(d)
 }
 fn description(a: &Args) -> Result<Value> {
     let mut b = json!({});
     for k in ["description", "summary", "title"] {
         if let Some(s) = a.get(k) {
-            if k == "title" && s.trim().is_empty() {
+            if k == "title" && s.trim_matches(js_space).is_empty() {
                 return Err(invalid(
                     "The title is empty\nSuggestion: Leave out --title to keep the current one",
                 ));
@@ -253,9 +291,10 @@ fn description(a: &Args) -> Result<Value> {
     Ok(b)
 }
 fn number(s: &str) -> Result<u64> {
-    s.trim().parse::<u64>()
+    let value = s.trim_matches(js_space);
+    value.parse::<u64>()
         .ok()
-        .filter(|v| s.trim().bytes().all(|b|b.is_ascii_digit())&&(1..=9007199254740991).contains(v))
+        .filter(|v| value.bytes().all(|b|b.is_ascii_digit())&&(1..=9007199254740991).contains(v))
         .ok_or_else(|| invalid(format!("Not a version number: \"{s}\"\nSuggestion: Use a whole number from 1 up; see: agentio kite versions <id>")))
 }
 fn workspaces(api: &Api) -> Result<Vec<Value>> {
@@ -311,38 +350,37 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
         ctx.writable(operation)?
     }
     match op {
-        "publish" | "describe" => {
-            let mut b = description(a)?;
-            if op == "describe" {
-                if b == json!({}) {
-                    return Err(invalid(
-                        "Nothing to change\nSuggestion: Pass --title, --description, --summary or --summary-file",
-                    ));
-                }
-                return Ok(doc(&api.call(
-                    "PATCH",
-                    &format!("{DOC}/{}", id(a.arg(0)?)?),
-                    b,
-                )?));
+        "describe" => {
+            let key = id(a.arg(0)?)?;
+            let body = description(a)?;
+            if body == json!({}) {
+                return Err(invalid(
+                    "Nothing to change\nSuggestion: Pass --title, --description, --summary or --summary-file",
+                ));
             }
+            doc(&api.call("PATCH", &format!("{DOC}/{key}"), body)?)
+        }
+        "publish" => {
+            let key = a.get("id").map(id).transpose()?;
+            let mut b = description(a)?;
             b["type"] = a.prepared["type"].clone();
             b["content"] = a.prepared["content"].clone();
-            if let Some(key) = a.get("id") {
-                let p = format!("{DOC}/{}", id(key)?);
+            if let Some(key) = key {
+                let p = format!("{DOC}/{key}");
                 let v = api.get(&p)?;
                 b["baseVersion"] = json!(
                     v["version"]
                         .as_u64()
                         .ok_or_else(|| config("Missing version"))?
                 );
-                Ok(doc(&api.call("PUT", &p, b)?))
+                doc(&api.call("PUT", &p, b)?)
             } else {
                 if b["description"].is_null() || b["summary"].is_null() {
                     return Err(invalid(
                         "A new document needs a description and a summary\nSuggestion: Pass --description \"<one line>\" and --summary \"<up to 10 lines>\" (or --summary-file <file>)",
                     ));
                 }
-                Ok(doc(&api.call("POST", DOC, b)?))
+                doc(&api.call("POST", DOC, b)?)
             }
         }
         "get" | "versions get" => {
@@ -355,7 +393,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
                     api.id(a.arg(0)?)?
                 ))?
             };
-            let mut d = doc(&v);
+            let mut d = doc(&v)?;
             if !a.has("out") {
                 d["content"] = json!(text(&v, "content"))
             }
@@ -366,7 +404,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
             if let Some(f) = a.get("out") {
                 std::fs::write(f, text(&v, "content"))
                     .map_err(|_| invalid(format!("Cannot write {f}")))?;
-                d["file"] = json!(std::path::absolute(f)?)
+                d["file"] = json!(paths::resolve(f)?)
             }
             Ok(d)
         }
@@ -374,7 +412,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
             let raw = api.get(DOC)?;
             let mut list = vec![];
             for v in items(&raw, "artifacts") {
-                let mut d = doc(v);
+                let mut d = doc(v)?;
                 if op == "organize" {
                     d["workspace"] = json!(v["workspaceId"].as_str().unwrap_or("inbox"))
                 }
@@ -397,19 +435,38 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
         }
         "move" => {
             let key = id(a.arg(0)?)?;
-            let name = a.arg(1)?.trim();
-            if name.is_empty() {
-                return Err(invalid("A workspace is required"));
-            }
             let ws = workspaces(api)?;
+            let wanted = a.arg(1)?;
+            let name = wanted.trim_matches(js_space);
+            if name.is_empty() {
+                return Err(invalid(
+                    "A workspace is required\nSuggestion: Pass a workspace name or id, or inbox",
+                ));
+            }
             let w = ws
                 .iter()
                 .find(|w| w["id"] == name)
                 .or_else(|| {
-                    ws.iter()
-                        .find(|w| text(w, "name").trim().to_lowercase() == name.to_lowercase())
+                    ws.iter().find(|w| {
+                        text(w, "name").trim_matches(js_space).to_lowercase() == name.to_lowercase()
+                    })
                 })
-                .ok_or_else(|| Error("NOT_FOUND", format!("No workspace called {name}")))?;
+                .ok_or_else(|| {
+                    let names = ws
+                        .iter()
+                        .map(|w| text(w, "name"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let hint = if names.is_empty() {
+                        "Run: agentio kite workspaces list".to_owned()
+                    } else {
+                        format!("Choose one of: {names}")
+                    };
+                    Error(
+                        "NOT_FOUND",
+                        format!("No workspace called \"{wanted}\"\nSuggestion: {hint}"),
+                    )
+                })?;
             api.call(
                 "PUT",
                 &format!("{DOC}/{key}/workspace"),

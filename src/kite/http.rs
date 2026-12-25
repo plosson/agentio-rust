@@ -40,9 +40,72 @@ fn clean(s: &str, token: &str) -> String {
     out
 }
 impl Api<'_> {
+    pub(super) fn send(
+        &self,
+        mut method: &str,
+        path: &str,
+        body: Value,
+        accept: &str,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        let offline = || {
+            Error(
+                "NETWORK_ERROR",
+                format!(
+                    "Cannot reach Kite at {}\nSuggestion: Check the URL and your network connection",
+                    self.base
+                ),
+            )
+        };
+        let mut url = url::Url::parse(&format!("{}{path}", self.base)).map_err(|_| offline())?;
+        let mut token = (!self.token.is_empty()).then_some(self.token);
+        let start = Instant::now();
+        for _ in 0..=20 {
+            let remaining = Duration::from_secs(30)
+                .checked_sub(start.elapsed())
+                .ok_or_else(offline)?;
+            let response = services::request_with(
+                &services::http_agent(remaining),
+                method,
+                url.as_str(),
+                token,
+                &body,
+                accept,
+            )
+            .map_err(|_| offline())?;
+            let status = response.status().as_u16();
+            if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+                return Ok(response);
+            }
+            let Some(location) = response.headers().get("location") else {
+                return Ok(response);
+            };
+            let next = url
+                .join(location.to_str().map_err(|_| offline())?)
+                .map_err(|_| offline())?;
+            if !matches!(next.scheme(), "http" | "https")
+                || !next.username().is_empty()
+                || next.password().is_some()
+                || (url.scheme() == "https" && next.scheme() == "http")
+            {
+                return Err(offline());
+            }
+            if status == 303 || (matches!(status, 301 | 302) && method == "POST") {
+                method = "GET";
+            }
+            // Never replay document edits or device codes on another site.
+            // A redirected read stays anonymous even if it returns to Kite.
+            if next.origin() != url.origin() {
+                if method != "GET" {
+                    return Err(offline());
+                }
+                token = None;
+            }
+            url = next;
+        }
+        Err(offline())
+    }
     pub(super) fn raw(&self, method: &str, path: &str, body: Value) -> Result<Reply> {
-        let mut res=services::request_raw(method,&format!("{}{path}",self.base),(!self.token.is_empty()).then_some(self.token),body)
-            .map_err(|_|Error("NETWORK_ERROR",format!("Cannot reach Kite at {}\nSuggestion: Check the URL and your network connection",self.base)))?;
+        let mut res = self.send(method, path, body, "application/json")?;
         self.response(&mut res)
     }
     pub(super) fn response(&self, res: &mut ureq::http::Response<ureq::Body>) -> Result<Reply> {
@@ -53,13 +116,10 @@ impl Api<'_> {
             .limit(32 * 1024 * 1024)
             .read_to_vec()
             .map_err(|_| Error("NETWORK_ERROR", "Incomplete response from Kite".into()))?;
-        let data = match serde_json::from_slice(&data) {
-            Ok(v) => v,
-            Err(_) if status == 204 || !(200..300).contains(&status) || data.is_empty() => {
-                Value::Null
-            }
-            Err(_) => return Err(Error("API_ERROR", "Invalid JSON response from Kite".into())),
-        };
+        // A proxy can return HTML. Kite uses the status even without a JSON envelope.
+        let text = String::from_utf8_lossy(&data);
+        let data = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
+            .unwrap_or(Value::Null);
         Ok(Reply {
             status,
             data,
@@ -148,7 +208,7 @@ impl Api<'_> {
         let e = &r.data["error"];
         let code = text(e, "code");
         let d = &e["details"];
-        let detail = clean(text(e, "message").trim(), self.token);
+        let detail = clean(text(e, "message").trim_matches(js_space), self.token);
         let message = |s: &str| {
             if detail.is_empty() || detail == s {
                 s.to_owned()
@@ -163,9 +223,11 @@ impl Api<'_> {
                 .unwrap_or_default()
         };
         let number = |k: &str| {
-            d[k].as_u64()
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "?".into())
+            if d[k].is_null() {
+                "?".to_owned()
+            } else {
+                clean(&js_label(&d[k]), self.token)
+            }
         };
         match (r.status, code) {
             (401, _) | (_, "unauthenticated") => Error(

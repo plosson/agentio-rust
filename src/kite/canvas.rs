@@ -249,7 +249,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         let mut b = description(a)?;
         b["type"] = json!("canvas");
         b["content"] = a.prepared.clone();
-        return Ok(doc(&api.call("POST", DOC, b)?));
+        return doc(&api.call("POST", DOC, b)?);
     }
     if op == "image" {
         return image(api, a);
@@ -338,7 +338,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                         "PUT",
                         &path,
                         json!({"baseVersion":version,"type":"canvas","content":v["content"]}),
-                    )?);
+                    )?)?;
                     d["restoredFrom"] = json!(n);
                     return Ok(d);
                 }
@@ -356,7 +356,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 std::fs::write(f, format!("{data:#}\n"))
                     .map_err(|_| invalid(format!("Cannot write {f}")))?;
                 meta = pick(&meta, "id version currentVersion");
-                meta["file"] = json!(std::path::absolute(f)?)
+                meta["file"] = json!(paths::resolve(f)?)
             } else {
                 meta.as_object_mut()
                     .unwrap()
@@ -492,18 +492,12 @@ fn image(api: &Api, a: &Args) -> Result<Value> {
     if a.has("transparent") {
         q.push(("background", "transparent".into()))
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(30)))
-        .build()
-        .into();
-    let mut res = agent
-        .get(query(&format!("{}{p}/image", api.base), &q))
-        .header("Authorization", format!("Bearer {}", api.token))
-        .header("Accept", format!("{mime}, application/json"))
-        .call()
-        .map_err(|_| Error("NETWORK_ERROR",format!("Cannot reach Kite at {}\nSuggestion: Check the URL and your network connection",api.base)))?;
+    let mut res = api.send(
+        "GET",
+        &query(&format!("{p}/image"), &q),
+        Value::Null,
+        &format!("{mime}, application/json"),
+    )?;
     if !res.status().is_success() {
         let reply = api.response(&mut res)?;
         return Err(if reply.missing_route() {

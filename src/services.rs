@@ -41,10 +41,27 @@ pub(crate) fn request_raw(
     token: Option<&str>,
     body: Value,
 ) -> Result<ureq::http::Response<ureq::Body>> {
-    let agent = http_agent(Duration::from_secs(60));
+    request_with(
+        &http_agent(Duration::from_secs(60)),
+        method,
+        url,
+        token,
+        &body,
+        "application/json",
+    )
+}
+
+pub(crate) fn request_with(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: &Value,
+    accept: &str,
+) -> Result<ureq::http::Response<ureq::Body>> {
     macro_rules! auth {
         ($req:expr) => {{
-            let req = $req.header("Accept", "application/json");
+            let req = $req.header("Accept", accept);
             if let Some(token) = token {
                 req.header("Authorization", format!("Bearer {token}"))
             } else {
