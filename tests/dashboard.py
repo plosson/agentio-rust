@@ -43,6 +43,7 @@ daemon = subprocess.Popen([cli, "daemon", "start", "--host", "127.0.0.1", "--por
 login = None
 browser = None
 pager = None
+mcp = None
 pages = []
 
 
@@ -61,6 +62,31 @@ class Pager(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(b'{"id":"test","view_url":"https://example.test/one"}')
+
+
+
+class Catalog(BaseHTTPRequestHandler):
+    changed = False
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if request["method"] == "server/discover":
+            result = {"serverInfo": {"title": "Warehouse"}, "supportedVersions": ["2026-03-01"]}
+        elif request["method"] == "tools/list":
+            result = {"tools": [
+                {"name": "lookup", "annotations": {"readOnlyHint": True}},
+                {"name": "editItem", "annotations": {"readOnlyHint": self.changed}},
+            ]}
+        else:
+            self.send_error(400)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode())
 
 
 try:
@@ -340,6 +366,33 @@ try:
     Select(visible(notify)).select_by_value("")
     wait.until(lambda b: not visible(send_test).is_enabled())
     print("Chromium verified test pages, locked restart delivery and notification removal")
+    # Refresh a real stored catalog while the dashboard is unlocked.
+    mcp = HTTPServer(("127.0.0.1", 0), Catalog)
+    Thread(target=mcp.serve_forever, daemon=True).start()
+    endpoint = f"http://127.0.0.1:{mcp.server_port}/mcp"
+
+    def update_catalog(*args):
+        subprocess.run([cli, *args], env=dict(env, AGENTIO_PASSPHRASE=password),
+                       check=True, stdout=subprocess.DEVNULL, timeout=15)
+
+    update_catalog("mcp", "add", "warehouse", endpoint, "--profile", "lab",
+                   "--bearer", "PRIVATE_BEARER", "--read-only")
+    Catalog.changed = True
+    update_catalog("warehouse", "refresh", "--profile", "lab")
+    browser.get(public_url + "#profile=warehouse%2Flab")
+    browser.refresh()
+    wait.until(lambda b: "edit-item" in visible("#main").text)
+    panel = visible("#main").text
+    assert "2 tools: 1 read, 1 write" in panel, panel
+    assert "agentio warehouse refresh --profile lab --accept-changes" in panel, panel
+    assert visible(f'#main a[href="{endpoint}"]')
+    assert "PRIVATE_BEARER" not in browser.page_source
+    update_catalog("warehouse", "refresh", "--profile", "lab", "--accept-changes")
+    browser.refresh()
+    wait.until(lambda b: "2 tools: 2 read, 0 write" in visible("#main").text)
+    assert "--accept-changes" not in visible("#main").text
+    assert "PRIVATE_BEARER" not in browser.page_source
+    print("Chromium verified MCP catalog changes, held tools and accepted access")
     errors = [log for log in browser.get_log("browser") if log["level"] == "SEVERE"]
     assert not errors, errors
     print("Chromium verified connection steps, usage charts, filters, profile links, unlock, profile test, escaped description, persistence, scoped CLI approval, machine edits, rotation, access matrix, profile rename and deletion, revocation, navigation and lock")
@@ -349,6 +402,9 @@ except Exception:
         print(re.sub(r"agio1[.\w-]+", "[redacted]", browser.find_element(By.TAG_NAME, "body").text)[:750])
     raise
 finally:
+    if mcp:
+        mcp.shutdown()
+        mcp.server_close()
     if pager:
         pager.shutdown()
         pager.server_close()

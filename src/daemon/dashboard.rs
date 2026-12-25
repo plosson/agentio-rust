@@ -4,14 +4,6 @@ use crate::{google::items, store::Store};
 // Shared by the initial page and the services endpoint. Do not include
 // endpoints, tools or profile data in the inline script.
 pub(super) fn metadata(definitions: &Value, extensions: &Value) -> Value {
-    registry(definitions, extensions, false)
-}
-
-pub(super) fn services(data: &Value, extensions: &Value) -> Value {
-    json!({"services":registry(&data["config"]["mcp"],extensions,true)})
-}
-
-fn registry(definitions: &Value, extensions: &Value, include_summary: bool) -> Value {
     let cat = crate::catalog::load();
     let mut out = json!({});
     for service in crate::plugins::REGISTRY {
@@ -39,9 +31,20 @@ fn registry(definitions: &Value, extensions: &Value, include_summary: bool) -> V
         }
         out[id] =
             json!({"displayName":def["displayName"],"addable":true,"session":false,"reauth":true});
-        if !include_summary {
+    }
+    out
+}
+
+// Only the authenticated services API includes stored server summaries.
+// A plugin can have been installed after a definition was saved. Preserve
+// its capabilities and name, while showing the owner's stored catalog.
+pub(super) fn services(data: &Value, extensions: &Value) -> Value {
+    let definitions = &data["config"]["mcp"];
+    let mut services = metadata(definitions, extensions);
+    for (id, def) in definitions.as_object().into_iter().flatten() {
+        let Some(service) = services.get_mut(id) else {
             continue;
-        }
+        };
         let tools = items(&def["catalog"], "tools");
         let held = tools
             .iter()
@@ -52,10 +55,19 @@ fn registry(definitions: &Value, extensions: &Value, include_summary: bool) -> V
             .iter()
             .filter(|t| !crate::mcp::catalog_readable(t))
             .count();
-        out[id]["mcp"] = json!({"url":def["url"],"tools":tools.len(),"write":write,"held":held,"fetchedAt":crate::google::text(&def["catalog"],"fetchedAt")});
+        let fetched = &def["catalog"]["fetchedAt"];
+        let mut summary = json!({"tools":tools.len(),"write":write,"held":held,"fetchedAt":""});
+        if let Some(url) = def["url"].as_str() {
+            summary["url"] = url.into();
+        }
+        if fetched.is_string() || fetched.is_number() {
+            summary["fetchedAt"] = fetched.clone();
+        }
+        service["mcp"] = summary;
     }
-    out
+    json!({"services":services})
 }
+
 pub(super) fn profile(
     sessions: &mut sessions::Sessions,
     store: &mut Store,

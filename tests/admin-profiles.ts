@@ -11,7 +11,11 @@ const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
 const phrase="temporary dashboard passphrase";
 async function exercise(cmd:string[]){
   const home=mkdtempSync("/tmp/admin-");
-  const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_KEEPALIVE_HOURS:"0"};
+  const plugin=home+"/fixture.ts";
+  writeFileSync(plugin,`export default {apiVersion:1,id:"installed",displayName:"Installed plugin",
+    description:"Dashboard fixture",brand:{color:"#5F3aB1",url:"https://example.test/brand"},
+    profile:{async setup(){return {credentials:{}}},validate(){return {valid:true,info:"installed"}}},commands:[]};`);
+  const env={...process.env,AGENTIO_PLUGIN_PATHS:plugin,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_KEEPALIVE_HOURS:"0"};
   function cli(args:string[]){
     const child=Bun.spawnSync([...rust,...args],{env,timeout:10000});
     assert.equal(child.exitCode,0,child.stderr.toString());
@@ -25,6 +29,13 @@ async function exercise(cmd:string[]){
     catalog:{fetchedAt:"2026-01-01",hash:"fixture",fromProfile:"one",tools}
   });
   const mcp={
+    // These definitions predate installation of the corresponding plugins.
+    installed:server([{...tool,held:true}],"Stored name"),
+    slack:server([tool],"Storage"),gmail:server([tool,tool],"Ignored"),
+    oldaccess:server([{...tool,access:undefined},{...tool,slug:"other",name:"other",access:"unknown"}]),
+    oldfetch:{...server([]),catalog:{...server([]).catalog,fetchedAt:123}},
+    around:server([tool],"  Around  "),nocatalog:{v:1,url:"https://example.test/mcp",displayName:"Old"},
+    absenturl:{...server([]),url:undefined},
     workspace:server([tool,{...tool,name:"review",slug:"review",held:true},
       {...tool,name:"publish",slug:"publish",access:"write"}]),
     legacyhold:server([{...tool,held:1},{...tool,slug:"second",name:"second",held:0}]),
@@ -36,7 +47,7 @@ async function exercise(cmd:string[]){
   const data={version:1,config:{mcp,profiles:{
     secrets:["legacy",{name:"flag",readOnly:false,description:"",extra:7},{name:"one",readOnly:true,description:"First"},"two",{name:"missing"}],
     sql:[{name:"create",readOnly:true},{name:"existing"},{name:"readonly"},{name:"explicit"},{name:"memory"},{name:"blank"}],
-    uninstalled:[{name:"retired"}]
+    installed:[{name:"lab"}],uninstalled:[{name:"retired"}]
   }},credentials:{secrets:{one:{values:{A:"PRIVATE"}},two:{values:{}},stray:{values:{B:"PRIVATE"}}},
     sql:{
       create:{url:"sqlite://"+home+"/create.db",displayName:"Local"},
@@ -45,7 +56,7 @@ async function exercise(cmd:string[]){
       explicit:{url:"file://"+home+"/explicit.db?mode=rwc",displayName:"New"},
       memory:{url:":memory:"},blank:{url:":memory:",displayName:""}
     },
-    uninstalled:{retired:{secret:"PRIVATE"}}}};
+    installed:{lab:{secret:"PRIVATE"}},uninstalled:{retired:{secret:"PRIVATE"}}}};
   writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
   cli(["secrets","list","--profile","one"]);
   cli(["secrets","list","--profile","two"]);
@@ -108,6 +119,14 @@ async function exercise(cmd:string[]){
     await page(cookie,"after unlock");
     const services=(await request("services")).services;
     for(const id of Object.keys(mcp))events.push({route:"service "+id,value:services[id]});
+    assert.equal(services.installed.displayName,"Installed plugin");
+    assert.equal(services.installed.reauth,false);
+    assert.deepEqual(services.installed.mcp.held,["search"]);
+    assert.equal(services.slack.displayName,"Slack");
+    assert.equal(services.slack.mcp.tools,1);
+    assert(!services.duplicate);
+    // Inspecting a colliding definition must not change profile dispatch.
+    assert.equal((await request("profiles/installed/lab/status")).info,"installed");
     assert.deepEqual(services.workspace.mcp,{url:"https://example.test/mcp",tools:3,write:2,held:["review"],fetchedAt:"2026-01-01"});
     // The running hub must follow catalog edits made by a separate vault writer.
     const updated=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
@@ -119,6 +138,11 @@ async function exercise(cmd:string[]){
     assert.equal(changed.workspace.mcp.write,0);
     assert.equal(changed.added.mcp.tools,0);
     assert(!changed.empty);
+    for(const id of ["installed","slack","gmail"]){
+      assert(!changed[id].mcp);
+      assert.equal(changed[id].displayName,services[id].displayName);
+    }
+    assert.equal((await request("profiles/installed/lab/status")).info,"installed");
     await page(cookie,"after catalog change");
     if(cmd===rust){
       await page("","anonymous",false);
