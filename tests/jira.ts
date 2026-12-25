@@ -14,7 +14,7 @@ const issue={id:"100",key:"OPS-1",fields:{...fields,assignee:user,reporter:anony
   labels:["a","b"],components:[{name:"Web"}],fixVersions:[{name:"1.2"}],description,
   customfield_42:{name:"abc"},duedate:"2026-04-04",resolution:{name:"Fixed"},resolutiondate:"2026-03-03"}};
 const minimal={id:"101",key:"OPS-2",fields:{...fields,priority:null,assignee:null,resolutiondate:null}};
-const {check,finish}=commands("jira",registerJiraCommands,(url,method,mode,i)=>{
+const {check,finish,transport}=commands("jira",registerJiraCommands,(url,method,mode,i)=>{
   const path=url.pathname.replace("/ex/jira/team/rest/api/3","");
   const params=url.searchParams;
   const status=Number(mode)||(mode==="transient"&&i<3?(i===1?429:503):0);
@@ -104,4 +104,18 @@ for(const code of [400,401,403,404,429,500,503]){
     assert.equal(calls.length,[429,503].includes(code)?5:1);
   }
 }
+await transport(["projects"],["comment","OPS-1","hello"]);
+for(const args of [["projects"],["comment","OPS-1","body"]]){
+  const trace=await check(args,"move-retry");
+  assert.equal(trace.length,4);
+  assert.deepEqual(trace[0],trace[2]);
+  assert.deepEqual(trace[1],trace[3]);
+}
+for(const value of ["\ufeff","\u0085"]){
+  await check(["users","search",value]);
+  await check(["search","--limit",value+"1"]);
+  await check(["search","--fields","duedate"+value+"customfield_42"]);
+}
+await check(["projects","--limit","1"+"0".repeat(25)]);
+await check(["search","--project",'a"b',"--assignee","a + ~ *"]);
 finish();

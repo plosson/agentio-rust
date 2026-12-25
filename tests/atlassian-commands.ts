@@ -21,8 +21,25 @@ export function commands(service:string,register:(cmd:Command)=>void,reply:(url:
   const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const u=new URL(req.url);
     const headers=["accept","authorization","content-type"].map(k=>req.headers.get(k));
-    calls.push([req.method,u.pathname,Object.fromEntries(u.searchParams),headers,req.method==="GET"?null:await req.json()]);
+    calls.push([req.method,u.pathname,Object.fromEntries(u.searchParams),headers,req.method==="GET"?null:await req.json(),u.search]);
+    if(mode.startsWith("move-")){
+      if(!u.pathname.startsWith("/moved/")){
+        if(mode==="move-cross")return Response.redirect(foreign.url.origin+u.pathname+u.search,302);
+        return new Response(null,{status:Number(mode.slice(5))||307,headers:{location:"/moved"+u.pathname+u.search}});
+      }
+      if(mode==="move-retry"&&calls.length===2)return new Response("wait",{status:429,headers:{"retry-after":"0"}});
+      u.pathname=u.pathname.slice(6);
+    }
+    if(mode==="bom-error")return new Response("\ufeffForbidden",{status:403});
+    if(mode.startsWith("raw:"))return new Response(mode.slice(4));
+    if(mode==="bom")return new Response("\ufeff"+await reply(u,req.method,mode,calls.length).text());
     return reply(u,req.method,mode,calls.length);
+  }});
+  const foreign=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
+    const u=new URL(req.url);
+    const headers=["accept","authorization","content-type"].map(k=>req.headers.get(k));
+    calls.push([req.method,"foreign",{},headers,null,u.search]);
+    return Response.redirect(server.url.origin+"/moved"+u.pathname+u.search,302);
   }});
   const originalFetch=globalThis.fetch;
   globalThis.fetch=((input,init)=>{
@@ -41,7 +58,7 @@ export function commands(service:string,register:(cmd:Command)=>void,reply:(url:
     console.error=(s="")=>{diagnostics+=s+"\n"};
     process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
     try{await program.parseAsync(args,{from:"user"})}
-    catch(e){if(!e.code)throw e;diagnostics+=e.code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
+    catch(e){if(!e.code&&!(scenario.startsWith("raw:")&&(e instanceof SyntaxError||e instanceof TypeError)))throw e;diagnostics+=(e.code??"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
     finally{console.log=log;console.error=error;process.stdout.write=write}
     const reference=calls.splice(0);
     const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","atlassian::comparison::command_fixture","--ignored","--nocapture"],{
@@ -63,10 +80,20 @@ export function commands(service:string,register:(cmd:Command)=>void,reply:(url:
     count++;
     return reference;
   }
+  async function transport(read:string[],write:string[]){
+    const trace=await check(read,"move-cross");
+    assert.deepEqual(trace.map(c=>c[3][1]),["Bearer fixture-bearer",null,null]);
+    for(const status of [301,302,303,307,308]){
+      assert.equal((await check(read,"move-"+status)).length,2);
+      if(status>=307)await check(write,"move-"+status);
+    }
+    for(const scenario of ["bom","bom-error","raw:","raw:not JSON","raw:{","raw:<html>"])await check(read,scenario);
+  }
   function finish(){
+    foreign.stop(true);
     server.stop(true);
     assert.equal(failures,0);
     console.log("Matched "+count+" "+service+" commands, requests and outputs against Bun");
   }
-  return {check,finish};
+  return {check,finish,transport};
 }

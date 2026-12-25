@@ -6,12 +6,12 @@ const space={id:"42",key:"OPS",name:"Operations",status:"current",type:"global",
   description:{plain:{value:"🌳".repeat(49)+"xx tail"}}};
 const page={id:"77",spaceId:"42",title:"Meeting",parentId:"1",status:"draft",version:{number:6},
   authorId:"alice",createdAt:"2026-01-01",_links:{webui:"/spaces/OPS/pages/77"}};
-const html="<P>first &amp; second&nbsp; &lt; &gt; &quot; &#39;</P>\n <p class='x'>line<BR />break<br><br/><br>again</p>";
+const html="<P>first &amp; second&nbsp; &lt; &gt; &quot; &#39;</P>\n <p class='x'>line<BR />break<br><br/><br>again</p>\ufeff<p>a<br\ufeff/>b<br\u0085/>c</p>";
 const adf={type:"doc",content:[
   {type:"paragraph",content:[{type:"text",text:"A"},{type:"hardBreak"},{type:"text",text:"B"}]},
   {type:"bulletList",content:[{type:"listItem",content:[{type:"text",text:"C"}]}]}
 ]};
-const {check,finish}=commands("confluence",registerConfluenceCommands,(url,method,mode,index)=>{
+const {check,finish,transport}=commands("confluence",registerConfluenceCommands,(url,method,mode,index)=>{
   const path=url.pathname.replace("/ex/confluence/team/wiki/api/v2","");
   const err=Number(mode)||(mode==="conflict"&&index===2?409:0);
   if(err)return new Response('{"message":"denied"}',{status:err,headers:{"Retry-After":"0"}});
@@ -102,4 +102,7 @@ for(const status of [400,401,403,404,429,500,503]){
     assert.equal((await check(args,String(status))).length,1);
   }
 }
+await transport(["spaces"],[...update,"--content","updated"]);
+await check([...comment,"reply"],"move-307");
+await check(["search","--space",'a"b',"--text",'a"b + ~ *']);
 finish();

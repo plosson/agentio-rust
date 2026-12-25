@@ -19,7 +19,13 @@ const calls:any[]=[];
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const grant=req.method==="POST"?await req.json():null;
-  calls.push([req.method,u.pathname+u.search,req.headers.get("authorization"),grant]);
+  calls.push([req.method,u.pathname+u.search,req.headers.get("authorization"),grant,req.headers.get("accept"),req.headers.get("content-type")]);
+  if(mode.startsWith("move")&&!u.pathname.startsWith("/moved/"))return new Response(null,{status:307,headers:{location:"/moved"+u.pathname+u.search}});
+  if(mode==="bom-error")return new Response("\ufeffdenied",{status:403});
+  if(mode==="bad-json")return new Response("not JSON");
+  if(mode==="bom")return new Response("\ufeff"+JSON.stringify(grant?
+    {access_token:"new-access",refresh_token:"new-refresh",expires_in:3600}:
+    u.pathname.endsWith("/myself")?{displayName:"User"}:sites.slice(0,1)));
   if(grant){
     if(mode==="reject")return new Response("denied",{status:400});
     return Response.json({access_token:"new-access",refresh_token:mode==="retain"?undefined:"new-refresh",expires_in:mode==="short"?75.25:mode==="string"?"7200":mode==="omitted"?undefined:3600});
@@ -30,7 +36,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json(mode==="multiple"||mode==="tty"?sites:sites.slice(0,1));
   }
   if(u.pathname.endsWith("/myself")){
-    if(mode==="fallback"||Number(mode))return new Response("no access",{status:403});
+    if(mode.endsWith("fallback")||Number(mode))return new Response("no access",{status:403});
     return Response.json(mode==="site"?{}:{displayName:mode==="email"?null:"Demo User",emailAddress:"demo@example.org"});
   }
   return new Response(null,{status:Number(mode)||204});
@@ -119,6 +125,9 @@ for(const svc of ["jira","confluence"]){
   for(const op of ["local","hub","forced"])for(const mode of ["","short","string","omitted","absent","unset","expired","retain","reject","string-expiry","fractional-expiry","null-expiry","invalid-expiry"])await check(svc,op,mode);
   for(const mode of ["","401","403","404","429","500"])await check(svc,"validate",mode);
 }
-for(const mode of ["fallback","email","site"])await check("jira","validate",mode);
+for(const service of ["jira","confluence"])for(const op of ["setup","forced","validate"]){
+  for(const mode of ["move","bom","bom-error","bad-json"])await check(service,op,mode);
+}
+for(const mode of ["fallback","move-fallback","email","site"])await check("jira","validate",mode);
 server.stop(true);
 console.log("Matched "+count+" Jira and Confluence setup, validation and token refresh cases");

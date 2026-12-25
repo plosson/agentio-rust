@@ -163,7 +163,7 @@ fn search(api: &Client, a: &Args, limit: usize, fields: &str, extras: &[&str]) -
 }
 fn limit(a: &Args) -> Result<usize> {
     let input = a.get("limit").unwrap_or("50");
-    let raw = input.trim();
+    let raw = input.trim_matches(js_space);
     if raw.eq_ignore_ascii_case("all") {
         return Ok(usize::MAX);
     }
@@ -180,14 +180,14 @@ fn project_path(input: &str) -> String {
     let n = decimal_prefix(input);
     match n.as_str() {
         "NaN" | "0" => "/project/search".into(),
-        _ => format!("/project/search?maxResults={n}"),
+        _ => query("/project/search", &[("maxResults", n)]),
     }
 }
 fn fields(a: &Args) -> Result<Vec<&str>> {
     let mut all = FIELDS.split(',').collect::<Vec<_>>();
     if let Some(s) = a.get("fields") {
         let mut ids = s
-            .split(|c: char| c == ',' || c.is_whitespace())
+            .split(|c: char| c == ',' || js_space(c))
             .filter(|s| !s.is_empty())
             .peekable();
         if ids.peek().is_none() {
@@ -213,7 +213,7 @@ pub fn prepare(a: &mut Args) -> Result<()> {
             fields(a)?;
         }
         "users search" => {
-            if a.arg(0)?.trim().is_empty() {
+            if a.arg(0)?.trim_matches(js_space).is_empty() {
                 return Err(invalid("The search query cannot be empty"));
             }
             limit(a)?;
@@ -234,6 +234,9 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
     let result = match op.as_str() {
         "projects" => {
             let v = api.get(&project_path(a.get("limit").unwrap_or("50")))?;
+            if v.is_null() {
+                return Err(Error("UNKNOWN_ERROR",r#"null is not an object (evaluating '(await this.request("GET", path)).values')"#.into()));
+            }
             let rows = items(&v, "values");
             if rows.is_empty() {
                 println!("No projects found")
@@ -257,10 +260,7 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
         }
         "search" => search(api, a, limit(a)?, &fields, extras)?,
         "get" => {
-            let mut out = issue(
-                &api.get(&format!("{path}?fields={}", enc(&fields)))?,
-                extras,
-            );
+            let mut out = issue(&api.get(&query(&path, &[("fields", fields)]))?, extras);
             for k in ["comments", "changelog"] {
                 if a.has(k) {
                     out[k] = history(api, &path, k == "comments")?
@@ -269,7 +269,7 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
             out
         }
         "users get" => {
-            let u = user(&api.get(&format!("/user?accountId={}", enc(key)))?);
+            let u = user(&api.get(&query("/user", &[("accountId", key.to_owned())]))?);
             if u.is_null() {
                 return Err(Error(
                     "NOT_FOUND",
@@ -279,7 +279,7 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
             u
         }
         "users search" => {
-            if key.trim().is_empty() {
+            if key.trim_matches(js_space).is_empty() {
                 return Err(invalid("The search query cannot be empty"));
             }
             let mut rows = vec![];
@@ -287,9 +287,13 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
             let cap = limit(a)?.min(1000);
             while rows.len() < cap && start < 1000 {
                 let want = cap - rows.len();
-                let v = api.get(&format!(
-                    "/user/search?query={}&startAt={start}&maxResults={want}",
-                    enc(key)
+                let v = api.get(&query(
+                    "/user/search",
+                    &[
+                        ("query", key.to_owned()),
+                        ("startAt", start.to_string()),
+                        ("maxResults", want.to_string()),
+                    ],
                 ))?;
                 let page = v
                     .as_array()
@@ -380,7 +384,7 @@ fn mapping_and_pagination() {
                 .unwrap();
             assert!(
                 req.url()
-                    .starts_with("/search/jql?jql=project%20%3D%20%22OPS%22&")
+                    .starts_with("/search/jql?jql=project+%3D+%22OPS%22&")
             );
             assert_eq!(req.url().contains("nextPageToken=2"), i == 2);
             let reply = json!({"issues":[{"key":format!("OPS-{i}"),"fields":{"description":comment("a\nb\n\nc"),"custom":4,"assignee":{"displayName":"Joe","accountId":"id","active":false,"extra":"private"}}}],"nextPageToken":(i+1).to_string()});

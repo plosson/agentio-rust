@@ -1,6 +1,89 @@
 use super::*;
 use std::time::Duration;
 
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+pub(super) fn agent() -> ureq::Agent {
+    services::http_agent(TIMEOUT)
+}
+
+/// One fetch attempt, including any redirects. The caller decides whether
+/// an explicit rate limit warrants another attempt from the initial URL.
+pub(super) fn request(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: &Value,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    services::follow_redirects(
+        method,
+        url,
+        TIMEOUT,
+        services::FETCH_REDIRECT_LIMIT,
+        |verb, target, authorized, remaining| {
+            macro_rules! headers {
+                ($builder:expr) => {{
+                    let req = $builder.config().timeout_global(Some(remaining)).build();
+                    if let Some(token) = token {
+                        let req = req.header("Accept", "application/json");
+                        if authorized {
+                            req.header("Authorization", format!("Bearer {token}"))
+                        } else {
+                            req
+                        }
+                    } else {
+                        // OAuth responses are the source of the new credentials.
+                        if !authorized {
+                            return Err(Error(
+                                "NETWORK_ERROR",
+                                "Refusing a cross-origin Atlassian token redirect".into(),
+                            ));
+                        }
+                        req.header("Accept", "*/*")
+                    }
+                }};
+            }
+            match verb {
+                "GET" => headers!(agent.get(target)).call(),
+                "POST" => headers!(agent.post(target))
+                    .header("Content-Type", "application/json")
+                    .send(body.to_string().as_str()),
+                "PUT" => headers!(agent.put(target))
+                    .header("Content-Type", "application/json")
+                    .send(body.to_string().as_str()),
+                _ => return Err(invalid("Unsupported Atlassian method")),
+            }
+            .map_err(|e| {
+                Error(
+                    "UNKNOWN_ERROR",
+                    services::fetch_reason(target, e)
+                        .unwrap_or_else(|| "Could not reach Atlassian".into()),
+                )
+            })
+        },
+    )
+}
+
+pub(super) fn decode(body: &mut ureq::Body, limit: u64, private: &[&str]) -> Result<Value> {
+    let bytes = body
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|_| Error("API_ERROR", "Cannot read Atlassian response".into()))?;
+    let raw = services::fetch_text(&bytes);
+    if raw.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&raw).map_err(|e| {
+        let detail = services::json_parse_error(&raw, &e);
+        Error(
+            "UNKNOWN_ERROR",
+            crate::oauth::redact(detail, private.iter().copied()),
+        )
+    })
+}
+
 pub(super) struct Client<'a> {
     agent: ureq::Agent,
     token: &'a str,
@@ -10,12 +93,12 @@ pub(super) struct Client<'a> {
 
 fn retry_wait(after: Option<&str>, attempt: u32) -> Duration {
     let seconds = after
-        .map(str::trim)
+        .map(|s| s.trim_matches(js_space))
         .and_then(|s| {
             if s.is_empty() {
                 Some(0.)
             } else {
-                s.parse::<f64>().ok()
+                numeric_option(s)
             }
         })
         .filter(|s| s.is_finite() && *s >= 0.)
@@ -32,12 +115,7 @@ impl<'a> Client<'a> {
                 "Missing Atlassian access token".into(),
             ));
         }
-        let agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(60)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let agent = agent();
         Ok(Self {
             agent,
             token,
@@ -51,28 +129,9 @@ impl<'a> Client<'a> {
     pub fn call(&self, method: &str, path: &str, body: Value) -> Result<Value> {
         let url = format!("{}{path}", self.base);
         let product = if self.jira { "JIRA" } else { "Confluence" };
-        macro_rules! headers {
-            ($req:expr) => {
-                $req.header("Authorization", format!("Bearer {}", self.token))
-                    .header("Accept", "application/json")
-            };
-        }
         let mut retries = 0;
         loop {
-            let mut res = match method {
-                "GET" => headers!(self.agent.get(&url)).call(),
-                "POST" => headers!(self.agent.post(&url))
-                    .header("Content-Type", "application/json")
-                    .send_json(&body),
-                "PUT" => headers!(self.agent.put(&url))
-                    .header("Content-Type", "application/json")
-                    .send_json(&body),
-                _ => return Err(invalid("Unsupported Atlassian method")),
-            }
-            .map_err(|e| match services::fetch_reason(&url, e) {
-                Some(reason) => Error("UNKNOWN_ERROR", reason),
-                None => Error("NETWORK_ERROR", format!("Could not reach {product}")),
-            })?;
+            let mut res = request(&self.agent, method, &url, Some(self.token), &body)?;
             let status = res.status().as_u16();
             // A transport failure may have committed a write. Only replay explicit
             // Jira backpressure responses, never a lost connection.
@@ -97,16 +156,11 @@ impl<'a> Client<'a> {
                     .body_mut()
                     .with_config()
                     .limit(1024 * 1024)
-                    .read_to_string()
-                    .unwrap_or_else(|_| format!("HTTP {status}"))
-                    .replace(self.token, "[redacted]");
-                let code = match status {
-                    401 => "AUTH_FAILED",
-                    403 => "PERMISSION_DENIED",
-                    404 => "NOT_FOUND",
-                    429 => "RATE_LIMITED",
-                    _ => "API_ERROR",
-                };
+                    .read_to_vec()
+                    .map(|bytes| services::fetch_text(&bytes).into_owned())
+                    .unwrap_or_else(|_| format!("HTTP {status}"));
+                let detail = crate::oauth::redact(detail, [self.token]);
+                let code = services::http_code(status);
                 let hint = if self.jira
                     && matches!(status, 401 | 403)
                     && matches!(path.split('?').next(), Some("/user" | "/user/search"))
@@ -120,12 +174,7 @@ impl<'a> Client<'a> {
             if status == 204 {
                 return Ok(json!({}));
             }
-            return res
-                .body_mut()
-                .with_config()
-                .limit(128 * 1024 * 1024)
-                .read_json()
-                .map_err(|_| Error("API_ERROR", format!("Invalid {product} response")));
+            return decode(res.body_mut(), 128 * 1024 * 1024, &[self.token]);
         }
     }
 }
@@ -138,6 +187,8 @@ fn retry_timing() {
         (Some("invalid"), 2, 4000),
         (Some("-1"), 1, 2000),
         (Some("0.25"), 0, 250),
+        (Some("0x02"), 0, 2000),
+        (Some("\u{feff}0"), 1, 0),
         (Some("900"), 3, 30000),
         (Some("0"), 2, 0),
     ] {

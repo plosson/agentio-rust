@@ -62,12 +62,12 @@ fn plain(mut raw: &str) -> String {
         if tag
             .strip_suffix('/')
             .unwrap_or(tag)
-            .trim_end()
+            .trim_end_matches(js_space)
             .eq_ignore_ascii_case("br")
         {
             out.push('\n');
         } else if tag.eq_ignore_ascii_case("/p") {
-            let next = raw.trim_start();
+            let next = raw.trim_start_matches(js_space);
             if next.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("<p"))
                 && let Some((_, tail)) = next.split_once('>')
             {
@@ -88,7 +88,7 @@ fn plain(mut raw: &str) -> String {
         .replace("&#39;", "'");
     let mut breaks = 0;
     decoded
-        .trim()
+        .trim_matches(js_space)
         .chars()
         .filter(|c| {
             if *c == '\n' {
@@ -131,7 +131,11 @@ fn space(api: &Client, a: &Args) -> Result<Option<String>> {
     let v = if key.bytes().all(|b| b.is_ascii_digit()) {
         api.get(&format!("/spaces/{}", enc(key)))?
     } else {
-        api.get(&format!("/spaces?keys={}&limit=1", enc(key)))?["results"][0].clone()
+        api.get(&query(
+            "/spaces",
+            &[("keys", key.to_owned()), ("limit", "1".into())],
+        ))?["results"][0]
+            .clone()
     };
     v["id"]
         .as_str()
@@ -191,6 +195,9 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
                 }
             };
             let v = if op == "search" { legacy } else { api }.get(&url)?;
+            if op == "spaces" && v.is_null() {
+                return Err(Error("UNKNOWN_ERROR",r#"null is not an object (evaluating '(await this.request("GET", this.baseV2, `/spaces?${params.toString()}`)).results')"#.into()));
+            }
             let rows = items(&v, "results");
             if rows.is_empty() {
                 println!(

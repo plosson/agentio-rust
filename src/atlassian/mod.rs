@@ -3,7 +3,7 @@ mod confluence;
 mod jira;
 use crate::{
     cli::*,
-    google::{enc, items, opt, query, text},
+    google::{enc, items, opt, text},
     plugins::Context,
     profiles, services,
 };
@@ -71,6 +71,14 @@ fn adf(v: &Value) -> String {
         .collect::<Vec<_>>()
         .join("\n\n")
 }
+// URLSearchParams encodes query values differently from path segments.
+fn query(path: &str, pairs: &[(&str, String)]) -> String {
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs.iter().map(|(k, v)| (*k, v)))
+        .finish();
+    format!("{path}?{encoded}")
+}
+
 fn filter(a: &Args, raw: &str, fields: &[(&str, &str)], default: &str) -> String {
     let mut clauses = Vec::new();
     if let Some(q) = a.get(raw).filter(|s| !s.is_empty()) {
@@ -78,7 +86,12 @@ fn filter(a: &Args, raw: &str, fields: &[(&str, &str)], default: &str) -> String
     }
     for (flag, expr) in fields {
         if let Some(v) = a.get(flag).filter(|s| !s.is_empty()) {
-            clauses.push(format!("{expr} \"{}\"", v.replace('"', "\\\"")))
+            let value = if *flag == "text" {
+                v.replace('"', "\\\"")
+            } else {
+                v.to_owned()
+            };
+            clauses.push(format!("{expr} \"{value}\""))
         }
     }
     if clauses.is_empty() {
@@ -207,23 +220,21 @@ pub fn validate(id: &str, c: &Value) -> Result<String> {
 
 fn validate_at(base: &str, id: &str, c: &Value) -> Result<String> {
     let root = format!("{base}/ex/{id}/{}", enc(text(c, "cloudId")));
+    let agent = client::agent();
+    let token = js_field(c, "accessToken");
     let get = |path: &str| {
-        services::request_raw(
+        client::request(
+            &agent,
             "GET",
             &format!("{root}{path}"),
-            c["accessToken"].as_str(),
-            Value::Null,
+            Some(&token),
+            &Value::Null,
         )
     };
     let response = if id == "jira" {
         let mut me = get("/rest/api/3/myself")?;
         if me.status().is_success() {
-            let v: Value = me
-                .body_mut()
-                .with_config()
-                .limit(4 * 1024 * 1024)
-                .read_json()
-                .map_err(|_| Error("API_ERROR", "Invalid Jira user response".into()))?;
+            let v = client::decode(me.body_mut(), 4 * 1024 * 1024, &[&token])?;
             return Ok(["displayName", "emailAddress"]
                 .iter()
                 .map(|k| text(&v, k))

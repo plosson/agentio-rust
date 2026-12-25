@@ -15,28 +15,30 @@ fn response(
     operation: &str,
     private: &[&str],
 ) -> Result<Value> {
-    let success = res.status().is_success();
-    let mut body = res
+    if res.status().is_success() {
+        return client::decode(res.body_mut(), 4 * 1024 * 1024, private);
+    }
+    let body = res
         .body_mut()
         .with_config()
         .limit(4 * 1024 * 1024)
-        .read_to_string()
+        .read_to_vec()
         .map_err(|_| Error("API_ERROR", "Cannot read Atlassian response".into()))?;
-    if !success {
-        body = crate::oauth::redact(body, private.iter().copied());
-        return Err(Error(
-            "UNKNOWN_ERROR",
-            format!("Failed to {operation}: {body}"),
-        ));
-    }
-    serde_json::from_str(&body).map_err(|_| Error("API_ERROR", "Invalid Atlassian response".into()))
+    let body = crate::oauth::redact(
+        services::fetch_text(&body).into_owned(),
+        private.iter().copied(),
+    );
+    Err(Error(
+        "UNKNOWN_ERROR",
+        format!("Failed to {operation}: {body}"),
+    ))
 }
 
 fn exchange(endpoint: &str, mut credentials: Value, mut grant: Value) -> Result<Value> {
     let refresh = grant["grant_type"] == "refresh_token";
     grant["client_id"] = setting("AGENTIO_ATLASSIAN_CLIENT_ID")?.into();
     grant["client_secret"] = setting("AGENTIO_ATLASSIAN_CLIENT_SECRET")?.into();
-    let res = services::request_raw("POST", endpoint, None, grant.clone())?;
+    let res = client::request(&client::agent(), "POST", endpoint, None, &grant)?;
     let operation = if refresh {
         "refresh token"
     } else {
@@ -109,7 +111,13 @@ fn initial_at(
         json!({"grant_type":"authorization_code","code":code,"redirect_uri":redirect}),
     )?;
     let access = text(&credentials, "accessToken");
-    let res = services::request_raw("GET", resources, Some(access), Value::Null)?;
+    let res = client::request(
+        &client::agent(),
+        "GET",
+        resources,
+        Some(access),
+        &Value::Null,
+    )?;
     let data = response(res, "get accessible resources", &[access])?;
     let sites = data
         .as_array()
