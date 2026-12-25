@@ -47,7 +47,7 @@ async function run(args:string[],rust:boolean){
    };
    v.credentials.falco={demo:{...original,...overrides[mode]}};
  });
- const input=[...args[1]==="profile"?[mode==="invalid"?"bad":"user@example.test"]:[],"fixture-secret","478291"];
+ const input=[...args[1]==="profile"?[mode==="invalid"?"bad":mode==="bom"?"user@exa\ufeffmple.test":"user@example.test"]:[],"fixture-secret","478291"];
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
  ["bun","--preload","./tests/falco-auth-preload.ts","../src/index.ts",...args];
  const child=Bun.spawn(cmd,{env:{...process.env,FALCO_CASE:JSON.stringify(args),FALCO_INPUT:JSON.stringify(input)},stdin:new Blob([input.join("\n")+"\n"]),stdout:"pipe",stderr:"pipe",timeout:10000});
@@ -78,7 +78,7 @@ async function check(args:string[],scenario:string,ok:boolean){
  }catch(e){failures++;console.error(args.join(" "),mode,(e as Error).message.slice(0,950))}
  count++;
 }
-for(const s of ["","two","badcode","repeat","invalid","fail","unexpected","malformed","missing","none","choice","forbidden"])await check(setup,s,["","two"].includes(s));
+for(const s of ["","two","badcode","repeat","invalid","bom","fail","unexpected","malformed","missing","none","choice","forbidden"])await check(setup,s,["","two"].includes(s));
 await check([...setup,"--profile","reader","--read-only"],"",true);
 for(const s of ["","two","none","forbidden","revoke-error","fail","missing"])await check(renew,s,["","two","revoke-error"].includes(s));
 for(const s of ["","fresh","fail","missing","expired"])await check(refresh,s,["","fresh"].includes(s));

@@ -114,15 +114,13 @@ fn register(meta: &Value, redirect: &str, a: &Args) -> Result<Value> {
             json!({"clientId":data["client_id"],"clientSecret":data["client_secret"],"clientRegistration":"dcr"}),
         );
     }
-    eprintln!(
-        "This server offers no automatic registration: register a client with redirect URI {redirect}"
-    );
-    let label = format!("OAuth client id registered with {}", text(meta, "issuer"));
-    let id = prompt(&format!("? {label}"), false)?;
-    if id.is_empty() {
-        return Err(invalid(format!("{label} is required")));
-    }
-    let secret = prompt("? OAuth client secret (empty for a public client)", true)?;
+    let id = setup::ask(&json!({
+        "kind":"text","label":format!("OAuth client id registered with {}",text(meta,"issuer")),
+        "help":format!("This server offers no automatic registration: register a client with redirect URI {redirect}")
+    }))?;
+    let secret = setup::ask(
+        &json!({"label":"OAuth client secret (empty for a public client)", "kind":"secret","required":false}),
+    )?;
     Ok(
         json!({"clientId":id,"clientSecret":(!secret.is_empty()).then_some(secret),"clientRegistration":"static"}),
     )

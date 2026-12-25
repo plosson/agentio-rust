@@ -110,15 +110,9 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
     )
     .map(Some)
 }
-fn ask(label: &str, secret: bool) -> Result<String> {
-    let s = prompt(&format!("? {label}"), secret)?;
-    if s.is_empty() {
-        return Err(invalid(format!("{label} is required")));
-    }
-    Ok(s)
-}
 fn login(existing: &Value, email: &str) -> Result<Value> {
-    let password = zeroize::Zeroizing::new(ask("Password", true)?);
+    let password =
+        zeroize::Zeroizing::new(setup::ask(&json!({"label":"Password","kind":"secret"}))?);
     let mut code: Option<String> = None;
     loop {
         let mut res=http().post(endpoint("login")).header("Accept","application/json")
@@ -134,7 +128,7 @@ fn login(existing: &Value, email: &str) -> Result<Value> {
             return credentials(existing.clone(), &v);
         }
         let message=match text(&v,"error"){
-            "two_factor_required" if code.is_none()=>{code=Some(ask("Two-factor code",false)?);continue},
+            "two_factor_required" if code.is_none()=>{code=Some(setup::ask(&json!({"label":"Two-factor code","kind":"text"}))?);continue},
             "two_factor_required"=>"Falco is still asking for a two-factor code\nSuggestion: Re-run the command and enter a fresh code.".into(),
             "invalid_credentials"=>"Invalid Falco credentials\nSuggestion: Check the email and password".into(),
             "invalid_two_factor_code"=>"Falco rejected the two-factor code\nSuggestion: Codes expire quickly. Re-run the command and enter a fresh one.".into(),
@@ -145,33 +139,21 @@ fn login(existing: &Value, email: &str) -> Result<Value> {
 }
 fn signin() -> Result<(Value, String)> {
     eprintln!("\nFalco Setup\n");
-    let email = ask("Email", false)?;
-    if email.contains(char::is_whitespace)
-        || !email.split_once('@').is_some_and(|(user, domain)| {
-            !user.is_empty() && !domain.is_empty() && !domain.contains('@')
-        })
-    {
-        return Err(invalid("Email must be an email address"));
-    }
+    let email = setup::ask(&json!({"label":"Email","kind":"email"}))?;
     let mut c = login(&json!({}), &email)?;
     let me = Api::client(text(&c, "accessToken"), "").me()?;
     let org = match items(&me, "organizations") {
         [] => return Err(config("This Falco account has no organizations")),
         [org] => org,
-        orgs => {
-            let choices = orgs
-                .iter()
-                .map(|o| {
-                    let mut label = text(o, "name").to_owned();
-                    let vat = text(o, "vatNumber");
-                    if !vat.is_empty() {
-                        label.push_str(&format!(" — {vat}"))
-                    }
-                    label
-                })
-                .collect::<Vec<_>>();
-            &orgs[select("Organization", &choices)?]
-        }
+        orgs => setup::select_by_id("Organization", orgs, |o| {
+            let name = text(o, "name");
+            let vat = text(o, "vatNumber");
+            if vat.is_empty() {
+                name.into()
+            } else {
+                format!("{name} — {vat}")
+            }
+        })?,
     };
     c["userEmail"] = me["email"].clone();
     c["userId"] = me["id"].clone();

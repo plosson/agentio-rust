@@ -25,14 +25,8 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
     }
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
-    let key = match a.get("key") {
-        Some(v) => v.trim().to_owned(),
-        None => prompt("? API key", true)?,
-    };
-    if key.is_empty() {
-        return Err(invalid("API key is required"));
-    }
-    if key.contains(char::is_whitespace)
+    let key = setup::answer_or_ask(&json!({"label":"API key","kind":"secret"}), a.get("key"))?;
+    if key.contains(js_space)
         || !key
             .split_once(':')
             .is_some_and(|(k, v)| !k.is_empty() && !v.is_empty())

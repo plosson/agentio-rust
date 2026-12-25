@@ -9,7 +9,7 @@ const key="fixture-openai-secret",api="sk-ant-api-offline",sub="sk-ant-oat-offli
 const env=(cmd:string[])=>({...process.env,HOME:home,AGENTIO_HOME:home+(cmd===rust?"/rust":"/bun"),
   AGENTIO_PASSPHRASE:pass,AGENTIO_TOKEN:"",NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",TERM:"xterm",
   PATH:home+":"+process.env.PATH});
-const hidden=(text:string)=>assert(![pass,key,api,sub].some(value=>text.includes(value)),"setup exposed a secret");
+const hidden=(text:string)=>assert(![pass,key,api,sub,"sk-ant-api-offli","sk-ant-api-sample","discarded"].some(value=>text.includes(value)),"setup exposed a secret");
 async function vault(cmd:string[]){
   return JSON.parse(await decryptVault(readFileSync(env(cmd).AGENTIO_HOME+"/vault.enc","utf8"),pass));
 }
@@ -73,6 +73,18 @@ try{
   await interactive([...claude,"--profile","pasted"],[
     ["Paste a token","\x1b[B\r"],["Token or API key",api+"\r"],["Default model","sonnet\r"]
   ],["is not installed here","Claude API key saved"]);
+  // A corrected paste should yield exactly the same stored credential as
+  // a direct paste. No part of the unmasked input may enter the transcript.
+  const paste=[...claude,"--method","paste","--model","sonnet","--profile"];
+  await interactive([...paste,"edited"],[
+    ["Token or API key", "discarded\x15sk-ant-api-offlinX\x7fe\r"]
+  ],["********","Claude API key saved"]);
+  await interactive([...paste,"inserted"],[
+    ["Token or API key", "sk-ant-api-offlie\x1b[Dn\r"]
+  ],["********","Claude API key saved"]);
+  await interactive([...paste,"cancelled"],[
+    ["Token or API key", "sk-ant-api-sample\x03"]
+  ],["User force closed the prompt with SIGINT"],false);
   writeFileSync(home+"/claude",'#!/bin/sh\n[ "$1" = setup-token ] || exit 2\necho helper-ran\nexit 1\n',{mode:0o700});
   await interactive([...claude,"--profile","helper"],[
     ["Paste a token","\x1b[B\r"],["Token or API key",sub+"\r"],["Default model","\r"]
@@ -87,5 +99,8 @@ try{
   }
   assert.equal(actual.credentials.chatgpt.terminal.model,"demo");
   assert.equal(actual.credentials.claude.helper.kind,"oauth");
+  assert.equal(actual.credentials.claude.edited.token,api);
+  assert.equal(actual.credentials.claude.inserted.token,api);
+  assert(!actual.credentials.claude.cancelled);
   console.log("Matched "+count+" ChatGPT and Claude setup cases, hidden answers, helper fallback, OAuth denials and saved profiles");
 }finally{rmSync(home,{recursive:true,force:true})}

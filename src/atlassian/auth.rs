@@ -120,13 +120,9 @@ fn initial_at(
             )));
         }
         [site] => site,
-        _ => {
-            let choices = sites
-                .iter()
-                .map(|site| format!("{} ({})", text(site, "name"), text(site, "url")))
-                .collect::<Vec<_>>();
-            &sites[select(&format!("{product} site"), &choices)?]
-        }
+        _ => setup::select_by_id(&format!("{product} site"), sites, |site| {
+            format!("{} ({})", text(site, "name"), text(site, "url"))
+        })?,
     };
     if matches!(text(site, "id"), "" | "." | "..") {
         return Err(config("Invalid Atlassian cloudId"));

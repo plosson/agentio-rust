@@ -86,9 +86,10 @@ async function compare(args:string[],scenario="",ok=true,input="",profile="demo"
 }
 for(const args of [["list","--limit","0"],["run","invalid"],["estimate","a//b"],["upload","test.pdf"]])await compare(args,"",false);
 const setup=["profile","add","--key"];
-for(const v of [" ","bad",":missing","key:has space"])await compare([...setup,v],"",false);
+for(const v of [" ","bad",":missing","key:has space","key:has\ufeffspace"])await compare([...setup,v],"",false);
 for(const s of ["401","403"])await compare([...setup,key],s,false);
 await compare([...setup," "+key+" "]);
+await compare([...setup,"\ufeff"+key+"\ufeff"]);
 await compare([...setup,key,"--read-only"],"",true,"","reader");
 const estimate=["estimate","demo/model"],submit=["run","demo/model","--no-wait"];
 await compare(["list","--json"]);

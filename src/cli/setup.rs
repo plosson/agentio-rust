@@ -5,14 +5,18 @@ use std::io::{self, IsTerminal};
 
 pub(crate) fn question(label: &str, secret: bool) -> Result<String> {
     if secret && io::stdin().is_terminal() {
-        return Ok(rpassword::prompt_password(label)?);
+        return super::masked::read(label);
     }
     let mut line = String::new();
     eprint!("{label}");
     if io::stdin().read_line(&mut line)? == 0 {
         eprintln!()
     }
-    Ok(line.trim_matches(js_space).into())
+    if secret {
+        Ok(line.trim_end_matches(['\r', '\n']).into())
+    } else {
+        Ok(line.trim_matches(js_space).into())
+    }
 }
 
 /// Keep watching a sign-in process while waiting for a hidden answer. A
@@ -50,9 +54,7 @@ pub(crate) fn pending_secret(label: &str, mut check: impl FnMut() -> Result<()>)
                 b'\n' => done = true,
                 b'\r' if terminal => done = true,
                 3 | 4 if terminal => return Err(invalid("Sign-in cancelled")),
-                8 | 127 if terminal => {
-                    bytes.pop();
-                }
+                8 | 127 if terminal => while bytes.pop().is_some_and(|b| b & 0xc0 == 0x80) {},
                 21 if terminal => bytes.clear(),
                 _ => bytes.push(byte),
             }
@@ -77,6 +79,24 @@ pub(crate) fn pending_secret(label: &str, mut check: impl FnMut() -> Result<()>)
 
 pub(crate) fn ask(spec: &Value) -> Result<String> {
     answer_or_ask(spec, None)
+}
+
+/// Provider selections use the stable identifier as the answer. Display
+/// labels can repeat, and their order can change between sign-ins.
+pub(crate) fn select_by_id<'a>(
+    label: &str,
+    entries: &'a [Value],
+    display: impl Fn(&Value) -> String,
+) -> Result<&'a Value> {
+    let choices = entries
+        .iter()
+        .map(|v| serde_json::json!({"label":display(v),"value":v["id"]}))
+        .collect::<Vec<_>>();
+    let id = ask(&serde_json::json!({"label":label,"kind":"choice","choices":choices}))?;
+    entries
+        .iter()
+        .find(|row| row["id"] == id)
+        .ok_or_else(|| invalid(format!("Unknown {label}")))
 }
 
 /// A supplied flag is checked exactly like a typed answer, without prompting

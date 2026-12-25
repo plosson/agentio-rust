@@ -471,6 +471,7 @@ pub fn json_error(raw: &str, e: &serde_json::Error) -> String {
 }
 
 mod choice;
+mod masked;
 pub use choice::{checkbox, select, select_default};
 
 /// Parse an integer prefix like JavaScript parseInt(input, 10). Keep the
