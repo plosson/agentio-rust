@@ -1,6 +1,6 @@
 // Run from lifecycle.sh in the disposable development container.
 import { strict as assert } from "node:assert";
-import { existsSync,readFileSync,writeFileSync,unlinkSync } from "node:fs";
+import { existsSync,readFileSync,writeFileSync,unlinkSync,renameSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
@@ -144,6 +144,93 @@ assert.equal(traces[1],traces[0]);
 await updateVault(v=>{delete v.config.profiles.alpha;delete v.credentials.alpha});
 unlinkSync(extra);
 console.log("Scheduled plugin refresh order matched Bun");
+
+// The pass uses the initial list of authorized profiles. A grant added after
+// the list was read waits for the next pass. A removed grant fails only its row.
+for(const cmd of [["bun","../src/index.ts"],[cli]]){
+  unlinkSync(home+"/release-blocked");
+  await seed(["blocked","missing","idle","stale"]);
+  await run("1",false,async({logs})=>{
+    await waitFor(()=>events().includes("blocked refresh"));
+    await updateVault(v=>{
+      delete v.credentials.rotating.idle;
+      v.credentials.rotating.missing={name:"idle",count:0,secret:"fixture"};
+    });
+    writeFileSync(home+"/release-blocked","ok");
+    await waitFor(()=>logs().includes("outcome=pass"));
+    assert.match(logs(),/profile=rotating\/idle outcome=failed reason=AUTH_FAILED/);
+    assert.match(logs(),/outcome=pass refreshed=2 fresh=0 skipped=1 failed=1/);
+    assert.equal(events(),"blocked refresh 0\nblocked completed 0\nstale refresh 0\n");
+    const saved=(await loadVault()).credentials.rotating;
+    assert.equal(saved.missing.count,0);
+    assert.equal(saved.stale.count,1);
+    assert(!saved.idle);
+  },cmd);
+}
+console.log("Scheduled refresh eligibility and removal during the pass matched Bun");
+
+// Authenticate the dashboard immediately. A report can start checking earlier
+// profiles while a later row waits for the scheduler's exchange.
+for(const cmd of [["bun","../src/index.ts"],[cli]]){
+  unlinkSync(home+"/release-blocked");
+  await seed(["static","blocked","missing","idle"]);
+  await run("1",true,async({url,unlock,call,logs})=>{
+    await unlock();
+    await waitFor(()=>events().includes("blocked refresh"));
+    for(const path of ["/ui/api/status","/ui/api/profiles/rotating/blocked/status"]){
+      const res=await fetch(url+path,{signal:AbortSignal.timeout(2000)});
+      assert.equal(res.status,401);
+    }
+    const report=call("/ui/api/status");
+    await waitFor(()=>events().includes("static validate"));
+    assert(!events().includes("blocked validate"));
+    await updateVault(v=>{
+      delete v.credentials.rotating.idle;
+      v.credentials.rotating.missing={name:"idle",count:1,secret:"fixture"};
+    });
+    writeFileSync(home+"/release-blocked","ok");
+    const result=await report;
+    assert.equal(result.services.rotating.length,4);
+    assert.equal(result.services.rotating[2].status,"ok");
+    assert.equal(result.services.rotating[3].status,"no-creds");
+    assert(events().includes("blocked validate 1"));
+    await waitFor(()=>logs().includes("outcome=pass"));
+  },cmd);
+}
+console.log("Dashboard authorization and row-level waits during keepalive matched Bun");
+
+// A failed lock acquisition must leave a per-profile reason as well as a
+// failure count. Only the Rust worker uses filesystem refresh locks.
+await seed(["idle","missing"]);
+const locks=process.env.AGENTIO_HOME+"/refresh-locks";
+renameSync(locks,locks+".saved");
+try{
+  writeFileSync(locks,"unavailable");
+  await run("1",false,async({logs})=>{
+    await waitFor(()=>logs().includes("outcome=pass"));
+    assert.match(logs(),/profile=rotating\/idle outcome=failed reason=CONFIG_ERROR/);
+    assert.match(logs(),/outcome=pass refreshed=0 fresh=0 skipped=1 failed=1/);
+    assert.equal(events(),"");
+  });
+} finally {
+  unlinkSync(locks);
+  renameSync(locks+".saved",locks);
+}
+
+for(const cmd of [["bun","../src/index.ts"],[cli]]){
+  await seed(["missing","static","unset","zero","empty"]);
+  await updateVault(v=>{
+    Object.assign(v.credentials.rotating,{unset:false,zero:0,empty:""});
+  });
+  await run("1",true,async({call,unlock,logs})=>{
+    await unlock();
+    await waitFor(()=>logs().includes("outcome=pass"));
+    assert.match(logs(),/outcome=pass refreshed=0 fresh=1 skipped=4 failed=0/);
+    const rows=(await call("/ui/api/status?test=false")).services.rotating;
+    assert.deepEqual(rows.map(row=>row.status),["no-creds","skipped","no-creds","no-creds","no-creds"]);
+  },cmd);
+}
+console.log("Keepalive failure logging and missing credential checks passed");
 
 // A pointer switch leaves the old vault file and its timestamp unchanged.
 // Use the same passphrase so decryption alone cannot distinguish the two.

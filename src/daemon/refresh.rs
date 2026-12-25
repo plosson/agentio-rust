@@ -118,16 +118,12 @@ impl Job {
     pub fn conflicts(service: &str, name: &str, req: &Request) -> bool {
         let path = req.url().split('?').next().unwrap_or("");
         let method = req.method().as_str();
-        if path == "/ui/api/status" {
-            return method == "GET" && enabled(req.url(), "test");
-        }
+        // Dashboard reports authenticate on arrival and independently wait
+        // for the active row in checks::Report::poll.
         let matches = |rest: &str, action| {
             profile_path(rest)
                 .is_ok_and(|p| p.service == service && p.name == name && p.action == action)
         };
-        if let Some(rest) = path.strip_prefix("/ui/api/profiles/") {
-            return method == "GET" && matches(rest, Some("status"));
-        }
         path.strip_prefix("/v1/profiles/")
             .is_some_and(|rest| match method {
                 "GET" => matches(rest, None),

@@ -44,10 +44,13 @@ impl Report {
                     continue;
                 }
                 let mut row = status::row(entry, id);
-                if data["credentials"][svc][id].is_null() {
-                    row["status"] = "no-creds".into()
-                } else if !test {
-                    row["status"] = "skipped".into()
+                if !test {
+                    row["status"] = if vault::has_stored(data, svc, id) {
+                        "skipped"
+                    } else {
+                        "no-creds"
+                    }
+                    .into()
                 } else {
                     rows.push_back((svc.clone(), id.to_owned(), list.len()));
                 }
@@ -62,14 +65,29 @@ impl Report {
         {
             return Err(crate::profiles::missing(svc, id));
         }
-        Ok(Self {
+        let mut result = Self {
             sid,
             report,
             single: only.map(|(svc, _)| svc.to_owned()),
             rows,
             step: Step::Start,
-        })
+        };
+        result.skip_missing(data);
+        Ok(result)
     }
+
+    // Only inspect credentials up to the next active check. Later grants
+    // may be added or removed while that provider is responding.
+    fn skip_missing(&mut self, data: &Value) {
+        while let Some((svc, id, index)) = self.rows.front() {
+            if vault::has_stored(data, svc, id) {
+                break;
+            }
+            self.report["services"][svc][*index]["status"] = "no-creds".into();
+            self.rows.pop_front();
+        }
+    }
+
     pub fn done(&self) -> bool {
         self.rows.is_empty()
     }
@@ -95,7 +113,12 @@ impl Report {
             .data
             .as_mut()
             .ok_or_else(|| Error("VAULT_LOCKED", "Vault locked".into()))?;
-        let (svc, id, index) = self.rows.front().unwrap();
+        if matches!(self.step, Step::Start) {
+            self.skip_missing(data);
+        }
+        let Some((svc, id, index)) = self.rows.front() else {
+            return Ok(());
+        };
         let cat = &state.extensions;
         let credentials = &data["credentials"][svc][id];
         let spec = &cat["external"][svc];
@@ -121,9 +144,6 @@ impl Report {
                     || state.checks.busy(svc, id)
                 {
                     return Ok(());
-                }
-                if credentials.is_null() {
-                    return Err(crate::profiles::missing(svc, id));
                 }
                 if svc == "whatsapp" {
                     match state.sessions.health(id, data) {

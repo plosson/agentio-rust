@@ -46,6 +46,38 @@ struct Pass {
     skipped: usize,
     failed: usize,
 }
+impl Pass {
+    fn start(data: &Value, order: &Value) -> Self {
+        // Snapshot eligibility without retaining the grants. Re-read the actual
+        // credentials when a job starts, after any earlier exchange commits.
+        let mut pass = Self::default();
+        if let Some(profiles) = data["config"]["profiles"].as_object() {
+            for svc in vault::service_order(profiles, order) {
+                for name in profiles[svc]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(vault::name)
+                {
+                    if vault::has_stored(data, svc, name) {
+                        pass.queue.push_back((svc.clone(), name.to_owned()));
+                    } else {
+                        pass.skipped += 1;
+                    }
+                }
+            }
+        }
+        pass
+    }
+
+    fn failure(&mut self, json: bool, profile: &str, reason: &str) {
+        self.failed += 1;
+        report(
+            json,
+            &format!("profile={profile} outcome=failed reason={reason}"),
+        );
+    }
+}
 #[derive(Default)]
 pub(super) struct Keepalive {
     next: Option<Instant>,
@@ -106,20 +138,7 @@ impl Keepalive {
         }
         if self.next.is_some_and(|t| t <= Instant::now()) {
             self.next = None;
-            let mut pass = Pass::default();
-            if let Some(profiles) = data["config"]["profiles"].as_object() {
-                for svc in vault::service_order(profiles, &state.extensions["services"]) {
-                    for name in profiles[svc]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(vault::name)
-                    {
-                        pass.queue.push_back((svc.clone(), name.to_owned()));
-                    }
-                }
-            }
-            self.pass = Some(pass);
+            self.pass = Some(Pass::start(data, &state.extensions["services"]));
         }
         let Some(pass) = &mut self.pass else {
             return false;
@@ -138,19 +157,12 @@ impl Keepalive {
                     changed = true
                 }
                 Ok(false) => pass.fresh += 1,
-                Err(e) => {
-                    pass.failed += 1;
-                    report(
-                        state.json,
-                        &format!("profile={profile} outcome=failed reason={}", e.0),
-                    )
-                }
+                Err(e) => pass.failure(state.json, &profile, e.0),
             }
         }
         while let Some((svc, id)) = pass.queue.pop_front() {
-            let c = &data["credentials"][&svc][&id];
-            if c.is_null() {
-                pass.skipped += 1;
+            if !vault::has_stored(data, &svc, &id) {
+                pass.failure(state.json, &format!("{svc}/{id}"), "AUTH_FAILED");
                 continue;
             }
             if !Job::supported(&svc, data, &state.extensions) {
@@ -166,10 +178,11 @@ impl Keepalive {
                 pass.queue.push_front((svc, id));
                 return changed;
             }
+            let profile = format!("{svc}/{id}");
             match Job::start(home, svc, id) {
                 Ok(job) => self.job = Some(job),
-                Err(_) => {
-                    pass.failed += 1;
+                Err(e) => {
+                    pass.failure(state.json, &profile, e.0);
                     continue;
                 }
             }

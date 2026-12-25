@@ -176,7 +176,7 @@ fn collect(
                 Source::Local(st) => {
                     let stored = &st.data["credentials"][id][name];
                     crate::usage::local_read(&st.path, id, name, a, stored);
-                    stored.is_null()
+                    !vault::has_stored(&st.data, id, name)
                 }
             };
             if missing {

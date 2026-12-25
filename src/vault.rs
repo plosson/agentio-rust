@@ -11,6 +11,18 @@ pub fn read(home: &Path, path: &str) -> Option<Value> {
     (data["version"] == 1 && data["config"]["profiles"].is_object()).then_some(data)
 }
 
+/// The Bun vault treats an empty object as stored credentials, but an
+/// empty string, false, zero or null as an absent grant.
+pub fn has_stored(data: &Value, svc: &str, id: &str) -> bool {
+    match &data["credentials"][svc][id] {
+        Value::Null => false,
+        Value::Bool(v) => *v,
+        Value::Number(v) => v.as_f64() != Some(0.0),
+        Value::String(v) => !v.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
 pub fn name(entry: &Value) -> Option<&str> {
     entry.as_str().or_else(|| entry["name"].as_str())
 }

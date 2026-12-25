@@ -152,7 +152,7 @@ fn list(data: &Value, key: &Value, order: &Value) -> Value {
             if !allowed(key, svc, id) {
                 continue;
             }
-            let mut item = json!({"service":svc,"name":id,"readOnly":key["readOnly"]==true||e["readOnly"]==true,"hasCredentials":!data["credentials"][svc][id].is_null()});
+            let mut item = json!({"service":svc,"name":id,"readOnly":key["readOnly"]==true||e["readOnly"]==true,"hasCredentials":vault::has_stored(data,svc,id)});
             if e["description"].is_string() {
                 item["description"] = e["description"].clone();
             }
