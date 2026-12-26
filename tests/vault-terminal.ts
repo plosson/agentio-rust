@@ -114,8 +114,14 @@ async function run(binary:string){
   cli("secrets","profile","add","--profile","one");
   cli("secrets","profile","add","--profile","two","--read-only");
   const key="ab10".repeat(16);
+  const aborted=await tty("export --file "+home+"/aborted --key "+key,[
+    ["What would you like to export?","\r\x03"]
+  ],false);
+  assert.match(aborted,/User force closed the prompt with SIGINT/);
+  assert(!existsSync(home+"/aborted"));
   await tty("export --file "+home+"/export --key "+key,[
-    ["What would you like to export?","\x1b[B\r"],
+    // A second line pasted at the menu must not choose profiles.
+    ["What would you like to export?","\x1b[B\r1\r"],
     ["Select profiles to export:","\x1b[B \r"]
   ]);
   const exported=await read(home+"/export",key);

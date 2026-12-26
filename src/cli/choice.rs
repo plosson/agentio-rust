@@ -1,7 +1,7 @@
 use super::editor::{Key, Line};
 use super::*;
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, BufRead, IsTerminal};
 use std::time::{Duration, Instant};
 
 pub(super) struct Restore(Termios);
@@ -83,12 +83,25 @@ fn choose(
             previous = Some(index);
             changed = false;
         }
-        let mut byte = [0];
-        input.read_exact(&mut byte)?;
+        let chunk = input.fill_buf()?;
+        let Some(&first) = chunk.first() else {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        };
+        // Inquirer's readline consumes the whole paste when submitting.
+        // A Ctrl+C in that chunk still cancels the pending selection.
+        let byte = if matches!(first, b'\r' | b'\n') {
+            let len = chunk.len();
+            let interrupted = chunk.contains(&3);
+            input.consume(len);
+            if interrupted { 3 } else { first }
+        } else {
+            input.consume(1);
+            first
+        };
         if !multiple && last_key.elapsed() >= Duration::from_millis(700) {
             search.clear();
         }
-        match byte[0] {
+        match byte {
             3 => {
                 drop(restore);
                 eprintln!();
@@ -125,7 +138,7 @@ fn choose(
             }
             _ => {}
         }
-        let Some(key) = search.key(byte[0], &mut input)? else {
+        let Some(key) = search.key(byte, &mut input)? else {
             continue;
         };
         last_key = Instant::now();
