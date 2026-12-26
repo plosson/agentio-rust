@@ -336,7 +336,11 @@ fn plan_link(row: &Row, replies: &[Reply], out: &mut Value, dry: bool) -> Result
         return Err(invalid(format!(
             "Parent {} is not a folder ({})",
             row.parent,
-            p["mimeType"].as_str().unwrap_or("unknown type")
+            if p["mimeType"].is_null() {
+                "unknown type".into()
+            } else {
+                js_label(&p["mimeType"])
+            }
         )));
     }
     if js_truthy(&p["trashed"]) {
@@ -526,10 +530,8 @@ pub(super) fn run(client: &Client, a: &Args, links: bool) -> Result<()> {
     if legacy {
         let row = &input[0];
         let out = move_file(client, row)?;
-        println!("Moved: {} ({})", text(&out, "name"), text(&out, "id"));
-        if let Some(p) = out["parents"][0].as_str() {
-            println!("  Folder: {p}")
-        }
+        print_change("Moved", &out);
+        print_parent(&out);
         return Ok(());
     }
     let chunk = chunk_size(a)?;

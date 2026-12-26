@@ -11,7 +11,7 @@ fn quote(s: &str) -> String {
 fn bytes(size: u64) -> String {
     let mut unit = 0;
     let mut n = size as f64;
-    while n >= 1024. && unit < 3 {
+    while n >= 1024. {
         unit += 1;
         n /= 1024.
     }
@@ -20,16 +20,31 @@ fn bytes(size: u64) -> String {
     format!(
         "{} {}",
         format!("{n:.1}").trim_end_matches(".0"),
-        ["B", "KB", "MB", "GB"][unit]
+        ["B", "KB", "MB", "GB"].get(unit).unwrap_or(&"undefined")
     )
 }
+fn value_or(v: &Value, fallback: impl Into<Value>) -> Value {
+    if js_truthy(v) {
+        v.clone()
+    } else {
+        fallback.into()
+    }
+}
+
 fn normalize(v: &Value, location: Option<(&str, usize)>) -> Value {
-    let field = |key: &str| v[key].as_str().filter(|s| !s.is_empty());
+    let field = |key: &str| value_or(&v[key], Value::Null);
+    // Drive normally sends decimal strings. The SDK uses parseInt, then
+    // serializes non-finite sizes as null and integral values without ".0".
+    let size = v.get("size").filter(|n| js_truthy(n)).and_then(|n| {
+        decimal_prefix(&js_label(n))
+            .parse::<serde_json::Number>()
+            .ok()
+    });
     let mut f = json!({
         "id":v["id"],
-        "name":field("name").unwrap_or("Untitled"),
-        "mimeType":field("mimeType").unwrap_or("application/octet-stream"),
-        "size":v["size"].as_u64().or_else(||field("size")?.parse::<u64>().ok()),
+        "name":value_or(&v["name"],"Untitled"),
+        "mimeType":value_or(&v["mimeType"],"application/octet-stream"),
+        "size":size,
         "md5Checksum":field("md5Checksum"),
         "modifiedTime":field("modifiedTime"),
         "createdTime":field("createdTime"),
@@ -38,29 +53,25 @@ fn normalize(v: &Value, location: Option<(&str, usize)>) -> Value {
         f["path"] = path.into();
         f["depth"] = depth.into()
     }
-    f["parents"] = json!(items(v, "parents"));
+    f["parents"] = value_or(&v["parents"], json!([]));
     f["owners"] = json!(
         items(v, "owners")
             .iter()
-            .map(|o| o["displayName"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or(o["emailAddress"].as_str().filter(|s| !s.is_empty()))
-                .unwrap_or("Unknown"))
+            .map(|o| value_or(&o["displayName"], value_or(&o["emailAddress"], "Unknown")))
             .collect::<Vec<_>>()
     );
     for k in ["starred", "shared", "trashed"] {
-        f[k] = (v[k] == true).into()
+        f[k] = value_or(&v[k], false)
     }
     let shortcut = &v["shortcutDetails"];
-    if !text(shortcut, "targetId").is_empty() {
+    if js_truthy(&shortcut["targetId"]) {
         f["shortcutDetails"] = json!({"targetId":shortcut["targetId"]});
-        if !text(shortcut, "targetMimeType").is_empty() {
+        if js_truthy(&shortcut["targetMimeType"]) {
             f["shortcutDetails"]["targetMimeType"] = shortcut["targetMimeType"].clone();
         }
     }
-    f["webViewLink"] = json!(field("webViewLink"));
-    if !text(v, "description").is_empty() {
+    f["webViewLink"] = field("webViewLink");
+    if js_truthy(&v["description"]) {
         f["description"] = v["description"].clone()
     }
     f
@@ -73,31 +84,30 @@ fn show(raw: &Value, json: bool) {
     }
     println!(
         "ID: {}\nName: {}\nType: {}",
-        text(&f, "id"),
-        text(&f, "name"),
-        text(&f, "mimeType")
+        js_field(&f, "id"),
+        js_field(&f, "name"),
+        js_field(&f, "mimeType")
     );
     if let Some(size) = f["size"].as_u64() {
         println!("Size: {} ({size} bytes)", bytes(size))
     }
-    println!("MD5: {}", f["md5Checksum"].as_str().unwrap_or("-"));
-    if let Some(id) = f["shortcutDetails"]["targetId"].as_str() {
-        println!(
-            "Shortcut to: {id}{}",
-            f["shortcutDetails"]["targetMimeType"]
-                .as_str()
-                .map(|s| format!(" ({s})"))
-                .unwrap_or_default()
-        )
+    println!("MD5: {}", file_label(&f, "md5Checksum", "-"));
+    let shortcut = &f["shortcutDetails"];
+    if js_truthy(shortcut) {
+        let kind = if js_truthy(&shortcut["targetMimeType"]) {
+            format!(" ({})", js_field(shortcut, "targetMimeType"))
+        } else {
+            String::new()
+        };
+        println!("Shortcut to: {}{kind}", js_field(shortcut, "targetId"));
     }
-    opt(&f, "description", "Description");
+    if js_truthy(&f["description"]) {
+        println!("Description: {}", js_field(&f, "description"));
+    }
     for (k, label) in [("owners", "Owners"), ("parents", "Parents")] {
-        let names = items(&f, k)
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>();
+        let names = items(&f, k);
         if !names.is_empty() {
-            println!("{label}: {}", names.join(", "))
+            println!("{label}: {}", js_join(names, ", "))
         }
     }
     for (k, label) in [
@@ -105,7 +115,7 @@ fn show(raw: &Value, json: bool) {
         ("shared", "Shared"),
         ("trashed", "Trashed"),
     ] {
-        println!("{label}: {}", if f[k] == true { "yes" } else { "no" })
+        println!("{label}: {}", if js_truthy(&f[k]) { "yes" } else { "no" })
     }
     for (k, label) in [
         ("createdTime", "Created"),
@@ -113,7 +123,9 @@ fn show(raw: &Value, json: bool) {
         ("webViewLink", "View"),
         ("webContentLink", "Download"),
     ] {
-        opt(raw, k, label)
+        if js_truthy(&raw[k]) {
+            println!("{label}: {}", js_field(raw, k));
+        }
     }
 }
 const WRITE_FIELDS: &str = "id,name,mimeType,size,createdTime,modifiedTime,owners,parents,webViewLink,webContentLink,starred,trashed,shared,description";
@@ -133,6 +145,58 @@ fn request(client: &Client, op: &str, method: &str, path: &str, payload: Value) 
         .request_with_status(method, path, payload)
         .map_err(|(status, Error(_, msg))| api_error(status, op, &msg))
 }
+fn validate_file(file: &Value, op: &str) -> Result<()> {
+    let failed = |Error(_, msg)| api_error(0, op, &msg);
+    response::present(file, "file.id").map_err(failed)?;
+    workspace::required(&file["id"], "ID", op)?;
+    validate_owners(file, op)
+}
+
+fn validate_owners(file: &Value, op: &str) -> Result<()> {
+    let failed = |Error(_, msg)| api_error(0, op, &msg);
+    let owners = response::optional(
+        &file["owners"],
+        "file.owners",
+        r#"(o) => o.displayName || o.emailAddress || "Unknown""#,
+    )
+    .map_err(failed)?;
+    for owner in owners {
+        response::present(owner, "o.displayName").map_err(failed)?;
+    }
+    Ok(())
+}
+
+fn file_label(file: &Value, key: &str, fallback: &str) -> String {
+    if js_truthy(&file[key]) {
+        js_label(&file[key])
+    } else {
+        fallback.into()
+    }
+}
+
+fn print_change(label: &str, file: &Value) {
+    println!(
+        "{label}: {} ({})",
+        file_label(file, "name", "Untitled"),
+        js_label(&file["id"])
+    );
+}
+
+fn print_parent(file: &Value) {
+    let parents = &file["parents"];
+    if let Some(first) = parents.get(0) {
+        println!("  Folder: {}", js_label(first));
+    } else if let Some(first) = parents.as_str().and_then(|s| s.encode_utf16().next()) {
+        println!("  Folder: {}", String::from_utf16_lossy(&[first]));
+    }
+}
+
+fn print_link(file: &Value) {
+    if js_truthy(&file["webViewLink"]) {
+        println!("  Link: {}", js_label(&file["webViewLink"]));
+    }
+}
+
 fn file_request(
     client: &Client,
     op: &str,
@@ -141,7 +205,7 @@ fn file_request(
     payload: Value,
 ) -> Result<Value> {
     let file = request(client, op, method, path, payload)?;
-    workspace::required(&file["id"], "ID", op)?;
+    validate_file(&file, op)?;
     Ok(file)
 }
 fn permissions(client: &Client, file: &str) -> Result<Vec<Value>> {
@@ -249,13 +313,14 @@ fn share(client: &Client, file: &str, a: &Args) -> Result<()> {
     if let Some(msg) = a.get("message") {
         params.push(("emailMessage", msg.into()))
     }
-    let result = file_request(
+    let result = request(
         client,
         "share file",
         "POST",
         &query(&format!("/files/{file}/permissions"), &params),
         body,
     )?;
+    workspace::required(&result["id"], "ID", "share file")?;
     println!(
         "Permission created\n  Permission ID: {}\n  Type: {}\n  Role: {}",
         text(&result, "id"),
@@ -315,9 +380,8 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             &format!("/files?fields={WRITE_FIELDS}&supportsAllDrives=true"),
             body,
         )?;
-        let v = normalize(&v, None);
-        println!("Created folder: {} ({})", text(&v, "name"), text(&v, "id"));
-        opt(&v, "webViewLink", "  Link");
+        print_change("Created folder", &v);
+        print_link(&v);
         return Ok(());
     }
     let file = id(a.arg(0)?)?;
@@ -346,8 +410,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 &format!("{path}?fields={WRITE_FIELDS}&supportsAllDrives=true"),
                 body,
             )?;
-            let v = normalize(&v, None);
-            println!("{label}: {} ({})", text(&v, "name"), text(&v, "id"));
+            print_change(label, &v);
         }
         "copy" => {
             let mut body = json!({});
@@ -357,7 +420,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             if let Some(folder) = a.get("folder").filter(|s| !s.is_empty()) {
                 body["parents"] = json!([folder])
             }
-            let v = file_request(
+            let v = request(
                 client,
                 "copy file",
                 "POST",
@@ -366,17 +429,15 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 ),
                 body,
             )?;
-            let v = normalize(&v, None);
+            workspace::required(&v["id"], "ID", "copy file")?;
             println!(
                 "Copied: {}\n  ID: {}\n  Type: {}",
-                text(&v, "name"),
-                text(&v, "id"),
-                text(&v, "mimeType")
+                file_label(&v, "name", "Untitled"),
+                js_label(&v["id"]),
+                file_label(&v, "mimeType", "application/octet-stream")
             );
-            if let Some(parent) = v["parents"][0].as_str() {
-                println!("  Folder: {parent}")
-            }
-            opt(&v, "webViewLink", "  Link")
+            print_parent(&v);
+            print_link(&v);
         }
         "download" => media::download(client, a, &path, &normalize(&metadata()?, None))?,
         "permissions" => {

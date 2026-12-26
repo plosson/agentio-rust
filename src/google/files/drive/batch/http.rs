@@ -153,21 +153,19 @@ fn send(client: &Client, calls: &[&Call]) -> Result<Vec<Reply>> {
         ]);
     };
     let status = response.status().as_u16();
-    if status == 401 {
-        return Err(Error("AUTH_EXPIRED","Drive batch request was not authorized\nSuggestion: Run: agentio profile reauth gdrive <profile>".into()));
-    }
     let boundary = response
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .and_then(response_boundary)
         .map(str::to_owned);
-    let raw = response
-        .body_mut()
-        .with_config()
-        .limit(32 * 1024 * 1024)
-        .read_to_string()
-        .map_err(|_| config("Unable to read Drive batch response"))?;
+    // Bun consumes the complete envelope before classifying a refusal or
+    // retrying individual calls. A broken transfer may include applied writes.
+    let bytes = services::response_bytes(response.body_mut(), 32 * 1024 * 1024, "Drive batch")?;
+    let raw = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
+    if status == 401 {
+        return Err(Error("AUTH_EXPIRED","Drive batch request was not authorized\nSuggestion: Run: agentio profile reauth gdrive <profile>".into()));
+    }
     if !(200..300).contains(&status) {
         return Ok(vec![reply(status, &raw); calls.len()]);
     }

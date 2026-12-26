@@ -1,4 +1,5 @@
 import {mkdtempSync,writeFileSync,unlinkSync,existsSync} from "node:fs";
+import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
 import {drive} from "@googleapis/drive";
 import {redirect,compareGoogle} from "./google";
@@ -40,6 +41,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       else if(query.q?.includes("'untitled'"))body={files:[{id:"old",name:"",parents:["root"]}]};
       else if(query.q?.includes("'emptyid'"))body={files:[{id:"",parents:["root"]}]};
       else if(query.q?.includes("'numericid'"))body={files:[{id:7,parents:["root"]}]};
+      else if(id==="typedfolder")body={id,mimeType:7};
       else if(id==="noparents")body={id,name:null};
       else if(id==="mixed")body={id,parents:[null,"old",7,"dest"]};
       else if(id==="nameless")body={id,name:""};
@@ -106,6 +108,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const child={id:"child",name:"Shared",mimeType:folder};
     const alias={id:"shortcut",name:"Link",mimeType:"application/vnd.google-apps.shortcut",shortcutDetails:{targetId:"other",targetMimeType:folder}};
     const token=u.searchParams.get("pageToken");
+    if(q.includes("LARGE_FILES"))return Response.json({files:[{...entry,id:123,name:9,starred:1,size:"1099511627776",owners:[{emailAddress:42}],parents:[null,false,3],webViewLink:45}],nextPageToken:token?null:7});
+    if(q.includes("FILE_SIZES"))return Response.json({files:[0,"0","  +123MB","1.5","bad",42].map((size,i)=>({id:String(i),size}))});
+    if(q.includes("STRING_LIST"))return Response.json({files:"oops"});
+    if(q.includes("NULL_PAGE"))return Response.json(null);
+    if(q.includes("INVALID_PAGE")&&!token)return Response.json({files:{},nextPageToken:"unused"});
+    if(q.includes("NULL_FILE"))return Response.json({files:[null]});
+    if(q.includes("INVALID_OWNER"))return Response.json({files:[entry,{id:"bad",owners:[null]}]});
     if(q.includes("BIGPAGE"))return Response.json(token?{files:[child,alias]}:{
       files:Array.from({length:1000},(_,i)=>({id:"row"+i,name:"File "+i})),nextPageToken:"last"
     });
@@ -133,6 +142,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.endsWith("/refused"))return Response.json({error:{message:"Denied"}},{status:403});
     return new Response(new Uint8Array([0,1,2,255,0,13,10]));
   }
+  if(path.includes("/typedfile"))return Response.json({id:42,name:7,mimeType:true,parents:[false],webViewLink:123});
+  if(path.includes("/ownerlist"))return Response.json({...entry,owners:{}});
+  if(path.includes("/nullowner"))return Response.json({...entry,owners:[null]});
   if(path.endsWith("/prefixed"))return new Response("\ufeff"+JSON.stringify(entry),{headers:{"content-type":"application/json"}});
   for(const kind of ["document","spreadsheet","presentation","drawing","form"]){
     if(path.endsWith("/"+kind))return Response.json({...entry,id:kind,mimeType:"application/vnd.google-apps."+kind});
@@ -145,7 +157,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 const url=server.url.origin;
 redirect(url,[api.files,api.permissions]);
 const originalFetch=globalThis.fetch;
-globalThis.fetch=((input,init)=>originalFetch(input==="https://www.googleapis.com/batch/drive/v3"?url+"/batch/drive/v3":input,init)) as typeof fetch;
+let batchUrl=url;
+globalThis.fetch=((input,init)=>originalFetch(input==="https://www.googleapis.com/batch/drive/v3"?batchUrl+"/batch/drive/v3":input,init)) as typeof fetch;
 mock.module("@googleapis/drive",()=>({drive:()=>api}));
 const {registerGDriveCommands}=await import("../../src/plugins/google/gdrive/commands");
 let count=0;
@@ -154,6 +167,26 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const [operation,status,chunked] of [["GET",401,false],["GET",200,true],["PATCH",200,false],["POST",503,true]] as const){
+    const interrupted=await interruptedProvider(async req=>{
+      const body=await req.text();
+      const data=await originalFetch(url+"/batch/drive/v3",{method:"POST",headers:{"Content-Type":req.headers.get("content-type")!,Authorization:req.headers.get("authorization")!},body});
+      return body.includes(operation+" /drive/")?{status,data,chunked}:{status:200,data,complete:true};
+    });
+    batchUrl=interrupted.origin;
+    try{
+      const args=operation==="POST"?["shortcut","doc","--parent","root"]:["move","doc","same","--to","dest"];
+      await compareGoogle(registerGDriveCommands,["gdrive",...args],batchUrl+"/drive/v3",calls);
+      if(calls.length!==(operation==="GET"?1:2))throw Error("unexpected Drive batch retry");
+      count++;
+    }finally{interrupted.stop();batchUrl=url;}
+  }
+  await check(["shortcut","doc","--parent","typedfolder"]);
+  for(const id of ["typedfile","ownerlist","nullowner"]){
+    await check(["copy",id]);
+    await check(["move",id,"dest"]);
+    await check(["rename",id,"new"]);
+  }
   await check(["shortcut","--batch","-"],{stdin:"doc,root\nbadfiles,root\n"});
   await check(["shortcut","--batch","-","--chunk","1"],{stdin:"doc,root\nnullfile,root\n"});
   for(const args of [
@@ -231,6 +264,21 @@ try{
   for(const args of [["list","--max-depth","2"],["list","--recursive","--max-depth","0"],["list","--fields","x,y"],
     ["list","--limit","0"],["search","--query","test","--limit","1.5"]])await check(args,{invalid:true});
   const dir=mkdtempSync("/tmp/drive-"),out=dir+"/download";
+  for(const id of ["nullbody","ownerlist","nullowner"]){
+    await check(["get",id]);
+    writeFileSync(out,"existing");
+    await check(["download",id,"--output",out]);
+  }
+  await check(["list","--query","FILE_SIZES","--json"]);
+  await check(["get","typedfile"]);
+  await check(["get","typedfile","--json"]);
+  await check(["list","--query","LARGE_FILES","--fields","bytes,owners,parents,link"]);
+  await check(["list","--query","INVALID_OWNER","--limit","1"]);
+  await check(["list","--recursive","--query","INVALID_OWNER","--limit","1","--json"]);
+  for(const q of ["INVALID_OWNER","NULL_FILE","INVALID_PAGE","STRING_LIST","NULL_PAGE","LARGE_FILES"]){
+    await check(["list","--query",q]);
+    await check(["list","--query",q,"--recursive","--json"]);
+  }
   for(const [id,formats] of Object.entries({doc:["","pdf"],refused:[""],missing:[""],document:["","docx","png","pdf","odt","txt","html","rtf"],spreadsheet:["csv","xlsx","pdf","ods","tsv"],drawing:["svg","png","jpeg","pdf"],presentation:["pptx","pdf","odp","txt"],form:["","pdf"]})){
     for(const format of formats){
       if(existsSync(out))unlinkSync(out);

@@ -29,15 +29,18 @@ fn field(f: &Value, k: &str) -> Result<String> {
         "target" => &f["shortcutDetails"]["targetId"],
         _ => return Err(invalid(format!("Unknown --fields: {k}"))),
     };
-    Ok(match value {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        Value::Array(a) if !a.is_empty() => a
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(";"),
-        _ => "-".into(),
+    if let Some(items) = value.as_array() {
+        let joined = js_join(items, ";");
+        return Ok(if joined.is_empty() {
+            "-".into()
+        } else {
+            joined
+        });
+    }
+    Ok(if value.is_null() {
+        "-".into()
+    } else {
+        js_label(value)
     })
 }
 fn print_list(rows: &[Value], title: &str, extra: &[String]) -> Result<()> {
@@ -61,15 +64,18 @@ fn print_list(rows: &[Value], title: &str, extra: &[String]) -> Result<()> {
         };
         let flags = format!(
             "{}{}",
-            if f["starred"] == true { "*" } else { "" },
-            if f["shared"] == true { "⇄" } else { "" }
+            if js_truthy(&f["starred"]) { "*" } else { "" },
+            if js_truthy(&f["shared"]) { "⇄" } else { "" }
         );
-        let label = f["path"].as_str().unwrap_or_else(|| text(f, "name"));
+        let label = f
+            .get("path")
+            .map(js_label)
+            .unwrap_or_else(|| js_field(f, "name"));
         println!(
             "{kind:<7} {size:>8}  {date}  {flags:<2} {label}{}",
             if kind == "folder" { "/" } else { "" }
         );
-        print!("  {}", text(f, "id"));
+        print!("  {}", js_field(f, "id"));
         for k in extra {
             print!("  {k}={}", field(f, k)?)
         }
@@ -255,21 +261,45 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                 if !token.is_empty() {
                     params.push(("pageToken", token.clone()))
                 }
+                let action = if recursive {
+                    "list files recursively"
+                } else {
+                    "list files"
+                };
+                let failed = |Error(_, msg)| api_error(0, action, &msg);
                 let page = request(
                     client,
-                    if recursive {
-                        "list files recursively"
-                    } else {
-                        "list files"
-                    },
+                    action,
                     "GET",
                     &query("/files", &params),
                     Value::Null,
                 )?;
-                let files = items(&page, "files");
-                if !recursive {
-                    workspace::validate_files(files, "list files")?;
-                }
+                // Flat listing maps the whole page before slicing. The recursive
+                // walker inspects each entry only as it reaches that path.
+                let files = if recursive {
+                    response::present(&page, "res.data.files").map_err(failed)?;
+                    let files = &page["files"];
+                    if !js_truthy(files) {
+                        &[][..]
+                    } else if files.is_string() {
+                        // A string iterates as characters. The first has no ID,
+                        // and none can enqueue a folder during discovery.
+                        std::slice::from_ref(files)
+                    } else {
+                        files
+                            .as_array()
+                            .ok_or_else(|| failed(js_not_iterable(files)))?
+                            .as_slice()
+                    }
+                } else {
+                    let files =
+                        response::rows(&page, "files", "response.data.files", "this.parseFile")
+                            .map_err(failed)?;
+                    for file in files {
+                        validate_file(file, action)?;
+                    }
+                    files
+                };
                 if limit == 0 {
                     // A nonpositive folder limit, including NaN, cannot advance
                     // to the next page. A negative end is relative to this page.
@@ -281,21 +311,24 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                     break 'walk;
                 }
                 for raw in files {
-                    let path = format!(
-                        "{prefix}{}",
-                        raw["name"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| text(raw, "id"))
-                    );
+                    if !folders_only && rows.len() == limit {
+                        truncated = true;
+                        break 'walk;
+                    }
+                    if recursive {
+                        response::present(raw, "f.name").map_err(failed)?;
+                    }
+                    let component = if js_truthy(&raw["name"]) {
+                        &raw["name"]
+                    } else {
+                        &raw["id"]
+                    };
+                    let path = format!("{prefix}{}", js_label(component));
                     let f = normalize(raw, recursive.then_some((&path, level)));
                     if !folders_only {
-                        if rows.len() == limit {
-                            truncated = true;
-                            break 'walk;
-                        }
                         if recursive {
                             require_id(raw)?;
+                            validate_owners(raw, action)?;
                         }
                         rows.push(f.clone());
                         if !recursive && rows.len() == limit {
@@ -318,7 +351,7 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                         }
                     }
                 }
-                token = text(&page, "nextPageToken").into();
+                token = file_label(&page, "nextPageToken", "");
                 if token.is_empty() {
                     break;
                 }
