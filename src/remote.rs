@@ -5,6 +5,36 @@ use serde_json::{Value, json};
 use std::{env, fs, path::Path, time::Duration};
 use zeroize::Zeroizing;
 
+/// Keep independent hub reads moving when an earlier request is slow.
+/// Workers take one slot at a time and release the queue before doing I/O.
+/// Callers still observe results in input order, as with Promise.all.
+pub(crate) fn ordered_reads<T: Sync, R: Send>(
+    inputs: &[T],
+    read: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if inputs.len() <= 1 {
+        return inputs.iter().map(read).collect();
+    }
+    let mut results: Vec<_> = inputs.iter().map(|_| None).collect();
+    let queue = std::sync::Mutex::new(inputs.iter().zip(&mut results));
+    std::thread::scope(|scope| {
+        for _ in 0..inputs.len().min(16) {
+            scope.spawn(|| {
+                loop {
+                    let next = queue.lock().expect("hub read queue").next();
+                    let Some((input, slot)) = next else { break };
+                    *slot = Some(read(input));
+                }
+            });
+        }
+    });
+    drop(queue);
+    results
+        .into_iter()
+        .map(|r| r.expect("hub read result"))
+        .collect()
+}
+
 fn invalid_envelope() -> Error {
     Error("UNKNOWN_ERROR", r#"null is not an object (evaluating '(await hubCall(hub().url, path, { method: "POST", token: required(remoteToken()), headers: usageHeaders() })).credentials')"#.into())
 }

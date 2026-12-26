@@ -87,13 +87,13 @@ pub struct Error(pub &'static str, pub String);
 impl Error {
     // Bun's required() throws a labelled CliError. Ordinary exceptions use
     // the same public error code but omit the label in text output.
-    pub const MISSING_REQUIRED: &'static str = "MISSING_REQUIRED";
+    pub const LABELLED_UNKNOWN: &'static str = "LABELLED_UNKNOWN";
     pub fn required(field: &str) -> Self {
-        Self(Self::MISSING_REQUIRED, format!("Missing required {field}"))
+        Self(Self::LABELLED_UNKNOWN, format!("Missing required {field}"))
     }
     pub fn public_code(&self) -> &'static str {
         match self.0 {
-            Self::MISSING_REQUIRED => "UNKNOWN_ERROR",
+            Self::LABELLED_UNKNOWN => "UNKNOWN_ERROR",
             code => code,
         }
     }

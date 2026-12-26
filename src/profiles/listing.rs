@@ -122,43 +122,33 @@ pub fn list(svc: &str, a: &Args, entries: &[Value], source: Listing<'_>) -> Resu
     sorted.sort_by(|a, b| compare_names(a.0, b.0));
     let mut failures = vec![];
     let format = crate::plugins::lookup(svc).and_then(|plugin| plugin.listing);
-    // Overlap hub reads without retaining grants or spawning one thread per
-    // profile in large vaults. Local reads stay serial for the usage store.
-    for batch in sorted.chunks(16) {
-        let results = match format {
-            None => batch.iter().map(|_| Ok(String::new())).collect::<Vec<_>>(),
-            Some(format) if matches!(source, Listing::Remote(_)) && batch.len() > 1 => {
-                std::thread::scope(|scope| {
-                    let jobs = batch
-                        .iter()
-                        .map(|(id, _)| scope.spawn(|| source.detail(format, svc, id, a)))
-                        .collect::<Vec<_>>();
-                    jobs.into_iter()
-                        .map(|job| job.join().expect("profile listing worker"))
-                        .collect()
-                })
-            }
-            Some(format) => batch
-                .iter()
-                .map(|(id, _)| source.detail(format, svc, id, a))
-                .collect(),
-        };
-        for (&(id, e), result) in batch.iter().zip(results) {
-            let ro = if e["readOnly"] == true {
-                " [read-only]"
-            } else {
-                ""
-            };
-            let desc = description_suffix(e);
-            let extra = match result {
-                Ok(info) => info,
-                Err(error) => {
-                    failures.push((error.0, id));
-                    format!(" - ERROR {}: {}", error.0, error.message())
-                }
-            };
-            println!("{id}{ro}{extra}{desc}");
+    // Keep local usage writes serial. Only the rendered strings and errors
+    // survive each remote read, never the grants themselves.
+    let results = match format {
+        None => sorted.iter().map(|_| Ok(String::new())).collect(),
+        Some(format) if matches!(source, Listing::Remote(_)) => {
+            crate::remote::ordered_reads(&sorted, |(id, _)| source.detail(format, svc, id, a))
         }
+        Some(format) => sorted
+            .iter()
+            .map(|(id, _)| source.detail(format, svc, id, a))
+            .collect(),
+    };
+    for (&(id, e), result) in sorted.iter().zip(results) {
+        let ro = if e["readOnly"] == true {
+            " [read-only]"
+        } else {
+            ""
+        };
+        let desc = description_suffix(e);
+        let extra = match result {
+            Ok(info) => info,
+            Err(error) => {
+                failures.push((error.0, id));
+                format!(" - ERROR {}: {}", error.0, error.message())
+            }
+        };
+        println!("{id}{ro}{extra}{desc}");
     }
     if a.has("strict") && !failures.is_empty() {
         let names = failures
@@ -167,7 +157,12 @@ pub fn list(svc: &str, a: &Args, entries: &[Value], source: Listing<'_>) -> Resu
             .collect::<Vec<_>>()
             .join(", ");
         return Err(Error(
-            failures[0].0,
+            // The aggregate is a labelled CLI error even if the original
+            // credential read threw an ordinary exception.
+            match failures[0].0 {
+                "UNKNOWN_ERROR" => Error::LABELLED_UNKNOWN,
+                code => code,
+            },
             format!(
                 "{} of {} {svc} profiles failed: {names}\nSuggestion: Run: agentio profile reauth {svc} <name>",
                 failures.len(),

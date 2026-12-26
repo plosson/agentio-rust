@@ -314,7 +314,7 @@ impl CalendarApi<'_> {
                 Ok(data)
             })
             .map_err(|Error(code, msg)| {
-                if matches!(code, "UNKNOWN_ERROR" | Error::MISSING_REQUIRED)
+                if matches!(code, "UNKNOWN_ERROR" | Error::LABELLED_UNKNOWN)
                     && matches!(self.op, "update" | "respond")
                 {
                     return Error(code, msg);

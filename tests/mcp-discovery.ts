@@ -4,6 +4,7 @@ import {createHash} from "node:crypto";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/mcp-discovery-");
 const ids=["zulu","alpine","mercury","bravo"];
+let release:()=>void=()=>{},stalled=false;
 let down=false,version=1,active=0,peak=0,calls:string[]=[],failures=0,count=0;
 function entry(id:string){
  const definition={v:1,url:"https://example.test/mcp/"+id,displayName:id+" "+version,
@@ -21,6 +22,13 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    const id=path.split("/").pop()!;
    peak=Math.max(peak,++active);
    try{
+     if(ids.length>16&&id==="zulu"&&!calls.includes("GET /v1/services/demo14")){
+       await new Promise<void>(resolve=>{
+         const timer=setTimeout(()=>{stalled=true;resolve()},1500);
+         release=()=>{clearTimeout(timer);resolve()};
+       });
+     }
+     if(id==="demo14")release();
      await Bun.sleep(id==="zulu"?180:40);
      if(down&&id==="zulu")return Response.json({error:"unavailable"},{status:503});
      return Response.json(entry(id));
@@ -77,6 +85,7 @@ try{
  ids.push(...Array.from({length:15},(_,i)=>"demo"+i));
  await check(["mcp","list","--json"]);
  await check(["mcp","list","--json"],false);
+ assert.equal(stalled,false);
  assert.equal(failures,0);
  console.log(count+" ordered multi-service MCP discovery comparisons passed");
 }finally{hub.stop(true);rmSync(home,{recursive:true,force:true})}

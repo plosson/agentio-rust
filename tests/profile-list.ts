@@ -31,6 +31,7 @@ function grant(service:string,name:string){
 const profiles=Object.keys(creds).flatMap(service=>names.map((name,i)=>({
   service,name,readOnly:i===3,hasCredentials:i!==0,description:i===5?"example":undefined
 })));
+let large=false,release:()=>void=()=>{},stalled=false;
 let mixed=false,active=0,peak=0,calls:string[]=[];
 const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const path=new URL(req.url).pathname;
@@ -39,6 +40,16 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(!match)return new Response("wrong route",{status:400});
  const [,svc,raw]=match,name=decodeURIComponent(raw);
  calls.push([req.method,svc,name,req.headers.get("x-agentio-command")].join(" "));
+ if(large&&name==="demo00"&&!calls.some(c=>c.includes("demo32"))){
+   // Hold the first request until a later one arrives, even across a
+   // worker limit. The timeout makes a stalled queue fail deterministically.
+   await new Promise<void>(resolve=>{
+     const timer=setTimeout(()=>{stalled=true;resolve()},1500);
+     release=()=>{clearTimeout(timer);resolve()};
+   });
+ }
+ if(large&&name==="demo32")release();
+ if(large&&name==="demo01")return new Response("broken");
  active++;peak=Math.max(peak,active);
  await Bun.sleep(name==="Alpha"?65:15);
  active--;
@@ -102,5 +113,13 @@ try{
    assert.equal(result.status,flags.length?2:0);
    assert(result.out.includes("ERROR TOKEN_EXPIRED")&&result.out.includes("ERROR RATE_LIMITED"));
  }
+ large=true;
+ profiles.splice(0,profiles.length,...Array.from({length:33},(_,i)=>({
+   service:"github",name:"demo"+String(i).padStart(2,"0"),readOnly:false,hasCredentials:true,description:undefined
+ })));
+ const result=await compare(["github","profile","list","--strict"],true);
+ assert.equal(result.calls.length,33);
+ assert.match(result.out,/demo01 - ERROR UNKNOWN_ERROR/);
+ assert.equal(stalled,false);
  console.log(count,"profile listing comparisons matched including usage, concurrent reads and strict errors");
 }finally{hub.stop(true);rmSync(home,{recursive:true,force:true})}

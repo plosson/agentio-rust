@@ -89,25 +89,9 @@ impl RemoteCatalog {
                 definition,
             })
         };
-        // Concurrent downloads must not reorder command registration. Keep the
-        // number of blocking HTTP workers bounded even for very large hubs.
-        let mut entries = Vec::with_capacity(summaries.len());
-        for batch in summaries.chunks(16) {
-            if let [one] = batch {
-                entries.push(fetch(*one)?);
-                continue;
-            }
-            std::thread::scope(|scope| -> Result<()> {
-                let jobs = batch
-                    .iter()
-                    .map(|&summary| scope.spawn(move || fetch(summary)))
-                    .collect::<Vec<_>>();
-                for job in jobs {
-                    entries.push(job.join().expect("MCP discovery worker")?);
-                }
-                Ok(())
-            })?;
-        }
+        let entries = crate::remote::ordered_reads(&summaries, |&summary| fetch(summary))
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self(entries))
     }
 
