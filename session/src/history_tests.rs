@@ -281,9 +281,32 @@ async fn compare_bun_history() -> Result<(), Failure> {
                 &payload["chats"]
             };
             let mut sync = wa::HistorySync::default();
+            for pair in payload["lidPnMappings"].as_array().into_iter().flatten() {
+                sync.phone_number_to_lid_mappings.push(Default::default());
+                let pair_proto = sync.phone_number_to_lid_mappings.last_mut().unwrap();
+                pair_proto.lid_jid = pair["lid"].as_str().map(String::from);
+                pair_proto.pn_jid = pair["pn"].as_str().map(String::from);
+            }
+            for contact in payload["contacts"].as_array().into_iter().flatten() {
+                sync.pushnames.push(Default::default());
+                let entry = sync.pushnames.last_mut().unwrap();
+                entry.id = contact["id"].as_str().map(String::from);
+                entry.pushname = contact["notify"].as_str().map(String::from);
+            }
             for chat in chats.as_array().into_iter().flatten() {
                 let mut c = wa::Conversation::default();
                 c.id = s(chat, "id").into();
+                // Baileys exposes the ID pair in a history contact, while
+                // the worker SDK carries it on the conversation.
+                if let Some(contact) = payload["contacts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|row| s(row, "id") == c.id)
+                {
+                    c.lid_jid = contact["lid"].as_str().map(String::from);
+                    c.pn_jid = contact["phoneNumber"].as_str().map(String::from);
+                }
                 c.name = chat["name"].as_str().map(String::from);
                 c.unread_count = chat["unreadCount"].as_u64().map(|n| n as u32);
                 c.conversation_timestamp = chat["conversationTimestamp"].as_u64();
@@ -369,7 +392,8 @@ async fn compare_bun_history() -> Result<(), Failure> {
                 params["limit"].as_u64().unwrap_or(20) as usize,
             )?,
             "read" => {
-                let chat = s(params, "chat");
+                let canonical = db.lock().unwrap().canonical(s(params, "chat"))?;
+                let chat = canonical.as_str();
                 read_chat(
                     &db,
                     chat,
@@ -396,7 +420,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 58);
+    assert_eq!(checks, 68);
     Ok(())
 }
 

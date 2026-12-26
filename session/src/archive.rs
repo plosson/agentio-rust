@@ -147,6 +147,26 @@ impl Archive {
             .map(|r| r.data)
             .unwrap_or(id))
     }
+    pub fn link_contact(
+        &mut self,
+        jid: &str,
+        lid: Option<&str>,
+        pn: Option<&str>,
+    ) -> Result<String, Failure> {
+        let id = identity::normalize(jid).unwrap_or_else(|| jid.to_owned());
+        let phone = pn.and_then(identity::normalize);
+        let linked = lid.and_then(identity::normalize);
+        let pn = phone
+            .as_deref()
+            .or_else(|| id.ends_with("@s.whatsapp.net").then_some(id.as_str()));
+        let lid = linked
+            .as_deref()
+            .or_else(|| id.ends_with("@lid").then_some(id.as_str()));
+        if let (Some(lid), Some(pn)) = (lid, pn) {
+            self.associate(lid, pn)?;
+        }
+        Ok(pn.or(lid).unwrap_or(&id).to_owned())
+    }
     pub fn associate(&mut self, a: &str, b: &str) -> Result<(), Failure> {
         let (Some(mut lid), Some(mut pn)) = (identity::normalize(a), identity::normalize(b)) else {
             return Ok(());
@@ -298,7 +318,7 @@ impl Archive {
     }
     pub fn summary(&mut self, chat: &str) -> Result<Value, Failure> {
         let mut d = json!({"id":chat,"isGroup":chat.ends_with("@g.us")});
-        if let Some(num) = phone(chat) {
+        if let Some(num) = phone(&self.canonical(chat)?) {
             d["phone"] = json!(num)
         }
         if let Some(row)=sql_query("SELECT name AS data FROM labels WHERE jid=? ORDER BY CASE source WHEN 'contact' THEN 1 WHEN 'group' THEN 2 WHEN 'chat' THEN 3 ELSE 4 END LIMIT 1").bind::<Text,_>(chat).get_result::<Row>(&mut self.db).optional()?{
@@ -315,10 +335,11 @@ impl Archive {
         unread: Option<u32>,
         at: Option<u64>,
     ) -> Result<(), Failure> {
-        let chat = self.canonical(raw)?;
-        if !valid_jid(&chat) {
+        // The phone reports chat state by source ID. A linked ID may have
+        // its own title and unread count even after messages resolve to a PN.
+        let Some(chat) = identity::normalize(raw) else {
             return Ok(());
-        }
+        };
         let at = at.and_then(|n| i64::try_from(n).ok()).filter(|n| *n > 0);
         // A missing chat starts with unread=0. An empty update must not
         // create a conversation, but an explicit zero still clears an

@@ -194,6 +194,35 @@ await emit("contacts.upsert",[
 await check("contacts",{query:"Contact"});
 await check("read",{chat:contactPn,receipts:false});
 await resolve("Address Book");
+// Chat metadata retains the source ID even when messages and names
+// already resolve to a phone number in this same history batch.
+const alias="921@lid",mapped="33670000007@s.whatsapp.net";
+await emit("messaging-history.set",{
+  lidPnMappings:[{lid:alias,pn:mapped}],
+  contacts:[{id:alias,notify:"From history"}],
+  chats:[{id:mapped,unreadCount:2},{id:alias,name:"Linked chat",unreadCount:5,conversationTimestamp:1550}],
+  messages:[msg(1300,"via device",alias),msg(1301,"via phone",mapped)]
+});
+await check("conversations",{limit:100});
+await check("contacts",{query:"From history"});
+await check("read",{chat:alias,last:2});
+await check("read",{chat:mapped,last:2,receipts:false});
+await check("conversations",{unreadOnly:true,limit:100});
+await emit("chats.update",[{id:alias,unreadCount:0,name:"Renamed"}]);
+await check("conversations",{limit:100});
+// Some batches carry the mapping on the phone contact itself.
+// Resolve that pair before applying the newer name and the chat timestamp.
+const prior="922@lid",current="33670000008@s.whatsapp.net";
+await emit("contacts.upsert",[{id:prior,notify:"Previous name"}]);
+await emit("messaging-history.set",{
+  contacts:[{id:current,lid:prior,phoneNumber:"",notify:"Current name"}],
+  chats:[{id:prior},{id:current,conversationTimestamp:2000,unreadCount:7}],
+  messages:[msg(1400,"earlier history",prior)]
+});
+await check("contacts",{query:"Current name"});
+await check("contacts",{query:"Previous name"});
+await check("read",{chat:prior,receipts:false});
+await check("conversations",{limit:100});
 await session.stop();
 const connections=[];
 for(const code of [0,401,403,440]){
