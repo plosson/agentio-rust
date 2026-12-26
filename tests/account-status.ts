@@ -12,7 +12,7 @@ const additional:Record<string,string[]>={
   jira:["fallback","siteOnly"],
   revolut:["none","mixed"],
   falco:["noOrg","otherOrg","nullOrg","noOrgs","badOrgs","nullOrgs","noEmail"],
-  picsi:["bom","large","small","micro","noAccount","expiredSession"],
+  picsi:["bom","large","small","micro","noAccount","expiredSession","paddedSession","invalidSession"],
   jev:["bom","customModel","modelNumber","noAnswer"],
   higgsfield:["notFound","unavailable","bom"],
 };
@@ -30,7 +30,7 @@ for(const service of services){
     credentials[service][name]=service==="slack"?{type:"token",token}:
       service==="falco"?{...common,organizationId:"org"}:
       service==="jev"?{apiKey:token,model:name==="modelNumber"?123:name==="customModel"?"custom":undefined}:
-      service==="picsi"?{token}:
+      service==="picsi"?{token:name==="paddedSession"?"\ufeff"+token+"\ufeff":name==="invalidSession"?"\u0085"+token:token}:
       service==="higgsfield"?{key:token}:
       service==="spotify"?{...common,authorizedAt:name==="badDate"?"invalid":
         name==="legacy"?"Thu Jan 02 2020 10:00:00 GMT+0100 (Central European Standard Time)":

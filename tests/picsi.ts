@@ -1,8 +1,9 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,symlinkSync,truncateSync,readdirSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/picsi-"),out=home+"/out.png",source=home+"/Source.JPEG",target=home+"/target.webp";
-const token="synthetic-picsi-session",ticket="synthetic-slot";
+const token="synthetic-picsi-session",ticket="synthetic-slot+/=";
 const bytes=Buffer.from([1,0,254,1,55]);
 writeFileSync(source,bytes);
 writeFileSync(target,"target fixture");
@@ -13,12 +14,13 @@ symlinkSync(home+"/missing",home+"/link.jpg");
 const account={uid:123,name:"Pat",email:"pat@example.test",role:"Pro",creditsAll:"410",creditsRemain:" 220 ",token};
 const calls:any[]=[];
 let mode="",count=0,failures=0,start=0;
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+async function respond(req:Request):Promise<Response>{
  const path=new URL(req.url).pathname;
  if(path.startsWith("/files/")){
    assert.equal(req.headers.get("uk"),null);
    assert.equal(req.headers.get("authorization"),null);
    calls.push([path,req.method]);
+   if(mode==="chain"&&calls.length<27)return Response.redirect(server.url.origin+"/files/hop"+calls.length,307);
    if(mode==="redirect"&&path!=="/files/final")return Response.redirect(server.url.origin+"/files/final",302);
    if(mode==="gone")return new Response("denied",{status:404});
    if(mode==="race-download")writeFileSync(out,"existing");
@@ -49,7 +51,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    if(mode==="busy"&&data.count===1)return Response.json({code:9031});
    if(mode==="no-slot")return Response.json({code:0});
    if(mode==="slot-error")return fail(403,999,"No credits");
-   const slot={token:ticket,time:"00123",count:"02"};
+   if(mode==="no-ticket")return Response.json({code:0,data:false});
+   const slot=mode==="decimal-ticket"?{token:ticket,time:1e-6,count:1e21}:
+     mode==="space-ticket"?{token:ticket,time:"\ufeff",count:"01"}:{token:ticket,time:"00123",count:"02"};
    return Response.json({code:0,data:mode==="incomplete"?{token:ticket}:slot});
  }
  assert.equal(path,"/api/morph/image");
@@ -61,15 +65,24 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    parts.push([k,typeof v==="string"?v:[v.name,v.type,Buffer.from(await v.arrayBuffer()).toString("hex")]]);
  }
  calls.push([path,req.method,parts]);
+ if(mode==="encoded-refusal")return fail(400,42,"rejected "+encodeURIComponent(ticket));
  if(mode==="refused")return fail(400,42,"rejected "+ticket+" "+token);
  if(mode==="submit-redirect")return Response.redirect(server.url.origin+"/files/forbidden",302);
  if(mode==="submit-busy")return Response.json({code:9031});
  if(mode==="race")writeFileSync(out,"existing");
  const outputs:Record<string,string>={inline:"data:image/png;base64,"+bytes.toString("base64"),invalid:"not an address",unsafe:"http://example.test/x",scheme:"data:text/plain;base64,QQ==",missing:""};
- const output=outputs[mode]??server.url.origin+"/files/result";
+ const origin=mode.startsWith("broken-")?broken.origin:server.url.origin;
+ const output=mode.startsWith("base64:")?"data:image/png;base64,"+mode.slice(7):outputs[mode]??origin+"/files/result";
  return Response.json({code:0,data:{output,userInfo:mode==="no-credits"?{creditsAll:9}:account}});
-}});
-const env=(rust:boolean)=>({...process.env,HOME:home,AGENTIO_HOME:home+(rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic picsi password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_CHROME:home+"/absent-browser",PICSI_FIXTURE:server.url.origin});
+}
+const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch:respond});
+const broken=await interruptedProvider(async req=>{
+ const data=await respond(req);
+ const [,phase,framing]=mode.split("-");
+ const complete=!new URL(req.url).pathname.endsWith("/"+phase);
+ return {status:data.status,data,complete,chunked:!complete&&framing==="chunked"};
+});
+const env=(rust:boolean)=>({...process.env,HOME:home,AGENTIO_HOME:home+(rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic picsi password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_CHROME:home+"/absent-browser",PICSI_FIXTURE:mode.startsWith("broken-")?broken.origin:server.url.origin});
 for(const rust of [false,true]){
  const init=Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:env(rust)});
  assert.equal(init.exitCode,0,init.stderr.toString());
@@ -100,6 +113,11 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
        if(input.trim())assert(!(result.stdout+result.err).includes(input.trim()));
      }
    }
+   if(scenario.startsWith("broken-")){
+     const phase=scenario.split("-")[1];
+     assert.equal(expected.calls.length,phase==="result"?3:phase==="image"?2:1);
+     assert.equal(expected.saved,null);
+   }
    assert.deepEqual(actual,expected);
    assert.equal(expected.status===0,ok,expected.err);
    if(ok)covered.add(commands.find(c=>("agentio "+cmd.join(" ")+" ").startsWith(c+" "))!);
@@ -110,6 +128,8 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
 const setup=["profile","add","--token",token];
 await compare(["profile","add"],"",false,"missing-browser");
 await compare(setup);
+await compare(["profile","add","--token","\ufeff"+token+"\ufeff"],"",true,"trimmed");
+await compare(["profile","remove"],"",true,"trimmed");
 // A disposable stand-in verifies the separate browser profile and its cleanup.
 // It receives neither vault variables nor the token supplied on the CLI's stdin.
 async function browser(){
@@ -214,7 +234,21 @@ for(const flags of [[],["--json"]]){
  for(const mode of ["empty","empty204","invalid","malformed","anonymous","expired","redirect","400","401","403","404","429","502"])await compare(["account",...flags],mode,false);
 }
 const swap=["swap","--source",source,"--target",target,"-o",out];
+mode="encoded-refusal";
+const denied=await run(["picsi",...swap,"--profile","demo","--json"],true);
+assert.equal(denied.status,5);
+assert.equal(JSON.parse(denied.stdout).message,"Picsi: rejected [redacted]");
+assert.equal(denied.saved,null);
 await compare(swap);
+for(const framing of ["length","chunked"]){
+ for(const phase of ["info","token","image","result"]){
+   await compare([...(phase==="info"?["account"]:swap),"--json"],"broken-"+phase+"-"+framing,false);
+ }
+}
+broken.stop();
+for(const scenario of ["chain","decimal-ticket","space-ticket","base64:QR==","base64:Qg","base64:QUJDA"])await compare([...swap,"--json"],scenario);
+for(const scenario of ["no-ticket","base64:A","base64:A===","base64:AB_C","base64:QQ=Q"])await compare([...swap,"--json"],scenario,false);
+await compare([...swap,"--output","\ufeff"],"",false,"absent");
 await compare([...swap,"--json","--at"," 0.125,100 ","--no-dax","--no-optimize","--fix-hairline","--fix-eyes","--fix-ears","--retain-mouth","--fix-occlusion","--fix-jawline","--shapify","1e3"],"inline");
 for(const mode of ["inline","redirect","no-credits"])await compare([...swap,"--json"],mode);
 for(const mode of ["occupied","incomplete","no-slot","slot-error","refused","submit-redirect","submit-busy","missing","invalid","unsafe","scheme","html","gone","empty","race","race-download"])await compare(swap,mode,false);

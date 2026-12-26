@@ -1,6 +1,7 @@
 use super::*;
 use std::io::Read;
-use std::path::{Component, PathBuf};
+use std::path::PathBuf;
+use zeroize::Zeroizing;
 const MAX_INPUT: u64 = 30 * 1024 * 1024;
 const RECOVER: &str = "\nSuggestion: The swap completed; check Picsi before submitting it again";
 
@@ -13,18 +14,9 @@ fn occupied(path: &Path) -> Error {
 pub(super) fn destination(a: &Args) -> Result<PathBuf> {
     let raw = a
         .get("output")
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim_matches(js_space).is_empty())
         .ok_or_else(|| invalid("--output must name a file"))?;
-    let mut dest = PathBuf::new();
-    for part in std::path::absolute(raw)?.components() {
-        match part {
-            Component::ParentDir => {
-                dest.pop();
-            }
-            Component::CurDir => (),
-            _ => dest.push(part),
-        }
-    }
+    let dest = paths::resolve(raw)?;
     match std::fs::symlink_metadata(&dest) {
         Ok(_) => return Err(occupied(&dest)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -116,7 +108,7 @@ fn check_url(url: &url::Url) -> Result<()> {
     Ok(())
 }
 impl Client<'_> {
-    pub(super) fn download(&self, s: &str) -> Result<Vec<u8>> {
+    pub(super) fn download(&self, s: &str) -> Result<Zeroizing<Vec<u8>>> {
         let unsupported = || api_error("Picsi returned an unsupported image address");
         if let Some((mime, data)) = s
             .strip_prefix("data:")
@@ -126,11 +118,28 @@ impl Client<'_> {
                 return Err(unsupported());
             }
             let input = data.trim_end_matches('=');
-            if input.is_empty() || data.len() - input.len() > 2 {
+            if input.is_empty()
+                || data.len() - input.len() > 2
+                || !input
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            {
                 return Err(unsupported());
             }
-            return base64::engine::general_purpose::STANDARD_NO_PAD
-                .decode(input)
+            // Picsi checks the alphabet first, then Buffer.from ignores
+            // unused trailing bits and a lone final sextet.
+            use base64::{
+                alphabet,
+                engine::general_purpose::{GeneralPurpose, NO_PAD},
+            };
+            const DECODER: GeneralPurpose = GeneralPurpose::new(
+                &alphabet::STANDARD,
+                NO_PAD.with_decode_allow_trailing_bits(true),
+            );
+            let end = input.len() - usize::from(input.len() % 4 == 1);
+            return DECODER
+                .decode(&input[..end])
+                .map(Zeroizing::new)
                 .map_err(|_| unsupported());
         }
         let mut url =
@@ -144,17 +153,12 @@ impl Client<'_> {
         let start = Instant::now();
         // Download independently of the authenticated API. Validate each redirect
         // before following it and never attach session or processing credentials.
-        for _ in 0..=20 {
+        for _ in 0..=crate::services::FETCH_REDIRECT_LIMIT {
             check_url(&url)?;
             let remaining = Duration::from_secs(60)
                 .checked_sub(start.elapsed())
                 .ok_or_else(network)?;
-            let agent: ureq::Agent = ureq::Agent::config_builder()
-                .max_redirects(0)
-                .timeout_global(Some(remaining))
-                .http_status_as_error(false)
-                .build()
-                .into();
+            let agent = crate::services::http_agent(remaining);
             let mut r = agent.get(url.as_str()).call().map_err(|_| network())?;
             let status = r.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308)
@@ -181,12 +185,7 @@ impl Client<'_> {
                     "Picsi returned a download that is not a supported image",
                 ));
             }
-            return r
-                .body_mut()
-                .with_config()
-                .limit(64 * 1024 * 1024)
-                .read_to_vec()
-                .map_err(|_| network());
+            return crate::services::response_bytes(r.body_mut(), 64 * 1024 * 1024, "Picsi image");
         }
         Err(network())
     }

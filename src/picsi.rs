@@ -36,7 +36,7 @@ fn numeric(v: &Value) -> Option<Value> {
             let raw = v.as_str()?;
             if raw.is_empty() {
                 None
-            } else if raw.trim().is_empty() {
+            } else if raw.trim_matches(js_space).is_empty() {
                 Some(0.)
             } else {
                 numeric_option(raw)
@@ -63,7 +63,7 @@ fn credits(v: &Value, d: &mut Value, required: bool) {
 }
 impl<'a> Client<'a> {
     fn new(token: &'a str) -> Result<Self> {
-        let token = token.trim();
+        let token = token.trim_matches(js_space);
         if !(1..=8192).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(invalid(
                 "A Picsi session token must be non-empty text without spaces or line breaks\nSuggestion: Use your Picsi session token, not your Discord token",
@@ -149,10 +149,7 @@ impl<'a> Client<'a> {
                     decimal_string(code)
                 )
             });
-            msg = msg.replace(self.token, "[redacted]");
-            if let Some(token) = ticket {
-                msg = msg.replace(token, "[redacted]")
-            }
+            msg = crate::oauth::redact(msg, std::iter::once(self.token).chain(ticket));
             let hint = if kind == "AUTH_FAILED" { SIGN_IN } else { "" };
             return Err(Error(kind, format!("Picsi: {msg}{hint}")));
         }
@@ -225,7 +222,7 @@ impl<'a> Client<'a> {
             eprintln!("Waiting for a Picsi processing slot…");
             std::thread::sleep(self.poll.min(limit.saturating_sub(start.elapsed())))
         };
-        if ticket.is_null() {
+        if !js_truthy(&ticket) {
             return Err(busy());
         }
         let token = text(&ticket, "token");
@@ -238,16 +235,11 @@ impl<'a> Client<'a> {
                 "Picsi returned an incomplete processing token".into(),
             ));
         }
-        let string = |v: &Value| {
-            v.as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| v.to_string())
-        };
         for (k, s) in [
             ("token", token.to_owned()),
-            ("d_ts", string(&ticket["time"])),
+            ("d_ts", js_label(&ticket["time"])),
             ("d_te", chrono::Utc::now().timestamp_millis().to_string()),
-            ("d_tc", string(&ticket["count"])),
+            ("d_tc", js_label(&ticket["count"])),
         ] {
             write!(
                 form,
@@ -274,9 +266,7 @@ impl<'a> Client<'a> {
                 && url::Url::parse(output)
                     .is_ok_and(|u| u.username().is_empty() && u.password().is_none())
             {
-                let address = output
-                    .replace(self.token, "[redacted]")
-                    .replace(token, "[redacted]");
+                let address = crate::oauth::redact(output.to_owned(), [self.token, token]);
                 eprintln!("The swap completed. Recover the image without another swap: {address}");
             }
         })?;
@@ -328,7 +318,7 @@ fn authenticate(a: &Args) -> Result<(Value, String)> {
     let client = Client::new(&token)?;
     eprintln!("Checking your Picsi account…");
     let v = client.account()?;
-    let mut c = json!({"name":v["name"],"token":token});
+    let mut c = json!({"name":v["name"],"token":client.token});
     if !text(&v, "email").is_empty() {
         c["email"] = v["email"].clone()
     }
