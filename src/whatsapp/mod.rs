@@ -120,19 +120,11 @@ impl Client {
         .map_err(|e| self.error(e))
     }
     fn status(&self, path: &str) -> Result<Value> {
-        let mut response = self.request("GET", path, Value::Null)?;
-        Ok(crate::remote::hub_json(response.body_mut()))
+        self.call("GET", path, Value::Null)
     }
     fn call(&self, method: &str, path: &str, b: Value) -> Result<Value> {
-        let bytes = self
-            .request(method, path, b)?
-            .body_mut()
-            .with_config()
-            .limit(32 * 1024 * 1024)
-            .read_to_vec()
-            .map_err(|_| config("Invalid session response"))?;
-        serde_json::from_str(&crate::services::fetch_text(&bytes))
-            .map_err(|_| config("Invalid session response"))
+        let mut response = self.request(method, path, b)?;
+        crate::remote::hub_json(response.body_mut())
     }
     fn pair(&self, a: &Args, number: Option<String>, id: &str) -> Result<()> {
         let p = format!("/v1/sessions/whatsapp/{}/pair", enc(id));
@@ -157,7 +149,7 @@ impl Client {
             }
         }
         let _guard = Guard(registration);
-        self.request("POST", &p, b)?;
+        self.call("POST", &p, b)?;
         if !a.has("json") {
             if number.is_some() {
                 eprintln!(
@@ -176,10 +168,13 @@ impl Client {
         // longer than the scan window to acquire the vault writer.
         loop {
             if interrupted.load(Ordering::Relaxed) {
-                let _ = self.request("DELETE", &p, Value::Null);
+                let _ = self.call("DELETE", &p, Value::Null);
                 std::process::exit(130)
             }
             let v = self.call("GET", &p, Value::Null)?;
+            if v.is_null() {
+                return Err(js_missing_object(Some(&v), "state.state"));
+            }
             match text(&v, "state") {
                 "paired" => {
                     if a.has("json") {
@@ -298,13 +293,11 @@ pub fn edit_profile(home: &Path, id: &str, to: Option<&str>) -> Result<()> {
     };
     if let Some(to) = to {
         client
-            .request("PATCH", &path, json!({"name":to}))
+            .call("PATCH", &path, json!({"name":to}))
             .map_err(failure)?;
         println!("Renamed profile \"{id}\" to \"{to}\"");
     } else {
-        client
-            .request("DELETE", &path, Value::Null)
-            .map_err(failure)?;
+        client.call("DELETE", &path, Value::Null).map_err(failure)?;
         println!("Removed profile \"{id}\"");
     }
     Ok(())
@@ -403,10 +396,7 @@ pub fn run(home: &Path, a: &Args, hub: Option<Hub>) -> Result<()> {
         "status" => {
             let v = client.status(&p)?;
             if v.is_null() {
-                return Err(Error(
-                    "UNKNOWN_ERROR",
-                    "null is not an object (evaluating 'status.readOnly')".into(),
-                ));
+                return Err(js_missing_object(Some(&v), "status.readOnly"));
             }
             println!(
                 "Profile: {id}{}\nDaemon: {} ({})\nSession: {}",

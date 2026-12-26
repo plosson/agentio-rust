@@ -259,7 +259,7 @@ impl Hub {
         let mut res = self
             .http()
             .fetch(method, path, Some(&body), None, HUB_TIMEOUT)?;
-        Ok(hub_json(res.body_mut()))
+        hub_json(res.body_mut())
     }
     fn http(&self) -> HubHttp<'_> {
         HubHttp {
@@ -279,9 +279,7 @@ impl Hub {
     }
     fn request_credentials(&self, path: &str, a: &Args) -> Result<Value> {
         let mut res = self.credential_response(path, a)?;
-        let answer = grant_bytes(res.body_mut())
-            .and_then(|b| serde_json::from_str::<Value>(&fetch_text(&b)).ok())
-            .unwrap_or_default();
+        let answer = hub_json(res.body_mut())?;
         // A null or unparseable response is a protocol failure. Only an
         // envelope can report that no grant is stored. Preserve the CLI
         // diagnostic emitted by Bun when accessing the missing envelope.
@@ -791,14 +789,14 @@ pub fn device_request(base: &str, suffix: &str, body: Value) -> Result<Value> {
         token: None,
     }
     .fetch("POST", &path, Some(&body), None, HUB_TIMEOUT)?;
-    Ok(hub_json(res.body_mut()))
+    hub_json(res.body_mut())
 }
 // Keep credential JSON intact for the SDK, including individual escaped
 // UTF-16 units. Like JavaScript property access, only null or invalid JSON
 // fails here. Arrays and primitives have no credentials property.
 fn sdk_grant(body: &mut ureq::Body) -> Result<Option<SdkGrant>> {
     use serde_json::value::RawValue;
-    let bytes = grant_bytes(body).ok_or_else(invalid_envelope)?;
+    let bytes = hub_bytes(body)?;
     let text = fetch_text(&bytes);
     if !text.trim_start().starts_with('{') {
         return match serde_json::from_str::<&RawValue>(&text) {
@@ -815,22 +813,31 @@ fn sdk_grant(body: &mut ureq::Body) -> Result<Option<SdkGrant>> {
 }
 
 // A returned grant includes metadata outside the uploaded credentials.
-// Keep the default HTTP limit for errors and other small hub responses.
-fn grant_bytes(body: &mut ureq::Body) -> Option<Zeroizing<Vec<u8>>> {
+// Read the whole body before acknowledging any operation, even when the
+// caller only needs the status. Never turn a truncated reply into success.
+fn hub_bytes(body: &mut ureq::Body) -> Result<Zeroizing<Vec<u8>>> {
     body.with_config()
         .limit((crate::daemon::MAX_REQUEST_BYTES + 1024 * 1024) as u64)
         .read_to_vec()
-        .ok()
         .map(Zeroizing::new)
+        .map_err(|error| {
+            let detail = services::transport_detail(error);
+            if detail.is_empty() {
+                Error(
+                    "NETWORK_ERROR",
+                    "Could not read the vault hub response".into(),
+                )
+            } else {
+                Error("UNKNOWN_ERROR", detail.trim_start_matches(": ").into())
+            }
+        })
 }
 
-// hubCall and hubFailure both return null for missing or malformed JSON.
-pub(crate) fn hub_json(body: &mut ureq::Body) -> Value {
-    let Ok(bytes) = body.read_to_vec() else {
-        return Value::Null;
-    };
-    let bytes = Zeroizing::new(bytes);
-    serde_json::from_str(&fetch_text(&bytes)).unwrap_or(Value::Null)
+// hubCall maps complete empty or malformed JSON to null. A failed transfer
+// is an error before JSON parsing, including for profile writes.
+pub(crate) fn hub_json(body: &mut ureq::Body) -> Result<Value> {
+    let bytes = hub_bytes(body)?;
+    Ok(serde_json::from_str(&fetch_text(&bytes)).unwrap_or(Value::Null))
 }
 /// Leave successful bodies untouched so session media can stream directly to disk.
 fn check_response(
@@ -841,7 +848,15 @@ fn check_response(
 ) -> Result<()> {
     if !res.status().is_success() {
         let status = res.status().as_u16();
-        let answer = hub_json(res.body_mut());
+        // The HTTP status still identifies the failure even if its optional
+        // details were interrupted. Keep the smaller default error-body limit.
+        let answer = res
+            .body_mut()
+            .read_to_vec()
+            .ok()
+            .map(Zeroizing::new)
+            .and_then(|bytes| serde_json::from_str::<Value>(&fetch_text(&bytes)).ok())
+            .unwrap_or_default();
         const CODES: &[&str] = &[
             "AUTH_FAILED",
             "AUTH_EXPIRED",

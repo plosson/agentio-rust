@@ -36,6 +36,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const json=Response.json;
  if(path==="/v1/profiles")return json({profiles:profiles.map(p=>({...p,service:"whatsapp"})),canManageProfiles:true,services:[]});
  if(mode in failuresByCode)return json({error:"session failure",code:mode,suggestion:"fixture hint"},{status:failuresByCode[mode]});
+ if(mode==="malformed-json"&&!(path.endsWith("/pair")&&method==="POST"))return new Response("{");
  if(mode==="plain")return new Response("outage",{status:503});
  if(path.startsWith("/v1/profiles/"))return json({ok:true});
  const op=path.split("/").at(-1);
@@ -109,6 +110,8 @@ const read=["read","Team"],pair=["profile","add"],send=["send","Alice","Hi"],dow
 for(const path of ["interrupted.png","report.pdf"])
  await check([...download.slice(0,-1),out+"/"+path],"interrupted",false);
 for(const hub of [false,true]){
+ for(const args of [["status"],["contacts"],["conversations"],read,batch,send,[...pair,"--json"]])
+  await check(args,"malformed-json",false,hub);
  await check(read,"timestamps",true,hub);
  for(const scenario of ["duplicate","duplicate-error","duplicate-retry"])
   await check(batch,scenario,scenario!=="duplicate-error",hub);

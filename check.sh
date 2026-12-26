@@ -112,6 +112,7 @@ run_dev bun tests/login-errors.ts
 run_dev bun tests/token-source.ts
 run_dev bun tests/sdk-grant.ts
 run_dev bun tests/remote-client.ts
+run_dev bun tests/hub-interrupted.ts
 run_dev bun tests/limits.ts
 build_test_image ui-test
 docker run --network none --rm "$image_prefix:ui-test"

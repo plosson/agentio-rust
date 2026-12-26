@@ -252,6 +252,19 @@ fn who(v: &Value) -> String {
     name
 }
 pub(super) fn render(c: &Client, p: &str, op: &str, a: &Args, v: &Value) -> Result<()> {
+    if op == "send" {
+        println!("Message sent");
+    }
+    if v.is_null() {
+        let field = match op {
+            "send" => "result.id",
+            "read" => "result.chat",
+            "contacts" => "contacts.length",
+            "conversations" => "chats.length",
+            _ => return Err(invalid("Unknown operation")),
+        };
+        return Err(js_missing_object(Some(v), field));
+    }
     let list = v.as_array().map(Vec::as_slice).unwrap_or_default();
     match op {
         "contacts" => {
@@ -301,7 +314,7 @@ pub(super) fn render(c: &Client, p: &str, op: &str, a: &Args, v: &Value) -> Resu
         "send" => {
             let to = text(v, "to");
             println!(
-                "Message sent\nID: {}\nTo: {}\nDate: {}",
+                "ID: {}\nTo: {}\nDate: {}",
                 text(v, "id"),
                 v["toName"]
                     .as_str()
