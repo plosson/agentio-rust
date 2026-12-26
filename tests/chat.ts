@@ -105,6 +105,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       await released(slowStarted.promise);
       return fail(404);
     }
+    if(body.filename==="plain-ref")return new Response(JSON.stringify({attachmentDataRef:{attachmentUploadToken:"plain"}}));
+    if(body.filename==="null-data")return Response.json(null);
+    if(body.filename==="string-ref")return Response.json({attachmentDataRef:"opaque"});
+    if(body.filename==="false-ref")return Response.json({attachmentDataRef:false});
+    if(body.filename==="bom-ref")return new Response("\ufeff"+JSON.stringify({attachmentDataRef:{attachmentUploadToken:"bom"}}),{headers:{"content-type":"application/json"}});
     if(body.filename==="no-ref")return Response.json({});
     if(body.filename==="refused")return fail(403);
     return Response.json({attachmentDataRef:{attachmentUploadToken:"upload-"+body.filename}});
@@ -416,8 +421,9 @@ try{
       {scope:"https://www.googleapis.com/auth/chat.messages.readonly"+separator+"https://www.googleapis.com/auth/drive.readonly"});
   }
   const uploads=mkdtempSync("/tmp/chat-uploads-");
-  for(const name of [...serviceErrorIds,"demo.MD","media.gif","no-ref","refused"])writeFileSync(uploads+"/"+name,Buffer.from([0,2,255,1,13,9,10]));
-  for(const name of [...serviceErrorIds,"demo.MD","no-ref","refused"])await check(["send","--space","team","--attachment",uploads+"/"+name]);
+  const singleUploads=[...serviceErrorIds,"demo.MD","no-ref","refused","plain-ref","null-data","string-ref","false-ref","bom-ref"];
+  for(const name of [...singleUploads,"media.gif"])writeFileSync(uploads+"/"+name,Buffer.from([0,2,255,1,13,9,10]));
+  for(const name of singleUploads)await check(["send","--space","team","--attachment",uploads+"/"+name]);
   const many=["start.bin",...Array.from({length:8},(_,i)=>i+".bin"),"end.bin"];
   const failures=["slow.bin","fast.bin"];
   for(const name of [...many,...failures])writeFileSync(uploads+"/"+name,name);

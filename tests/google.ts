@@ -29,9 +29,21 @@ const serviceErrors:Record<string,[number,unknown,string]>={
   codeString:[403,"404","Text code"],codeZero:[404,0,""],codeNull:[401,null,""],
   codeEmpty:[403,"",""],codeFraction:[403,404.5,"Bad code"],
 };
-export const serviceErrorIds=Object.keys(serviceErrors);
+const otherErrors:Record<string,()=>Response>={
+  plainCode:()=>new Response(JSON.stringify({error:{code:404,message:"Missing"}}),{status:400}),
+  blobCode:()=>new Response(JSON.stringify({error:{code:404,message:"Missing"}}),{status:400,headers:{"content-type":"application/octet-stream"}}),
+  codeDetails:()=>Response.json({error:{errors:[{message:"First"},{message:"Second"}]}},{status:400}),
+  codeBoth:()=>Response.json({error:{message:"Primary",errors:[{message:"Secondary"}]}},{status:400}),
+  codeNoMessage:()=>Response.json({error:{code:400}},{status:400}),
+  codeEmptyError:()=>Response.json({error:""},{status:400}),
+  codeBlank:()=>Response.json({error:{errors:[{message:""}]}},{status:400}),
+  codeEmptyBody:()=>new Response(null,{status:400}),
+  codeRaw:()=>new Response("No access",{status:400}),
+};
+export const serviceErrorIds=[...Object.keys(serviceErrors),...Object.keys(otherErrors)];
 export function serviceError(path:string){
   const id=path.split("/").at(-1)!;
+  if(Object.hasOwn(otherErrors,id))return otherErrors[id]();
   if(!Object.hasOwn(serviceErrors,id))return;
   const [status,code,message]=serviceErrors[id];
   return Response.json({error:{code,message}},{status});

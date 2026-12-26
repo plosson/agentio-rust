@@ -99,7 +99,6 @@ fn checked(
     if status.is_success() {
         return Ok(response);
     }
-    let mut body = response.into_body();
     // The SDK treats binary responses as opaque, including on failure.
     if op == "download file" {
         return Err(api_error(
@@ -108,7 +107,7 @@ fn checked(
             &format!("Request failed with status code {}", status.as_u16()),
         ));
     }
-    let error = read_api_error(&mut body, client.token()?);
+    let error = read_api_error(response, client.token()?);
     let msg = error["error"]["message"]
         .as_str()
         .unwrap_or("Google API error");

@@ -69,7 +69,7 @@ impl Kind {
     }
     pub(super) fn check_response(
         self,
-        mut reply: Reply,
+        reply: Reply,
         op: &str,
         token: &str,
         binary: bool,
@@ -82,7 +82,7 @@ impl Kind {
         let error = if binary {
             json!({"error":{"message":format!("Request failed with status code {status}")}})
         } else {
-            read_api_error(reply.body_mut(), token)
+            read_api_error(reply, token)
         };
         if self == Kind::Document && op == "check write access to document" {
             let refusal = match error["error"]["errors"][0]["reason"].as_str() {
@@ -117,7 +117,6 @@ impl Kind {
                 "API_ERROR",
                 error["error"]["message"]
                     .as_str()
-                    .filter(|s| !s.is_empty())
                     .unwrap_or("Google API error"),
             ),
         };

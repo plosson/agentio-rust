@@ -531,7 +531,7 @@ fn upload(api: &Client, sid: &str, name: &str) -> Result<Value> {
     let op = format!("upload attachment \"{filename}\"");
     let hint = "Check that the space ID is valid, OAuth scope includes chat.messages.create, and the file is under 200MB";
     let agent: ureq::Agent = crate::services::http_agent(Duration::from_secs(300));
-    let mut response = agent
+    let response = agent
         .post(url)
         .header("Authorization", format!("Bearer {}", api.token()?))
         .header(
@@ -542,13 +542,23 @@ fn upload(api: &Client, sid: &str, name: &str) -> Result<Value> {
         .map_err(|_| api_error((0, error("Upload failed")), &op, hint))?;
     let status = response.status();
     if !status.is_success() {
-        let data = read_api_error(response.body_mut(), api.token()?);
+        let data = read_api_error(response, api.token()?);
         let reason = data["error"]["message"].as_str().unwrap_or("Upload failed");
         let code = service_status(status.as_u16(), &data["error"]["code"]);
         return Err(api_error((code, error(reason)), &op, hint));
     }
-    let mut data = response.body_mut().read_json::<Value>().unwrap_or_default();
-    if !data["attachmentDataRef"].is_object() {
+    let mut data =
+        read_sdk_data(response, 10 * 1024 * 1024).map_err(|e| api_error((0, e), &op, hint))?;
+    response::present(
+        &data,
+        r#"(await chat.media.upload({
+        parent: `spaces/${spaceId}`,
+        requestBody: { filename },
+        media: { mimeType, body: createReadStream(filePath) }
+      })).data.attachmentDataRef"#,
+    )
+    .map_err(|e| api_error((0, e), &op, hint))?;
+    if !js_truthy(&data["attachmentDataRef"]) {
         return Err(error(format!(
             "Upload of \"{filename}\" returned no attachmentDataRef\nSuggestion: Retry, or check that the file size is under the Chat API limit (200MB)"
         )));

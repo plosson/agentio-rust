@@ -245,12 +245,12 @@ impl<'a> Client<'a> {
         payload: Value,
     ) -> std::result::Result<Value, (u16, Value, Error)> {
         let token = self.token().map_err(|e| (0, Value::Null, e))?;
-        let mut response = self
+        let response = self
             .send(method, path, token, payload)
             .map_err(|e| (0, Value::Null, e))?;
         let status = response.status();
         if !status.is_success() {
-            let error = read_api_error(response.body_mut(), token);
+            let error = read_api_error(response, token);
             // Gaxios copies an explicit service code even when it is not
             // an HTTP status. Only a numeric 404 matches the SDK's strict
             // not-found check. Batch retry falls back to HTTP for nonnumbers.
@@ -289,17 +289,24 @@ fn read_sdk_data(mut reply: ureq::http::Response<ureq::Body>, limit: u64) -> Res
     if reply.status() == 204 {
         return Ok(Value::String(String::new()));
     }
-    let is_json = reply
+    let content_type = reply
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ty| ty.to_ascii_lowercase().contains("application/json"));
+        .map(str::to_ascii_lowercase);
+    let is_json = content_type
+        .as_ref()
+        .is_some_and(|ty| ty.contains("application/json"));
     let bytes = reply
         .body_mut()
         .with_config()
         .limit(limit)
         .read_to_vec()
         .map_err(|_| Error("API_ERROR", "Invalid JSON response".into()))?;
+    // Other media types become a Blob in Gaxios, with no API fields.
+    if !is_json && content_type.is_some_and(|ty| !ty.starts_with("text/")) {
+        return Ok(json!({}));
+    }
     let text = api_text(&bytes);
     if is_json && let Ok(value) = serde_json::from_str(&text) {
         return Ok(value);
@@ -349,40 +356,50 @@ fn transfer_errors_hide_reflected_credentials() {
         r#"{"error":"a+b/c"}"#,
         r#"{"error":{"message":"denied a\u002bb\/c"}}"#,
     ] {
-        let mut body = ureq::Body::builder().data(data);
-        assert!(read_api_error(&mut body, "a+b/c").is_null());
+        let reply = ureq::http::Response::builder()
+            .status(400)
+            .header("Content-Type", "application/json")
+            .body(ureq::Body::builder().data(data))
+            .unwrap();
+        assert!(read_api_error(reply, "a+b/c").is_null());
     }
 }
 
 // A proxy or upload endpoint can return a plain-text error instead of
 // the Google JSON envelope. Check for the token after JSON decoding.
-fn read_api_error(body: &mut ureq::Body, token: &str) -> Value {
-    let Ok(bytes) = body.with_config().limit(1024 * 1024).read_to_vec() else {
+fn read_api_error(reply: ureq::http::Response<ureq::Body>, token: &str) -> Value {
+    let status = reply.status().as_u16();
+    let Ok(mut value) = read_sdk_data(reply, 1024 * 1024) else {
         return Value::Null;
     };
-    let text = api_text(&bytes);
-    let mut value: Value =
-        serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.into_owned()));
-    // The SDK prefers the top-level error message, then joins individual
-    // service diagnostics. Keep the original error reasons for Docs probes.
-    if let Some(message) = value.as_str().or_else(|| value["error"].as_str()) {
-        value = json!({"error":{"message":message}});
-    } else if !value["error"]["message"].is_string() {
-        let details = items(&value["error"], "errors")
-            .iter()
-            .filter_map(|detail| detail["message"].as_str())
-            .collect::<Vec<_>>();
-        if !details.is_empty() {
-            value["error"]["message"] = details.join("\n").into();
-        }
-    }
-    if value["error"]["message"]
+    // Only a structured error may override the HTTP status used for
+    // retries. Preserve nested reasons for Docs write-access checks.
+    let mut error = value.get_mut("error").map(Value::take).unwrap_or_default();
+    let message = value
         .as_str()
-        .is_some_and(|s| !safe_message(s, token))
-    {
+        .or_else(|| error.as_str().filter(|s| !s.is_empty()))
+        .or_else(|| error["message"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let details = items(&error, "errors")
+                .iter()
+                .filter_map(|detail| detail["message"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if details.is_empty() {
+                format!("Request failed with status code {status}")
+            } else {
+                details
+            }
+        });
+    if !safe_message(&message, token) {
         return Value::Null;
     }
-    if value.is_null() { json!({}) } else { value }
+    if !error.is_object() {
+        error = json!({});
+    }
+    error["message"] = message.into();
+    json!({"error":error})
 }
 
 fn app() -> Result<(String, String)> {

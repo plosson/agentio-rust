@@ -185,6 +185,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     for(const [id,code] of Object.entries({grpc:5,zero:0,unusual:600,astext:"403"})){
       if(body.ids.includes(id))return Response.json({error:{code,message:"Temporary failure"}},{status:503});
     }
+    if(body.ids.includes("plaincode"))return new Response(JSON.stringify({error:{message:"Busy",code:429}}),{status:400});
+    if(body.ids.includes("plainretry"))return new Response(JSON.stringify({error:{message:"Refused",code:400}}),{status:503});
     if(body.ids.includes("servicecode"))return Response.json({error:{message:"Busy",code:429}},{status:400});
     if(body.ids.includes("statuscode"))return Response.json({error:{message:"Refused",code:400}},{status:503});
   }
@@ -355,6 +357,7 @@ try{
     ["label","one","--apply","L1","--remove","inbox"],["label","one","--apply","absent"],["label","one","--apply","absent","--remove","inbox"],
     ["label","one","two","--apply","Urgent","--chunk-size","1"],["label","single","--thread","--apply","Urgent"],
     ["label","pair","--thread","--remove","INBOX"],["label","missing","--thread","--apply","Urgent"],
+    ["archive","plaincode","two","--max-retries","1"],["archive","plainretry","two","--max-retries","1"],
     ["archive","retry","two","--max-retries","1"],["archive","retry","two","--max-retries","0"],
     ["label","locked","--thread","--apply","L1"],["archive","one"],["archive","missing"],["archive","one","two"],["archive","bad","two","--chunk-size","1"]
   ])await check(args);
