@@ -1,7 +1,7 @@
 import {holdWriter} from "./hold-writer";
 import {decryptVault} from "../../src/vault/crypto";
 import assert from 'node:assert/strict';
-import {readdirSync,renameSync} from 'node:fs';
+import {readdirSync,renameSync,unlinkSync,existsSync} from 'node:fs';
 
 const {AGENTIO_HOME,HOME,MANAGER}=process.env;
 const {url,token}=await Bun.file(AGENTIO_HOME+'/daemon.json').json();
@@ -49,18 +49,94 @@ try {
 } finally { renameSync(binary+'.disabled',binary); }
 
 // The phone links after a waiting response but before the next status probe.
-const started=await fetch(url+'/v1/sessions/whatsapp/demo/pair',{
-  method:'POST',headers:{authorization:'Bearer '+token},body:JSON.stringify({phone:'+12345672'})
-});
-assert.equal(started.status,202);
+// Keep the added cleanup traffic on its own managing key so it does not
+// exhaust the local owner's per-minute budget before the shutdown checks.
+const issued=Bun.spawnSync([HOME+"/agentio","key","create","cleanup","--url",url,"--all","--can-manage-profiles"]);
+assert.equal(issued.exitCode,0,issued.stderr.toString());
+const cleanupKey=issued.stdout.toString().trim();
+const flush=HOME+"/flush";
+await Bun.write(HOME+"/pause-flush","pause");
+try {
+  const started=await fetch(url+'/v1/sessions/whatsapp/demo/pair',{
+    method:'POST',headers:{authorization:'Bearer '+cleanupKey},body:JSON.stringify({phone:'+12345672'}),
+    signal:AbortSignal.timeout(1500)
+  });
+  assert.equal(started.status,202);
+  for(let i=0;i<100&&!existsSync(flush+".started");i++)await Bun.sleep(20);
+  assert(existsSync(flush+".started"));
+  assert.equal((await fetch(url+'/health',{signal:AbortSignal.timeout(1000)})).status,200);
+  assert.deepEqual(await pair('demo',cleanupKey),{state:'waiting'});
+  assert.equal((await request("sessions/whatsapp/second",cleanupKey)).state,"open");
+}finally{
+  unlinkSync(HOME+"/pause-flush");
+  await Bun.write(flush+".release","ok");
+}
+for(let i=0;i<100&&!(await pair('demo',cleanupKey)).code;i++)await Bun.sleep(30);
+assert.equal((await pair("demo",cleanupKey)).code,"ABCD1234");
+unlinkSync(flush+".started");
+unlinkSync(flush+".release");
 const linked=Bun.file(HOME+'/provisional-linked');
 for(let i=0;i<100&&!await linked.exists();i++)await Bun.sleep(50);
 const provisional=stores().find(id=>!committed.includes(id));
 assert.equal(await linked.text(),AGENTIO_HOME+'/sessions/whatsapp/'+provisional);
-await pair('demo',token,'DELETE',204);
+// A provisional phone may take time to acknowledge logout. Keep the
+// result private, retire the pairing code and serve unrelated requests.
+async function duringRollback(id:string,expired=false){
+  const marker=HOME+"/rollback";
+  await Bun.write(HOME+"/pause-rollback","pause");
+  let done=false;
+  if(expired){
+    const res=await fetch(url+"/v1/sessions/whatsapp/"+id+"/pair",{
+      method:"POST",headers:{authorization:"Bearer "+cleanupKey},body:JSON.stringify({phone:"+12345670"})
+    });
+    assert.equal(res.status,202);
+  }
+  const pending=expired?Promise.resolve():pair(id,cleanupKey,"DELETE",204).finally(()=>{done=true});
+  const repeats:Promise<unknown>[]=[];
+  try{
+    for(let i=0;i<150&&!existsSync(marker+".started");i++)await Bun.sleep(20);
+    assert(existsSync(marker+".started"));
+    const health=await fetch(url+"/health",{signal:AbortSignal.timeout(1000)});
+    assert.equal(health.status,200);
+    assert.equal((await request("sessions/whatsapp/second",cleanupKey)).state,"open");
+    assert.deepEqual(await pair(id,cleanupKey),{state:"waiting"});
+    await pair(id,MANAGER!,"GET",404);
+    await pair(id,cleanupKey,"POST",400);
+    repeats.push(pair(id,cleanupKey,"DELETE",204));
+    assert(!done,"cancel returned before cleanup");
+  }finally{
+    unlinkSync(HOME+"/pause-rollback");
+    await Bun.write(marker+".release","ok");
+    await Promise.all([pending,...repeats]);
+    unlinkSync(marker+".release");
+    unlinkSync(marker+".started");
+  }
+  assert.deepEqual(stores(),committed);
+}
+await duringRollback('demo');
 assert.equal(await Bun.file(HOME+'/provisional-logout').text(),await linked.text());
 assert.deepEqual(stores(),committed);
-console.log('Worker launch failure and late device link rollback checks passed');
+await duringRollback("timed-out",true);
+assert.deepEqual(await pair("timed-out",cleanupKey),{state:"expired"});
+// Even a worker that never acknowledges logout must release all callers.
+await pair("stuck",cleanupKey,"POST",202);
+await Bun.write(HOME+"/pause-rollback","pause");
+try {
+  const startedAt=Date.now();
+  const cancel=pair("stuck",cleanupKey,"DELETE",204);
+  for(let i=0;i<100&&!existsSync(HOME+"/rollback.started");i++)await Bun.sleep(20);
+  assert(existsSync(HOME+"/rollback.started"));
+  const duplicate=pair("stuck",cleanupKey,"DELETE",204);
+  assert.equal((await fetch(url+"/health",{signal:AbortSignal.timeout(1000)})).status,200);
+  await Promise.all([cancel,duplicate]);
+  assert(Date.now()-startedAt>=4900);
+  assert.equal((await pair("stuck",cleanupKey)).message,"pairing was cancelled");
+  assert.deepEqual(stores(),committed);
+}finally{
+  unlinkSync(HOME+"/pause-rollback");
+  unlinkSync(HOME+"/rollback.started");
+}
+console.log('Worker launch failure, nonblocking replacement, cancellation, stuck worker and expiry cleanup checks passed');
 
 // Cancelling replacement keeps the old device and clears the provisional store.
 await pair('demo',token,'POST',202);
@@ -114,7 +190,7 @@ for(const phone of [undefined,'+12345673']){
     for(let i=0;i<30;i++){
       progress=await pair('second',token);
       if(progress.code||progress.qr)break;
-      await Bun.sleep(40);
+      await Bun.sleep(100);
     }
     assert.deepEqual(progress,{state:'waiting',...phone?{code:'ABCD1234'}:{qr:'test-qr'}});
     await Bun.sleep(2000);

@@ -109,15 +109,18 @@ impl Worker {
     // Send EOF to all workers before waiting for any one of them. On
     // revocation, kill outstanding operations without waiting for a reply.
     // Drop rejects queued requests and terminates any worker that hangs.
-    fn stop(workers: impl IntoIterator<Item = Self>, revoke: bool) {
-        let mut closing = Vec::new();
-        for mut worker in workers {
-            if revoke && (worker.running.is_some() || worker.probe.is_some()) {
-                continue;
-            }
-            worker.input.take();
-            closing.push(worker);
+    fn begin_stop(mut self, revoke: bool) -> Option<Self> {
+        if revoke && (self.running.is_some() || self.probe.is_some()) {
+            return None;
         }
+        self.input.take();
+        Some(self)
+    }
+    fn stop(workers: impl IntoIterator<Item = Self>, revoke: bool) {
+        let mut closing: Vec<_> = workers
+            .into_iter()
+            .filter_map(|w| w.begin_stop(revoke))
+            .collect();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !closing.is_empty() && Instant::now() < deadline {
             closing.retain_mut(|w| matches!(w.child.try_wait(), Ok(None)));
@@ -450,11 +453,16 @@ struct Closing {
     reply: Option<(Request, (u16, Value))>,
 }
 
+enum Submission {
+    Command(String, Operation),
+    CancelPairing(String),
+}
+
 pub struct Sessions {
     closing: Option<Closing>,
     json: bool,
     permits: Arc<()>,
-    next: Option<(String, Operation)>,
+    next: Option<Submission>,
     pub token: String,
     active: HashMap<String, Worker>,
     failed: HashMap<String, FailedStore>,
@@ -507,7 +515,10 @@ impl Sessions {
         if worker.is_none() && pairing.is_none() && remove.is_none() {
             return Ok(());
         }
-        let storage = worker.as_ref().map(|w| w.storage.clone());
+        let storage = worker
+            .as_ref()
+            .map(|w| w.storage.clone())
+            .or_else(|| pairing.as_ref().and_then(Pending::closing_storage));
         let home = store.home.clone();
         let id = id.to_owned();
         let json = self.json;
@@ -573,12 +584,6 @@ impl Sessions {
             }
         }
     }
-    fn stop_profile(&self, id: &str, worker: Option<Worker>) {
-        if let Some(worker) = worker {
-            Worker::stop([worker], true);
-            audit::session(self.json, SERVICE, id, "stopped");
-        }
-    }
     pub fn shutdown(&mut self, home: &Path) {
         self.finish_edit();
         self.stop_all(home, false);
@@ -608,12 +613,18 @@ impl Sessions {
         self.next.is_some()
     }
     pub fn submit(&mut self, req: Request) {
-        let (id, command) = self.next.take().unwrap();
-        self.active.get_mut(&id).unwrap().queue.push_back(Job {
-            req,
-            command,
-            permit: self.permits.clone(),
-        });
+        match self.next.take().unwrap() {
+            Submission::Command(id, command) => {
+                self.active.get_mut(&id).unwrap().queue.push_back(Job {
+                    req,
+                    command,
+                    permit: self.permits.clone(),
+                })
+            }
+            Submission::CancelPairing(id) => {
+                self.pending.get_mut(&id).unwrap().cancellations.push(req)
+            }
+        }
     }
     fn inactive(&self, id: &str, data: &Value) -> (&'static str, &'static str) {
         let credentials = &data["credentials"][SERVICE][id];
@@ -866,7 +877,7 @@ impl Sessions {
         if worker.queue.len() >= 16 || Arc::strong_count(&self.permits) > 32 {
             return Ok((429, json!({"error":"Session busy","code":"RATE_LIMITED"})));
         }
-        self.next = Some((
+        self.next = Some(Submission::Command(
             id,
             Operation {
                 audit,

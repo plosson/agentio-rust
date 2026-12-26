@@ -63,7 +63,7 @@ for await(const line of createInterface({input:process.stdin})) {
  let result;
  switch(op){
  case 'logout':
-   if(!params?.provisional)await pauseClose('logout');
+   await pauseClose(params?.provisional?'rollback':'logout');
    if(!params?.provisional)await Bun.write(home+'/logged-out',process.cwd());
    else await Bun.write(home+'/provisional-logout',process.cwd());
    result=null;break;

@@ -16,10 +16,12 @@ pub(super) struct Pending {
     previous: Value,
     previous_key: [u8; 32],
     replacing: bool,
+    retiring: Option<(Worker, Instant)>,
     worker: Worker,
     creds: Value,
     read_only: Option<bool>,
     phase: Phase,
+    pub(super) cancellations: Vec<Request>,
 }
 
 enum Phase {
@@ -31,9 +33,29 @@ enum Phase {
     // The phone has finished. Discard its code and scan deadline while
     // the daemon waits for the writer, keeping the account private.
     Saving(Value),
+    RollingBack {
+        status: Value,
+        deadline: Instant,
+    },
 }
 
 impl Pending {
+    pub(super) fn closing_storage(&self) -> Option<String> {
+        self.retiring
+            .as_ref()
+            .map(|(worker, _)| worker.storage.clone())
+    }
+    // A replacement uses a new store. Wait for the previous worker to
+    // finish before publishing any pairing material or reusing its files.
+    fn flushing(&mut self) -> bool {
+        if let Some((worker, deadline)) = &mut self.retiring {
+            if Instant::now() < *deadline && matches!(worker.child.try_wait(), Ok(None)) {
+                return true;
+            }
+            self.retiring.take();
+        }
+        false
+    }
     fn permitted(&self, id: &str, data: &Value) -> bool {
         let exists = items(&data["config"]["profiles"], SERVICE)
             .iter()
@@ -57,13 +79,30 @@ impl Pending {
     fn progress(&self) -> Value {
         match &self.phase {
             Phase::Linking { waiting, .. } => waiting.clone(),
-            Phase::Saving(_) => json!({"state":"waiting"}),
+            Phase::Saving(_) | Phase::RollingBack { .. } => json!({"state":"waiting"}),
         }
+    }
+
+    // Queue logout once, then close the command pipe. The worker drains
+    // earlier probes before logout. Poll its exit without blocking the hub.
+    fn rollback(&mut self, status: Value) {
+        if matches!(self.phase, Phase::RollingBack { .. }) {
+            return;
+        }
+        let _ = self
+            .worker
+            .start("logout", &json!({"provisional":true}), false);
+        self.worker.input.take();
+        self.phase = Phase::RollingBack {
+            status,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
     }
 
     fn advance(&mut self) -> Result<Option<Value>> {
         let (started, waiting, next_probe) = match &mut self.phase {
             Phase::Saving(status) => return Ok(Some(status.clone())),
+            Phase::RollingBack { .. } => return Ok(None),
             Phase::Linking {
                 started,
                 waiting,
@@ -169,16 +208,29 @@ fn stop_workers(
     revoke: bool,
 ) {
     let mut dirs = Vec::new();
-    let provisional = pending.into_iter().map(|p| {
-        dirs.push(home.join("sessions").join(SERVICE).join(&p.worker.storage));
+    let provisional = pending.into_iter().flat_map(|p| {
+        dirs.push((
+            home.join("sessions").join(SERVICE).join(&p.worker.storage),
+            p.cancellations,
+        ));
         let _ = p
             .worker
             .start("logout", &json!({"provisional":true}), false);
-        p.worker
+        p.retiring
+            .map(|(worker, _)| worker)
+            .into_iter()
+            .chain([p.worker])
     });
     Worker::stop(active.into_iter().chain(provisional), revoke);
-    for dir in dirs {
-        discard_directory(dir);
+    for (dir, requests) in dirs {
+        finish_rollback(dir, requests);
+    }
+}
+
+fn finish_rollback(dir: std::path::PathBuf, requests: Vec<Request>) {
+    discard_directory(dir);
+    for req in requests {
+        respond(req, (204, Value::Null));
     }
 }
 
@@ -229,6 +281,15 @@ impl Sessions {
         let mut changed = false;
         let mut ended = vec![];
         for (id, p) in &mut self.pending {
+            if p.flushing() {
+                continue;
+            }
+            if let Phase::RollingBack { status, deadline } = &p.phase {
+                if Instant::now() >= *deadline || !matches!(p.worker.child.try_wait(), Ok(None)) {
+                    ended.push((id.clone(), status.clone()));
+                }
+                continue;
+            }
             let result = if p.permitted(id, data) {
                 p.advance()
             } else {
@@ -249,9 +310,12 @@ impl Sessions {
                     Err(Error(_, msg)) => status = json!({"state":"error","message":msg}),
                 }
             }
-            ended.push((id.clone(), status));
+            if status["state"] == "paired" {
+                ended.push((id.clone(), status));
+            } else {
+                p.rollback(status);
+            }
         }
-        let mut abandoned = Vec::new();
         for (id, status) in ended {
             let p = self.pending.remove(&id).unwrap();
             let paired = status["state"] == "paired";
@@ -276,10 +340,12 @@ impl Sessions {
             if paired {
                 self.active.insert(id, p.worker);
             } else {
-                abandoned.push(p);
+                let dir = home.join("sessions").join(SERVICE).join(&p.worker.storage);
+                // Drop also terminates a worker that exceeded its deadline.
+                drop(p.worker);
+                finish_rollback(dir, p.cancellations);
             }
         }
-        stop_workers(home, abandoned, [], true);
         changed
     }
 
@@ -325,8 +391,12 @@ impl Sessions {
             let replacing = items(&data["config"]["profiles"], SERVICE)
                 .iter()
                 .any(|e| vault::name(e) == Some(id));
-            let old = self.active.remove(id);
-            self.stop_profile(id, old);
+            let retiring = self.active.remove(id).and_then(|worker| {
+                audit::session(self.json, SERVICE, id, "stopped");
+                worker
+                    .begin_stop(true)
+                    .map(|w| (w, Instant::now() + Duration::from_secs(5)))
+            });
             audit::session(
                 self.json,
                 SERVICE,
@@ -347,9 +417,11 @@ impl Sessions {
                     previous: data["credentials"][SERVICE][id]["sessionId"].clone(),
                     previous_key: fingerprint(&data["credentials"][SERVICE][id]),
                     replacing,
+                    retiring,
                     worker,
                     creds,
                     read_only: body["readOnly"].as_bool(),
+                    cancellations: Vec::new(),
                     phase: Phase::Linking {
                         started: Instant::now(),
                         waiting: json!({"state":"waiting"}),
@@ -379,17 +451,13 @@ impl Sessions {
         match method {
             "GET" => Ok((200, status)),
             "DELETE" => {
-                if let Some(p) = self.pending.remove(id) {
-                    p.discard(home);
-                    audit::session(self.json, SERVICE, id, "pairing_error");
-                    self.outcomes.insert(
-                        id.into(),
-                        Outcome {
-                            owner: owner.into(),
-                            ended: Instant::now(),
-                            status: json!({"state":"error","message":"pairing was cancelled"}),
-                        },
-                    );
+                if let Some(p) = self.pending.get_mut(id) {
+                    p.cancellations.retain(|req| !req.cancelled());
+                    if p.cancellations.len() >= 16 {
+                        return Err(Error("RATE_LIMITED", "Session busy".into()));
+                    }
+                    p.rollback(json!({"state":"error","message":"pairing was cancelled"}));
+                    self.next = Some(Submission::CancelPairing(id.into()));
                 }
                 Ok((204, Value::Null))
             }
