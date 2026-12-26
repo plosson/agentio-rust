@@ -2,7 +2,7 @@ use super::*;
 use chrono::{Datelike, Days, Months, NaiveDate};
 const DOC: &str = "billing-documents";
 fn due(date: NaiveDate, s: &str) -> Option<NaiveDate> {
-    let s = s.trim();
+    let s = s.trim_matches(js_space);
     let n = s.bytes().take_while(u8::is_ascii_digit).count();
     if !(1..=3).contains(&n) {
         return None;
@@ -110,6 +110,46 @@ pub(super) fn dates(a: &Args) -> Result<(NaiveDate, Option<NaiveDate>)> {
     }
     Ok((date, deadline))
 }
+// The two reads are independent. Return the first error without waiting for
+// the other endpoint's timeout. Only the caller can submit a draft.
+fn draft_parties(api: &Api, name: &str) -> Result<(Value, Value)> {
+    enum Party {
+        Customer(Value),
+        Organization(Value),
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    for customer in [Some(name.to_owned()), None] {
+        let tx = tx.clone();
+        let base = api.base.to_owned();
+        let bill = api.bill.to_owned();
+        let org = api.org.to_owned();
+        let token = zeroize::Zeroizing::new(api.token.to_owned());
+        std::thread::Builder::new().spawn(move || {
+            let client = Api {
+                base: &base,
+                bill: &bill,
+                org: &org,
+                token: &token,
+            };
+            let response = match customer {
+                Some(name) => customers::resolve(&client, &name).map(Party::Customer),
+                None => client.organization().map(Party::Organization),
+            };
+            let _ = tx.send(response);
+        })?;
+    }
+    drop(tx);
+    let mut customer = None;
+    let mut organization = None;
+    for response in rx {
+        match response? {
+            Party::Customer(c) => customer = Some(c),
+            Party::Organization(o) => organization = Some(o),
+        }
+    }
+    customer.zip(organization).ok_or_else(malformed)
+}
+
 fn create(api: &Api, a: &Args) -> Result<Value> {
     let (date, explicit) = dates(a)?;
     let src = if let Some(s) = a.get("from").filter(|s| !s.is_empty()) {
@@ -125,12 +165,7 @@ fn create(api: &Api, a: &Args) -> Result<Value> {
         .or(src["CustomerId"].as_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid("Give --customer, or --from to take that document's customer"))?;
-    let (c, o) = std::thread::scope(|scope| -> Result<_> {
-        let org = scope.spawn(|| api.organization());
-        let customer = customers::resolve(api, name);
-        let organization = org.join().map_err(|_| malformed())?;
-        Ok((customer?, organization?))
-    })?;
+    let (c, o) = draft_parties(api, name)?;
     if c["Id"].is_null() || o["id"] != api.org {
         return Err(malformed());
     }
@@ -196,13 +231,49 @@ fn create(api: &Api, a: &Args) -> Result<Value> {
             b[f] = v.clone()
         }
     }
-    for k in "ShowCountry ShowArticleUnit ShowPeriod ShowCustomerPhone ShowFooterLogo DisableVat DisableTotalArea DisableQuantity DisablePaymentInfo HideArticlePrice HideArticleReference".split_whitespace(){b[k]=json!(o[format!("{}{}",k[..1].to_lowercase(),&k[1..])]==true||credit&&k=="DisablePaymentInfo")}
-    let extra = json!({"OrganizationId":api.org,"CustomerId":c["Id"],"DocumentType":if credit{"CreditNote"}else{"Invoice"},"BillingDocumentStatus":"Draft","CommunicationType":"Vcs","ReceiverCountryCode":c["CountryCode"].as_str().unwrap_or("BE"),"AdditionalEmails":c["AdditionalEmails"],"SenderEmailAddress":o["email"].as_str().map(str::trim),"ReplyToEmail":o["replyToEmail"].as_str().map(str::trim),"AdditionalBankAccounts":items(&o,"additionalBankAccounts"),"CurrencyCode":o["currencyCode"].as_str().unwrap_or("EUR"),"Language":lang,"CustomerLanguage":lang,"DiscountEnabled":false,"TopComment":a.get("comment"),"CustomText":footer,"PurchaseOrderReference":a.get("po"),"HasGoods":true,"HasServices":true,"NeedReducedVatCertificate":false,"AttachedFileIds":[],"AttachedFiles":[],"LogoId":o["logoId"],"FooterLogoId":o["footerLogoId"],"Color":o["color"],"FooterFrequency":o["footerFrequency"].as_str().unwrap_or("None"),"IsPartialPaymentFinalInvoice":false,"IsIntermediaryInvoice":false});
-    b.as_object_mut()
-        .unwrap()
-        .extend(extra.as_object().unwrap().clone());
-    if !text(&o, "logoId").is_empty() {
-        b["LogoSize"] = o["logoSize"].as_u64().unwrap_or(100).into()
+    for k in [
+        "ShowCountry",
+        "ShowArticleUnit",
+        "ShowPeriod",
+        "ShowCustomerPhone",
+        "ShowFooterLogo",
+        "DisableVat",
+        "DisableTotalArea",
+        "DisableQuantity",
+        "DisablePaymentInfo",
+        "HideArticlePrice",
+        "HideArticleReference",
+    ] {
+        let setting = format!("{}{}", k[..1].to_lowercase(), &k[1..]);
+        b[k] = Value::Bool(js_truthy(&o[setting]) || credit && k == "DisablePaymentInfo");
+    }
+    let email = |key: &str| o[key].as_str().map(|s| s.trim_matches(js_space));
+    let extra = json!({
+        "OrganizationId":api.org,"CustomerId":c["Id"],
+        "DocumentType":if credit{"CreditNote"}else{"Invoice"},
+        "BillingDocumentStatus":"Draft","CommunicationType":"Vcs",
+        "ReceiverCountryCode":c["CountryCode"].as_str().unwrap_or("BE"),
+        "AdditionalEmails":c["AdditionalEmails"],
+        "SenderEmailAddress":email("email"),"ReplyToEmail":email("replyToEmail"),
+        "AdditionalBankAccounts":items(&o,"additionalBankAccounts"),
+        "CurrencyCode":o["currencyCode"].as_str().unwrap_or("EUR"),
+        "Language":lang,"CustomerLanguage":lang,"DiscountEnabled":false,
+        "TopComment":a.get("comment"),"CustomText":footer,"PurchaseOrderReference":a.get("po"),
+        "HasGoods":true,"HasServices":true,"NeedReducedVatCertificate":false,
+        "AttachedFileIds":[],"AttachedFiles":[],"LogoId":o["logoId"],
+        "FooterLogoId":o["footerLogoId"],"Color":o["color"],
+        "FooterFrequency":o["footerFrequency"].as_str().unwrap_or("None"),
+        "IsPartialPaymentFinalInvoice":false,"IsIntermediaryInvoice":false
+    });
+    if let Value::Object(fields) = extra {
+        b.as_object_mut().unwrap().extend(fields);
+    }
+    if js_truthy(&o["logoId"]) {
+        b["LogoSize"] = if o["logoSize"].is_null() {
+            json!(100)
+        } else {
+            o["logoSize"].clone()
+        };
     }
     if a.has("dry-run") {
         return Ok(json!({"dryRun":true,"payload":b}));

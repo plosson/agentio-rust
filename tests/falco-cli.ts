@@ -15,14 +15,26 @@ const customer={Id:"11111111-2222-3333-4444-555555555555",Name:"Acme",LanguageCo
 const org={id:"org",name:"Vendor",defaultLanguageCode:"nl",invoiceEmail:{contentNL:"Hello"},email:" bills@example.test ",showCountry:true};
 const rows=[{RowType:"Article",ArticleReference:"Work",ArticleDescription:"Tasks",Quantity:"1.50",UnitPriceWithVat:"121.00",UnitPriceWithoutVat:"100.00",VatRate:"0.2100",DiscountRate:"10"}];
 let mode="",calls:any[]=[],sent=false,count=0,failures=0;
+let started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),waited=false;
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const u=new URL(req.url),p=u.pathname.replace(/^\/api.billing\//,""),method=req.method;
  const body=req.body?await req.json():null;
  calls.push([method,u.pathname+u.search,body,req.headers.get("authorization")==="Bearer "+token,req.headers.get("accept"),req.headers.get("content-type")]);
+ if(mode.startsWith("race-")){
+   if(p!=="organizations/org/detail"&&!p.startsWith("customers/"))return new Response("unexpected write",{status:500});
+   if((p==="organizations/org/detail")===(mode==="race-org")){
+     await Promise.race([started.promise,Bun.sleep(1200)]);
+     return new Response("first failure",{status:403});
+   }
+   started.resolve();
+   if(!await Promise.race([release.promise.then(()=>true),Bun.sleep(1200).then(()=>false)]))waited=true;
+   return new Response("slow failure",{status:500});
+ }
  if(mode.startsWith("http"))return new Response("failure",{status:Number(mode.slice(4))});
  if(mode==="bad")return new Response("not JSON");
  if(mode==="empty")return new Response(null,{status:204});
  const json=Response.json;
+ if(p==="organizations/org/detail"&&mode==="branding")return json({...org,logoId:"logo",logoSize:87.5,showPeriod:1,hideArticlePrice:1,email:"\ufeffa@example.org\ufeff"});
  if(p==="organizations/org/detail")return json(org);
  if(p==="customers/org/page"||p==="customers/search/")return json({Customers:mode==="pages"&&!body.Offset?Array(50).fill(customer):mode==="many"?[customer,{...customer,Id:"two",Name:"Acme NV"}]:[customer]});
  if(p==="customers/check-vat-number")return mode==="unknown"?new Response("No result provided for vat",{status:400}):json({...customer,VatNumber:null});
@@ -30,7 +42,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(p.startsWith("customers/customer/"))return json({...customer,Id:decodeURIComponent(p.split("/")[2]),IsPeppolRecipient:mode!=="unregistered"});
  if(p.startsWith("customers/update/")||method==="DELETE")return new Response(null,{status:204});
  if(p==="billing-documents")return json(mode==="noid"?{}:{Id:"doc"});
- if(p.endsWith("/details"))return json({Id:"doc",Status:sent||mode==="sent"?"Sent":"Draft",Type:mode==="estimate"?"Estimate":mode==="credit"?"CreditNote":"Invoice",CreationDate:"2026-03-01T00:00:00",CustomerId:customer.Id,CustomerName:customer.Name,FinalAmount:"121.00",PaymentStatus:"Open",ReceiverEmailAddress:mode==="noemail"?null:customer.EmailAddress,InvoiceRows:mode==="norows"?[]:rows,IsVatIncluded:true});
+ if(p.endsWith("/details"))return json({Id:"doc",Status:sent||mode==="sent"?"Sent":"Draft",Type:mode==="estimate"?"Estimate":mode==="credit"?"CreditNote":"Invoice",CreationDate:"2026-03-01T00:00:00",CustomerId:customer.Id,CustomerName:customer.Name,FinalAmount:"121.00",PaymentStatus:"Open",ReceiverEmailAddress:mode==="noemail"?null:customer.EmailAddress,InvoiceRows:mode==="norows"?[]:mode==="copy"?[{...rows[0],ArticleReference:"  Original  ",Unit:"",ArticleDescription:""}]:mode==="badcopy"?[{...rows[0],VatRate:"bad"}]:rows,IsVatIncluded:true});
  if(p.startsWith("billing-documents/new-"))return json({NextNumber:mode==="missing"?null:mode==="overflow"?1e9:123,NoNumberLeft:mode==="exhausted"});
  if(p==="billing-documents/send"){sent=true;return json({HasEmailError:mode==="delivery"})}
  return new Response("unexpected "+p,{status:500});
@@ -38,21 +50,28 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 process.env.FALCO_FIXTURE=server.url.origin;
 async function run(args:string[],rust:boolean,input:string){
  calls=[];sent=false;
+ started=Promise.withResolvers<void>();release=Promise.withResolvers<void>();waited=false;
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
  ["bun","--preload","./tests/falco-preload.ts","../src/index.ts",...args];
  const child=Bun.spawn(cmd,{env:{...process.env,FALCO_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
  const [status,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+ release.resolve();
  const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
  assert(stdout!==undefined&&!stdout.includes(token)&&!err.includes(token));
  // The Bun client starts the organization and customer reads concurrently.
  if(args[2]==="create"&&args[1]==="invoices")calls.sort((a,b)=>Number(a[1].includes("organizations/"))-Number(b[1].includes("organizations/")));
- return {status,stdout:args.includes("--json")&&stdout.trim()?JSON.parse(stdout):stdout,err,calls};
+ return {status,waited,stdout:args.includes("--json")&&stdout.trim()?JSON.parse(stdout):stdout,err,calls};
 }
 async function check(args:string[],scenario="",ok=true,profile="demo",input=""){
  mode=scenario;
  const cmd=["falco",...args,"--profile",profile];
  const expected=await run(cmd,false,input),actual=await run(cmd,true,input);
  try{
+   assert(!expected.waited&&!actual.waited,"draft lookup waited on a stalled request");
+   if(scenario.startsWith("race-")){
+     assert.equal(actual.calls.length,2);
+     assert(!actual.calls.some(c=>c[1].endsWith("/billing-documents")));
+   }
    assert.deepEqual(actual,expected);
    assert.equal(expected.status===0,ok,expected.err);
    assert(actual.calls.every(c=>c[3]));
@@ -60,6 +79,22 @@ async function check(args:string[],scenario="",ok=true,profile="demo",input=""){
  count++;
 }
 const c="customers",i="invoices",j="--json",draft=[i,"create","--date","2026-01-31"],line=["--line","Service|day|1.50|12.55|21"],create=[...draft,"--customer","Acme",...line],send=[i,"send","doc"],del=[i,"delete","doc"];
+for(const scenario of ["race-org","race-customer"])await check([...create,j],scenario,false);
+await check([...create,"--dry-run",j],"branding");
+for(const scenario of ["copy","badcopy"])await check([...draft,"--from","doc","--dry-run",j],scenario,scenario==="copy");
+for(const included of [false,true]){
+ const flags=included?["--vat-included"]:[];
+ const large="12345678901234567890123456789012345678901234567890";
+ await check([...draft,"--customer",customer.Id,"--line","Large|"+large+"|"+large+".01234567|21",...flags,"--dry-run",j]);
+ await check([...draft,"--customer",customer.Id,"--line","Preview|"+large+".125|0.005|5.55",...flags,"--dry-run"]);
+ const input=JSON.stringify([
+  {label:"Large",quantity:"-2.125",unitPrice:large,vat:6,discount:"12.345"},
+  {label:"Small",quantity:1,unitPrice:0.000001,vat:21},
+  {label:"\ufeffCredit\ufeff",quantity:1,unitPrice:"0.015",vat:6}
+ ]);
+ await check([...draft,"--customer",customer.Id,"--lines","-",...flags,"--dry-run",j],"",true,"demo",input);
+}
+await check([...draft,"--customer",customer.Id,"--line","\ufeffWork\ufeff|\ufeff2|8|21","--due-in","\ufeff30J","--dry-run",j]);
 for(const flags of [[],[j]]){
  for(const cmd of [[c,"list"],[c,"search","--name","Ac","--vat","BE 123.456-7890"],[c,"get","a/b"],[c,"check-vat","be 123"],[c,"create","--name"," Test "],[c,"update","id","--email","b@x"],[i,"get","doc"],del,create,[...create,"--dry-run"],[...send,"--dry-run"],[...send,"--email","--peppol"]])await check([...cmd,...flags]);
 }

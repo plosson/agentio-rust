@@ -241,7 +241,9 @@ pub(super) fn preview(b: &Value, kind: &str) {
         eprintln!(
             "  {}  {} × {} = {} + VAT {} %",
             text(row, "ArticleReference"),
-            number(row, "Quantity"),
+            text(row, "Quantity")
+                .trim_end_matches('0')
+                .trim_end_matches('.'),
             string(&row["UnitPriceWithoutVat"]),
             string(&row["TotalAmount"]),
             rate.trim_end_matches('0').trim_end_matches('.')

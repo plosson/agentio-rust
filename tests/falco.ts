@@ -9,7 +9,16 @@ const lines = [
  {label:"A",quantity:"1",unitPrice:"0.03",vat:21},
  {label:"B",quantity:1,unitPrice:"0.03",vat:21},
  {label:"C",quantity:"2.125",unitPrice:"8.025",vat:6,discount:10,unit:"h",details:"Fixture"},
- {label:"D",quantity:"-1",unitPrice:"1.225",vat:0}
+ {label:"D",quantity:"-1",unitPrice:"1.225",vat:0},
+ // Mix rates and signs, including half-cent ties and discounts which
+ // round to zero. Leave the existing 21% rounding group unchanged.
+ ...Array.from({length:64},(_,i)=>({
+   label:"Edge "+i,
+   quantity:["-1.00005","0.00005","2.125","1.99995"][i%4],
+   unitPrice:["123456789012345678901234567890.00005","0.005","-0.015","12.55555","19.99"][i%5],
+   vat:["5.555","12","100","0.004","10.125","19.999"][i%6],
+   discount:["0.00001","0","12.345","100","99.999","50","3.33333"][i%7]
+ }))
 ];
 const cases=[];
 for (const kind of ["invoice","credit-note"] as const) for (const vatIncluded of [false,true]) {

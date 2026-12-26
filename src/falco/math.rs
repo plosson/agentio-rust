@@ -1,150 +1,185 @@
 use super::*;
-// Values are held in hundred-millionths. Bound inputs and intermediate products
-// before multiplying so an out-of-range invoice cannot silently wrap in release.
-const ONE: i128 = 100_000_000;
-fn decimal(v: &Value) -> Result<i128> {
-    let s = v
-        .as_str()
-        .map(String::from)
-        .unwrap_or_else(|| v.to_string());
-    let s = s.trim();
+use num_bigint::BigInt;
+use num_traits::{Signed, Zero};
+
+// Fixed-point hundred-millionths. Keep products unbounded until the billing
+// protocol asks for a particular precision, including for negative credits.
+const ONE: i64 = 100_000_000;
+
+fn decimal(input: &str, what: &str) -> Result<BigInt> {
+    let s = input.trim_matches(js_space);
     let raw = s.strip_prefix('-').unwrap_or(s);
-    let (w, f) = raw.split_once('.').unwrap_or((raw, ""));
-    if w.is_empty()
-        || w.len() > 12
-        || f.len() > 8
+    let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+    if whole.is_empty()
+        || fraction.len() > 8
         || raw.ends_with('.')
-        || !w.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit())
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
     {
-        return Err(invalid("Expected a decimal with at most eight places"));
+        return Err(invalid(format!(
+            "{what} must be a number such as 12.50, not \"{input}\""
+        )));
     }
-    let val = format!("{w}{f:0<8}")
-        .parse::<i128>()
-        .map_err(|_| invalid("Invalid decimal"))?;
-    Ok(if s.starts_with('-') { -val } else { val })
+    let digits = format!("{whole}{fraction:0<8}");
+    let value = BigInt::parse_bytes(digits.as_bytes(), 10).expect("validated decimal digits");
+    Ok(if s.starts_with('-') { -value } else { value })
 }
-fn quotient(n: i128, d: i128) -> i128 {
-    n / d
-        + if (n % d).abs() * 2 >= d.abs() {
-            n.signum() * d.signum()
-        } else {
-            0
-        }
+
+fn number_text(v: &Value) -> String {
+    v.as_f64()
+        .map(decimal_string)
+        .unwrap_or_else(|| js_label(v))
 }
-fn round(n: i128, p: u32) -> i128 {
-    let step = 10i128.pow(8 - p);
-    quotient(n, step) * step
+
+// Round halfway cases away from zero, even when the divisor is negative.
+fn quotient(n: &BigInt, d: &BigInt) -> BigInt {
+    let q = n / d;
+    if (n % d).abs() * 2 >= d.abs() {
+        q + n.signum() * d.signum()
+    } else {
+        q
+    }
 }
-fn div(n: i128, d: i128, p: u32) -> Result<i128> {
-    if d == 0 {
+fn round(n: &BigInt, places: u32) -> BigInt {
+    let step = BigInt::from(10i64.pow(8 - places));
+    quotient(n, &step) * step
+}
+fn div(n: &BigInt, d: &BigInt, places: u32) -> Result<BigInt> {
+    if d.is_zero() {
         return Err(invalid("Division by zero"));
     }
-    n.checked_mul(10i128.pow(p))
-        .map(|v| quotient(v, d) * 10i128.pow(8 - p))
-        .ok_or_else(|| invalid("Invoice amount too large"))
+    Ok(quotient(&(n * 10i64.pow(places)), d) * 10i64.pow(8 - places))
 }
-fn fmt(n: i128, p: usize) -> Value {
-    let n = round(n, p as u32);
-    let a = n.abs();
+fn fmt(n: &BigInt, places: u32) -> Value {
+    let rounded = round(n, places);
+    let abs = rounded.abs();
+    let fraction = format!("{:08}", &abs % ONE);
     json!(format!(
         "{}{}.{}",
-        if n < 0 { "-" } else { "" },
-        a / ONE,
-        &format!("{:08}", a % ONE)[..p]
+        if rounded.is_negative() { "-" } else { "" },
+        abs / ONE,
+        &fraction[..places as usize]
     ))
 }
-struct Line {
-    row: Value,
-    net: i128,
-    total: i128,
-    rate: i128,
-    quantity: i128,
-    discount: i128,
+
+struct Input {
+    label: String,
+    details: Option<String>,
+    unit: Option<String>,
+    quantity: BigInt,
+    price: BigInt,
+    vat: BigInt,
+    discount: BigInt,
 }
-fn line(v: &Value, included: bool, n: usize) -> Result<Line> {
-    let label = text(v, "label").trim();
-    let price = round(decimal(&v["unitPrice"])?, 4);
-    let quantity = round(decimal(&v["quantity"])?, 4);
-    let rate = round(decimal(&v["vat"])?, 2) / 100;
-    let raw_discount = if v["discount"].is_null() {
-        0
-    } else {
-        decimal(&v["discount"])?
-    };
-    let discount = round(raw_discount, 2) / 100;
-    if quantity == 0 {
-        return Err(invalid(format!("Line {n}: the quantity cannot be 0")));
-    }
-    if !(0..=ONE).contains(&rate) {
-        return Err(invalid(format!(
-            "Line {n}: the VAT rate must be between 0 and 100 %"
-        )));
-    }
-    if !(0..=ONE).contains(&discount) {
-        return Err(invalid(format!(
-            "Line {n}: the discount must be between 0 and 100 %"
-        )));
-    }
-    let gross = price
-        .checked_mul(quantity)
-        .map(|p| p / ONE)
-        .filter(|n| n.abs() <= 10i128.pow(23))
-        .ok_or_else(|| invalid("Line amount too large"))?;
-    let off = gross * discount / ONE;
-    let amount = round(gross - off, 2);
-    let (unit, with, net, total) = if included {
-        (
-            div(price, ONE + rate, 4)?,
-            price,
-            div(amount, ONE + rate, 2)?,
-            amount,
-        )
-    } else {
-        (
-            price,
-            round(price * (ONE + rate) / ONE, 4),
-            amount,
-            round(amount * (ONE + rate) / ONE, 2),
-        )
-    };
-    let row = json!({"OriginalArticleId":null,"ArticleReference":label,"ArticleDescription":v["details"],"VatRate":fmt(rate,4),"Quantity":fmt(quantity,4),"Unit":v["unit"],"UnitPriceWithVat":fmt(with,4),"UnitPriceWithoutVat":fmt(unit,4),"TotalAmount":fmt(net,2),"TotalAmountWithVat":fmt(total,2),"DiscountRate":if raw_discount==0{Value::Null}else{fmt(discount*100,2)},"DiscountAmount":if raw_discount==0{Value::Null}else{fmt(off,2)},"RowType":"Article","Title":null,"Comment":null,"TotalSum":null,"IndentCount":0,"CostSectionCode":null,"AccountSearchKey":null,"DoNotSaveArticle":true});
-    Ok(Line {
-        row,
-        rate,
-        net,
-        total,
-        discount,
-        quantity,
-    })
-}
-fn inputs(a: &Args, src: &Value) -> Result<Vec<Value>> {
-    let mut list = vec![];
-    let validate = |v: &Value, what: String| {
-        decimal(v).map_err(|_| {
-            let input = v
-                .as_str()
-                .map(String::from)
-                .unwrap_or_else(|| v.to_string());
-            invalid(format!(
-                "{what} must be a number such as 12.50, not \"{input}\""
-            ))
-        })
-    };
-    for s in a.flags.get("line").into_iter().flatten() {
-        let n = list.len() + 1;
-        let parts = s.rsplitn(4, '|').map(str::trim).collect::<Vec<_>>();
-        if parts.len() != 4 {
+
+impl Input {
+    fn option(s: &str, n: usize) -> Result<Self> {
+        let parts = s
+            .rsplitn(4, '|')
+            .map(|s| s.trim_matches(js_space))
+            .collect::<Vec<_>>();
+        let [vat, price, quantity, label] = parts.as_slice() else {
             return Err(invalid(format!(
                 "--line {n} must be \"label|quantity|unit price|VAT %\", not \"{s}\"\nSuggestion: Example: --line \"Consulting December|10|850|21\""
             )));
-        }
-        if parts[3].is_empty() {
+        };
+        if label.is_empty() {
             return Err(invalid(format!("--line {n} has no label")));
         }
-        for (i, k) in [(2, "quantity"), (1, "unit price"), (0, "VAT %")] {
-            validate(&json!(parts[i]), format!("Line {n} {k}"))?;
+        Ok(Self {
+            label: (*label).into(),
+            details: None,
+            unit: None,
+            quantity: decimal(quantity, &format!("Line {n} quantity"))?,
+            price: decimal(price, &format!("Line {n} unit price"))?,
+            vat: decimal(vat, &format!("Line {n} VAT %"))?,
+            discount: BigInt::zero(),
+        })
+    }
+
+    fn from_json(v: &Value, n: usize) -> Result<Self> {
+        if !v.is_object() && !v.is_array() {
+            return Err(invalid(format!("Line {n} must be an object")));
         }
-        list.push(json!({"label":parts[3],"quantity":parts[2],"unitPrice":parts[1],"vat":parts[0]}))
+        let label = text(v, "label").trim_matches(js_space);
+        if label.is_empty() {
+            return Err(invalid(format!("Line {n} needs a \"label\"")));
+        }
+        let number = |key: &str| {
+            let x = &v[key];
+            if x.is_null() {
+                if key == "discount" {
+                    return Ok(BigInt::zero());
+                }
+                return Err(invalid(format!("Line {n} needs \"{key}\"")));
+            }
+            if !x.is_string() && !x.is_number() {
+                return Err(invalid(format!("Line {n} \"{key}\" must be a number")));
+            }
+            decimal(&number_text(x), &format!("Line {n} {key}"))
+        };
+        let optional = |key| {
+            v.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        Ok(Self {
+            label: label.into(),
+            details: optional("details"),
+            unit: optional("unit"),
+            quantity: number("quantity")?,
+            price: number("unitPrice")?,
+            vat: number("vat")?,
+            discount: number("discount")?,
+        })
+    }
+
+    fn copied(row: &Value, n: usize, included: bool) -> Result<Self> {
+        let field = |key: &str| js_truthy(&row[key]).then(|| number_text(&row[key]));
+        let label = field("ArticleReference")
+            .or_else(|| field("ArticleDescription"))
+            .or_else(|| field("ArticleName"))
+            .unwrap_or_else(|| format!("Line {n}"));
+        let number = |key: &str, what| {
+            decimal(
+                &row.get(key)
+                    .map(number_text)
+                    .unwrap_or_else(|| "undefined".into()),
+                what,
+            )
+        };
+        let price = if included {
+            "UnitPriceWithVat"
+        } else {
+            "UnitPriceWithoutVat"
+        };
+        Ok(Self {
+            label,
+            details: if js_truthy(&row["ArticleReference"]) {
+                field("ArticleDescription")
+            } else {
+                None
+            },
+            unit: field("Unit"),
+            discount: if js_truthy(&row["DiscountRate"]) {
+                number("DiscountRate", "discount")?
+            } else {
+                BigInt::zero()
+            },
+            quantity: number("Quantity", "quantity")?,
+            price: number(price, "unit price")?,
+            vat: number("VatRate", "VAT")? * 100,
+        })
+    }
+}
+
+fn inputs(a: &Args, src: &Value) -> Result<Vec<Input>> {
+    let mut list = vec![];
+    for s in a.flags.get("line").into_iter().flatten() {
+        list.push(Input::option(s, list.len() + 1)?);
     }
     if let Some(f) = a.get("lines").filter(|s| !s.is_empty()) {
         let data = if f == "-" {
@@ -162,112 +197,158 @@ fn inputs(a: &Args, src: &Value) -> Result<Vec<Value>> {
             .as_array()
             .ok_or_else(|| invalid("The lines file must hold a JSON array of lines"))?;
         for (i, v) in rows.iter().enumerate() {
-            let n = i + 1;
-            if !v.is_object() && !v.is_array() {
-                return Err(invalid(format!("Line {n} must be an object")));
-            }
-            if text(v, "label").trim().is_empty() {
-                return Err(invalid(format!("Line {n} needs a \"label\"")));
-            }
-            for k in ["quantity", "unitPrice", "vat", "discount"] {
-                let x = &v[k];
-                if x.is_null() {
-                    if k == "discount" {
-                        continue;
-                    }
-                    return Err(invalid(format!("Line {n} needs \"{k}\"")));
-                }
-                if !x.is_string() && !x.is_number() {
-                    return Err(invalid(format!("Line {n} \"{k}\" must be a number")));
-                }
-                validate(x, format!("Line {n} {k}"))?;
-            }
-            let mut row = v.clone();
-            for k in ["unit", "details"] {
-                if text(v, k).is_empty() {
-                    row[k] = Value::Null
-                }
-            }
-            list.push(row)
+            list.push(Input::from_json(v, i + 1)?)
         }
     }
-    if list.is_empty() {
+    if list.is_empty() && !src.is_null() {
         for row in items(src, "InvoiceRows")
             .iter()
             .filter(|r| r["RowType"] == "Article")
         {
-            let price = if src["IsVatIncluded"] == true {
-                "UnitPriceWithVat"
-            } else {
-                "UnitPriceWithoutVat"
-            };
-            let label = ["ArticleReference", "ArticleDescription", "ArticleName"]
-                .into_iter()
-                .map(|k| text(row, k))
-                .find(|s| !s.is_empty())
-                .map(String::from)
-                .unwrap_or_else(|| format!("Line {}", list.len() + 1));
-            list.push(json!({"label":label,"details":if !text(row,"ArticleReference").is_empty(){row["ArticleDescription"].clone()}else{Value::Null},"quantity":row["Quantity"],"unitPrice":row[price],"vat":fmt(decimal(&row["VatRate"])?*100,6),"unit":row["Unit"],"discount":row["DiscountRate"]}))
+            list.push(Input::copied(
+                row,
+                list.len() + 1,
+                js_truthy(&src["IsVatIncluded"]),
+            )?);
         }
-    }
-    if list.is_empty() {
-        if !src.is_null() {
+        if list.is_empty() {
             return Err(invalid(format!(
                 "Document {} has no lines to copy",
                 text(src, "Id")
             )));
         }
-        return Err(invalid("Give at least one --line, --lines, or --from"));
     }
-    if list.len() > 100000 {
-        return Err(invalid("Invalid number of invoice lines"));
+    if list.is_empty() {
+        return Err(invalid("Give at least one --line, --lines, or --from"));
     }
     Ok(list)
 }
+
+struct Line {
+    row: Value,
+    net: BigInt,
+    total: BigInt,
+    rate: BigInt,
+    quantity: BigInt,
+    discount: BigInt,
+}
+
+fn line(v: Input, included: bool, n: usize) -> Result<Line> {
+    let price = round(&v.price, 4);
+    let quantity = round(&v.quantity, 4);
+    if quantity.is_zero() {
+        return Err(invalid(format!("Line {n}: the quantity cannot be 0")));
+    }
+    let percent = |amount: &BigInt, what: &str| {
+        let rounded = round(amount, 2);
+        if rounded.is_negative() || rounded > BigInt::from(100 * ONE) {
+            return Err(invalid(format!(
+                "Line {n}: the {what} must be between 0 and 100 %"
+            )));
+        }
+        Ok(rounded / 100i64)
+    };
+    let rate = percent(&v.vat, "VAT rate")?;
+    let discount = percent(&v.discount, "discount")?;
+    let gross = &price * &quantity / ONE;
+    let off = &gross * &discount / ONE;
+    let amount = round(&(gross - &off), 2);
+    let factor = &rate + ONE;
+    let (unit, with, net, total) = if included {
+        (
+            div(&price, &factor, 4)?,
+            price,
+            div(&amount, &factor, 2)?,
+            amount,
+        )
+    } else {
+        let with = round(&(&price * &factor / ONE), 4);
+        let total = round(&(&amount * &factor / ONE), 2);
+        (price, with, amount, total)
+    };
+    let discounted = !v.discount.is_zero();
+    let row = json!({
+        "OriginalArticleId":null,"ArticleReference":v.label,"ArticleDescription":v.details,
+        "VatRate":fmt(&rate,4),"Quantity":fmt(&quantity,4),"Unit":v.unit,
+        "UnitPriceWithVat":fmt(&with,4),"UnitPriceWithoutVat":fmt(&unit,4),
+        "TotalAmount":fmt(&net,2),"TotalAmountWithVat":fmt(&total,2),
+        "DiscountRate":discounted.then(||fmt(&v.discount,2)),
+        "DiscountAmount":discounted.then(||fmt(&off,2)),
+        "RowType":"Article","Title":null,"Comment":null,"TotalSum":null,
+        "IndentCount":0,"CostSectionCode":null,"AccountSearchKey":null,"DoNotSaveArticle":true
+    });
+    Ok(Line {
+        row,
+        rate,
+        net,
+        total,
+        discount,
+        quantity,
+    })
+}
+
+#[derive(Default)]
+struct Group {
+    net: BigInt,
+    total: BigInt,
+    largest: usize,
+}
+
 pub(super) fn compute(a: &Args, src: &Value) -> Result<Value> {
     let included = a.has("vat-included")
         || (!a.has("line") && !a.has("lines") && src["IsVatIncluded"] == true);
     let mut lines = inputs(a, src)?
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(i, v)| line(v, included, i + 1))
         .collect::<Result<Vec<_>>>()?;
-    let mut groups = Vec::<(i128, i128, i128, usize)>::new();
+    let mut groups = Vec::new();
     let mut index = std::collections::HashMap::new();
     for (i, l) in lines.iter().enumerate() {
-        let key = *index.entry(l.rate).or_insert_with(|| {
-            groups.push((l.rate, 0, 0, i));
+        let key = *index.entry(l.rate.clone()).or_insert_with(|| {
+            groups.push(Group {
+                largest: i,
+                ..Group::default()
+            });
             groups.len() - 1
         });
-        let (_, net, total, big) = &mut groups[key];
-        *net += l.net;
-        *total += l.total;
-        if l.net.abs() > lines[*big].net.abs() {
-            *big = i
+        let g = &mut groups[key];
+        g.net += &l.net;
+        g.total += &l.total;
+        if l.net.abs() > lines[g.largest].net.abs() {
+            g.largest = i
         }
     }
     let mut vat = vec![];
-    let mut net = 0;
-    let mut total = 0;
-    for (rate, base, amount, big) in groups {
+    let mut net = BigInt::zero();
+    let mut total = BigInt::zero();
+    for group in groups {
+        // Compute VAT once per rate, in first-seen order. Included VAT can
+        // leave a cent difference. Adjust the first largest line in that group.
+        let l = &mut lines[group.largest];
+        let factor = &l.rate + ONE;
         let (n, t) = if included {
-            let actual = div(amount, ONE + rate, 2)?;
-            if base != actual {
-                let l = &mut lines[big];
-                let corrected = l.net + actual - base;
-                let full = div(corrected, ONE - l.discount, 8)?;
-                l.row["TotalAmount"] = fmt(corrected, 2);
-                l.row["UnitPriceWithoutVat"] = fmt(div(full, l.quantity, 4)?, 4)
+            let actual = div(&group.total, &factor, 2)?;
+            if group.net != actual {
+                let corrected = &l.net + &actual - group.net;
+                let full = div(&corrected, &(ONE - &l.discount), 8)?;
+                l.row["TotalAmount"] = fmt(&corrected, 2);
+                l.row["UnitPriceWithoutVat"] = fmt(&div(&full, &l.quantity, 4)?, 4)
             }
-            (actual, amount)
+            (actual, group.total)
         } else {
-            (base, round(base * (ONE + rate) / ONE, 2))
+            let t = round(&(&group.net * factor / ONE), 2);
+            (group.net, t)
         };
-        vat.push(json!({"VatRate":fmt(rate,4),"BaseAmount":fmt(n,2),"TaxAmount":fmt(t-n,2),"TotalAmount":fmt(t,2)}));
+        vat.push(json!({"VatRate":fmt(&l.rate,4),"BaseAmount":fmt(&n,2),"TaxAmount":fmt(&(&t-&n),2),"TotalAmount":fmt(&t,2)}));
         net += n;
-        total += t
+        total += t;
     }
-    Ok(
-        json!({"DocumentRows":lines.iter().map(|l|&l.row).collect::<Vec<_>>(),"VatRows":vat,"IsVatIncluded":included,"HasDiscount":lines.iter().any(|l|!l.row["DiscountAmount"].is_null()),"IntermediateAmount":fmt(net,2),"TotalTax":fmt(total-net,2),"FinalAmount":fmt(total,2)}),
-    )
+    let has_discount = lines.iter().any(|l| !l.row["DiscountAmount"].is_null());
+    let mut result = json!({
+        "VatRows":vat,"IsVatIncluded":included,"HasDiscount":has_discount,
+        "IntermediateAmount":fmt(&net,2),"TotalTax":fmt(&(&total-&net),2),"FinalAmount":fmt(&total,2)
+    });
+    result["DocumentRows"] = Value::Array(lines.into_iter().map(|l| l.row).collect());
+    Ok(result)
 }
