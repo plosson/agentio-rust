@@ -1,22 +1,14 @@
 use super::*;
 fn expand(file: &str) -> Result<PathBuf> {
-    let path = if let Some(tail) = file
+    if let Some(tail) = file
         .strip_prefix("~/")
         .or_else(|| (file == "~").then_some(""))
     {
-        PathBuf::from(std::env::var_os("HOME").ok_or_else(|| config("Missing HOME"))?).join(tail)
+        let home = std::env::var_os("HOME").ok_or_else(|| config("Missing HOME"))?;
+        paths::resolve(PathBuf::from(home).join(tail))
     } else {
-        std::path::absolute(file)?
-    };
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        if component == std::path::Component::ParentDir {
-            normalized.pop();
-        } else {
-            normalized.push(component)
-        }
+        paths::resolve(file)
     }
-    Ok(normalized)
 }
 pub(super) fn body(a: &Args) -> Result<Value> {
     let mut data = if let Some(source) = a.get("json-body") {
@@ -58,7 +50,7 @@ pub(super) fn body(a: &Args) -> Result<Value> {
             .split_once('=')
             .filter(|(k, _)| !k.is_empty())
             .ok_or_else(|| invalid(format!("--arg needs key=value, got: {pair}")))?;
-        let name = name.trim();
+        let name = name.trim_matches(js_space);
         let key = name.strip_suffix("[]").unwrap_or(name);
         if key.is_empty() {
             return Err(invalid(format!("--arg needs a key: {pair}")));
@@ -142,7 +134,11 @@ pub(super) fn prepare(v: &mut Value, api: &Api, uploads: &mut Vec<Value>) -> Res
             }
         }
         Value::Object(map) => {
-            for x in map.values_mut() {
+            // Object.entries visits canonical integer keys first. Preserve
+            // that order even if a later file lookup or upload fails.
+            let mut fields: Vec<_> = map.iter_mut().collect();
+            fields.sort_by_key(|(key, _)| js_index(key));
+            for (_, x) in fields {
                 prepare(x, api, uploads)?
             }
         }
@@ -161,7 +157,7 @@ pub(crate) fn validate_args(a: &Args) -> Result<()> {
     match a.path.get(1).map(String::as_str) {
         Some("run" | "estimate") => {
             let raw = a.arg(0)?;
-            let model = raw.trim().trim_matches('/');
+            let model = raw.trim_matches(js_space).trim_matches('/');
             if !model.contains('/')
                 || model.split('/').any(|s| {
                     matches!(s, "" | "." | "..")

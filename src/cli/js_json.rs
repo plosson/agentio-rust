@@ -30,7 +30,7 @@ pub(crate) fn js_object_fields(value: &Value) -> std::borrow::Cow<'_, Value> {
 
 // JSON.stringify enumerates canonical array indices before other keys.
 // Non-index properties retain insertion order, including "4294967295".
-fn index(key: &str) -> u32 {
+pub(crate) fn index(key: &str) -> u32 {
     key.parse::<u32>()
         .ok()
         .filter(|n| n.to_string() == key)

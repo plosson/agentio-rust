@@ -22,6 +22,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(mode.startsWith("putMove")&&!u.pathname.startsWith("/moved/")){
       return new Response(null,{status:Number(mode.slice(7)),headers:{location:"/moved"+path}});
     }
+    if(mode==="secondFailed"&&path.endsWith("clip.mp4"))return new Response(null,{status:404});
     if(mode==="noContent")return new Response(null,{status:204});
     if(mode==="chain"&&Number(u.searchParams.get("n"))<23){
       return new Response(null,{status:307,headers:{location:"?n="+(Number(u.searchParams.get("n"))+1)}});
@@ -36,6 +37,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(status===502)return new Response("<html>",{status});
     return json({detail:status===422?[{loc:["body","images",1],msg:"missing"},{msg:"bad"}]:status===429?{message:"later"}:"reason"},status);
   }
+  if(mode==="fieldErrors")return json({detail:[{loc:["body",null,"video",2],msg:"missing"},{loc:["body","options"],value:2.0}]},422);
   if(mode==="plain")return new Response(" plain failure ",{status:400});
   if(mode==="invalid")return new Response("not JSON");
   if(path.includes("00000000-0000-0000-0000-000000000000"))return json({},404);
@@ -51,6 +53,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/status")){
     const request_id=decodeURIComponent(path.split("/")[2]);
     poll++;
+    if(mode==="numbered")return new Response('{"request_id":"job","status":"completed","10":{"url":"'+server.url.origin+'/storage/b.png"},"2":{"url":"'+server.url.origin+'/storage/a.png"}}');
+    if(mode==="structured")return json({request_id,status:"failed",error:{message:"invalid input",fields:["image"]}});
+    if(mode==="noStatusId")return json({status:"queued"});
+    if(mode==="recovered"&&poll!==5&&poll<10)return json({detail:"unavailable"},503);
+    if(mode==="recovered"&&poll===5)return json({request_id,status:"queued"});
     if(mode==="transient"&&poll===1)return json({detail:"unavailable"},503);
     if(mode==="transient"&&poll<5)return json({request_id,status:poll===4?"in_progress":"queued"});
     if(["queued","in_progress","failed","canceled","nsfw","unknown"].includes(mode))return json({request_id,status:mode,error:"explanation"});
@@ -60,6 +67,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       cancel_url:{url:"unused"},expires_at:"tomorrow"});
   }
   submission++;
+  if(mode==="retryBody"&&submission===1)return new Response(JSON.stringify({detail:{message:"busy",retry_after_seconds:0.01}}),{status:429,headers:{"retry-after":"invalid"}});
   if(mode==="retry"&&submission<=2)return json({detail:"busy"},submission===1?429:503);
   if(mode==="missingId")return json({status:"queued"});
   return json({request_id:id,status:"queued"});
@@ -166,5 +174,22 @@ await compare(["fetch","job","-o",dest+"/"],"chain");
 await compare(["fetch","job","-o",dest+"/"],"noContent",false);
 await compare(["run","demo/model","--json"],"failed",false);
 await compare(["list","--json"]);
+// Network order matters when one of the nested media files is missing.
+await compare([...estimate,"--json-body","-"],"",true,'{"images":{"10":"~/Z.PNG","2":"~/a.jpg","01":"~/Z.PNG"}}');
+await compare([...estimate,"--json-body","-"],"",false,'{"images":{"10":"~/Z.PNG","2":"~/missing.jpg"}}');
+await compare([...estimate,"--arg","\ufeffprompt\ufeff=test","--json"],"fieldErrors",false);
+await compare(["fetch","job","-o",dest,"--json"],"numbered");
+await compare(["estimate","\ufeffdemo/model\ufeff","--arg","seed=9007199254740993","--json"]);
+await compare(["fetch","job","-o",dest+"/missing/../clip.png","--json"],"one");
+await compare(["status","job","--follow","--json"],"recovered");
+await compare(submit,"retryBody");
+const tracked="job-"+(count-1);
+await compare(["fetch",tracked,"-o",dest,"--json"],"secondFailed",false);
+await compare(["status",tracked,"--json"],"structured");
+await compare(["status",tracked,"--json"],"noStatusId");
+await compare(["status",tracked,"--follow"],"structured",false);
+await compare(["fetch",tracked,"--json"],"structured",false);
+await compare(["list","--limit","1"]);
+await compare(["list","--limit","1","--json"]);
 server.stop(true);
 console.log("Matched",count,"Higgsfield CLI cases including requests, retries, transfer bytes and cache records");

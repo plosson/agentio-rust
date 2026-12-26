@@ -118,7 +118,7 @@ impl Api<'_> {
                             post.send_empty()
                         } else {
                             post.header("Content-Type", "application/json")
-                                .send_json(data)
+                                .send(js_json(data, false).as_bytes())
                         }
                     }
                 }
@@ -218,7 +218,7 @@ impl Api<'_> {
                     ) {
                         let raw = v
                             .get("status")
-                            .map(Value::to_string)
+                            .map(|s| js_json(s, false))
                             .unwrap_or_else(|| "undefined".into());
                         return Err(Error(
                             "API_ERROR",
@@ -349,7 +349,7 @@ pub(super) fn save(urls: &[String], id: &str, output: Option<&str>) -> Result<Ve
     if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
         return Err(invalid("Invalid request id"));
     }
-    let target = std::path::absolute(output.unwrap_or("."))?;
+    let target = paths::resolve(output.unwrap_or("."))?;
     let folder = target.is_dir() || output.is_none_or(|s| s.ends_with(['/', '\\']));
     let mut paths = Vec::new();
     for (i, u) in urls.iter().enumerate() {

@@ -90,12 +90,8 @@ impl Failure {
             ),
         };
         // The reference applies Number(null) when the header is absent.
-        let after = header
-            .unwrap_or("0")
-            .trim()
-            .parse::<f64>()
+        let after = Duration::try_from_secs_f64(provider_number(&json!(header)))
             .ok()
-            .and_then(|n| Duration::try_from_secs_f64(n).ok())
             .or_else(|| Duration::try_from_secs_f64(d["retry_after_seconds"].as_f64()?).ok());
         Self {
             error: Error(code, msg),
@@ -122,17 +118,13 @@ fn detail_of(d: &Value, raw: &str) -> String {
                 let location = items(e, "loc")
                     .iter()
                     .filter(|v| *v != "body")
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| v.to_string())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(".");
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let location = js_join(&location, ".");
                 let msg = e["msg"]
                     .as_str()
                     .map(str::to_owned)
-                    .unwrap_or_else(|| e.to_string());
+                    .unwrap_or_else(|| js_json(e, false));
                 if location.is_empty() {
                     msg
                 } else {
@@ -142,7 +134,7 @@ fn detail_of(d: &Value, raw: &str) -> String {
             .collect::<Vec<_>>()
             .join("; ");
     }
-    let raw = raw.trim();
+    let raw = raw.trim_matches(js_space);
     if raw.is_empty() || raw.starts_with('<') || raw.encode_utf16().count() >= 300 {
         "no details".into()
     } else {

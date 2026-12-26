@@ -46,7 +46,9 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
 }
 fn outputs(v: &Value) -> Vec<String> {
     let mut urls = Vec::new();
-    for (k, x) in v.as_object().into_iter().flatten() {
+    let mut fields: Vec<_> = v.as_object().into_iter().flatten().collect();
+    fields.sort_by_key(|(key, _)| js_index(key));
+    for (k, x) in fields {
         if matches!(k.as_str(), "status_url" | "cancel_url") {
             continue;
         }
@@ -63,6 +65,11 @@ fn outputs(v: &Value) -> Vec<String> {
         }
     }
     urls
+}
+fn print_error(record: &Value) {
+    if js_truthy(&record["error"]) {
+        println!("  Error: {}", js_label(&record["error"]));
+    }
 }
 struct History(PathBuf);
 impl History {
@@ -108,7 +115,7 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
             let mut rows = history.read();
             rows.truncate(n);
             if json {
-                println!("{:#}", Value::Array(rows))
+                println!("{}", js_json(&Value::Array(rows), true))
             } else {
                 if rows.is_empty() {
                     println!("No requests")
@@ -121,7 +128,7 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
                         text(&r, "model"),
                         text(&r, "createdAt")
                     );
-                    opt(&r, "error", "  Error");
+                    print_error(&r);
                     for path in items(&r, "outputs") {
                         println!("  Saved: {}", path.as_str().unwrap_or_default())
                     }
@@ -166,7 +173,7 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
         _ => return Err(invalid("Unknown Higgsfield command")),
     }
     let id = if matches!(op.as_str(), "run" | "estimate") {
-        let model = a.arg(0)?.trim().trim_matches('/');
+        let model = a.arg(0)?.trim_matches(js_space).trim_matches('/');
         if op == "run" {
             ctx.writable("submit generations")?
         }
@@ -182,12 +189,12 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
                 let price = result["usd"]
                     .as_str()
                     .map(str::to_owned)
-                    .unwrap_or_else(|| result["usd"].to_string());
+                    .unwrap_or_else(|| js_json(&result["usd"], false));
                 println!("{}{}", '$', price)
             } else if !json && result["pricing_description"].is_string() {
                 println!("{}", text(&result, "pricing_description"))
             } else {
-                println!("{result:#}")
+                println!("{}", js_json(&result, true))
             }
             return Ok(());
         }
@@ -219,11 +226,18 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
             "Request {id} is {state}\nSuggestion: Wait for it: agentio higgsfield fetch {id} --wait"
         )));
     }
-    let id = v["request_id"].as_str().unwrap_or(&id);
+    // A status response without an ID must not change the history entry
+    // for the ID supplied on the command line.
+    let id = js_field(&v, "request_id");
     let urls = outputs(&v);
-    let mut update = json!({"requestId":id,"status":state});
-    let mut view = json!({"requestId":id,"status":state,"outputs":urls});
-    if !text(&v, "error").is_empty() {
+    let mut update = json!({});
+    if let Some(request_id) = v.get("request_id") {
+        update["requestId"] = request_id.clone();
+    }
+    update["status"] = state.into();
+    let mut view = update.clone();
+    view["outputs"] = json!(urls);
+    if js_truthy(&v["error"]) {
         view["error"] = v["error"].clone();
         update["error"] = v["error"].clone()
     }
@@ -235,13 +249,15 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
     if v["expires_at"].is_string() {
         view["expiresAt"] = v["expires_at"].clone()
     }
-    history.update(update)?;
+    if v["request_id"].is_string() {
+        history.update(update)?;
+    }
     let failed = matches!(state, "failed" | "canceled" | "nsfw");
     if json {
-        println!("{view:#}")
+        println!("{}", js_json(&view, true))
     } else if !failed || op == "status" {
         println!("Request: {id}\n  Status: {state}");
-        opt(&view, "error", "  Error");
+        print_error(&view);
         if let Some(paths) = view["saved"].as_array() {
             for p in paths {
                 println!("  Saved: {}", p.as_str().unwrap_or_default())
@@ -254,10 +270,10 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
         opt(&view, "expiresAt", "  Expires")
     }
     if failed && (op != "status" || wait) {
-        let why = if text(&v, "error").is_empty() {
+        let why = if !js_truthy(&v["error"]) {
             String::new()
         } else {
-            format!(": {}", text(&v, "error"))
+            format!(": {}", js_label(&v["error"]))
         };
         let msg = match state {
             "failed" => {
