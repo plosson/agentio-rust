@@ -39,6 +39,20 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(max==="15")return Response.json({items:{}});
     if(max==="16")return Response.json(null);
   }
+  if(req.method==="GET" && path.endsWith("/widezone")){
+    return new Response('{"timeZone":"America/Chicago","metadata":1e400}',{headers:{"Content-Type":"application/json"}});
+  }
+  if(req.method==="GET" && path.endsWith("/hugeguest")){
+    const extra="[".repeat(540)+"0"+"]".repeat(540);
+    const raw=JSON.stringify({...event,attendees:[{email:"old@example.org",self:true,extra:"oversized"}]});
+    return new Response(raw.replace('"oversized"',extra),{headers:{"Content-Type":"application/json"}});
+  }
+  if(req.method==="GET" && (path.endsWith("/overflow")||path.endsWith("/extended"))){
+    // Valid JSON in fields the edit does not touch must not hide attendees
+    // or make a recurring event lose its original time zone.
+    const extra=path.endsWith("/overflow")?"1e400":"[".repeat(540)+"0"+"]".repeat(540);
+    return new Response('{"metadata":'+extra+','+JSON.stringify(event).slice(1),{headers:{"Content-Type":"application/json"}});
+  }
   if(req.method==="GET" && path.endsWith("/guests"))return Response.json({...event,attendees:[
     {email:"Guest@example.org",optional:true,comment:"keep",responseStatus:"accepted",additionalGuests:2},
     {email:"owner@example.org",self:true,comment:"previous",responseStatus:"tentative",displayName:"Owner"},
@@ -185,6 +199,33 @@ async function check(args:string[],options={}){
   count++;
 }
 try {
+  await check(["create","widezone","--summary","Series","--from",start,"--to",end,"--rrule","RRULE:FREQ=WEEKLY"]);
+  assert.equal((calls.at(-1) as any).body.start.timeZone,"America/Chicago");
+  for(const id of ["overflow","extended"]){
+    await check(["update","primary",id,"--add-attendee","new@example.org","--from",start]);
+    const edit=(calls.at(-1) as any).body;
+    assert.deepEqual(edit.attendees,[...event.attendees,{email:"new@example.org",responseStatus:"needsAction"}]);
+    assert.deepEqual(edit.end,{dateTime:end,timeZone:"Europe/Brussels"});
+    await check(["respond","primary",id,"--status","accepted"]);
+    assert.deepEqual((calls.at(-1) as any).body.attendees,[{...event.attendees[0],responseStatus:"accepted"},event.attendees[1]]);
+  }
+  await check(["update","primary","hugeguest","--from",start,"--to",end]);
+  assert.deepEqual((calls.at(-1) as any).body,{start:event.start,end:{dateTime:end,timeZone:"Europe/Brussels"}});
+  // An attendee array that cannot be represented losslessly must never
+  // be replaced with just the newly added guest.
+  for(const operation of [["update","--add-attendee","new@example.org"],["respond","--status","accepted"]]){
+    calls.length=0;
+    const [op,...flags]=operation;
+    const argv=["gcal",op,"primary","hugeguest",...flags];
+    const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","google::comparison::fixture","--ignored","--nocapture"],{
+      env:{...process.env,GOOGLE_CASE:JSON.stringify(argv),GOOGLE_FIXTURE:url+"/calendar/v3"},
+      stdout:"pipe",stderr:"pipe",stdin:"ignore"
+    });
+    const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+    assert.equal(code,0,err);
+    assert.match(out,/API_ERROR: Failed to .* event: Could not decode the Google response/);
+    assert.deepEqual(calls.map((r:any)=>r.method),["GET"]);
+  }
   for(const args of [
     ["calendars","--limit","18"],["calendars","--limit","19"],
     ["get","primary","badrules"],["update","primary","badrules","--summary","New"],

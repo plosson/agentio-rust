@@ -295,8 +295,13 @@ struct CalendarApi<'a> {
 }
 impl CalendarApi<'_> {
     fn call(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
-        self.client
-            .request(method, path, payload)
+        self.checked(method, self.client.request(method, path, payload))
+    }
+    fn edit_source(&self, path: &str, fields: &[&str]) -> Result<Value> {
+        self.checked("GET", self.client.get_fields(path, fields))
+    }
+    fn checked(&self, method: &str, reply: Result<Value>) -> Result<Value> {
+        reply
             .and_then(|mut data| {
                 // Update and RSVP read the raw event to build a patch.
                 // Only parse the event returned by the final write.
@@ -342,7 +347,7 @@ fn calendar_zone(client: &CalendarApi, calendar: &str, id: &str) -> Result<Value
     let read = |path: &str, field: &str, expression: &str| -> Result<Option<Value>> {
         let data = client
             .client
-            .request("GET", path, Value::Null)
+            .get_fields(path, &[field])
             .and_then(|data| {
                 // Only a missing or falsy field triggers the account fallback.
                 // A null response must stop the write.
@@ -406,7 +411,23 @@ fn event_body(
         || (tz.is_some() && (start.is_none() || end.is_none()))
         || (!all_day && (start.is_some() || end.is_some()) && tz.is_none());
     let current = if !create && needs_current {
-        client.get(path)?
+        // Only a merge reuses existing attendees. A time-only edit must
+        // still work when unrelated guest metadata exceeds the JSON limit.
+        let mut fields = Vec::new();
+        if a.has("add-attendee") {
+            fields.push("attendees");
+        }
+        if tz.is_none() && !all_day {
+            fields.extend(["start", "end", "recurrence"]);
+        } else if tz.is_some() {
+            if start.is_none() {
+                fields.push("start");
+            }
+            if end.is_none() {
+                fields.push("end");
+            }
+        }
+        client.edit_source(path, &fields)?
     } else {
         Value::Null
     };
@@ -564,7 +585,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 .get("status")
                 .filter(|s| matches!(*s, "accepted" | "declined" | "tentative"))
                 .ok_or_else(|| invalid("Invalid response status"))?;
-            let mut current = client.get(&path)?;
+            let mut current = client.edit_source(&path, &["attendees"])?;
             let index = response::self_index(&current).map_err(|e| write_error("respond to", e))?;
             let mut people = current["attendees"].take();
             let person = &mut people[index];

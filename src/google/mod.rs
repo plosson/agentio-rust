@@ -186,6 +186,16 @@ impl<'a> Client<'a> {
         token: &str,
         payload: Value,
     ) -> Result<ureq::http::Response<Value>> {
+        self.send_decoded(method, path, token, payload, &[])
+    }
+    fn send_decoded(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        payload: Value,
+        fields: &[&str],
+    ) -> Result<ureq::http::Response<Value>> {
         let url = format!("{}{path}", self.base);
         sdk_request(method, || {
             let reply = services::request_following_redirects(
@@ -206,7 +216,10 @@ impl<'a> Client<'a> {
             } else {
                 1024 * 1024
             };
-            let data = match read_sdk_data(reply, limit) {
+            // Error envelopes always need the full SDK decoder, even when
+            // the successful lookup only reads a subset of the fields.
+            let fields = if status.is_success() { fields } else { &[] };
+            let data = match read_sdk_fields(reply, limit, fields) {
                 Ok(data) if status.is_success() => data,
                 Ok(data) => api_error_data(status.as_u16(), data, token),
                 Err(e) if e.0 == "NETWORK_ERROR" || status.is_success() => return Err(e),
@@ -355,9 +368,24 @@ impl<'a> Client<'a> {
         path: &str,
         payload: Value,
     ) -> std::result::Result<Value, (u16, Value, Error)> {
+        self.request_decoded(method, path, payload, &[])
+    }
+
+    fn get_fields(&self, path: &str, fields: &[&str]) -> Result<Value> {
+        self.request_decoded("GET", path, Value::Null, fields)
+            .map_err(|(_, _, err)| err)
+    }
+
+    fn request_decoded(
+        &self,
+        method: &str,
+        path: &str,
+        payload: Value,
+        fields: &[&str],
+    ) -> std::result::Result<Value, (u16, Value, Error)> {
         let token = self.token().map_err(|e| (0, Value::Null, e))?;
         let response = self
-            .send(method, path, token, payload)
+            .send_decoded(method, path, token, payload, fields)
             .map_err(|e| (0, Value::Null, e))?;
         let status = response.status();
         if !status.is_success() {
@@ -397,7 +425,15 @@ fn api_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
 // A completed malformed JSON response becomes text, but a broken transfer
 // is still an error. Raw fetch callers use the strict JSON reader below.
 fn read_sdk_data(reply: ureq::http::Response<ureq::Body>, limit: u64) -> Result<Value> {
-    Ok(match sdk_payload(reply, limit)? {
+    read_sdk_fields(reply, limit, &[])
+}
+
+fn read_sdk_fields(
+    reply: ureq::http::Response<ureq::Body>,
+    limit: u64,
+    fields: &[&str],
+) -> Result<Value> {
+    Ok(match sdk_payload_with_fields(reply, limit, fields)? {
         SdkPayload::Data(value) => value,
         SdkPayload::Blob(..) => json!({}),
     })
@@ -408,7 +444,15 @@ enum SdkPayload {
     Blob(usize, String),
 }
 
-fn sdk_payload(mut reply: ureq::http::Response<ureq::Body>, limit: u64) -> Result<SdkPayload> {
+fn sdk_payload(reply: ureq::http::Response<ureq::Body>, limit: u64) -> Result<SdkPayload> {
+    sdk_payload_with_fields(reply, limit, &[])
+}
+
+fn sdk_payload_with_fields(
+    mut reply: ureq::http::Response<ureq::Body>,
+    limit: u64,
+    fields: &[&str],
+) -> Result<SdkPayload> {
     if reply.status() == 204 {
         return Ok(SdkPayload::Data(Value::String(String::new())));
     }
@@ -440,10 +484,45 @@ fn sdk_payload(mut reply: ureq::http::Response<ureq::Body>, limit: u64) -> Resul
         return Ok(SdkPayload::Blob(bytes.len(), ty));
     }
     let text = api_text(&bytes);
-    if is_json && let Ok(value) = parse_bounded(text.as_bytes()) {
-        return Ok(SdkPayload::Data(value));
+    if is_json {
+        if let Ok(value) = parse_bounded(text.as_bytes()) {
+            return Ok(SdkPayload::Data(value));
+        }
+        // A valid object can exceed the decoder's depth or number range in
+        // unrelated metadata. Never plan an edit as if its fields were absent.
+        if !fields.is_empty()
+            && let Some(data) = recover_fields(&text, fields)?
+        {
+            return Ok(SdkPayload::Data(data));
+        }
     }
     Ok(SdkPayload::Data(Value::String(text.into_owned())))
+}
+
+fn recover_fields(text: &str, fields: &[&str]) -> Result<Option<Value>> {
+    use serde_json::value::RawValue;
+    let invalid = || {
+        Error(
+            "API_ERROR",
+            "Could not decode the Google response needed for this edit".into(),
+        )
+    };
+    let Ok(object) = serde_json::from_str::<std::collections::HashMap<String, &RawValue>>(text)
+    else {
+        // Preserve the SDK fallback for malformed JSON, but never silently
+        // discard valid object keys that cannot be represented in Rust.
+        if text.trim_start().starts_with('{') && serde_json::from_str::<&RawValue>(text).is_ok() {
+            return Err(invalid());
+        }
+        return Ok(None);
+    };
+    let mut data = json!({});
+    for &key in fields {
+        if let Some(raw) = object.get(key) {
+            data[key] = parse_bounded(raw.get().as_bytes()).map_err(|_| invalid())?;
+        }
+    }
+    Ok(Some(data))
 }
 
 #[test]
