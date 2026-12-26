@@ -213,8 +213,11 @@ impl<'a> Transport<'a> {
             .is_some_and(|s| s.contains("text/event-stream"));
         const LIMIT: u64 = 16 * 1024 * 1024;
         let rpc = if sse && ok {
-            let reader = response.body_mut().as_reader().take(LIMIT);
-            read_event(BufReader::new(reader), id)?
+            read_event(
+                BufReader::new(response.body_mut().as_reader()),
+                id,
+                LIMIT as usize,
+            )?
         } else {
             crate::services::response_json(response.body_mut(), LIMIT)
         };
@@ -257,28 +260,54 @@ impl<'a> Transport<'a> {
 }
 // Each SSE data block is one JSON-RPC message. Ignore unrelated IDs
 // and notifications, but print progress until the requested reply arrives.
-fn read_event(reader: impl BufRead, id: u32) -> Result<Option<Value>> {
+fn read_event(mut reader: impl BufRead, id: u32, limit: usize) -> Result<Option<Value>> {
+    // Limit a single message, not the stream. Heartbeats and completed
+    // notifications must not consume the budget for a later response.
     let mut data = String::new();
-    for (index, line) in reader
-        .split(b'\n')
-        .chain(std::iter::once(Ok(Vec::new())))
-        .enumerate()
-    {
-        let bytes = line?;
-        let line = if index == 0 {
+    let mut bytes = Vec::new();
+    let mut first = true;
+    loop {
+        bytes.clear();
+        // Allow the field prefix, BOM and CRLF in addition to the payload.
+        let line_limit = limit + 10;
+        let size = reader
+            .by_ref()
+            .take(line_limit as u64)
+            .read_until(b'\n', &mut bytes)?;
+        let complete = bytes.last() == Some(&b'\n');
+        if complete {
+            bytes.pop();
+        }
+        let line = if first {
+            first = false;
             crate::services::fetch_text(&bytes)
         } else {
             String::from_utf8_lossy(&bytes)
         };
         let line = line.strip_suffix('\r').unwrap_or(&line);
         if let Some(s) = line.strip_prefix("data:") {
-            data.push_str(s.trim_start_matches(js_space));
+            let payload = s.trim_start_matches(js_space);
+            if data.len() + payload.len() > limit || (!complete && size == line_limit) {
+                return Err(Error(
+                    "API_ERROR",
+                    "MCP event exceeds the response size limit".into(),
+                ));
+            }
+            data.push_str(payload);
             data.push('\n');
+        } else if !complete && size == line_limit {
+            // Discard the rest of a long comment or unrecognized field.
+            reader.skip_until(b'\n')?;
         }
         if !line.is_empty() {
             continue;
         }
-        if let Ok(v) = serde_json::from_str::<Value>(&data) {
+        if !data.is_empty()
+            && let Ok(v) = serde_json::from_str::<Value>(&data)
+        {
+            if v.is_null() {
+                return Err(no_object("null", "message.id"));
+            }
             if v["id"].as_f64() == Some(f64::from(id))
                 && (v.get("result").is_some() || v.get("error").is_some())
             {
@@ -292,9 +321,31 @@ fn read_event(reader: impl BufRead, id: u32) -> Result<Option<Value>> {
                 eprintln!("progress: {params}");
             }
         }
+        if size == 0 {
+            return Ok(None);
+        }
         data.clear();
     }
-    Ok(None)
+}
+
+#[test]
+fn stream_limits_apply_to_individual_messages() {
+    // Force boundaries inside the BOM, UTF-8 characters and line endings.
+    let stream = format!(
+        "\u{feff}:{}\r\ndata: {{\"id\":9,\"result\":0}}\n\ndata: {{\"id\":1,\r\ndata: \"result\":\"é\"}}",
+        "x".repeat(200)
+    );
+    let reader = BufReader::with_capacity(2, stream.as_bytes());
+    assert_eq!(read_event(reader, 1, 32).unwrap().unwrap()["result"], "é");
+    for event in [
+        "data: 123456789012345678901234567890123456789012345",
+        "data: 1234567890123456\ndata: 1234567890123456\n\n",
+    ] {
+        assert_eq!(
+            read_event(event.as_bytes(), 1, 32).unwrap_err().0,
+            "API_ERROR"
+        );
+    }
 }
 
 // JavaScript treats integral JSON decimals and integers as the same
@@ -349,17 +400,41 @@ fn decode(mut rpc: Value) -> Result<Option<Value>> {
 }
 impl Drop for Transport<'_> {
     fn drop(&mut self) {
-        if self.session.is_some() {
-            let mut req = self.agent.delete(self.url.as_str());
-            for (k, v) in self.headers(None, &Value::Null) {
-                req = req.header(k, v)
-            }
-            let _ = req
-                .config()
-                .timeout_global(Some(Duration::from_secs(5)))
-                .build()
-                .call();
+        if self.session.is_none() {
+            return;
         }
+        // Unlike JSON-RPC POSTs, legacy session cleanup follows redirects.
+        // Never forward the session ID or custom headers to another origin.
+        let headers = self.headers(None, &Value::Null);
+        let _ = crate::services::redirect_chain(
+            "DELETE",
+            self.url.as_str(),
+            Some(Duration::from_secs(5)),
+            crate::services::FETCH_REDIRECT_LIMIT,
+            |_| (),
+            |method, url, same_origin, remaining| {
+                if !same_origin {
+                    return Err(());
+                }
+                let mut req = if method == "GET" {
+                    self.agent.get(url)
+                } else {
+                    self.agent.delete(url)
+                };
+                for (key, value) in &headers {
+                    // A 303 converts DELETE to GET and drops the content type.
+                    if method == "GET" && key.eq_ignore_ascii_case("content-type") {
+                        continue;
+                    }
+                    req = req.header(key.as_str(), value.as_str());
+                }
+                req.config()
+                    .timeout_global(remaining)
+                    .build()
+                    .call()
+                    .map_err(|_| ())
+            },
+        );
     }
 }
 
