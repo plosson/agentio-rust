@@ -10,6 +10,8 @@ use archive::{Archive, Failure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use identity::{RecipientError, target};
 use serde_json::{Value, json};
+use std::fs::File;
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncBufReadExt;
 use whatsapp_rust::{download::DownloadLimits, pair_code::PairCodeOptions, prelude::*};
@@ -33,13 +35,15 @@ fn valid_jid(j: &str) -> bool {
 fn phone(j: &str) -> Option<String> {
     j.strip_suffix("@s.whatsapp.net").map(|s| format!("+{s}"))
 }
-async fn download(client: &Client, msg: &wa::Message) -> Result<Vec<u8>, Failure> {
+async fn download(client: &Client, msg: &wa::Message) -> Result<File, Failure> {
     let m = msg.get_base_message();
-    let limits = DownloadLimits::new(105000000, 104857600);
+    let limits = DownloadLimits::default();
     macro_rules! fetch {
         ($field:ident) => {
             if let Some(x) = m.$field.as_option() {
-                return Ok(client.download(x, limits).await?);
+                return Ok(client
+                    .download_to_writer(x, tempfile::tempfile()?, limits)
+                    .await?);
             }
         };
     }
@@ -136,7 +140,13 @@ async fn read_chat(
     let chat = db.lock().unwrap().read_summary(id)?;
     Ok(json!({"chat":chat,"messages":messages,"receiptsSent":count}))
 }
-async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Result<Value, Failure> {
+async fn handle(
+    client: &Arc<Client>,
+    db: &Db,
+    state: &State,
+    r: &Value,
+    file: &mut Option<File>,
+) -> Result<Value, Failure> {
     let op = s(r, "op");
     let p = &r["params"];
     let limit = |k: &str| p[k].as_u64().unwrap_or(20).clamp(1, 500) as usize;
@@ -237,7 +247,12 @@ async fn handle(client: &Arc<Client>, db: &Db, state: &State, r: &Value) -> Resu
             )
             .await
         }
-        "media" => media::fetch(client, state, db, &jid, &id, raw, s(p, "id")).await,
+        "media" => {
+            let (metadata, content) =
+                media::fetch(client, state, db, &jid, &id, raw, s(p, "id")).await?;
+            *file = Some(content);
+            Ok(metadata)
+        }
         _ => Err("Unknown session operation".into()),
     }
 }
@@ -440,9 +455,10 @@ let _=db.add(&chat,json!({"id":ctx.info.id.to_string(),"at":ctx.info.timestamp.a
     }
     while let Some(line) = input.next_line().await? {
         let request: Value = serde_json::from_str(&line)?;
+        let mut file = None;
         let result = match tokio::time::timeout(
             std::time::Duration::from_secs(if request["op"] == "media" { 250 } else { 45 }),
-            handle(&client, &db, &state, &request),
+            handle(&client, &db, &state, &request, &mut file),
         )
         .await
         {
@@ -456,7 +472,12 @@ let _=db.add(&chat,json!({"id":ctx.info.id.to_string(),"at":ctx.info.timestamp.a
             }
             Err(_) => json!({"error":"WhatsApp operation timed out"}),
         };
-        println!("{result}")
+        send_reply(
+            std::io::stdout().lock(),
+            result,
+            file,
+            init_frame["binaryMedia"] == true,
+        )?;
     }
     if client.shutdown().await.is_clean() {
         reset_if_unlinked(&database, &db).await?;
@@ -465,6 +486,64 @@ let _=db.add(&chat,json!({"id":ctx.info.id.to_string(),"at":ctx.info.timestamp.a
     }
     Ok(())
 }
+// The SDK returns a rewound file only after checking the integrity of the
+// complete download. Never send provisional plaintext from a retry.
+fn send_reply(
+    mut out: impl Write,
+    mut reply: Value,
+    file: Option<File>,
+    binary: bool,
+) -> std::io::Result<()> {
+    if let Some(mut file) = file {
+        if binary {
+            let length = file.metadata()?.len();
+            reply["mediaLength"] = length.into();
+            writeln!(out, "{reply}")?;
+            if std::io::copy(&mut file, &mut out)? != length {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            return out.flush();
+        }
+        // A running daemon from before the binary framing change can still
+        // start a newly installed worker.
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        reply["result"]["bytes"] = STANDARD.encode(bytes).into();
+    }
+    writeln!(out, "{reply}")?;
+    out.flush()
+}
+
+#[test]
+fn media_reply_encoding() {
+    use std::io::Seek;
+    for binary in [true, false] {
+        for bytes in [b"\x00\n\xff{}\n".as_slice(), b""] {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(bytes).unwrap();
+            file.rewind().unwrap();
+            let mut out = Vec::new();
+            send_reply(&mut out, json!({"result":{"id":"m"}}), Some(file), binary).unwrap();
+            let mut parts = out.splitn(2, |b| *b == b'\n');
+            let header: Value = serde_json::from_slice(parts.next().unwrap()).unwrap();
+            let body = parts.next().unwrap();
+            if binary {
+                assert_eq!(
+                    header,
+                    json!({"result":{"id":"m"},"mediaLength":bytes.len()})
+                );
+                assert_eq!(body, bytes);
+            } else {
+                assert_eq!(
+                    header,
+                    json!({"result":{"id":"m","bytes":STANDARD.encode(bytes)}})
+                );
+                assert!(body.is_empty());
+            }
+        }
+    }
+}
+
 #[test]
 fn encrypted_archive() {
     let fixture = history_tests::FixtureDb::new("archive");

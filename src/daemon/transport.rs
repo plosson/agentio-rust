@@ -4,7 +4,7 @@ use super::Reply;
 use http_body_util::{BodyExt, Full};
 use hyper::{
     Method,
-    body::{Body, Bytes, Incoming},
+    body::{Body, Bytes, Frame, Incoming, SizeHint},
     server::conn::http1,
     service::service_fn,
 };
@@ -13,7 +13,9 @@ use std::{
     convert::Infallible,
     io,
     net::{SocketAddr, TcpListener, ToSocketAddrs},
+    pin::Pin,
     sync::{Arc, mpsc},
+    task::{Context, Poll, ready},
     thread,
     time::Duration,
 };
@@ -24,7 +26,57 @@ use zeroize::Zeroizing;
 // Match Bun.serve idleTimeout for long-running session requests.
 const IDLE: Duration = Duration::from_secs(255);
 
-type Wire = hyper::Response<Full<Bytes>>;
+type Wire = hyper::Response<Output>;
+
+struct Download {
+    file: tokio::fs::File,
+    remaining: u64,
+    // Keep the session slot charged until Hyper is done or the peer disconnects.
+    _permit: Arc<()>,
+}
+enum Output {
+    Buffered(Full<Bytes>),
+    Media(Download),
+}
+impl Body for Output {
+    type Data = Bytes;
+    type Error = io::Error;
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Buffered(data) => data.size_hint(),
+            Self::Media(download) => SizeHint::with_exact(download.remaining),
+        }
+    }
+    fn is_end_stream(&self) -> bool {
+        self.size_hint().exact() == Some(0)
+    }
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        use tokio::io::{AsyncRead, ReadBuf};
+        match self.get_mut() {
+            Self::Buffered(data) => Pin::new(data)
+                .poll_frame(cx)
+                .map(|frame| frame.map(|v| Ok(v.unwrap()))),
+            Self::Media(download) => {
+                if download.remaining == 0 {
+                    return Poll::Ready(None);
+                }
+                let mut bytes = vec![0; download.remaining.min(65536) as usize];
+                let mut buf = ReadBuf::new(&mut bytes);
+                ready!(Pin::new(&mut download.file).poll_read(cx, &mut buf))?;
+                let count = buf.filled().len();
+                if count == 0 {
+                    return Poll::Ready(Some(Err(io::ErrorKind::UnexpectedEof.into())));
+                }
+                download.remaining -= count as u64;
+                bytes.truncate(count);
+                Poll::Ready(Some(Ok(Frame::data(bytes.into()))))
+            }
+        }
+    }
+}
 
 // Bun.serve accepts up to 128 MiB. Charge growing buffers to the whole
 // listener, including requests queued for the vault owner. The first 64 KiB
@@ -75,7 +127,7 @@ pub(super) struct Request {
     peer: SocketAddr,
     body: Upload,
     mcp_too_large: bool,
-    reply: oneshot::Sender<Reply>,
+    reply: oneshot::Sender<(Reply, Option<Download>)>,
 }
 impl Request {
     pub fn url(&self) -> &str {
@@ -97,7 +149,17 @@ impl Request {
         &self.body.bytes
     }
     pub fn respond(self, reply: Reply) -> Result<(), Reply> {
-        self.reply.send(reply)
+        self.reply.send((reply, None)).map_err(|(reply, _)| reply)
+    }
+    pub fn respond_file(self, headers: Reply, file: std::fs::File, length: u64, permit: Arc<()>) {
+        let _ = self.reply.send((
+            headers,
+            Some(Download {
+                file: tokio::fs::File::from_std(file),
+                remaining: length,
+                _permit: permit,
+            }),
+        ));
     }
     pub fn peer(&self) -> SocketAddr {
         self.peer
@@ -107,7 +169,7 @@ impl Request {
 fn error(status: u16) -> Wire {
     hyper::Response::builder()
         .status(status)
-        .body(Full::default())
+        .body(Output::Buffered(Full::default()))
         .unwrap()
 }
 
@@ -171,7 +233,7 @@ async fn handle(
     {
         return Ok(error(503));
     }
-    let response = match tokio::time::timeout(IDLE, result).await {
+    let (response, download) = match tokio::time::timeout(IDLE, result).await {
         Ok(Ok(response)) => response,
         Ok(Err(_)) => return Ok(error(500)),
         Err(_) => return Ok(error(504)),
@@ -181,7 +243,10 @@ async fn handle(
         builder = builder.header(h.field.as_str().as_str(), h.value.as_str());
     }
     Ok(builder
-        .body(Full::new(Bytes::from(response.into_reader().into_inner())))
+        .body(match download {
+            Some(file) => Output::Media(file),
+            None => Output::Buffered(Full::new(Bytes::from(response.into_reader().into_inner()))),
+        })
         .unwrap_or_else(|_| error(500)))
 }
 

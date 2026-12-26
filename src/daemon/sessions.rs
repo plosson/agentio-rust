@@ -9,7 +9,7 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     os::unix::fs::DirBuilderExt,
     process::{Child, Command, Stdio},
     sync::{
@@ -79,11 +79,12 @@ impl StartFailure {
         }
     }
 }
+type WorkerReply = (Value, Option<(fs::File, u64)>);
 struct Worker {
     key: [u8; 32],
     child: Child,
     input: Option<Sender<Value>>,
-    answers: Receiver<Result<Value>>,
+    answers: Receiver<Result<WorkerReply>>,
     running: Option<(Job, Instant)>,
     probe: Option<(Sender<Result<Value>>, Instant)>,
     queue: VecDeque<Job>,
@@ -171,7 +172,7 @@ impl Worker {
             .spawn()
             .map_err(|_| StartFailure::Unavailable)?;
         let output = child.stdout.take().unwrap();
-        let init = json!({"key":secret,"phone":phone,"pairing":matches!(startup,Startup::Pair(_)),"offline":cfg!(test)});
+        let init = json!({"binaryMedia":true,"key":secret,"phone":phone,"pairing":matches!(startup,Startup::Pair(_)),"offline":cfg!(test)});
         let resumed = match startup {
             Startup::Resume { id, json } => Some((id.to_owned(), json)),
             Startup::Pair(_) => None,
@@ -185,7 +186,7 @@ impl Worker {
             if writeln!(stdin, "{init}").is_err() {
                 return;
             }
-            let mut replies = BufReader::new(output).lines();
+            let mut replies = BufReader::new(output);
             // The child can exit while SQLCipher opens. Report startup only
             // after the worker has answered a private readiness probe.
             if let Some((id, json)) = resumed {
@@ -193,10 +194,10 @@ impl Worker {
                 if writeln!(stdin, "{probe}").is_err() {
                     return;
                 }
-                let Some(Ok(line)) = replies.next() else {
+                let Ok(reply) = read_reply(&mut replies, false) else {
                     return;
                 };
-                if parse_reply(&line).is_ok() {
+                if reply.is_ok() {
                     audit::session(json, SERVICE, &id, "started");
                 }
             }
@@ -204,10 +205,10 @@ impl Worker {
                 if writeln!(stdin, "{cmd}").is_err() {
                     break;
                 }
-                let Some(Ok(line)) = replies.next() else {
+                let Ok(reply) = read_reply(&mut replies, cmd["op"] == "media") else {
                     break;
                 };
-                if tx.send(parse_reply(&line)).is_err() {
+                if tx.send(reply).is_err() {
                     break;
                 }
             }
@@ -259,7 +260,7 @@ impl Worker {
     fn poll(&mut self, id: &str, data: &Value, token: &str) {
         if let Some((tx, deadline)) = self.probe.take() {
             let result = match self.answers.try_recv() {
-                Ok(reply) => reply.map(|v| status(&v, false)),
+                Ok(reply) => reply.map(|(v, _)| status(&v, false)),
                 Err(reason) if Instant::now() < deadline => {
                     let deadline = reply_deadline(reason, deadline);
                     self.probe = Some((tx, deadline));
@@ -326,8 +327,30 @@ fn reply_deadline(reason: TryRecvError, deadline: Instant) -> Instant {
     }
 }
 
-fn parse_reply(line: &str) -> Result<Value> {
-    let mut v: Value = serde_json::from_str(line).map_err(|_| down())?;
+// A successful media frame may append exactly mediaLength raw bytes to
+// its JSON line. Keep one buffered reader across both parts and subsequent
+// commands. On any framing error close the pipe instead of reusing it.
+fn read_reply(reader: &mut impl BufRead, media: bool) -> io::Result<Result<WorkerReply>> {
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    if !line.ends_with('\n') {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let mut v: Value = serde_json::from_str(&line)?;
+    let file = if let Some(length) = v.get("mediaLength") {
+        let length = length
+            .as_u64()
+            .filter(|_| media && v.get("result").is_some() && v.get("error").is_none())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let mut file = tempfile::tempfile()?;
+        if io::copy(&mut reader.take(length), &mut file)? != length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        file.rewind()?;
+        Some((file, length))
+    } else {
+        None
+    };
     if let Some(e) = v["error"].as_str() {
         let code = match text(&v, "code") {
             "NOT_FOUND" => "NOT_FOUND",
@@ -335,9 +358,35 @@ fn parse_reply(line: &str) -> Result<Value> {
             "INVALID_PARAMS" => "INVALID_PARAMS",
             _ => "API_ERROR",
         };
-        return Err(Error(code, e.into()));
+        return Ok(Err(Error(code, e.into())));
     }
-    v.get_mut("result").map(Value::take).ok_or_else(down)
+    Ok(v.get_mut("result")
+        .map(|v| (v.take(), file))
+        .ok_or_else(down))
+}
+
+#[test]
+fn binary_worker_replies() {
+    let header = b"{\"result\":{},\"mediaLength\":4}\n";
+    let next = b"{\"result\":true}\n";
+    let bytes = b"\0\n\xff}";
+    let data = [header.as_slice(), bytes, next].concat();
+    for capacity in [1, 3, 1024] {
+        let mut reader = BufReader::with_capacity(capacity, data.as_slice());
+        let (_, file) = read_reply(&mut reader, true).unwrap().unwrap();
+        let (mut file, len) = file.unwrap();
+        assert_eq!(len, 4);
+        let mut body = Vec::new();
+        file.read_to_end(&mut body).unwrap();
+        assert_eq!(body, bytes);
+        let (result, file) = read_reply(&mut reader, false).unwrap().unwrap();
+        assert!(file.is_none());
+        assert_eq!(result, true);
+    }
+    assert!(read_reply(&mut data.as_slice(), false).is_err());
+    for end in 0..header.len() + bytes.len() {
+        assert!(read_reply(&mut &data[..end], true).is_err());
+    }
 }
 
 struct Operation {
@@ -365,13 +414,13 @@ impl Job {
             allowed(k, SERVICE, id) && (self.command.ro || !effective_read_only(k, entry))
         })
     }
-    fn finish(self, result: Result<Value>) {
+    fn finish(self, result: Result<WorkerReply>) {
         std::thread::spawn(move || {
             let _permit = self.permit;
             if self.command.op == "media"
-                && let Ok(v) = result
+                && let Ok((v, file)) = result
             {
-                let response = media_response(v);
+                let response = media_response(v, file.is_some());
                 if let Some(audit) = self.command.audit {
                     audit.log(
                         if response.status_code().0 == 200 {
@@ -382,15 +431,19 @@ impl Job {
                         None,
                     );
                 }
-                let _ = self.req.respond(response);
+                if let Some((file, length)) = file {
+                    self.req.respond_file(response, file, length, _permit);
+                } else {
+                    let _ = self.req.respond(response);
+                }
                 return;
             }
             if let Some(audit) = self.command.audit {
                 audit.finish(&result);
             }
             let response = match result {
-                Ok(v) if self.command.op == "status" => (200, status(&v, self.command.ro)),
-                Ok(v) => (200, v),
+                Ok((v, _)) if self.command.op == "status" => (200, status(&v, self.command.ro)),
+                Ok((v, _)) => (200, v),
                 Err(e) => error_response(e),
             };
             respond(self.req, response);
@@ -412,12 +465,17 @@ fn status(v: &Value, ro: bool) -> Value {
     }
     result
 }
-fn media_response(body: Value) -> Reply {
-    let Some(bytes) = body["bytes"].as_str().and_then(|encoded| {
+fn media_response(body: Value, binary: bool) -> Reply {
+    let response = if binary {
+        empty_response(200)
+    } else if let Some(bytes) = body["bytes"].as_str().and_then(|encoded| {
         base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .ok()
-    }) else {
+    }) {
+        // Older workers send base64 in their JSON reply.
+        Response::from_data(bytes)
+    } else {
         return json_response(
             502,
             json!({"error":"Invalid media","code":"API_ERROR"}).to_string(),
@@ -427,8 +485,7 @@ fn media_response(body: Value) -> Reply {
     let mime = body["media"]["mimetype"]
         .as_str()
         .unwrap_or("application/octet-stream");
-    let mut r = Response::from_data(bytes)
-        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    let mut r = response.with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
     if !mime.contains(['\r', '\n'])
         && let Ok(h) = Header::from_bytes("Content-Type", mime)
     {
@@ -717,7 +774,7 @@ impl Sessions {
                     let result = if !job.authorized(id, d, &self.token) {
                         Err(denied())
                     } else if job.command.op == "status" {
-                        Ok(json!({"state":state,"detail":detail}))
+                        Ok((json!({"state":state,"detail":detail}), None))
                     } else {
                         Err(inactive_error(id, state, detail))
                     };

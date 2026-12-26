@@ -1,5 +1,6 @@
+import {createHash} from "node:crypto";
 import assert from "node:assert/strict";
-import {existsSync,mkdtempSync,writeFileSync,mkdirSync,rmSync,readdirSync,readFileSync,statSync} from "node:fs";
+import {existsSync,mkdtempSync,writeFileSync,mkdirSync,rmSync,readdirSync,statSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/wa-cli-"),config=home+"/config",out=home+"/downloads",local="fixture-local-token";
 Object.assign(process.env,{HOME:home,AGENTIO_HOME:config,AGENTIO_PASSPHRASE:"temporary whatsapp passphrase",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
@@ -23,9 +24,14 @@ const interrupted=Bun.listen({hostname:"127.0.0.1",port:0,socket:{
   if(socket.data)return;
   socket.data=true;
   const request=chunk.toString();
+  if(request.startsWith("POST /v1/sessions/whatsapp/demo/read ")){
+   const body=JSON.stringify({chat,messages:[messages[2]]});
+   socket.end("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "+body.length+"\r\n\r\n"+body);
+   return;
+  }
   assert(request.startsWith("POST /v1/sessions/whatsapp/demo/media "));
   assert(request.toLowerCase().includes("authorization: bearer "+local));
-  socket.write("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial");
+  socket.write("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=report.pdf\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial");
   setTimeout(()=>socket.end(),80);
  }
 }});
@@ -72,6 +78,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     headers.set("Content-Disposition",names[mode]??('attachment; filename="'+(body.id==="img"?"1970-01-01_00-00-10_img.jpg":"report.pdf")+'"'));
     headers.set("Content-Type",mode==="empty-type"?"":"application/pdf");
   }
+  if(mode==="large"){
+   const file=home+"/large";
+   if(!existsSync(file)){
+    const blob=new Uint8Array(100*1024*1024+1).fill(42);
+    blob[blob.length-1]=99;
+    writeFileSync(file,blob);
+   }
+   return new Response(Bun.file(file),{headers});
+  }
   return new Response(new Uint8Array(1280).fill(42),{headers});
  }
  default:return json({state:"open",account:"+12345678",detail:"",readOnly:op==="reader"});
@@ -92,7 +107,13 @@ async function run(args:string[],rust:boolean,hub:boolean,input:string){
  const [status,stdout,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
  assert(!stdout.includes(key)&&!err.includes(key));
  const files={};
- for(const f of readdirSync(out,{recursive:true}).sort())if(statSync(out+"/"+f).isFile())files[f]=readFileSync(out+"/"+f,"hex");
+ for(const f of readdirSync(out,{recursive:true}).sort()){
+  const path=out+"/"+f;
+  if(statSync(path).isDirectory()){files[f]="directory";continue}
+  const hash=createHash("sha256");
+  for await(const chunk of Bun.file(path).stream())hash.update(chunk);
+  files[f]=[statSync(path).size,hash.digest("hex")];
+ }
  return {status,stdout:args.includes("--json")&&stdout.trim()?stdout.trim().split("\n").map(line=>JSON.parse(line)):stdout,err,calls,files};
 }
 async function check(args:string[],scenario="",ok=true,hub=false,profile="demo",input=""){
@@ -107,8 +128,10 @@ async function check(args:string[],scenario="",ok=true,hub=false,profile="demo",
  count++;
 }
 const read=["read","Team"],pair=["profile","add"],send=["send","Alice","Hi"],download=["download","Team","doc","--out",out],batch=[...read,"--download-media",out];
-for(const path of ["interrupted.png","report.pdf"])
+for(const path of ["interrupted.png","report.pdf","new/nested/report.pdf"])
  await check([...download.slice(0,-1),out+"/"+path],"interrupted",false);
+await check(batch,"interrupted",false);
+await check([...download.slice(0,-1),out+"/new/nested/report.pdf"],"large",true,true);
 for(const hub of [false,true]){
  for(const args of [["status"],["contacts"],["conversations"],read,batch,send,[...pair,"--json"]])
   await check(args,"malformed-json",false,hub);

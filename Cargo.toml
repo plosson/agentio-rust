@@ -13,7 +13,7 @@ serde_cbor_2 = "0.13"
 hkdf = "0.12"
 crypto_box = { version = "0.9", features = ["seal"] }
 rustix = { version = "1", features = ["event", "termios", "process", "system"] }
-tokio = { version = "1", features = ["rt", "net", "time", "sync"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "fs", "io-util"] }
 libsqlite3-sys = { version = "=0.40.0", default-features = false }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql-rsa", "sqlite-bundled", "sqlite-unlock-notify", "chrono", "json", "uuid"] }
 # BIT(1) needs serialized column width. SQLx requires the same offline

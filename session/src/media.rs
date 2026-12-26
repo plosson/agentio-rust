@@ -306,7 +306,7 @@ pub async fn fetch(
     chat: &str,
     raw: &str,
     id: &str,
-) -> Result<Value, Failure> {
+) -> Result<(Value, File), Failure> {
     if id.trim_matches(js_space).is_empty() {
         return Err(
             RecipientError("INVALID_PARAMS", "id must be a non-empty string".into()).into(),
@@ -326,7 +326,10 @@ pub async fn fetch(
     let content = download(client, &msg)
         .await
         .map_err(|e| failure(id, e.as_ref().http_status()))?;
-    Ok(json!({"bytes":STANDARD.encode(content),"media":info["media"],"at":info["at"],"id":id}))
+    Ok((
+        json!({"media":info["media"],"at":info["at"],"id":id}),
+        content,
+    ))
 }
 
 #[cfg(test)]

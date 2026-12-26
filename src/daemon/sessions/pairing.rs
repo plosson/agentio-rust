@@ -120,7 +120,7 @@ impl Pending {
             return Ok(None);
         }
         let v = match self.worker.answers.try_recv() {
-            Ok(reply) => reply?,
+            Ok(reply) => reply?.0,
             Err(TryRecvError::Empty) => return Ok(None),
             Err(TryRecvError::Disconnected) => return Err(down()),
         };

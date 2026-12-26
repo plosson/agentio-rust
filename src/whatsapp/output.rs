@@ -3,7 +3,7 @@ use crate::{
     attachment::{file_error, mkdir},
     cli::paths::resolve as absolute,
 };
-use std::{collections::HashMap, io::Read, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf};
 use unicode_normalization::UnicodeNormalization;
 fn clean(s: &str) -> String {
     let s = s
@@ -180,20 +180,29 @@ fn save_media(
             .unwrap_or(id);
         dest.push(clean(base))
     }
-    if bulk && dest.exists() {
-        return Ok(MediaOutcome::Existing(dest));
-    }
     let dir = dest
         .parent()
         .ok_or_else(|| invalid("Invalid destination"))?;
+    // The hub may suggest an existing name after a transfer has started.
+    // Finish reading even in that case so a broken stream is never counted
+    // as a successful cache hit. Avoid staging data we already have.
+    let write =
+        |e| crate::services::body_disconnect(&e).unwrap_or_else(|| file_error(&dest, "write", e));
+    let mut body = r.body_mut().as_reader();
+    if bulk && dest.exists() {
+        std::io::copy(&mut body, &mut std::io::sink()).map_err(write)?;
+        return Ok(MediaOutcome::Existing(dest));
+    }
+    // Stage on the destination filesystem without creating output directories
+    // until the complete response is available. The remote worker sets its
+    // own size policy. Stream the response without buffering it in memory.
+    let staging = dir.ancestors().find(|p| p.is_dir()).unwrap_or(dir);
+    let mut f =
+        tempfile::NamedTempFile::new_in(staging).map_err(|e| file_error(&dest, "open", e))?;
+    let bytes = std::io::copy(&mut body, &mut f).map_err(write)?;
     mkdir(dir)?;
-    let mut f = tempfile::NamedTempFile::new_in(dir).map_err(|e| file_error(&dest, "open", e))?;
-    let bytes =
-        std::io::copy(&mut r.body_mut().as_reader().take(104857601), &mut f).map_err(|e| {
-            crate::services::body_disconnect(&e).unwrap_or_else(|| file_error(&dest, "write", e))
-        })?;
-    if bytes > 104857600 {
-        return Err(invalid("Media exceeds 100 MiB"));
+    if bulk && dest.exists() {
+        return Ok(MediaOutcome::Existing(dest));
     }
     f.persist_noclobber(&dest).map_err(|err| {
         if err.error.kind() == std::io::ErrorKind::AlreadyExists {

@@ -44,7 +44,7 @@ async function pauseClose(stage){
 }
 for await(const line of createInterface({input:process.stdin})) {
  const {op,key,params,readOnly}=JSON.parse(line);
- if(!op){fresh=!await Bun.file('device.db').exists();await Bun.write('device.db','synthetic');phone=JSON.parse(line).phone;assert.match(key,/^[a-f0-9]{64}$/);assert(!process.env.AGENTIO_PASSPHRASE);continue}
+ if(!op){assert.equal(JSON.parse(line).binaryMedia,true);fresh=!await Bun.file('device.db').exists();await Bun.write('device.db','synthetic');phone=JSON.parse(line).phone;assert.match(key,/^[a-f0-9]{64}$/);assert(!process.env.AGENTIO_PASSPHRASE);continue}
  if(op==="read" && params.chat==="unknown"){
    console.log(JSON.stringify({code:"NOT_FOUND",error:"No known WhatsApp name"}));continue;
  }
@@ -85,6 +85,19 @@ for await(const line of createInterface({input:process.stdin})) {
  case 'contacts':result=[{jid:'demo',source:'push',name:'Demo'}];break;
  case 'conversations':result=[{id:'demo',name:'Demo',unread:2}];break;
  case 'media':
+   if(params.id==='large'||params.id==='empty'){
+     const large=params.id==='large';
+     const length=large?100*1024*1024+1:0;
+     const output=Bun.stdout.writer();
+     output.write(JSON.stringify({result:{id:params.id,at:12,media:{type:"document",mimetype:"application/octet-stream"}},mediaLength:length})+"\n");
+     if(large){
+       const chunk=Buffer.alloc(1024*1024,10);
+       for(let i=0;i<100;i++){output.write(chunk);await output.flush()}
+       output.write(Buffer.from([255]));
+     }
+     await output.flush();
+     continue;
+   }
    if(params.id==='bad'){result={bytes:'!!!'};break}
    if(['hold','lock','restrict'].includes(params.id)){
      await Bun.write(home+'/'+params.id,'started');
@@ -115,6 +128,13 @@ grep -q ABCD-1234 "$HOME/pair"
 grep -q paired "$HOME/pair"
 r whatsapp status > "$HOME/output"
 grep -q "Session: open" "$HOME/output"
+r whatsapp download demo large --out "$HOME/large.bin" > "$HOME/output"
+test "$(wc -c < "$HOME/large.bin")" = 104857601
+test "$(wc -l < "$HOME/large.bin")" = 104857600
+test "$(tail -c 1 "$HOME/large.bin" | od -An -tu1 | tr -d ' ')" = 255
+rm "$HOME/large.bin"
+r whatsapp download demo empty --out "$HOME/empty.bin" > "$HOME/output"
+test -f "$HOME/empty.bin" && test ! -s "$HOME/empty.bin"
 r whatsapp send demo fixture > "$HOME/output"
 grep -q two "$HOME/output"
 r whatsapp conversations > "$HOME/output"
