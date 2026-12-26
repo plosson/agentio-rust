@@ -69,25 +69,25 @@ fn destination(out: Option<&str>, name: &str) -> Result<PathBuf> {
     Ok(paths::resolve(dir)?.join(safe(name, false)))
 }
 fn save(api: &Api, f: &Value, path: &Path) -> Result<(u64, Value)> {
-    let full = if f["urlPrivateDownload"].is_string() {
+    let full = if js_truthy(&f["urlPrivateDownload"]) {
         f.clone()
     } else {
         file_info(api, &js_field(f, "id"))?
     };
-    let url = full["urlPrivateDownload"].as_str().ok_or_else(|| {
-        let mode = full["mode"]
-            .as_str()
-            .map(|m| format!(" ({m} file)"))
+    let name = js_field(&full, "name");
+    if !js_truthy(&full["urlPrivateDownload"]) {
+        let mode = full
+            .get("mode")
+            .filter(|m| js_truthy(m))
+            .map(|m| format!(" ({} file)", js_label(m)))
             .unwrap_or_default();
-        Error(
+        return Err(Error(
             "NOT_FOUND",
-            format!(
-                "Slack offers no download for {}{mode}",
-                js_field(&full, "name")
-            ),
-        )
-    })?;
-    let response = api.download_response(url, &js_field(&full, "name"))?;
+            format!("Slack offers no download for {name}{mode}"),
+        ));
+    }
+    let url = js_field(&full, "urlPrivateDownload");
+    let response = api.download_response(&url, &name)?;
     let bytes = store_response(&full, path, response)?;
     Ok((bytes, full))
 }

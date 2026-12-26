@@ -198,7 +198,6 @@ impl<'a> Api<'a> {
             let page = match method {
                 "users.list" => decode::List::Users.read(&data[key])?,
                 "users.conversations" => decode::List::Conversations.read(&data[key])?,
-                "conversations.list" => decode::List::Channels.read(&data[key])?,
                 _ => items(data, key),
             };
             rows.extend_from_slice(page);

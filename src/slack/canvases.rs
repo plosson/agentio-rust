@@ -96,25 +96,26 @@ fn info(api: &Api, id: &str) -> Result<Value> {
     }
     Ok(res["file"].take())
 }
-fn canvas(raw: &Value) -> Value {
-    let mut v =
-        json!({"id":raw["id"],"title":raw["title"].as_str().unwrap_or_else(||text(raw,"name"))});
-    if !text(raw, "user").is_empty() {
+fn canvas(raw: &Value) -> Result<Value> {
+    let field = |key: &str| raw.get(key).filter(|v| !v.is_null());
+    let blank = json!("");
+    let id = field("id").unwrap_or(&blank);
+    let title = field("title").or_else(|| field("name")).unwrap_or(&blank);
+    let mut v = json!({"id":id,"title":title});
+    if js_truthy(&raw["user"]) {
         v["owner"] = raw["user"].clone()
     }
     for k in ["created", "updated"] {
-        if raw[k] != 0
-            && let Some(s) = channels::iso(&raw[k])
-        {
+        if let Some(s) = decode::optional_date(&raw[k])? {
             v[k] = s.into()
         }
     }
     for (field, key) in [("permalink", "link"), ("linked_channel_id", "channelId")] {
-        if !text(raw, field).is_empty() {
+        if js_truthy(&raw[field]) {
             v[key] = raw[field].clone()
         }
     }
-    v
+    Ok(v)
 }
 fn enrich(api: &Api, rows: &mut [Value]) -> Result<()> {
     use std::collections::{HashMap, HashSet};
@@ -167,27 +168,25 @@ fn list(api: &Api, a: &Args) -> Result<()> {
         let (channel, ids) = channel_ids(api, key)?;
         for id in ids {
             let raw = info(api, &id)?;
-            if owner.is_null() || raw["user"] == owner {
-                let mut row = canvas(&raw);
+            let mut row = canvas(&raw)?;
+            if owner.is_null() || row["owner"] == owner {
                 row["channelId"] = channel["id"].clone();
                 rows.push(row)
             }
         }
     } else {
-        for page in 1..=100 {
+        for page in 1..=decode::MAX_PAGES {
             let res = api.call(
                 "files.list",
                 json!({"types":"canvas","count":100,"page":page,"user":owner}),
             )?;
-            rows.extend(
-                decode::List::Canvases
-                    .read(&res["files"])?
-                    .iter()
-                    .filter(|v| v["filetype"] == "quip")
-                    .map(canvas),
-            );
-            let pages = res["paging"]["pages"].as_u64().unwrap_or(1);
-            truncated = pages > 100;
+            for file in decode::List::Canvases.read(&res["files"])? {
+                if file["filetype"] == "quip" {
+                    rows.push(canvas(file)?);
+                }
+            }
+            let (pages, capped) = decode::page_count(&res);
+            truncated = capped;
             if page >= pages {
                 break;
             }
@@ -385,7 +384,7 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
     let verb = match op {
         "get" => {
             let raw = info(api, &id)?;
-            let mut v = canvas(&raw);
+            let mut v = canvas(&raw)?;
             let url = text(&raw, "url_private_download");
             let html = api.canvas_html(url)?;
             let (md, unconverted) = markdown::markdown(&html, text(&v, "title"))?;
@@ -439,10 +438,13 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
         }
         "share" | "unshare" => access(api, &id, a, op == "share")?,
         "delete" => {
-            let target = info(api, &id)?;
+            let target = canvas(&info(api, &id)?)?;
             if !a.has("yes") {
-                let c = canvas(&target);
-                let name = c["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id);
+                let name = if js_truthy(&target["title"]) {
+                    js_field(&target, "title")
+                } else {
+                    js_field(&target, "id")
+                };
                 if !crate::cli::confirm(&format!(
                     "Delete canvas \"{name}\"? This cannot be undone"
                 ))? {
@@ -456,10 +458,10 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
         }
         _ => return Err(invalid("Unknown canvas operation")),
     };
-    let v = canvas(&match original {
+    let v = match original {
         Some(v) => v,
-        None => info(api, &id)?,
-    });
+        None => canvas(&info(api, &id)?)?,
+    };
     if a.has("json") {
         println!("{:#}", json!({"canvas":v}))
     } else {

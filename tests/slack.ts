@@ -124,6 +124,41 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="linked")Object.assign(root.files[0],{url_private_download:"https://files.slack.com/path"});
   if(mode==="skipped")root.files=["external","hidden_by_limit","tombstone"].map((mode,i)=>({...root.files[0],id:"F00000"+i,mode}));
   const reply={type:"message",ts:"1704067202.000002",thread_ts:root.ts,text:"Hello",user:"U02"};
+  if(mode.startsWith("date:")){
+    const created=JSON.parse(mode.slice(5));
+    const file={id:"F000002",filetype:"quip",name:"Draft",created,updated:"1704000000.125"};
+    if(method==="files.list")return ok({files:[file,{filetype:"quip",title:"Untitled"}],paging:{pages:2}});
+    if(method==="files.info")return ok({file});
+    const channel={...channels[0],created};
+    if(method==="conversations.list")return page("channels",[channel]);
+    if(method==="conversations.info")return ok({channel});
+  }
+  if(mode.startsWith("pages:")){
+    const kind=mode.slice(6);
+    const pages=kind==="fraction"?2.9:kind==="string"?" 2 ":kind==="changed"&&p.page==="1"?"101":2;
+    if(method==="files.list")return ok({paging:{pages},files:[
+      {filetype:"quip",id:"F00000"+p.page,title:"Page "+p.page,user:"U01",updated:100+Number(p.page)}
+    ]});
+    if(method==="search.messages"){
+      if(p.page==="2"&&kind==="rate")return fail("ratelimited");
+      if(p.page==="2"&&kind==="scope")return fail("missing_scope");
+      const ts="170406721"+p.page+".000001";
+      const file={id:"F00000"+p.page,name:"old-"+p.page+".pdf",mode:"external"};
+      return ok({messages:{paging:{pages},matches:[{ts,channel:{id:"C01"},user:"U01",text:"Older thread",
+        permalink:"https://team.slack.com/archives/C01/p"+ts.replace(".","")+"?thread_ts=1704000000.000001",files:[file]}]}});
+    }
+    if(method==="conversations.replies"&&p.limit==="1"){
+      if(kind==="parent-scope")return fail("missing_scope");
+      return ok({messages:[{ts:p.ts,text:"Parent",user:"U02"}]});
+    }
+  }
+  if(mode.startsWith("replies:")){
+    root.files=[];
+    root.reply_count=JSON.parse(mode.slice(8));
+    if(method==="search.messages")return fail("missing_scope");
+    if(method==="conversations.replies")return ok({messages:[root,{...reply,ts:" 1704067202.000002 ",
+      files:[{id:"F000005",name:"thread-only.bin",url_private_download:"https://files.slack.com/path"}]}]});
+  }
   if(mode==="reply-file")Object.assign(reply,{files:[{id:"F000003",name:"report.bin",mode:"external"}]});
   if(mode==="renamed"&&method==="users.conversations")
     return page("channels",[...channels.slice(0,2),{...channels[0],name:"updates"}]);
@@ -277,6 +312,49 @@ assert.equal(calls.filter(c=>c[0].startsWith("/storage/")).length,25);
 const range=["--since","2024-01-01","--until","2024-01-02"];
 const single=["download","F000001","--json","--out",folder];
 const attachments=["attachments",...range,"--out",folder,"--json"];
+for(const date of ["1704012345.875",1704012345.001,"0",0,"invalid",1e30]){
+  const mode="date:"+JSON.stringify(date),valid=date!=="invalid"&&date!==1e30;
+  for(const args of [["canvases","list"],["channels","list"],["canvases","delete","F000002","--yes"],["channels","set","C01","--topic","new"]]){
+    await compare([...args,"--json"],mode,valid);
+    if(!valid)assert.equal(calls.length,1,"bad timestamps must stop before another page or mutation");
+  }
+}
+for(const kind of ["string","fraction","changed","rate","scope","parent-scope"]){
+  const scenario="pages:"+kind;
+  if(["fraction","string","changed"].includes(kind)){
+    await compare(["canvases","list","--json"],scenario);
+    assert.equal(calls.filter(c=>c[0]==="files.list").length,2);
+  }
+  await compare(["messages",...range,"--json"],scenario,kind!=="parent-scope");
+  await compare([...attachments,"--dry-run"],scenario,kind!=="parent-scope");
+  assert.equal(calls.filter(c=>c[0]==="search.messages").length,2);
+  assert.equal(calls.filter(c=>c[0]==="conversations.replies"&&c[3].limit==="1").length,kind==="scope"?0:1);
+  if(kind!=="parent-scope"){
+    const rows=JSON.parse(readFileSync(folder+"/manifest.json","utf8"));
+    assert.deepEqual(rows.map(r=>r.name),["report.bin",...kind==="scope"?[]:kind==="rate"?["old-1.pdf"]:["old-1.pdf","old-2.pdf"]]);
+  }
+}
+for(const count of ["1","0",null,0.5,-1,true]){
+  const scenario="replies:"+JSON.stringify(count);
+  await compare(["messages",...range,"--json"],scenario);
+  await compare(attachments,scenario);
+  const rows=JSON.parse(readFileSync(folder+"/manifest.json","utf8"));
+  assert.equal(rows.length,Number(count)>0?1:0);
+  if(rows.length){
+    assert.equal(rows[0].name,"thread-only.bin");
+    assert.equal(rows[0].status,"saved");
+    assert.equal(readFileSync(rows[0].savedPath,"hex"),"000204ff01");
+  }
+}
+for(const metadata of [{url_private_download:42},{url_private_download:{}},{mode:12}]){
+  const file={id:"F000001",name:"bad.bin",...metadata};
+  await compare(single,"info:"+JSON.stringify({file}),false);
+  await compare(attachments,"info:"+JSON.stringify({file}),false);
+  if(file.url_private_download){
+    await compare(attachments,"history:"+JSON.stringify({files:[file]}),false);
+    assert(!calls.some(c=>c[0]==="files.info"||c[0].startsWith("/storage/")));
+  }
+}
 for(const file of [undefined,null,{}, {id:"F000001",mode:"hidden_by_limit"}, {id:null,name:"null-id",url_private_download:"https://files.slack.com/path"}, {name:"no-id.bin",url_private_download:"https://files.slack.com/path"},
   {title:"report",size:"42",url_private_download:"https://files.slack.com/path"},
   {id:"F000001",name:"named.bin",size:0,url_private_download:"https://files.slack.com/path"}]){

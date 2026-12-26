@@ -453,6 +453,24 @@ fn unknown_name<'a>(
     syntax(message)
 }
 
+/// Coerce a provider field for arithmetic and comparisons while retaining
+/// the original JSON value for display and export.
+pub(crate) fn provider_number(value: &Value) -> f64 {
+    match value {
+        Value::Bool(true) => 1.,
+        Value::Bool(false) | Value::Null => 0.,
+        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
+        _ => {
+            let text = js_label(value);
+            if text.trim_matches(js_space).is_empty() {
+                0.
+            } else {
+                numeric_option(&text).unwrap_or(f64::NAN)
+            }
+        }
+    }
+}
+
 /// Numeric options whose reference parser uses Number rather than parseInt.
 pub fn numeric_option(input: &str) -> Option<f64> {
     let raw = input.trim_matches(js_space);

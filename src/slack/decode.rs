@@ -1,6 +1,42 @@
 //! Slack uses null and absent lists for empty results. A malformed list
 //! must stop pagination before the caller acts on a partial result.
 use super::*;
+use chrono::{DateTime, SecondsFormat, Utc};
+
+pub(super) fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
+    let ms = provider_number(value) * 1000.;
+    if !ms.is_finite() || ms.abs() > 8.64e15 {
+        return None;
+    }
+    DateTime::from_timestamp_millis(ms as i64)
+}
+
+pub(super) fn iso(t: DateTime<Utc>) -> String {
+    use chrono::Datelike;
+    if (0..=9999).contains(&t.year()) {
+        t.to_rfc3339_opts(SecondsFormat::Millis, true)
+    } else {
+        format!("{:+07}{}", t.year(), t.format("-%m-%dT%H:%M:%S%.3fZ"))
+    }
+}
+pub(super) fn optional_date(raw: &Value) -> Result<Option<String>> {
+    if !js_truthy(raw) {
+        return Ok(None);
+    }
+    timestamp(raw)
+        .map(iso)
+        .map(Some)
+        .ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid Date".into()))
+}
+
+// Both files.list and search.messages report the total anew on each page.
+// Slack caps these 100-item pages at 10,000 results.
+pub(super) const MAX_PAGES: u64 = 100;
+pub(super) fn page_count(data: &Value) -> (u64, bool) {
+    let count = provider_number(&data["paging"]["pages"]);
+    // The first page has already been fetched when the total is absent.
+    ((count as u64).clamp(1, MAX_PAGES), count > MAX_PAGES as f64)
+}
 
 pub(super) enum List {
     Users,

@@ -45,7 +45,7 @@ pub(super) fn resolve(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 "conversations.create",
                 json!({"name":name,"is_private":a.has("private")}),
             )?["channel"],
-        )
+        )?
     } else {
         let rename = a.get("name").map(channel_name).transpose()?;
         if rename.is_none() && !a.has("topic") && !a.has("purpose") {
@@ -62,7 +62,7 @@ pub(super) fn resolve(api: &Api, a: &Args, op: &str) -> Result<Value> {
                     "conversations.rename",
                     json!({"channel":current["id"],"name":name}),
                 )?["channel"],
-            )
+            )?
         }
         current
     };

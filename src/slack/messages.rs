@@ -1,7 +1,8 @@
 use super::*;
 mod directory;
 mod history;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
+use decode::iso;
 use std::collections::{HashMap, HashSet};
 mod attachments;
 use attachments::file;
@@ -20,14 +21,6 @@ fn date(raw: &str, end: bool) -> Result<DateTime<Utc>> {
         Ok(date + chrono::Duration::milliseconds(86_399_999))
     } else {
         Ok(date)
-    }
-}
-fn iso(t: DateTime<Utc>) -> String {
-    use chrono::Datelike;
-    if (0..=9999).contains(&t.year()) {
-        t.to_rfc3339_opts(SecondsFormat::Millis, true)
-    } else {
-        format!("{:+07}{}", t.year(), t.format("-%m-%dT%H:%M:%S%.3fZ"))
     }
 }
 pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
@@ -75,17 +68,7 @@ fn plural(n: usize, word: &str) -> String {
     format!("{n} {suffix}")
 }
 fn timestamp(m: &Value) -> Option<DateTime<Utc>> {
-    let seconds = match m.get("ts")? {
-        Value::Null => 0.,
-        Value::String(s) if s.trim_matches(js_space).is_empty() => 0.,
-        Value::String(s) => numeric_option(s)?,
-        value => value.as_f64()?,
-    };
-    let ms = seconds * 1000.;
-    if !ms.is_finite() || ms.abs() > 8.64e15 {
-        return None;
-    }
-    DateTime::from_timestamp_millis(ms as i64)
+    decode::timestamp(m.get("ts")?)
 }
 fn when(m: &Value) -> String {
     timestamp(m)

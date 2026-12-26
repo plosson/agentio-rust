@@ -27,11 +27,7 @@ fn user(v: &Value) -> Value {
     }
     u
 }
-pub(super) fn iso(raw: &Value) -> Option<String> {
-    chrono::DateTime::from_timestamp(raw.as_i64()?, 0)
-        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-}
-fn channel(v: &Value) -> Value {
+fn channel(v: &Value) -> Result<Value> {
     let mut c = json!({"id":v["id"],"name":v["name"],"isPrivate":v["is_private"]==true,"isArchived":v["is_archived"]==true,"isMember":v["is_member"]==true});
     for k in ["topic", "purpose"] {
         if let Some(s) = v[k]["value"].as_str().filter(|s| !s.is_empty()) {
@@ -41,12 +37,10 @@ fn channel(v: &Value) -> Value {
     if let Some(n) = v.get("num_members") {
         c["numMembers"] = n.clone()
     }
-    if v["created"] != 0
-        && let Some(t) = iso(&v["created"])
-    {
+    if let Some(t) = decode::optional_date(&v["created"])? {
         c["created"] = t.into()
     }
-    c
+    Ok(c)
 }
 impl Api<'_> {
     pub(super) fn users(&self) -> Result<Vec<Value>> {
@@ -75,7 +69,26 @@ impl Api<'_> {
         Ok(user(&data["user"]))
     }
     fn channels(&self, private: bool, archived: bool) -> Result<Vec<Value>> {
-        Ok(self.pages("conversations.list","channels",json!({"types":if private{"private_channel"}else{"public_channel,private_channel"},"exclude_archived":!archived}))?.iter().map(channel).collect())
+        self.list_channels(
+            if private {
+                "private_channel"
+            } else {
+                "public_channel,private_channel"
+            },
+            archived,
+        )
+    }
+    pub(super) fn list_channels(&self, types: &str, archived: bool) -> Result<Vec<Value>> {
+        self.collect_pages(
+            "conversations.list",
+            json!({"types":types,"exclude_archived":!archived}),
+            |data, rows| {
+                for raw in decode::List::Channels.read(&data["channels"])? {
+                    rows.push(channel(raw)?);
+                }
+                Ok(())
+            },
+        )
     }
     pub(super) fn channel(&self, key: &str) -> Result<Value> {
         let key = key.trim_matches(js_space);
@@ -85,12 +98,12 @@ impl Api<'_> {
             ));
         }
         if ident(key, "CG") {
-            return Ok(channel(
+            return channel(
                 &self.call(
                     "conversations.info",
                     json!({"channel":key,"include_num_members":true}),
                 )?["channel"],
-            ));
+            );
         }
         let name = channel_name(key)?;
         self.channels(false,true)?.into_iter().find(|c|c["name"]==name)

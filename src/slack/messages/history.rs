@@ -27,7 +27,10 @@ fn message(m: &Value, source: &str) -> Result<Value> {
     } else if let Some(ts) = m["thread_ts"].as_str().filter(|s| !s.is_empty()) {
         out["threadTs"] = ts.into()
     }
-    out["replyCount"] = m["reply_count"].as_u64().unwrap_or(0).into();
+    out["replyCount"] = match &m["reply_count"] {
+        Value::Null => 0.into(),
+        count => count.clone(),
+    };
     out["files"] = Value::Array(
         decode::List::Files
             .read(&m["files"])?
@@ -91,11 +94,16 @@ impl ThreadSet {
                 Ok(data) => {
                     if let Some(row) = items(&data, "messages").first().filter(|r| r["ts"] == ts) {
                         let found = message(row, "history")?;
-                        for k in ["user", "botName", "text", "files"] {
-                            if let Some(v) = found.get(k) {
-                                parent[if k == "botName" { "userName" } else { k }] = v.clone()
-                            }
+                        if let Some(user) = found.get("user") {
+                            parent["user"] = user.clone();
+                            // Reserve the field before text and files, as in
+                            // Slack's parent object before directory lookup.
+                            parent["userName"] = user.clone();
+                        } else if let Some(bot) = found.get("botName") {
+                            parent["userName"] = bot.clone();
                         }
+                        parent["text"] = found["text"].clone();
+                        parent["files"] = found["files"].clone();
                     }
                 }
                 Err(e) if skippable(&e, true) => (),
@@ -117,9 +125,8 @@ fn skippable(e: &Error, member: bool) -> bool {
     matches!(e.0, "SLACK_GONE" | "SLACK_NOT_MEMBER") || (!member && e.0 == "SLACK_SCOPE")
 }
 fn inside(m: &Value, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
-    text(m, "ts").parse::<f64>().is_ok_and(|ts| {
-        ts * 1000. >= start.timestamp_millis() as f64 && ts * 1000. <= end.timestamp_millis() as f64
-    })
+    let ms = provider_number(&m["ts"]) * 1000.;
+    ms >= start.timestamp_millis() as f64 && ms <= end.timestamp_millis() as f64
 }
 fn message_page(data: &Value, rows: &mut Vec<Value>, parent: Option<&Value>) -> Result<()> {
     let kind = if parent.is_some() {
@@ -161,7 +168,7 @@ fn history(
             broadcasts.push(m);
             continue;
         }
-        if m["replyCount"].as_u64().unwrap_or(0) > 0 {
+        if provider_number(&m["replyCount"]) > 0. {
             parents.push(m["ts"].clone())
         }
         threads.place(m);
@@ -205,7 +212,7 @@ fn search(
     );
     let mut matches = vec![];
     let mut truncated = false;
-    for page in 1..=100 {
+    for page in 1..=decode::MAX_PAGES {
         let data = match api.call(
             "search.messages",
             json!({"query":query,"sort":"timestamp","sort_dir":"asc","count":100,"page":page}),
@@ -235,8 +242,8 @@ fn search(
                 matches.push((id.to_owned(), found))
             }
         }
-        let total = res["paging"]["pages"].as_u64().unwrap_or(1);
-        truncated = total > 100;
+        let (total, capped) = decode::page_count(res);
+        truncated = capped;
         if page >= total {
             break;
         }
@@ -343,11 +350,7 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
         rows.push(row)
     }
     if a.has("include-public") {
-        for c in api.pages(
-            "conversations.list",
-            "channels",
-            json!({"types":"public_channel","exclude_archived":true}),
-        )? {
+        for c in api.list_channels("public_channel", false)? {
             if !ids.contains(text(&c, "id")) {
                 rows.push(json!({"id":c["id"],"name":c["name"],"type":"channel","isMember":false}))
             }

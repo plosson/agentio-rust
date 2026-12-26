@@ -346,24 +346,6 @@ fn wire_integer(n: f64) -> Value {
     }
 }
 
-// Keep provider values unchanged in JSON. Coerce them for arithmetic
-// on pagination totals and M3U track lengths.
-fn provider_number(value: &Value) -> f64 {
-    match value {
-        Value::Bool(true) => 1.,
-        Value::Bool(false) | Value::Null => 0.,
-        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
-        _ => {
-            let text = js_label(value);
-            if text.trim_matches(js_space).is_empty() {
-                0.
-            } else {
-                numeric_option(&text).unwrap_or(f64::NAN)
-            }
-        }
-    }
-}
-
 fn writable(ctx: &Context) -> Result<()> {
     if js_truthy(&ctx.credentials["readOnly"]) {
         let op = match ctx.op().as_str() {
