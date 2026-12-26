@@ -92,15 +92,19 @@ pub(crate) fn save(path: &Path, source: impl std::io::Read) -> Result<u64> {
 pub(crate) fn write_download(path: &Path, mut source: impl std::io::Read) -> Result<u64> {
     use std::io::Seek;
     let mut spool = tempfile::tempfile()?;
-    let size = std::io::copy(&mut source, &mut spool)
+    std::io::copy(&mut source, &mut spool)
         .map_err(|e| crate::services::body_disconnect(&e).unwrap_or_else(|| e.into()))?;
     spool.rewind()?;
-    let mut dest = std::fs::File::create(path).map_err(|e| file_error(path, "open", e))?;
-    std::io::copy(&mut spool, &mut dest).map_err(|e| file_error(path, "write", e))?;
-    Ok(size)
+    write_staged(path, spool)
 }
 
-/// Dropbox, Drive and Workspace exports require an existing destination directory.
+/// The source has already been fully downloaded and validated.
+pub(crate) fn write_staged(path: &Path, mut source: impl std::io::Read) -> Result<u64> {
+    let mut dest = std::fs::File::create(path).map_err(|e| file_error(path, "open", e))?;
+    std::io::copy(&mut source, &mut dest).map_err(|e| file_error(path, "write", e))
+}
+
+/// Replace a directory entry without following a provider-selected filename through a link.
 pub(crate) fn save_in_existing_dir(path: &Path, mut source: impl std::io::Read) -> Result<u64> {
     let open = |e| file_error(path, "open", e);
     let write =

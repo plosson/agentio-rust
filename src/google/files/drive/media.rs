@@ -175,9 +175,7 @@ pub(super) fn download(client: &Client, a: &Args, path: &str, v: &Value) -> Resu
     };
     let out = a.get("output").ok_or_else(|| invalid("Missing --output"))?;
     let fail = |e: Error| api_error(0, "download file", &e.1);
-    let reply = client
-        .media(&format!("{}{route}", client.base))
-        .map_err(fail)?;
+    let reply = client.media(&format!("{}{route}", client.base), "download file")?;
     let mut body = checked(client, "download file", reply)?.into_body();
     let n = save_download(body.as_reader(), out).map_err(fail)?;
     println!(

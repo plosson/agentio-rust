@@ -4,7 +4,7 @@ import {mkdtempSync,readFileSync} from "node:fs";
 import {drive} from "@googleapis/drive";
 import {slides} from "@googleapis/slides";
 import {sheets} from "@googleapis/sheets";
-import {redirect,compareGoogle,serviceError,serviceErrorIds,editorListReply,editorBatchReply,editorBatches} from "./google";
+import {checkMedia,mediaFailure,redirect,compareGoogle,serviceError,serviceErrorIds,editorListReply,editorBatchReply,editorBatches} from "./google";
 
 const driveApi=drive({version:"v3"}), decks=slides({version:"v1"}), books=sheets({version:"v4"});
 const calls:unknown[]=[];
@@ -22,6 +22,7 @@ const book={spreadsheetId:"work",properties:{title:"Report",locale:"en",timeZone
 ]};
 const updates={updatedRange:"First!A1:B2",updatedCells:4,updatedRows:2,updatedColumns:2};
 const dir=mkdtempSync("/tmp/editors-");
+const brokenMedia=await mediaFailure(calls);
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=decodeURIComponent(u.pathname);
@@ -41,6 +42,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.endsWith("/files") && u.searchParams.get("pageSize")==="13")return Response.json({files:[{id:"first"},{id:null}]});
   if(path.endsWith("/files"))return Response.json({files:[{id:"work",owners:[{emailAddress:"a@example.org"}]},{id:"two",name:"Sample",webViewLink:"https://fixture.invalid/deck",modifiedTime:"2026-03-26"}]});
+  if(/\/(cut|chunked|resume)\/export$/.test(path))return brokenMedia.redirect(path.split("/").at(-2)!);
   if(path.endsWith("/forward/export"))return new Response(null,{status:302,headers:{location:"/drive/v3/files/work/export"+u.search}});
   if(path.endsWith("/prefixed"))return new Response("\ufeff"+JSON.stringify(path.includes("presentations")?deck:book),{headers:{"content-type":"application/json"}});
   if(path.endsWith("/export"))return new Response(Uint8Array.from([0,2,255,1,13,9,10]));
@@ -122,6 +124,7 @@ try{
       await compareGoogle(register,[service,...args],base,calls,options);
       count++;
     }
+    await checkMedia(check,calls,id=>["export",id]);
     for(const args of [["create","Typed title"],["create","Fallback title"],["copy","typed","Copy"],["copy","fallback","Copy"]])await check(args);
     if(!presentation){
       for(const args of [["metadata","typedbook"],["get","typedbook","A1"],["clear","typedbook","A1"],["update","typedbook","A1","1"],["append","typedbook","A1","1"]])await check(args);
@@ -248,4 +251,4 @@ try{
     }
     console.log("Matched "+count+" "+service+" cases against Bun");
   }
-}finally{server.stop(true);}
+}finally{brokenMedia.stop();server.stop(true);}

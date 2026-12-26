@@ -216,10 +216,14 @@ impl<'a> Client<'a> {
             )
         })
     }
-    fn media(&self, url: &str) -> Result<ureq::http::Response<ureq::Body>> {
+    // Gaxios completes the body within each GET attempt. Stage it before
+    // returning so retries restart at the original URL and a partial body
+    // can never truncate a previous export. Large responses spill to disk.
+    fn media(&self, url: &str, operation: &str) -> Result<ureq::http::Response<ureq::Body>> {
+        use std::io::Seek;
         let token = self.token()?;
         sdk_request("GET", || {
-            services::request_following_redirects(
+            let response = services::request_following_redirects(
                 "GET",
                 url,
                 Some(token),
@@ -227,8 +231,22 @@ impl<'a> Client<'a> {
                 "*/*",
                 Duration::from_secs(120),
                 20,
-            )
+            )?;
+            let (parts, mut body) = response.into_parts();
+            let mut staged = tempfile::spooled_tempfile(1024 * 1024);
+            std::io::copy(&mut body.as_reader(), &mut staged).map_err(|e| {
+                match services::body_disconnect(&e) {
+                    Some(Error(_, reason)) => Error("NETWORK_ERROR", reason),
+                    None => e.into(),
+                }
+            })?;
+            staged.rewind()?;
+            Ok(ureq::http::Response::from_parts(
+                parts,
+                ureq::Body::builder().reader(staged),
+            ))
         })
+        .map_err(|Error(_, reason)| Error("API_ERROR", format!("Failed to {operation}: {reason}")))
     }
     fn request_with_status(
         &self,
@@ -299,9 +317,21 @@ fn api_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
 // body that looks like a list of IDs must never drive a follow-up write.
 // A completed malformed JSON response becomes text, but a broken transfer
 // is still an error. Raw fetch callers use the strict JSON reader below.
-fn read_sdk_data(mut reply: ureq::http::Response<ureq::Body>, limit: u64) -> Result<Value> {
+fn read_sdk_data(reply: ureq::http::Response<ureq::Body>, limit: u64) -> Result<Value> {
+    Ok(match sdk_payload(reply, limit)? {
+        SdkPayload::Data(value) => value,
+        SdkPayload::Blob(..) => json!({}),
+    })
+}
+
+enum SdkPayload {
+    Data(Value),
+    Blob(usize, String),
+}
+
+fn sdk_payload(mut reply: ureq::http::Response<ureq::Body>, limit: u64) -> Result<SdkPayload> {
     if reply.status() == 204 {
-        return Ok(Value::String(String::new()));
+        return Ok(SdkPayload::Data(Value::String(String::new())));
     }
     let content_type = reply
         .headers()
@@ -318,14 +348,17 @@ fn read_sdk_data(mut reply: ureq::http::Response<ureq::Body>, limit: u64) -> Res
         .read_to_vec()
         .map_err(|_| Error("API_ERROR", "Invalid JSON response".into()))?;
     // Other media types become a Blob in Gaxios, with no API fields.
-    if !is_json && content_type.is_some_and(|ty| !ty.starts_with("text/")) {
-        return Ok(json!({}));
+    if let Some(ty) = content_type
+        && !is_json
+        && !ty.starts_with("text/")
+    {
+        return Ok(SdkPayload::Blob(bytes.len(), ty));
     }
     let text = api_text(&bytes);
     if is_json && let Ok(value) = serde_json::from_str(&text) {
-        return Ok(value);
+        return Ok(SdkPayload::Data(value));
     }
-    Ok(Value::String(text.into_owned()))
+    Ok(SdkPayload::Data(Value::String(text.into_owned())))
 }
 
 #[test]

@@ -2,7 +2,7 @@ import {mkdtempSync,writeFileSync,unlinkSync,existsSync} from "node:fs";
 import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
 import {drive} from "@googleapis/drive";
-import {redirect,compareGoogle,serviceError,serviceErrorIds} from "./google";
+import {checkMedia,mediaFailure,redirect,compareGoogle,serviceError,serviceErrorIds} from "./google";
 
 const api=drive({version:"v3"});
 const calls:unknown[]=[];
@@ -14,6 +14,7 @@ const storage=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
 }});
 let batchRedirect=0;
 let forwarded:{payload:string,contentType:string,body:string,type:string};
+const brokenMedia=await mediaFailure(calls);
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=decodeURIComponent(u.pathname);
@@ -177,6 +178,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({files:[entry],nextPageToken:"second"});
   }
   if(path.endsWith("/export")||u.searchParams.get("alt")==="media"){
+    if(/\/(cut|chunked|resume)$/.test(path))return brokenMedia.redirect(path.split("/").pop()!);
     if(path.endsWith("/zero"))return new Response(new Uint8Array());
     if(path.endsWith("/relocated"))return new Response(null,{status:302,headers:{location:"/drive/v3/files/doc?alt=media"}});
     if(path.endsWith("/signed"))return new Response(null,{status:307,headers:{location:storage.url.origin.replace("127.0.0.1","localhost")+"/download"}});
@@ -211,6 +213,7 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  await checkMedia(check,calls,id=>["download",id]);
   for(const id of ["nobody","notjson","plainreply","several","opaque","revoked"]){
     await check(["permissions",id]);
     await check(["unshare",id,"--anyone"]);
@@ -445,4 +448,4 @@ try{
     await check(["shortcut","doc","--parent","root","--dry-run"],{accessLevel});
   }
   console.log("Matched "+count+" Drive cases against Bun");
-} finally{server.stop(true);storage.stop(true);}
+} finally{brokenMedia.stop();server.stop(true);storage.stop(true);}

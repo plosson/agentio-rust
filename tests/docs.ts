@@ -3,7 +3,7 @@ import {mock} from "bun:test";
 import {mkdtempSync} from "node:fs";
 import {drive} from "@googleapis/drive";
 import {docs} from "@googleapis/docs";
-import {redirect,compareGoogle,serviceError,serviceErrorIds,editorListReply,editorBatchReply,editorBatches} from "./google";
+import {checkMedia,mediaFailure,redirect,compareGoogle,serviceError,serviceErrorIds,editorListReply,editorBatchReply,editorBatches} from "./google";
 
 const driveApi=drive({version:"v3"}),docsApi=docs({version:"v1"});
 const calls:unknown[]=[];
@@ -27,6 +27,7 @@ function verifyFailure(task:string){
   assert(!calls.some((r:any)=>r.path.startsWith("/upload/")),"unexpected media upload");
   round=race();
 }
+const brokenMedia=await mediaFailure(calls);
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=u.pathname;
@@ -81,7 +82,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({id:"work"});
   }
   if(path.endsWith("/failed/export"))return Response.json({error:{message:"Export failed"}},{status:500});
+  if(/\/(cut|chunked|resume)\/export$/.test(path))return brokenMedia.redirect(path.split("/").at(-2)!);
   if(path.endsWith("/forward/export"))return new Response(null,{status:302,headers:{location:"/drive/v3/files/work/export"+u.search}});
+  if(path.endsWith("/binary-md/export"))return new Response(sample,{headers:{"content-type":"application/octet-stream"}});
+  if(path.endsWith("/object-md/export"))return Response.json({message:"unexpected response",info:{codes:[1,2]}});
+  if(path.endsWith("/large-md/export"))return new Response(new Uint8Array(262144),{headers:{"content-type":"application/octet-stream"}});
+  if(path.endsWith("/string-md/export"))return Response.json(sample);
   if(path.endsWith("/encoded/export"))return new Response(new Uint8Array([239,187,191,65,255,66,10]),{headers:{"content-type":"text/markdown"}});
   if(path.endsWith("/export") && u.searchParams.get("mimeType")?.includes("wordprocessingml"))return new Response(Uint8Array.from([80,75,3,4,0,255,1,13]));
   if(path.endsWith("/export"))return new Response(sample, {headers:{"content-type":"text/markdown"}});
@@ -129,6 +135,12 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const format of ["markdown","docx"])await checkMedia(check,calls,id=>["get",id,"--format",format]);
+  const md=mkdtempSync("/tmp/markdown-")+"/report.md";
+  for(const id of ["string-md","binary-md","object-md","large-md"]) {
+    await check(["get",id,"--output",md]);
+    await check(["get",id]);
+  }
   for(const markdown of ["Typed","Fallback","Null"]){
     await check(["create","--title","New","--content",markdown]);
     await check(["update","work","--content",markdown,"--force"]);
@@ -214,4 +226,4 @@ try{
   await check(["create","--title","Test","--content","Test"],{readOnly:true});
   await check(["batch","work","--requests-json","[{}]"],{readOnly:true});
   console.log("Matched "+count+" Google Docs cases against Bun");
-} finally {server.stop(true);}
+} finally {brokenMedia.stop();server.stop(true);}

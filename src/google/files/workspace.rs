@@ -380,13 +380,9 @@ impl Kind {
             &format!("{}/files/{}/export", drive.base, enc(file)),
             &[("mimeType", mime(&fmt)?.into())],
         );
-        let reply = drive.media(&url)?;
-        let mut response = self.check_response(
-            reply,
-            &format!("export {}", self.noun()),
-            drive.token()?,
-            true,
-        )?;
+        let operation = format!("export {}", self.noun());
+        let reply = drive.media(&url, &operation)?;
+        let mut response = self.check_response(reply, &operation, drive.token()?, true)?;
         let size = save_download(&mut response.body_mut().as_reader(), output)?;
         println!("Exported to {output}\n  Format: {fmt}\n  Size: {size} bytes");
         Ok(())

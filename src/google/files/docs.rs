@@ -348,6 +348,79 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
     Ok(())
 }
 
+// raw() uses console.log, which inspects non-string responses.
+fn markdown_display(payload: SdkPayload) -> String {
+    match payload {
+        SdkPayload::Data(Value::String(text)) => text,
+        SdkPayload::Data(value) => inspect_json(&value, 0),
+        SdkPayload::Blob(bytes, ty) => {
+            let size = match bytes {
+                0 => "0 KB".into(),
+                1..=511 => format!("{bytes} bytes"),
+                _ => {
+                    // Bun switches units every nine bits, then displays decimal sizes.
+                    let (unit, scale) = match bytes.ilog2() / 9 {
+                        1 => ("KB", 1_000.0),
+                        2 => ("MB", 1_000_000.0),
+                        _ => ("GB", 1_000_000_000.0),
+                    };
+                    let size = bytes as f64 / scale;
+                    let digits = if size.fract() < 0.1 { 1 } else { 2 };
+                    format!("{size:.digits$} {unit}")
+                }
+            };
+            format!("Blob ({size}) {{\n  type: {}\n}}", Value::String(ty))
+        }
+    }
+}
+
+fn inspect_json(value: &Value, depth: usize) -> String {
+    let indent = "  ".repeat(depth);
+    match value {
+        Value::Object(map) if map.is_empty() => "{}".into(),
+        Value::Object(_) if depth > 2 => "[Object ...]".into(),
+        Value::Object(map) => {
+            let mut out = String::from("{\n");
+            for (key, item) in map {
+                let plain = !key.is_empty()
+                    && key.chars().enumerate().all(|(i, c)| {
+                        c.is_ascii_alphabetic()
+                            || matches!(c, '_' | '$')
+                            || (i > 0 && c.is_ascii_digit())
+                    });
+                let name = if plain {
+                    key.clone()
+                } else {
+                    Value::String(key.clone()).to_string()
+                };
+                out.push_str(&format!(
+                    "{indent}  {name}: {},\n",
+                    inspect_json(item, depth + 1)
+                ));
+            }
+            format!("{out}{indent}}}")
+        }
+        Value::Array(items) if items.is_empty() => "[]".into(),
+        Value::Array(_) if depth > 2 => "[Array ...]".into(),
+        Value::Array(items) => {
+            let parts = items
+                .iter()
+                .map(|v| inspect_json(v, depth + 1))
+                .collect::<Vec<_>>();
+            if parts.iter().any(|s| s.contains('\n')) {
+                format!(
+                    "[\n{indent}  {}\n{indent}]",
+                    parts.join(&format!(",\n{indent}  "))
+                )
+            } else {
+                format!("[ {} ]", parts.join(", "))
+            }
+        }
+        Value::String(_) => value.to_string(),
+        _ => js_label(value),
+    }
+}
+
 pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client, file: &str) -> Result<()> {
     let a = ctx.args;
     let op = ctx.op();
@@ -374,27 +447,23 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client, file: &str) -
                 &format!("{}/files/{file}/export", drive.base),
                 &[("mimeType", mime(&format)?.into())],
             );
-            let reply = drive.media(&url)?;
-            let mut response = Document.check_response(
-                reply,
-                &format!("export document as {format}"),
-                drive.token()?,
-                format == "docx",
-            )?;
+            let operation = format!("export document as {format}");
+            let reply = drive.media(&url, &operation)?;
+            let mut response =
+                Document.check_response(reply, &operation, drive.token()?, format == "docx")?;
             if format == "markdown" {
-                let bytes = response
-                    .body_mut()
-                    .with_config()
-                    .limit(512 * 1024 * 1024)
-                    .read_to_vec()
-                    .map_err(|_| {
-                        Error("API_ERROR", "Failed to export document as markdown".into())
-                    })?;
-                let content = api_text(&bytes);
+                // Gaxios chooses the Markdown result type from Content-Type.
+                // A blob or JSON object cannot be passed to writeFile.
+                let content = sdk_payload(response, 512 * 1024 * 1024)?;
                 if let Some(path) = output {
-                    save_download(content.as_bytes(), path)?;
+                    let SdkPayload::Data(Value::String(text)) = content else {
+                        return Err(Error("UNKNOWN_ERROR",
+                            r#"The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView"#.into()
+                        ));
+                    };
+                    save_download(text.as_bytes(), path)?;
                 } else {
-                    println!("{content}");
+                    println!("{}", markdown_display(content));
                 }
             } else if let Some(path) = output {
                 save_download(response.body_mut().as_reader(), path)?;

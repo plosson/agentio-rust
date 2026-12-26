@@ -1,6 +1,7 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
-import {existsSync,readFileSync,writeFileSync,unlinkSync,statSync} from "node:fs";
+import {mkdtempSync,existsSync,readFileSync,writeFileSync,unlinkSync,statSync} from "node:fs";
 import {Command} from "commander";
 
 if(!await Bun.file("/.dockerenv").exists()) throw Error("Docker only");
@@ -106,7 +107,11 @@ export async function compareGoogle(
   let expectedCode=0;
   if(["gmail","gdrive"].includes(argv[0]))process.exit=((code:number)=>{expectedCode=code;throw stopped;}) as typeof exit;
   console.error=(s="")=>{expectedErr+=s+"\n"};
-  console.log=(s="")=>{expected+=s+"\n"};
+  console.log=(s="")=>{
+    const rendered=argv[0]==="gdocs" && argv[1]==="get" && typeof s!=="string"
+      ? Bun.inspect(s,{depth:2}) : s;
+    expected+=rendered+"\n";
+  };
   try {await program.parseAsync(argv,{from:"user"});}
   catch(e) {
     if(e!==stopped){
@@ -175,4 +180,30 @@ export async function compareGoogle(
   const timestamp=(s:string)=>argv[0]==="gchat" && argv[1]==="directory"?s.replace(/Fetched at: \d{4}-.*Z/,"Fetched at: <time>"):s;
   try {assert.deepEqual(ordered(calls),ordered(reference)); assert.equal(timestamp(actual),timestamp(expected));assert.equal(timing(err),timing(expectedErr));}
   catch(e){console.error(argv);throw e;}
+}
+
+// Serve a plausible file, then close before the HTTP body is complete.
+export async function mediaFailure(calls:unknown[]){
+  const provider=await interruptedProvider(async req=>{
+    const path=new URL(req.url).pathname;
+    calls.push({path,method:req.method});
+    const complete=path==="/resume" && calls.filter((r:any)=>r.path===path).length===3;
+    return {status:200,data:new Response(complete?"a".repeat(1024*1024+1):"partial",{headers:{"content-type":"text/markdown"}}),complete,chunked:path==="/chunked"};
+  });
+  return {stop:provider.stop,redirect:(id:string)=>Response.redirect(provider.origin+"/"+id,302)};
+}
+
+export async function checkMedia(check:(args:string[])=>Promise<void>,calls:unknown[],args:(id:string)=>string[]){
+  const target=mkdtempSync("/tmp/google-media-")+"/out";
+  writeFileSync(target,"previous",{mode:0o640});
+  const original=statSync(target);
+  for(const id of ["cut","chunked","resume"]){
+    await check([...args(id),"--output",target]);
+    assert.equal(calls.filter((r:any)=>r.path==="/"+id).length,3);
+    const saved=statSync(target);
+    assert.equal(saved.ino,original.ino);
+    assert.equal(saved.mode,original.mode);
+    assert.equal(saved.size,id==="resume"?1024*1024+1:8);
+    if(id!=="resume")assert.equal(readFileSync(target,"utf8"),"previous");
+  }
 }

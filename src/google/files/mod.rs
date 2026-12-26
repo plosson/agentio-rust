@@ -74,7 +74,7 @@ pub(super) fn mime(fmt: &str) -> Result<&'static str> {
     })
 }
 fn save_download(reader: impl Read, path: &str) -> Result<u64> {
-    crate::attachment::save_in_existing_dir(std::path::Path::new(path), reader)
+    crate::attachment::write_staged(std::path::Path::new(path), reader)
 }
 pub fn run(ctx: &Context) -> Result<()> {
     let base = match ctx.service {
