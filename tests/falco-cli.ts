@@ -1,3 +1,4 @@
+import {falcoProvider} from "./falco-network";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
@@ -16,7 +17,7 @@ const org={id:"org",name:"Vendor",defaultLanguageCode:"nl",invoiceEmail:{content
 const rows=[{RowType:"Article",ArticleReference:"Work",ArticleDescription:"Tasks",Quantity:"1.50",UnitPriceWithVat:"121.00",UnitPriceWithoutVat:"100.00",VatRate:"0.2100",DiscountRate:"10"}];
 let mode="",calls:any[]=[],sent=false,count=0,failures=0;
 let started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),waited=false;
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=await falcoProvider(()=>mode,async req=>{
  const u=new URL(req.url),p=u.pathname.replace(/^\/api.billing\//,""),method=req.method;
  const body=req.body?await req.json():null;
  calls.push([method,u.pathname+u.search,body,req.headers.get("authorization")==="Bearer "+token,req.headers.get("accept"),req.headers.get("content-type")]);
@@ -39,21 +40,20 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(p==="customers/org/page"||p==="customers/search/")return json({Customers:mode==="pages"&&!body.Offset?Array(50).fill(customer):mode==="many"?[customer,{...customer,Id:"two",Name:"Acme NV"}]:[customer]});
  if(p==="customers/check-vat-number")return mode==="unknown"?new Response("No result provided for vat",{status:400}):json({...customer,VatNumber:null});
  if(p==="customers/org")return json(mode==="noid"?{}:{...body,Id:customer.Id});
- if(p.startsWith("customers/customer/"))return json({...customer,Id:decodeURIComponent(p.split("/")[2]),IsPeppolRecipient:mode!=="unregistered"});
+ if(p.startsWith("customers/customer/"))return json({...customer,Id:decodeURIComponent(p.split("/")[2]),IsPeppolRecipient:mode==="recipient-number"?1:mode!=="unregistered"});
  if(p.startsWith("customers/update/")||method==="DELETE")return new Response(null,{status:204});
  if(p==="billing-documents")return json(mode==="noid"?{}:{Id:"doc"});
  if(p.endsWith("/details"))return json({Id:"doc",Status:sent||mode==="sent"?"Sent":"Draft",Type:mode==="estimate"?"Estimate":mode==="credit"?"CreditNote":"Invoice",CreationDate:"2026-03-01T00:00:00",CustomerId:customer.Id,CustomerName:customer.Name,FinalAmount:"121.00",PaymentStatus:"Open",ReceiverEmailAddress:mode==="noemail"?null:customer.EmailAddress,InvoiceRows:mode==="norows"?[]:mode==="copy"?[{...rows[0],ArticleReference:"  Original  ",Unit:"",ArticleDescription:""}]:mode==="badcopy"?[{...rows[0],VatRate:"bad"}]:rows,IsVatIncluded:true});
- if(p.startsWith("billing-documents/new-"))return json({NextNumber:mode==="missing"?null:mode==="overflow"?1e9:123,NoNumberLeft:mode==="exhausted"});
- if(p==="billing-documents/send"){sent=true;return json({HasEmailError:mode==="delivery"})}
+ if(p.startsWith("billing-documents/new-"))return json({NextNumber:mode==="missing"?null:mode==="overflow"?1e9:123,NoNumberLeft:mode.startsWith("limit:")?JSON.parse(mode.slice(6)):mode==="exhausted"});
+ if(p==="billing-documents/send"){sent=true;if(mode==="delivery-flags")return json({HasError:1,HasEmailError:"yes",HasPeppolError:[]});return json({HasEmailError:mode==="delivery"})}
  return new Response("unexpected "+p,{status:500});
-}});
-process.env.FALCO_FIXTURE=server.url.origin;
+},()=>!mode.endsWith(":after")||sent);
 async function run(args:string[],rust:boolean,input:string){
  calls=[];sent=false;
  started=Promise.withResolvers<void>();release=Promise.withResolvers<void>();waited=false;
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
  ["bun","--preload","./tests/falco-preload.ts","../src/index.ts",...args];
- const child=Bun.spawn(cmd,{env:{...process.env,FALCO_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
+ const child=Bun.spawn(cmd,{env:{...process.env,FALCO_FIXTURE:server.origin,FALCO_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
  const [status,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
  release.resolve();
  const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
@@ -68,9 +68,18 @@ async function check(args:string[],scenario="",ok=true,profile="demo",input=""){
  const expected=await run(cmd,false,input),actual=await run(cmd,true,input);
  try{
    assert(!expected.waited&&!actual.waited,"draft lookup waited on a stalled request");
+   if(scenario.startsWith("limit:")){
+     const posts=actual.calls.filter(c=>c[1].endsWith("/billing-documents/send"));
+     assert.equal(posts.length,ok?1:0);
+   }
    if(scenario.startsWith("race-")){
      assert.equal(actual.calls.length,2);
      assert(!actual.calls.some(c=>c[1].endsWith("/billing-documents")));
+   }
+   if(scenario.startsWith("cut:")){
+     const path=scenario.endsWith(":after")?"/api.billing/billing-documents/send":scenario.split(":")[2];
+     assert.equal(actual.calls.filter(c=>c[1].split("?")[0]===path).length,1);
+     assert.match(JSON.stringify(expected),/ECONNRESET/);
    }
    assert.deepEqual(actual,expected);
    assert.equal(expected.status===0,ok,expected.err);
@@ -79,6 +88,19 @@ async function check(args:string[],scenario="",ok=true,profile="demo",input=""){
  count++;
 }
 const c="customers",i="invoices",j="--json",draft=[i,"create","--date","2026-01-31"],line=["--line","Service|day|1.50|12.55|21"],create=[...draft,"--customer","Acme",...line],send=[i,"send","doc"],del=[i,"delete","doc"];
+for(const value of [1,"yes","false",{},[],0,"",false,null]){
+  await check([...send,"--email",j],"limit:"+JSON.stringify(value),!value);
+}
+await check([...send,"--peppol","--dry-run"],"recipient-number");
+await check([c,"get",customer.Id],"recipient-number");
+await check([...send,"--email","--peppol"],"delivery-flags",false);
+await check([...send,"--email","--peppol",j],"delivery-flags");
+await check([...send,"--email"],"cut:200:/api.billing/billing-documents/doc/details:chunked:after",false);
+for(const code of [200,403,503]){
+  await check([c,"list"],"cut:"+code+":/api.billing/customers/org/page",false);
+  await check([...create,j],"cut:"+code+":/api.billing/billing-documents",false);
+  await check([...send,"--email"],"cut:"+code+":/api.billing/billing-documents/send:chunked",false);
+}
 for(const scenario of ["race-org","race-customer"])await check([...create,j],scenario,false);
 await check([...create,"--dry-run",j],"branding");
 for(const scenario of ["copy","badcopy"])await check([...draft,"--from","doc","--dry-run",j],scenario,scenario==="copy");
@@ -124,6 +146,6 @@ await check([...draft,"--customer",customer.Id,"--lines",file,"--due","2026-03-0
 await check([...create,"--line","second|2|1.50|6","--credit-note","--dry-run",j]);
 await check([...send,"--dry-run","--email"],"noemail",false);
 await check([c,"get","missing"],"http401",false);
-server.stop(true);rmSync(home,{recursive:true,force:true});
+server.stop();rmSync(home,{recursive:true,force:true});
 assert.equal(failures,0);
 console.log("Matched "+count+" Falco customer and invoice CLI cases");

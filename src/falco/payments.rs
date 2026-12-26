@@ -94,6 +94,13 @@ fn report(a: &Args, v: &Value) {
         println!("{v:#}")
     }
 }
+fn state_label(state: &Value, fallback: &str) -> String {
+    if state.is_null() {
+        fallback.to_owned()
+    } else {
+        js_label(state)
+    }
+}
 fn confirmation(ok: bool) -> &'static str {
     if ok { " ✓" } else { " (unverified)" }
 }
@@ -106,7 +113,7 @@ fn import(api: &Api, a: &Args, reference: &str) -> Result<()> {
     let doc = resolve(api, reference, false, true)?.ok_or_else(missing)?;
     let label = describe(&doc, false);
     let id = text(&doc, "id");
-    if doc["doNotImport"] == true {
+    if js_truthy(&doc["doNotImport"]) {
         return Err(invalid(format!(
             "{label} is marked do-not-import\nSuggestion: Clear that flag in Falco before importing, or pick another document"
         )));
@@ -117,7 +124,7 @@ fn import(api: &Api, a: &Args, reference: &str) -> Result<()> {
     if a.has("dry-run") {
         eprintln!(
             "Would import {label} (id={id}, state={})",
-            doc["importState"].as_str().unwrap_or("—")
+            state_label(&doc["importState"], "—")
         );
         report(a, &doc);
         return Ok(());
@@ -129,11 +136,17 @@ fn import(api: &Api, a: &Args, reference: &str) -> Result<()> {
         json!({"PeppolDocumentId":id}),
         &format!("importing Peppol document {id} into the invoice register"),
     )?;
+    if updated.is_null() {
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            "null is not an object (evaluating 'updated.importState')".into(),
+        ));
+    }
     let confirmed = updated["importState"] == "Imported";
     eprintln!(
         "{label}: {} -> {}{}",
-        doc["importState"].as_str().unwrap_or("?"),
-        updated["importState"].as_str().unwrap_or("?"),
+        state_label(&doc["importState"], "?"),
+        state_label(&updated["importState"], "?"),
         confirmation(confirmed)
     );
     let invoice = match api.documents(true, true, false) {
@@ -161,7 +174,7 @@ fn import(api: &Api, a: &Args, reference: &str) -> Result<()> {
             "API_ERROR",
             format!(
                 "Falco accepted the import but importState is {}\nSuggestion: Re-run with the same ref to confirm, or check the Falco purchase-invoices view",
-                updated["importState"].as_str().unwrap_or("unknown")
+                state_label(&updated["importState"], "unknown")
             ),
         ));
     }
@@ -225,12 +238,15 @@ fn mark(api: &Api, a: &Args, reference: &str) -> Result<()> {
             None
         }
     };
-    let seen = updated.as_ref().and_then(|d| d["paymentStatus"].as_str());
-    let confirmed = seen == Some(status);
+    let seen = updated
+        .as_ref()
+        .map(|d| &d["paymentStatus"])
+        .unwrap_or(&Value::Null);
+    let confirmed = seen == status;
     eprintln!(
         "{label}: {} -> {}{}",
-        doc["paymentStatus"].as_str().unwrap_or("?"),
-        seen.unwrap_or(status),
+        state_label(&doc["paymentStatus"], "?"),
+        state_label(seen, status),
         confirmation(confirmed)
     );
     if let Some(row) = &updated {

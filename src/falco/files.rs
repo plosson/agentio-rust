@@ -32,7 +32,7 @@ pub(super) fn prepare(a: &Args) -> Result<()> {
     }
     Ok(())
 }
-fn binary(api: &Api, id: &str, billing: bool) -> Result<Vec<u8>> {
+fn binary(api: &Api, id: &str, billing: bool) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     let path = segment(id)?;
     let (url, accept, what) = if billing {
         (
@@ -48,10 +48,8 @@ fn binary(api: &Api, id: &str, billing: bool) -> Result<Vec<u8>> {
         )
     };
     let mut r = api.send("GET", &url, &Value::Null, accept, &what)?;
-    if !r.status().is_success() {
-        api.response(r, &path, &what, None, billing)?;
-        return Err(malformed());
-    }
+    api.check_status(&mut r, &what)?;
+    let bytes = services::response_bytes(r.body_mut(), 128 * 1024 * 1024, "Falco document")?;
     // Only the Peppol UBL endpoint treats a 200 HTML response as an error.
     if !billing
         && r.headers()
@@ -66,12 +64,6 @@ fn binary(api: &Api, id: &str, billing: bool) -> Result<Vec<u8>> {
             ),
         ));
     }
-    let bytes = r
-        .body_mut()
-        .with_config()
-        .limit(128 * 1024 * 1024)
-        .read_to_vec()
-        .map_err(|_| malformed())?;
     Ok(bytes)
 }
 fn save(path: &Path, data: &[u8]) -> Result<()> {

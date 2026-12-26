@@ -118,7 +118,7 @@ fn draft_parties(api: &Api, name: &str) -> Result<(Value, Value)> {
         Organization(Value),
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    for customer in [Some(name.to_owned()), None] {
+    for customer in [None, Some(name.to_owned())] {
         let tx = tx.clone();
         let base = api.base.to_owned();
         let bill = api.bill.to_owned();
@@ -141,10 +141,17 @@ fn draft_parties(api: &Api, name: &str) -> Result<(Value, Value)> {
     drop(tx);
     let mut customer = None;
     let mut organization = None;
-    for response in rx {
-        match response? {
-            Party::Customer(c) => customer = Some(c),
-            Party::Organization(o) => organization = Some(o),
+    while let Ok(response) = rx.recv() {
+        match response {
+            Ok(Party::Customer(c)) => customer = Some(c),
+            Ok(Party::Organization(o)) => organization = Some(o),
+            Err(error) => {
+                // A fast rejection can exit the CLI before the other worker
+                // gets to dispatch its read. Allow a short drain, bounded
+                // independently of the provider's 60-second timeout.
+                let _ = rx.recv_timeout(std::time::Duration::from_millis(25));
+                return Err(error);
+            }
         }
     }
     customer.zip(organization).ok_or_else(malformed)
@@ -338,7 +345,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         Value::Null,
         &format!("reading the next {kind} number"),
     )?;
-    if info["NoNumberLeft"] == true {
+    if js_truthy(&info["NoNumberLeft"]) {
         return Err(Error(
             "API_ERROR",
             format!(
@@ -369,7 +376,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     if a.has("peppol")
         && text(&d, "ReceiverPeppolIdentifier").is_empty()
         && (text(&d, "CustomerId").is_empty()
-            || customers::get(api, text(&d, "CustomerId"))?["IsPeppolRecipient"] != true)
+            || !js_truthy(&customers::get(api, text(&d, "CustomerId"))?["IsPeppolRecipient"]))
     {
         return Err(invalid(
             "The customer is not registered as a Peppol recipient\nSuggestion: Set one with: agentio falco customers update <id> --peppol-id <id>",
@@ -454,7 +461,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             ("HasPeppolError", "the Peppol delivery failed"),
         ]
         .into_iter()
-        .filter(|(k, _)| result[k] == true)
+        .filter(|(k, _)| js_truthy(&result[k]))
         .map(|(_, msg)| msg)
         .collect::<Vec<_>>();
         if !problems.is_empty() {

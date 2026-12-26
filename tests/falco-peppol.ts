@@ -1,3 +1,4 @@
+import {falcoProvider} from "./falco-network";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,readdirSync,mkdirSync,statSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
@@ -21,7 +22,7 @@ const foreign=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
  assert.equal(req.headers.get("authorization"),null);
  return new Response("%PDF-offsite",{headers:{"Content-Type":"application/pdf"}});
 }});
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=await falcoProvider(()=>mode,async req=>{
  const u=new URL(req.url),p=u.pathname.replace(/^\/moved\//,"/"),last=u.searchParams.get("last"),method=req.method;
  const body=req.body?await req.json():null;
  calls.push([method,u.pathname+u.search,body,req.headers.get("authorization")==="Bearer "+token,req.headers.get("accept"),req.headers.get("content-type")]);
@@ -47,6 +48,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(mode==="paid"&&payment)row.paymentStatus=payment;
  if(mode==="imported")row.importState="Imported";
  if(mode==="blocked")row.doNotImport=true;
+ if(mode.startsWith("blocked:"))row.doNotImport=JSON.parse(mode.slice(8));
+ if(mode==="state-number")row.importState=17;
+ if(mode==="payment-number")row.paymentStatus=payment?2:1;
  if(p==="/peppol/documents/org"){
    if(mode==="long-error")return new Response("📦".repeat(150),{status:500});
    if(mode==="broken-page")return new Response("   ");
@@ -68,6 +72,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(p==="/peppol/transfer-falco"){
    imported=true;
    if(mode==="already")return new Response("already_imported",{status:400});
+   if(mode==="null-result")return json(null);
+   if(mode==="state-number")return json({...row,importState:18});
    if(mode==="bad-result")return new Response("not JSON");
    if(mode==="no-result")return new Response(null,{status:204});
    return json({...row,importState:mode==="pending"?"Processing":"Imported"});
@@ -92,15 +98,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    return new Response(mode==="invalid"?"<other/>":xml,{headers:{"Content-Type":"application/xml"}});
  }
  return fail(404);
-}});
-process.env.FALCO_FIXTURE=server.url.origin;
+},()=>!mode.endsWith(":after")||!!payment||imported);
 const root=home+"/work",out=root+"/sync";
 let failures=0,count=0;
 async function run(args:string[],rust:boolean,scenario:string){
  calls=[];payment="";imported=false;mode=scenario;
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
  ["bun","--preload","./tests/falco-preload.ts","../src/index.ts",...args];
- const child=Bun.spawn(cmd,{env:{...process.env,FALCO_CASE:JSON.stringify(args)},stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
+ const child=Bun.spawn(cmd,{env:{...process.env,FALCO_FIXTURE:server.origin,FALCO_CASE:JSON.stringify(args)},stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:20000});
  const [status,text,err]=await Promise.all([child.exited,new Response(child.stdout).arrayBuffer().then(bytes=>Buffer.from(bytes).toString()),new Response(child.stderr).text()]);
  const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
  assert(stdout!==undefined&&!stdout.includes(token)&&!err.includes(token));
@@ -138,12 +143,33 @@ async function sequence(steps:Step[],seed=""){
     assert(actual[idx].calls.every(c=>c[3]));
     const writes=actual[idx].calls.filter(c=>!c[1].startsWith("/moved/")&&(c[0]==="PUT"||c[1]==="/peppol/transfer-falco"));
     assert(writes.length<=1);
+    if(scenario?.startsWith("blocked:"))assert.equal(writes.length,JSON.parse(scenario.slice(8))?0:1);
+    if(scenario==="null-result")assert(actual[idx].calls.at(-1)[1]==="/peppol/transfer-falco");
+    if(scenario?.endsWith(":after")){
+      assert.equal(writes.length,1);
+      assert.match(actual[idx].err,/ECONNRESET/);
+      if(args[1]==="mark-paid")assert.match(actual[idx].err,/nothing needs redoing/);
+    }
    }catch(e){failures++;console.error(args.join(" "),scenario,seed,(e as Error).message.slice(0,1100))}
    count++;
  }
 }
 const check=(...args:Step)=>sequence([args]);
 const p="peppol",fmt=["--format","json"],list=[p,"list"],get=[p,"get","p1","--output"],sync=[p,"sync","--output",out],extract=[...sync,"--extract-pdf"],billing=["invoices","sync","--output",out],mark=[p,"mark-paid","p1"],imp=[p,"import","p1"];
+for(const value of [1,"yes","false",{},[],0,"",false,null]){
+  await check([...imp,...fmt],"blocked:"+JSON.stringify(value),!value);
+}
+for(const mode of ["null-result","state-number"])await check([...imp,...fmt],mode,false);
+await check([...mark,...fmt],"payment-number",false);
+await check(mark,"cut:200:/document/invoices:chunked:after",false);
+await check(imp,"cut:200:/document/invoices:chunked:after");
+for(const code of [200,403]){
+  await check(list,"cut:"+code+":/peppol/documents/org",false);
+  await check([...get,root],"cut:"+code+":/peppol/document/p1",false);
+  await check(billing,"cut:"+code+":/api.billing/billing-documents/src/:chunked",false);
+  await check(mark,"cut:"+code+":/document/invoices/status",code===200);
+  await check(imp,"cut:"+code+":/peppol/transfer-falco",false);
+}
 for(const status of [301,302,303,307,308]){
   for(const args of [extract,billing])await check(args,"move-"+status);
 }
@@ -195,6 +221,6 @@ await check([p,"mark-paid","fid"],"many",false);
 await check([...mark,"--unpaid"],"paid");
 await check([...mark,"--status","NotPaid",...fmt],"paid");
 await check([...mark,"--status","bad","--unpaid"],"",false,"missing");
-foreign.stop(true);server.stop(true);rmSync(home,{recursive:true,force:true});
+foreign.stop(true);server.stop();rmSync(home,{recursive:true,force:true});
 assert.equal(failures,0);
 console.log("Matched "+count+" Falco Peppol and billing sync CLI cases");

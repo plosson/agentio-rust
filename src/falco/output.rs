@@ -156,7 +156,7 @@ fn customer(v: &Value, vat: bool) -> Vec<String> {
             continue;
         }
         let s = if key == "PeppolIdentifier" {
-            if v["IsPeppolRecipient"] == true {
+            if js_truthy(&v["IsPeppolRecipient"]) {
                 value(v, key, "yes")
             } else {
                 String::new()

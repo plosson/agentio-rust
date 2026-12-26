@@ -61,12 +61,7 @@ fn post(path: &str, content_type: &str, body: String) -> Result<ureq::http::Resp
     .map_err(|e| Error("NETWORK_ERROR", format!("Could not reach Falco: {}", e.1)))
 }
 fn response_text(res: &mut ureq::http::Response<ureq::Body>) -> Result<String> {
-    let bytes = res
-        .body_mut()
-        .with_config()
-        .limit(4 * 1024 * 1024)
-        .read_to_vec()
-        .map_err(|_| malformed())?;
+    let bytes = services::response_bytes(res.body_mut(), 4 * 1024 * 1024, "Falco authentication")?;
     Ok(services::fetch_text(&bytes).into_owned())
 }
 fn credentials(mut c: Value, v: &Value) -> Result<Value> {
@@ -137,8 +132,8 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
         body,
     )?;
     let status = r.status();
-    let raw = response_text(&mut r)?;
     if !status.is_success() {
+        let raw = response_text(&mut r).unwrap_or_default();
         let reason = detail(&raw, &[text(c, "accessToken"), text(c, "refreshToken")]);
         return Err(Error(
             "TOKEN_EXPIRED",
@@ -148,6 +143,7 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
             ),
         ));
     }
+    let raw = response_text(&mut r)?;
     let payload: Value = if raw.is_empty() {
         if matches!(status.as_u16(), 204 | 205) {
             return Err(Error("API_ERROR", "Unexpected end of JSON input".into()));

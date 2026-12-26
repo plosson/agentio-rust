@@ -1,3 +1,4 @@
+import {falcoProvider} from "./falco-network";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,rmSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
@@ -14,7 +15,7 @@ const lifetimes:Record<string,[string|number,string|number]>={
 };
 let foreignCalls=0;
 const foreign=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){foreignCalls++;return Response.json(tokens)}});
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+const server=await falcoProvider(()=>mode,async req=>{
  const route=new URL(req.url).pathname;
  const path=route.replace(/^\/moved\//,"/");
  const body=req.method==="GET"?null:path==="/oauth2/token"?Object.fromEntries(await req.formData()):await req.json();
@@ -61,7 +62,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(path==="/revoke-refresh-token")return new Response(null,{status:mode==="revoke-error"?500:204});
  if(path==="/peppol/documents/org")return json([]);
  return new Response("unexpected",{status:404});
-}});
+});
 const closed=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response()}});
 const refused=closed.url.origin;
 closed.stop(true);
@@ -87,7 +88,7 @@ async function run(args:string[],rust:boolean){
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
  ["bun","--preload","./tests/falco-preload.ts","../src/index.ts",...args];
  const start=Date.now();
- const child=Bun.spawn(cmd,{env:{...process.env,FALCO_FIXTURE:mode==="offline"?refused:server.url.origin,FALCO_CASE:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
+ const child=Bun.spawn(cmd,{env:{...process.env,FALCO_FIXTURE:mode==="offline"?refused:server.origin,FALCO_CASE:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
  // The line reader and masked editor own stdin in turn. Answer each only
  // once it has actually displayed the prompt, just as a user would.
  async function capture(stream:ReadableStream<Uint8Array>){
@@ -132,6 +133,13 @@ async function check(args:string[],scenario:string,ok:boolean){
  }catch(e){failures++;console.error(args.join(" "),mode,(e as Error).message.slice(0,950))}
  count++;
 }
+for(const code of [200,401]){
+  for(const args of [setup,renew]){
+    for(const path of ["/login","/user/me"])await check(args,"cut:"+code+":"+path,false);
+  }
+  await check(refresh,"cut:"+code+":/oauth2/token",false);
+}
+await check(refresh,"cut:200:/oauth2/token:chunked",false);
 for(const s of ["missing-account","numeric-name","null-name","missing-name","no-orgs","null-org","missing-user"])await check(setup,s,s==="missing-user");
 for(const s of ["","two","badcode","repeat","invalid","bom","fail","unexpected","malformed","missing","none","choice","forbidden"])await check(setup,s,["","two"].includes(s));
 await check([...setup,"--profile","reader","--read-only"],"",true);
@@ -165,6 +173,6 @@ mode="bad-echo";
 assert.match((await run(refresh,true)).err,/Unexpected Falco response/);
 assert.equal(foreignCalls,0);
 foreign.stop(true);
-server.stop(true);rmSync(home,{recursive:true,force:true});
+server.stop();rmSync(home,{recursive:true,force:true});
 assert.equal(failures,0);
 console.log("Matched "+count+" Falco setup, sign-in and token rotation cases");

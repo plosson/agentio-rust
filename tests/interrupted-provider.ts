@@ -3,7 +3,7 @@ import {once} from "node:events";
 import {existsSync} from "node:fs";
 import {strict as assert} from "node:assert";
 
-// Finish sending a valid JSON value, then break the HTTP transfer before
+// Finish sending a valid payload, then break the HTTP transfer before
 // the declared length or the final chunk. Neither reply is safe to use.
 export async function interruptedProvider(reply:(req:Request)=>Promise<{status:number,data:unknown,complete?:boolean,chunked?:boolean}>){
   assert(existsSync("/.dockerenv"));
@@ -27,11 +27,22 @@ export async function interruptedProvider(reply:(req:Request)=>Promise<{status:n
       sent=true;
       const req=new Request("http://"+headers.get("host")+path,{method,headers,body:size?input.subarray(end+4):undefined});
       const {status,data,complete,chunked}=await reply(req);
-      const body=JSON.stringify(data);
-      const length=Buffer.byteLength(body);
-      const head="HTTP/1.1 "+status+" Reply\r\nConnection: close\r\nContent-Type: application/json\r\nRetry-After: 0\r\n";
-      if(chunked)socket.write(head+"Transfer-Encoding: chunked\r\n\r\n"+length.toString(16)+"\r\n"+body+"\r\n");
-      else socket.write(head+"Content-Length: "+(length+(complete?0:64))+"\r\n\r\n"+body);
+      const body=data instanceof Response?Buffer.from(await data.arrayBuffer()):Buffer.from(JSON.stringify(data));
+      const type=data instanceof Response?data.headers.get("content-type")||"application/octet-stream":"application/json";
+      const head="HTTP/1.1 "+status+" Reply\r\nConnection: close\r\nContent-Type: "+type+"\r\nRetry-After: 0\r\n";
+      if(status===204){
+        assert(complete&&!body.length);
+        socket.end(head+"\r\n");
+        return;
+      }
+      if(chunked){
+        assert(!complete&&body.length);
+        const headers=head+"Transfer-Encoding: chunked\r\n\r\n"+body.length.toString(16)+"\r\n";
+        socket.write(Buffer.concat([Buffer.from(headers),body,Buffer.from("\r\n")]));
+      }else{
+        const headers=head+"Content-Length: "+(body.length+(complete?0:64))+"\r\n\r\n";
+        socket.write(Buffer.concat([Buffer.from(headers),body]));
+      }
       if(complete)socket.end();
       else setTimeout(()=>socket.end(),75);
     });

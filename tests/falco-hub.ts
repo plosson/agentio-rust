@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
@@ -10,18 +11,19 @@ const profile={userEmail:"user@example.test",organizationId:"org",organizationNa
   accessToken:"old-access",refreshToken:"private-old",refreshExpiryDate:4102444800000,
   expiryDate:Date.now()+450000};
 const grants={rotating:profile,fresh:{...profile,expiryDate:4102444800000},
+  interrupted:{...profile,refreshToken:"private-interrupted"},denied:{...profile,refreshToken:"private-denied"},
   expired:{...profile,refreshExpiryDate:0},failed:{...profile,refreshToken:"private-failed"}};
 const initial={version:1,config:{profiles:{falco:Object.keys(grants).map(name=>({name}))}},
   credentials:{falco:grants}};
 async function exercise(native:boolean){
   const home=mkdtempSync("/tmp/falco-hub-");
   const calls:string[]=[];
-  const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const provider=await interruptedProvider(async req=>{
     const path=new URL(req.url).pathname;
     if(path==="/peppol/documents/org"){
       assert.equal(req.headers.get("authorization"),"Bearer old-access");
       calls.push("list");
-      return Response.json([]);
+      return {status:200,data:[],complete:true};
     }
     assert.equal(path,"/oauth2/token");
     const form=Object.fromEntries(await req.formData());
@@ -29,16 +31,24 @@ async function exercise(native:boolean){
     assert.equal(form.scope,"myhorus billing oclaf");
     if(form.refresh_token==="private-failed"){
       calls.push("failed");
-      return Response.json({error:"rejected"},{status:401});
+      return {status:401,data:{error:"rejected"},complete:true};
+    }
+    if(form.refresh_token==="private-interrupted"){
+      calls.push("interrupted");
+      return {status:200,data:{access_token:"private-partial",refresh_token:"private-unused",expires_in:3600,refresh_token_expires_in:7200},chunked:true};
+    }
+    if(form.refresh_token==="private-denied"){
+      calls.push("denied");
+      return {status:401,data:{error:"private-detail"}};
     }
     assert.equal(form.refresh_token,"private-old");
     calls.push("rotate");
     await Bun.sleep(200);
-    return Response.json({access_token:"new-access",refresh_token:"private-new",
-      expires_in:"3600.125",refresh_token_expires_in:7200.25});
-  }});
+    return {status:200,complete:true,data:{access_token:"new-access",refresh_token:"private-new",
+      expires_in:"3600.125",refresh_token_expires_in:7200.25}};
+  });
   const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_TOKEN:"",AGENTIO_PASSPHRASE:pass,
-    NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",AGENTIO_KEEPALIVE_HOURS:"0",FALCO_FIXTURE:provider.url.origin};
+    NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",AGENTIO_KEEPALIVE_HOURS:"0",FALCO_FIXTURE:provider.origin};
   function cli(...args:string[]){
     const child=Bun.spawnSync(["./target/release/agentio",...args],{env,timeout:10000});
     assert.equal(child.exitCode,0,child.stderr.toString());
@@ -81,10 +91,10 @@ async function exercise(native:boolean){
         return {status:reply.status,body};
       }
       const events=[];
-      for(const name of ["fresh","expired","failed"])events.push(await request(name));
+      for(const name of ["fresh","expired","failed","interrupted","denied"])events.push(await request(name));
       events.push(await request("rotating","?refresh=false"));
-      assert.deepEqual(events.map(e=>e.status),[200,409,409,200]);
-      assert.deepEqual(calls,["list","failed"]);
+      assert.deepEqual(events.map(e=>e.status),[200,409,409,409,409,200]);
+      assert.deepEqual(calls,["list","failed","interrupted","denied"]);
       const start=Date.now();
       const pair=await Promise.all([request("rotating"),request("rotating")]);
       pair.sort((a,b)=>Number(b.body.refreshed)-Number(a.body.refreshed));
@@ -94,7 +104,7 @@ async function exercise(native:boolean){
       assert(issued>=start&&issued<=Date.now());
       assert.equal(saved.rotating.refreshExpiryDate,issued+7200250);
       assert.equal(saved.rotating.refreshToken,"private-new");
-      for(const name of ["fresh","expired","failed"] as const)assert.deepEqual(saved[name],grants[name]);
+      for(const name of ["fresh","expired","failed","interrupted","denied"] as const)assert.deepEqual(saved[name],grants[name]);
       for(const result of [...pair,await request("rotating")]){
         assert.equal(result.status,200);
         const c=result.body.credentials;
@@ -105,14 +115,14 @@ async function exercise(native:boolean){
         c.refreshExpiryDate-=issued;
         events.push(result);
       }
-      assert.deepEqual(calls,["list","failed","rotate"]);
+      assert.deepEqual(calls,["list","failed","interrupted","denied","rotate"]);
       return events;
     }finally{
       if(child.exitCode===null)child.kill();
       await exit;
       clearTimeout(timer);
     }
-  }finally{provider.stop(true);rmSync(home,{recursive:true,force:true})}
+  }finally{provider.stop();rmSync(home,{recursive:true,force:true})}
 }
 const expected=await exercise(false);
 assert.deepEqual(await exercise(true),expected);

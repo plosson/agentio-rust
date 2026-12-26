@@ -107,54 +107,57 @@ impl<'a> Api<'a> {
         )
         .map_err(|e| Error(e.0, format!("Could not reach Falco while {what}: {}", e.1)))
     }
+    fn failure(&self, status: u16, body: &str, what: &str) -> Error {
+        let mut msg = format!("Falco request failed while {what} (HTTP {status})");
+        if !body.trim_matches(js_space).is_empty() {
+            msg.push_str(&format!(": {}", detail(body, &[self.token])))
+        }
+        if status == 401 {
+            msg.push_str("\nSuggestion: Run: agentio reauth")
+        }
+        Error(services::http_code(status), msg)
+    }
+    // Payment updates and file downloads use the HTTP status even when
+    // Falco closes the connection before sending the full error message.
+    fn check_status(&self, res: &mut ureq::http::Response<ureq::Body>, what: &str) -> Result<()> {
+        if res.status().is_success() {
+            return Ok(());
+        }
+        let bytes =
+            services::response_bytes(res.body_mut(), 32 * 1024 * 1024, "Falco").unwrap_or_default();
+        Err(self.failure(res.status().as_u16(), &services::fetch_text(&bytes), what))
+    }
     fn request(&self, base: &str, m: &str, p: &str, b: Value, what: &str) -> Result<Value> {
-        let import_id =
-            (p == "peppol/transfer-falco").then(|| text(&b, "PeppolDocumentId").to_string());
-        let res = self.send(m, &format!("{base}/{p}"), &b, "application/json", what)?;
-        if m == "PUT" && base == self.base && res.status().is_success() {
+        let mut res = self.send(m, &format!("{base}/{p}"), &b, "application/json", what)?;
+        if m == "PUT" && base == self.base {
+            self.check_status(&mut res, what)?;
             return Ok(Value::Null);
         }
-        self.response(res, p, what, import_id.as_deref(), base == self.bill)
-    }
-    fn response(
-        &self,
-        mut res: ureq::http::Response<ureq::Body>,
-        p: &str,
-        what: &str,
-        import_id: Option<&str>,
-        billing: bool,
-    ) -> Result<Value> {
         let status = res.status().as_u16();
-        let body = res
-            .body_mut()
-            .with_config()
-            .limit(32 * 1024 * 1024)
-            .read_to_vec()
-            .map_err(|_| malformed())?;
+        let billing = base == self.bill;
+        let import = p == "peppol/transfer-falco";
+        let bytes = services::response_bytes(res.body_mut(), 32 * 1024 * 1024, "Falco");
+        // The import endpoint treats unreadable responses as empty. Only
+        // a complete reply can establish that a document was already imported.
+        let body = if import {
+            bytes.unwrap_or_default()
+        } else {
+            bytes?
+        };
         let body = services::fetch_text(&body);
         let detail = || detail(&body, &[self.token]);
         if status == 400 && p == "customers/check-vat-number" && body.contains("No result provided")
         {
             return Ok(Value::Null);
         }
-        if let Some(id) = import_id
-            && status == 400
-            && body.to_ascii_lowercase().contains("already_imported")
-        {
+        if import && status == 400 && body.to_ascii_lowercase().contains("already_imported") {
+            let id = text(&b, "PeppolDocumentId");
             return Err(payments::imported(&format!("Peppol document {id}")));
         }
-        if !(200..300).contains(&status) {
-            let code = services::http_code(status);
-            let mut msg = format!("Falco request failed while {what} (HTTP {status})");
-            if !body.trim_matches(js_space).is_empty() {
-                msg.push_str(&format!(": {}", detail()))
-            }
-            if status == 401 {
-                msg.push_str("\nSuggestion: Run: agentio reauth")
-            }
-            return Err(Error(code, msg));
+        if !res.status().is_success() {
+            return Err(self.failure(status, &body, what));
         }
-        if body.is_empty() && p == "peppol/transfer-falco" {
+        if body.is_empty() && import {
             return Err(Error(
                 "API_ERROR",
                 format!("Falco returned an empty body while {what}"),
