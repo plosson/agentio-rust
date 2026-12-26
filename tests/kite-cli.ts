@@ -1,18 +1,26 @@
 import {hostname} from "node:os";
 import { strict as assert } from "node:assert";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { decryptVault, encryptVault } from "../../src/vault/crypto";
 if(!await Bun.file('/.dockerenv').exists())throw Error('Docker only');
 const home=mkdtempSync('/tmp/kite-cli-');
 const env={...process.env,HOSTNAME:"ignored-override",HOME:home,AGENTIO_HOME:home+'/config',AGENTIO_PASSPHRASE:'docker kite fixture passphrase'};
 const doc={id:"art_a",type:"markdown",version:2,title:"Sample",url:"https://example.test",description:"A note",summary:"An\nexample",summaryVersion:1,updatedAt:"today",content:"hello",workspaceId:"ws"};
+const accounts:Record<string,unknown>={absent:{},nullable:{email:null},empty:{email:""},typed:{email:["reader",42]},invalid:null};
+let requests:string[]=[];
 let polls=0,mode="normal",history=0;
 const fixture=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const {origin,pathname,search}=new URL(req.url);
+ requests.push(req.method+" "+pathname);
  if(pathname==="/api/auth/device") {
    if((await req.json()).label!=="agentio on "+hostname())return new Response(null,{status:400});
-   return Response.json({deviceCode:"code",userCode:"sign-in",verificationUrl:mode==="bad"?"https://example.test/":(mode==="uppercase"?origin.replace("http:", "HTTP:"):origin)+"/verify",expiresInSeconds:mode==="short"?0.25:15,intervalSeconds:1});
+   return Response.json({deviceCode:"code",userCode:"sign-in",verificationUrl:mode==="bad"?"https://example.test/":(mode==="uppercase"?origin.replace("http:", "HTTP:"):origin)+"/verify",expiresInSeconds:mode==="short"?0.25:mode==="string-interval"?2.75:15,intervalSeconds:mode==="string-interval"?"3":1});
  }
  if(pathname==="/api/auth/device/token"){
+   if((await req.json()).deviceCode!=="code")return new Response(null,{status:400});
+   if(mode==="unavailable")return Response.json({error:{message:"offline"}},{status:503});
+   if(mode==="throttle"&&requests.length===2)return new Response(null,{status:429});
+   if(mode==="consumed")return new Response(null,{status:401});
    if(mode==="denied")return Response.json({state:"denied"},{status:403});
    if(mode==="expired")return Response.json({state:"expired"},{status:410});
    if(mode==="missing")return Response.json({state:"approved"});
@@ -23,7 +31,7 @@ const fixture=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(req.headers.get("authorization")!=="Bearer fixture-secret")return new Response(null,{status:401});
  const ok=Response.json.bind(Response);
  switch(pathname){
-   case "/api/auth/me":return ok({email:"reader@example.test"});
+   case "/api/auth/me":return ok(Object.hasOwn(accounts,mode)?accounts[mode]:{email:"reader@example.test"});
    case "/api/workspaces":return ok({workspaces:[{id:"ws",name:"Team",description:"Notes",count:1}]});
    case "/api/artifacts":return ok({artifacts:[doc]});
    case "/api/artifacts/art_a":return ok(doc);
@@ -45,11 +53,23 @@ async function run(args:string[],bun=false,input="") {
 try{
  assert.equal((await run(["vault","init","--no-migrate"])).status,0);
  const add=["kite","profile","add","--url",fixture.url.origin,"--no-browser"];
+ const vault=readFileSync(env.AGENTIO_HOME+"/vault.path","utf8").trim();
+ const initial=readFileSync(vault);
  let differences=0,setupCount=0;
  async function checkSetup(args:string[],input=""){
-   const expected=await run(args,true,input),actual=await run(args,false,input);
+   const before=readFileSync(vault);
+   async function observe(bun:boolean){
+     requests=[];
+     writeFileSync(vault,before);
+     const result=await run(args,bun,input);
+     const after=readFileSync(vault);
+     if(result.status!==0)assert(after.equals(before),"failed sign-in changed the vault");
+     const data=JSON.parse(await decryptVault(after.toString(),env.AGENTIO_PASSPHRASE));
+     return {...result,requests,profiles:data.config.profiles?.kite,grants:data.credentials?.kite};
+   }
+   const expected=await observe(true),actual=await observe(false);
    assert(![expected,actual].some(r=>r.err.includes("fixture-secret")||r.out.includes("fixture-secret")));
-   try {assert.deepEqual(actual,expected)}catch(e){differences++;console.error(args.slice(-2),e.message.slice(0,640))}
+   try {assert.deepEqual(actual,expected)}catch(e){differences++;console.error(mode,args.slice(-2),e.message.replaceAll("fixture-secret","[token]").replaceAll("previous-token","[token]").slice(0,640))}
    setupCount++;
  }
  const login=await run([...add,"--profile","demo"]);
@@ -65,7 +85,7 @@ try{
    assert.deepEqual(rust,bun,JSON.stringify({cmd,rust,bun}));
  }
  assert.equal(history,4);
- for(const [state,error] of [["bad","another site"],["expired","expired before"],["denied","refused in the browser"],["missing","sent no token"]]){
+ for(const [state,error] of [["consumed","no longer knows"],["bad","another site"],["expired","expired before"],["denied","refused in the browser"],["missing","sent no token"]]){
    mode=state;
    await checkSetup([...add,"--profile",state,"--json"]);
    const bad=await run([...add,"--profile",state]);
@@ -76,7 +96,7 @@ try{
    await checkSetup(["kite","profile","add","--url",value,"--no-browser"]);
    await checkSetup(["profile","add","kite","--no-browser"],value+"\n");
  }
- for(const state of ["uppercase","short"]){
+ for(const state of ["uppercase","short","string-interval","unavailable","throttle"]){
    mode=state;
    await checkSetup([...add,"--profile",state,"--json","--read-only"]);
  }
@@ -84,7 +104,23 @@ try{
  await checkSetup(["kite","profile","add","--no-browser","--profile","piped"],"  "+fixture.url.origin+"///?ignored#anchor  \n");
  await checkSetup([...add,"--profile","events","--json","--url",fixture.url.origin+"//?discard#ignored"]);
  await checkSetup(["profile","reauth","kite","demo"]);
+ const stored=JSON.parse(await decryptVault(readFileSync(vault,"utf8"),env.AGENTIO_PASSPHRASE));
+ stored.credentials.kite.demo.baseUrl=fixture.url.origin+"///";
+ stored.credentials.kite.demo.token="previous-token";
+ stored.credentials.kite.demo.email="previous@example.test";
+ stored.config.profiles.kite.find(p=>p.name==="demo").description="preserved";
+ const existing=await encryptVault(JSON.stringify(stored),env.AGENTIO_PASSPHRASE);
+ writeFileSync(vault,existing);
+ await checkSetup(["profile","reauth","kite","demo","--no-browser"]);
+ for(mode of Object.keys(accounts)){
+   writeFileSync(vault,initial);
+   await checkSetup(add);
+   writeFileSync(vault,initial);
+   await checkSetup([...add,"--profile","explicit","--read-only","--json"]);
+   writeFileSync(vault,existing);
+   await checkSetup(["profile","reauth","kite","demo","--no-browser"]);
+ }
  assert.equal(differences,0);
  console.log("Matched "+setupCount+" Kite setup, URL validation, JSON events and renewal comparisons");
  console.log("Kite device approval, retries, rejection, redaction, history and "+comparisons.length+" Bun CLI comparisons passed");
-}finally{fixture.stop(true)}
+}finally{fixture.stop(true);rmSync(home,{recursive:true,force:true})}

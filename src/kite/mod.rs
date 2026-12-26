@@ -70,13 +70,6 @@ pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
     require_record(&me, "(await this.me()).email")?;
     Ok(me.get("email").cloned())
 }
-fn account_email(c: &Value) -> Result<String> {
-    Api::from(c)?.get("/api/auth/me")?["email"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .ok_or_else(|| config("Missing Kite account email"))
-}
 pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     let url = text(c, "baseUrl");
     if url.is_empty() {
@@ -86,7 +79,7 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     }
     eprintln!("\nRe-authenticating kite / {id}...");
     let next = signin(a, url)?;
-    eprintln!("  Done ({})", text(&next, "email"));
+    eprintln!("  Done ({})", js_field(&next, "email"));
     Ok(next)
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
@@ -99,26 +92,21 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let c = signin(a, &url)?;
     let parsed = url::Url::parse(text(&c, "baseUrl")).map_err(|_| invalid("Invalid Kite URL"))?;
     let host = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
-    Ok(profiles::SetupResult::new(
-        text(&c, "email"),
-        c.clone(),
-        Some(&format!("Signed in to {host} as {}", text(&c, "email"))),
+    let info = format!("Signed in to {host} as {}", js_field(&c, "email"));
+    Ok(profiles::SetupResult::from_suggestion(
+        c.get("email").cloned(),
+        c,
+        Some(&info),
     ))
 }
-pub fn signin(a: &Args, url: &str) -> Result<Value> {
-    let u = url.trim_matches(js_space).trim_end_matches('/');
-    let base = if u.contains("://") {
-        u.into()
-    } else {
-        format!("https://{u}")
-    };
-    let origin = url::Url::parse(&base)
+fn signin(a: &Args, url: &str) -> Result<Value> {
+    // Setup has normalized the URL. Renewal keeps the owner's stored URL
+    // intact while the client strips trailing slashes for requests.
+    let base = url.trim_end_matches('/');
+    let origin = url::Url::parse(base)
         .map_err(|_| invalid("Invalid Kite URL"))?
         .origin();
-    let api = Api {
-        base: &base,
-        token: "",
-    };
+    let api = Api { base, token: "" };
     let host = crate::cli::hostname();
     let label = format!("agentio on {host}")
         .chars()
@@ -170,7 +158,12 @@ pub fn signin(a: &Args, url: &str) -> Result<Value> {
             .unwrap_or_default()
             .max(0.0),
     );
-    let mut delay = seconds(start["intervalSeconds"].as_f64().unwrap_or(2.0).max(1.0));
+    let interval = start
+        .get("intervalSeconds")
+        .filter(|value| !value.is_null())
+        .and_then(numeric_value)
+        .unwrap_or(2.0);
+    let mut delay = seconds(interval.max(1.0));
     let mut failures = 0;
     let expired = || {
         Error("AUTH_FAILED","The sign-in code expired before it was approved.\nSuggestion: Run agentio kite profile add again.".into())
@@ -198,19 +191,35 @@ pub fn signin(a: &Args, url: &str) -> Result<Value> {
         };
         failures = 0;
         let v = &res.data;
-        match (res.status,text(v,"state")){
-            (202,"pending")=>continue,
-            (429,_)=>delay=delay.saturating_mul(2),
-            (200,"approved")=>{
-                if text(v,"token").is_empty(){return Err(Error("API_ERROR","Kite approved the sign-in but sent no token\nSuggestion: Run agentio kite profile add again.".into()))}
-                let mut c=json!({"baseUrl":base,"token":v["token"],"expiresAt":text(v,"expiresAt")});
-                c["email"]=json!(account_email(&c)?);
-                return Ok(c)
+        match (res.status, text(v, "state")) {
+            (202, "pending") => continue,
+            (429, _) => delay = delay.saturating_mul(2),
+            (200, "approved") => {
+                if text(v, "token").is_empty() {
+                    return Err(Error(
+                        "API_ERROR",
+                        "Kite approved the sign-in but sent no token\nSuggestion: Run agentio kite profile add again.".into(),
+                    ));
+                }
+                let mut credentials = json!({
+                    "baseUrl":url, "token":v["token"], "expiresAt":text(v,"expiresAt")
+                });
+                let me = Api::from(&credentials)?.get("/api/auth/me")?;
+                require_record(&me, "me.email")?;
+                if let Some(email) = me.get("email") {
+                    credentials["email"] = email.clone();
+                }
+                return Ok(credentials);
             }
-            (403,"denied")=>return Err(Error("AUTH_FAILED","Sign-in was refused in the browser.".into())),
-            (410,"expired")=>return Err(expired()),
-            (401,_)=>return Err(Error("AUTH_FAILED","Kite no longer knows this sign-in code; it may have been used already.\nSuggestion: Run agentio kite profile add again.".into())),
-            _=>return Err(api.error(&res))
+            (403, "denied") => return Err(Error(
+                "AUTH_FAILED", "Sign-in was refused in the browser.".into(),
+            )),
+            (410, "expired") => return Err(expired()),
+            (401, _) => return Err(Error(
+                "AUTH_FAILED",
+                "Kite no longer knows this sign-in code; it may have been used already.\nSuggestion: Run agentio kite profile add again.".into(),
+            )),
+            _ => return Err(api.error(&res)),
         }
     }
     Err(expired())

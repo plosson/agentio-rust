@@ -509,6 +509,20 @@ pub fn numeric_option(input: &str) -> Option<f64> {
         _ => raw.parse::<f64>().ok(),
     }
 }
+
+pub(crate) fn numeric_value(value: &Value) -> Option<f64> {
+    match value {
+        Value::Null => Some(0.0),
+        Value::Bool(v) => Some(u8::from(*v) as f64),
+        Value::String(s) if s.trim_matches(js_space).is_empty() => Some(0.0),
+        Value::String(s) => numeric_option(s),
+        Value::Number(n) => n.as_f64(),
+        // JavaScript converts arrays through their comma-joined string.
+        Value::Array(values) => numeric_value(&Value::String(js_join(values, ","))),
+        Value::Object(_) => None,
+    }
+}
+
 mod json_error;
 pub use json_error::json_error;
 

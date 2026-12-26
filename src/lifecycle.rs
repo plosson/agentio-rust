@@ -38,19 +38,6 @@ pub(crate) fn expired(value: &Value, deadline: i64) -> bool {
     numeric_value(value).is_some_and(|ms| ms <= deadline as f64)
 }
 
-fn numeric_value(value: &Value) -> Option<f64> {
-    match value {
-        Value::Null => Some(0.0),
-        Value::Bool(v) => Some(u8::from(*v) as f64),
-        Value::String(s) if s.trim_matches(js_space).is_empty() => Some(0.0),
-        Value::String(s) => numeric_option(s),
-        Value::Number(n) => n.as_f64(),
-        // JavaScript converts arrays through their comma-joined string.
-        Value::Array(values) => numeric_value(&Value::String(js_join(values, ","))),
-        Value::Object(_) => None,
-    }
-}
-
 /// OAuth providers report lifetimes in seconds. Bun stores Date.now() plus
 /// the numeric lifetime in milliseconds. An omitted or malformed lifetime
 /// becomes JSON null, so a later lookup treats the grant as stale.
