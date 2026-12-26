@@ -156,6 +156,50 @@ pub(crate) fn version_label(data: &Value) -> String {
     crate::cli::js_field(data, "version")
 }
 
+// A null service is an empty legacy list. Treating a damaged list as
+// empty would silently revoke every API key reference to that service.
+pub(crate) fn profile_list(list: &Value) -> crate::cli::Result<&[Value]> {
+    match list {
+        Value::Null => Ok(&[]),
+        Value::Array(entries) => Ok(entries),
+        _ => Err(crate::cli::Error("UNKNOWN_ERROR", "(profiles ?? []).map is not a function. (In '(profiles ?? []).map((p) => profileRef(service, getProfileName(p)))', '(profiles ?? []).map' is undefined)".into())),
+    }
+}
+
+pub(crate) fn checked_profile_name(entry: &Value) -> crate::cli::Result<&str> {
+    if entry.is_null() {
+        return Err(crate::cli::js_missing_object(Some(entry), "entry.name"));
+    }
+    name(entry).ok_or_else(|| crate::cli::invalid("Invalid exported profiles or credentials"))
+}
+
+pub(crate) fn validate_import(value: &Value, merging: bool) -> crate::cli::Result<()> {
+    let (Some(profiles), Some(credentials)) = (
+        value["config"]["profiles"].as_object(),
+        value["credentials"].as_object(),
+    ) else {
+        return Err(crate::cli::invalid(
+            "Invalid exported profiles or credentials",
+        ));
+    };
+    // Merges process one service at a time and can skip falsy lists.
+    // First-time imports (even with --merge) install the entire export.
+    if merging {
+        return Ok(());
+    }
+    for list in profiles.values() {
+        for entry in profile_list(list)? {
+            checked_profile_name(entry)?;
+        }
+    }
+    if !credentials.values().all(Value::is_object) {
+        return Err(crate::cli::invalid(
+            "Invalid exported profiles or credentials",
+        ));
+    }
+    Ok(())
+}
+
 /// Merge the profile index and credential maps independently. A profile may
 /// already exist while its credentials are missing, or vice versa.
 pub(crate) fn merge(data: &mut Value, mut incoming: Value) -> crate::cli::Result<()> {
@@ -164,11 +208,11 @@ pub(crate) fn merge(data: &mut Value, mut incoming: Value) -> crate::cli::Result
         return Err(config("Malformed export"));
     };
     for (svc, entries) in profiles {
-        if entries.is_null() {
+        if !crate::cli::js_truthy(&entries) {
             continue;
         }
         let Value::Array(entries) = entries else {
-            return Err(config("Malformed export"));
+            return Err(crate::cli::js_not_iterable(&entries));
         };
         let dst = &mut data["config"]["profiles"][&svc];
         if dst.is_null() {
@@ -177,10 +221,12 @@ pub(crate) fn merge(data: &mut Value, mut incoming: Value) -> crate::cli::Result
         let dst = dst
             .as_array_mut()
             .ok_or_else(|| config("Malformed profiles"))?;
-        let mut names: std::collections::HashSet<String> =
-            dst.iter().filter_map(name).map(str::to_owned).collect();
+        let mut names: std::collections::HashSet<String> = dst
+            .iter()
+            .map(|p| checked_profile_name(p).map(str::to_owned))
+            .collect::<crate::cli::Result<_>>()?;
         for entry in entries {
-            let id = name(&entry).ok_or_else(|| config("Malformed profile"))?;
+            let id = checked_profile_name(&entry)?;
             if names.insert(id.to_owned()) {
                 dst.push(entry);
             }
@@ -190,6 +236,12 @@ pub(crate) fn merge(data: &mut Value, mut incoming: Value) -> crate::cli::Result
         return Err(config("Malformed credentials"));
     };
     for (svc, entries) in credentials {
+        if entries.is_null() {
+            return Err(crate::cli::Error(
+                "UNKNOWN_ERROR",
+                "Object.entries requires that input parameter not be null or undefined".into(),
+            ));
+        }
         let Value::Object(entries) = entries else {
             return Err(config("Malformed credentials"));
         };
@@ -257,18 +309,6 @@ pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
             "Unsupported export version: {}\nSuggestion: This version of agentio may not support this export format",
             version_label(&value)
         )));
-    }
-    if !value["config"]["profiles"].as_object().is_some_and(|p| {
-        p.values().all(|a| {
-            a.is_null()
-                || a.as_array()
-                    .is_some_and(|v| v.iter().all(|entry| name(entry).is_some()))
-        })
-    }) || !value["credentials"]
-        .as_object()
-        .is_some_and(|o| o.values().all(Value::is_object))
-    {
-        return Err(invalid("Invalid exported profiles or credentials"));
     }
     Ok(value)
 }

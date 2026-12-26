@@ -46,14 +46,7 @@ fn profile_scopes(config: &mut Value, edit: ScopeEdit) -> Result<Vec<&mut Vec<Va
                 &format!("key.allowedProfiles.{method}"),
             ));
         }
-        Some(value) => {
-            let kind = match value {
-                Value::Number(_) => "number".into(),
-                Value::Object(_) => "{}".into(),
-                _ => value.to_string(),
-            };
-            return Err(Error("UNKNOWN_ERROR", format!("{kind} is not iterable")));
-        }
+        Some(value) => return Err(js_not_iterable(value)),
     };
     let mut scopes = Vec::new();
     for key in keys {
@@ -101,7 +94,8 @@ pub(crate) fn prune(config: &mut Value) -> Result<()> {
     let mut known = std::collections::HashSet::new();
     if let Some(profiles) = config["profiles"].as_object() {
         for (svc, list) in profiles {
-            for id in list.as_array().into_iter().flatten().filter_map(name) {
+            for entry in crate::vault::profile_list(list)? {
+                let id = crate::vault::checked_profile_name(entry)?;
                 known.insert(format!("{svc}/{id}"));
             }
         }

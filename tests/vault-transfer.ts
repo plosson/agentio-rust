@@ -77,6 +77,26 @@ async function exercise(binary:string[],home:string){
       assert.deepEqual(saved.config.apiKeys,[{id:"limited",allowedProfiles:["secrets/demo"]},key]);
     }else assert.deepEqual(saved,current);
   }
+  for(const [label,list] of Object.entries({off:false,zero:0,empty:"",number:2,object:{},nested:[null]})){
+    for(const mode of ["merge","replace","remove"]){
+      const profiles=mode==="remove"?{...seed.config.profiles,unused:list}:seed.config.profiles;
+      const current={...seed,config:{...seed.config,profiles,apiKeys:[keep]}};
+      writeFileSync(vault,await encryptVault(JSON.stringify(current),pw));
+      const id=mode+" list "+label;
+      const input={...incoming,config:{profiles:{secrets:list}},credentials:{notes:{other:{label:"added"}}}};
+      if(mode==="remove")await run(id,["profile","remove","notes","local"]);
+      else await run(id,["vault","import",...(mode==="merge"?["--merge"]:[])],input);
+      results[id+" data"]=await read();
+    }
+  }
+  await run("null credentials",["vault","import","--merge"],{...incoming,credentials:{secrets:null}});
+  const local={...seed,config:{...seed.config,apiKeys:[keep],profiles:{secrets:[{name:"demo",readOnly:true}]}},
+    credentials:{secrets:{demo:false,second:null,third:0}}};
+  writeFileSync(vault,await encryptVault(JSON.stringify(local),pw));
+  await run("partial credentials",["vault","import","--merge"],{...incoming,
+    config:{extra:"ignored",apiKeys:[],profiles:{secrets:["demo","second","third","fourth"]}},
+    credentials:{secrets:{demo:{},second:{},third:{},fourth:{}}}});
+  results.partial=await read();
   return results;
 }
 try{

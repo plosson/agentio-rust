@@ -84,6 +84,15 @@ pub(crate) fn js_field(data: &Value, key: &str) -> String {
         .unwrap_or_else(|| "undefined".into())
 }
 
+pub(crate) fn js_not_iterable(value: &Value) -> Error {
+    let kind = match value {
+        Value::Number(_) => "number".into(),
+        Value::Object(_) => "{}".into(),
+        _ => value.to_string(),
+    };
+    Error("UNKNOWN_ERROR", format!("{kind} is not iterable"))
+}
+
 pub(crate) fn js_missing_object(value: Option<&Value>, expression: &str) -> Error {
     let kind = if value.is_some() { "null" } else { "undefined" };
     Error(

@@ -399,6 +399,9 @@ impl Store {
         let previous = read_pointer()?;
         let create = action == "vault init"
             || (action == "vault import" && previous.as_ref().is_none_or(|p| !p.exists()));
+        if let Some(value) = &incoming {
+            vault::validate_import(value, !create && a.has("merge"))?;
+        }
         let set = action == "vault set";
         if !create && !set && previous.is_none() {
             if action.starts_with("vault ") {
