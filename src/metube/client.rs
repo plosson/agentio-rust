@@ -219,13 +219,16 @@ impl Api {
     fn json(&self, path: &str, data: Value) -> Result<Value> {
         let v=crate::services::response_json(&mut self.send(path,&data,None)?,128*1024*1024)
             .ok_or_else(||Error("API_ERROR",format!("MeTube at {} answered /{path} with something that is not JSON\nSuggestion: Check the profile URL points at MeTube",self.host)))?;
+        if !data.is_null() && v.is_null() {
+            return Err(js_missing_object(Some(&v), "result.status"));
+        }
         if !data.is_null() && v["status"] != "ok" {
             let action = if path == "add" {
                 format!("add {}", text(&data, "url"))
             } else {
                 path.to_owned()
             };
-            let reason = v["msg"].as_str().unwrap_or("unknown error");
+            let reason = failure_reason(&v, "msg");
             return Err(Error(
                 "API_ERROR",
                 format!("MeTube could not {action}: {reason}"),
@@ -279,7 +282,7 @@ impl Api {
             let ids = rows
                 .iter()
                 .filter(|x| (x["state"] == "queued") == (group == "queue"))
-                .map(|x| text(x, "url"))
+                .map(|x| &x["url"])
                 .collect::<Vec<_>>();
             if !ids.is_empty() {
                 self.json(
@@ -340,7 +343,7 @@ impl Api {
         }
         unreachable!()
     }
-    pub fn queue(&self, a: &Args) -> Result<Vec<String>> {
+    pub fn queue(&self, a: &Args) -> Result<Vec<ServerKey>> {
         let mut keys = vec![];
         let audio = a.has("audio");
         let mut request = json!({"download_type":if audio{"audio"}else{"video"},"format":a.get("format").unwrap_or(if audio{"mp3"}else{"any"}),"quality":a.get("quality").unwrap_or("best"),"auto_start":true});
@@ -353,7 +356,7 @@ impl Api {
         }
         // Bun interpolates timestamps into a string. Keep nanosecond strings
         // exact and treat numeric 123 and the string "123" as the same stamp.
-        let stamp = |x: &Value| (text(x, "url").to_owned(), field(x, "timestamp"));
+        let stamp = |x: &Value| (field(x, "url"), field(x, "timestamp"));
         for url in &a.pos {
             let before = self
                 .history(History::ByKey)?
@@ -362,14 +365,17 @@ impl Api {
                 .collect::<HashSet<_>>();
             request["url"] = url.as_str().into();
             self.json("add", request.clone())?;
+            // A playlist may contain multiple entries for the same key.
+            // Suppress only keys returned by previous links in this command.
+            let prior = keys.len();
             let mut found = false;
             for x in self.history(History::ByKey)? {
                 if before.contains(&stamp(&x)) {
                     continue;
                 }
                 found = true;
-                let key = text(&x, "url").to_owned();
-                if !keys.contains(&key) {
+                let key = x.get("url").cloned();
+                if !keys[..prior].contains(&key) {
                     keys.push(key)
                 }
             }

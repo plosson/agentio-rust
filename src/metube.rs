@@ -1,6 +1,6 @@
 use crate::{
     cli::*,
-    google::{items, opt, text},
+    google::{items, text},
     plugins::Context,
     profiles,
 };
@@ -71,11 +71,30 @@ pub fn prepare(a: &Args) -> Result<()> {
     }
     Ok(())
 }
-fn resolve(rows: &[Value], key: &str) -> Result<Value> {
-    if let Some(x) = rows.iter().find(|r| r["url"] == key) {
+// Keep keys from history distinct from CLI strings. In particular a
+// numeric key must survive queueing, follow-up polls and deletion intact.
+type ServerKey = Option<Value>;
+
+fn key_label(key: &ServerKey) -> String {
+    key.as_ref()
+        .map(js_label)
+        .unwrap_or_else(|| "undefined".into())
+}
+
+fn failure_reason(data: &Value, key: &str) -> String {
+    if data[key].is_null() {
+        "unknown error".into()
+    } else {
+        field(data, key)
+    }
+}
+
+fn resolve(rows: &[Value], key: &ServerKey) -> Result<Value> {
+    if let Some(x) = rows.iter().find(|r| r.get("url") == key.as_ref()) {
         return Ok(x.clone());
     }
-    let mut matches = rows.iter().filter(|x| x["id"] == key);
+    let mut matches = rows.iter().filter(|x| x.get("id") == key.as_ref());
+    let key = key_label(key);
     let x = matches.next().ok_or_else(|| {
         Error(
             "NOT_FOUND",
@@ -139,12 +158,14 @@ fn view(x: &Value) -> Value {
             p.into()
         }
     }
-    if x["error"].is_null() && x["state"] == "failed" && !text(x, "msg").is_empty() {
-        v["error"] = x["msg"].clone()
-    } else if !text(x, "error").is_empty() {
-        v["error"] = x["error"].clone()
+    let error = if x["error"].is_null() && x["state"] == "failed" {
+        &x["msg"]
+    } else {
+        &x["error"]
+    };
+    if js_truthy(error) {
+        v["error"] = error.clone();
     }
-
     v
 }
 fn display(rows: Vec<Value>, op: &str, json: bool) {
@@ -169,7 +190,12 @@ fn display(rows: Vec<Value>, op: &str, json: bool) {
         )
     }
     for x in &rows {
-        let t = |k| field(x, k);
+        let t = |k: &str| field(x, k);
+        let opt = |k: &str, label: &str| {
+            if js_truthy(&x[k]) {
+                println!("{label}: {}", t(k));
+            }
+        };
         let bytes = x["size"].as_f64().map(size);
         let percent = x["percent"].as_f64().filter(|_| x["state"] == "queued");
         if removed {
@@ -194,14 +220,14 @@ fn display(rows: Vec<Value>, op: &str, json: bool) {
             if let Some(n) = percent {
                 println!("  Progress: {n}%")
             }
-            if x["filename"].is_string() {
+            if js_truthy(&x["filename"]) {
                 println!(
                     "  File: {}{}",
                     t("filename"),
                     bytes.map(|s| format!(" ({s})")).unwrap_or_default()
                 )
             }
-            opt(x, "folder", "  Folder");
+            opt("folder", "  Folder");
         } else {
             let mut line = format!("[{}] {} ({})", t("state"), t("title"), t("id"));
             if x["state"] == "queued" {
@@ -215,33 +241,42 @@ fn display(rows: Vec<Value>, op: &str, json: bool) {
             }
             println!("{line}");
             if x["path"].is_string() {
-                opt(x, "path", "  Saved")
+                opt("path", "  Saved")
             } else if x["state"] == "finished" {
-                opt(x, "filename", "  File")
+                opt("filename", "  File")
             }
         }
-        opt(x, "error", "  Error");
-        if op != "status" && x["key"] != x["id"] {
-            opt(x, "key", "  Key")
+        opt("error", "  Error");
+        if op != "status" && x.get("key") != x.get("id") {
+            println!("  Key: {}", t("key"))
         }
     }
 }
-fn wait_for(api: &Api, keys: &[String]) -> Result<Vec<Value>> {
+fn wait_for(api: &Api, keys: &[ServerKey]) -> Result<Vec<Value>> {
     let mut progress = HashMap::new();
     loop {
         let history = api.history(History::ByKey)?;
         // After resolving a short ID, follow the server key only. An unrelated
         // download may have the old key as its short ID.
-        let rows=keys.iter().map(|key|{
-            history.iter().find(|row|row["url"]==*key).cloned().ok_or_else(||
-                Error("NOT_FOUND",format!("The download {key} is no longer on the server\nSuggestion: Someone may have deleted it")))
-        }).collect::<Result<Vec<_>>>()?;
+        let mut rows = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some(row) = history.iter().find(|row| row.get("url") == key.as_ref()) else {
+                let key = key_label(key);
+                return Err(Error(
+                    "NOT_FOUND",
+                    format!(
+                        "The download {key} is no longer on the server\nSuggestion: Someone may have deleted it"
+                    ),
+                ));
+            };
+            rows.push(row.clone());
+        }
         for x in &rows {
-            let key = text(x, "url").to_owned();
-            let mut line = format!("{}: ", text(x, "title"));
+            let key = x.get("url").cloned();
+            let mut line = format!("{}: ", field(x, "title"));
             let mut bucket = None;
             if x["state"] == "queued" {
-                line.push_str(text(x, "status"));
+                line.push_str(&field(x, "status"));
                 if let Some(n) = x["percent"].as_f64() {
                     bucket = Some(format!("{line} {}%", (n / 10.).floor() * 10.));
                     line.push_str(&format!(" {}%", n.floor()))
@@ -302,7 +337,10 @@ pub fn run(ctx: &Context) -> Result<()> {
     let keys = if op == "get" {
         api.queue(a)?
     } else {
-        a.pos.clone()
+        a.pos
+            .iter()
+            .map(|arg| Some(Value::String(arg.clone())))
+            .collect()
     };
     let selected = if waiting {
         wait_for(&api, &keys)?
@@ -330,7 +368,7 @@ pub fn run(ctx: &Context) -> Result<()> {
                 .map(|k| resolve(&history, k))
                 .collect::<Result<Vec<_>>>()?;
             if op == "status" && a.has("follow") && rows[0]["state"] == "queued" {
-                wait_for(&api, &[text(&rows[0], "url").into()])?
+                wait_for(&api, &[rows[0].get("url").cloned()])?
             } else {
                 rows
             }
@@ -369,13 +407,7 @@ pub fn run(ctx: &Context) -> Result<()> {
         views
             .iter()
             .filter(|v| v["state"] == "failed")
-            .map(|v| {
-                format!(
-                    "{}: {}",
-                    text(v, "title"),
-                    v["error"].as_str().unwrap_or("unknown error")
-                )
-            })
+            .map(|v| format!("{}: {}", field(v, "title"), failure_reason(v, "error")))
             .collect::<Vec<_>>()
     } else {
         Vec::new()

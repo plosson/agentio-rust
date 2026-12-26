@@ -15,6 +15,8 @@ const calls:any[]=[];
 const bytes=Buffer.from([0,5,0,9,255,1,3]);
 function rows(){
   history++;
+  if(mode==="typed")return {done:[{...video,url:123,folder:42},{...failed,url:0,msg:["offline","retry"]}]};
+  if(mode==="repeated")return {done:added};
   if(mode==="badQueue")return {queue:{},done:[video,failed]};
   if(mode==="badDone")return {done:{}};
   if(mode==="nullItem")return {done:[null]};
@@ -67,7 +69,17 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   // Send an unrounded integer on the wire, bypassing JS Number conversion.
   if(path==="history"&&mode==="sparse")return new Response(JSON.stringify(rows()).replace('"large-bytes"',"9007199254740993"));
   if(path==="history")return Response.json(rows());
+  if(path==="add"||path==="delete"){
+    if(mode==="nullWrite")return Response.json(null);
+    if(mode==="arrayError")return Response.json({status:"error",msg:["refused",42]});
+    if(mode==="falseError")return Response.json({status:"error",msg:false});
+  }
   if(path==="add"){
+    if(mode==="repeated"){
+      const timestamp=added.length+1;
+      added.push({...video,url:123,timestamp},{...video,url:123,timestamp:timestamp+1},{...audio,url:body.url,timestamp});
+      return Response.json({status:"ok"});
+    }
     if(mode==="refused")return Response.json({status:"error",msg:"bad URL"});
     if(mode==="badrequest")return new Response("400: Invalid link",{status:400});
     if(mode==="playlist")added.push({...failed,url:"err"}, {...audio,url:"sound"});
@@ -116,6 +128,14 @@ async function compare(args:string[],scenario="",input="",ok=true){
 const setup=["profile","add","--url",base+"///?ignored#anchor"];
 const user=["--username"," user ","--password"," "+key+" "];
 await compare([...setup,...user]);
+for(const args of [["list"],["list","--json"],["status","v"],["delete","v","fail"],["clear","--failed"],["fetch","v"]])
+  await compare(args,"typed");
+await compare(["status","fail","--follow"],"typed","",false);
+for(const scenario of ["nullWrite","arrayError","falseError"]){
+  for(const args of [["get","fixture:1"],["delete","v"],["fetch","v"]])await compare(args,scenario,"",false);
+}
+await compare(["get","fixture:1","fixture:2","--no-wait","--json"],"repeated");
+await compare(["get","fixture:1","fixture:2","--keep"],"repeated");
 for(const scenario of ["nullHistory","nullVersion"]){
   const profile=["--profile","missing"];
   await compare([...setup,...user,...profile],scenario,"",false);
