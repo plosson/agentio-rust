@@ -13,7 +13,7 @@ const additional:Record<string,string[]>={
   revolut:["none","mixed"],
   falco:["noOrg","otherOrg","nullOrg","noOrgs","badOrgs","nullOrgs","noEmail"],
   picsi:["bom","large","small","micro","noAccount","expiredSession","paddedSession","invalidSession"],
-  jev:["bom","customModel","modelNumber","noAnswer"],
+  jev:["bom","customModel","modelNumber","noAnswer","largeUsage","invalidAnswer"],
   higgsfield:["notFound","unavailable","bom"],
 };
 const cases=(service:string)=>scenarios.concat(additional[service]??[]);
@@ -86,6 +86,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const quantity=name==="large"?1e25:name==="small"?1e-7:name==="micro"?1e-6:12;
     return json({code:0,data:name==="noAccount"?null:{uid:123,name:value,role:value,creditsAll:quantity,creditsRemain:quantity}});
   }
+  if(service==="jev"&&name==="largeUsage")return new Response('{"answers":{"answer":{"type":"noul","noul":1}},"usage":{"cost":1e400}}');
+  if(service==="jev"&&name==="invalidAnswer")return new Response('{"answers":{"answer":{"type":"noul","noul":1e400}}}');
   if(service==="jev")return json({answers:name==="noAnswer"?{}:{answer:{type:"noul",noul:value??1}}});
   if(service==="higgsfield"){
     if(name==="notFound"||name==="unavailable")return new Response(null,{status:name==="notFound"?404:503});

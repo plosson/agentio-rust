@@ -94,40 +94,7 @@ pub(super) fn buffer(bytes: Vec<u8>) -> Value {
     json!({"type":"Buffer","data":bytes})
 }
 
-// Database JSON can exceed serde_json's default depth of 127. Only retry
-// the deeper decoder after checking a bound for parsing, rendering and Drop.
-// RawValue validates the entire document without recursively building it.
-pub(super) fn json_column(text: &str) -> serde_json::Result<Value> {
-    parse_output(text, |bytes| {
-        let error = match serde_json::from_slice(bytes) {
-            Err(e) if e.to_string().starts_with("recursion limit exceeded") => e,
-            other => return other,
-        };
-        let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
-        let mut depth = 0usize;
-        let mut string = false;
-        let mut chars = raw.get().bytes();
-        while let Some(c) = chars.next() {
-            match c {
-                b'\\' if string => {
-                    chars.next();
-                }
-                b'"' => string = !string,
-                b'[' | b'{' if !string => {
-                    depth += 1;
-                    if depth > 512 {
-                        return Err(error);
-                    }
-                }
-                b']' | b'}' if !string => depth -= 1,
-                _ => {}
-            }
-        }
-        let mut decoder = serde_json::Deserializer::from_str(raw.get());
-        decoder.disable_recursion_limit();
-        decoder.into_iter::<Value>().next().ok_or(error)?
-    })
-}
+pub(super) use crate::cli::nested_json_for_output as json_column;
 
 // Legacy MySQL tables may contain zero or incomplete dates even when
 // the current connection uses strict SQL mode. Bun serializes invalid

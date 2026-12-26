@@ -66,7 +66,8 @@ fn jev(key: &str, model: Value, state: Value, q: Value) -> Result<Value> {
     } else {
         model
     };
-    let payload = json!({"model":model,"state":state,"questions":{"answer":q}});
+    let mut payload = json!({"model":model,"state":null,"questions":{"answer":q}});
+    payload["state"] = state;
     let url = "https://api.typesafe.ai/v1/systemone";
     #[cfg(test)]
     let fixture = std::env::var("JEV_FIXTURE").ok();
@@ -114,11 +115,25 @@ fn jev(key: &str, model: Value, state: Value, q: Value) -> Result<Value> {
             "Cannot reach Jev at api.typesafe.ai\nSuggestion: Check your network and retry".into(),
         )
     })?;
-    let reply = services::response_json(res.body_mut(), 32 * 1024 * 1024).unwrap_or_default();
+    // JSON.stringify prints overflowing numbers as null. This still fails
+    // the numeric type checks below for required answer fields, while
+    // keeping valid answers usable if optional metadata overflows.
+    let mut reply = res
+        .body_mut()
+        .with_config()
+        .limit(32 * 1024 * 1024)
+        .read_to_vec()
+        .ok()
+        .and_then(|bytes| nested_json_for_output(&services::fetch_text(&bytes)).ok())
+        .unwrap_or_default();
     if !res.status().is_success() {
         return Err(api_error(res.status().as_u16(), &reply, key));
     }
-    let mut answer = reply["answers"]["answer"].clone();
+    let mut answer = reply
+        .get_mut("answers")
+        .and_then(|v| v.get_mut("answer"))
+        .map(Value::take)
+        .unwrap_or_default();
     if answer["type"] != q["type"]
         || !match q["type"].as_str() {
             Some("noul") => answer["noul"].is_number(),
@@ -133,7 +148,7 @@ fn jev(key: &str, model: Value, state: Value, q: Value) -> Result<Value> {
         ));
     }
     answer["model"] = reply["model"].as_str().map(Value::from).unwrap_or(model);
-    answer["usage"] = reply["usage"].clone();
+    answer["usage"] = reply.get_mut("usage").map(Value::take).unwrap_or_default();
     Ok(answer)
 }
 fn question(a: &Args, op: &str) -> Result<(Value, f64)> {
@@ -240,10 +255,11 @@ pub fn run(ctx: &Context) -> Result<()> {
     let op = ctx.op();
     let (q, threshold) = question(a, &op)?;
     let raw = a.get("state").unwrap_or_default();
-    let state = serde_json::from_str::<Value>(raw)
-        .ok()
-        .filter(|v| v.is_array() || v.is_object())
-        .unwrap_or_else(|| raw.into());
+    let state = if raw.starts_with(['{', '[']) {
+        nested_json_for_output(raw).unwrap_or_else(|_| raw.into())
+    } else {
+        raw.into()
+    };
     let model = optional(a, "model")?
         .map(Value::from)
         .unwrap_or_else(|| ctx.credentials["model"].clone());

@@ -1,13 +1,26 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync} from "node:fs";
 assert(existsSync("/.dockerenv") && process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/jev-"),key="fixtureSecretJev12345";
 const calls:any[]=[];
 let mode="",count=0,failures=0;
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+async function capture(req:Request){
   const raw=await req.text();
   const payload=raw?JSON.parse(raw):null;
   calls.push([req.method,req.headers.get("authorization")==="Bearer "+key,req.headers.get("accept"),req.headers.get("content-type"),payload,raw,new URL(req.url).pathname]);
+  return payload;
+}
+const interrupted=await interruptedProvider(async req=>{
+  await capture(req);
+  const [,framing,status]=mode.split("-");
+  return {chunked:framing==="chunked",status:Number(status),data:{
+    answers:{answer:{type:"noul",noul:1}},error:"partial "+key
+  }};
+});
+const nested=(depth:number)=>"[".repeat(depth)+'{"value":1e400,"note":"[1e400]"}'+"]".repeat(depth);
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const payload=await capture(req);
   if(mode.startsWith("redirect")&&new URL(req.url).pathname==="/")
     return new Response(null,{status:Number(mode.slice(8)),headers:{location:"/next"}});
   if(mode==="bom-error")return new Response("\ufeff"+JSON.stringify({error:"\ufeff "+key+" rejected \ufeff"}),{status:422});
@@ -20,6 +33,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     mode==="400"?{}:{error:{message:"  rejected "+key+"  "}},{status:Number(mode)});
   const type=payload?.questions.answer.type??"noul";
   const answer=type==="noul"?{type,noul:0.125}:type==="choice"?{type,choice:"a",confidence:0.875}:{type,score:1,confidence:0.125};
+  if(mode==="overflow")return new Response('{"answers":{"answer":'+JSON.stringify({...answer,extra:"1e400"})+'},"usage":{"cost":1e400}}');
+  if(mode==="nested")return new Response('{"answers":{"answer":'+JSON.stringify(answer)+'},"usage":'+nested(200)+'}');
+  if(mode==="overflow-error")return new Response('{"error":"refused '+key+'","extra":1e400}',{status:422});
+  if(mode==="nonfinite")return new Response(JSON.stringify({answers:{answer:{...answer,[type==="noul"?"noul":"confidence"]:"bad"}}}).replace('"bad"',"-1e400"));
   if(mode==="bom")return new Response("\ufeff"+JSON.stringify({answers:{answer}}));
   if(mode==="numeric")return Response.json({answers:{answer:{...answer,score:1e-7,confidence:-0.125,noul:1e21,extra:{"12":true,"1":null}}},usage:{cost:1e-6}});
   if(mode==="large")return new Response('{"answers":{"answer":{"type":"score","score":9007199254740993,"confidence":1.0}}}');
@@ -31,7 +48,7 @@ for(const side of ["rust","bun"])assert.equal(Bun.spawnSync(["./target/release/a
 async function run(args:string[],input:string,rust:boolean){
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","jev::tests::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/jev-preload.ts","../src/index.ts",...args];
-  const child=Bun.spawn(cmd,{env:{...env(rust?"rust":"bun"),JEV_CASE:JSON.stringify(args),JEV_FIXTURE:mode==="offline"?"http://127.0.0.1:1":server.url.origin},
+  const child=Bun.spawn(cmd,{env:{...env(rust?"rust":"bun"),JEV_CASE:JSON.stringify(args),JEV_FIXTURE:mode==="offline"?"http://127.0.0.1:1":mode.startsWith("cut-")?interrupted.origin:server.url.origin},
     stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
@@ -46,6 +63,10 @@ async function compare(args:string[],scenario="",input="",status?:number){
   if(status!==undefined)assert.equal(expected.code,status,JSON.stringify(expected));
   assert(expected.calls.every(c=>c[1]));
   if(scenario.startsWith("redirect"))assert.equal(expected.calls.length,2);
+  if(scenario.startsWith("cut-")){
+    assert.equal(actual.calls.length,1,"interrupted Jev request was repeated");
+    assert(!(actual.out+actual.err).includes("partial"));
+  }
   count++;
 }
 for(const args of [["yesno"],["yesno","--bad"],["yesno"," "],["yesno","Q","--json"],["yesno","Q","--model"," "],
@@ -60,6 +81,21 @@ for(const input of ["","abc","\n","\x04","abc\x03",key+"\n","bad\x15"+key+"\r"])
 await compare(["profile","add","--api-key"," "]);
 await compare(setup,"401");
 await compare([...setup,"--read-only"],"","",0);
+const choice=["choice","Q","--option","a=one","--option","b=two","--state","text"];
+const score=["score","Q","--level","low","--level","high","--state","text"];
+for(const input of ['{"a":[1e400,-1e400,"1e400"]}',nested(200),nested(511),nested(130)+" false"]){
+  await compare(["yesno","Q","--json"],"",input,1);
+  await compare(["yesno","Q","--state",input],"","",1);
+}
+for(const command of [yes,choice,score]){
+  for(const scenario of ["overflow","nested","overflow-error","nonfinite"]){
+    for(const flags of [[],["--json"]])await compare([...command,...flags],scenario);
+  }
+}
+for(const framing of ["length","chunked"])for(const status of [200,401,422,429,503]){
+  await compare([...yes,"--json"],"cut-"+framing+"-"+status);
+}
+interrupted.stop();
 for(const flags of [[],["--json"]]){
   await compare([...yes,...flags],"","",1);
   await compare([...yes,"--threshold",".125",...flags],"fallback","",0);
