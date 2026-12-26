@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
@@ -6,7 +7,9 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_NO_AUTO_
 let mode="",seen=0,stored="";
 const replacements:unknown[]=[];
 const polls:number[]=[];
-const timing:Record<string,[number,number]>={
+const timing:Record<string,[unknown,number]>={
+  quoted:["2",0.01], omitted:[undefined,0.01], invalid:["never",0.01],
+  negative:[-30,0.01], nil:[null,0.01],
   fractional:[1.5,0.04], delayed:[0.05,0.15], throttle:[2,0.08],
   pending:[2,0.03], unknown:[2,0.03], immediate:[0,0.04], decimal:[2,1], approved:[2,0.04], "approved-old":[2,0.04], empty:[2,0.04],
 };
@@ -74,7 +77,7 @@ async function run(reference:boolean,args:string[]){
   assert(!out.includes("deviceCode"));
   if(stored)assert.equal(readFileSync(env.AGENTIO_HOME+"/token","utf8"),stored);
   else assert(!existsSync(env.AGENTIO_HOME+"/token"));
-  return {status,out:args.includes("--json")?out.trim().split("\n").map(v=>JSON.parse(v)):out,err};
+  return {status,out,err};
 }
 let count=0;
 try{
@@ -120,5 +123,60 @@ try{
     }
     count++;
   }
-  console.log(count+" device login polling, failure and replacement comparisons passed");
+  stored="malformed";
+  writeFileSync(env.AGENTIO_HOME+"/token",stored);
+  const old=await run(true,[origin]), next=await run(false,[origin]);
+  assert.deepEqual(next,old);
+  assert.deepEqual(replacements.splice(0),[undefined,undefined]);
+  count++;
+  for(const url of ["127.0.0.1:1/ui?next=https://example.invalid","127.0.0.1:1/#https://example.invalid"]){
+    assert.deepEqual(await run(false,[url]),await run(true,[url]));
+    count++;
+  }
+  // Even valid approval JSON cannot replace a login until the entire
+  // response has arrived. Exercise both ways an HTTP body can end early.
+  mode="interrupted";
+  stored=issued+"\n";
+  writeFileSync(env.AGENTIO_HOME+"/token",stored);
+  for(const chunked of [false,true]){
+    const calls:string[]=[];
+    const broken=await interruptedProvider(async req=>{
+      const {pathname,origin}=new URL(req.url);
+      calls.push(pathname);
+      const body=await req.json();
+      assert(!req.headers.has("authorization")&&!body.replaces);
+      if(pathname==="/v1/device")return {status:201,complete:true,
+        data:{userCode:"BCDF-2345",deviceCode:"fixture",interval:0.01,expiresIn:2}};
+      assert.deepEqual(body,{deviceCode:"fixture"});
+      const token="agio1."+Buffer.from(JSON.stringify({v:1,url:origin,kid:"new"})).toString("base64url")+".new-secret";
+      return {status:200,chunked,data:{status:"approved",token,key:{id:"new",name:"fixture",allowedProfiles:"*"}}};
+    });
+    try{
+      for(const flags of [[],["--json"]]){
+        const args=[broken.origin,...flags];
+        const expected=await run(true,args);
+        assert.deepEqual(await run(false,args),expected);
+        assert(!(expected.out+expected.err).includes("new-secret"));
+        assert.deepEqual(calls.splice(0),["/v1/device","/v1/device/token","/v1/device","/v1/device/token"]);
+        count++;
+      }
+    }finally{broken.stop()}
+  }
+  for(const token of ["","malformed",issued]){
+    for(const override of ["","env-token"]){
+      function logout(reference:boolean){
+        const path=env.AGENTIO_HOME+"/token";
+        if(token)writeFileSync(path,token);
+        else rmSync(path,{force:true});
+        const command=reference?["bun","../src/index.ts"]:["./target/release/agentio"];
+        const {exitCode,stdout,stderr}=Bun.spawnSync([...command,"logout"],{env:{...env,AGENTIO_TOKEN:override},timeout:5000});
+        assert.equal(exitCode,0);
+        assert(!existsSync(path));
+        return [stdout.toString(),stderr.toString()];
+      }
+      assert.deepEqual(logout(false),logout(true));
+      count++;
+    }
+  }
+  console.log(count+" device login polling, failure, replacement and logout comparisons passed");
 }finally{hub.stop(true);rmSync(home,{recursive:true,force:true})}

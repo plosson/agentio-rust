@@ -51,7 +51,14 @@ pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Hub>) -> Result<
     }
     let requested = a.flags.get("scope").map(|v| scopes(v)).transpose()?;
     let input = a.arg(0)?;
-    let url = if input.contains("://") {
+    // A redirect URL embedded in a path or query is not the hub's scheme.
+    let explicit_scheme = input.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    });
+    let url = if explicit_scheme {
         keys::hub_url(input)?
     } else {
         keys::hub_url(&format!("https://{input}"))?
@@ -95,30 +102,34 @@ pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Hub>) -> Result<
     let device = start["deviceCode"].as_str().ok_or_else(unsupported)?;
     // The hub expresses both values in seconds, including fractional
     // seconds. Bun's timer schedules each poll in whole milliseconds.
-    let expires = start["expiresIn"]
-        .as_f64()
-        .filter(|s| (0.0..=86400.0).contains(s))
-        .ok_or_else(unsupported)?;
+    // Keep the original value in the event. Only the timer and human
+    // display coerce it to seconds. Missing or nonnumeric values never poll.
+    let expires = start
+        .get("expiresIn")
+        .and_then(numeric_value)
+        .unwrap_or(f64::NAN);
     let mut interval_ms = numeric_value(&start["interval"]).unwrap_or_default() * 1000.0;
     let verify = format!("{url}/ui#authorize={code}");
     if a.has("json") {
-        streams::progress(
-            &json!({"v":1,"event":"code","userCode":code,"verifyUrl":verify,"expiresIn":expires}),
-        )?;
+        let mut event = json!({"v":1,"event":"code","userCode":code,"verifyUrl":verify});
+        if let Some(value) = start.get("expiresIn") {
+            event["expiresIn"] = value.clone();
+        }
+        streams::progress(&event)?;
     } else {
         eprintln!("Your code: {code}");
         eprintln!(
             "Approve it at {verify} within {} minutes.",
-            (expires / 60.0).round()
+            decimal_string((expires / 60.0 + 0.5).floor())
         );
         if !a.has("no-browser") && crate::oauth::launch_browser(&verify) {
             eprintln!("Opened it in your browser.")
         }
         eprintln!("Waiting for approval…")
     }
-    let deadline = Instant::now() + Duration::from_secs_f64(expires);
+    let started = Instant::now();
     let mut denied = false;
-    while Instant::now() < deadline {
+    while started.elapsed().as_secs_f64() < expires {
         // The deadline governs starting another wait. Shortening a wait
         // would poll earlier than the hub requested, especially after a 429.
         let delay = if (1.0..=i32::MAX as f64).contains(&interval_ms) {
