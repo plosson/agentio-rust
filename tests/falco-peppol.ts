@@ -1,6 +1,6 @@
 import {falcoProvider} from "./falco-network";
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,readdirSync,mkdirSync,statSync,chmodSync,linkSync} from "node:fs";
+import {openSync,closeSync,readSync,existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,readdirSync,mkdirSync,statSync,chmodSync,linkSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/falco-"),token="xoxp-synthetic-falco";
 Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHRASE:"synthetic falco fixture password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
@@ -16,6 +16,35 @@ const doc={id:"p1",invoiceReference:"INV / 12",supplierName:"Été & Co",supplie
 const invoice={id:"r1",peppolInvoiceId:"p1",invoiceReference:"INV / 12",supplierName:"Été & Co",amount:"12.30",invoiceCurrency:"EUR",paymentStatus:"NotPaid"};
 const bill={Id:"b1",Type:"Invoice",DocumentNumber:120,CustomerName:"Été & Co",CreationDate:"2026-01-02",FinalAmount:"12.30",CurrencyCode:"EUR"};
 let mode="",calls:any[]=[],payment="",imported=false;
+// Compare all bytes of a document above the old 128 MiB download cap
+// without keeping two hexadecimal copies of the file in the test report.
+const largeSize=128*1024*1024+53;
+const block=Buffer.alloc(1024*1024,0x41);
+for(let i=0;i<block.length;i+=257)block[i]=i%251;
+function largeResponse(){
+ let sent=0;
+ return new Response(new ReadableStream({
+   pull(controller){
+     const n=Math.min(block.length,largeSize-sent);
+     controller.enqueue(block.subarray(0,n));
+     sent+=n;
+     if(sent===largeSize)controller.close();
+   }
+ }),{headers:{"Content-Type":"application/octet-stream"}});
+}
+function snapshot(path:string,size:number){
+ if(size<1024*1024)return readFileSync(path,"hex");
+ assert.equal(size,largeSize);
+ const fd=openSync(path,"r"),buf=Buffer.alloc(block.length);
+ try{
+   for(let pos=0;pos<size;pos+=buf.length){
+     const n=Math.min(size-pos,buf.length);
+     assert.equal(readSync(fd,buf,0,n,pos),n);
+     assert(buf.subarray(0,n).equals(block.subarray(0,n)));
+   }
+ }finally{closeSync(fd)}
+ return size;
+}
 let foreignCalls=0;
 const foreign=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
  foreignCalls++;
@@ -31,6 +60,10 @@ const server=await falcoProvider(()=>mode,async req=>{
  if(mode==="foreign-write"&&method!=="GET")return new Response(null,{status:307,headers:{location:foreign.url.origin+p}});
  if(mode.startsWith("move-")&&p===u.pathname)return new Response(null,{status:Number(mode.slice(5)),headers:{location:"/moved"+p+u.search}});
  if(download){
+   if(mode==="split-text")return new Response(Buffer.concat([
+     Buffer.from("\ufeff"),Buffer.alloc(32763,65),Buffer.from("📦 end"),Buffer.from([255,226,130])
+   ]));
+   if(mode==="large"&&!p.endsWith("b2"))return largeResponse();
    if(mode==="cdn")return new Response(null,{status:302,headers:{location:foreign.url.origin+p}});
    if(mode==="loop")return new Response(null,{status:307,headers:{location:p}});
    if(mode==="zero")return new Response(new Uint8Array(0));
@@ -117,7 +150,7 @@ async function run(args:string[],rust:boolean,scenario:string){
      assert.equal(stat.mode&0o777,0o600);
      assert.equal(new Date(m.updated_at).toISOString(),m.updated_at);
      files[f]=raw.replace(m.updated_at,"<timestamp>");
-   }else files[f]=stat.isDirectory()?"dir":{mode:stat.mode&0o777,bytes:readFileSync(path,"hex")};
+   }else files[f]=stat.isDirectory()?"dir":{mode:stat.mode&0o777,bytes:snapshot(path,stat.size)};
  }
  return {status,stdout:args.includes("json")&&stdout.trim()?JSON.parse(stdout):stdout,err,calls,files};
 }
@@ -134,7 +167,14 @@ async function sequence(steps:Step[],seed=""){
    }else if(seed){
      mkdirSync(out);
      const entries=seed==="mixed"?{z:null,p1:"old",p8:"reserved"}:seed==="empty-name"?{p1:""}:seed==="reserved"?{z:"2026-03-01_ete-co_INV-12",old:"old",p8:"reserved"}:{p1:"old",b1:"old"};
-     writeFileSync(out+"/.manifest.json",seed==="bad"?"{bad":JSON.stringify({version:1,entries}));
+     if(seed.startsWith("owner-")){
+       const name="2026-03-01_ete-co_INV-12";
+       writeFileSync(out+"/"+name+".xml","reserved for a filtered document");
+       const version=seed==="owner-decimal"?"1.0":"1";
+       const extra=seed==="owner-depth"?"[".repeat(540)+"0"+"]".repeat(540):seed==="owner-overflow"?"1e400":"0";
+       const prefix=seed==="owner-bom"?"\ufeff":"";
+       writeFileSync(out+"/.manifest.json",prefix+'{"version":'+version+',"extra":'+extra+',"entries":{"older":"'+name+'"}}');
+     }else writeFileSync(out+"/.manifest.json",seed==="bad"?"{bad":JSON.stringify({version:1,entries}));
      if(seed==="rename")for(const ext of ["pdf","xml"])writeFileSync(out+"/old."+ext,"original");
    }
    const results=[];
@@ -167,6 +207,14 @@ async function sequence(steps:Step[],seed=""){
 }
 const check=(...args:Step)=>sequence([args]);
 const p="peppol",fmt=["--format","json"],list=[p,"list"],get=[p,"get","p1","--output"],sync=[p,"sync","--output",out],extract=[...sync,"--extract-pdf"],billing=["invoices","sync","--output",out],mark=[p,"mark-paid","p1"],imp=[p,"import","p1"];
+for(const seed of ["owner-decimal","owner-depth","owner-overflow","owner-bom"]){
+ await sequence([[sync],[[...sync,"--force"]]],seed);
+}
+await check([...get,root+"/big.xml"],"large");
+await check([...get,"-"],"split-text");
+await sequence([[sync],[[...sync,"--force"],"cut:200:/peppol/document/p1:chunked",false],[sync]]);
+await sequence([[billing],[[...billing,"--force"],"cut:200:/api.billing/billing-documents/src/b1",false],[billing]]);
+await sequence([[billing,"large"],[billing]]);
 const mask=process.umask(0o027);
 try{
   await check([...get,root,"--extract-pdf"]);

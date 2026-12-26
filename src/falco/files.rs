@@ -6,7 +6,7 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
 };
 use unicode_normalization::UnicodeNormalization;
@@ -33,7 +33,7 @@ pub(super) fn prepare(a: &Args) -> Result<()> {
     }
     Ok(())
 }
-fn binary(api: &Api, id: &str, billing: bool) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+fn binary(api: &Api, id: &str, billing: bool) -> Result<tempfile::SpooledTempFile> {
     let path = segment(id)?;
     let (url, accept, what) = if billing {
         (
@@ -50,7 +50,9 @@ fn binary(api: &Api, id: &str, billing: bool) -> Result<zeroize::Zeroizing<Vec<u
     };
     let mut r = api.send("GET", &url, &Value::Null, accept, &what)?;
     api.check_status(&mut r, &what)?;
-    let bytes = services::response_bytes(r.body_mut(), 128 * 1024 * 1024, "Falco document")?;
+    // A transfer can fail even after returning 200 and a complete-looking
+    // XML prefix. Finish it before replacing a file or printing any bytes.
+    let bytes = crate::attachment::stage_download(r.body_mut().as_reader())?;
     // Only the Peppol UBL endpoint treats a 200 HTML response as an error.
     if !billing
         && r.headers()
@@ -67,6 +69,46 @@ fn binary(api: &Api, id: &str, billing: bool) -> Result<zeroize::Zeroizing<Vec<u
     }
     Ok(bytes)
 }
+// Bun reads the manifest as UTF-8 text. Decode only version and entries:
+// unrelated top-level fields can exceed the normal JSON depth or number
+// range without invalidating the document-to-filename mapping.
+fn load_entries(path: &Path) -> Result<serde_json::Map<String, Value>> {
+    use serde_json::value::RawValue;
+    let bytes = match fs::read(path) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(crate::attachment::file_error(path, "open", e)),
+    };
+    let raw = services::fetch_text(&bytes);
+    let unreadable = || {
+        invalid(format!(
+            "Cannot decode document names in {}",
+            path.display()
+        ))
+    };
+    let Ok(fields) = serde_json::from_str::<HashMap<String, &RawValue>>(&raw) else {
+        // Keep the existing reset behavior for syntactically invalid JSON.
+        if raw.trim_start().starts_with('{') && serde_json::from_str::<&RawValue>(&raw).is_ok() {
+            return Err(unreadable());
+        }
+        return Ok(Default::default());
+    };
+    if fields
+        .get("version")
+        .and_then(|v| v.get().parse::<f64>().ok())
+        != Some(1.)
+    {
+        return Ok(Default::default());
+    }
+    let Some(entries) = fields.get("entries").filter(|v| v.get().starts_with('{')) else {
+        return Ok(Default::default());
+    };
+    match json_for_output(entries.get()) {
+        Ok(Value::Object(entries)) => Ok(entries),
+        _ => Err(unreadable()),
+    }
+}
+
 fn save_manifest(path: &Path, data: &[u8]) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
@@ -221,15 +263,7 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
     }
     let manifest = dir.join(".manifest.json");
     // Preserve insertion order and unrelated entries when updating a Bun manifest.
-    let mut entries = fs::read(&manifest)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(|m| m["version"] == 1)
-        .and_then(|mut m| match m["entries"].take() {
-            Value::Object(entries) => Some(entries),
-            _ => None,
-        })
-        .unwrap_or_default();
+    let mut entries = load_entries(&manifest)?;
     // A name can be claimed by an older document outside this sync's filters.
     let mut owners: HashMap<_, _> = entries
         .iter()
@@ -295,7 +329,7 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
         let result = (|| -> Result<()> {
             if !reuse {
                 let data = binary(api, id, bill)?;
-                save_in_existing_dir(if bill { &pdf_path } else { &xml }, data.as_slice())?;
+                save_in_existing_dir(if bill { &pdf_path } else { &xml }, data)?;
                 wrote += 1;
             }
             if write_pdf {
@@ -370,35 +404,80 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
     }
     Ok(Value::Null)
 }
+// Match TextDecoder followed by one trailing newline, including when a
+// UTF-8 character or the initial BOM is split across reads.
+fn write_xml(mut source: impl Read, mut out: impl Write) -> std::io::Result<()> {
+    let mut buf = [0u8; 32 * 1024];
+    let mut pending = 0;
+    let mut first = true;
+    let mut newline = false;
+    loop {
+        let n = source.read(&mut buf[pending..])?;
+        let end = pending + n;
+        let mut rest = &buf[..end];
+        while !rest.is_empty() {
+            let (valid, invalid) = match std::str::from_utf8(rest) {
+                Ok(_) => (rest.len(), Some(0)),
+                Err(e) => (e.valid_up_to(), e.error_len()),
+            };
+            if valid > 0 {
+                let mut text = &rest[..valid];
+                if first {
+                    text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+                    first = false;
+                }
+                out.write_all(text)?;
+                newline = text.ends_with(b"\n");
+                rest = &rest[valid..];
+            }
+            match invalid {
+                Some(0) => break,
+                None if n != 0 => break,
+                len => {
+                    out.write_all("\u{fffd}".as_bytes())?;
+                    first = false;
+                    newline = false;
+                    rest = &rest[len.unwrap_or(rest.len())..];
+                }
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        pending = rest.len();
+        buf.copy_within(end - pending..end, 0);
+    }
+    if !newline {
+        out.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
 pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     if op == "peppol get" {
         let id = a.arg(0)?;
-        let bytes = binary(api, id, false)?;
+        let mut bytes = binary(api, id, false)?;
         // URL escaping belongs to the request. Keep the local name readable
         // without letting an identifier introduce directory components.
         let name = format!("{}.xml", id.replace('/', "%2F"));
         let output = a.get("output").filter(|s| !s.is_empty());
         let mut path = PathBuf::from(&name);
         if output == Some("-") {
-            let xml = services::fetch_text(&bytes);
-            std::io::stdout().write_all(xml.as_bytes())?;
-            if !xml.ends_with('\n') {
-                println!()
-            }
+            write_xml(&mut bytes, std::io::stdout().lock())?;
         } else {
-            if let Some(target) = output.filter(|s| !Path::new(s).is_dir()) {
+            let size = if let Some(target) = output.filter(|s| !Path::new(s).is_dir()) {
                 path = target.into();
                 if let Some(parent) = path.parent() {
                     mkdir(parent)?;
                 }
-                write_staged(&path, bytes.as_slice())?;
+                write_staged(&path, &mut bytes)?
             } else {
                 if let Some(dir) = output {
                     path = crate::cli::paths::normalized(Path::new(dir).join(name));
                 }
-                save_in_existing_dir(&path, bytes.as_slice())?;
-            }
-            eprintln!("wrote {} ({} bytes)", path.display(), bytes.len())
+                save_in_existing_dir(&path, &mut bytes)?
+            };
+            eprintln!("wrote {} ({size} bytes)", path.display())
         }
         if a.has("extract-pdf") {
             // Bun replaces the trailing .xml even for the basename ".xml".
@@ -409,7 +488,11 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 &name
             };
             let path = PathBuf::from(format!("{stem}.pdf"));
-            let file = pdf(&bytes).map_err(|e| Error("UNKNOWN_ERROR", e.1))?;
+            // Only PDF extraction needs a materialized XML document.
+            bytes.rewind()?;
+            let mut xml = zeroize::Zeroizing::new(Vec::new());
+            bytes.read_to_end(&mut xml)?;
+            let file = pdf(&xml).map_err(|e| Error("UNKNOWN_ERROR", e.1))?;
             save_in_existing_dir(&path, file.bytes.as_slice())?;
             let note = if file.embedded {
                 file.name
@@ -473,6 +556,40 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         return Ok(json!(rows));
     }
     sync(api, a, bill, &rows)
+}
+
+#[test]
+fn streamed_xml_matches_fetch_text_across_read_boundaries() {
+    // Force a short first read at every byte, including inside the BOM,
+    // a four-byte character, malformed text, and a partial final character.
+    for raw in [
+        &b"\xef\xbb\xbfHello \xf0\x9f\x93\xa6\n"[..],
+        &b"\xef\xbb\xbf\xef\xbb\xbfHi\xff\xfe\xe2\x82"[..],
+        &b"\xff\xef\xbb\xbf\n\n"[..],
+        &b"\xef\xbb\xbf"[..],
+        &b""[..],
+    ] {
+        let mut expected = services::fetch_text(raw).into_owned();
+        if !expected.ends_with('\n') {
+            expected.push('\n');
+        }
+        for i in 0..=raw.len() {
+            let mut out = Vec::new();
+            write_xml(raw[..i].chain(&raw[i..]), &mut out).unwrap();
+            assert_eq!(out, expected.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn unreadable_entries_are_not_treated_as_an_empty_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".manifest.json");
+    let nested = format!("{}0{}", "[".repeat(540), "]".repeat(540));
+    let raw = format!(r#"{{"version":1,"entries":{{"old":"reserved","other":{nested}}}}}"#);
+    fs::write(&path, &raw).unwrap();
+    assert!(load_entries(&path).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), raw);
 }
 
 #[test]
