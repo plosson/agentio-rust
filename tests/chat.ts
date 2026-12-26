@@ -34,6 +34,25 @@ function verifyOverlap(){
   peak=0;
   gate=Promise.withResolvers<void>();
 }
+// Both implementations must make progress past a stalled transfer.
+let nextDownload=Promise.withResolvers<void>(),lastUpload=Promise.withResolvers<void>();
+let slowStarted=Promise.withResolvers<void>(),finishSlow=Promise.withResolvers<void>();
+let slowTimedOut=false,activeDownloads=0,maxDownloads=0;
+function verifyEarlyFailure(){
+  assert(!slowTimedOut,"send waited for an unrelated slow upload");
+  finishSlow.resolve();
+  slowStarted=Promise.withResolvers<void>();
+  finishSlow=Promise.withResolvers<void>();
+}
+function verifyDownloads(){
+  assert.equal(activeDownloads,0);
+  assert.equal(maxDownloads,4,"download concurrency should span both pages and stay capped at four");
+  maxDownloads=0;
+  nextDownload=Promise.withResolvers<void>();
+}
+async function released(gate:Promise<void>){
+  return Promise.race([gate.then(()=>true),Bun.sleep(1500).then(()=>false)]);
+}
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url),path=decodeURIComponent(u.pathname),q=u.searchParams;
   const raw=Buffer.from(await req.arrayBuffer()).toString("latin1");
@@ -48,6 +67,17 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push({path,method:req.method,query:[...q].sort(),body,auth:req.headers.get("authorization")});
   const fail=(status:number)=>Response.json({error:{message:"Fixture failure"}},{status});
   if(path.startsWith("/upload/")){
+    if(body.filename==="start.bin" && !await released(lastUpload.promise))return fail(403);
+    if(body.filename==="end.bin")lastUpload.resolve();
+    if(body.filename==="slow.bin"){
+      slowStarted.resolve();
+      if(!await released(finishSlow.promise))slowTimedOut=true;
+      return fail(403);
+    }
+    if(body.filename==="fast.bin"){
+      await released(slowStarted.promise);
+      return fail(404);
+    }
     if(body.filename==="no-ref")return Response.json({});
     if(body.filename==="refused")return fail(403);
     return Response.json({attachmentDataRef:{attachmentUploadToken:"upload-"+body.filename}});
@@ -77,6 +107,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return new Response(Uint8Array.from([0,2,255,1,13,9,10]));
   }
   if(path.endsWith("/forward"))return new Response(null,{status:307,headers:{location:"/v1/media/direct?alt=media"}});
+  if(path.includes("/media/transfer-")){
+    maxDownloads=Math.max(maxDownloads,++activeDownloads);
+    if(activeDownloads===4)nextDownload.resolve();
+    try{
+      if(!await released(nextDownload.promise))return fail(403);
+      await Bun.sleep(path.endsWith("-0")?90:20);
+      return new Response(path);
+    }finally{activeDownloads--}
+  }
   if(path.includes("/media/"))return path.endsWith("/bad")?fail(404):new Response(Uint8Array.from([0,3,7,9]));
   if(path.endsWith("/people:listDirectoryPeople")){
     if(q.get("syncToken")==="expired" && q.has("pageToken"))return fail(410);
@@ -124,6 +163,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/spaces:findDirectMessage"))return q.get("name")==="users/99"?fail(404):Response.json({name:"spaces/dm"});
   if(path.endsWith("/spaces"))return Response.json(q.has("pageToken")?{spaces:[room]}:{spaces:[{name:"spaces/dm",spaceType:"DIRECT_MESSAGE",type:"ROOM"}],nextPageToken:"next"});
   if(path.endsWith("/members"))return Response.json({memberships:[{role:"ROLE_MANAGER",member:{name:"users/2"},state:"JOINED"},{member:{name:"users/1",type:"BOT"},state:"INVITED"},{}]});
+  if(path.endsWith("/pipeline"))return Response.json(room);
+  if(path.endsWith("/pipeline/messages")){
+    const last=q.has("pageToken"),id=last?"second":"first";
+    const row={...second,name:"spaces/pipeline/messages/"+id,attachment:[0,1,2].map(i=>({
+      name:"files/"+id+i,contentName:"same.bin",attachmentDataRef:{resourceName:"transfer-"+id+"-"+i}
+    }))};
+    return Response.json({messages:[row],nextPageToken:last?undefined:"next"});
+  }
   if(path.endsWith("/repeat")||path.endsWith("/sparse")||(path.split("/").at(-2)==="spaces" && Object.hasOwn(malformed,path.split("/").pop()!)))return Response.json(room);
   if(path.endsWith("/paged")||path.endsWith("/late"))return Response.json(room);
   if(path.endsWith("/partial")||path.endsWith("/team")||path.endsWith("/empty")||path.endsWith("/denied"))return Response.json(room);
@@ -249,7 +296,7 @@ try{
   for(const args of [
     ...["2024-01-01T00:00","2024-01-01T02:00:00+0200","2023-02-29","2023-12-31T24:00Z","2023-10-29T02:30:00","2023-03-26T02:30:00","2023-12","2023"].map(since=>["attachments","--space","team","--since",since,"--until","2024-01-03","--dry-run"]),
     ...Object.keys(malformed).map(space=>["attachments","--space",space,"--dry-run"]),
-    ["attachments","--space","repeat"],["attachments","--space","repeat","--dry-run"],
+    ["attachments","--space","pipeline"],["attachments","--space","repeat"],["attachments","--space","repeat","--dry-run"],
     ["attachments","--space","sparse"],["attachments","--space","sparse","--dry-run"],
     ["attachments","--space","team","--dry-run"],["attachments","--space","team","--format","json"],
     ["attachments","--space","empty"],["attachments","--space","partial"],["attachments","--space","partial","--format","json"],
@@ -261,14 +308,27 @@ try{
     let expected:string[][]=[];
     const dest=args[0]==="download"?dir+"/file":dir+"/../"+dir.split("/").pop()+"/";
     await check([...args,"--out",dest],{resetFiles(){
+      if(args.includes("pipeline"))verifyDownloads();
       expected=snapshot();
       for(const [name] of expected)unlinkSync(dir+"/"+name);
     }});
+    if(args.includes("pipeline"))verifyDownloads();
     assert.deepEqual(snapshot(),expected,args.join(" "));
   }
   const uploads=mkdtempSync("/tmp/chat-uploads-");
   for(const name of ["demo.MD","media.gif","no-ref","refused"])writeFileSync(uploads+"/"+name,Buffer.from([0,2,255,1,13,9,10]));
   for(const name of ["demo.MD","no-ref","refused"])await check(["send","--space","team","--attachment",uploads+"/"+name]);
+  const many=["start.bin",...Array.from({length:8},(_,i)=>i+".bin"),"end.bin"];
+  const failures=["slow.bin","fast.bin"];
+  for(const name of [...many,...failures])writeFileSync(uploads+"/"+name,name);
+  const sendFiles=(names:string[])=>["send","--space","team",...names.flatMap(n=>["--attachment",uploads+"/"+n])];
+  await check(sendFiles(many),{resetFiles(){lastUpload=Promise.withResolvers<void>()}});
+  await check(sendFiles(failures),{resetFiles:verifyEarlyFailure});
+  verifyEarlyFailure();
+  await check(["send","--space","team","--thread","","--attachment",uploads+"/demo.MD"]);
+  for(const payload of ["null","false","true","0","42",'""','"abc"','[{"text":"card"}]', '{"attachment":123}']){
+    await check(["send","--space","team","--attachment",uploads+"/demo.MD","--json"],{stdin:payload});
+  }
   const payload=uploads+"/rich.json";
   writeFileSync(payload,JSON.stringify({text:"Hi",attachment:[{name:"existing"}]}));
   await check(["send","--space","team","--json",payload,"--thread","t","--attachment",uploads+"/media.gif","--attachment",uploads+"/demo.MD"]);

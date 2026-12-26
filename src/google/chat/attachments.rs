@@ -1,6 +1,9 @@
 use super::*;
 use crate::attachment::{safe, unique};
-use std::{collections::HashSet, sync::Mutex};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, mpsc},
+};
 const REAUTH: &str =
     "Drive attachments need the drive.readonly scope: run `agentio profile reauth gchat <profile>`";
 type Reply = ureq::http::Response<ureq::Body>;
@@ -221,16 +224,29 @@ fn sender(s: &Value) -> &str {
         .unwrap_or("unknown")
 }
 
-pub(super) struct Export<'a> {
+const DOWNLOADS: usize = 4;
+struct Transfer {
+    index: usize,
+    file: Value,
+    base: String,
+    entry: Value,
+}
+pub(super) struct Files<'a> {
     downloads: Downloads<'a>,
     dir: &'a Path,
-    dry: bool,
     used: Mutex<HashSet<String>>,
+    dry: bool,
+}
+pub(super) struct Export<'a> {
+    files: &'a Files<'a>,
+    tasks: mpsc::Sender<Transfer>,
+    completed: mpsc::Receiver<(usize, Value)>,
+    pending: usize,
     entries: Vec<Value>,
     scanned: usize,
     with: usize,
 }
-impl<'a> Export<'a> {
+impl<'a> Files<'a> {
     pub(super) fn new(ctx: &'a Context, api: &'a Client, drive: &'a Client) -> Result<Self> {
         let dir = Path::new(ctx.args.get("out").unwrap_or("gchat-attachments"));
         crate::attachment::mkdir(dir)?;
@@ -239,6 +255,49 @@ impl<'a> Export<'a> {
             dir,
             dry: ctx.args.has("dry-run"),
             used: Mutex::default(),
+        })
+    }
+
+    // One pool for the whole export. A page boundary does not drain the queue.
+    pub(super) fn start<'s, 'env>(
+        &'env self,
+        scope: &'s std::thread::Scope<'s, 'env>,
+    ) -> Result<Export<'env>> {
+        let (tasks, queue) = mpsc::channel::<Transfer>();
+        let (done, completed) = mpsc::channel();
+        if !self.dry {
+            let queue = Arc::new(Mutex::new(queue));
+            for _ in 0..DOWNLOADS {
+                let queue = queue.clone();
+                let done = done.clone();
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    loop {
+                        let Ok(job) = queue.lock().unwrap().recv() else {
+                            break;
+                        };
+                        let Transfer {
+                            index,
+                            file,
+                            base,
+                            mut entry,
+                        } = job;
+                        if let Err(e) = self.save(&file, &base, &mut entry) {
+                            entry["status"] = "failed".into();
+                            entry["error"] = e.1.into();
+                        }
+                        progress(index, &entry);
+                        if done.send((index, entry)).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+            }
+        }
+        Ok(Export {
+            files: self,
+            tasks,
+            completed,
+            pending: 0,
             entries: vec![],
             scanned: 0,
             with: 0,
@@ -260,9 +319,34 @@ impl<'a> Export<'a> {
         entry["status"] = "saved".into();
         Ok(())
     }
+}
+
+fn progress(index: usize, entry: &Value) {
+    let status = if entry["status"] == "failed" {
+        format!("failed: {}", text(entry, "error"))
+    } else {
+        text(entry, "status").into()
+    };
+    eprintln!(
+        "[{}] {} -> {} ({status})",
+        index + 1,
+        text(entry, "contentName"),
+        text(entry, "savedPath")
+    );
+}
+
+impl Export<'_> {
+    fn receive(&mut self) -> Result<()> {
+        let (index, entry) = self
+            .completed
+            .recv()
+            .map_err(|_| error("Attachment download stopped"))?;
+        self.entries[index] = entry;
+        self.pending -= 1;
+        Ok(())
+    }
     pub(super) fn page(&mut self, rows: &[Value], users: &Value) -> Result<()> {
         self.scanned += rows.len();
-        let mut tasks = vec![];
         for raw in rows {
             if !has_attachments(raw) {
                 continue;
@@ -277,7 +361,7 @@ impl<'a> Export<'a> {
                     .unwrap_or("attachment");
                 let base = unique(
                     &crate::attachment::message_filename(time, who, name),
-                    self.used.get_mut().unwrap(),
+                    &mut self.files.used.lock().unwrap(),
                 );
                 let mut entry = json!({"messageName":m["name"],"createTime":time,"sender":who});
                 if let Some(email) = nonempty(&m["sender"], "email") {
@@ -293,59 +377,38 @@ impl<'a> Export<'a> {
                         "UPLOADED_CONTENT"
                     })
                     .into();
-                entry["savedPath"] = json!(crate::cli::paths::normalized(self.dir.join(&base)));
+                entry["savedPath"] =
+                    json!(crate::cli::paths::normalized(self.files.dir.join(&base)));
                 entry["status"] = "planned".into();
-                tasks.push((f.clone(), base, entry));
+                let index = self.entries.len();
+                if self.files.dry {
+                    progress(index, &entry);
+                    self.entries.push(entry);
+                    continue;
+                }
+                self.entries.push(Value::Null);
+                self.tasks
+                    .send(Transfer {
+                        index,
+                        file: f.clone(),
+                        base,
+                        entry,
+                    })
+                    .map_err(|_| error("Attachment download stopped"))?;
+                self.pending += 1;
+                // Apply backpressure before reading another message or page.
+                if self.pending == DOWNLOADS {
+                    self.receive()?;
+                }
             }
         }
-        let start = self.entries.len();
-        let process = |index: usize, (f, base, mut entry): (Value, String, Value)| {
-            if !self.dry
-                && let Err(e) = self.save(&f, &base, &mut entry)
-            {
-                entry["status"] = "failed".into();
-                entry["error"] = e.1.into();
-            }
-            let status = if entry["status"] == "failed" {
-                format!("failed: {}", text(&entry, "error"))
-            } else {
-                text(&entry, "status").into()
-            };
-            eprintln!(
-                "[{}] {} -> {} ({status})",
-                start + index + 1,
-                text(&entry, "contentName"),
-                text(&entry, "savedPath")
-            );
-            (index, entry)
-        };
-        let count = tasks.len();
-        let queue = Mutex::new(tasks.into_iter().enumerate());
-        let mut done = std::thread::scope(|scope| {
-            let mut workers = vec![];
-            for _ in 0..count.min(if self.dry { 1 } else { 4 }) {
-                workers.push(scope.spawn(|| {
-                    let mut results = vec![];
-                    loop {
-                        let Some((index, task)) = queue.lock().unwrap().next() else {
-                            break;
-                        };
-                        results.push(process(index, task));
-                    }
-                    results
-                }));
-            }
-            workers
-                .into_iter()
-                .flat_map(|w| w.join().unwrap())
-                .collect::<Vec<_>>()
-        });
-        done.sort_by_key(|(i, _)| *i);
-        self.entries.extend(done.into_iter().map(|(_, e)| e));
         Ok(())
     }
-    pub(super) fn finish(self, as_json: bool) -> Result<()> {
-        let dir = self.dir;
+    pub(super) fn finish(mut self, as_json: bool) -> Result<()> {
+        while self.pending > 0 {
+            self.receive()?;
+        }
+        let dir = self.files.dir;
         let entries = self.entries;
         let (jsonfile, csvfile) = crate::attachment::manifests(dir, &COLUMNS, &entries)?;
         let saved = entries.iter().filter(|e| e["status"] == "saved").count();
@@ -366,7 +429,7 @@ impl<'a> Export<'a> {
                 self.with,
                 entries.len()
             );
-            if self.dry {
+            if self.files.dry {
                 println!("Dry run: nothing downloaded");
             } else {
                 println!("Saved: {saved}\nFailed: {failed}");
@@ -478,19 +541,50 @@ fn upload(api: &Client, sid: &str, name: &str) -> Result<Value> {
 }
 
 pub(super) fn upload_all(api: &Client, sid: &str, paths: &[String]) -> Result<Vec<Value>> {
-    let mut refs = vec![];
-    for group in paths.chunks(4) {
-        let batch = std::thread::scope(|scope| {
-            let workers = group
-                .iter()
-                .map(|name| scope.spawn(|| upload(api, sid, name)))
-                .collect::<Vec<_>>();
-            workers
-                .into_iter()
-                .map(|worker| worker.join().unwrap())
-                .collect::<Result<Vec<_>>>()
+    if paths.len() < 2 {
+        return paths.iter().map(|name| upload(api, sid, name)).collect();
+    }
+    // Return the first failure without waiting for a stalled sibling. Workers
+    // can only upload media. The caller alone can publish the final message.
+    let jobs = paths
+        .iter()
+        .cloned()
+        .enumerate()
+        .collect::<std::collections::VecDeque<_>>();
+    let queue = Arc::new(Mutex::new(jobs));
+    let (tx, rx) = mpsc::channel();
+    for _ in 0..paths.len().min(8) {
+        let tx = tx.clone();
+        let queue = queue.clone();
+        let base = api.base.to_owned();
+        let sid = sid.to_owned();
+        let token = zeroize::Zeroizing::new(api.token()?.to_owned());
+        std::thread::Builder::new().spawn(move || {
+            let api = Client {
+                base: &base,
+                token: Some(Cow::Borrowed(&token)),
+            };
+            loop {
+                let Some((index, name)) = queue.lock().unwrap().pop_front() else {
+                    break;
+                };
+                let result = upload(&api, &sid, &name);
+                if result.is_err() {
+                    queue.lock().unwrap().clear();
+                    let _ = tx.send((index, result));
+                    break;
+                }
+                if tx.send((index, result)).is_err() {
+                    break;
+                }
+            }
         })?;
-        refs.extend(batch);
+    }
+    drop(tx);
+    let mut refs = vec![Value::Null; paths.len()];
+    for _ in paths {
+        let (index, result) = rx.recv().map_err(|_| error("Attachment upload stopped"))?;
+        refs[index] = result?;
     }
     Ok(refs)
 }

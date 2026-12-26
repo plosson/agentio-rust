@@ -176,10 +176,10 @@ fn send(ctx: &Context, api: Option<&Client>) -> Result<()> {
             a.get("space").filter(|s|!s.is_empty()).ok_or_else(||invalid("spaceId is required for OAuth profiles\nSuggestion: Specify with --space or configure default in profile"))?,
         )?;
         if !body.is_object() {
-            return Err(invalid("Expected a JSON message object"));
+            body = js_object_fields(&body).into_owned();
         }
         let mut path = format!("/spaces/{}/messages", enc(&sid));
-        if let Some(thread) = a.get("thread") {
+        if let Some(thread) = a.get("thread").filter(|s| !s.is_empty()) {
             body["thread"] = json!({"name":child(&sid,"threads",thread)?});
             path.push_str("?messageReplyOption=REPLY_MESSAGE_OR_FAIL")
         }
@@ -496,37 +496,40 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
     }
     let path = format!("/spaces/{}/messages", enc(&sid));
     if export {
-        let mut batch = attachments::Export::new(ctx, api, drive)?;
-        let mut seen = std::collections::HashSet::new();
-        params.push(("pageSize", "1000".into()));
-        let len = params.len();
-        loop {
-            let response = api
-                .request_with_status("GET", &query(&path, &params), Value::Null)
-                .map_err(|e| api_error(e, "list messages", SPACE_HINT))?;
-            if js_truthy(&response["messages"]) && !response["messages"].is_array() {
-                return Err(malformed(
-                    "page.filter is not a function. (In 'page.filter((m) => m.attachment?.length)', 'page.filter' is undefined)",
-                ));
+        let files = attachments::Files::new(ctx, api, drive)?;
+        return std::thread::scope(|scope| {
+            let mut batch = files.start(scope)?;
+            let mut seen = std::collections::HashSet::new();
+            params.push(("pageSize", "1000".into()));
+            let len = params.len();
+            loop {
+                let response = api
+                    .request_with_status("GET", &query(&path, &params), Value::Null)
+                    .map_err(|e| api_error(e, "list messages", SPACE_HINT))?;
+                if js_truthy(&response["messages"]) && !response["messages"].is_array() {
+                    return Err(malformed(
+                        "page.filter is not a function. (In 'page.filter((m) => m.attachment?.length)', 'page.filter' is undefined)",
+                    ));
+                }
+                let rows = items(&response, "messages");
+                if rows.iter().any(Value::is_null) {
+                    return Err(malformed(
+                        "null is not an object (evaluating 'm.attachment')",
+                    ));
+                }
+                directory::resolve(ctx, people, rows, true, &mut users);
+                batch.page(rows, &users)?;
+                let Some(token) = nonempty(&response, "nextPageToken") else {
+                    break;
+                };
+                if !seen.insert(token.to_owned()) {
+                    return Err(config("Repeated page token"));
+                }
+                params.truncate(len);
+                params.push(("pageToken", token.into()));
             }
-            let rows = items(&response, "messages");
-            if rows.iter().any(Value::is_null) {
-                return Err(malformed(
-                    "null is not an object (evaluating 'm.attachment')",
-                ));
-            }
-            directory::resolve(ctx, people, rows, true, &mut users);
-            batch.page(rows, &users)?;
-            let Some(token) = nonempty(&response, "nextPageToken") else {
-                break;
-            };
-            if !seen.insert(token.to_owned()) {
-                return Err(config("Repeated page token"));
-            }
-            params.truncate(len);
-            params.push(("pageToken", token.into()));
-        }
-        return batch.finish(as_json);
+            batch.finish(as_json)
+        });
     }
     let (mut rows, truncated) = pages(api, &path, "messages", params, limit, 1000)?;
     if rows.iter().any(Value::is_null) {

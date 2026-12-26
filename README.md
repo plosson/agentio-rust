@@ -196,7 +196,9 @@ Google Chat refreshes the workspace directory after 24 hours. An incremental ref
 
 `gchat members` collects every membership page before looking up profiles. Chat runs up to eight People API lookups at once and prints members in the original order. Message lists and attachment exports check the workspace directory first, then look up unresolved senders concurrently.
 
-`gchat attachments` reads one page at a time and downloads up to four files concurrently. The JSON and CSV manifests preserve message order and include individual failures. A partial export returns exit code 1. Use `--dry-run` to write the manifests without downloading files. An OAuth profile needs Drive read access for Drive attachments. Webhook profiles can only send messages.
+`gchat send` streams up to eight file uploads at once and attaches the results in command-line order. If an upload fails, the CLI reports the first error without waiting for slower uploads and skips sending the message. Google may already have received some files.
+
+`gchat attachments` downloads up to four files at once across message pages. It can fetch the next page while earlier downloads are still running. The JSON and CSV manifests preserve message order and include individual failures. A partial export returns exit code 1. Use `--dry-run` to write the manifests without downloading files. An OAuth profile needs Drive read access for Drive attachments. Webhook profiles can only send messages.
 
 Gmail send and draft commands accept inline text, UTF-8 files, piped input and JSON specs. Draft replacement preserves the existing thread and reply headers unless `--reply-to` selects a new target. The Docker suite compares decoded MIME messages with Bun, including mixed and inline attachments. The comparisons normalize random MIME boundaries. No test sends real mail.
 

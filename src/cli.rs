@@ -467,7 +467,7 @@ mod json_error;
 pub use json_error::json_error;
 
 mod js_json;
-pub(crate) use js_json::js_json;
+pub(crate) use js_json::{js_json, js_object_fields};
 mod choice;
 mod editor;
 pub use choice::{checkbox, select, select_default};

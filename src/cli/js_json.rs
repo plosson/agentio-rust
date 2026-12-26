@@ -2,6 +2,32 @@ use super::decimal_string;
 use serde_json::Value;
 use std::fmt::Write;
 
+/// Enumerable fields copied by JavaScript object spread. Arrays and
+/// strings have indexed properties. Other primitives contribute no fields.
+pub(crate) fn js_object_fields(value: &Value) -> std::borrow::Cow<'_, Value> {
+    use std::borrow::Cow;
+    let fields = match value {
+        Value::Object(_) => return Cow::Borrowed(value),
+        Value::Array(values) => values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v.clone()))
+            .collect(),
+        // Index by UTF-16 code unit so a non-BMP character cannot shift
+        // subsequent indices. JSON strings in Rust require Unicode.
+        Value::String(s) => s
+            .encode_utf16()
+            .enumerate()
+            .map(|(i, unit)| {
+                let ch = char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER);
+                (i.to_string(), Value::String(ch.to_string()))
+            })
+            .collect(),
+        _ => Default::default(),
+    };
+    Cow::Owned(Value::Object(fields))
+}
+
 // JSON.stringify enumerates canonical array indices before other keys.
 // Non-index properties retain insertion order, including "4294967295".
 fn index(key: &str) -> u32 {
