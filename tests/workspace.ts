@@ -64,8 +64,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/spreadsheets"))return Response.json({spreadsheetId:"new",spreadsheetUrl:"https://fixture.invalid/new"});
   if(path.includes("/values/")){
     if(path.includes("/nullreply/"))return Response.json(null);
+    if(path.includes("/zerolength/"))return Response.json({values:{length:0}});
+    if(path.includes("/objectvalues/"))return Response.json({values:{key:"value"}});
+    if(path.includes("/scalarvalues/"))return Response.json({values:12.5});
     if(path.includes("/invalidvalues/"))return Response.json({values:{}});
-    if(path.includes("/numbers/"))return Response.json({values:[[1e-7,1e21,9007199254740993,-0,1.0,1e-6,null,true,{},["x",null,"y"]]]});
+    if(path.includes("/numbers/"))return Response.json({values:[[1e-7,1e21,9007199254740993,-0,1.0,1e-6,null,true,{},["x",null,"y",1e-6,[1e21,9007199254740993,1000000000000000.25]]]]});
     if(path.includes("/badrow/"))return Response.json({values:[["first"],{oops:true}]});
     if(path.includes("/nullrow/"))return Response.json({values:[["first"],null]});
     if(path.includes("/empty/"))return Response.json({});
@@ -114,7 +117,13 @@ try{
         await check(["resize",id,"First!A:B","--auto"]);
       }
       for(const args of [["get","nullreply","A1"],["get","invalidvalues","A1"],["clear","nullreply","A1"],["append","nullreply","A1","1"],["update","nullreply","A1","1"]])await check(args);
-      for(const id of ["numbers","badrow","nullrow"])await check(["get",id,"A1"]);
+      for(const id of ["numbers","badrow","nullrow","zerolength","objectvalues","scalarvalues"])await check(["get",id,"A1"]);
+      const decimals = "[[-3.9976766516930117e-13,1000000000000000.25,1e21,9007199254740993]]";
+      for(const op of ["append","update"])await check([op,"work","A:D","--values-json",decimals]);
+      for(const range of ["9007199254740993:9007199254740995","1:9999999999999999999999","Z:ZZZZZZZZZZZZZZZZZZ"]){
+        await check(["format","work",range,"--bold"]);
+        await check(["resize","work",range,"--auto"]);
+      }
       for(const value of ["not-a-number","9007199254740993","12345678901234567890123","-2","12px"]){
         await check(["resize","work","A:B","--size",value]);
         await check(["format","work","A1","--font-size",value]);

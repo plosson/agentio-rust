@@ -134,16 +134,13 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
             workspace::check_data(&v, "get values", "response.data.range")?;
             let rows = items(&v, "values");
             let malformed = js_truthy(&v["values"]) && !v["values"].is_array();
-            if rows.is_empty() && !malformed {
+            if (rows.is_empty() && !malformed) || v["values"]["length"].as_f64() == Some(0.) {
                 println!("No data found");
                 return Ok(());
             }
             println!("Range: {}\n", nonempty(&v, "range", &range));
             if malformed && !v["values"].is_string() {
-                return Err(Error(
-                    "UNKNOWN_ERROR",
-                    format!("{} is not iterable", v["values"]),
-                ));
+                return Err(js_not_iterable(&v["values"]));
             }
             if malformed {
                 return Err(bad_row());
@@ -153,15 +150,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
                     return Err(js_missing_object(Some(row), "row.map"));
                 }
                 let cells = row.as_array().ok_or_else(bad_row)?;
-                let values = cells
-                    .iter()
-                    .map(|cell| match cell {
-                        Value::Null => String::new(),
-                        Value::Number(_) => js_json(cell, false),
-                        _ => js_label(cell),
-                    })
-                    .collect::<Vec<_>>();
-                println!("{}", values.join("\t"));
+                println!("{}", js_join(cells, "\t"));
             }
         }
         "clear" => {

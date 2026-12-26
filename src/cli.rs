@@ -75,6 +75,7 @@ pub(crate) fn js_label(v: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Object(_) => "[object Object]".into(),
         Value::Array(values) => js_join(values, ","),
+        Value::Number(number) => decimal_string(number.as_f64().unwrap()),
         _ => v.to_string(),
     }
 }

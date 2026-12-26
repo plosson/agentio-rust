@@ -25,30 +25,27 @@ fn split_range(range: &str) -> (Option<String>, &str) {
     }
 }
 
-fn cell(s: &str) -> Result<[Option<i64>; 2]> {
+// A1 references use zero-based start indices. Match the SDK's Number
+// arithmetic here and convert the inclusive last cell to an exclusive end
+// only after parsing, including for large indices sent for API validation.
+fn cell(s: &str) -> Result<[Option<f64>; 2]> {
     let bad = || {
         invalid(format!(
             "Invalid cell reference: {s}\nSuggestion: Use A1 notation like A1, B2, or A:B"
         ))
     };
-    let mut col = 0i64;
-    let mut n = 0;
-    for b in s.bytes().take_while(u8::is_ascii_alphabetic) {
-        col = col
-            .checked_mul(26)
-            .and_then(|v| v.checked_add(i64::from(b.to_ascii_uppercase() - 64)))
-            .ok_or_else(bad)?;
-        n += 1;
-    }
-    if s.is_empty() || !s[n..].bytes().all(|b| b.is_ascii_digit()) {
+    let digits = s.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    if s.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(bad());
     }
-    let row = if n == s.len() {
-        None
-    } else {
-        Some(s[n..].parse().map_err(|_| bad())?)
-    };
-    Ok([(col > 0).then_some(col), row])
+    let letters = &s[..s.len() - digits.len()];
+    let col = (!letters.is_empty()).then(|| {
+        letters.bytes().fold(0.0, |index, b| {
+            index * 26.0 + f64::from(b.to_ascii_uppercase() - b'A' + 1)
+        }) - 1.0
+    });
+    let row = (!digits.is_empty()).then(|| decimal_number(digits) - 1.0);
+    Ok([col, row])
 }
 
 fn color(raw: &str) -> Result<Value> {
@@ -267,9 +264,10 @@ pub(super) fn apply(ctx: &Context, api: &Client, path: &str, range: &str) -> Res
         } else {
             start
         };
+        end = end.map(|index| index.map(|n| n + 1.0));
         for (i, axis) in [(1, "Row"), (0, "Column")] {
             if let Some(x) = start[i] {
-                grid[format!("start{axis}Index")] = (x - 1).into();
+                grid[format!("start{axis}Index")] = x.into();
             }
             if let Some(y) = end[i] {
                 grid[format!("end{axis}Index")] = y.into();
@@ -287,7 +285,7 @@ pub(super) fn apply(ctx: &Context, api: &Client, path: &str, range: &str) -> Res
             }
         };
         let dimension = ["COLUMNS", "ROWS"][i];
-        let start = start[i].unwrap() - 1;
+        let start = start[i].unwrap();
         let end = end[i];
         let mut dim = json!({"sheetId":sheet_id,"dimension":dimension,"startIndex":start});
         if let Some(end) = end {
@@ -308,7 +306,7 @@ pub(super) fn apply(ctx: &Context, api: &Client, path: &str, range: &str) -> Res
             vec![req],
             format!(
                 "Resized {} {} in {range}\n  Sheet: {title}\n  Size: {size}",
-                end.unwrap_or_default().saturating_sub(start),
+                decimal_string(end.unwrap_or_default() - start),
                 if i == 0 { "column(s)" } else { "row(s)" }
             ),
         )
