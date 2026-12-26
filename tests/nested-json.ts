@@ -4,3 +4,7 @@
 export const nestedJson='{"child":'.repeat(160)
   + JSON.stringify({literal:'[}"}',value:"1e400"}).replace('"1e400"', '1e400')
   + '}'.repeat(160);
+
+// Providers may return nested fields alongside IDs, cursors and other values
+// that must retain their types when a client consumes the response.
+export const nestedMetadata=JSON.parse(nestedJson.replace("1e400","7"));

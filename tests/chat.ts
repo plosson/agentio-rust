@@ -1,3 +1,4 @@
+import {nestedMetadata} from "./nested-json";
 import {messageDates,invalidMessageDates} from "./message-dates";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
@@ -19,6 +20,7 @@ const msg={name:"spaces/team/messages/m1",createTime:stamp,lastUpdateTime:stamp,
     {name:"spaces/team/messages/m1/attachments/two",attachmentDataRef:{resourceName:"media/file",attachmentUploadToken:"private"},downloadUri:"fixture",thumbnailUri:"thumb"}
   ],cardsV2:[{cardId:"one"},{cardId:"two"}],annotations:[{type:"USER_MENTION"}],attachedGifs:[{uri:"gif"}]};
 const sendResponses:Record<string,unknown>={
+  deepresult:{name:"spaces/team/messages/sent",extra:nestedMetadata},
   nullresult:null,missingname:{},emptyname:{name:""},nullname:{name:null},
   zeroname:{name:0},badresult:{name:42},objectname:{name:{}},arrayname:{name:["item"]},
   bareid:{name:"123"},endingslash:{name:"spaces/team/messages/"},
@@ -92,7 +94,7 @@ const broken=await interruptedProvider(async req=>{
   return {status,data:status===200?{name:"spaces/partial",people:[person("1","Partial")]}:{error:{message:"incomplete"}},chunked:path==="/chunked"};
 });
 const interrupt=(id:string)=>Response.redirect(broken.origin+"/"+id,302);
-const driveCases=["cut","chunked","empty-meta","null-meta","bad-meta","wrong-mime","forbidden","spreadsheet","presentation","drawing","script"];
+const driveCases=["deep-meta","cut","chunked","empty-meta","null-meta","bad-meta","wrong-mime","forbidden","spreadsheet","presentation","drawing","script"];
 // Hold the first two responses until the third request arrives. A serial
 // implementation still finishes, but fails the overlap assertion.
 let gate=Promise.withResolvers<void>(),pending=0,peak=0;
@@ -174,6 +176,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(q.has("fields")){
       const id=path.split("/").pop()!;
       if(id==="cut"||id==="chunked")return interrupt(id);
+      if(id==="deep-meta")return Response.json({mimeType:"application/pdf",extra:nestedMetadata});
       if(id==="empty-meta")return Response.json({});
       if(id==="null-meta")return Response.json(null);
       if(id==="bad-meta")return new Response("not JSON");

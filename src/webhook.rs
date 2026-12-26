@@ -77,18 +77,22 @@ impl Webhook {
                 })
             },
         );
-        let mut reply = reply.map_err(|error| {
-                if checking {
-                    return Error("API_ERROR", "Failed to validate webhook\nSuggestion: Check that the URL is correct and accessible".into());
-                }
-                let detail = match error.1.as_str() {
-                    "" | "Service request failed" => String::new(),
-                    msg => format!(": {msg}"),
-                };
-                Error("NETWORK_ERROR", format!(
+        let request_error = |error: Error| {
+            if checking {
+                return Error("API_ERROR", "Failed to validate webhook\nSuggestion: Check that the URL is correct and accessible".into());
+            }
+            let detail = match error.1.as_str() {
+                "" | "Service request failed" => String::new(),
+                msg => format!(": {msg}"),
+            };
+            Error(
+                "NETWORK_ERROR",
+                format!(
                     "Webhook request failed{detail}\nSuggestion: Verify the webhook URL is correct and accessible"
-                ))
-            })?;
+                ),
+            )
+        };
+        let mut reply = reply.map_err(request_error)?;
         if reply.status().is_success() {
             // Chat may accept the message without returning a message ID.
             return Ok(if !checking && self == Self::Chat {
@@ -98,7 +102,7 @@ impl Webhook {
                     .limit(10 * 1024 * 1024)
                     .read_to_vec()
                     .ok()
-                    .and_then(|bytes| serde_json::from_str(&services::fetch_text(&bytes)).ok())
+                    .and_then(|bytes| parse_bounded(services::fetch_text(&bytes).as_bytes()).ok())
                     .unwrap_or_default()
             } else {
                 Value::Null
@@ -108,13 +112,22 @@ impl Webhook {
         let detail = if checking && self == Self::Chat {
             String::new()
         } else {
-            let raw = reply
-                .body_mut()
-                .with_config()
-                .limit(65536)
-                .read_to_vec()
-                .map(|bytes| services::fetch_text(&bytes).into_owned())
-                .unwrap_or_default();
+            // Setup tolerates an unreadable rejection body. During a send,
+            // Bun propagates the read failure as a webhook network error.
+            let bytes = match reply.body_mut().with_config().limit(65536).read_to_vec() {
+                Ok(bytes) => bytes,
+                Err(ureq::Error::BodyExceedsLimit(_)) => Vec::new(),
+                Err(_) if checking => Vec::new(),
+                Err(error) => {
+                    return Err(request_error(Error(
+                        "NETWORK_ERROR",
+                        services::transport_detail(error)
+                            .trim_start_matches(": ")
+                            .into(),
+                    )));
+                }
+            };
+            let raw = services::fetch_text(&bytes);
             // A provider may echo the secret path or a single query value.
             let mut detail = raw.replace(url, "[webhook]");
             if let Ok(parsed) = url::Url::parse(url) {

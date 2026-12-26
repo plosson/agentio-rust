@@ -182,7 +182,7 @@ impl<'a> Api<'a> {
             let data: Value = if bytes.is_empty() && !matches!(status, 204 | 205 | 304) {
                 Value::Null
             } else {
-                serde_json::from_str(&crate::services::fetch_text(&bytes))
+                crate::cli::parse_bounded(crate::services::fetch_text(&bytes).as_bytes())
                     .map_err(|_| not_json())?
             };
             if data["ok"] == true {

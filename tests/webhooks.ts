@@ -1,4 +1,5 @@
-import {nestedJson} from "./nested-json";
+import {interruptedProvider} from "./interrupted-provider";
+import {nestedJson,nestedMetadata} from "./nested-json";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
@@ -9,6 +10,11 @@ const urls={slack:"https://hooks.slack.com/services/fixture/slack-secret",
   gchat:"https://chat.googleapis.com/v1/spaces/fixture/messages?key=fixture-key&token=chat-secret"};
 const calls:any[]=[];
 let mode="",count=0;
+const interrupted=await interruptedProvider(async req=>{
+  calls.push([new URL(req.url).pathname,req.method,await req.text()]);
+  const status=Number(mode.split(":")[1]);
+  return {status,chunked:mode.endsWith(":chunked"),data:{name:"spaces/demo/messages/m123",error:"denied"}};
+});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const service=new URL(req.url).pathname.slice(1);
   if(service.startsWith("v1/")){
@@ -38,6 +44,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="echo")return new Response(urls[service],{status:403});
   if(Number(mode))return new Response("denied",{status:Number(mode)});
   if(mode==="null-body")return Response.json(null);
+  if(mode==="deep")return Response.json({name:"spaces/demo/messages/m123",extra:nestedMetadata});
   if(mode==="numeric-name")return Response.json({name:42});
   if(mode==="plain")return new Response("ok");
   return Response.json({name:"spaces/demo/messages/m123"});
@@ -50,7 +57,7 @@ async function run(native:boolean,args:string[],input:string){
   calls.length=0;
   const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","webhook::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/webhook-preload.ts","../src/index.ts",...args];
-  const origin=mode==="refused"?unavailable:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
+  const origin=mode.startsWith("cut:")?interrupted.origin:mode==="refused"?unavailable:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
   const hub=mode.startsWith("hub-")?{AGENTIO_TOKEN:"agio1."+Buffer.from(JSON.stringify({v:1,url:origin,kid:"fixture"})).toString("base64url")+".demo"}:{};
   const child=Bun.spawn(cmd,{env:{...process.env,...hub,WEBHOOK_FIXTURE:origin,SLACK_FIXTURE:server.url.origin,WEBHOOK_ARGS:JSON.stringify(args)},
     stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
@@ -92,6 +99,12 @@ try{
   writeFileSync(file,JSON.stringify({text:"rich",cardsV2:[{cardId:"demo"}]}));
   for(const service of ["gchat","slack"]){
     const send=[service,"send","--profile","demo"];
+    for(const status of [403,200])for(const suffix of ["",":chunked"]){
+      const reply=await compare([...send,"Hello"],"","cut:"+status+suffix);
+      assert.equal(reply.requests.length,1);
+      assert.equal(reply.code===0,status===200);
+    }
+    if(service==="gchat")await compare([...send,"Hello"],"","deep");
     for(const status of [301,302,303,307,308]){
       const reply=await compare([...send,"Hello"],"","move:"+status);
       assert.equal(reply.requests.length,2);
@@ -212,4 +225,4 @@ try{
   }
   console.log("Both terminal webhook selectors, hidden credentials and test deliveries passed");
   console.log("Matched "+count+" Slack and Google Chat webhook sends, failures, status and renewal cases");
-}finally{reset.stop(true);server.stop(true);rmSync(home,{recursive:true,force:true})}
+}finally{interrupted.stop();reset.stop(true);server.stop(true);rmSync(home,{recursive:true,force:true})}

@@ -1,3 +1,4 @@
+import {nestedMetadata} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
@@ -45,6 +46,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   assert.equal(req.headers.get("authorization"),"Bearer new-access");
   lookup=Date.now();
   if(scenario==="slow")await Bun.sleep(400);
+  if(scenario==="deep-account")return Response.json({email:"replacement@example.org",extra:nestedMetadata});
   if(scenario==="echo-account")return new Response("new-access");
   if(scenario==="bad-account")return new Response("not JSON");
   if(scenario==="empty-account")return new Response("");
@@ -112,7 +114,7 @@ try{
       assert.equal(grant[snake?"refresh_token":"refreshToken"],scenario==="no-refresh"?undefined:"new-refresh");
       return {status,out,err,grant};
     }
-    const cases=["gmail","gdrive","gchat"].includes(id)?[...errors,"success","no-refresh","slow","typed-email"]:["success","no-refresh"];
+    const cases=["gmail","gdrive","gchat"].includes(id)?[...errors,"success","no-refresh","slow","typed-email","deep-account"]:["success","no-refresh"];
     for(scenario of cases){
       const expected=await run(false);
       assert.deepEqual(await run(true),expected,id+" "+scenario);

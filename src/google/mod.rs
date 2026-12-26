@@ -355,7 +355,7 @@ fn sdk_payload(mut reply: ureq::http::Response<ureq::Body>, limit: u64) -> Resul
         return Ok(SdkPayload::Blob(bytes.len(), ty));
     }
     let text = api_text(&bytes);
-    if is_json && let Ok(value) = serde_json::from_str(&text) {
+    if is_json && let Ok(value) = parse_bounded(text.as_bytes()) {
         return Ok(SdkPayload::Data(value));
     }
     Ok(SdkPayload::Data(Value::String(text.into_owned())))
@@ -384,7 +384,7 @@ fn sdk_content_type_and_transfer_limits() {
 fn read_api_json(body: &mut ureq::Body, limit: u64, token: &str) -> Result<Value> {
     let bytes = services::response_bytes(body, limit, "Google")?;
     let raw = api_text(&bytes);
-    serde_json::from_str(&raw).map_err(|e| {
+    parse_bounded(raw.as_bytes()).map_err(|e| {
         Error(
             "UNKNOWN_ERROR",
             crate::oauth::redact(services::json_parse_error(&raw, &e), [token]),
@@ -497,7 +497,7 @@ fn account_email(token: &str) -> Result<Value> {
         let info: Value = if raw.is_empty() {
             Value::Null
         } else {
-            serde_json::from_str(&raw).map_err(|err| {
+            parse_bounded(raw.as_bytes()).map_err(|err| {
                 // Parsing diagnostics can quote just a prefix of an echoed token.
                 if !safe_message(&raw, token) {
                     return config("Invalid userinfo response");

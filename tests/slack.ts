@@ -1,3 +1,5 @@
+import {nestedMetadata} from "./nested-json";
+import {interruptedProvider} from "./interrupted-provider";
 import {brotliCompressSync,deflateRawSync,deflateSync,gzipSync} from "node:zlib";
 import {messageDates,invalidMessageDates} from "./message-dates";
 import {strict as assert} from "node:assert";
@@ -59,6 +61,10 @@ const interrupted=Bun.listen({hostname:"127.0.0.1",port:0,socket:{
 }});
 const names=["Report.pdf","report.PDF","a,b.csv","Cafe\u0301.pdf","Café.pdf","../sheet:1.txt","gone"];
 
+const apiCut=await interruptedProvider(async req=>{
+  calls.push([new URL(req.url).pathname,req.method,await req.text()]);
+  return {status:200,chunked:mode.endsWith(":chunked"),data:{ok:true,channel:"C01",ts:"171.123"}};
+});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const method=new URL(req.url).pathname.replace("/api/",""),hook=method==="/webhook";
   if(method==="/storage/returned"){
@@ -109,6 +115,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const [target,data]=JSON.parse(mode.slice(6));
     if(method===target)return ok(data);
   }
+  if(mode==="deep-receipt")return ok({channel:"C01",ts:"171.123",extra:nestedMetadata});
   if(mode==="api-cross"){
     const origin=native?"https://cdn.example.test":cdn.url.origin.replace("127.0.0.1","localhost");
     return new Response(null,{status:303,headers:{location:origin+"/users"}});
@@ -261,7 +268,7 @@ async function run(args:string[],input:string,rust:boolean,channel?:string){
   })():undefined;
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","slack::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/slack-preload.ts","../src/index.ts",...args];
-  const child=Bun.spawn(cmd,{env:{...process.env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:server.url.origin,
+  const child=Bun.spawn(cmd,{env:{...process.env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:mode.startsWith("cut-api")?apiCut.origin:server.url.origin,
     SLACK_FILES_FIXTURE:mode==="cut-canvas"?"http://127.0.0.1:"+interrupted.port:undefined,
     SLACK_CDN_FIXTURE:mode==="cut"?"http://127.0.0.1:"+interrupted.port:cdn.url.origin},
     stdin:channel!==undefined?"pipe":input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
@@ -341,6 +348,10 @@ async function setup(kind:string,secret:string,scenario="",channel=""){
     assert.deepEqual(vault.credentials.slack[result.suggestedProfileName],JSON.parse(JSON.stringify(result.credentials)));
   }
   count++;
+}
+for(const mode of ["cut-api","cut-api:chunked","deep-receipt"]){
+  await compare(["send","Hello","--channel","C01"],mode,mode==="deep-receipt");
+  assert.equal(calls.length,1);
 }
 await compare(["download","F000001","--json","--out",folder+"/custom.bin"],"overwrite");
 for(const codec of ["deflate","raw","br","gzip","zstd"]){
@@ -681,6 +692,7 @@ for(const value of ["bad","{","[1,]"])await compare(["send","--json"],"",false,"
 for(const args of [["send","hello","--channel","C01"],["channels","create","test"],["channels","invite","news","U01"],["channels","set","C01","--topic","ok"]])await compare(args,"",false,"reader");
 for(const err of ["not_authed","invalid_auth","token_revoked","token_expired","account_inactive","not_allowed_token_type","missing_scope","unknown","ratelimited","name_taken","channel_not_found","cant_kick_self","canvas_creation_failed","file_deleted","team_tier_cannot_create_channel_canvases"])await compare(["users","list","--json"],"error:"+err,false);
 for(const scenario of ["retry","limit","http"])await compare(["users","get","U01"],scenario,scenario==="retry");
+apiCut.stop();
 interrupted.stop(true);
 server.stop(true);
 console.log("Matched",count,"Slack CLI cases including API calls, partial writes and scope failures");

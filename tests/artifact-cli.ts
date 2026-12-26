@@ -1,4 +1,4 @@
-import {nestedJson} from "./nested-json";
+import {nestedJson,nestedMetadata} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {createHash} from "node:crypto";
@@ -11,7 +11,6 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHRA
 for(const args of [["vault","init","--no-migrate"],...["ok","readonly","api"].map(name=>["claude","profile","add","--token",name==="api"?"sk-ant-api-demo":token,"--profile",name,"--model","",...name==="readonly"?["--read-only"]:[]])]){
   assert.equal(Bun.spawnSync(["./target/release/agentio",...args],{env}).exitCode,0);
 }
-const deep=JSON.parse(nestedJson.replace("1e400","7"));
 const calls:any[]=[];
 let mode="",count=0;
 const title="<untrusted-document-X>Report</untrusted-document-X>";
@@ -34,9 +33,9 @@ async function respond(req:Request){
   if(mode==="sparse")return tool({artifacts:[{title:17,rel:"shared",shared_with_you:"\ufeff Alex \ufeff",updated_at:"2025-01-03"},
     {title:"Two",kind:"\ufeffReport,Page",description:"\u0085detail\u0085",updated_at:"Mon, 01 Jan 2024 12:30:00 GMT"}],search_incomplete:"yes"});
   if(mode==="metadata")return tool({slug:"report",title,version:"v1",read:0,url:["a","b"]});
-  if(mode==="deep-tools")return reply({tools:[{name:"example",inputSchema:deep}]});
-  if(mode==="deep-files")return tool({files:[{path:"index.html",details:deep}]});
-  if(mode==="deep-receipt")return tool({slug:"report",nested:deep});
+  if(mode==="deep-tools")return reply({tools:[{name:"example",inputSchema:nestedMetadata}]});
+  if(mode==="deep-files")return tool({files:[{path:"index.html",details:nestedMetadata}]});
+  if(mode==="deep-receipt")return tool({slug:"report",nested:nestedMetadata});
   if(mode==="numbers")return tool({files:[{size:1e-7,"9":42,"2":16}]});
   if(mode==="page-warning")return tool({artifacts:[],...(a.cursor?{search_incomplete:"partial"}:{next_cursor:"more"})});
   if(rpc.method==="tools/list")return reply({tools:[{name:"one",description:"help"}],...rpc.params.cursor?{}:{nextCursor:"next"}});
