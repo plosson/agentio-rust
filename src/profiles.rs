@@ -140,27 +140,61 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
 /// Service setup returns the same three fields as the public plugin SDK.
 /// It has no access to the vault or the hub's persistence API.
 pub struct SetupResult {
-    suggested_name: String,
+    suggested_name: Option<Value>,
     pub credentials: Value,
     info: Option<String>,
 }
 impl SetupResult {
     pub fn new(name: &str, credentials: Value, info: Option<&str>) -> Self {
+        Self::from_suggestion(Some(Value::String(name.into())), credentials, info)
+    }
+
+    // A provider or external plugin may omit the suggestion or return a
+    // non-string. Keep it intact until the host knows whether it is needed.
+    pub fn from_suggestion(
+        suggested_name: Option<Value>,
+        credentials: Value,
+        info: Option<&str>,
+    ) -> Self {
         Self {
-            suggested_name: name.into(),
+            suggested_name,
             credentials,
             info: info.map(str::to_owned),
         }
     }
-    pub fn save(self, target: &mut dyn Target, svc: &str, a: &Args) -> Result<()> {
-        add(
-            target,
-            a,
+    pub fn save(self, store: &mut dyn Target, svc: &str, a: &Args) -> Result<()> {
+        let data = store.data_mut();
+        let id = if let Some(id) = a.get("profile").filter(|id| !id.is_empty()) {
+            id.to_owned()
+        } else {
+            let entries = crate::google::items(&data["config"]["profiles"], svc);
+            suggested_name(self.suggested_name.as_ref(), a.has("read-only"), entries)?
+        };
+        put(
+            data,
             svc,
-            &self.suggested_name,
+            &id,
             self.credentials,
-            self.info.as_deref(),
+            a.has("read-only").then_some(true),
+            a.get("description"),
         )?;
+        store.persist(svc, &id, a.has("read-only"))?;
+        if !a.has("renewal") {
+            let log = |line: &str| {
+                if a.has("json") {
+                    eprintln!("{line}");
+                } else {
+                    println!("{line}");
+                }
+            };
+            log(&format!("Profile \"{id}\" configured!"));
+            if let Some(info) = self.info.as_deref().filter(|s| !s.is_empty()) {
+                log(info);
+            }
+            if a.has("read-only") {
+                log("Access: read-only");
+            }
+        }
         Ok(())
     }
 }
@@ -206,6 +240,27 @@ impl Target for Store {
         self.save()
     }
 }
+fn suggested_name(value: Option<&Value>, read_only: bool, entries: &[Value]) -> Result<String> {
+    let taken = |id: &str| entries.iter().any(|e| name(e) == Some(id));
+    // Bun resolves a falsy lookup to the only profile. In that case the
+    // suggestion collides before validation, and suffixing converts it to text.
+    if !value.is_some_and(js_truthy)
+        && let [only] = entries
+        && name(only).is_some_and(|id| !id.is_empty())
+    {
+        let label = value.map(js_label).unwrap_or_else(|| "undefined".into());
+        return Ok(next_name(&label, read_only, taken));
+    }
+    match value {
+        Some(Value::String(name)) => available_name(name, read_only, taken),
+        None | Some(Value::Null) => Err(js_missing_object(value, "profileName.trim")),
+        _ => Err(Error(
+            "UNKNOWN_ERROR",
+            "profileName.trim is not a function. (In 'profileName.trim()', 'profileName.trim' is undefined)".into(),
+        )),
+    }
+}
+
 pub fn available_name(
     derived: &str,
     read_only: bool,
@@ -215,18 +270,27 @@ pub fn available_name(
     if !taken(derived) {
         return Ok(derived.into());
     }
+    Ok(next_name(derived, read_only, taken))
+}
+
+fn next_name(derived: &str, read_only: bool, taken: impl Fn(&str) -> bool) -> String {
     let base = if read_only {
-        format!("{derived}-readonly")
+        let base = format!("{derived}-readonly");
+        if !taken(&base) {
+            return base;
+        }
+        base
     } else {
         derived.to_owned()
     };
-    let mut id = base.clone();
     let mut n = 2;
-    while taken(&id) {
-        id = format!("{base}-{n}");
+    loop {
+        let id = format!("{base}-{n}");
+        if !taken(&id) {
+            return id;
+        }
         n += 1;
     }
-    Ok(id)
 }
 
 /// Apply only stated changes. A no-op keeps a legacy string, an explicit
@@ -301,51 +365,6 @@ pub(crate) fn put(
     let ro = entry["readOnly"] == true;
     data["credentials"][svc][id] = credentials;
     Ok(ro)
-}
-
-pub fn add(
-    store: &mut dyn Target,
-    a: &Args,
-    svc: &str,
-    derived: &str,
-    credentials: Value,
-    info: Option<&str>,
-) -> Result<String> {
-    let data = store.data_mut();
-    let id = if let Some(id) = a.get("profile").filter(|id| !id.is_empty()) {
-        id.to_owned()
-    } else {
-        let entries = crate::google::items(&data["config"]["profiles"], svc);
-        available_name(derived, a.has("read-only"), |id| {
-            entries.iter().any(|e| name(e) == Some(id))
-        })?
-    };
-    put(
-        data,
-        svc,
-        &id,
-        credentials,
-        a.has("read-only").then_some(true),
-        a.get("description"),
-    )?;
-    store.persist(svc, &id, a.has("read-only"))?;
-    if !a.has("renewal") {
-        let log = |line: &str| {
-            if a.has("json") {
-                eprintln!("{line}");
-            } else {
-                println!("{line}");
-            }
-        };
-        log(&format!("Profile \"{id}\" configured!"));
-        if let Some(info) = info.filter(|s| !s.is_empty()) {
-            log(info);
-        }
-        if a.has("read-only") {
-            log("Access: read-only");
-        }
-    }
-    Ok(id)
 }
 
 pub fn description(raw: &str) -> Result<&str> {

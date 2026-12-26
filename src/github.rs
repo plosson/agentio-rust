@@ -95,21 +95,8 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         };
         eprintln!("\nAuthenticated as: {login}{extra}");
     }
-    // Only the implicit profile name goes through Bun's string validation.
-    if a.get("profile").is_none_or(|name| name.is_empty()) {
-        match credentials.get("username") {
-            Some(Value::String(_)) => {}
-            missing @ (None | Some(Value::Null)) => {
-                return Err(js_missing_object(missing, "profileName.trim"));
-            }
-            _ => return Err(Error(
-                "UNKNOWN_ERROR",
-                "profileName.trim is not a function. (In 'profileName.trim()', 'profileName.trim' is undefined)".into(),
-            )),
-        }
-    }
-    Ok(profiles::SetupResult::new(
-        &login,
+    Ok(profiles::SetupResult::from_suggestion(
+        credentials.get("username").cloned(),
         credentials,
         Some(r#"Install secrets: agentio github install owner/repo"#),
     ))

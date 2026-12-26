@@ -57,6 +57,14 @@ fn exchange(
         ));
     }
     let v = parsed.unwrap();
+    if v.is_null() {
+        let field = if initial {
+            "data.refresh_token"
+        } else {
+            "data.access_token"
+        };
+        return Err(js_missing_object(Some(&v), field));
+    }
     if initial {
         if text(&v, "refresh_token").is_empty() {
             return Err(Error("AUTH_FAILED","Dropbox did not return a refresh token\nSuggestion: The authorisation URL must include token_access_type=offline - retry: agentio dropbox profile add".into()));
@@ -185,8 +193,8 @@ fn setup_at(a: &Args, token_url: &str, rpc: &str) -> Result<profiles::SetupResul
         js_field(&c, "name"),
         js_field(&c, "email")
     );
-    Ok(profiles::SetupResult::new(
-        text(&info, "email"),
+    Ok(profiles::SetupResult::from_suggestion(
+        info.get("email").cloned(),
         c,
         Some(&summary),
     ))

@@ -103,8 +103,8 @@ pub fn setup(cat: &Value, id: &str, a: &Args) -> Result<profiles::SetupResult> {
         return Err(config("Invalid setup credentials"));
     }
     let credentials = result["credentials"].take();
-    Ok(profiles::SetupResult::new(
-        text(&result, "suggestedProfileName"),
+    Ok(profiles::SetupResult::from_suggestion(
+        result.get("suggestedProfileName").cloned(),
         credentials,
         result["info"].as_str(),
     ))

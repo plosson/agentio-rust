@@ -18,6 +18,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     delete fields.code_verifier;
     calls.push([path,req.method,fields]);
     if(scenario==="echo")return new Response(raw,{status:400});
+    if(scenario==="null-token")return Response.json(null);
     if(scenario==="expired")return Response.json({error:"invalid_grant"},{status:400});
     if(scenario==="missing")return Response.json({access_token:access});
     return Response.json({access_token:access,refresh_token:refresh,account_id:"initial",expires_in:"600.5"});
@@ -27,6 +28,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push([path,req.method,raw]);
   if(scenario==="sparse")return Response.json({});
   if(scenario==="nullable")return Response.json({account_id:null,email:null,name:null});
+  if(scenario==="numeric")return Response.json({email:123});
   if(scenario==="typed")return Response.json({account_id:"replacement",email:"account@example.org",name:{display_name:["test","user"]}});
   if(scenario==="denied")return Response.json({error_summary:"insufficient_scope"},{status:403});
   return Response.json({account_id:"replacement",email:"account@example.org",name:{display_name:"Test Person"}});
@@ -42,13 +44,13 @@ try{
   const profile={name:"demo",readOnly:true,description:"preserved"};
   const seed=await encryptVault(JSON.stringify({version:1,config:{profiles:{dropbox:[profile]}},
     credentials:{dropbox:{demo:original}}}),phrase);
-  async function run(native:boolean,renew:boolean){
+  async function run(native:boolean,renew:boolean,named=false){
     calls=[];challenge="";
     const before=renew?seed:empty;
     writeFileSync(vault,before);
     const args=renew?["profile","reauth","dropbox","demo","--no-browser"]:
       ["dropbox","profile","add","--app-key"," "+app+" ","--read-only"];
-    if(!renew&&["sparse","nullable"].includes(scenario))args.push("--profile","explicit");
+    if(named)args.push("--profile","explicit");
     const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","dropbox::comparison::signin_cli","--ignored","--nocapture"]:
       ["bun","--preload","./tests/dropbox-signin-preload.ts","../src/index.ts",...args];
     const start=Date.now();
@@ -70,7 +72,7 @@ try{
     const err=stderr.replace(link,url.href);
     assert(![code,encodeURIComponent(code),access,refresh,"old-refresh"].some(s=>(stdout+stderr).includes(s)));
     const after=readFileSync(vault,"utf8");
-    if(!["success","sparse","nullable","typed"].includes(scenario)){
+    if(!["success","typed"].includes(scenario)&&!((renew||named)&&["sparse","nullable","numeric"].includes(scenario))){
       assert.notEqual(status,0);
       assert(after===before,"failed sign-in changed the vault");
       return {out,err,status,calls};
@@ -86,9 +88,14 @@ try{
     return {out,err,status,calls,profiles,grant};
   }
   let count=0;
-  for(const renew of [false,true])for(scenario of ["success","sparse","nullable","typed","blank","expired","missing","denied","refused","reset"]){
+  for(const renew of [false,true])for(scenario of ["success","sparse","nullable","numeric","typed","blank","null-token","expired","missing","denied","refused","reset"]){
     const expected=await run(false,renew);
     assert.deepEqual(await run(true,renew),expected,scenario+" renewal="+renew);
+    count++;
+  }
+  for(scenario of ["sparse","nullable","numeric"]){
+    const expected=await run(false,false,true);
+    assert.deepEqual(await run(true,false,true),expected,scenario+" explicit profile");
     count++;
   }
   scenario="echo";

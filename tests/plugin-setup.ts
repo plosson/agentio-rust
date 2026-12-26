@@ -47,7 +47,8 @@ export default {apiVersion:1,id:"example",displayName:"Example",description:"Inp
   browserSignIn:true,addOptions:[{flags:"--tag <name>",description:"Tag",repeatable:true}],
   async setup(options,ctx){
    const answer=await input(ctx);
-   return {credentials:{answer,options},suggestedProfileName:"demo",info:JSON.parse(process.env.FIXTURE).kind==="secret"?undefined:JSON.stringify({answer,options})}
+   const spec=JSON.parse(process.env.FIXTURE);
+   return {credentials:{answer,options},suggestedProfileName:spec.dynamic?spec.suggestion:"demo",info:JSON.parse(process.env.FIXTURE).kind==="secret"?undefined:JSON.stringify({answer,options})}
   },
   async reauthenticate(previous,name,ctx){return {...previous,answer:await input(ctx),name}},
   validate(){return {valid:true}}
@@ -70,6 +71,20 @@ const add=["example","profile","add","--profile","work"];
 try{
  for(const env of envs)assert.equal(Bun.spawnSync([binary,"vault","init","--no-migrate"],{env}).exitCode,0);
  const context={mode:"context"};
+ const addDynamic=["example","profile","add"];
+ const suggestions=[undefined,null,42,[],{},false,0,"","constructor"];
+ for(const suggestion of suggestions)check(addDynamic,{...context,dynamic:true,suggestion});
+ check([...addDynamic,"--profile","override"],context);
+ const single=envs.map(env=>readFileSync(env.AGENTIO_HOME+"/vault.enc"));
+ for(const suggestion of suggestions){
+   const spec={...context,dynamic:true,suggestion};
+   for(const flags of [[],["--read-only"],["--profile","custom"]]){
+     check([...addDynamic,...flags],spec);
+     envs.forEach((env,i)=>writeFileSync(env.AGENTIO_HOME+"/vault.enc",single[i]));
+   }
+ }
+ check([...addDynamic,"--profile","other"],context);
+ for(const suggestion of suggestions)check(addDynamic,{...context,dynamic:true,suggestion});
  check(["example","profile","add","--profile","sdk"],context);
  check(["profile","reauth","example","sdk"],context);
  check(["example","info","--json","--profile","sdk"],context);

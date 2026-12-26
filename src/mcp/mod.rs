@@ -259,8 +259,7 @@ fn add(store: &mut Backend, a: &Args, cmd: &str, url: &str) -> Result<()> {
         text(&cred, "auth")
     );
     store.define(cmd, entry)?;
-    profiles::add(store, a, cmd, "default", cred, Some(&info))?;
-    Ok(())
+    profiles::SetupResult::new("default", cred, Some(&info)).save(store, cmd, a)
 }
 pub fn add_profile(store: &mut Backend, a: &Args, cmd: &str) -> Result<()> {
     let url = text(&store.data()["config"]["mcp"][cmd], "url").to_owned();
