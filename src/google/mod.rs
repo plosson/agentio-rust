@@ -98,10 +98,10 @@ fn access_field(service: &str) -> &'static str {
 // googleapis enables Gaxios retries for idempotent methods. This layer
 // uses the HTTP status, before Gmail's separate batch retry policy reads
 // the service code from the JSON body.
-fn sdk_request(
+fn sdk_request<T>(
     method: &str,
-    mut send: impl FnMut() -> Result<ureq::http::Response<ureq::Body>>,
-) -> Result<ureq::http::Response<ureq::Body>> {
+    mut send: impl FnMut() -> Result<ureq::http::Response<T>>,
+) -> Result<ureq::http::Response<T>> {
     if !matches!(method, "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE") {
         return send();
     }
@@ -123,7 +123,7 @@ fn sdk_request(
 fn google_transport_retry_limits() {
     for (method, expected) in [("GET", 3), ("POST", 1), ("PATCH", 1)] {
         let mut attempts = 0;
-        let result = sdk_request(method, || {
+        let result = sdk_request::<()>(method, || {
             attempts += 1;
             Err(Error("NETWORK_ERROR", "connection closed".into()))
         });
@@ -185,10 +185,10 @@ impl<'a> Client<'a> {
         path: &str,
         token: &str,
         payload: Value,
-    ) -> Result<ureq::http::Response<ureq::Body>> {
+    ) -> Result<ureq::http::Response<Value>> {
         let url = format!("{}{path}", self.base);
         sdk_request(method, || {
-            services::request_following_redirects(
+            let reply = services::request_following_redirects(
                 method,
                 &url,
                 Some(token),
@@ -196,7 +196,25 @@ impl<'a> Client<'a> {
                 "*/*",
                 Duration::from_secs(60),
                 services::FETCH_REDIRECT_LIMIT,
-            )
+            )?;
+            // Gaxios finishes reading the response before deciding whether
+            // this attempt failed at the transport or HTTP layer. In particular
+            // a truncated 403 must not be reported as a permission denial.
+            let status = reply.status();
+            let limit = if status.is_success() {
+                32 * 1024 * 1024
+            } else {
+                1024 * 1024
+            };
+            let data = match read_sdk_data(reply, limit) {
+                Ok(data) if status.is_success() => data,
+                Ok(data) => api_error_data(status.as_u16(), data, token),
+                Err(e) if e.0 == "NETWORK_ERROR" || status.is_success() => return Err(e),
+                Err(_) => Value::Null,
+            };
+            let mut response = ureq::http::Response::new(data);
+            *response.status_mut() = status;
+            Ok(response)
         })
     }
     // Drive and Chat both send a one-shot multipart stream. A 303 can
@@ -341,7 +359,7 @@ impl<'a> Client<'a> {
             .map_err(|e| (0, Value::Null, e))?;
         let status = response.status();
         if !status.is_success() {
-            let error = read_api_error(response, token);
+            let error = response.into_body();
             // Gaxios copies an explicit service code even when it is not
             // an HTTP status. Only a numeric 404 matches the SDK's strict
             // not-found check. Batch retry falls back to HTTP for nonnumbers.
@@ -366,7 +384,7 @@ impl<'a> Client<'a> {
                 Error(if missing { "NOT_FOUND" } else { "API_ERROR" }, message),
             ));
         }
-        read_sdk_data(response, 32 * 1024 * 1024).map_err(|e| (status.as_u16(), Value::Null, e))
+        Ok(response.into_body())
     }
 }
 fn api_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
@@ -1664,6 +1682,12 @@ mod comparison {
     #[ignore = "Docker with the Bun reference"]
     fn compare_bun_google_uploads() {
         compare("tests/google-uploads.ts")
+    }
+
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_google_retries() {
+        compare("tests/google-retries.ts")
     }
     #[test]
     #[ignore = "Docker with the Bun reference"]

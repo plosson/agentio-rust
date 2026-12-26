@@ -78,6 +78,10 @@ impl Kind {
         } else {
             read_api_error(reply, token)
         };
+        Err(self.api_error(status, &error, op))
+    }
+
+    fn api_error(self, status: u16, error: &Value, op: &str) -> Error {
         if self == Kind::Document && op == "check write access to document" {
             let refusal = match error["error"]["errors"][0]["reason"].as_str() {
                 Some("appNotAuthorizedToFile") => Some(concat!(
@@ -90,7 +94,7 @@ impl Kind {
                 _ => None,
             };
             if let Some(message) = refusal {
-                return Err(Error("PERMISSION_DENIED", message.into()));
+                return Error("PERMISSION_DENIED", message.into());
             }
         }
         let denied = if self == Self::Script {
@@ -114,7 +118,7 @@ impl Kind {
                     .unwrap_or("Google API error"),
             ),
         };
-        Err(Error(code, format!("Failed to {op}: {message}")))
+        Error(code, format!("Failed to {op}: {message}"))
     }
     pub(super) fn request(
         self,
@@ -130,8 +134,10 @@ impl Kind {
         let reply = client
             .send(method, path, token, payload)
             .map_err(|Error(_, msg)| Error("API_ERROR", format!("Failed to {op}: {msg}")))?;
-        let reply = self.checked(reply, op, token)?;
-        read_sdk_data(reply, 32 * 1024 * 1024).map_err(|_| config("Invalid Google response"))
+        if !reply.status().is_success() {
+            return Err(self.api_error(reply.status().as_u16(), reply.body(), op));
+        }
+        Ok(reply.into_body())
     }
 
     // Each editor recognizes its own URL shape. Passing a link for a
