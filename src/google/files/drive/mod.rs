@@ -339,15 +339,19 @@ fn share(client: &Client, raw: &str, a: &Args) -> Result<()> {
         &query(&format!("/files/{}/permissions", enc(file)), &params),
         body,
     )?;
+    workspace::check_data(&result, "share file", "response.data.id")?;
     workspace::required(&result["id"], "ID", "share file")?;
     println!(
         "Permission created\n  Permission ID: {}\n  Type: {}\n  Role: {}",
-        text(&result, "id"),
-        text(&result, "type"),
-        text(&result, "role")
+        js_label(&result["id"]),
+        js_field(&result, "type"),
+        js_field(&result, "role")
     );
-    opt(&result, "emailAddress", "  Email");
-    opt(&result, "domain", "  Domain");
+    for (field, label) in [("emailAddress", "Email"), ("domain", "Domain")] {
+        if js_truthy(&result[field]) {
+            println!("  {label}: {}", js_label(&result[field]));
+        }
+    }
     if result["type"] == "anyone" {
         // The CLI's printed link recognizes fewer URL shapes than the API.
         let public_id = link_id(raw, &["/file/d/"])

@@ -53,7 +53,7 @@ pub(super) fn put(client: &Client, a: &Args) -> Result<()> {
             | "application/vnd.oasis.opendocument.text"
             | "application/rtf" => "document",
             _ => {
-                let label = if ext.is_empty() {
+                let label = if path.extension().is_none() {
                     "this file type".into()
                 } else {
                     format!(".{ext}")
@@ -72,23 +72,20 @@ pub(super) fn put(client: &Client, a: &Args) -> Result<()> {
     }
     let file = fs::File::open(path).map_err(|e| failed("open", e))?;
     let result = upload(client, body, ty, file)?;
+    workspace::check_data(&result, "upload file", "response.data.id")?;
     require_id(&result)?;
     println!(
         "Uploaded: {}\n  ID: {}\n  Size: {}\n  Type: {}",
-        result["name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(name),
-        text(&result, "id"),
+        file_label(&result, "name", name),
+        js_label(&result["id"]),
         bytes(size),
-        result["mimeType"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(ty)
+        file_label(&result, "mimeType", ty)
     );
-    opt(&result, "webViewLink", "  Link");
+    print_link(&result);
     if a.has("public") {
-        share(client, text(&result, "id"), a)?
+        let id = result["id"].as_str().ok_or_else(|| Error("UNKNOWN_ERROR",
+            "fileIdOrUrl.match is not a function. (In 'fileIdOrUrl.match(pattern)', 'fileIdOrUrl.match' is undefined)".into()))?;
+        share(client, id, a)?
     }
     Ok(())
 }
@@ -143,11 +140,15 @@ fn upload(client: &Client, metadata: Value, ty: &str, file: fs::File) -> Result<
         )
         .send(ureq::SendBody::from_reader(&mut stream))
         .map_err(|_| api_error(0, "upload file", "Transfer failed"))?;
-    read_api_json(
-        &mut checked(client, "upload file", reply)?,
-        10 * 1024 * 1024,
-    )
-    .map_err(|_| api_error(0, "upload file", "Invalid Google response"))
+    let bytes = checked(client, "upload file", reply)?
+        .with_config()
+        .limit(10 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|_| api_error(0, "upload file", "Invalid Google response"))?;
+    // Gaxios falls back to text on a complete non-JSON response. The
+    // upload then fails the required ID check, without replaying the POST.
+    let text = api_text(&bytes);
+    Ok(serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.into_owned())))
 }
 pub(super) fn download(client: &Client, a: &Args, path: &str, v: &Value) -> Result<()> {
     let ty = text(v, "mimeType");

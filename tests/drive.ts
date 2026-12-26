@@ -111,7 +111,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/noid/permissions")&&req.method==="GET")return Response.json({permissions:[...permissions,{role:"reader"}]});
   if(path.includes("/noid")||body?.meta?.name==="noid"||body?.name==="noid")return Response.json({name:"Missing"});
   if(u.searchParams.get("q")?.includes("MALFORMED"))return Response.json({files:[entry,{name:"Missing"}]});
+  if(path.endsWith("/typed/permissions"))return Response.json({id:42,type:"user",role:true,emailAddress:123,domain:["example.org"]});
+  if(path.endsWith("/partial/permissions"))return Response.json({id:0});
+  if(path.endsWith("/nullshare/permissions"))return Response.json(null);
   if(path.startsWith("/upload/")){
+    if(body.meta.name==="typed")return Response.json({id:42,name:["one","two"],mimeType:true,webViewLink:123});
+    if(body.meta.name==="nullupload")return Response.json(null);
+    if(body.meta.name==="emptyupload")return new Response(null,{status:204});
+    if(body.meta.name==="textupload")return new Response("Uploaded");
+    if(body.meta.name==="brokenupload")return new Response("{",{headers:{"content-type":"application/json"}});
     if(body.meta.name==="bom-refused")return new Response("\ufeff"+JSON.stringify({error:{message:"Upload refused"}}),{status:403,headers:{"content-type":"application/json"}});
     if(body.meta.name==="refused-text")return new Response("No access",{status:403});
     if(body.meta.name==="share-refused")return Response.json({...entry,...body.meta,id:"locked"});
@@ -364,12 +372,20 @@ try{
   }
   await check(["put",csv,"--type","application/pdf","--convert"],{invalid:true});
   await check(["put",csv],{readOnly:true});
-  for(const name of ["report.DOCX","sheet.XLS","slides.PPT","table.tsv","report.HTM","empty.txt","photo.bin"]){
+  for(const name of ["report.DOCX","report.doc","report.odt","report.html","report.rtf","sheet.XLS","sheet.xlsx","sheet.ods","slides.PPT","slides.pptx","slides.odp","table.tsv","report.HTM","empty.txt","photo.bin"]){
     const path=dir+"/"+name;
     writeFileSync(path,name==="empty.txt"?Buffer.alloc(0):Buffer.from([0,255,0,13,10,128,100]));
     await check(["put",path,...(name.endsWith(".bin")?[]:["--convert"])]);
   }
   for(const name of [...serviceErrorIds,"noid","fallback","bom","bom-refused","refused-text"])await check(["put",csv,"--name",name]);
+  await check(["put",csv,"--name","typed","--public"]);
+  for(const name of ["typed","nullupload","emptyupload","textupload","brokenupload"])await check(["put",csv,"--name",name]);
+  for(const id of ["typed","partial","nullshare"])await check(["share",id,"--anyone"]);
+  for(const suffix of [".",".unknown",".csv."]){
+    const path=dir+"/report"+suffix;
+    writeFileSync(path,"sample");
+    await check(["put",path,"--convert"],{invalid:true});
+  }
   await check(["put",csv,"--name","share-refused","--public"]);
   for(const path of [dir+"/absent/document",csv+"/document"]){
     await check(["put",path],{invalid:true});
