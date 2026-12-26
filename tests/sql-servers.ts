@@ -13,6 +13,10 @@ function run(native:boolean,args:string[],input="",status=0){
   return {out:child.stdout.toString().replaceAll(/untrusted-data-[a-f0-9-]+/g,"untrusted-data-ID"),err};
 }
 const pg=[
+  `SELECT '{"over":1e400,"under":1e-500,"literal":"1e400"}'::json AS nested, '[-1e400]'::jsonb AS numbers`,
+  `SELECT ARRAY['[1e400]'::json, NULL, '{"n":5}'::json] AS items, ARRAY['[1e400]'::jsonb] AS big`,
+  `SELECT ('{"data":'||repeat('[',130)||'{"n":1e400}'||repeat(']',130)||'}')::json AS nested`,
+  `SELECT (repeat('{"next":',140)||'true'||repeat('}',140))::jsonb AS obj`,
   "SELECT '0001-01-01'::date AS early, '0099-11-02'::date as late, '0001-01-01 BC'::date AS bc",
   "SELECT '10000-01-02'::date AS d, '250000-01-01'::timestamp AS future, '300000-01-01'::date AS outside",
   "SELECT '2020-03-29'::date AS d, '2020-03-29 03:00:00'::timestamp AS dt,'2020-03-29 03:00:00+02'::timestamptz AS at",
@@ -49,6 +53,7 @@ const pg=[
   "SELECT '{\"a\":true}'::jsonb AS obj, ARRAY['{}'::jsonb,NULL,'[1,2]'::jsonb] AS data, 'hello'::varchar AS label",
 ];
 const my=[
+  "SELECT id, d, dt, ts FROM legacy_dates ORDER BY id",
   "SELECT CAST('2020-03-29' AS DATE) AS d, CAST('2020-03-29 03:00:00' AS DATETIME) AS dt",
   "SELECT CAST('0000-00-00' AS DATE) AS d, CAST('0000-00-00 00:00:00' AS DATETIME) AS dt",
   "SELECT CAST('0001-02-03' AS DATE) AS d, CAST('0100-01-01' AS DATE) AS d2",
@@ -109,6 +114,13 @@ try{
     }
     if(name==="mysql"){
       for(const sql of [
+        "CREATE TABLE legacy_dates(id INT, d DATE, dt DATETIME(6), ts TIMESTAMP(6))",
+        `SET sql_mode='ALLOW_INVALID_DATES'; INSERT INTO legacy_dates VALUES
+          (1,'0000-00-00','0000-00-00 00:00:00','0000-00-00 00:00:00'),
+          (2,'2024-00-15','2024-01-00 12:34:56.100023',NULL),
+          (3,'2023-02-29','2024-02-31 13:15:44','2020-03-29 03:00:00.123999'),
+          (4,'0000-01-01','1969-12-31 23:59:59.999999','2000-01-01 01:00:00'),
+          (5,NULL,NULL,NULL)`,
         "CREATE TABLE typed_rows (i BIGINT, u BIGINT UNSIGNED, f FLOAT, b BINARY(3), t TIMESTAMP(6), j JSON, flag BIT(1), bits BIT(2), y YEAR, label ENUM('yes','no'), enabled BOOL)",
         "INSERT INTO typed_rows VALUES (2147483648,4294967295,1.34,x'0001ff','2022-01-01 10:20:30.123999','[1,2]',1,1,2024,'yes',2),(-2147483648,4294967296,NULL,NULL,NULL,NULL,0,3,2000,'no',0)"
       ])run(true,["sql","query",sql,"--profile",name]);

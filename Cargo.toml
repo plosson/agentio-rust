@@ -43,7 +43,7 @@ percent-encoding = "2"
 aes-gcm = "0.10"
 base64 = "0.22"
 scrypt = { version = "0.11", default-features = false }
-serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip", "unbounded_depth"] }
 zeroize = "1"
 tempfile = "3"
 num-bigint = "0.4"

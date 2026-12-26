@@ -77,7 +77,7 @@ fn scalar(kind: &str, s: &str) -> Result<Value> {
             Value::Null
         }
         "DATE" | "TIMESTAMP" | "TIMESTAMPTZ" => instant(kind, s)?,
-        "JSON" | "JSONB" => serde_json::from_str(s).map_err(|_| decode_error())?,
+        "JSON" | "JSONB" => super::server::json_column(s).map_err(|_| decode_error())?,
         "BYTEA" => {
             let hex = s.strip_prefix("\\x").ok_or_else(decode_error)?;
             if !hex.len().is_multiple_of(2) || !hex.is_ascii() {

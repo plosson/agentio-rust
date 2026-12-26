@@ -6,7 +6,14 @@ use std::fmt::Write;
 /// number literals as infinities, which JSON.stringify then writes as null.
 /// Do not use this for numbers that will participate in calculations.
 pub(crate) fn json_for_output(raw: &str) -> serde_json::Result<Value> {
-    let error = match serde_json::from_str(raw) {
+    parse_output(raw, |s| serde_json::from_slice(s))
+}
+
+pub(crate) fn parse_output(
+    raw: &str,
+    parse: impl Fn(&[u8]) -> serde_json::Result<Value>,
+) -> serde_json::Result<Value> {
+    let error = match parse(raw.as_bytes()) {
         Err(e) if e.to_string().starts_with("number out of range") => e,
         result => return result,
     };
@@ -34,7 +41,7 @@ pub(crate) fn json_for_output(raw: &str) -> serde_json::Result<Value> {
     if normalized == raw.as_bytes() {
         return Err(error);
     }
-    serde_json::from_slice(&normalized)
+    parse(&normalized)
 }
 
 /// Enumerable fields copied by JavaScript object spread. Arrays and
