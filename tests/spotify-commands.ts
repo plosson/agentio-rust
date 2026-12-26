@@ -52,11 +52,17 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=u.pathname.slice(3);
   const raw=await req.text();
-  calls.push({path,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(req.headers.get("content-type")==="image/jpeg"?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
+  calls.push({path,raw,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(req.headers.get("content-type")==="image/jpeg"?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
   if(path==="/art-raw")return new Response(coverBytes);
   const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
   if(mode.startsWith("device-id:") && path==="/me/player/devices")
     return Response.json({devices:[{...devices[0],id:JSON.parse(mode.slice(10))}]});
+  if(mode==="numeric-uris"){
+    if(req.method!=="GET")return Response.json({snapshot_id:"changed"});
+    if(!path.endsWith("/items"))return Response.json(playlist);
+    const rows=["1","1.0","1e0",'"1"',"9007199254740992","9007199254740993"];
+    return new Response('{"items":['+rows.map(uri=>'{"track":{"type":"track","uri":'+uri+'}}').join(",")+']}',{headers:{"content-type":"application/json"}});
+  }
   if(mode.startsWith("playlist-data:")){
     const metadata=JSON.parse(mode.slice(14));
     if(req.method!=="GET")return Response.json({snapshot_id:"changed"});
@@ -657,6 +663,7 @@ try{
       await check(["playlist",...args],"playlist-data:"+JSON.stringify(metadata));
     }
   }
+  for(const flags of [["--dry-run"],[]])await check(["playlist","dedupe",list,...flags],"numeric-uris");
   const originals=Array.from({length:101},(_,i)=>"spotify:track:original"+i);
   for(const uris of [
     [...originals,...originals],

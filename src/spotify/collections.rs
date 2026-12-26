@@ -623,6 +623,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             if op == "dedupe" || a.has("skip-duplicates") {
                 let (rows, _) = page(api, a, &entries, "entry", true)?;
                 let mut seen = HashSet::new();
+                let mut numbers = HashSet::new();
                 // JavaScript Set compares primitives by type and value. Each
                 // JSON object or array is a distinct reference, even if equal.
                 for row in &rows {
@@ -630,7 +631,13 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                     if !js_truthy(uri) || uri.is_array() || uri.is_object() {
                         continue;
                     }
-                    if !seen.insert(uri) && op == "dedupe" {
+                    // JSON.parse represents all numbers as doubles. Both
+                    // signs of zero were already excluded as falsy above.
+                    let first = match uri.as_f64() {
+                        Some(n) => numbers.insert(n.to_bits()),
+                        None => seen.insert(uri),
+                    };
+                    if !first && op == "dedupe" {
                         list.push(uri.clone());
                     }
                 }

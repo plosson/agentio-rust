@@ -101,6 +101,9 @@ impl Api<'_> {
         let auth = format!("Bearer {}", self.token);
         let cover = method == "COVER";
         let original = if cover { "PUT" } else { method };
+        // Match JSON.stringify once, including number formatting, and reuse
+        // the same bytes across redirects and rate-limit retries.
+        let body = (!cover && !data.is_null()).then(|| js_json(&data, false));
         let mut attempts = 0;
         loop {
             let mut response = fetch(
@@ -132,17 +135,19 @@ impl Api<'_> {
                             }
                         }};
                     }
-                    match verb {
-                        "GET" => req!(client.get(url)).call(),
-                        "POST" if data.is_null() => req!(client.post(url)).send_empty(),
-                        "POST" => req!(client.post(url)).send_json(&data),
-                        "PUT" if cover => {
+                    match (verb, body.as_deref()) {
+                        ("GET", _) => req!(client.get(url)).call(),
+                        ("POST", None) => req!(client.post(url)).send_empty(),
+                        ("POST", Some(json)) => req!(client.post(url)).send(json),
+                        ("PUT", _) if cover => {
                             req!(client.put(url)).send(data.as_str().unwrap_or_default())
                         }
-                        "PUT" if data.is_null() => req!(client.put(url)).send_empty(),
-                        "PUT" => req!(client.put(url)).send_json(&data),
-                        "DELETE" if data.is_null() => req!(client.delete(url)).call(),
-                        "DELETE" => req!(client.delete(url)).force_send_body().send_json(&data),
+                        ("PUT", None) => req!(client.put(url)).send_empty(),
+                        ("PUT", Some(json)) => req!(client.put(url)).send(json),
+                        ("DELETE", None) => req!(client.delete(url)).call(),
+                        ("DELETE", Some(json)) => {
+                            req!(client.delete(url)).force_send_body().send(json)
+                        }
                         _ => unreachable!("unsupported Spotify method"),
                     }
                 },
