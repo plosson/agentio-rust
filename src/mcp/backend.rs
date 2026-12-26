@@ -19,11 +19,11 @@ fn cached_definition(home: &Path, hub: &Hub, id: &str) -> Option<Definition> {
     let entry = plugin_cache::read(&path)?;
     let raw = &entry["definition"];
     let digest = revision(raw);
-    if entry["kind"] != "mcp" || entry["hash"] != digest {
+    if !raw.is_object() || entry["kind"] != "mcp" || entry["hash"] != digest {
         return None;
     }
     Some(Definition {
-        data: parse_definition(id, raw).ok()?,
+        data: raw.clone(),
         hash: entry["hash"].clone(),
     })
 }
@@ -39,15 +39,18 @@ fn load_definition(hub: &Hub, home: &Path, id: &str, hash: &Value) -> Result<Def
         Some(entry) if entry.hash == *hash => return Ok(entry),
         other => other,
     };
-    let result = match hub.request("GET", &format!("/v1/services/{id}"), Value::Null) {
+    let mut result = match hub.request("GET", &format!("/v1/services/{id}"), Value::Null) {
         Err(error) => return cached.ok_or(error),
         response => response?,
     };
     if result["kind"] != "mcp" || result["hash"] != *hash {
         return Err(config("Service changed while loading, try again"));
     }
-    let data = parse_definition(id, &result["definition"])?;
-    cache_definition(home, hub, id, hash, &result["definition"]);
+    let data = result["definition"].take();
+    if !data.is_object() {
+        return Err(config("Invalid service definition"));
+    }
+    cache_definition(home, hub, id, hash, &data);
     Ok(Definition {
         data,
         hash: hash.clone(),
@@ -64,19 +67,42 @@ pub(crate) struct RemoteCatalog(Vec<CatalogEntry>);
 
 impl RemoteCatalog {
     pub(crate) fn fetch(hub: &Hub, home: &Path, cat: &Value) -> Result<Self> {
-        let listing = hub.listing()?;
-        let visible = items(listing, "profiles")
+        // Registration is separate from inventory. Only validated definitions
+        // with an available command name may reach dispatch or credential checks.
+        let mut catalog = Self::inventory(hub, home)?;
+        catalog.0.retain_mut(|entry| {
+            let Ok(def) = parse_definition(&entry.id, &entry.definition.data) else {
+                return false;
+            };
+            if !registered(&entry.id, &def, cat) {
+                return false;
+            }
+            entry.definition.data = def;
+            true
+        });
+        Ok(catalog)
+    }
+
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|entry| entry.id.as_str())
+    }
+
+    // Management must still list and detect existing servers when another
+    // plugin has taken their name or a tool cannot generate a valid command.
+    fn inventory(hub: &Hub, home: &Path) -> Result<Self> {
+        let (services, profiles) = hub.mcp_listing()?;
+        let visible = profiles
             .iter()
             .map(|p| text(p, "service"))
             .collect::<HashSet<_>>();
         let mut seen = HashSet::new();
-        let summaries = items(listing, "services")
+        let summaries = services
             .iter()
             .filter_map(|summary| {
                 let id = text(summary, "id");
                 (summary["kind"] == "mcp"
                     && visible.contains(id)
-                    && available(id, cat)
+                    && command_name(id)
                     && seen.insert(id))
                 .then_some((id, &summary["hash"]))
             })
@@ -185,7 +211,7 @@ impl<'a> Backend<'a> {
         // Add and list retry discovery. Removal is decided by the hub
         // under its write lock, even if initial discovery was unavailable.
         let catalog = match mode {
-            Load::Read => &RemoteCatalog::fetch(&hub, home, cat)?,
+            Load::Read => &RemoteCatalog::inventory(&hub, home)?,
             Load::Discovery => hub.discover(home, cat)?,
             Load::Remove => &RemoteCatalog(Vec::new()),
         };

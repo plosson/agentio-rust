@@ -30,7 +30,7 @@ fn print_help(help: &str, missing: bool) -> Result<bool> {
     Ok(true)
 }
 
-fn help_requested(rest: &[&str]) -> bool {
+pub(crate) fn help_requested(rest: &[&str]) -> bool {
     rest.iter()
         .take_while(|s| **s != "--")
         .any(|s| matches!(*s, "--help" | "-h"))

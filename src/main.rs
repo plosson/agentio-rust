@@ -113,10 +113,18 @@ fn run(
         if let Some(client) = remote {
             let _ = client.discover(dir, cat);
         }
-        if matches!(
-            args,
-            [] | ["--help" | "-h"] | ["docs" | "skill", ..] | ["profile", _, "--help" | "-h"]
-        ) {
+        // An unknown command with --help falls back to root help, which
+        // includes every successfully registered MCP plugin.
+        let root_help = routing::help_requested(args)
+            && args
+                .first()
+                .is_some_and(|cmd| cat["help"].get(*cmd).is_none());
+        if root_help
+            || matches!(
+                args,
+                [] | ["--help" | "-h"] | ["docs" | "skill", ..] | ["profile", _, "--help" | "-h"]
+            )
+        {
             mcp::register(cat, dir, remote.as_ref());
         }
     }

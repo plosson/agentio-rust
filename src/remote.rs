@@ -53,7 +53,7 @@ fn profile_rows<'a>(listing: &'a Value, path: &[&str]) -> Result<&'a [Value]> {
         return Err(missing_field(Some(listing), "l.profiles"));
     }
     let profiles = listing.get("profiles");
-    let inventory = matches!(path, ["profile", "list"] | ["status"]);
+    let inventory = matches!(path, ["profile" | "mcp", "list"] | ["status"]);
     let doctor = path == ["doctor"];
     if profiles.is_none_or(Value::is_null) {
         let expression = if doctor {
@@ -162,6 +162,27 @@ impl Hub {
             .as_ref()
             .map_err(|e| Error(e.0, e.1.clone()))
     }
+    /// Unlike best-effort command discovery, an explicit MCP inventory
+    /// must distinguish an unreadable hub response from an empty catalog.
+    pub(crate) fn mcp_listing(&self) -> Result<(&[Value], &[Value])> {
+        let listing = self.listing()?;
+        if listing.is_null() {
+            return Err(missing_field(
+                Some(listing),
+                "(await remoteListing()).services",
+            ));
+        }
+        let services = match &listing["services"] {
+            Value::Null => &[][..],
+            Value::Array(rows) => rows.as_slice(),
+            _ => return Err(Error("UNKNOWN_ERROR", r#"((await remoteListing()).services ?? []).filter is not a function. (In '((await remoteListing()).services ?? []).filter((s) => s.kind === "mcp" && MCP_CMD_PATTERN.test(s.id))', '((await remoteListing()).services ?? []).filter' is undefined)"#.into())),
+        };
+        if let Some(row) = services.iter().find(|row| row.is_null()) {
+            return Err(missing_field(Some(row), "s.kind"));
+        }
+        Ok((services, profile_rows(listing, &["mcp", "list"])?))
+    }
+
     pub(crate) fn discover(&self, home: &Path, cat: &Value) -> Result<&crate::mcp::RemoteCatalog> {
         self.catalog
             .get_or_init(|| crate::mcp::RemoteCatalog::fetch(self, home, cat))
@@ -468,17 +489,14 @@ impl Hub {
                 .push(p.clone());
         }
         let manage = listing["canManageProfiles"] == true;
-        let services = if crate::plugins::safe_mode() {
-            &[][..]
+        let ids: Vec<_> = if crate::plugins::safe_mode() {
+            Vec::new()
         } else {
-            crate::google::items(listing, "services")
+            self.discover(home, cat)
+                .into_iter()
+                .flat_map(|catalog| catalog.ids())
+                .collect()
         };
-        let ids: Vec<_> = services
-            .iter()
-            .filter(|d| d["kind"] == "mcp")
-            .filter_map(|d| d["id"].as_str())
-            .filter(|s| crate::mcp::available(s, cat))
-            .collect();
         crate::profiles::check_service(cat, &data, a, &ids)?;
         if matches!(path.as_slice(), ["profile", "add"] | [_, "profile", "add"])
             && a.has("description")

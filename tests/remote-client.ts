@@ -180,12 +180,18 @@ try{
    listingReply=reply;
    for(const args of [
      ["profile","list"],["secrets","profile","list"],["secrets","list","--json"],
-     ["status","--json"],["doctor"],["profile","remove","secrets",name],
+     ["status","--json"],["doctor"],["mcp","list","--json"],["profile","remove","secrets",name],
      ["secrets","profile","update","--profile",name,"--description","test"],
    ]){
      await check(...args);
      assert.deepEqual(calls,["GET /v1/profiles"]);
    }
+ }
+ for(const services of [[null],{},null,[]]){
+   mode="serviceSummary";
+   listingReply=()=>Response.json({profiles:[],services});
+   await check("mcp","list","--json");
+   assert.deepEqual(calls,["GET /v1/profiles"]);
  }
  mode="nullManagement";
  listingReply=()=>Response.json({profiles:[],canManageProfiles:null});

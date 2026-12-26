@@ -1,14 +1,19 @@
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,rmSync} from "node:fs";
+import {existsSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
 import {createHash} from "node:crypto";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/mcp-discovery-");
+const plugin=home+"/fixture.ts";
+writeFileSync(plugin,`export default {apiVersion:1,id:"fixture",displayName:"External fixture",description:"Installed fixture",
+  profile:{setup(){return {credentials:{}}},validate(){return {valid:true}}},
+  commands:[{path:"show",description:"Show label",examples:["agentio fixture show"],run(){return "installed"}}]}`);
 const ids=["zulu","alpine","mercury","bravo"];
 let release:()=>void=()=>{},stalled=false;
 let down=false,version=1,active=0,peak=0,calls:string[]=[],failures=0,count=0;
 function entry(id:string){
  const definition={v:1,url:"https://example.test/mcp/"+id,displayName:id+" "+version,
-   catalog:{fetchedAt:"now",fromProfile:"one",hash:"fixture",tools:[]}};
+   catalog:{fetchedAt:"now",fromProfile:"one",hash:"fixture",tools:id==="invalid"?
+     [{name:"server_tool",slug:"tools",access:"read",inputSchema:{type:"object"}}]:[]}};
  const hash=createHash("sha256").update(JSON.stringify(definition)).digest("hex");
  return {kind:"mcp",hash,definition};
 }
@@ -43,7 +48,7 @@ async function run(args:string[],client:string,safe:boolean){
  calls=[];peak=0;
  const command=client==="bun"?["bun","../src/index.ts"]:["./target/release/agentio"];
  const env={...process.env,HOME:home,AGENTIO_HOME:home+"/"+client,AGENTIO_TOKEN:token,
-   AGENTIO_SAFE_MODE:safe?"1":"0",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+   AGENTIO_PLUGIN_PATHS:ids.includes("fixture")?plugin:"",AGENTIO_SAFE_MODE:safe?"1":"0",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
  const proc=Bun.spawn([...command,...args],{env,stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
  const [status,out,err]=await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()]);
  assert(status!==null);
@@ -85,6 +90,17 @@ try{
  ids.push(...Array.from({length:15},(_,i)=>"demo"+i));
  await check(["mcp","list","--json"]);
  await check(["mcp","list","--json"],false);
+ // The management inventory includes stored definitions even if their
+ // generated commands conflict with installed plugins or cannot register.
+ ids.splice(0,ids.length,"secrets","fixture","sample");
+ for(const args of [["mcp","list","--json"],["mcp","list"],["mcp","add","fixture","invalid-url"],
+   ["mcp","add","secrets","invalid-url"],["fixture","--help"],["secrets","--help"],["sample","--help"],["--help"]]){
+   await check(args);
+ }
+ ids.push("invalid");
+ for(const args of [["mcp","list","--json"],["sample","--help"],["invalid","--help"],["unknown","-h"],["profile","add","invalid"],["--help"]]){
+   await check(args);
+ }
  assert.equal(stalled,false);
  assert.equal(failures,0);
  console.log(count+" ordered multi-service MCP discovery comparisons passed");
