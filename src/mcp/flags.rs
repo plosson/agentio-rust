@@ -149,7 +149,11 @@ pub fn bindings(tool: &Value) -> Vec<Binding<'_>> {
     }
     result
 }
-pub fn parse(metadata: Value, raw: &[&str]) -> Result<(Args, Value)> {
+pub fn parse(
+    metadata: Value,
+    raw: &[&str],
+    hub: Option<&crate::remote::Hub>,
+) -> Result<(Args, Value)> {
     let path = text(&metadata, "command");
     let cat = json!({"docs":{"commands":[metadata]},"syntax":{(path):metadata["argumentDetails"]}});
     // Commander stores values under the camel-cased option key. Bind before
@@ -163,6 +167,7 @@ pub fn parse(metadata: Value, raw: &[&str]) -> Result<(Args, Value)> {
         })?
     };
     crate::update::maybe(&a.path);
+    crate::remote::check_command(&a.path, Ok(hub))?;
     let mut args = json!({});
     if !matches!(raw[1], "tools" | "refresh")
         && let Some(s) = read_stdin()?

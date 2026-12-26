@@ -101,6 +101,42 @@ pub struct Hub {
     listing: std::sync::OnceLock<Result<Value>>,
     catalog: std::sync::OnceLock<Result<crate::mcp::RemoteCatalog>>,
 }
+/// The CLI pre-action hook uses the leaf and its immediate parent, including
+/// nested plugin commands. Check before reading stdin or running setup code.
+pub(crate) fn check_command(
+    path: &[String],
+    hub: std::result::Result<Option<&Hub>, &Error>,
+) -> Result<()> {
+    let Some(leaf) = path.last().map(String::as_str) else {
+        return Ok(());
+    };
+    let parent = path.iter().rev().nth(1).map_or("", String::as_str);
+    let managed = matches!(
+        (parent, leaf),
+        ("profile", "add" | "rename" | "remove" | "reauth") | ("mcp", "add" | "remove")
+    );
+    let owner = |name: &str| {
+        matches!(
+            name,
+            "vault" | "key" | "daemon" | "reauth" | "usage" | "mcp"
+        )
+    };
+    let report = matches!((parent, leaf), ("vault", "status") | ("mcp", "list"));
+    let local_only =
+        !report && (owner(leaf) || owner(parent) || (parent == "profile" && leaf != "list"));
+    if !managed && !local_only {
+        return Ok(());
+    }
+    let Some(hub) = hub.map_err(|e| Error(e.0, e.1.clone()))? else {
+        return Ok(());
+    };
+    if managed {
+        hub.require_management()
+    } else {
+        Err(hub.local_only(&path[path.len().saturating_sub(2)..].join(" ")))
+    }
+}
+
 impl Hub {
     pub fn local_only(&self, command: &str) -> Error {
         self.remote_mode_error(&format!("`agentio {command}`"))
@@ -448,19 +484,6 @@ impl Hub {
                 }
             }
             return Ok(());
-        }
-        if matches!(path[0], "vault" | "daemon" | "key" | "usage") {
-            return Err(self.local_only(&path.join(" ")));
-        }
-        if matches!(path.as_slice(), [_, "profile", "update"]) {
-            return Err(self.local_only("profile update"));
-        }
-        if matches!(
-            path.as_slice(),
-            ["profile", "add" | "remove" | "rename" | "reauth"]
-                | [_, "profile", "add" | "remove" | "rename"]
-        ) {
-            self.require_management()?;
         }
         let (listing, rows) = match self
             .listing()

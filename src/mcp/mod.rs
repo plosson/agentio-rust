@@ -507,7 +507,10 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
         crate::update::maybe(&a.path);
         return match store {
             Backend::Local(st) => profiles::run(st, &a, cmd, action, false),
-            Backend::Hub { hub, home, .. } => hub.run(home, cat, &a),
+            Backend::Hub { hub, home, .. } => {
+                crate::remote::check_command(&a.path, Ok(Some(&hub)))?;
+                hub.run(home, cat, &a)
+            }
         };
     }
     let tool = tools
@@ -516,10 +519,12 @@ fn execute(mut store: Backend, cat: &Value, raw: &[&str], def: &Value) -> Result
         .unwrap_or(&Value::Null);
     let bindings = flags::bindings(tool);
     let spec = help::command(cmd, def, cat, &[op])?;
-    let (a, args) = if matches!(op, "tools" | "refresh") {
-        flags::parse(spec.metadata, raw)?
-    } else {
-        store.outside_lock(cmd, || flags::parse(spec.metadata, raw))?
+    let (a, args) = match &store {
+        Backend::Hub { hub, .. } => flags::parse(spec.metadata, raw, Some(hub))?,
+        Backend::Local(_) if matches!(op, "tools" | "refresh") => {
+            flags::parse(spec.metadata, raw, None)?
+        }
+        Backend::Local(_) => store.outside_lock(cmd, || flags::parse(spec.metadata, raw, None))?,
     };
     let entry = profiles::resolve(store.data(), cmd, &a)?.clone();
     let profile = vault::name(&entry).ok_or_else(|| config("Malformed MCP profile"))?;

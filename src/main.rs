@@ -182,7 +182,7 @@ fn run(
         update::maybe(&["logout"]);
         if token.exists() {
             crate::cli::paths::test_writable(&token, "token")?;
-            fs::remove_file(&token)?;
+            fs::remove_file(&token).map_err(|e| paths::file_error(&token, "unlink", e))?;
             println!(
                 "Removed {}. The key still exists on the hub; revoke it there if it should stop working.",
                 token.display()
@@ -269,6 +269,7 @@ fn run(
     let mut a = Args::parse(cat, args)?;
     // A replacement process must inherit the original, unread stdin.
     update::maybe(&a.path);
+    remote::check_command(&a.path, hub.as_ref().map(Option::as_ref))?;
     if !configured
         && !a.path.iter().rev().take(2).any(|s| {
             matches!(

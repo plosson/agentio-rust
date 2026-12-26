@@ -108,6 +108,7 @@ run_dev bun tests/dashboard-check.ts
 run_dev bun tests/device.ts
 run_dev bun tests/hub-keys.ts
 run_dev bun tests/login-errors.ts
+run_dev bun tests/token-source.ts
 run_dev bun tests/sdk-grant.ts
 run_dev bun tests/remote-client.ts
 run_dev bun tests/limits.ts

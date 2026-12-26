@@ -14,8 +14,9 @@ const token=(url:string)=>"agio1."+Buffer.from(JSON.stringify({v:1,url,kid:"fixt
 let mode="",calls:string[]=[],usage:string[][]=[],count=0,failures=0;
 let listingReply:(()=>Response)|undefined;
 const failuresToCheck=["proxy","malformed","missing","empty","absent","unknown","expired","locked","false","zero","blank"];
+const restricted=["usage","key","vault","daemon","reauth","mcp"];
 const definition={v:1,url:"https://example.test/mcp",displayName:"Example",
-  catalog:{fetchedAt:"now",fromProfile:name,hash:"test",tools:[]}};
+  catalog:{fetchedAt:"now",fromProfile:name,hash:"test",tools:restricted.map(slug=>({slug,name:slug,access:"read",inputSchema:{type:"object"}}))}};
 const hash=createHash("sha256").update(JSON.stringify(definition)).digest("hex");
 let foreignCalls=0;
 const foreign=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){
@@ -93,7 +94,9 @@ async function run(args:string[],reference:boolean){
    if(mode!=="file-override")env.AGENTIO_TOKEN=" ";
  }
  const command=reference?["bun","../src/index.ts"]:["./target/release/agentio"];
- const proc=Bun.spawn([...command,...args],{env,stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:24000});
+ // A restricted tool must fail before attempting to decode piped JSON.
+ const stdin=mode==="dynamic"&&restricted.includes(args[1])?Buffer.from("{"):"ignore";
+ const proc=Bun.spawn([...command,...args],{env,stdin,stdout:"pipe",stderr:"pipe",timeout:24000});
  const [status,out,err]=await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()]);
  assert(status!==null);
  assert(!out.includes("agio1.")&&!err.includes("agio1."));
@@ -104,6 +107,11 @@ async function check(...args:string[]){
  if(["legacy","denied","timeout"].includes(mode)){
    assert.notEqual(expected.status,0);
    assert.deepEqual(expected.calls,["GET /v1/profiles"]);
+ }
+ if(mode==="dynamic"&&restricted.includes(args[1])){
+   assert.equal(expected.status,3);
+   assert.match(expected.err,/not available in remote mode/);
+   assert(!expected.calls.some(path=>path.includes("/credentials")));
  }
  if(mode.startsWith("encoded-")){
    if(mode==="encoded-error"&&args[0]!=="profile"){
@@ -152,6 +160,7 @@ try{
  await check("profile","remove","secrets",name);
  mode="dynamic";
  await check("custom","profile","list");
+ for(const slug of restricted)await check("custom",slug,"--profile",name);
  await check("custom","profile","rename","--profile",name,"--to","other");
  await check("custom","profile","remove","--profile",name);
  for(const reply of [...failuresToCheck,"allowed"]){
