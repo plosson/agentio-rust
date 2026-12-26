@@ -19,6 +19,19 @@ const msg={name:"spaces/team/messages/m1",createTime:stamp,lastUpdateTime:stamp,
   ],cardsV2:[{cardId:"one"},{cardId:"two"}],annotations:[{type:"USER_MENTION"}],attachedGifs:[{uri:"gif"}]};
 const second={name:"spaces/team/messages/m2",createTime:stamp,sender:{name:"users/2"},text:"",cardsV2:[{cardId:"sample"}],attachment:[]};
 const person=(id:string,name:string)=>({resourceName:"people/"+id,names:[{displayName:name}],emailAddresses:[{value:name.toLowerCase()+"@example.org"}]});
+const directoryPages:Record<string,unknown>={
+  nullPage:null, nullRow:{people:[person("1","Partial"),null]}, invalidList:{people:{}},
+  numericList:{people:5},booleanList:{people:false},invalidId:{people:[{resourceName:42}]},
+  numberPage:{people:[person("1","Last")]},absent:{},empty:{people:null},text:{people:"abc"},
+  deletions:{people:[{resourceName:"people/1",metadata:{deleted:1}},person("1","Updated")]},
+  contacts:{people:[
+    {resourceName:"people/4",names:[{displayName:"Name"}],emailAddresses:[{value:""}]},
+    {resourceName:"people/5",names:[{displayName:"Name"}],emailAddresses:[{value:null}]},
+    {resourceName:"people/6",names:[{displayName:42}]},
+    {resourceName:"people/7",emailAddresses:[{value:42}]},
+  ],nextSyncToken:42},
+};
+let directoryCase="",breakFull=false;
 const malformed={
   badpage:{messages:{}},
   nullrow:{messages:[null]},
@@ -135,6 +148,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/object-error"))return Response.json({error:{message:["not","found"]}},{status:404});
   if(path.includes("/media/"))return path.endsWith("/bad")?fail(404):new Response(Uint8Array.from([0,3,7,9]));
   if(path.endsWith("/people:listDirectoryPeople")){
+    if(directoryCase==="outage")return fail(503);
+    if(directoryCase==="recover" && calls.filter((r:any)=>r.path===path).length<=2)return fail(503);
+    if(directoryCase==="numberPage" && !q.has("pageToken"))return Response.json({people:[],nextPageToken:99});
+    if(Object.hasOwn(directoryPages,directoryCase) && q.has("pageToken") && (q.has("syncToken")||breakFull)){
+      return Response.json(directoryPages[directoryCase]);
+    }
     if(q.get("syncToken")==="unavailable")return fail(503);
     if(q.get("syncToken")==="expired" && q.has("pageToken"))return fail(410);
     if(q.has("syncToken")){
@@ -178,6 +197,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(!path.endsWith("/2"))return fail(404);
     return Response.json({...person("2","Joe"),phoneNumbers:[{value:"123"}],photos:[{url:"avatar"}],locations:[{value:"London"}],organizations:[{title:"Designer",department:"Team",name:"Co"}]});
   }
+  if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/96")return Response.json(null);
+  if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/95")return Response.json("bad");
   if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/98")return fail(503);
   if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/97")return Response.json({error:{code:404,message:"Refused"}},{status:403});
   if(path.endsWith("/spaces:findDirectMessage"))return q.get("name")==="users/99"?fail(404):Response.json({name:"spaces/dm"});
@@ -281,6 +302,33 @@ async function check(args:string[],options:any={},seed:any=null){
   count++;
 }
 try{
+  // A failed later page must never commit the preceding additions or deletions.
+  const stale={fetchedAt:"2020-01-01T00:00:00Z",syncToken:"old",users:{
+    "users/1":{displayName:"Cached",email:"cached@example.org"},"users/9":{displayName:"Stale"}
+  }};
+  for(directoryCase of Object.keys(directoryPages)){
+    breakFull=false;
+    await check(["get","m1","--space","team"],{},stale);
+    breakFull=true;
+    await check(["get","m1","--space","team"],{},stale);
+    await check(["directory","refresh"],{},stale);
+  }
+  directoryCase="outage";
+  for(const args of [
+    ["get","m1","--space","team"],["spaces","--with","1"],["spaces","--with","users/1"],
+    ["spaces","--with","cached@example.org"],["directory","refresh"]
+  ]){
+    await check(args,{},stale);
+    assert.deepEqual(readCache(),stale);
+  }
+  directoryCase="recover";
+  breakFull=false;
+  await check(["spaces","--with","revised@example.org"],{},stale);
+  directoryCase="";
+  for(const id of ["95","96"])await check(["spaces","--with",id]);
+  for(const email of ["Ö@example.org",42])await check(["spaces","--with","ö@example.org"],{invalid:email===42},{
+    fetchedAt:new Date().toISOString(),users:{"users/1":{displayName:"Contact",email}}
+  });
   for(const id of serviceErrorIds)await check(["get",id,"--space","team"]);
   for(const format of ["text","json"]){
     for(const space of ["references","badtitle","badname"])await check(["list","--space",space,"--format",format]);
@@ -331,7 +379,7 @@ try{
       fetchedAt,syncToken:"current",users:{"users/1":{displayName:"Cached"}}
     });
   }
-  for(const syncToken of ["current","expired","fresh","unavailable"]){
+  for(const syncToken of ["current","expired","fresh","unavailable",42,true,0]){
     await check(["get","m1","--space","team"],{},{
       fetchedAt:syncToken==="fresh"?new Date().toISOString():"2020-01-01T00:00:00Z",syncToken,
       users:{"users/9":{displayName:"Stale"},"users/1":{displayName:"Cached"}}

@@ -222,7 +222,7 @@ Drive, Docs, Sheets, Slides, Apps Script and Chat use the SDK’s service code t
 
 Drive, Gmail and Google Chat follow continuation tokens through empty pages. The Docker suite compares page sizes, tokens, truncation warnings and failures on later pages with Bun. Gmail caps a search at 10,000 messages. When the requested limit exceeds 100, Gmail skips individual message metadata requests.
 
-Google Chat refreshes the workspace directory after 24 hours. An incremental refresh applies additions, changes and deletions. If the sync token is rejected, the client fetches the complete directory. The private cache is scoped to the signed-in email address. Use `gchat directory refresh` to force a full sync.
+Google Chat refreshes the workspace directory after 24 hours. An incremental refresh applies additions, changes and deletions. If a sync token is rejected or an incremental page is malformed, the client fetches the complete directory. If that also fails, the previous cache remains intact. Chat can still display cached names for known user IDs. Looking up a direct message by email requires a fresh directory, so Chat retries the refresh once before reporting the failure. The private cache is scoped to the signed-in email address. Use `gchat directory refresh` to force a full sync.
 
 `gchat members` collects every membership page before looking up profiles. Chat runs up to eight People API lookups at once and prints members in the original order. Message lists and attachment exports check the workspace directory first, then look up unresolved senders concurrently.
 

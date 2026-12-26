@@ -35,23 +35,66 @@ fn cached(path: &Path) -> Value {
         .unwrap_or_default()
 }
 fn user(p: &Value) -> Option<Value> {
-    let email = nonempty(&p["emailAddresses"][0], "value");
-    let display = nonempty(&p["names"][0], "displayName").or(email)?;
+    let email = p["emailAddresses"][0].get("value");
+    let display = p["names"][0]
+        .get("displayName")
+        .filter(|v| js_truthy(v))
+        .or_else(|| email.filter(|v| js_truthy(v)))?;
     let mut u = json!({"displayName":display});
     if let Some(email) = email {
-        u["email"] = email.into();
+        u["email"] = email.clone();
     }
     Some(u)
 }
+
+// The reference iterates data.people ?? []. A null row or a malformed
+// resource name invalidates the whole sync, including earlier pages.
+fn ingest_page(users: &mut Value, data: &Value, incremental: bool) -> Result<()> {
+    if data.is_null() {
+        return Err(js_missing_object(Some(data), "data.people"));
+    }
+    let people = match &data["people"] {
+        // A string iterates as characters, none of which has a resource name.
+        Value::Null | Value::String(_) => return Ok(()),
+        Value::Array(rows) => rows,
+        other => return Err(js_not_iterable(other)),
+    };
+    for person in people {
+        if person.is_null() {
+            return Err(js_missing_object(Some(person), "person.resourceName"));
+        }
+        let name = &person["resourceName"];
+        if !js_truthy(name) {
+            continue;
+        }
+        let raw = name.as_str().ok_or_else(|| malformed(
+            r#"resourceName.replace is not a function. (In 'resourceName.replace(/^people\//, "")', 'resourceName.replace' is undefined)"#
+        ))?;
+        let id = raw.strip_prefix("people/").unwrap_or(raw);
+        if id.is_empty() {
+            continue;
+        }
+        let key = format!("users/{id}");
+        if incremental && js_truthy(&person["metadata"]["deleted"]) {
+            if let Some(map) = users.as_object_mut() {
+                map.remove(&key);
+            }
+        } else if let Some(info) = user(person) {
+            users[key] = info;
+        }
+    }
+    Ok(())
+}
+
 fn sync(people: &Client, previous: &Value) -> Result<Value> {
-    let token = nonempty(previous, "syncToken");
-    let mut next = token.map(str::to_owned);
+    let token = previous.get("syncToken").filter(|v| js_truthy(v));
+    let mut next = token.cloned();
     let mut users = if token.is_some() {
         previous["users"].clone()
     } else {
         json!({})
     };
-    let mut page = String::new();
+    let mut page = None;
     let mut seen = HashSet::new();
     loop {
         let mut params = vec![
@@ -61,10 +104,10 @@ fn sync(people: &Client, previous: &Value) -> Result<Value> {
             ("requestSyncToken", "true".into()),
         ];
         if let Some(t) = token {
-            params.push(("syncToken", t.into()));
+            params.push(("syncToken", js_label(t)));
         }
-        if !page.is_empty() {
-            params.push(("pageToken", page));
+        if let Some(value) = page {
+            params.push(("pageToken", value));
         }
         let response = fetch_json(people, &query("/people:listDirectoryPeople", &params)).map_err(
             |(status, e)| {
@@ -78,36 +121,23 @@ fn sync(people: &Client, previous: &Value) -> Result<Value> {
                 }
             },
         )?;
-        for p in items(&response, "people") {
-            let raw = text(p, "resourceName");
-            let id = raw.strip_prefix("people/").unwrap_or(raw);
-            if id.is_empty() {
-                continue;
-            }
-            let key = format!("users/{id}");
-            if token.is_some() && p["metadata"]["deleted"] == true {
-                if let Some(map) = users.as_object_mut() {
-                    map.remove(&key);
-                }
-            } else if let Some(info) = user(p) {
-                users[key] = info;
-            }
+        ingest_page(&mut users, &response, token.is_some())?;
+        if js_truthy(&response["nextSyncToken"]) {
+            next = Some(response["nextSyncToken"].clone());
         }
-        if let Some(t) = nonempty(&response, "nextSyncToken") {
-            next = Some(t.to_owned());
-        }
-        page = text(&response, "nextPageToken").to_owned();
-        if page.is_empty() {
+        if !js_truthy(&response["nextPageToken"]) {
             break;
         }
-        if !seen.insert(page.clone()) {
+        let value = js_label(&response["nextPageToken"]);
+        page = Some(value.clone());
+        if !seen.insert(value) {
             return Err(config("Repeated page token"));
         }
     }
     let mut data =
         json!({"fetchedAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
     if let Some(t) = next {
-        data["syncToken"] = t.into();
+        data["syncToken"] = t;
     }
     data["users"] = users;
     Ok(data)
@@ -126,7 +156,7 @@ fn directory(ctx: &Context, people: &Client, force: bool) -> Result<Value> {
     }
     // Discard the whole incremental result on a rejected token. Never expose a partial page.
     let data = match sync(people, &old) {
-        Err(_) if nonempty(&old, "syncToken").is_some() => sync(people, &Value::Null)?,
+        Err(_) if js_truthy(&old["syncToken"]) => sync(people, &Value::Null)?,
         other => other?,
     };
     plugin_cache::write(&path, &data)?;
@@ -334,34 +364,62 @@ pub(super) fn display(r: &Value) -> &str {
     nonempty(r, "displayName").unwrap_or("Unnamed")
 }
 fn direct(ctx: &Context, api: &Client, people: &Client, input: &str) -> Result<Value> {
-    let dir = directory(ctx, people, false);
+    let mut dir = directory(ctx, people, false);
     let name = if input.starts_with("users/") {
         input.to_string()
     } else if !input.is_empty() && input.bytes().all(|c| c.is_ascii_digit()) {
         format!("users/{input}")
     } else if input.contains('@') {
-        let data = dir.as_ref().map_err(|e| Error(e.0, e.1.clone()))?;
-        data["users"].as_object().and_then(|o|o.iter().find(|(_,v)|text(v,"email").eq_ignore_ascii_case(input)).map(|(k,_)|k.clone()))
-            .ok_or_else(||Error("NOT_FOUND",format!("Email not found in workspace directory: {input}\nSuggestion: Run \"agentio gchat directory refresh\" if the user was added recently")))?
+        // A best-effort warmup may fail. Email resolution requires a
+        // fresh directory and tries once more before surfacing the error.
+        if dir.is_err() {
+            path(ctx)?;
+            dir = directory(ctx, people, false);
+        }
+        let data = dir.as_ref().map_err(|e| Error("API_ERROR", format!(
+            "Failed to refresh workspace directory: {}\nSuggestion: Check OAuth scope and network connectivity",e.1
+        )))?;
+        let target = input.to_lowercase();
+        let mut found = None;
+        for (key, entry) in data["users"].as_object().into_iter().flatten() {
+            match &entry["email"] {
+                Value::Null => (),
+                Value::String(email) if email.to_lowercase() == target => {
+                    found = Some(key.clone());
+                    break;
+                }
+                Value::String(_) => (),
+                _ => {
+                    return Err(malformed(
+                        "entry.email?.toLowerCase is not a function. (In 'entry.email?.toLowerCase()', 'entry.email?.toLowerCase' is undefined)",
+                    ));
+                }
+            }
+        }
+        found.ok_or_else(|| Error("NOT_FOUND",format!("Email not found in workspace directory: {input}\nSuggestion: Run \"agentio gchat directory refresh\" if the user was added recently")))?
     } else {
         return Err(invalid(format!(
             "Cannot resolve \"{input}\" to a user\nSuggestion: Provide an email address, numeric user ID, or users/<id> resource name"
         )));
     };
     let route = query("/spaces:findDirectMessage", &[("name", name.clone())]);
-    let mut room = fetch_json(api,&route).map_err(|(status,e)| match status {
+    let room = fetch_json(api, &route).map_err(|(status, e)| match status {
         404 => Error("NOT_FOUND",format!("No direct message space exists with {input}\nSuggestion: Open the chat once in Google Chat to create the DM space")),
         300.. => Error(e.0,format!("findDirectMessage failed: {}\nSuggestion: Check that the OAuth scope includes chat.spaces.readonly",e.1)),
         _ => e,
     })?;
-    if nonempty(&room, "displayName").is_none()
-        && let Ok(data) = dir
-    {
-        room["displayName"] = data["users"][name]["displayName"].clone();
+    if room.is_null() {
+        return Err(js_missing_object(Some(&room), "data.displayName"));
     }
-    room["type"] = "DM".into();
-    room["spaceDetails"] = Value::Null;
-    Ok(room)
+    // A numeric ID is already resolved. A stale label remains useful even
+    // if refreshing the workspace directory failed.
+    let display = nonempty(&room, "displayName")
+        .map(str::to_owned)
+        .or_else(|| {
+            let data = dir.unwrap_or_else(|_| path(ctx).map(|p| cached(&p)).unwrap_or_default());
+            nonempty(&data["users"][name], "displayName").map(str::to_owned)
+        });
+    Ok(json!({"name":text(&room,"name"),"displayName":display,"type":"DM"}))
 }
 pub(super) fn run(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
     let a = ctx.args;

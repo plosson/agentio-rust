@@ -78,7 +78,17 @@ export async function compareGoogle(
   console.error=(s="")=>{expectedErr+=s+"\n"};
   console.log=(s="")=>{expected+=s+"\n"};
   try {await program.parseAsync(argv,{from:"user"});}
-  catch(e) {if(e!==stopped){const native=e.syscall || (["gmail","gchat","gdocs","gtasks","gdrive","gscript","gsheets","gslides"].includes(argv[0]) && e instanceof TypeError) || (argv[0]==="gscript" && e instanceof SyntaxError);if(!e.code && !native)throw e; expected+=(native && !(e instanceof errors.CliError)?"UNKNOWN_ERROR":e.code)+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";}}
+  catch(e) {
+    if(e!==stopped){
+      const directoryError=argv[0]==="gchat" && argv[1]==="directory" && e.message?.startsWith("listDirectoryPeople failed:");
+      const native=e.syscall || directoryError ||
+        (["gmail","gchat","gdocs","gtasks","gdrive","gscript","gsheets","gslides"].includes(argv[0]) && e instanceof TypeError) ||
+        (argv[0]==="gscript" && e instanceof SyntaxError);
+      if(!e.code && !native)throw e;
+      const code=native && !(e instanceof errors.CliError)?"UNKNOWN_ERROR":e.code;
+      expected+=code+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
+    }
+  }
   finally {process.exit=exit;process.stdout.write=write;console.log=log;console.error=error;}
   if(argv[0]==="gchat" && process.exitCode){expectedCode=Number(process.exitCode);process.exitCode=0;}
   // Bun writes a replacement character for a lone surrogate when a
