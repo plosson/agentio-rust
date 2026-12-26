@@ -1,4 +1,5 @@
 use super::*;
+use crate::google::text;
 use std::time::Duration;
 
 use crate::services::{
@@ -120,13 +121,14 @@ pub(super) fn exchange(
         ));
     }
     let access = text(&v, "access_token");
-    if access.is_empty() || !text(&v, "error").is_empty() {
+    if access.is_empty() || js_truthy(&v["error"]) {
         let reason = ["error_description", "error"]
             .iter()
-            .map(|k| text(&v, k))
-            .find(|v| !v.is_empty())
-            .unwrap_or("Failed to get access token");
-        let reason = crate::oauth::redact(reason.into(), [secret, code, access]);
+            .map(|k| &v[*k])
+            .find(|value| js_truthy(value))
+            .map(js_label)
+            .unwrap_or_else(|| "Failed to get access token".into());
+        let reason = crate::oauth::redact(reason, [secret, code, access]);
         return Err(Error(
             "AUTH_FAILED",
             format!("{reason}\nSuggestion: Try again: agentio github profile add"),

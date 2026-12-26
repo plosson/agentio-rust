@@ -1,4 +1,4 @@
-use crate::{cli::*, google::text, profiles};
+use crate::{cli::*, profiles};
 use serde_json::{Value, json};
 pub(crate) const API: &str = "https://api.github.com";
 mod client;
@@ -37,10 +37,10 @@ fn sign_in(
             "null is not an object (evaluating 'user.login')".into(),
         ));
     }
-    if text(&user, "login").is_empty() {
-        return Err(config("Missing GitHub login"));
+    let mut credentials = json!({"accessToken":access});
+    if let Some(login) = user.get("login") {
+        credentials["username"] = login.clone();
     }
-    let mut credentials = json!({"accessToken":access,"username":user["login"]});
     if let Some(email) = user.get("email") {
         credentials["email"] = email.clone();
     }
@@ -49,7 +49,7 @@ fn sign_in(
 pub fn renew(a: &Args, id: &str, _: &Value) -> Result<Value> {
     eprintln!("\nRe-authenticating github / {id}...");
     let next = profiles::renew_via_setup(a, id, &[])?;
-    eprintln!("  Done ({})", text(&next, "username"));
+    eprintln!("  Done ({})", js_field(&next, "username"));
     Ok(next)
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
@@ -86,15 +86,27 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         .map(|(api, token)| (api.as_str(), token.as_str()))
         .unwrap_or(endpoints);
     let credentials = sign_in(endpoints.0, endpoints.1, &id, &secret, &code, &redirect)?;
-    let login = text(&credentials, "username").to_owned();
+    let login = js_field(&credentials, "username");
     if !a.has("renewal") {
-        let email = text(&credentials, "email");
-        let extra = if email.is_empty() {
-            String::new()
+        let extra = if js_truthy(&credentials["email"]) {
+            format!(" ({})", js_field(&credentials, "email"))
         } else {
-            format!(" ({email})")
+            String::new()
         };
         eprintln!("\nAuthenticated as: {login}{extra}");
+    }
+    // Only the implicit profile name goes through Bun's string validation.
+    if a.get("profile").is_none_or(|name| name.is_empty()) {
+        match credentials.get("username") {
+            Some(Value::String(_)) => {}
+            missing @ (None | Some(Value::Null)) => {
+                return Err(js_missing_object(missing, "profileName.trim"));
+            }
+            _ => return Err(Error(
+                "UNKNOWN_ERROR",
+                "profileName.trim is not a function. (In 'profileName.trim()', 'profileName.trim' is undefined)".into(),
+            )),
+        }
     }
     Ok(profiles::SetupResult::new(
         &login,

@@ -20,6 +20,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     redirect=grant.redirect_uri;
     assert.deepEqual(grant,{client_id:"demo-id",client_secret:"demo-secret",code,redirect_uri:redirect});
     if(scenario==="encoded-error")return Response.json({error:"rejected",error_description:"Rejected "+encodeURIComponent(grant.code)});
+    if(scenario==="conflict")return Response.json({error:true,error_description:"Denied",access_token:access});
+    if(scenario==="typed-error")return Response.json({error:{message:"Denied"}});
+    if(scenario==="numeric-description")return Response.json({error:"failed",error_description:42});
     if(scenario==="expired")return Response.json({error:"bad_verification_code",error_description:"Code expired"},{status:400});
     if(scenario==="echo-code")return new Response(grant.code);
     if(scenario==="html")return new Response("<html>Unavailable</html>",{status:503});
@@ -35,6 +38,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(scenario==="denied-after-move"||scenario==="denied")return Response.json({message:"Forbidden"},{status:403});
   if(scenario==="echo-access")return new Response(access);
   if(scenario==="no-login")return Response.json({});
+  if(scenario==="blank-login")return Response.json({login:""});
+  if(scenario==="null-login")return Response.json({login:null});
+  if(scenario==="numeric-login")return Response.json({login:123});
+  if(scenario==="numeric-email")return Response.json({login:"tester",email:42});
   if(scenario==="zero-user")return new Response("");
   if(scenario==="null-user")return Response.json(null);
   if(scenario==="bad-user")return new Response("not JSON");
@@ -50,12 +57,13 @@ try{
   const profile={name:"demo",readOnly:true,description:"preserved"};
   const seed=await encryptVault(JSON.stringify({version:1,config:{profiles:{github:[profile]}},
     credentials:{github:{demo:{accessToken:"old-access",username:"old",email:"old@example.org"}}}}),phrase);
-  async function run(native:boolean,renew:boolean){
+  async function run(native:boolean,renew:boolean,named=false){
     calls=[];redirect="";
     const before=renew?seed:empty;
     writeFileSync(vault,before);
     const args=renew?["profile","reauth","github","demo","--no-browser"]:
       ["github","profile","add","--read-only"];
+    if(named)args.push("--profile","work");
     const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","github::comparison::signin_cli","--ignored","--nocapture"]:
       ["bun","--preload","./tests/github-signin-preload.ts","../src/index.ts",...args];
     const pasted=scenario==="pasted";
@@ -91,12 +99,10 @@ try{
     const err=stderr.replace(link,url.href);
     assert(![code,access,"demo-secret","old-access"].some(s=>(out+err).includes(s)));
     const after=readFileSync(vault,"utf8");
-    if(!["success","pasted","absent","moved"].includes(scenario)){
-      assert.notEqual(status,0);
+    if(status!==0){
       assert(after===before,"failed sign-in changed the vault");
       return {out,err,status,calls};
     }
-    assert.equal(status,0,err);
     const data=JSON.parse(await decryptVault(after,phrase));
     const profiles=data.config.profiles.github;
     if(renew)assert.deepEqual(profiles,[profile]);
@@ -105,18 +111,25 @@ try{
     return {out,err,status,calls,profiles,grant};
   }
   let count=0,failed=0;
-  for(const renew of [false,true])for(scenario of ["success","pasted","absent","moved","denied-after-move","expired","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
+  for(const renew of [false,true])for(scenario of ["success","pasted","absent","moved","denied-after-move","expired","conflict","typed-error","numeric-description","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
     const expected=await run(false,renew);
+    assert.equal(expected.status===0,["success","pasted","absent","moved"].includes(scenario));
     try{assert.deepEqual(await run(true,renew),expected);count++}
     catch(e){failed++;console.error(scenario,renew,e.message.slice(0,900))}
   }
   for(scenario of ["echo-code","echo-access"]){
-    assert.match((await run(true,true)).err,/Invalid JSON response/);
+    const result=await run(true,true);
+    assert.notEqual(result.status,0);
+    assert.match(result.err,/Invalid JSON response/);
   }
-  scenario="no-login";
-  for(const renew of [false,true])assert.match((await run(true,renew)).err,/Missing GitHub login/);
+  for(const [renew,named] of [[false,false],[false,true],[true,false]])for(scenario of ["no-login","blank-login","null-login","numeric-login","numeric-email"]){
+    const expected=await run(false,renew,named);
+    try{assert.deepEqual(await run(true,renew,named),expected);count++}
+    catch(e){failed++;console.error(scenario,renew,named,e.message.slice(0,900))}
+  }
   scenario="encoded-error";
   const rejected=await run(true,true);
+  assert.notEqual(rejected.status,0);
   assert.match(rejected.err,/Rejected \[redacted\]/);
   assert(!rejected.err.includes(encodeURIComponent(code)));
   assert.equal(failed,0);
