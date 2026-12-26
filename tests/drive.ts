@@ -12,12 +12,19 @@ const storage=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   calls.push({path:new URL(req.url).pathname,auth:req.headers.has("authorization")});
   return new Response(new Uint8Array([0,255,1,13,9,10]));
 }});
+let batchRedirect=0;
+let forwarded:{payload:string,contentType:string,body:string,type:string};
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=decodeURIComponent(u.pathname);
   const bytes=Buffer.from(await req.arrayBuffer());
   const type=req.headers.get("content-type")||"";
   const raw=type.startsWith("multipart/related")?"":bytes.toString("utf8");
+  if(path==="/batch/forward"){
+    calls.push({path,method:req.method,auth:req.headers.get("authorization"),
+      sameBody:raw===forwarded.body,sameType:type===forwarded.type,empty:!raw});
+    return new Response(forwarded.payload,{headers:{"Content-Type":forwarded.contentType}});
+  }
   if(path==="/batch/drive/v3"){
     const boundary=type.split("boundary=")[1];
     const parts=raw.split("--"+boundary).slice(1,-1).map(part=>{
@@ -30,7 +37,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const replies=parts.map(({method,path,query,data},i)=>{
       const id=path.split("/").at(-1)!;
       let code=200,body:any;
-      if(id==="denied"){code=403;body={error:{message:"Access denied"}};}
+      const first=calls.filter((r:any)=>r.parts?.some((part:any)=>part.path===path && part.method===method)).length===1;
+      if(first && method==="GET" && id==="missingpart")return "";
+      if(first && method==="GET" && id==="quota"){code=403;body={error:{errors:[null,{reason:"userRateLimitExceeded"}]}};}
+      else if(first && method==="PATCH" && id==="writebusy"){code=503;body={error:{message:"Busy"}};}
+      else if(id==="numbers")body={id,name:9007199254740993,parents:[1e-7,1e21,0.000001,9007199254740993]};
+      else if(id==="denied"){code=403;body={error:{message:"Access denied"}};}
       else if(method==="POST" && data.name==="No ID")body={};
       else if(method==="POST" && data.name==="Empty name")body={id:"created",name:""};
       else if(method==="POST")body={id:"created",name:data.name};
@@ -62,6 +74,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       payload="--reply\r\n"+replies.join("").replace(/Content-ID: .+\r\n/g,"")+"--reply--\r\n";
     }
     if(has("nobody"))payload="--reply\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 204 No Content\r\n--reply--\r\n";
+    if(batchRedirect){
+      forwarded={payload,contentType,body:raw,type};
+      return new Response(null,{status:batchRedirect,headers:{location:"/batch/forward"}});
+    }
     return new Response(payload,{headers:{"Content-Type":contentType}});
   }
   let body:any;
@@ -169,6 +185,14 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(batchRedirect of [301,302,303,307,308]){
+    await check(["move","doc","same","--to","dest"]);
+    await check(["shortcut","doc","--parent","root"]);
+  }
+  batchRedirect=0;
+  await check(["move","numbers","--to","dest","--dry-run"]);
+  await check(["move","numbers","--to","dest"]);
+  await check(["move","doc","quota","denied","missingpart","same","writebusy","--to","dest"]);
   for(const id of serviceErrorIds)await check(["get",id]);
   for(const [operation,status,chunked] of [["GET",401,false],["GET",200,true],["PATCH",200,false],["POST",503,true]] as const){
     const interrupted=await interruptedProvider(async req=>{

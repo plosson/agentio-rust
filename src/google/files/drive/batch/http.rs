@@ -38,7 +38,8 @@ fn encode(calls: &[&Call], boundary: &str) -> String {
         if let Some(body) = body {
             write!(
                 out,
-                "Content-Type: application/json; charset=UTF-8\r\n\r\n{body}\r\n"
+                "Content-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n",
+                js_json(body, false)
             )
             .unwrap()
         } else {
@@ -127,25 +128,59 @@ fn decode(raw: &str, boundary: &str, count: usize) -> Vec<Reply> {
     replies
 }
 fn send(client: &Client, calls: &[&Call]) -> Result<Vec<Reply>> {
-    let agent: ureq::Agent = crate::services::http_agent(Duration::from_secs(60));
     let base = client.base.strip_suffix("/drive/v3").unwrap_or(client.base);
     let boundary = format!("agentio_{}", crate::keys::random::<18>());
-    let response = agent
-        .post(format!("{base}/batch/drive/v3"))
-        .header("Authorization", format!("Bearer {}", client.token()?))
-        .header(
-            "Content-Type",
-            format!("multipart/mixed; boundary={boundary}"),
-        )
-        .send(encode(calls, &boundary));
-    let Ok(mut response) = response else {
-        return Ok(vec![
-            Reply(
-                0,
-                json!("Network error: Drive batch request failed")
-            );
-            calls.len()
-        ]);
+    let body = encode(calls, &boundary);
+    let auth = format!("Bearer {}", client.token()?);
+    let content_type = format!("multipart/mixed; boundary={boundary}");
+    // Follow fetch redirects with the original multipart bytes. A rejected
+    // redirect is terminal: retrying the original POST may repeat a write.
+    let response = services::redirect_chain(
+        "POST",
+        &format!("{base}/batch/drive/v3"),
+        Some(Duration::from_secs(60)),
+        services::FETCH_REDIRECT_LIMIT,
+        |reason| {
+            Some(Error(
+                "NETWORK_ERROR",
+                match reason {
+                    services::RedirectFailure::Invalid => "Invalid Drive batch redirect",
+                    services::RedirectFailure::Limit => services::TOO_MANY_REDIRECTS,
+                    services::RedirectFailure::Timeout => "Drive batch request timed out",
+                }
+                .into(),
+            ))
+        },
+        |method, url, authorized, remaining| {
+            let agent = services::http_agent(remaining);
+            if method == "GET" {
+                let mut req = agent.get(url);
+                if authorized {
+                    req = req.header("Authorization", &auth);
+                }
+                req.call()
+            } else {
+                agent
+                    .post(url)
+                    .header("Authorization", &auth)
+                    .header("Content-Type", &content_type)
+                    .send(body.as_bytes())
+            }
+            .map_err(|_| None)
+        },
+    );
+    let mut response = match response {
+        Ok(response) => response,
+        Err(Some(error)) => return Err(error),
+        Err(None) => {
+            return Ok(vec![
+                Reply(
+                    0,
+                    json!("Network error: Drive batch request failed")
+                );
+                calls.len()
+            ]);
+        }
     };
     let status = response.status().as_u16();
     let boundary = response
@@ -157,7 +192,7 @@ fn send(client: &Client, calls: &[&Call]) -> Result<Vec<Reply>> {
     // Bun consumes the complete envelope before classifying a refusal or
     // retrying individual calls. A broken transfer may include applied writes.
     let bytes = services::response_bytes(response.body_mut(), 32 * 1024 * 1024, "Drive batch")?;
-    let raw = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
+    let raw = services::fetch_text(&bytes);
     if status == 401 {
         return Err(Error("AUTH_EXPIRED","Drive batch request was not authorized\nSuggestion: Run: agentio profile reauth gdrive <profile>".into()));
     }

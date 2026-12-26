@@ -546,7 +546,7 @@ pub(super) fn run(client: &Client, a: &Args, links: bool) -> Result<()> {
             } else if js_truthy(&out["shortcutId"]) && !dry {
                 created += 1
             }
-            println!("{out}")
+            println!("{}", js_json(&out, false))
         }
     }
     let mut summary = json!({"total":input.len(),"ok":input.len()-errors,"error":errors});

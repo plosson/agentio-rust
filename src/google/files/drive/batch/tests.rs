@@ -148,3 +148,49 @@ fn shortcut_filters_parent_locally() {
         json!({"name":"B","mimeType":SHORTCUT,"parents":["root"],"shortcutDetails":{"targetId":"two"}})
     );
 }
+
+#[test]
+fn redirected_batches_keep_credentials_and_writes_on_the_original_origin() {
+    for status in [303, 307, 308] {
+        let origin = Server::http("127.0.0.1:0").unwrap();
+        let other = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/drive/v3", origin.server_addr());
+        let target = format!("http://{}/result", other.server_addr());
+        let worker = thread::spawn(move || {
+            let client = Client {
+                base: &base,
+                token: Some("fixture".into()),
+            };
+            http::all(
+                &client,
+                &[Call("PATCH", "/files/doc".into(), Some(json!({})))],
+                1,
+            )
+        });
+        let wait = Duration::from_secs(3);
+        let req = origin.recv_timeout(wait).unwrap().unwrap();
+        assert_eq!(req.method().as_str(), "POST");
+        req.respond(
+            Response::empty(status).with_header(Header::from_bytes("Location", target).unwrap()),
+        )
+        .unwrap();
+        if status == 303 {
+            let req = other.recv_timeout(wait).unwrap().unwrap();
+            assert_eq!(req.method().as_str(), "GET");
+            assert!(!req.headers().iter().any(|h| h.field.equiv("Authorization")));
+            assert_eq!(req.body_length().unwrap_or(0), 0);
+            req.respond(Response::empty(401)).unwrap();
+            assert!(matches!(
+                worker.join().unwrap(),
+                Err(Error("AUTH_EXPIRED", _))
+            ));
+        } else {
+            assert!(matches!(
+                worker.join().unwrap(),
+                Err(Error("NETWORK_ERROR", _))
+            ));
+            assert!(other.try_recv().unwrap().is_none());
+        }
+        assert!(origin.try_recv().unwrap().is_none());
+    }
+}
