@@ -220,8 +220,16 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
                 groups.push(id)
             }
         }
-    } else if let Some(id) = a.get("group").or_else(|| c["defaultGroup"].as_str()) {
+    } else if let Some(id) = a.get("group") {
         groups.push(group(id, "--group")?)
+    } else if js_truthy(&c["defaultGroup"]) {
+        // Imported profiles can predate the current --group restrictions.
+        // Trimming a persisted identifier could select a different document
+        // namespace, including when planning a deletion.
+        let id = c["defaultGroup"]
+            .as_str()
+            .ok_or_else(|| config("Invalid Memory default group"))?;
+        groups.push(id);
     }
     let g = groups.first().copied().unwrap_or("");
     if g.is_empty() && op != "search" {

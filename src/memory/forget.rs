@@ -49,7 +49,20 @@ impl Client<'_> {
             path("episode", id)?;
             plan.episodes.push(id.into());
             if !keep_facts {
-                for edge in items(&row, "entity_edges").iter().filter_map(Value::as_str) {
+                // Array.flatMap in the reference also keeps a single edge
+                // supplied as a string. Inspect it before dropping the only
+                // episode that lets us find the fact by document reference.
+                let edges_field = &row["entity_edges"];
+                let ids = match edges_field {
+                    Value::Null => &[][..],
+                    Value::Array(values) => values.as_slice(),
+                    Value::String(_) => std::slice::from_ref(edges_field),
+                    _ => return Err(Error("API_ERROR", "Invalid Graphiti identifier".into())),
+                };
+                for value in ids {
+                    let edge = value
+                        .as_str()
+                        .ok_or_else(|| Error("API_ERROR", "Invalid Graphiti identifier".into()))?;
                     if seen.insert(edge.to_owned()) {
                         edges.push(edge.to_owned())
                     }

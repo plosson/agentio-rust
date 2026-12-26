@@ -73,6 +73,12 @@ impl<'a> Client<'a> {
     }
     fn error(&self, status: u16, data: &Value, raw: &str) -> Error {
         let base = self.base;
+        // FastAPI validation details are decoded before status mapping.
+        // A broken error envelope must not count as a missing fact (404)
+        // and allow the deletion plan to proceed.
+        if items(data, "detail").iter().any(Value::is_null) {
+            return js_missing_object(Some(&Value::Null), "item.loc");
+        }
         let message = detail(data, raw)
             .filter(|s| !s.is_empty())
             .map(|s| crate::oauth::redact_with(s, [self.token], "[token]"));
@@ -165,7 +171,12 @@ impl<'a> Client<'a> {
         Ok(())
     }
     pub fn episodes(&self, g: &str, n: usize) -> Result<Vec<Value>> {
-        match self.call("GET", &format!("/episodes/{g}?last_n={n}"), Value::Null)? {
+        // Keep the entire server-side group name in one path segment.
+        if matches!(g, "." | "..") {
+            return Err(config("Invalid Memory default group"));
+        }
+        let path = format!("/episodes/{}?last_n={n}", encode(g));
+        match self.call("GET", &path, Value::Null)? {
             Value::Array(rows) => Ok(rows),
             _ => Err(Error(
                 "API_ERROR",

@@ -1,5 +1,6 @@
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync} from "node:fs";
+import {encryptVault,decryptVault} from "../../src/vault/crypto";
+import {existsSync,mkdtempSync,writeFileSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/memory-");
 const token="fixture-key-for-graphiti";
@@ -26,6 +27,17 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const body=await req.text();
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),body]);
   const error=(status:number)=>Response.json({detail:"error "+token},{status});
+  if(mode==="imported"&&path.startsWith("/episodes/")){
+    const group_id=decodeURIComponent(path.slice("/episodes/".length));
+    return Response.json([{...ep,group_id,entity_edges:"only"},{...ep,group_id,uuid:"e-2",entity_edges:["only","shared"]}]);
+  }
+  if(mode==="single-edge"&&path.startsWith("/episodes/"))
+    return Response.json([{...ep,entity_edges:"only"},{...ep,uuid:"e-2",entity_edges:"shared"}]);
+  if(mode==="invalid-edge"&&path.startsWith("/episodes/"))return Response.json([{...ep,entity_edges:["only",null]}]);
+  if(mode==="delete-detail"&&path.endsWith("/only")&&req.method==="DELETE")
+    return Response.json({detail:[null]},{status:404});
+  if(mode==="null-detail"&&path.endsWith("/shared")&&req.method==="GET")
+    return Response.json({detail:[null]},{status:404});
   if(mode==="foreign-plan"&&path.startsWith("/episodes/"))return Response.redirect(foreign.url.href,307);
   if(mode==="foreign-fact"&&path.startsWith("/entity-edge/"))return Response.redirect(foreign.url.href,307);
   if(mode==="wrong-id"&&path.endsWith("/shared"))return Response.json(f);
@@ -75,10 +87,23 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   return Response.json(facts.find(f=>path.endsWith("/"+f.uuid))??null,{status:path.endsWith("/gone")?404:200});
 }});
 const base=server.url.origin+"/graph";
+const imported={legacy:"  work  ",unicode:"Équipe/2026 ?#%+!",none:""};
+let remote=false;
+const hub=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
+  const path=new URL(req.url).pathname;
+  assert.equal(req.headers.get("authorization"),"Bearer "+hubToken);
+  calls.push([req.method,path]);
+  const profiles=["unicode","reader"].map(name=>({name,service:"memory",readOnly:name==="reader",hasCredentials:true}));
+  if(path==="/v1/profiles")return Response.json({profiles});
+  for(const p of profiles)if(path==="/v1/profiles/memory/"+p.name+"/credentials")
+    return Response.json({credentials:{baseUrl:base,token,defaultGroup:imported.unicode},readOnly:p.readOnly});
+  return Response.json({error:"unknown route"},{status:404});
+}});
+const hubToken="agio1."+Buffer.from(JSON.stringify({v:1,url:hub.url.origin,kid:"fixture"})).toString("base64url")+".demo";
 async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun"){
   calls.length=0;
   const env={...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic memory passphrase",
-    AGENTIO_MEMORY_TOKEN:mode==="prompt"?"":token,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+    AGENTIO_TOKEN:remote?hubToken:"",AGENTIO_MEMORY_TOKEN:mode==="prompt"?"":token,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
   const child=Bun.spawn([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   assert(!out.includes(token)&&!err.includes(token),"credential exposed");
@@ -98,6 +123,8 @@ async function compare(args:string[],scenario="",input="",ok=true){
   const expected=await run(bun,cmd,input),actual=await run(rust,cmd,input);
   assert.deepEqual(actual,expected,cmd.join(" ")+" "+scenario);
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
+  if(scenario==="null-detail")assert(!actual.calls.some(c=>c[0]==="DELETE"));
+  if(scenario==="imported"&&args.includes("reader"))assert(actual.calls.every(c=>c[1].startsWith("/v1/")));
   count++;
 }
 const setup=["profile","add"];
@@ -110,6 +137,41 @@ for(const mode of ["warn","empty","denied","sick","401"])
 for(const flags of [["--token-stdin"],["--group","a b"],["--profile","x"],["--url","file:///tmp"]])
   await compare([...setup,"bad","--url",base,...flags],"","",false);
 const main=["--profile","main"],add=["add","--ref"," doc 1 ",...main],forget=["forget","--ref","doc 1",...main];
+// Imported names are server identifiers, while explicit flags are validated.
+for(const side of ["rust","bun"]){
+  const path=home+"/"+side+"/vault.enc",pw="synthetic memory passphrase";
+  const vault=JSON.parse(await decryptVault(await Bun.file(path).text(),pw));
+  for(const [name,defaultGroup] of Object.entries({...imported,parent:"..",malformed:{}})){
+    vault.config.profiles.memory.push(name);
+    vault.credentials.memory[name]={...vault.credentials.memory.main,defaultGroup};
+  }
+  writeFileSync(path,await encryptVault(JSON.stringify(vault),pw));
+}
+for(const profile of ["legacy","unicode","none"]){
+  for(const args of [["search","Sam"],["episodes"],["entity","Sam"],["add","--ref","new","--text","meeting"],["forget","--ref","doc 1","--yes"]]){
+    await compare([...args,"--profile",profile,"--json"],"imported","",profile!=="none"||args[0]==="search");
+  }
+  await compare(["episodes","--profile",profile,"--group"," work "],"imported");
+  await compare(["search","Sam","--profile",profile,"--group","Équipe/2026"],"imported","",false);
+}
+for(const profile of ["parent","malformed"]){
+  const result=await run(rust,["memory","forget","--ref","doc 1","--yes","--profile",profile]);
+  assert.notEqual(result.code,0);
+  assert.equal(result.calls.length,0);
+}
+remote=true;
+for(const args of [["search","Sam"],["episodes"],["entity","Sam"],["add","--ref","new","--text","meeting"],["forget","--ref","doc 1","--yes"]]){
+  await compare([...args,"--profile","unicode","--json"],"imported");
+  if(["add","forget"].includes(args[0]))await compare([...args,"--profile","reader"],"imported","",false);
+}
+remote=false;
+hub.stop(true);
+for(const flags of [[],["--json"]]){
+  await compare([...forget,"--yes",...flags],"single-edge");
+  await compare([...forget,"--yes","--keep-facts",...flags],"single-edge");
+  await compare([...forget,"--yes",...flags],"null-detail","",false);
+  await compare([...forget,"--yes",...flags],"delete-detail","",false);
+}
 for(const time of ["2026","2026-03","2026-02-29","2026-03-14T01:00Z","2026-03-14T24:00:00Z","2026-03-14T01:02:03.1234567+0200",
  "2026-03-14T00:00:00z","2026-03-29T02:30","2026-10-25T02:30","03/14/2026","2026/03/14","March 14, 2026","14 March 2026",
  "March 14, 2026 10:34:12 GMT","2026-03-14 10:34:56 UTC","Sat Mar 14 2026 11:34:12 GMT+0100 (Central European Standard Time)"])
@@ -133,7 +195,7 @@ await compare([...forget,"--yes"],"spaces");
 for(const scenario of ["bad-name","bad-fact","object-facts","object-around"])await compare(["entity","Sam",...main],scenario,"",false);
 await compare(["search","Sam",...main],"scalar");
 for(const scenario of ["null-row","number-content"])await compare([...forget,"--yes"],scenario,"",false);
-for(const scenario of ["wrong-id","wrong-group","foreign-plan","foreign-fact"]){
+for(const scenario of ["wrong-id","wrong-group","foreign-plan","foreign-fact","invalid-edge"]){
   mode=scenario;
   const result=await run(rust,["memory",...forget,"--yes"]);
   assert.equal(result.code,5,scenario+" "+result.err);
