@@ -182,6 +182,8 @@ timeout 35 bun tests/session-queue.ts
 DAEMON_PID=$pid timeout 20 bun tests/session-shutdown.ts
 wait "$pid"
 trap - EXIT
+grep -Fq 'action=session.missing key=local (local owner) profile=whatsapp/demo outcome=not_found' "$HOME/audit"
+grep -Fq 'action=session.invalid key=local (local owner) profile=whatsapp/demo outcome=not_found' "$HOME/audit"
 grep -Fq 'action=session.send key=local (local owner) profile=whatsapp/demo outcome=ok' "$HOME/audit"
 grep -Eq 'action=session.send .*\(reader\) profile=whatsapp/demo outcome=read_only' "$HOME/audit"
 grep -Eq 'action=session.send .*\(writer\) profile=whatsapp/demo outcome=permission_denied' "$HOME/audit"

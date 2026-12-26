@@ -2,6 +2,34 @@
 //! disconnects, so HTTP polls only read the latest snapshot.
 use super::*;
 
+pub(super) enum PairRequest {
+    Start {
+        phone: Option<String>,
+        read_only: Option<bool>,
+    },
+    Poll,
+    Cancel,
+}
+
+impl PairRequest {
+    pub(super) fn parse(req: &Request) -> Result<Self> {
+        match req.method().as_str() {
+            "POST" => {
+                let body = parse_object(req.body(), false)?;
+                let phone = body.get("phone").map(pairing_phone).transpose()?;
+                let read_only = body
+                    .get("readOnly")
+                    .map(|flag| crate::keys::flag("readOnly", flag))
+                    .transpose()?;
+                Ok(Self::Start { phone, read_only })
+            }
+            "GET" => Ok(Self::Poll),
+            "DELETE" => Ok(Self::Cancel),
+            _ => Err(Error("NOT_FOUND", "Not found".into())),
+        }
+    }
+}
+
 pub(super) struct Outcome {
     owner: String,
     status: Value,
@@ -353,18 +381,13 @@ impl Sessions {
     pub(super) fn pairing(
         &mut self,
         home: &Path,
-        method: &str,
+        request: PairRequest,
         id: &str,
-        body: &Value,
         data: &Value,
         key: &Value,
     ) -> Result<(u16, Value)> {
         let owner = text(key, "id");
-        if method == "POST" {
-            let phone = body.get("phone").map(pairing_phone).transpose()?;
-            if let Some(flag) = body.get("readOnly") {
-                crate::keys::flag("readOnly", flag)?;
-            }
+        if let PairRequest::Start { phone, read_only } = request {
             crate::profiles::validate(id)?;
             // The upstream store encodes each non-slug byte as %XX.
             let length: usize = id
@@ -421,7 +444,7 @@ impl Sessions {
                     retiring,
                     worker,
                     creds,
-                    read_only: body["readOnly"].as_bool(),
+                    read_only,
                     cancellations: Vec::new(),
                     phase: Phase::Linking {
                         started: Instant::now(),
@@ -449,21 +472,18 @@ impl Sessions {
                     format!("No pairing in progress for {SERVICE}/{id}"),
                 )
             })?;
-        match method {
-            "GET" => Ok((200, status)),
-            "DELETE" => {
-                if let Some(p) = self.pending.get_mut(id) {
-                    p.cancellations.retain(|req| !req.cancelled());
-                    if p.cancellations.len() >= 16 {
-                        return Err(Error("RATE_LIMITED", "Session busy".into()));
-                    }
-                    p.rollback(json!({"state":"error","message":"pairing was cancelled"}));
-                    self.next = Some(Submission::CancelPairing(id.into()));
-                }
-                Ok((204, Value::Null))
-            }
-            _ => Err(invalid("Invalid pairing request")),
+        if matches!(request, PairRequest::Poll) {
+            return Ok((200, status));
         }
+        if let Some(p) = self.pending.get_mut(id) {
+            p.cancellations.retain(|req| !req.cancelled());
+            if p.cancellations.len() >= 16 {
+                return Err(Error("RATE_LIMITED", "Session busy".into()));
+            }
+            p.rollback(json!({"state":"error","message":"pairing was cancelled"}));
+            self.next = Some(Submission::CancelPairing(id.into()));
+        }
+        Ok((204, Value::Null))
     }
 }
 

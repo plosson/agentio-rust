@@ -24,7 +24,14 @@ async function exercise(cmd:string[]){
   const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{env});
   const timer=setTimeout(()=>child.kill("SIGKILL"),120000);
   const exit=once(child,"exit"),lines=createInterface({input:child.stdout!});
-  child.stderr!.resume();
+  const audit:string[]=[];
+  function capture(line:string){
+    const match=line.match(/ v1 action=((?:pair|session)[^ ]*) key=[^ ]+ (\([^)]+\)) profile=whatsapp\/[^ ]+ outcome=(\w+)/);
+    if(match)audit.push(match.slice(1).join(" "));
+  }
+  lines.on("line",capture);
+  const errors=createInterface({input:child.stderr!});
+  errors.on("line",capture);
   const events:any[]=[];
   try {
     const {url}=JSON.parse((await once(lines,"line"))[0]);
@@ -90,6 +97,9 @@ async function exercise(cmd:string[]){
       assert(!JSON.stringify(value).includes("synthetic"));
       events.push({route,value});
     }
+    assert(audit.includes("session.send (reader) read_only"));
+    assert(audit.includes("pair.cancel (manager) not_found"));
+    events.push({audit});
     return events;
   }finally{
     child.kill();await exit;clearTimeout(timer);rmSync(home,{recursive:true,force:true});

@@ -497,7 +497,7 @@ fn media_response(body: Value, binary: bool) -> Reply {
     r
 }
 mod pairing;
-use pairing::{Outcome, Pending};
+use pairing::{Outcome, PairRequest, Pending};
 // Retain the writer until the old worker has flushed or logged out. This
 // prevents concurrent edits from reusing a store that is being deleted.
 struct Closing {
@@ -885,18 +885,14 @@ impl Sessions {
             ));
         }
         if pairing {
-            let body = if method == "POST" {
-                parse_object(req.body(), false)?
-            } else {
-                Value::Null
+            let request = PairRequest::parse(req)?;
+            let action = match request {
+                PairRequest::Start { .. } => Some("pair"),
+                PairRequest::Cancel => Some("pair.cancel"),
+                PairRequest::Poll => None,
             };
-            let result = self.pairing(home, &method, &id, &body, data, key);
-            if method != "GET" {
-                let action = if method == "POST" {
-                    "pair"
-                } else {
-                    "pair.cancel"
-                };
+            let result = self.pairing(home, request, &id, data, key);
+            if let Some(action) = action {
                 Audit::new(json, key, action, SERVICE, &id).finish(&result);
             }
             return result;
@@ -917,7 +913,16 @@ impl Sessions {
             json!({})
         };
         let known = matches!(op, "contacts" | "conversations" | "send" | "media" | "read");
-        let audit = known.then(|| Audit::new(json, key, &format!("session.{op}"), SERVICE, &id));
+        // Only POST operations are audited. Keep arbitrary URL fragments
+        // out of the action field, including encoded text and long values.
+        let audit = action.map(|operation| {
+            let label = if operation.len() <= 64 && crate::plugins::identifier(operation) {
+                operation
+            } else {
+                "invalid"
+            };
+            Audit::new(json, key, &format!("session.{label}"), SERVICE, &id)
+        });
         let Some(worker) = self.active.get_mut(&id) else {
             let (state, detail) = self.inactive(id.as_str(), data);
             if action.is_none() {
@@ -929,20 +934,25 @@ impl Sessions {
             }
             return Err(err);
         };
-        if action.is_some() && !known {
-            return Err(Error(
+        let validation = if action.is_some() && !known {
+            Err(Error(
                 "NOT_FOUND",
                 format!("Unknown WhatsApp operation: {op}"),
-            ));
-        }
-        if let Err(e) = validate_operation(op, &mut b, ro) {
+            ))
+        } else {
+            validate_operation(op, &mut b, ro)
+        };
+        if let Err(e) = validation {
             if let Some(event) = audit {
                 event.log(e.0, None)
             }
             return Err(e);
         }
         if worker.queue.len() >= 16 || Arc::strong_count(&self.permits) > 32 {
-            return Ok((429, json!({"error":"Session busy","code":"RATE_LIMITED"})));
+            if let Some(event) = audit {
+                event.log("rate_limited", None);
+            }
+            return Err(Error("RATE_LIMITED", "Session busy".into()));
         }
         self.next = Some(Submission::Command(
             id,

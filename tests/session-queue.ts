@@ -17,6 +17,7 @@ for(const [op,body] of [['send',{to:'demo',text:'😀'.repeat(32769)}],['contact
   assert.equal((await res.json()).code,'INVALID_PARAMS');
 }
 assert.equal((await post('demo/missing',{})).status,404);
+assert.equal((await post('demo/fixture%20action%3Dsend',{})).status,404);
 assert.equal((await (await post('demo/read',{chat:'demo'})).json()).receiptsSent,1);
 assert.equal((await post('demo/media',{chat:'demo',id:'bad'})).status,502);
 const media=post('demo/media',{chat:'demo',id:'hold'},WRITER);
