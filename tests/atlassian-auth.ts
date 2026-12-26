@@ -1,4 +1,5 @@
 import {mock} from "bun:test";
+import {CliError} from "../../src/utils/errors";
 import {strict as assert} from "node:assert";
 import {existsSync} from "node:fs";
 import {createSetupContext} from "../../src/plugins/host-context";
@@ -6,8 +7,8 @@ assert(existsSync("/.dockerenv"));
 
 const app={clientId:"demo-id",clientSecret:"demo-secret"};
 mock.module("../../src/config/credentials",()=>({JIRA_OAUTH_CONFIG:app,ATLASSIAN_OAUTH_CONFIG:app}));
-const {performJiraOAuthFlow}=await import("../../src/plugins/jira/oauth");
-const {performConfluenceOAuthFlow}=await import("../../src/plugins/confluence/oauth");
+const {jiraProfileAdd}=await import("../../src/plugins/jira/commands");
+const {confluenceProfileAdd}=await import("../../src/plugins/confluence/commands");
 const {jiraCredentialLifecycle,reauthenticateJira}=await import("../../src/plugins/jira/lifecycle");
 const {confluenceCredentialLifecycle,reauthenticateConfluence}=await import("../../src/plugins/confluence/lifecycle");
 const {JiraClient}=await import("../../src/plugins/jira/client");
@@ -28,10 +29,21 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     {access_token:"new-access",refresh_token:"new-refresh",expires_in:3600}:
     u.pathname.endsWith("/myself")?{displayName:"User"}:sites.slice(0,1)));
   if(grant){
+    if(mode==="null-token")return Response.json(null);
+    if(mode==="null-refresh"||mode==="empty-refresh")return Response.json({access_token:"new-access",refresh_token:mode==="null-refresh"?null:"",expires_in:3600});
     if(mode==="reject")return new Response("denied",{status:400});
     return Response.json({access_token:"new-access",refresh_token:mode==="retain"?undefined:"new-refresh",expires_in:mode==="short"?75.25:mode==="string"?"7200":mode==="omitted"?undefined:3600});
   }
   if(u.pathname.endsWith("/accessible-resources")){
+    if(mode==="international")return Response.json([{id:"c",url:"https://Bücher.example.org:8443/wiki"}]);
+    if(mode==="slow")await Bun.sleep(850);
+    if(mode==="null-list")return Response.json(null);
+    if(mode==="object-list")return Response.json({sites});
+    if(mode==="null-entry")return Response.json([null]);
+    if(mode==="null-choice")return Response.json([sites[0],null]);
+    if(mode==="missing-url")return Response.json([{id:"b"}]);
+    if(mode==="null-url")return Response.json([{id:"b",url:null}]);
+    if(mode==="bad-url")return Response.json([{id:"b",url:"not a URL"}]);
     if(mode==="forbidden")return new Response("denied",{status:403});
     if(mode==="none")return Response.json([]);
     return Response.json(mode==="multiple"||mode==="tty"?sites:sites.slice(0,1));
@@ -73,7 +85,7 @@ async function check(svc:string,op:string,scenario=""){
   if(mode==="fractional-expiry")c.expiryDate=now-0.25;
   if(mode==="null-expiry")c.expiryDate=null;
   if(mode==="invalid-expiry")c.expiryDate="invalid";
-  let expected:any,url="";
+  let expected:any,url="",suggestion="",info="";
   try{
     if(op==="setup"||op==="renew"){
       const context=createSetupContext({noBrowser:true});
@@ -85,9 +97,14 @@ async function check(svc:string,op:string,scenario=""){
       };
       if(tty)context.ask=async spec=>spec.choices![1].value;
       context.log=()=>{};
-      expected=op==="renew"
-        ?await (jira?reauthenticateJira:reauthenticateConfluence)(c,"demo",context)
-        :await (jira?performJiraOAuthFlow:performConfluenceOAuthFlow)(context);
+      if(op==="renew"){
+        expected=await (jira?reauthenticateJira:reauthenticateConfluence)(c,"demo",context);
+      }else{
+        const setup=await (jira?jiraProfileAdd:confluenceProfileAdd)({},context);
+        expected=setup.credentials;
+        suggestion=setup.suggestedProfileName;
+        info=setup.info!;
+      }
     }else if(op==="validate"){
       expected=await (jira?new JiraClient(c):new ConfluenceClient(c)).validate();
     }else{
@@ -97,7 +114,7 @@ async function check(svc:string,op:string,scenario=""){
     if(expected?.expiryDate)expected.expiryDate=Math.round((expected.expiryDate-Date.now())/1000);
     if(Number.isNaN(expected?.expiryDate))expected.expiryDate=null;
   }catch(e){
-    expected={error:e.code||"UNKNOWN_ERROR",detail:e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")};
+    expected={error:e instanceof CliError?e.code:"UNKNOWN_ERROR",detail:e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")};
   }
   const reference=calls.splice(0);
   const args=[process.env.RUST_TEST_BIN!,"--exact","atlassian::comparison::fixture","--ignored","--nocapture"];
@@ -118,10 +135,9 @@ async function check(svc:string,op:string,scenario=""){
     assert(transcript.includes("Open this URL in a browser on any machine to authorize Atlassian:"));
     assert.deepEqual(authorization(transcript.match(/https:\/\/auth\.atlassian\.com\/authorize\?\S+/)![0]),authorization(url));
     if(!expected.error){
-      const host=new URL(expected.siteUrl).hostname;
-      assert(out.includes('Profile "'+host+'" configured!'));
+      assert(out.includes('Profile "'+suggestion+'" configured!'));
       assert(transcript.includes("Authorized for site: "+expected.siteUrl));
-      assert(out.includes("Test with: agentio "+svc+(jira?" projects":" spaces")));
+      assert(out.includes(info));
     }
   }
   count++;
@@ -136,5 +152,11 @@ for(const service of ["jira","confluence"])for(const op of ["setup","forced","va
   for(const mode of ["move","bom","bom-error","bad-json","empty-body"])await check(service,op,mode);
 }
 for(const mode of ["fallback","move-fallback","email","site","numeric-user","null-user"])await check("jira","validate",mode);
+for(const svc of ["jira","confluence"])for(const op of ["setup","renew","forced"]){
+  const cases=["null-token","null-refresh","empty-refresh"];
+  if(op!=="forced")cases.push("international","slow","null-list","object-list","null-entry","null-choice","missing-url","null-url","bad-url");
+  if(op==="renew")cases.push("tty");
+  for(const scenario of cases)await check(svc,op,scenario);
+}
 server.stop(true);
 console.log("Matched "+count+" Jira and Confluence setup, validation and token refresh cases");

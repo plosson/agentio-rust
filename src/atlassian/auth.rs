@@ -34,7 +34,7 @@ fn response(
     ))
 }
 
-fn exchange(endpoint: &str, mut credentials: Value, mut grant: Value) -> Result<Value> {
+fn exchange(endpoint: &str, mut grant: Value) -> Result<Value> {
     let refresh = grant["grant_type"] == "refresh_token";
     grant["client_id"] = setting("AGENTIO_ATLASSIAN_CLIENT_ID")?.into();
     grant["client_secret"] = setting("AGENTIO_ATLASSIAN_CLIENT_SECRET")?.into();
@@ -62,13 +62,22 @@ fn exchange(endpoint: &str, mut credentials: Value, mut grant: Value) -> Result<
     if text(&data, "access_token").is_empty() {
         return Err(Error("AUTH_FAILED", "Missing Atlassian token".into()));
     }
-    credentials["accessToken"] = data["access_token"].clone();
-    if !text(&data, "refresh_token").is_empty() {
-        credentials["refreshToken"] = data["refresh_token"].clone()
-    }
-    credentials["expiryDate"] = crate::lifecycle::token_expiry(&data);
-    Ok(credentials)
+    Ok(data)
 }
+
+// A refresh may retain the prior refresh token. A new authorization
+// replaces the grant, including explicitly empty and null fields.
+fn apply_tokens(mut credentials: Value, data: &Value, refresh: bool) -> Value {
+    credentials["accessToken"] = data["access_token"].clone();
+    if let Some(token) = data.get("refresh_token")
+        && (!refresh || js_truthy(token))
+    {
+        credentials["refreshToken"] = token.clone();
+    }
+    credentials["expiryDate"] = crate::lifecycle::token_expiry(data);
+    credentials
+}
+
 pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
     refresh_at(TOKEN, c, policy)
 }
@@ -80,17 +89,16 @@ pub(super) fn refresh_at(
     if !policy.due(c.get("expiryDate"), false) || text(c, "refreshToken").is_empty() {
         return Ok(None);
     }
-    exchange(
+    let data = exchange(
         endpoint,
-        c.clone(),
         json!({"grant_type":"refresh_token","refresh_token":c["refreshToken"]}),
-    )
-    .map(Some)
+    )?;
+    Ok(Some(apply_tokens(c.clone(), &data, true)))
 }
 pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     eprintln!("\nRe-authenticating {} / {id}...", a.arg(0)?);
     let next = profiles::renew_via_setup(a, id, &[])?;
-    eprintln!("  Done ({})", text(&next, "siteUrl"));
+    eprintln!("  Done ({})", js_field(&next, "siteUrl"));
     Ok(replace_grant(c, next))
 }
 
@@ -100,6 +108,7 @@ pub(super) fn replace_grant(existing: &Value, next: Value) -> Value {
     let mut metadata = existing.clone();
     if let Some(fields) = metadata.as_object_mut() {
         fields.remove("refreshToken");
+        fields.remove("siteUrl");
     }
     profiles::merge_renewal(&metadata, next)
 }
@@ -111,12 +120,11 @@ fn initial_at(
     code: &str,
     redirect: &str,
 ) -> Result<Value> {
-    let mut credentials = exchange(
+    let tokens = exchange(
         token,
-        json!({}),
         json!({"grant_type":"authorization_code","code":code,"redirect_uri":redirect}),
     )?;
-    let access = text(&credentials, "accessToken");
+    let access = text(&tokens, "access_token");
     let res = client::request(
         &client::agent(),
         "GET",
@@ -125,9 +133,21 @@ fn initial_at(
         &Value::Null,
     )?;
     let data = response(res, "get accessible resources", &[access])?;
-    let sites = data
-        .as_array()
-        .ok_or_else(|| config("Invalid Atlassian site list"))?;
+    if data.is_null() {
+        return Err(js_missing_object(Some(&data), "sites.length"));
+    }
+    let sites = data.as_array().ok_or_else(|| Error(
+        "UNKNOWN_ERROR",
+        "sites.map is not a function. (In 'sites.map((site) => ({ value: site.id, label: `${site.name} (${site.url})` }))', 'sites.map' is undefined)".into(),
+    ))?;
+    if let Some(null) = sites.iter().find(|site| site.is_null()) {
+        let field = if sites.len() == 1 {
+            "selectedSite.id"
+        } else {
+            "site.id"
+        };
+        return Err(js_missing_object(Some(null), field));
+    }
     let product = if svc == "jira" { "Jira" } else { "Confluence" };
     let site = match sites.as_slice() {
         [] => {
@@ -137,14 +157,17 @@ fn initial_at(
         }
         [site] => site,
         _ => setup::select_by_id(&format!("{product} site"), sites, |site| {
-            format!("{} ({})", text(site, "name"), text(site, "url"))
+            format!("{} ({})", js_field(site, "name"), js_field(site, "url"))
         })?,
     };
     if matches!(text(site, "id"), "" | "." | "..") {
         return Err(config("Invalid Atlassian cloudId"));
     }
-    credentials["cloudId"] = site["id"].clone();
-    credentials["siteUrl"] = site["url"].clone();
+    // The setup flow starts the lifetime after interactive site selection.
+    let mut credentials = apply_tokens(json!({"cloudId":site["id"]}), &tokens, false);
+    if let Some(url) = site.get("url") {
+        credentials["siteUrl"] = url.clone();
+    }
     Ok(credentials)
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
@@ -181,11 +204,13 @@ pub(super) fn setup_at(a: &Args, token: &str, sites: &str) -> Result<profiles::S
         ],
     )?;
     let c = initial_at(token, sites, svc, &code, &redirect)?;
-    let site = text(&c, "siteUrl");
-    if !a.has("renewal") {
-        eprintln!("\nAuthorized for site: {site}\n")
+    if a.has("renewal") {
+        // Renewal keeps the profile name, so it never derives a hostname.
+        return Ok(profiles::SetupResult::from_suggestion(None, c, None));
     }
-    let url = url::Url::parse(site).map_err(|_| config("Invalid site URL"))?;
+    let site = js_field(&c, "siteUrl");
+    eprintln!("\nAuthorized for site: {site}\n");
+    let url = url::Url::parse(&site).map_err(|_| Error("UNKNOWN_ERROR", "Invalid URL".into()))?;
     Ok(profiles::SetupResult::new(
         url.host_str()
             .ok_or_else(|| config("Invalid site hostname"))?,
