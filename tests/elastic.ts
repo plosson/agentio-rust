@@ -1,8 +1,9 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/elastic-");
-const key="fixture-elastic-key";
+const key="fixture-elastic-key+/=";
 const rust=["./target/release/agentio"],bun=["bun","../src/index.ts"];
 let mode="",count=0;
 // Scores, sort keys, and geo coordinates must survive a round trip through
@@ -14,14 +15,24 @@ const page=JSON.stringify({search_after:[scores[11],"last"],sort:["score","id"],
   query:{geo_distance:{distance:"1km",location:[4.351710300000001,50.850339599999995]}},ext:{scores}});
 const overflow='{"limit":1e309,"values":[-2E+500,1e-500,1.7976931348623157e308,'+"9".repeat(400)+'],"text":"1e309"}';
 const calls:any[]=[];
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+function record(req:Request,body:string){
   const u=new URL(req.url);
   const target=u.pathname.split("/")[1];
   assert(["es","kb","cloud"].includes(target));
   assert.equal(req.headers.get("authorization"),"ApiKey "+key+"-"+target);
   assert.equal(req.headers.get("accept"),"application/json");
-  const body=await req.text();
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),req.headers.get("kbn-xsrf"),body]);
+  return target;
+}
+const interrupted=await interruptedProvider(async req=>{
+  record(req,await req.text());
+  const status=Number(mode.split("-")[1]);
+  return {status,data:{message:"incomplete",hits:[{id:"incomplete"}]},chunked:mode.endsWith("chunked")};
+});
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const target=record(req,await req.text());
+  if(mode==="encodedKey")return Response.json({message:"Refused "+encodeURIComponent(key+"-"+target)},{status:403});
+  if(mode==="cutKey")return new Response("x".repeat(280)+" ApiKey "+key+"-"+target+" refused",{status:502});
   if(mode==="redirect")return new Response("",{status:302,headers:{location:server.url.origin+"/unwanted"}});
   if(mode==="overflow")return new Response(overflow);
   if(mode==="scores")return new Response(page);
@@ -61,6 +72,10 @@ async function compare(args:string[],scenario="",input="",ok=true){
   const expected=await run(bun,cmd,input),actual=await run(rust,cmd,input);
   assert.deepEqual(actual,expected,cmd.join(" ").replaceAll(key,"***")+" "+scenario);
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
+  if(scenario.startsWith("interrupted-")){
+    assert.equal(expected.calls.length,args.includes("add")&&ok?3:1);
+    assert(!expected.out.includes("incomplete")&&!expected.err.includes("incomplete"));
+  }
   count++;
 }
 const setup=["profile","add"];
@@ -69,6 +84,21 @@ const kb=["--kibana-url",base+"/kb","--kibana-api-key",key+"-kb"];
 const cloud=["--cloud-url",base+"/cloud","--cloud-api-key",key+"-cloud"];
 const all=[...setup,...es,...kb,...cloud];
 await compare(all);
+const partial=all.map(arg=>arg.replace(base,interrupted.origin));
+const disconnected=["--profile","interrupted"];
+await compare([...partial,...disconnected],"interrupted-200");
+await compare([...partial,"--profile","unauthorized"],"interrupted-401","",false);
+for(const scenario of ["interrupted-200","interrupted-201-chunked","interrupted-302","interrupted-401","interrupted-403-chunked","interrupted-429","interrupted-503"]){
+  const ok=Number(scenario.split("-")[1])<300;
+  for(const args of [
+    ["search","logs","--query","service:app","--json"],
+    ["index","logs","--body",'{"value":7}'],
+    ["es","POST","/_bulk","--body",'{"delete":{"_id":"42"}}\n'],
+    ["kb","GET","/api/status","--json"],
+    ["cloud","DELETE","/api/v1/deployments/test","--json"]
+  ])await compare([...args,...disconnected],scenario,"",ok);
+}
+interrupted.stop();
 await compare(["search","logs","--body","-","--json"],"overflow",overflow);
 await compare(["index","logs","doc","--body","-"],"overflow",overflow);
 await compare(["es","POST","/logs/_search","--body","-"],"overflow",overflow);
@@ -135,6 +165,12 @@ for(const method of ["GET","HEAD"]){
 await compare(["es","DELETE","/api","--body","{}"]);
 await compare(["profile","add","--profile","interactive"],"","",false);
 // A proxy may include the Authorization header in an error message.
+mode="encodedKey";
+const encoded=await run(rust,["elastic","info","--json",...main]);
+assert.equal(JSON.parse(encoded.out).message,"Elasticsearch answered 403: Refused [api key]");
+mode="cutKey";
+const truncated=await run(rust,["elastic","info","--json",...main]);
+assert.equal(JSON.parse(truncated.out).message,"Elasticsearch answered 502: "+"x".repeat(280)+" ApiKey [api key] re");
 mode="echoKey";
 const denied=await run(rust,["elastic","info","--json",...main]);
 assert.notEqual(denied.code,0);

@@ -20,12 +20,7 @@ const ENDPOINTS: [Endpoint; 3] = [Endpoint::Search, Endpoint::Kibana, Endpoint::
 
 fn reason(v: &Value) -> String {
     if let Some(raw) = v.as_str() {
-        return String::from_utf16_lossy(
-            &raw.trim_matches(js_space)
-                .encode_utf16()
-                .take(300)
-                .collect::<Vec<_>>(),
-        );
+        return raw.trim_matches(js_space).into();
     }
     let error = &v["error"];
     if let Some(msg) = error["reason"].as_str() {
@@ -73,9 +68,11 @@ impl Endpoint {
     }
     fn error(self, status: u16, origin: &str, data: &Value, key: &str) -> Error {
         let label = self.label();
-        let mut reason = reason(data);
-        if !key.is_empty() {
-            reason = reason.replace(key, "[api key]");
+        let mut reason = crate::oauth::redact_with(reason(data), [key], "[api key]");
+        // Mask a proxy's echoed key before truncation, even when the key
+        // straddles the 300 UTF-16 code unit preview boundary.
+        if data.is_string() {
+            reason = String::from_utf16_lossy(&reason.encode_utf16().take(300).collect::<Vec<_>>());
         }
         let suffix = if reason.is_empty() {
             String::new()
@@ -217,12 +214,8 @@ impl Endpoint {
             )
         })?;
         let status = res.status();
-        let bytes = res
-            .body_mut()
-            .with_config()
-            .limit(128 * 1024 * 1024)
-            .read_to_vec()
-            .map_err(|_| Error("API_ERROR", "Cannot read response".into()))?;
+        let bytes =
+            crate::services::response_bytes_or_empty(res.body_mut(), 128 * 1024 * 1024, label)?;
         let content = crate::services::fetch_text(&bytes);
         let data =
             json_for_output(&content).unwrap_or_else(|_| Value::String(content.into_owned()));

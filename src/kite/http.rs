@@ -82,21 +82,8 @@ impl Api<'_> {
         let status = res.status().as_u16();
         // Kite's answer() falls back to the HTTP status when reading or
         // parsing the envelope fails. Never parse an incomplete prefix.
-        let data = match res
-            .body_mut()
-            .with_config()
-            .limit(32 * 1024 * 1024)
-            .read_to_vec()
-        {
-            Ok(bytes) => serde_json::from_str(&services::fetch_text(&bytes)).unwrap_or(Value::Null),
-            Err(ureq::Error::BodyExceedsLimit(n)) => {
-                return Err(Error(
-                    "API_ERROR",
-                    format!("Kite response exceeds {n} bytes"),
-                ));
-            }
-            Err(_) => Value::Null,
-        };
+        let bytes = services::response_bytes_or_empty(res.body_mut(), 32 * 1024 * 1024, "Kite")?;
+        let data = serde_json::from_str(&services::fetch_text(&bytes)).unwrap_or(Value::Null);
         Ok(Reply {
             status,
             data,

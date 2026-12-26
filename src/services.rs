@@ -319,6 +319,19 @@ pub(crate) fn response_bytes(
         })
 }
 
+/// For clients that explicitly catch response.text() failures and use an
+/// empty body. Keep local size limits distinct from transport failures.
+pub(crate) fn response_bytes_or_empty(
+    body: &mut ureq::Body,
+    limit: u64,
+    source: &str,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    match response_bytes(body, limit, source) {
+        Err(Error("UNKNOWN_ERROR" | "NETWORK_ERROR", _)) => Ok(Default::default()),
+        result => result,
+    }
+}
+
 /// Static fetch diagnostics shared by provider requests and the vault hub.
 pub(crate) fn transport_detail(error: ureq::Error) -> &'static str {
     // Do not include raw errors which can contain bearer headers or paths.

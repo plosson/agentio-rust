@@ -16,7 +16,7 @@ fn detail(data: &Value, raw: &str) -> Option<String> {
         if line.is_empty() || line.starts_with('<') {
             return None;
         }
-        return Some(snippet(&line, 300));
+        return Some(line);
     }
     match &data["detail"] {
         Value::String(s) if !s.trim_matches(js_space).is_empty() => {
@@ -79,9 +79,14 @@ impl<'a> Client<'a> {
         if items(data, "detail").iter().any(Value::is_null) {
             return js_missing_object(Some(&Value::Null), "item.loc");
         }
-        let message = detail(data, raw)
-            .filter(|s| !s.is_empty())
-            .map(|s| crate::oauth::redact_with(s, [self.token], "[token]"));
+        let message = detail(data, raw).filter(|s| !s.is_empty()).map(|s| {
+            let redacted = crate::oauth::redact_with(s, [self.token], "[token]");
+            if data.is_null() {
+                snippet(&redacted, 300)
+            } else {
+                redacted
+            }
+        });
         match status{
             401|403=>Error("AUTH_FAILED",format!("The Graphiti server at {base} refused the token\nSuggestion: Check the proxy's bearer token, then run: agentio memory profile add")),
             404=>Error("NOT_FOUND",format!("{}\nSuggestion: Check the profile URL, and the id (see: agentio memory episodes)",message.unwrap_or_else(||format!("Not found on the Graphiti server at {base}")))),
@@ -131,20 +136,28 @@ impl<'a> Client<'a> {
                     .as_ref()
                     .map_or(true, |r| matches!(r.status().as_u16(), 502..=504))
             {
-                drop(response);
+                // Bun consumes a gateway response before starting backoff.
+                // Discard its bytes without buffering a potentially large page.
+                if let Ok(mut reply) = response {
+                    let mut reader = reply
+                        .body_mut()
+                        .with_config()
+                        .limit(128 * 1024 * 1024)
+                        .reader();
+                    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+                }
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(400 * attempt));
                 continue;
             }
             let mut response=response.map_err(|_|Error("NETWORK_ERROR",format!("Cannot reach the Graphiti server at {}\nSuggestion: Check the profile URL, your network, and that the server is running",self.base)))?;
             let status = response.status();
-            let raw = response
-                .body_mut()
-                .with_config()
-                .limit(128 * 1024 * 1024)
-                .read_to_vec()
-                .map(|bytes| crate::services::fetch_text(&bytes).into_owned())
-                .unwrap_or_default();
+            let bytes = crate::services::response_bytes_or_empty(
+                response.body_mut(),
+                128 * 1024 * 1024,
+                "Graphiti",
+            )?;
+            let raw = crate::services::fetch_text(&bytes);
             let data = serde_json::from_str::<Value>(&raw).unwrap_or_default();
             if !status.is_success() {
                 return Err(self.error(status.as_u16(), &data, &raw));

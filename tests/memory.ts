@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {encryptVault,decryptVault} from "../../src/vault/crypto";
 import {existsSync,mkdtempSync,writeFileSync} from "node:fs";
@@ -13,7 +14,7 @@ const rows=[ep,{...ep,uuid:"e-2",content:"(test) Sam(system): preserve",entity_e
 const f={uuid:"only",name:"Works",fact:"Sam works here",source_node_uuid:"a",target_node_uuid:"b",episodes:["e-1","e-2"],valid_at:"today"};
 const facts=[f,{...f,uuid:"shared",fact:"Sam moved",source_node_uuid:"c",episodes:["e-2","e-3","e-4","unknown"],invalid_at:"tomorrow"},
   {...f,uuid:"other",name:"",fact:"Dogs bark",episodes:null}];
-let mode="",count=0;
+let mode="",count=0,retryReady=0,retryDelay=0;
 const calls:any[]=[];
 let foreignCalls=0;
 const foreign=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){
@@ -43,6 +44,19 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="wrong-id"&&path.endsWith("/shared"))return Response.json(f);
   if(mode==="wrong-group"&&path.startsWith("/episodes/"))return Response.json([{...ep,group_id:"wrong"}]);
   if(mode==="moved"&&!u.search)return new Response(null,{status:308,headers:{location:u.pathname+"?next=1"}});
+  if(mode==="slow-retry"&&calls.length===2)retryDelay=retryReady?performance.now()-retryReady:-1;
+  if(mode==="slow-retry"&&calls.length===1){
+    const stream=new ReadableStream({
+      async start(controller){
+        controller.enqueue(Buffer.from("retry"));
+        await Bun.sleep(700);
+        retryReady=performance.now();
+        controller.close();
+      }
+    });
+    return new Response(stream,{status:503});
+  }
+  if(mode==="cut-token")return new Response("x".repeat(290)+" "+token+" retry later",{status:500});
   if(mode==="retry"&&calls.length<=2)return error(501+calls.length);
   if(mode==="bom-error")return new Response("\ufeff  failed\ufeff"+token+"\u0085end",{status:500});
   if(mode==="detail")return Response.json({detail:[{loc:["body",null,["ref",1],{key:"id"}],msg:"missing"}]},{status:422});
@@ -89,6 +103,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 const base=server.url.origin+"/graph";
 const imported={legacy:"  work  ",unicode:"Équipe/2026 ?#%+!",none:""};
 let remote=false;
+const broken=await interruptedProvider(async req=>{
+  const u=new URL(req.url);
+  assert.equal(req.headers.get("authorization"),"Bearer "+token);
+  calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),await req.text()]);
+  const status=Number(mode.split("-")[1]);
+  const data=u.pathname.endsWith("/messages")?{ok:true}:rows;
+  return {status,data,chunked:mode.endsWith("chunked")};
+});
 const hub=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   const path=new URL(req.url).pathname;
   assert.equal(req.headers.get("authorization"),"Bearer "+hubToken);
@@ -96,17 +118,21 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   const profiles=["unicode","reader"].map(name=>({name,service:"memory",readOnly:name==="reader",hasCredentials:true}));
   if(path==="/v1/profiles")return Response.json({profiles});
   for(const p of profiles)if(path==="/v1/profiles/memory/"+p.name+"/credentials")
-    return Response.json({credentials:{baseUrl:base,token,defaultGroup:imported.unicode},readOnly:p.readOnly});
+    return Response.json({credentials:{baseUrl:mode.startsWith("broken-")?broken.origin+"/graph":base,token,defaultGroup:imported.unicode},readOnly:p.readOnly});
   return Response.json({error:"unknown route"},{status:404});
 }});
 const hubToken="agio1."+Buffer.from(JSON.stringify({v:1,url:hub.url.origin,kid:"fixture"})).toString("base64url")+".demo";
 async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun"){
-  calls.length=0;
+  calls.length=0;retryReady=retryDelay=0;
   const env={...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic memory passphrase",
     AGENTIO_TOKEN:remote?hubToken:"",AGENTIO_MEMORY_TOKEN:mode==="prompt"?"":token,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
   const child=Bun.spawn([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   assert(!out.includes(token)&&!err.includes(token),"credential exposed");
+  if(mode==="slow-retry"){
+    assert.equal(calls.length,2,JSON.stringify(calls.map(c=>c[1])));
+    assert(retryDelay>=350,"retry started before the first answer finished and the backoff elapsed");
+  }
   const raw=calls.find(c=>c[1]==="/graph/messages")?.[3];
   const msg=raw && JSON.parse(raw).messages[0];
   if(msg){
@@ -123,12 +149,21 @@ async function compare(args:string[],scenario="",input="",ok=true){
   const expected=await run(bun,cmd,input),actual=await run(rust,cmd,input);
   assert.deepEqual(actual,expected,cmd.join(" ")+" "+scenario);
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
+  if(scenario.startsWith("broken-")){
+    const api=actual.calls.filter(c=>c[1].startsWith("/graph/"));
+    assert.equal(api.length,1,"unexpected replay or follow-up");
+    assert.notEqual(api[0][0],"DELETE");
+  }
   if(scenario==="null-detail")assert(!actual.calls.some(c=>c[0]==="DELETE"));
   if(scenario==="imported"&&args.includes("reader"))assert(actual.calls.every(c=>c[1].startsWith("/v1/")));
   count++;
 }
 const setup=["profile","add"];
 await compare([...setup,"main","--url",base+"/","--token-stdin","--group"," work "],"",token+"\n");
+await compare(["episodes","--profile","main"],"slow-retry");
+mode="cut-token";
+const cut=await run(rust,["memory","episodes","--profile","main","--json"]);
+assert.equal(JSON.parse(cut.out).message,"Graphiti server error: "+"x".repeat(290)+" [token] r…");
 await compare([...setup,"bare","--url",base]);
 await compare([...setup,"prompt","--url",base],"prompt",token+"\n");
 await compare([...setup,"reader","--url",base,"--read-only","--group","work"]);
@@ -160,6 +195,12 @@ for(const profile of ["parent","malformed"]){
   assert.equal(result.calls.length,0);
 }
 remote=true;
+for(const scenario of ["broken-200","broken-200-chunked","broken-401","broken-403","broken-429"]){
+  for(const args of [["episodes"],["forget","--ref","doc 1","--yes"],["add","--ref","new","--text","meeting"]])
+    await compare([...args,"--profile","unicode","--json"],scenario,"",false);
+}
+await compare(["add","--ref","new","--text","once","--profile","unicode"],"broken-503-chunked","",false);
+broken.stop();
 for(const args of [["search","Sam"],["episodes"],["entity","Sam"],["add","--ref","new","--text","meeting"],["forget","--ref","doc 1","--yes"]]){
   await compare([...args,"--profile","unicode","--json"],"imported");
   if(["add","forget"].includes(args[0]))await compare([...args,"--profile","reader"],"imported","",false);
