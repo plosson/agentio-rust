@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 fn select(v: &Value, keys: &str) -> Value {
     let mut out = json!({});
     for key in keys.split_whitespace() {
@@ -232,10 +233,7 @@ pub(super) fn csv(op: &str, rows: &[Value]) -> String {
                 text(v, "spender"),
                 text(v, "transactionId"),
                 &ids.len().to_string(),
-                &ids.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" "),
+                &js_join(ids, " "),
             ]))
         }
     }
@@ -302,13 +300,32 @@ fn filename_id(id: &str) -> String {
         id.to_owned()
     }
 }
+// Scope suffixes to the current export. An earlier run may have created
+// the same files, and a failed write still consumes its selected name.
+fn unique_receipt(used: &mut HashSet<String>, name: String) -> String {
+    if used.insert(name.clone()) {
+        return name;
+    }
+    let dot = name.rfind('.').filter(|i| *i > 0).unwrap_or(name.len());
+    let (stem, extension) = name.split_at(dot);
+    let mut suffix = 2;
+    loop {
+        let candidate = format!("{stem}-{suffix}{extension}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 fn download(
     api: &Api,
     expense: &str,
     receipt: &str,
     dir: &str,
     bulk: bool,
-) -> Result<std::path::PathBuf> {
+    used: &mut HashSet<String>,
+) -> Result<(std::path::PathBuf, u64)> {
     let path = format!(
         "/expenses/{}/receipts/{}/content",
         segment(expense)?,
@@ -344,53 +361,20 @@ fn download(
     if bulk {
         name = format!("{}-{name}", filename_id(expense))
     }
-    let directory = crate::cli::paths::normalized(dir);
-    let dir = if directory.as_os_str().is_empty() {
-        std::path::Path::new(".")
-    } else {
-        directory.as_path()
-    };
-    std::fs::create_dir_all(dir)?;
-    let mut f = tempfile::NamedTempFile::new_in(dir)?;
-    std::io::copy(
-        &mut r.body_mut().with_config().limit(128 * 1024 * 1024).reader(),
-        &mut f,
-    )
-    .map_err(|e| crate::services::body_disconnect(&e).unwrap_or_else(|| e.into()))?;
-    let file = std::path::Path::new(&name);
-    for i in 1..=10000 {
-        let path = directory.join(if i == 1 {
-            name.clone()
-        } else {
-            format!(
-                "{}-{i}{}",
-                file.file_stem().unwrap_or_default().to_string_lossy(),
-                file.extension()
-                    .map(|s| format!(".{}", s.to_string_lossy()))
-                    .unwrap_or_default()
-            )
-        });
-        match f.persist_noclobber(&path) {
-            Ok(_) => return Ok(path),
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => f = e.file,
-            Err(e) => return Err(e.error.into()),
-        }
-    }
-    Err(config("Too many duplicate receipt filenames"))
+    // A transfer failure occurs before filename allocation in the Bun client.
+    // Stage first, then replace the directory entry without following a link.
+    let staged = crate::attachment::stage_download(r.body_mut().as_reader())?;
+    let path = paths::normalized(dir).join(unique_receipt(used, name));
+    let bytes = crate::attachment::save(&path, staged)?;
+    Ok((path, bytes))
 }
 pub(super) fn receipts(api: &Api, a: &Args, rows: &[Value], dir: &str, bulk: bool) -> Result<()> {
+    let mut used = HashSet::new();
+    let wanted = a.get("receipt").filter(|s| !s.is_empty());
+    let selected = |r: &&Value| wanted.is_none_or(|id| *r == id);
     let total = rows
         .iter()
-        .map(|row| {
-            items(row, "receiptIds")
-                .iter()
-                .filter(|r| {
-                    a.get("receipt")
-                        .filter(|s| !s.is_empty())
-                        .is_none_or(|id| *r == id)
-                })
-                .count()
-        })
+        .map(|row| items(row, "receiptIds").iter().filter(selected).count())
         .sum::<usize>();
     if bulk && total == 0 {
         eprintln!("No receipts to download");
@@ -402,19 +386,17 @@ pub(super) fn receipts(api: &Api, a: &Args, rows: &[Value], dir: &str, bulk: boo
     let mut count = 0;
     let mut failed = 0;
     for row in rows {
-        for rid in items(row, "receiptIds").iter().filter_map(Value::as_str) {
-            if a.get("receipt")
-                .filter(|s| !s.is_empty())
-                .is_some_and(|s| s != rid)
-            {
-                continue;
-            }
-            let expense = if bulk { text(row, "id") } else { a.arg(0)? };
-            match download(api, expense, rid, dir, bulk) {
-                Ok(path) => {
+        let expense = if bulk {
+            js_field(row, "id")
+        } else {
+            a.arg(0)?.to_owned()
+        };
+        for receipt in items(row, "receiptIds").iter().filter(selected) {
+            let rid = js_label(receipt);
+            match download(api, &expense, &rid, dir, bulk, &mut used) {
+                Ok((path, bytes)) => {
                     count += 1;
                     if !bulk {
-                        let bytes = std::fs::metadata(&path)?.len();
                         println!(
                             "Downloaded: {}",
                             path.file_name().unwrap_or_default().to_string_lossy()
@@ -432,8 +414,7 @@ pub(super) fn receipts(api: &Api, a: &Args, rows: &[Value], dir: &str, bulk: boo
                 Err(e) if bulk => {
                     failed += 1;
                     eprintln!(
-                        "Failed to download receipt {rid} of expense {}: {}",
-                        text(row, "id"),
+                        "Failed to download receipt {rid} of expense {expense}: {}",
                         e.message()
                     )
                 }
@@ -449,7 +430,7 @@ pub(super) fn receipts(api: &Api, a: &Args, rows: &[Value], dir: &str, bulk: boo
         };
         eprintln!("Downloaded {count} receipt(s) to {dir}{suffix}")
     } else if count == 0 {
-        if let Some(rid) = a.get("receipt").filter(|s| !s.is_empty()) {
+        if let Some(rid) = wanted {
             let id = a.arg(0)?;
             return Err(Error(
                 "NOT_FOUND",
@@ -508,12 +489,14 @@ fn receipt_names_and_errors() {
         base: &base,
         token: "fixture",
     };
+    let mut used = HashSet::new();
     for name in ["file.jpg", "file-2.jpg"] {
-        let file = download(&api, "exp", "r", path, false).unwrap();
+        let (file, bytes) = download(&api, "exp", "r", path, false, &mut used).unwrap();
+        assert_eq!(bytes, 7);
         assert_eq!(file, d.path().join(name));
         assert_eq!(std::fs::read(file).unwrap(), b"fixture");
     }
-    let err = download(&api, "exp", "r", path, false).unwrap_err();
+    let err = download(&api, "exp", "r", path, false, &mut used).unwrap_err();
     assert_eq!(err.0, "PERMISSION_DENIED");
     assert!(err.1.contains("read access to expenses"));
     let err = api.get("/accounts").unwrap_err();

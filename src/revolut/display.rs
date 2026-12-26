@@ -292,8 +292,8 @@ pub(super) fn render(op: &str, v: &Value, id: &str) -> String {
                 out.push("Receipts: none".into())
             } else {
                 out.push(format!("Receipts ({}):", ids.len()));
-                for rid in ids.iter().filter_map(Value::as_str) {
-                    out.push(format!("  {rid}"))
+                for rid in ids {
+                    out.push(format!("  {}", js_label(rid)))
                 }
                 out.push(format!(
                     "\nDownload them with: agentio revolut receipt {id}"

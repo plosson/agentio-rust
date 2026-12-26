@@ -119,13 +119,17 @@ impl Download {
 /// For explicit writeFile destinations, finish reading before opening
 /// the target. Truncating in place preserves existing links and permissions.
 /// Keep memory bounded even for large archives.
-pub(crate) fn write_download(path: &Path, mut source: impl std::io::Read) -> Result<u64> {
+pub(crate) fn write_download(path: &Path, source: impl std::io::Read) -> Result<u64> {
+    write_staged(path, stage_download(source)?)
+}
+
+pub(crate) fn stage_download(mut source: impl std::io::Read) -> Result<tempfile::SpooledTempFile> {
     use std::io::Seek;
-    let mut spool = tempfile::tempfile()?;
+    let mut spool = tempfile::spooled_tempfile(1024 * 1024);
     std::io::copy(&mut source, &mut spool)
         .map_err(|e| crate::services::body_disconnect(&e).unwrap_or_else(|| e.into()))?;
     spool.rewind()?;
-    write_staged(path, spool)
+    Ok(spool)
 }
 
 /// The source has already been fully downloaded and validated.

@@ -1,6 +1,6 @@
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,writeFileSync,rmSync,readdirSync,readFileSync} from "node:fs";
+import {existsSync,mkdirSync,mkdtempSync,writeFileSync,rmSync,readdirSync,readFileSync} from "node:fs";
 import {generateKeyPairSync,verify} from "node:crypto";
 import {transaction,expense,cp,draft,link} from "./revolut-data";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
@@ -85,7 +85,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
      ...["fallback","space-id"].includes(mode)?{}:mode==="spaced"?{"Content-Disposition":'attachment; filename="  Bill.pdf  "'}:mode==="broken-name"?{"Content-Disposition":"attachment; filename*=UTF-8''%xx; filename=backup.png"}:{"Content-Disposition":"attachment; filename=backup; filename*=UTF-8''%2Ftmp%2FBill%201.pdf"}
    }});
  }
- const exp={...expense,receipt_ids:mode==="space-id"?["scanned bill"]:rows("pdf","image")};
+ const exp={...expense,receipt_ids:mode==="typed-ids"?[101,"101",null,false]:mode==="space-id"?["scanned bill"]:rows("pdf","image")};
  switch(path){
    case "/accounts":return Response.json(rows(...accounts));
    case "/transactions":return Response.json(rows(transaction));
@@ -118,6 +118,16 @@ for(const rust of [false,true]){
 async function run(args:string[],input:string,rust:boolean){
  calls.length=0;
  rmSync(dir,{force:true,recursive:true});
+ if(args[1]==="receipt" && mode.startsWith("cut:")){
+   mkdirSync(dir);
+   writeFileSync(dir+"/pdf.bin","previous");
+ }
+ if(mode==="repeat" || mode==="blocked"){
+   mkdirSync(dir);
+   if(mode==="blocked")writeFileSync(dir+"/file","original");
+   else for(const prefix of ["","exp-"])for(const suffix of ["","-2","-3"])
+     writeFileSync(dir+"/"+prefix+"Bill 1"+suffix+".pdf","prior");
+ }
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","revolut::comparison::fixture","--ignored","--nocapture"]:
  ["bun","--preload","./tests/revolut-preload.ts","../src/index.ts",...args];
  const child=Bun.spawn(cmd,{env:{...env(rust),REVOLUT_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
@@ -137,6 +147,7 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
    if(scenario.startsWith("cut:")){
      assert.equal(actual.calls.length,args[0]==="receipt"?2:1);
      assert.match(expected.err,/ECONNRESET/);
+     if(args[0]==="receipt")assert.deepEqual(actual.saved,[["pdf.bin",Buffer.from("previous").toString("hex")]]);
    }
    if(scenario==="signed")assert.deepEqual(actual.calls.filter(c=>c[0]==="foreign"),[["foreign","GET",false,""],["foreign","GET",false,""]]);
    assert.equal(expected.status===0,ok,expected.err);
@@ -174,6 +185,14 @@ for(const scenario of ["oauth-401","oauth-429","oauth-403","oauth-500","invalid-
 for(const flag of [["--private-key",home+"/invalid.pem"],["--private-key",home+"/missing.pem"],["--environment","x"],["--client-id"," "],["--redirect-uri","bad"]])
  await compare([...setup,...flag],"",false,"error");
 for(const input of ["https://example.test/?error=denied","https://example.test/","https://"," "])await compare(setup,"",false,"error",input+"\n");
+for(const args of [["expense","exp"],["expenses","--format","csv"],["receipt","exp","--output",dir],["expenses","--receipts",dir]])await compare(args,"typed-ids");
+// --receipt compares IDs before coercion, even when two IDs print identically.
+await compare(["receipt","exp","--receipt","101","--output",dir],"typed-ids");
+for(const bulk of [false,true]){
+ const command=(path:string)=>bulk?["expenses","--format","csv","--receipts",path]:["receipt","exp","--output",path];
+ await compare(command(dir),"repeat");
+ await compare(command(dir+"/file/subdir"),"blocked",bulk);
+}
 await compare(["accounts"]);
 for(const scenario of ["grant-bom","grant-redirect"])await compare(setup,scenario,true,scenario,code+"\n");
 for(const scenario of ["moved","bom","decimal"])await compare(["accounts","--format","json"],scenario);
