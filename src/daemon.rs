@@ -487,6 +487,17 @@ fn log(json: bool, message: &str) {
     }
 }
 
+fn clear_record(record: &Path) {
+    if paths::test_writable(record, "daemon record").is_ok()
+        && fs::read(record)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|v| v["pid"] == std::process::id())
+    {
+        let _ = fs::remove_file(record);
+    }
+}
+
 pub fn run(
     home: &Path,
     path: Option<&str>,
@@ -556,13 +567,14 @@ pub fn run(
     {
         eprintln!("Could not record the daemon address: {message}");
     }
-    passkeys::page_on_boot(home, unlocked, json);
     if json {
-        println!(
-            "{}",
-            json!({"v":1,"event":"listening","url":url,"locked":!unlocked})
-        );
+        let listening = json!({"v":1,"event":"listening","url":url,"locked":!unlocked});
+        if let Err(error) = streams::progress(&listening) {
+            clear_record(&record);
+            return Err(error);
+        }
     }
+    passkeys::page_on_boot(home, unlocked, json);
     log(json, "Daemon ready");
     state.sessions.reconcile(home, state.data.as_ref());
     let mut pending = std::collections::VecDeque::new();
@@ -845,14 +857,7 @@ pub fn run(
     drop(pending);
     state.sessions.shutdown(home);
     state.admin.lock();
-    if paths::test_writable(&record, "daemon record").is_ok()
-        && fs::read(&record)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .is_some_and(|v| v["pid"] == std::process::id())
-    {
-        let _ = fs::remove_file(record);
-    }
+    clear_record(&record);
     log(json, "Daemon stopped");
     if json {
         println!("{}", json!({"v":1,"event":"stopped"}))

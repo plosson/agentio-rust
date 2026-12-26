@@ -141,10 +141,9 @@ fn signin(a: &Args, url: &str) -> Result<Value> {
         ));
     }
     if a.has("json") {
-        println!(
-            "{}",
-            json!({"v":1,"event":"code","userCode":start["userCode"],"verificationUrl":verify,"expiresIn":start["expiresInSeconds"]})
-        )
+        streams::progress(
+            &json!({"v":1,"event":"code","userCode":start["userCode"],"verificationUrl":verify,"expiresIn":start["expiresInSeconds"]}),
+        )?;
     } else {
         eprintln!(
             "\nTo sign in to Kite, open:\n  {verify}\nand check that it shows the code {}.\n",

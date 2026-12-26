@@ -225,7 +225,7 @@ impl Client {
                         raw.to_owned()
                     };
                     if a.has("json") {
-                        println!("{}", json!({"v":1,"event":k,(k):val}))
+                        streams::progress(&json!({"v":1,"event":k,(k):val}))?
                     } else if k == "qr" {
                         let qr =
                             qrcode::QrCode::with_error_correction_level(raw, qrcode::EcLevel::L)

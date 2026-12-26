@@ -515,7 +515,7 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
         if code == "MAIL_PARTIAL_FAILURE" {
             std::process::exit(5)
         }
-        if code == "PARTIAL_FAILURE" && message.is_empty() {
+        if code == "OUTPUT_FAILED" || (code == "PARTIAL_FAILURE" && message.is_empty()) {
             std::process::exit(1)
         }
         if matches!(code, "CLI_HELP" | "CLI_USAGE")

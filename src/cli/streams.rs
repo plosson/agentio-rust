@@ -46,6 +46,17 @@ pub(crate) fn stdout(args: fmt::Arguments<'_>, output: Output) {
     }
 }
 
+/// A consumer must receive the challenge or listening address before we
+/// start polling or serving. Propagate failure through normal cleanup and
+/// avoid trying to print a second JSON error to the same closed pipe.
+pub(crate) fn progress(event: &serde_json::Value) -> super::Result<()> {
+    println!("{}", super::js_json(event, false));
+    if output_failed() {
+        return Err(super::Error("OUTPUT_FAILED", String::new()));
+    }
+    Ok(())
+}
+
 pub(crate) fn output_failed() -> bool {
     OUTPUT_FAILED.load(Ordering::Relaxed)
 }

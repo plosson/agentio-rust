@@ -45,6 +45,7 @@ run_dev bun tests/vault-terminal.ts
 run_dev bun tests/vault-concurrency.ts
 run_dev sh tests/terminal.sh
 run_dev sh tests/streams.sh
+run_dev bun tests/event-pipes.ts
 run_dev bun tests/errors.ts
 run_dev bun tests/routing.ts
 run_dev bun tests/nested-options.ts

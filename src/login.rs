@@ -1,7 +1,6 @@
 use crate::{cli::*, keys, remote::Hub, store};
 use serde_json::{Value, json};
 use std::{
-    io::Write,
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -103,17 +102,13 @@ pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Hub>) -> Result<
     let mut interval_ms = numeric_value(&start["interval"]).unwrap_or_default() * 1000.0;
     let verify = format!("{url}/ui#authorize={code}");
     if a.has("json") {
-        println!(
-            "{}",
-            js_json(
-                &json!({"v":1,"event":"code","userCode":code,"verifyUrl":verify,"expiresIn":expires}),
-                false
-            )
-        );
-        std::io::stdout().flush()?;
+        streams::progress(
+            &json!({"v":1,"event":"code","userCode":code,"verifyUrl":verify,"expiresIn":expires}),
+        )?;
     } else {
+        eprintln!("Your code: {code}");
         eprintln!(
-            "Your code: {code}\nApprove it at {verify} within {} minutes.",
+            "Approve it at {verify} within {} minutes.",
             (expires / 60.0).round()
         );
         if !a.has("no-browser") && crate::oauth::launch_browser(&verify) {
