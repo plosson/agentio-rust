@@ -372,7 +372,7 @@ impl Store {
                 .is_ok_and(|s| Path::new(&s).as_os_str() == path.as_os_str())
                 && fs::read(path)
                     .is_ok_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == cipher)
-                && Self::digest(data)? == plain
+                && Self::digest(data) == plain
             {
                 return Ok(Self {
                     home: home.to_owned(),
@@ -387,11 +387,8 @@ impl Store {
         }
         Self::open_with(home.to_owned(), &Args::default(), Some(pw))
     }
-    fn digest(data: &Value) -> Result<[u8; 32]> {
-        let mut digest = Sha256::new();
-        serde_json::to_writer(&mut digest, data)
-            .map_err(|_| config("Unable to serialize vault"))?;
-        Ok(digest.finalize().into())
+    fn digest(data: &Value) -> [u8; 32] {
+        Sha256::digest(vault_json(data).as_bytes()).into()
     }
     pub(crate) fn detach(self) -> Snapshot {
         Snapshot {
@@ -578,7 +575,7 @@ impl Store {
         let persisted = if create {
             None
         } else {
-            Some(Self::digest(&data)?)
+            Some(Self::digest(&data))
         };
         let importing = incoming.is_some();
         if let Some(mut incoming) = incoming {
@@ -692,20 +689,19 @@ impl Store {
         if self.lock.is_none() {
             return Err(config("Cannot write an unlocked vault snapshot"));
         }
-        let plain = Zeroizing::new(
-            serde_json::to_vec(&self.data).map_err(|_| config("Unable to serialize vault"))?,
-        );
+        let encoded = vault_json(&self.data);
+        let plain = encoded.as_bytes();
         // A grant can fit the request limit but exceed the reader's depth
         // once nested under credentials/service/profile. Never commit it.
-        if !json_depth_ok(&plain) {
+        if !json_depth_ok(plain) {
             return Err(invalid("Vault JSON exceeds the nesting limit"));
         }
-        let digest: [u8; 32] = Sha256::digest(&plain).into();
+        let digest: [u8; 32] = Sha256::digest(plain).into();
         if self.persisted == Some(digest) {
             return Ok(());
         }
         paths::test_writable(&self.path, "vault")?;
-        let encrypted = crypto::encrypt(&plain, &self.pw);
+        let encrypted = crypto::encrypt(plain, &self.pw);
         private(&self.path, encrypted.as_bytes(), new)?;
         self.encrypted = Some(Sha256::digest(encrypted.as_bytes()).into());
         self.persisted = Some(digest);

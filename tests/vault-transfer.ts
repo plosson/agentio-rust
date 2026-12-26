@@ -30,6 +30,24 @@ async function exercise(binary:string[],home:string){
   await run("import BOM",["vault","import",out,"--merge"]);
   assert.deepEqual(await read(),seed);
   rmSync(out);
+  // Number spelling and integer-index key order disappear in JSON.stringify.
+  // Importing the same data must not rotate the ciphertext on disk.
+  const snapshot={...seed,credentials:{secrets:{demo:{values:{},expires:123,zero:0,ids:{"2":"two","10":"ten"}}}}};
+  const normal=JSON.stringify(snapshot);
+  for(const [label,source] of [
+    ["decimal",normal.replace('"expires":123','"expires":123.0')],
+    ["exponent",normal.replace('"expires":123','"expires":1.23e2')],
+    ["signed zero",normal.replace('"zero":0','"zero":-0.0')],
+    ["index order",normal.replace('"2":"two","10":"ten"','"10":"ten","2":"two"')],
+  ]){
+    writeFileSync(vault,await encryptVault(source,pw));
+    await run("equivalent "+label,["vault","import"],snapshot);
+    assert.equal(JSON.stringify(await read()),normal);
+  }
+  writeFileSync(vault,await encryptVault(normal,pw));
+  await run("changed number",["vault","import"],{...snapshot,credentials:{secrets:{demo:{...snapshot.credentials.secrets.demo,expires:124}}}});
+  assert.equal((await read()).credentials.secrets.demo.expires,124);
+  writeFileSync(vault,await encryptVault(JSON.stringify(seed),pw));
   // Accept equivalent JSON numbers, while refusing strings and other versions.
   const numeric=(token:string)=>JSON.stringify(seed).replace('"version":1','"version":'+token);
   writeFileSync(vault,await encryptVault(numeric("1.0"),pw));

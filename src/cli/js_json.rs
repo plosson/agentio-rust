@@ -117,11 +117,27 @@ pub(crate) fn index(key: &str) -> u32 {
 /// Serialize a JSON value with the reference CLI's object order and Number
 /// precision. SQL prints indented results, while API payloads use compact JSON.
 pub(crate) fn js_json(value: &Value, pretty: bool) -> String {
-    fn render(value: &Value, out: &mut String, pretty: bool, depth: usize) {
+    serialize::<false>(value, pretty)
+}
+
+/// Use the same key ordering and equivalent number spellings for vault
+/// comparisons and writes. Exact integer IDs must survive unrelated edits,
+/// including IDs outside the range of consecutive JavaScript integers.
+pub(crate) fn vault_json(value: &Value) -> zeroize::Zeroizing<String> {
+    zeroize::Zeroizing::new(serialize::<true>(value, false))
+}
+
+fn serialize<const EXACT_INTEGERS: bool>(value: &Value, pretty: bool) -> String {
+    fn render<const EXACT_INTEGERS: bool>(
+        value: &Value,
+        out: &mut String,
+        pretty: bool,
+        depth: usize,
+    ) {
         let (open, close) = match value {
             Value::Object(_) => ('{', '}'),
             Value::Array(_) => ('[', ']'),
-            Value::Number(n) => {
+            Value::Number(n) if !EXACT_INTEGERS || n.is_f64() => {
                 out.push_str(&decimal_string(n.as_f64().unwrap()));
                 return;
             }
@@ -147,7 +163,7 @@ pub(crate) fn js_json(value: &Value, pretty: bool) -> String {
                     out.push(' ');
                 }
             }
-            render(child, out, pretty, depth + 1);
+            render::<EXACT_INTEGERS>(child, out, pretty, depth + 1);
         };
         match value {
             Value::Object(map) if !map.keys().map(|k| index(k)).is_sorted() => {
@@ -165,7 +181,7 @@ pub(crate) fn js_json(value: &Value, pretty: bool) -> String {
         out.push(close);
     }
     let mut out = String::new();
-    render(value, &mut out, pretty, 0);
+    render::<EXACT_INTEGERS>(value, &mut out, pretty, 0);
     out
 }
 
@@ -180,6 +196,22 @@ fn compact_and_indented_numbers_and_keys() {
     assert_eq!(
         js_json(&v, true).split_whitespace().collect::<String>(),
         compact
+    );
+}
+
+#[test]
+fn vault_number_and_property_identity() {
+    let source =
+        r#"{"10":-0.0,"id":9007199254740993,"2":1e2,"ratio":1e-7,"min":-9223372036854775808}"#;
+    let v = parse_bounded(source.as_bytes()).unwrap();
+    let stored = vault_json(&v);
+    assert_eq!(
+        stored.as_str(),
+        r#"{"2":100,"10":0,"id":9007199254740993,"ratio":1e-7,"min":-9223372036854775808}"#
+    );
+    assert_eq!(
+        vault_json(&parse_bounded(stored.as_bytes()).unwrap()),
+        stored
     );
 }
 
