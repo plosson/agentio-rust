@@ -254,6 +254,11 @@ async function run(args:string[],input:string,rust:boolean,channel?:string){
   if(mode==="manifest-dir")mkdirSync(folder+"/manifest.json");
   if(mode==="signin"||mode==="scope-list")writeFileSync(folder+"/report.bin","keep this file");
   if(mode==="blocked")writeFileSync(folder+"/file","original");
+  const output=folder+"/custom.bin";
+  const prior=mode==="overwrite"?(()=>{
+    writeFileSync(output,"old",{mode:0o640});
+    return statSync(output);
+  })():undefined;
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","slack::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/slack-preload.ts","../src/index.ts",...args];
   const child=Bun.spawn(cmd,{env:{...process.env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:server.url.origin,
@@ -277,6 +282,10 @@ async function run(args:string[],input:string,rust:boolean,channel?:string){
     return output;
   }
   const [code,text,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),diagnostics()]);
+  if(prior){
+    assert.equal(statSync(output).ino,prior.ino,"existing file replaced by "+(rust?"Rust":"Bun"));
+    assert.equal(statSync(output).mode,prior.mode);
+  }
   let err=stderr;
   if(mode==="batch"||mode==="batch-scope"){
     // Six downloads must free at least three slots before the seventh
@@ -333,6 +342,7 @@ async function setup(kind:string,secret:string,scenario="",channel=""){
   }
   count++;
 }
+await compare(["download","F000001","--json","--out",folder+"/custom.bin"],"overwrite");
 for(const codec of ["deflate","raw","br","gzip","zstd"]){
   await compare(["download","F000001","--json","--out",folder],"binary:"+codec);
   assert.deepEqual(readFileSync(folder+"/report.bin"),Buffer.from([0,8,7,128,255]));

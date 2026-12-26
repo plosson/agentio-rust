@@ -79,11 +79,41 @@ pub(crate) fn mkdir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| file_error(dir, "mkdir", e))
 }
 
-pub(crate) fn save(path: &Path, source: impl std::io::Read) -> Result<u64> {
+fn ensure_parent(path: &Path) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| file_error(path, "open", e))?;
     }
+    Ok(())
+}
+
+pub(crate) fn save(path: &Path, source: impl std::io::Read) -> Result<u64> {
+    ensure_parent(path)?;
     save_in_existing_dir(path, source)
+}
+
+/// A sender-provided name must never be followed through a local symlink.
+/// Only an explicit output file can be safely opened in place.
+pub(crate) enum Download {
+    Explicit(PathBuf),
+    Named(PathBuf),
+}
+
+impl Download {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Explicit(path) | Self::Named(path) => path,
+        }
+    }
+
+    pub(crate) fn write(&self, source: impl std::io::Read) -> Result<u64> {
+        match self {
+            Self::Explicit(path) => {
+                ensure_parent(path)?;
+                write_download(path, source)
+            }
+            Self::Named(path) => save(path, source),
+        }
+    }
 }
 
 /// For explicit writeFile destinations, finish reading before opening
@@ -170,4 +200,24 @@ fn failed_stream_preserves_previous_download() {
     assert!(failure.message().starts_with("ECONNRESET:"));
     assert_eq!(std::fs::read(target).unwrap(), b"original");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+#[cfg(unix)]
+fn downloaded_names_do_not_follow_local_links() {
+    use std::{fs, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("original");
+    let link = dir.path().join("report");
+    fs::write(&file, "old").unwrap();
+    symlink(&file, &link).unwrap();
+    Download::Named(link.clone())
+        .write(&b"attachment"[..])
+        .unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"old");
+    assert_eq!(fs::read(&link).unwrap(), b"attachment");
+    fs::remove_file(&link).unwrap();
+    fs::hard_link(&file, &link).unwrap();
+    Download::Explicit(link).write(&b"new"[..]).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"new");
 }

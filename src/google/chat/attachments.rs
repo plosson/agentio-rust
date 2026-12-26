@@ -1,5 +1,5 @@
 use super::*;
-use crate::attachment::{filename, safe, unique};
+use crate::attachment::{Download, filename, safe, unique};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex, mpsc},
@@ -118,20 +118,7 @@ impl<'a> Downloads<'a> {
                 &format!("/files/{id}?fields=mimeType,name&supportsAllDrives=true"),
                 true,
             )?;
-            let bytes = meta
-                .body_mut()
-                .with_config()
-                .limit(1024 * 1024)
-                .read_to_vec()
-                .map_err(|_| error("Invalid Drive metadata"))?;
-            let raw = api_text(&bytes);
-            let token = self.drive.token()?;
-            let info: Value = serde_json::from_str(&raw).map_err(|e| {
-                error(crate::oauth::redact(
-                    services::json_parse_error(&raw, &e),
-                    [token],
-                ))
-            })?;
+            let info = read_api_json(meta.body_mut(), 1024 * 1024, self.drive.token()?)?;
             if info.is_null() {
                 return Err(error(
                     "null is not an object (evaluating '(await meta.json()).mimeType')",
@@ -205,8 +192,13 @@ pub(super) fn one(ctx: &Context, api: &Client, drive: &Client) -> Result<()> {
     if explicit.is_none() && !ext.is_empty() && !dest.to_lowercase().ends_with(&format!(".{ext}")) {
         dest.push_str(&format!(".{ext}"));
     }
-    let n = crate::attachment::save(Path::new(&dest), res.body_mut().as_reader())?;
-    println!("Saved: {dest}\nBytes: {n}");
+    let target = if explicit.is_some() {
+        Download::Explicit(dest.into())
+    } else {
+        Download::Named(dest.into())
+    };
+    let n = target.write(res.body_mut().as_reader())?;
+    println!("Saved: {}\nBytes: {n}", target.path().display());
     if js_truthy(&f["contentType"]) {
         println!("Type: {}", js_label(&f["contentType"]));
     }

@@ -381,14 +381,15 @@ fn sdk_content_type_and_transfer_limits() {
     assert!(decode("text/plain", data, 3).is_err());
 }
 
-fn read_api_json(body: &mut ureq::Body, limit: u64) -> Result<Value> {
-    let invalid = || Error("API_ERROR", "Invalid JSON response".into());
-    let bytes = body
-        .with_config()
-        .limit(limit)
-        .read_to_vec()
-        .map_err(|_| invalid())?;
-    serde_json::from_str(&api_text(&bytes)).map_err(|_| invalid())
+fn read_api_json(body: &mut ureq::Body, limit: u64, token: &str) -> Result<Value> {
+    let bytes = services::response_bytes(body, limit, "Google")?;
+    let raw = api_text(&bytes);
+    serde_json::from_str(&raw).map_err(|e| {
+        Error(
+            "UNKNOWN_ERROR",
+            crate::oauth::redact(services::json_parse_error(&raw, &e), [token]),
+        )
+    })
 }
 fn safe_message(message: &str, token: &str) -> bool {
     crate::oauth::redact(message.to_owned(), [token]) == message

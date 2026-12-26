@@ -4,6 +4,7 @@ import {strict as assert} from "node:assert";
 import {mkdtempSync,existsSync,readFileSync,writeFileSync,unlinkSync,mkdirSync,statSync,readdirSync} from "node:fs";
 import {dirname} from "node:path";
 import {chat} from "@googleapis/chat";
+import {interruptedProvider} from "./interrupted-provider";
 import {redirect,compareGoogle,serviceError,serviceErrorIds} from "./google";
 
 process.env.AGENTIO_HOME=mkdtempSync("/tmp/chat-");
@@ -84,7 +85,14 @@ const references={
   nonTextError:{name:"nonTextError",attachmentDataRef:{resourceName:"object-error"}},
   empty:{name:"empty",contentType:false,attachmentDataRef:{resourceName:"media/file"}},
 };
-const driveCases=["empty-meta","null-meta","bad-meta","wrong-mime","forbidden","spreadsheet","presentation","drawing","script"];
+const broken=await interruptedProvider(async req=>{
+  const path=new URL(req.url).pathname;
+  calls.push({path,method:req.method});
+  const status=path==="/missing"?404:path==="/denied"?403:200;
+  return {status,data:status===200?{name:"spaces/partial",people:[person("1","Partial")]}:{error:{message:"incomplete"}},chunked:path==="/chunked"};
+});
+const interrupt=(id:string)=>Response.redirect(broken.origin+"/"+id,302);
+const driveCases=["cut","chunked","empty-meta","null-meta","bad-meta","wrong-mime","forbidden","spreadsheet","presentation","drawing","script"];
 // Hold the first two responses until the third request arrives. A serial
 // implementation still finishes, but fails the overlap assertion.
 let gate=Promise.withResolvers<void>(),pending=0,peak=0;
@@ -165,6 +173,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.endsWith("/blocked"))return fail(403);
     if(q.has("fields")){
       const id=path.split("/").pop()!;
+      if(id==="cut"||id==="chunked")return interrupt(id);
       if(id==="empty-meta")return Response.json({});
       if(id==="null-meta")return Response.json(null);
       if(id==="bad-meta")return new Response("not JSON");
@@ -175,6 +184,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(q.has("fields"))return Response.json({mimeType:"application/vnd.google-apps.document"});
     return new Response(Uint8Array.from([0,2,255,1,13,9,10]));
   }
+  if(path.endsWith("/cut")||path.endsWith("/chunked"))return interrupt(path.split("/").pop()!);
   if(path.endsWith("/forward"))return new Response(null,{status:307,headers:{location:"/v1/media/direct?alt=media"}});
   if(path.includes("/media/transfer-")){
     maxDownloads=Math.max(maxDownloads,++activeDownloads);
@@ -189,6 +199,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/object-error"))return Response.json({error:{message:["not","found"]}},{status:404});
   if(path.includes("/media/"))return path.endsWith("/bad")?fail(404):new Response(Uint8Array.from([0,3,7,9]));
   if(path.endsWith("/people:listDirectoryPeople")){
+    if(directoryCase==="invalid")return new Response("broken json");
+    if(["cut","chunked","denied"].includes(directoryCase))return interrupt(directoryCase);
     if(directoryCase==="outage")return fail(503);
     if(directoryCase==="recover" && calls.filter((r:any)=>r.path===path).length<=2)return fail(503);
     if(directoryCase==="numberPage" && !q.has("pageToken"))return Response.json({people:[],nextPageToken:99});
@@ -224,6 +236,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.includes("/people/")){
     const id=path.split("/").pop()!;
+    if(id==="91")return interrupt("denied");
     if(["31","32","33"].includes(id)){
       peak=Math.max(peak,++pending);
       if(pending===3)gate.resolve();
@@ -240,6 +253,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(!path.endsWith("/2"))return fail(404);
     return Response.json({...person("2","Joe"),phoneNumbers:[{value:"123"}],photos:[{url:"avatar"}],locations:[{value:"London"}],organizations:[{title:"Designer",department:"Team",name:"Co"}]});
   }
+  if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/91")return interrupt("missing");
+  if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/92")return interrupt("denied");
+  if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/93")return interrupt("cut");
+  if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/94")return new Response("bad json");
   if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/96")return Response.json(null);
   if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/95")return Response.json("bad");
   if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/98")return fail(503);
@@ -366,6 +383,25 @@ async function check(args:string[],options:any={},seed:any=null){
   count++;
 }
 try{
+  const target=mkdtempSync("/tmp/chat-existing-")+"/out";
+  writeFileSync(target,"previous",{mode:0o640});
+  const original=statSync(target);
+  for(const id of ["cut","chunked"]){
+    await check(["download","spaces/team/messages/m1/attachments/"+id,"--out",target]);
+    assert.equal(readFileSync(target,"utf8"),"previous");
+  }
+  for(const id of ["cut","chunked","media/direct"]){
+    await check(["download",id,"--out",target],{resetFiles(){
+      assert.equal(statSync(target).ino,original.ino);
+      assert.equal(statSync(target).mode,original.mode);
+      writeFileSync(target,"previous");
+    }});
+    assert.equal(statSync(target).ino,original.ino);
+    assert.equal(statSync(target).mode,original.mode);
+    // Keep an existing file intact even when Bun streamed a partial body.
+    if(id!=="media/direct")assert.equal(readFileSync(target,"utf8"),"previous");
+    else assert.deepEqual([...readFileSync(target)],[0,3,7,9]);
+  }
   for(const key of Object.keys(peopleCases))await check(["user",key]);
   for(const key of Object.keys(memberCases))await check(["members","--space",key]);
   await check(["list","--space","typedspace"]);
@@ -419,6 +455,10 @@ try{
     await check(["get","m1","--space","team"],{},stale);
     await check(["directory","refresh"],{},stale);
   }
+  for(directoryCase of ["cut","chunked","denied","invalid"]){
+    await check(["directory","refresh"],{},stale);
+    assert.deepEqual(readCache(),stale);
+  }
   directoryCase="outage";
   for(const args of [
     ["get","m1","--space","team"],["spaces","--with","1"],["spaces","--with","users/1"],
@@ -431,7 +471,8 @@ try{
   breakFull=false;
   await check(["spaces","--with","revised@example.org"],{},stale);
   directoryCase="";
-  for(const id of ["95","96"])await check(["spaces","--with",id]);
+  await check(["user","91"],{},{fetchedAt:new Date().toISOString(),users:{"users/91":{displayName:"Cached"}}});
+  for(const id of ["91","92","93","94","95","96"])await check(["spaces","--with",id]);
   for(const email of ["Ö@example.org",42])await check(["spaces","--with","ö@example.org"],{invalid:email===42},{
     fetchedAt:new Date().toISOString(),users:{"users/1":{displayName:"Contact",email}}
   });
@@ -556,4 +597,4 @@ try{
   await check(["download","spaces/team/messages/m1/attachments/one","--out",uploads+"/blocked"],{scope:"https://www.googleapis.com/auth/chat.messages.readonly"});
   assert(!existsSync(uploads+"/blocked"));
   console.log("Matched "+count+" Chat cases against Bun");
-} finally{server.stop(true);}
+} finally{broken.stop();server.stop(true);}

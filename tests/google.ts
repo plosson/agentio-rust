@@ -116,7 +116,7 @@ export async function compareGoogle(
   catch(e) {
     if(e!==stopped){
       const directoryError=argv[0]==="gchat" && argv[1]==="directory" && e.message?.startsWith("listDirectoryPeople failed:");
-      const native=e.syscall || directoryError || (argv[0]==="gcal" && e instanceof RangeError) ||
+      const native=e.syscall || (argv[0]==="gchat" && (e.code==="ECONNRESET" || e instanceof SyntaxError)) || directoryError || (argv[0]==="gcal" && e instanceof RangeError) ||
         (["gmail","gchat","gdocs","gcal","gtasks","gdrive","gscript","gsheets","gslides"].includes(argv[0]) && e instanceof TypeError) ||
         (argv[0]==="gscript" && e instanceof SyntaxError);
       if(!e.code && !native)throw e;

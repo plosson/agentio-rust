@@ -3,23 +3,44 @@ use crate::plugin_cache;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
-fn fetch_json(api: &Client, route: &str) -> std::result::Result<Value, (u16, Error)> {
+// Only full directory refreshes and non-404 DM failures read the
+// error body. A broken body must not change a status-based fallback.
+enum FailureBody {
+    Skip,
+    Read,
+    DirectMessage,
+}
+
+fn fetch_json(
+    api: &Client,
+    route: &str,
+    failure: FailureBody,
+) -> std::result::Result<Value, (u16, Error)> {
     let mut reply = fetch(api, route).map_err(|e| (0, e))?;
     let status = reply.status().as_u16();
     if !reply.status().is_success() {
-        let bytes = reply
-            .body_mut()
-            .with_config()
-            .limit(1024 * 1024)
-            .read_to_vec()
-            .unwrap_or_default();
+        if matches!(failure, FailureBody::Skip)
+            || (status == 404 && matches!(failure, FailureBody::DirectMessage))
+        {
+            return Err((
+                status,
+                Error(services::http_code(status), status.to_string()),
+            ));
+        }
+        let bytes = services::response_bytes(reply.body_mut(), 1024 * 1024, "Google")
+            .map_err(|e| (0, e))?;
         let detail = crate::oauth::redact(api_text(&bytes).into_owned(), api.token.as_deref());
         return Err((
             status,
             Error(services::http_code(status), format!("{status} {detail}")),
         ));
     }
-    read_api_json(reply.body_mut(), 32 * 1024 * 1024).map_err(|e| (status, e))
+    read_api_json(
+        reply.body_mut(),
+        32 * 1024 * 1024,
+        api.token().map_err(|e| (0, e))?,
+    )
+    .map_err(|e| (status, e))
 }
 
 fn path(ctx: &Context) -> Result<std::path::PathBuf> {
@@ -109,18 +130,26 @@ fn sync(people: &Client, previous: &Value) -> Result<Value> {
         if let Some(value) = page {
             params.push(("pageToken", value));
         }
-        let response = fetch_json(people, &query("/people:listDirectoryPeople", &params)).map_err(
-            |(status, e)| {
-                if status >= 300 {
-                    Error(
-                        "UNKNOWN_ERROR",
-                        format!("listDirectoryPeople failed: {}", e.1),
-                    )
-                } else {
-                    e
-                }
-            },
-        )?;
+        let failure = if token.is_some() {
+            FailureBody::Skip
+        } else {
+            FailureBody::Read
+        };
+        let response = fetch_json(
+            people,
+            &query("/people:listDirectoryPeople", &params),
+            failure,
+        )
+        .map_err(|(status, e)| {
+            if status >= 300 {
+                Error(
+                    "UNKNOWN_ERROR",
+                    format!("listDirectoryPeople failed: {}", e.1),
+                )
+            } else {
+                e
+            }
+        })?;
         ingest_page(&mut users, &response, token.is_some())?;
         if js_truthy(&response["nextSyncToken"]) {
             next = Some(response["nextSyncToken"].clone());
@@ -236,6 +265,7 @@ pub(super) fn resolve(
         let p = fetch_json(
             people,
             &format!("/people/{}?personFields=names,emailAddresses", enc(id)),
+            FailureBody::Skip,
         )
         .ok()?;
         if !js_truthy(&p["names"][0]["displayName"]) {
@@ -257,7 +287,7 @@ fn person(
     let name = format!("users/{id}");
     let fields = "names,emailAddresses,phoneNumbers,organizations,photos,locations";
     let url = format!("/people/{}?personFields={fields}", enc(id));
-    let result = match fetch_json(api, &url) {
+    let result = match fetch_json(api, &url, FailureBody::Skip) {
         Ok(v) if !v.is_null() => Some(v),
         Err((status, _)) if status >= 300 => None,
         // A transport failure or undecodable success is not a directory miss.
@@ -445,7 +475,7 @@ fn direct(ctx: &Context, api: &Client, people: &Client, input: &str) -> Result<V
         )));
     };
     let route = query("/spaces:findDirectMessage", &[("name", name.clone())]);
-    let room = fetch_json(api, &route).map_err(|(status, e)| match status {
+    let room = fetch_json(api, &route, FailureBody::DirectMessage).map_err(|(status, e)| match status {
         404 => Error("NOT_FOUND",format!("No direct message space exists with {input}\nSuggestion: Open the chat once in Google Chat to create the DM space")),
         300.. => Error(e.0,format!("findDirectMessage failed: {}\nSuggestion: Check that the OAuth scope includes chat.spaces.readonly",e.1)),
         _ => e,

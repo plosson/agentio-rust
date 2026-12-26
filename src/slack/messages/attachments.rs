@@ -1,5 +1,5 @@
 use super::*;
-use crate::attachment::{filename, mkdir, safe, unique};
+use crate::attachment::{Download, filename, mkdir, safe, unique};
 use std::path::{Path, PathBuf};
 
 pub(super) fn file(f: &Value) -> Value {
@@ -53,18 +53,20 @@ fn file_info(api: &Api, id: &str) -> Result<Value> {
     }
 }
 
-fn destination(out: Option<&str>, name: &str) -> Result<PathBuf> {
+fn destination(out: Option<&str>, name: &str) -> Result<Download> {
     let dir = Path::new(out.unwrap_or("."));
     if let Some(s) = out {
         if s.ends_with(['/', '\\']) {
             mkdir(dir)?
         } else if !dir.is_dir() {
-            return Ok(dir.into());
+            return Ok(Download::Explicit(dir.into()));
         }
     }
-    Ok(paths::resolve(dir)?.join(safe(name, false)))
+    Ok(Download::Named(
+        paths::resolve(dir)?.join(safe(name, false)),
+    ))
 }
-fn save(api: &Api, f: &Value, path: &Path) -> Result<(u64, Value)> {
+fn save(api: &Api, f: &Value, path: &Download) -> Result<(u64, Value)> {
     let full = if js_truthy(&f["urlPrivateDownload"]) {
         f.clone()
     } else {
@@ -89,7 +91,7 @@ fn save(api: &Api, f: &Value, path: &Path) -> Result<(u64, Value)> {
 }
 fn store_response(
     full: &Value,
-    path: &Path,
+    path: &Download,
     mut response: ureq::http::Response<ureq::Body>,
 ) -> Result<u64> {
     let name = text(full, "name");
@@ -107,13 +109,14 @@ fn store_response(
             ),
         ));
     }
-    crate::attachment::save(path, response.body_mut().as_reader())
+    path.write(response.body_mut().as_reader())
 }
 pub(super) fn download(api: &Api, a: &Args) -> Result<()> {
     let id = canvases::file_id(a.arg(0)?.trim_matches(js_space))?;
     let info = file_info(api, &id)?;
-    let path = destination(a.get("out"), filename(&info["name"])?)?;
-    let (n, f) = save(api, &info, &path)?;
+    let target = destination(a.get("out"), filename(&info["name"])?)?;
+    let (n, f) = save(api, &info, &target)?;
+    let path = target.path();
     if a.has("json") {
         println!(
             "{}",
@@ -238,7 +241,7 @@ pub(super) fn export(api: &Api, a: &Args, data: &Value) -> Result<bool> {
                         let Ok((i, file, path)) = jobs.lock().unwrap().recv() else {
                             break;
                         };
-                        let result = save(api, file, &path).map(|p| p.0);
+                        let result = save(api, file, &Download::Named(path)).map(|p| p.0);
                         if done.send((i, result)).is_err() {
                             break;
                         }
@@ -336,7 +339,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = format!("{}/sub/", dir.path().display());
         let target = destination(Some(&folder), "../bad:report.pdf").unwrap();
-        assert_eq!(target, dir.path().join("sub/_bad_report.pdf"));
+        assert_eq!(target.path(), dir.path().join("sub/_bad_report.pdf"));
         let response = |mime: &str, data: &'static str| {
             ureq::http::Response::builder()
                 .header("Content-Type", mime)
@@ -355,7 +358,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.0, "PERMISSION_DENIED");
-        assert_eq!(std::fs::read_to_string(target).unwrap(), "fixture");
+        assert_eq!(std::fs::read_to_string(target.path()).unwrap(), "fixture");
     }
 
     #[test]
