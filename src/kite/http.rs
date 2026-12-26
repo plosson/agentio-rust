@@ -80,14 +80,23 @@ impl Api<'_> {
     }
     pub(super) fn response(&self, res: &mut ureq::http::Response<ureq::Body>) -> Result<Reply> {
         let status = res.status().as_u16();
-        let data = res
+        // Kite's answer() falls back to the HTTP status when reading or
+        // parsing the envelope fails. Never parse an incomplete prefix.
+        let data = match res
             .body_mut()
             .with_config()
             .limit(32 * 1024 * 1024)
             .read_to_vec()
-            .map_err(|_| Error("NETWORK_ERROR", "Incomplete response from Kite".into()))?;
-        // A proxy can return HTML. Kite uses the status even without a JSON envelope.
-        let data = serde_json::from_str(&services::fetch_text(&data)).unwrap_or(Value::Null);
+        {
+            Ok(bytes) => serde_json::from_str(&services::fetch_text(&bytes)).unwrap_or(Value::Null),
+            Err(ureq::Error::BodyExceedsLimit(n)) => {
+                return Err(Error(
+                    "API_ERROR",
+                    format!("Kite response exceeds {n} bytes"),
+                ));
+            }
+            Err(_) => Value::Null,
+        };
         Ok(Reply {
             status,
             data,
@@ -130,7 +139,9 @@ impl Api<'_> {
         )
     }
     pub(super) fn checked(&self, method: &str, path: &str, body: Value) -> Result<Reply> {
-        let base = body["baseVersion"].as_u64();
+        let creating_canvas = method == "POST" && path == DOC && body["type"] == "canvas";
+        let editing_canvas = method == "POST" && path.ends_with("/canvas/ops");
+        let base = body.get("baseVersion").cloned();
         let res = self.raw(method, path, body)?;
         let route = path.split('?').next().unwrap_or(path);
         let unsupported_canvas = || {
@@ -143,6 +154,10 @@ impl Api<'_> {
             )
         };
         if (200..300).contains(&res.status) {
+            // Only these two statuses confirm that Kite applied the operation.
+            if (creating_canvas || editing_canvas) && !matches!(res.status, 200 | 201) {
+                return Err(self.error(&res));
+            }
             // Older servers can return a document for an unrecognized route.
             // A document version alone must never authorize a canvas edit.
             if method == "GET"
@@ -155,8 +170,7 @@ impl Api<'_> {
             }
             return Ok(res);
         }
-        if method == "POST"
-            && route == DOC
+        if creating_canvas
             && res.status == 400
             && text(&res.data["error"], "message")
                 .to_ascii_lowercase()
@@ -164,21 +178,28 @@ impl Api<'_> {
         {
             return Err(unsupported_canvas());
         }
-        if res.status == 409 && path.ends_with("/canvas/ops") {
+        if res.status == 409 && editing_canvas {
             let id = path
                 .trim_end_matches("/canvas/ops")
                 .rsplit('/')
                 .next()
                 .unwrap_or_default();
             let d = &res.data["error"]["details"];
-            let had = d["baseVersion"].as_u64().or(base).unwrap_or_default();
-            let now = d["currentVersion"].as_u64();
+            let had = d
+                .get("baseVersion")
+                .filter(|v| v.is_number())
+                .or(base.as_ref())
+                .map(|v| clean(&js_label(v), self.token))
+                .unwrap_or_else(|| "undefined".into());
+            let now = d
+                .get("currentVersion")
+                .filter(|v| v.is_number())
+                .map(js_label);
             let latest = now
+                .as_ref()
                 .map(|n| format!(": it is at version {n} now"))
                 .unwrap_or_default();
-            let hint = now
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "<the version you read>".into());
+            let hint = now.unwrap_or_else(|| "<the version you read>".into());
             return Err(Error(
                 "API_ERROR",
                 format!(

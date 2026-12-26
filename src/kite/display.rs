@@ -360,7 +360,7 @@ fn outline(out: &mut Lines, nodes: &[Value], level: usize) {
 pub(super) fn render(op: &str, v: &Value) -> Lines {
     let mut out = vec![];
     let id = text(v, "id");
-    let version = &v["version"];
+    let version = js_field(v, "version");
     match op {
         "list" => {
             let docs = items(v, "documents");

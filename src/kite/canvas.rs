@@ -293,17 +293,16 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 let response = api.checked("GET", &format!("{p}{strict}"), Value::Null)?;
                 let headers = response.headers;
                 let mut v = response.data;
-                let version = v["kite"]["version"]
-                    .as_u64()
-                    .or_else(|| {
+                let version = if v["kite"]["version"].is_number() {
+                    v["kite"]["version"].clone()
+                } else {
+                    header_number(
                         headers
-                            .get("x-artifact-version")?
-                            .to_str()
-                            .ok()?
-                            .parse()
-                            .ok()
-                    })
-                    .ok_or_else(|| config("Missing canvas version"))?;
+                            .get("x-artifact-version")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or(""),
+                    )
+                };
                 let mut own = pick(&v["kite"], "theme assets");
                 own.as_object_mut().unwrap().retain(|_, v| v.is_object());
                 v.as_object_mut()
@@ -332,11 +331,13 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                     )));
                 }
                 if op == "restore" {
-                    let version = base
-                        .or(v["currentVersion"].as_u64())
-                        .ok_or_else(|| config("Missing current version"))?;
-                    let body =
-                        json!({"type":"canvas","content":v["content"],"baseVersion":version});
+                    let mut body = json!({"type":"canvas","content":v["content"]});
+                    if let Some(version) = base {
+                        body["baseVersion"] = version.into();
+                    } else {
+                        fields(&mut body, &v, "currentVersion:baseVersion");
+                    }
+                    let version = js_field(&body, "baseVersion");
                     let restored = api.call("PUT", &path, body).map_err(|err| {
                         let message = err.1.to_ascii_lowercase();
                         if message.contains("changed this document") || message.contains("version_conflict") {
@@ -351,7 +352,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                         }
                     })?;
                     let mut d = doc(&restored)?;
-                    d["restoredFrom"] = json!(n);
+                    fields(&mut d, &v, "version:restoredFrom");
                     return Ok(d);
                 }
                 let mut old = parse_canvas(text(&v, "content"), &format!("Version {n}"))?;
@@ -388,6 +389,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 && let Some(link) = a.get("doc")
             {
                 let doc = api.get(&reference(link)?)?;
+                require_record(&doc, "raw.id")?;
                 let view = a.get("view").unwrap_or("card");
                 let add = ops
                     .last_mut()
@@ -410,20 +412,35 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                     node["height"] = json!(h)
                 }
             }
-            let version = match base {
-                Some(n) => n,
-                None => api.get(&format!("{p}/outline?depth=1"))?["version"]
-                    .as_u64()
-                    .ok_or_else(|| config("Missing canvas version"))?,
-            };
-            let mut body = json!({"baseVersion":version,"ops":ops});
+            let mut body = json!({});
+            if let Some(version) = base {
+                body["baseVersion"] = version.into();
+            } else {
+                let outline = api.get(&format!("{p}/outline?depth=1"))?;
+                fields(&mut body, &outline, "version:baseVersion");
+            }
+            let op_count = ops.len();
+            body["ops"] = Value::Array(ops);
             if a.has("dry-run") {
                 body["dryRun"] = json!(true)
             }
             let v = api.call("POST", &format!("{p}/ops"), body)?;
-            let mut result = json!({"id":id,"version":v["version"],"ids":v.get("ids").cloned().unwrap_or(json!({})),"touched":v.get("touched").cloned().unwrap_or(json!([])),"dryRun":a.has("dry-run")});
+            require_record(&v, "d.version")?;
+            let mut result = json!({"id":id});
+            fields(&mut result, &v, "version");
+            result["ids"] = v
+                .get("ids")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or(json!({}));
+            result["touched"] = v
+                .get("touched")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or(json!([]));
+            result["dryRun"] = a.has("dry-run").into();
             if !a.has("json") && a.has("dry-run") {
-                result["operationCount"] = ops.len().into()
+                result["operationCount"] = op_count.into()
             }
             Ok(result)
         }
@@ -470,6 +487,14 @@ fn image_name(header: &str, fallback: String) -> String {
         fallback
     } else {
         safe
+    }
+}
+
+fn header_number(v: &str) -> Value {
+    if v.trim_matches(js_space).is_empty() {
+        json!(0)
+    } else {
+        numeric(v, "header", f64::NEG_INFINITY).unwrap_or(Value::Null)
     }
 }
 
@@ -521,6 +546,20 @@ fn image(api: &Api, a: &Args) -> Result<Value> {
             api.error(&reply)
         });
     }
+    let bytes = res
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|_| {
+            Error(
+                "NETWORK_ERROR",
+                format!(
+                    "Kite at {} stopped before the whole file arrived\nSuggestion: Try again",
+                    api.base
+                ),
+            )
+        })?;
     let header = |k: &str| {
         res.headers()
             .get(k)
@@ -536,15 +575,8 @@ fn image(api: &Api, a: &Args) -> Result<Value> {
     {
         return Err(unsupported());
     }
-    let value = |v: &str| {
-        if v.trim().is_empty() {
-            json!(0)
-        } else {
-            numeric(v, "header", f64::NEG_INFINITY).unwrap_or(Value::Null)
-        }
-    };
-    let version = value(header("x-artifact-version"));
-    let mut coords = header("x-canvas-origin").split(',').map(value);
+    let version = header_number(header("x-artifact-version"));
+    let mut coords = header("x-canvas-origin").split(',').map(header_number);
     let origin =
         json!({"x":coords.next().unwrap_or(json!(0)),"y":coords.next().unwrap_or(json!(0))});
     if file.is_dir() {
@@ -553,20 +585,6 @@ fn image(api: &Api, a: &Args) -> Result<Value> {
             format!("{id}.{format}"),
         ));
     }
-    let bytes = res
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024 * 1024)
-        .read_to_vec()
-        .map_err(|_| {
-            Error(
-                "NETWORK_ERROR",
-                format!(
-                    "Kite at {} stopped before the whole file arrived\nSuggestion: Try again",
-                    api.base
-                ),
-            )
-        })?;
     std::fs::write(&file, &bytes)
         .map_err(|_| invalid(format!("Cannot write {}", file.display())))?;
     Ok(

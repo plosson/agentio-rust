@@ -1,9 +1,22 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,readFileSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/kite-input-"),file=home+"/notes.md",summary=home+"/summary";
 writeFileSync(file,"# Notes\n");
 writeFileSync(summary,"Outline\n");
+let scenario="";
+const broken=await interruptedProvider(async req=>{
+ const {pathname,search}=new URL(req.url);
+ assert.equal(req.headers.get("authorization"),"Bearer fixture-secret");
+ const text=await req.text();
+ calls.push([req.method,pathname+search,text?JSON.parse(text):null]);
+ const image=pathname.endsWith("/canvas/image");
+ const status=Number(scenario.split("-")[1]);
+ const data=image?new Response("partial",{headers:{"content-type":scenario.endsWith("png")?"image/png":"text/plain"}}):
+   {id:"art_a",version:7,tree:[],artifacts:[{id:"art_a"}],content:"partial"};
+ return {status,data,chunked:scenario.endsWith("chunked")};
+});
 let disposition="",missing=false;
 let calls:any[]=[],readOnly=false,legacy=false;
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
@@ -11,8 +24,27 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const text=await req.text();
  calls.push([req.method,pathname+search,text?JSON.parse(text):null]);
  if(pathname==="/v1/profiles")return Response.json({profiles:[{service:"kite",name:"demo",readOnly,hasCredentials:true}]});
- if(pathname==="/v1/profiles/kite/demo/credentials")return Response.json({credentials:{baseUrl:origin,token:"fixture-secret"},readOnly});
+ if(pathname==="/v1/profiles/kite/demo/credentials")return Response.json({credentials:{baseUrl:scenario.startsWith("broken-")?broken.origin:origin,token:"fixture-secret"},readOnly});
  if(req.headers.get("authorization")!=="Bearer fixture-secret")return new Response(null,{status:401});
+ if(scenario.startsWith("status-")) {
+   const status=Number(scenario.slice(7));
+   return status===204?new Response(null,{status}):Response.json({id:"art_a",version:5},{status});
+ }
+ if(scenario==="nulls")return Response.json({ids:null,touched:null});
+ if(scenario==="fraction")return Response.json({error:{details:{baseVersion:1.5,currentVersion:2.5}}},{status:409});
+ if(scenario.startsWith("board-")){
+   const version=scenario.slice(6);
+   return Response.json({nodes:[],kite:{theme:{grid:"dots"},version:"ignored"}},{headers:version?{"x-artifact-version":version}:{}});
+ }
+ if(scenario.startsWith("restore-")){
+   if(req.method==="GET")return Response.json({id:"art_a",type:"canvas",version:1,currentVersion:"004",content:'{"nodes":[],"edges":[]}'});
+   if(scenario==="restore-conflict")return Response.json({error:{code:"version_conflict"}},{status:409});
+   return Response.json({id:"art_a",type:"canvas",version:5});
+ }
+ if(scenario==="typed"){
+   if(req.method==="GET")return Response.json({version:"004",tree:[]});
+   return Response.json({id:"art_a",version:5});
+ }
  if(pathname.endsWith("/canvas/image")){
    if(missing)return new Response(null,{status:404});
    if(!legacy){
@@ -38,6 +70,10 @@ async function run(binary:string[],command:string,input:string){
  const [status,out,err]=await Promise.all([p.exited,new Response(p.stdout).text(),new Response(p.stderr).text()]);
  assert.notEqual(status,null);
  assert(!out.includes("fixture-secret")&&!err.includes("fixture-secret"));
+ if(scenario.startsWith("broken-")){
+   assert.equal(calls.filter(c=>c[1].startsWith("/api/")).length,1,command);
+   if(command.includes("--out"))assert.equal(readFileSync(home+"/keep.png","utf8"),"original");
+ }
  if(command.startsWith("canvas image ")&&status===0){
    const path=JSON.parse(out).file;
    assert(path.startsWith(home+"/"));
@@ -102,6 +138,27 @@ try{
    await check("canvas image art_a --out "+home+" --version 0004 --node n --scale 2.00 --padding 0x10 --transparent","","success");
  }
  await check("canvas image art_a --out "+home+"/plan.svg","","success");
+ const edit="canvas delete art_a n --base-version 2";
+ for(scenario of ["status-201","status-202","status-204","status-206","nulls","fraction"]){
+   await check(edit,"","compare");
+   if(scenario.startsWith("status-"))await check("canvas create - --description hi",'{"nodes":[],"edges":[]}',"compare");
+ }
+ for(scenario of ["board-","board-0x10","board-bad","board-3.5"])await check("canvas get art_a --strict","","success");
+ for(scenario of ["restore-ok","restore-conflict"]){
+   await check("canvas restore art_a 1","","compare");
+   await check("canvas restore art_a 1 --base-version 3","","compare");
+ }
+ scenario="typed";
+ await check("publish "+file+" --id art_a","","success");
+ await check("canvas delete art_a n","","success");
+ writeFileSync(home+"/keep.png","original");
+ for(scenario of ["broken-200","broken-200-chunked","broken-401","broken-429"]){
+   for(const cmd of ["canvas restore art_a 1","canvas delete demo n","canvas add art_a --doc art_a","get art_a --out "+home+"/keep.png","list",edit,"publish "+file+" --id art_a","canvas delete art_a n"]){
+     await check(cmd,"","compare");
+   }
+ }
+ for(scenario of ["broken-200-png","broken-200","broken-404","broken-403"])await check("canvas image art_a --out "+home+"/keep.png","","compare");
+ scenario="";
  missing=true;
  await check("canvas image art_a --out "+home,"","legacy");
  missing=false;
@@ -110,4 +167,4 @@ try{
  for(const command of ["canvas get art_a","canvas outline art_a","canvas move art_a n 1 2"])await check(command,"","legacy");
  assert.equal(failures,0);
  console.log(count+" Kite input, request, stdin and read-only comparisons passed");
-}finally{server.stop(true);rmSync(home,{recursive:true,force:true})}
+}finally{broken.stop();server.stop(true);rmSync(home,{recursive:true,force:true})}

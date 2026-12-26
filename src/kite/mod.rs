@@ -48,7 +48,12 @@ impl<'a> Api<'a> {
         if s.trim_matches(js_space).starts_with("art_") {
             return id(s);
         }
-        id(text(&self.get(&reference(s)?)?, "id"))
+        let raw = self.get(&reference(s)?)?;
+        require_record(
+            &raw,
+            r#"(await this.request("GET", `/api/artifacts/by-slug/${enc(ref.slug)}`)).id"#,
+        )?;
+        id(text(&raw, "id"))
     }
 }
 pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
@@ -529,11 +534,8 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
             if let Some(key) = key {
                 let p = format!("{DOC}/{key}");
                 let v = api.get(&p)?;
-                b["baseVersion"] = json!(
-                    v["version"]
-                        .as_u64()
-                        .ok_or_else(|| config("Missing version"))?
-                );
+                require_record(&v, "current.version")?;
+                fields(&mut b, &v, "version:baseVersion");
                 doc(&api.call("PUT", &p, b)?)
             } else {
                 if b["description"].is_null() || b["summary"].is_null() {
