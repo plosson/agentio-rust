@@ -64,6 +64,13 @@ fn response_text(res: &mut ureq::http::Response<ureq::Body>) -> Result<String> {
     let bytes = services::response_bytes(res.body_mut(), 4 * 1024 * 1024, "Falco authentication")?;
     Ok(services::fetch_text(&bytes).into_owned())
 }
+// Redact the complete response before taking Falco's 200-code-unit preview.
+fn auth_detail(raw: &str, private: &[&str]) -> String {
+    preview(&crate::oauth::token_diagnostic(
+        raw,
+        private.iter().copied(),
+    ))
+}
 fn credentials(mut c: Value, v: &Value) -> Result<Value> {
     let missing = [
         "access_token",
@@ -134,7 +141,7 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
     let status = r.status();
     if !status.is_success() {
         let raw = response_text(&mut r).unwrap_or_default();
-        let reason = detail(&raw, &[text(c, "accessToken"), text(c, "refreshToken")]);
+        let reason = auth_detail(&raw, &[text(c, "accessToken"), text(c, "refreshToken")]);
         return Err(Error(
             "TOKEN_EXPIRED",
             format!(
@@ -150,7 +157,7 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
         }
         Value::Null
     } else {
-        serde_json::from_str(&raw).map_err(|e| {
+        parse_bounded(raw.as_bytes()).map_err(|e| {
             // A parse diagnostic may quote an identifier from a malformed grant.
             let private = [text(c, "accessToken"), text(c, "refreshToken")];
             if private.iter().any(|s| !s.is_empty() && raw.contains(s)) {
@@ -167,17 +174,26 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
     }
     credentials(c.clone(), &payload).map(Some)
 }
-fn login(existing: &Value, email: &str) -> Result<Value> {
+fn login(existing: &Value, email: Option<&Value>) -> Result<Value> {
     let mut questions = setup::Questions::default();
     let password =
         zeroize::Zeroizing::new(questions.ask(&json!({"label":"Password","kind":"secret"}))?);
     let mut code: Option<String> = None;
     loop {
-        let body = json!({"userName":email,"password":password.as_str(),"twoFaCode":code,"brand":"falco","impersonate":null,"scopes":["myhorus","billing","falco","oclaf"]});
+        let mut body = json!({"password":password.as_str(),"twoFaCode":code,"brand":"falco","impersonate":null,"scopes":["myhorus","billing","falco","oclaf"]});
+        // An older profile can lack the account email. JSON.stringify
+        // omits an undefined userName but preserves an explicit null.
+        if let Some(email) = email {
+            body["userName"] = email.clone();
+        }
         let mut res = post("login", "application/json", body.to_string())?;
         let status = res.status();
         let raw = response_text(&mut res)?;
-        let v: Value = serde_json::from_str(&raw).unwrap_or_default();
+        let parsed = parse_bounded(raw.as_bytes());
+        if !status.is_success() && matches!(parsed, Ok(Value::Null)) {
+            return Err(missing_field("null", "parsed.error"));
+        }
+        let v = parsed.unwrap_or_default();
         if status.is_success() {
             if v.is_null() {
                 return Err(Error("API_ERROR","Falco returned a login response that could not be read\nSuggestion: Retry; if it persists the login API has changed".into()));
@@ -189,7 +205,7 @@ fn login(existing: &Value, email: &str) -> Result<Value> {
             "two_factor_required"=>"Falco is still asking for a two-factor code\nSuggestion: Re-run the command and enter a fresh code.".into(),
             "invalid_credentials"=>"Invalid Falco credentials\nSuggestion: Check the email and password".into(),
             "invalid_two_factor_code"=>"Falco rejected the two-factor code\nSuggestion: Codes expire quickly. Re-run the command and enter a fresh one.".into(),
-            _=>format!("Falco login failed (HTTP {}): {}",status.as_u16(),detail(&raw,&[password.as_str(),code.as_deref().unwrap_or_default()]))
+            _=>format!("Falco login failed (HTTP {}): {}",status.as_u16(),auth_detail(&raw,&[password.as_str(),code.as_deref().unwrap_or_default()]))
         };
         return Err(Error("AUTH_FAILED", message));
     }
@@ -197,7 +213,7 @@ fn login(existing: &Value, email: &str) -> Result<Value> {
 fn signin() -> Result<(Value, String)> {
     eprintln!("\nFalco Setup\n");
     let email = setup::ask(&json!({"label":"Email","kind":"email"}))?;
-    let mut c = login(&json!({}), &email)?;
+    let mut c = login(&json!({}), Some(&Value::String(email)))?;
     let me = Api::client(text(&c, "accessToken"), "").me()?;
     if me.is_null() {
         return Err(missing_field("null", "me.organizations"));
@@ -205,6 +221,7 @@ fn signin() -> Result<(Value, String)> {
     let org = match items(&me, "organizations") {
         [] => return Err(config("This Falco account has no organizations")),
         [org] => org,
+        orgs if orgs.iter().any(Value::is_null) => return Err(missing_field("null", "org.id")),
         orgs => setup::select_by_id("Organization", orgs, |o| {
             let name = text(o, "name");
             let vat = text(o, "vatNumber");
@@ -252,9 +269,9 @@ pub fn renew(_: &Args, id: &str, c: &Value) -> Result<Value> {
     }
     eprintln!(
         "\nRe-authenticating falco / {id} ({})",
-        text(c, "userEmail")
+        js_field(c, "userEmail")
     );
-    let mut next = login(c, text(c, "userEmail"))?;
+    let mut next = login(c, c.get("userEmail"))?;
     let info = validate("falco", &next).map_err(|e| {
         Error(
             "AUTH_FAILED",

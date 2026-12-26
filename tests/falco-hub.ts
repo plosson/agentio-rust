@@ -44,7 +44,7 @@ async function exercise(native:boolean){
     assert.equal(form.refresh_token,"private-old");
     calls.push("rotate");
     await Bun.sleep(200);
-    return {status:200,complete:true,data:{access_token:"new-access",refresh_token:"private-new",
+    return {status:200,complete:true,data:{metadata:JSON.parse("[".repeat(200)+"0"+"]".repeat(200)),access_token:"new-access",refresh_token:"private-new",
       expires_in:"3600.125",refresh_token_expires_in:7200.25}};
   });
   const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_TOKEN:"",AGENTIO_PASSPHRASE:pass,

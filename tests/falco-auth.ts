@@ -13,6 +13,7 @@ const tokens={access_token:"new-access",refresh_token:"new-refresh",expires_in:3
 const lifetimes:Record<string,[string|number,string|number]>={
   strings:["3800","7000"],fractional:[30.125,120.0625],zero:[0,100],negative:[-60,120]
 };
+const metadata=JSON.parse("[".repeat(200)+"0"+"]".repeat(200));
 let foreignCalls=0;
 const foreign=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){foreignCalls++;return Response.json(tokens)}});
 const server=await falcoProvider(()=>mode,async req=>{
@@ -26,6 +27,12 @@ const server=await falcoProvider(()=>mode,async req=>{
  }
  const json=Response.json,fail=(error:string)=>json({error},{status:401});
  if(path==="/login"||path==="/oauth2/token"){
+   if(mode==="deep-two"&&!body.twoFaCode)return json({metadata,error:"two_factor_required"},{status:401});
+   if(mode==="deep-two"||mode==="deep-grant")return json({metadata,...tokens});
+   if(mode==="deep-failure")return json({metadata,error:"invalid_credentials"},{status:401});
+   if(mode==="null-error")return json(null,{status:401});
+   if(mode==="issued-error")return json({error:"failed",...tokens},{status:401});
+   if(mode==="truncated-grant")return new Response(JSON.stringify(tokens).slice(0,-1),{status:401});
    if(mode==="response-bom")return new Response("\ufeff"+JSON.stringify(tokens));
    if(mode==="error-bom")return new Response("\ufeff"+JSON.stringify({error:"invalid_credentials"}),{status:401});
    if(mode==="echo")return new Response("Rejected "+(body.password??body.refresh_token),{status:401});
@@ -46,6 +53,8 @@ const server=await falcoProvider(()=>mode,async req=>{
    return json(tokens);
  }
  if(path==="/user/me"){
+   if(mode==="null-choice")return json({organizations:[{id:"org",name:"Branch"},null]});
+   if(mode==="deep-user")return json({metadata,email:original.userEmail,organizations:[{id:"org",name:"Branch"}]});
    if(mode==="missing-account")return json(null);
    if(mode==="missing-user")return json({organizations:[{id:"org",name:"Branch"}]});
    if(mode==="numeric-name")return json({organizations:[{id:"org",name:42}]});
@@ -73,6 +82,7 @@ async function run(args:string[],rust:boolean){
  await updateVault(v=>{
    v.config.profiles.falco=[{name:"demo"}];
    const overrides={
+     "absent-email":{userEmail:undefined},"null-email":{userEmail:null},"typed-email":{userEmail:123},
      "array-expiry":{expiryDate:["0"]},"empty-array":{expiryDate:[]},
      "expired-array":{refreshExpiryDate:[["0"]]},
      expired:{refreshExpiryDate:2},fresh:{expiryDate:4102444800000},
@@ -133,6 +143,13 @@ async function check(args:string[],scenario:string,ok:boolean){
  }catch(e){failures++;console.error(args.join(" "),mode,(e as Error).message.slice(0,950))}
  count++;
 }
+for(const args of [setup,renew]){
+  for(const s of ["deep-two","deep-grant","deep-user","deep-failure","null-error"])
+    await check(args,s,!["deep-failure","null-error"].includes(s));
+}
+for(const s of ["absent-email","null-email","typed-email"])await check(renew,s,true);
+await check(setup,"null-choice",false);
+await check(refresh,"deep-grant",true);
 for(const code of [200,401]){
   for(const args of [setup,renew]){
     for(const path of ["/login","/user/me"])await check(args,"cut:"+code+":"+path,false);
@@ -168,6 +185,15 @@ for(const args of [setup,refresh]){
   assert.notEqual(rejected.status,0);
   assert.match(rejected.err,/Rejected \[redacted\]/);
   assert.deepEqual(rejected.credentials.demo,original);
+}
+for(mode of ["issued-error","truncated-grant"]){
+  for(const args of [setup,renew,refresh]){
+    const rejected=await run(args,true);
+    assert.notEqual(rejected.status,0);
+    assert.match(rejected.err,/\[redacted\]/);
+    assert.deepEqual(rejected.credentials.demo,original);
+    assert.equal(rejected.calls.length,1);
+  }
 }
 mode="bad-echo";
 assert.match((await run(refresh,true)).err,/Unexpected Falco response/);

@@ -26,7 +26,12 @@ struct Api<'a> {
     org: &'a str,
 }
 fn detail(body: &str, private: &[&str]) -> String {
-    let msg = crate::oauth::redact(body.to_owned(), private.iter().copied());
+    preview(&crate::oauth::redact(
+        body.to_owned(),
+        private.iter().copied(),
+    ))
+}
+fn preview(msg: &str) -> String {
     let prefix = msg.encode_utf16().take(200).collect::<Vec<_>>();
     String::from_utf16_lossy(&prefix)
 }
@@ -166,7 +171,7 @@ impl<'a> Api<'a> {
         if body.is_empty() || (billing && body.trim_matches(js_space).is_empty()) {
             return Ok(Value::Null);
         }
-        serde_json::from_str(&body).map_err(|_| {
+        parse_bounded(body.as_bytes()).map_err(|_| {
             Error(
                 "API_ERROR",
                 format!("Falco returned malformed JSON while {what}: {}", detail()),
