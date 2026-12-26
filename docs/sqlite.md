@@ -8,7 +8,12 @@ The root Cargo manifest patches `libsqlite3-sys` with [a local copy](../vendor/l
 
 - Replace `sqlite3/sqlite3.c` with the amalgamation generated below. The SQLite headers and Rust bindings are unchanged.
 - In `build.rs`, enable the limited write grammar, math functions, GeoPoly and percentile functions, and set the variable number limit to 250,000. The install command needs no environment overrides.
+- Enable the session extension, pre-update hook and resumable bulk updates (RBU). Leave Soundex and STAT4 disabled to match Bun. With these settings, `ANALYZE` stores index statistics in `sqlite_stat1` and does not create `sqlite_stat4` or store index samples there.
 - Omit the crate's standalone lockfile, Cargo registry metadata and upgrade notes. The CLI uses the repository lockfile.
+
+## Checking compatibility
+
+`tests/sql.ts` compares the available function names and virtual table modules against the reference CLI in Docker. It runs `ANALYZE` on separate copies of an indexed table and compares the statistics tables, index statistics and query plan. Compiler identification and driver-specific build flags can still differ. SQLx uses unlock notifications, for example.
 
 ## Reproducing the amalgamation
 

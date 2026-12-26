@@ -184,8 +184,10 @@ mod build_bundled {
             .flag("-DSQLITE_ENABLE_GEOPOLY")
             .flag("-DSQLITE_ENABLE_PERCENTILE")
             .flag("-DSQLITE_MAX_VARIABLE_NUMBER=250000")
-            .flag("-DSQLITE_ENABLE_STAT4")
-            .flag("-DSQLITE_SOUNDEX")
+            // The reference engine omits STAT4 samples and the soundex function.
+            .flag("-DSQLITE_ENABLE_PREUPDATE_HOOK")
+            .flag("-DSQLITE_ENABLE_SESSION")
+            .flag("-DSQLITE_ENABLE_RBU")
             .flag("-DSQLITE_THREADSAFE=1")
             .flag("-DSQLITE_USE_URI")
             .flag("-DHAVE_USLEEP=1")

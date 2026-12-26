@@ -49,6 +49,10 @@ queries.push(
   "WITH samples(x) AS (VALUES(3),(2),(NULL),(1),(6)) SELECT median(x) AS med, percentile(x,50) AS p, percentile_cont(x,0.5) AS cont, percentile_disc(x,0.5) AS disc FROM samples",
   "WITH samples(x) AS (VALUES(1),(4),(7)) SELECT x, median(x) OVER (ORDER BY x ROWS 1 PRECEDING) AS rolling FROM samples",
   "SELECT percentile(1,101)", "SELECT median('bad')",
+  "SELECT sqlite_compileoption_used('ENABLE_STAT4') AS stat4, sqlite_compileoption_used('ENABLE_PREUPDATE_HOOK') AS preupdate, sqlite_compileoption_used('ENABLE_SESSION') AS session, sqlite_compileoption_used('ENABLE_RBU') AS rbu",
+  "SELECT soundex('Agentio') AS code",
+  "SELECT group_concat(name ORDER BY name) AS functions FROM (SELECT DISTINCT name FROM pragma_function_list)",
+  "SELECT name FROM pragma_module_list ORDER BY name",
   "SELECT geopoly_area('[[0,0],[4,0],[4,3],[0,0]]') AS area",
 );
 for(const sql of queries) check(["query",sql]);
@@ -143,8 +147,14 @@ function snapshot(file:string){
 }
 jobs("CREATE TABLE jobs(id INTEGER PRIMARY KEY, priority INTEGER, state TEXT)");
 jobs("CREATE TABLE audit(id INTEGER)");
+jobs("CREATE INDEX jobs_priority ON jobs(priority)");
 jobs("CREATE TRIGGER removed AFTER DELETE ON jobs BEGIN INSERT INTO audit VALUES(old.id); END");
 jobs("INSERT INTO jobs VALUES(1,8,'new'),(2,7,'new'),(3,9,'new'),(4,7,'new'),(5,1,'new')");
+// STAT4 builds create a second statistics table and collect index samples.
+jobs("ANALYZE jobs");
+jobs("SELECT name FROM sqlite_schema WHERE name LIKE 'sqlite_stat%' ORDER BY name");
+jobs("SELECT * FROM sqlite_stat1 ORDER BY tbl,idx");
+jobs("EXPLAIN QUERY PLAN SELECT priority FROM jobs WHERE priority=7");
 const changed=jobs("UPDATE jobs SET state='running' WHERE state='new' RETURNING id ORDER BY priority DESC, id LIMIT 2 OFFSET 1",true,"1");
 assert.match(changed,/showing first 1 of 2 rows/);
 jobs("DELETE FROM jobs WHERE state='new' RETURNING id ORDER BY id DESC LIMIT 1");
