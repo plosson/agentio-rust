@@ -2,7 +2,7 @@
 use super::*;
 
 fn read_record(home: &Path) -> Option<(i32, Value)> {
-    let record: Value = serde_json::from_slice(&fs::read(home.join("daemon.json")).ok()?).ok()?;
+    let record: Value = parse_bounded(&fs::read(home.join("daemon.json")).ok()?).ok()?;
     record["url"].as_str()?;
     // JSON numbers such as 123.0 are integer PIDs in the Bun client.
     let pid = record["pid"].as_f64()?;
@@ -68,7 +68,7 @@ fn health(home: &Path) -> (String, Option<Value>) {
         .ok()
         .filter(|r| r.status().is_success())
         .and_then(|mut r| r.body_mut().read_to_vec().ok())
-        .and_then(|bytes| serde_json::from_str(&crate::services::fetch_text(&bytes)).ok())
+        .and_then(|bytes| parse_bounded(crate::services::fetch_text(&bytes).as_bytes()).ok())
         .filter(js_truthy);
     (url.to_owned(), health)
 }

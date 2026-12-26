@@ -1,3 +1,4 @@
+import {nestedMetadata} from "./nested-json";
 import assert from "node:assert/strict";
 import {handleMcp} from "../../src/daemon/mcp";
 
@@ -33,11 +34,12 @@ export async function checkPublicHub(url:string) {
   assert(forwarded.includes("agentio login https://"));
   const endpoint=url+"/mcp";
   const rpc=(method:string,params:any={},id:any=1)=>JSON.stringify({jsonrpc:"2.0",id,method,params});
-  for(const body of ["{","[]","null","{}",'{"jsonrpc":"2.0","result":{}}',
-    '{"jsonrpc":"2.0","method":"notifications/initialized"}',rpc("ping"),rpc("ping",[]),rpc("ping",{},null),
+  const bodies=["{","[]","null","{}",'{"jsonrpc":"2.0","result":{}}',
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}',rpc("ping"),rpc("ping",{extra:nestedMetadata}),rpc("ping",[]),rpc("ping",{},null),
     "\uFEFF"+rpc("ping"),rpc("initialize",{protocolVersion:"2025-06-18"}),rpc("initialize",{protocolVersion:"future"}),
     rpc("tools/list",{},"call"),rpc("unknown"),rpc("tools/call",{name:"no"}),rpc("tools/call",{name:{}}),
-    rpc("tools/call",{name:"install_agentio"}),rpc("initialize",{protocolVersion:"2025-03-26"}),rpc("initialize"),"a".repeat(65537)]){
+    rpc("tools/call",{name:"install_agentio"}),rpc("initialize",{protocolVersion:"2025-03-26"}),rpc("initialize"),"a".repeat(65537)];
+  for(const body of bodies){
     const init={method:"POST",body,headers:{"Content-Type":"application/json"}};
     const ref=await handleMcp(new Request(endpoint,init),"3.61.1");
     const response=await fetch(endpoint,init);
@@ -60,5 +62,5 @@ export async function checkPublicHub(url:string) {
   assert.equal(get.status,405);
   assert.equal(get.headers.get("allow"),"POST");
   assert.equal((await fetch(endpoint,{method:"POST",headers:{origin:"https://other.invalid"},body:rpc("tools/list")})).status,403);
-  console.log("Public UI, per-request nonce, icons, install guide and 20 MCP cases passed");
+  console.log("Public UI, per-request nonce, icons, install guide and "+bodies.length+" MCP body comparisons passed");
 }

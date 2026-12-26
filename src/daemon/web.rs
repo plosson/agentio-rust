@@ -170,7 +170,7 @@ fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
     if req.mcp_too_large() {
         return failure(413, &Value::Null, -32600, "Request too large");
     }
-    let Ok(v) = serde_json::from_str::<Value>(&crate::services::fetch_text(bytes)) else {
+    let Ok(v) = parse_bounded(crate::services::fetch_text(bytes).as_bytes()) else {
         return failure(400, &Value::Null, -32700, "Parse error");
     };
     if v.is_array() {

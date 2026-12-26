@@ -1,3 +1,4 @@
+import {nestedMetadata} from "./nested-json";
 import { strict as assert } from "node:assert";
 import { existsSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -56,6 +57,27 @@ async function exercise(server:string[],writer:string[]){
         assert.equal(response.status,size===cap?201:413,server[0]+" "+size);
         await response.arrayBuffer();
       }
+    }
+    const endpoint=url+"/v1/profiles/secrets/demo";
+    const headers={"content-type":"application/json",authorization:"Bearer "+manager};
+    const replace=(extra:unknown)=>fetch(endpoint,{method:"PUT",headers,
+      body:JSON.stringify({credentials:{values:{SAMPLE:"preserved"},extra},replaceOnly:true})});
+    const arrays=(n:number)=>JSON.parse("[".repeat(n)+"0"+"]".repeat(n));
+    const extra=server===rust?arrays(508):nestedMetadata;
+    const updated=await replace(extra);
+    assert.equal(updated.status,201,await updated.text());
+    if(server===rust){
+      // The PUT body fits in 512 levels, but storing it under credentials.secrets.demo adds two.
+      const rejected=await replace(arrays(509));
+      assert.equal(rejected.status,400);
+      assert.match(await rejected.text(),/nesting/);
+    }
+    const grant=await fetch(endpoint+"/credentials?refresh=false",{method:"POST",headers});
+    assert.equal(grant.status,200);
+    assert.deepEqual((await grant.json()).credentials.extra,extra);
+    for(const reader of [rust,bun]){
+      assert.equal(run(reader,["secrets","get","SAMPLE"],manager).toString(),"preserved");
+      assert.equal(run(reader,["secrets","get","SAMPLE"]).toString(),"preserved");
     }
     run(writer,["secrets","set","LARGE"],manager,payload+"\n");
     for(const reader of [rust,bun]){

@@ -1,3 +1,4 @@
+import {nestedMetadata} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,mkdirSync,rmSync,writeFileSync} from "node:fs";
 import {createHash} from "node:crypto";
@@ -38,6 +39,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,idleTimeout:30,async fetch(req)
  if(mode==="foreign" || (mode==="foreign-write" && req.method==="PUT"))
    return new Response(null,{status:307,headers:{location:foreign.url.href}});
  if(path==="/v1/profiles"){
+   if(mode==="deep-list")return Response.json({profiles:[{service:"secrets",name,readOnly:false,hasCredentials:true}],extra:nestedMetadata});
    if(listingReply)return listingReply();
    if(mode==="timeout")await Bun.sleep(20000);
    const profiles=["secrets","whatsapp","custom"].map(service=>({service,name,readOnly:false,hasCredentials:true}));
@@ -58,6 +60,8 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,idleTimeout:30,async fetch(req)
      return new Response('\ufeff{"credentials":{"values":{"sample":"synthetic"}},"readOnly":false}');
    if(reply==="encoded-valid")return new Response('\ufeff{"credentials":{"values":{"sample":"synthetic"},"label":"\\ud800ok"},"readOnly":false}');
    if(reply==="encoded-invalid")return new Response(Buffer.concat([Buffer.from('{"credentials":{"values":{"sample":"synthetic"},"label":"bad'),Buffer.from([255]),Buffer.from('"}}')]));
+   if(reply==="deep-error")return Response.json({code:"TOKEN_EXPIRED",error:"expired",extra:nestedMetadata},{status:401});
+   if(reply==="deep-grant")return Response.json({credentials:{values:{sample:"synthetic"},extra:nestedMetadata},readOnly:false});
    if(reply==="false")return Response.json({credentials:false});
    if(reply==="zero")return Response.json({credentials:0});
    if(reply==="blank")return Response.json({credentials:""});
@@ -134,6 +138,7 @@ async function check(...args:string[]){
  catch(e){failures++;console.error(mode,args.join(" "),JSON.stringify({expected,actual}).slice(0,900))}
 }
 try{
+ for(mode of ["deep-list","deep-grant","deep-error"])await check("secrets","get","sample","--profile",name);
  for(mode of ["denied","legacy"]){
    await check("mcp","add","sample","invalid-url");
    await check("mcp","remove","unknown");

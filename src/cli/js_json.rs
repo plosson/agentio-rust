@@ -11,9 +11,20 @@ pub(crate) fn parse_bounded(bytes: &[u8]) -> serde_json::Result<Value> {
         other => return other,
     };
     let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
+    if !json_depth_ok(raw.get().as_bytes()) {
+        return Err(error);
+    }
+    let mut decoder = serde_json::Deserializer::from_str(raw.get());
+    decoder.disable_recursion_limit();
+    decoder.into_iter::<Value>().next().ok_or(error)?
+}
+
+/// Input must already be valid JSON, either validated by RawValue or serialized
+/// by serde_json. Check the final document after wrapping credentials, too.
+pub(crate) fn json_depth_ok(bytes: &[u8]) -> bool {
     let mut depth = 0usize;
     let mut string = false;
-    let mut chars = raw.get().bytes();
+    let mut chars = bytes.iter().copied();
     while let Some(c) = chars.next() {
         match c {
             b'\\' if string => {
@@ -23,16 +34,14 @@ pub(crate) fn parse_bounded(bytes: &[u8]) -> serde_json::Result<Value> {
             b'[' | b'{' if !string => {
                 depth += 1;
                 if depth > 512 {
-                    return Err(error);
+                    return false;
                 }
             }
             b']' | b'}' if !string => depth -= 1,
             _ => {}
         }
     }
-    let mut decoder = serde_json::Deserializer::from_str(raw.get());
-    decoder.disable_recursion_limit();
-    decoder.into_iter::<Value>().next().ok_or(error)?
+    true
 }
 
 /// For JSON that will be serialized again: JSON.parse accepts overflowing

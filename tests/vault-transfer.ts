@@ -1,3 +1,4 @@
+import {nestedMetadata} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {encryptVault,decryptVault} from "../../src/vault/crypto";
@@ -105,6 +106,13 @@ async function exercise(binary:string[],home:string){
     config:{extra:"ignored",apiKeys:[],profiles:{secrets:["demo","second","third","fourth"]}},
     credentials:{secrets:{demo:{},second:{},third:{},fourth:{}}}});
   results.partial=await read();
+  const deep={...seed,credentials:{...seed.credentials,secrets:{demo:{values:{sample:"test"},extra:nestedMetadata}}}};
+  await run("nested import",["vault","import"],deep);
+  assert.deepEqual((await read()).credentials.secrets.demo.extra,nestedMetadata);
+  await run("nested select",["vault","set",vault]);
+  await run("nested reopen",["secrets","get","sample","--profile","demo"]);
+  await run("nested export",exportArgs);
+  assert.deepEqual(JSON.parse(await decryptVault(readFileSync(out,"utf8"),key)).credentials.secrets.demo.extra,nestedMetadata);
   return results;
 }
 try{

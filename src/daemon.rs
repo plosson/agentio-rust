@@ -889,7 +889,7 @@ fn parse_object(bytes: &[u8], allow_empty: bool) -> Result<Value> {
     if allow_empty && text.trim_matches(js_space).is_empty() {
         return Ok(json!({}));
     }
-    let body = serde_json::from_str::<Value>(&text).map_err(|_| invalid("Body must be JSON"))?;
+    let body = parse_bounded(text.as_bytes()).map_err(|_| invalid("Body must be JSON"))?;
     if !body.is_object() {
         return Err(invalid("Body must be a JSON object"));
     }

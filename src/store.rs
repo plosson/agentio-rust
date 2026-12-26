@@ -139,7 +139,7 @@ fn decode(s: &str, pw: &str, stored: bool) -> Result<Value> {
         }
     })?;
     let v: Value =
-        serde_json::from_slice(&plain).map_err(|_| corrupt("Vault contents are not valid JSON"))?;
+        parse_bounded(&plain).map_err(|_| corrupt("Vault contents are not valid JSON"))?;
     if !vault::supported_version(&v) {
         let version = vault::version_label(&v);
         return Err(Error(
@@ -240,7 +240,7 @@ pub(crate) fn select_vault(home: &Path, a: &Args) -> Result<()> {
     }
     let encoded = paths::input_file(&path)?;
     let data: Value = crypto::decrypt(encoded.trim_matches(js_space), &pw)
-        .and_then(|plain| serde_json::from_slice(&plain).ok())
+        .and_then(|plain| parse_bounded(&plain).ok())
         .ok_or_else(|| Error("AUTH_FAILED", format!("Could not decrypt {}\nSuggestion: Wrong passphrase, or the file is not an agentio vault",path.display())))?;
     select_path(home, &path, &pw)?;
     if previous.as_ref() == Some(&path) {
@@ -693,6 +693,11 @@ impl Store {
         let plain = Zeroizing::new(
             serde_json::to_vec(&self.data).map_err(|_| config("Unable to serialize vault"))?,
         );
+        // A grant can fit the request limit but exceed the reader's depth
+        // once nested under credentials/service/profile. Never commit it.
+        if !json_depth_ok(&plain) {
+            return Err(invalid("Vault JSON exceeds the nesting limit"));
+        }
         let digest: [u8; 32] = Sha256::digest(&plain).into();
         if self.persisted == Some(digest) {
             return Ok(());

@@ -20,7 +20,7 @@ pub(crate) fn supported_version(data: &Value) -> bool {
 pub fn read(home: &Path, path: &str) -> Option<Value> {
     let pw = stored_password(home)?;
     let plain = crypto::decrypt(fs::read_to_string(path).ok()?.trim_matches(js_space), &pw)?;
-    let data: Value = serde_json::from_slice(&plain).ok()?;
+    let data: Value = crate::cli::parse_bounded(&plain).ok()?;
     (supported_version(&data) && data["config"]["profiles"].is_object()).then_some(data)
 }
 
@@ -342,7 +342,7 @@ pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
         ))?
     };
     let value: Value = crypto::decrypt(blob.trim_matches(js_space), &key)
-        .and_then(|plain| serde_json::from_slice(&plain).ok())
+        .and_then(|plain| crate::cli::parse_bounded(&plain).ok())
         .ok_or_else(|| Error("AUTH_FAILED",
             "Failed to decrypt configuration\nSuggestion: Check that you are using the correct encryption key".into(),
         ))?;

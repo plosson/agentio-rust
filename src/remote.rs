@@ -826,7 +826,7 @@ fn hub_bytes(body: &mut ureq::Body) -> Result<Zeroizing<Vec<u8>>> {
 // is an error before JSON parsing, including for profile writes.
 pub(crate) fn hub_json(body: &mut ureq::Body) -> Result<Value> {
     let bytes = hub_bytes(body)?;
-    Ok(serde_json::from_str(&fetch_text(&bytes)).unwrap_or(Value::Null))
+    Ok(parse_bounded(fetch_text(&bytes).as_bytes()).unwrap_or(Value::Null))
 }
 /// Leave successful bodies untouched so session media can stream directly to disk.
 fn check_response(
@@ -844,7 +844,7 @@ fn check_response(
             .read_to_vec()
             .ok()
             .map(Zeroizing::new)
-            .and_then(|bytes| serde_json::from_str::<Value>(&fetch_text(&bytes)).ok())
+            .and_then(|bytes| parse_bounded(fetch_text(&bytes).as_bytes()).ok())
             .unwrap_or_default();
         const CODES: &[&str] = &[
             "AUTH_FAILED",

@@ -1,3 +1,4 @@
+import {nestedMetadata} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
 
@@ -15,6 +16,7 @@ function probe(port:number){
     switch(path){
       case "/redirect/health":return new Response(null,{status:307,headers:{location:"/locked/health"}});
       case "/loop/health":return new Response(null,{status:302,headers:{location:"/loop/health"}});
+      case "/deep/health":return Response.json({locked:true,uptime:123,extra:nestedMetadata});
       case "/locked/health":return Response.json({locked:true,uptime:123,other:"PRIVATE"});
       case "/unavailable/health":return Response.json({locked:false},{status:503});
       case "/empty/health":return new Response(null,{status:204});
@@ -57,12 +59,12 @@ try{
   const args=[["daemon","status","--json"],["daemon","status"],["doctor"]];
   const record={pid:process.pid,url:custom.url.origin,token:"PRIVATE"};
   for(const [label,raw] of Object.entries({
-    absent:undefined,broken:"{",missing:JSON.stringify({url:record.url}),
+    deep:JSON.stringify({...record,extra:nestedMetadata}),absent:undefined,broken:"{",missing:JSON.stringify({url:record.url}),
     dead:JSON.stringify({...record,pid:2147483647}),
     fractional:JSON.stringify({...record,pid:process.pid+.5}),
     decimal:JSON.stringify(record).replace('"pid":'+process.pid,'"pid":'+process.pid+'.0')
   }))await compare(label,raw,args.slice(0,1));
-  for(const label of ["decimal","large","fraction","locked","redirect","unavailable","empty","broken","bom","legacy","missing","false","zero","blank","null","slow"]){
+  for(const label of ["deep","decimal","large","fraction","locked","redirect","unavailable","empty","broken","bom","legacy","missing","false","zero","blank","null","slow"]){
     await compare(label,JSON.stringify({...record,url:record.url+"/"+label}),label==="slow"?args.slice(0,1):args);
   }
   await compare("loop",JSON.stringify({...record,url:record.url+"/loop"}),args.slice(0,1));
