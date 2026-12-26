@@ -587,14 +587,7 @@ pub enum RenewalHook {
     Mcp,
 }
 impl RenewalHook {
-    pub fn select(
-        cat: &Value,
-        data: &Value,
-        a: &Args,
-        mcp_ids: &[&str],
-    ) -> Result<Option<(Self, String)>> {
-        let svc = a.arg(0)?;
-        let id = renewal_name(data, a)?;
+    pub fn select(cat: &Value, svc: &str, id: &str, mcp_ids: &[&str]) -> Option<Self> {
         let hook = if mcp_ids.contains(&svc) {
             Self::Mcp
         } else if cat["external"][svc]["spec"]["profile"]["reauth"] == true {
@@ -605,9 +598,9 @@ impl RenewalHook {
             eprintln!(
                 "\nSkipping {svc} / {id}: no automatic reauthentication is registered. Run 'agentio {svc} profile add --profile {id}' to update."
             );
-            return Ok(None);
+            return None;
         };
-        Ok(Some((hook, id)))
+        Some(hook)
     }
     pub fn run(
         self,
@@ -670,14 +663,29 @@ pub fn merge_renewal(existing: &Value, mut replacement: Value) -> Value {
     replacement
 }
 pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
+    let id = renewal_name(&store.data, a)?;
+    renew_selected(store, a, cat, &id)
+}
+
+// A bulk selection is already resolved. Never interpret an imported empty
+// name as a request to choose a default from the current vault.
+pub(crate) fn renew_selected(store: Store, a: &Args, cat: &Value, id: &str) -> Result<()> {
     let svc = a.arg(0)?;
+    let present = |data: &Value| {
+        crate::google::items(&data["config"]["profiles"], svc)
+            .iter()
+            .any(|entry| name(entry) == Some(id))
+    };
+    if !present(&store.data) {
+        return Err(gone(svc, id));
+    }
     let ids = local_mcp(&store.data, cat);
-    let Some((hook, id)) = RenewalHook::select(cat, &store.data, a, &ids)? else {
+    let Some(hook) = RenewalHook::select(cat, svc, id, &ids) else {
         return Ok(());
     };
-    crate::usage::local(&store, svc, &id, a);
+    crate::usage::local(&store, svc, id, a);
     let snapshot = store.detach();
-    let existing = &snapshot.data["credentials"][svc][&id];
+    let existing = &snapshot.data["credentials"][svc][id];
     let mcp = &snapshot.data["config"]["mcp"][svc];
     // Match getCredentials() at the hook boundary. Compare the raw grant
     // after sign-in so even a change between absent values is detected.
@@ -686,16 +694,12 @@ pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     } else {
         &Value::Null
     };
-    let replacement = hook.run(cat, a, &id, grant, mcp)?;
+    let replacement = hook.run(cat, a, id, grant, mcp)?;
     let mut store = snapshot.reopen_checked("Profile changed during sign-in")?;
-    if !crate::google::items(&store.data["config"]["profiles"], svc)
-        .iter()
-        .any(|e| name(e) == Some(&id))
-    {
-        return Err(gone(svc, &id));
+    if !present(&store.data) {
+        return Err(gone(svc, id));
     }
-    if &store.data["config"]["mcp"][svc] != mcp || existing != &store.data["credentials"][svc][&id]
-    {
+    if &store.data["config"]["mcp"][svc] != mcp || existing != &store.data["credentials"][svc][id] {
         return Err(config("Profile changed during sign-in"));
     }
     // Publish the catalog and its credentials together, only after the
@@ -706,7 +710,7 @@ pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     put(
         &mut store.data,
         svc,
-        &id,
+        id,
         replacement.credentials,
         None,
         None,

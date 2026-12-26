@@ -61,6 +61,13 @@ for(const binary of ['bun ../src/index.ts',rust]){
   }finally{term.kill()}
 }
 console.log('Interactive renewal selection and nonterminal defaults matched Bun');
+// The status report already selected these names, including legacy empty
+// names. Neither a fresh selection nor a default may replace a chosen row.
+await updateVault(v=>{v.config.profiles.notes=[{name:''},{name:'named'}]});
+const skipped=run(bulk,true);
+assert.match(skipped.err,/Skipping notes \/ :/);
+assert.match(skipped.err,/Skipping notes \/ named:/);
+assert.deepEqual(run(bulk),skipped);
 const creds={
   claude:{key:{kind:'apiKey'},setup:{kind:'setupToken'}},
   chatgpt:{key:{kind:'apiKey'}}, notes:{demo:{}}, kite:{demo:{}},
@@ -72,7 +79,7 @@ await updateVault(v=>{
     v.credentials[service]=Object.fromEntries(Object.entries(profiles).filter(([,c])=>c!==null));
   }
 });
-let comparisons=2;
+let comparisons=3;
 function compare(s:string,token=''){
   const args=['profile','reauth',...s.split(' '),'--no-browser'];
   const actual=run(args,false,token), expected=run(args,true,token);
@@ -252,6 +259,26 @@ await updateVault(v=>{
 });
 compare('renewable bad/name');
 assert.deepEqual((await snapshot()).credentials.renewable['bad/name'],{value:'unchanged'});
+
+// Invalid imported names must reach the exact hook, fail the save, and
+// leave subsequent selections and the owner's permissions intact.
+for(const flags of [bulk,['reauth']]){
+  async function mixed(reference:boolean){
+    await updateVault(v=>{
+      v.config.profiles={renewable:[{name:''},{name:'ok',readOnly:true,description:'keep'},{name:'bad/name'}]};
+      v.credentials={};
+    });
+    const output=run(flags,reference);
+    const {config,credentials}=await snapshot();
+    return {output,profiles:config.profiles.renewable,grants:credentials.renewable};
+  }
+  const expected=await mixed(true);
+  assert.match(expected.output.err,/Invalid profile name ""/);
+  assert.match(expected.output.err,/Invalid profile name "bad\/name"/);
+  assert.deepEqual(expected.grants,{ok:{wasMissing:true,name:'ok',privateKey:'new'}});
+  assert.deepEqual(await mixed(false),expected);
+  comparisons++;
+}
 
 // EOF during bulk renewal must stop before the next hook can run.
 await updateVault(v=>{

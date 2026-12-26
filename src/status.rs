@@ -362,19 +362,10 @@ impl TextOutput {
     }
 }
 
-pub fn reauth(home: std::path::PathBuf, a: &Args, cat: &Value) -> Result<()> {
+pub fn reauth(home: std::path::PathBuf, command: &Args, cat: &Value) -> Result<()> {
     // Keep the checked vault identity across the selection prompt and every hook.
-    let snapshot = Store::open(home.clone(), a)?.detach();
-    let report = local(&home, &snapshot, a, cat)?;
-    renew_invalid(&report, a, |args| {
-        crate::profiles::renew_local(snapshot.reopen()?, args, cat)
-    })
-}
-fn renew_invalid(
-    report: &Value,
-    command: &Args,
-    mut renew: impl FnMut(&Args) -> Result<()>,
-) -> Result<()> {
+    let snapshot = Store::open(home.clone(), command)?.detach();
+    let report = local(&home, &snapshot, command, cat)?;
     let mut invalid = Vec::new();
     for (svc, rows) in report["services"].as_object().unwrap() {
         for row in rows.as_array().unwrap() {
@@ -408,7 +399,10 @@ fn renew_invalid(
             pos: vec![svc.to_owned(), name.to_owned()],
             ..Args::default()
         };
-        if let Err(e) = renew(&args) {
+        let result = snapshot
+            .reopen()
+            .and_then(|store| crate::profiles::renew_selected(store, &args, cat, name));
+        if let Err(e) = result {
             if e.0 == "PROMPT_CLOSED" {
                 return Err(e);
             }

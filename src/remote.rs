@@ -388,7 +388,8 @@ impl Hub {
     ) -> Result<()> {
         let svc = a.arg(0)?;
         let services = crate::google::items(listing, "services");
-        let Some((hook, id)) = crate::profiles::RenewalHook::select(cat, data, a, ids)? else {
+        let id = crate::profiles::renewal_name(data, a)?;
+        let Some(hook) = crate::profiles::RenewalHook::select(cat, svc, &id, ids) else {
             return Ok(());
         };
         let path = route(svc, &id);
