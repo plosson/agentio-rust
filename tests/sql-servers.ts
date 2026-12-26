@@ -13,6 +13,17 @@ function run(native:boolean,args:string[],input="",status=0){
   return {out:child.stdout.toString().replaceAll(/untrusted-data-[a-f0-9-]+/g,"untrusted-data-ID"),err};
 }
 const pg=[
+  "SELECT ARRAY['1'::xid8,'9223372036854775808'::xid8] AS ids, '42'::xid8 AS x",
+  "SELECT ARRAY['1:2:'::pg_snapshot] AS snap, ARRAY['$.a'::jsonpath,NULL] AS paths",
+  "SELECT ARRAY['aa:bb:cc:dd:ee:ff:00:11'::macaddr8] AS macs, ARRAY['(1,2)'::point] AS pts, ARRAY['{1,2,3}'::line] AS lines",
+  "SELECT ARRAY['hi'::char(5),'a'::char(5)] AS padded, ARRAY['a'::\"char\"] AS chars, 'a'::\"char\" AS ch",
+  "SELECT ARRAY[ROW(1,2),ROW(3,4)] AS rows, ROW(1,2) AS rec",
+  "SELECT ARRAY[1.23::float4,-0.0::float4, 1.0e-38::float4] AS floats, ARRAY[0.000000000000123::float8] AS doubles",
+  "SELECT ARRAY['null'::json,'true'::json,'123'::json,'{\"name\":\"a,b\"}'::json] AS data",
+  "SELECT ARRAY['2001-02-04'::date,'infinity'::date,'-infinity'::date] AS d",
+  "SELECT E'it\\'s; still a string' AS text",
+  "SELECT current_setting('extra_float_digits') AS precision, current_setting('DateStyle') AS style, current_setting('client_min_messages') AS messages",
+  "SELECT ARRAY[NULL::xid8] AS empty, ARRAY[NULL::pg_snapshot] AS snap",
   `SELECT '{"over":1e400,"under":1e-500,"literal":"1e400"}'::json AS nested, '[-1e400]'::jsonb AS numbers`,
   `SELECT ARRAY['[1e400]'::json, NULL, '{"n":5}'::json] AS items, ARRAY['[1e400]'::jsonb] AS big`,
   `SELECT ('{"data":'||repeat('[',130)||'{"n":1e400}'||repeat(']',130)||'}')::json AS nested`,
@@ -53,6 +64,21 @@ const pg=[
   "SELECT '{\"a\":true}'::jsonb AS obj, ARRAY['{}'::jsonb,NULL,'[1,2]'::jsonb] AS data, 'hello'::varchar AS label",
 ];
 const my=[
+  "SELECT 2147483647 AS i, 2147483648 AS j, -2147483649 AS k, 4294967296 AS n,18446744073709551615 AS u",
+  "SELECT CAST(2147483648 AS SIGNED) AS s, CAST(2147483648 AS UNSIGNED) AS u, CAST(-1 AS UNSIGNED) AS big",
+  "SELECT 1e-40 AS tiny, CAST(1.234567890123 AS FLOAT) AS f, CAST(1.234567890123 AS DOUBLE) AS d",
+  "SELECT CAST(1 AS JSON) AS n, CAST('null' AS JSON) AS nul, JSON_ARRAY(true, false, 5.2) AS vals",
+  "SELECT b'0' AS z, b'1' AS a, b'111111111' AS b, _binary'hello' AS raw",
+  "SELECT 1/0 AS divzero, CAST('bad' AS DATE) AS dat",
+  "SELECT 'it\\'s; still a string' AS phrase",
+  "SELECT @@session.time_zone as zone, @@session.character_set_connection AS encoding, @@session.collation_connection AS coll",
+  "SELECT CAST('hi' AS CHAR CHARACTER SET binary) AS data, CAST('hi' AS CHAR) AS words",
+  "SELECT ST_AsBinary(ST_GeomFromText('POINT(0 1)')) AS wkb",
+  "SELECT * FROM extra_types",
+  "SELECT 1 AS \"__proto__\", 2 AS \"constructor\", 3 AS \"abc.def\"",
+  "SELECT 'A' = 'A ' AS same, 'ß' = 's' AS equiv, 'Æ'='AE' AS ligature",
+  "SELECT @@sql_mode AS mode, @@session.transaction_isolation AS isolation, @@session.autocommit AS ac",
+  "SELECT 0 || 1 AS bool_or, 0 || 0 AS both_false",
   "SELECT id, d, dt, ts FROM legacy_dates ORDER BY id",
   "SELECT CAST('2020-03-29' AS DATE) AS d, CAST('2020-03-29 03:00:00' AS DATETIME) AS dt",
   "SELECT CAST('0000-00-00' AS DATE) AS d, CAST('0000-00-00 00:00:00' AS DATETIME) AS dt",
@@ -75,6 +101,10 @@ try{
   run(true,["vault","init","--no-migrate"]);
   for(const [name,url,queries] of [
     ["postgres","postgres://postgres:fixture@pg:5432/test",pg],
+    ["localtime","postgres://postgres:fixture@pg:5432/localtime_test",[
+      "SELECT current_setting('TimeZone') AS zone, current_setting('DateStyle') AS style, '02/03/2024'::date AS d, '2024-01-01 01:02:03'::timestamptz AS moment, extract(hour FROM '2024-01-01 01:02:03+00'::timestamptz) AS hour",
+      "SELECT ARRAY['2020-03-29 01:00:00'::timestamptz, '1980-01-01 03:00:00'::timestamptz] AS dates",
+    ]],
     ["mysql","mysql://demo:fixture@my:3306/test",my],
     ["mariadb","mariadb://demo:fixture@my:3306/test",my.slice(-2)],
     ["upper","MYSQL://demo:fixture@my:3306/test",my.slice(-2)],
@@ -114,6 +144,7 @@ try{
     }
     if(name==="mysql"){
       for(const sql of [
+        "CREATE TABLE extra_types (s SET('one','two'), t TINYINT(1), n TINYINT UNSIGNED, m MEDIUMINT UNSIGNED, b BIT(9), f FLOAT, d DECIMAL(32,10), e ENUM('abc','xyz'), fixed CHAR(10), raw VARBINARY(10), txt TEXT); INSERT INTO extra_types VALUES ('one,two',1,255,16777215,511,1.234567890123,15.1234,'abc','space   ',X'0000ff','some text'),('two',-1,0,0,1,-1.23e-6,0,'xyz','',X'','')",
         "CREATE TABLE legacy_dates(id INT, d DATE, dt DATETIME(6), ts TIMESTAMP(6))",
         `SET sql_mode='ALLOW_INVALID_DATES'; INSERT INTO legacy_dates VALUES
           (1,'0000-00-00','0000-00-00 00:00:00','0000-00-00 00:00:00'),
@@ -127,6 +158,13 @@ try{
     }
     for(const readOnly of [false,true]){
       if(readOnly)run(true,["sql","profile","update","--profile",name,"--read-only"]);
+      if(name==="mysql" || name==="postgres"){
+        for(const sql of ["SELECT * FROM missing_table","SELECT no_such_column","SELEC 1"]){
+          const args=["sql","query",sql,"--profile",name];
+          assert.deepEqual(run(true,args,"",5),run(false,args,"",5));
+          count++;
+        }
+      }
       for(const sql of queries){
         const args=["sql","query",sql,"--profile",name];
         const expected=run(false,args);

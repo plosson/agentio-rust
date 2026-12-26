@@ -3,3 +3,8 @@ vendor/libsqlite3-sys/sqlite3/* linguist-generated -whitespace
 vendor/libsqlite3-sys/bindgen-bindings/* linguist-generated -whitespace
 vendor/libsqlite3-sys/sqlcipher/* linguist-generated -whitespace
 vendor/libsqlite3-sys/wrapper_ext.h whitespace=-blank-at-eof
+vendor/sqlx-postgres/** linguist-vendored
+# Preserve upstream fixtures and Markdown hard line breaks byte for byte.
+vendor/sqlx-postgres/src/connection/describe.rs whitespace=-blank-at-eol
+vendor/sqlx-postgres/src/testing/mod.rs whitespace=-blank-at-eol
+vendor/sqlx-postgres/src/types/*-range.md whitespace=-blank-at-eol

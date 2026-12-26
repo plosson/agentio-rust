@@ -9,7 +9,7 @@ pub fn block<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<
         .build()?
         .block_on(future)
 }
-fn single(sql: &str) -> Result<()> {
+fn single(sql: &str, server: bool) -> Result<()> {
     let mut chars = sql.chars().peekable();
     let mut code = String::new();
     while let Some(c) = chars.next() {
@@ -36,7 +36,11 @@ fn single(sql: &str) -> Result<()> {
             }
             ('\'' | '"' | '`', _) => {
                 while let Some(ch) = chars.next() {
-                    if ch == c {
+                    // PostgreSQL escape strings and MySQL strings allow escaped
+                    // quotes. Server-side prepare still enforces a single statement.
+                    if server && ch == '\\' {
+                        chars.next();
+                    } else if ch == c {
                         if chars.peek() == Some(&c) {
                             chars.next();
                         } else {
@@ -98,11 +102,11 @@ fn readonly_statement_controls() {
         "PRAGMA query_only=OFF",
         "SELECT 1; SELECT 2",
     ] {
-        assert_eq!(single(sql).unwrap_err().0, "PERMISSION_DENIED");
+        assert_eq!(single(sql, false).unwrap_err().0, "PERMISSION_DENIED");
     }
     // Database read-only policy still applies to these statements.
     for sql in ["SELECT 1 AS start", "UPDATE t SET x=1"] {
-        single(sql).unwrap();
+        single(sql, false).unwrap();
     }
 }
 
@@ -309,15 +313,22 @@ async fn execute(
     readonly: bool,
     limit: usize,
 ) -> Result<(Vec<Value>, usize)> {
-    if readonly {
-        single(query)?
-    }
     let (scheme, address) = if url == ":memory:" {
         ("sqlite", url)
     } else {
         url.split_once(':').unwrap_or_default()
     };
-    match scheme.to_ascii_lowercase().as_str() {
+    let scheme = scheme.to_ascii_lowercase();
+    if readonly {
+        single(
+            query,
+            matches!(
+                scheme.as_str(),
+                "postgres" | "postgresql" | "mysql" | "mariadb"
+            ),
+        )?;
+    }
+    match scheme.as_str() {
         "sqlite" | "file" => {
             let opts = sqlite_options(address, readonly)?;
             let mut db = SqliteConnection::connect_with(&opts)
@@ -326,7 +337,13 @@ async fn execute(
             sqlite_query(&mut db, query, readonly, limit).await
         }
         "postgres" | "postgresql" => {
-            let mut db = PgConnection::connect(url).await.map_err(failure)?;
+            let options = url
+                .parse::<sqlx::postgres::PgConnectOptions>()
+                .map_err(failure)?
+                .extra_float_digits(None);
+            let mut db = PgConnection::connect_with(&options)
+                .await
+                .map_err(failure)?;
             server::execute::<sqlx::Postgres>(
                 &mut db,
                 "BEGIN READ ONLY",
@@ -339,7 +356,23 @@ async fn execute(
         }
         "mysql" | "mariadb" => {
             let endpoint = format!("mysql:{address}");
-            let mut db = MySqlConnection::connect(&endpoint).await.map_err(failure)?;
+            let mut options = endpoint
+                .parse::<sqlx::mysql::MySqlConnectOptions>()
+                .map_err(failure)?
+                .pipes_as_concat(false)
+                .no_engine_substitution(false);
+            if options.get_charset() == "utf8mb4" && options.get_collation().is_none() {
+                options = options.collation("utf8mb4_general_ci");
+            }
+            let mut db = MySqlConnection::connect_with(&options)
+                .await
+                .map_err(failure)?;
+            // SQLx also negotiates IGNORE_SPACE in the handshake. Restore
+            // server SQL semantics before accepting any user statements.
+            sqlx::raw_sql("SET SESSION sql_mode = DEFAULT")
+                .execute(&mut db)
+                .await
+                .map_err(failure)?;
             server::execute::<sqlx::MySql>(
                 &mut db,
                 "START TRANSACTION READ ONLY",

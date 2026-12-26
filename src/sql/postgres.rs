@@ -23,6 +23,9 @@ pub(super) fn row(r: &PgRow) -> Result<Value> {
         let kind = match col.type_info().oid().map(|oid| oid.0) {
             Some(28 | 29) => "OID", // xid, cid
             Some(1011 | 1012) => "OID[]",
+            // The Bun driver leaves anonymous record arrays in PostgreSQL text format.
+            Some(2287) => "RECORD",
+            Some(271 | 5039) => "TEXT[]", // xid8[], pg_snapshot[]
             // XML, vector, catalog reference, text search and multirange arrays
             Some(
                 143
