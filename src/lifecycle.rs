@@ -45,7 +45,9 @@ fn numeric_value(value: &Value) -> Option<f64> {
         Value::String(s) if s.trim_matches(js_space).is_empty() => Some(0.0),
         Value::String(s) => numeric_option(s),
         Value::Number(n) => n.as_f64(),
-        _ => None,
+        // JavaScript converts arrays through their comma-joined string.
+        Value::Array(values) => numeric_value(&Value::String(js_join(values, ","))),
+        Value::Object(_) => None,
     }
 }
 
@@ -53,10 +55,18 @@ fn numeric_value(value: &Value) -> Option<f64> {
 /// the numeric lifetime in milliseconds. An omitted or malformed lifetime
 /// becomes JSON null, so a later lookup treats the grant as stale.
 pub(crate) fn token_expiry(response: &Value) -> Value {
-    let Some(seconds) = response.get("expires_in").and_then(numeric_value) else {
+    expiry_from_seconds(
+        chrono::Utc::now().timestamp_millis(),
+        response.get("expires_in"),
+    )
+}
+
+/// A provider rotating both tokens uses the same issuance time for the pair.
+pub(crate) fn expiry_from_seconds(issued: i64, lifetime: Option<&Value>) -> Value {
+    let Some(seconds) = lifetime.and_then(numeric_value) else {
         return Value::Null;
     };
-    expiry_millis(chrono::Utc::now().timestamp_millis() as f64 + seconds * 1000.0)
+    expiry_millis(issued as f64 + seconds * 1000.0)
 }
 
 /// Preserve sub-millisecond expirations from fractional OAuth lifetimes
@@ -235,6 +245,13 @@ fn expiry_buffers_and_forced_refresh() {
     use Refresh::*;
     use serde_json::json;
     assert!(Local.due_at(42, Some(&json!("300042")), false));
+    assert!(Local.due_at(42, Some(&json!([])), false));
+    assert!(Local.due_at(42, Some(&json!([["300042"]])), false));
+    assert!(!Local.due_at(42, Some(&json!([1, 2])), true));
+    assert_eq!(
+        expiry_from_seconds(42, Some(&json!("0.0625"))),
+        json!(104.5)
+    );
     assert!(!Local.due_at(42, Some(&json!(300042.1)), true));
     assert!(Hub.due_at(42, Some(&Value::Null), false));
     assert!(!Hub.due_at(42, Some(&json!("bad")), true));

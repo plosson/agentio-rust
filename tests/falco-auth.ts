@@ -9,12 +9,33 @@ const {updateVault,clearVaultCache,loadVault}=await import("../../src/vault/vaul
 let mode="",calls:any[]=[],count=0,failures=0;
 const original={userEmail:"user@example.test",userId:"u1",organizationId:"org",organizationName:"Old name",accessToken:"old-access",refreshToken:"old-refresh",expiryDate:1,refreshExpiryDate:4102444800000};
 const tokens={access_token:"new-access",refresh_token:"new-refresh",expires_in:3600,refresh_token_expires_in:7200};
+const lifetimes:Record<string,[string|number,string|number]>={
+  strings:["3800","7000"],fractional:[30.125,120.0625],zero:[0,100],negative:[-60,120]
+};
+let foreignCalls=0;
+const foreign=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){foreignCalls++;return Response.json(tokens)}});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
- const path=new URL(req.url).pathname;
+ const route=new URL(req.url).pathname;
+ const path=route.replace(/^\/moved\//,"/");
  const body=req.method==="GET"?null:path==="/oauth2/token"?Object.fromEntries(await req.formData()):await req.json();
- calls.push([path,req.method,body,req.headers.get("authorization")]);
+ calls.push([route,req.method,body,req.headers.get("authorization")]);
+ if(["/login","/oauth2/token","/revoke-refresh-token"].includes(path)&&route===path){
+   if(mode.startsWith("redirect-"))return new Response(null,{status:Number(mode.slice(9)),headers:{location:"/moved"+path}});
+   if(mode.startsWith("foreign-"))return new Response(null,{status:Number(mode.slice(8)),headers:{location:foreign.url.origin+path}});
+ }
  const json=Response.json,fail=(error:string)=>json({error},{status:401});
  if(path==="/login"||path==="/oauth2/token"){
+   if(mode==="response-bom")return new Response("\ufeff"+JSON.stringify(tokens));
+   if(mode==="error-bom")return new Response("\ufeff"+JSON.stringify({error:"invalid_credentials"}),{status:401});
+   if(mode==="echo")return new Response("Rejected "+(body.password??body.refresh_token),{status:401});
+   if(mode==="bad-echo")return new Response(body.refresh_token);
+   if(mode==="invalid-json")return new Response("not JSON");
+   if(mode==="null")return json(null);
+   if(mode==="no-body")return new Response(null,{status:204});
+   if(lifetimes[mode]){
+     const [expires_in,refresh_token_expires_in]=lifetimes[mode];
+     return json({...tokens,expires_in,refresh_token_expires_in});
+   }
    if(mode==="fail")return fail("invalid_credentials");
    if(mode==="repeat"||(["two","badcode"].includes(mode)&&!body.twoFaCode))return fail("two_factor_required");
    if(mode==="badcode")return fail("invalid_two_factor_code");
@@ -33,7 +54,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(path==="/peppol/documents/org")return json([]);
  return new Response("unexpected",{status:404});
 }});
-process.env.FALCO_FIXTURE=server.url.origin;
+const closed=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response()}});
+const refused=closed.url.origin;
+closed.stop(true);
 const setup=["falco","profile","add"],renew=["profile","reauth","falco","demo"],refresh=["falco","peppol","list","--profile","demo"];
 async function run(args:string[],rust:boolean){
  calls=[];
@@ -41,6 +64,8 @@ async function run(args:string[],rust:boolean){
  await updateVault(v=>{
    v.config.profiles.falco=[{name:"demo"}];
    const overrides={
+     "array-expiry":{expiryDate:["0"]},"empty-array":{expiryDate:[]},
+     "expired-array":{refreshExpiryDate:[["0"]]},
      expired:{refreshExpiryDate:2},fresh:{expiryDate:4102444800000},
      "expired-string":{refreshExpiryDate:"2"},"expired-null":{refreshExpiryDate:null},
      "fresh-string":{expiryDate:"4102444800000"},"malformed-date":{expiryDate:"invalid"}
@@ -53,7 +78,8 @@ async function run(args:string[],rust:boolean){
  ]);
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
  ["bun","--preload","./tests/falco-preload.ts","../src/index.ts",...args];
- const child=Bun.spawn(cmd,{env:{...process.env,FALCO_CASE:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
+ const start=Date.now();
+ const child=Bun.spawn(cmd,{env:{...process.env,FALCO_FIXTURE:mode==="offline"?refused:server.url.origin,FALCO_CASE:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
  // The line reader and masked editor own stdin in turn. Answer each only
  // once it has actually displayed the prompt, just as a user would.
  async function capture(stream:ReadableStream<Uint8Array>){
@@ -71,15 +97,17 @@ async function run(args:string[],rust:boolean){
  }
  const [status,text,stderr]=await Promise.all([child.exited,capture(child.stdout),capture(child.stderr)]);
  const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
- assert(stdout!==undefined&&![tokens.access_token,tokens.refresh_token,"fixture-secret","478291"].some(s=>stdout.includes(s)||stderr.includes(s)));
+ assert(stdout!==undefined&&![tokens.access_token,tokens.refresh_token,original.accessToken,original.refreshToken,"fixture-secret","478291"].some(s=>stdout.includes(s)||stderr.includes(s)));
  clearVaultCache();
  const v=await loadVault(),credentials=v.credentials.falco;
  for(const c of Object.values(credentials) as any[]){
    if(c.accessToken===tokens.access_token){
-     for(const [k,seconds] of [["expiryDate",3600],["refreshExpiryDate",7200]] as const){
-       assert(Math.abs(Date.now()+seconds*1000-c[k])<10000);
-       c[k]=seconds;
-     }
+     const [access,refresh]=(lifetimes[mode]??[3600,7200]).map(Number);
+     const issued=c.expiryDate-access*1000;
+     assert(issued>=start&&issued<=Date.now());
+     assert.equal(c.refreshExpiryDate,issued+refresh*1000);
+     c.expiryDate=access;
+     c.refreshExpiryDate=refresh;
    }
  }
  return {status,stdout,err:stderr,calls,credentials,profiles:v.config.profiles.falco};
@@ -91,7 +119,7 @@ async function check(args:string[],scenario:string,ok:boolean){
   assert.deepEqual(actual,expected);
   assert.equal(expected.status===0,ok,expected.err);
   if(!ok)assert(!actual.calls.some(c=>c[0]==="/revoke-refresh-token"));
-  if(ok&&args===renew)assert.equal(actual.calls.at(-1)[0],"/revoke-refresh-token");
+  if(ok&&args===renew)assert(actual.calls.at(-1)[0].endsWith("/revoke-refresh-token"));
  }catch(e){failures++;console.error(args.join(" "),mode,(e as Error).message.slice(0,950))}
  count++;
 }
@@ -100,6 +128,32 @@ await check([...setup,"--profile","reader","--read-only"],"",true);
 for(const s of ["","two","none","forbidden","revoke-error","fail","missing"])await check(renew,s,["","two","revoke-error"].includes(s));
 for(const s of ["","fresh","fail","missing","expired"])await check(refresh,s,["","fresh"].includes(s));
 for(const s of ["expired-string","expired-null","fresh-string","malformed-date"])await check(refresh,s,["fresh-string","malformed-date"].includes(s));
+for(const s of ["array-expiry","empty-array","expired-array"])await check(refresh,s,s!=="expired-array");
+for(const args of [setup,refresh]){
+  for(const s of [...Object.keys(lifetimes),"response-bom"])await check(args,s,true);
+  for(const s of ["error-bom","invalid-json","null","no-body","offline"])await check(args,s,false);
+}
+for(const status of [301,302,303,307,308]){
+  for(const args of [renew,refresh]){
+    await check(args,"redirect-"+status,true);
+    mode="foreign-"+status;
+    const rejected=await run(args,true);
+    assert.notEqual(rejected.status,0);
+    assert.equal(rejected.calls.length,1);
+    assert.deepEqual(rejected.credentials.demo,original);
+  }
+}
+mode="echo";
+for(const args of [setup,refresh]){
+  const rejected=await run(args,true);
+  assert.notEqual(rejected.status,0);
+  assert.match(rejected.err,/Rejected \[redacted\]/);
+  assert.deepEqual(rejected.credentials.demo,original);
+}
+mode="bad-echo";
+assert.match((await run(refresh,true)).err,/Unexpected Falco response/);
+assert.equal(foreignCalls,0);
+foreign.stop(true);
 server.stop(true);rmSync(home,{recursive:true,force:true});
 assert.equal(failures,0);
 console.log("Matched "+count+" Falco setup, sign-in and token rotation cases");

@@ -9,12 +9,70 @@ fn endpoint(path: &str) -> String {
     }
     format!("{AUTH}/{path}")
 }
+// A login, token exchange or revocation carries private material. Replay
+// only to the same origin, with one timeout covering the entire chain.
+fn post(path: &str, content_type: &str, body: String) -> Result<ureq::http::Response<ureq::Body>> {
+    let agent = http();
+    let payload = zeroize::Zeroizing::new(body);
+    let accept = if content_type == "application/json" {
+        "application/json"
+    } else {
+        "*/*"
+    };
+    services::follow_redirects(
+        "POST",
+        &endpoint(path),
+        std::time::Duration::from_secs(60),
+        services::FETCH_REDIRECT_LIMIT,
+        |method, url, authorized, remaining| {
+            if !authorized {
+                return Err(Error(
+                    "NETWORK_ERROR",
+                    "Refusing a cross-origin Falco redirect".into(),
+                ));
+            }
+            if method == "GET" {
+                agent
+                    .get(url)
+                    .config()
+                    .timeout_global(Some(remaining))
+                    .build()
+                    .header("Accept", accept)
+                    .call()
+            } else {
+                agent
+                    .post(url)
+                    .config()
+                    .timeout_global(Some(remaining))
+                    .build()
+                    .header("Accept", accept)
+                    .header("Content-Type", content_type)
+                    .send(payload.as_bytes())
+            }
+            .map_err(|e| {
+                Error(
+                    "NETWORK_ERROR",
+                    services::fetch_reason(url, e)
+                        .unwrap_or_else(|| "Service request failed".into()),
+                )
+            })
+        },
+    )
+    .map_err(|e| Error("NETWORK_ERROR", format!("Could not reach Falco: {}", e.1)))
+}
+fn response_text(res: &mut ureq::http::Response<ureq::Body>) -> Result<String> {
+    let bytes = res
+        .body_mut()
+        .with_config()
+        .limit(4 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|_| malformed())?;
+    Ok(services::fetch_text(&bytes).into_owned())
+}
 fn detail(body: &str, private: &[&str]) -> String {
-    let mut msg = body.to_string();
-    for secret in private.iter().filter(|s| !s.is_empty()) {
-        msg = msg.replace(secret, "[redacted]");
-    }
-    msg.chars().take(200).collect()
+    let msg = crate::oauth::redact(body.to_owned(), private.iter().copied());
+    let prefix = msg.encode_utf16().take(200).collect::<Vec<_>>();
+    String::from_utf16_lossy(&prefix)
 }
 fn credentials(mut c: Value, v: &Value) -> Result<Value> {
     let missing = [
@@ -45,17 +103,11 @@ fn credentials(mut c: Value, v: &Value) -> Result<Value> {
             "refresh_token_expires_in",
         ),
     ] {
-        let ms = v[ttl]
-            .as_i64()
-            .filter(|n| *n > 0)
-            .and_then(|n| n.checked_mul(1000))
-            .and_then(|n| now.checked_add(n))
-            .ok_or_else(malformed)?;
         if text(v, src).is_empty() {
             return Err(malformed());
         }
         c[key] = v[src].clone();
-        c[expires] = json!(ms)
+        c[expires] = crate::lifecycle::expiry_from_seconds(now, v.get(ttl));
     }
     Ok(c)
 }
@@ -84,16 +136,13 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
         ))
     }
     body.push_str(&format!("--{boundary}--\r\n"));
-    let mut r = http()
-        .post(endpoint("oauth2/token"))
-        .header(
-            "Content-Type",
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .send(body.as_bytes())
-        .map_err(|_| Error("NETWORK_ERROR", "Falco refresh failed".into()))?;
+    let mut r = post(
+        "oauth2/token",
+        &format!("multipart/form-data; boundary={boundary}"),
+        body,
+    )?;
     let status = r.status();
-    let raw = r.body_mut().read_to_string().map_err(|_| malformed())?;
+    let raw = response_text(&mut r)?;
     if !status.is_success() {
         let reason = detail(&raw, &[text(c, "accessToken"), text(c, "refreshToken")]);
         return Err(Error(
@@ -104,11 +153,28 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
             ),
         ));
     }
-    credentials(
-        c.clone(),
-        &serde_json::from_str(&raw).map_err(|_| malformed())?,
-    )
-    .map(Some)
+    let payload: Value = if raw.is_empty() {
+        if matches!(status.as_u16(), 204 | 205) {
+            return Err(Error("API_ERROR", "Unexpected end of JSON input".into()));
+        }
+        Value::Null
+    } else {
+        serde_json::from_str(&raw).map_err(|e| {
+            // A parse diagnostic may quote an identifier from a malformed grant.
+            let private = [text(c, "accessToken"), text(c, "refreshToken")];
+            if private.iter().any(|s| !s.is_empty() && raw.contains(s)) {
+                return malformed();
+            }
+            Error("API_ERROR", services::json_parse_error(&raw, &e))
+        })?
+    };
+    if payload.is_null() {
+        return Err(Error(
+            "API_ERROR",
+            "null is not an object (evaluating 'raw[field]')".into(),
+        ));
+    }
+    credentials(c.clone(), &payload).map(Some)
 }
 fn login(existing: &Value, email: &str) -> Result<Value> {
     let mut questions = setup::Questions::default();
@@ -116,11 +182,10 @@ fn login(existing: &Value, email: &str) -> Result<Value> {
         zeroize::Zeroizing::new(questions.ask(&json!({"label":"Password","kind":"secret"}))?);
     let mut code: Option<String> = None;
     loop {
-        let mut res=http().post(endpoint("login")).header("Accept","application/json")
-          .send_json(json!({"userName":email,"password":password.as_str(),"twoFaCode":code,"brand":"falco","impersonate":null,"scopes":["myhorus","billing","falco","oclaf"]}))
-          .map_err(|_|Error("NETWORK_ERROR","Could not contact Falco".into()))?;
+        let body = json!({"userName":email,"password":password.as_str(),"twoFaCode":code,"brand":"falco","impersonate":null,"scopes":["myhorus","billing","falco","oclaf"]});
+        let mut res = post("login", "application/json", body.to_string())?;
         let status = res.status();
-        let raw = res.body_mut().read_to_string().map_err(|_| malformed())?;
+        let raw = response_text(&mut res)?;
         let v: Value = serde_json::from_str(&raw).unwrap_or_default();
         if status.is_success() {
             if v.is_null() {
@@ -205,10 +270,11 @@ pub fn renew(_: &Args, id: &str, c: &Value) -> Result<Value> {
         .as_str()
         .filter(|s| !s.is_empty() && *s != text(&next, "refreshToken"))
     {
-        let _ = http()
-            .post(endpoint("revoke-refresh-token"))
-            .header("Accept", "application/json")
-            .send_json(json!({"RefreshToken":old}));
+        let _ = post(
+            "revoke-refresh-token",
+            "application/json",
+            json!({"RefreshToken":old}).to_string(),
+        );
     }
     eprintln!("  Done ({info})");
     Ok(next)

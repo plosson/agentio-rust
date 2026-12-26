@@ -39,3 +39,23 @@ fn compare_bun_falco_peppol() {
 fn compare_bun_falco_auth() {
     compare("tests/falco-auth.ts")
 }
+
+#[test]
+#[ignore = "Loopback hub for Falco rotation comparisons"]
+fn hub_fixture() {
+    crate::cli_main(&[
+        "daemon",
+        "start",
+        "--json",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+    ]);
+}
+
+#[test]
+#[ignore = "uses the pinned Bun source in Docker"]
+fn compare_bun_falco_hub() {
+    compare("tests/falco-hub.ts")
+}
