@@ -11,6 +11,13 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
 const credentials={accessToken:"synthetic-github-token",username:"demo",email:null};
 const keys=sodium.crypto_box_keypair(),format=sodium.base64_variants.ORIGINAL;
 let profiles:{name:string,readOnly:boolean}[]=[],readOnly=false,deny=false,calls:string[]=[],key="",exported:any;
+const badKeys:Record<string,unknown>={
+  "null-response":null,"no-key":{},"null-key":{key:null},"numeric-key":{key:42},
+  "empty-key":{key:""},"short-key":{key:"YWJjZA=="},"long-key":{key:"QUJD".repeat(12)},
+  "unpadded-key":{key:"YWJjZA"},"invalid-character":{key:"YW JjZA=="}, "bad-padding":{key:"AB=="},
+  "invalid-start":{key:"???"},"trailing-input":{key:"AA==!"},"second-key":{key:"not-base64"}
+};
+let badKey="";
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=new URL(req.url).pathname;
   calls.push(req.method+" "+path);
@@ -18,6 +25,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path==="/v1/profiles/github/demo/credentials")return Response.json({credentials,readOnly});
   assert.equal(req.headers.get("authorization"),"Bearer "+credentials.accessToken);
   assert(path.startsWith("/repos/owner/repo/actions/secrets/"));
+  if(req.method==="GET"&&badKey&&(badKey!=="second-key"||key))return Response.json(badKeys[badKey]);
   if(req.method==="GET")return Response.json({key_id:"fixture",key:sodium.to_base64(keys.publicKey,format)});
   if(deny&&path.endsWith("AGENTIO_CONFIG"))return Response.json({message:"Denied"},{status:403});
   if(req.method==="PUT"){
@@ -45,7 +53,8 @@ try{
   assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);
   const vault=readFileSync(home+"/vault.path","utf8").trim();
   let count=0;
-  for(const mode of ["success","reader","missing","invalid","denied","ambiguous","named","cut-public","cut-first","cut-denied","cut-second"]){
+  for(const mode of ["success","reader","missing","invalid","denied","ambiguous","named","cut-public","cut-first","cut-denied","cut-second",...Object.keys(badKeys)]){
+    badKey=Object.hasOwn(badKeys,mode)?mode:"";
     cutoff=mode.startsWith("cut-")?mode:"";
     readOnly=mode==="reader";deny=mode==="denied";
     profiles=[{name:"demo",readOnly}];
@@ -58,6 +67,7 @@ try{
     const raw=JSON.stringify(data).replace('"2":"two","10":"ten"','"10":"ten","2":"two"');
     const seed=await encryptVault(raw,phrase);
     for(const remote of [false,true])for(const op of ["install","uninstall"]){
+      if(badKey&&(remote||op!=="install"))continue;
       if(cutoff&&(remote&&op==="install"||mode==="cut-public"&&op==="uninstall"))continue;
       if(remote&&deny&&op==="install")continue;
       const args=["github",op,mode==="invalid"?"broken":"owner/repo"];
@@ -79,6 +89,12 @@ try{
         return {code,out,err,calls};
       }
       const expected=await run(false);
+      if(badKey){
+        assert.equal(expected.code,1);
+        assert.equal(expected.calls.length,badKey==="second-key"?3:1);
+        assert.equal(expected.calls.at(-1),"GET /repos/owner/repo/actions/secrets/public-key");
+        assert.equal(expected.out,"");
+      }
       if(cutoff){
         assert.match(expected.err,/ECONNRESET/);
         const requests=expected.calls.filter(c=>c.includes("/repos/"));

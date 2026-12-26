@@ -28,15 +28,38 @@ pub fn repository(a: &Args) -> Result<&str> {
     Ok(repo)
 }
 fn sealed(key: &Value, secret: &str) -> Result<Value> {
-    let bad = || config("Invalid GitHub Actions public key");
-    let raw = STANDARD.decode(text(key, "key")).map_err(|_| bad())?;
-    let public = PublicKey::from_slice(&raw).map_err(|_| bad())?;
+    if key.is_null() {
+        return Err(js_missing_object(Some(key), "publicKey.key"));
+    }
+    let invalid_key = |reason: &str| Error("UNKNOWN_ERROR", reason.into());
+    let encoded = match &key["key"] {
+        Value::String(value) => value,
+        Value::Null => return Err(invalid_key("input cannot be null or undefined")),
+        _ => return Err(invalid_key("unsupported input type for input")),
+    };
+    let raw = STANDARD.decode(encoded).map_err(|_| {
+        // libsodium reports a complete base64 prefix followed by unused
+        // input separately from an invalid or unfinished quartet.
+        let end = encoded
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            .count();
+        let padded = end.next_multiple_of(4);
+        if padded < encoded.len() && STANDARD.decode(&encoded.as_bytes()[..padded]).is_ok() {
+            invalid_key("incomplete input")
+        } else {
+            invalid_key("invalid input")
+        }
+    })?;
+    let public =
+        PublicKey::from_slice(&raw).map_err(|_| invalid_key("invalid publicKey length"))?;
+    let key_id = key["key_id"]
+        .as_str()
+        .ok_or_else(|| config("Invalid GitHub Actions public key"))?;
     let ciphertext = public
         .seal(&mut OsRng, secret.as_bytes())
         .map_err(|_| config("Could not encrypt GitHub secret"))?;
-    Ok(
-        json!({"encrypted_value":STANDARD.encode(ciphertext),"key_id":key["key_id"].as_str().ok_or_else(bad)?}),
-    )
+    Ok(json!({"encrypted_value":STANDARD.encode(ciphertext),"key_id":key_id}))
 }
 
 pub(super) fn run(backend: Backend, ctx: &Context) -> Result<()> {
