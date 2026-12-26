@@ -32,18 +32,25 @@ fn download(url: &str, file: &str) -> Result<()> {
                 && u.password().is_none()
         })
         .ok_or_else(|| invalid("Invalid cover URL"))?;
-    let client: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(126)
-        .http_status_as_error(false)
-        .timeout_global(Some(std::time::Duration::from_secs(60)))
-        .build()
-        .into();
-    let mut response = client.get(endpoint.as_str()).call().map_err(|e| {
-        Error(
-            "UNKNOWN_ERROR",
-            crate::services::fetch_reason(url, e).unwrap_or_else(|| "Cannot download cover".into()),
-        )
-    })?;
+    let mut response = services::follow_redirects(
+        "GET",
+        endpoint.as_str(),
+        std::time::Duration::from_secs(60),
+        services::FETCH_REDIRECT_LIMIT,
+        |_, url, _, remaining| {
+            services::http_agent(remaining)
+                .get(url)
+                .call()
+                .map_err(|e| {
+                    Error(
+                        "UNKNOWN_ERROR",
+                        services::fetch_reason(url, e)
+                            .unwrap_or_else(|| "Cannot download cover".into()),
+                    )
+                })
+        },
+    )
+    .map_err(|Error(_, detail)| Error("UNKNOWN_ERROR", detail))?;
     // Bun writes the fetched bytes, including response bodies with a non-2xx
     // status. Finish the transfer before touching an existing destination.
     let mut spool = tempfile::tempfile()?;
@@ -76,7 +83,26 @@ pub(super) fn run(ctx: &Context, api: &Api, path: &str, uri: &str) -> Result<()>
     if let Some(file) = a.get("output").filter(|s| !s.is_empty()) {
         return download(text(&images[0], "url"), file);
     }
-    for img in images.as_array().into_iter().flatten() {
+    let rows = match &images {
+        Value::Array(rows) => rows,
+        // JavaScript iterates strings by code point. Each character lacks all three fields.
+        Value::String(s) => {
+            for _ in s.chars() {
+                println!("?x?  undefined");
+            }
+            return Ok(());
+        }
+        other => {
+            let kind = match other {
+                Value::Number(_) => "number".to_owned(),
+                Value::Object(_) => "{}".to_owned(),
+                _ => js_label(other),
+            };
+            return Err(Error("UNKNOWN_ERROR", format!("{kind} is not iterable")));
+        }
+    };
+    for img in rows {
+        decode::required(Some(img), "img.width")?;
         let dimension = |k: &str| {
             if img[k].is_null() {
                 "?".to_owned()

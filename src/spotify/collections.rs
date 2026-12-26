@@ -468,6 +468,17 @@ fn export(pl: &Value, rows: &[Value], fmt: &str) -> Result<()> {
     }
     Ok(())
 }
+// Owner IDs come from separate JSON responses. Only primitives can be
+// strictly equal, and an omitted field is distinct from an explicit null.
+fn owned_by(playlist: &Value, me: &Value) -> bool {
+    let owner = playlist.get("ownerId");
+    match (owner, me.get("id")) {
+        (Some(Value::Number(a)), Some(Value::Number(b))) => a.as_f64() == b.as_f64(),
+        (Some(Value::Object(_) | Value::Array(_)), _) => false,
+        (a, b) => a == b,
+    }
+}
+
 pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
     let op = a.path[2].as_str();
@@ -491,7 +502,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             rows = found;
         } else {
             rows.retain(|p| {
-                (!a.has("owned") || p["ownerId"] == me["id"])
+                (!a.has("owned") || owned_by(p, &me))
                     && (!a.has("collaborative") || js_truthy(&p["collaborative"]))
             });
         }
@@ -525,7 +536,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         vec![]
     };
     if matches!(op, "replace" | "delete") && !a.has("yes") {
-        let name = text(&pl, "name");
+        let name = js_field(&pl, "name");
         let question = if op == "replace" {
             format!(
                 "Replace all items in \"{name}\" with {} URI(s)?",
@@ -715,8 +726,8 @@ fn library_search(api: &Api, a: &Args) -> Result<Value> {
                 h["uri"] = uri.clone()
             }
             h["label"] = label.into();
-            if let Some(p) = pl {
-                h["where"] = p["name"].clone()
+            if let Some(name) = pl.and_then(|p| p.get("name")) {
+                h["where"] = name.clone()
             }
             hits.push(h)
         }
@@ -752,10 +763,11 @@ fn library_search(api: &Api, a: &Args) -> Result<Value> {
         }
         if nested {
             let me = api.get("/me")?;
-            for p in items(&v, "items").iter().filter(|p| {
-                js_truthy(&p["collaborative"]) || (me["id"].is_string() && p["ownerId"] == me["id"])
-            }) {
-                eprintln!("Searching playlist {}…", text(p, "name"));
+            for p in items(&v, "items")
+                .iter()
+                .filter(|p| js_truthy(&p["collaborative"]) || owned_by(p, &me))
+            {
+                eprintln!("Searching playlist {}…", js_field(p, "name"));
                 let Ok(id) = path_id(text(p, "id")) else {
                     continue;
                 };

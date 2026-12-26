@@ -24,6 +24,9 @@ const images=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   const u=new URL(req.url);
   calls.push({path:u.pathname,query:u.search,method:req.method,auth:req.headers.get("authorization")});
   if(u.pathname==="/anonymous")return Response.json({id:"owner",display_name:"Anonymous"});
+  if(u.pathname==="/cover-loop")return new Response(null,{status:302,headers:{location:"/cover-loop"}});
+  if(u.pathname==="/cover-cross")return new Response(null,{status:302,headers:{location:server.url.origin+"/v1/art-raw"}});
+  if(u.pathname==="/cover-chain")return new Response(null,{status:307,headers:{location:"/redirect"}});
   if(u.pathname==="/redirect")return new Response(null,{status:302,headers:{location:"/cover?size=large"}});
   if(u.pathname==="/expired")return new Response("Expired",{status:403});
   return new Response(coverBytes,{headers:{"Content-Type":"image/jpeg"}});
@@ -49,6 +52,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=u.pathname.slice(3);
   const raw=await req.text();
   calls.push({path,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(req.headers.get("content-type")==="image/jpeg"?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
+  if(path==="/art-raw")return new Response(coverBytes);
   const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
   if(mode.startsWith("device-id:") && path==="/me/player/devices")
     return Response.json({devices:[{...devices[0],id:JSON.parse(mode.slice(10))}]});
@@ -97,9 +101,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     calls.at(-1).mime=req.headers.get("content-type");
     calls.at(-1).accept=req.headers.get("accept");
     if(req.method==="PUT")return new Response(null,{status:202});
+    if(mode.startsWith("art:"))return Response.json(JSON.parse(mode.slice(4)));
+    if(mode==="cover-reset")return Response.json([{url:"http://127.0.0.1:"+reset.port+"/art"}]);
     if(mode==="cover-refused")return Response.json([{url:refusedOrigin+"/art"}]);
     if(mode==="no-cover")return Response.json([]);
-    if(["cover","redirect","expired","missing-parent"].includes(mode))return Response.json([{url:images.url.origin+"/"+mode},{url:images.url.origin+"/smaller"}]);
+    if(["cover","redirect","cover-cross","cover-chain","cover-loop","expired","missing-parent"].includes(mode))return Response.json([{url:images.url.origin+"/"+mode},{url:images.url.origin+"/smaller"}]);
   }
   if(path==="/me/player/devices"){
     if(mode==="active-device")return Response.json({devices:[{id:"room",name:"Desk",type:"Computer",is_active:1}]});
@@ -119,6 +125,17 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="reason-only")return Response.json({error:{reason:"other"}},{status:500});
   if(mode==="unsupported")return new Response("Unsupported region",{status:451});
   if(mode==="accepted-text")return new Response("OK");
+  if(mode==="nested"){
+    if(path==="/me")return Response.json({id:123});
+    if(path==="/me/playlists")return Response.json({items:[
+      {id:"owned",owner:{id:123},name:"Été"},
+      {id:"other",owner:{id:"123"},name:"Other"},
+      {id:"blocked",collaborative:true,name:"Blocked"},
+      {id:"shared",collaborative:true}
+    ]});
+    if(path==="/playlists/blocked/items")return fail(403,"denied");
+    if(path.endsWith("/items"))return Response.json({items:[{track}]});
+  }
   if(mode==="blank-name" && path==="/me")return Response.json({id:"owner",display_name:""});
   if(mode==="sparse" && path==="/me")return Response.json({id:"owner"});
   if(mode==="sparse" && path==="/me/tracks")return Response.json({items:[{track}]});
@@ -191,7 +208,7 @@ const origin=()=>mode==="refused"?refusedOrigin:mode==="reset"?"http://127.0.0.1
 const originalFetch=globalThis.fetch;
 globalThis.fetch=((input,init)=>{
   const u=new URL(String(input));
-  if(u.origin===images.url.origin||u.origin===refusedOrigin)return originalFetch(input,init);
+  if(u.origin===images.url.origin||u.origin==="http://127.0.0.1:"+reset.port||u.origin===refusedOrigin)return originalFetch(input,init);
   assert.equal(u.origin,"https://api.spotify.com");
   return originalFetch(origin()+u.pathname+u.search,init);
 }) as typeof fetch;
@@ -202,7 +219,8 @@ async function check(argv:string[],scenario="",input="",ro=false){
   const program=new Command();
   const output=argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
   const previous=Buffer.from("old, longer cover bytes");
-  const seed=()=>{if(output && ["redirect","cover-refused"].includes(scenario))writeFileSync(output,previous)};
+  const preserve=["cover-reset","cover-loop","cover-refused","no-cover"].includes(scenario);
+  const seed=()=>{if(output && (scenario==="redirect"||preserve))writeFileSync(output,previous)};
   seed();
   registerSpotifyCommands(program);
   const log=console.log,error=console.error,write=process.stdout.write;
@@ -211,7 +229,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   console.error=(s="")=>{diagnostics+=s+"\n"};
   process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
   try{await program.parseAsync(args,{from:"user"})}
-  catch(e){if(!e.code && !((scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError))throw e;diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
+  catch(e){if(!e.code && !((scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError))throw e;diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
   finally{console.log=log;console.error=error;process.stdout.write=write}
   const reference=calls.splice(0);
   const downloaded=output&&existsSync(output)?readFileSync(output):undefined;
@@ -234,6 +252,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
       assert.equal(requests.at(-1).auth,"Bearer fixture-bearer");
     }
     if(scenario==="move-cross")assert.equal(requests.at(-1).auth,null);
+    if(scenario==="cover-cross")assert.equal(requests.at(-1).path,"/art-raw");
     if(scenario==="move-loop")assert.equal(requests.length,127);
     if(scenario==="move-retry")assert.equal(requests.length,4);
     if(scenario.startsWith("batch:")){
@@ -246,8 +265,8 @@ async function check(argv:string[],scenario="",input="",ro=false){
     if(scenario==="large-quota")assert.equal(requests.length,1);
     if(output){
       assert.deepEqual(existsSync(output)?readFileSync(output):undefined,downloaded);
-      const expectedBytes=scenario==="cover-refused"?previous:
-        scenario==="expired"?Buffer.from("Expired"):["cover","redirect"].includes(scenario)?coverBytes:undefined;
+      const expectedBytes=preserve?previous:
+        scenario==="expired"?Buffer.from("Expired"):["cover","redirect","cover-cross","cover-chain"].includes(scenario)?coverBytes:undefined;
       assert.deepEqual(downloaded,expectedBytes);
       assert(requests.filter(r=>!r.path.startsWith("/playlists/")).every(r=>r.auth===null));
       if(downloaded)rmSync(output);
@@ -346,10 +365,15 @@ try{
     await check(["player","play","-"],"",input);
   }
   const list="spotify:playlist:mix",song="spotify:track:song";
+  for(const metadata of [{id:"mix"},{id:"mix",name:null},{id:"mix",name:42}]){
+    for(const op of [["delete",list],["replace",list,song]])await check(["playlist",...op],"payload:"+JSON.stringify(metadata),"no\n");
+  }
   for(const answer of ["","no\n"," YES \n","y\n"]){
     for(const op of [["delete",list],["replace",list,song]])await check(["playlist",...op],"",answer);
   }
   for(const flags of [[],["--json"],["--uris-only"]]){
+    await check(["playlist","list","--owned",...flags],"nested");
+    await check(["library","search","Test","--type","tracks","--in-playlists",...flags],"nested");
     await check(["account",...flags]);
     for(const k of Object.keys(catalog))await check(["get",catalog[k].uri,...flags]);
     for(const k of ["tracks","albums","shows","episodes","artists","playlists","audiobooks"])await check(["library","list","--type",k,...flags]);
@@ -479,7 +503,9 @@ try{
   await check(["playlist","update",list,"--name","New"],"updated");
   const dir=mkdtempSync("/tmp/sp-test-"),cover=dir+"/cover.jpg";
   writeFileSync(cover,Buffer.from([1,2,3]));
-  for(const mode of ["cover","redirect","expired","no-cover","cover-refused"])await check(["playlist","cover",list,"--output",dir+"/download.jpg"],mode,"",true);
+  for(const art of [{},{items:[]},42,false,"art",[null],[{url:"first",width:20},null],[{}, {width:0,height:false,url:null}]])
+    await check(["playlist","cover",list],"art:"+JSON.stringify(art));
+  for(const mode of ["cover","redirect","cover-cross","cover-chain","expired","no-cover","cover-refused","cover-reset","cover-loop"])await check(["playlist","cover",list,"--output",dir+"/download.jpg"],mode,"",true);
   await check(["playlist","cover",list,"--output",dir+"/absent/cover.jpg"],"missing-parent");
   await check(["playlist","cover",list,"--set",dir+"/missing.jpg"]);
   await check(["playlist","cover",list,"--set",dir]);
