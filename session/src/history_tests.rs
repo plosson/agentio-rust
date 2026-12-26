@@ -54,7 +54,7 @@ async fn read_receipt_races() -> Result<(), Failure> {
     let newer = read_chat(&db, id, 1, true, true, true, async |_, _| add("2")).await?;
     assert_eq!(newer["chat"]["unread"], 1);
     let synced = read_chat(&db, id, 1, true, true, true, async |_, _| {
-        db.lock().unwrap().sync_chat(id, Some(12), None)
+        db.lock().unwrap().sync_chat(id, None, Some(12), None)
     })
     .await?;
     assert_eq!(synced["chat"]["unread"], 12);
@@ -249,7 +249,22 @@ async fn compare_bun_history() -> Result<(), Failure> {
                 }
                 "contacts.upsert" => {
                     for row in payload.as_array().unwrap() {
-                        archive.name(s(row, "id"), s(row, "name"), "contact")?;
+                        use whatsapp_rust::wacore::types::events::ContactUpdate;
+                        let mut action = wa::sync_action_value::ContactAction::default();
+                        action.full_name = row["name"].as_str().map(String::from);
+                        action.lid_jid = row["lid"].as_str().map(String::from);
+                        action.pn_jid = row["phoneNumber"].as_str().map(String::from);
+                        let update = ContactUpdate::builder()
+                            .jid(s(row, "id").parse()?)
+                            .timestamp(whatsapp_rust::Timestamp::UNIX_EPOCH)
+                            .action(Box::new(action))
+                            .from_full_sync(false)
+                            .build();
+                        store_event(
+                            &mut archive,
+                            &Event::ContactUpdate(update),
+                            s(&recording, "me"),
+                        )?;
                         archive.name(s(row, "id"), s(row, "notify"), "self")?;
                     }
                     continue;
@@ -381,7 +396,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 48);
+    assert_eq!(checks, 58);
     Ok(())
 }
 

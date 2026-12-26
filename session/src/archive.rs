@@ -281,9 +281,8 @@ impl Archive {
         Ok(rows)
     }
     pub fn group(&mut self, id: &str, subject: &str) -> Result<(), Failure> {
-        if id.ends_with("@g.us") && !subject.trim_matches(js_space).is_empty() {
-            self.name(id, subject, "group")?;
-            self.sync_chat(id, None, None)?;
+        if id.ends_with("@g.us") && !subject.is_empty() {
+            self.sync_chat(id, Some(subject), None, None)?;
         }
         Ok(())
     }
@@ -303,7 +302,7 @@ impl Archive {
             d["phone"] = json!(num)
         }
         if let Some(row)=sql_query("SELECT name AS data FROM labels WHERE jid=? ORDER BY CASE source WHEN 'contact' THEN 1 WHEN 'group' THEN 2 WHEN 'chat' THEN 3 ELSE 4 END LIMIT 1").bind::<Text,_>(chat).get_result::<Row>(&mut self.db).optional()?{
-            d["name"]=json!(row.data);
+            if !row.data.is_empty() { d["name"]=json!(row.data); }
         }
         Ok(d)
     }
@@ -312,6 +311,7 @@ impl Archive {
     pub fn sync_chat(
         &mut self,
         raw: &str,
+        name: Option<&str>,
         unread: Option<u32>,
         at: Option<u64>,
     ) -> Result<(), Failure> {
@@ -320,18 +320,46 @@ impl Archive {
             return Ok(());
         }
         let at = at.and_then(|n| i64::try_from(n).ok()).filter(|n| *n > 0);
-        sql_query(
-            "INSERT INTO chats(chat,unread,at) VALUES (?1,coalesce(?2,0),?3)
-            ON CONFLICT(chat) DO UPDATE SET
-                unread=coalesce(?2,chats.unread),
-                epoch=chats.epoch+(?2 IS NOT NULL),
-                at=CASE WHEN ?3>coalesce(chats.at,0) THEN ?3 ELSE chats.at END",
-        )
-        .bind::<Text, _>(chat)
-        .bind::<Nullable<BigInt>, _>(unread.map(i64::from))
-        .bind::<Nullable<BigInt>, _>(at)
-        .execute(&mut self.db)?;
-        Ok(())
+        // A missing chat starts with unread=0. An empty update must not
+        // create a conversation, but an explicit zero still clears an
+        // existing one and supersedes any pending receipt snapshot.
+        if name.is_none() && at.is_none() && unread.unwrap_or_default() == 0 {
+            if unread.is_some() {
+                sql_query("UPDATE chats SET unread=0,epoch=epoch+1 WHERE chat=?")
+                    .bind::<Text, _>(&chat)
+                    .execute(&mut self.db)?;
+            }
+            return Ok(());
+        }
+        self.db.transaction::<_, Failure, _>(|db| {
+            if let Some(name) = name {
+                // A chat title is distinct from a saved or self-reported
+                // contact name. Even an explicit empty title overrides the
+                // self-reported name, but it never becomes a contact.
+                sql_query("INSERT OR REPLACE INTO labels VALUES (?,'chat',?)")
+                    .bind::<Text, _>(&chat)
+                    .bind::<Text, _>(name)
+                    .execute(db)?;
+                if chat.ends_with("@g.us") && !name.trim_matches(js_space).is_empty() {
+                    sql_query("INSERT OR REPLACE INTO labels VALUES (?,'group',?)")
+                        .bind::<Text, _>(&chat)
+                        .bind::<Text, _>(name)
+                        .execute(db)?;
+                }
+            }
+            sql_query(
+                "INSERT INTO chats(chat,unread,at) VALUES (?1,coalesce(?2,0),?3)
+                ON CONFLICT(chat) DO UPDATE SET
+                    unread=coalesce(?2,chats.unread),
+                    epoch=chats.epoch+(?2 IS NOT NULL),
+                    at=CASE WHEN ?3>coalesce(chats.at,0) THEN ?3 ELSE chats.at END",
+            )
+            .bind::<Text, _>(chat)
+            .bind::<Nullable<BigInt>, _>(unread.map(i64::from))
+            .bind::<Nullable<BigInt>, _>(at)
+            .execute(db)?;
+            Ok(())
+        })
     }
     pub fn read_summary(&mut self, chat: &str) -> Result<Value, Failure> {
         let mut item = self.summary(chat)?;

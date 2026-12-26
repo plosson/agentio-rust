@@ -166,6 +166,34 @@ await emit("messages.upsert",{type:"append",messages:[member(1151,me,"My phone",
 await check("read",{chat:room,last:2},true);
 await emit("messages.upsert",{type:"notify",messages:[member(1152,alice,"Alice")]});
 await check("read",{chat:room,last:3,receipts:false});
+// Sparse sync records should not invent chats. A zero count still
+// clears an existing chat, and a supplied name alone creates one.
+const sparse="33670000001@s.whatsapp.net",named="33670000002@s.whatsapp.net";
+const countOnly="33670000003@s.whatsapp.net",empty="33670000004@s.whatsapp.net";
+await emit("messaging-history.set",{chats:[
+  {id:sparse},{id:empty,unreadCount:0,conversationTimestamp:0},
+  {id:named,name:"Chat title"},{id:countOnly,unreadCount:4}
+],messages:[]});
+await check("conversations",{limit:100});
+await emit("chats.update",[{id:countOnly,unreadCount:0},{id:sparse,unreadCount:0}]);
+await check("conversations",{limit:100});
+await emit("messages.upsert",{type:"notify",messages:[{...msg(1200,"first",named),pushName:"Self name"}]});
+await check("read",{chat:named,receipts:false});
+await emit("chats.update",[{id:named,name:"",unreadCount:0}]);
+await check("read",{chat:named,receipts:false});
+await check("contacts",{query:"Self name"});
+await emit("chats.update",[{id:named,name:"New title"},{id:sparse,lastMessageRecvTimestamp:1410}]);
+await check("conversations",{limit:100});
+await check("read",{chat:sparse});
+const hiddenContact="920@lid",contactPn="33670000005@s.whatsapp.net";
+await emit("messages.upsert",{type:"notify",messages:[msg(1220,"link me",hiddenContact)]});
+await emit("contacts.upsert",[
+  {id:hiddenContact,phoneNumber:contactPn,lid:"",name:"Address Book"},
+  {id:"33670000006@s.whatsapp.net",phoneNumber:"",name:"Second Contact"},
+]);
+await check("contacts",{query:"Contact"});
+await check("read",{chat:contactPn,receipts:false});
+await resolve("Address Book");
 await session.stop();
 const connections=[];
 for(const code of [0,401,403,440]){

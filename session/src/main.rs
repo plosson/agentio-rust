@@ -75,19 +75,9 @@ fn history(db: &mut Archive, h: &wa::HistorySync, own: &str) -> Result<(), Failu
         if identity::normalize(&chat.id).is_none() {
             continue;
         }
-        if let Some(n) = &chat.name {
-            db.name(
-                &chat.id,
-                n,
-                if chat.id.ends_with("@g.us") {
-                    "group"
-                } else {
-                    "chat"
-                },
-            )?
-        }
         db.sync_chat(
             &chat.id,
+            chat.name.as_deref(),
             chat.unread_count,
             chat.conversation_timestamp
                 .filter(|v| *v > 0)
@@ -299,7 +289,7 @@ fn store_event(db: &mut Archive, event: &Event, own: &str) -> Result<(), Failure
         }
         Event::MarkChatAsReadUpdate(update) => {
             if update.action.read == Some(true) {
-                db.sync_chat(&update.jid.to_non_ad_string(), Some(0), None)?;
+                db.sync_chat(&update.jid.to_non_ad_string(), None, Some(0), None)?;
             }
         }
         Event::GroupUpdate(update) => {
@@ -311,16 +301,24 @@ fn store_event(db: &mut Archive, event: &Event, own: &str) -> Result<(), Failure
         Event::ContactUpdate(update) => {
             let jid = update.jid.to_non_ad_string();
             let a = &update.action;
-            let pn = a.pn_jid.as_deref().unwrap_or(&jid);
-            let lid = a.lid_jid.as_deref().unwrap_or(&jid);
-            db.associate(lid, pn)?;
+            let phone = a.pn_jid.as_deref().and_then(identity::normalize);
+            let linked = a.lid_jid.as_deref().and_then(identity::normalize);
+            let pn = phone
+                .as_deref()
+                .or_else(|| jid.ends_with("@s.whatsapp.net").then_some(jid.as_str()));
+            let lid = linked
+                .as_deref()
+                .or_else(|| jid.ends_with("@lid").then_some(jid.as_str()));
+            if let (Some(lid), Some(pn)) = (lid, pn) {
+                db.associate(lid, pn)?;
+            }
             if let Some(n) = a
                 .full_name
                 .as_ref()
                 .filter(|n| !n.trim_matches(js_space).is_empty())
                 .or(a.first_name.as_ref())
             {
-                db.name(pn, n, "contact")?;
+                db.name(pn.or(lid).unwrap_or(&jid), n, "contact")?;
             }
         }
         Event::ContactRemoved(update) => db.remove_contact(&update.jid.to_non_ad_string())?,
