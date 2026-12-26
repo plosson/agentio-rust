@@ -175,33 +175,6 @@ fn check_profile(id: &str, name: &str, a: &Args, cat: &Value, source: Source<'_>
     Ok(result)
 }
 
-// The hub uses strict equality on the original JSON names before converting
-// a selected name to text for transport. Distinct arrays and objects in a
-// listing never share an identity, even when their contents are identical.
-#[derive(PartialEq, Eq, Hash)]
-enum RemoteName<'a> {
-    Missing,
-    Null,
-    Bool(bool),
-    Number(u64),
-    Text(&'a str),
-    Structured(usize),
-}
-
-fn remote_name((index, entry): (usize, &Value)) -> RemoteName<'_> {
-    match vault::name_value(entry) {
-        None => RemoteName::Missing,
-        Some(Value::Null) => RemoteName::Null,
-        Some(Value::Bool(b)) => RemoteName::Bool(*b),
-        Some(Value::Number(n)) => {
-            let value = n.as_f64().unwrap();
-            RemoteName::Number(if value == 0. { 0 } else { value.to_bits() })
-        }
-        Some(Value::String(s)) => RemoteName::Text(s),
-        Some(Value::Array(_) | Value::Object(_)) => RemoteName::Structured(index),
-    }
-}
-
 fn collect(
     mut report: Value,
     home: &Path,
@@ -231,7 +204,7 @@ fn collect(
             entries
                 .clone()
                 .filter(|(_, entry)| js_truthy(&entry["hasCredentials"]))
-                .map(remote_name)
+                .map(vault::profile_identity)
                 .collect::<std::collections::HashSet<_>>()
         });
         for (position, entry) in entries {
@@ -259,7 +232,7 @@ fn collect(
                 Source::Remote(..) => !stored
                     .as_ref()
                     .unwrap()
-                    .contains(&remote_name((position, entry))),
+                    .contains(&vault::profile_identity((position, entry))),
                 Source::Local(st) => {
                     let stored = &st.data["credentials"][id][name];
                     crate::usage::local_read(&st.path, id, name, a, stored);

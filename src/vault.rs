@@ -50,6 +50,33 @@ pub(crate) fn name_value(entry: &Value) -> Option<&Value> {
     }
 }
 
+// Merging and remote status compare names before converting them to
+// credential keys. JS compares numbers as doubles and objects by identity.
+// The index must be unique across all entries being compared.
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum ProfileIdentity<'a> {
+    Missing,
+    Null,
+    Bool(bool),
+    Number(u64),
+    Text(&'a str),
+    Structured(usize),
+}
+
+pub(crate) fn profile_identity((index, entry): (usize, &Value)) -> ProfileIdentity<'_> {
+    match name_value(entry) {
+        None => ProfileIdentity::Missing,
+        Some(Value::Null) => ProfileIdentity::Null,
+        Some(Value::Bool(b)) => ProfileIdentity::Bool(*b),
+        Some(Value::Number(n)) => {
+            let value = n.as_f64().unwrap();
+            ProfileIdentity::Number(if value == 0. { 0 } else { value.to_bits() })
+        }
+        Some(Value::String(s)) => ProfileIdentity::Text(s),
+        Some(Value::Array(_) | Value::Object(_)) => ProfileIdentity::Structured(index),
+    }
+}
+
 // Scope references and credential maps use JS string keys. Keep the
 // original typed name for identity comparisons and profile mutations.
 pub(crate) fn profile_label(entry: &Value) -> std::borrow::Cow<'_, str> {
@@ -271,11 +298,11 @@ pub(crate) fn profile_list(list: &Value) -> crate::cli::Result<&[Value]> {
     }
 }
 
-pub(crate) fn checked_profile_name(entry: &Value) -> crate::cli::Result<&str> {
+fn check_entry(entry: &Value) -> crate::cli::Result<()> {
     if entry.is_null() {
         return Err(crate::cli::js_missing_object(Some(entry), "entry.name"));
     }
-    name(entry).ok_or_else(|| crate::cli::invalid("Invalid exported profiles or credentials"))
+    Ok(())
 }
 
 pub(crate) fn validate_import(value: &Value, merging: bool) -> crate::cli::Result<()> {
@@ -294,7 +321,7 @@ pub(crate) fn validate_import(value: &Value, merging: bool) -> crate::cli::Resul
     }
     for list in profiles.values() {
         for entry in profile_list(list)? {
-            checked_profile_name(entry)?;
+            check_entry(entry)?;
         }
     }
     if !credentials.values().all(Value::is_object) {
@@ -326,16 +353,23 @@ pub(crate) fn merge(data: &mut Value, mut incoming: Value) -> crate::cli::Result
         let dst = dst
             .as_array_mut()
             .ok_or_else(|| config("Malformed profiles"))?;
-        let mut names: std::collections::HashSet<String> = dst
-            .iter()
-            .map(|p| checked_profile_name(p).map(str::to_owned))
-            .collect::<crate::cli::Result<_>>()?;
-        for entry in entries {
-            let id = checked_profile_name(&entry)?;
-            if names.insert(id.to_owned()) {
-                dst.push(entry);
+        let mut names = std::collections::HashSet::new();
+        let mut append = Vec::with_capacity(entries.len());
+        // Decide before moving any entries so names can borrow their text
+        // and a duplicate never replaces the existing profile metadata.
+        for (index, entry) in dst.iter().chain(&entries).enumerate() {
+            check_entry(entry)?;
+            let first = names.insert(profile_identity((index, entry)));
+            if index >= dst.len() {
+                append.push(first);
             }
         }
+        dst.extend(
+            entries
+                .into_iter()
+                .zip(append)
+                .filter_map(|(entry, first)| first.then_some(entry)),
+        );
     }
     let Value::Object(credentials) = incoming["credentials"].take() else {
         return Err(config("Malformed credentials"));
@@ -440,7 +474,8 @@ pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Res
             .as_array()
             .ok_or_else(|| js_not_iterable(profiles))?
         {
-            entries.push((svc, checked_profile_name(entry)?, entry))
+            check_entry(entry)?;
+            entries.push((svc, profile_label(entry), entry))
         }
     }
     if entries.is_empty() {
@@ -467,7 +502,8 @@ pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Res
     let count = selected.len();
     let mut out = json!({"version":1,"config":{"profiles":{}},"credentials":{}});
     for i in selected {
-        let (svc, profile, entry) = entries[i];
+        let (svc, ref label, entry) = entries[i];
+        let profile = label.as_ref();
         out["config"]["profiles"]
             .as_object_mut()
             .unwrap()

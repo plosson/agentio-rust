@@ -124,6 +124,26 @@ async function exercise(binary:string[],home:string){
     config:{extra:"ignored",apiKeys:[],profiles:{secrets:["demo","second","third","fourth"]}},
     credentials:{secrets:{demo:{},second:{},third:{},fourth:{}}}});
   results.partial=await read();
+  // Imported labels retain their JSON type. The credential map uses text
+  // keys even when the profile index contains non-string or missing names.
+  const mixed={version:1,config:{profiles:{secrets:[
+    {name:42,description:"number"},"42",{name:false},{name:null},{},{name:["team"]},{name:{id:1}}
+  ]}},credentials:{secrets:Object.fromEntries(["42","false","null","undefined","team","[object Object]"]
+    .map(label=>[label,{values:{LABEL:label}}]))}};
+  const original={...seed,config:{...seed.config,profiles:{secrets:[{name:42,readOnly:true},{name:null},{name:["team"]}]},
+    apiKeys:[{...keep,allowedProfiles:["secrets/42","secrets/null","secrets/undefined","notes/local"]}]},
+    credentials:{secrets:{"42":{values:{LABEL:"existing"}}}}};
+  for(const merge of [false,true]){
+    const label=merge?"typed merge":"typed replace";
+    writeFileSync(vault,await encryptVault(JSON.stringify(original),pw));
+    await run(label,["vault","import",...(merge?["--merge"]:[])],mixed);
+    results[label+" data"]=await read();
+  }
+  writeFileSync(vault,await encryptVault(JSON.stringify(mixed),pw));
+  writeFileSync(out,"existing data");
+  await run("typed export",exportArgs);
+  const typed=readFileSync(out,"utf8");
+  results["typed contents"]=typed==="existing data"?typed:JSON.parse(await decryptVault(typed,key));
   const deep={...seed,credentials:{...seed.credentials,secrets:{demo:{values:{sample:"test"},extra:nestedMetadata}}}};
   await run("nested import",["vault","import"],deep);
   assert.deepEqual((await read()).credentials.secrets.demo.extra,nestedMetadata);

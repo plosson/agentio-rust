@@ -88,4 +88,25 @@ try{
    assert.deepEqual(selected.config.profiles,{"2":["two"],"02":["leading"]},binary);
    assert.deepEqual(selected.credentials,{"2":{two:{value:"two"}}},binary);
  }
+ // Selecting a non-string profile must preserve the original entry and
+ // include only the selected grant, even when the label also exists as text.
+ const typed={version:1,config:{profiles:{notes:["42",{name:42,readOnly:true},"other"]}},
+   credentials:{notes:{"42":{value:"selected"},other:{value:"excluded"}}}};
+ writeFileSync(file,await encryptVault(JSON.stringify(typed),phrase));
+ for(const [index,binary] of [bun,rust].entries()){
+   const out=home+"/typed"+index;
+   await choose(binary,"vault export --file "+out+" --key "+key,[
+     ["What would you like to export?","sel\r"],["Select profiles to export:","2\r"]]);
+   const selected=JSON.parse(await decryptVault(readFileSync(out,"utf8"),key));
+   assert.deepEqual(selected.config.profiles,{notes:[typed.config.profiles.notes[1]]});
+   assert.deepEqual(selected.credentials,{notes:{"42":{value:"selected"}}});
+   // Boot a clean vault in the other implementation from the selected rows.
+   const dest=home+"/restore"+index;
+   const importer=index===0?[rust]:["bun","../src/index.ts"];
+   const restored=Bun.spawnSync([...importer,"vault","import",out,"--key",key],{
+     env:{...process.env,HOME:dest,AGENTIO_HOME:dest},stdin:"ignore",timeout:12000});
+   assert.equal(restored.exitCode,0,restored.stderr.toString());
+   const target=readFileSync(dest+"/vault.path","utf8").trim();
+   assert.deepEqual(JSON.parse(await decryptVault(readFileSync(target,"utf8"),phrase)),selected);
+ }
 }finally{rmSync(home,{recursive:true,force:true})}
