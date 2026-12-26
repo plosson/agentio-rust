@@ -1,5 +1,6 @@
 use crate::{cli::*, google::query};
 use std::net::TcpListener;
+use std::time::{Duration, Instant};
 
 // GitHub may pick port 3000, which Google requires for its callback.
 #[cfg(test)]
@@ -161,23 +162,91 @@ pub(crate) fn wait<T>(
     manual: bool,
     parse: impl FnOnce(&str, bool) -> Result<T>,
 ) -> Result<T> {
-    // Start the accept thread only once the provider URL is ready. Cancelling
-    // a reservation before this point releases its port synchronously.
-    let server =
-        tiny_http::Server::from_listener(listener, None).map_err(|e| config(e.to_string()))?;
-    if manual {
-        eprintln!("\nOpen this URL in a browser on any machine to authorize {svc}:\n\n  {auth}\n");
-    } else {
-        eprintln!("\nOpening browser for {svc} authorization...");
-        eprintln!("If the browser doesn't open, visit:\n{auth}\n");
-        if !launch_browser(auth) {
-            eprintln!("No browser could be opened on this machine.\n");
+    let callback = Callback::start(listener, redirect, svc, auth, manual)?;
+    let mut input = RedirectInput::start()?;
+    loop {
+        if let Some(raw) = input.poll()? {
+            return parse(raw, true);
+        }
+        let delay = if input.reading {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(300)
+        };
+        if let Some(incoming) = callback.poll(delay)? {
+            input.cancel();
+            return incoming.finish(parse);
         }
     }
-    eprintln!(
-        "Waiting for the browser to come back.\nOn a remote machine the redirect lands on this host and your browser cannot\nreach it - approve access anyway, then paste the address bar contents here.\n"
-    );
-    receive(&server, redirect, parse)
+}
+
+/// Each authorization owns its listener and deadline. Native commands can
+/// wait here, while a plugin host polls several callbacks between IPC frames.
+pub(crate) struct Callback {
+    server: tiny_http::Server,
+    expected: url::Url,
+    deadline: Instant,
+}
+impl Callback {
+    pub fn start(
+        listener: TcpListener,
+        redirect: &str,
+        svc: &str,
+        auth: &str,
+        manual: bool,
+    ) -> Result<Self> {
+        let expected = url::Url::parse(redirect).map_err(|_| config("Invalid callback address"))?;
+        // Start the accept thread only once the provider URL is ready. Cancelling
+        // a reservation before this point releases its port synchronously.
+        let server =
+            tiny_http::Server::from_listener(listener, None).map_err(|e| config(e.to_string()))?;
+        if manual {
+            eprintln!(
+                "\nOpen this URL in a browser on any machine to authorize {svc}:\n\n  {auth}\n"
+            );
+        } else {
+            eprintln!("\nOpening browser for {svc} authorization...");
+            eprintln!("If the browser doesn't open, visit:\n{auth}\n");
+            if !launch_browser(auth) {
+                eprintln!("No browser could be opened on this machine.\n");
+            }
+        }
+        eprintln!(
+            "Waiting for the browser to come back.\nOn a remote machine the redirect lands on this host and your browser cannot\nreach it - approve access anyway, then paste the address bar contents here.\n"
+        );
+        Ok(Self {
+            server,
+            expected,
+            deadline: Instant::now() + Duration::from_secs(300),
+        })
+    }
+
+    pub fn poll(&self, delay: Duration) -> Result<Option<Incoming>> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(sign_in_failed("OAuth flow timed out after 5 minutes"));
+        }
+        let req = if delay.is_zero() {
+            self.server.try_recv()?
+        } else {
+            self.server.recv_timeout(remaining.min(delay))?
+        };
+        let Some(req) = req else { return Ok(None) };
+        if req.url().split('?').next() != Some(self.expected.path())
+            || !matches!(
+                req.method(),
+                tiny_http::Method::Get | tiny_http::Method::Post
+            )
+        {
+            let _ =
+                req.respond(tiny_http::Response::from_string("Not found").with_status_code(404));
+            return Ok(None);
+        }
+        Ok(Some(Incoming {
+            req,
+            origin: self.expected.origin().ascii_serialization(),
+        }))
+    }
 }
 
 fn sign_in_failed(message: impl std::fmt::Display) -> Error {
@@ -189,135 +258,123 @@ fn sign_in_failed(message: impl std::fmt::Display) -> Error {
 
 /// Poll stdin only while waiting for the callback. A detached blocking reader
 /// could consume the next prompt's answer after a browser has completed login.
-fn receive<T>(
-    listener: &tiny_http::Server,
-    redirect: &str,
-    parse: impl FnOnce(&str, bool) -> Result<T>,
-) -> Result<T> {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use std::io::BufRead;
-    let input = std::io::stdin();
-    let mut reading = true;
-    let mut terminal = PendingPrompt::start("? Redirect URL (or code): ")?;
-    let mut pasted = zeroize::Zeroizing::new(Vec::new());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-    let expected = url::Url::parse(&redirect).map_err(|_| config("Invalid callback address"))?;
-    let origin = expected.origin().ascii_serialization();
-    let req = loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let timeout = || sign_in_failed("OAuth flow timed out after 5 minutes");
-        if remaining.is_zero() {
-            return Err(timeout());
-        }
-        if reading {
-            let mut fds = [PollFd::new(&input, PollFlags::IN)];
-            let ready = poll(
+pub(crate) struct RedirectInput {
+    reading: bool,
+    terminal: Option<PendingPrompt>,
+    pasted: zeroize::Zeroizing<Vec<u8>>,
+}
+impl RedirectInput {
+    pub fn start() -> Result<Self> {
+        Ok(Self {
+            reading: true,
+            terminal: PendingPrompt::start("? Redirect URL (or code): ")?,
+            pasted: zeroize::Zeroizing::new(Vec::new()),
+        })
+    }
+
+    pub fn poll(&mut self) -> Result<Option<&str>> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use std::io::BufRead;
+        let input = std::io::stdin();
+        let mut fds = [PollFd::new(&input, PollFlags::IN)];
+        if !self.reading
+            || poll(
                 &mut fds,
                 Some(&Timespec {
                     tv_sec: 0,
                     tv_nsec: 0,
                 }),
             )
-            .map_err(std::io::Error::from)?;
-            if ready > 0 {
-                let mut stdin = input.lock();
-                let bytes = stdin.fill_buf()?;
-                // readline accepts CR, LF and CRLF, including a bare CR on an
-                // open pipe. Leave subsequent prompt answers in the stdin buffer.
-                let end = bytes.iter().position(|b| matches!(b, b'\r' | b'\n'));
-                let n = end.map_or(bytes.len(), |i| {
-                    i + 1 + usize::from(bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n'))
-                });
-                if let Some(editor) = terminal.as_mut() {
-                    let event = editor.feed(&bytes[..n])?;
-                    stdin.consume(n);
-                    match event {
-                        PromptEvent::Pending => (),
-                        PromptEvent::Submitted("") => {
-                            return Err(invalid("An authorization code is required"));
-                        }
-                        PromptEvent::Submitted(answer) => return parse(answer, true),
-                        PromptEvent::Closed => {
-                            // Readline closes only the paste side of the race.
-                            terminal = None;
-                            reading = false;
-                        }
-                    }
-                } else {
-                    pasted.extend_from_slice(&bytes[..n]);
-                    stdin.consume(n);
-                    if pasted.len() > 64 * 1024 {
-                        return Err(invalid("Redirect URL too long"));
-                    }
-                    if n == 0 {
-                        reading = false
-                    }
-                    if end.is_some() || !reading && !pasted.is_empty() {
-                        let raw = std::str::from_utf8(&pasted)
-                            .map_err(|_| invalid("Invalid redirect URL"))?
-                            .trim_matches(js_space);
-                        if raw.is_empty() {
-                            return Err(invalid("An authorization code is required"));
-                        }
-                        return parse(raw, true);
-                    }
+            .map_err(std::io::Error::from)?
+                == 0
+        {
+            return Ok(None);
+        }
+        let mut stdin = input.lock();
+        let bytes = stdin.fill_buf()?;
+        // Leave subsequent answers in the buffer, accepting CR, LF and CRLF.
+        let end = bytes.iter().position(|b| matches!(b, b'\r' | b'\n'));
+        let n = end.map_or(bytes.len(), |i| {
+            i + 1 + usize::from(bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n'))
+        });
+        if let Some(editor) = self.terminal.as_mut() {
+            let event = editor.feed(&bytes[..n])?;
+            stdin.consume(n);
+            match event {
+                PromptEvent::Pending => return Ok(None),
+                PromptEvent::Submitted(answer) => self.pasted.extend_from_slice(answer.as_bytes()),
+                PromptEvent::Closed => {
+                    self.terminal.take();
+                    self.reading = false;
+                    return Ok(None);
                 }
             }
-        }
-        let delay = if reading {
-            remaining.min(std::time::Duration::from_millis(100))
         } else {
-            remaining
-        };
-        let Some(req) = listener.recv_timeout(delay)? else {
-            continue;
-        };
-        if req.url().split('?').next() == Some(expected.path())
-            && matches!(
-                req.method(),
-                tiny_http::Method::Get | tiny_http::Method::Post
-            )
-        {
-            break req;
+            self.pasted.extend_from_slice(&bytes[..n]);
+            stdin.consume(n);
+            if self.pasted.len() > 64 * 1024 {
+                return Err(invalid("Redirect URL too long"));
+            }
+            self.reading = n != 0;
+            if end.is_none() && (self.reading || self.pasted.is_empty()) {
+                return Ok(None);
+            }
         }
-        let _ = req.respond(tiny_http::Response::from_string("Not found").with_status_code(404));
-    };
-    if terminal.is_some() {
-        // The callback can wake recv_timeout before the next stdin poll.
-        // Discard keys still queued for the cancelled question only on a TTY.
-        use rustix::termios::{QueueSelector, tcflush};
-        let _ = tcflush(&input, QueueSelector::IFlush);
+        let raw = std::str::from_utf8(&self.pasted)
+            .map_err(|_| invalid("Invalid redirect URL"))?
+            .trim_matches(js_space);
+        if raw.is_empty() {
+            return Err(invalid("An authorization code is required"));
+        }
+        Ok(Some(raw))
     }
-    drop(terminal);
-    let code = parse(&format!("{origin}{}", req.url()), false);
-    let (status, html) = match &code {
-        Ok(_) => (
-            200,
-            "<html><body><h1>Authorization Successful!</h1><p>You can close this window and return to the terminal.</p></body></html>",
-        ),
-        Err(Error(_, msg)) if msg.contains(" OAuth error: ") => (
-            200,
-            "<html><body><h1>Authorization Failed</h1><p>You can close this window.</p></body></html>",
-        ),
-        Err(Error(_, msg)) if msg.starts_with("OAuth state") => (
-            400,
-            "<html><body><h1>State Mismatch</h1><p>You can close this window.</p></body></html>",
-        ),
-        Err(Error(_, msg)) if msg.starts_with("Missing authorization") => (
-            400,
-            "<html><body><h1>Missing Authorization Code</h1><p>You can close this window.</p></body></html>",
-        ),
-        _ => (
-            400,
-            "<html><body><h1>Authorization Failed</h1><p>You can close this window.</p></body></html>",
-        ),
-    };
-    req.respond(
-        tiny_http::Response::from_string(html)
-            .with_status_code(status)
-            .with_header(tiny_http::Header::from_bytes("Content-Type", "text/html").unwrap()),
-    )?;
-    code
+
+    pub fn cancel(self) {
+        if self.terminal.is_some() {
+            // Discard keys queued for the cancelled question only on a TTY.
+            use rustix::termios::{QueueSelector, tcflush};
+            let _ = tcflush(std::io::stdin(), QueueSelector::IFlush);
+        }
+    }
+}
+
+pub(crate) struct Incoming {
+    req: tiny_http::Request,
+    origin: String,
+}
+impl Incoming {
+    pub fn finish<T>(self, parse: impl FnOnce(&str, bool) -> Result<T>) -> Result<T> {
+        let Self { req, origin } = self;
+        let code = parse(&format!("{origin}{}", req.url()), false);
+        let (status, html) = match &code {
+            Ok(_) => (
+                200,
+                "<html><body><h1>Authorization Successful!</h1><p>You can close this window and return to the terminal.</p></body></html>",
+            ),
+            Err(Error(_, msg)) if msg.contains(" OAuth error: ") => (
+                200,
+                "<html><body><h1>Authorization Failed</h1><p>You can close this window.</p></body></html>",
+            ),
+            Err(Error(_, msg)) if msg.starts_with("OAuth state") => (
+                400,
+                "<html><body><h1>State Mismatch</h1><p>You can close this window.</p></body></html>",
+            ),
+            Err(Error(_, msg)) if msg.starts_with("Missing authorization") => (
+                400,
+                "<html><body><h1>Missing Authorization Code</h1><p>You can close this window.</p></body></html>",
+            ),
+            _ => (
+                400,
+                "<html><body><h1>Authorization Failed</h1><p>You can close this window.</p></body></html>",
+            ),
+        };
+        req.respond(
+            tiny_http::Response::from_string(html)
+                .with_status_code(status)
+                .with_header(tiny_http::Header::from_bytes("Content-Type", "text/html").unwrap()),
+        )?;
+        code
+    }
 }
 pub(crate) fn parse_redirect(
     svc: &str,

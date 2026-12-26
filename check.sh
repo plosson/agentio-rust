@@ -81,6 +81,7 @@ run_dev bun tests/profile-probes.ts
 run_dev bun tests/daemon-health.ts
 run_dev bun tests/doctor.ts
 run_dev bun tests/oauth-callback.ts
+run_dev bun tests/oauth-concurrent.ts
 run_dev bun tests/oauth-terminal.ts
 run_dev bun tests/google-setup.ts
 run_dev bun tests/google-credentials.ts

@@ -135,10 +135,20 @@ impl Host {
     fn request(&mut self, input: &Value) -> Result<Value> {
         self.send(input)?;
         let mut questions = crate::cli::setup::Questions::default();
-        let mut pending = None;
+        let mut flows = oauth::Flows::default();
         let mut helpers = setup::Helpers::default();
+        let mut queued = Vec::<(u64, Value)>::new();
         loop {
-            helpers.wait_for_input(self)?;
+            let authorizing = flows.poll(self)?;
+            let running = helpers.poll(self)?;
+            if !authorizing {
+                for (id, question) in queued.drain(..) {
+                    self.respond(id, setup::respond(&mut questions, &question)?)?;
+                }
+            }
+            if (authorizing || running) && !setup::input_ready(self)? {
+                continue;
+            }
             let mut line = zeroize::Zeroizing::new(String::new());
             if self.channel.read_line(&mut line)? == 0 {
                 return Err(config("External plugin stopped without returning a result"));
@@ -158,26 +168,23 @@ impl Host {
                     Err(error) => self.respond(id, setup::reply(Err(error)))?,
                 }
             } else if let Some(spec) = v.get("oauthReserve") {
-                if pending.is_some() {
-                    return Err(invalid("Unexpected OAuth setup request"));
-                }
-                let result = oauth::Pending::reserve(spec).map(|flow| {
-                    let value = json!({"redirectUri":flow.redirect});
-                    pending = Some(flow);
-                    value
-                });
-                self.respond(id, setup::reply(result))?;
-            } else if v["oauthCancel"] == true {
-                pending.take();
+                self.respond(id, setup::reply(flows.reserve(spec)))?;
+            } else if let Some(redirect) = v["oauthCancel"].as_str() {
+                flows.cancel(redirect);
                 self.respond(id, setup::reply(Ok(Value::Null)))?;
             } else if let Some(auth) = v["oauthAuthorize"].as_str() {
-                let flow = pending
-                    .take()
-                    .ok_or_else(|| invalid("OAuth callback was not reserved"))?;
-                self.respond(
+                if let Err(err) = flows.authorize(
                     id,
-                    setup::reply(flow.finish(auth, input["options"]["noBrowser"] == true)),
-                )?;
+                    text(&v, "redirectUri"),
+                    auth,
+                    input["options"]["noBrowser"] == true,
+                ) {
+                    self.respond(id, setup::reply(Err(err)))?;
+                }
+            } else if authorizing {
+                // A second readline prompt could capture the OAuth code or
+                // block the browser response. Wait for stdin to be released.
+                queued.push((id, v));
             } else {
                 self.respond(id, setup::respond(&mut questions, &v)?)?;
             }

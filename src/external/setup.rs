@@ -50,30 +50,33 @@ impl Helpers {
         }
     }
 
-    pub fn wait_for_input(&mut self, host: &mut Host) -> Result<()> {
-        use rustix::event::{PollFd, PollFlags, Timespec, poll};
-        while !self.0.is_empty() {
-            for i in (0..self.0.len()).rev() {
-                if let Some(status) = self.0[i].1.try_wait()? {
-                    let (id, _) = self.0.swap_remove(i);
-                    host.respond(id, reply(Ok(crate::cli::child_exit_code(status).into())))?;
-                }
-            }
-            if self.0.is_empty() || !host.channel.buffer().is_empty() {
-                break;
-            }
-            let mut socket = [PollFd::new(host.channel.get_ref(), PollFlags::IN)];
-            let interval = Timespec {
-                tv_sec: 0,
-                tv_nsec: 10_000_000,
-            };
-            match poll(&mut socket, Some(&interval)) {
-                Ok(0) | Err(rustix::io::Errno::INTR) => continue,
-                Ok(_) => break,
-                Err(err) => return Err(std::io::Error::from(err).into()),
+    pub fn poll(&mut self, host: &mut Host) -> Result<bool> {
+        for i in (0..self.0.len()).rev() {
+            if let Some(status) = self.0[i].1.try_wait()? {
+                let (id, _) = self.0.swap_remove(i);
+                host.respond(id, reply(Ok(crate::cli::child_exit_code(status).into())))?;
             }
         }
-        Ok(())
+        Ok(!self.0.is_empty())
+    }
+}
+
+// While an exchange is pending, wake regularly to service callbacks and
+// child exits even if the JS hook is awaiting a reply and sends no frames.
+pub(super) fn input_ready(host: &Host) -> Result<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    if !host.channel.buffer().is_empty() {
+        return Ok(true);
+    }
+    let mut socket = [PollFd::new(host.channel.get_ref(), PollFlags::IN)];
+    let interval = Timespec {
+        tv_sec: 0,
+        tv_nsec: 10_000_000,
+    };
+    match poll(&mut socket, Some(&interval)) {
+        Ok(0) | Err(rustix::io::Errno::INTR) => Ok(false),
+        Ok(_) => Ok(true),
+        Err(err) => Err(std::io::Error::from(err).into()),
     }
 }
 

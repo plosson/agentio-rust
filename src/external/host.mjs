@@ -125,10 +125,10 @@ async function handle(request) {
       try {
         url=String(opts.authorizationUrl(redirectUri));
       } catch(error) {
-        await exchange({oauthCancel:true});
+        await exchange({oauthCancel:redirectUri});
         throw error;
       }
-      const {code,bare,state,iss}=await exchange({oauthAuthorize:url});
+      const {code,bare,state,iss}=await exchange({oauthAuthorize:url,redirectUri});
       // JSON cannot transport own properties whose value is undefined.
       return bare ? {code,redirectUri} : {code,state:state ?? undefined,iss:iss ?? undefined,redirectUri};
     },
