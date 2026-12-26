@@ -113,6 +113,17 @@ fn fetch(client: &Client, path: &str, id: Option<&str>) -> Result<Value> {
         .map_err(|e| mail_error(e, id, "Gmail API error"))
 }
 
+// Both thread expansion and search iterate the SDK response. Validate each
+// entry as it is consumed, since a search may stop partway through a page.
+fn message_rows(data: &Value) -> Result<&[Value]> {
+    response::present(data, "response.data.messages")?;
+    let rows = &data["messages"];
+    if js_truthy(rows) && !rows.is_array() && !rows.is_string() {
+        return Err(Error("API_ERROR", format!("{rows} is not iterable")));
+    }
+    Ok(items(data, "messages"))
+}
+
 fn list(client: &Client, a: &Args) -> Result<()> {
     let limit = a
         .get("limit")
@@ -125,7 +136,7 @@ fn list(client: &Client, a: &Args) -> Result<()> {
     let mut page = String::new();
     let mut seen = HashSet::new();
     let mut rows = vec![];
-    let mut total = 0;
+    let mut total = Value::Null;
     while rows.len() < limit {
         let mut params = vec![("maxResults", (limit - rows.len()).min(500).to_string())];
         if !query_text.is_empty() {
@@ -135,27 +146,33 @@ fn list(client: &Client, a: &Args) -> Result<()> {
             params.push(("pageToken", page.clone()));
         }
         let data = fetch(client, &query("/messages", &params), None)?;
-        if total == 0 {
-            total = data["resultSizeEstimate"].as_u64().unwrap_or_default();
+        let failed = |e| mail_error(e, None, "Gmail API error");
+        if !js_truthy(&total) {
+            response::present(&data, "response.data.resultSizeEstimate").map_err(failed)?;
+            total = data["resultSizeEstimate"].clone();
         }
-        rows.extend(
-            items(&data, "messages")
-                .iter()
-                .filter(|v| !text(v, "id").is_empty() && !text(v, "threadId").is_empty())
-                .take(limit - rows.len())
-                .cloned(),
-        );
-        let next = text(&data, "nextPageToken");
-        if next.is_empty() || !seen.insert(next.to_owned()) {
+        for row in message_rows(&data).map_err(failed)? {
+            response::present(row, "m.id").map_err(failed)?;
+            if js_truthy(&row["id"]) && js_truthy(&row["threadId"]) {
+                rows.push(row.clone());
+                if rows.len() == limit {
+                    break;
+                }
+            }
+        }
+        if !js_truthy(&data["nextPageToken"]) {
             break;
         }
-        page = next.into();
+        page = js_field(&data, "nextPageToken");
+        if !seen.insert(page.clone()) {
+            break;
+        }
     }
     if limit <= 100 {
         for m in &mut rows {
             let path = format!(
                 "/messages/{}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date",
-                enc(text(m, "id"))
+                enc(&js_field(m, "id"))
             );
             *m = fetch(client, &path, None)?;
             message_ids(m).map_err(|e| mail_error(e, None, "Gmail API error"))?;
@@ -163,20 +180,22 @@ fn list(client: &Client, a: &Args) -> Result<()> {
     }
     if a.has("ids-only") {
         for m in rows {
-            println!("{}", text(&m, "id"));
+            println!("{}", js_field(&m, "id"));
         }
         return Ok(());
     }
-    if total == 0 {
-        total = rows.len() as u64;
-    }
+    let total = if js_truthy(&total) {
+        js_label(&total)
+    } else {
+        rows.len().to_string()
+    };
     println!("Messages ({} of ~{total})\n", rows.len());
     for (i, m) in rows.into_iter().enumerate() {
         println!(
             "[{}] {} | thread:{}",
             i + 1,
-            text(&m, "id"),
-            text(&m, "threadId")
+            js_field(&m, "id"),
+            js_field(&m, "threadId")
         );
         if limit > 100 {
             println!();

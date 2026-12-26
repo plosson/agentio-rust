@@ -155,10 +155,22 @@ impl<'a> Client<'a> {
         path: &str,
         payload: Value,
     ) -> std::result::Result<Value, (u16, Error)> {
-        let token = self.token().map_err(|e| (0, e))?;
+        self.request_with_codes(method, path, payload)
+            .map_err(|(status, _, error)| (status, error))
+    }
+
+    // The SDK exposes both the HTTP status and the service code. Gmail
+    // uses the latter for retry decisions, including quota responses.
+    fn request_with_codes(
+        &self,
+        method: &str,
+        path: &str,
+        payload: Value,
+    ) -> std::result::Result<Value, (u16, u16, Error)> {
+        let token = self.token().map_err(|e| (0, 0, e))?;
         let mut response = self
             .send(method, path, token, payload)
-            .map_err(|e| (0, e))?;
+            .map_err(|e| (0, 0, e))?;
         let status = response.status();
         if status.as_u16() == 204 {
             return Ok(Value::Null);
@@ -181,6 +193,7 @@ impl<'a> Client<'a> {
                 });
             return Err((
                 status.as_u16(),
+                code,
                 Error(
                     if code == 404 {
                         "NOT_FOUND"
@@ -191,7 +204,8 @@ impl<'a> Client<'a> {
                 ),
             ));
         }
-        read_api_json(response.body_mut(), 32 * 1024 * 1024).map_err(|e| (status.as_u16(), e))
+        read_api_json(response.body_mut(), 32 * 1024 * 1024)
+            .map_err(|e| (status.as_u16(), status.as_u16(), e))
     }
 }
 fn api_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {

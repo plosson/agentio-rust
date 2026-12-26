@@ -1,17 +1,29 @@
 use super::*;
 
 fn validate_label(label: &Value) -> Result<()> {
+    response::present(label, "label.id")?;
     require_id(label)?;
     require_field(&label["name"], "label name")
 }
 
-fn all_labels(client: &Client) -> Result<Value> {
+fn all_labels(client: &Client) -> Result<Vec<Value>> {
     let data = fetch(client, "/labels", None)?;
-    items(&data, "labels")
-        .iter()
-        .try_for_each(validate_label)
-        .map_err(|e| mail_error(e, None, "Gmail API error"))?;
-    Ok(data)
+    let failed = |e| mail_error(e, None, "Gmail API error");
+    let mut all = response::rows(
+        &data,
+        "labels",
+        r#"(await this.gmail.users.labels.list({ userId: "me" })).data.labels"#,
+        "(l) => this.mapLabel(l)",
+    )
+    .map_err(failed)?
+    .to_vec();
+    all.iter().try_for_each(validate_label).map_err(failed)?;
+    all.sort_by(|a, b| {
+        (a["type"] != "system")
+            .cmp(&(b["type"] != "system"))
+            .then_with(|| crate::cli::compare_names(text(a, "name"), text(b, "name")))
+    });
+    Ok(all)
 }
 
 fn label<'a>(all: &'a [Value], s: &str) -> Result<&'a Value> {
@@ -23,10 +35,26 @@ fn label<'a>(all: &'a [Value], s: &str) -> Result<&'a Value> {
         })
         .ok_or_else(|| Error("NOT_FOUND", format!("Label not found: {s}")))
 }
-fn resolve(all: &[Value], names: &[String]) -> Result<Vec<String>> {
+fn resolve(all: &[Value], names: &[String]) -> Result<Vec<Value>> {
+    // Bulk operations use maps, where later entries replace earlier ones.
+    // Rename/delete use the first match in the sorted list instead.
+    let mut ids = std::collections::HashMap::new();
+    let mut by_name = std::collections::HashMap::new();
+    for row in all {
+        if let Some(id) = row["id"].as_str() {
+            ids.insert(id, &row["id"]);
+        }
+        by_name.insert(text(row, "name").to_lowercase(), &row["id"]);
+    }
     names
         .iter()
-        .map(|s| Ok(text(label(all, s)?, "id").into()))
+        .map(|name| {
+            ids.get(name.as_str())
+                .or_else(|| by_name.get(&name.to_lowercase()))
+                .copied()
+                .cloned()
+                .ok_or_else(|| Error("NOT_FOUND", format!("Label not found: {name}")))
+        })
         .collect()
 }
 pub(super) fn flags<'a>(a: &'a Args, key: &str) -> &'a [String] {
@@ -36,7 +64,7 @@ pub(super) fn actions(client: &Client, a: &Args) -> Result<Value> {
     let mut action = json!({});
     let lookup = |flag| {
         let data = all_labels(client)?;
-        resolve(items(&data, "labels"), flags(a, flag))
+        resolve(&data, flags(a, flag))
     };
     match (a.has("apply"), a.has("remove")) {
         (true, true) => {
@@ -276,13 +304,7 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
         _ => Ok(()),
     }
     .map_err(|e| mail_error(e, None, "Gmail API error"))?;
-    let result = labels?;
-    let mut all = items(&result, "labels").to_vec();
-    all.sort_by(|a, b| {
-        (a["type"] != "system")
-            .cmp(&(b["type"] != "system"))
-            .then_with(|| crate::cli::compare_names(text(a, "name"), text(b, "name")))
-    });
+    let all = labels?;
     match op {
         "labels list" => {
             if all.is_empty() {
@@ -336,9 +358,10 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                     .map_err(|e| mail_error(e, None, "Failed to rename label"))?;
                 validate_label(&l).map_err(|e| mail_error(e, None, "Failed to rename label"))?;
                 println!(
-                    "Renamed label: {} -> {}\nID: {id}",
+                    "Renamed label: {} -> {}\nID: {}",
                     a.arg(0)?,
-                    text(&l, "name")
+                    text(&l, "name"),
+                    js_field(&l, "id")
                 );
             }
         }

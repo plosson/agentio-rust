@@ -4,9 +4,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 fn retry(client: &Client, method: &str, path: &str, body: &Value, retries: u32) -> Result<Value> {
     let mut attempt = 0;
     loop {
-        let (status, error) = match client.request_with_status(method, path, body.clone()) {
+        let (status, error) = match client.request_with_codes(method, path, body.clone()) {
             Ok(data) => return Ok(data),
-            Err(e) => e,
+            Err((_, code, error)) => (code, error),
         };
         if attempt >= retries {
             return Err(error);
@@ -30,7 +30,7 @@ fn retry(client: &Client, method: &str, path: &str, body: &Value, retries: u32) 
     }
 }
 
-fn expand(client: &Client, ids: &[String], retries: u32) -> Result<Vec<String>> {
+fn expand(client: &Client, ids: &[String], retries: u32) -> Result<Vec<Value>> {
     let mut messages = vec![];
     let queue = std::sync::Mutex::new(ids.iter());
     std::thread::scope(|scope| {
@@ -44,15 +44,26 @@ fn expand(client: &Client, ids: &[String], retries: u32) -> Result<Vec<String>> 
                         break;
                     };
                     let path = format!("/threads/{}?format=minimal", enc(id));
-                    let result = match retry(client, "GET", &path, &Value::Null, retries) {
-                        Ok(thread) => Ok(thread),
+                    let thread = match retry(client, "GET", &path, &Value::Null, retries) {
                         Err(Error("NOT_FOUND", _)) => continue,
-                        Err(Error(_, msg)) => Err(Error(
-                            "API_ERROR",
-                            format!("Failed to expand thread {id}: {msg}"),
-                        )),
+                        other => other,
                     };
-                    if tx.send(result).is_err() {
+                    let result = thread
+                        .and_then(|thread| {
+                            let mut ids = Vec::new();
+                            for row in message_rows(&thread)? {
+                                response::present(row, "m.id")?;
+                                if js_truthy(&row["id"]) {
+                                    ids.push(row["id"].clone());
+                                }
+                            }
+                            Ok(ids)
+                        })
+                        .map_err(|Error(_, msg)| {
+                            Error("API_ERROR", format!("Failed to expand thread {id}: {msg}"))
+                        });
+                    let failed = result.is_err();
+                    if tx.send(result).is_err() || failed {
                         break;
                     }
                 }
@@ -60,27 +71,21 @@ fn expand(client: &Client, ids: &[String], retries: u32) -> Result<Vec<String>> 
         }
         drop(tx);
         for response in rx {
-            for m in items(&response?, "messages") {
-                if let Some(id) = m["id"].as_str().filter(|s| !s.is_empty()) {
-                    messages.push(id.to_owned());
-                }
-            }
+            messages.extend(response?);
         }
         Ok(messages)
     })
 }
 
 pub(super) fn run(client: Option<&Client>, a: &Args, op: &str) -> Result<()> {
-    let mut ids = a.pos.clone();
+    let ids = &a.pos;
     let chunk = a
         .get("chunk-size")
-        .and_then(decimal)
-        .filter(|n| *n != 0)
-        .unwrap_or(1000)
-        .clamp(1, 1000) as usize;
-    let retries = a.get("max-retries").map_or(5, |s| {
-        decimal(s).unwrap_or_default().clamp(0, u32::MAX as i64) as u32
-    });
+        .map(decimal_number)
+        .filter(|n| !n.is_nan() && *n != 0.)
+        .unwrap_or(1000.)
+        .clamp(1., 1000.) as usize;
+    let retries = a.get("max-retries").map_or(5, |s| decimal_number(s) as u32);
     let add = labels::flags(a, "apply");
     let inbox = ["INBOX".to_string()];
     let remove = if op == "archive" {
@@ -114,26 +119,33 @@ pub(super) fn run(client: Option<&Client>, a: &Args, op: &str) -> Result<()> {
     } else {
         labels::actions(client, a)?
     };
-    if a.has("thread") {
-        let threads = ids.len();
-        ids = expand(client, &ids, retries)?;
-        eprintln!("expanded {threads} thread(s) to {} message(s)", ids.len());
-    }
+    let ids: Vec<Value> = if a.has("thread") {
+        let messages = expand(client, ids, retries)?;
+        eprintln!(
+            "expanded {} thread(s) to {} message(s)",
+            ids.len(),
+            messages.len()
+        );
+        messages
+    } else {
+        ids.iter().cloned().map(Value::String).collect()
+    };
     if ids.is_empty() {
         println!("label: 0 message(s) to modify");
         return Ok(());
     }
     if ids.len() == 1 {
+        let id = js_label(&ids[0]);
         let action = if op == "archive" {
             "Failed to archive"
         } else {
             "Failed to modify labels"
         };
         client
-            .request("POST", &format!("/messages/{}/modify", enc(&ids[0])), req)
-            .map_err(|e| mail_error(e, Some(&ids[0]), action))?;
+            .request("POST", &format!("/messages/{}/modify", enc(&id)), req)
+            .map_err(|e| mail_error(e, Some(&id), action))?;
         if op == "archive" {
-            println!("Archived: {}", ids[0]);
+            println!("Archived: {}", id);
         } else {
             let mut changes = vec![];
             if !add.is_empty() {
@@ -142,7 +154,7 @@ pub(super) fn run(client: Option<&Client>, a: &Args, op: &str) -> Result<()> {
             if !remove.is_empty() {
                 changes.push(format!("removed [{}]", remove.join(", ")));
             }
-            println!("message {}: {}", ids[0], changes.join("; "));
+            println!("message {}: {}", id, changes.join("; "));
         }
         return Ok(());
     }
@@ -173,12 +185,12 @@ pub(super) fn run(client: Option<&Client>, a: &Args, op: &str) -> Result<()> {
             let range = if slice.len() > 4 {
                 format!(
                     "{}..{} ({} ids)",
-                    slice[0],
-                    slice[slice.len() - 1],
+                    js_label(&slice[0]),
+                    js_label(&slice[slice.len() - 1]),
                     slice.len()
                 )
             } else {
-                slice.join(", ")
+                js_join(slice, ", ")
             };
             println!("  - {range}: {msg}");
         }

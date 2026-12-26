@@ -6,6 +6,13 @@ import {redirect,compareGoogle} from "./google";
 
 const api=gmail({version:"v1"}).users;
 const calls:unknown[]=[];
+let labelResponse:unknown;
+let active=0, peak=0, arrived=0;
+const invalidPages:Record<string,unknown>={
+  nullbody:null, badmessages:{messages:{}},
+  nullmessage:{messages:[{id:"one",threadId:"first"},null,{id:"two",threadId:"second"}]},
+  mixedids:{messages:[{id:7,threadId:8},{id:"two",threadId:"second"},{id:0,threadId:"skip"}]},
+};
 // A failed filter can reject Promise.all before the independent labels
 // request arrives. Hold the first response until both requests are logged.
 let paired=false, pairs=0, release:(()=>void)|undefined;
@@ -54,6 +61,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/messages")){
     if(u.searchParams.get("q")==="noid")return Response.json({messages:[{id:"noid",threadId:"first"}]});
     const q=u.searchParams.get("q"),page=u.searchParams.get("pageToken");
+    if(q && Object.hasOwn(invalidPages,q))return Response.json(invalidPages[q]);
     if(q==="paged"||q==="late"||q==="vanished"){
       if(!page)return Response.json({resultSizeEstimate:0,messages:[],nextPageToken:"empty /+?"});
       if(page==="empty /+?")return Response.json({messages:[{id:"bad"},{id:"one",threadId:"first"}],resultSizeEstimate:2,nextPageToken:"last"});
@@ -75,6 +83,22 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const current={id:"old",threadId:"feed",payload:{headers:[{name:"References",value:"<first>\r\n<second>"},{name:"In-Reply-To",value:"<second>"}]}};
     return Response.json({id:"r-demo",message:req.method==="GET"?current:{id:"saved",threadId:body.message.threadId??"beef"}});
   }
+  if(path.includes("/threads/")){
+    const id=path.split("/").pop()!;
+    if(id.startsWith("parallel")){
+      // Hold the first wave open to measure the worker limit. The first
+      // request returns last so the write must follow completion order.
+      arrived++;
+      peak=Math.max(peak,++active);
+      const deadline=Date.now()+2000;
+      while((peak<8 || (id==="parallel0" && arrived<10)) && Date.now()<deadline)await Bun.sleep(3);
+      await Bun.sleep(id==="parallel0"?120:15);
+      active--;
+      return Response.json({messages:id==="parallel0"?[{id:"last"}]:id==="parallel9"?[{id:"first"},{id:"second"}]:[]});
+    }
+    if(Object.hasOwn(invalidPages,id))return Response.json(invalidPages[id]);
+    if(id==="ratethread" && calls.length===2)return Response.json({error:{message:"Try again"}},{status:503});
+  }
   if(path.endsWith("/threads/feed"))return Response.json({messages:[{labelIds:["INBOX"]}]});
   if(path.endsWith("/threads/abcd")||path.endsWith("/threads/dad")){
     const original={payload:{headers:[...headers,{name:"Reply-To",value:"ada@example.org"},{name:"Message-ID",value:"<reply>"},{name:"References",value:"<prior>"}]}};
@@ -82,6 +106,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.endsWith("/threads/eee"))return Response.json({});
   if(req.method==="DELETE")return new Response(null,{status:204});
+  if(path.endsWith("/labels") && req.method==="GET" && labelResponse!==undefined)return Response.json(labelResponse);
   if(path.endsWith("/labels") && req.method==="GET")return Response.json({labels:[
     {id:"L1",name:"Urgent",type:"user"},{id:"INBOX",name:"INBOX",type:"system"},{id:"L2",name:"Projects"},
     {id:"L3",name:"Équipe",type:"user"},{id:"L4",name:"École",type:"user"},{id:"L5",name:"école",type:"user"}
@@ -92,6 +117,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json(body?{id:"new",...body}:path.endsWith("/filters")?{filter:[f,{id:"x"}]}:f);
   }
   if(path.includes("/threads/"))return Response.json({messages:path.endsWith("/single")?[{id:"one"},{}]:[{id:"one"},{id:"two"}]});
+  if(path.endsWith("/batchModify") && calls.length===1){
+    if(body.ids.includes("servicecode"))return Response.json({error:{message:"Busy",code:429}},{status:400});
+    if(body.ids.includes("statuscode"))return Response.json({error:{message:"Refused",code:400}},{status:503});
+  }
   if(path.endsWith("/batchModify") && body.ids.includes("retry") && calls.length===1)
     return Response.json({error:{message:"Busy"}},{status:429});
   if(path.endsWith("/batchModify"))return body.ids.includes("bad")?Response.json({error:{message:"Rejected"}},{status:400}):new Response(null,{status:204});
@@ -119,6 +148,39 @@ async function check(args:string[],options:Parameters<typeof compareGoogle>[4]={
   count++;
 }
 try{
+  await check(["label",...Array.from({length:10},(_,i)=>"parallel"+i),"--thread","--apply","urgent"],{
+    resetFiles(){
+      assert.equal(peak,8,"Bun expansion concurrency");
+      peak=arrived=0;
+    }
+  });
+  assert.equal(peak,8,"Rust expansion concurrency");
+  for(const id of Object.keys(invalidPages)){
+    await check(["label",id,"--thread","--apply","urgent"]);
+    await check(["search","--query",id,"--ids-only"]);
+    await check(["list","--query",id,"--limit","101"]);
+  }
+  for(const args of [
+    ["list","--query","nullmessage","--limit","1"],
+    ["label","ratethread","--thread","--apply","urgent","--max-retries","1"],
+    ["archive","servicecode","two","--max-retries","1"],["archive","statuscode","two","--max-retries","1"],
+    ["archive","one","two","--chunk-size","-123456789012345678901"],
+    ["archive","bad","two","three","four","five","six"],
+    ["archive","bad","two","three","four","five","six","--chunk-size","2"]
+  ])await check(args);
+  for(const response of [null,{labels:{}},{labels:[{id:"L1",name:"Urgent"},null]}]){
+    labelResponse=response;
+    await check(["labels","list"]);
+    await check(["label","one","two","--apply","Urgent"]);
+  }
+  labelResponse={labels:[{id:"first",name:"Same"},{id:"second",name:"Same"},{id:"Same",name:"Other"}]};
+  for(const args of [
+    ["label","one","two","--apply","same"],["label","one","--apply","Same"],
+    ["label","one","--apply","SAME","--remove","Other"],
+    ["labels","delete","same"],["labels","rename","same","New"],
+    ["filters","create","--subject","example","--apply","SAME"]
+  ])await check(args);
+  labelResponse=undefined;
   for(const args of [
     ["list","--query","paged"],["list","--query","late"],["list","--query","vanished"],
     ["search","--query","\ufeffpaged\ufeff","--limit","\ufeff1","--ids-only"],

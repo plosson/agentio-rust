@@ -88,6 +88,13 @@ export async function compareGoogle(
   // Bun starts three independent inspections concurrently before a Docs upload.
   // Compare that group as a set, while keeping any media write in its original position.
   function ordered(rows:any[]) {
+    if(argv[0]==="gmail" && argv[1]==="label" && argv.includes("--thread")){
+      const reads=rows.filter(r=>r.path.includes("/threads/parallel"));
+      if(reads.length){
+        assert(rows.slice(1,1+reads.length).every(r=>r.path.includes("/threads/parallel")));
+        return [rows[0],...reads.sort((a,b)=>a.path.localeCompare(b.path)),...rows.slice(1+reads.length)];
+      }
+    }
     if(argv[0]==="gchat" && argv[1]==="send"){
       const uploads=rows.filter(r=>r.path.startsWith("/upload/"));
       if(uploads.length>1){
