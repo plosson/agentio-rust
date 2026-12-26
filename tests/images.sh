@@ -9,7 +9,9 @@ build_test_image() {
     exit 1
   fi
   test_images="$test_tag $test_images"
-  docker build -f Dockerfile --target "$1" -t "$test_tag" .
+  test_target=$1
+  shift
+  docker build -f Dockerfile --target "$test_target" -t "$test_tag" "$@" .
 }
 
 drop_test_image() {

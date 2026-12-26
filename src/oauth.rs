@@ -2,6 +2,8 @@ use crate::{cli::*, google::query};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
+pub(crate) mod desktop;
+
 // GitHub may pick port 3000, which Google requires for its callback.
 #[cfg(test)]
 pub(crate) static CALLBACK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());

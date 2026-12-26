@@ -58,14 +58,7 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         eprintln!("This will open your browser to authorize agentio with GitHub.");
         eprintln!("You will need to grant access to repositories where you want to set secrets.\n");
     }
-    let setting = |k: &str| {
-        std::env::var(k)
-            .ok()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| config(format!("Set {k} for GitHub OAuth")))
-    };
-    let id = setting("AGENTIO_GITHUB_CLIENT_ID")?;
-    let secret = setting("AGENTIO_GITHUB_CLIENT_SECRET")?;
+    let (id, secret) = crate::oauth::desktop::GITHUB.registration()?;
     let (code, redirect) = crate::oauth::authorize(
         "GitHub",
         a.has("no-browser"),

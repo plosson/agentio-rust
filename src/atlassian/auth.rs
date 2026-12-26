@@ -3,13 +3,6 @@ use super::*;
 const TOKEN: &str = "https://auth.atlassian.com/oauth/token";
 const SITES: &str = "https://api.atlassian.com/oauth/token/accessible-resources";
 
-fn setting(k: &str) -> Result<String> {
-    std::env::var(k)
-        .ok()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| config(format!("Set {k} for Atlassian OAuth")))
-}
-
 fn response(
     mut res: ureq::http::Response<ureq::Body>,
     operation: &str,
@@ -29,8 +22,9 @@ fn response(
 
 fn exchange(endpoint: &str, mut grant: Value) -> Result<Value> {
     let refresh = grant["grant_type"] == "refresh_token";
-    grant["client_id"] = setting("AGENTIO_ATLASSIAN_CLIENT_ID")?.into();
-    grant["client_secret"] = setting("AGENTIO_ATLASSIAN_CLIENT_SECRET")?.into();
+    let (id, secret) = crate::oauth::desktop::ATLASSIAN.registration()?;
+    grant["client_id"] = id.into();
+    grant["client_secret"] = secret.into();
     let res = client::request(&client::agent(), "POST", endpoint, None, &grant)?;
     let operation = if refresh {
         "refresh token"
@@ -190,8 +184,7 @@ pub(super) fn setup_at(a: &Args, token: &str, sites: &str) -> Result<profiles::S
     } else {
         "read:page:confluence write:page:confluence read:space:confluence read:comment:confluence write:comment:confluence search:confluence read:me offline_access"
     };
-    let id = setting("AGENTIO_ATLASSIAN_CLIENT_ID")?;
-    setting("AGENTIO_ATLASSIAN_CLIENT_SECRET")?;
+    let (id, _) = crate::oauth::desktop::ATLASSIAN.registration()?;
     let (code, redirect) = crate::oauth::authorize(
         "Atlassian",
         a.has("no-browser"),

@@ -12,6 +12,10 @@ build_test_image session
 docker run --network none --rm "$image_prefix:session" cargo test --release --offline --locked
 build_test_image release-test
 docker run --network none --rm "$image_prefix:release-test"
+docker run --network none --rm "$image_prefix:release-test" sh /work/desktop-oauth.sh plain
+drop_test_image release-test
+build_test_image release-test --build-context desktop-clients=tests/desktop-clients
+docker run --network none --rm "$image_prefix:release-test" sh /work/desktop-oauth.sh bundled
 drop_test_image release-test
 build_test_image source-install-test
 docker run --network none --rm "$image_prefix:source-install-test"

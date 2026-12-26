@@ -450,18 +450,6 @@ fn read_api_error(reply: ureq::http::Response<ureq::Body>, token: &str) -> Value
     json!({"error":error})
 }
 
-fn app() -> Result<(String, String)> {
-    let get = |k| {
-        std::env::var(k)
-            .ok()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| config(format!("Set {k} for the Google desktop OAuth client")))
-    };
-    Ok((
-        get("AGENTIO_GOOGLE_CLIENT_ID")?,
-        get("AGENTIO_GOOGLE_CLIENT_SECRET")?,
-    ))
-}
 fn oauth_endpoint(url: &str) -> String {
     #[cfg(test)]
     if let Ok(base) = std::env::var("GOOGLE_FIXTURE") {
@@ -524,7 +512,7 @@ fn account_email(token: &str) -> Result<Value> {
     })
 }
 fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
-    let (id, secret) = app()?;
+    let (id, secret) = crate::oauth::desktop::GOOGLE.registration()?;
     let mut params = vec![
         ("client_id", id.as_str()),
         ("client_secret", secret.as_str()),
@@ -840,7 +828,7 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
         _ => return Err(invalid("Unknown Google service")),
     };
     let full_drive = scopes == "drive";
-    let (client_id, _) = app()?;
+    let (client_id, _) = crate::oauth::desktop::GOOGLE.registration()?;
     let scopes = scopes
         .split_whitespace()
         .chain(["userinfo.email"])

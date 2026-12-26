@@ -45,6 +45,27 @@ docker run --network none --rm agentio-release-test
 
 For a native release build, run `sh scripts/release.sh` from the repository root on the target machine. It builds with the lockfiles, verifies that both binaries report the same version as the manifests and creates the same distribution files in `dist/`. The asset names use `darwin` or `linux` and `arm64` or `x64`, matching the updater. The script does not install binaries or publish releases. The Docker suite tests Linux packaging and a Cargo installation from a disposable Git repository. Native macOS packaging remains unverified.
 
+### Desktop OAuth registrations
+
+The Bun distribution includes desktop app registrations. Rust builds use the runtime variables under [Service setup](#service-setup) by default. A distributor can supply its own registrations for Google, GitHub and Atlassian when building the release. Jira and Confluence share the Atlassian registration.
+
+**Anything bundled is readable by everyone who receives the executable or build cache.** Use only client registrations approved for redistribution in a public desktop app. Keep confidential credentials, user tokens and vault files out of the build directory.
+
+Create a separate directory outside the checkout with one plain text file per value. Include both files for each provider you want to configure.
+
+| Provider | Client ID file | Client secret file |
+| --- | --- | --- |
+| Google | `GOOGLE_CLIENT_ID` | `GOOGLE_CLIENT_SECRET` |
+| GitHub | `GITHUB_CLIENT_ID` | `GITHUB_CLIENT_SECRET` |
+| Atlassian | `ATLASSIAN_CLIENT_ID` | `ATLASSIAN_CLIENT_SECRET` |
+
+```sh
+docker build --target release --build-context desktop-clients=/path/to/registrations \
+  --output type=local,dest=dist .
+```
+
+For native packaging, set `AGENTIO_DESKTOP_CLIENTS` to the absolute directory path when running `scripts/release.sh`. A runtime client ID and secret override the bundled pair together. Setting just one returns a configuration error. Custom distributions should set `AGENTIO_NO_AUTO_UPDATE=1` at runtime to avoid replacing their registrations with those of a different distribution.
+
 ### Installing from a release build
 
 For a fresh install, extract the archive into an empty directory. It contains a versioned folder with `agentio`, `agentio-session` and the license. Keep both executables together. A symlink to the CLI can live elsewhere. The worker needs the OpenSSL runtime used by the build. The Linux Docker build uses Debian trixie and `libcrypto.so.3`.
@@ -402,7 +423,7 @@ Spotify stops fetching followed artists at 10,000 entries even if you request a 
 GitHub and Google sign-in reserve the first available loopback port from 3000 through 3010 and use `http://localhost:<port>/callback`. External OAuth plugins use the same range unless they specify a port. If the plugin cancels while preparing its authorization URL, it can reuse the port immediately. The callback listener reads authorization parameters from the query string on GET or POST requests. A pasted code or URL can end with CR, LF or CRLF. MCP tries to reuse the registered callback for the same issuer. When pasting a redirect, copy the complete URL. Rust checks the callback address and rejects duplicate authorization parameters. MCP also requires matching state and checks the issuer when supplied or required by the server.
 
 - Jira and Confluence use `AGENTIO_ATLASSIAN_CLIENT_ID` and `AGENTIO_ATLASSIAN_CLIENT_SECRET`. Register `http://localhost:9999/callback` for the Atlassian app. Run `agentio profile add jira --no-browser` or `agentio profile add confluence --no-browser` to paste the redirect address. Port 9999 must be available even when pasting. If several sites are available, use an interactive terminal to select one with the arrow keys and Enter. Jira and Confluence calculate the expiry after site selection. Reauthorization keeps the profile name and replaces the previous site and tokens. A background refresh retains the current refresh token if Atlassian omits its replacement.
-- Google requires `AGENTIO_GOOGLE_CLIENT_ID` and `AGENTIO_GOOGLE_CLIENT_SECRET`.
+- Google uses `AGENTIO_GOOGLE_CLIENT_ID` and `AGENTIO_GOOGLE_CLIENT_SECRET`.
 - GitHub uses `AGENTIO_GITHUB_CLIENT_ID` and `AGENTIO_GITHUB_CLIENT_SECRET`. GitHub Actions installation requires a local vault and exports its complete config and credentials.
 - Claude prompts require a separate Claude CLI. Profiles support API keys, subscription tokens and renewable account sign-in. Account sign-in checks the state returned with the code and uses PKCE. The Docker suite compares a simulated Claude executable and synthetic OAuth responses against Bun.
 - Both prompt adapters run in owner-only temporary directories (mode `0700`), pass the prompt through stdin and time out after ten minutes. Rust passes through proxy settings, certificate paths, locale and terminal settings. Each child receives an isolated home directory and the selected profile credentials. Vault variables and ambient provider settings stay out of these processes.
