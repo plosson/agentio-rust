@@ -1,10 +1,5 @@
 use crate::services::{FETCH_REDIRECT_LIMIT, fetch_text, follow_redirects, http_code};
-use crate::{
-    cli::*,
-    google::{items, opt, text},
-    plugins::Context,
-    profiles,
-};
+use crate::{cli::*, google::text, plugins::Context, profiles};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Seek},
@@ -46,6 +41,9 @@ const SEARCH_MATCHES: &str = r#"(await this.rpc("files/search_v2", {
         filename_only: options.filenameOnly ?? !1
       }
     })).matches"#;
+const SHARED_URL: &str = r#"(await this.rpc("sharing/create_shared_link_with_settings", {
+        path: remotePath
+      })).url"#;
 const TAG: &str = r#"raw[".tag"]"#;
 
 fn page_items(page: &Value, search: bool) -> Result<&[Value]> {
@@ -275,6 +273,9 @@ impl<'a> Api<'a> {
                 "files/list_folder" | "files/list_folder/continue" => "page.entries",
                 "files/search_v2" => SEARCH_MATCHES,
                 "users/get_current_account" => "raw.account_id",
+                "files/get_temporary_link" => "response.link",
+                "sharing/create_shared_link_with_settings" => SHARED_URL,
+                "sharing/list_shared_links" => "existing.links",
                 _ => return Ok(Value::Null),
             };
             return Err(js_missing_object(value.as_ref(), expression));
@@ -318,6 +319,34 @@ impl<'a> Api<'a> {
         }
         Ok(account)
     }
+    fn shared_link(&self, path: &str, body: Value) -> Result<String> {
+        let conflict = match self.rpc("sharing/create_shared_link_with_settings", body) {
+            Ok(reply) => return Ok(link_url(&reply, "url")),
+            Err(e) if e.1.contains("shared_link_already_exists") => e,
+            Err(e) => return Err(e),
+        };
+        let reply = self.rpc(
+            "sharing/list_shared_links",
+            json!({"path":path,"direct_only":true}),
+        )?;
+        let links = reply.get("links");
+        let Some(list) = links.filter(|value| !value.is_null()) else {
+            return Err(js_missing_object(links, "existing.links.length"));
+        };
+        // Re-raise the original conflict only for an empty list. A missing
+        // list or null entry is a separate error in the lookup response.
+        if list.as_array().is_some_and(Vec::is_empty)
+            || list.as_str() == Some("")
+            || list["length"].as_f64() == Some(0.)
+        {
+            return Err(conflict);
+        }
+        let first = list.get(0).or_else(|| list.get("0"));
+        let Some(entry) = first.filter(|v| !v.is_null()) else {
+            return Err(js_missing_object(first, "existing.links[0].url"));
+        };
+        Ok(link_url(entry, "url"))
+    }
     fn upload(&self, path: &Path, raw: &str, overwrite: bool) -> Result<Value> {
         let metadata = std::fs::metadata(path).map_err(|_| {
             Error(
@@ -352,9 +381,9 @@ impl<'a> Api<'a> {
             self.upload_session(&mut file, size, &commit)?
         };
         if !response.is_object() {
-            return Err(config("Invalid Dropbox upload response"));
+            response = json!({});
         }
-        if text(&response, "path_display").is_empty() {
+        if !js_truthy(&response["path_display"]) {
             response["path_display"] = commit["path"].clone()
         }
         if response["size"].is_null() {
@@ -392,24 +421,40 @@ impl<'a> Api<'a> {
         )
     }
 }
-fn remote(v: &Value) -> &str {
-    v["path_display"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| text(v, "path_lower"))
+fn link_url(response: &Value, key: &str) -> String {
+    response
+        .get(key)
+        .map(inspect::console)
+        .unwrap_or_else(|| "undefined".into())
 }
-fn bytes(n: u64) -> String {
-    if n == 0 {
-        return "0 B".into();
+fn label(v: &Value, key: &str) -> Option<String> {
+    v.get(key).filter(|field| js_truthy(field)).map(js_label)
+}
+fn opt(v: &Value, key: &str, title: &str) {
+    if let Some(value) = label(v, key) {
+        println!("{title}: {value}");
     }
-    let level = n.ilog2() / 10;
-    let unit = ["B", "KB", "MB", "GB"]
-        .get(level as usize)
-        .unwrap_or(&"undefined");
-    // Match toFixed(1), including exact half tenths such as 1.25 KiB.
-    let divisor = 1u128 << (level * 10);
-    let tenths = (n as u128 * 10 + divisor / 2) / divisor;
-    format!("{} {unit}", tenths as f64 / 10.)
+}
+fn remote(v: &Value) -> String {
+    label(v, "path_display")
+        .or_else(|| label(v, "path_lower"))
+        .unwrap_or_default()
+}
+fn bytes(value: &Value) -> String {
+    let n = provider_number(value);
+    // formatBytes tests for numeric zero before coercing the argument.
+    if n == 0. && !value.is_number() {
+        return "NaN undefined".into();
+    }
+    format_bytes(n)
+}
+fn modified(value: &Value) -> Result<String> {
+    match value {
+        v if !js_truthy(v) => Ok("          ".into()),
+        Value::String(s) => Ok(String::from_utf16_lossy(&s.encode_utf16().take(10).collect::<Vec<_>>())),
+        Value::Array(values) => Ok(js_join(&values[..values.len().min(10)], ",")),
+        _ => Err(Error("UNKNOWN_ERROR", "entry.modified.slice is not a function. (In 'entry.modified.slice(0, 10)', 'entry.modified.slice' is undefined)".into())),
+    }
 }
 fn list(api: &Api, a: &Args, search: bool) -> Result<()> {
     let limit =
@@ -462,13 +507,8 @@ fn list(api: &Api, a: &Args, search: bool) -> Result<()> {
     println!("{title} ({})\n", rows.len());
     for r in rows {
         let ty = entry_type(&r);
-        let n = r["size"].as_u64().map(bytes).unwrap_or_else(|| "-".into());
-        let modified = text(&r, "server_modified");
-        let date = if modified.is_empty() {
-            "          ".to_owned()
-        } else {
-            modified.chars().take(10).collect()
-        };
+        let n = r.get("size").map(bytes).unwrap_or_else(|| "-".into());
+        let date = modified(&r["server_modified"])?;
         println!(
             "{ty:<6} {n:>9}  {date}  {}{}",
             remote(&r),
@@ -517,11 +557,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
     if op == "put" {
         let file = Path::new(a.arg(0)?);
         let v = api.upload(file, a.get("path").unwrap_or(""), a.has("overwrite"))?;
-        println!(
-            "Uploaded: {}\n  Size: {}",
-            remote(&v),
-            bytes(v["size"].as_u64().unwrap_or(0))
-        );
+        println!("Uploaded: {}\n  Size: {}", remote(&v), bytes(&v["size"]));
         opt(&v, "id", "  ID");
         opt(&v, "rev", "  Rev");
         return Ok(());
@@ -540,11 +576,11 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 println!(
                     "Path: {}\nName: {}\nType: {}",
                     remote(&v),
-                    text(&v, "name"),
+                    label(&v, "name").unwrap_or_default(),
                     entry_type(&v)
                 );
                 opt(&v, "id", "ID");
-                if let Some(n) = v["size"].as_u64() {
+                if let Some(n) = v.get("size") {
                     println!("Size: {}", bytes(n))
                 }
                 opt(&v, "server_modified", "Modified");
@@ -582,7 +618,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 println!(
                     "Downloaded: {}\n  Path: {dest}\n  Size: {}",
                     remote(&v),
-                    bytes(size)
+                    format_bytes(size as f64)
                 );
                 if folder {
                     println!("  Format: zip archive")
@@ -625,36 +661,24 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
         }
         "link" => {
             let temporary = a.has("temporary");
-            let mut display = path.as_str();
-            let response;
-            let url = if temporary {
-                response = api.rpc("files/get_temporary_link", body)?;
-                if let Some(name) = response["metadata"]["path_display"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                {
-                    display = name
-                }
-                response["link"].clone()
+            let (url, display) = if temporary {
+                let response = api.rpc("files/get_temporary_link", body)?;
+                let metadata = response.get("metadata");
+                let Some(entry) = metadata.filter(|v| !v.is_null()) else {
+                    return Err(js_missing_object(
+                        metadata,
+                        "response.metadata.path_display",
+                    ));
+                };
+                (
+                    link_url(&response, "link"),
+                    label(entry, "path_display").unwrap_or(path),
+                )
             } else {
-                match api.rpc("sharing/create_shared_link_with_settings", body) {
-                    Ok(v) => v["url"].clone(),
-                    Err(e) if e.1.contains("shared_link_already_exists") => {
-                        let v = api.rpc(
-                            "sharing/list_shared_links",
-                            json!({"path":path,"direct_only":true}),
-                        )?;
-                        if items(&v, "links").is_empty() {
-                            return Err(e);
-                        }
-                        v["links"][0]["url"].clone()
-                    }
-                    Err(e) => return Err(e),
-                }
+                (api.shared_link(&path, body)?, path)
             };
             println!(
-                "{}\n  Path: {display}\n  Expires: {}",
-                url.as_str().ok_or_else(|| config("Missing Dropbox link"))?,
+                "{url}\n  Path: {display}\n  Expires: {}",
                 if temporary { "in 4 hours" } else { "never" }
             )
         }

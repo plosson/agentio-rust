@@ -87,6 +87,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,maxRequestBodySize:200*1024*
   if(mode==="sizes")return Response.json({entries:[0,1280,2304,1048576,1342177280,1099511627776].map(size=>({...file,size,server_modified:"today"}))});
   if(mode==="missing-cursor")return Response.json({entries:[file],has_more:path.endsWith("list_folder")});
   if(mode.startsWith("raw:"))return new Response(mode.slice(4));
+  if(mode.startsWith("existing:")&&path.endsWith("list_shared_links"))return new Response(mode.slice(9));
   if(mode==="bad-page")return Response.json(path.endsWith("continue")?{entries:[null]}:{entries:[file],has_more:true,cursor:"next"});
   if(mode==="echo")return new Response('{"error_summary":"denied fixture-\\u0062earer"}',{status:403});
   if(mode==="sparse")return Response.json({});
@@ -159,7 +160,7 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
   registerDropboxCommands(program);
   const log=console.log,error=console.error;
   let expected="";
-  console.log=(s="")=>{expected+=s+"\n"};
+  console.log=(...values)=>{expected+=values.map(String).join(" ")+"\n"};
   console.error=(s="")=>{diagnostics+=s+"\n"};
   try{
     if(argv[0]==="authorize")expected=oauth.buildAuthorizeUrl("demo key","challenge")+"\n";
@@ -171,7 +172,7 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
       const {accessToken,expiresIn}=await oauth.refreshDropboxToken(stored.appKey,stored.refreshToken);
       expected=JSON.stringify({...stored,accessToken,expiryDate:Date.now()+expiresIn*1000});
     }else await program.parseAsync(args,{from:"user"});
-  }catch(e){if(!e.code&&!((scenario.startsWith("raw:")||scenario==="bad-page")&&(e instanceof TypeError||e instanceof SyntaxError)))throw e;diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
+  }catch(e){if(!e.code&&!((scenario.startsWith("raw:")||scenario.startsWith("existing:")||scenario==="bad-page")&&(e instanceof TypeError||e instanceof SyntaxError)))throw e;diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
   finally{console.log=log;console.error=error}
   const reference=calls.splice(0),before=existing(),bytes=download(output);
   seed();
@@ -211,7 +212,8 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
       }
       assert.deepEqual(result,target);
     }
-    else assert.equal(actual,expected);
+    // Match the UTF-8 conversion of console output, including a split surrogate.
+    else assert.equal(actual,Buffer.from(expected).toString());
   }catch(e){
     failures++;
     console.error("FAILED",args.join(" "),scenario,e.message.slice(0,480));
@@ -220,6 +222,25 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
 }
 const dir=mkdtempSync("/tmp/dbx-"),local=dir+"/input",dest=dir+"/out";
 writeFileSync(local,new Uint8Array([0,1,255,16]));
+// A receipt uses the local upload size only when the server omits it or
+// returns null. A listing distinguishes a missing size from a present value.
+const metadata=[
+  {size:"1280",id:12,rev:3,path_display:"/upload",name:"file"},
+  {size:2048.5,name:17,path_lower:["/lower"],server_modified:"2026-03-01T10:00:00Z"},
+  {size:null,rev:false,content_hash:42},{size:"0"},{size:0},{size:"invalid"},
+  {size:-1},{size:0.5},{size:true},{size:[],path_display:12},
+  {size:1024**4},{size:1280.0},{size:1.25},{size:1.15},
+  {name:"name",path_display:false,path_lower:"/fallback"},[],false,"ok"
+];
+for(const entry of metadata){
+  const scenario="raw:"+JSON.stringify(entry);
+  await check(["put",local,"--path","folder/"],scenario);
+  await check(["get","file"],scenario);
+}
+for(const entries of [metadata,[{server_modified:42}],[{server_modified:["a","b"]}],[{server_modified:"123456789💡"}]]){
+  await check(["list"],"raw:"+JSON.stringify({entries}));
+  await check(["search","--query","test"],"raw:"+JSON.stringify({matches:entries.map(metadata=>({metadata:{metadata}}))}));
+}
 for(const args of [["move","from","to"],["copy","from","to"],["delete","path","--force"],["mkdir","path"]]){
   for(const raw of ["","null","{}",'{"metadata":null}','{"metadata":{"path_lower":"/path"}}'])await check(args,"raw:"+raw);
 }
@@ -297,6 +318,13 @@ for(const args of [["move","from","to"],["copy","from","to"],["mkdir","path"],["
 }
 for(const answer of ["yes\n","n\n"])for(const kind of ["folder",""])await check(["delete","path"],kind,answer);
 await check(["link","file","--temporary"],"","",true);
+for(const raw of ["","null","{}",'{"metadata":null}','{"metadata":{}}','{"link":"temp","metadata":{"path_display":12}}','{"url":null}']){
+  await check(["link","file","--temporary"],"raw:"+raw);
+  await check(["link","file"],"raw:"+raw);
+}
+for(const raw of ["","null","{}",'{"links":null}','{"links":[null]}','{"links":[{}]}','{"links":[{"url":"old"},{"url":"second"}]}']){
+  await check(["link","file"],"existing:"+raw);
+}
 for(const scenario of ["existing","empty"])await check(["link","path"],scenario);
 for(const scenario of ["400","401","403","404","429","500","err-path/not_found","err-malformed_path","err-conflict","err-no_write_permission","err-insufficient_space"])await check(["get","file"],scenario);
 for(const appKey of [undefined,null,42," key ",["key"]]){

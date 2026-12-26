@@ -856,6 +856,30 @@ fn server_inputs() {
         )
     }
 }
+/// Shared by Dropbox, Drive and Gmail. The reference unit table ends at GB.
+pub(crate) fn format_bytes(bytes: f64) -> String {
+    if bytes == 0. {
+        return "0 B".into();
+    }
+    if !bytes.is_finite() || bytes < 0. {
+        return "NaN undefined".into();
+    }
+    let exponent = (bytes.ln() / 1024_f64.ln()).floor() as i32;
+    let value = bytes / 1024_f64.powi(exponent);
+    let unit = ["B", "KB", "MB", "GB"]
+        .get(exponent as usize)
+        .unwrap_or(&"undefined");
+    // parseFloat(value.toFixed(1)) rounds binary halfway values up.
+    // Avoid multiplying before rounding a near-tie such as 1.15.
+    let number = if (value * 2.).fract() == 0.5 {
+        decimal_string((value * 10.).round() / 10.)
+    } else {
+        let rounded = format!("{value:.1}");
+        rounded.strip_suffix(".0").unwrap_or(&rounded).to_owned()
+    };
+    format!("{number} {unit}")
+}
+
 // JS toFixed rounds exact halfway cases away from zero. Rust's default
 // formatting uses ties to even. A binary float halfway between cents
 // has a reduced denominator of exactly eight.
