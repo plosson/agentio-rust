@@ -34,7 +34,18 @@ export async function checkPublicHub(url:string) {
   assert(forwarded.includes("agentio login https://"));
   const endpoint=url+"/mcp";
   const rpc=(method:string,params:any={},id:any=1)=>JSON.stringify({jsonrpc:"2.0",id,method,params});
+  const deep="[".repeat(1500)+"1e400"+"]".repeat(1500);
+  const envelope=(fields:string)=>'{"jsonrpc":"2.0","method":"ping",'+fields+'}';
   const bodies=["{","[]","null","{}",'{"jsonrpc":"2.0","result":{}}',
+    envelope('"id":1,"params":{"extra":1e400}'),envelope('"id":1e400'),
+    envelope('"id":2,"params":{"extra":'+deep+'}'),envelope('"id":'+deep),
+    envelope('"id":3,"params":'+deep),envelope('"id":4,"ignored":'+deep.slice(1)),
+    envelope('"id":5,"id":"last","method":"tools/call","params":{"name":"install_agentio","arguments":'+deep+'}'),
+    envelope('"id":1,"params":{"extra":1e}'),envelope('"id":1,"params":{"extra":true,}'),
+    envelope('"id":1,"params":{"extra":'+deep+'},"method":null'),
+    envelope('"id":1,"params":{"name":"ignored","name":"install_agentio"},"method":"tools/call"'),
+    rpc("ping").padEnd(65536),rpc("ping").padEnd(65537),
+    envelope('"id":9007199254740993'),envelope('"id":-0'),envelope('"id":1e-7'),
     '{"jsonrpc":"2.0","method":"notifications/initialized"}',rpc("ping"),rpc("ping",{extra:nestedMetadata}),rpc("ping",[]),rpc("ping",{},null),
     "\uFEFF"+rpc("ping"),rpc("initialize",{protocolVersion:"2025-06-18"}),rpc("initialize",{protocolVersion:"future"}),
     rpc("tools/list",{},"call"),rpc("unknown"),rpc("tools/call",{name:"no"}),rpc("tools/call",{name:{}}),
@@ -45,7 +56,10 @@ export async function checkPublicHub(url:string) {
     const response=await fetch(endpoint,init);
     assert.equal(response.status,ref.status,body.slice(0,120));
     if(ref.status===202){assert.equal(await response.text(),"");continue}
-    const expected=await ref.json(),actual=await response.json();
+    const refText=await ref.text(), reply=await response.text();
+    const expected=JSON.parse(refText),actual=JSON.parse(reply);
+    // JSON.parse alone hides differences in numeric IDs beyond 2^53.
+    if(expected.result && !Object.keys(expected.result).length)assert.equal(reply,refText);
     if(expected.result?.instructions){
       assert(actual.result.instructions.includes("install_agentio"));
       assert(actual.result.instructions.includes("gmail (Gmail)"));

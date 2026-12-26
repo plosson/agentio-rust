@@ -155,8 +155,54 @@ For a service's commands, run `agentio skill <service>`, for example `agentio sk
     )
 }
 fn json_reply(status: u16, value: Value) -> Reply {
-    json_response(status, value.to_string())
+    json_response(status, crate::cli::js_json(&value, false))
 }
+
+// Validate the full document, but only decode the fields this stateless
+// endpoint uses. Client metadata and tool arguments may be deeply nested or
+// contain numbers outside the range of f64. Neither affects dispatch.
+fn rpc_message(text: &str) -> serde_json::Result<Value> {
+    use serde_json::value::RawValue;
+    type Fields<'a> = std::collections::HashMap<String, &'a RawValue>;
+
+    let raw: &RawValue = serde_json::from_str(text)?;
+    if raw.get().starts_with('[') {
+        return Ok(json!([]));
+    }
+    if !raw.get().starts_with('{') {
+        return Ok(Value::Null);
+    }
+    let fields: Fields = serde_json::from_str(raw.get())?;
+    let mut message = json!({});
+    // Keep presence distinct from type. A missing id is a notification,
+    // while a present id of the wrong type is an invalid request.
+    for key in ["id", "method", "jsonrpc", "result", "error"] {
+        if let Some(raw) = fields.get(key) {
+            let token = raw.get();
+            message[key] = match token.as_bytes()[0] {
+                b'"' => serde_json::from_str(token)?,
+                b'-' | b'0'..=b'9' if key == "id" => {
+                    serde_json::from_str(token).unwrap_or_default()
+                }
+                _ => Value::Null,
+            };
+        }
+    }
+    if let Some(raw) = fields.get("params") {
+        message["params"] = Value::Null;
+        if raw.get().starts_with('{') {
+            let params: Fields = serde_json::from_str(raw.get())?;
+            message["params"] = json!({});
+            for key in ["protocolVersion", "name"] {
+                if let Some(raw) = params.get(key).filter(|v| v.get().starts_with('"')) {
+                    message["params"][key] = serde_json::from_str(raw.get())?;
+                }
+            }
+        }
+    }
+    Ok(message)
+}
+
 fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
     if req
         .headers()
@@ -181,7 +227,7 @@ fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
     if req.mcp_too_large() {
         return failure(413, &Value::Null, -32600, "Request too large");
     }
-    let Ok(v) = parse_bounded(crate::services::fetch_text(bytes).as_bytes()) else {
+    let Ok(v) = rpc_message(&crate::services::fetch_text(bytes)) else {
         return failure(400, &Value::Null, -32700, "Parse error");
     };
     if v.is_array() {
