@@ -5,11 +5,11 @@ assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/server-sql-");
 const env={...process.env,HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_TOKEN:"",
   AGENTIO_PASSPHRASE:"disposable database test passphrase",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
-function run(native:boolean,args:string[],input=""){
+function run(native:boolean,args:string[],input="",status=0){
   const cmd=native?["./target/release/agentio"]:["bun","../src/index.ts"];
   const child=Bun.spawnSync([...cmd,...args],{env,stdin:input?Buffer.from(input):"ignore",timeout:12000});
   const err=child.stderr.toString();
-  assert.equal(child.exitCode,0,args.join(" ")+" "+err);
+  assert.equal(child.exitCode,status,args.join(" ")+" "+err);
   return {out:child.stdout.toString().replaceAll(/untrusted-data-[a-f0-9-]+/g,"untrusted-data-ID"),err};
 }
 const pg=[
@@ -76,8 +76,30 @@ try{
     ["upperpg","POSTGRESQL://postgres:fixture@pg:5432/test",pg.slice(-2)]
   ] as const){
     run(true,["sql","profile","add","--profile",name],url+"\n");
+    if(name==="postgres"){
+      for(const sql of [
+        ...["SQL, DMY","German","Postgres, MDY"].map(style=>
+          `SET DateStyle TO '${style}'; SELECT DATE '2024-12-30' AS d, ARRAY[DATE '2024-01-03'] AS dates, TIMESTAMP '2024-01-03 04:05:06.789' AS t, 42 AS n`),
+        ...["Asia/Kathmandu","America/New_York"].map(zone=>
+          `SET TIME ZONE '${zone}'; SELECT '1800-01-01 00:00:01.123456+00'::timestamptz AS t, ARRAY['1799-12-31 23:59:59+00'::timestamptz] AS dates`)
+      ]){
+        const args=["sql","query",sql,"--profile",name];
+        assert.deepEqual(run(true,args),run(false,args));
+        count++;
+      }
+      for(const sql of [
+        "SET bytea_output='escape'; SELECT decode('00ab415c','hex') AS b",
+        "SELECT i, CASE WHEN i=2 THEN 'a'::bytea END AS b, set_config('bytea_output','escape',false) FROM generate_series(1,2) i"
+      ]){
+        for(const limit of ["1","100"]){
+          const args=["sql","query",sql,"--profile",name,"--limit",limit];
+          assert.deepEqual(run(true,args,"",5),run(false,args,"",5));
+          count++;
+        }
+      }
+    }
     if(name==="mysql" || name==="postgres")for(const sql of ["CREATE TEMPORARY TABLE work(id int); INSERT INTO work VALUES (1),(2); SELECT * FROM work ORDER BY id",
-        "SELECT 1 AS one; SELECT 2 AS two", "SELECT 1 AS x; SELECT 2 AS y WHERE FALSE; SELECT 3 AS z",
+        "SELECT 1 AS x UNION ALL SELECT 2;", "SELECT 1 AS one; SELECT 2 AS two", "SELECT 1 AS x; SELECT 2 AS y WHERE FALSE; SELECT 3 AS z",
         "SELECT 1 as x WHERE FALSE; SELECT 2 as y WHERE FALSE", "SELECT 1 AS x UNION ALL SELECT 2; SELECT 3 AS y"]){
       for(const limit of ["1","100"]){
         const args=["sql","query",sql,"--profile",name,"--limit",limit];
@@ -101,5 +123,5 @@ try{
       }
     }
   }
-  console.log("Matched",count,"PostgreSQL and MySQL result sets with Bun, including read-only transactions");
+  console.log("Matched",count,"PostgreSQL and MySQL query outcomes with Bun, including read-only transactions");
 }finally{rmSync(home,{recursive:true,force:true})}

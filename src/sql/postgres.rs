@@ -4,7 +4,7 @@ use super::{
     Error, Result, failure,
     server::{buffer, number},
 };
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, SecondsFormat};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, SecondsFormat, TimeDelta};
 use serde_json::{Value, json};
 use sqlx::{Column, Row, TypeInfo, ValueRef, postgres::PgRow};
 
@@ -65,7 +65,7 @@ pub(super) fn row(r: &PgRow) -> Result<Value> {
 }
 
 fn decode_error() -> Error {
-    Error("API_ERROR", "Database connection or decoding failed".into())
+    Error("API_ERROR", "Query failed: Failed to read data".into())
 }
 
 fn scalar(kind: &str, s: &str) -> Result<Value> {
@@ -101,7 +101,10 @@ fn instant(kind: &str, text: &str) -> Result<Value> {
     let (text, bc) = text
         .strip_suffix(" BC")
         .map_or((text, false), |s| (s, true));
-    let (year, rest) = text.split_once('-').ok_or_else(decode_error)?;
+    // Bun serializes unrecognized DateStyle output as an invalid JS Date.
+    let Some((year, rest)) = text.split_once('-').filter(|(y, _)| y.len() >= 4) else {
+        return Ok(Value::Null);
+    };
     let year = year.parse::<i32>().map_err(|_| decode_error())?;
     let year = if bc { 1 - year } else { year };
     let cycle = year.div_euclid(400) * 400 - 2000;
@@ -116,9 +119,27 @@ fn instant(kind: &str, text: &str) -> Result<Value> {
         "TIMESTAMP" => NaiveDateTime::parse_from_str(&local, "%Y-%m-%d %H:%M:%S%.f")
             .map_err(|_| decode_error())?
             .and_utc(),
-        _ => DateTime::parse_from_str(&local, "%Y-%m-%d %H:%M:%S%.f%#z")
-            .map_err(|_| decode_error())?
-            .to_utc(),
+        _ => {
+            // Historical local mean time can include offset seconds. Chrono's
+            // numeric offset parser consumes only the hours and minutes.
+            let (time, seconds) = match local.rsplit_once(['+', '-']) {
+                Some((prefix, offset)) if offset.len() == 8 => {
+                    let (minutes, seconds) = local.rsplit_once(':').ok_or_else(decode_error)?;
+                    let seconds = seconds.parse::<i64>().map_err(|_| decode_error())?;
+                    let sign = if local.as_bytes()[prefix.len()] == b'-' {
+                        -1
+                    } else {
+                        1
+                    };
+                    (minutes, sign * seconds)
+                }
+                _ => (local.as_str(), 0),
+            };
+            DateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S%.f%#z")
+                .map_err(|_| decode_error())?
+                .to_utc()
+                - TimeDelta::seconds(seconds)
+        }
     };
     let year = utc.year() + cycle;
     let iso = utc.to_rfc3339_opts(SecondsFormat::Millis, true);

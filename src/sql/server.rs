@@ -24,6 +24,11 @@ where
     }
     // The entire statement is the user's SQL. No values are interpolated
     // by the CLI. Keep the read-only policy and server transaction in force.
+    // A MySQL CALL can return multiple sets even without a semicolon.
+    // PostgreSQL returns one set for a single parsed statement.
+    let postgres = std::any::TypeId::of::<DB>() == std::any::TypeId::of::<sqlx::Postgres>();
+    let single_set =
+        postgres && (readonly || !query.trim_end().trim_end_matches(';').contains(';'));
     let query = AssertSqlSafe(query).into_sql_str();
     let result = async {
         if readonly {
@@ -35,22 +40,45 @@ where
                 // typtype enum omits 'm' (multirange). We only need the
                 // successful parse here and decode the text rows ourselves.
                 Err(sqlx::Error::ColumnDecode { index, source })
-                    if std::any::TypeId::of::<DB>() == std::any::TypeId::of::<sqlx::Postgres>()
+                    if postgres
                         && index == "\"typtype\""
                         && source.to_string() == "unknown type code 109" => {}
-                Err(error) => return Err(error),
+                Err(error) => return Err(failure(error)),
             }
         }
         let mut stream = sqlx::raw_sql(query).fetch_many(&mut *db);
         let mut sets = Vec::new();
         let mut rows = Vec::new();
+        let mut set_count = 0;
+        let mut row_count = 0;
+        // Bun decodes before applying --limit. Even a discarded row can
+        // fail, so keep reading and decoding after the displayed prefix.
         while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-            match item? {
-                Either::Left(_) => sets.push(std::mem::take(&mut rows)),
-                Either::Right(row) => rows.push(row),
+            match item.map_err(failure)? {
+                Either::Left(_) => {
+                    if set_count < limit {
+                        sets.push(Value::Array(std::mem::take(&mut rows)));
+                    }
+                    set_count += 1;
+                }
+                Either::Right(raw) => {
+                    let value = row(&raw)?;
+                    if set_count < limit && (!single_set || row_count < limit) {
+                        rows.push(value);
+                    }
+                    row_count += 1;
+                }
             }
         }
-        Ok::<_, sqlx::Error>(sets)
+        // Multiple statements count whole result sets towards the limit.
+        if set_count == 1
+            && let Some(Value::Array(mut rows)) = sets.pop()
+        {
+            rows.truncate(limit);
+            Ok((rows, row_count))
+        } else {
+            Ok((sets, set_count))
+        }
     }
     .await;
     if readonly {
@@ -59,23 +87,7 @@ where
             .await
             .map_err(failure)?;
     }
-    let mut sets = result.map_err(failure)?;
-    // With multiple statements the outer list contains whole result sets.
-    if sets.len() <= 1 {
-        let rows = sets.pop().unwrap_or_default();
-        let count = rows.len();
-        Ok((
-            rows.iter().take(limit).map(row).collect::<Result<_>>()?,
-            count,
-        ))
-    } else {
-        let count = sets.len();
-        let mut out = Vec::new();
-        for rows in sets.iter().take(limit) {
-            out.push(Value::Array(rows.iter().map(row).collect::<Result<_>>()?));
-        }
-        Ok((out, count))
-    }
+    result
 }
 
 pub(super) fn buffer(bytes: Vec<u8>) -> Value {
