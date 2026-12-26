@@ -7,6 +7,7 @@ const home=mkdtempSync("/tmp/dbx-signin-"),phrase="temporary Dropbox fixture pas
 const app="fixture+key",code="fixture+code/123",access="synthetic-access",refresh="synthetic-refresh";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_TOKEN:"",
   AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+function nested(depth:number){return JSON.parse("[".repeat(depth)+"0"+"]".repeat(depth))}
 let scenario="",calls:any[]=[],challenge="";
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=new URL(req.url).pathname;
@@ -17,6 +18,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     challenge=createHash("sha256").update(fields.code_verifier).digest("base64url");
     delete fields.code_verifier;
     calls.push([path,req.method,fields]);
+    if(scenario==="truncated")return new Response(JSON.stringify({access_token:access,refresh_token:refresh}).slice(0,-1));
+    if(scenario==="rejected-grant")return Response.json({error:"failed",access_token:access,refresh_token:refresh},{status:400});
+    if(scenario==="too-deep")return Response.json({access_token:access,refresh_token:refresh,extra:nested(512)});
+    if(scenario==="nested")return Response.json({access_token:access,refresh_token:refresh,expires_in:"600.5",extra:nested(200)});
     if(scenario==="echo")return new Response(raw,{status:400});
     if(scenario==="null-token")return Response.json(null);
     if(scenario==="expired")return Response.json({error:"invalid_grant"},{status:400});
@@ -72,7 +77,7 @@ try{
     const err=stderr.replace(link,url.href);
     assert(![code,encodeURIComponent(code),access,refresh,"old-refresh"].some(s=>(stdout+stderr).includes(s)));
     const after=readFileSync(vault,"utf8");
-    if(!["success","typed"].includes(scenario)&&!((renew||named)&&["sparse","nullable","numeric"].includes(scenario))){
+    if(!["success","typed","nested"].includes(scenario)&&!((renew||named)&&["sparse","nullable","numeric"].includes(scenario))){
       assert.notEqual(status,0);
       assert(after===before,"failed sign-in changed the vault");
       return {out,err,status,calls};
@@ -88,7 +93,7 @@ try{
     return {out,err,status,calls,profiles,grant};
   }
   let count=0;
-  for(const renew of [false,true])for(scenario of ["success","sparse","nullable","numeric","typed","blank","null-token","expired","missing","denied","refused","reset"]){
+  for(const renew of [false,true])for(scenario of ["nested","success","sparse","nullable","numeric","typed","blank","null-token","expired","missing","denied","refused","reset"]){
     const expected=await run(false,renew);
     assert.deepEqual(await run(true,renew),expected,scenario+" renewal="+renew);
     count++;
@@ -97,6 +102,11 @@ try{
     const expected=await run(false,false,true);
     assert.deepEqual(await run(true,false,true),expected,scenario+" explicit profile");
     count++;
+  }
+  for(scenario of ["truncated","too-deep","rejected-grant"]){
+    const failure=await run(true,true);
+    assert.match(failure.err,/\[redacted\]/);
+    assert.equal(failure.calls.length,1);
   }
   scenario="echo";
   assert.match((await run(true,true)).err,/code=\[redacted\]/);

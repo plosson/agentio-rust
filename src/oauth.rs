@@ -32,6 +32,46 @@ pub(crate) fn redact_with<'a>(
     detail
 }
 
+/// A failed exchange can include newly issued tokens as well as the
+/// submitted credentials. Never print an unreadable object or a grant,
+/// even if its keys or values were escaped in the wire representation.
+pub(crate) fn token_diagnostic<'a>(
+    raw: &str,
+    private: impl IntoIterator<Item = &'a str>,
+) -> String {
+    fn contains_grant(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| {
+                matches!(key.as_str(), "access_token" | "refresh_token" | "id_token")
+                    || contains_grant(value)
+            }),
+            serde_json::Value::Array(items) => items.iter().any(contains_grant),
+            _ => false,
+        }
+    }
+    if raw.trim_start().starts_with(['{', '['])
+        && !parse_bounded(raw.as_bytes()).is_ok_and(|value| !contains_grant(&value))
+    {
+        return "[redacted]".into();
+    }
+    redact(raw.to_owned(), private)
+}
+
+#[test]
+fn token_diagnostics_hide_unreadable_or_issued_grants() {
+    for raw in [
+        r#"{"access_token":"new""#,
+        r#"[{"refresh\u005ftoken":"new"}]"#,
+        r#"{"data":{"id_token":"new"}}"#,
+    ] {
+        assert_eq!(token_diagnostic(raw, []), "[redacted]");
+    }
+    assert_eq!(
+        token_diagnostic(r#"{"error":"denied old"}"#, ["old"]),
+        r#"{"error":"denied [redacted]"}"#
+    );
+}
+
 pub(crate) fn private_fields<'a>(fields: &'a [(&str, &'a str)]) -> impl Iterator<Item = &'a str> {
     fields.iter().filter_map(|&(key, value)| {
         matches!(

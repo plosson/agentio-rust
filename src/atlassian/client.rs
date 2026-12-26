@@ -83,7 +83,7 @@ pub(super) fn decode(
     if raw.is_empty() {
         return Ok(Value::Null);
     }
-    serde_json::from_str(&raw).map_err(|e| {
+    crate::cli::parse_bounded(raw.as_bytes()).map_err(|e| {
         let detail = services::json_parse_error(&raw, &e);
         Error(
             "UNKNOWN_ERROR",

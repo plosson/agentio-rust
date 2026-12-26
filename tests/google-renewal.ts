@@ -28,6 +28,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(scenario==="chat-short"||scenario==="chat-denied")
       return Response.json({access_token:"new-access",refresh_token:"new-refresh",expires_in:scenario==="chat-short"?60:3600});
     if(scenario==="slow")return Response.json({access_token:"new-access",refresh_token:"new-refresh",expires_in:3600});
+    if(scenario==="deep-grant")return Response.json({access_token:"new-access",refresh_token:"new-refresh",extra:JSON.parse("[".repeat(200)+"0"+"]".repeat(200))});
     if(scenario==="no-token")return Response.json({refresh_token:"new-refresh"});
     if(scenario==="rejected")return Response.json({error:"invalid_grant"},{status:400});
     return Response.json({access_token:"new-access",...(["no-refresh","chat-no-refresh"].includes(scenario)?{}:{refresh_token:"new-refresh"})});
@@ -114,7 +115,7 @@ try{
       assert.equal(grant[snake?"refresh_token":"refreshToken"],scenario==="no-refresh"?undefined:"new-refresh");
       return {status,out,err,grant};
     }
-    const cases=["gmail","gdrive","gchat"].includes(id)?[...errors,"success","no-refresh","slow","typed-email","deep-account"]:["success","no-refresh"];
+    const cases=["gmail","gdrive","gchat"].includes(id)?[...errors,"success","no-refresh","slow","typed-email","deep-account","deep-grant"]:["success","no-refresh"];
     for(scenario of cases){
       const expected=await run(false);
       assert.deepEqual(await run(true),expected,id+" "+scenario);

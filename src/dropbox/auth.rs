@@ -25,13 +25,10 @@ fn exchange(
     let mut response = post(&agent(), endpoint, None, &Value::Null, Body::Token(fields))?;
     let status = response.status();
     let raw = crate::services::response_bytes(response.body_mut(), 1024 * 1024, "Dropbox token")?;
-    let raw = fetch_text(&raw).into_owned();
-    let parsed = serde_json::from_str::<Value>(&raw);
+    let raw = fetch_text(&raw);
+    let parsed = parse_bounded(raw.as_bytes());
     if !status.is_success() || parsed.is_err() {
-        let tokens = parsed
-            .iter()
-            .flat_map(|v| [text(v, "access_token"), text(v, "refresh_token")]);
-        let detail = crate::oauth::redact(raw, crate::oauth::private_fields(fields).chain(tokens));
+        let detail = crate::oauth::token_diagnostic(&raw, crate::oauth::private_fields(fields));
         if status.is_success() {
             return Err(Error(
                 "API_ERROR",

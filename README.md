@@ -123,6 +123,8 @@ MCP OAuth grants preserve fractional lifetimes in seconds. A missing lifetime or
 
 Dropbox, Jira, Confluence, Revolut and Spotify calculate token expiry from the provider’s lifetime in seconds. A missing lifetime is stored as `null`, which triggers a refresh on the next credential lookup when the profile has a refresh token. Jira and Confluence keep the existing refresh token when an ordinary refresh omits it. Signing in again replaces the grant, so switching accounts cannot carry the previous account’s refresh token forward.
 
+Dropbox, Jira, Confluence, GitHub, Google and Revolut accept token responses with up to 512 nested JSON objects and arrays. When Dropbox, Jira, Confluence or Revolut reports a failed exchange, the CLI replaces a JSON object or array with `[redacted]` if it contains token fields or cannot be decoded.
+
 At the interactive OAuth redirect prompt, you can edit a pasted URL or code with the arrow keys before pressing Enter. A browser callback can finish sign-in while you type. Submitting a complete answer first cancels the browser wait. Closing a pipe without sending an answer leaves the browser callback active. Ctrl+C or Ctrl+D on an empty line closes manual entry and leaves the browser callback active until the sign-in timeout.
 
 During interactive setup, wait for each question before typing or pasting the next answer. Text and password prompts discard extra lines received together with Enter, so a pasted second line cannot confirm the next question in the same read. Tabs inside an answer are preserved.

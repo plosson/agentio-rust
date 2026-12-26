@@ -131,8 +131,8 @@ fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
     let raw = services::fetch_text(&raw);
     // Never echo credentials reflected by a proxy or an error response.
     let diagnostic = || {
-        let msg = crate::oauth::redact(
-            raw.to_string(),
+        let msg = crate::oauth::token_diagnostic(
+            &raw,
             [
                 value,
                 jwt.as_str(),
@@ -161,7 +161,7 @@ fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
         ));
     }
     let bad = || Error("AUTH_FAILED", "Incomplete Revolut token response".into());
-    let v: Value = serde_json::from_str(&raw).map_err(|_| {
+    let v: Value = crate::cli::parse_bounded(raw.as_bytes()).map_err(|_| {
         Error(
             "API_ERROR",
             format!(

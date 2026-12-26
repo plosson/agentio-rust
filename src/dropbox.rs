@@ -84,7 +84,7 @@ fn entry_type(v: &Value) -> &'static str {
     }
 }
 fn api_error(status: u16, op: &str, raw: &str) -> Error {
-    let parsed = serde_json::from_str::<Value>(raw).unwrap_or_default();
+    let parsed = parse_bounded(raw.as_bytes()).unwrap_or_default();
     let summary = parsed["error_summary"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -259,7 +259,7 @@ impl<'a> Api<'a> {
         let value = if s.is_empty() {
             None
         } else {
-            Some(serde_json::from_str::<Value>(&s).map_err(|e| {
+            Some(parse_bounded(s.as_bytes()).map_err(|e| {
                 let reason = crate::services::json_parse_error(&s, &e);
                 Error("UNKNOWN_ERROR", crate::oauth::redact(reason, [self.token]))
             })?)

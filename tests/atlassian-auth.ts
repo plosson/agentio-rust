@@ -31,6 +31,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     {access_token:"new-access",refresh_token:"new-refresh",expires_in:3600}:
     u.pathname.endsWith("/myself")?{displayName:"User"}:sites.slice(0,1)));
   if(grant){
+    if(mode==="issued-error")return Response.json({error:"failed",nested:{access_token:"private-issued"}},{status:400});
+    if(mode==="nested")return Response.json({access_token:"new-access",refresh_token:"new-refresh",expires_in:3600,extra:JSON.parse("[".repeat(200)+"0"+"]".repeat(200))});
     if(mode==="null-token")return Response.json(null);
     if(mode==="null-refresh"||mode==="empty-refresh")return Response.json({access_token:"new-access",refresh_token:mode==="null-refresh"?null:"",expires_in:3600});
     if(mode==="reject")return new Response("denied",{status:400});
@@ -144,6 +146,11 @@ async function check(svc:string,op:string,scenario=""){
   assert.equal(code,0,err+out);
   const result=out.match(/RESULT ([^\r\n]+)/);
   assert(result,err+out);
+  if(mode==="issued-error"){
+    assert.match(expected.detail,/private-issued/);
+    assert.doesNotMatch(out+err,/private-issued/);
+    expected.detail=expected.detail.replace(/\{.*\}$/,"[redacted]");
+  }
   assert.deepEqual(JSON.parse(result[1]),JSON.parse(JSON.stringify(expected)));
   assert.deepEqual(calls.splice(0),reference);
   if(op==="setup"){
@@ -169,7 +176,7 @@ for(const service of ["jira","confluence"])for(const op of ["setup","forced","va
 }
 for(const mode of ["fallback","move-fallback","email","site","numeric-user","null-user"])await check("jira","validate",mode);
 for(const svc of ["jira","confluence"])for(const op of ["setup","renew","forced"]){
-  const cases=["null-token","null-refresh","empty-refresh"];
+  const cases=["issued-error","nested","null-token","null-refresh","empty-refresh"];
   if(op!=="forced")cases.push("international","slow","null-list","object-list","null-entry","null-choice","missing-url","null-url","bad-url");
   if(op==="renew")cases.push("tty");
   for(const scenario of cases)await check(svc,op,scenario);

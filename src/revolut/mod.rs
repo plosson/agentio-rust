@@ -141,7 +141,7 @@ impl<'a> Api<'a> {
         let value: Value = if raw.is_empty() {
             Value::Null
         } else {
-            serde_json::from_str(&raw).map_err(|err| {
+            crate::cli::parse_bounded(raw.as_bytes()).map_err(|err| {
                 if !self.token.is_empty() && raw.contains(self.token) {
                     return malformed();
                 }

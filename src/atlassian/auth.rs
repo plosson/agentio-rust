@@ -19,10 +19,8 @@ fn response(
         return client::decode(res, 4 * 1024 * 1024, private);
     }
     let body = services::response_bytes(res.body_mut(), 4 * 1024 * 1024, "Atlassian")?;
-    let body = crate::oauth::redact(
-        services::fetch_text(&body).into_owned(),
-        private.iter().copied(),
-    );
+    let body =
+        crate::oauth::token_diagnostic(&services::fetch_text(&body), private.iter().copied());
     Err(Error(
         "UNKNOWN_ERROR",
         format!("Failed to {operation}: {body}"),

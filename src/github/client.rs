@@ -83,7 +83,7 @@ fn response(
     if raw.is_empty() {
         return Err("Unexpected end of JSON input".into());
     }
-    serde_json::from_str(&raw).map_err(|err| {
+    crate::cli::parse_bounded(raw.as_bytes()).map_err(|err| {
         // A parse error may quote the first identifier of a malformed body.
         if private.iter().any(|v| !v.is_empty() && raw.contains(v)) {
             "Invalid JSON response".into()

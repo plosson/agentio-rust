@@ -61,6 +61,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,maxRequestBodySize:200*1024*
     calls.push([path,req.method,auth,Object.fromEntries(new URLSearchParams(await req.text()))]);
     if(mode==="bom")return new Response("\ufeff"+JSON.stringify({access_token:"new-access",refresh_token:"fresh",expires_in:3600}));
     if(Number(mode))return new Response("denied",{status:Number(mode)});
+    if(mode==="deep-grant")return Response.json({access_token:"new-access",refresh_token:"fresh",expires_in:3600,extra:JSON.parse("[".repeat(200)+"0"+"]".repeat(200))});
     if(mode==="raw:null")return Response.json(null);
     if(mode==="invalid")return new Response("not JSON");
     return Response.json({access_token:"new-access",refresh_token:mode==="missing"?undefined:"fresh",expires_in:mode==="short"?30.5:mode==="string"?"7200":mode==="omitted"?undefined:mode==="null"?null:mode==="bad-life"?"oops":14400,account_id:"replacement"});
@@ -296,7 +297,7 @@ for(const answer of ["yes\n","n\n"])for(const kind of ["folder",""])await check(
 await check(["link","file","--temporary"],"","",true);
 for(const scenario of ["existing","empty"])await check(["link","path"],scenario);
 for(const scenario of ["400","401","403","404","429","500","err-path/not_found","err-malformed_path","err-conflict","err-no_write_permission","err-insufficient_space"])await check(["get","file"],scenario);
-for(const op of ["initial","refresh"])for(const scenario of ["","short","string","omitted","null","bad-life","missing","raw:null","invalid","400","401","403","429","500"])await check([op],scenario);
+for(const op of ["initial","refresh"])for(const scenario of ["","deep-grant","short","string","omitted","null","bad-life","missing","raw:null","invalid","400","401","403","429","500"])await check([op],scenario);
 // A provider-supplied filename must not redirect a write to another file.
 for(const link of [linkSync,symlinkSync]){
   mode="";

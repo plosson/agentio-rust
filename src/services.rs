@@ -43,7 +43,7 @@ pub(crate) fn profile_base<'a>(credentials: &'a Value, service: &str) -> Result<
 /// caller to interpret the status. Decode bytes like fetch().text() first.
 pub(crate) fn response_json(body: &mut ureq::Body, limit: u64) -> Option<Value> {
     let bytes = body.with_config().limit(limit).read_to_vec().ok()?;
-    serde_json::from_str(&fetch_text(&bytes)).ok()
+    parse_bounded(fetch_text(&bytes).as_bytes()).ok()
 }
 
 pub fn encode_component(r: &str) -> String {

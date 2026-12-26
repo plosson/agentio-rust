@@ -42,6 +42,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    calls.push([...call,form]);
    if(mode==="grant-redirect"&&!u.search)return redirect();
    if(mode==="grant-foreign")return other();
+   if(mode==="issued-error")return new Response(String.raw`{"access\u005ftoken":"${token}"}`,{status:400});
+   if(mode==="nested-grant")return Response.json({access_token:token,expires_in:3600,refresh_token:refresh,extra:JSON.parse("[".repeat(200)+"0"+"]".repeat(200))});
    if(mode==="grant-bom")return new Response("\ufeff"+JSON.stringify({access_token:token,expires_in:3600,refresh_token:refresh}));
    if(mode==="echo-encoded")return new Response(encodeURIComponent(form.code),{status:400});
    if(mode==="echo-grant")return new Response(form.code||form.refresh_token,{status:400});
@@ -215,11 +217,11 @@ assert.equal(foreignCalls,beforeGrant);
 mode="echo-encoded";
 assert((await run(["revolut",...setup,"--profile","echo"],code+"\n",true)).err.includes("[redacted]"));
 
-for(const scenario of ["","short","omitted","oauth-401","403"]){
+for(const scenario of ["","nested-grant","short","omitted","oauth-401","403"]){
  mode=scenario;
  const cmd=["profile","reauth","revolut","demo","--no-browser"];
  const expected=await run(cmd,code+"\n",false),actual=await run(cmd,code+"\n",true);
- try{assert.deepEqual(actual,expected);assert.equal(actual.status===0,["","short","omitted"].includes(scenario))}
+ try{assert.deepEqual(actual,expected);assert.equal(actual.status===0,["","nested-grant","short","omitted"].includes(scenario))}
  catch(e){failures++;console.error("reauth",scenario,(e as Error).message.slice(0,800))}
  count++;
 }
@@ -246,6 +248,8 @@ for(const profile of ["baduri","nokey","badkey","nouri"]){
  count++;
 }
 // Even error responses from a misconfigured proxy must not expose credentials.
+mode="issued-error";
+assert((await run(["revolut",...setup,"--profile","echo"],code+"\n",true)).err.includes("[redacted]"));
 mode="echo-grant";
 assert((await run(["revolut",...setup,"--profile","echo"],code+"\n",true)).err.includes("[redacted]"));
 mode="echo-token";

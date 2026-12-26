@@ -20,6 +20,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const grant=await req.json();
     redirect=grant.redirect_uri;
     assert.deepEqual(grant,{client_id:"demo-id",client_secret:"demo-secret",code,redirect_uri:redirect});
+    if(scenario==="nested")return Response.json({access_token:access,extra:JSON.parse("[".repeat(200)+"0"+"]".repeat(200))});
     if(scenario==="encoded-error")return Response.json({error:"rejected",error_description:"Rejected "+encodeURIComponent(grant.code)});
     if(scenario==="conflict")return Response.json({error:true,error_description:"Denied",access_token:access});
     if(scenario==="typed-error")return Response.json({error:{message:"Denied"}});
@@ -153,13 +154,13 @@ try{
     return {out,err,status,calls,profiles,grant};
   }
   let count=0,failed=0;
-  for(const renew of [false,true])for(scenario of ["cut:200","cut:400","cut:200:chunked","cut:200:user","cut:403:user","cut:200:user:chunked","success","pasted","paste-first","browser-first","partial","closed-input","absent","moved","denied-after-move","expired","conflict","typed-error","numeric-description","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
+  for(const renew of [false,true])for(scenario of ["cut:200","cut:400","cut:200:chunked","cut:200:user","cut:403:user","cut:200:user:chunked","nested","success","pasted","paste-first","browser-first","partial","closed-input","absent","moved","denied-after-move","expired","conflict","typed-error","numeric-description","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
     const expected=await run(false,renew);
     if(scenario.startsWith("cut:")){
       assert.match(expected.err,/ECONNRESET/);
       assert.equal(expected.calls.length,scenario.includes(":user")?2:1);
     }
-    assert.equal(expected.status===0,["success","pasted","paste-first","browser-first","partial","closed-input","absent","moved"].includes(scenario));
+    assert.equal(expected.status===0,["nested","success","pasted","paste-first","browser-first","partial","closed-input","absent","moved"].includes(scenario));
     try{assert.deepEqual(await run(true,renew),expected);count++}
     catch(e){failed++;console.error(scenario,renew,e.message.slice(0,900))}
   }
