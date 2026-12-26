@@ -153,6 +153,33 @@ pub(super) fn device(v: &Value) -> String {
         }
     )
 }
+// A legacy grant can lack scopes. The text view prints the identity
+// before reading them, while the JSON view preserves the stored fields.
+pub(super) fn account(v: &Value, mut emit: impl FnMut(String)) -> Result<()> {
+    for (key, prefix) in [
+        ("displayName", "Display name: "),
+        ("id", "User ID:      "),
+        ("uri", "URI:          "),
+        ("url", "URL:          "),
+    ] {
+        if key != "url" || js_truthy(&v[key]) {
+            emit(format!("{prefix}{}", js_field(v, key)))
+        }
+    }
+    emit(format!("Read-only:    {}", yes(&v["readOnly"])));
+    let scopes = decode::required(v.get("scopes"), "credentials.scopes.join")?;
+    let scopes = scopes.as_array().ok_or_else(|| Error("UNKNOWN_ERROR",
+        r#"credentials.scopes.join is not a function. (In 'credentials.scopes.join(" ")', 'credentials.scopes.join' is undefined)"#.into()
+    ))?;
+    emit(format!("Scopes:       {}", js_join(scopes, " ")));
+    emit(format!("Authorized:   {}", js_field(v, "authorizedAt")));
+    emit(format!(
+        "Sign-in expires: {}",
+        js_field(v, "signInExpiresAt")
+    ));
+    Ok(())
+}
+
 fn lines(kind: &str, v: &Value, offset: f64, uris: bool) -> Vec<String> {
     let mut out = vec![];
     let mut emit = |line: String, id: Option<String>| {
@@ -165,35 +192,6 @@ fn lines(kind: &str, v: &Value, offset: f64, uris: bool) -> Vec<String> {
     // Only some commands filter empty URIs. Lists preserve one line per result.
     let present = |id: &Value| js_truthy(id).then(|| js_label(id));
     match kind {
-        "account" => {
-            for (key, prefix) in [
-                ("displayName", "Display name: "),
-                ("id", "User ID:      "),
-                ("uri", "URI:          "),
-                ("url", "URL:          "),
-            ] {
-                if key != "url" || js_truthy(&v[key]) {
-                    emit(format!("{prefix}{}", js_field(v, key)), None)
-                }
-            }
-            emit(format!("Read-only:    {}", yes(&v["readOnly"])), None);
-            emit(
-                format!(
-                    "Scopes:       {}",
-                    items(v, "scopes")
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                ),
-                None,
-            );
-            emit(format!("Authorized:   {}", text(v, "authorizedAt")), None);
-            emit(
-                format!("Sign-in expires: {}", text(v, "signInExpiresAt")),
-                None,
-            );
-        }
         "status" => {
             if v["playing"] == false {
                 emit("Nothing playing".into(), None);
@@ -415,12 +413,20 @@ fn compare_bun() {
     assert_eq!(items(&fixtures, "examples").len(), 28);
     for f in items(&fixtures, "examples") {
         for mode in ["uris", "text"] {
-            let out = lines(
-                text(f, "kind"),
-                &f["data"],
-                f["offset"].as_f64().unwrap(),
-                mode == "uris",
-            );
+            let out = if text(f, "kind") == "account" {
+                let mut out = vec![];
+                if mode == "text" {
+                    account(&f["data"], |line| out.push(line)).unwrap();
+                }
+                out
+            } else {
+                lines(
+                    text(f, "kind"),
+                    &f["data"],
+                    f["offset"].as_f64().unwrap(),
+                    mode == "uris",
+                )
+            };
             let actual = out.into_iter().map(|line| line + "\n").collect::<String>();
             assert_eq!(actual, text(f, mode), "{mode} for {f}");
         }

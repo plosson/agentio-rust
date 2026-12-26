@@ -123,11 +123,12 @@ const setup=["spotify","profile","add","--no-browser"];
 const renew=["profile","reauth","spotify","demo","--no-browser"];
 const check=["status","--json"];
 const account=["spotify","account","--json"];
+let accountSeed="";
 async function run(rust:boolean,args:string[],input:string){
   calls=[];
   written=null;
   const remote=scenario.startsWith("remote-");
-  const before=scenario==="rotate"?seeded:args===check?unexpired:
+  const before=accountSeed?accountSeed:scenario==="rotate"?seeded:args===check?unexpired:
     scenario==="legacy"?imported:args===account||args===renew?seeded:empty;
   writeFileSync(vault,before);
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","spotify::auth::tests::cli","--ignored","--nocapture"]:
@@ -180,6 +181,11 @@ async function run(rust:boolean,args:string[],input:string){
     err=err.replace(address,params.toString());
   }
   const after=readFileSync(vault,"utf8");
+  if(accountSeed){
+    assert.equal(after,before,"account read changed the stored credentials");
+    assert.deepEqual(calls.map(c=>c.path),["/me"]);
+    return {status,out,err,calls};
+  }
   if(scenario==="local-deleted")assert(after===empty,"profile was recreated");
   else if(status!==0||remote)assert.equal(after===before,true,"unexpected local vault change");
   if(remote){
@@ -234,6 +240,13 @@ async function compare(args:string[],mode:string,ok:boolean,input=code+"\n"){
   count++;
 }
 try{
+  for(const scopes of [undefined,null,"read write",{},["read",null,false,123,["a","b"],{}]]){
+    accountSeed=await seed({...legacy,accessToken:access,expiryDate:Date.now()+86400000,scopes});
+    await compare(["spotify","account"],"stored-scopes",Array.isArray(scopes),"");
+    await compare(account,"stored-scopes",true,"");
+    await compare(["spotify","account","--uris-only"],"stored-scopes",true,"");
+  }
+  accountSeed="";
   const add=[...setup,"--client-id",client,"--read-only"];
   for(const mode of ["cut:200","cut:400","cut:200:chunked"]){
     for(const args of [add,renew,account])await compare(args,mode,false,args===account?"":code+"\n");

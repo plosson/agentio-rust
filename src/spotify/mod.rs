@@ -412,6 +412,12 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
             out["signInExpiresAt"] = expiry(c)?
                 .to_rfc3339_opts(SecondsFormat::Millis, true)
                 .into();
+            if !a.has("json") {
+                if a.has("uris-only") {
+                    return Ok(());
+                }
+                return output::account(&out, |line| println!("{line}"));
+            }
             ("account".to_owned(), out)
         }
         "get" => {
