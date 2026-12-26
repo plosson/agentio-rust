@@ -141,6 +141,18 @@ async function exercise(cmd:string[]){
     assert.deepEqual(services.workspace.mcp,{url:"https://example.test/mcp",tools:3,write:2,held:["review"],fetchedAt:"2026-01-01"});
     // The running hub must follow catalog edits made by a separate vault writer.
     const updated=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+    // A malformed imported entry should not hide the rest of the dashboard.
+    const mixed=structuredClone(updated);
+    delete mixed.config.profiles.sql; // Keep database creation isolated to the checks below.
+    mixed.config.profiles.secrets.push({}, {name:null}, {name:42}, {name:false,readOnly:true}, {name:["group"]});
+    mixed.credentials.secrets["42"]={values:{A:"PRIVATE"}};
+    writeFileSync(path,await encryptVault(JSON.stringify(mixed),phrase));
+    await request("profiles");
+    await request("status?test=false");
+    await request("status?test=true");
+    await request("profiles/secrets/one/status");
+    await request("profiles/secrets/42/status");
+    await request("profiles/secrets/group/status");
     // A colliding definition is summarized for the owner even when it cannot
     // register as a service. Capture failures before replacing the catalog.
     for(const entry of [null,{}, {catalog:{tools:null}}, {catalog:{tools:[null]}},

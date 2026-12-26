@@ -150,3 +150,24 @@ assert.equal(mixed.code,0,mixed.err);
 assert.equal(Object.values(JSON.parse(mixed.out).services).flat().length,all.length*4);
 assert.deepEqual(run(rust,args),mixed);
 console.log("Matched "+all.length*4+" incomplete and malformed profiles in one status report");
+
+// Imported entries can predate validation. A broken name must not hide
+// later rows in JSON. Text output measures all names before any checks.
+let comparisons=0;
+for(const entry of [{},{name:null},{name:42},{name:false,readOnly:true},{name:["group"]},false]){
+  await updateVault(v=>{
+    v.config.profiles={secrets:["first",entry,"last"]};
+    v.credentials={secrets:{last:{values:{}},42:{values:{A:"dummy-value"}}}};
+  });
+  for(const flags of [[],["--json"],["--no-test"],["--no-test","--json"]]){
+    const args=["status",...flags];
+    const expected=run(reference,args);
+    if(flags.includes("--json")){
+      assert.equal(expected.code,0);
+      assert.equal(JSON.parse(expected.out).services.secrets[2].profile,"last");
+    }
+    assert.deepEqual(run(rust,args),expected);
+    comparisons++;
+  }
+}
+console.log("Matched",comparisons,"status reports with imported profile names");

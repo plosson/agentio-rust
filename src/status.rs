@@ -192,7 +192,8 @@ fn collect(
         .ok_or_else(|| config("Malformed profiles"))?;
     let ids = vault::service_order(profiles, &cat["services"]);
     let output = (a.path == ["status"] && !a.has("json"))
-        .then(|| TextOutput::new(profiles, !a.has("no-test")));
+        .then(|| TextOutput::new(profiles, !a.has("no-test")))
+        .transpose()?;
     let mut index = 0;
     let mut latest = None;
     for id in ids {
@@ -207,7 +208,14 @@ fn collect(
                 .collect::<std::collections::HashSet<_>>()
         });
         for entry in entries {
-            let name = vault::name(entry).ok_or_else(|| config("Malformed profile"))?;
+            if vault::name(entry).is_none()
+                && (a.path != ["status"] || matches!(source, Source::Remote(..)))
+            {
+                return Err(config("Malformed profile"));
+            }
+            let mut row = row(entry);
+            let name = js_field(&row, "profile");
+            let name = name.as_str();
             index += 1;
             let progress = output
                 .as_ref()
@@ -225,7 +233,6 @@ fn collect(
                 }
                 other => other,
             };
-            let mut row = row(entry, name);
             let missing = match source {
                 Source::Remote(..) => !stored.as_ref().unwrap().contains(name),
                 Source::Local(st) => {
@@ -302,34 +309,47 @@ struct TextOutput {
     progress: bool,
 }
 impl TextOutput {
-    fn new(profiles: &serde_json::Map<String, Value>, test: bool) -> Self {
+    fn new(profiles: &serde_json::Map<String, Value>, test: bool) -> Result<Self> {
         let mut output = Self {
             service_width: 0,
             profile_width: 0,
             total: 0,
             progress: test && std::io::stderr().is_terminal(),
         };
+        let mut unpadded = false;
         for (service, entries) in profiles {
-            for name in entries
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(vault::name)
-            {
+            for entry in entries.as_array().into_iter().flatten() {
+                let name = vault::name_value(entry);
+                let width = match name {
+                    Some(Value::String(s)) => s.encode_utf16().count(),
+                    Some(Value::Array(items)) => items.len(),
+                    None | Some(Value::Null) => {
+                        return Err(js_missing_object(name, "r.profile.length"));
+                    }
+                    // Math.max with an undefined length produces NaN.
+                    // String.padEnd treats that as zero for the whole table.
+                    _ => {
+                        unpadded = true;
+                        0
+                    }
+                };
                 output.total += 1;
                 output.service_width = output.service_width.max(service.encode_utf16().count());
-                output.profile_width = output.profile_width.max(name.encode_utf16().count() + 5);
+                output.profile_width = output.profile_width.max(width + 5);
             }
+        }
+        if unpadded {
+            output.profile_width = 0;
         }
         if output.total == 0 {
             println!("No profiles configured.\nRun: agentio <service> profile add");
         }
-        output
+        Ok(output)
     }
     fn print(&self, id: &str, row: &Value) {
         let label = format!(
             "{}{}",
-            row["profile"].as_str().unwrap(),
+            js_field(row, "profile"),
             if js_truthy(&row["readOnly"]) {
                 " [RO]"
             } else {
@@ -458,8 +478,11 @@ pub(crate) fn checked(result: Result<Value>) -> Result<Value> {
         Err(err) => failure(err),
     })
 }
-pub(crate) fn row(entry: &Value, name: &str) -> Value {
-    let mut row = json!({"profile":name});
+pub(crate) fn row(entry: &Value) -> Value {
+    let mut row = json!({});
+    if let Some(name) = vault::name_value(entry) {
+        row["profile"] = name.clone();
+    }
     for k in ["readOnly", "description"] {
         if let Some(v) = entry.get(k) {
             row[k] = v.clone();

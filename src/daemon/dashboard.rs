@@ -312,7 +312,7 @@ pub(super) fn describe(report: &mut Value, data: &Value, extensions: &Value) {
             .or_else(|| extensions["external"][id]["spec"]["brand"]["url"].as_str())
             .unwrap_or_default();
         for row in rows.as_array_mut().unwrap() {
-            let name = crate::google::text(row, "profile");
+            let name = js_field(row, "profile");
             let display = details(id, &data["credentials"][id][name], brand);
             row.as_object_mut()
                 .unwrap()

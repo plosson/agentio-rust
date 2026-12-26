@@ -40,8 +40,18 @@ pub(crate) fn credential_present(value: &Value) -> bool {
     }
 }
 
+// Reports preserve the original JSON name, including null or an absent
+// property. Operations that target a profile still require a string.
+pub(crate) fn name_value(entry: &Value) -> Option<&Value> {
+    if entry.is_string() {
+        Some(entry)
+    } else {
+        entry.get("name")
+    }
+}
+
 pub fn name(entry: &Value) -> Option<&str> {
-    entry.as_str().or_else(|| entry["name"].as_str())
+    name_value(entry).and_then(Value::as_str)
 }
 
 pub(crate) use crate::cli::paths::resolve as resolve_path;

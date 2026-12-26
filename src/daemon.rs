@@ -144,12 +144,15 @@ fn profile_rows(data: &Value, order: &Value, machine: Option<&Value>) -> Result<
     for svc in services {
         let entries = &data["config"]["profiles"][svc];
         for e in entries.as_array().into_iter().flatten() {
-            let Some(id) = vault::name(e) else { continue };
-            if machine.is_some_and(|key| !allowed(key, svc, id)) {
-                continue;
+            let mut item = json!({"service":svc});
+            if let Some(name) = vault::name_value(e) {
+                item["name"] = name.clone();
             }
-            let mut item = json!({"service":svc,"name":id});
             if let Some(key) = machine {
+                let Some(id) = vault::name(e) else { continue };
+                if !allowed(key, svc, id) {
+                    continue;
+                }
                 item["readOnly"] = effective_read_only(key, e).into();
                 item["hasCredentials"] = vault::has_stored(data, svc, id).into();
             } else {

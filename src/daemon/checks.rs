@@ -40,20 +40,22 @@ impl Report {
         for svc in vault::service_order(profiles, &cat["services"]) {
             let mut list = vec![];
             for entry in profiles[svc].as_array().into_iter().flatten() {
-                let id = vault::name(entry).ok_or_else(|| config("Malformed profile"))?;
-                if only.is_some_and(|pair| pair != (svc.as_str(), id)) {
+                if only.is_some_and(|(service, name)| {
+                    service != svc || vault::name(entry) != Some(name)
+                }) {
                     continue;
                 }
-                let mut row = status::row(entry, id);
+                let mut row = status::row(entry);
+                let id = js_field(&row, "profile");
                 if !test {
-                    row["status"] = if vault::has_stored(data, svc, id) {
+                    row["status"] = if vault::has_stored(data, svc, &id) {
                         "skipped"
                     } else {
                         "no-creds"
                     }
                     .into()
                 } else {
-                    rows.push_back((svc.clone(), id.to_owned(), list.len()));
+                    rows.push_back((svc.clone(), id, list.len()));
                 }
                 list.push(row);
                 // getProfileStatus uses the first match in an imported vault.
