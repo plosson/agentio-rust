@@ -94,42 +94,53 @@ pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Hub>) -> Result<
         .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         .ok_or_else(unsupported)?;
     let device = start["deviceCode"].as_str().ok_or_else(unsupported)?;
+    // The hub expresses both values in seconds, including fractional
+    // seconds. Bun's timer schedules each poll in whole milliseconds.
     let expires = start["expiresIn"]
-        .as_u64()
-        .filter(|s| *s <= 86400)
+        .as_f64()
+        .filter(|s| (0.0..=86400.0).contains(s))
         .ok_or_else(unsupported)?;
-    let mut interval = Duration::from_secs(start["interval"].as_u64().unwrap_or(5).clamp(1, 60));
+    let mut interval_ms = numeric_value(&start["interval"]).unwrap_or_default() * 1000.0;
     let verify = format!("{url}/ui#authorize={code}");
     if a.has("json") {
         println!(
             "{}",
-            json!({"v":1,"event":"code","userCode":code,"verifyUrl":verify,"expiresIn":expires})
+            js_json(
+                &json!({"v":1,"event":"code","userCode":code,"verifyUrl":verify,"expiresIn":expires}),
+                false
+            )
         );
         std::io::stdout().flush()?;
     } else {
         eprintln!(
             "Your code: {code}\nApprove it at {verify} within {} minutes.",
-            (expires + 30) / 60
+            (expires / 60.0).round()
         );
         if !a.has("no-browser") && crate::oauth::launch_browser(&verify) {
             eprintln!("Opened it in your browser.")
         }
         eprintln!("Waiting for approval…")
     }
-    let deadline = Instant::now() + Duration::from_secs(expires);
+    let deadline = Instant::now() + Duration::from_secs_f64(expires);
     let mut denied = false;
     while Instant::now() < deadline {
-        thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
+        // The deadline governs starting another wait. Shortening a wait
+        // would poll earlier than the hub requested, especially after a 429.
+        let delay = if (1.0..=i32::MAX as f64).contains(&interval_ms) {
+            interval_ms as u64
+        } else {
+            1
+        };
+        thread::sleep(Duration::from_millis(delay));
         let reply = match post("/token", json!({"deviceCode":device})) {
             Err(Error("NOT_FOUND", _)) => break,
             Err(Error("RATE_LIMITED", _)) => {
-                interval = (interval * 2).min(Duration::from_secs(60));
+                interval_ms *= 2.0;
                 continue;
             }
             res => res?,
         };
         match reply["status"].as_str() {
-            Some("pending") => continue,
             Some("denied") => {
                 denied = true;
                 break;
@@ -165,13 +176,14 @@ pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Hub>) -> Result<
                 } else {
                     println!(
                         "Signed in to {url} as key \"{label}\" ({id}): {}\nToken stored in {}. Every agentio command on this machine now uses the hub.",
-                        keys::scope(key),
+                        keys::describe_scope(key),
                         path.display()
                     )
                 }
                 return Ok(());
             }
-            _ => return Err(unsupported()),
+            _ if reply.is_null() => return Err(js_missing_object(Some(&reply), "answer.status")),
+            _ => continue,
         }
     }
     let (event, msg) = if denied {

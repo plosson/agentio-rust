@@ -106,37 +106,35 @@ pub(crate) fn prune(config: &mut Value) -> Result<()> {
     Ok(())
 }
 
-pub fn scope(key: &Value) -> String {
+fn scope(key: &Value) -> String {
+    describe_scope(&view(key))
+}
+
+// A device approval already carries a public key view. Display the fields
+// the remote hub supplied without applying local vault migration defaults.
+pub fn describe_scope(key: &Value) -> String {
     let mut s = if key["allowedProfiles"] == "*" {
         "all profiles".to_owned()
     } else {
-        key["allowedProfiles"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(", ")
+        js_join(
+            key["allowedProfiles"].as_array().map_or(&[], Vec::as_slice),
+            ", ",
+        )
     };
     if s.is_empty() {
         s = "no profiles".into();
     }
-    if key["readOnly"] == true {
+    if js_truthy(&key["readOnly"]) {
         s.push_str(", read-only");
     }
-    if key
-        .get("canManageProfiles")
-        .unwrap_or(&key["canAddProfiles"])
-        == true
-    {
+    if js_truthy(&key["canManageProfiles"]) {
         s.push_str(", can manage profiles");
     }
-    let rate = request_limit(key);
-    if rate != DEFAULT_RATE {
-        let limit = if rate == 0 {
+    if key["requestsPerMinute"].as_f64() != Some(DEFAULT_RATE as f64) {
+        let limit = if key.get("requestsPerMinute") == Some(&Value::Null) {
             "unlimited".to_owned()
         } else {
-            format!("{rate}/min")
+            format!("{}/min", js_field(key, "requestsPerMinute"))
         };
         s.push_str(&format!(", {limit} requests"));
     }

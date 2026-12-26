@@ -5,6 +5,11 @@ const home=mkdtempSync("/tmp/login-errors-");
 const env={...process.env,HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
 let mode="",seen=0,stored="";
 const replacements:unknown[]=[];
+const polls:number[]=[];
+const timing:Record<string,[number,number]>={
+  fractional:[1.5,0.04], delayed:[0.05,0.15], throttle:[2,0.08],
+  pending:[2,0.03], unknown:[2,0.03], immediate:[0,0.04], decimal:[2,1], approved:[2,0.04], "approved-old":[2,0.04], empty:[2,0.04],
+};
 const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=new URL(req.url).pathname;
   seen++;
@@ -16,12 +21,30 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return new Response(null,{status:308,headers:{location:path+"?next=1"}});
   if(path==="/v1/device/token"){
     assert.deepEqual(body,{deviceCode:"fixture"});
+    if(Object.hasOwn(timing,mode)){
+      polls.push(performance.now());
+      if(mode==="empty")return new Response("<html>sign in</html>");
+      if(mode.startsWith("approved")){
+        if(polls.length===2)return Response.json({status:"pending"});
+        return Response.json({status:"approved",token:issued,key:{id:"fixture",name:"test",readOnly:true,allowedProfiles:"*",canManageProfiles:false,...(mode==="approved"?{requestsPerMinute:120}:{})}});
+      }
+      if(mode==="throttle" && polls.length===2)return Response.json({code:"RATE_LIMITED",error:"slow down"},{status:429});
+      if(mode==="pending" && polls.length<4)return Response.json({status:"pending"});
+      if(mode==="unknown" && polls.length===2)return Response.json({status:"waiting"});
+    }
     if(mode==="expired")return Response.json({code:"NOT_FOUND",error:"expired"},{status:404});
     if(mode==="poll-error")return Response.json({code:"PERMISSION_DENIED",error:"rejected",suggestion:"try later"},{status:403});
     return Response.json({status:"denied"});
   }
   assert.equal(path,"/v1/device");
   assert.equal(body.name,"fixture");
+  if(Object.hasOwn(timing,mode)){
+    const [expiresIn,interval]=timing[mode];
+    polls.push(performance.now());
+    const raw=JSON.stringify({userCode:"BCDF-2345",deviceCode:"fixture",interval,expiresIn});
+    return new Response(mode==="decimal"?raw.replace('"expiresIn":2','"expiresIn":2.0'):raw,
+      {status:201,headers:{"content-type":"application/json"}});
+  }
   if(mode==="replace"){
     replacements.push(body.replaces);
     return Response.json({code:"PERMISSION_DENIED",error:"Cancelled"},{status:403});
@@ -36,11 +59,18 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     ...(mode==="old"?{}:{scopes:body.scopes})},{status:201});
 }});
 const origin=hub.url.origin;
+const issued="agio1."+Buffer.from(JSON.stringify({v:1,url:origin,kid:"fixture"})).toString("base64url")+".demo";
 async function run(reference:boolean,args:string[]){
   const command=reference?["bun","../src/index.ts"]:["./target/release/agentio"];
   const child=Bun.spawn([...command,"login",...args,"--no-browser","--name","fixture"],{env,stdin:"ignore",stdout:"pipe",stderr:"pipe"});
   const [status,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-  assert.notEqual(status,0);
+  if(mode.startsWith("approved")){
+    assert.equal(status,0,err);
+    assert(!out.includes(issued)&&!err.includes(issued));
+    const file=env.AGENTIO_HOME+"/token";
+    assert.equal(readFileSync(file,"utf8").trim(),issued);
+    rmSync(file);
+  }else assert.notEqual(status,0);
   assert(!out.includes("deviceCode"));
   if(stored)assert.equal(readFileSync(env.AGENTIO_HOME+"/token","utf8"),stored);
   else assert(!existsSync(env.AGENTIO_HOME+"/token"));
@@ -61,6 +91,21 @@ try{
       count++;
     }
   }
+  for(const kind of Object.keys(timing)){
+    mode=kind;
+    for(const flags of [[],["--json"]]){
+      const results=[];
+      for(const reference of [true,false]){
+        polls.length=0;
+        const result=await run(reference,[origin,...flags]);
+        results.push({...result,requests:polls.length});
+        if(kind==="throttle")assert(polls[2]-polls[1]>=145,"retry must double the 80 ms poll interval");
+        if(kind==="delayed")assert(polls[1]-polls[0]>=135,"do not shorten an already scheduled poll");
+      }
+      assert.deepEqual(results[1],results[0],kind+" "+JSON.stringify(results));
+      count++;
+    }
+  }
   mode="replace";
   mkdirSync(env.AGENTIO_HOME,{recursive:true});
   // Skip discovery so the old hub is never contacted during replacement.
@@ -75,5 +120,5 @@ try{
     }
     count++;
   }
-  console.log(count+" device login failure and replacement comparisons passed");
+  console.log(count+" device login polling, failure and replacement comparisons passed");
 }finally{hub.stop(true);rmSync(home,{recursive:true,force:true})}
