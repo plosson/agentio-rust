@@ -72,14 +72,20 @@ impl std::fmt::Display for ProfileCount {
     }
 }
 
+// Object.entries visits canonical array indices first. Preserve insertion
+// order for the remaining services so checklist numbers match Bun.
+fn profile_lists(profiles: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)> {
+    let mut entries: Vec<_> = profiles.iter().collect();
+    entries.sort_by_key(|(id, _)| crate::cli::js_index(id));
+    entries
+}
+
 pub(crate) fn profile_count(data: &Value) -> ProfileCount {
-    use crate::cli::{decimal_string, js_index, js_label, provider_number};
-    let mut entries: Vec<_> = data["config"]["profiles"]
+    use crate::cli::{decimal_string, js_label, provider_number};
+    let entries = data["config"]["profiles"]
         .as_object()
-        .into_iter()
-        .flatten()
-        .collect();
-    entries.sort_by_key(|(id, _)| js_index(id));
+        .map(profile_lists)
+        .unwrap_or_default();
     let mut count = ProfileCount::Number(0.);
     for (_, list) in entries {
         let length = match list {
@@ -416,10 +422,10 @@ pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Res
     // Take a consistent snapshot, releasing the writer lock before the picker.
     let data = crate::store::Store::open(home, a)?.snapshot();
     let mut entries = vec![];
-    for (svc, profiles) in data["config"]["profiles"]
+    let services = data["config"]["profiles"]
         .as_object()
-        .ok_or_else(|| config("Malformed profiles"))?
-    {
+        .ok_or_else(|| config("Malformed profiles"))?;
+    for (svc, profiles) in profile_lists(services) {
         if !js_truthy(profiles) {
             continue;
         }

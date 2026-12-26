@@ -1,6 +1,6 @@
 import {strict as assert} from "node:assert";
-import {existsSync, mkdtempSync, readFileSync, rmSync} from "node:fs";
-import {decryptVault} from "../../src/vault/crypto";
+import {existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
+import {decryptVault,encryptVault} from "../../src/vault/crypto";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/choices-"), phrase="selection fixture password";
 Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHRASE:phrase,
@@ -50,6 +50,9 @@ try{
    assert(before.equals(readFileSync(vault)));
    for(const [keys,expected] of [["\x1b[1;5B ",["first","third"]],["\x1b[1;2B\x1b[1;2A ",["second","third"]],["2",["first","third"]],["a3",["third"]],["1i",["first"]],["a",[]],
      ["2\x04",["first","third"]],[" \x04",["second","third"]],["\x013",["third"]],
+     ["\x1b ",["second","third"]],["2\x1b ",names],
+     ["\x1b[b ",["first","third"]],["\x1bOb ",["first","third"]],
+     ["3\x1b[a ",["first"]],["3\x1bOa ",["first"]],
      ["\x1b2",["first","third"]],["\x1ba2",["second"]],["\x1bi3",["third"]]] as const){
      const result=await choose(binary,"reauth",[["Select profiles to re-authenticate:",keys+"\r"]],!!expected.length);
      assert.deepEqual([...result.matchAll(/Skipping notes \/ (\w+)/g)].map(m=>m[1]),expected);
@@ -71,5 +74,18 @@ try{
    assert.equal(query.exitCode,0);
    assert.match(query.stdout.toString(),/"n": 42/);
    console.log(binary,"verified checkbox shortcuts, empty selection, selective export and SQLite setup by name");
+ }
+ // Object.entries enumerates array-index service names first, even if an
+ // older vault stored them after ordinary names. Row numbers select secrets.
+ const file=process.env.AGENTIO_HOME+"/vault.enc";
+ const raw='{"version":1,"config":{"profiles":{"notes":["work"],"10":["ten"],"02":["leading"],"2":["two"]}},"credentials":{"notes":{"work":{"value":"fixture"}},"10":{"ten":{"value":"ten"}},"2":{"two":{"value":"two"}}}}';
+ writeFileSync(file,await encryptVault(raw,phrase));
+ for(const [index,binary] of [bun,rust].entries()){
+   const out=home+"/numbered"+index;
+   await choose(binary,"vault export --file "+out+" --key "+key,[
+     ["What would you like to export?","\x1b[b\r"],["Select profiles to export:","14\r"]]);
+   const selected=JSON.parse(await decryptVault(readFileSync(out,"utf8"),key));
+   assert.deepEqual(selected.config.profiles,{"2":["two"],"02":["leading"]},binary);
+   assert.deepEqual(selected.credentials,{"2":{two:{value:"two"}}},binary);
  }
 }finally{rmSync(home,{recursive:true,force:true})}

@@ -130,17 +130,18 @@ fn choose(
         };
         last_key = Instant::now();
         match key {
-            Key::Sequence(direction @ (b'A' | b'B')) => {
+            // rxvt uses lowercase CSI and SS3 suffixes for modified arrows.
+            Key::Sequence(direction @ (b'A' | b'B' | b'a' | b'b')) => {
                 if !multiple {
                     search.clear();
                 }
-                index = if direction == b'A' {
+                index = if direction.eq_ignore_ascii_case(&b'A') {
                     index.saturating_sub(1)
                 } else {
                     (index + 1).min(choices.len() - 1)
                 };
             }
-            Key::Plain(b' ') if multiple => {
+            Key::Plain(b' ') | Key::Meta(b' ') if multiple => {
                 checked[index] = !checked[index];
                 changed = true;
             }
