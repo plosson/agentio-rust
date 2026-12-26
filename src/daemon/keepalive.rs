@@ -151,7 +151,7 @@ impl Keepalive {
                 return false;
             }
             let profile = format!("{}/{}", job.service, job.name);
-            match job.finish(data, |_| Ok(())) {
+            match job.finish(data) {
                 Ok(true) => {
                     pass.refreshed += 1;
                     changed = true

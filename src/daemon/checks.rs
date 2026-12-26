@@ -198,7 +198,7 @@ impl Report {
                     self.step = Step::Exchange(job, previous);
                     return Ok(());
                 }
-                match job.finish(data, |_| Ok(())).map_err(|e| e.into_error()) {
+                match job.finish(data).map_err(|e| e.into_error()) {
                     Ok(false) if previous.is_some() => previous.unwrap().0,
                     Ok(changed) => {
                         state.admin.dirty |= changed;
@@ -389,7 +389,7 @@ impl State {
             for i in (0..self.checks.finishing.len()).rev() {
                 if self.checks.finishing[i].ready(VaultRef { home, path }, password) {
                     let job = self.checks.finishing.swap_remove(i);
-                    match job.finish(data, |_| Ok(())) {
+                    match job.finish(data) {
                         Ok(changed) => dirty |= changed,
                         Err(_) => log(self.json, "Dashboard refresh after logout did not commit"),
                     }

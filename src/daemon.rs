@@ -639,8 +639,14 @@ pub fn run(
         }
         state.admin.poll_passwords(vault, &mut state.data);
         if let Some(data) = &state.data {
-            for (job, _) in &mut state.refresh.running {
-                job.advance(data, &state.extensions, state.json);
+            for (job, req) in &mut state.refresh.running {
+                job.advance_request(
+                    req,
+                    data,
+                    &state.sessions.token,
+                    &state.extensions,
+                    state.json,
+                );
             }
         }
         if completed.is_none() && keepalive.poll(&mut state, home, path, request.as_ref()) {

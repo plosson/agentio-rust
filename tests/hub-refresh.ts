@@ -1,7 +1,8 @@
-import {holdWriter} from "./hold-writer";
+import {createHash} from "node:crypto";
+import {holdFile,holdWriter} from "./hold-writer";
 import { encryptVault, decryptVault } from "../../src/vault/crypto";
 import { strict as assert } from "node:assert";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readlinkSync, renameSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
@@ -56,7 +57,7 @@ async function exercise(cmd:string[]){
   `);
   cli(["vault","init","--no-migrate"]);
   const path=readFileSync(home+"/vault.path","utf8").trim();
-  const names=["config","api","gate","provider","plain","malformed","static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","slow5","slow6","fast","readonly","imported","probe","echo"];
+  const names=["config","api","gate","provider","plain","malformed","static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","slow5","slow6","slow7","queued","fast","readonly","imported","probe","echo"];
   const data={version:1,config:{profiles:{
     spotify:["legacy","array","flag","unicode"],
     rotator:["legacy","array","flag","upgrade","arrayecho","unicode","tail",...names.map(name=>({name,readOnly:name==="imported"?1:name==="readonly"})),"empty"],
@@ -138,7 +139,76 @@ async function exercise(cmd:string[]){
     assert.equal(rotated.upgrade.privateKey,"PRIVATE rotated");
     assert.equal(rotated.slow1.privateKey,"PRIVATE replacement");
     assert.equal(rotated.expired.privateKey,"PRIVATE original");
+    // A provider can invalidate the original token as soon as the exchange
+    // starts. The hub must retain the rotation even when its caller goes away.
+    const revoke=(token:string)=>{
+      const {kid}=JSON.parse(Buffer.from(token.split(".")[1],"base64url").toString());
+      cli(["key","revoke",kid]);
+    };
+    const revoked=request("rotator/slow2",false,"",limited);
+    await waitFor("slow2 start");
+    revoke(limited);
+    release("slow2");
+    const denied=await revoked;
     if(cmd===rust){
+      assert.equal(denied.status,401);
+      assert(!("credentials" in denied.value));
+    }
+    const afterRevocation=(await saved()).credentials.rotator.slow2;
+    assert.equal(afterRevocation.count,1);
+    assert.equal(afterRevocation.privateKey,"PRIVATE replacement");
+    assert.equal((await request("rotator/slow2",false,"?refresh=false",limited)).status,401);
+    const retry=await request("rotator/slow2");
+    assert.equal(retry.value.refreshed,false);
+    assert.equal(retry.value.credentials.count,1);
+    assert.equal(trace().match(/slow2 start/g)?.length,1);
+    console.log("In-flight rotation survived key revocation for",cmd[0]);
+    if(cmd===rust){
+      // A caller waiting for the per-profile lock has not dispatched yet.
+      // Revoke its key and require a denial while the lock is still held.
+      const queued=cli(["key","create","queued","--url",url,"--profiles","rotator/queued"]);
+      const hash=createHash("sha256").update(JSON.stringify(["rotator","queued"])).digest("hex");
+      const lockPath=home+"/refresh-locks/"+hash;
+      await holdFile(lockPath,async()=>{
+        const pending=request("rotator/queued",false,"",queued);
+        const dir="/proc/"+child.pid+"/fd";
+        const waiting=()=>readdirSync(dir).some(fd=>{
+          try{return readlinkSync(dir+"/"+fd)===lockPath}catch{return false}
+        });
+        for(let i=0;i<200&&!waiting();i++)await Bun.sleep(20);
+        assert(waiting(),"request never reached profile lock");
+        revoke(queued);
+        const response=await pending;
+        assert.equal(response.status,401);
+        assert(!("credentials" in response.value));
+      });
+      assert(!trace().includes("queued start"));
+      assert.equal((await saved()).credentials.rotator.queued.count,0);
+
+      // A status request can also rotate a token. Narrow the key's scope
+      // while the completed provider response waits for the vault writer.
+      const scoped=cli(["key","create","scoped","--url",url,"--profiles","rotator/slow7"]);
+      const {kid}=JSON.parse(Buffer.from(scoped.split(".")[1],"base64url").toString());
+      const status=request("rotator/slow7",true,"",scoped);
+      await waitFor("slow7 start");
+      await holdWriter(home,async()=>{
+        release("slow7");
+        await waitFor("slow7 done");
+        await Bun.sleep(100);
+        const next=await saved();
+        assert.equal(next.credentials.rotator.slow7.count,0);
+        next.config.apiKeys.find((k:any)=>k.id===kid).allowedProfiles=["rotator/static"];
+        writeFileSync(path+".tmp",await encryptVault(JSON.stringify(next),phrase),{mode:0o600});
+        renameSync(path+".tmp",path);
+      });
+      const refused=await status;
+      assert.equal(refused.status,403);
+      assert(!("status" in refused.value));
+      assert.equal((await saved()).credentials.rotator.slow7.count,1);
+      assert.equal((await request("rotator/slow7")).value.refreshed,false);
+      assert.equal(trace().match(/slow7 start/g)?.length,1);
+      console.log("Queued revocation and scope changes during rotation passed");
+
       const arrayEcho=await request("rotator/arrayecho");
       assert.match(arrayEcho.value.error,/Eligibility rejected \[redacted\]/);
       const echo=await request("rotator/echo");
@@ -158,14 +228,6 @@ async function exercise(cmd:string[]){
       assert.equal((await pendingCommit).value.refreshed,true);
       assert.equal((await saved()).credentials.rotator.slow6.count,1);
       assert.equal(trace().match(/slow6 start/g)?.length,1);
-
-      const revoked=request("rotator/slow2",false,"",limited);
-      await waitFor("slow2 start");
-      const {kid}=JSON.parse(Buffer.from(limited.split(".")[1],"base64url").toString());
-      cli(["key","revoke",kid]);
-      release("slow2");
-      assert.equal((await revoked).status,401);
-      assert.equal((await saved()).credentials.rotator.slow2.count,0);
 
       const replaced=request("rotator/slow3");
       await waitFor("slow3 start");

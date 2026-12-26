@@ -60,7 +60,42 @@ fn safe_error(svc: &str, cat: &Value, old: &Value, mut error: Error) -> Error {
     error
 }
 
+fn request_access(req: &Request, data: &Value, token: &str, svc: &str, id: &str) -> Result<bool> {
+    let key = request_key(req, data, token)
+        .ok_or_else(|| Error("AUTH_FAILED", "Invalid or missing token".into()))?;
+    let entry = crate::google::items(&data["config"]["profiles"], svc)
+        .iter()
+        .find(|e| vault::name(e) == Some(id))
+        .ok_or_else(|| crate::profiles::missing(svc, id))?;
+    if !allowed(key, svc, id) {
+        return Err(Error(
+            "PERMISSION_DENIED",
+            format!("This token is not allowed to use {svc}/{id}"),
+        ));
+    }
+    Ok(effective_read_only(key, entry))
+}
+
 impl Job {
+    // A request may have waited for a CLI process to release its profile
+    // lock. Never start a new exchange on behalf of a revoked caller.
+    pub fn advance_request(
+        &mut self,
+        req: &Request,
+        data: &Value,
+        token: &str,
+        extensions: &Value,
+        json: bool,
+    ) {
+        if matches!(self.work, Work::Waiting(..) | Work::Acquired(..))
+            && let Err(error) = request_access(req, data, token, &self.service, &self.name)
+        {
+            self.work = Work::Failed(error);
+            return;
+        }
+        self.advance(data, extensions, json);
+    }
+
     pub fn supported(svc: &str, data: &Value, extensions: &Value) -> bool {
         crate::lifecycle::supported(svc, data, extensions)
     }
@@ -199,11 +234,7 @@ impl Job {
                 _ => false,
             })
     }
-    pub fn finish(
-        self,
-        data: &mut Value,
-        authorize: impl FnOnce(&Value) -> Result<()>,
-    ) -> std::result::Result<bool, Failure> {
+    pub fn finish(self, data: &mut Value) -> std::result::Result<bool, Failure> {
         let (exchange, writer) = match self.work {
             Work::Received(exchange, writer) => (*exchange, writer),
             Work::Failed(e) => return Err(e.into()),
@@ -223,7 +254,6 @@ impl Job {
             return Ok(false);
         };
         let mut store = writer.ok_or_else(|| config("Missing refresh writer"))?;
-        authorize(&store.data)?;
         crate::lifecycle::ensure_current(&store.data, svc, name, &old, &definition)?;
         store.data["credentials"][svc][name] = next;
         store.save()?;
@@ -267,26 +297,12 @@ impl State {
             return error_response(Error("VAULT_LOCKED", "Vault is locked on the hub".into()));
         };
         let (svc, id) = (job.service.clone(), job.name.clone());
-        let check = |data: &Value| -> Result<bool> {
-            let key = request_key(req, data, &self.sessions.token)
-                .ok_or_else(|| Error("AUTH_FAILED", "Invalid or missing token".into()))?;
-            let entry = crate::google::items(&data["config"]["profiles"], &svc)
-                .iter()
-                .find(|e| vault::name(e) == Some(&id))
-                .ok_or_else(|| crate::profiles::missing(&svc, &id))?;
-            if !allowed(key, &svc, &id) {
-                return Err(Error(
-                    "PERMISSION_DENIED",
-                    format!("This token is not allowed to use {svc}/{id}"),
-                ));
-            }
-            Ok(effective_read_only(key, entry))
-        };
-        if let Err(e) = check(data) {
-            return error_response(e);
-        }
-        let result = job.finish(data, |stored| check(stored).map(|_| ()));
-        let ro = match check(data) {
+        // A provider can invalidate the original token before we get its
+        // reply. Once dispatched, finish the vault's rotation independently
+        // of the request, then authorize delivery against the latest keys.
+        let result = job.finish(data);
+        self.admin.dirty |= matches!(result, Ok(true));
+        let ro = match request_access(req, data, &self.sessions.token, &svc, &id) {
             Ok(ro) => ro,
             Err(e) => return error_response(e),
         };
@@ -319,7 +335,6 @@ impl State {
                 );
             }
         };
-        self.admin.dirty |= refreshed;
         if status {
             return (200, json!({"status":"ok","readOnly":ro}));
         }
