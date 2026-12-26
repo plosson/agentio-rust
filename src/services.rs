@@ -385,11 +385,7 @@ pub(crate) fn http_code(status: u16) -> &'static str {
 }
 
 pub(crate) fn json_parse_error(raw: &str, err: &serde_json::Error) -> String {
-    if raw.trim_start().starts_with('<') {
-        "JSON Parse error: Unrecognized token '<'".to_owned()
-    } else {
-        format!("JSON Parse error: {}", json_error(raw, err))
-    }
+    format!("JSON Parse error: {}", json_error(raw, err))
 }
 
 #[test]

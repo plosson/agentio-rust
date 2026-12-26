@@ -259,7 +259,12 @@ async function check(argv:string[],scenario="",input="",ro=false){
   console.error=(s="")=>{diagnostics+=s+"\n"};
   process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
   try{await program.parseAsync(args,{from:"user"})}
-  catch(e){if(!e.code && !((scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError))throw e;diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
+  catch(e){
+    const badJson=malformedJson.includes(scenario) && e instanceof SyntaxError;
+    const badShape=(scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError;
+    if(!e.code && !badJson && !badShape)throw e;
+    diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
+  }
   finally{console.log=log;console.error=error;process.stdout.write=write}
   const reference=calls.splice(0);
   const downloaded=output&&existsSync(output)?readFileSync(output):undefined;
@@ -306,6 +311,10 @@ async function check(argv:string[],scenario="",input="",ro=false){
       assert.match(diagnostics,/ECONNRESET/);
       assert.equal(requests.filter(r=>r.path!=="/v1/me/player/devices"&&!r.path.startsWith("/playlists/")).length,1);
     }
+    if(malformedJson.includes(scenario)){
+      assert.match(diagnostics,/^UNKNOWN_ERROR: JSON Parse error:/);
+      assert.deepEqual(requests.map(r=>r.method),argv[0]==="player"?["GET","PUT"]:["GET"]);
+    }
     if(scenario==="overflow-retry"){
       assert.equal(requests.length,3);
       assert.deepEqual(requests[2],requests[1]);
@@ -327,6 +336,12 @@ async function check(argv:string[],scenario="",input="",ro=false){
   }
   count++;
 }
+// Exercise response.json() failures through both account validation and
+// commands. The provider may mark a truncated body as a successful response.
+const malformedJson=[
+  String.raw`{"id":"\u12G4"}`,String.raw`{"id":"\u123`,String.raw`{"id":"\u12💬"}`,
+  '{"id":1.}', '{"id":1e+}', '{"id":01}', '[1e', '{}<!--', '\u00a0<html>', '502 Bad Gateway'
+].map(raw=>"json:"+raw);
 async function checkValidation(){
   const {SpotifyClient}=await import("../../src/plugins/spotify/client");
   const now=new Date().toISOString(),warn=new Date(Date.now()-175*86400000).toISOString();
@@ -334,6 +349,7 @@ async function checkValidation(){
     ["03/14/2020, 9:17:12 AM",""],["01-Jan-2020",""],["2020/01/01 04:30:00+0100",""],
     ["-270000-01-02",""],["+270000-01-02",""],["+275760-09-13T00:00:00.000Z",""],["+275760-09-13T00:00:00.000Z","forbidden"],
     ["2020-01-01",""],["2020-02-01T04:30:12",""],["2020-02-01T04:30:12+0230",""],
+    ...malformedJson.map(mode=>[now,mode]),
     [now,"refused"],[now,"reset"],[now,"json:"],[now,"json:{"],[now,"json:bad"],[now,"json:<html>"],["invalid",""],["invalid","forbidden"],["",""]]){
     mode=scenario;
     const expected=await new SpotifyClient({...credentials(),authorizedAt}).validate();
@@ -383,6 +399,10 @@ try{
     await check(["playlist","reorder","spotify:playlist:mix","--from",large,"--to","1"]);
   }
   await checkValidation();
+  for(const mode of malformedJson){
+    await check(["account","--json"],mode);
+    await check(["player","pause"],mode);
+  }
   for(const flags of [[],["--json"],["--uris-only"]]){
     for(const mode of ["","episode","ad","empty"])await check(["player","status",...flags],mode);
     for(const mode of ["","none"])await check(["player","devices",...flags],mode);

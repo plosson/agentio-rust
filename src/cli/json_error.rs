@@ -36,6 +36,50 @@ fn context(prefix: &str) -> (Option<char>, char, usize) {
     (stack.pop(), last, start)
 }
 
+// serde_json counts bytes, while JavaScript reads four UTF-16 units after
+// \u. Walk the string's escapes in pairs so a literal \\u is never decoded.
+fn string_error(token: &str) -> Option<String> {
+    let mut chars = token.strip_prefix('"')?.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{0}'..='\u{1f}' => break,
+            '"' => return None,
+            '\\' => match chars.next()? {
+                '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => (),
+                'u' => {
+                    let mut units = chars.as_str().encode_utf16();
+                    let mut digits = [0; 4];
+                    for digit in &mut digits {
+                        let Some(unit) = units.next() else {
+                            return Some(r"\u must be followed by 4 hex digits".into());
+                        };
+                        *digit = unit;
+                    }
+                    if !digits
+                        .iter()
+                        .all(|&d| d < 128 && (d as u8).is_ascii_hexdigit())
+                    {
+                        let text = String::from_utf16_lossy(&digits);
+                        return Some(format!(r#""\u{text}" is not a valid unicode escape"#));
+                    }
+                    chars.nth(3);
+                }
+                other => return Some(format!("Invalid escape character {}", first_unit(other))),
+            },
+            _ => (),
+        }
+    }
+    Some("Unterminated string".into())
+}
+
+fn first_unit(c: char) -> char {
+    if c.len_utf16() > 1 {
+        char::REPLACEMENT_CHARACTER
+    } else {
+        c
+    }
+}
+
 pub fn json_error(raw: &str, e: &serde_json::Error) -> String {
     let line = raw
         .split_inclusive('\n')
@@ -54,17 +98,56 @@ pub fn json_error(raw: &str, e: &serde_json::Error) -> String {
     let missing_colon = "Expected ':' before value in object property definition";
     let property = "Property name must be a string literal";
     let invalid = "Unable to parse JSON string";
-    if msg.starts_with("trailing characters") {
-        return invalid.into();
+    if msg.starts_with("invalid escape")
+        || msg.starts_with("EOF while parsing a string")
+        || msg.starts_with("control character")
+    {
+        return string_error(token).unwrap_or_else(|| "Unterminated string".into());
     }
-    if msg.starts_with("EOF while parsing a string") || msg.starts_with("control character") {
-        return "Unterminated string".into();
-    }
-    if msg.starts_with("invalid escape") {
-        return format!("Invalid escape character {}", ch.unwrap_or_default());
+    // A malformed number is reported before the following delimiter.
+    // Bun stops before an incomplete exponent or a second leading digit.
+    if msg.starts_with("invalid number")
+        || (e.is_eof()
+            && token.starts_with(|c: char| c == '-' || c.is_ascii_digit())
+            && msg.starts_with("EOF while parsing a value"))
+    {
+        let digits = token.strip_prefix('-').unwrap_or(token);
+        let rest = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.len() == digits.len() {
+            return "Invalid number".into();
+        }
+        if let Some(fraction) = rest.strip_prefix('.')
+            && !fraction.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return "Invalid digits after decimal point".into();
+        }
+        return match container {
+            Some('[') => "Expected ']'",
+            Some('{') => "Expected '}'",
+            _ => invalid,
+        }
+        .into();
     }
     if ch == Some('\'') {
         return "Single quotes (') are not allowed in JSON".into();
+    }
+    if let Some(c) = ch {
+        if c == '"'
+            && let Some(reason) = string_error(&raw[pos..])
+        {
+            return reason;
+        }
+        if c == '-' && !raw.as_bytes().get(pos + 1).is_some_and(u8::is_ascii_digit) {
+            return "Invalid number".into();
+        }
+        if (!c.is_ascii_alphanumeric() && !"$()[],.:;=_{}-\"".contains(c))
+            && !msg.starts_with("expected ident")
+        {
+            return format!("Unrecognized token '{}'", first_unit(c));
+        }
+    }
+    if msg.starts_with("trailing characters") {
+        return invalid.into();
     }
     if msg.starts_with("expected `:`") {
         return missing_colon.into();
@@ -105,22 +188,12 @@ pub fn json_error(raw: &str, e: &serde_json::Error) -> String {
             .unwrap_or_default();
         return format!("Unexpected identifier \"{word}\"");
     }
-    if msg.starts_with("invalid number") || (e.is_eof() && !token.is_empty()) {
-        if token.trim_end().ends_with('.') {
-            return "Invalid digits after decimal point".into();
-        }
-        if token.starts_with('-') && !token.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
-            return "Invalid number".into();
-        }
-        return invalid.into();
-    }
     match ch {
         None => "Unexpected EOF".into(),
-        Some(c @ (']' | '}' | ',' | ':')) => format!("Unexpected token '{c}'"),
-        Some(c) => format!(
-            "Unrecognized token '{}'",
-            if c.len_utf16() > 1 { '\u{fffd}' } else { c }
-        ),
+        Some(c @ (']' | '}' | ',' | ':' | '(' | ')' | '.' | ';' | '=')) => {
+            format!("Unexpected token '{c}'")
+        }
+        Some(c) => format!("Unrecognized token '{}'", first_unit(c)),
     }
 }
 
@@ -129,6 +202,73 @@ pub fn json_error(raw: &str, e: &serde_json::Error) -> String {
 fn compare_bun_json_errors() {
     assert!(std::path::Path::new("/.dockerenv").exists());
     let inputs = [
+        // Provider replies with invalid, truncated or escaped Unicode.
+        r#"{"id":"\u12"}"#,
+        r#"{"id":"\u12G4"}"#,
+        r#"{"id":"\u123"#,
+        r#""\u""#,
+        r#""\uzzzz""#,
+        r#""\u\n""#,
+        r#""\0""#,
+        r#"[{"id":"\uD800\u00XX"}]"#,
+        r#""\u🔥X""#,
+        r#""\u😂""#,
+        r#""\u12💬""#,
+        r#""\uGG\u""#,
+        r#""\\uGGGG\x""#,
+        r#""\u1234\y""#,
+        r#"{"\u012X":1}"#,
+        "[\"\\u12\nx\"]",
+        // Incomplete numbers and literals inside a collection.
+        r#"{"id":1e}"#,
+        r#"{"id":1e+}"#,
+        r#"{"id":1.}"#,
+        r#"{"id":01}"#,
+        r#"{"id":-}"#,
+        r#"{"id":tr"#,
+        r#"{"id":fals"#,
+        r#"{"id":nul"#,
+        "[1.,2]",
+        "[1e",
+        "[1e+",
+        "[01]",
+        "[1eX]",
+        "[1e- ]",
+        "[-x]",
+        "[1.2e]",
+        "[1e?]",
+        "[1e-?]",
+        "[1e--1]",
+        "[01.]",
+        "[1e.]",
+        // An invalid token after a complete value still has its own diagnostic.
+        "true?",
+        "true!",
+        "true+2",
+        "true '",
+        "true \"",
+        "{}<!--",
+        "{} /",
+        "{} -",
+        "{} 💬",
+        "{} \\",
+        "true.b",
+        "true_",
+        "true [",
+        "true 1",
+        "(",
+        ")",
+        ".",
+        ";",
+        "=",
+        "1.a",
+        "[1?",
+        "[1e10~]",
+        "{\"id\":3 /",
+        "Bad Gateway",
+        "502 Bad Gateway",
+        "Too Many Requests",
+        "\u{a0}<test>",
         "",
         " ",
         "{",
