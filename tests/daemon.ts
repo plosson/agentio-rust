@@ -90,17 +90,29 @@ for(const rec of ["garbled",{}, {pid:process.pid},{pid:process.pid,url},{pid:214
   compare(["status","--json"]);
 }
 rmSync(record);
-const busy=Bun.serve({hostname:"127.0.0.1",port:0,fetch:()=>new Response("reserved")});
-for(const cmd of [reference,rust]){
-  const r=cli(cmd,["daemon","start","--json","--host","127.0.0.1","--port",String(busy.port)]);
-  assert.equal(r.status,3);
-  const error=JSON.parse(r.out);
-  assert.equal(error.code,"CONFIG_ERROR");
-  assert(error.message.includes("127.0.0.1:"+busy.port));
-  assert.equal(error.suggestion,"Pick another port with --port (0 picks a free one), or stop what is using it");
-  assert(!existsSync(record));
+// A conflict on the first address of localhost must not select another
+// address and replace discovery for the still-running owner.
+function bindFailure(host:string,port:number){
+  const original=JSON.stringify({pid:process.pid,url:"http://127.0.0.1:1",token:"previous-owner"});
+  writeFileSync(record,original,{mode:0o600});
+  try{
+    for(const flags of [[],["--json"]]){
+      const args=["daemon","start","--host",host,"--port",String(port),...flags];
+      const expected=cli(reference,args);
+      assert.equal(expected.status,3,host);
+      const actual=cli(rust,args);
+      assert.deepEqual(actual,expected);
+      assert.equal(readFileSync(record,"utf8"),original);
+      assert(!actual.out.includes("previous-owner")&&!actual.err.includes("previous-owner"));
+      checks++;
+    }
+  }finally{rmSync(record,{force:true})}
 }
-busy.stop(true);
+for(const host of ["127.0.0.1","localhost","::1"]){
+  const busy=Bun.serve({hostname:host,port:0,fetch:()=>new Response("reserved")});
+  try{bindFailure(host,busy.port!)}finally{busy.stop(true)}
+}
+for(const host of ["bad host","127.0.0.1:8000","192.0.2.1"])bindFailure(host,0);
 // A known oversized MCP body is rejected before upload. This also covers
 // clients that wait for an HTTP response before transmitting the payload.
 async function oversized(base:string){
@@ -181,7 +193,8 @@ async function slowUpload(base:string,size:number){
 async function exercise(cmd:string[],mode:string){
   const unlocked=mode==="env";
   const extra=unlocked?{AGENTIO_PASSPHRASE:phrase,AGENTIO_DAEMON_HOST:"\ufeff 127.0.0.1 ",AGENTIO_DAEMON_PORT:" 0 \ufeff"}:{};
-  const args=unlocked?[]:mode==="default"?["--port","0"]:["--host","127.0.0.1","--port","0"];
+  const host=mode==="ipv6"?"::1":mode==="bracketed"?"[::1]":"127.0.0.1";
+  const args=unlocked?[]:mode==="default"?["--port","0"]:["--host",host,"--port","0"];
   if(mode==="override")Object.assign(extra,{AGENTIO_DAEMON_HOST:"bad host",AGENTIO_DAEMON_PORT:"invalid"});
   if(mode==="unrecorded")mkdirSync(record);
   const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start",...args,"--json"],{env:{...env,...extra}});
@@ -197,7 +210,8 @@ async function exercise(cmd:string[],mode:string){
     assert.equal(listening.event,"listening");
     assert.equal(listening.locked,!unlocked);
     const base=listening.url;
-    assert.match(base,/^http:\/\/127\.0\.0\.1:\d+$/);
+    if(host.includes(":"))assert.equal(base,"http://[::1]:"+new URL(base).port);
+    else assert.match(base,/^http:\/\/127\.0\.0\.1:\d+$/);
     if(unlocked){
       for(const size of [65536,65537])await slowUpload(base,size);
       await oversized(base);
@@ -246,7 +260,7 @@ async function exercise(cmd:string[],mode:string){
     assert.deepEqual(stdout.trim().split("\n").map(line=>JSON.parse(line)),[listening,{v:1,event:"stopped"}]);
     assert(log.includes("Daemon ready")&&log.includes("Daemon stopped")&&log.includes("Received "+signal),log);
     assert(!log.includes(phrase));
-    assert(log.includes("Daemon API listening on "+(mode==="default"?"0.0.0.0":"127.0.0.1")+":"+new URL(base).port));
+    assert(log.includes("Daemon API listening on "+(mode==="default"?"0.0.0.0":mode==="bracketed"?"::1":host)+":"+new URL(base).port));
     if(mode==="unrecorded")assert(log.includes("Could not record the daemon address"));
     if(mode==="override"||mode==="malformed"||mode==="unrecorded"){
       assert(existsSync(record));rmSync(record,{recursive:true});
@@ -254,8 +268,9 @@ async function exercise(cmd:string[],mode:string){
     return events;
   } finally {clearTimeout(timer);if(child.exitCode===null)child.kill("SIGKILL");}
 }
-for(const mode of ["default","env","override","unrecorded","malformed","decimal"]){
-  const expected=await exercise(reference,mode);
+for(const mode of ["default","env","override","unrecorded","malformed","decimal","ipv6","bracketed"]){
+  // Bun double-brackets an already bracketed host in its discovery URL.
+  const expected=await exercise(reference,mode==="bracketed"?"ipv6":mode);
   const actual=await exercise(rust,mode);
   assert.deepEqual(actual,expected);
 }
@@ -299,4 +314,4 @@ async function restart(cmd:string[]){
 }
 for(const cmd of [reference,rust])await restart(cmd);
 rmSync(home,{recursive:true,force:true});
-console.log("Matched "+checks+" daemon CLI cases and 6 lifecycle scenarios, overlapping starts and crash recovery");
+console.log("Matched "+checks+" daemon CLI cases and 8 lifecycle scenarios, overlapping starts and crash recovery");

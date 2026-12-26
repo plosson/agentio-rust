@@ -251,6 +251,18 @@ pub(crate) fn request_with(
     })
 }
 
+pub(crate) fn lookup_error_code(message: &str) -> Option<&'static str> {
+    if message.contains("Temporary failure") || message.contains("try again") {
+        Some("EAI_AGAIN")
+    } else if message.contains("Name or service not known")
+        || message.contains("nodename nor servname")
+    {
+        Some("ENOTFOUND")
+    } else {
+        None
+    }
+}
+
 /// Match fetch diagnostics without passing through request URLs, headers
 /// or opaque transport error strings. Only DNS errors identify the host.
 pub(crate) fn fetch_reason(url: &str, error: ureq::Error) -> Option<String> {
@@ -260,16 +272,7 @@ pub(crate) fn fetch_reason(url: &str, error: ureq::Error) -> Option<String> {
             if e.to_string()
                 .starts_with("failed to lookup address information:") =>
         {
-            let message = e.to_string();
-            if message.contains("Temporary failure") || message.contains("try again") {
-                "EAI_AGAIN"
-            } else if message.contains("Name or service not known")
-                || message.contains("nodename nor servname")
-            {
-                "ENOTFOUND"
-            } else {
-                return None;
-            }
+            lookup_error_code(&e.to_string())?
         }
         _ => return transport_detail(error).strip_prefix(": ").map(String::from),
     };

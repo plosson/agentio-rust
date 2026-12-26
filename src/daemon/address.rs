@@ -1,4 +1,5 @@
 use super::*;
+use std::{io::ErrorKind, net::ToSocketAddrs};
 
 pub(super) fn resolve(a: &Args) -> Result<(String, u16)> {
     let option = |flag: &str, var: &str, default: &str| {
@@ -21,7 +22,41 @@ pub(super) fn resolve(a: &Args) -> Result<(String, u16)> {
         .ok_or_else(|| invalid(format!(
             "Invalid daemon port: {raw}\nSuggestion: Use a number from 0 to 65535; 0 lets the system pick a free port"
         )))?;
+    // Accept the IPv6 URL spelling, but bracket the address only once
+    // when recording the URL for local clients.
+    let host = match host.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        Some(ip) if ip.parse::<std::net::Ipv6Addr>().is_ok() => ip.to_owned(),
+        _ => host,
+    };
     Ok((host, port))
+}
+
+pub(super) fn listen(host: &str, port: u16) -> Result<Server> {
+    let failed = |reason: String| {
+        config(format!(
+            "Cannot listen on {host}:{port}: {reason}\nSuggestion: Pick another port with --port (0 picks a free one), or stop what is using it"
+        ))
+    };
+    // Bind only the first resolved address, as Bun does. Falling back to
+    // another interface could publish a URL pointing at the existing listener.
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| {
+            let message = e.to_string();
+            failed(match crate::services::lookup_error_code(&message) {
+                Some(code) => format!("getaddrinfo {code} {host}"),
+                None => message,
+            })
+        })?
+        .next()
+        .ok_or_else(|| failed(format!("getaddrinfo ENOTFOUND {host}")))?;
+    Server::http(addr).map_err(|e| {
+        failed(match e.kind() {
+            ErrorKind::AddrInUse => format!("Failed to start server. Is port {port} in use?"),
+            ErrorKind::AddrNotAvailable => "EADDRNOTAVAIL: address not available, listen".into(),
+            _ => e.to_string(),
+        })
+    })
 }
 
 pub(super) fn url(host: &str, port: u16) -> String {

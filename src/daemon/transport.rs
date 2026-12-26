@@ -12,7 +12,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
     convert::Infallible,
     io,
-    net::{SocketAddr, TcpListener, ToSocketAddrs},
+    net::{SocketAddr, TcpListener},
     pin::Pin,
     sync::{Arc, mpsc},
     task::{Context, Poll, ready},
@@ -257,7 +257,7 @@ pub(super) struct Server {
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Server {
-    pub fn http(addr: impl ToSocketAddrs) -> io::Result<Self> {
+    pub fn http(addr: SocketAddr) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;

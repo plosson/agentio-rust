@@ -551,9 +551,7 @@ pub fn run(
             "Vault is locked"
         },
     );
-    let server = Server::http((host.as_str(), port)).map_err(|e| config(format!(
-        "Cannot listen on {host}:{port}: {e}\nSuggestion: Pick another port with --port (0 picks a free one), or stop what is using it"
-    )))?;
+    let server = address::listen(&host, port)?;
     let port = server.port;
     let url = address::url(&host, port);
     log(json, &format!("Daemon API listening on {host}:{port}"));
