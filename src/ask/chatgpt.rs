@@ -116,7 +116,7 @@ fn claims(raw: &str) -> Value {
     raw.split('.')
         .nth(1)
         .and_then(|s| URL_SAFE_NO_PAD.decode(s.trim_end_matches('=')).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| parse_bounded(&bytes).ok())
         .unwrap_or_default()
 }
 fn credentials(tokens: &Value, previous: &Value) -> Result<Value> {

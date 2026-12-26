@@ -178,8 +178,8 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
     let effort = optional(a, "effort")?;
     let prompt = a.arg(0)?.to_owned();
     let start = std::time::Instant::now();
-    let home = tempfile::tempdir()?;
-    let cwd = tempfile::tempdir()?;
+    let home = paths::private_tempdir("agentio-codex-home-")?;
+    let cwd = paths::private_tempdir("agentio-codex-")?;
     let path = home.path().join("answer.txt");
     let mut command = Tool::Codex.prompt_command(home.path())?;
     command
@@ -190,7 +190,7 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
             command.env("CODEX_API_KEY", c["apiKey"].as_str().unwrap());
         }
         Some("chatgpt") if c["accessToken"].is_string() => {
-            let auth = json!({"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"id_token":c["idToken"].as_str().unwrap_or(""),"access_token":c["accessToken"],"refresh_token":"","account_id":c["accountId"].as_str().unwrap_or("")},"last_refresh":chrono::Utc::now().to_rfc3339()});
+            let auth = json!({"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"id_token":c["idToken"].as_str().unwrap_or(""),"access_token":c["accessToken"],"refresh_token":"","account_id":c["accountId"].as_str().unwrap_or("")},"last_refresh":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)});
             store::private(
                 &home.path().join("auth.json"),
                 auth.to_string().as_bytes(),

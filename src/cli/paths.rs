@@ -6,6 +6,20 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// Match mkdtemp: protect the directory from creation, including files
+/// written by child processes under the caller's ordinary umask.
+pub(crate) fn private_tempdir_in(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+}
+
+pub(crate) fn private_tempdir(prefix: &str) -> io::Result<tempfile::TempDir> {
+    private_tempdir_in(&std::env::temp_dir(), prefix)
+}
+
 pub(crate) fn executable(path: &Path) -> bool {
     path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }

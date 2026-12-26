@@ -34,13 +34,13 @@ compare(["ask","hello","--json"]);
 compare(["ask","hello"]);
 compare([...setup,"--method"," paste ","--token",oauth,"--profile","subscriber"],"",true);
 writeFileSync(stub,`#!/usr/local/bin/bun
-import {writeFileSync,readdirSync} from 'node:fs';
+import {writeFileSync,readdirSync,statSync} from 'node:fs';
 const e=process.env, args=process.argv.slice(2), input=await Bun.stdin.text();
 if(e.HTTPS_PROXY!=="http://proxy.invalid:8031"||e.no_proxy!=="localhost,127.0.0.1"||e.SSL_CERT_DIR!=="/etc/ssl/certs")process.exit(98);
 if(e.HOME!=="${home}"&&(e.AGENTIO_HOME||e.AGENTIO_PASSPHRASE))process.exit(97);
 const kind=e.ANTHROPIC_API_KEY==="${api}"&&!e.CLAUDE_CODE_OAUTH_TOKEN?"api":e.CLAUDE_CODE_OAUTH_TOKEN==="${oauth}"&&!e.ANTHROPIC_API_KEY?"oauth":"bad";
 const ambient=!!(e.ANTHROPIC_AUTH_TOKEN||e.ANTHROPIC_BASE_URL||e.CLAUDE_CODE_USE_BEDROCK||e.CLAUDE_CODE_USE_VERTEX||e.CLAUDE_CODE_USE_FOUNDRY);
-writeFileSync("${log}",JSON.stringify({kind,ambient,cwd:!readdirSync(".").length,args,input}));
+writeFileSync("${log}",JSON.stringify({kind,ambient,mode:statSync(".").mode&0o777,prefix:process.cwd().split("/").pop().startsWith("agentio-claude-"),cwd:!readdirSync(".").length,args,input}));
 const {out,err,code}=await Bun.file("${home}/reply").json();
 process.stdout.write(out);process.stderr.write(err);process.exitCode=code;
 `,{mode:0o755});

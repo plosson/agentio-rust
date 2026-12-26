@@ -1,8 +1,9 @@
+import {nestedMetadata} from "./nested-json";
 import {buildAuthorizeUrl,credentialsFromTokens} from '../../src/plugins/chatgpt/oauth';
 const token=(payload:object)=>'test.'+Buffer.from(JSON.stringify(payload)).toString('base64url')+'.fixture';
-const first={access_token:token({exp:1700000000}),refresh_token:'synthetic',id_token:token({email:'one@example.invalid','https://api.openai.com/auth':{chatgpt_account_id:'demo'}})};
+const first={access_token:token({metadata:nestedMetadata,exp:1700000000}),refresh_token:'synthetic',id_token:token({metadata:nestedMetadata,email:'one@example.invalid','https://api.openai.com/auth':{chatgpt_account_id:'demo'}})};
 const initial={...credentialsFromTokens(first),model:'fixture'};
-const next={access_token:token({exp:1900000000.125}),refresh_token:'rotated'};
+const next={access_token:token({metadata:nestedMetadata,exp:1900000000.125}),refresh_token:'rotated'};
 const refresh=credentialsFromTokens(next,initial);
 const replacement={access_token:token({exp:1850000001.12345}),id_token:token({email:'two@example.invalid','https://api.openai.com/auth':{chatgpt_account_id:'new-account'}})};
 const replaced=credentialsFromTokens(replacement,refresh);

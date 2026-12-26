@@ -55,9 +55,7 @@ impl Window {
             "This window is separate from your normal browser profile and closes when sign-in finishes."
         );
         let browser=find_browser().ok_or_else(||config(format!("Picsi sign-in needs Chrome, Chromium or Edge\nSuggestion: {IMPORT}, or set AGENTIO_CHROME to your browser executable")))?;
-        let profile = tempfile::Builder::new()
-            .prefix("agentio-picsi-signin-")
-            .tempdir()?;
+        let profile = paths::private_tempdir("agentio-picsi-signin-")?;
         let mut cmd = Command::new(browser);
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("AGENTIO_") {

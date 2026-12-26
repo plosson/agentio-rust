@@ -20,9 +20,13 @@ cat > "$HOME/bin/codex" <<'STUB'
 import assert from "node:assert/strict";
 import {statSync} from "node:fs";
 const home=process.env.CODEX_HOME;
+for(const dir of [home,process.cwd()])assert.equal(statSync(dir).mode & 0o777,0o700);
+assert(home.split("/").pop().startsWith("agentio-codex-home-"));
+assert(process.cwd().split("/").pop().startsWith("agentio-codex-"));
 const auth=await Bun.file(home+"/auth.json").json();
 assert.equal(statSync(home+"/auth.json").mode & 0o777,0o600);
 assert.equal(auth.auth_mode,"chatgpt");
+assert.equal(auth.last_refresh,new Date(auth.last_refresh).toISOString());
 assert.deepEqual(auth.tokens,{access_token:"example-access",id_token:"example-id",account_id:"example-account",refresh_token:""});
 assert.equal(process.env.CODEX_API_KEY,undefined);
 assert.equal(process.env.OPENAI_BASE_URL,undefined);

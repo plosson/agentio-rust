@@ -311,7 +311,7 @@ impl Previous {
         match self {
             Self::Missing => fs::remove_file(path),
             Self::Link(target) => {
-                let tmp = tempfile::tempdir_in(dir)?;
+                let tmp = paths::private_tempdir_in(dir, ".tmp")?;
                 let link = tmp.path().join("link");
                 std::os::unix::fs::symlink(target, &link)?;
                 fs::rename(link, path)

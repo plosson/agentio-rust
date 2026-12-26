@@ -12,9 +12,7 @@ pub(crate) fn stage_media(
     parent: &Path,
 ) -> std::io::Result<(tempfile::TempDir, tempfile::NamedTempFile)> {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(parent)?;
+    let dir = crate::cli::paths::private_tempdir_in(parent, ".tmp")?;
     let file = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o666))
         .tempfile_in(dir.path())?;

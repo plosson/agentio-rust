@@ -159,6 +159,7 @@ async function browser(fromPath=false){
  const flags=readFileSync(record,"utf8").trim().split("\n");
  const profile=flags[0].replace(/^--user-data-dir=/,"");
  assert(profile.includes("/agentio-picsi-signin-")&&existsSync(profile));
+ assert.equal(statSync(profile).mode&0o777,0o700);
  assert(flags.includes("https://www.picsi.ai/studio"));
  assert(!flags.some(f=>f.includes("remote-debugging")));
  child.stdin.write(token+"\n");

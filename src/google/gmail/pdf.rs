@@ -49,7 +49,7 @@ pub(super) fn export(m: &Value, body: &str, output: &str) -> Result<()> {
         "/usr/bin/google-chrome","/usr/bin/google-chrome-stable","/usr/bin/chromium",
         "/usr/bin/chromium-browser","/snap/bin/chromium","/usr/bin/microsoft-edge","/usr/bin/brave-browser",
     ].into_iter().find(|p|Path::new(p).is_file()).ok_or_else(||Error("NOT_FOUND","Chrome/Chromium not found\nSuggestion: Install Google Chrome, Chromium, or Microsoft Edge".into()))?;
-    let tmp = tempfile::tempdir()?;
+    let tmp = paths::private_tempdir("agentio-gmail-")?;
     let html = tmp.path().join("message.html");
     let pdf = tmp.path().join("message.pdf");
     fs::write(&html, page(m, body))?;
