@@ -288,7 +288,17 @@ pub(crate) fn local_datetime(dt: chrono::NaiveDateTime) -> Option<DateTime<chron
         // At the exact transition boundary chrono can return the prior
         // offset. Re-resolve the instant before doing more calendar math.
         chrono::LocalResult::Single(at) => Some(at.to_utc().with_timezone(&Local)),
-        chrono::LocalResult::Ambiguous(a, b) => Some(a.min(b)),
+        chrono::LocalResult::Ambiguous(a, b) => {
+            // Chrono includes the first second *after* a repeated hour in
+            // the overlap. Only use the earlier instant if it still maps
+            // back to the requested wall time.
+            let earlier = a.min(b);
+            if earlier.to_utc().with_timezone(&Local).offset() == earlier.offset() {
+                Some(earlier)
+            } else {
+                Some(a.max(b))
+            }
+        }
         chrono::LocalResult::None => {
             let prior = dt
                 .checked_sub_days(Days::new(1))?

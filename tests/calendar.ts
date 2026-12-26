@@ -263,6 +263,10 @@ try {
   for(const [zone,instant] of [
     ["Australia/Lord_Howe","2026-10-02T15:45:00Z"],["Australia/Lord_Howe","2026-04-03T14:45:00Z"],
     ["America/New_York","2026-11-01T06:30:00Z"],["Europe/Brussels","2026-10-25T01:30:00Z"],
+    ["Asia/Beirut","2026-10-24T00:00:00Z"],["America/Nuuk","2026-10-24T00:00:00Z"],
+    ["Europe/Brussels","2026-10-24T01:00:00Z"],["Europe/Brussels","2026-10-24T01:00:00.999Z"],
+    ["Europe/Brussels","2026-03-28T01:00:00Z"],["Europe/Brussels","2026-03-28T02:00:00Z"],
+    ["America/New_York","2026-10-31T06:00:00Z"],["America/New_York","2026-03-07T08:00:00Z"],
     ["Asia/Kathmandu","2026-02-28T18:14:59.999Z"],["Pacific/Chatham","2026-09-25T14:30:00Z"],
     ["Europe/Brussels","2026-03-28T01:30:00Z"],["Europe/Brussels","2026-10-24T00:30:00Z"],
     ["Europe/Brussels","2026-02-27T01:30:00Z"],["America/New_York","2026-03-07T07:30:00Z"],
