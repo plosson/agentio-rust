@@ -280,9 +280,58 @@ pub(crate) fn absolute_time(raw: &str) -> Option<i64> {
         .map(|d| d.timestamp_millis())
 }
 
+// Intl still accepts two retired links absent from the bundled database.
+// Only resolve the lookup key. Calendar writes preserve the user's spelling.
+pub(crate) fn zone_data(zone: &str) -> Option<(&'static str, &'static [u8])> {
+    let name = if zone.eq_ignore_ascii_case("US/Pacific-New") {
+        "America/Los_Angeles"
+    } else if zone.eq_ignore_ascii_case("Canada/East-Saskatchewan") {
+        "America/Regina"
+    } else {
+        zone
+    };
+    jiff_tzdb::get(name)
+}
+
+fn named_zone() -> Option<jiff::tz::TimeZone> {
+    let name = std::env::var("TZ").ok()?;
+    let (canonical, bytes) = zone_data(&name)?;
+    jiff::tz::TimeZone::tzif(canonical, bytes).ok()
+}
+
+// Calendar ranges must derive both today's date and each boundary using
+// the same rules. Leave system-local and POSIX TZ specifications to chrono.
+pub(crate) fn local_instant(now: DateTime<Utc>) -> DateTime<chrono::FixedOffset> {
+    if let Some(zone) = named_zone()
+        && let Ok(timestamp) = jiff::Timestamp::from_second(now.timestamp())
+        && let Some(offset) = chrono::FixedOffset::east_opt(zone.to_offset(timestamp).seconds())
+    {
+        return now.with_timezone(&offset);
+    }
+    now.with_timezone(&chrono::Local).fixed_offset()
+}
+
+pub(crate) fn local_datetime(dt: chrono::NaiveDateTime) -> Option<DateTime<chrono::FixedOffset>> {
+    if let Some(zone) = named_zone()
+        && let Ok(wall) = jiff::Timestamp::from_millisecond(dt.and_utc().timestamp_millis())
+    {
+        // Interpret the naive fields as a wall clock, with compatible
+        // disambiguation for repeated hours and skipped dates.
+        let local = zone
+            .to_zoned(jiff::tz::TimeZone::UTC.to_datetime(wall))
+            .ok()?;
+        let offset = chrono::FixedOffset::east_opt(local.offset().seconds())?;
+        return Some(
+            DateTime::from_timestamp_millis(local.timestamp().as_millisecond())?
+                .with_timezone(&offset),
+        );
+    }
+    system_datetime(dt).map(|d| d.fixed_offset())
+}
+
 // JS chooses the first occurrence of an overlap and advances a skipped
 // wall time by the gap, using the pre-transition offset.
-pub(crate) fn local_datetime(dt: chrono::NaiveDateTime) -> Option<DateTime<chrono::Local>> {
+fn system_datetime(dt: chrono::NaiveDateTime) -> Option<DateTime<chrono::Local>> {
     use chrono::Local;
     match dt.and_local_timezone(Local) {
         // At the exact transition boundary chrono can return the prior

@@ -1,5 +1,5 @@
 use super::*;
-use chrono::{Days, Local};
+use chrono::{Days, Utc};
 
 fn reminders(a: &Args) -> Result<Vec<Value>> {
     let mut list = Vec::new();
@@ -18,13 +18,6 @@ fn reminders(a: &Args) -> Result<Vec<Value>> {
 }
 
 fn valid_time_zone(zone: &str) -> bool {
-    // Intl still accepts these retired links. Preserve the user's spelling
-    // in the request, just as for names in the current IANA database.
-    if zone.eq_ignore_ascii_case("US/Pacific-New")
-        || zone.eq_ignore_ascii_case("Canada/East-Saskatchewan")
-    {
-        return true;
-    }
     zone.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
         && zone.split('/').all(|segment| {
             !segment.is_empty()
@@ -33,7 +26,7 @@ fn valid_time_zone(zone: &str) -> bool {
                     .all(|c| c.is_ascii_alphanumeric() || b"_-+".contains(&c))
         })
         && !zone.eq_ignore_ascii_case("Factory")
-        && jiff_tzdb::get(zone).is_some()
+        && dates::zone_data(zone).is_some()
 }
 
 // The reference checks these before resolving the profile or reading credentials.
@@ -79,16 +72,13 @@ fn range(a: &Args, search: bool) -> Result<(Option<String>, Option<String>)> {
     #[cfg(test)]
     let now = std::env::var("GOOGLE_CALENDAR_NOW")
         .ok()
-        .map(|s| {
-            s.parse::<chrono::DateTime<chrono::Utc>>()
-                .unwrap()
-                .with_timezone(&Local)
-        })
-        .unwrap_or_else(Local::now);
+        .map(|s| s.parse::<chrono::DateTime<Utc>>().unwrap())
+        .unwrap_or_else(Utc::now);
     #[cfg(not(test))]
-    let now = Local::now();
+    let now = Utc::now();
+    let now = dates::local_instant(now);
     let invalid_date = || Error("UNKNOWN_ERROR", "Invalid Date".into());
-    let iso = |t: chrono::DateTime<Local>| {
+    let iso = |t: chrono::DateTime<chrono::FixedOffset>| {
         dates::iso_millis(t.timestamp_millis()).ok_or_else(invalid_date)
     };
     let local = |d| dates::local_datetime(d).ok_or_else(invalid_date);

@@ -267,6 +267,7 @@ try {
   ])await check(args,{readOnly:true});
   // Pin both clocks, including windows that land in a skipped or repeated hour.
   for(const [zone,instant] of [
+    ["US/Pacific-New","2026-03-07T10:30:00Z"],["Canada/East-Saskatchewan","2026-01-01T04:30:00Z"],
     ["Australia/Lord_Howe","2026-10-02T15:45:00Z"],["Australia/Lord_Howe","2026-04-03T14:45:00Z"],
     ["America/New_York","2026-11-01T06:30:00Z"],["Europe/Brussels","2026-10-25T01:30:00Z"],
     ["Asia/Beirut","2026-10-24T00:00:00Z"],["America/Nuuk","2026-10-24T00:00:00Z"],
