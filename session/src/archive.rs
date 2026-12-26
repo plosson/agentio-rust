@@ -5,7 +5,14 @@ use diesel::{
     sql_query,
     sql_types::{BigInt, Binary, Integer, Nullable, Text},
 };
-use std::collections::BTreeMap;
+// Adjacent messages for the same participant share a receipt. Preserve
+// message order when the conversation alternates between participants.
+#[derive(Debug, PartialEq)]
+pub struct Receipts {
+    pub participant: Option<String>,
+    pub ids: Vec<String>,
+}
+
 #[derive(QueryableByName)]
 struct Row {
     #[diesel(sql_type=Text)]
@@ -203,17 +210,34 @@ impl Archive {
         live: bool,
     ) -> Result<(), Failure> {
         let chat = self.canonical(chat)?;
-        if !valid_jid(&chat) || s(&info, "id").is_empty() {
+        if !valid_jid(&chat) {
             return Ok(());
         }
-        let sender = s(&info, "sender");
-        if chat.ends_with("@g.us") && info["fromMe"] != true {
-            info["participant"] = json!(sender);
-        }
-        info["sender"] = json!(self.canonical(s(&info, "sender"))?);
-        if info["fromMe"] == true || s(&info, "senderName").is_empty() {
+        let mine = info["fromMe"] == true;
+        // A group receipt must use the participant from the message key,
+        // even when we already know the phone number behind a hidden ID.
+        let sender = if mine {
+            self.canonical(s(&info, "sender"))?
+        } else if chat.ends_with("@g.us") {
+            let participant = identity::normalize(s(&info, "sender")).filter(|id| id != &chat);
+            if let Some(id) = participant {
+                info["participant"] = json!(id);
+                self.canonical(&id)?
+            } else {
+                chat.clone()
+            }
+        } else {
+            chat.clone()
+        };
+        if mine || s(&info, "senderName").is_empty() {
             info.as_object_mut().unwrap().remove("senderName");
+        } else {
+            self.name(&sender, s(&info, "senderName"), "self")?;
         }
+        if s(&info, "id").is_empty() {
+            return Ok(());
+        }
+        info["sender"] = json!(sender);
         let Some(text) = media::text(msg) else {
             return Ok(());
         };
@@ -339,29 +363,39 @@ impl Archive {
         &mut self,
         chat: &str,
         last: usize,
-    ) -> Result<(Vec<Value>, BTreeMap<String, Vec<String>>), Failure> {
+    ) -> Result<(Vec<Value>, Vec<Receipts>), Failure> {
         let rows =
             sql_query("SELECT data FROM messages WHERE chat=? ORDER BY at DESC,rowid DESC LIMIT ?")
                 .bind::<Text, _>(chat)
                 .bind::<Integer, _>(last as i32)
                 .load::<Row>(&mut self.db)?;
         let mut msgs = vec![];
-        let mut pending = BTreeMap::<String, Vec<String>>::new();
+        let mut pending = Vec::<Receipts>::new();
         for row in rows.into_iter().rev() {
             let mut v: Value = serde_json::from_str(&row.data)?;
             if v["fromMe"] != true {
-                pending
-                    .entry(
-                        v["participant"]
-                            .as_str()
-                            .unwrap_or(s(&v, "sender"))
-                            .to_string(),
-                    )
-                    .or_default()
-                    .push(s(&v, "id").to_string())
+                let participant = if chat.ends_with("@g.us") {
+                    let raw = v["participant"].as_str().unwrap_or(s(&v, "sender"));
+                    identity::normalize(raw).filter(|id| id != chat)
+                } else {
+                    None
+                };
+                let id = s(&v, "id").to_owned();
+                if let Some(batch) = pending
+                    .last_mut()
+                    .filter(|batch| batch.participant == participant)
+                {
+                    batch.ids.push(id);
+                } else {
+                    pending.push(Receipts {
+                        participant,
+                        ids: vec![id],
+                    });
+                }
             }
+            // Direct-chat alias merges rewrite the stored sender. Group
+            // messages retain the identity known at the time of delivery.
             v.as_object_mut().unwrap().remove("participant");
-            v["sender"] = json!(self.canonical(s(&v, "sender"))?);
             if v["media"].is_null()
                 && let Some(kind) = media::placeholder(s(&v, "text"))
             {
@@ -502,12 +536,14 @@ fn encrypted_identity_merge() -> Result<(), Failure> {
     let (messages, refs) = db.messages(pn, 10)?;
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0]["sender"], pn);
-    assert_eq!(refs[pn], ["a", "b"]);
+    assert_eq!(refs[0].ids, ["a", "b"]);
+    assert_eq!(refs[0].participant, None);
     assert_eq!(db.read_summary(pn)?["unread"], 2);
     let (messages, refs) = db.messages(group, 10)?;
-    assert_eq!(messages[0]["sender"], pn);
+    assert_eq!(messages[0]["sender"], lid);
     assert!(messages[0].get("participant").is_none());
-    assert_eq!(refs[lid], ["c"]);
+    assert_eq!(refs[0].participant.as_deref(), Some(lid));
+    assert_eq!(refs[0].ids, ["c"]);
     db.name(lid, "Saved", "self")?;
     assert_eq!(target("saved", &db.contacts()?)?.jid, pn);
     db.name("999@lid", "Saved", "contact")?;

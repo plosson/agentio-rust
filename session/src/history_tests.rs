@@ -62,6 +62,41 @@ async fn read_receipt_races() -> Result<(), Failure> {
 }
 
 #[tokio::test]
+async fn partial_group_receipts_preserve_unread() -> Result<(), Failure> {
+    let db = session()?;
+    let chat = "105@g.us";
+    for (id, sender) in [
+        ("a", "909@lid"),
+        ("b", "909@lid"),
+        ("c", "800@lid"),
+        ("d", "909@lid"),
+    ] {
+        db.lock().unwrap().add(
+            chat,
+            json!({"sender":sender,"fromMe":false,"id":id,"at":10}),
+            &wa::Message::text("hello"),
+            true,
+        )?;
+    }
+    let mut sent = vec![];
+    let result = read_chat(&db, chat, 4, true, true, true, async |participant, ids| {
+        sent.push((participant.unwrap().to_string(), ids.to_vec()));
+        if sent.len() == 2 {
+            return Err("offline".into());
+        }
+        Ok(())
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(
+        json!(sent),
+        json!([["909@lid", ["a", "b"]], ["800@lid", ["c"]]])
+    );
+    assert_eq!(db.lock().unwrap().read_summary(chat)?["unread"], 4);
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "check.sh supplies a recording from the upstream fake socket"]
 async fn compare_bun_history() -> Result<(), Failure> {
     let recording: Value = serde_json::from_slice(&std::fs::read("/tmp/history.json")?)?;
@@ -151,18 +186,67 @@ async fn compare_bun_history() -> Result<(), Failure> {
                 c.last_msg_timestamp = chat["lastMessageRecvTimestamp"].as_u64();
                 sync.conversations.push(c);
             }
-            history(&mut archive, &sync, s(&recording, "me"))?;
             for msg in payload["messages"].as_array().into_iter().flatten() {
                 let key = &msg["key"];
                 let chat = s(key, "remoteJid");
-                let sender = if key["fromMe"] == true {
-                    s(&recording, "me")
+                if event == "messaging-history.set" {
+                    // Exercise the real history importer, including chat and
+                    // participant identity, rather than writing archive rows.
+                    use whatsapp_rust::protobuf::MessageField;
+                    let mut k = wa::MessageKey::default();
+                    k.remote_jid = Some(chat.into());
+                    k.participant = key["participant"].as_str().map(String::from);
+                    k.from_me = key["fromMe"].as_bool();
+                    k.id = key["id"].as_str().map(String::from);
+                    let mut web = wa::WebMessageInfo::default();
+                    web.key = MessageField::some(k);
+                    web.message = MessageField::some(fixture_message(&msg["message"]));
+                    web.message_timestamp = msg["messageTimestamp"].as_u64();
+                    web.push_name = msg["pushName"].as_str().map(String::from);
+                    let c = sync
+                        .conversations
+                        .iter_mut()
+                        .find(|c| c.id == chat)
+                        .unwrap();
+                    c.messages.push(Default::default());
+                    c.messages.last_mut().unwrap().message = MessageField::some(web);
+                    continue;
+                }
+                let mut info = MessageInfo::default();
+                info.source.chat = chat.parse()?;
+                info.source.is_group = chat.ends_with("@g.us");
+                info.source.is_from_me = key["fromMe"] == true;
+                info.source.sender = if info.source.is_from_me {
+                    key["participant"].as_str().unwrap_or(s(&recording, "me"))
                 } else {
                     key["participant"].as_str().unwrap_or(chat)
-                };
-                archive.add(chat,json!({"sender":sender,"fromMe":key["fromMe"],"at":msg["messageTimestamp"],"id":key["id"]}),
-                    &fixture_message(&msg["message"]),payload["type"]=="notify")?;
+                }
+                .parse()?;
+                info.source.sender_alt =
+                    key["participantAlt"].as_str().map(str::parse).transpose()?;
+                if !info.source.is_group {
+                    let alt = key["remoteJidAlt"].as_str().map(str::parse).transpose()?;
+                    if info.source.is_from_me {
+                        info.source.recipient_alt = alt;
+                    } else {
+                        info.source.sender_alt = alt;
+                    }
+                }
+                info.is_offline = payload["type"] == "append";
+                info.push_name = s(msg, "pushName").into();
+                info.unavailable_request_id = payload["requestId"].as_str().map(String::from);
+                info.id = s(key, "id").into();
+                info.timestamp =
+                    whatsapp_rust::Timestamp::from_secs(msg["messageTimestamp"].as_i64().unwrap())
+                        .unwrap();
+                store_message(
+                    &mut archive,
+                    &info,
+                    &fixture_message(&msg["message"]),
+                    s(&recording, "me"),
+                )?;
             }
+            history(&mut archive, &sync, s(&recording, "me"))?;
             continue;
         }
         let params = &step["params"];
@@ -208,7 +292,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 32);
+    assert_eq!(checks, 48);
     Ok(())
 }
 

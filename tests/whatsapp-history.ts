@@ -117,6 +117,55 @@ await emit("contacts.upsert",[{id:"111@lid",name:"Lin\ufeff  Yan"},{id:"222@lid"
 await check("contacts",{query:"Lin Yan"});
 await check("contacts",{query:"Jean Luc"});
 await resolve("Lin Yan");
+// The visible sender is resolved when a group message arrives. Receipts
+// still use the normalized participant from the message key, in chat order.
+const room="2200@g.us", hidden="909@lid", number="33633333333@s.whatsapp.net";
+function member(id:number,participant:string,pushName:string,fromMe=false){
+  const m=msg(id,"group "+id,room,fromMe);
+  return {...m,key:{...m.key,participant},pushName};
+}
+await emit("messaging-history.set",{chats:[{id:room,name:"Planning",unreadCount:2}],messages:[
+  member(1100,"909:7@lid","Robin"),member(1101,"33611111111:5@c.us","Alice"),
+  member(1102,hidden,"Robin"),member(1103,me,"My device",true),
+]});
+await check("read",{chat:room,receipts:false});
+await check("read",{chat:room});
+await emit("lid-mapping.update",{lid:hidden,pn:number});
+await check("read",{chat:room},true);
+await emit("messages.upsert",{type:"notify",messages:[
+  member(1104,"909:9@lid","Robin"),member(1105,hidden,"Robin"),
+  member(1106,alice,"Alice"),member(1107,hidden,"Robin")
+]});
+await check("read",{chat:room});
+await check("read",{chat:room,last:3});
+await check("contacts",{query:"Robin"});
+// A direct chat can contain a redundant participant field. It should
+// neither redirect the sender nor produce participant receipts.
+await emit("messaging-history.set",{chats:[{id:number}],messages:[
+  {...msg(1110,"direct",number),key:{remoteJid:number,id:"1110",participant:alice,fromMe:false},pushName:"Robin"},
+]});
+await check("read",{chat:number});
+await check("contacts",{query:"Robin"});
+const linked=member(1120,"910@lid","Lou");
+await emit("messages.upsert",{type:"notify",messages:[{...linked,key:{...linked.key,participantAlt:"33644444444@s.whatsapp.net"}}]});
+await check("read",{chat:room,last:1,receipts:false});
+await emit("messages.upsert",{type:"notify",requestId:"recover",messages:[member(1121,"910@lid","Lou")]});
+await check("read",{chat:room,last:2});
+await check("contacts",{query:"Lou"});
+const echo=msg(1130,"sent from my phone","911@lid",true);
+await emit("messages.upsert",{type:"notify",messages:[{...echo,key:{...echo.key,remoteJidAlt:"33655555555@s.whatsapp.net"}}]});
+await check("read",{chat:"33655555555@s.whatsapp.net"});
+await emit("messages.upsert",{type:"notify",messages:[member(1140,"912@lid","My phone",true)]});
+await check("read",{chat:room,last:1});
+// Offline messages update the archive without changing the unread total
+// supplied by the phone, even when the backlog contains our own messages.
+await emit("chats.update",[{id:room,unreadCount:7}]);
+await emit("messages.upsert",{type:"append",messages:[member(1150,alice,"Alice")]});
+await check("read",{chat:room,last:1,receipts:false});
+await emit("messages.upsert",{type:"append",messages:[member(1151,me,"My phone",true)]});
+await check("read",{chat:room,last:2},true);
+await emit("messages.upsert",{type:"notify",messages:[member(1152,alice,"Alice")]});
+await check("read",{chat:room,last:3,receipts:false});
 await session.stop();
 const connections=[];
 for(const code of [0,401,403,440]){

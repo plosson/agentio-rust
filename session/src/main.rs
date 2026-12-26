@@ -106,14 +106,49 @@ fn history(db: &mut Archive, h: &wa::HistorySync, own: &str) -> Result<(), Failu
             } else {
                 k.participant.as_deref().unwrap_or(&chat.id)
             };
-            if !me && let Some(n) = &w.push_name {
-                db.name(sender, n, "self")?
-            }
             db.add(&chat.id,json!({"id":k.id,"at":w.message_timestamp,"fromMe":me,"sender":sender,"senderName":w.push_name}),msg,false)?;
         }
     }
     Ok(())
 }
+fn store_message(
+    db: &mut Archive,
+    info: &MessageInfo,
+    msg: &wa::Message,
+    own: &str,
+) -> Result<(), Failure> {
+    let source = &info.source;
+    let chat = source.chat.to_non_ad_string();
+    if !valid_jid(&chat) || info.is_status_stanza {
+        return Ok(());
+    }
+    let sender = source.sender.to_non_ad_string();
+    if let Some(alt) = &source.sender_alt {
+        db.associate(&sender, &alt.to_non_ad_string())?;
+    }
+    if source.is_from_me
+        && !source.is_group
+        && let Some(alt) = &source.recipient_alt
+    {
+        db.associate(&chat, &alt.to_non_ad_string())?;
+    }
+    let record = json!({
+        "id":info.id.to_string(),
+        "at":info.timestamp.as_secs(),
+        "fromMe":source.is_from_me,
+        "sender":if source.is_from_me { own } else { &sender },
+        "senderName":info.push_name.as_str()
+    });
+    // Baileys appends the offline backlog without counting it as a new
+    // notification. The phone also resends media placeholders on request.
+    let live = !info.is_offline
+        && info
+            .unavailable_request_id
+            .as_deref()
+            .is_none_or(str::is_empty);
+    db.add(&chat, record, msg, live)
+}
+
 async fn read_chat(
     db: &Db,
     id: &str,
@@ -130,10 +165,9 @@ async fn read_chat(
     };
     let mut count = 0;
     if writable && receipts && online && !pending.is_empty() {
-        for (sender, ids) in pending {
-            let participant = (id.ends_with("@g.us") && sender != id).then_some(sender.as_str());
-            send(participant, &ids).await?;
-            count += ids.len();
+        for batch in pending {
+            send(batch.participant.as_deref(), &batch.ids).await?;
+            count += batch.ids.len();
         }
         db.lock().unwrap().read(id, snapshot)?;
     }
@@ -423,13 +457,22 @@ async fn run() -> Result<(), Failure> {
             },
         );
     let incoming = db.clone();
-    builder=builder.on_message(move|ctx|{let db=incoming.clone();async move{
-let from=&ctx.info.source;let chat=from.chat.to_non_ad_string();let sender=from.sender.to_non_ad_string();let mut db=db.lock().unwrap();
-if let Some(alt)=&from.sender_alt{let _=db.associate(&sender,&alt.to_non_ad_string());}
-if from.is_from_me && !from.is_group && let Some(alt)=&from.recipient_alt{let _=db.associate(&chat,&alt.to_non_ad_string());}
-if !from.is_from_me{let _=db.name(&sender,&ctx.info.push_name,"self");}
-let _=db.add(&chat,json!({"id":ctx.info.id.to_string(),"at":ctx.info.timestamp.as_secs(),"fromMe":from.is_from_me,"sender":sender,"senderName":ctx.info.push_name.as_str()}),&ctx.message,ctx.info.unavailable_request_id.is_none());
-}});
+    builder = builder.on_message(move |ctx| {
+        let db = incoming.clone();
+        async move {
+            let own = ctx.client.pn().map(|j| j.to_non_ad_string());
+            if store_message(
+                &mut db.lock().unwrap(),
+                &ctx.info,
+                &ctx.message,
+                own.as_deref().unwrap_or("me"),
+            )
+            .is_err()
+            {
+                eprintln!("WhatsApp message could not be saved");
+            }
+        }
+    });
     if let Some(phone) = init_frame["phone"].as_str() {
         builder = builder.with_pair_code(PairCodeOptions {
             phone_number: phone.trim_start_matches('+').into(),
@@ -577,7 +620,8 @@ fn encrypted_archive() {
     assert!(!db.unlinked().unwrap());
     let (msgs, refs) = db.messages(id, 20).unwrap();
     assert_eq!(msgs[0]["id"], "one");
-    assert_eq!(refs[id], ["one", "two"]);
+    assert_eq!(refs[0].ids, ["one", "two"]);
+    assert_eq!(refs[0].participant, None);
     let snapshot = db.snapshot(id).unwrap();
     db.read(id, snapshot).unwrap();
     assert_eq!(db.conversations(true, 2).unwrap(), json!([]));
