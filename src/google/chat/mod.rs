@@ -585,9 +585,11 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
     }
     for (k, cmp) in [("since", ">"), ("until", "<")] {
         if let Some(raw) = a.get(k).filter(|s| !s.is_empty()) {
-            let t = dates::option(raw, &format!("--{k}"))
-                .map_err(|_| api_error((0, invalid("Invalid Date")), "list messages", SPACE_HINT))?
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let t = dates::date_millis(raw)
+                .and_then(dates::iso_millis)
+                .ok_or_else(|| {
+                    api_error((0, invalid("Invalid Date")), "list messages", SPACE_HINT)
+                })?;
             filters.push(format!("createTime {cmp} \"{t}\""));
         }
     }

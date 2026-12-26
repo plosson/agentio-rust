@@ -124,9 +124,9 @@ impl ThreadSet {
 fn skippable(e: &Error, member: bool) -> bool {
     matches!(e.0, "SLACK_GONE" | "SLACK_NOT_MEMBER") || (!member && e.0 == "SLACK_SCOPE")
 }
-fn inside(m: &Value, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
+fn inside(m: &Value, start: i64, end: i64) -> bool {
     let ms = provider_number(&m["ts"]) * 1000.;
-    ms >= start.timestamp_millis() as f64 && ms <= end.timestamp_millis() as f64
+    ms >= start as f64 && ms <= end as f64
 }
 fn message_page(data: &Value, rows: &mut Vec<Value>, parent: Option<&Value>) -> Result<()> {
     let kind = if parent.is_some() {
@@ -142,18 +142,12 @@ fn message_page(data: &Value, rows: &mut Vec<Value>, parent: Option<&Value>) -> 
     }
     Ok(())
 }
-fn history(
-    api: &Api,
-    row: &Value,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-    label: &str,
-) -> Result<ThreadSet> {
+fn history(api: &Api, row: &Value, start: i64, end: i64, label: &str) -> Result<ThreadSet> {
     let id = text(row, "id");
     let range = json!({
         "channel":id,
-        "oldest":format!("{:.6}",start.timestamp_millis()as f64/1000.),
-        "latest":format!("{:.6}",end.timestamp_millis()as f64/1000.),
+        "oldest":format!("{:.6}",start as f64/1000.),
+        "latest":format!("{:.6}",end as f64/1000.),
         "inclusive":true
     });
     let mut entries = api.collect_pages("conversations.history", range, |data, rows| {
@@ -198,17 +192,16 @@ fn history(
     }
     Ok(threads)
 }
-fn search(
-    api: &Api,
-    threads: &mut HashMap<String, ThreadSet>,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-) -> Result<()> {
-    let pad = chrono::Duration::days(2);
+fn search(api: &Api, threads: &mut HashMap<String, ThreadSet>, start: i64, end: i64) -> Result<()> {
+    // Slack uses the first ten characters of each padded JS ISO string,
+    // including for signed six-digit years. Padding can exceed Date's range.
+    let pad = 2 * 86_400_000;
+    let day =
+        |ms| dates::iso_millis(ms).ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid Date".into()));
     let query = format!(
         "after:{} before:{}",
-        (start - pad).date_naive(),
-        (end + pad).date_naive()
+        &day(start - pad)?[..10],
+        &day(end + pad)?[..10]
     );
     let mut matches = vec![];
     let mut truncated = false;
@@ -265,13 +258,14 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
         invalid("--since is required\nSuggestion: For example: --since 2026-10-20")
     })?;
     let start = date(since, false)?;
+    let now = Utc::now().timestamp_millis();
     let end = a
         .get("until")
         .filter(|s| !s.is_empty())
         .map(|v| date(v, true))
         .transpose()?
-        .unwrap_or_else(Utc::now);
-    if start > Utc::now() {
+        .unwrap_or(now);
+    if start > now {
         return Err(invalid(format!("--since {since} is in the future")));
     }
     if start > end {
@@ -418,5 +412,7 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
     }
     directory::enrich(api, &mut found, a.has("raw"))?;
     found.sort_by_key(|c| std::cmp::Reverse(count(c)));
-    Ok(json!({"since":iso(start),"until":iso(end),"conversations":found}))
+    Ok(
+        json!({"since":dates::iso_millis(start),"until":dates::iso_millis(end),"conversations":found}),
+    )
 }

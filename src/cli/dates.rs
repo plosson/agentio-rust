@@ -50,85 +50,152 @@ fn javascript_date_limits() {
     assert!(iso_millis(-DATE_LIMIT_MS - 1).is_none());
 }
 
-pub(crate) fn option(raw: &str, flag: &str) -> super::Result<DateTime<Utc>> {
-    date_millis(raw)
-        .and_then(DateTime::from_timestamp_millis)
-        .ok_or_else(|| {
-            super::invalid(format!(
-                "Invalid {flag} date: {raw}\nSuggestion: Use YYYY-MM-DD or an ISO 8601 timestamp"
-            ))
-        })
+pub(crate) fn option(raw: &str, flag: &str) -> super::Result<i64> {
+    date_millis(raw).ok_or_else(|| {
+        super::invalid(format!(
+            "Invalid {flag} date: {raw}\nSuggestion: Use YYYY-MM-DD or an ISO 8601 timestamp"
+        ))
+    })
 }
 
 /// Imported timestamps and provider results may use legacy calendar dates
 /// or the string emitted by JavaScript Date.toString().
 pub(crate) fn date_millis(raw: &str) -> Option<i64> {
-    absolute_time(raw).or_else(|| {
-        let input = raw.trim_matches(super::js_space);
-        let input = input
-            .strip_suffix(')')
-            .and_then(|s| s.split_once(" ("))
-            .map_or(input, |(date, _)| date);
-        let (input, offset) = legacy_zone(input);
-        let (calendar, time) = match input.rsplit_once(' ') {
-            Some((date, marker))
-                if marker.eq_ignore_ascii_case("am") || marker.eq_ignore_ascii_case("pm") =>
-            {
-                let (date, clock) = date.rsplit_once(' ')?;
-                let time = ["%I:%M:%S%.f %p", "%I:%M %p"].iter().find_map(|fmt| {
-                    chrono::NaiveTime::parse_from_str(&format!("{clock} {marker}"), fmt).ok()
-                })?;
-                (date, time)
-            }
-            Some((date, clock)) if clock.contains(':') => {
-                let time = ["%H:%M:%S%.f", "%H:%M"]
-                    .iter()
-                    .find_map(|fmt| chrono::NaiveTime::parse_from_str(clock, fmt).ok())?;
-                (date, time)
-            }
-            _ => (input, chrono::NaiveTime::MIN),
-        };
-        if time.nanosecond() >= 1_000_000_000 {
+    absolute_time(raw).or_else(|| legacy_time(raw))
+}
+
+fn legacy_time(raw: &str) -> Option<i64> {
+    let input = raw.trim_matches(super::js_space);
+    let input = input
+        .strip_suffix(')')
+        .and_then(|s| s.split_once(" ("))
+        .map_or(input, |(date, _)| date);
+    // Locale timestamps can use a narrow no-break space before AM/PM.
+    let mut normalized = String::new();
+    for field in input.split(super::js_space).filter(|s| !s.is_empty()) {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(field);
+    }
+    let mut input = normalized.as_str();
+    if let Some((weekday, rest)) = input.split_once(' ')
+        && weekday
+            .trim_end_matches(',')
+            .parse::<chrono::Weekday>()
+            .is_ok()
+    {
+        // JavaScript trusts the calendar fields even if the weekday differs.
+        input = rest;
+    }
+    // Unix asctime and similar formats put the year after the time zone.
+    let mut trailing_year = None;
+    if let Some((rest, year)) = input.rsplit_once(' ')
+        && year.len() == 4
+        && year.bytes().all(|b| b.is_ascii_digit())
+        && rest.contains(':')
+    {
+        input = rest;
+        trailing_year = Some(year);
+    }
+    let (input, offset) = legacy_zone(input);
+    let (input, pm) = match input.rsplit_once(' ') {
+        Some((rest, marker)) if marker.eq_ignore_ascii_case("am") => (rest, Some(false)),
+        Some((rest, marker)) if marker.eq_ignore_ascii_case("pm") => (rest, Some(true)),
+        _ => (input, None),
+    };
+    let (calendar, clock) = match input.rsplit_once(' ') {
+        Some((date, clock)) if clock.contains(':') => (date, clock),
+        _ if pm.is_some() => return None,
+        _ => (input, "00:00"),
+    };
+    let (mut date, named) = legacy_calendar(calendar.trim_end_matches(','), trailing_year)?;
+    let (hours, rest) = clock.split_once(':')?;
+    let mut hour = decimal(hours, 2)?;
+    if let Some(pm) = pm {
+        if hour > 12 {
             return None;
         }
-        // US locale output separates the date and clock with a comma.
-        let calendar = calendar.strip_suffix(',').unwrap_or(calendar);
-        let year_first = calendar.find(['/', '-', '.']) == Some(4);
-        let formats: &[&str] = if year_first {
-            &["%Y/%m/%d", "%Y-%m-%d", "%Y.%m.%d"]
-        } else {
-            &[
-                "%m/%d/%Y",
-                "%m-%d-%Y",
-                "%m.%d.%Y",
-                "%d-%b-%Y",
-                "%d-%B-%Y",
-                "%b-%d-%Y",
-                "%a, %d %b %Y",
-                "%B %d, %Y",
-                "%B %d %Y",
-                "%b %d %Y",
-                "%d %B %Y",
-                "%b %d, %Y",
-                "%d %b %Y",
-                "%a %b %d %Y",
-            ]
-        };
-        let mut date = formats
-            .iter()
-            .find_map(|format| chrono::NaiveDate::parse_from_str(calendar, format).ok())?;
-        // JavaScript's legacy parser uses a 1950–2049 window.
-        if !year_first && (0..100).contains(&date.year()) {
-            let century = if date.year() < 50 { 2000 } else { 1900 };
-            date = date.with_year(date.year() + century)?;
-        }
-        let dt = date.and_time(time);
-        Some(if let Some(offset) = offset {
-            dt.and_utc().timestamp_millis() - offset
-        } else {
-            local_datetime(dt)?.timestamp_millis()
-        })
+        hour = hour % 12 + if pm { 12 } else { 0 };
+    }
+    let (minutes, seconds) = rest.split_once(':').unwrap_or((rest, "0"));
+    let minute = decimal(minutes, 2)?;
+    let (seconds, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
+    let mut second = decimal(seconds, 2)?;
+    // Bun ignores an out-of-range seconds field in a named-month date.
+    // Numeric dates and ISO timestamps reject it.
+    if named && second >= 60 {
+        second = 0;
+    }
+    if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let millis = fraction
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(3)
+        .fold(0, |n, b| n * 10 + u32::from(b - b'0'));
+    if hour == 24 && minute == 0 && second == 0 && millis == 0 {
+        date = date.succ_opt()?;
+        hour = 0;
+    }
+    let dt = date.and_hms_milli_opt(hour, minute, second, millis)?;
+    Some(if let Some(offset) = offset {
+        dt.and_utc().timestamp_millis() - offset
+    } else {
+        local_datetime(dt)?.timestamp_millis()
     })
+}
+
+fn decimal(s: &str, width: usize) -> Option<u32> {
+    if s.len() > width || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+// Split fields before parsing so "Jan 2024" cannot be read as day 20,
+// year 24. A month without a day starts at local midnight on the first.
+fn legacy_calendar<'a>(
+    calendar: &'a str,
+    year: Option<&'a str>,
+) -> Option<(chrono::NaiveDate, bool)> {
+    let parts: Vec<_> = calendar
+        .split([' ', '/', '-', '.'])
+        .map(|s| s.strip_suffix(',').unwrap_or(s))
+        .chain(year)
+        .take(4)
+        .collect();
+    let month = |s: &str| {
+        s.parse::<chrono::Month>()
+            .ok()
+            .map(|m| m.number_from_month())
+    };
+    let (year, month, day, named) = match parts.as_slice() {
+        [m, y] if y.len() == 4 => (*y, month(m)?, "1", true),
+        [y, m] if y.len() == 4 => (*y, month(m)?, "1", true),
+        [m, d, y] if month(m).is_some() => (*y, month(m)?, *d, true),
+        [y, m, d] if y.len() == 4 => (
+            *y,
+            month(m).or_else(|| decimal(m, 2))?,
+            *d,
+            month(m).is_some(),
+        ),
+        [d, m, y] if month(m).is_some() => (*y, month(m)?, *d, true),
+        [m, d, y] => (*y, decimal(m, 2)?, *d, false),
+        _ => return None,
+    };
+    let mut year = decimal(year, 4)? as i32;
+    if year < 100 {
+        year += if year < 50 { 2000 } else { 1900 };
+    }
+    let day = decimal(day, 2)?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
+    let date = chrono::NaiveDate::from_ymd_opt(year, month, 1)?
+        .checked_add_days(Days::new(u64::from(day - 1)))?;
+    Some((date, named))
 }
 
 // Legacy JS dates accept the North American abbreviations as fixed
@@ -149,7 +216,7 @@ fn legacy_zone(input: &str) -> (&str, Option<i64>) {
     };
     let zone = suffix.to_ascii_uppercase();
     let hours = match zone.as_str() {
-        "GMT" | "UTC" | "Z" => 0,
+        "GMT" | "UTC" | "UT" | "Z" => 0,
         "EDT" => -4,
         "EST" | "CDT" => -5,
         "CST" | "MDT" => -6,
@@ -160,6 +227,14 @@ fn legacy_zone(input: &str) -> (&str, Option<i64>) {
                 .strip_prefix("GMT")
                 .or_else(|| zone.strip_prefix("UTC"))
                 .unwrap_or(&zone);
+            if raw.starts_with(['+', '-'])
+                && let Some((hours, minutes)) = raw[1..].split_once(':')
+                && let (Some(h), Some(m)) = (decimal(hours, 2), decimal(minutes, 2))
+            {
+                let minutes = h * 60 + if m < 60 { m } else { 0 };
+                let sign = if raw.starts_with('-') { -1 } else { 1 };
+                return (date, Some(sign * i64::from(minutes) * 60_000));
+            }
             if raw.starts_with(['+', '-'])
                 && raw.len() <= 3
                 && raw[1..].bytes().all(|b| b.is_ascii_digit())
@@ -180,7 +255,13 @@ fn legacy_zone(input: &str) -> (&str, Option<i64>) {
 // while Z and explicit offsets describe an instant regardless of local time.
 pub(crate) fn absolute_time(raw: &str) -> Option<i64> {
     use chrono::{NaiveDate, NaiveTime};
-    if let Ok(date) = DateTime::parse_from_rfc2822(raw) {
+    if let Ok(date) = DateTime::parse_from_rfc2822(raw)
+        && date.nanosecond() < 1_000_000_000
+        && !raw
+            .split_ascii_whitespace()
+            .next_back()
+            .is_some_and(|s| s.len() == 1 && !s.eq_ignore_ascii_case("z"))
+    {
         return Some(date.timestamp_millis());
     }
     let strict = raw.contains(['T', 't']);
@@ -365,4 +446,24 @@ fn system_datetime(dt: chrono::NaiveDateTime) -> Option<DateTime<chrono::Local>>
             )
         }
     }
+}
+
+#[test]
+#[ignore = "requires Bun in the Docker comparison image"]
+fn compare_bun_calendar_inputs() {
+    let output = std::process::Command::new("bun")
+        .arg("tests/date-inputs.ts")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cases: Vec<(String, Option<i64>)> = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!cases.is_empty());
+    for (raw, expected) in &cases {
+        assert_eq!(date_millis(raw), *expected, "{raw:?}");
+    }
+    println!("Matched {} calendar inputs against Bun", cases.len());
 }

@@ -6,7 +6,7 @@ use decode::iso;
 use std::collections::{HashMap, HashSet};
 mod attachments;
 use attachments::file;
-fn date(raw: &str, end: bool) -> Result<DateTime<Utc>> {
+fn date(raw: &str, end: bool) -> Result<i64> {
     let date = dates::option(raw, if end { "--until" } else { "--since" })?;
     let raw = raw.trim_matches(js_space);
     let bare = raw.len() == 10
@@ -18,7 +18,7 @@ fn date(raw: &str, end: bool) -> Result<DateTime<Utc>> {
             }
         });
     if end && bare {
-        Ok(date + chrono::Duration::milliseconds(86_399_999))
+        Ok(date + 86_399_999)
     } else {
         Ok(date)
     }

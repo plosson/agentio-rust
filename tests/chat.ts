@@ -489,6 +489,10 @@ try{
   for(const limit of ["-1","-2abc","-123456789012345678901","0","NaN","2.5","", "+2"])
     await check(["list","--space","team","--limit",limit]);
   await check(["list","--space","denied","--limit","-3"]);
+  for(const since of ["-000001-01-01","-270000-01-02","+270000-01-02"]){
+    await check(["list","--space","team","--since",since,"--until","+010000-01-01"]);
+    await check(["attachments","--space","team","--since",since,"--dry-run"]);
+  }
   for(const since of [...messageDates,...invalidMessageDates]){
     await check(["list","--space","team","--since",since,"--until","Jan 3, 2024 12:00 AM EST"]);
     await check(["attachments","--space","team","--since",since,"--dry-run"],{invalid:invalidMessageDates.includes(since)});
