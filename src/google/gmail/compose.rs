@@ -1,4 +1,6 @@
 use super::*;
+use num_bigint::BigUint;
+
 fn clean(s: &str) -> Result<&str> {
     if s.contains(['\n', '\r', '\0']) {
         return Err(invalid("Invalid mail header"));
@@ -13,11 +15,10 @@ fn mime_file(path: &str, inline: Option<&str>) -> Result<String> {
             .ok_or_else(|| invalid("Invalid attachment name"))?,
     )?
     .replace(['"', '\\'], "_");
-    let ext = Path::new(&name)
-        .extension()
-        .and_then(|v| v.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
     let mime = match ext.as_str() {
         "txt" => "text/plain",
         "html" => "text/html",
@@ -47,10 +48,8 @@ fn mime_file(path: &str, inline: Option<&str>) -> Result<String> {
         _ => "application/octet-stream",
     };
     let disp = if let Some(cid) = inline {
-        if !mime.starts_with("image/") || cid.is_empty() || cid.contains(['<', '>']) {
-            return Err(invalid(
-                "Inline attachments require a content ID and PNG, JPEG or GIF image",
-            ));
+        if cid.contains(['<', '>']) {
+            return Err(invalid("Invalid inline content ID"));
         }
         format!(
             "Content-ID: <{}>\r\nContent-Disposition: inline",
@@ -76,23 +75,15 @@ fn mime_file(path: &str, inline: Option<&str>) -> Result<String> {
 }
 fn web_id(s: &str) -> String {
     let alphabet = b"BCDFGHJKLMNPQRSTVWXZbcdfghjklmnpqrstvwxz";
-    let mut digits = vec![0usize];
-    for c in STANDARD.encode(s).trim_end_matches('=').bytes() {
-        let mut carry = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-            .iter()
-            .position(|v| *v == c)
-            .unwrap();
-        for n in &mut digits {
-            let value = *n * 64 + carry;
-            *n = value % alphabet.len();
-            carry = value / alphabet.len();
-        }
-        while carry > 0 {
-            digits.push(carry % alphabet.len());
-            carry /= alphabet.len();
-        }
-    }
-    digits.iter().rev().map(|d| alphabet[*d] as char).collect()
+    // Gmail converts unpadded base64 digits to base 40. Retain the zero
+    // bits in the last base64 digit when the input ends in a partial group.
+    let padding = (6 - (s.len() * 8) % 6) % 6;
+    let value = BigUint::from_bytes_be(s.as_bytes()) << padding;
+    value
+        .to_radix_be(40)
+        .into_iter()
+        .map(|d| alphabet[d as usize] as char)
+        .collect()
 }
 fn draft_error(id: &str, action: &str, Error(_, msg): Error) -> Error {
     if msg.contains("404") || msg.to_ascii_lowercase().contains("not found") {
@@ -266,10 +257,12 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
         let id = header(last, "message-id");
         if !id.is_empty() {
             extra.push(format!("In-Reply-To: {}", clean(id)?));
-            extra.push(format!(
-                "References: {}",
-                format!("{} {id}", clean(header(last, "references"))?).trim()
-            ));
+            let references = clean(header(last, "references"))?;
+            extra.push(if references.is_empty() {
+                format!("References: {id}")
+            } else {
+                format!("References: {references} {id}")
+            });
         }
     }
     if to.is_empty() || to.iter().any(|v| v.trim().is_empty()) || subject.is_empty() {
@@ -291,25 +284,30 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
     headers.extend(extra);
     let kind = if a.has("html") { "html" } else { "plain" };
     let mut content = format!("Content-Type: text/{kind}; charset=utf-8\r\n\r\n{body}");
-    for (subtype, files) in [
-        ("related", labels::flags(a, "inline")),
-        ("mixed", labels::flags(a, "attachment")),
-    ] {
+    let mut regular: Vec<_> = labels::flags(a, "attachment")
+        .iter()
+        .map(|path| (path.as_str(), None))
+        .collect();
+    let mut inline = Vec::new();
+    for spec in labels::flags(a, "inline") {
+        let (cid, path) = spec
+            .split_once(':')
+            .ok_or_else(|| invalid("Expected cid:path"))?;
+        // Bun groups attachments by the presence of a nonempty content ID.
+        if cid.is_empty() {
+            regular.push((path, None));
+        } else {
+            inline.push((path, Some(cid)));
+        }
+    }
+    for (subtype, files) in [("related", inline), ("mixed", regular)] {
         if files.is_empty() {
             continue;
         }
         let boundary = crate::crypto::random_key();
         let mut parts = vec![content];
-        for file in files {
-            let part = if subtype == "related" {
-                let (cid, path) = file
-                    .split_once(':')
-                    .ok_or_else(|| invalid("Expected cid:path"))?;
-                mime_file(path, Some(cid))?
-            } else {
-                mime_file(file, None)?
-            };
-            parts.push(part);
+        for (path, cid) in files {
+            parts.push(mime_file(path, cid)?);
         }
         let sep = format!("\r\n--{boundary}\r\n");
         content = format!(
@@ -377,7 +375,9 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                 "created"
             }
         );
-        if let Ok(number) = u64::from_str_radix(tid, 16) {
+        if tid.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Some(number) = BigUint::parse_bytes(tid.as_bytes(), 16)
+        {
             let base = format!(
                 "https://mail.google.com/mail/u/?authuser={}#drafts",
                 enc(from)

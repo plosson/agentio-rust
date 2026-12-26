@@ -66,6 +66,8 @@ const payloads:Record<string,unknown>={
   headerList:{headers:{},parts:[first]},
 };
 const replyThreads:Record<string,unknown>={
+  "10000000000000000":{messages:[{payload:{headers:[{name:"From",value:"reply@example.org"}]}}]},
+  a10:{messages:[{payload:{headers:[{name:"From",value:"from@example.org"},{name:"Message-ID",value:"<last>"},{name:"References",value:"  <first>  "}]}}]},
   a01:null,a02:{messages:{}},a03:{messages:[null,{}]},a04:{messages:[{labelIds:{}}]},
   a05:{messages:[{labelIds:"DRAFT"}]},a06:{messages:[{payload:payloads.invalidHeaders}]},
   a07:{messages:[{payload:payloads.invalidHeaderName}]},
@@ -420,6 +422,13 @@ try{
     ["send","--reply-to","abcd","--body","Reply"],["draft","--reply-to","abcd","--body","Reply"],
     ["draft","r-demo","--reply-to","abcd",...fields],["send","--reply-to","dad","--body","no"],["send","--reply-to","eee","--body","no"],
     ["send",...fields,"--attachment",attachment],["send",...fields,"--attachment","absent"],
+    ["draft","--reply-to","a10","--body","Reply"],
+    ["draft","--reply-to","10000000000000000","--body","Reply"],
+    ["draft",...fields,"--inline","doc:"+attachment],
+    ["send",...fields,"--inline","file:missing.txt"],
+    ["draft",...fields,"--inline",":"+image],
+    ["send",...fields,"--attachment",attachment,"--inline",":"+image,"--inline","chart:"+image],
+    ["draft",...fields,"--attachment",file(".pdf","data")],
     ["send",...fields,"--inline","img:"+image,"--html"],["draft",...fields,"--inline","img:"+image,"--attachment",attachment],
     ["send","--spec",spec],["draft","--spec",spec,...fields,"--attachment",image],
     ["draft","--spec",file("reply.json",JSON.stringify({reply_to:"abcd",body:"Body"}))],
