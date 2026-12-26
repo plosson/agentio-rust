@@ -80,5 +80,5 @@ fn literal_sections_and_dtd() {
         normalize(r#"<!DOCTYPE rss [<!ENTITY example "custom">]><rss>&example;</rss>"#).is_err()
     );
     let xml = r#"<!DOCTYPE rss SYSTEM "https://example.invalid/rss.dtd"><rss version="2.0"><channel><title>ok</title></channel></rss>"#;
-    assert_eq!(parse::feed(xml).unwrap().title, "ok");
+    assert_eq!(parse::feed(xml).unwrap().title.text().unwrap(), "ok");
 }

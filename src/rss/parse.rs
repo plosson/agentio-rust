@@ -3,21 +3,21 @@ use roxmltree::{Document, Node};
 
 #[derive(Default)]
 pub(super) struct Feed {
-    pub title: String,
-    pub description: String,
-    pub link: String,
-    pub language: String,
-    pub updated: String,
+    pub title: Field,
+    pub description: Field,
+    pub link: Field,
+    pub language: Field,
+    pub updated: Field,
     pub items: Vec<Article>,
 }
 
 #[derive(Default)]
 pub(super) struct Article {
-    pub id: String,
-    pub title: String,
-    pub author: String,
-    pub link: String,
-    pub date: String,
+    pub id: Field,
+    pub title: Field,
+    pub author: Field,
+    pub link: Field,
+    pub date: Field,
     pub categories: Vec<Option<String>>,
     pub content: String,
     pub description: String,
@@ -44,8 +44,42 @@ fn direct(node: Node<'_, '_>) -> String {
         .filter_map(|n| n.text())
         .collect()
 }
-fn field(node: Node<'_, '_>, key: &str) -> String {
-    child(node, key).map(direct).unwrap_or_default()
+// xml2js builds objects with a null prototype for structured fields.
+// They are truthy, but string interpolation fails only when displayed.
+#[derive(Clone)]
+pub(super) enum Field {
+    Text(String),
+    Object,
+}
+impl Default for Field {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
+}
+impl Field {
+    pub fn text(&self) -> Result<&str> {
+        match self {
+            Self::Text(value) => Ok(value),
+            Self::Object => Err(Error("UNKNOWN_ERROR", "No default value".into())),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Text(value) if value.is_empty())
+    }
+}
+fn structured(n: Node<'_, '_>) -> bool {
+    has_attributes(n) || n.first_element_child().is_some()
+}
+fn field(node: Node<'_, '_>, key: &str) -> Field {
+    let Some(n) = child(node, key) else {
+        return Field::default();
+    };
+    let value = direct(n);
+    if structured(n) && value.trim_matches(js_space).is_empty() {
+        Field::Object
+    } else {
+        Field::Text(value)
+    }
 }
 // rss-parser scans links in document order until it finds the requested
 // relation. Only the inspected links need an XML attribute map.
@@ -91,12 +125,9 @@ fn has_attributes(node: Node<'_, '_>) -> bool {
     node.attributes().len() > 0 || attribute_names(node).next().is_some()
 }
 
-// xml2js builds markup for structured Atom XHTML when there is no direct text.
-fn markup(node: Node<'_, '_>, name: &str, out: &mut String) {
-    out.push('<');
-    out.push_str(name);
+fn attributes<'a, 'b>(node: Node<'a, 'b>) -> impl Iterator<Item = (&'a str, &'a str)> {
     let mut attrs = node.attributes();
-    for key in attribute_names(node) {
+    attribute_names(node).map(move |key| {
         let value = if key == "xmlns" {
             node.default_namespace()
         } else if let Some(prefix) = key.strip_prefix("xmlns:") {
@@ -104,17 +135,11 @@ fn markup(node: Node<'_, '_>, name: &str, out: &mut String) {
         } else {
             attrs.next().map(|attr| attr.value())
         };
-        let value = value
-            .unwrap_or_default()
-            .replace('&', "&amp;")
-            .replace('"', "&quot;")
-            .replace('<', "&lt;")
-            .replace('\t', "&#x9;")
-            .replace('\n', "&#xA;")
-            .replace('\r', "&#xD;");
-        out.push_str(&format!(" {key}=\"{value}\""));
-    }
+        (key, value.unwrap_or_default())
+    })
+}
 
+fn grouped<'a, 'b>(node: Node<'a, 'b>) -> impl Iterator<Item = (&'a str, Vec<Node<'a, 'b>>)> {
     // xml2js stores repeated element names in one array, preserving the
     // order in which each name first appeared.
     let mut groups = std::collections::HashMap::new();
@@ -129,10 +154,32 @@ fn markup(node: Node<'_, '_>, name: &str, out: &mut String) {
             })
             .push(child);
     }
+    order
+        .into_iter()
+        .map(move |key| (key, groups.remove(key).unwrap()))
+}
+
+// xml2js builds markup for structured Atom XHTML when there is no direct text.
+fn markup(node: Node<'_, '_>, name: &str, out: &mut String) {
+    out.push('<');
+    out.push_str(name);
+    for (key, value) in attributes(node) {
+        let value = value
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('\t', "&#x9;")
+            .replace('\n', "&#xA;")
+            .replace('\r', "&#xD;");
+        out.push_str(&format!(" {key}=\"{value}\""));
+    }
+
+    let mut groups = grouped(node).peekable();
     let text = direct(node);
     let whitespace = text.trim_matches(js_space).is_empty();
-    let keep_text = !whitespace || (!has_attributes(node) && groups.is_empty() && !text.is_empty());
-    if !keep_text && groups.is_empty() {
+    let keep_text =
+        !whitespace || (!has_attributes(node) && groups.peek().is_none() && !text.is_empty());
+    if !keep_text && groups.peek().is_none() {
         out.push_str("/>");
         return;
     }
@@ -146,8 +193,8 @@ fn markup(node: Node<'_, '_>, name: &str, out: &mut String) {
                 .replace('\r', "&#xD;"),
         );
     }
-    for key in order {
-        for &child in &groups[key] {
+    for (key, children) in groups {
+        for child in children {
             markup(child, key, out)
         }
     }
@@ -245,13 +292,17 @@ fn article(n: Node<'_, '_>, atom: bool) -> Result<Article> {
     };
     let body;
     if atom {
-        item.link = atom_link(n, "alternate", 0)?;
-        let mut raw = field(n, "published");
-        if raw.is_empty() {
-            raw = field(n, "updated")
-        }
-        if !raw.is_empty() {
-            item.date = iso(&raw).ok_or_else(|| parse_error("RangeError: Invalid Date"))?
+        item.link = Field::Text(atom_link(n, "alternate", 0)?);
+        // rss-parser checks .length on the original Atom date value.
+        if let Some(raw) = ["published", "updated"]
+            .into_iter()
+            .filter_map(|key| child(n, key))
+            .filter(|&node| !structured(node))
+            .map(direct)
+            .find(|s| !s.is_empty())
+        {
+            item.date =
+                Field::Text(iso(&raw).ok_or_else(|| parse_error("RangeError: Invalid Date"))?);
         }
         body = content(n, "content");
     } else {
@@ -265,7 +316,13 @@ fn article(n: Node<'_, '_>, atom: bool) -> Result<Article> {
         item.link = field(n, "link");
         item.date = field(n, "pubDate");
         if item.date.is_empty() {
-            item.date = iso(field(n, "dc:date").trim_matches(js_space)).unwrap_or_default()
+            item.date = Field::Text(
+                field(n, "dc:date")
+                    .text()
+                    .ok()
+                    .and_then(|v| iso(v.trim_matches(js_space)))
+                    .unwrap_or_default(),
+            )
         }
         item.categories = n
             .children()
@@ -285,10 +342,10 @@ fn article(n: Node<'_, '_>, atom: bool) -> Result<Article> {
         }
     }
     if item.title.is_empty() {
-        item.title = "Untitled".into()
+        item.title = Field::Text("Untitled".into())
     }
     item.description = snippet(&body);
-    item.content = field(n, "content:encoded");
+    item.content = child(n, "content:encoded").map(encoded).unwrap_or_default();
     if item.content.is_empty() {
         item.content = body
     }
@@ -304,7 +361,7 @@ fn parse_root(root: Node<'_, '_>) -> Result<Feed> {
                 || root.namespaces().next().is_some() =>
         {
             feed.title = field(root, "title");
-            feed.link = atom_link(root, "alternate", 0)?;
+            feed.link = Field::Text(atom_link(root, "alternate", 0)?);
             // Feed metadata also resolves the self link, even when the CLI
             // displays the URL it discovered instead.
             atom_link(root, "self", 1)?;
@@ -341,7 +398,7 @@ fn parse_root(root: Node<'_, '_>) -> Result<Feed> {
         _ => return Err(parse_error("Error: Feed not recognized as RSS 1 or 2.")),
     };
     if feed.title.is_empty() {
-        feed.title = "Untitled Feed".into()
+        feed.title = Field::Text("Untitled Feed".into())
     }
     for n in parent.children().filter(|&n| tag(n) == entry) {
         feed.items.push(article(n, entry == "entry")?)
@@ -458,4 +515,113 @@ pub(super) fn feed(xml: &str) -> Result<Feed> {
         Err(roxmltree::Error::UnknownNamespace(..)) => extensions(source),
         Err(error) => Err(diagnostic(source, error)),
     }
+}
+
+// Unlike description, content:encoded is copied verbatim by rss-parser.
+// A publisher can supply child elements instead of escaped markup. The
+// CLI prints that xml2js object directly with Node's two-level inspection.
+fn encoded(node: Node<'_, '_>) -> String {
+    let raw = direct(node);
+    if !structured(node) || !raw.trim_matches(js_space).is_empty() {
+        return raw;
+    }
+    inspect_object(node, 0)
+}
+
+const OBJECT: &str = "[Object: null prototype]";
+fn inspect_group(entries: Vec<String>, depth: usize, array: bool) -> String {
+    let (open, close) = if array {
+        ("[".into(), "]")
+    } else {
+        (format!("{OBJECT} {{"), "}")
+    };
+    let flat = format!("{open} {} {close}", entries.join(", "));
+    if !flat.contains('\n') && flat.encode_utf16().count() + 2 * depth < 72 {
+        return flat;
+    }
+    let indent = "  ".repeat(depth);
+    format!(
+        "{open}\n{indent}  {}\n{indent}{close}",
+        entries.join(&format!(",\n{indent}  "))
+    )
+}
+
+fn quoted(value: &str) -> String {
+    let quote = if value.contains('\'') && !value.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::from(quote);
+    for c in value.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            _ if c == quote || c == '\\' => {
+                out.push('\\');
+                out.push(c)
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+fn property(key: &str) -> String {
+    if key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        key.into()
+    } else {
+        quoted(key)
+    }
+}
+
+fn inspect_object(node: Node<'_, '_>, depth: usize) -> String {
+    let mut fields = Vec::new();
+    let text = direct(node);
+    if !text.trim_matches(js_space).is_empty() {
+        fields.push(format!("_: {}", quoted(&text)));
+    }
+    if has_attributes(node) {
+        let attrs = if depth == 2 {
+            OBJECT.into()
+        } else {
+            inspect_group(
+                attributes(node)
+                    .map(|(key, value)| format!("{}: {}", property(key), quoted(value)))
+                    .collect(),
+                depth + 1,
+                false,
+            )
+        };
+        fields.push(format!("'$': {attrs}"));
+    }
+    for (key, children) in grouped(node) {
+        let items = if depth == 2 {
+            "[Array]".into()
+        } else {
+            let mut values = children
+                .iter()
+                .take(100)
+                .map(|&child| {
+                    if structured(child) {
+                        inspect_object(child, depth + 2)
+                    } else {
+                        quoted(&direct(child))
+                    }
+                })
+                .collect::<Vec<_>>();
+            if children.len() > 100 {
+                let more = children.len() - 100;
+                values.push(format!(
+                    "... {more} more item{}",
+                    if more == 1 { "" } else { "s" }
+                ));
+            }
+            inspect_group(values, depth + 1, true)
+        };
+        fields.push(format!("{}: {items}", property(key)));
+    }
+    inspect_group(fields, depth, false)
 }

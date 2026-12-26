@@ -46,7 +46,7 @@ const calls:string[][]=[];
 let count=0;
 const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   const u=new URL(req.url);
-  calls.push([u.pathname+u.search,req.headers.get("user-agent")!,req.headers.get("accept")!]);
+  calls.push([u.pathname+u.search,req.headers.get("user-agent")!,req.headers.get("accept")!,req.headers.get("user-agent")==="rss-parser"?(req.headers.get("accept-encoding")??""):"html"]);
   const xml=(s:string)=>new Response(s,{headers:{"content-type":"application/rss+xml"}});
   const hop=Number(u.searchParams.get("hop")??0);
   const redirect=(status:number,location:string)=>new Response(null,{status,headers:{Connection:"close",Location:location}});
@@ -93,6 +93,22 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
     case "/unknown":return xml("<rss><channel><title>Wrong version</title></channel></rss>");
     case "/many":return xml(rss(Array.from({length:28},(_,i)=>"<item><title>Item "+i+"</title></item>").join("")));
     case "/changed":return xml(rss("<item><title>Article "+calls.length+"</title></item>","Title "+calls.length));
+    case "/compressedHtml":return new Response(Bun.gzipSync(Buffer.from('<link rel="alternate" type="application/rss+xml" href="/news">')),{headers:{"content-encoding":"gzip"}});
+    case "/structuredAuthor":return xml(rss('<item><title>News</title><author><name>Test</name></author></item>'));
+    case "/structuredLink":return xml(rss('<item><title>News</title><guid>ok</guid><link href="other"/></item>'));
+    case "/structuredDate":return xml('<feed><entry><title>News</title><published type="date">2022-10-10</published><updated>2025-01-02</updated></entry></feed>');
+    case "/nestedContent":return xml(rss([
+      '<content:encoded type="xhtml"><p>Body</p></content:encoded>',
+      '<content:encoded><div><p>Body</p></div></content:encoded>',
+      '<content:encoded><p lang="en">Hello</p><p>Body</p></content:encoded>',
+      '<content:encoded><p>First</p><b>Text</b><p>Last</p></content:encoded>',
+    ].map((value,i)=>"<item><title>News "+i+"</title>"+value+"</item>").join("")));
+    case "/structuredContent":return xml(rss('<item><title>News</title><content:encoded><p>Body</p></content:encoded></item>'));
+    case "/extraHref":return new Response('<link rel="alternate" data-href="" type="application/rss+xml" href="/news">');
+    case "/xmlObjects":return xml(rss('<item><title><b>Nested</b></title><guid>nested</guid><author><name>Author</name></author><link href="other"/><content:encoded><p>Body</p></content:encoded></item>',"<b>Nested</b>"));
+    case "/atomObjects":return xml('<feed><title type="xhtml"><div>Heading</div></title><entry><title type="html">Heading</title><published type="date">2022-10-10</published><updated>2025-01-02</updated></entry></feed>');
+    case "/encodedHex":case "/encodedBase64":return new Response(rss(),{headers:{"content-type":"text/xml; charset="+u.pathname.slice(8)}});
+    case "/negotiated":return req.headers.has("accept-encoding")?xml(rss("","Compressed variant")):xml(rss("","Original"));
     case "/relative":return new Response('<LINK TYPE="application/atom+xml" HREF="/atom" REL="ALTERNATE">');
     case "/sub":return new Response("<link rel='alternate' type='application/rss+xml'><link rel='alternate' href='my-feed' type='application/rss+xml'>");
     case "/absolute":return new Response('<link type="application/feed+json" rel="alternate" href="'+u.origin+'/news">');
@@ -119,6 +135,23 @@ async function compare(path:string,op:string,flags:string[]=[],ok=true){
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
   count++;
 }
+for(const path of ["xmlObjects","atomObjects","encodedBase64","encodedHex"]) {
+  await compare(path,"info",[],false);
+  await compare(path,"articles",[],false);
+}
+for(const path of ["extraHref","compressedHtml","structuredDate","negotiated"]) {
+  await compare(path,"info");
+  await compare(path,"articles");
+}
+for(const path of ["structuredAuthor","structuredLink"]) {
+  await compare(path,"info");
+  await compare(path,"articles",[],false);
+}
+await compare("structuredLink","get",["ok"],false);
+await compare("xmlObjects","get",["nested"],false);
+await compare("atomObjects","get",["Heading"]);
+await compare("structuredContent","get",["News"]);
+for(let i=0;i<4;i++)await compare("nestedContent","get",["News "+i]);
 await compare("rich","articles");
 for(const id of ["Rich","Whitespace","External","Inline","Namespaces"])await compare("rich","get",[id]);
 for(const path of ["linkFallback","laterLink","datesRSS","datesAtom"])await compare(path,"articles");

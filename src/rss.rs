@@ -7,7 +7,7 @@ use std::time::Duration;
 
 mod entities;
 mod parse;
-use parse::{Article, Feed};
+use parse::{Article, Feed, Field};
 
 struct Client(ureq::Agent);
 
@@ -56,6 +56,13 @@ impl Client {
                     .0
                     .get(target)
                     .config()
+                    // Only the HTML fetch negotiates compression. The XML
+                    // parser uses node:http with no Accept-Encoding header.
+                    .accept_encoding(if html {
+                        ureq::config::AutoHeaderValue::Default
+                    } else {
+                        ureq::config::AutoHeaderValue::None
+                    })
                     .timeout_global(remaining)
                     .build();
                 let req = if html {
@@ -120,6 +127,9 @@ impl Client {
             .read_to_vec()
             .map_err(|_| parse_error("Error: Unable to read response"))?;
         Ok(match encoding.as_str() {
+            // Node's setEncoding converts bytes *to* these alphabets.
+            // Neither can produce an XML opening tag.
+            "base64" | "hex" if !html && !bytes.is_empty() => return Err(parse::bad_xml()),
             "ascii" if !html => bytes.into_iter().map(|b| char::from(b & 0x7f)).collect(),
             "iso-8859-1" | "latin1" | "binary" if !html => {
                 bytes.into_iter().map(char::from).collect()
@@ -205,19 +215,14 @@ fn advertised(html: &str, base: &str) -> Option<String> {
         {
             continue;
         }
-        let Some(pos) = tag.find("href=") else {
+        let Some(link) = tag.match_indices("href=").find_map(|(pos, _)| {
+            let href = &raw[pos + 5..];
+            let quoted = href.strip_prefix(['\'', '"'])?;
+            let (value, _) = quoted.split_once(['\'', '"'])?;
+            (!value.is_empty()).then_some(value)
+        }) else {
             continue;
         };
-        let href = &raw[pos + 5..];
-        if !href.starts_with(['\'', '"']) {
-            continue;
-        }
-        let Some((link, _)) = href[1..].split_once(['\'', '"']) else {
-            continue;
-        };
-        if link.is_empty() {
-            continue;
-        }
         return Some(if link.starts_with('/') {
             format!(
                 "{}{link}",
@@ -247,12 +252,16 @@ fn date(raw: &str) -> Option<DateTime<Utc>> {
         .and_then(DateTime::from_timestamp_millis)
 }
 
-fn list(mut items: Vec<Article>, a: &Args, title: &str) {
+fn list(mut items: Vec<Article>, a: &Args, title: &Field) -> Result<()> {
     if let Some(raw) = a.get("since").filter(|s| !s.is_empty()) {
         let since = date(raw);
         items.retain(|item| {
             item.date.is_empty()
-                || date(&item.date)
+                || item
+                    .date
+                    .text()
+                    .ok()
+                    .and_then(date)
                     .zip(since)
                     .is_some_and(|(d, cutoff)| d >= cutoff)
         });
@@ -268,12 +277,12 @@ fn list(mut items: Vec<Article>, a: &Args, title: &str) {
     });
     if items.is_empty() {
         println!("No articles found");
-        return;
+        return Ok(());
     }
-    println!("Articles from {title} ({})\n", items.len());
+    println!("Articles from {} ({})\n", title.text()?, items.len());
     for (i, item) in items.iter().enumerate() {
-        println!("[{}] {}", i + 1, item.title);
-        item.metadata("    ");
+        println!("[{}] {}", i + 1, item.title.text()?);
+        item.metadata("    ")?;
         if !item.description.is_empty() {
             let mut units = item.description.encode_utf16();
             let excerpt = String::from_utf16_lossy(&units.by_ref().take(150).collect::<Vec<_>>());
@@ -284,19 +293,21 @@ fn list(mut items: Vec<Article>, a: &Args, title: &str) {
         }
         println!()
     }
+    Ok(())
 }
 
 impl Article {
-    fn metadata(&self, indent: &str) {
+    fn metadata(&self, indent: &str) -> Result<()> {
         for (label, v) in [
             ("Author", &self.author),
             ("Date", &self.date),
             ("Link", &self.link),
         ] {
             if !v.is_empty() {
-                println!("{indent}{label}: {v}")
+                println!("{indent}{label}: {}", v.text()?)
             }
         }
+        Ok(())
     }
 }
 
@@ -306,7 +317,7 @@ pub fn run(a: &Args, op: &str) -> Result<()> {
     let (url, feed) = client.get_info(input)?;
     match op {
         "info" => {
-            println!("Title: {}\nFeed URL: {url}", feed.title);
+            println!("Title: {}\nFeed URL: {url}", feed.title.text()?);
             for (label, value) in [
                 ("Description", feed.description),
                 ("Site", feed.link),
@@ -314,7 +325,7 @@ pub fn run(a: &Args, op: &str) -> Result<()> {
                 ("Last Updated", feed.updated),
             ] {
                 if !value.is_empty() {
-                    println!("{label}: {value}")
+                    println!("{label}: {}", value.text()?)
                 }
             }
             println!("Articles: {}", feed.items.len())
@@ -322,14 +333,17 @@ pub fn run(a: &Args, op: &str) -> Result<()> {
         "articles" => {
             // The reference obtains feed metadata before independently listing articles.
             let (_, latest) = client.get_info(input)?;
-            list(latest.items, a, &feed.title)
+            list(latest.items, a, &feed.title)?
         }
         "get" => {
             let id = a.arg(1)?;
-            let item=feed.items.iter().find(|item|item.id==id||!item.link.is_empty()&&item.link==id)
+            let item = feed.items.iter().find(|item| {
+                    item.id.text().ok() == Some(id)
+                        || (!item.link.is_empty() && item.link.text().ok() == Some(id))
+                })
                 .ok_or_else(||Error("NOT_FOUND",format!("Article not found: {id}\nSuggestion: Use \"agentio rss articles\" to list available articles")))?;
-            println!("Title: {}", item.title);
-            item.metadata("");
+            println!("Title: {}", item.title.text()?);
+            item.metadata("")?;
             if !item.categories.is_empty() {
                 let labels = item
                     .categories
