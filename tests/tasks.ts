@@ -18,6 +18,22 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     accept:req.headers.get("accept"),contentType:req.headers.get("content-type"),auth:req.headers.get("authorization")});
   const forward=path.match(/\/via(301|302|303|307|308)(?:\/|$)/);
   if(forward)return new Response(null,{status:Number(forward[1]),headers:{location:"/tasks/v1/lists/work/tasks/abc"}});
+  const variants:Record<string,unknown>={
+    broken:{items:{}},nullrow:{items:[task,null]},nullbody:null,
+    mixed:{items:[{id:2,title:17,status:true,notes:23}],nextPageToken:1},
+    invaliddue:{items:[task,{id:"second",due:42}]},
+    scalar:{id:5,title:17,status:true,updated:123,parent:9,due:123,completed:true,webViewLink:45,notes:99},
+    preview:{items:[{id:"id",notes:"a".repeat(59)+"📝",status:""}]},
+  };
+  if(body?.title==="Null response")return Response.json(null);
+  const key=path.split("/").find(k=>Object.hasOwn(variants,k));
+  if(key)return Response.json(variants[key]);
+  if(path.endsWith("/@me/lists")){
+    const limit=u.searchParams.get("maxResults");
+    if(limit==="14")return Response.json({items:[task,null]});
+    if(limit==="15")return Response.json({items:{}});
+    if(limit==="16")return Response.json({items:[{id:42,title:33,updated:true}],nextPageToken:1});
+  }
   if(path.includes("/gateway"))return new Response("Try later",{status:503});
   if(path.includes("/failure"))return Response.json({error:{errors:[{message:"first"},{message:"second"}]}},{status:400});
   if(path.endsWith("/noid/move")||body?.title==="No ID")return Response.json({id:null});
@@ -46,6 +62,14 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const args of [
+    ...["broken","nullrow","nullbody","mixed","invaliddue","preview"].map(id=>["list",id]),
+    ...["14","15","16"].map(n=>["lists","--limit",n]),
+    ...["get","done","undo"].flatMap(op=>["nullbody","scalar"].map(id=>[op,"work",id])),
+    ["lists","create","Null response"],["update","work","nullbody","--status","completed"],
+    ["add","nullbody","--title","test"],["move","work","nullbody","--parent","abc"],
+    ...["a/b","a!*'()~","😅 @+#?","%2F"].map(id=>["get",id,id]),
+  ])await check(args);
   for(const args of [
     ["lists","--limit","100000000000000000000"],["lists","--limit","\ufeff2items"],["lists"],["lists","--limit","3"],["lists","list","--limit","105"],
     ["lists","--limit","13"],["list","work"],["list","empty"],["list","@default","--show-hidden","--no-show-completed","--due-min",date,"--due-max",date],

@@ -267,19 +267,15 @@ fn print_event(e: &Value, created: bool) {
     }
     opt(e, "htmlLink", "Link");
 }
-fn validate_event(event: &Value) -> Result<()> {
-    require_id(event)?;
-    for attendee in items(event, "attendees") {
-        require_field(&attendee["email"], "attendee email")?;
+mod response;
+
+fn write_error(operation: &str, error: Error) -> Error {
+    match error {
+        Error("API_ERROR", msg) => {
+            Error("API_ERROR", format!("Failed to {operation} event: {msg}"))
+        }
+        other => other,
     }
-    for reminder in items(&event["reminders"], "overrides") {
-        require_field(&reminder["minutes"], "reminder minutes")?;
-    }
-    for point in items(&event["conferenceData"], "entryPoints") {
-        require_field(&point["entryPointType"], "conference entry point type")?;
-        require_field(&point["uri"], "conference URI")?;
-    }
-    Ok(())
 }
 
 struct CalendarApi<'a> {
@@ -295,20 +291,12 @@ impl CalendarApi<'_> {
                 // Update and RSVP read the raw event to build a patch.
                 // Only parse the event returned by the final write.
                 match (self.op, method) {
-                    ("calendars", _) => items(&data, "items").iter().try_for_each(require_id)?,
-                    ("events" | "search", _) => {
-                        items(&data, "items").iter().try_for_each(validate_event)?;
+                    ("calendars", _) => response::calendars(&data)?,
+                    ("events" | "search", _) => response::events(&data)?,
+                    ("get", _) | ("create", "POST") | ("update" | "respond", "PATCH") => {
+                        response::event(&data)?
                     }
-                    ("get", _) | ("create", "POST") => validate_event(&data)?,
-                    ("update" | "respond", "PATCH") => validate_event(&data)?,
-                    ("freebusy", _) => {
-                        for (_, calendar) in data["calendars"].as_object().into_iter().flatten() {
-                            for period in items(calendar, "busy") {
-                                require_field(&period["start"], "busy period start")?;
-                                require_field(&period["end"], "busy period end")?;
-                            }
-                        }
-                    }
+                    ("freebusy", _) => response::freebusy(&data)?,
                     _ => {}
                 }
                 Ok(data)
@@ -458,12 +446,10 @@ fn event_body(
         );
     }
     if let Some(emails) = a.flags.get("add-attendee") {
+        let existing = response::existing_emails(&current).map_err(|e| write_error("update", e))?;
         let mut people = items(&current, "attendees").to_vec();
         for email in emails {
-            if !items(&current, "attendees")
-                .iter()
-                .any(|e| text(e, "email").to_lowercase() == email.to_lowercase())
-            {
+            if !existing.contains(&email.to_lowercase()) {
                 people.push(json!({"email":email,"responseStatus":"needsAction"}));
             }
         }
@@ -568,15 +554,11 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 .get("status")
                 .filter(|s| matches!(*s, "accepted" | "declined" | "tentative"))
                 .ok_or_else(|| invalid("Invalid response status"))?;
-            let mut people = client.get(&path)?["attendees"].take();
-            if people.as_array().is_none_or(Vec::is_empty) {
-                return Err(invalid("Event has no attendees"));
-            }
-            let person = people
-                .as_array_mut()
-                .and_then(|rows| rows.iter_mut().find(|p| p["self"] == true))
-                .ok_or_else(|| invalid("You are not an attendee of this event"))?;
-            if person["organizer"] == true {
+            let mut current = client.get(&path)?;
+            let index = response::self_index(&current).map_err(|e| write_error("respond to", e))?;
+            let mut people = current["attendees"].take();
+            let person = &mut people[index];
+            if js_truthy(&person["organizer"]) {
                 return Err(invalid(
                     "Cannot respond to your own event (you are the organizer)",
                 ));

@@ -50,11 +50,51 @@ fn api_error(op: &str, a: &Args, Error(code, message): Error) -> Error {
     };
     Error("API_ERROR", format!("{prefix}: {message}"))
 }
-fn task_status(task: &Value) -> &str {
-    task["status"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("needsAction")
+// The SDK maps every row before rendering anything. A missing items field
+// means an empty page, while a non-array truthy value fails the whole request.
+fn validate_response(op: &str, data: &Value) -> Result<()> {
+    let check = |row: &Value, expression: &str| {
+        response::present(row, expression)?;
+        require_id(row)
+    };
+    match op {
+        "lists delete" | "delete" | "clear" => Ok(()),
+        "lists create" => check(data, "response.data.id"),
+        "lists list" | "list" => {
+            let lists = op == "lists list";
+            let callback = if lists {
+                r#"(tl) => ({
+          id: required(tl.id, "ID in Google response"),
+          title: tl.title || "",
+          updated: tl.updated || void 0,
+          selfLink: tl.selfLink || void 0
+        })"#
+            } else {
+                "(t) => this.parseTask(t)"
+            };
+            let expression = if lists { "tl.id" } else { "task.id" };
+            response::rows(data, "items", "response.data.items", callback)?
+                .iter()
+                .try_for_each(|row| check(row, expression))
+        }
+        _ => check(data, "task.id"),
+    }
+}
+
+fn field(task: &Value, key: &str) -> String {
+    if js_truthy(&task[key]) {
+        js_field(task, key)
+    } else if key == "status" {
+        "needsAction".into()
+    } else {
+        String::new()
+    }
+}
+
+fn print_optional(task: &Value, key: &str, label: &str) {
+    if js_truthy(&task[key]) {
+        println!("{label}: {}", js_field(task, key));
+    }
 }
 
 pub fn run(ctx: &Context) -> Result<()> {
@@ -170,15 +210,10 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
     let data = client
         .request(method, &query(&path, &params), body)
         .map_err(|e| api_error(op, a, e))?;
-    match op {
-        "lists list" | "list" => items(&data, "items").iter().try_for_each(require_id),
-        "lists delete" | "delete" | "clear" => Ok(()),
-        _ => require_id(&data),
-    }
-    .map_err(|e| api_error(op, a, e))?;
+    validate_response(op, &data).map_err(|e| api_error(op, a, e))?;
     let id = js_field(&data, "id");
-    let title = text(&data, "title");
-    let status = task_status(&data);
+    let title = field(&data, "title");
+    let status = field(&data, "status");
     match op {
         "lists list" | "list" => {
             let rows = items(&data, "items");
@@ -203,11 +238,14 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                     println!(
                         "[{}] {}\n    ID: {}",
                         i + 1,
-                        text(t, "title"),
+                        field(t, "title"),
                         js_field(t, "id")
                     );
-                    opt(t, "updated", "    Updated");
+                    print_optional(t, "updated", "    Updated");
                 } else {
+                    if js_truthy(&t["due"]) && !t["due"].is_string() {
+                        return Err(Error("UNKNOWN_ERROR",r#"task.due.split is not a function. (In 'task.due.split("T")', 'task.due.split' is undefined)"#.into()));
+                    }
                     let due = t["due"]
                         .as_str()
                         .filter(|s| !s.is_empty())
@@ -221,11 +259,12 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                         } else {
                             "[ ]"
                         },
-                        text(t, "title"),
+                        field(t, "title"),
                         js_field(t, "id"),
-                        task_status(t)
+                        field(t, "status")
                     );
-                    if let Some(notes) = t["notes"].as_str().filter(|s| !s.is_empty()) {
+                    if js_truthy(&t["notes"]) {
+                        let notes = field(t, "notes");
                         println!(
                             "    > {}{}",
                             String::from_utf16_lossy(
@@ -241,7 +280,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 }
                 println!();
             }
-            if !text(&data, "nextPageToken").is_empty() {
+            if js_truthy(&data["nextPageToken"]) {
                 println!("(more results available)");
             }
         }
@@ -255,7 +294,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
         "clear" => println!("Completed tasks cleared\nTask List: {}", a.arg(0)?),
         "move" => {
             println!("Task moved: {title}\nID: {id}");
-            opt(&data, "parent", "Parent");
+            print_optional(&data, "parent", "Parent");
         }
         "done" | "undo" => println!(
             "Task {}completed: {title}\nID: {id}\nStatus: {status}",
@@ -266,21 +305,19 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 println!("Task created");
             }
             println!("ID: {id}\nTitle: {title}\nStatus: {status}");
-            opt(&data, "due", "Due");
+            print_optional(&data, "due", "Due");
             if op != "add" {
                 for (k, label) in [
                     ("completed", "Completed"),
                     ("updated", "Updated"),
                     ("parent", "Parent"),
                 ] {
-                    opt(&data, k, label);
+                    print_optional(&data, k, label);
                 }
             }
-            opt(&data, "webViewLink", "Link");
-            if op != "add"
-                && let Some(n) = data["notes"].as_str().filter(|s| !s.is_empty())
-            {
-                println!("---\n{n}");
+            print_optional(&data, "webViewLink", "Link");
+            if op != "add" && js_truthy(&data["notes"]) {
+                println!("---\n{}", js_field(&data, "notes"));
             }
         }
     }

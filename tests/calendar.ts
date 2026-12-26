@@ -26,6 +26,29 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     body.conferenceData.createRequest.requestId="normalized";
   }
   calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  if(path.endsWith("/calendarList")){
+    const max=u.searchParams.get("maxResults");
+    if(max==="14")return Response.json({items:[event,null]});
+    if(max==="15")return Response.json({items:{}});
+    if(max==="16")return Response.json(null);
+  }
+  if(path.endsWith("/bademail"))return Response.json({...event,attendees:[{email:7}]});
+  if(path.endsWith("/stringattendee"))return Response.json({...event,attendees:"bad"});
+  if(path.endsWith("/nullrow/events"))return Response.json({items:[event,null]});
+  if(path.endsWith("/badpage/events"))return Response.json({items:"bad"});
+  if(path.endsWith("/nullpage/events")||path.endsWith("/nullbody"))return Response.json(null);
+  for(const [name,value] of [["null",[null]],["bad",{}]] as const){
+    if(path.endsWith("/"+name+"attendee"))return Response.json({...event,attendees:value});
+    if(path.endsWith("/"+name+"override"))return Response.json({...event,reminders:{overrides:value}});
+    if(path.endsWith("/"+name+"point"))return Response.json({...event,conferenceData:{entryPoints:value}});
+    if(path.endsWith("/freeBusy")){
+      const id=body.items[0].id;
+      if(id===name+"period")return Response.json({calendars:{first:{busy:value}}});
+      if(id===name+"error")return Response.json({calendars:{first:{errors:value}}});
+      if(id==="nullcalendar")return Response.json({calendars:{first:null}});
+      if(id==="nullbody")return Response.json(null);
+    }
+  }
   if(path.endsWith("/noid") || (req.method==="POST" && body.summary==="No ID"))return Response.json({...event,id:null});
   if(path.endsWith("/badreminder"))return Response.json({...event,reminders:{overrides:[{minutes:null}]}});
   if(path.endsWith("/badtype"))return Response.json({...event,conferenceData:{entryPoints:[{uri:"video"}]}});
@@ -137,6 +160,14 @@ async function check(args:string[],options={}){
   count++;
 }
 try {
+  for(const args of [
+    ...["badattendee","nullattendee","bademail","stringattendee"].map(id=>["update","primary",id,"--add-attendee","guest@example.com"]),
+    ...["nullbody","nullattendee","stringattendee","badpoint"].map(id=>["respond","primary",id,"--status","accepted"]),
+    ...["14","15","16"].map(n=>["calendars","--limit",n]),
+    ...["badpage","nullrow","nullpage"].map(id=>["events",id,"--from",start,"--to",end]),
+    ...["nullbody","nullattendee","nullpoint","nulloverride","badattendee","badpoint","badoverride"].map(id=>["get","primary",id]),
+    ...["nullperiod","nullerror","nullcalendar","nullbody","badperiod","baderror"].map(id=>["freebusy",id,"--from",start,"--to",end]),
+  ])await check(args);
   for(const args of cases)await check(args);
   for(const args of [
     ["respond","primary","abc","--status","maybe"],
