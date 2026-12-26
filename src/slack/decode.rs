@@ -3,6 +3,25 @@
 use super::*;
 use chrono::{DateTime, SecondsFormat, Utc};
 
+// Only absent and null results prevent property access in the Slack
+// client. Check before dispatching any dependent operation.
+pub(super) fn required<'a>(value: Option<&'a Value>, expression: &str) -> Result<&'a Value> {
+    value
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| js_missing_object(value, expression))
+}
+
+pub(super) fn lowercase(value: &Value, expression: &str) -> Result<String> {
+    value.as_str().map(str::to_lowercase).ok_or_else(|| {
+        Error(
+            "UNKNOWN_ERROR",
+            format!(
+                "{expression} is not a function. (In '{expression}()', '{expression}' is undefined)"
+            ),
+        )
+    })
+}
+
 pub(super) fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
     let ms = provider_number(value) * 1000.;
     if !ms.is_finite() || ms.abs() > 8.64e15 {

@@ -37,16 +37,26 @@ fn target(api: &Api, key: &str) -> Result<(String, String)> {
         } else {
             let users = api.users()?;
             let wanted = key.to_lowercase();
-            let matches = ["name", "displayName"]
-                .iter()
-                .map(|field| {
-                    users
-                        .iter()
-                        .filter(|u| u["deleted"] != true && text(u, field).to_lowercase() == wanted)
-                        .collect::<Vec<_>>()
-                })
-                .find(|v| !v.is_empty())
-                .unwrap_or_default();
+            // Look at every active username before considering display
+            // names. A malformed record must not hide an ambiguous match.
+            let mut matches = Vec::new();
+            for (field, expression) in [
+                ("name", "u.name.toLowerCase"),
+                ("displayName", "u.displayName?.toLowerCase"),
+            ] {
+                for user in users.iter().filter(|u| u["deleted"] != true) {
+                    if field == "displayName" && user[field].is_null() {
+                        continue;
+                    }
+                    let value = decode::required(user.get(field), expression)?;
+                    if decode::lowercase(value, expression)? == wanted {
+                        matches.push(user);
+                    }
+                }
+                if !matches.is_empty() {
+                    break;
+                }
+            }
             match matches.as_slice() {
                 [] => {
                     return Err(Error(
@@ -71,9 +81,13 @@ fn target(api: &Api, key: &str) -> Result<(String, String)> {
             }
         };
         let opened = api.call("conversations.open", json!({"users":user["id"]}))?;
+        let channel = decode::required(
+            opened.get("channel"),
+            r#"(await this.call("conversations.open", { users: user.id })).channel.id"#,
+        )?;
         return Ok((
-            text(&opened["channel"], "id").into(),
-            format!("@{}", text(&user, "name")),
+            js_field(channel, "id"),
+            format!("@{}", js_field(&user, "name")),
         ));
     }
     let c = api.channel(key)?;
@@ -131,15 +145,17 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
         }
         let result = api.call("chat.postMessage", params)?;
         println!("Message sent");
-        let channel = text(&result, "channel");
-        if !channel.is_empty() {
-            if channel == label {
+        if js_truthy(&result["channel"]) {
+            let channel = js_field(&result, "channel");
+            if result["channel"] == label {
                 println!("Channel: {channel}")
             } else {
                 println!("Channel: {channel} ({label})")
             }
         }
-        opt(&result, "ts", "Timestamp")
+        if js_truthy(&result["ts"]) {
+            println!("Timestamp: {}", js_field(&result, "ts"))
+        }
     }
     if is_block {
         println!("Type: Block Kit payload")

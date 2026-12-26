@@ -195,11 +195,27 @@ impl<'a> Api<'a> {
     }
     fn pages(&self, method: &str, key: &str, params: Value) -> Result<Vec<Value>> {
         self.collect_pages(method, params, |data, rows| {
-            let page = match method {
-                "users.list" => decode::List::Users.read(&data[key])?,
-                "users.conversations" => decode::List::Conversations.read(&data[key])?,
-                _ => items(data, key),
-            };
+            let page =
+                match method {
+                    "users.list" => decode::List::Users.read(&data[key])?,
+                    "users.conversations" => decode::List::Conversations.read(&data[key])?,
+                    // Membership is spread into a list before invites and removals.
+                    // Treating an invalid page as empty can trigger a wrong invite.
+                    "conversations.members" => match &data[key] {
+                        Value::Null => &[],
+                        Value::Array(values) => values.as_slice(),
+                        Value::String(s) => {
+                            rows.extend(s.chars().map(|c| Value::String(c.to_string())));
+                            return Ok(());
+                        }
+                        _ => return Err(Error(
+                            "UNKNOWN_ERROR",
+                            "Spread syntax requires ...iterable[Symbol.iterator] to be a function"
+                                .into(),
+                        )),
+                    },
+                    _ => items(data, key),
+                };
             rows.extend_from_slice(page);
             Ok(())
         })

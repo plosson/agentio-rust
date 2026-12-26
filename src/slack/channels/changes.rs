@@ -40,12 +40,10 @@ pub(super) fn resolve(api: &Api, a: &Args, op: &str) -> Result<Value> {
         }
     }
     let mut c = if let Some(name) = name {
-        channel(
-            &api.call(
-                "conversations.create",
-                json!({"name":name,"is_private":a.has("private")}),
-            )?["channel"],
-        )?
+        channel_response(&api.call(
+            "conversations.create",
+            json!({"name":name,"is_private":a.has("private")}),
+        )?)?
     } else {
         let rename = a.get("name").map(channel_name).transpose()?;
         if rename.is_none() && !a.has("topic") && !a.has("purpose") {
@@ -57,12 +55,10 @@ pub(super) fn resolve(api: &Api, a: &Args, op: &str) -> Result<Value> {
         if let Some(name) = rename
             && current["name"] != name
         {
-            current = channel(
-                &api.call(
-                    "conversations.rename",
-                    json!({"channel":current["id"],"name":name}),
-                )?["channel"],
-            )?
+            current = channel_response(&api.call(
+                "conversations.rename",
+                json!({"channel":current["id"],"name":name}),
+            )?)?
         }
         current
     };
@@ -150,8 +146,11 @@ fn people(api: &Api, keys: Vec<&str>) -> Result<Vec<Value>> {
     let mut directory = HashMap::new();
     if keys.len() >= 3 {
         for u in api.users()? {
-            if let Some(email) = u["email"].as_str() {
-                directory.insert(email.to_lowercase(), u.clone());
+            if let Some(email) = u.get("email") {
+                directory.insert(
+                    decode::lowercase(email, "user.email.toLowerCase")?,
+                    u.clone(),
+                );
             }
             directory.insert(text(&u, "id").to_owned(), u);
         }

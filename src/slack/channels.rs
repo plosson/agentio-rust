@@ -1,6 +1,15 @@
 use super::*;
+fn identity(v: &Value) -> Value {
+    let mut fields = json!({});
+    for key in ["id", "name"] {
+        if let Some(value) = v.get(key) {
+            fields[key] = value.clone();
+        }
+    }
+    fields
+}
 fn user(v: &Value) -> Value {
-    let mut u = json!({"id":v["id"],"name":v["name"]});
+    let mut u = identity(v);
     let p = &v["profile"];
     for (field, key) in [
         ("real_name", "realName"),
@@ -8,12 +17,13 @@ fn user(v: &Value) -> Value {
         ("email", "email"),
         ("title", "title"),
     ] {
-        if let Some(s) = p[field].as_str().filter(|s| !s.is_empty()).or_else(|| {
-            v[field]
-                .as_str()
-                .filter(|s| field == "real_name" && !s.is_empty())
-        }) {
-            u[key] = s.into()
+        let value = if field == "real_name" && !js_truthy(&p[field]) {
+            &v[field]
+        } else {
+            &p[field]
+        };
+        if js_truthy(value) {
+            u[key] = value.clone()
         }
     }
     for (field, key) in [
@@ -23,15 +33,26 @@ fn user(v: &Value) -> Value {
         ("deleted", "deleted"),
         ("is_restricted", "isRestricted"),
     ] {
-        u[key] = (v[field] == true || field == "is_bot" && v["id"] == "USLACKBOT").into()
+        u[key] = (js_truthy(&v[field]) || field == "is_bot" && v["id"] == "USLACKBOT").into()
     }
     u
 }
+fn channel_response(data: &Value) -> Result<Value> {
+    channel(decode::required(data.get("channel"), "raw.id")?)
+}
 fn channel(v: &Value) -> Result<Value> {
-    let mut c = json!({"id":v["id"],"name":v["name"],"isPrivate":v["is_private"]==true,"isArchived":v["is_archived"]==true,"isMember":v["is_member"]==true});
+    let mut c = identity(v);
+    for (raw, key) in [
+        ("is_private", "isPrivate"),
+        ("is_archived", "isArchived"),
+        ("is_member", "isMember"),
+    ] {
+        c[key] = js_truthy(&v[raw]).into();
+    }
     for k in ["topic", "purpose"] {
-        if let Some(s) = v[k]["value"].as_str().filter(|s| !s.is_empty()) {
-            c[k] = s.into()
+        let value = &v[k]["value"];
+        if js_truthy(value) {
+            c[k] = value.clone();
         }
     }
     if let Some(n) = v.get("num_members") {
@@ -66,7 +87,7 @@ impl Api<'_> {
                 "\"{key}\" is neither a Slack user id (U…) nor an email address"
             )));
         };
-        Ok(user(&data["user"]))
+        Ok(user(decode::required(data.get("user"), "raw.profile")?))
     }
     fn channels(&self, private: bool, archived: bool) -> Result<Vec<Value>> {
         self.list_channels(
@@ -98,12 +119,10 @@ impl Api<'_> {
             ));
         }
         if ident(key, "CG") {
-            return channel(
-                &self.call(
-                    "conversations.info",
-                    json!({"channel":key,"include_num_members":true}),
-                )?["channel"],
-            );
+            return channel_response(&self.call(
+                "conversations.info",
+                json!({"channel":key,"include_num_members":true}),
+            )?);
         }
         let name = channel_name(key)?;
         self.channels(false,true)?.into_iter().find(|c|c["name"]==name)
@@ -161,18 +180,24 @@ fn user_flags(v: &Value) -> String {
     }
 }
 fn print_user(v: &Value) {
-    print!(
-        "{}{}",
-        v["realName"].as_str().unwrap_or_else(|| text(v, "name")),
-        user_flags(v)
-    );
+    let name = v
+        .get("realName")
+        .map(js_label)
+        .unwrap_or_else(|| js_field(v, "name"));
     println!(
-        "\n  ID: {}\n  Display name: {}",
-        text(v, "id"),
-        v["displayName"].as_str().unwrap_or("(none)")
+        "{}{}\n  ID: {}\n  Display name: {}",
+        name,
+        user_flags(v),
+        js_field(v, "id"),
+        v.get("displayName")
+            .map(js_label)
+            .unwrap_or_else(|| "(none)".into())
     );
-    opt(v, "email", "  Email");
-    opt(v, "title", "  Title")
+    for (field, label) in [("email", "Email"), ("title", "Title")] {
+        if let Some(value) = v.get(field) {
+            println!("  {label}: {}", js_label(value))
+        }
+    }
 }
 fn print_channel(c: &Value) {
     let mut flags = vec![if c["isPrivate"] == true {
@@ -188,15 +213,18 @@ fn print_channel(c: &Value) {
     }
     println!(
         "#{} [{}]\n  ID: {}",
-        text(c, "name"),
+        js_field(c, "name"),
         flags.join(", "),
-        text(c, "id")
+        js_field(c, "id")
     );
     if let Some(n) = c.get("numMembers") {
-        println!("  Members: {n}")
+        println!("  Members: {}", js_label(n))
     }
-    opt(c, "topic", "  Topic");
-    opt(c, "purpose", "  Purpose")
+    for (field, label) in [("topic", "Topic"), ("purpose", "Purpose")] {
+        if let Some(value) = c.get(field) {
+            println!("  {label}: {}", js_label(value))
+        }
+    }
 }
 mod changes;
 use changes::*;

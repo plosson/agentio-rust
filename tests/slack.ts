@@ -81,6 +81,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(hook)return new Response(mode?"invalid_payload":"ok",{status:mode?400:200});
   const ok=(data={})=>Response.json({ok:true,...data});
   const fail=(error:string)=>Response.json({ok:false,error,needed:"users:read"});
+  if(mode.startsWith("reply:")){
+    const [target,data]=JSON.parse(mode.slice(6));
+    if(method===target)return ok(data);
+  }
   if(mode==="api-cross"){
     const origin=native?"https://cdn.example.test":cdn.url.origin.replace("127.0.0.1","localhost");
     return new Response(null,{status:303,headers:{location:origin+"/users"}});
@@ -224,6 +228,7 @@ async function run(args:string[],input:string,rust:boolean,channel?:string){
   rmSync(folder,{force:true,recursive:true});
   mkdirSync(folder);
   if(mode==="manifest-dir")mkdirSync(folder+"/manifest.json");
+  if(mode==="signin"||mode==="scope-list")writeFileSync(folder+"/report.bin","keep this file");
   if(mode==="blocked")writeFileSync(folder+"/file","original");
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","slack::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/slack-preload.ts","../src/index.ts",...args];
@@ -301,6 +306,53 @@ async function setup(kind:string,secret:string,scenario="",channel=""){
     assert.deepEqual(vault.credentials.slack[result.suggestedProfileName],JSON.parse(JSON.stringify(result.credentials)));
   }
   count++;
+}
+const replyFor=(method:string,data:object)=>"reply:"+JSON.stringify([method,data]);
+// A successful HTTP exchange may still lack the object needed for the
+// next request. Verify the last call as well as the diagnostic.
+for(const [method,key,args] of [
+  ["users.info","user",["send","hello","--channel","U01"]],
+  ["users.lookupByEmail","user",["send","hello","--channel","bob@example.org"]],
+  ["conversations.open","channel",["send","hello","--channel","@alice"]],
+  ["conversations.info","channel",["channels","archive","C01","--json"]],
+  ["conversations.info","channel",["channels","set","C01","--topic","new"]],
+  ["conversations.create","channel",["channels","create","new","--purpose","team"]],
+  ["conversations.rename","channel",["channels","set","C01","--name","new","--topic","test"]]
+] as [string,string,string[]][]){
+  for(const value of [undefined,null]){
+    await compare(args,replyFor(method,{[key]:value}),false);
+    assert.equal(calls.at(-1)[0],method);
+  }
+}
+for(const flags of [[],["--json"]]){
+  for(const user of [{},{id:12,name:"user",is_admin:1,is_restricted:"yes",profile:{real_name:42,email:23,display_name:37,title:true}}]){
+    await compare(["users","get","U01",...flags],replyFor("users.info",{user}));
+  }
+  for(const channel of [{},{id:"C01",name:"group",is_private:1,is_archived:1,is_member:"yes",num_members:"12",topic:{value:22}}]){
+    await compare(["channels","get","C01",...flags],replyFor("conversations.info",{channel}));
+  }
+}
+await compare(["channels","invite","C01","U01","U02","W03"],replyFor("users.list",{members:[{...users[0],profile:{email:42}}]}),false);
+assert.equal(calls.at(-1)[0],"users.list");
+for(const members of [{},42]){
+  await compare(["channels","invite","C01","W03"],replyFor("conversations.members",{members}),false);
+  assert.equal(calls.at(-1)[0],"conversations.members");
+}
+for(const [field,value] of [["name",42],["name",null],["name",undefined],["display_name",42]]){
+  const bad=field==="name"?{name:value}:{name:"other",profile:{display_name:value}};
+  await compare(["send","hello","--channel",field==="name"?"@alice":"@Ali"],replyFor("users.list",{members:[users[0],bad]}),false);
+  assert.equal(calls.length,1);
+}
+await compare(["send","hello","--channel","@alice"],replyFor("users.list",{members:[{...users[0],deleted:1}]}),false);
+await compare(["send","hello","--channel","C01"],replyFor("chat.postMessage",{channel:12,ts:123.5}));
+for(const scenario of ["signin","scope-list"]){
+  await compare(["download","F000001","--out",folder],scenario,false);
+  assert.equal(readFileSync(folder+"/report.bin","utf8"),"keep this file");
+}
+for(const method of ["users.info","conversations.open","chat.postMessage","files.info"]){
+  const args=method==="files.info"?["download","F000001","--out",folder]:["send","hello","--channel","U01"];
+  await compare(args,replyFor(method,{ok:false,error:"missing_scope",needed:"chat:write,files:read"}),false);
+  assert.equal(calls.at(-1)[0],method);
 }
 for(const status of ["301","302","303","307","308","307:retry"]){
   await compare(["users","list","--json"],"api-move:"+status);
