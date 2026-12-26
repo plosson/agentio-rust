@@ -62,13 +62,13 @@ pub fn remote(
     hub: &crate::remote::Hub,
     home: &Path,
     data: &Value,
-    manage: Option<bool>,
+    manage: Option<&Value>,
     a: &Args,
     cat: &Value,
 ) -> Result<()> {
     let mut report = json!({"version":env!("CARGO_PKG_VERSION"),"hub":hub.url});
     if let Some(flag) = manage {
-        report["canManageProfiles"] = flag.into();
+        report["canManageProfiles"] = flag.clone();
     }
     report["services"] = json!({});
     let report = collect(report, home, a, cat, Source::Remote(hub, data))?;

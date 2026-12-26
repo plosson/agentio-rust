@@ -532,7 +532,8 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
         } else if unlabelled {
             eprintln!("Error: {message}");
         } else {
-            eprintln!("Error [{code}]: {message}");
+            let detail = message.strip_suffix("\nSuggestion: ").unwrap_or(&message);
+            eprintln!("Error [{code}]: {detail}");
         }
         let status = cat["docs"]["errors"][code].as_i64().unwrap_or(1) as i32;
         std::process::exit(if status == 1 { failure } else { status });

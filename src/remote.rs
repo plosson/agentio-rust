@@ -8,6 +8,49 @@ use zeroize::Zeroizing;
 fn invalid_envelope() -> Error {
     Error("UNKNOWN_ERROR", r#"null is not an object (evaluating '(await hubCall(hub().url, path, { method: "POST", token: required(remoteToken()), headers: usageHeaders() })).credentials')"#.into())
 }
+fn missing_field(value: Option<&Value>, expression: &str) -> Error {
+    let kind = if value.is_some() { "null" } else { "undefined" };
+    Error(
+        "UNKNOWN_ERROR",
+        format!("{kind} is not an object (evaluating '{expression}')"),
+    )
+}
+
+// Bun reads the listing differently for a service lookup, an inventory and
+// the doctor's reachability check. Preserve their public error messages.
+fn profile_rows<'a>(listing: &'a Value, path: &[&str]) -> Result<&'a [Value]> {
+    if listing.is_null() {
+        return Err(missing_field(Some(listing), "l.profiles"));
+    }
+    let profiles = listing.get("profiles");
+    let inventory = matches!(path, ["profile", "list"] | ["status"]);
+    let doctor = path == ["doctor"];
+    if profiles.is_none_or(Value::is_null) {
+        let expression = if doctor {
+            "profiles.length"
+        } else if inventory {
+            "(await remoteProfiles()).map"
+        } else {
+            "(await remoteProfiles()).filter"
+        };
+        return Err(missing_field(profiles, expression));
+    }
+    let rows = listing["profiles"]
+        .as_array()
+        .ok_or_else(|| config("Invalid profile listing"))?;
+    if !doctor && let Some(row) = rows.iter().find(|row| row.is_null()) {
+        return Err(missing_field(
+            Some(row),
+            if inventory {
+                "profile.service"
+            } else {
+                "r.service"
+            },
+        ));
+    }
+    Ok(rows)
+}
+
 pub(crate) struct SdkGrant {
     pub read_only: bool,
     pub json: Box<serde_json::value::RawValue>,
@@ -97,6 +140,9 @@ impl Hub {
     }
     pub(crate) fn require_management(&self) -> Result<()> {
         let listing = self.listing()?;
+        if listing.is_null() {
+            return Err(missing_field(Some(listing), "l.canManageProfiles"));
+        }
         if listing.get("canManageProfiles").is_none() {
             return Err(config(format!(
                 "The vault hub at {} does not support managing profiles from an agent\nSuggestion: Update the hub to agentio 2.5 or later",
@@ -318,11 +364,11 @@ impl Hub {
         let path = a.path.iter().map(String::as_str).collect::<Vec<_>>();
         if matches!(path.as_slice(), ["vault", "status"]) {
             let listing = self.listing().ok();
-            let manage = listing.and_then(|v| v["canManageProfiles"].as_bool());
+            let manage = listing.and_then(|v| v.get("canManageProfiles"));
             if a.has("json") {
                 let mut out = json!({"v":1,"event":"vault","mode":"remote","hub":self.url,"tokenSource":self.source});
                 if let Some(flag) = manage {
-                    out["canManageProfiles"] = flag.into();
+                    out["canManageProfiles"] = flag.clone();
                 }
                 println!("{out}");
             } else {
@@ -336,7 +382,10 @@ impl Hub {
                     }
                 );
                 if let Some(flag) = manage {
-                    println!("Can manage profiles: {}", if flag { "yes" } else { "no" });
+                    println!(
+                        "Can manage profiles: {}",
+                        if js_truthy(flag) { "yes" } else { "no" }
+                    );
                 }
             }
             return Ok(());
@@ -344,24 +393,41 @@ impl Hub {
         if matches!(path[0], "vault" | "daemon" | "key" | "usage") {
             return Err(self.local_only(&path.join(" ")));
         }
-        let listing = match self.listing() {
+        if matches!(path.as_slice(), [_, "profile", "update"]) {
+            return Err(self.local_only("profile update"));
+        }
+        if matches!(
+            path.as_slice(),
+            ["profile", "add" | "remove" | "rename" | "reauth"]
+                | [_, "profile", "add" | "remove" | "rename"]
+        ) {
+            self.require_management()?;
+        }
+        let (listing, rows) = match self
+            .listing()
+            .and_then(|listing| profile_rows(listing, &path).map(|rows| (listing, rows)))
+        {
             Err(e) if path == ["doctor"] => {
                 println!(
                     "✗ Hub                — {}",
-                    e.1.replace("\nSuggestion: ", "\n    fix: ")
+                    e.1.strip_suffix("\nSuggestion: ")
+                        .unwrap_or(&e.1)
+                        .replace("\nSuggestion: ", "\n    fix: ")
                 );
                 std::process::exit(1)
             }
             result => result?,
         };
         let mut data = json!({"config":{"profiles":{}},"credentials":{}});
-        for p in listing["profiles"]
-            .as_array()
-            .ok_or_else(|| config("Invalid profile listing"))?
-        {
-            let svc = p["service"]
-                .as_str()
-                .ok_or_else(|| config("Missing service"))?;
+        for p in rows {
+            let Some(svc) = p["service"].as_str() else {
+                // A service filter ignores unrelated rows. Doctor counts
+                // all entries and only needs service IDs for CLI checks.
+                if !matches!(path.as_slice(), ["doctor"] | [_, "profile", "list"]) {
+                    return Err(config("Missing service"));
+                }
+                continue;
+            };
             data["config"]["profiles"]
                 .as_object_mut()
                 .unwrap()
@@ -383,16 +449,6 @@ impl Hub {
             .filter_map(|d| d["id"].as_str())
             .filter(|s| crate::mcp::available(s, cat))
             .collect();
-        if matches!(path.as_slice(), [_, "profile", "update"]) {
-            return Err(self.local_only("profile update"));
-        }
-        if matches!(
-            path.as_slice(),
-            ["profile", "add" | "remove" | "rename" | "reauth"]
-                | [_, "profile", "add" | "remove" | "rename"]
-        ) {
-            self.require_management()?;
-        }
         crate::profiles::check_service(cat, &data, a, &ids)?;
         if matches!(path.as_slice(), ["profile", "add"] | [_, "profile", "add"])
             && a.has("description")
@@ -410,7 +466,7 @@ impl Hub {
             }
 
             ["doctor"] => {
-                let n = crate::google::items(listing, "profiles").len();
+                let n = rows.len();
                 let rights = if manage { ", can manage profiles" } else { "" };
                 println!(
                     "✓ Hub                — {}, {n} profile(s) allowed for this token{rights}",
@@ -433,7 +489,7 @@ impl Hub {
                     &self,
                     home,
                     &data,
-                    listing["canManageProfiles"].as_bool(),
+                    listing.get("canManageProfiles"),
                     a,
                     cat,
                 );

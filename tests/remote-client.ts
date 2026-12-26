@@ -12,6 +12,7 @@ export default {apiVersion:1,id:"example",displayName:"Example",description:"Hub
 const name="dev-team_1.2~!'()* +é";
 const token=(url:string)=>"agio1."+Buffer.from(JSON.stringify({v:1,url,kid:"fixture"})).toString("base64url")+".demo";
 let mode="",calls:string[]=[],usage:string[][]=[],count=0,failures=0;
+let listingReply:(()=>Response)|undefined;
 const failuresToCheck=["proxy","malformed","missing","empty","absent","unknown","expired","locked","false","zero","blank"];
 const definition={v:1,url:"https://example.test/mcp",displayName:"Example",
   catalog:{fetchedAt:"now",fromProfile:name,hash:"test",tools:[]}};
@@ -36,6 +37,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,idleTimeout:30,async fetch(req)
  if(mode==="foreign" || (mode==="foreign-write" && req.method==="PUT"))
    return new Response(null,{status:307,headers:{location:foreign.url.href}});
  if(path==="/v1/profiles"){
+   if(listingReply)return listingReply();
    if(mode==="timeout")await Bun.sleep(20000);
    const profiles=["secrets","whatsapp","custom"].map(service=>({service,name,readOnly:false,hasCredentials:true}));
    if(mode.startsWith("encoded-")){
@@ -163,6 +165,35 @@ try{
    await check("profile","rename","secrets",name,"second");
    await check("profile","remove","secrets",name);
  }
+ // Discovery and dispatch share the same failed request. In particular,
+ // management checks must fail before any mutation or credential request.
+ for(const [label,reply] of Object.entries({
+   invalidJson:()=>new Response("<html>Proxy error</html>"),
+   missingProfiles:()=>Response.json({}),
+   nullProfiles:()=>Response.json({profiles:null}),
+   nullRow:()=>Response.json({profiles:[null]}),
+   deniedMalformed:()=>Response.json({canManageProfiles:false}),
+   rejected:()=>Response.json({error:"Rejected"},{status:401}),
+   busy:()=>Response.json({error:"Busy",suggestion:""},{status:503}),
+ })){
+   mode=label;
+   listingReply=reply;
+   for(const args of [
+     ["profile","list"],["secrets","profile","list"],["secrets","list","--json"],
+     ["status","--json"],["doctor"],["profile","remove","secrets",name],
+     ["secrets","profile","update","--profile",name,"--description","test"],
+   ]){
+     await check(...args);
+     assert.deepEqual(calls,["GET /v1/profiles"]);
+   }
+ }
+ mode="nullManagement";
+ listingReply=()=>Response.json({profiles:[],canManageProfiles:null});
+ await check("vault","status");
+ await check("vault","status","--json");
+ await check("status","--json");
+ await check("profile","remove","secrets",name);
+ listingReply=undefined;
  mode="loop";
  await check("profile","list");
  for(mode of ["foreign","foreign-write"]){
