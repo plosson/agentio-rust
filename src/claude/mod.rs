@@ -135,19 +135,15 @@ pub fn run(ctx: &Context) -> Result<()> {
     let prompt = a.arg(0)?.to_owned();
     let token = text(c, "token");
     let dir = tempfile::tempdir()?;
-    let mut cmd = Tool::Claude.command()?;
-    cmd.current_dir(dir.path())
-        .env_clear()
-        .env("HOME", dir.path())
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env(
-            if c["kind"] == "apiKey" {
-                "ANTHROPIC_API_KEY"
-            } else {
-                "CLAUDE_CODE_OAUTH_TOKEN"
-            },
-            token,
-        );
+    let mut cmd = Tool::Claude.prompt_command(dir.path())?;
+    cmd.current_dir(dir.path()).env(
+        if c["kind"] == "apiKey" {
+            "ANTHROPIC_API_KEY"
+        } else {
+            "CLAUDE_CODE_OAUTH_TOKEN"
+        },
+        token,
+    );
     cmd.args([
         "-p",
         "--output-format",
@@ -175,7 +171,8 @@ pub fn run(ctx: &Context) -> Result<()> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let clean = |s: &str| ask::clean_error(s, [token]);
-    let Some(v) = serde_json::from_str::<Value>(stdout.trim_matches(js_space))
+    let raw = stdout.trim_matches(js_space);
+    let Some(v) = json_for_output(raw)
         .ok()
         .filter(|v| v.is_object() || v.is_array())
     else {
@@ -192,7 +189,8 @@ pub fn run(ctx: &Context) -> Result<()> {
             },
         ));
     };
-    if !output.status.success() || js_truthy(&v["is_error"]) {
+    if !output.status.success() || js_truthy(&v["is_error"]) || ask::overflowed(raw, &v, "is_error")
+    {
         let mut msg = clean(v["result"].as_str().unwrap_or(&stderr));
         if msg.is_empty() {
             msg = "unknown error".into()
@@ -242,10 +240,16 @@ pub fn run(ctx: &Context) -> Result<()> {
         model,
         &v["usage"],
         v["total_cost_usd"].as_number(),
-        v["duration_ms"]
-            .as_number()
-            .cloned()
-            .unwrap_or_else(|| 0.into()),
+        if ask::overflowed(raw, &v, "duration_ms") {
+            None
+        } else {
+            Some(
+                v["duration_ms"]
+                    .as_number()
+                    .cloned()
+                    .unwrap_or_else(|| 0.into()),
+            )
+        },
     );
     Ok(())
 }

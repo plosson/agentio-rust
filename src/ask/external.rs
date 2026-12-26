@@ -39,6 +39,37 @@ impl Tool {
         let path=self.path().ok_or_else(||config(format!("The {name} CLI ({label}) is not installed on this machine; agentio runs it with the profile's credentials\nSuggestion: Install it with `{install}`, check with `{name} --version`, then run the same agentio command again")))?;
         Ok(Command::new(path))
     }
+    pub fn prompt_command(&self, home: &std::path::Path) -> Result<Command> {
+        let mut command = self.command()?;
+        command.env_clear().env("HOME", home);
+        // Keep network and locale settings without exposing vault variables,
+        // unrelated credentials or provider endpoint overrides.
+        for key in [
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TERM",
+            "TMPDIR",
+            "TZ",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "NODE_EXTRA_CA_CERTS",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        Ok(command)
+    }
     pub fn run(&self, command: &mut Command, input: String) -> Result<Output> {
         run(command, input, self.info().0, Duration::from_secs(600))
     }

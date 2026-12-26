@@ -88,18 +88,33 @@ pub(crate) fn clean_error<'a>(message: &str, secrets: impl IntoIterator<Item = &
     String::from_utf16_lossy(&units)
 }
 
+// json_for_output maps overflowing numbers to their serialized value (null).
+// For fields inspected before serialization, distinguish this from a literal
+// null. Only re-read the raw object when the field is present and null.
+pub(crate) fn overflowed(raw: &str, value: &Value, key: &str) -> bool {
+    if value.get(key) != Some(&Value::Null) {
+        return false;
+    }
+    type Fields<'a> = std::collections::HashMap<String, &'a serde_json::value::RawValue>;
+    serde_json::from_str::<Fields<'_>>(raw)
+        .is_ok_and(|fields| fields.get(key).is_some_and(|v| v.get() != "null"))
+}
+
 pub(crate) fn print_answer(
     a: &Args,
     answer: &str,
     model: Option<&str>,
     usage: &Value,
     cost: Option<&serde_json::Number>,
-    duration: serde_json::Number,
+    duration: Option<serde_json::Number>,
 ) {
     if a.has("json") {
         println!(
             "{}",
-            json!({"answer":answer,"model":model,"usage":usage,"costUsd":cost,"durationMs":duration})
+            js_json(
+                &json!({"answer":answer,"model":model,"usage":usage,"costUsd":cost,"durationMs":duration}),
+                false
+            )
         );
     } else {
         print!("{answer}");
@@ -114,7 +129,7 @@ fn codex_events(stdout: &[u8]) -> Result<(Value, Option<String>)> {
     let mut error: Option<String> = None;
     let stdout = stdout.strip_prefix(b"\xef\xbb\xbf").unwrap_or(stdout);
     for line in String::from_utf8_lossy(stdout).lines() {
-        let Ok(mut event) = serde_json::from_str::<Value>(line) else {
+        let Ok(mut event) = json_for_output(line) else {
             continue;
         };
         if event.is_null() {
@@ -124,7 +139,9 @@ fn codex_events(stdout: &[u8]) -> Result<(Value, Option<String>)> {
             ));
         }
         let message = match event["type"].as_str() {
-            Some("turn.completed") if js_truthy(&event["usage"]) => {
+            Some("turn.completed")
+                if js_truthy(&event["usage"]) || overflowed(line, &event, "usage") =>
+            {
                 usage = event["usage"].take();
                 continue;
             }
@@ -164,17 +181,10 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
     let home = tempfile::tempdir()?;
     let cwd = tempfile::tempdir()?;
     let path = home.path().join("answer.txt");
-    let mut command = Tool::Codex.command()?;
+    let mut command = Tool::Codex.prompt_command(home.path())?;
     command
         .current_dir(cwd.path())
-        .env_clear()
-        .env("CODEX_HOME", home.path())
-        .env("HOME", home.path());
-    for key in ["PATH", "LANG", "LC_ALL", "TERM", "TMPDIR"] {
-        if let Some(v) = std::env::var_os(key) {
-            command.env(key, v);
-        }
-    }
+        .env("CODEX_HOME", home.path());
     match c["kind"].as_str() {
         Some("apiKey") if c["apiKey"].is_string() => {
             command.env("CODEX_API_KEY", c["apiKey"].as_str().unwrap());
@@ -275,7 +285,7 @@ pub fn chatgpt(ctx: &Context) -> Result<()> {
         model,
         &usage,
         None,
-        (start.elapsed().as_millis() as u64).into(),
+        Some((start.elapsed().as_millis() as u64).into()),
     );
     Ok(())
 }

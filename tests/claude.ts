@@ -7,7 +7,7 @@ const api="sk-ant-api-synthetic",oauth="sk-ant-oat-synthetic";
 let count=0;
 function run(client:string[],args:string[],input=""){
   const env={...process.env,PATH:home+":"+process.env.PATH,HOME:home,AGENTIO_HOME:home+(client===rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic claude vault",NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",
-    ANTHROPIC_API_KEY:"ambient",CLAUDE_CODE_OAUTH_TOKEN:"ambient",ANTHROPIC_AUTH_TOKEN:"ambient",ANTHROPIC_BASE_URL:"https://invalid.invalid",CLAUDE_CODE_USE_VERTEX:"1",CLAUDE_CODE_USE_FOUNDRY:"1",CLAUDE_CODE_USE_BEDROCK:"1"};
+    HTTPS_PROXY:"http://proxy.invalid:8031",no_proxy:"localhost,127.0.0.1",SSL_CERT_DIR:"/etc/ssl/certs",ANTHROPIC_API_KEY:"ambient",CLAUDE_CODE_OAUTH_TOKEN:"ambient",ANTHROPIC_AUTH_TOKEN:"ambient",ANTHROPIC_BASE_URL:"https://invalid.invalid",CLAUDE_CODE_USE_VERTEX:"1",CLAUDE_CODE_USE_FOUNDRY:"1",CLAUDE_CODE_USE_BEDROCK:"1"};
   rmSync(log,{force:true});
   const proc=Bun.spawnSync([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",timeout:10000});
   const out=proc.stdout.toString(),err=proc.stderr.toString();
@@ -34,6 +34,8 @@ compare([...setup,"--method"," paste ","--token",oauth,"--profile","subscriber"]
 writeFileSync(stub,`#!/usr/local/bin/bun
 import {writeFileSync,readdirSync} from 'node:fs';
 const e=process.env, args=process.argv.slice(2), input=await Bun.stdin.text();
+if(e.HTTPS_PROXY!=="http://proxy.invalid:8031"||e.no_proxy!=="localhost,127.0.0.1"||e.SSL_CERT_DIR!=="/etc/ssl/certs")process.exit(98);
+if(e.HOME!=="${home}"&&(e.AGENTIO_HOME||e.AGENTIO_PASSPHRASE))process.exit(97);
 const kind=e.ANTHROPIC_API_KEY==="${api}"&&!e.CLAUDE_CODE_OAUTH_TOKEN?"api":e.CLAUDE_CODE_OAUTH_TOKEN==="${oauth}"&&!e.ANTHROPIC_API_KEY?"oauth":"bad";
 const ambient=!!(e.ANTHROPIC_AUTH_TOKEN||e.ANTHROPIC_BASE_URL||e.CLAUDE_CODE_USE_BEDROCK||e.CLAUDE_CODE_USE_VERTEX||e.CLAUDE_CODE_USE_FOUNDRY);
 writeFileSync("${log}",JSON.stringify({kind,ambient,cwd:!readdirSync(".").length,args,input}));
@@ -46,6 +48,19 @@ for(const flag of ["model","effort","system"])compare([...ask,"--"+flag," "]);
 compare(["ask","\ufeff"]);
 compare(["ask"," "]);
 for(const json of [[],["--json"]]){
+  for(const raw of [
+    '{"result":"ok","usage":{"z":1.0,"12":9007199254740993,"2":-0,"usd":1e-6},"duration_ms":42.0,"total_cost_usd":1e-7}',
+    '{"result":"ok","usage":{"input":1e400,"literal":"1e400"},"duration_ms":-1e400,"total_cost_usd":1e400}',
+    '{"result":"ok","usage":[1e400],"duration_ms":null}',
+    '{"result":"ok","extra":1e400,"duration_ms":3.25}'
+  ]){
+    reply(raw);
+    compare([...ask,...json],"",true);
+  }
+  for(const raw of ['{"result":"no","is_error":1e400}', '{"result":"denied","is_error":true,"api_error_status":401,"ignored":1e400}']){
+    reply(raw);
+    compare([...ask,...json]);
+  }
   reply({result:"hello",modelUsage:{z:{},a:{}},usage:{input_tokens:2},duration_ms:4,total_cost_usd:0.02});
   compare(["ask","\ufeff hello ","--profile","subscriber",...json],"\ufeff body \ufeff",true);
   compare([...ask,...json],"  extra  ",true);
