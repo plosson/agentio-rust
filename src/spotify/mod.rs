@@ -187,11 +187,10 @@ impl Api<'_> {
                 return Ok(Value::Null);
             }
             if !json_response {
-                return Ok(
-                    serde_json::from_str(&raw).unwrap_or_else(|_| Value::String(raw.into_owned()))
-                );
+                return Ok(parse_bounded(raw.as_bytes())
+                    .unwrap_or_else(|_| Value::String(raw.into_owned())));
             }
-            return serde_json::from_str(&raw)
+            return parse_bounded(raw.as_bytes())
                 .map_err(|err| errors::invalid_response(&raw, &err, self.token));
         }
     }

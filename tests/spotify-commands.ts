@@ -105,6 +105,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path==="/me"||req.method!=="GET")return new Response(null,{
       status:Number(mode.slice(5))||307,headers:{location:"/v1/moved?from=api"}});
   }
+  if(mode.startsWith("deep-")){
+    const extra="[".repeat(511)+"null"+"]".repeat(511);
+    const failed=mode==="deep-error";
+    const body=failed?'{"error":{"message":"Rejected after parsing"}':'{"id":"owner","display_name":"Demo"';
+    return new Response(body+',"extra":'+extra+'}',{status:failed?403:200,
+      headers:{"content-type":mode==="deep-text"?"text/plain":"application/json"}});
+  }
   if(mode==="large-error")return Response.json({extra:"x".repeat(70000),error:{message:"Failure after metadata"}},{status:400});
   if(mode==="large-quota")return fail(429,"x".repeat(70000)+"QUOTA_EXCEEDED");
   if(mode==="invalid-utf8")return new Response(Buffer.concat([Buffer.from('{"id":"owner","display_name":"A'),Buffer.from([255]),Buffer.from('B"}')]),{headers:{"Content-Type":"application/json"}});
@@ -337,6 +344,9 @@ async function checkValidation(){
   }
 }
 try{
+  for(const mode of ["deep-error","deep-json","deep-text"]){
+    for(const flags of [[],["--json"]])await check(["account",...flags],mode);
+  }
   for(const mode of ["cut:200","cut:403","cut:429","cut:503","cut:200:chunked","cut:429:chunked"]){
     for(const args of [["account"],["library","save","spotify:track:song"],["player","pause"],
       ["player","queue","add","spotify:track:song","spotify:track:another"]])await check(args,mode);

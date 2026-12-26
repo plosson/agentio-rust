@@ -47,6 +47,13 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     delete fields.code_verifier;
     calls.push({path,method:req.method,fields,accept:req.headers.get("accept"),challenge:verifier?createHash("sha256").update(verifier).digest("base64url"):undefined});
     if(verifier)assert.match(verifier,/^[\w-]{86}$/);
+    if(scenario==="malformed-token")return new Response(JSON.stringify({access_token:access,refresh_token:refresh}).slice(0,-1));
+    if(scenario.startsWith("nested-")){
+      const depth=scenario==="nested-limit"?512:200;
+      const fields=scenario==="nested-invalid"?{error:"invalid_grant"}:{access_token:access,refresh_token:refresh,expires_in:3600};
+      const metadata="[".repeat(depth)+"null"+"]".repeat(depth);
+      return new Response(JSON.stringify(fields).slice(0,-1)+',"extra":'+metadata+'}',{status:scenario==="nested-invalid"?400:200});
+    }
     if(scenario==="null-token")return Response.json(null);
     if(scenario==="null-error")return Response.json(null,{status:400});
     if(scenario==="no-grant")return Response.json({});
@@ -240,6 +247,19 @@ async function compare(args:string[],mode:string,ok:boolean,input=code+"\n"){
   count++;
 }
 try{
+  for(const mode of ["nested-success","nested-invalid"]){
+    await compare([...setup,"--client-id",client,"--read-only"],mode,mode==="nested-success");
+    await compare(renew,mode,mode==="nested-success");
+    await compare(account,mode,mode==="nested-success","");
+  }
+  // The Rust decoder has a finite depth limit. The shared runner verifies
+  // that a failed exchange neither prints either token nor changes the vault.
+  for(const mode of ["nested-limit","malformed-token"]){
+    scenario=mode;
+    const failure=await run(true,renew,code+"\n");
+    assert.notEqual(failure.status,0);
+    assert.match(failure.err,/Invalid JSON response/);
+  }
   for(const scopes of [undefined,null,"read write",{},["read",null,false,123,["a","b"],{}]]){
     accountSeed=await seed({...legacy,accessToken:access,expiryDate:Date.now()+86400000,scopes});
     await compare(["spotify","account"],"stored-scopes",Array.isArray(scopes),"");

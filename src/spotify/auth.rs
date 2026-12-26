@@ -29,7 +29,19 @@ fn tokens(endpoint: &str, existing: Option<&Value>, fields: &[(&str, &str)]) -> 
     let status = res.status();
     let raw = services::response_bytes(res.body_mut(), 1024 * 1024, "Spotify token")?;
     let raw = services::fetch_text(&raw);
-    let parsed = serde_json::from_str::<Value>(&raw);
+    let parsed = parse_bounded(raw.as_bytes());
+    // If a structured response is malformed or too deep, we cannot
+    // reliably extract newly issued tokens to redact from diagnostics.
+    // Keep ordinary plain-text provider errors, but never echo that body.
+    if parsed.is_err() && raw.trim_start().starts_with(['{', '[']) {
+        return Err(Error(
+            crate::services::http_code(status.as_u16()),
+            format!(
+                "Spotify token request failed ({}): Invalid JSON response",
+                status.as_u16()
+            ),
+        ));
+    }
     let valid_json = parsed.is_ok();
     let v = parsed.unwrap_or_default();
     if valid_json && v.is_null() {
