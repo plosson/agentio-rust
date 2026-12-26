@@ -7,6 +7,14 @@ assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/picsi-"),out=home+"/out.png",source=home+"/Source.JPEG",target=home+"/target.webp";
 const token="synthetic-picsi-session",ticket="synthetic-slot+/=";
 const bytes=Buffer.from([1,0,254,1,55]);
+// Synthetic bytes only. The 30 MiB input limit does not apply to a result.
+const largeSize=64*1024*1024+53,inlineSize=2*1024*1024+2;
+function resultBytes(size:number){
+ const data=Buffer.alloc(size,0xb7);
+ for(let i=0;i<size;i+=8191)data[i]=i%251;
+ data[size-1]=0x42;
+ return data;
+}
 writeFileSync(source,bytes);
 writeFileSync(target,"target fixture");
 writeFileSync(home+"/empty.png","");
@@ -24,6 +32,12 @@ async function respond(req:Request):Promise<Response>{
    calls.push([path,req.method]);
    if(mode==="chain"&&calls.length<27)return Response.redirect(server.url.origin+"/files/hop"+calls.length,307);
    if(mode==="redirect"&&path!=="/files/final")return Response.redirect(server.url.origin+"/files/final",302);
+   if(mode==="large"||mode==="compressed"){
+     const data=resultBytes(largeSize);
+     return mode==="large"?new Response(data,{headers:{"Content-Type":"image/webp"}}):
+       new Response(Bun.gzipSync(data),{headers:{"Content-Type":"image/jpeg","Content-Encoding":"gzip"}});
+   }
+   if(mode.startsWith("broken-result-")&&mode.endsWith("-large"))return new Response(resultBytes(2*1024*1024),{headers:{"Content-Type":"image/png"}});
    if(mode==="gone")return new Response("denied",{status:404});
    if(mode==="race-download")writeFileSync(out,"existing");
    return new Response(mode==="empty"?new Uint8Array():bytes,{headers:{"Content-Type":mode==="html"?"text/html":"IMAGE/PNG; charset=binary"}});
@@ -77,7 +91,8 @@ async function respond(req:Request):Promise<Response>{
  if(mode==="race")writeFileSync(out,"existing");
  const outputs:Record<string,string>={inline:"data:image/png;base64,"+bytes.toString("base64"),invalid:"not an address",unsafe:"http://example.test/x",scheme:"data:text/plain;base64,QQ==",missing:""};
  const origin=mode.startsWith("broken-")?broken.origin:server.url.origin;
- const output=mode.startsWith("base64:")?"data:image/png;base64,"+mode.slice(7):outputs[mode]??origin+"/files/result";
+ const output=mode==="embedded"?"data:image/png;base64,"+resultBytes(inlineSize).toString("base64"):
+   mode.startsWith("base64:")?"data:image/png;base64,"+mode.slice(7):outputs[mode]??origin+"/files/result";
  return Response.json({code:0,data:{output,extra:mode==="deep-result"?nestedMetadata:undefined,userInfo:mode==="no-credits"?{creditsAll:9}:account}});
 }
 const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch:respond});
@@ -103,7 +118,14 @@ async function run(args:string[],rust:boolean,input=""){
  const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
  assert(stdout!==undefined&&![token,ticket].some(s=>stdout.includes(s)||err.includes(s)),"credential exposed");
  assert(!readdirSync(home).some(p=>p.startsWith(".tmp")),"leaked temporary file");
- return {status,stdout,err,calls:calls.slice(),saved:existsSync(out)?[readFileSync(out,"hex"),statSync(out).mode&0o777]:null};
+ let saved=null;
+ if(existsSync(out)){
+   const content=readFileSync(out);
+   const size=mode==="embedded"?inlineSize:mode==="large"||mode==="compressed"?largeSize:0;
+   if(size)assert(content.equals(resultBytes(size)),"Result bytes differ");
+   saved=[size?content.length:content.toString("hex"),statSync(out).mode&0o777];
+ }
+ return {status,stdout,err,calls:calls.slice(),saved};
 }
 const commands:string[]=require("../catalog.json").docs.commands.map(c=>c.command).filter(c=>c.startsWith("agentio picsi "));
 const covered=new Set<string>();
@@ -135,6 +157,9 @@ await compare(["profile","add"],"",false,"missing-browser");
 await compare(setup,"deep",true,"nested");
 await compare(["profile","remove"],"",true,"nested");
 await compare(setup);
+const swap=["swap","--source",source,"--target",target,"-o",out];
+for(const scenario of ["large","compressed","embedded"])await compare([...swap,"--json"],scenario);
+
 await compare(["profile","add","--token","\ufeff"+token+"\ufeff"],"",true,"trimmed");
 await compare(["profile","remove"],"",true,"trimmed");
 // A disposable stand-in verifies the separate browser profile and its cleanup.
@@ -257,7 +282,6 @@ for(const flags of [[],["--json"]]){
  for(const mode of ["","minimal","unusual","bom","numeric","deep","radix"])await compare(["account",...flags],mode);
  for(const mode of ["empty","empty204","invalid","malformed","anonymous","expired","redirect","400","401","403","404","429","502"])await compare(["account",...flags],mode,false);
 }
-const swap=["swap","--source",source,"--target",target,"-o",out];
 mode="encoded-refusal";
 const denied=await run(["picsi",...swap,"--profile","demo","--json"],true);
 assert.equal(denied.status,5);
@@ -265,6 +289,7 @@ assert.equal(JSON.parse(denied.stdout).message,"Picsi: rejected [redacted]");
 assert.equal(denied.saved,null);
 await compare(swap);
 for(const framing of ["length","chunked"]){
+ await compare([...swap,"--json"],"broken-result-"+framing+"-large",false);
  for(const phase of ["info","token","image","result"]){
    await compare([...(phase==="info"?["account"]:swap),"--json"],"broken-"+phase+"-"+framing,false);
  }

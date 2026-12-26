@@ -332,20 +332,24 @@ pub(crate) fn response_bytes(
         .limit(limit)
         .read_to_vec()
         .map(zeroize::Zeroizing::new)
-        .map_err(|error| {
-            if let ureq::Error::BodyExceedsLimit(n) = error {
-                return Error("API_ERROR", format!("{source} response exceeds {n} bytes"));
-            }
-            let detail = transport_detail(error);
-            if detail.is_empty() {
-                Error(
-                    "NETWORK_ERROR",
-                    format!("Could not read the {source} response"),
-                )
-            } else {
-                Error("UNKNOWN_ERROR", detail.trim_start_matches(": ").into())
-            }
-        })
+        .map_err(|error| response_read_error(error, source))
+}
+
+// Keep response diagnostics identical when a client streams the body
+// into a private file instead of collecting it into a byte vector.
+pub(crate) fn response_read_error(error: ureq::Error, source: &str) -> Error {
+    if let ureq::Error::BodyExceedsLimit(n) = error {
+        return Error("API_ERROR", format!("{source} response exceeds {n} bytes"));
+    }
+    let detail = transport_detail(error);
+    if detail.is_empty() {
+        Error(
+            "NETWORK_ERROR",
+            format!("Could not read the {source} response"),
+        )
+    } else {
+        Error("UNKNOWN_ERROR", detail.trim_start_matches(": ").into())
+    }
 }
 
 /// For clients that explicitly catch response.text() failures and use an

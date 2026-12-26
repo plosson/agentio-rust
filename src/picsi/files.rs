@@ -108,7 +108,7 @@ fn check_url(url: &url::Url) -> Result<()> {
     Ok(())
 }
 impl Client<'_> {
-    pub(super) fn download(&self, s: &str) -> Result<Zeroizing<Vec<u8>>> {
+    pub(super) fn download<'a>(&self, s: &'a str) -> Result<Box<dyn Read + 'a>> {
         let unsupported = || api_error("Picsi returned an unsupported image address");
         if let Some((mime, data)) = s
             .strip_prefix("data:")
@@ -137,10 +137,10 @@ impl Client<'_> {
                 NO_PAD.with_decode_allow_trailing_bits(true),
             );
             let end = input.len() - usize::from(input.len() % 4 == 1);
-            return DECODER
-                .decode(&input[..end])
-                .map(Zeroizing::new)
-                .map_err(|_| unsupported());
+            return Ok(Box::new(base64::read::DecoderReader::new(
+                &input.as_bytes()[..end],
+                &DECODER,
+            )));
         }
         let mut url =
             url::Url::parse(s).map_err(|_| api_error("Picsi returned an invalid image address"))?;
@@ -159,7 +159,7 @@ impl Client<'_> {
                 .checked_sub(start.elapsed())
                 .ok_or_else(network)?;
             let agent = crate::services::http_agent(remaining);
-            let mut r = agent.get(url.as_str()).call().map_err(|_| network())?;
+            let r = agent.get(url.as_str()).call().map_err(|_| network())?;
             let status = r.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308)
                 && let Some(location) = r.headers().get("location")
@@ -185,7 +185,7 @@ impl Client<'_> {
                     "Picsi returned a download that is not a supported image",
                 ));
             }
-            return crate::services::response_bytes(r.body_mut(), 64 * 1024 * 1024, "Picsi image");
+            return Ok(Box::new(r.into_body().into_reader()));
         }
         Err(network())
     }
@@ -196,17 +196,35 @@ impl Client<'_> {
         mut file: tempfile::NamedTempFile,
     ) -> Result<PathBuf> {
         let dest = destination(a)?;
-        let bytes = self.download(output)?;
-        if bytes.is_empty() {
-            return Err(api_error("Picsi returned an empty image"));
-        }
+        let mut source = self.download(output)?;
         let failed = || {
             api_error(&format!(
                 "Could not save the swapped image to {}{RECOVER}",
                 dest.display()
             ))
         };
-        file.write_all(&bytes).map_err(|_| failed())?;
+        // The preflight reservation remains private until EOF. Keep read
+        // and write failures distinct so a disk error carries recovery advice.
+        let mut buffer = Zeroizing::new([0u8; 32 * 1024]);
+        let mut empty = true;
+        loop {
+            let count = match source.read(&mut *buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(crate::services::response_read_error(
+                        e.into(),
+                        "Picsi image",
+                    ));
+                }
+            };
+            file.write_all(&buffer[..count]).map_err(|_| failed())?;
+            empty = false;
+        }
+        if empty {
+            return Err(api_error("Picsi returned an empty image"));
+        }
         file.persist_noclobber(&dest).map_err(|e| {
             if e.error.kind() == std::io::ErrorKind::AlreadyExists {
                 occupied(&dest)

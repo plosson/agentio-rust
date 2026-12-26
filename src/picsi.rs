@@ -1,5 +1,4 @@
 use crate::{cli::*, google::text, plugins::Context, profiles};
-use base64::Engine;
 #[cfg(test)]
 mod comparison;
 mod files;
@@ -248,6 +247,7 @@ impl<'a> Client<'a> {
             Some((&format!("multipart/form-data; boundary={boundary}"), &form)),
             Some(token),
         )?;
+        drop(form);
         let d = &v["data"];
         let output = text(d, "output");
         if v["code"].as_f64() != Some(0.) || output.is_empty() {
