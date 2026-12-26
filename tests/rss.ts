@@ -32,6 +32,16 @@ const atom='<feed xmlns="http://www.w3.org/2005/Atom"><title type="text">Atom</t
   '<entry><title>Second</title><link href="second"/><updated>2026-03-15T11:22:33Z</updated><summary>Excerpt</summary></entry>'+
   '<entry><title>XHTML</title><content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>hello<br/>world</p><p>again &amp; again</p></div></content></entry></feed>';
 const rdf='<rdf:RDF xmlns:rdf="urn:rdf"><channel><title>RDF</title></channel><item rdf:about="site"><title>One</title><link>link</link><dc:date>2025-01-01</dc:date></item></rdf:RDF>';
+const legacyDates=["03/14/2026 10:00 AM","March 14, 2026 9:15 PM","2026/03/15 02:05:00","Mar 15 2026 12:30 PST","Sun Mar 15 2026 10:30:00 GMT+0200 (Local)"];
+const legacyAtom='<feed><title>History</title>'+legacyDates.map((date,i)=>'<entry><title>Entry '+i+'</title><published>'+date+'</published></entry>').join("")+'</feed>';
+const richAtom='<feed xmlns="http://www.w3.org/2005/Atom"><title>Layout</title>'+
+  '<entry><title>Rich</title><content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml" class="article">'+
+  '<p>first</p><h2>heading</h2><p>second</p><hr/><p>third</p><aside>before<b>bold</b>after</aside></div></content></entry>'+
+  '<entry><title>Whitespace</title><content type="xhtml"><div><p>   </p><p class="empty"> </p><br/></div></content></entry>'+
+  '<entry><title>External</title><content src="https://example.test/text"/></entry>'+
+  '<entry><title>Namespaces</title><content type="xhtml"><section data-a="&quot;" xmlns:m="urn:test" m:title="a > b" data-b="end"><m:x>Yes</m:x></section></content></entry>'+
+  '<entry><title>Inline</title><content type="xhtml"><div><a title="a &amp; b &gt; c" href="relative">here</a></div></content></entry></feed>';
+const brokenLink="<feed><title>Invalid link</title><link>https://site.test</link></feed>";
 const calls:string[][]=[];
 let count=0;
 const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
@@ -64,6 +74,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
     case "/declaration":return xml('<!DOCTYPE rss>'+rss().split("?>")[1]);
     case "/extensionFeed":return xml(rss("<item><title>Feed</title><custom:thing>yes</custom:thing></item>"));
 
+    case "/rich":return xml(richAtom);
+    case "/datesAtom":return xml(legacyAtom);
+    case "/datesRSS":return xml(rss(legacyDates.map((date,i)=>'<item><title>Raw '+i+'</title><pubDate>'+date+'</pubDate></item><item><title>ISO '+i+'</title><dc:date>'+date+'</dc:date></item>').join("")));
+    case "/linkFallback":return xml(brokenLink);
+    case "/linkFallback/feed":return xml(rss());
+    case "/badFeedLink":return calls.length===1?xml(atom):xml(brokenLink);
+    case "/badEntryLink":return calls.length===1?xml(atom):xml('<feed><entry><link/><link rel="alternate" href="ok"/></entry></feed>');
+    case "/laterLink":return xml('<feed><entry><link rel="alternate" href="ok"/><link/></entry></feed>');
+    case "/badSelfLink":return calls.length===1?xml(atom):xml('<feed><link rel="alternate" href="ok"/><link/></feed>');
+    case "/badRdf":return calls.length===1?xml(rdf):xml('<rdf:RDF xmlns:rdf="urn:rdf"><item/></rdf:RDF>');
     case "/news":case "/fallback/atom.xml":case "/sub/my-feed":return xml(rss());
     case "/legacy":return xml(rss().replace('version="2.0"','version="0.91"'));
     case "/rdf":return xml(rdf);
@@ -99,6 +119,12 @@ async function compare(path:string,op:string,flags:string[]=[],ok=true){
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
   count++;
 }
+await compare("rich","articles");
+for(const id of ["Rich","Whitespace","External","Inline","Namespaces"])await compare("rich","get",[id]);
+for(const path of ["linkFallback","laterLink","datesRSS","datesAtom"])await compare(path,"articles");
+for(const path of ["badFeedLink","badEntryLink","badSelfLink","badRdf"])await compare(path,"info",[],false);
+for(const value of legacyDates)await compare("datesRSS","articles",["--since",value]);
+await compare("datesAtom","get",["Entry 1"]);
 await compare("entities","get",["chars"]);
 for(const path of ["entities","chain","htmlChain","choices","extensions","extensionFeed","clock","utf16","ascii","parameter","declaration"]){
   await compare(path,"info");
@@ -121,6 +147,8 @@ for(const path of ["unknown","missing","broken","badxml","notfeed"])await compar
 if(env.TZ!=="Europe/Brussels"){
   env.TZ="Europe/Brussels";
   await compare("clock","articles");
+  await compare("datesAtom","articles");
+  await compare("datesRSS","articles",["--since",legacyDates[0]]);
   await compare("news","articles",["--since","2026-03-14T08:30"]);
 }
 server.stop(true);

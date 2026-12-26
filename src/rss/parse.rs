@@ -47,62 +47,109 @@ fn direct(node: Node<'_, '_>) -> String {
 fn field(node: Node<'_, '_>, key: &str) -> String {
     child(node, key).map(direct).unwrap_or_default()
 }
-fn atom_link(node: Node<'_, '_>) -> String {
-    let mut links = node.children().filter(|&n| tag(n) == "link");
-    links
-        .clone()
-        .find(|n| n.attribute("rel") == Some("alternate"))
-        .or_else(|| links.next())
-        .and_then(|n| n.attribute("href"))
-        .unwrap_or_default()
-        .into()
+// rss-parser scans links in document order until it finds the requested
+// relation. Only the inspected links need an XML attribute map.
+fn atom_link(node: Node<'_, '_>, relation: &str, fallback: usize) -> Result<String> {
+    let mut default = "";
+    for (index, link) in node.children().filter(|&n| tag(n) == "link").enumerate() {
+        if !has_attributes(link) {
+            return Err(parse_error(
+                "TypeError: undefined is not an object (evaluating 'links[i].$.rel')",
+            ));
+        }
+        let href = link.attribute("href").unwrap_or_default();
+        if link.attribute("rel") == Some(relation) {
+            return Ok(href.into());
+        }
+        if index == fallback {
+            default = href;
+        }
+    }
+    Ok(default.into())
+}
+
+// roxmltree separates namespace declarations from regular attributes.
+// Read only their original order from the already validated start tag.
+// The parser still supplies every decoded value.
+fn attribute_names<'a>(node: Node<'_, 'a>) -> impl Iterator<Item = &'a str> {
+    let source = &node.document().input_text()[node.range()];
+    let mut rest = &source[1 + tag(node).len()..];
+    std::iter::from_fn(move || {
+        rest = rest.trim_start();
+        if rest.starts_with(['/', '>']) {
+            return None;
+        }
+        let (key, value) = rest.split_once('=')?;
+        let value = value.trim_start();
+        let quote = value.chars().next()?;
+        rest = value[1..].split_once(quote)?.1;
+        Some(key.trim_end())
+    })
+}
+
+fn has_attributes(node: Node<'_, '_>) -> bool {
+    node.attributes().len() > 0 || attribute_names(node).next().is_some()
 }
 
 // xml2js builds markup for structured Atom XHTML when there is no direct text.
 fn markup(node: Node<'_, '_>, name: &str, out: &mut String) {
     out.push('<');
     out.push_str(name);
-    let source = node.document().input_text();
-    for attr in node.attributes() {
-        let key = &source[attr.range_qname()];
-        let value = attr
-            .value()
+    let mut attrs = node.attributes();
+    for key in attribute_names(node) {
+        let value = if key == "xmlns" {
+            node.default_namespace()
+        } else if let Some(prefix) = key.strip_prefix("xmlns:") {
+            node.lookup_namespace_uri(Some(prefix))
+        } else {
+            attrs.next().map(|attr| attr.value())
+        };
+        let value = value
+            .unwrap_or_default()
             .replace('&', "&amp;")
             .replace('"', "&quot;")
             .replace('<', "&lt;")
-            .replace('>', "&gt;");
+            .replace('\t', "&#x9;")
+            .replace('\n', "&#xA;")
+            .replace('\r', "&#xD;");
         out.push_str(&format!(" {key}=\"{value}\""));
     }
-    for ns in node.namespaces() {
-        if node
-            .parent_element()
-            .is_some_and(|p| p.lookup_namespace_uri(ns.name()) == Some(ns.uri()))
-        {
-            continue;
-        }
-        let prefix = ns.name().map(|s| format!(":{s}")).unwrap_or_default();
-        out.push_str(&format!(
-            " xmlns{prefix}=\"{}\"",
-            ns.uri().replace('&', "&amp;").replace('"', "&quot;")
-        ));
+
+    // xml2js stores repeated element names in one array, preserving the
+    // order in which each name first appeared.
+    let mut groups = std::collections::HashMap::new();
+    let mut order = Vec::new();
+    for child in node.children().filter(Node::is_element) {
+        let key = tag(child);
+        groups
+            .entry(key)
+            .or_insert_with(|| {
+                order.push(key);
+                Vec::new()
+            })
+            .push(child);
     }
     let text = direct(node);
-    let children = node.children().filter(Node::is_element);
-    if text.is_empty() && children.clone().next().is_none() {
+    let whitespace = text.trim_matches(js_space).is_empty();
+    let keep_text = !whitespace || (!has_attributes(node) && groups.is_empty() && !text.is_empty());
+    if !keep_text && groups.is_empty() {
         out.push_str("/>");
         return;
     }
     out.push('>');
-    if !text.trim().is_empty() {
+    if keep_text {
         out.push_str(
             &text
                 .replace('&', "&amp;")
                 .replace('<', "&lt;")
-                .replace('>', "&gt;"),
-        )
+                .replace('>', "&gt;")
+                .replace('\r', "&#xD;"),
+        );
     }
-    for n in children {
-        markup(n, tag(n), out)
+    for key in order {
+        for &child in &groups[key] {
+            markup(child, key, out)
+        }
     }
     out.push_str("</");
     out.push_str(name);
@@ -113,7 +160,8 @@ fn content(node: Node<'_, '_>, key: &str) -> String {
         return String::new();
     };
     let raw = direct(n);
-    if !raw.trim().is_empty() || (!n.has_attribute("type") && !n.children().any(|c| c.is_element()))
+    if !raw.trim_matches(js_space).is_empty()
+        || (!has_attributes(n) && !n.children().any(|c| c.is_element()))
     {
         return raw;
     }
@@ -197,7 +245,7 @@ fn article(n: Node<'_, '_>, atom: bool) -> Result<Article> {
     };
     let body;
     if atom {
-        item.link = atom_link(n);
+        item.link = atom_link(n, "alternate", 0)?;
         let mut raw = field(n, "published");
         if raw.is_empty() {
             raw = field(n, "updated")
@@ -224,9 +272,7 @@ fn article(n: Node<'_, '_>, atom: bool) -> Result<Article> {
             .filter(|&c| tag(c) == "category")
             // The reference XML parser represents structured categories as
             // objects. They cannot be joined as text by the get command.
-            .map(|c| {
-                (c.attributes().len() == 0 && c.first_element_child().is_none()).then(|| direct(c))
-            })
+            .map(|c| (!has_attributes(c) && c.first_element_child().is_none()).then(|| direct(c)))
             .collect();
         body = content(n, "description");
     }
@@ -258,7 +304,10 @@ fn parse_root(root: Node<'_, '_>) -> Result<Feed> {
                 || root.namespaces().next().is_some() =>
         {
             feed.title = field(root, "title");
-            feed.link = atom_link(root);
+            feed.link = atom_link(root, "alternate", 0)?;
+            // Feed metadata also resolves the self link, even when the CLI
+            // displays the URL it discovered instead.
+            atom_link(root, "self", 1)?;
             feed.updated = field(root, "updated");
             (root, "entry")
         }
@@ -269,9 +318,14 @@ fn parse_root(root: Node<'_, '_>) -> Result<Feed> {
                     .is_some_and(|s| s.starts_with('2') || s.contains("0.9")) =>
         {
             let ch = child(root, "channel").ok_or_else(|| {
-                parse_error(
-                    "TypeError: undefined is not an object (evaluating 'xmlObj.rss.channel[0]')",
-                )
+                let channel = if tag(root) == "rdf:RDF" {
+                    "xmlObj.channel[0]"
+                } else {
+                    "xmlObj.rss.channel[0]"
+                };
+                parse_error(&format!(
+                    "TypeError: undefined is not an object (evaluating '{channel}')"
+                ))
             })?;
             feed.title = if child(ch, "title").is_some() {
                 field(ch, "title")

@@ -2,7 +2,7 @@ use crate::{
     cli::*,
     services::{FETCH_REDIRECT_LIMIT, RedirectFailure, redirect_chain},
 };
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use std::time::Duration;
 
 mod entities;
@@ -233,25 +233,18 @@ fn advertised(html: &str, base: &str) -> Option<String> {
 }
 
 fn date(raw: &str) -> Option<DateTime<Utc>> {
-    if let Some(ms) = dates::absolute_time(raw) {
-        return DateTime::from_timestamp_millis(ms);
-    }
-    let s = raw.trim_matches(js_space);
-    let plain = s.split_once(", ").map_or(s, |(_, v)| v);
-    for fmt in ["%d %b %Y %H:%M:%S %z", "%d %b %Y %H:%M %z"] {
-        if let Ok(d) = DateTime::parse_from_str(plain, fmt) {
-            return Some(d.to_utc());
-        }
-    }
-    if let Ok(d) = NaiveDateTime::parse_from_str(plain, "%d %b %Y %H:%M:%S GMT") {
-        return Some(d.and_utc());
-    }
-    for fmt in ["%Y-%m-%d", "%m/%d/%Y", "%B %e, %Y", "%d %b %Y"] {
-        if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
-            return dates::local_datetime(d.and_hms_opt(0, 0, 0)?).map(|d| d.to_utc());
-        }
-    }
-    None
+    // Keep --since, Atom timestamps and Dublin Core dates on the same
+    // calendar, including local time and named legacy offsets. Some RSS
+    // publishers include an incorrect weekday before an RFC-style date.
+    dates::date_millis(raw)
+        .or_else(|| {
+            let (weekday, date) = raw.trim_matches(js_space).split_once(", ")?;
+            if !weekday.chars().all(|c| c.is_ascii_alphabetic()) {
+                return None;
+            }
+            dates::date_millis(date)
+        })
+        .and_then(DateTime::from_timestamp_millis)
 }
 
 fn list(mut items: Vec<Article>, a: &Args, title: &str) {
