@@ -1,7 +1,7 @@
 use chrono::{DateTime, Datelike, Days, Timelike, Utc};
 
 pub(crate) fn option(raw: &str, flag: &str) -> super::Result<DateTime<Utc>> {
-    absolute_time(raw)
+    date_millis(raw)
         .and_then(DateTime::from_timestamp_millis)
         .ok_or_else(|| {
             super::invalid(format!(
@@ -19,14 +19,17 @@ pub(crate) fn date_millis(raw: &str) -> Option<i64> {
             .strip_suffix(')')
             .and_then(|s| s.split_once(" ("))
             .map_or(input, |(date, _)| date);
-        let (input, offset) = match input.rsplit_once(' ') {
-            Some((date, "GMT" | "UTC")) => (date, chrono::FixedOffset::east_opt(0)),
-            Some((date, zone)) if zone.starts_with("GMT") || zone.starts_with("UTC") => {
-                (date, Some(zone[3..].parse::<chrono::FixedOffset>().ok()?))
-            }
-            _ => (input, None),
-        };
+        let (input, offset) = legacy_zone(input);
         let (calendar, time) = match input.rsplit_once(' ') {
+            Some((date, marker))
+                if marker.eq_ignore_ascii_case("am") || marker.eq_ignore_ascii_case("pm") =>
+            {
+                let (date, clock) = date.rsplit_once(' ')?;
+                let time = ["%I:%M:%S%.f %p", "%I:%M %p"].iter().find_map(|fmt| {
+                    chrono::NaiveTime::parse_from_str(&format!("{clock} {marker}"), fmt).ok()
+                })?;
+                (date, time)
+            }
             Some((date, clock)) if clock.contains(':') => {
                 let time = ["%H:%M:%S%.f", "%H:%M"]
                     .iter()
@@ -46,6 +49,8 @@ pub(crate) fn date_millis(raw: &str) -> Option<i64> {
                 "%m/%d/%Y",
                 "%m-%d-%Y",
                 "%B %d, %Y",
+                "%B %d %Y",
+                "%b %d %Y",
                 "%d %B %Y",
                 "%b %d, %Y",
                 "%d %b %Y",
@@ -67,6 +72,34 @@ pub(crate) fn date_millis(raw: &str) -> Option<i64> {
             local_datetime(dt)?.timestamp_millis()
         })
     })
+}
+
+// Legacy JS dates accept the North American abbreviations as fixed
+// offsets, regardless of daylight saving rules on the local machine.
+fn legacy_zone(input: &str) -> (&str, Option<chrono::FixedOffset>) {
+    let Some((date, suffix)) = input.rsplit_once(' ') else {
+        return (input, None);
+    };
+    let zone = suffix.to_ascii_uppercase();
+    let hours = match zone.as_str() {
+        "GMT" | "UTC" => 0,
+        "EDT" => -4,
+        "EST" | "CDT" => -5,
+        "CST" | "MDT" => -6,
+        "MST" | "PDT" => -7,
+        "PST" => -8,
+        _ => {
+            let raw = zone
+                .strip_prefix("GMT")
+                .or_else(|| zone.strip_prefix("UTC"))
+                .unwrap_or(&zone);
+            return match raw.parse::<chrono::FixedOffset>() {
+                Ok(offset) => (date, Some(offset)),
+                Err(_) => (input, None),
+            };
+        }
+    };
+    (date, chrono::FixedOffset::east_opt(hours * 3600))
 }
 
 // Date-only ISO values use UTC. Local date-times use the host time zone,

@@ -36,7 +36,8 @@ fn directory(api: &Api, auth: &Value, rows: &[Value]) -> Result<Value> {
     let path = plugin_cache::path(&home, "slack", &scope, "directory")?;
     let now = Utc::now();
     if let Some(data) = plugin_cache::read(&path)
-        && let Ok(then) = DateTime::parse_from_rfc3339(text(&data, "fetchedAt"))
+        && let Some(then) = dates::date_millis(&js_field(&data, "fetchedAt"))
+            .and_then(DateTime::from_timestamp_millis)
         && let Some(users) = data["users"].as_object()
     {
         let age = now.signed_duration_since(then);
@@ -48,7 +49,9 @@ fn directory(api: &Api, auth: &Value, rows: &[Value]) -> Result<Value> {
                     referenced(m, &mut ids)
                 }
             }
-            if age < chrono::Duration::hours(1) || ids.iter().all(|id| users.contains_key(id)) {
+            if age < chrono::Duration::hours(1)
+                || ids.iter().all(|id| users.get(id).is_some_and(js_truthy))
+            {
                 return Ok(data["users"].clone());
             }
         }
@@ -63,7 +66,7 @@ fn directory(api: &Api, auth: &Value, rows: &[Value]) -> Result<Value> {
         }
         users[text(&u, "id")] = entry;
     }
-    plugin_cache::write(&path, &json!({"fetchedAt":iso(now),"users":users}))?;
+    plugin_cache::write(&path, &json!({"fetchedAt":iso(Utc::now()),"users":users}))?;
     Ok(users)
 }
 

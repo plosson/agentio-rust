@@ -1,3 +1,4 @@
+import {messageDates,invalidMessageDates} from "./message-dates";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {mkdtempSync,existsSync,readFileSync,writeFileSync,unlinkSync,mkdirSync,statSync,readdirSync} from "node:fs";
@@ -172,11 +173,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({messages:[row],nextPageToken:last?undefined:"next"});
   }
   if(path.endsWith("/repeat")||path.endsWith("/sparse")||(path.split("/").at(-2)==="spaces" && Object.hasOwn(malformed,path.split("/").pop()!)))return Response.json(room);
-  if(path.endsWith("/paged")||path.endsWith("/late"))return Response.json(room);
+  if(path.endsWith("/many")||path.endsWith("/paged")||path.endsWith("/late"))return Response.json(room);
   if(path.endsWith("/partial")||path.endsWith("/team")||path.endsWith("/empty")||path.endsWith("/denied"))return Response.json(room);
   if(path.endsWith("/messages")){
     const space=path.split("/").at(-2)!;
     if(Object.hasOwn(malformed,space))return Response.json(malformed[space]);
+    if(space==="many")return Response.json({messages:Array(10).fill(msg),nextPageToken:"more"});
     if(space==="repeat"){
       const row={...second,attachment:[{contentName:"photo.png",attachmentDataRef:{resourceName:"photo"}}]};
       return Response.json(q.has("pageToken")?{messages:[row]}:{messages:[row],nextPageToken:"more"});
@@ -247,13 +249,25 @@ async function check(args:string[],options:any={},seed:any=null){
   const actual=readCache();
   if(actual){
     assert.equal(statSync(cache).mode&0o777,0o600);
-    assert.ok(Date.parse(actual.fetchedAt));
-    actual.fetchedAt=expected.fetchedAt;
+    if(expected.fetchedAt!==seed?.fetchedAt){
+      assert.ok(Date.parse(actual.fetchedAt));
+      assert.notEqual(actual.fetchedAt,seed?.fetchedAt);
+      actual.fetchedAt=expected.fetchedAt;
+    }
   }
   assert.deepEqual(actual,expected);
   count++;
 }
 try{
+  for(const limit of ["0","bad","-0","10more"])
+    await check(["list","--space","many","--limit",limit]);
+  for(const limit of ["-1","-2abc","-123456789012345678901","0","NaN","2.5","", "+2"])
+    await check(["list","--space","team","--limit",limit]);
+  await check(["list","--space","denied","--limit","-3"]);
+  for(const since of [...messageDates,...invalidMessageDates]){
+    await check(["list","--space","team","--since",since,"--until","Jan 3, 2024 12:00 AM EST"]);
+    await check(["attachments","--space","team","--since",since,"--dry-run"],{invalid:invalidMessageDates.includes(since)});
+  }
   for(const space of ["nullmember","badmembers","profiles"])await check(["members","--space",space]);
   for(const op of ["members","list","attachments"]){
     await check([op,"--space","parallel",...(op==="attachments"?["--dry-run","--out",mkdtempSync("/tmp/chat-parallel-")]:[])],{resetFiles:verifyOverlap},{
@@ -285,6 +299,11 @@ try{
   await check(["send","--space","team","test"],{readOnly:true});
   for(const args of [["list","--space","spaces/x/messages/y"],["send"],["send","Hi"],["send","--json"],["send","Hi","--json"],["send","--json","absent"],["get","m1","--space","x","--format","csv"],["attachments","--space","x","--since","bad"]])await check(args,{invalid:true});
   for(const args of [["spaces"],["user","1"],["members","--space","team"],["directory","refresh"],["list","--space","team"],["get","m1","--space","team"],["send","test","--thread","t"],["send","--attachment","absent"],["download","abc"]])await check(args,{invalid:true,webhook:true});
+  for(const fetchedAt of [Date.now(),new Date().toString(),new Date().toUTCString(),"invalid"]){
+    await check(["get","m1","--space","team"],{},{
+      fetchedAt,syncToken:"current",users:{"users/1":{displayName:"Cached"}}
+    });
+  }
   for(const syncToken of ["current","expired","fresh"]){
     await check(["get","m1","--space","team"],{},{
       fetchedAt:syncToken==="fresh"?new Date().toISOString():"2020-01-01T00:00:00Z",syncToken,

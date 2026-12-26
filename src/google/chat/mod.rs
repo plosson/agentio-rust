@@ -27,16 +27,17 @@ fn pages(
     path: &str,
     key: &str,
     mut params: Vec<(&str, String)>,
-    limit: usize,
+    limit: f64,
     maximum: usize,
 ) -> Result<(Vec<Value>, bool)> {
     let mut rows = vec![];
     let mut token = String::new();
     let mut seen = std::collections::HashSet::new();
     let len = params.len();
-    while rows.len() < limit {
+    loop {
         params.truncate(len);
-        params.push(("pageSize", (limit - rows.len()).min(maximum).to_string()));
+        let size = (limit - rows.len() as f64).min(maximum as f64);
+        params.push(("pageSize", decimal_string(size)));
         if !token.is_empty() {
             params.push(("pageToken", token.clone()))
         }
@@ -58,14 +59,19 @@ fn pages(
         }
         rows.extend_from_slice(items(&v, key));
         token = text(&v, "nextPageToken").to_owned();
-        if token.is_empty() {
+        if token.is_empty() || rows.len() as f64 >= limit {
             break;
         }
         if !seen.insert(token.clone()) {
             return Err(config("Repeated page token"));
         }
     }
-    rows.truncate(limit);
+    // Chat sends the first request even for negative limits. A provider
+    // error takes precedence over JS rejecting the negative array length.
+    if limit < 0. {
+        return Err(list_error(malformed("Invalid array length")));
+    }
+    rows.truncate(limit as usize);
     Ok((rows, !token.is_empty()))
 }
 fn space(api: &Client, raw: &str) -> Result<String> {
@@ -88,7 +94,7 @@ fn space(api: &Client, raw: &str) -> Result<String> {
     {
         return Ok(name.to_owned());
     }
-    let (list, _) = pages(api, "/spaces", "spaces", vec![], usize::MAX, 100)?;
+    let (list, _) = pages(api, "/spaces", "spaces", vec![], f64::INFINITY, 100)?;
     list.iter().find(|v|directory::display(v).to_lowercase()==name.to_lowercase())
         .and_then(|v|text(v,"name").strip_prefix("spaces/")).map(String::from)
         .ok_or_else(||Error("NOT_FOUND",format!("Space not found: \"{name}\"\nSuggestion: Use \"agentio gchat spaces\" to list available spaces")))
@@ -462,14 +468,6 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
         return Ok(());
     }
     let export = op == "attachments";
-    let limit = if export {
-        usize::MAX
-    } else {
-        a.get("limit")
-            .map(|s| decimal_number(s) as usize)
-            .filter(|n| *n > 0)
-            .unwrap_or(10)
-    };
     let mut filters = vec![];
     if let Some(t) = a.get("thread").filter(|s| !s.is_empty()) {
         filters.push(format!("thread.name = \"{}\"", child(&sid, "threads", t)?));
@@ -531,6 +529,14 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
             batch.finish(as_json)
         });
     }
+    // The client defaults falsy limits to ten, but the CLI warning prints
+    // the original parseInt result, including zero and NaN.
+    let requested = a.get("limit").map(decimal_number).unwrap_or(10.);
+    let limit = if requested.is_nan() || requested == 0. {
+        10.
+    } else {
+        requested
+    };
     let (mut rows, truncated) = pages(api, &path, "messages", params, limit, 1000)?;
     if rows.iter().any(Value::is_null) {
         return Err(list_error(malformed(
@@ -553,7 +559,8 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
     }
     if truncated && let Some(last) = rows.last() {
         eprintln!(
-            "Warning: reached --limit {limit}; more messages exist before {}. Raise --limit or narrow the window with --since/--until.",
+            "Warning: reached --limit {}; more messages exist before {}. Raise --limit or narrow the window with --since/--until.",
+            decimal_string(requested),
             text(last, "createTime")
         );
     }

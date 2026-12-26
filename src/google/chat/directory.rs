@@ -89,9 +89,13 @@ fn sync(people: &Client, previous: &Value) -> Result<Value> {
 fn directory(ctx: &Context, people: &Client, force: bool) -> Result<Value> {
     let path = path(ctx)?;
     let old = if force { Value::Null } else { cached(&path) };
-    if let Ok(then) = chrono::DateTime::parse_from_rfc3339(text(&old, "fetchedAt"))
-        && chrono::Utc::now().signed_duration_since(then) < chrono::Duration::days(1)
-    {
+    // Chat constructs a JS Date, so numeric cache timestamps are epoch milliseconds.
+    let fetched = match &old["fetchedAt"] {
+        Value::Number(n) => n.as_f64().filter(|v| v.abs() <= 8.64e15).map(|v| v as i64),
+        _ => dates::date_millis(&js_field(&old, "fetchedAt")),
+    };
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(1)).timestamp_millis();
+    if fetched.is_some_and(|then| then > cutoff) {
         return Ok(old);
     }
     // Discard the whole incremental result on a rejected token. Never expose a partial page.
@@ -248,7 +252,7 @@ fn members(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
         &format!("/spaces/{}/members", enc(&sid)),
         "memberships",
         vec![],
-        usize::MAX,
+        f64::INFINITY,
         100,
     )?;
     if rows.iter().any(Value::is_null) {
@@ -360,7 +364,7 @@ pub(super) fn run(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
             let rows = if let Some(input) = a.get("with").filter(|s| !s.is_empty()) {
                 vec![direct(ctx, api, people, input)?]
             } else {
-                let (mut rows, _) = pages(api, "/spaces", "spaces", vec![], usize::MAX, 100)?;
+                let (mut rows, _) = pages(api, "/spaces", "spaces", vec![], f64::INFINITY, 100)?;
                 if let Some(filter) = a.get("filter") {
                     rows.retain(|v| display(v).to_lowercase().contains(&filter.to_lowercase()));
                 }

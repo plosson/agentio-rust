@@ -1,3 +1,4 @@
+import {messageDates,invalidMessageDates} from "./message-dates";
 import {strict as assert} from "node:assert";
 import {statSync,existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,readdirSync,mkdirSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
@@ -213,10 +214,11 @@ async function run(args:string[],input:string,rust:boolean,channel?:string){
   calls.length=0;
   rmSync(home+"/config/cache/slack",{force:true,recursive:true});
   if(mode.startsWith("cache-")){
-    const hours=mode==="cache-fresh"?0.5:mode==="cache-expired"?25:2;
+    const hours=["cache-fresh","cache-local"].includes(mode)?0.5:mode==="cache-expired"?25:2;
+    const fetched=new Date(Date.now()-hours*3600000);
     await writePluginCache("slack","T01:U01","directory",{
-      fetchedAt:new Date(Date.now()-hours*3600000).toISOString(),
-      users:{U01:{name:"cached-alice"},U02:{name:"cached-bob"}}
+      fetchedAt:mode==="cache-local"?fetched.toString():fetched.toISOString(),
+      users:{U01:{name:"cached-alice"},U02:{name:"cached-bob"},...(mode==="cache-null"?{W9:null}:{})}
     });
   }
   rmSync(folder,{force:true,recursive:true});
@@ -391,9 +393,9 @@ for(const flags of [[],["--channel","updates"],["--channel","news","--channel","
 }
 await compare(["messages",...range,"--include-public","--json"],"public-renamed");
 await compare(["attachments",...range,"--out",folder,"--json","--dry-run"],"member-scope",false);
-for(const scenario of ["cache-fresh","cache-miss","cache-incomplete","cache-expired"]){
+for(const scenario of ["cache-local","cache-null","cache-fresh","cache-miss","cache-incomplete","cache-expired"]){
   await compare(["messages",...range,"--json"],scenario);
-  assert.equal(calls.some(c=>c[0]==="users.list"),["cache-miss","cache-expired"].includes(scenario));
+  assert.equal(calls.some(c=>c[0]==="users.list"),["cache-null","cache-miss","cache-expired"].includes(scenario));
 }
 await compare(["attachments",...range,"--out",folder,"--json","--dry-run"],"manifest-dir",false);
 await compare(["download","F000001","--json","--out",folder],"name:"+"文".repeat(100),false);
@@ -477,13 +479,13 @@ for(const method of ["conversations.history","conversations.replies","users.conv
 await compare(["download","F000001","--json","--out",folder],"scope:files.info",false);
 await compare(["download","F000001","--json","--out",folder+"/../downloads/"]);
 await compare(["attachments",...range,"--out",folder+"/../downloads/","--json"]);
-for(const since of ["2024-01-01T0:00","2024-1-1T00:00","2024-01-01T00:00:00Z ","2024-01-01T01:02:60Z","2024-01-01T24:00:01Z"]){
+for(const since of [...invalidMessageDates,"2024-01-01T0:00","2024-1-1T00:00","2024-01-01T00:00:00Z ","2024-01-01T01:02:60Z","2024-01-01T24:00:01Z"]){
   await compare(["messages","--since",since,"--until","2024-01-02","--json"],"",false);
 }
-for(const since of [" 2024-01-01 ","2024-1-1","2024-01-01Z","2024-01-01T00:00","2024-01-01T02:00:00+0200","2023-02-29","2023-12-31T24:00Z","2023-10-29T02:30:00","2023-03-26T02:30:00","2023-12-31T23:59:59.9999Z","2023-12","2023"]){
+for(const since of [...messageDates," 2024-01-01 ","2024-1-1","2024-01-01Z","2024-01-01T00:00","2024-01-01T02:00:00+0200","2023-02-29","2023-12-31T24:00Z","2023-10-29T02:30:00","2023-03-26T02:30:00","2023-12-31T23:59:59.9999Z","2023-12","2023"]){
   await compare(["messages","--since",since,"--until","2024-01-02","--json"]);
 }
-for(const until of ["2024-01-02T00:00","2024-01-02T00:00:00.0029Z","2024-02","2024-02-30"]){
+for(const until of ["01/02/2024","Jan 2, 2024 12:00 AM EST","2024-01-02T00:00","2024-01-02T00:00:00.0029Z","2024-02","2024-02-30"]){
   await compare(["messages","--since","2024-01-01","--until",until,"--json"]);
 }
 
