@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,readFileSync,readdirSync,rmSync,statSync,writeFileSync,mkdirSync} from "node:fs";
 import {createHash} from "node:crypto";
@@ -6,7 +7,7 @@ const home=mkdtempSync("/tmp/hf-"),key="fixture:syntheticSecret",dest=home+"/dow
 const calls:any[]=[];
 let mode="",count=0,id="",ticket=0,poll=0,submission=0;
 const ids:string[]=[];
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+async function capture(req:Request){
   const u=new URL(req.url),path=u.pathname.replace(/^\/moved/,"");
   const raw=await req.text(),storage=path.startsWith("/storage/");
   const auth=req.headers.get("authorization");
@@ -14,6 +15,25 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const once=req.headers.get("idempotency-key");
   if(once)ids.push(once);
   calls.push([req.method,u.pathname+u.search,!!once,req.headers.get("content-type"),req.headers.get("x-upload"),raw&&!storage?JSON.parse(raw):raw]);
+  return {u,path,storage};
+}
+const broken=await interruptedProvider(async req=>{
+  const {path}=await capture(req);
+  const [,phase,code,framing]=mode.split("-");
+  if(phase==="storage"){
+    if(path.endsWith("/status"))return {status:200,complete:true,data:{
+      request_id:"job",status:"completed",images:["first","second","third"].map(name=>({url:broken.origin+"/storage/"+name+".png"}))
+    }};
+    return {status:200,data:new Response(path),complete:path.endsWith("first.png"),chunked:framing==="chunked"&&path.endsWith("second.png")};
+  }
+  const submit=path==="/demo/model";
+  if(submit)submission++;
+  if(phase==="poll"&&submit)return {status:200,data:{request_id:id,status:"queued"},complete:true};
+  if(phase==="retry"&&submission===1)return {status:429,data:{detail:"busy"},complete:true};
+  return {status:Number(code),data:{request_id:id,status:"completed",detail:"partial",usd:0.25},chunked:framing==="chunked"};
+});
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const {u,path,storage}=await capture(req);
   const json=(data:any,status=200)=>Response.json(data,{status,headers:{"retry-after":"0"}});
   if(mode.startsWith("apiMove")&&!storage&&!u.pathname.startsWith("/moved/")){
     return new Response(null,{status:Number(mode.slice(7)),headers:{location:"/moved"+path}});
@@ -69,6 +89,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   submission++;
   if(mode==="retryBody"&&submission===1)return new Response(JSON.stringify({detail:{message:"busy",retry_after_seconds:0.01}}),{status:429,headers:{"retry-after":"invalid"}});
   if(mode==="retry"&&submission<=2)return json({detail:"busy"},submission===1?429:503);
+  if(mode==="typedState")return json({request_id:id,status:7});
+  if(mode==="noState")return json({request_id:id});
   if(mode==="missingId")return json({status:"queued"});
   return json({request_id:id,status:"queued"});
 }});
@@ -82,7 +104,7 @@ async function run(args:string[],input:string,rust:boolean){
   const side=rust?"rust":"bun";
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","higgsfield::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/higgsfield-preload.ts","../src/index.ts",...args];
-  const child=Bun.spawn(cmd,{env:{...env(side),HF_CASE:JSON.stringify(args),HF_TEST_ORIGIN:server.url.origin},
+  const child=Bun.spawn(cmd,{env:{...env(side),HF_CASE:JSON.stringify(args),HF_TEST_ORIGIN:mode.startsWith("broken-")?broken.origin:server.url.origin},
     stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:15000});
   const [code,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
@@ -101,6 +123,11 @@ async function compare(args:string[],scenario="",ok=true,input="",profile="demo"
   const expected=await run(cmd,input,false),actual=await run(cmd,input,true);
   try{assert.deepEqual(actual,expected);assert.equal(expected.code===0,ok)}
   catch(e){console.error(cmd,scenario,expected,actual);throw e}
+  if(scenario.startsWith("broken-")){
+    const phase=scenario.split("-")[1];
+    assert.equal(expected.calls.length,["retry","poll"].includes(phase)?2:1,scenario);
+    assert.equal(expected.saved.length,0);
+  }
   count++;
 }
 for(const args of [["list","--limit","0"],["run","invalid"],["estimate","a//b"],["upload","test.pdf"]])await compare(args,"",false);
@@ -123,6 +150,30 @@ await compare([...estimate,"--arg","a[]=one","--arg","b=true","--arg","c=001","-
 const first=home+"/Z.PNG",second=home+"/a.jpg";
 writeFileSync(first,"fixture one");writeFileSync(second,"fixture two");
 await compare([...estimate,"--arg","z="+first,"--arg","a="+second,"--arg",'nested={"source":"~/Z.PNG"}',"--arg","other=https://example.invalid/p.png","--json"]);
+for(const framing of ["length","chunked"]){
+  for(const [args,status] of [
+    [submit,200],[submit,503],[estimate,422],[["status","job","--follow"],429],
+    [["fetch","job","--wait","-o",dest],200],[["cancel","job"],200],
+    [["delete","job"],200],[["upload",first],200]
+  ] as const)await compare([...args,"--json"],"broken-api-"+status+"-"+framing,false);
+  await compare(submit,"broken-retry-200-"+framing,false);
+  await compare(["run","demo/model","--json"],"broken-poll-503-"+framing,false);
+}
+// Both clients stop at the interrupted file. The Rust writer keeps its
+// temporary file private and never installs incomplete downloads.
+for(const flags of [[],["--json"]]){
+  for(const framing of ["length","chunked"]){
+    mode="broken-storage-200-"+framing;
+    const cmd=["higgsfield","fetch","job","-o",dest,...flags,"--profile","demo"];
+    const expected=await run(cmd,"",false),actual=await run(cmd,"",true);
+    assert.equal(expected.code,1);
+    assert.equal(expected.calls.length,3);
+    assert.deepEqual(expected.saved,[["job-1.png","/storage/first.png"],["job-2.png","/storage/second.png"]]);
+    assert.deepEqual(actual,{...expected,saved:[expected.saved[0]]});
+    count++;
+  }
+}
+broken.stop();
 await compare(["upload",first,second,first,"--json"]);
 await compare(["upload","~/a.jpg"]);
 await compare(["upload","missing.png"],"",false);
@@ -191,5 +242,10 @@ await compare(["status",tracked,"--follow"],"structured",false);
 await compare(["fetch",tracked,"--json"],"structured",false);
 await compare(["list","--limit","1"]);
 await compare(["list","--limit","1","--json"]);
+await compare([...estimate,"--arg","seed=1e309","--arg","settings=[1e309,-1e999,1e-500]","--json-body","-"],"",true,'{"limit":1e309,"name":"1e309"}');
+await compare([...estimate,"--arg","images=[1e309,]"],"",false);
+await compare([...submit,"--json"],"noState");
+await compare([...submit,"--json"],"typedState");
+await compare(["list","--limit","1"]);
 server.stop(true);
 console.log("Matched",count,"Higgsfield CLI cases including requests, retries, transfer bytes and cache records");

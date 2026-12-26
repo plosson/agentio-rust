@@ -284,12 +284,14 @@ fn interrupted_body(error: &std::io::Error) -> bool {
 
 /// Bun reports a disconnected body separately from a failed initial fetch.
 pub(crate) fn body_disconnect(error: &std::io::Error) -> Option<Error> {
-    interrupted_body(error).then(|| {
-        Error(
-            "UNKNOWN_ERROR",
-            CONNECTION_RESET.trim_start_matches(": ").into(),
-        )
-    })
+    interrupted_body(error).then(incomplete_body)
+}
+
+pub(crate) fn incomplete_body() -> Error {
+    Error(
+        "UNKNOWN_ERROR",
+        CONNECTION_RESET.trim_start_matches(": ").into(),
+    )
 }
 
 /// Read a fetch response in full before decoding its JSON, interpreting a

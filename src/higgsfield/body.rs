@@ -32,7 +32,7 @@ pub(super) fn body(a: &Args) -> Result<Value> {
             })?;
             String::from_utf8_lossy(&bytes).into_owned()
         };
-        let parsed = serde_json::from_str::<Value>(&raw)
+        let parsed = json_for_output(&raw)
             .map_err(|_| invalid(format!("--json-body {source} is not valid JSON")))?;
         if !parsed.is_object() {
             return Err(invalid(format!(
@@ -56,11 +56,11 @@ pub(super) fn body(a: &Args) -> Result<Value> {
             return Err(invalid(format!("--arg needs a key: {pair}")));
         }
         let v = if s.starts_with(['[', '{']) {
-            serde_json::from_str(s).map_err(|_| invalid(format!("Not valid JSON: {s}")))?
+            json_for_output(s).map_err(|_| invalid(format!("Not valid JSON: {s}")))?
         } else if s.trim() == s && matches!(s.as_bytes().first(), Some(b'0'..=b'9' | b'-'))
             || matches!(s, "true" | "false" | "null")
         {
-            serde_json::from_str(s).unwrap_or_else(|_| s.into())
+            json_for_output(s).unwrap_or_else(|_| s.into())
         } else {
             s.into()
         };

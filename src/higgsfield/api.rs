@@ -125,12 +125,10 @@ impl Api<'_> {
                 .map_err(|e| Failure::network(e, what))
             },
         )?;
-        let bytes = res
-            .body_mut()
-            .with_config()
-            .limit(32 * 1024 * 1024)
-            .read_to_vec()
-            .map_err(|e| Failure::network(e, what))?;
+        // A body failure occurs after fetch has returned. Bun propagates it
+        // directly, without resubmitting a job or retrying a status check.
+        let bytes =
+            crate::services::response_bytes(res.body_mut(), 32 * 1024 * 1024, "Higgsfield")?;
         let raw = fetch_text(&bytes);
         if !res.status().is_success() {
             let header = res
@@ -402,22 +400,19 @@ pub(super) fn save(urls: &[String], id: &str, output: Option<&str>) -> Result<Ve
             .get("content-length")
             .filter(|_| !res.headers().contains_key("content-encoding"))
             .and_then(|h| h.to_str().ok()?.parse::<u64>().ok());
-        save_file(u, p, size, res.body_mut().as_reader())?;
+        save_file(p, size, res.body_mut().as_reader())?;
     }
     Ok(paths)
 }
 
-fn save_file(u: &str, p: &Path, size: Option<u64>, mut reader: impl std::io::Read) -> Result<()> {
+fn save_file(p: &Path, size: Option<u64>, mut reader: impl std::io::Read) -> Result<()> {
     let dir = p.parent().ok_or_else(|| invalid("Invalid destination"))?;
     std::fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    let interrupted = || Error("NETWORK_ERROR", format!("Download of {u} was interrupted"));
-    let copied = std::io::copy(&mut reader, &mut tmp).map_err(|e| match e.kind() {
-        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset => interrupted(),
-        _ => Error::from(e),
-    })?;
+    let copied = std::io::copy(&mut reader, &mut tmp)
+        .map_err(|e| crate::services::body_disconnect(&e).unwrap_or_else(|| Error::from(e)))?;
     if size.is_some_and(|expected| expected != copied) {
-        return Err(interrupted());
+        return Err(crate::services::incomplete_body());
     }
     tmp.persist_noclobber(p).map_err(|e| e.error)?;
     Ok(())
@@ -427,12 +422,12 @@ fn save_file(u: &str, p: &Path, size: Option<u64>, mut reader: impl std::io::Rea
 fn transfer_guards() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("download");
-    let url = "https://cdn.invalid/example";
-    let short = save_file(url, &path, Some(7), &b"short"[..]).unwrap_err();
-    assert_eq!(short.0, "NETWORK_ERROR");
+    let short = save_file(&path, Some(7), &b"short"[..]).unwrap_err();
+    assert_eq!(short.0, "UNKNOWN_ERROR");
+    assert!(short.1.starts_with("ECONNRESET:"));
     assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
-    save_file(url, &path, Some(4), &b"done"[..]).unwrap();
-    assert!(save_file(url, &path, None, &b"replacement"[..]).is_err());
+    save_file(&path, Some(4), &b"done"[..]).unwrap();
+    assert!(save_file(&path, None, &b"replacement"[..]).is_err());
     assert_eq!(std::fs::read(path).unwrap(), b"done");
     assert!(transfer_url("http://storage.invalid/file").is_err());
     assert!(transfer_url("https://user:pass@storage.invalid/file").is_err());

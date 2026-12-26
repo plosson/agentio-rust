@@ -90,7 +90,7 @@ impl History {
             }
         } else if ["model", "createdAt", "status"]
             .iter()
-            .all(|k| !text(&record, k).is_empty())
+            .all(|k| js_truthy(&record[*k]))
         {
             rows.insert(0, record)
         } else {
@@ -123,14 +123,14 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
                 for r in rows {
                     println!(
                         "[{}] {} {} {}",
-                        text(&r, "status"),
-                        text(&r, "requestId"),
-                        text(&r, "model"),
-                        text(&r, "createdAt")
+                        js_field(&r, "status"),
+                        js_field(&r, "requestId"),
+                        js_field(&r, "model"),
+                        js_field(&r, "createdAt")
                     );
                     print_error(&r);
                     for path in items(&r, "outputs") {
-                        println!("  Saved: {}", path.as_str().unwrap_or_default())
+                        println!("  Saved: {}", js_label(path))
                     }
                 }
             }
@@ -207,7 +207,7 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
         history.update(json!({"requestId":id,"model":model,"createdAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"status":result["status"]}))?;
         if a.has("no-wait") {
             if json {
-                println!("{accepted:#}")
+                println!("{}", js_json(&accepted, true))
             } else {
                 println!("{id}")
             }
