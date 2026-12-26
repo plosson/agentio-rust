@@ -18,19 +18,17 @@ mod payments;
 mod ubl;
 const API: &str = "https://api.my-falco.be";
 const BILL: &str = "https://horusapi-billing.azurewebsites.net/api.billing";
-fn http() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(std::time::Duration::from_secs(60)))
-        .http_status_as_error(false)
-        .build()
-        .into()
-}
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 struct Api<'a> {
     base: &'a str,
     bill: &'a str,
     token: &'a str,
     org: &'a str,
+}
+fn detail(body: &str, private: &[&str]) -> String {
+    let msg = crate::oauth::redact(body.to_owned(), private.iter().copied());
+    let prefix = msg.encode_utf16().take(200).collect::<Vec<_>>();
+    String::from_utf16_lossy(&prefix)
 }
 fn malformed() -> Error {
     Error("API_ERROR", "Unexpected Falco response".into())
@@ -90,15 +88,33 @@ impl<'a> Api<'a> {
     fn billing(&self, m: &str, p: &str, b: Value, what: &str) -> Result<Value> {
         self.request(self.bill, m, p, b, what)
     }
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        body: &Value,
+        accept: &str,
+        what: &str,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        services::request_following_redirects(
+            method,
+            url,
+            Some(self.token),
+            body,
+            accept,
+            TIMEOUT,
+            services::FETCH_REDIRECT_LIMIT,
+        )
+        .map_err(|e| Error(e.0, format!("Could not reach Falco while {what}: {}", e.1)))
+    }
     fn request(&self, base: &str, m: &str, p: &str, b: Value, what: &str) -> Result<Value> {
         let import_id =
             (p == "peppol/transfer-falco").then(|| text(&b, "PeppolDocumentId").to_string());
-        let res = services::request_raw(m, &format!("{base}/{p}"), Some(self.token), b)
-            .map_err(|e| Error(e.0, format!("Could not reach Falco while {what}: {}", e.1)))?;
+        let res = self.send(m, &format!("{base}/{p}"), &b, "application/json", what)?;
         if m == "PUT" && base == self.base && res.status().is_success() {
             return Ok(Value::Null);
         }
-        self.response(res, p, what, import_id.as_deref())
+        self.response(res, p, what, import_id.as_deref(), base == self.bill)
     }
     fn response(
         &self,
@@ -106,20 +122,17 @@ impl<'a> Api<'a> {
         p: &str,
         what: &str,
         import_id: Option<&str>,
+        billing: bool,
     ) -> Result<Value> {
         let status = res.status().as_u16();
         let body = res
             .body_mut()
             .with_config()
             .limit(32 * 1024 * 1024)
-            .read_to_string()
+            .read_to_vec()
             .map_err(|_| malformed())?;
-        let detail = || {
-            crate::oauth::redact(body.clone(), [self.token])
-                .chars()
-                .take(200)
-                .collect::<String>()
-        };
+        let body = services::fetch_text(&body);
+        let detail = || detail(&body, &[self.token]);
         if status == 400 && p == "customers/check-vat-number" && body.contains("No result provided")
         {
             return Ok(Value::Null);
@@ -131,15 +144,9 @@ impl<'a> Api<'a> {
             return Err(payments::imported(&format!("Peppol document {id}")));
         }
         if !(200..300).contains(&status) {
-            let code = match status {
-                401 => "AUTH_FAILED",
-                403 => "PERMISSION_DENIED",
-                404 => "NOT_FOUND",
-                429 => "RATE_LIMITED",
-                _ => "API_ERROR",
-            };
+            let code = services::http_code(status);
             let mut msg = format!("Falco request failed while {what} (HTTP {status})");
-            if !body.trim().is_empty() {
+            if !body.trim_matches(js_space).is_empty() {
                 msg.push_str(&format!(": {}", detail()))
             }
             if status == 401 {
@@ -153,7 +160,7 @@ impl<'a> Api<'a> {
                 format!("Falco returned an empty body while {what}"),
             ));
         }
-        if body.trim().is_empty() {
+        if body.is_empty() || (billing && body.trim_matches(js_space).is_empty()) {
             return Ok(Value::Null);
         }
         serde_json::from_str(&body).map_err(|_| {

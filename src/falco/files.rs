@@ -1,5 +1,7 @@
 use super::*;
-use base64::{Engine, engine::general_purpose::STANDARD};
+#[cfg(test)]
+use base64::engine::general_purpose::STANDARD;
+use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use std::{
     collections::HashMap,
     fs,
@@ -24,7 +26,7 @@ pub(super) fn prepare(a: &Args) -> Result<()> {
         return Err(invalid(format!("--since must be YYYY-MM-DD, got: {s}")));
     }
     if a.get("include")
-        .is_some_and(|s| s.split(',').all(|v| v.trim().is_empty()))
+        .is_some_and(|s| s.split(',').all(|v| v.trim_matches(js_space).is_empty()))
     {
         return Err(invalid("--include needs at least one document type"));
     }
@@ -45,35 +47,23 @@ fn binary(api: &Api, id: &str, billing: bool) -> Result<Vec<u8>> {
             format!("downloading document {id}"),
         )
     };
-    let mut r = http()
-        .get(url)
-        .header("Authorization", format!("Bearer {}", api.token))
-        .header("Accept", accept)
-        .call()
-        .map_err(|_| {
-            Error(
-                "NETWORK_ERROR",
-                format!("Could not reach Falco while {what}: Service request failed"),
-            )
-        })?;
+    let mut r = api.send("GET", &url, &Value::Null, accept, &what)?;
     if !r.status().is_success() {
-        api.response(r, &path, &what, None)?;
+        api.response(r, &path, &what, None, billing)?;
         return Err(malformed());
     }
-    if r.headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.to_ascii_lowercase().contains("html"))
+    // Only the Peppol UBL endpoint treats a 200 HTML response as an error.
+    if !billing
+        && r.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.to_ascii_lowercase().contains("html"))
     {
         return Err(Error(
             "API_ERROR",
-            if billing {
-                format!("Falco returned a web page instead of a PDF for {id}")
-            } else {
-                format!(
-                    "Falco returned a web page instead of UBL XML for {id}\nSuggestion: The document may not be available yet. Run: agentio falco peppol list"
-                )
-            },
+            format!(
+                "Falco returned a web page instead of UBL XML for {id}\nSuggestion: The document may not be available yet. Run: agentio falco peppol list"
+            ),
         ));
     }
     let bytes = r
@@ -82,9 +72,6 @@ fn binary(api: &Api, id: &str, billing: bool) -> Result<Vec<u8>> {
         .limit(128 * 1024 * 1024)
         .read_to_vec()
         .map_err(|_| malformed())?;
-    if bytes.is_empty() {
-        return Err(malformed());
-    }
     Ok(bytes)
 }
 fn save(path: &Path, data: &[u8]) -> Result<()> {
@@ -104,28 +91,43 @@ struct Pdf {
     name: Option<String>,
 }
 fn pdf(data: &[u8]) -> Result<Pdf> {
-    let xml = std::str::from_utf8(data).map_err(|_| malformed())?;
-    let doc = roxmltree::Document::parse(xml).map_err(|_| invalid("Invalid UBL XML"))?;
-    for n in doc
-        .descendants()
-        .filter(|n| n.tag_name().name() == "EmbeddedDocumentBinaryObject")
-    {
-        if n.attribute("mimeCode")
-            .is_some_and(|s| !s.to_lowercase().starts_with("application/pdf"))
+    let xml = services::fetch_text(data);
+    let doc = roxmltree::Document::parse(&xml).map_err(|_| invalid("Invalid UBL XML"))?;
+    for n in doc.descendants().filter(|n| {
+        n.tag_name()
+            .name()
+            .eq_ignore_ascii_case("EmbeddedDocumentBinaryObject")
+    }) {
+        // Keep the original attribute spelling in the extraction notice.
+        let attr = |name: &str| {
+            n.attributes()
+                .find(|a| a.name().eq_ignore_ascii_case(name))
+                .and_then(|a| xml.get(a.range_value()))
+                .filter(|s| !s.is_empty())
+        };
+        if attr("mimeCode").is_some_and(|s| !s.to_ascii_lowercase().starts_with("application/pdf"))
         {
             continue;
         }
-        if let Ok(bytes) = STANDARD.decode(
-            n.text()
-                .unwrap_or("")
-                .split_whitespace()
-                .collect::<String>(),
-        ) && !bytes.is_empty()
+        // Bun accepts wrapped, unpadded and URL-safe Base64 attachments.
+        let encoded = n
+            .text()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !js_space(*c))
+            .map(|c| match c {
+                '-' => '+',
+                '_' => '/',
+                c => c,
+            })
+            .collect::<String>();
+        if let Ok(bytes) = STANDARD_NO_PAD.decode(encoded.trim_end_matches('='))
+            && !bytes.is_empty()
         {
             return Ok(Pdf {
                 bytes,
                 embedded: true,
-                name: n.attribute("filename").map(String::from),
+                name: attr("filename").map(String::from),
             });
         }
     }
@@ -193,14 +195,13 @@ fn basename(v: &Value, bill: bool, id: &str) -> String {
     } else {
         number.as_str().unwrap_or("").into()
     };
-    let mut num = raw
-        .split(|c: char| c.is_whitespace() || c.is_control() || "/\\:*?\"<>|-".contains(c))
+    let number = raw
+        .split(|c: char| js_space(c) || c.is_control() || "/\\:*?\"<>|-".contains(c))
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
-        .join("-")
-        .chars()
-        .take(30)
-        .collect::<String>();
+        .join("-");
+    // The manifest is shared with Bun, which limits numbers by UTF-16 units.
+    let mut num = String::from_utf16_lossy(&number.encode_utf16().take(30).collect::<Vec<_>>());
     if num.is_empty() {
         num = enc(id).chars().take(8).collect()
     }
@@ -228,16 +229,20 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
         return Ok(Value::Null);
     }
     let manifest = dir.join(".manifest.json");
-    let mut entries: std::collections::BTreeMap<String, String> = fs::read(&manifest)
+    // Preserve insertion order and unrelated entries when updating a Bun manifest.
+    let mut entries = fs::read(&manifest)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter(|m| m["version"] == 1)
-        .and_then(|mut m| serde_json::from_value(m["entries"].take()).ok())
+        .and_then(|mut m| match m["entries"].take() {
+            Value::Object(entries) => Some(entries),
+            _ => None,
+        })
         .unwrap_or_default();
     // A name can be claimed by an older document outside this sync's filters.
     let mut owners: HashMap<_, _> = entries
         .iter()
-        .map(|(id, name)| (name.clone(), id.clone()))
+        .filter_map(|(id, name)| Some((name.as_str()?.to_owned(), id.clone())))
         .collect();
     let (mut failed, mut wrote, mut skipped, mut renamed, mut extracted, mut rendered) =
         (0, 0, 0, 0, 0, 0);
@@ -245,7 +250,7 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
         let id = text(row, if bill { "Id" } else { "id" });
         segment(id)?;
         let proposed = basename(row, bill, id);
-        let target = (1..)
+        let target = (1..100)
             .map(|i| {
                 if i == 1 {
                     proposed.clone()
@@ -254,10 +259,14 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
                 }
             })
             .find(|s| owners.get(s).is_none_or(|owner| owner == id))
-            .unwrap();
-        if let Some(old) = entries.get(id).filter(|s| **s != target) {
+            .unwrap_or_else(|| format!("{proposed}_{}", &crate::memory::uuid()[..6]));
+        if let Some(old) = entries
+            .get(id)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != target)
+        {
             owners.remove(old);
-            if Path::new(old).file_name().and_then(|s| s.to_str()) != Some(old.as_str()) {
+            if Path::new(old).file_name().and_then(|s| s.to_str()) != Some(old) {
                 return Err(invalid("Unsafe manifest entry"));
             }
 
@@ -275,7 +284,7 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
             renamed += 1;
         }
         owners.insert(target.clone(), id.to_owned());
-        entries.insert(id.to_owned(), target.clone());
+        entries.insert(id.to_owned(), target.clone().into());
         let pdf_path = dir.join(format!("{target}.pdf"));
         let xml = dir.join(format!("{target}.xml"));
         let reuse = !a.has("force")
@@ -348,7 +357,7 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
         }
     }
     let m = json!({"version":1,"updated_at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"entries":entries});
-    save(&manifest, format!("{m:#}").as_bytes())?;
+    save(&manifest, js_json(&m, true).as_bytes())?;
     let counts = if bill {
         String::new()
     } else {
@@ -379,8 +388,8 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             path.push(&name)
         }
         if path == Path::new("-") {
-            let xml = String::from_utf8_lossy(&bytes);
-            std::io::stdout().write_all(xml.trim_start_matches('\u{feff}').as_bytes())?;
+            let xml = services::fetch_text(&bytes);
+            std::io::stdout().write_all(xml.as_bytes())?;
             if !bytes.ends_with(b"\n") {
                 println!()
             }
@@ -427,7 +436,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             .get("include")
             .unwrap_or("Invoice,CreditNote")
             .split(',')
-            .map(str::trim)
+            .map(|s| s.trim_matches(js_space))
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>();
         if types.is_empty() {

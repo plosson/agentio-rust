@@ -78,22 +78,6 @@ pub(crate) fn http_agent(timeout: Duration) -> ureq::Agent {
         .into()
 }
 
-pub(crate) fn request_raw(
-    method: &str,
-    url: &str,
-    token: Option<&str>,
-    body: Value,
-) -> Result<ureq::http::Response<ureq::Body>> {
-    request_with(
-        &http_agent(Duration::from_secs(60)),
-        method,
-        url,
-        token,
-        &body,
-        "application/json",
-    )
-}
-
 /// Follow fetch-style redirects only for callers that opt in. A single
 /// deadline covers the entire chain, including the final response body.
 pub(crate) fn request_following_redirects(

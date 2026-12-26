@@ -250,6 +250,8 @@ Falco resolves billing customers by ID, VAT number or name. Invoice and credit n
 
 Falco sync tracks document IDs in a private `.manifest.json` in the output directory. It reports page progress, reuses local XML to produce missing PDFs and returns a failure status after reporting partial downloads. Retrying without `--force` skips completed downloads. The Docker suite compares saved files and manifest entries with Bun across consecutive runs.
 
+Falco follows document redirects and strips authorization when a download moves to another origin. Peppol rejects HTML responses. Billing sync saves the bytes returned by a successful request as a PDF, even if the server sent an empty file or an HTML page. Use `--force` to replace a bad download after the provider fixes it.
+
 Falco preserves embedded PDFs. When a Peppol invoice or credit note contains no PDF, the CLI renders an A4 document with seller and buyer information, line items, VAT, totals and payment instructions. The original XML remains the legal document. Text uses Helvetica with WinAnsi encoding. Unsupported characters appear as question marks and line wrapping can differ from Bun.
 
 Falco checks the invoice register before falling back to the Peppol inbox for payment status changes. After an accepted write it reads the status back. If confirmation fails, the CLI reports the accepted write as unverified. Import checks the returned import state separately from the visibility of the new register entry. Docker tests cover delayed results and failed confirmation reads with synthetic data.

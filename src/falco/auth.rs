@@ -12,7 +12,7 @@ fn endpoint(path: &str) -> String {
 // A login, token exchange or revocation carries private material. Replay
 // only to the same origin, with one timeout covering the entire chain.
 fn post(path: &str, content_type: &str, body: String) -> Result<ureq::http::Response<ureq::Body>> {
-    let agent = http();
+    let agent = services::http_agent(TIMEOUT);
     let payload = zeroize::Zeroizing::new(body);
     let accept = if content_type == "application/json" {
         "application/json"
@@ -22,7 +22,7 @@ fn post(path: &str, content_type: &str, body: String) -> Result<ureq::http::Resp
     services::follow_redirects(
         "POST",
         &endpoint(path),
-        std::time::Duration::from_secs(60),
+        TIMEOUT,
         services::FETCH_REDIRECT_LIMIT,
         |method, url, authorized, remaining| {
             if !authorized {
@@ -68,11 +68,6 @@ fn response_text(res: &mut ureq::http::Response<ureq::Body>) -> Result<String> {
         .read_to_vec()
         .map_err(|_| malformed())?;
     Ok(services::fetch_text(&bytes).into_owned())
-}
-fn detail(body: &str, private: &[&str]) -> String {
-    let msg = crate::oauth::redact(body.to_owned(), private.iter().copied());
-    let prefix = msg.encode_utf16().take(200).collect::<Vec<_>>();
-    String::from_utf16_lossy(&prefix)
 }
 fn credentials(mut c: Value, v: &Value) -> Result<Value> {
     let missing = [
