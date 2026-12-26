@@ -18,6 +18,8 @@ const pager=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const page=JSON.parse(raw);
  events.push({method:req.method,page,relay:path.startsWith("/legacy/")});
  const status=mode;
+ if(status===201)return new Response('{"id":"test","view_url":"local","latency":1e400}',{status});
+ if(status===413)return new Response('{"error":{"message":"refused '+token+'","limit":1e400}}',{status});
  if(status===-1)await new Promise<void>(resolve=>waiting.push(resolve));
  if(status===0)await new Promise<void>(resolve=>{release=resolve});
  if(status>=400)return Response.json({error:{message:"refused "+token}},{status});
@@ -91,9 +93,9 @@ async function exercise(cmd:string[]){
   const path=home+"/passkeys.json",saved=await Bun.file(path).json();
   const notify={profile:"phone",url:pager.url.origin+"/legacy/"+token,hubUrl:"https://hub.example.test"};
   writeFileSync(path,JSON.stringify({...saved,notify}));
-  for(mode of [200,413]){
+  for(mode of [200,201,413]){
     const response=await test();
-    assert.equal(response.status,mode===200?204:400);
+    assert.equal(response.status,mode<400?204:400);
     results.push(response);
     const relay=events.pop();
     assert.equal(relay.relay,true);

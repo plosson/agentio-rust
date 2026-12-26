@@ -113,6 +113,17 @@ fn deliver(url: &url::Url, input: Option<Value>, key: Option<&str>) -> Result<Va
             ),
         )
     };
+    // Fetch converts each header character to one byte. Re-encoding
+    // the key in UTF-8 would give the same page a different identity.
+    let key = key
+        .map(|value| {
+            value
+                .chars()
+                .map(u8::try_from)
+                .collect::<std::result::Result<Vec<_>, _>>()
+        })
+        .transpose()
+        .map_err(|_| offline())?;
     let mut res = services::follow_redirects(
         "POST",
         url.as_str(),
@@ -123,8 +134,8 @@ fn deliver(url: &url::Url, input: Option<Value>, key: Option<&str>) -> Result<Va
             macro_rules! headers {
                 ($req:expr) => {{
                     let req = $req.header("Accept", "application/json");
-                    if let Some(key) = key.filter(|_| authorized) {
-                        req.header("Idempotency-Key", key)
+                    if let Some(key) = key.as_deref().filter(|_| authorized) {
+                        req.header_raw("Idempotency-Key", key)
                     } else {
                         req
                     }
@@ -145,7 +156,16 @@ fn deliver(url: &url::Url, input: Option<Value>, key: Option<&str>) -> Result<Va
     if check && status.as_u16() == 400 {
         return Ok(Value::Null);
     }
-    let data = services::response_json(res.body_mut(), 10 * 1024 * 1024).unwrap_or_default();
+    // Only string fields determine success or the server error. Preserve
+    // those fields when a number in optional delivery metadata overflows.
+    let data = res
+        .body_mut()
+        .with_config()
+        .limit(10 * 1024 * 1024)
+        .read_to_vec()
+        .ok()
+        .and_then(|bytes| json_for_output(&services::fetch_text(&bytes)).ok())
+        .unwrap_or_default();
     if check || !status.is_success() {
         return Err(failure(status.as_u16(), &data, url));
     }

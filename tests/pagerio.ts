@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,statSync,writeFileSync} from "node:fs";
 import {encryptVault,decryptVault} from "../../src/vault/crypto";
@@ -16,6 +17,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push([req.method,u.pathname.replaceAll(token,"[token]"),req.headers.get("content-type"),req.headers.get("accept"),req.headers.get("idempotency-key"),raw]);
   if(mode.startsWith("redirect:")&&u.pathname.startsWith("/p/"))return new Response(null,{status:Number(mode.slice(9)),headers:{location:"/delivered"}});
   if(mode==="relay-error")return Response.json({error:{message:"refused "+req.url+" or "+token}},{status:413});
+  if(mode==="overflow")return new Response('{"id":"one","view_url":"local","meta":[1e400,-1e400]}');
+  if(mode==="overflowError")return new Response('{"error":{"message":"No room","limit":1e400}}',{status:413});
   if(mode==="numbers")return new Response('{"id":"one","view_url":"local","delivery":{"b":1.0,"3":0.000001,"2":9007199254740993,"c":1e21,"zero":-0}}');
   if(mode==="bom")return new Response('\ufeff{"id":"one","view_url":"https://example.invalid/page/one"}');
   if(mode==="bad-byte")return new Response(new Blob(['{"error":{"message":"bad ',new Uint8Array([255]),'"}}']),{status:413});
@@ -44,6 +47,10 @@ async function compare(args:string[],scenario="",ok=true,input=""){
   const expected=await run(bun,cmd,"bun",input),actual=await run(rust,cmd,"rust",input);
   assert.deepEqual(actual,expected,cmd.join(" ").replaceAll(token,"***")+" "+scenario);
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
+  if(scenario.startsWith("length-")||scenario.startsWith("chunked-")){
+    assert.equal(actual.calls.length,1,"a single probe or delivery must not be replayed");
+    assert(!actual.out.includes("partial")&&!actual.err.includes("partial"));
+  }
   if(args[0]==="profile")assert(actual.calls.every(c=>c[5]==="{"));
   count++;
 }
@@ -51,6 +58,32 @@ for(const arg of ["--title","--link","--details","--group","--idempotency-key"])
 await compare(["send"," "],"",false);
 const setup=["profile","add","--url"],main=["--profile","phone"];
 await compare([...setup," "+base+" ",...main]);
+for(const key of ["écho","a\tb","a\u0080b","a\u00ffb"]){
+  await compare(["send","test",...main,"--idempotency-key",key]);
+}
+for(const key of ["🚀","一","a\nb","a\rb","a\u0100b","a\u2028b"])
+  await compare(["send","test",...main,"--idempotency-key",key],"",false);
+await compare(["send","test",...main,"--idempotency-key","café"],"redirect:307");
+for(const scenario of ["overflow","overflowError"])
+  await compare(["send","test",...main,"--json"],scenario,scenario==="overflow");
+const interrupted=await interruptedProvider(async req=>{
+  const raw=await req.text(),key=req.headers.get("idempotency-key");
+  calls.push([req.method,"/p/[token]",req.headers.get("content-type"),req.headers.get("accept"),key,raw]);
+  const [framing,code]=mode.split("-");
+  const status=Number(code);
+  const data=status===200?{id:"one",view_url:"local"}:{error:{message:"partial "+token}};
+  return {status,data,chunked:framing==="chunked"};
+});
+const destination=interrupted.origin+"/p/"+token;
+for(const framing of ["length","chunked"]){
+  const profile=["--profile",framing];
+  await compare([...setup,destination,...profile],framing+"-400");
+  for(const status of [200,400,404,429,503]){
+    await compare(["send","test",...profile,"--idempotency-key","café","--json"],framing+"-"+status,false);
+    await compare(["send","test",...profile],framing+"-"+status,false);
+  }
+}
+interrupted.stop();
 await compare([...setup,base+"?#","--profile","reader","--read-only"]);
 for(const url of ["","invalid",base+"/",base+"a",base.slice(0,-1),base+"?x=3",base+"#fragment",base.replace("//","//user:password@"),
   "http://example.org/p/"+token,"https://example.org/p/aaaaa_bbb12!4567","http://127.0.0.1:1/p/"+token])
