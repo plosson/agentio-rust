@@ -441,7 +441,7 @@ pub fn run(home: &Path, a: &Args, hub: Option<Hub>) -> Result<()> {
             json!({"chat":a.arg(0)?,"last":limit,"receipts":!ro&&!a.has("no-read-receipts")})
         }
         "download" => {
-            return output::download(&client, &p, a.arg(0)?, a.arg(1)?, a.get("out"), false);
+            return output::download(&client, &p, a.arg(0)?, a.arg(1)?, a.get("out"));
         }
         _ => return Err(invalid("Unsupported WhatsApp operation")),
     };

@@ -17,6 +17,18 @@ const messages=[
 ];
 const failuresByCode={AUTH_FAILED:401,VAULT_LOCKED:503,PROFILE_NOT_FOUND:404,NOT_FOUND:404,PERMISSION_DENIED:403,INVALID_PARAMS:400,API_ERROR:500,TOKEN_EXPIRED:401,NETWORK_ERROR:502,RATE_LIMITED:429};
 let mode="",calls:any[]=[],key="",polls=0;
+// Deliver only part of the promised media body.
+const interrupted=Bun.listen({hostname:"127.0.0.1",port:0,socket:{
+ data(socket,chunk){
+  if(socket.data)return;
+  socket.data=true;
+  const request=chunk.toString();
+  assert(request.startsWith("POST /v1/sessions/whatsapp/demo/media "));
+  assert(request.toLowerCase().includes("authorization: bearer "+local));
+  socket.write("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial");
+  setTimeout(()=>socket.end(),80);
+ }
+}});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const url=new URL(req.url),path=url.pathname,method=req.method,raw=await req.text(),body=raw?JSON.parse(raw):null;
  calls.push([method,path+url.search,raw,req.headers.get("authorization")==="Bearer "+key,req.headers.get("content-type")]);
@@ -44,14 +56,20 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  case "send":return json({to:body.to,id:"m1",toName:"Alice",timestamp:1700000000});
  case "contacts":return json(mode==="empty"?[]:[{jid:"123@lid",name:"Élise",source:"contact"},{jid:"42@g.us",name:"Team",source:"group"}]);
  case "conversations":return json(mode==="empty"?[]:[chat,{id:"123@lid",name:"",unread:0}]);
- case "read":return json({chat,messages:mode==="empty"?[]:messages,receiptsSent:body.receipts?2:0});
+ case "read":{
+  if(mode==="timestamps")return json({chat,messages:[0,-0.75,10.9876,1700000000.1].map((at,i)=>({...messages[0],id:String(i),at})),receiptsSent:0});
+  const rows=mode.startsWith("duplicate")?[...messages,messages[1],messages[2]]:messages;
+  return json({chat,messages:mode==="empty"?[]:rows,receiptsSent:body.receipts?2:0});
+ }
  case "media":{
-  if(mode==="partial"&&body.id==="img")return json({code:"NOT_FOUND",error:"File expired",suggestion:"try later"},{status:404});
+  if(mode==="duplicate-retry"&&body.id==="img"&&polls++===0)return json({code:"NOT_FOUND",error:"Retry"},{status:404});
+  if((mode==="partial"||mode==="duplicate-error")&&body.id==="img")return json({code:"NOT_FOUND",error:"File expired",suggestion:"try later"},{status:404});
   const headers=new Headers();
-  const names={encoded:"attachment; filename=default.pdf; filename*=utf-8''%2Fetc%2Fcaf%C3%A9.pdf",bad:"attachment; filename*=UTF-8''bad%AF; filename=plain.pdf",broken:"attachment; filename*=UTF-8''bad%XY; filename=other.pdf",escape:'attachment; filename="../../..\\secret.txt"'};
+  const names={quoted:'attachment; filename="paper.pdf" ignored',malformed:"attachment; filename*=UTF-8''%ZZ; filename*=UTF-8''lost; filename=found.pdf",
+    long:"attachment; filename*=UTF-8''"+encodeURIComponent("文".repeat(90)),encoded:"attachment; filename=default.pdf; filename*=utf-8''%2Fetc%2Fcaf%C3%A9.pdf",bad:"attachment; filename*=UTF-8''bad%AF; filename=plain.pdf",broken:"attachment; filename*=UTF-8''bad%XY; filename=other.pdf",escape:'attachment; filename="../../..\\secret.txt"'};
   if(mode!=="bare"){
     headers.set("Content-Disposition",names[mode]??('attachment; filename="'+(body.id==="img"?"1970-01-01_00-00-10_img.jpg":"report.pdf")+'"'));
-    headers.set("Content-Type","application/pdf");
+    headers.set("Content-Type",mode==="empty-type"?"":"application/pdf");
   }
   return new Response(new Uint8Array(1280).fill(42),{headers});
  }
@@ -64,9 +82,10 @@ async function run(args:string[],rust:boolean,hub:boolean,input:string){
  key=hub?remote:local;
  calls=[];polls=0;
  rmSync(out,{force:true,recursive:true});mkdirSync(out);
- if(mode==="existing")writeFileSync(out+"/report.pdf","original");
+ if(mode==="blocked")writeFileSync(out+"/blocked","original");
+ if(mode==="existing"||mode==="interrupted")writeFileSync(out+"/report.pdf","original");
  if(mode==="cached")for(const f of ["1970-01-01_00-00-10_img.jpg","report.pdf"])writeFileSync(out+"/"+f,"original");
- writeFileSync(config+"/daemon.json",JSON.stringify({url,pid:mode==="stale"?2147483647:process.pid,token:mode==="missing-token"?"":local}));
+ writeFileSync(config+"/daemon.json",JSON.stringify({url:mode==="interrupted"?"http://127.0.0.1:"+interrupted.port:url,pid:mode==="stale"?2147483647:process.pid,token:mode==="missing-token"?"":local}));
  const env={...process.env,AGENTIO_TOKEN:hub?remote:""};
  const child=Bun.spawn([...(rust?[binary]:["bun","../src/index.ts"]),...args],{env,stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
  const [status,stdout,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
@@ -87,7 +106,16 @@ async function check(args:string[],scenario="",ok=true,hub=false,profile="demo",
  count++;
 }
 const read=["read","Team"],pair=["profile","add"],send=["send","Alice","Hi"],download=["download","Team","doc","--out",out],batch=[...read,"--download-media",out];
+for(const path of ["interrupted.png","report.pdf"])
+ await check([...download.slice(0,-1),out+"/"+path],"interrupted",false);
 for(const hub of [false,true]){
+ await check(read,"timestamps",true,hub);
+ for(const scenario of ["duplicate","duplicate-error","duplicate-retry"])
+  await check(batch,scenario,scenario!=="duplicate-error",hub);
+ for(const scenario of ["quoted","malformed","long","empty-type"])await check(download,scenario,scenario!=="long",hub);
+ for(const dest of ["/blocked/","/blocked/nested/report.pdf"])
+  await check([...download.slice(0,-1),out+dest],"blocked",false,hub);
+ await check([...batch.slice(0,-1),out+"/blocked"],"blocked",false,hub);
  await check(["profile","list"],"",true,hub,"");
  for(const args of [["status"],send,read,batch,download,["profile","rename","--to","other"],["profile","remove"]])await check(args,"redirect",true,hub);
  for(const args of [["status"],["contacts"],["contacts","é"],["contacts",""],["chats","--unread-only"],["inbox","--limit","3"],["conversations"],read,[...read,"--last","2","--no-read-receipts"],send,batch,download,["profile","rename","--to","other"],["profile","remove"]])await check(args,"",true,hub);
@@ -131,6 +159,6 @@ for(const args of [["gcal","list"],["gcal","event"],["gtasks","complete"],["gtas
  const cmd=[...args,"--help"];
  assert.deepEqual(await run(cmd,true,false,""),await run(cmd,false,false,""));
 }
-server.stop(true);rmSync(home,{recursive:true,force:true});
+interrupted.stop(true);server.stop(true);rmSync(home,{recursive:true,force:true});
 assert.equal(failures,0);
 console.log("Matched "+count+" WhatsApp CLI cases and 6 command aliases");

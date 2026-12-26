@@ -1,5 +1,9 @@
 use super::*;
-use std::io::Read;
+use crate::{
+    attachment::{file_error, mkdir},
+    cli::paths::resolve as absolute,
+};
+use std::{collections::HashMap, io::Read, path::PathBuf};
 use unicode_normalization::UnicodeNormalization;
 fn clean(s: &str) -> String {
     let s = s
@@ -25,19 +29,22 @@ fn clean(s: &str) -> String {
         })
         .collect()
 }
+fn timestamp(t: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::from_timestamp_millis((t.as_f64()? * 1000.) as i64)
+}
+
 fn when(t: &Value) -> String {
-    t.as_i64()
-        .filter(|&n| n > 0)
-        .and_then(|n| chrono::DateTime::from_timestamp(n, 0))
-        .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    timestamp(t)
+        .filter(|_| t.as_f64() != Some(0.))
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
         .unwrap_or_else(|| "unknown".into())
 }
+
 pub fn filename(v: &Value) -> String {
     let m = &v["media"];
-    let stamp = when(&v["at"])
-        .trim_end_matches('Z')
-        .replace('T', "_")
-        .replace(':', "-");
+    let stamp = timestamp(&v["at"])
+        .map(|d| d.format("%Y-%m-%d_%H-%M-%S").to_string())
+        .unwrap_or_else(|| "unknown".into());
     let mime = text(m, "mimetype")
         .split(';')
         .next()
@@ -66,7 +73,7 @@ pub fn filename(v: &Value) -> String {
             }),
     };
     if m["type"] == "document"
-        && let Some(s) = m["fileName"].as_str()
+        && let Some(s) = m["fileName"].as_str().filter(|s| !s.is_empty())
     {
         let name = clean(s);
         if name.rsplit_once('.').is_some_and(|(_, e)| {
@@ -97,56 +104,72 @@ fn size(bytes: u64) -> String {
 }
 // RFC 5987 takes precedence even when a plain fallback is listed first.
 fn suggested(header: &str) -> Option<String> {
-    let mut plain = None;
-    for param in header.split(';') {
-        let Some((key, value)) = param.trim_matches(js_space).split_once('=') else {
-            continue;
-        };
-        if key.eq_ignore_ascii_case("filename*")
-            && value
-                .get(..7)
-                .is_some_and(|s| s.eq_ignore_ascii_case("UTF-8''"))
-        {
-            let value = value[7..].trim_matches(js_space);
-            let valid = value.split('%').skip(1).all(|s| {
-                s.as_bytes()
-                    .get(..2)
-                    .is_some_and(|b| b.iter().all(u8::is_ascii_hexdigit))
-            });
-            if valid
-                && !value.is_empty()
-                && let Ok(decoded) = percent_encoding::percent_decode_str(value).decode_utf8()
-            {
-                return Some(decoded.into_owned());
-            }
-        } else if key.eq_ignore_ascii_case("filename") && plain.is_none() {
-            plain = Some(value.trim_matches('"').to_owned());
+    let lower = header.to_ascii_lowercase();
+    let values = |prefix: &'static str| {
+        lower
+            .match_indices(prefix)
+            .map(move |(i, _)| &header[i + prefix.len()..])
+    };
+    if let Some(value) = values("filename*=utf-8''")
+        .filter_map(|s| s.split(';').next())
+        .find(|s| !s.is_empty())
+    {
+        let value = value.trim_matches(js_space);
+        let valid = value.split('%').skip(1).all(|s| {
+            s.as_bytes()
+                .get(..2)
+                .is_some_and(|b| b.iter().all(u8::is_ascii_hexdigit))
+        });
+        if valid && let Ok(decoded) = percent_encoding::percent_decode_str(value).decode_utf8() {
+            return Some(decoded.into_owned());
         }
     }
-    plain
+    values("filename=").find_map(|s| {
+        s.strip_prefix('"')
+            .unwrap_or(s)
+            .split(['"', ';'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    })
 }
-use crate::cli::paths::resolve as absolute;
-pub(super) fn download(
+
+enum MediaOutcome {
+    Saved {
+        path: PathBuf,
+        bytes: u64,
+        mime: String,
+    },
+    Existing(PathBuf),
+}
+
+pub(super) fn download(c: &Client, p: &str, chat: &str, id: &str, out: Option<&str>) -> Result<()> {
+    if let MediaOutcome::Saved { path, bytes, mime } = save_media(c, p, chat, id, out, false)? {
+        println!(
+            "Saved: {}\nType: {mime}\nSize: {}",
+            path.display(),
+            size(bytes)
+        )
+    }
+    Ok(())
+}
+
+fn save_media(
     c: &Client,
     p: &str,
     chat: &str,
     id: &str,
     out: Option<&str>,
     bulk: bool,
-) -> Result<()> {
+) -> Result<MediaOutcome> {
     let mut r = c.request("POST", &format!("{p}/media"), json!({"chat":chat,"id":id}))?;
-    let header = |k: &str| {
-        r.headers()
-            .get(k)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-    };
-    let name = suggested(header("content-disposition")).unwrap_or_else(|| id.into());
-    let mime = match header("content-type") {
-        "" => "application/octet-stream",
-        s => s,
-    }
-    .to_owned();
+    let header = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok());
+    let name = header("content-disposition")
+        .and_then(suggested)
+        .unwrap_or_default();
+    let mime = header("content-type")
+        .unwrap_or("application/octet-stream")
+        .to_owned();
     let mut dest = absolute(out.unwrap_or("."))?;
     if bulk || dest.is_dir() || out.is_some_and(|s| s.ends_with('/')) {
         let base = name
@@ -158,15 +181,17 @@ pub(super) fn download(
         dest.push(clean(base))
     }
     if bulk && dest.exists() {
-        println!("    Saved: {} (already there)", dest.display());
-        return Ok(());
+        return Ok(MediaOutcome::Existing(dest));
     }
     let dir = dest
         .parent()
         .ok_or_else(|| invalid("Invalid destination"))?;
-    std::fs::create_dir_all(dir)?;
-    let mut f = tempfile::NamedTempFile::new_in(dir)?;
-    let bytes = std::io::copy(&mut r.body_mut().as_reader().take(104857601), &mut f)?;
+    mkdir(dir)?;
+    let mut f = tempfile::NamedTempFile::new_in(dir).map_err(|e| file_error(&dest, "open", e))?;
+    let bytes =
+        std::io::copy(&mut r.body_mut().as_reader().take(104857601), &mut f).map_err(|e| {
+            crate::services::body_disconnect(&e).unwrap_or_else(|| file_error(&dest, "write", e))
+        })?;
     if bytes > 104857600 {
         return Err(invalid("Media exceeds 100 MiB"));
     }
@@ -177,20 +202,43 @@ pub(super) fn download(
                 dest.display()
             ))
         } else {
-            Error::from(err.error)
+            file_error(&dest, "open", err.error)
         }
     })?;
-    if bulk {
-        println!("    Saved: {} ({})", dest.display(), size(bytes))
-    } else {
-        println!(
-            "Saved: {}\nType: {mime}\nSize: {}",
-            dest.display(),
-            size(bytes)
-        )
-    }
-    Ok(())
+    Ok(MediaOutcome::Saved {
+        path: dest,
+        bytes,
+        mime,
+    })
 }
+
+fn save_chat_media<'a>(
+    c: &Client,
+    p: &str,
+    chat: &str,
+    msgs: &'a [Value],
+    dir: &str,
+) -> Result<HashMap<&'a str, Result<MediaOutcome>>> {
+    let mut outcomes = HashMap::new();
+    let root = absolute(dir)?;
+    for x in msgs {
+        if !x["media"].is_object() {
+            continue;
+        }
+        let id = text(x, "id");
+        if !text(&x["media"], "mimetype").is_empty() {
+            let expected = root.join(filename(x));
+            if expected.exists() {
+                outcomes.insert(id, Ok(MediaOutcome::Existing(expected)));
+                continue;
+            }
+        }
+        // A later occurrence can retry a failed download. All rows use the final result.
+        outcomes.insert(id, save_media(c, p, chat, id, Some(dir), true));
+    }
+    Ok(outcomes)
+}
+
 fn who(v: &Value) -> String {
     let handle = v["phone"].as_str().unwrap_or(text(v, "id"));
     let mut name = v["name"]
@@ -266,14 +314,19 @@ pub(super) fn render(c: &Client, p: &str, op: &str, a: &Args, v: &Value) -> Resu
         "read" => {
             let chat = text(&v["chat"], "id");
             let msgs = items(v, "messages");
+            let outcomes = if let Some(dir) = a.get("download-media") {
+                save_chat_media(c, p, chat, msgs, dir)?
+            } else {
+                HashMap::new()
+            };
             println!("Chat: {}\nID: {chat}", who(&v["chat"]));
             if msgs.is_empty() {
                 println!("\nNo messages stored for this chat");
                 return Ok(());
             }
             println!("Messages ({}), oldest first\n", msgs.len());
-            let mut failed = 0;
-            let mut total = 0;
+            let failed = outcomes.values().filter(|r| r.is_err()).count();
+            let total = outcomes.len();
             for x in msgs {
                 let id = text(x, "id");
                 let sender = text(x, "sender");
@@ -301,19 +354,16 @@ pub(super) fn render(c: &Client, p: &str, op: &str, a: &Args, v: &Value) -> Resu
                         parts.push(size(n))
                     }
                     println!("    Media: {}", parts.join(", "));
-                    if let Some(dir) = a.get("download-media") {
-                        total += 1;
-                        let dest = absolute(dir)?.join(filename(x));
-                        if !text(m, "mimetype").is_empty() && dest.exists() {
-                            println!("    Saved: {} (already there)", dest.display())
-                        } else if let Err(e) = download(c, p, chat, id, Some(dir), true) {
-                            println!(
-                                "    Not saved: {}",
-                                e.1.split("\nSuggestion: ").next().unwrap_or_default()
-                            );
-                            failed += 1
-                        }
+                }
+                match outcomes.get(id) {
+                    Some(Ok(MediaOutcome::Existing(path))) => {
+                        println!("    Saved: {} (already there)", path.display())
                     }
+                    Some(Ok(MediaOutcome::Saved { path, bytes, .. })) => {
+                        println!("    Saved: {} ({})", path.display(), size(*bytes))
+                    }
+                    Some(Err(e)) => println!("    Not saved: {}", e.message()),
+                    None => {}
                 }
             }
             if v["receiptsSent"].as_u64().unwrap_or_default() > 0 {
@@ -339,6 +389,8 @@ fn compare_bun_media_names() {
     let output=std::process::Command::new("bun").args(["-e",r#"
         import {mediaFileName} from "../src/plugins/whatsapp/records";
         const cases=[
+          ["document","application/pdf","",0],["image","image/png",undefined,10.9876],
+          ["video","video/mp4",undefined,-0.75],
           ["video","VIDEO/QuickTime; codecs=abc"],["video","video/3gpp"],
           ["image","image/jpeg"],["audio","audio/mp4"],["sticker","image/webp"],
           ["document","text/plain","..cafe\u0301 note"],["document","application/pdf","invoice.2026-03-01"],
@@ -347,9 +399,9 @@ fn compare_bun_media_names() {
           ["image",undefined],["document","text/plain","hello.TXT"],
           ["document","\ufeffapplication/pdf","\ufeffnotes\ufeff"],["document","text/plain","\u0085file\u0085"]
         ];
-        console.log(JSON.stringify(cases.map(([kind,mimetype,fileName])=>{
+        console.log(JSON.stringify(cases.map(([kind,mimetype,fileName,at=1720000123])=>{
             const media={type:kind,mimetype,fileName};
-            const record={id:"a/b",at:1720000123,media};
+            const record={id:"a/b",at,media};
             return [record,mediaFileName(record,{kind,mimetype,fileName})];
         })));
     "#]).output().unwrap();
@@ -359,7 +411,7 @@ fn compare_bun_media_names() {
         String::from_utf8_lossy(&output.stderr)
     );
     let cases: Vec<(Value, String)> = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(cases.len(), 15);
+    assert_eq!(cases.len(), 18);
     for (record, expected) in cases {
         assert_eq!(filename(&record), expected, "{record}")
     }
