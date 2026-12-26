@@ -15,3 +15,15 @@ for(const method of ["refreshTokenNoCache","getTokenAsync"]){
 const originalFetch=globalThis.fetch;
 globalThis.fetch=((input,...args)=>String(input)==="https://www.googleapis.com/oauth2/v2/userinfo"
   ?originalFetch(endpoint.origin+"/oauth2/v2/userinfo",...args):originalFetch(input,...args)) as typeof fetch;
+
+// Chat setup validates the grant against the spaces API before saving.
+if(process.env.GOOGLE_CHAT_SETUP==="1"){
+  const {mock}=await import("bun:test");
+  const {chat}=await import("@googleapis/chat");
+  mock.module("@googleapis/chat",()=>({chat:(options:any)=>{
+    const api=chat(options);
+    const list=api.spaces.list.bind(api.spaces);
+    api.spaces.list=(params:any)=>list(params,{rootUrl:endpoint.href,retry:false});
+    return api;
+  }}));
+}

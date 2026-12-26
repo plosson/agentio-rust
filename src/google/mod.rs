@@ -289,8 +289,8 @@ fn oauth_endpoint(url: &str) -> String {
     url.to_string()
 }
 
-fn account_email(token: &str) -> Result<String> {
-    let lookup = || -> Result<String> {
+fn account_email(token: &str) -> Result<Value> {
+    let lookup = || -> Result<Value> {
         let mut res = services::request_following_redirects(
             "GET",
             &oauth_endpoint("https://www.googleapis.com/oauth2/v2/userinfo"),
@@ -306,12 +306,30 @@ fn account_email(token: &str) -> Result<String> {
                 res.status().as_u16()
             )));
         }
-        let info = services::response_json(res.body_mut(), 1024 * 1024)
-            .ok_or_else(|| config("Invalid userinfo response"))?;
-        info["email"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
+        let bytes = res
+            .body_mut()
+            .with_config()
+            .limit(1024 * 1024)
+            .read_to_vec()
+            .map_err(|_| config("Invalid userinfo response"))?;
+        let raw = services::fetch_text(&bytes);
+        let info: Value = if raw.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&raw).map_err(|err| {
+                // Parsing diagnostics can quote just a prefix of an echoed token.
+                if !safe_message(&raw, token) {
+                    return config("Invalid userinfo response");
+                }
+                config(services::json_parse_error(&raw, &err))
+            })?
+        };
+        if info.is_null() {
+            return Err(js_missing_object(Some(&info), "data.email"));
+        }
+        info.get("email")
+            .filter(|value| js_truthy(value))
+            .cloned()
             .ok_or_else(|| config("No email returned from userinfo endpoint"))
     };
     lookup().map_err(|e| {
@@ -478,11 +496,11 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     if svc == "gdrive" {
         eprintln!(
             "  Done ({}, {})",
-            text(&next, "email"),
+            js_field(&next, "email"),
             text(&next, "accessLevel")
         );
     } else {
-        eprintln!("  Done ({})", text(&next, "email"));
+        eprintln!("  Done ({})", js_field(&next, "email"));
     }
     Ok(renewed(c, next))
 }
@@ -517,6 +535,36 @@ fn setup_choice(label: &str, choices: [(&str, &str); 2]) -> Result<String> {
         "label":label,"kind":"choice","default":choices[0].0,
         "choices":choices.map(|(value,label)|json!({"value":value,"label":label}))
     }))
+}
+
+// The SDK validates Chat access with a temporary OAuth client. Its refresh
+// is local to the probe. The vault receives the original sign-in grant.
+fn check_chat_access(credentials: &Value) -> Result<()> {
+    use crate::lifecycle::Refresh;
+    let base = oauth_endpoint("https://chat.googleapis.com");
+    let probe =
+        |grant: &Value| {
+            Client::from_credentials("gchat", grant, base.trim_end_matches('/'))
+                .request_with_status("GET", "/v1/spaces?pageSize=1", Value::Null)
+        };
+    let refreshed;
+    let grant = if Refresh::Local.due(credentials.get("expiryDate"), false) {
+        refreshed = refresh_camel(credentials, Refresh::Forced)?
+            .ok_or_else(|| config("No refresh token is set."))?;
+        &refreshed
+    } else {
+        credentials
+    };
+    match probe(grant) {
+        Ok(_) => Ok(()),
+        Err((401 | 403, error)) if !js_truthy(&grant["expiryDate"]) => {
+            let Some(retry) = refresh_camel(grant, Refresh::Forced)? else {
+                return Err(error);
+            };
+            probe(&retry).map(|_| ()).map_err(|(_, e)| e)
+        }
+        Err((_, error)) => Err(error),
+    }
 }
 
 pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
@@ -629,18 +677,23 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
         ("redirect_uri", &redirect),
         ("code", &code),
     ])?;
-    let account = account_email(text(&tokens, "access_token"))?;
-    let email = account.as_str();
+    // The SDK starts the lifetime at token exchange, before userinfo I/O.
     let mut credentials = merge_tokens(
         json!({}),
         &tokens,
         !matches!(svc, "gmail" | "gtasks" | "gcal"),
     );
-    credentials["email"] = email.into();
+    let account = account_email(text(&tokens, "access_token"))?;
+    let email = js_label(&account);
+    credentials["email"] = account;
     if svc == "gchat" {
         credentials["type"] = "oauth".into();
         if !a.has("chat-method") {
-            validate("gchat",&credentials).map_err(|e|Error("AUTH_FAILED",format!("Failed to validate Google Chat access: {}\nSuggestion: Google Chat API requires a Google Workspace account. Personal Gmail accounts cannot use the Chat API.",e.1)))?;
+            check_chat_access(&credentials)
+                .map_err(|e| Error("AUTH_FAILED", format!(
+                    "Failed to validate Google Chat access: {}\nSuggestion: Google Chat API requires a Google Workspace account. Personal Gmail accounts cannot use the Chat API.",
+                    crate::oauth::redact(e.1, [text(&credentials, "refreshToken")])
+                )))?;
         }
     }
     if svc == "gdrive" {
@@ -667,8 +720,8 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
             }
         ),
     };
-    Ok(crate::profiles::SetupResult::new(
-        email,
+    Ok(crate::profiles::SetupResult::from_suggestion(
+        credentials.get("email").cloned(),
         credentials,
         Some(&summary),
     ))
@@ -1161,9 +1214,10 @@ mod comparison {
     #[test]
     #[ignore = "Docker Google renewal CLI subprocess"]
     fn renewal_cli() {
-        let id = std::env::var("GOOGLE_SERVICE").unwrap();
+        let args: Vec<String> =
+            serde_json::from_str(&std::env::var("GOOGLE_ARGS").unwrap()).unwrap();
         println!("BEGIN OUTPUT");
-        crate::cli_main(&["profile", "reauth", &id, "demo", "--no-browser"]);
+        crate::cli_main(&args.iter().map(String::as_str).collect::<Vec<_>>());
         std::process::exit(0);
     }
 
