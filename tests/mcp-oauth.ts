@@ -36,7 +36,7 @@ const fixture=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
    assert.equal(params.get('refresh_token'),'rotate'+rotations);
    rotations++;
   }
-  return Response.json({token_type:'Bearer',access_token:'access'+rotations,refresh_token:'rotate'+rotations,expires_in:rotations>=2?3600:2});
+  return Response.json({token_type:'Bearer',access_token:'access'+rotations,refresh_token:'rotate'+rotations,expires_in:rotations>=2?3600:rotations===1?450.125:2.5});
  }
  case '/mcp':{
   if(req.headers.get('authorization')!=='Bearer access'+rotations)return new Response(null,{status:401,headers:{'WWW-Authenticate':'Bearer resource_metadata="'+origin+'/resource", scope="read notes"'}});
@@ -93,10 +93,20 @@ try{
  assert.equal(exchanges,1);
  assert.equal(await run('secure','read'),'ok');
  assert.equal(rotations,1);
- const daemon=spawn(cli,['daemon','start','--host','127.0.0.1','--port','0','--json'],{env});
+ // The first refresh leaves 450.125s, outside the CLI's five-minute
+ // window and inside the daemon's ten-minute keepalive window.
+ assert.equal(await run('secure','read'),'ok');
+ assert.equal(rotations,1);
+ const daemon=spawn(cli,['daemon','start','--host','127.0.0.1','--port','0','--json'],
+   {env:{...env,AGENTIO_KEEPALIVE_HOURS:"1"}});
+ let logs="";
+ daemon.stderr.on("data",chunk=>logs+=chunk);
  const lines=createInterface({input:daemon.stdout});
  try{
   const {url}=JSON.parse((await once(lines,'line'))[0]);
+  for(let i=0;i<200&&!logs.includes("outcome=pass");i++)await Bun.sleep(30);
+  assert.match(logs,/outcome=pass refreshed=1 fresh=0 skipped=0 failed=0/);
+  assert.equal(rotations,2);
   const key=await run('key','create','test','--url',url,'--profiles','secure/default');
   for(let i=0;i<2;i++){
    const response=await fetch(url+'/v1/profiles/secure/default/credentials',{method:'POST',headers:{Authorization:'Bearer '+key}});

@@ -404,7 +404,6 @@ impl State {
             let status =
                 |value: &str, read_only: bool| (200, json!({"status":value,"readOnly":read_only}));
             let credentials = &data["credentials"][svc.as_ref()][id.as_ref()];
-            let external = self.extensions["external"][svc.as_ref()]["spec"]["profile"].is_object();
             let present = vault::credential_present(credentials);
             if status_only && !present {
                 return status("no_creds", ro);
@@ -424,19 +423,15 @@ impl State {
                     json!({"code":"NOT_FOUND","error":format!("No credentials stored for {svc}/{id}"),"suggestion":"Add them on the hub host"}),
                 );
             }
-            if !status_only
-                && crate::plugins::lookup(&svc).is_none()
-                && !external
-                && !data["config"]["mcp"][svc.as_ref()].is_object()
-            {
+            use crate::lifecycle::{ProfileKind, profile_kind};
+            let kind = profile_kind(&svc, data, &self.extensions);
+            if !status_only && kind == ProfileKind::Unregistered {
                 return (
                     404,
                     json!({"code":"NOT_FOUND","error":format!("Plugin \"{svc}\" is not installed on this hub"),"suggestion":"Update the hub to an agentio version that includes this plugin"}),
                 );
             }
-            if (status_only || enabled(&raw, "refresh"))
-                && refresh::Job::supported(&svc, data, &self.extensions)
-            {
+            if (status_only || enabled(&raw, "refresh")) && kind == ProfileKind::Refreshable {
                 if self.refresh.running.len() >= 16 {
                     return error_response(Error("RATE_LIMITED", "Refresh queue full".into()));
                 }

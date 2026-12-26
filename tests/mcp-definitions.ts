@@ -1,6 +1,7 @@
 import {encryptVault, decryptVault} from "../../src/vault/crypto";
 import {strict as assert} from "node:assert";
 import {existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync} from "node:fs";
+import {createHash} from "node:crypto";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
 import {createInterface} from "node:readline";
@@ -22,6 +23,18 @@ async function exercise(cmd:string[]){
   const path=readFileSync(home+"/vault.path","utf8").trim();
   const credentials={sample:{one:{v:1,auth:"none"},two:{v:1,auth:"none"}}};
   const data={version:1,config:{profiles:{sample:["one",{name:"two",readOnly:true}]},mcp:{sample:definition}},credentials};
+  // Imported definitions stay visible for repair, even if they cannot
+  // register a profile plugin. One broken server must not affect its peers.
+  const broken={
+    conflict:{...definition,catalog:{...definition.catalog,tools:[{...definition.catalog.tools[0],slug:"tools"}]}},
+    blank:{...definition,displayName:"  "},
+    incomplete:{...definition,catalog:null},
+  };
+  for(const [id,entry] of Object.entries(broken)){
+    data.config.profiles[id]=["one"];
+    data.config.mcp[id]=entry;
+    data.credentials[id]={one:{v:1,auth:"none"}};
+  }
   writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
   const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{env});
   const timer=setTimeout(()=>child.kill("SIGKILL"),60000);
@@ -41,6 +54,28 @@ async function exercise(cmd:string[]){
       if(status!==403 || key!==scoped) events.push({status,value});
       return value;
     }
+    const owner=cli("key","create","owner","--url",url,"--all","--can-manage-profiles");
+    const headers={authorization:"Bearer "+owner,"content-type":"application/json"};
+    async function probe(id:string,registered:boolean){
+      const base=url+"/v1/profiles/"+id+"/one";
+      for(const suffix of ["","/credentials","/credentials?refresh=false"]){
+        const res=await fetch(base+suffix,{method:suffix?"POST":"GET",headers,signal:AbortSignal.timeout(6000)});
+        const value=await res.json();
+        events.push({id,suffix,status:res.status,value});
+        assert.equal(res.status,registered||!suffix?200:404,cmd[0]+":"+id+suffix);
+        if(!suffix)assert.equal(value.status,"ok");
+        else if(!registered)assert.equal(value.code,"NOT_FOUND");
+        else assert.equal(value.credentials.auth,"none");
+      }
+    }
+    await probe("sample",true);
+    for(const id of Object.keys(broken))await probe(id,false);
+    const repair=url+"/v1/services/conflict";
+    const snapshot=await (await fetch(repair,{headers})).json();
+    assert(snapshot.hash);
+    const repaired=await fetch(repair,{method:"PUT",headers,body:JSON.stringify({kind:"mcp",ifHash:snapshot.hash,definition})});
+    assert.equal(repaired.status,200);
+    await probe("conflict",true);
     const original=await request(200);
     const change={kind:"mcp",ifHash:original.hash,definition:{...definition,url:"https://example.test/two"}};
     await request(403,change,reader);
@@ -77,6 +112,35 @@ async function exercise(cmd:string[]){
     assert.equal((await request(200)).hash,changed.hash);
     const saved=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
     assert.deepEqual(saved.credentials.sample,credentials.sample);
+    if(cmd===rust){
+      // A fresh key's first read updates lastUsedAt. Wait for that write
+      // before simulating a vault edit while the profile lock is occupied.
+      const key=cli("key","create","waiting","--url",url,"--profiles","conflict/one");
+      const before=readFileSync(path,"utf8");
+      const hash=createHash("sha256").update(JSON.stringify(["conflict","one"])).digest("hex");
+      const lock=Bun.spawn(["flock",home+"/refresh-locks/"+hash,"sh","-c","echo ready; read line"],
+        {stdin:"pipe",stdout:"pipe",timeout:12000});
+      const route=url+"/v1/profiles/conflict/one/credentials";
+      let pending:Promise<Response>;
+      try{
+        assert(!(await lock.stdout.getReader().read()).done);
+        pending=fetch(route,{method:"POST",headers:{authorization:"Bearer "+key},signal:AbortSignal.timeout(10000)});
+        for(let i=0;i<200&&readFileSync(path,"utf8")===before;i++)await Bun.sleep(20);
+        const current=readFileSync(path,"utf8");
+        assert.notEqual(current,before);
+        const edited=JSON.parse(await decryptVault(current,phrase));
+        delete edited.config.mcp.conflict;
+        writeFileSync(path,await encryptVault(JSON.stringify(edited),phrase));
+        const stored=await fetch(route+"?refresh=false",{method:"POST",headers});
+        assert.equal(stored.status,404);
+      }finally{
+        lock.stdin.end("release\n");
+        await lock.exited;
+      }
+      const response=await pending;
+      assert.equal(response.status,409);
+      assert(!("credentials" in await response.json()));
+    }
     return events;
   } finally {
     child.kill();await exit;clearTimeout(timer);lines.close();rmSync(home,{recursive:true,force:true});

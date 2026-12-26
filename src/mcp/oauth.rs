@@ -66,6 +66,11 @@ fn endpoint(raw: &str, server: &Url, what: &str) -> Result<Url> {
     }
     Ok(u)
 }
+// OAuth endpoints use Fetch JSON decoding, including a leading UTF-8 BOM.
+fn response_json(body: &mut ureq::Body) -> Option<Value> {
+    let bytes = body.read_to_vec().ok()?;
+    serde_json::from_str(&crate::services::fetch_text(&bytes)).ok()
+}
 fn register(meta: &Value, redirect: &str, a: &Args) -> Result<Value> {
     if let Some(id) = a.get("client-id").filter(|s| !s.is_empty()) {
         return Ok(
@@ -103,10 +108,8 @@ fn register(meta: &Value, redirect: &str, a: &Args) -> Result<Value> {
                 res.status().as_u16()
             )));
         }
-        let data: Value = res
-            .body_mut()
-            .read_json()
-            .map_err(|_| auth("Invalid OAuth registration"))?;
+        let data =
+            response_json(res.body_mut()).ok_or_else(|| auth("Invalid OAuth registration"))?;
         if text(&data, "client_id").is_empty() {
             return Err(auth("Client registration returned no client_id"));
         }
@@ -158,7 +161,7 @@ fn exchange(mut c: Value, fields: &[(&str, &str)], server: &Url) -> Result<Value
         )
     })?;
     let status = res.status();
-    let t: Value = res.body_mut().read_json().unwrap_or_default();
+    let t = response_json(res.body_mut()).unwrap_or_default();
     let error = text(&t, "error");
     if !status.is_success() || !error.is_empty() {
         let code = if error == "invalid_grant" {
@@ -200,17 +203,13 @@ fn exchange(mut c: Value, fields: &[(&str, &str)], server: &Url) -> Result<Value
         c["refreshToken"] = t["refresh_token"].clone()
     }
     c.as_object_mut().unwrap().remove("expiresAt");
-    if let Some(ms) = t["expires_in"]
-        .as_i64()
-        .or_else(|| text(&t, "expires_in").parse().ok())
-        .filter(|n| *n != 0)
-        .and_then(|n| n.checked_mul(1000))
-        .and_then(|n| chrono::Utc::now().timestamp_millis().checked_add(n))
-    {
-        c["expiresAt"] = ms.into()
+    // Numeric zero omits expiry. A nonempty string (including "0") is
+    // converted to seconds with the same rules as other OAuth lifecycles.
+    if js_truthy(&t["expires_in"]) {
+        c["expiresAt"] = crate::lifecycle::token_expiry(&t);
     }
     if let Some(s) = t["scope"].as_str().filter(|s| !s.is_empty()) {
-        c["scopes"] = json!(s.split_whitespace().collect::<Vec<_>>())
+        c["scopes"] = json!(s.split(' ').filter(|s| !s.is_empty()).collect::<Vec<_>>())
     }
     Ok(c)
 }
@@ -343,7 +342,12 @@ pub fn signin(url: &str, a: &Args, c: &mut Value, header: &str, existing: &Value
     c["tokenEndpoint"] = meta["token_endpoint"].clone();
     c["redirectUri"] = json!(redirect);
     if !scope.is_empty() {
-        c["scopes"] = json!(scope.split_whitespace().collect::<Vec<_>>());
+        c["scopes"] = json!(
+            scope
+                .split(' ')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        );
     }
     *c = exchange(
         c.clone(),

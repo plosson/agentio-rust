@@ -33,16 +33,19 @@ fn get(url: &str) -> Result<Option<Value>> {
     if res
         .body_mut()
         .as_reader()
-        .take((LIMIT + 1) as u64)
+        // One UTF-16 code unit takes at most three UTF-8 bytes.
+        // Allow a leading BOM and a byte to detect overflow.
+        .take((3 * LIMIT + 4) as u64)
         .read_to_end(&mut body)
         .is_err()
     {
         return Ok(None);
     }
-    if body.len() > LIMIT {
+    let text = crate::services::fetch_text(&body);
+    if text.encode_utf16().count() > LIMIT {
         return Err(auth(&format!("Metadata document too large: {url}")));
     }
-    Ok(serde_json::from_slice(&body).ok())
+    Ok(serde_json::from_str(&text).ok())
 }
 
 // A quoted challenge parameter may contain commas, spaces and quoted-pairs.

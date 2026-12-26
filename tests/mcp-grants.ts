@@ -7,6 +7,10 @@ const home=mkdtempSync("/tmp/mcp-grants-"), pass="temporary MCP comparison vault
 const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
 let scenario="",challenge="",count=0;
 const calls:any[]=[];
+const lifetimes:Record<string,unknown>={
+  "refresh-fraction":3600.1255,"refresh-text":" 7200.25 ","refresh-zero":0,"refresh-zero-text":"0",
+  "refresh-malformed":"invalid","refresh-bom":1200
+};
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const {pathname:path,origin}=new URL(req.url);
  const missing=()=>new Response(null,{status:404});
@@ -30,6 +34,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(path==="/prm,one"||path==="/.well-known/oauth-protected-resource"){
    if(scenario==="no-resource")return missing();
    if(scenario==="oversize")return new Response("x".repeat(1048577));
+   if(scenario==="unicode"||scenario==="unicode-over"){
+     // Fetch measures decoded UTF-16 units, excluding the leading BOM.
+     const data=JSON.stringify({resource:origin+"/mcp",authorization_servers:[origin+"/tenant"],padding:""});
+     const target=1048576+Number(scenario==="unicode-over");
+     const padding="🌿".repeat(Math.floor((target-data.length)/2)).padEnd(target-data.length,"x");
+     return new Response("\ufeff"+data.replace('"padding":""','"padding":"'+padding+'"'));
+   }
    const issuers=scenario==="renew-other"?[origin+"/other"]:scenario==="fallback"?[origin+"/broken",origin+"/tenant"]:[origin+"/tenant"];
    return Response.json({resource:origin+(scenario==="resource"?"/other":"/mcp/"),
     authorization_servers:issuers,scopes_supported:scenario==="empty"?[]:["read","write","read"]});
@@ -44,6 +55,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  }
  if(path==="/register"){
    call.data=await req.json();
+   if(scenario==="unicode")return new Response("\ufeff"+JSON.stringify({client_id:"sample",client_secret:"synthetic-secret"}));
    if(scenario==="refused")return new Response(null,{status:403});
    return Response.json(scenario==="no-id"?{}:{client_id:"sample",client_secret:"synthetic-secret"});
  }
@@ -53,6 +65,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
      call.form=[...form].sort();
      if(scenario==="refresh-expired")return Response.json({error:"invalid_grant",error_description:"Expired"},{status:400});
      if(scenario==="refresh-refused")return Response.json({error:"invalid_client"},{status:401});
+     if(scenario in lifetimes){
+       const data={access_token:"fresh",token_type:"bearer",expires_in:lifetimes[scenario],scope:"read\tcustom  write "};
+       return new Response((scenario==="refresh-bom"?"\ufeff":"")+JSON.stringify(data));
+     }
      return Response.json({access_token:"fresh",token_type:"bearer",refresh_token:"rotated",scope:"new scopes"});
    }
    assert.equal(createHash("sha256").update(form.get("code_verifier")!).digest("base64url"),challenge);
@@ -83,6 +99,7 @@ async function run(cmd:string[],name:string,flags:string[]){
  }
  const args=refreshing?[name,"new-read"]:scenario.startsWith("renew")?["profile","reauth",name,"default","--no-browser"]:
    ["mcp","add",name,server.url.origin+"/mcp","--no-browser",...flags];
+ const started=Date.now();
  const child=Bun.spawn([...cmd,...args],{
   env:vars,stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
  if(refreshing)child.stdin.end();
@@ -110,6 +127,18 @@ async function run(cmd:string[],name:string,flags:string[]){
    const path=readFileSync(vars.AGENTIO_HOME+"/vault.path","utf8").trim();
    const vault=JSON.parse(await decryptVault(readFileSync(path,"utf8"),pass));
    const saved=vault.credentials[name]?.default;
+   if(scenario in lifetimes){
+     const lifetime=lifetimes[scenario];
+     if(!lifetime)assert(!("expiresAt" in saved));
+     else if(!Number.isFinite(Number(lifetime)))assert.equal(saved.expiresAt,null);
+     else {
+       const offset=Number(lifetime)*1000;
+       const issued=saved.expiresAt-offset;
+       assert(Number.isInteger(issued)&&issued>=started&&issued<=Date.now(),scenario+" "+cmd[0]);
+       saved.expiresAt=offset;
+     }
+     assert.deepEqual(saved.scopes,["read\tcustom","write"]);
+   }
    assert(!err.includes("synthetic-secret"));
    const tools=vault.config.mcp?.[name]?.catalog.tools.map(({name,slug,access})=>({name,slug,access}));
    return {status,out,err,consent,calls:calls.splice(0),saved,tools};
@@ -118,12 +147,12 @@ async function run(cmd:string[],name:string,flags:string[]){
 try{
  for(const cmd of [reference,rust])assert.equal(Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env:env(cmd)}).exitCode,0);
  for(scenario of ["normal","static","confidential","cimd","fallback","oidc","root","default","empty","returned",
-    "resource","no-resource","oversize","no-issuer","issuer","pkce","refused","no-id","grant","token","bad-json","no-token","kind"]){
+    "unicode","unicode-over","resource","no-resource","oversize","no-issuer","issuer","pkce","refused","no-id","grant","token","bad-json","no-token","kind"]){
    const flags=scenario==="static"?["--client-id","public","--scope","write read write"]:
      scenario==="confidential"?["--client-id","client !()","--client-secret","synthetic-secret!*:"]: [];
    const name="demo"+count;
    const expected=await run(reference,name,flags);
-   assert.equal(expected.status===0,count<10,scenario+" "+expected.err);
+   assert.equal(expected.status===0,count<11,scenario+" "+expected.err);
    const actual=await run(rust,name,flags);
    assert.deepEqual(actual,expected);
    count++;
@@ -136,10 +165,10 @@ try{
    assert.deepEqual(await run(rust,"demo0",[]),expected);
    count++;
  }
- for(scenario of ["refresh-legacy","refresh-public","refresh-expired","refresh-refused"]){
+ for(scenario of ["refresh-legacy","refresh-public","refresh-expired","refresh-refused",...Object.keys(lifetimes)]){
    const expected=await run(reference,"demo0",[]);
    assert.equal(expected.calls[0]?.path,"/token",scenario+" "+JSON.stringify(expected));
-   assert.equal(expected.status===0,["refresh-legacy","refresh-public"].includes(scenario),expected.err);
+   assert.equal(expected.status===0,scenario in lifetimes||["refresh-legacy","refresh-public"].includes(scenario),expected.err);
    assert.deepEqual(await run(rust,"demo0",[]),expected);
    count++;
  }

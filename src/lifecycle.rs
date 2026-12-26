@@ -82,12 +82,34 @@ pub(crate) fn expiry_millis(ms: f64) -> Value {
 // Keep the original credentials untouched for the provider and the vault.
 pub(crate) use crate::cli::js_object_fields as credential_fields;
 
+/// A stored profile may outlive its plugin. Keep that case distinct from
+/// installed profiles with static credentials, including during hub reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileKind {
+    Unregistered,
+    Static,
+    Refreshable,
+}
+
+pub(crate) fn profile_kind(svc: &str, data: &Value, cat: &Value) -> ProfileKind {
+    let refreshable = if let Some(plugin) = plugins::lookup(svc) {
+        plugin.refresh.is_some()
+    } else if let Some(profile) = cat["external"][svc]["spec"]["profile"].as_object() {
+        profile.get("refresh").is_some_and(Value::is_array)
+    } else if crate::mcp::registered(svc, &data["config"]["mcp"][svc], cat) {
+        true
+    } else {
+        return ProfileKind::Unregistered;
+    };
+    if refreshable {
+        ProfileKind::Refreshable
+    } else {
+        ProfileKind::Static
+    }
+}
+
 pub fn supported(svc: &str, data: &Value, extensions: &Value) -> bool {
-    extensions["external"][svc]["spec"]["profile"]["refresh"].is_array()
-        || crate::mcp::registered(svc, &data["config"]["mcp"][svc], extensions)
-        || crate::plugins::lookup(svc)
-            .and_then(|p| p.refresh)
-            .is_some()
+    profile_kind(svc, data, extensions) == ProfileKind::Refreshable
 }
 
 pub fn exchange(

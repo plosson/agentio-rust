@@ -132,7 +132,9 @@ impl Job {
         } else {
             Value::Null
         };
-        if !vault::credential_present(&old) {
+        // The registry can change while a job waits for another process.
+        // Never fall back to handing out a grant for a removed plugin.
+        if !vault::credential_present(&old) || !Self::supported(&service, data, extensions) {
             return Err(Error("API_ERROR", "Profile changed during refresh".into()));
         }
         let (svc, id) = (service, name);
