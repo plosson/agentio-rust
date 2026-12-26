@@ -51,10 +51,10 @@ fn pages(
         let v = api
             .request_with_status("GET", &query(path, &params), Value::Null)
             .map_err(|e| api_error(e, op, hint))?;
-        if key == "messages" && js_truthy(&v[key]) && !v[key].is_array() {
-            return Err(list_error(malformed(
-                "Spread syntax requires ...iterable[Symbol.iterator] to be a function",
-            )));
+        if matches!(key, "messages" | "memberships") && js_truthy(&v[key]) && !v[key].is_array() {
+            let error =
+                malformed("Spread syntax requires ...iterable[Symbol.iterator] to be a function");
+            return Err(api_error((0, error), op, hint));
         }
         rows.extend_from_slice(items(&v, key));
         token = text(&v, "nextPageToken").to_owned();

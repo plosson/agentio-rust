@@ -194,6 +194,8 @@ Drive, Gmail and Google Chat follow continuation tokens through empty pages. The
 
 Google Chat refreshes the workspace directory after 24 hours. An incremental refresh applies additions, changes and deletions. If the sync token is rejected, the client fetches the complete directory. The private cache is scoped to the signed-in email address. Use `gchat directory refresh` to force a full sync.
 
+`gchat members` collects every membership page before looking up profiles. Chat runs up to eight People API lookups at once and prints members in the original order. Message lists and attachment exports check the workspace directory first, then look up unresolved senders concurrently.
+
 `gchat attachments` reads one page at a time and downloads up to four files concurrently. The JSON and CSV manifests preserve message order and include individual failures. A partial export returns exit code 1. Use `--dry-run` to write the manifests without downloading files. An OAuth profile needs Drive read access for Drive attachments. Webhook profiles can only send messages.
 
 Gmail send and draft commands accept inline text, UTF-8 files, piped input and JSON specs. Draft replacement preserves the existing thread and reply headers unless `--reply-to` selects a new target. The Docker suite compares decoded MIME messages with Bun, including mixed and inline attachments. The comparisons normalize random MIME boundaries. No test sends real mail.

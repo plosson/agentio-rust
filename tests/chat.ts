@@ -25,6 +25,15 @@ const malformed={
   nullfile:{messages:[{createTime:stamp,attachment:[null]}]},
 };
 const driveCases=["empty-meta","null-meta","bad-meta","wrong-mime","forbidden","spreadsheet","presentation","drawing","script"];
+// Hold the first two responses until the third request arrives. A serial
+// implementation still finishes, but fails the overlap assertion.
+let gate=Promise.withResolvers<void>(),pending=0,peak=0;
+function verifyOverlap(){
+  assert.equal(peak,3,"People lookups should overlap");
+  assert.equal(pending,0);
+  peak=0;
+  gate=Promise.withResolvers<void>();
+}
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url),path=decodeURIComponent(u.pathname),q=u.searchParams;
   const raw=Buffer.from(await req.arrayBuffer()).toString("latin1");
@@ -78,7 +87,36 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(!q.has("pageToken"))return Response.json({people:[person("1","Ada"),{}],nextPageToken:"more"});
     return Response.json({people:[{resourceName:"people/3",emailAddresses:[{value:"bob@example.org"}]}],nextSyncToken:"current"});
   }
+  if(/\/(parallel|profiles|badmembers|nullmember)$/.test(path))return Response.json(room);
+  if(path.endsWith("/badmembers/members"))return Response.json({memberships:{}});
+  if(path.endsWith("/nullmember/members"))return Response.json({memberships:[null]});
+  if(path.endsWith("/profiles/members"))return Response.json({memberships:[
+    {member:{name:"users/email",displayName:"Old name"}},
+    {member:{name:"users/gone",displayName:"Fallback",email:"stale@example.org"}},
+    {member:{displayName:"Missing resource name"}},
+    {member:{name:"users/email",displayName:"Duplicate"}}
+  ]});
+  if(path.endsWith("/parallel/members")){
+    const members=["31","32","33"].map(id=>({member:{name:"users/"+id},state:"JOINED"}));
+    return Response.json(q.has("pageToken")?{memberships:members.slice(1)}:{memberships:members.slice(0,1),nextPageToken:"more"});
+  }
+  if(path.endsWith("/parallel/messages")){
+    return Response.json({messages:["31","32","33","31"].map((id,i)=>({
+      ...second,attachment:[msg.attachment[1]],name:"spaces/parallel/messages/m"+i,sender:{name:"users/"+id}
+    }))});
+  }
   if(path.includes("/people/")){
+    const id=path.split("/").pop()!;
+    if(["31","32","33"].includes(id)){
+      peak=Math.max(peak,++pending);
+      if(pending===3)gate.resolve();
+      await Promise.race([gate.promise,Bun.sleep(600)]);
+      if(id==="31")await Bun.sleep(35);
+      pending--;
+      return id==="32"?fail(404):Response.json(person(id,"User"+id));
+    }
+    if(id==="broken")return new Response("bad json");
+    if(id==="email")return Response.json({emailAddresses:[{value:"user@example.org"}]});
     if(path.endsWith("/1"))return Response.json({});
     if(!path.endsWith("/2"))return fail(404);
     return Response.json({...person("2","Joe"),phoneNumbers:[{value:"123"}],photos:[{url:"avatar"}],locations:[{value:"London"}],organizations:[{title:"Designer",department:"Team",name:"Co"}]});
@@ -148,7 +186,7 @@ mkdirSync(dirname(cache),{recursive:true});
 let count=0;
 const readCache=()=>existsSync(cache)?JSON.parse(readFileSync(cache,"utf8")):null;
 function reset(seed:any){
-  if(seed)writeFileSync(cache,JSON.stringify(seed));
+  if(seed)writeFileSync(cache,JSON.stringify(seed),{mode:0o600});
   else if(existsSync(cache))unlinkSync(cache);
 }
 async function check(args:string[],options:any={},seed:any=null){
@@ -169,9 +207,16 @@ async function check(args:string[],options:any={},seed:any=null){
   count++;
 }
 try{
+  for(const space of ["nullmember","badmembers","profiles"])await check(["members","--space",space]);
+  for(const op of ["members","list","attachments"]){
+    await check([op,"--space","parallel",...(op==="attachments"?["--dry-run","--out",mkdtempSync("/tmp/chat-parallel-")]:[])],{resetFiles:verifyOverlap},{
+      fetchedAt:new Date().toISOString(),users:op==="members"?{"users/32":{displayName:"Directory entry"}}:{}
+    });
+    verifyOverlap();
+  }
   for(const args of [
     ["spaces"],["spaces","--filter","ENG"],["spaces","--filter","no"],["spaces","--with","1"],["spaces","--with","users/2"],["spaces","--with","ADA@example.org"],["spaces","--with","99"],["spaces","--with","none@example.org"],["spaces","--with","foo"],
-    ["members","--space","team"],["user","1"],["user","users/2"],["user","none"],["directory","refresh"],
+    ["members","--space","team"],["user","1"],["user","users/2"],["user","none"],["user","broken"],["directory","refresh"],
     ["get","m1","--space","team"],["get","m2","--space","team"],["get","spaces/team/messages/m1","--space","spaces/team/","--format","json"],
     ["get","missing","--space","team"],["get","limited","--space","team"],["get","expired","--space","team"],
     ["get","spaces/other/messages/x","--space","team"],["get","spaces/team/threads/t","--space","team"],

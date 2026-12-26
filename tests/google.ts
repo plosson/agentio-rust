@@ -90,6 +90,13 @@ export async function compareGoogle(
         return [rows[0],...uploads.sort((a,b)=>a.body.filename.localeCompare(b.body.filename)),...rows.slice(uploads.length+1)];
       }
     }
+    if(argv[0]==="gchat" && argv[1]==="list"){
+      const start=rows.findIndex(r=>r.path.includes("/people/"));
+      if(start>=0){
+        assert(rows.slice(start).every(r=>r.path.includes("/people/")));
+        return [...rows.slice(0,start),...rows.slice(start).sort((a,b)=>a.path.localeCompare(b.path))];
+      }
+    }
     if(argv[0]==="gchat" && ["members","attachments"].includes(argv[1]))return [...rows].sort((a,b)=>a.path.localeCompare(b.path));
     if(argv[0]==="gmail" && argv[1]==="filters" && ["get","list"].includes(argv[2]))return [...rows].sort((a,b)=>a.path.localeCompare(b.path));
     if(argv[0]!=="gdocs" || argv[1]!=="update")return rows;

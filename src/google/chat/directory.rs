@@ -1,6 +1,7 @@
 use super::*;
 use crate::plugin_cache;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 
 fn path(ctx: &Context) -> Result<std::path::PathBuf> {
     let email = nonempty(ctx.credentials, "email")
@@ -101,6 +102,40 @@ fn directory(ctx: &Context, people: &Client, force: bool) -> Result<Value> {
     plugin_cache::write(&path, &data)?;
     Ok(data)
 }
+// Keep each response in its input slot. Duplicate memberships use the
+// last successful lookup in membership order, regardless of completion order.
+fn lookup_people<'a>(
+    names: &[&'a str],
+    fetch: impl Fn(&str) -> Option<Value> + Sync,
+) -> HashMap<&'a str, Value> {
+    if names.len() < 2 {
+        return names
+            .iter()
+            .filter_map(|&name| Some((name, fetch(name)?)))
+            .collect();
+    }
+    let mut results = vec![None; names.len()];
+    let queue = Mutex::new(names.iter().copied().zip(results.iter_mut()));
+    std::thread::scope(|scope| {
+        for _ in 0..names.len().min(8) {
+            scope.spawn(|| {
+                loop {
+                    let Some((name, slot)) = queue.lock().unwrap().next() else {
+                        break;
+                    };
+                    *slot = fetch(name);
+                }
+            });
+        }
+    });
+    names
+        .iter()
+        .copied()
+        .zip(results)
+        .filter_map(|(name, result)| Some((name, result?)))
+        .collect()
+}
+
 pub(super) fn resolve(
     ctx: &Context,
     people: &Client,
@@ -122,36 +157,55 @@ pub(super) fn resolve(
     }
     let mut data = directory(ctx, people, false)
         .unwrap_or_else(|_| path(ctx).map(|p| cached(&p)).unwrap_or_default());
+    let mut missing = Vec::new();
     for name in ids {
         if data["users"][name].is_object() {
             users[name] = data["users"][name].take();
-            continue;
-        }
-        let id = name.strip_prefix("users/").unwrap_or(name);
-        if let Ok(p) = people.request(
-            "GET",
-            &format!("/people/{}?personFields=names,emailAddresses", enc(id)),
-            Value::Null,
-        ) && nonempty(&p["names"][0], "displayName").is_some()
-            && let Some(u) = user(&p)
-        {
-            users[name] = u;
+        } else {
+            missing.push(name);
         }
     }
+    let found = lookup_people(&missing, |name| {
+        let id = name.strip_prefix("users/").unwrap_or(name);
+        let p = people
+            .request(
+                "GET",
+                &format!("/people/{}?personFields=names,emailAddresses", enc(id)),
+                Value::Null,
+            )
+            .ok()?;
+        nonempty(&p["names"][0], "displayName")?;
+        user(&p)
+    });
+    for (name, entry) in found {
+        users[name] = entry;
+    }
 }
-fn person(ctx: &Context, api: &Client, id: &str) -> Option<Value> {
+fn person(
+    ctx: &Context,
+    api: &Client,
+    id: &str,
+    fallback: &OnceLock<Option<Value>>,
+) -> Option<Value> {
     let id = id.strip_prefix("users/").unwrap_or(id);
     let name = format!("users/{id}");
-    let result=api.request("GET",&format!("/people/{}?personFields=names,emailAddresses,phoneNumbers,organizations,photos,locations",enc(id)),Value::Null);
-    if result.as_ref().map_or(true, |v| user(v).is_none())
-        && let Ok(data) = directory(ctx, api, false)
+    let fields = "names,emailAddresses,phoneNumbers,organizations,photos,locations";
+    let url = format!("/people/{}?personFields={fields}", enc(id));
+    let result = match api.request_with_status("GET", &url, Value::Null) {
+        Ok(v) if !v.is_null() => Some(v),
+        Err((status, _)) if status >= 300 => None,
+        // A transport failure or undecodable success is not a directory miss.
+        _ => return None,
+    };
+    if result.as_ref().is_none_or(|v| user(v).is_none())
+        && let Some(data) = fallback.get_or_init(|| directory(ctx, api, false).ok())
         && data["users"][&name].is_object()
     {
         let mut p = data["users"][&name].clone();
         p["name"] = name.into();
         return Some(p);
     }
-    let v = result.ok()?;
+    let v = result?;
     Some(
         json!({"name":name,"displayName":v["names"][0]["displayName"],"email":v["emailAddresses"][0]["value"],"photoUrl":v["photos"][0]["url"],"phoneNumbers":v["phoneNumbers"],"organizations":v["organizations"],"locations":v["locations"]}),
     )
@@ -197,6 +251,17 @@ fn members(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
         usize::MAX,
         100,
     )?;
+    if rows.iter().any(Value::is_null) {
+        let error = malformed("null is not an object (evaluating 'm.member')");
+        return Err(api_error((0, error), "list members", SPACE_HINT));
+    }
+    let names = rows
+        .iter()
+        .filter_map(|row| nonempty(&row["member"], "name"))
+        .filter(|name| name.starts_with("users/"))
+        .collect::<Vec<_>>();
+    let fallback = OnceLock::new();
+    let profiles = lookup_people(&names, |name| person(ctx, people, name, &fallback));
     if rows.is_empty() {
         println!("No members found");
     } else {
@@ -205,18 +270,15 @@ fn members(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
     for (i, r) in rows.iter().enumerate() {
         let member = &r["member"];
         let name = text(member, "name");
-        let p = if name.starts_with("users/") {
-            person(ctx, people, name)
+        let profile = profiles.get(name);
+        let label = if name.is_empty() {
+            "(unknown)"
         } else {
-            None
-        }
-        .unwrap_or_default();
-        let label = nonempty(&p, "displayName")
-            .or_else(|| nonempty(member, "displayName"))
-            .or_else(|| nonempty(member, "name"))
-            .unwrap_or("(unknown)");
+            nonempty(profile.unwrap_or(member), "displayName").unwrap_or(name)
+        };
+        let p = profile.unwrap_or(&Value::Null);
         print!("[{}] {label}", i + 1);
-        if let Some(email) = nonempty(&p, "email") {
+        if let Some(email) = nonempty(p, "email") {
             print!(" <{email}>");
         }
         if r["role"] == "ROLE_MANAGER" {
@@ -285,7 +347,7 @@ pub(super) fn run(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
         }
         "user" => {
             let raw = a.arg(0)?;
-            let p = person(ctx, people, raw).ok_or_else(|| {
+            let p = person(ctx, people, raw, &OnceLock::new()).ok_or_else(|| {
                 Error(
                     "NOT_FOUND",
                     format!("User not found: \"{raw}\"\nSuggestion: Check the user ID is valid"),
