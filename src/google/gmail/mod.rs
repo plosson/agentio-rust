@@ -10,86 +10,80 @@ mod batch;
 mod compose;
 mod input;
 mod labels;
+mod mime;
 mod pdf;
 const BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 
-fn header<'a>(message: &'a Value, name: &str) -> &'a str {
+fn header_value<'a>(message: &'a Value, name: &str) -> Option<&'a Value> {
     items(&message["payload"], "headers")
         .iter()
         .rev()
-        .find(|h| text(h, "name").eq_ignore_ascii_case(name) && !text(h, "value").is_empty())
-        .map(|h| text(h, "value"))
+        .find(|h| text(h, "name").eq_ignore_ascii_case(name) && js_truthy(&h["value"]))
+        .map(|h| &h["value"])
+}
+
+fn header<'a>(message: &'a Value, name: &str) -> &'a str {
+    header_value(message, name)
+        .and_then(Value::as_str)
         .unwrap_or("")
 }
-// Gmail uses Buffer.from(data, "base64") for both MIME parts and
-// attachments. Accept wrapped lines, either alphabet and omitted padding.
-fn decode(s: &str) -> Vec<u8> {
-    if let Ok(bytes) = URL64.decode(s.trim_end_matches('=')) {
-        return bytes;
+
+fn validate_headers(m: &Value) -> Result<()> {
+    let headers = &m["payload"]["headers"];
+    if js_truthy(headers) && !headers.is_array() && !headers.is_string() {
+        return Err(js_not_iterable(headers));
     }
-    use base64::{
-        alphabet,
-        engine::general_purpose::{GeneralPurpose, NO_PAD},
-    };
-    const RELAXED: GeneralPurpose = GeneralPurpose::new(
-        &alphabet::URL_SAFE,
-        NO_PAD.with_decode_allow_trailing_bits(true),
-    );
-    let mut clean: Vec<_> = s
-        .bytes()
-        .take_while(|b| *b != b'=')
-        .filter_map(|b| match b {
-            b'+' => Some(b'-'),
-            b'/' => Some(b'_'),
-            b'-' | b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => Some(b),
-            _ => None,
-        })
-        .collect();
-    if clean.len() % 4 == 1 {
-        clean.pop();
-    }
-    RELAXED.decode(clean).unwrap_or_default()
-}
-fn part(p: &Value, mime: &str) -> Option<Vec<u8>> {
-    if p["mimeType"] == mime
-        && let Some(s) = p["body"]["data"].as_str().filter(|s| !s.is_empty())
-    {
-        let bytes = decode(s);
-        return (!bytes.is_empty()).then_some(bytes);
-    }
-    items(p, "parts").iter().find_map(|child| part(child, mime))
-}
-fn attachments<'a>(p: &'a Value, out: &mut Vec<&'a Value>) {
-    if !text(p, "filename").is_empty() && !text(&p["body"], "attachmentId").is_empty() {
-        out.push(p);
-    }
-    for child in items(p, "parts") {
-        attachments(child, out);
-    }
-}
-fn size(n: usize) -> String {
-    let mut value = n as f64;
-    let mut unit = "B";
-    for u in ["KB", "MB", "GB"] {
-        if value < 1024.0 {
-            break;
+    for h in items(&m["payload"], "headers") {
+        response::present(h, "header.name")?;
+        if !js_truthy(&h["name"]) || !js_truthy(&h["value"]) {
+            continue;
         }
-        value /= 1024.0;
-        unit = u;
+        if !h["name"].is_string() {
+            return Err(response::invalid_method("header.name.toLowerCase", ""));
+        }
     }
-    format!("{} {unit}", (value * 10.).round() / 10.)
+    Ok(())
 }
-fn labels(m: &Value) -> String {
-    items(m, "labelIds")
+
+fn validate_message(m: &Value) -> Result<()> {
+    response::present(m, "message.payload")?;
+    validate_headers(m)?;
+    message_ids(m)?;
+    if ["to", "cc"]
         .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join(", ")
+        .any(|key| header_value(m, key).is_some_and(|v| !v.is_string()))
+    {
+        return Err(response::invalid_method("value.split", r#"",""#));
+    }
+    Ok(())
+}
+fn display_header(m: &Value, key: &str) -> String {
+    match header_value(m, key) {
+        Some(value) => js_label(value),
+        None if key == "Subject" => "(no subject)".into(),
+        None => String::new(),
+    }
+}
+
+fn print_labels(m: &Value, prefix: &str) -> Result<()> {
+    match &m["labelIds"] {
+        Value::Array(labels) if !labels.is_empty() => {
+            println!("{prefix}Labels: {}", js_join(labels, ", "))
+        }
+        Value::String(s) if !s.is_empty() => {
+            return Err(Error(
+                "UNKNOWN_ERROR",
+                response::invalid_method("msg.labels.join", r#"", ""#).1,
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 fn addresses(m: &Value, k: &str) -> String {
     header(m, k)
         .split(',')
-        .map(str::trim)
+        .map(|s| s.trim_matches(js_space))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -175,7 +169,7 @@ fn list(client: &Client, a: &Args) -> Result<()> {
                 enc(&js_field(m, "id"))
             );
             *m = fetch(client, &path, None)?;
-            message_ids(m).map_err(|e| mail_error(e, None, "Gmail API error"))?;
+            validate_message(m).map_err(|e| mail_error(e, None, "Gmail API error"))?;
         }
     }
     if a.has("ids-only") {
@@ -202,26 +196,17 @@ fn list(client: &Client, a: &Args) -> Result<()> {
             continue;
         }
         for k in ["From", "To", "Date", "Subject"] {
-            let v = header(&m, k);
-            if !v.is_empty() {
-                println!(
-                    "    {k}: {}",
-                    if k == "To" {
-                        addresses(&m, k)
-                    } else {
-                        v.into()
-                    }
-                );
-            } else if k == "Subject" && limit <= 100 {
-                println!("    Subject: (no subject)");
+            if k == "To" {
+                if !header(&m, k).is_empty() {
+                    println!("    To: {}", addresses(&m, k))
+                }
+            } else if k == "Subject" || header_value(&m, k).is_some() {
+                println!("    {k}: {}", display_header(&m, k));
             }
         }
-        let ls = labels(&m);
-        if !ls.is_empty() {
-            println!("    Labels: {ls}");
-        }
-        if let Some(s) = m["snippet"].as_str().filter(|s| !s.is_empty()) {
-            println!("    > {s}");
+        print_labels(&m, "    ")?;
+        if js_truthy(&m["snippet"]) {
+            println!("    > {}", js_label(&m["snippet"]))
         }
         println!();
     }
@@ -237,17 +222,18 @@ fn download(client: &Client, a: &Args, parts: &[&Value]) -> Result<()> {
         let path = format!(
             "/messages/{}/attachments/{}",
             enc(id),
-            enc(text(&p["body"], "attachmentId"))
+            enc(&js_label(&p["body"]["attachmentId"]))
         );
         let data = fetch(client, &path, Some(id))?;
-        let encoded = text(&data, "data");
-        if encoded.is_empty() {
+        response::present(&data, "response.data.data").map_err(mime::api_error)?;
+        if !js_truthy(&data["data"]) {
             continue;
         }
+        let bytes = mime::buffer(&data["data"]).map_err(mime::api_error)?;
         any = true;
-        let file = text(p, "filename");
-        if wanted.is_none_or(|name| name == file) {
-            selected.push((file, decode(encoded)));
+        let file = &p["filename"];
+        if wanted.is_none_or(|name| file == name) {
+            selected.push((file, bytes));
         }
     }
     if !any {
@@ -266,13 +252,21 @@ fn download(client: &Client, a: &Args, parts: &[&Value]) -> Result<()> {
         println!("Downloading {} attachment(s)...\n", selected.len());
     }
     let mut used = HashSet::new();
-    for (file, bytes) in selected {
-        let dest = dir.join(unique(&safe(file, false), &mut used));
+    // Resolve every sender-supplied filename before writing the first file.
+    let planned = selected
+        .into_iter()
+        .map(|(name, bytes)| {
+            let file = crate::attachment::filename(name)?;
+            let dest = dir.join(unique(&safe(file, false), &mut used));
+            Ok((file, bytes, dest))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (file, bytes, dest) in planned {
         crate::attachment::save(&dest, bytes.as_slice())?;
         println!(
             "Downloaded: {file}\n  Path: {}\n  Size: {}",
             dest.display(),
-            size(bytes.len())
+            format_bytes(bytes.len() as f64)
         );
         if multiple {
             println!();
@@ -296,24 +290,16 @@ fn get(client: &Client, a: &Args, op: &str) -> Result<()> {
         ),
         Some(a.arg(0)?),
     )?;
-    let mut parts = vec![];
-    attachments(&m["payload"], &mut parts);
+    if op == "attachment" {
+        response::present(&m, "message.data.payload").map_err(mime::api_error)?;
+    } else {
+        validate_message(&m).map_err(mime::api_error)?;
+    }
+    let parts = mime::attachments(&m["payload"]).map_err(mime::api_error)?;
     if op == "attachment" {
         return download(client, a, &parts);
     }
-    message_ids(&m).map_err(|e| mail_error(e, None, "Gmail API error"))?;
-    let (main, fallback) = if format == "html" {
-        ("text/html", "text/plain")
-    } else {
-        ("text/plain", "text/html")
-    };
-    let bytes = if raw {
-        decode(text(&m, "raw"))
-    } else {
-        part(&m["payload"], main)
-            .or_else(|| part(&m["payload"], fallback))
-            .unwrap_or_default()
-    };
+    let bytes = mime::body(&m, format).map_err(mime::api_error)?;
     let body = String::from_utf8_lossy(&bytes);
     if op == "export" {
         return pdf::export(&m, &body, a.get("output").unwrap_or("message.pdf"));
@@ -321,9 +307,9 @@ fn get(client: &Client, a: &Args, op: &str) -> Result<()> {
     if !a.has("body-only") {
         println!(
             "ID: {}\nThread: {}\nFrom: {}",
-            text(&m, "id"),
-            text(&m, "threadId"),
-            header(&m, "From")
+            js_field(&m, "id"),
+            js_field(&m, "threadId"),
+            display_header(&m, "From")
         );
         for k in ["To", "CC"] {
             let v = header(&m, k);
@@ -331,28 +317,20 @@ fn get(client: &Client, a: &Args, op: &str) -> Result<()> {
                 println!("{k}: {}", addresses(&m, k));
             }
         }
-        let subject = header(&m, "Subject");
         println!(
             "Date: {}\nSubject: {}",
-            header(&m, "Date"),
-            if subject.is_empty() {
-                "(no subject)"
-            } else {
-                subject
-            }
+            display_header(&m, "Date"),
+            display_header(&m, "Subject")
         );
-        let ls = labels(&m);
-        if !ls.is_empty() {
-            println!("Labels: {ls}");
-        }
+        print_labels(&m, "")?;
         if !parts.is_empty() {
             println!("Attachments: {}", parts.len());
             for p in parts {
                 println!(
                     "  - {} ({}) [{}]",
-                    text(p, "filename"),
-                    size(p["body"]["size"].as_u64().unwrap_or_default() as usize),
-                    text(&p["body"], "attachmentId")
+                    js_label(&p["filename"]),
+                    mime::size(&p["body"]["size"]),
+                    js_label(&p["body"]["attachmentId"])
                 );
             }
         }

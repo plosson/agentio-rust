@@ -36,6 +36,32 @@ const part=(mimeType:string,data:string)=>({mimeType,body:{data:encoded(data)}})
 const file=(filename:string,attachmentId:string,size=2048)=>({filename,body:{attachmentId,size}});
 const files=[file("../Résumé.pdf","a"),file("_RÉSUMÉ.PDF","b",1234567),file("...","c",1),file("ab\t  c\\d.txt","d"),file("z".repeat(130)+".html","e"),file("team\ufeffnotes.txt","f"),file("TEAM notes.txt","g"),file("one\u0085two.txt","h"),file("skip",""),file("none","no-data")];
 const encodings=["/w","_x"," / w = =","ab-+","YQ==!","YQ!","abcde","Y Q\r\n","!?","TQ=z"];
+// Invalid parts after a valid file must not cause a partial download.
+const first=file("first.txt","first");
+const payloads:Record<string,unknown>={
+  typedHeaders:{headers:[{name:"Subject",value:123},{name:"From",value:["A","B"]},{name:"Date",value:true},{name:"To",value:"\ufeffa@example.org, b@example.org"}]},
+  mixedLabels:{},invalidLabels:{},
+  nestedNull:{parts:[first,{parts:[null]}]},
+  invalidParts:{parts:[first,{parts:{}}]},
+  numericId:{parts:[first,{filename:"other.txt",body:{attachmentId:27,size:"1024"}}]},
+  invalidName:{parts:[first,{filename:["name"],body:{attachmentId:"bad-name"}}]},
+  invalidData:{parts:[first,file("second.txt","invalid-data")]},
+  nullAttachment:{parts:[first,file("second.txt","null-response")]},
+  byteArray:{parts:[file("bytes.bin","array-data"),{mimeType:"text/plain",body:{data:[72,105]}}]},
+  sizes:{parts:[0,1280,2**40,-1,1.5,"zero","0","2048",true].map((size,i)=>({filename:"file"+i,body:{size,attachmentId:"ref"+i}}))},
+  invalidText:{mimeType:"text/plain",body:{data:42}},
+  invalidHeaders:{headers:[null],parts:[first]},
+  invalidAddress:{headers:[{name:"To",value:12}],parts:[first]},
+  invalidHeaderName:{headers:[{name:5,value:"abc"}],parts:[first]},
+  headerList:{headers:{},parts:[first]},
+};
+const replyThreads:Record<string,unknown>={
+  a01:null,a02:{messages:{}},a03:{messages:[null,{}]},a04:{messages:[{labelIds:{}}]},
+  a05:{messages:[{labelIds:"DRAFT"}]},a06:{messages:[{payload:payloads.invalidHeaders}]},
+  a07:{messages:[{payload:payloads.invalidHeaderName}]},
+  a09:{messages:[{labelIds:["INBOX"]},null]},
+  a08:{messages:[{payload:{headers:[{name:"Subject",value:12}]}}]},
+};
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=decodeURIComponent(u.pathname);
@@ -61,6 +87,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/messages")){
     if(u.searchParams.get("q")==="noid")return Response.json({messages:[{id:"noid",threadId:"first"}]});
     const q=u.searchParams.get("q"),page=u.searchParams.get("pageToken");
+    if(q && Object.hasOwn(payloads,q))return Response.json({messages:[{id:q,threadId:"first"},{id:"two",threadId:"next"}]});
     if(q && Object.hasOwn(invalidPages,q))return Response.json(invalidPages[q]);
     if(q==="paged"||q==="late"||q==="vanished"){
       if(!page)return Response.json({resultSizeEstimate:0,messages:[],nextPageToken:"empty /+?"});
@@ -73,6 +100,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({resultSizeEstimate:15,messages:[{id:"ignored"},{id:"one",threadId:"first",snippet:"omit"}],nextPageToken:"next"});
   }
   if(path.includes("/attachments/")){
+    if(path.endsWith("/null-response"))return Response.json(null);
+    if(path.endsWith("/invalid-data"))return Response.json({data:42});
+    if(path.endsWith("/array-data"))return Response.json({data:[0,255,1,128]});
     if(path.includes("/encoded/"))return Response.json({data:encodings[Number(path.split("/").pop())]});
     if(path.endsWith("/no-data"))return Response.json({});
     return Response.json({data:Buffer.from([0,255,1,path.charCodeAt(path.length-1)]).toString("base64url")});
@@ -80,11 +110,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/profile"))return Response.json({emailAddress:"demo+agent@example.org"});
   if(path.endsWith("/messages/send"))return Response.json({id:"sent",threadId:"abcd"});
   if(path.endsWith("/drafts")||path.includes("/drafts/")&&req.method!=="DELETE"){
+    if(req.method==="GET" && path.endsWith("/broken"))return Response.json({message:{payload:payloads.invalidHeaders}});
+    if(req.method==="GET" && path.endsWith("/bad-ref"))return Response.json({message:{payload:{headers:[{name:"References",value:123}]}}});
+    const key=path.split("/").pop()!;
+    if(req.method==="GET" && Object.hasOwn(replyThreads,key))return Response.json({message:{threadId:key}});
     const current={id:"old",threadId:"feed",payload:{headers:[{name:"References",value:"<first>\r\n<second>"},{name:"In-Reply-To",value:"<second>"}]}};
     return Response.json({id:"r-demo",message:req.method==="GET"?current:{id:"saved",threadId:body.message.threadId??"beef"}});
   }
   if(path.includes("/threads/")){
     const id=path.split("/").pop()!;
+    if(Object.hasOwn(replyThreads,id))return Response.json(replyThreads[id]);
     if(id.startsWith("parallel")){
       // Hold the first wave open to measure the worker limit. The first
       // request returns last so the write must follow completion order.
@@ -126,6 +161,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/batchModify"))return body.ids.includes("bad")?Response.json({error:{message:"Rejected"}},{status:400}):new Response(null,{status:204});
   if(req.method==="POST")return Response.json({});
   const id=path.split("/").pop();
+  if(id==="mixedLabels"||id==="invalidLabels")return Response.json({id,threadId:"first",snippet:42,labelIds:id==="mixedLabels"?[1,null,true,"test"]:"INBOX"});
+  if(id && Object.hasOwn(payloads,id))return Response.json({id,threadId:"first",payload:payloads[id]});
   if(id==="encoded")return Response.json({id,threadId:"first",raw:"S GVs\r\nbG8=",
     payload:{parts:[...encodings.map((_,i)=>file("part-"+i,String(i))),{mimeType:"text/plain",body:{data:"!?"}},part("text/html","Fallback")]}});
   if(id==="empty")return Response.json({id,threadId:"second"});
@@ -230,7 +267,11 @@ try{
     ["archive"],["label"],["label","--apply","urgent"],["archive","one","--dry-run"],
     ["label","one","two","--apply","Urgent","--thread","--dry-run"]
   ])await check(args,{invalid:true});
-  for(const args of [["one"],["encoded"],["one","--name","../Résumé.pdf"],["one","--name","unknown"],["empty"],["blank"],["fail"],["missing"]]){
+  for(const id of Object.keys(payloads)){
+    await check(["get",id]);
+    await check(["list","--query",id]);
+  }
+  for(const args of [...Object.keys(payloads).map(id=>[id]),["invalidData","--name","first.txt"],["invalidName","--name","first.txt"],["one"],["encoded"],["one","--name","../Résumé.pdf"],["one","--name","unknown"],["empty"],["blank"],["fail"],["missing"]]){
     const dir=mkdtempSync("/tmp/mail-");
     const snapshot=()=>readdirSync(dir).sort().map(name=>[name,readFileSync(dir+"/"+name).toString("hex")]);
     let expected:string[][]=[];
@@ -265,6 +306,9 @@ try{
   const spec=file("message.json",JSON.stringify({to:" a@example.org ",cc:["two@example.org","three@example.org"],bcc:"bcc@example.org",attachment,subject:"Demo",html:true,body:"-"}));
   const fields=["--to","ada@example.org","--subject","Héllo","--body","Here"];
   for(const args of [
+    ...Object.keys(replyThreads).flatMap(id=>["send","draft"].map(op=>[op,"--reply-to",id,...fields])),
+    ...Object.keys(replyThreads).map(id=>["draft",id,...fields]),
+    ["draft","bad-ref",...fields],["draft","broken",...fields],["draft","broken","--reply-to","abcd",...fields],
     ...[["send"],["draft"],["draft","r-demo"]].map(args=>[...args,"--to","test@example.org","--subject","No ID","--body","Body"]),
     ["send","--to","test@example.org","--subject","No thread","--body","Body"],
     ["send",...fields],["draft",...fields],["draft","r-demo",...fields],["draft","missing",...fields],

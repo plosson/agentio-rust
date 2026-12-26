@@ -9,6 +9,23 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use std::{borrow::Cow, time::Duration};
 
+// Gmail and Drive share Google's formatBytes helper, including its
+// four-entry unit table and positive half-tenths rounding.
+fn format_bytes(bytes: f64) -> String {
+    if bytes == 0. {
+        return "0 B".into();
+    }
+    if !bytes.is_finite() || bytes < 0. {
+        return "NaN undefined".into();
+    }
+    let exponent = (bytes.ln() / 1024_f64.ln()).floor() as i32;
+    let value = bytes / 1024_f64.powi(exponent);
+    let unit = ["B", "KB", "MB", "GB"]
+        .get(exponent as usize)
+        .unwrap_or(&"undefined");
+    format!("{} {unit}", decimal_string((value * 10.).round() / 10.))
+}
+
 // SDK response fields marked required reject null and missing values,
 // including those in later rows. Check a full page before printing it.
 fn require_field(value: &Value, label: &str) -> Result<()> {

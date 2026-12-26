@@ -106,8 +106,89 @@ fn draft_error(id: &str, action: &str, Error(_, msg): Error) -> Error {
         Error("API_ERROR", format!("Failed to {action} draft: {msg}"))
     }
 }
-fn is_mail(m: &Value) -> bool {
-    !items(m, "labelIds").iter().any(|label| label == "DRAFT")
+// Reply context is resolved before Gmail's send/create error wrapper.
+fn context_error(Error(_, message): Error) -> Error {
+    Error("UNKNOWN_ERROR", message)
+}
+
+fn is_mail(m: &Value) -> Result<bool> {
+    if m.is_null() {
+        return Err(js_missing_object(Some(m), "m.labelIds"));
+    }
+    match &m["labelIds"] {
+        Value::Null => Ok(true),
+        Value::String(s) => Ok(!s.contains("DRAFT")),
+        Value::Array(labels) => Ok(!labels.iter().any(|label| label == "DRAFT")),
+        _ => Err(context_error(response::invalid_method(
+            "m.labelIds?.includes",
+            r#""DRAFT""#,
+        ))),
+    }
+}
+
+// After a draft update the link only needs to know whether any real
+// message exists. Unlike reply selection, this stops at the first match.
+fn thread_has_mail(t: &Value) -> Result<bool> {
+    const MESSAGES: &str = r#"(await this.gmail.users.threads.get({ userId: "me", id: threadId, format: "minimal" })).data.messages"#;
+    if t.is_null() {
+        return Err(js_missing_object(Some(t), MESSAGES));
+    }
+    if !js_truthy(&t["messages"]) {
+        return Ok(false);
+    }
+    let rows = t["messages"].as_array().ok_or_else(|| {
+        context_error(response::invalid_method(
+            &format!("({MESSAGES} || []).some"),
+            r#"(m) => !m.labelIds?.includes("DRAFT")"#,
+        ))
+    })?;
+    for m in rows {
+        if is_mail(m)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn reply_message<'a>(t: &'a Value, thread: &str) -> Result<&'a Value> {
+    if t.is_null() {
+        return Err(js_missing_object(
+            Some(t),
+            r#"(await this.gmail.users.threads.get({
+      userId: "me",
+      id: threadId
+    })).data.messages"#,
+        ));
+    }
+    let messages = &t["messages"];
+    if !js_truthy(messages)
+        || messages.as_array().is_some_and(Vec::is_empty)
+        || messages["length"] == 0
+    {
+        return Err(Error("NOT_FOUND", format!("Thread not found: {thread}")));
+    }
+    let rows = messages.as_array().ok_or_else(|| {
+        context_error(response::invalid_method(
+            "messages.filter",
+            r#"(m) => !m.labelIds?.includes("DRAFT")"#,
+        ))
+    })?;
+    // Array.filter inspects every row, even when the last one is valid.
+    let mut last = None;
+    for m in rows {
+        if is_mail(m)? {
+            last = Some(m)
+        }
+    }
+    let last=last.ok_or_else(|| invalid(format!("Thread {thread} holds only drafts; there is no message to reply to\nSuggestion: Pass --reply-to with the thread ID of a sent or received message.")))?;
+    validate_headers(last).map_err(context_error)?;
+    if header_value(last, "subject").is_some_and(|v| !v.is_string()) {
+        return Err(context_error(response::invalid_method(
+            "headers.subject?.startsWith",
+            r#""Re:""#,
+        )));
+    }
+    Ok(last)
 }
 pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
     let mut to = labels::flags(a, "to").to_vec();
@@ -131,8 +212,15 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
             )
             .map_err(|e| draft_error(id, "read", e))?;
         if !reply {
+            validate_headers(&d["message"]).map_err(context_error)?;
             thread = text(&d["message"], "threadId").into();
             for name in ["In-Reply-To", "References"] {
+                if header_value(&d["message"], name).is_some_and(|v| !v.is_string()) {
+                    return Err(context_error(response::invalid_method(
+                        "parsed[key]?.replace",
+                        r#"/[\r\n]+/g, " ""#,
+                    )));
+                }
                 let value = header(&d["message"], name)
                     .split(['\r', '\n'])
                     .filter(|s| !s.is_empty())
@@ -153,14 +241,7 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
     )?;
     if reply {
         let t = client.request("GET", &format!("/threads/{}", enc(&thread)), Value::Null)?;
-        if items(&t, "messages").is_empty() {
-            return Err(Error("NOT_FOUND", format!("Thread not found: {thread}")));
-        }
-        let last = items(&t, "messages")
-            .iter()
-            .rev()
-            .find(|m|is_mail(m))
-            .ok_or_else(|| invalid(format!("Thread {thread} holds only drafts; there is no message to reply to\nSuggestion: Pass --reply-to with the thread ID of a sent or received message.")))?;
+        let last = reply_message(&t, &thread)?;
         if to.is_empty() {
             let target = header(last, "reply-to");
             to.push(
@@ -284,7 +365,7 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                 &format!("/threads/{}?format=minimal", enc(tid)),
                 Value::Null,
             )?;
-            items(&t, "messages").iter().any(is_mail)
+            thread_has_mail(&t)?
         } else {
             reply
         };

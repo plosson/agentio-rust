@@ -9,19 +9,7 @@ fn quote(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
 }
 fn bytes(size: u64) -> String {
-    let mut unit = 0;
-    let mut n = size as f64;
-    while n >= 1024. {
-        unit += 1;
-        n /= 1024.
-    }
-    // JavaScript toFixed rounds positive half-tenths upward.
-    let n = (n * 10.).round() / 10.;
-    format!(
-        "{} {}",
-        format!("{n:.1}").trim_end_matches(".0"),
-        ["B", "KB", "MB", "GB"].get(unit).unwrap_or(&"undefined")
-    )
+    format_bytes(size as f64)
 }
 fn value_or(v: &Value, fallback: impl Into<Value>) -> Value {
     if js_truthy(v) {
