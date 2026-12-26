@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
+import { createConnection } from "node:net";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 assert(existsSync("/.dockerenv"));
@@ -82,11 +83,44 @@ async function exercise(cmd:string[]){
         events.push({path,method,status:res.status,value:method==="HEAD"?null:await res.json()});
       }
     }
+    // Send separate Cookie lines as they can arrive from a proxy. Fetch
+    // would combine them before they reach the daemon.
+    async function splitCookies(fields:string[]){
+      const {hostname,host,port}=new URL(url);
+      const socket=createConnection({host:hostname,port:Number(port)});
+      socket.setTimeout(5000,()=>socket.destroy(Error("session probe timed out")));
+      try{
+        await once(socket,"connect");
+        socket.write(["GET /ui/api/session HTTP/1.1","Host: "+host,"Connection: close",
+          ...fields.map(value=>"Cookie: "+value),"",""].join("\r\n"));
+        let reply="";
+        for await(const chunk of socket)reply+=chunk.toString();
+        assert.match(reply.split("\r\n")[0],/^HTTP\/1\.1 200 /);
+        const {authenticated}=JSON.parse(reply.split("\r\n\r\n")[1]);
+        events.push({route:"split cookie",authenticated});
+      }finally{socket.destroy()}
+    }
+    // The listener parses an HTTP authority before using the proxy scheme.
+    for(const host of ["Hub.Example.Test:443","Hub.Example.Test:80","Hub.Example.Test:8443",
+        "Hub.Example.Test:008080","Hub.Example.Test:","[::1]:7890"]){
+      const headers={host,"x-forwarded-proto":"https"};
+      const guide=await fetch(url+"/install.md",{headers});
+      const login=(await guide.text()).match(/agentio login (https?:\/\/\S+)/)?.[1];
+      const mcp=await fetch(url+"/mcp",{method:"POST",headers,body:JSON.stringify({jsonrpc:"2.0",method:"initialize",id:1})});
+      const icon=mcp.ok?(await mcp.json()).result.serverInfo.icons[0].src:null;
+      events.push({route:"proxy "+host,guide:guide.status,login,mcp:mcp.status,icon});
+    }
     await dashboardRoutes();
     await request("authorize");
     await unlock();
     await dashboardRoutes();
     await fallbackRoutes();
+    await splitCookies(["locale=en",cookie]);
+    await splitCookies(["locale=en","theme=dark; "+cookie,"other=value"]);
+    await splitCookies([cookie,"locale=en"]);
+    await splitCookies(["agentio_session",cookie]);
+    await splitCookies(["agentio_session=",cookie]);
+    await splitCookies(["agentio_session=expired",cookie]);
     const first=cookie;
     secure=true;
     await unlock();

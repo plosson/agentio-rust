@@ -40,9 +40,17 @@ pub(super) fn header<'a>(req: &'a Request, k: &'static str) -> &'a str {
         .unwrap_or("")
 }
 pub(super) fn session_id(req: &Request) -> &str {
-    header(req, "Cookie")
-        .split(';')
-        .find_map(|p| p.trim().strip_prefix("agentio_session="))
+    // Fetch joins Cookie fields with "; " in wire order. Stop at the
+    // first matching name, including an empty value from an expired cookie.
+    req.headers()
+        .iter()
+        .filter(|h| h.field.equiv("Cookie"))
+        .flat_map(|h| h.value.as_str().split(';'))
+        .find_map(|part| {
+            let part = part.trim();
+            let (name, value) = part.split_once('=').unwrap_or((part, ""));
+            (name == "agentio_session").then_some(value)
+        })
         .unwrap_or("")
 }
 fn read(req: &mut Request) -> Result<Value> {
@@ -347,7 +355,7 @@ impl Admin {
                 .schedule(&mut read(req)?, passwords::Purpose::Unlock { secure });
         }
         if let Some(op) = path.strip_prefix("/ui/api/passkeys") {
-            let origin = web::origin(req);
+            let origin = web::browser_origin(req);
             // Listing, removing or clearing settings needs no relying party.
             let relying_party = || {
                 origin
@@ -481,8 +489,8 @@ impl Admin {
             if method == "GET" {
                 return passkeys::list(vault).map_err(settings_error);
             }
-            let change =
-                passkeys::settings(origin, &method, op, current, &input).map_err(settings_error)?;
+            let change = passkeys::settings(web::origin(req), &method, op, current, &input)
+                .map_err(settings_error)?;
             return self.queue_passkey(PasskeyEdit::Settings(change));
         }
         if !auth {

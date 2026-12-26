@@ -85,9 +85,8 @@ const MCP_CMD_PATTERN = /^[a-z][a-z0-9-]{{1,31}}$/;"#,
         )
 }
 
-/// The public hub address used by the install guide, WebAuthn and restart links.
-/// Accept plain hosts only and canonicalize case and default ports as browsers do.
-pub(super) fn origin(req: &Request) -> Option<String> {
+/// Accept plain hosts only, since the guide embeds the address in a shell command.
+fn plain_host(req: &Request) -> Option<&str> {
     let host = header(req, "Host");
     let bare = host.split_once(':').map_or(host, |(name, _)| name);
     if !bare.split('.').all(|label| {
@@ -99,23 +98,35 @@ pub(super) fn origin(req: &Request) -> Option<String> {
         return None;
     }
     if let Some((_, port)) = host.split_once(':')
-        && (port.len() > 5
-            || !port.bytes().all(|c| c.is_ascii_digit())
-            || port.parse::<u16>().is_err())
+        && !port.bytes().all(|c| c.is_ascii_digit())
     {
         return None;
     }
-    let scheme = if header(req, "X-Forwarded-Proto") == "https" {
+    Some(host)
+}
+
+fn scheme(req: &Request) -> &'static str {
+    if header(req, "X-Forwarded-Proto") == "https" {
         "https"
     } else {
         "http"
-    };
-    Some(
-        url::Url::parse(&format!("{scheme}://{host}"))
-            .ok()?
-            .origin()
-            .ascii_serialization(),
-    )
+    }
+}
+
+/// The public address for the install guide, MCP discovery and restart links.
+pub(super) fn origin(req: &Request) -> Option<String> {
+    // Bun normalizes the HTTP listener's host (including its default port)
+    // before applying the public scheme supplied by the reverse proxy.
+    let parsed = url::Url::parse(&format!("http://{}", plain_host(req)?)).ok()?;
+    let authority = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
+    Some(format!("{}://{authority}", scheme(req)))
+}
+
+/// WebAuthn signs the browser's origin. Only the default port of the
+/// external scheme may be dropped when checking that origin.
+pub(super) fn browser_origin(req: &Request) -> Option<String> {
+    let url = url::Url::parse(&format!("{}://{}", scheme(req), plain_host(req)?)).ok()?;
+    Some(url.origin().ascii_serialization())
 }
 fn guide(origin: &str) -> String {
     format!(
