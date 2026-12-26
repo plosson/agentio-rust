@@ -1,4 +1,4 @@
-import {WhatsAppSession} from "../../src/plugins/whatsapp/session";
+import {WhatsAppSession,whatsappSessions} from "../../src/plugins/whatsapp/session";
 import {CREDS_KEY,resolveName} from "../../src/plugins/whatsapp/records";
 import {FakeBaileys,fakeHost,memoryStore,tick} from "../../tests/helpers/fake-baileys";
 import assert from "node:assert/strict";
@@ -188,4 +188,35 @@ for(const code of [0,401,403,440]){
   }
   await session.stop();
 }
-console.log(JSON.stringify({me,steps,connections}));
+// Exercise the real plugin adapter with a fake socket. Decode the same
+// registration properties Baileys would send without opening a connection.
+const {mock}=await import("bun:test");
+const baileys=await import("baileys");
+const {generateRegistrationNode}=baileys;
+const fake=new FakeBaileys();
+let config:any;
+mock.module("baileys",()=>({
+  ...baileys,
+  makeWASocket:(options:any)=>{config=options;return fake.makeSocket(options)},
+  fetchLatestWaWebVersion:async()=>({version:[2,3000,1]}),
+  initAuthCreds:()=>fake.initAuthCreds(),
+  makeCacheableSignalKeyStore:(keys:any)=>keys
+}));
+const plugin=whatsappSessions();
+const pairing=[];
+for(const flow of ["qr","phone","bad-request","rate-overlimit","forbidden","feature-not-available","internal-server-error"]){
+  const pair=await plugin.pair("demo",flow==="qr"?{}:{phone:"33600000000"},fakeHost());
+  if(flow!=="phone"&&flow!=="qr")fake.last.requestPairingCode=async()=>{throw new Error(flow)};
+  const states=[];
+  for(const qr of ["first","second"]){
+    fake.last.emit("connection.update",{qr});
+    await tick();
+    states.push(pair.status());
+  }
+  pairing.push({flow,states});
+  await pair.cancel();
+}
+const blank=new Uint8Array(32);
+const node=generateRegistrationNode({registrationId:1,signedPreKey:{keyId:1,keyPair:{public:blank},signature:blank},signedIdentityKey:{public:blank}} as any,config);
+const companion={online:config.markOnlineOnConnect,deviceProps:Buffer.from(node.devicePairingData!.deviceProps!).toString("base64")};
+console.log(JSON.stringify({me,steps,connections,pairing,companion}));

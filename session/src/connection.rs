@@ -6,6 +6,13 @@ use whatsapp_rust::{ConflictKind, ProtocolTerminalReason as Terminal, RunComplet
 pub struct Connection {
     phase: Phase,
     account: Option<String>,
+    link: Option<Link>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Link {
+    Qr,
+    Phone,
 }
 
 #[derive(Default)]
@@ -17,11 +24,23 @@ enum Phase {
     Unlinked(&'static str),
     Replaced,
     Closed(&'static str),
+    CodeRefused(Option<&'static str>),
     Expired,
     Stopped,
 }
 
 impl Connection {
+    pub fn pairing(method: Link) -> Self {
+        Self {
+            link: Some(method),
+            ..Self::default()
+        }
+    }
+
+    pub fn resume(&mut self, account: String) {
+        self.account = Some(account);
+    }
+
     pub fn missing(&mut self) {
         self.phase = Phase::Unlinked("no linked account in the store");
     }
@@ -29,7 +48,11 @@ impl Connection {
     fn terminal(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Unlinked(_) | Phase::Replaced | Phase::Closed(_) | Phase::Expired
+            Phase::Unlinked(_)
+                | Phase::Replaced
+                | Phase::Closed(_)
+                | Phase::Expired
+                | Phase::CodeRefused(_)
         )
     }
 
@@ -41,6 +64,7 @@ impl Connection {
 
     pub fn connected(&mut self, account: Option<String>) {
         if !self.terminal() && !matches!(self.phase, Phase::Stopped) {
+            self.link = None;
             self.phase = Phase::Open;
             self.account = account;
         }
@@ -76,7 +100,9 @@ impl Connection {
             Some(
                 Terminal::ConnectFailure(Reason::AccountLocked) | Terminal::StreamErrorCode(403),
             ) => Self::forbidden(),
-            Some(Terminal::StreamErrorCode(408)) if matches!(self.phase, Phase::Pairing(_)) => {
+            Some(Terminal::StreamErrorCode(408))
+                if self.link.is_some() || matches!(self.phase, Phase::Pairing(_)) =>
+            {
                 Phase::Expired
             }
             _ => Phase::Stopped,
@@ -113,8 +139,34 @@ impl Connection {
             Some(_) => self.phase = Phase::Closed("WhatsApp refused the connection"),
             None => match event {
                 Event::StreamReplaced(_) => self.phase = Phase::Replaced,
-                Event::PairingQrCodesExhausted(_) => self.phase = Phase::Expired,
-                Event::PairError(_) => self.phase = Phase::Closed("WhatsApp pairing failed"),
+                Event::PairingQrCode(qr) if self.link == Some(Link::Qr) => {
+                    self.challenge(json!({"state":"pairing","qr":qr.code}));
+                }
+                Event::PairingCode(code) if self.link == Some(Link::Phone) => {
+                    self.challenge(json!({"state":"pairing","code":code.code}));
+                }
+                Event::PairingCodeError(error) if self.link == Some(Link::Phone) => {
+                    // Never echo raw SDK diagnostics into the pairing endpoint.
+                    self.phase = Phase::CodeRefused(error.rejection.and_then(|r| r.text()));
+                }
+                // QR rotation can finish while a phone code is still valid.
+                Event::PairingQrCodesExhausted(qr)
+                    if self.link == Some(Link::Qr)
+                        || (self.link == Some(Link::Phone) && qr.disconnected) =>
+                {
+                    self.phase = Phase::Expired;
+                }
+                Event::PairSuccess(_)
+                    if self.link.is_some() && !matches!(self.phase, Phase::Stopped) =>
+                {
+                    self.link = None;
+                    // Stop serving the challenge during the post-link restart.
+                    // Only the subsequent open event can commit the account.
+                    self.phase = Phase::Connecting;
+                }
+                Event::PairError(_) if self.link.is_some() => {
+                    self.phase = Phase::Closed("WhatsApp pairing failed")
+                }
                 Event::Disconnected(_) => self.disconnected(),
                 _ => {}
             },
@@ -134,10 +186,15 @@ impl Connection {
                 Some("the account was opened by another client with the same link"),
             ),
             Phase::Stopped => ("closed", Some("the connection closed (no code)")),
+            Phase::CodeRefused(_) => ("closed", Some("WhatsApp refused a pairing code")),
             Phase::Expired => ("expired", None),
         }
     }
     pub fn status(&self, live: bool) -> Value {
+        if let Phase::CodeRefused(reason) = self.phase {
+            let reason = reason.unwrap_or("the request failed");
+            return json!({"state":"error","message":format!("WhatsApp refused a pairing code: {reason}")});
+        }
         if let Phase::Pairing(v) = &self.phase {
             return v.clone();
         }
@@ -251,4 +308,66 @@ fn unexpected_worker_exit_closes_an_open_session() {
         json!({"state":"closed","account":"+123","detail":"the connection closed (no code)"})
     );
     assert!(c.require_open(true).is_err());
+}
+
+#[test]
+fn phone_link_survives_qr_rotation_until_open() {
+    use whatsapp_rust::wacore::types::events::{
+        PairSuccess, PairingCode, PairingCodeError, PairingQrCodesExhausted,
+    };
+    let mut c = Connection::pairing(Link::Phone);
+    let code = Event::PairingCode(
+        PairingCode::builder()
+            .code("ABCD1234".into())
+            .timeout(std::time::Duration::from_secs(60))
+            .build(),
+    );
+    c.event(&code);
+    let exhausted = Event::PairingQrCodesExhausted(
+        PairingQrCodesExhausted::builder()
+            .disconnected(false)
+            .build(),
+    );
+    c.event(&exhausted);
+    assert_eq!(c.status(false)["code"], "ABCD1234");
+    c.event(&Event::PairSuccess(
+        PairSuccess::builder()
+            .id("33600000000@s.whatsapp.net".parse().unwrap())
+            .lid("909@lid".parse().unwrap())
+            .business_name(String::new())
+            .platform(String::new())
+            .build(),
+    ));
+    let failure = Event::PairingCodeError(
+        PairingCodeError::builder()
+            .error("sensitive diagnostic".into())
+            .build(),
+    );
+    for stale in [&code, &exhausted, &failure] {
+        c.event(stale);
+        assert_eq!(c.status(false), json!({"state":"connecting"}));
+    }
+    c.connected(Some("+33600000000".into()));
+    assert_eq!(c.status(true)["state"], "connected");
+    let mut qr = Connection::pairing(Link::Qr);
+    qr.event(&exhausted);
+    assert_eq!(qr.status(false), json!({"state":"expired"}));
+    let mut rejected = Connection::pairing(Link::Phone);
+    rejected.event(&failure);
+    rejected.connected(None);
+    assert_eq!(
+        rejected.status(true),
+        json!({"state":"error","message":"WhatsApp refused a pairing code: the request failed"})
+    );
+}
+
+#[test]
+fn resumed_device_keeps_account_during_reconnect() {
+    let mut c = Connection::default();
+    c.resume("+33600000000".into());
+    let waiting = json!({"state":"connecting","account":"+33600000000"});
+    assert_eq!(c.status(false), waiting);
+    c.connected(Some("+33600000000".into()));
+    c.disconnected();
+    assert_eq!(c.status(false), waiting);
 }

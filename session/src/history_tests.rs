@@ -96,11 +96,100 @@ async fn partial_group_receipts_preserve_unread() -> Result<(), Failure> {
     Ok(())
 }
 
+// Compare the SDK's effective settings, not just builder inputs. Never
+// run the network loop or provision a real linked account in this test.
+async fn check_companion(recording: &Value) -> Result<(), Failure> {
+    use whatsapp_rust::features::PresencePolicy;
+    for pairing in [true, false] {
+        let path = FixtureDb::new(if pairing {
+            "new-device"
+        } else {
+            "existing-device"
+        });
+        let db = SqliteDatabase::open(path.path(), SqliteDatabaseConfig::default()).await?;
+        let bot = companion(Bot::builder().with_backend(db.store(1)), pairing)
+            .build()
+            .await?;
+        let client = bot.client();
+        let online = client.presence_policy() == PresencePolicy::Automatic;
+        assert_eq!(recording["companion"]["online"], online);
+        if pairing {
+            let device = client.persistence_manager().get_device_snapshot();
+            let props = &device.device_props;
+            use whatsapp_rust::protobuf::Message as _;
+            let bytes = STANDARD.decode(s(&recording["companion"], "deviceProps"))?;
+            let expected = wa::DeviceProps::decode_from_slice(&bytes)?;
+            assert!(
+                props.as_ref() == &expected,
+                "registration differs: {:?} vs {:?}",
+                protobuf_codec::device_props_to_vec(props),
+                bytes
+            );
+        }
+        assert!(client.shutdown().await.is_clean());
+    }
+    Ok(())
+}
+
+fn check_pairing(recording: &Value) {
+    use connection::{Connection, Link};
+    use whatsapp_rust::pair_code::PairCodeRejection;
+    use whatsapp_rust::wacore::types::events::{PairingCode, PairingCodeError, PairingQrCode};
+    let cases = recording["pairing"].as_array().unwrap();
+    assert_eq!(cases.len(), 7);
+    for case in cases {
+        let flow = s(case, "flow");
+        let mut state = Connection::pairing(if flow == "qr" { Link::Qr } else { Link::Phone });
+        let timeout = std::time::Duration::from_secs(60);
+        for (i, qr) in ["first", "second"].into_iter().enumerate() {
+            state.event(&Event::PairingQrCode(
+                PairingQrCode::builder()
+                    .code(qr.into())
+                    .timeout(timeout)
+                    .build(),
+            ));
+            if i == 0 && flow != "qr" {
+                assert_eq!(state.status(false), json!({"state":"connecting"}));
+                if flow == "phone" {
+                    state.event(&Event::PairingCode(
+                        PairingCode::builder()
+                            .code("ABCD1234".into())
+                            .timeout(timeout)
+                            .build(),
+                    ));
+                } else {
+                    let rejection = match flow {
+                        "bad-request" => PairCodeRejection::BadRequest,
+                        "forbidden" => PairCodeRejection::Forbidden,
+                        "feature-not-available" => PairCodeRejection::FeatureNotAvailable,
+                        "rate-overlimit" => PairCodeRejection::RateOverlimit,
+                        "internal-server-error" => PairCodeRejection::InternalServerError,
+                        _ => panic!("unknown fixture"),
+                    };
+                    state.event(&Event::PairingCodeError(
+                        PairingCodeError::builder()
+                            .rejection(rejection)
+                            .error("sensitive diagnostic".into())
+                            .build(),
+                    ));
+                }
+            }
+            let mut actual = state.status(false);
+            if actual["state"] == "pairing" {
+                actual["state"] = json!("waiting");
+            }
+            assert_eq!(actual, case["states"][i], "{flow} {i}");
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "check.sh supplies a recording from the upstream fake socket"]
 async fn compare_bun_history() -> Result<(), Failure> {
     let recording: Value = serde_json::from_slice(&std::fs::read("/tmp/history.json")?)?;
     use whatsapp_rust::wacore::types::events::{ConnectFailureReason, LoggedOut, StreamReplaced};
+    check_companion(&recording).await?;
+    check_pairing(&recording);
     let cases = recording["connections"].as_array().unwrap();
     assert_eq!(cases.len(), 4);
     for case in cases {

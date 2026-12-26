@@ -350,6 +350,35 @@ async fn reset_if_unlinked(database: &SqliteDatabase, db: &Db) -> Result<(), Fai
     }
     Ok(())
 }
+fn companion<B, T, H, R>(builder: BotBuilder<B, T, H, R>, pairing: bool) -> BotBuilder<B, T, H, R> {
+    use whatsapp_rust::{features::PresencePolicy, wacore::store::DevicePropsOverride};
+    // Suppress automatic availability on connect and on later push-name
+    // changes. An unavailable announcement alone cannot prevent those.
+    let builder = builder.with_presence_policy(PresencePolicy::Manual);
+    if !pairing {
+        return builder;
+    }
+    let mut version = wa::device_props::AppVersion::default();
+    version.primary = Some(10);
+    version.secondary = Some(15);
+    version.tertiary = Some(7);
+    // Match the history categories requested by Bun, including its
+    // advertised quota and exclusion of call logs.
+    let mut history = whatsapp_rust::wacore::store::device::default_history_sync_config();
+    history.storage_quota_mb = Some(10240);
+    history.support_call_log_history = Some(false);
+    history.support_manus_history = None;
+    history.support_hatch_history = None;
+    builder.with_device_props(
+        DevicePropsOverride::new()
+            .with_os("Mac OS")
+            .with_version(version)
+            .with_platform_type(wa::device_props::PlatformType::CHROME)
+            .with_require_full_sync(false)
+            .with_history_sync_config(history),
+    )
+}
+
 async fn run() -> Result<(), Failure> {
     let mut input = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let init_frame: Value = serde_json::from_str(
@@ -368,33 +397,16 @@ async fn run() -> Result<(), Failure> {
     let store = database.store(1);
     let pairing = init_frame["pairing"] == true || init_frame["phone"].is_string();
     let logout_db = db.clone();
-    let state = Arc::new(Mutex::new(connection::Connection::default()));
-    let (qr, code, online, offline) = (state.clone(), state.clone(), state.clone(), state.clone());
+    let state = Arc::new(Mutex::new(if init_frame["phone"].is_string() {
+        connection::Connection::pairing(connection::Link::Phone)
+    } else if pairing {
+        connection::Connection::pairing(connection::Link::Qr)
+    } else {
+        connection::Connection::default()
+    }));
+    let (online, offline) = (state.clone(), state.clone());
     let (live, hist) = (db.clone(), db.clone());
-    let mut builder = Bot::builder()
-        .with_backend(store)
-        .on_qr_code(move |value, _| {
-            let state = qr.clone();
-            async move {
-                if pairing {
-                    state
-                        .lock()
-                        .unwrap()
-                        .challenge(json!({"state":"pairing","qr":value}))
-                }
-            }
-        })
-        .on_pair_code(move |value, _| {
-            let state = code.clone();
-            async move {
-                if pairing {
-                    state
-                        .lock()
-                        .unwrap()
-                        .challenge(json!({"state":"pairing","code":value}))
-                }
-            }
-        })
+    let mut builder = companion(Bot::builder().with_backend(store), pairing)
         .on_connected(move |client| {
             let state = online.clone();
             let db = live.clone();
@@ -403,6 +415,8 @@ async fn run() -> Result<(), Failure> {
                     .lock()
                     .unwrap()
                     .connected(client.pn().map(|j| format!("+{}", j.user)));
+                // Keep notifications on the phone on every reconnect.
+                let _ = client.presence().set_unavailable().await;
                 if let Ok(groups) = client.groups().list_participating().await {
                     let mut db = db.lock().unwrap();
                     for g in groups {
@@ -419,6 +433,10 @@ async fn run() -> Result<(), Failure> {
                 EventKind::LoggedOut,
                 EventKind::StreamReplaced,
                 EventKind::ConnectFailure,
+                EventKind::PairingQrCode,
+                EventKind::PairingCode,
+                EventKind::PairingCodeError,
+                EventKind::PairSuccess,
                 EventKind::PairingQrCodesExhausted,
                 EventKind::PairError,
                 EventKind::Disconnected,
@@ -481,6 +499,9 @@ async fn run() -> Result<(), Failure> {
     }
     let bot = builder.build().await?;
     let client = bot.client();
+    if !pairing && let Some(jid) = client.pn() {
+        state.lock().unwrap().resume(format!("+{}", jid.user));
+    }
     if !pairing && client.pn().is_none() {
         state.lock().unwrap().missing();
     } else if init_frame["offline"] != true {
