@@ -527,11 +527,14 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         return Ok(());
     }
     let pl = playlist_id(api, a.arg(0)?)?;
-    let uri = text(&pl, "uri");
+    let uri = js_field(&pl, "uri");
     let path = format!("/playlists/{}", path_id(&js_field(&pl, "id"))?);
     let entries = format!("{path}/items");
     let mut list = if matches!(op, "add" | "replace" | "remove") {
         uris(&a.pos[1..], &["track", "episode"])?
+            .into_iter()
+            .map(Value::String)
+            .collect::<Vec<_>>()
     } else {
         vec![]
     };
@@ -591,12 +594,19 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             println!("Updated {uri}")
         }
         "delete" => {
-            library_change(api, "remove", &[uri.to_owned()])?;
+            // Array.join uses empty fields for null and undefined, even
+            // though the confirmation prints the original value.
+            let target = if pl["uri"].is_null() {
+                String::new()
+            } else {
+                uri.clone()
+            };
+            library_change(api, "remove", &[target])?;
             println!(
                 "Unfollowed {uri} (Spotify has no real delete — the playlist was removed from your library)"
             )
         }
-        "cover" => return cover::run(ctx, api, &path, uri),
+        "cover" => return cover::run(ctx, api, &path, &uri),
         "reorder" => {
             let mut body = json!({
                 "range_start": wire_integer(page_number(a.get("from").unwrap_or(""),"--from",false)? - 1.),
@@ -613,10 +623,15 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             if op == "dedupe" || a.has("skip-duplicates") {
                 let (rows, _) = page(api, a, &entries, "entry", true)?;
                 let mut seen = HashSet::new();
-                for r in rows {
-                    let u = text(&r, "uri");
-                    if !u.is_empty() && !seen.insert(u.to_owned()) && op == "dedupe" {
-                        list.push(u.into())
+                // JavaScript Set compares primitives by type and value. Each
+                // JSON object or array is a distinct reference, even if equal.
+                for row in &rows {
+                    let uri = &row["uri"];
+                    if !js_truthy(uri) || uri.is_array() || uri.is_object() {
+                        continue;
+                    }
+                    if !seen.insert(uri) && op == "dedupe" {
+                        list.push(uri.clone());
                     }
                 }
                 if op == "dedupe" {
@@ -627,7 +642,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                     eprintln!("Found {} duplicate(s)", list.len());
                     if a.has("dry-run") {
                         for u in list {
-                            println!("{u}")
+                            println!("{}", js_label(&u))
                         }
                         return Ok(());
                     }
@@ -768,7 +783,8 @@ fn library_search(api: &Api, a: &Args) -> Result<Value> {
                 .filter(|p| js_truthy(&p["collaborative"]) || owned_by(p, &me))
             {
                 eprintln!("Searching playlist {}…", js_field(p, "name"));
-                let Ok(id) = path_id(text(p, "id")) else {
+                let id = js_field(p, "id");
+                let Ok(id) = path_id(&id) else {
                     continue;
                 };
                 let path = format!("/playlists/{id}/items");

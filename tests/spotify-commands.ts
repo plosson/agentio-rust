@@ -56,6 +56,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
   if(mode.startsWith("device-id:") && path==="/me/player/devices")
     return Response.json({devices:[{...devices[0],id:JSON.parse(mode.slice(10))}]});
+  if(mode.startsWith("playlist-data:")){
+    const metadata=JSON.parse(mode.slice(14));
+    if(req.method!=="GET")return Response.json({snapshot_id:"changed"});
+    if(path.endsWith("/items")){
+      const offset=Number(u.searchParams.get("offset")),limit=Number(u.searchParams.get("limit"));
+      const uris=metadata.uris.slice(offset,offset+limit);
+      return Response.json({items:uris.map((uri:any)=>({track:{...track,uri}})),total:metadata.uris.length});
+    }
+    return Response.json({id:"mix",name:"Mix",...metadata});
+  }
   if(mode.startsWith("batch:") && req.method!=="GET" && calls.length===3){
     if(mode==="batch:empty")return new Response(null,{status:204});
     if(mode==="batch:failed")return fail(409,"snapshot changed");
@@ -129,6 +139,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path==="/me")return Response.json({id:123});
     if(path==="/me/playlists")return Response.json({items:[
       {id:"owned",owner:{id:123},name:"Été"},
+      {id:42,owner:{id:123},name:"Numeric"},
       {id:"other",owner:{id:"123"},name:"Other"},
       {id:"blocked",collaborative:true,name:"Blocked"},
       {id:"shared",collaborative:true}
@@ -260,6 +271,16 @@ async function check(argv:string[],scenario="",input="",ro=false){
       if(argv[1]==="remove"){
         assert.equal(requests[2].body.snapshot_id,"snapshot2");
         if(requests.length===4)assert.equal(requests[3].body.snapshot_id,"changed");
+      }
+    }
+    if(scenario.startsWith("playlist-data:") && argv[1]==="dedupe"){
+      const uris=JSON.parse(scenario.slice(14)).uris;
+      const writes=requests.filter(r=>r.method==="DELETE");
+      if(argv.includes("--dry-run"))assert.equal(writes.length,0);
+      else if(uris.length===202){
+        assert.deepEqual(requests.slice(1,4).map(r=>r.query.offset),["0","100","200"]);
+        assert.deepEqual(writes.map(r=>r.body.tracks.length),[100,1]);
+        assert.equal(writes[1].body.snapshot_id,"changed");
       }
     }
     if(scenario==="large-quota")assert.equal(requests.length,1);
@@ -566,6 +587,22 @@ try{
   for(const ref of ["spotify:track:foo-bar","spotify:track:foo_bar","https://open.spotify.com/intl-be/track/foo-bar","spotify:track:abc.xyz"]){
     await check(["get",ref,"--json"]);
     await check(["library","contains",ref]);
+  }
+  for(const metadata of [{},{uri:null},{uri:42},{uri:["mix","part"]},{uri:false},{uri:"spotify:playlist:mix"}]){
+    for(const args of [["update",list,"--name","New"],["delete",list,"--yes"]]){
+      await check(["playlist",...args],"playlist-data:"+JSON.stringify(metadata));
+    }
+  }
+  const originals=Array.from({length:101},(_,i)=>"spotify:track:original"+i);
+  for(const uris of [
+    [...originals,...originals],
+    [1,"1",1,"1",true,true,0,0,false,false,null,null,"","",["a"],["a"],{},{}],
+    [song,song,42,42,42,"42"],Array(105).fill(17)
+  ]){
+    await check(["playlist","add",list,song,"spotify:track:new","--skip-duplicates"],"playlist-data:"+JSON.stringify({uris}));
+    for(const flags of [[],["--dry-run"]]){
+      await check(["playlist","dedupe",list,...flags],"playlist-data:"+JSON.stringify({uris}));
+    }
   }
   const batch=Array.from({length:105},(_,i)=>"spotify:track:t"+i);
   for(const scenario of ["batch:empty","batch:failed","batch:success"]){
