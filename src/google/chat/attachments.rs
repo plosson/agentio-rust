@@ -319,10 +319,8 @@ impl<'a> Files<'a> {
             let name = unique(&format!("{base}.{ext}"), &mut used);
             entry["savedPath"] = json!(crate::cli::paths::normalized(self.dir.join(name)));
         }
-        let bytes = crate::attachment::save(
-            Path::new(text(entry, "savedPath")),
-            response.body_mut().as_reader(),
-        )?;
+        let bytes = Download::Named(text(entry, "savedPath").into())
+            .write(response.body_mut().as_reader())?;
         entry["bytes"] = bytes.into();
         entry["status"] = "saved".into();
         Ok(())

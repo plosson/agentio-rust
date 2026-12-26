@@ -549,7 +549,9 @@ try{
     ...[...Object.keys(references),...driveCases,"one","two","native","none","restricted","missing"].map(id=>["download","spaces/team/messages/m1/attachments/"+id])
   ]){
     const dir=mkdtempSync("/tmp/chat-files-");
-    const snapshot=()=>readdirSync(dir).sort().map(f=>[f,readFileSync(dir+"/"+f).toString("base64")]);
+    const snapshot=()=>readdirSync(dir).sort().map(f=>[
+      f,(statSync(dir+"/"+f).mode&0o777).toString(8),readFileSync(dir+"/"+f).toString("base64")
+    ]);
     let expected:string[][]=[];
     const dest=args[0]==="download"?dir+"/file":dir+"/../"+dir.split("/").pop()+"/";
     await check([...args,"--out",dest],{resetFiles(){

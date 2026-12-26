@@ -258,6 +258,11 @@ async function run(args:string[],input:string,rust:boolean,channel?:string){
   }
   rmSync(folder,{force:true,recursive:true});
   mkdirSync(folder);
+  if(mode==="existing-named"){
+    writeFileSync(folder+"/report.bin","old",{mode:0o640});
+    writeFileSync(folder+"/manifest.json","old",{mode:0o600});
+    writeFileSync(folder+"/manifest.csv","old",{mode:0o640});
+  }
   if(mode==="manifest-dir")mkdirSync(folder+"/manifest.json");
   if(mode==="signin"||mode==="scope-list")writeFileSync(folder+"/report.bin","keep this file");
   if(mode==="blocked")writeFileSync(folder+"/file","original");
@@ -308,7 +313,10 @@ async function run(args:string[],input:string,rust:boolean,channel?:string){
   }
   const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
   assert(out!==undefined&&![token,webhookUrl].some(s=>out.includes(s)||err.includes(s)),err);
-  return {code,out,err,calls:calls.slice(),saved:readdirSync(folder).sort().map(p=>[p,statSync(folder+"/"+p).isDirectory()?null:readFileSync(folder+"/"+p,"hex")])};
+  return {code,out,err,calls:calls.slice(),saved:readdirSync(folder).sort().map(p=>{
+    const file=folder+"/"+p,stat=statSync(file);
+    return [p,stat.mode&0o777,stat.isDirectory()?null:readFileSync(file,"hex")];
+  })};
 }
 async function compare(args:string[],scenario="",ok=true,profile="demo",input=""){
   mode=scenario;
@@ -423,6 +431,8 @@ const range=["--since","2024-01-01","--until","2024-01-02"];
 const single=["download","F000001","--json","--out",folder];
 const attachments=["attachments",...range,"--out",folder,"--json"];
 await compare(["canvases","get","F000002","--json"],"cut-canvas",false);
+await compare(single,"existing-named");
+await compare(attachments,"existing-named");
 await compare(single,"cut",false);
 await compare(attachments,"cut",false);
 for(const date of ["1704012345.875",1704012345.001,"0",0,8640000000000,-8640000000000,"invalid",1e30]){

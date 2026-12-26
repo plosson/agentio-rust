@@ -125,7 +125,7 @@ impl Download {
                 ensure_parent(path)?;
                 write_download(path, source)
             }
-            Self::Named(path) => save(path, source),
+            Self::Named(path) => save_attachment(path, source),
         }
     }
 }
@@ -152,15 +152,54 @@ pub(crate) fn write_staged(path: &Path, mut source: impl std::io::Read) -> Resul
     std::io::copy(&mut source, &mut dest).map_err(|e| file_error(path, "write", e))
 }
 
-/// Replace a directory entry without following a provider-selected filename through a link.
-pub(crate) fn save_in_existing_dir(path: &Path, mut source: impl std::io::Read) -> Result<u64> {
-    let open = |e| file_error(path, "open", e);
+fn copy_to_temp(
+    path: &Path,
+    mut source: impl std::io::Read,
+    tmp: &mut tempfile::NamedTempFile,
+) -> Result<u64> {
     let write =
         |e| crate::services::body_disconnect(&e).unwrap_or_else(|| file_error(path, "write", e));
+    let n = std::io::copy(&mut source, tmp).map_err(write)?;
+    tmp.as_file().sync_all().map_err(write)?;
+    Ok(n)
+}
+
+/// Slack and Chat use Bun.write for both attachments and manifests. Let
+/// the filesystem apply the umask at creation, inside a private directory.
+fn save_attachment(path: &Path, source: impl std::io::Read) -> Result<u64> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let open = |e| file_error(path, "open", e);
+    ensure_parent(path)?;
+    let dir = paths::output_parent(path).map_err(open)?;
+    let (_staging, mut tmp) = stage_media(dir).map_err(open)?;
+    let n = copy_to_temp(path, source, &mut tmp)?;
+    let tmp = match tmp.persist_noclobber(path) {
+        Ok(_) => return Ok(n),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => e.file,
+        Err(e) => return Err(open(e.error)),
+    };
+    // Never open or chmod a path supplied by a sender. Carry over only
+    // read/write bits from a regular file with the same owner and group.
+    let old = path.symlink_metadata().map_err(open)?;
+    let new = tmp.as_file().metadata().map_err(open)?;
+    let mode = if old.is_file() && old.uid() == new.uid() && old.gid() == new.gid() {
+        old.mode() & 0o666
+    } else {
+        new.mode() & 0o600
+    };
+    tmp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(open)?;
+    tmp.persist(path).map_err(|e| open(e.error))?;
+    Ok(n)
+}
+
+/// Replace a directory entry without following a provider-selected filename through a link.
+pub(crate) fn save_in_existing_dir(path: &Path, source: impl std::io::Read) -> Result<u64> {
+    let open = |e| file_error(path, "open", e);
     let dir = paths::output_parent(path).map_err(open)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(open)?;
-    let n = std::io::copy(&mut source, &mut tmp).map_err(write)?;
-    tmp.as_file().sync_all().map_err(write)?;
+    let n = copy_to_temp(path, source, &mut tmp)?;
     tmp.persist(path).map_err(|e| open(e.error))?;
     Ok(n)
 }
@@ -196,8 +235,8 @@ pub(crate) fn manifests(
     let csvfile = paths::normalized(dir.join("manifest.csv"));
     let mut json = js_json(&Value::Array(entries), true).into_bytes();
     json.push(b'\n');
-    save(&jsonfile, json.as_slice())?;
-    save(&csvfile, body.as_bytes())?;
+    save_attachment(&jsonfile, json.as_slice())?;
+    save_attachment(&csvfile, body.as_bytes())?;
     Ok((jsonfile, csvfile))
 }
 
@@ -235,8 +274,14 @@ fn failed_stream_preserves_previous_download() {
             Err(io::ErrorKind::UnexpectedEof.into())
         }
     }
-    let failure = save(&target, partial.chain(Interrupted)).unwrap_err();
-    assert!(failure.message().starts_with("ECONNRESET:"));
+    for result in [
+        save(&target, partial.chain(Interrupted)),
+        Download::Named(target.clone()).write(partial.chain(Interrupted)),
+        Download::Explicit(target.clone()).write(partial.chain(Interrupted)),
+    ] {
+        let failure = result.unwrap_err();
+        assert!(failure.message().starts_with("ECONNRESET:"));
+    }
     assert_eq!(std::fs::read(target).unwrap(), b"original");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
@@ -255,6 +300,8 @@ fn downloaded_names_do_not_follow_local_links() {
         .unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"old");
     assert_eq!(fs::read(&link).unwrap(), b"attachment");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(link.metadata().unwrap().permissions().mode() & 0o077, 0);
     fs::remove_file(&link).unwrap();
     fs::hard_link(&file, &link).unwrap();
     Download::Explicit(link).write(&b"new"[..]).unwrap();
