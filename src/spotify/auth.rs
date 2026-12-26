@@ -6,7 +6,7 @@ const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 fn expired() -> Error {
     Error("AUTH_EXPIRED","Spotify sign-in has expired (Spotify requires signing in again every 6 months).\nSuggestion: Re-authenticate with: agentio profile reauth spotify".into())
 }
-fn tokens(endpoint: &str, mut c: Value, fields: &[(&str, &str)]) -> Result<Value> {
+fn tokens(endpoint: &str, existing: Option<&Value>, fields: &[(&str, &str)]) -> Result<Value> {
     #[cfg(test)]
     let fixture = fixture_url(endpoint);
     #[cfg(test)]
@@ -37,6 +37,14 @@ fn tokens(endpoint: &str, mut c: Value, fields: &[(&str, &str)]) -> Result<Value
     let parsed = serde_json::from_str::<Value>(&raw);
     let valid_json = parsed.is_ok();
     let v = parsed.unwrap_or_default();
+    if valid_json && v.is_null() {
+        let field = if status.is_success() {
+            "data.error"
+        } else {
+            "data.error_description"
+        };
+        return Err(js_missing_object(Some(&v), field));
+    }
     if !valid_json || !status.is_success() || js_truthy(&v["error"]) {
         let reason = ["error_description", "error"]
             .into_iter()
@@ -69,24 +77,42 @@ fn tokens(endpoint: &str, mut c: Value, fields: &[(&str, &str)]) -> Result<Value
             ),
         ));
     }
+    if existing.is_none() && text(&v, "refresh_token").is_empty() {
+        return Err(Error("AUTH_FAILED","Spotify did not return a refresh token\nSuggestion: Retry: agentio spotify profile add".into()));
+    }
     if text(&v, "access_token").is_empty() {
         return Err(config("Missing Spotify access token"));
     }
-    c["accessToken"] = v["access_token"].clone();
-    if !text(&v, "refresh_token").is_empty() {
-        c["refreshToken"] = v["refresh_token"].clone()
+
+    // Initial authorization defaults only a nullish scope to the empty
+    // string. Rotation keeps previous scopes for any falsy response value.
+    let scope = &v["scope"];
+    if !scope.is_string() && !scope.is_null() && (existing.is_none() || js_truthy(scope)) {
+        let expression = if existing.is_some() {
+            "data.scope"
+        } else {
+            r#"(data.scope ?? "")"#
+        };
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            format!(
+                r#"{expression}.split is not a function. (In '{expression}.split(" ")', '{expression}.split' is undefined)"#
+            ),
+        ));
     }
-    if text(&c, "refreshToken").is_empty() {
-        return Err(Error("AUTH_FAILED","Spotify did not return a refresh token\nSuggestion: Retry: agentio spotify profile add".into()));
+    let mut c = existing.cloned().unwrap_or_else(|| json!({}));
+    c["accessToken"] = v["access_token"].clone();
+    if let Some(token) = v["refresh_token"].as_str() {
+        c["refreshToken"] = token.into();
     }
     c["expiryDate"] = crate::lifecycle::token_expiry(&v);
-    if let Some(scope) = v["scope"].as_str().filter(|s| !s.is_empty()) {
+    if let Some(scope) = scope.as_str().filter(|s| !s.is_empty()) {
         c["scopes"] = json!(
             scope
                 .split(' ')
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
-        )
+        );
     }
     Ok(c)
 }
@@ -109,7 +135,7 @@ fn refresh_at(
     }
     tokens(
         endpoint,
-        c.clone(),
+        Some(c),
         &[
             ("grant_type", "refresh_token"),
             ("refresh_token", text(c, "refreshToken")),
@@ -160,7 +186,7 @@ fn signin(client: &str, ro: bool, manual: bool, setup: bool) -> Result<Value> {
     };
     let mut c = tokens(
         TOKEN_URL,
-        json!({}),
+        None,
         &[
             ("grant_type", "authorization_code"),
             ("code", &code),
@@ -230,14 +256,17 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     }
 
     let c = signin(&id, a.has("read-only"), a.has("no-browser"), true)?;
-    let name = text(&c, "userId").to_owned();
     let info = format!(
         "Account: {} ({})\nSign-in expires: {}\nTest with: agentio spotify account",
         js_field(&c, "displayName"),
         js_field(&c, "userId"),
         expiry(&c)?.to_rfc3339_opts(SecondsFormat::Millis, true)
     );
-    Ok(profiles::SetupResult::new(&name, c, Some(&info)))
+    Ok(profiles::SetupResult::from_suggestion(
+        c.get("userId").cloned(),
+        c,
+        Some(&info),
+    ))
 }
 // The six-month lifetime starts when the user signs in. Access-token
 // rotation has its own, much shorter lifetime and never resets this clock.

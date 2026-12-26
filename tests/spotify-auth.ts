@@ -1,5 +1,5 @@
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,readFileSync,writeFileSync} from "node:fs";
+import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from "node:fs";
 import {createHash} from "node:crypto";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
 assert(existsSync("/.dockerenv") && process.env.RUST_TEST_BIN);
@@ -46,6 +46,14 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     delete fields.code_verifier;
     calls.push({path,method:req.method,fields,accept:req.headers.get("accept"),challenge:verifier?createHash("sha256").update(verifier).digest("base64url"):undefined});
     if(verifier)assert.match(verifier,/^[\w-]{86}$/);
+    if(scenario==="null-token")return Response.json(null);
+    if(scenario==="null-error")return Response.json(null,{status:400});
+    if(scenario==="no-grant")return Response.json({});
+    if(scenario==="empty-refresh"||scenario==="null-refresh")return Response.json({access_token:access,expires_in:3600,refresh_token:scenario==="empty-refresh"?"":null});
+    if(scenario.startsWith("scope-")&&scenario!=="scope-separator"){
+      const scope={"scope-list":["read","write"],"scope-object":{},"scope-zero":0,"scope-false":false,"scope-null":null}[scenario];
+      return Response.json({access_token:access,refresh_token:refresh,expires_in:3600,scope});
+    }
     if(scenario==="invalid"||scenario==="retry-invalid")return Response.json({error:"invalid_grant"},{status:400});
     if(scenario==="bad"||scenario==="retry-bad")return Response.json({error:"invalid_client",error_description:"Denied"},{status:400});
     if(scenario==="echo"){
@@ -72,6 +80,8 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(rejected||scenario==="retry-fails"||(scenario==="rotate"&&calls.length===2))return Response.json({error:{status:401,message:"Token rejected"}},{status:401});
   if(scenario==="forbidden")return Response.json({error:{status:403,message:"Workspace denied"}},{status:403});
   if(scenario.endsWith("missing-identity"))return Response.json({});
+  if(scenario==="null-id")return Response.json({id:null});
+  if(scenario==="number-id")return Response.json({id:42});
   if(scenario==="only-name")return Response.json({display_name:"New account"});
   if(scenario==="numeric-name")return Response.json({id:"owner",display_name:42});
   return Response.json({id:"owner",display_name:scenario==="no-scope"?null:"Demo"});
@@ -182,7 +192,7 @@ async function run(rust:boolean,args:string[],input:string){
     if(scenario==="local-edit")assert.equal(data.config.profiles.spotify[0].description,"changed");
     const c=saved.demo??saved.owner;
     assert.equal(c.accessToken,access);
-    assert.equal(c.refreshToken,scenario==="omit"?"old-refresh":refresh);
+    assert.equal(c.refreshToken,["omit","null-refresh"].includes(scenario)?"old-refresh":scenario==="empty-refresh"?"":refresh);
     const lifetime=scenario==="short"?600500:3600000;
     if(scenario==="omitted")assert.equal(c.expiryDate,null);
     else assert(c.expiryDate>=start+lifetime&&c.expiryDate<=Date.now()+lifetime);
@@ -209,6 +219,17 @@ async function compare(args:string[],mode:string,ok:boolean,input=code+"\n"){
   count++;
 }
 try{
+  const add=[...setup,"--client-id",client,"--read-only"];
+  for(const mode of ["missing-identity","null-id","number-id","only-name"]){
+    await compare(add,mode,false);
+    await compare([...add,"--profile","demo"],mode,true);
+  }
+  for(const mode of ["null-token","null-error","scope-list","scope-object","scope-false","scope-zero","scope-null","empty-refresh","null-refresh"]){
+    for(const args of [add,renew])await compare(args,mode,mode==="scope-null");
+    const rotates=["scope-null","scope-false","scope-zero","empty-refresh","null-refresh"].includes(mode);
+    await compare(account,mode,rotates,"");
+  }
+  for(const args of [add,renew])await compare(args,"no-grant",false);
   // Check Rust independently when a provider echoes the submitted form.
   scenario="echo";
   const failed=await run(true,renew,code+"\n");
@@ -226,12 +247,11 @@ try{
     await compare(renew,"remote-"+mode,mode==="success");
   }
   await compare(setup,"ok",true);
-  const add=[...setup,"--client-id",client,"--read-only"];
   for(const mode of ["ok","no-scope","invalid","bad","plain","forbidden","omit","refused","reset"]){
     for(const args of [add,renew])await compare(args,mode,["ok","no-scope"].includes(mode));
   }
   for(const mode of ["missing-identity","remote-missing-identity","only-name","numeric-name"])await compare(renew,mode,true);
-  for(const mode of ["missing-identity","only-name","numeric-name"])await compare([...add,"--profile","demo"],mode,true);
+  await compare([...add,"--profile","demo"],"numeric-name",true);
   await compare(renew,"callback",true);
   await compare(renew,"local-deleted",false);
   await compare(renew,"local-edit",true);
@@ -239,4 +259,4 @@ try{
   const busy=Bun.serve({hostname:"127.0.0.1",port:3010,fetch(){return new Response(null,{status:500})}});
   try{await compare(renew,"busy",false);await compare(add,"busy",true)}finally{busy.stop(true)}
   console.log("Matched",count,"Spotify setup, callback, renewal, refresh rotation and failure cases");
-}finally{reset.stop(true);provider.stop(true)}
+}finally{reset.stop(true);provider.stop(true);rmSync(home,{recursive:true,force:true})}
