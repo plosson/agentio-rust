@@ -47,11 +47,12 @@ try{
   const vault=readFileSync(home+"/vault.path","utf8").trim(),empty=readFileSync(vault,"utf8");
   const original={appKey:app,accessToken:"old-access",refreshToken:"old-refresh",custom:123,accountId:"old",email:"old@example.org",name:"Old User"};
   const profile={name:"demo",readOnly:true,description:"preserved"};
-  const seed=await encryptVault(JSON.stringify({version:1,config:{profiles:{dropbox:[profile]}},
-    credentials:{dropbox:{demo:original}}}),phrase);
-  async function run(native:boolean,renew:boolean,named=false){
+  const seed=(appKey:unknown)=>encryptVault(JSON.stringify({version:1,config:{profiles:{dropbox:[profile]}},
+    credentials:{dropbox:{demo:{...original,appKey}}}}),phrase);
+  const standard=await seed(app);
+  async function run(native:boolean,renew:boolean,named=false,storedKey:unknown=app){
     calls=[];challenge="";
-    const before=renew?seed:empty;
+    const before=!renew?empty:storedKey===app?standard:await seed(storedKey);
     writeFileSync(vault,before);
     const args=renew?["profile","reauth","dropbox","demo","--no-browser"]:
       ["dropbox","profile","add","--app-key"," "+app+" ","--read-only"];
@@ -71,7 +72,7 @@ try{
     const url=new URL(link);
     if(calls.length){
       assert.equal(url.searchParams.get("code_challenge"),challenge);
-      assert.deepEqual(calls[0][2],{code,client_id:app,grant_type:"authorization_code"});
+      assert.deepEqual(calls[0][2],{code,client_id:renew?String(storedKey):app,grant_type:"authorization_code"});
     }
     url.searchParams.delete("code_challenge");
     const err=stderr.replace(link,url.href);
@@ -87,12 +88,19 @@ try{
     const profiles=data.config.profiles.dropbox;
     if(renew)assert.deepEqual(profiles,[profile]);
     const grant=data.credentials.dropbox[profiles[0].name];
+    assert.deepEqual(grant.appKey,renew?storedKey:app);
     if(scenario==="success")assert.equal(grant.accountId,"replacement");
     assert(grant.expiryDate>=start+600500&&grant.expiryDate<=Date.now()+600500);
     delete grant.expiryDate;
     return {out,err,status,calls,profiles,grant};
   }
   let count=0;
+  scenario="success";
+  for(const key of [" "+app+" ","   ",42,[app]]){
+    const expected=await run(false,true,false,key);
+    assert.deepEqual(await run(true,true,false,key),expected);
+    count++;
+  }
   for(const renew of [false,true])for(scenario of ["nested","success","sparse","nullable","numeric","typed","blank","null-token","expired","missing","denied","refused","reset"]){
     const expected=await run(false,renew);
     assert.deepEqual(await run(true,renew),expected,scenario+" renewal="+renew);

@@ -122,6 +122,8 @@ async function seed(credentials:any){
     credentials:{spotify:{demo:credentials}}}),phrase);
 }
 const imported=await seed(legacy);
+let importedMode="";
+const importedIds=await seed({...original,clientId:42,refreshToken:123});
 const unexpired=await seed({...original,expiryDate:Date.now()+86400000});
 const empty=readFileSync(vault,"utf8");
 const edited=await encryptVault(JSON.stringify({version:1,config:{profiles:{spotify:[{name:"demo",readOnly:true,description:"changed"}]}},
@@ -135,7 +137,8 @@ async function run(rust:boolean,args:string[],input:string){
   calls=[];
   written=null;
   const remote=scenario.startsWith("remote-");
-  const before=accountSeed?accountSeed:scenario==="rotate"?seeded:args===check?unexpired:
+  const before=scenario==="imported-mode"?importedMode:scenario==="imported-ids"?importedIds:
+    accountSeed?accountSeed:scenario==="rotate"?seeded:args===check?unexpired:
     scenario==="legacy"?imported:args===account||args===renew?seeded:empty;
   writeFileSync(vault,before);
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","spotify::auth::tests::cli","--ignored","--nocapture"]:
@@ -175,7 +178,8 @@ async function run(rust:boolean,args:string[],input:string){
   const address=err.match(/https:\/\/accounts\.spotify\.com\/authorize\?\S+/)?.[0];
   if(address){
     const params=new URL(address).searchParams;
-    assert.equal(params.get("client_id"),client);
+    assert.equal(params.get("client_id"),scenario==="imported-ids"?"42":client);
+    if(scenario==="imported-mode")assert(!params.get("scope")!.includes("user-library-modify"));
     assert.equal(params.get("redirect_uri"),"http://127.0.0.1:3010/callback");
     assert.equal(params.get("code_challenge_method"),"S256");
     assert.match(params.get("state")!,/^[a-f0-9]{32}$/);
@@ -247,6 +251,12 @@ async function compare(args:string[],mode:string,ok:boolean,input=code+"\n"){
   count++;
 }
 try{
+  for(const readOnly of ["true","false",1]){
+    importedMode=await seed({...original,readOnly});
+    await compare(renew,"imported-mode",true);
+  }
+  await compare(renew,"imported-ids",true);
+  await compare(account,"imported-ids",true,"");
   for(const mode of ["nested-success","nested-invalid"]){
     await compare([...setup,"--client-id",client,"--read-only"],mode,mode==="nested-success");
     await compare(renew,mode,mode==="nested-success");

@@ -18,7 +18,8 @@ fn fixture() {
             let result = if argv[0] == "initial" {
                 auth::initial_at(&endpoint, "demo", "fixture-code", "fixture-verifier")
             } else {
-                auth::refresh_at(&endpoint, &credentials)
+                let stored = argv.get(1).map(|raw| serde_json::from_str(raw).unwrap());
+                auth::refresh_at(&endpoint, stored.as_ref().unwrap_or(&credentials))
             };
             result.map(|v| println!("{v}"))
         }

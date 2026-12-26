@@ -131,8 +131,8 @@ fn refresh_at(
     policy: crate::lifecycle::Refresh,
     endpoint: &str,
 ) -> Result<Option<Value>> {
-    if text(c, "clientId").is_empty()
-        || text(c, "refreshToken").is_empty()
+    if !js_truthy(&c["clientId"])
+        || !js_truthy(&c["refreshToken"])
         || !policy.due(c.get("expiryDate"), true)
     {
         return Ok(None);
@@ -146,8 +146,8 @@ fn refresh_at(
         Some(c),
         &[
             ("grant_type", "refresh_token"),
-            ("refresh_token", text(c, "refreshToken")),
-            ("client_id", text(c, "clientId")),
+            ("refresh_token", &js_field(c, "refreshToken")),
+            ("client_id", &js_field(c, "clientId")),
         ],
     )
     .map(Some)
@@ -224,12 +224,16 @@ fn signin(client: &str, ro: bool, manual: bool, setup: bool) -> Result<Value> {
     Ok(c)
 }
 pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
-    let client = text(c, "clientId");
-    if client.is_empty() {
+    if !js_truthy(&c["clientId"]) {
         return Err(Error("AUTH_FAILED","Spotify client ID is missing\nSuggestion: Re-add the profile: agentio spotify profile add".into()));
     }
     eprintln!("\nRe-authenticating spotify / {id}...");
-    let mut next = signin(client, c["readOnly"] == true, a.has("no-browser"), false)?;
+    let mut next = signin(
+        &js_field(c, "clientId"),
+        js_truthy(&c["readOnly"]),
+        a.has("no-browser"),
+        false,
+    )?;
     // An empty OAuth scope list leaves the old grant unchanged, including
     // legacy profiles that don't store scopes or a read-only flag.
     if next["scopes"].as_array().is_some_and(Vec::is_empty) {

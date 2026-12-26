@@ -75,7 +75,7 @@ fn exchange(
 }
 
 pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Value>> {
-    if !policy.due(c.get("expiryDate"), true) || text(c, "refreshToken").is_empty() {
+    if !policy.due(c.get("expiryDate"), true) || !js_truthy(&c["refreshToken"]) {
         return Ok(None);
     }
     refresh_at(TOKEN_URL, c).map(Some)
@@ -87,8 +87,8 @@ pub(super) fn refresh_at(endpoint: &str, c: &Value) -> Result<Value> {
         c.clone(),
         &[
             ("grant_type", "refresh_token"),
-            ("refresh_token", text(c, "refreshToken")),
-            ("client_id", text(c, "appKey")),
+            ("refresh_token", &js_field(c, "refreshToken")),
+            ("client_id", &js_field(c, "appKey")),
         ],
         false,
     )
@@ -107,12 +107,13 @@ pub(super) fn initial_at(endpoint: &str, app: &str, code: &str, verifier: &str) 
     )
 }
 pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
-    let key = text(c, "appKey");
-    if key.is_empty() {
+    if !js_truthy(&c["appKey"]) {
         return Err(Error("AUTH_FAILED", "Dropbox app key is missing".into()));
     }
     eprintln!("\nRe-authenticating dropbox / {id}...");
-    let mut next = profiles::renew_via_setup(a, id, &[("app-key", key)])?;
+    // A stored key is already configured. Coerce it only for the OAuth request.
+    let mut next = sign_in(a, &js_field(c, "appKey"), true)?;
+    next["appKey"] = c["appKey"].clone();
     eprintln!("  Done ({})", js_field(&next, "email"));
     // The new account replaces all identity fields, even if an old field
     // was omitted by the latest response. Preserve unrelated profile data.
@@ -126,31 +127,48 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     Ok(next)
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
-    #[cfg(test)]
-    if let Ok(base) = std::env::var("DROPBOX_FIXTURE") {
-        assert!(base.starts_with("http://127.0.0.1:"));
-        return setup_at(a, &format!("{base}/oauth2/token"), &format!("{base}/2"));
-    }
-    setup_at(a, TOKEN_URL, RPC)
-}
-
-fn setup_at(a: &Args, token_url: &str, rpc: &str) -> Result<profiles::SetupResult> {
-    let renewal = a.has("renewal");
-    if !renewal {
-        eprintln!("\nDropbox Setup\n");
-        eprintln!("Prerequisite: create an app at https://www.dropbox.com/developers/apps");
-        eprintln!("  1. Choose \"Scoped access\" and \"Full Dropbox\"");
-        eprintln!("  2. On the Permissions tab enable: account_info.read, files.metadata.read,");
-        eprintln!("     files.content.read, files.content.write, sharing.read, sharing.write");
-        eprintln!("  3. Copy the App key from the Settings tab\n");
-        eprintln!("No redirect URI is needed - Dropbox shows the code in the browser.\n");
-    }
+    eprintln!("\nDropbox Setup\n");
+    eprintln!("Prerequisite: create an app at https://www.dropbox.com/developers/apps");
+    eprintln!("  1. Choose \"Scoped access\" and \"Full Dropbox\"");
+    eprintln!("  2. On the Permissions tab enable: account_info.read, files.metadata.read,");
+    eprintln!("     files.content.read, files.content.write, sharing.read, sharing.write");
+    eprintln!("  3. Copy the App key from the Settings tab\n");
+    eprintln!("No redirect URI is needed - Dropbox shows the code in the browser.\n");
     let app = setup::answer_or_ask(
         &json!({"label":"App key","kind":"text","help":"From your app at https://www.dropbox.com/developers/apps (Settings tab)"}),
         a.get("app-key"),
     )?;
+    let c = sign_in(a, &app, false)?;
+    let summary = format!(
+        "Account: {} <{}>\nTest with: agentio dropbox list",
+        js_field(&c, "name"),
+        js_field(&c, "email")
+    );
+    Ok(profiles::SetupResult::from_suggestion(
+        c.get("email").cloned(),
+        c,
+        Some(&summary),
+    ))
+}
+
+fn sign_in(a: &Args, app: &str, renewal: bool) -> Result<Value> {
+    #[cfg(test)]
+    if let Ok(base) = std::env::var("DROPBOX_FIXTURE") {
+        assert!(base.starts_with("http://127.0.0.1:"));
+        return sign_in_at(
+            a,
+            app,
+            renewal,
+            &format!("{base}/oauth2/token"),
+            &format!("{base}/2"),
+        );
+    }
+    sign_in_at(a, app, renewal, TOKEN_URL, RPC)
+}
+
+fn sign_in_at(a: &Args, app: &str, renewal: bool, token_url: &str, rpc: &str) -> Result<Value> {
     let (verifier, challenge) = crate::oauth::pkce();
-    let url = authorize_url(&app, &challenge);
+    let url = authorize_url(app, &challenge);
     if !renewal {
         eprintln!("\nAuthorise the app in your browser:")
     }
@@ -166,7 +184,7 @@ fn setup_at(a: &Args, token_url: &str, rpc: &str) -> Result<profiles::SetupResul
     if !renewal {
         eprintln!("\nExchanging the authorisation code...")
     }
-    let mut c = initial_at(token_url, &app, &code, &verifier)?;
+    let mut c = initial_at(token_url, app, &code, &verifier)?;
     if !renewal {
         eprintln!("Validating access...")
     }
@@ -180,14 +198,5 @@ fn setup_at(a: &Args, token_url: &str, rpc: &str) -> Result<profiles::SetupResul
             fields.remove(key);
         }
     }
-    let summary = format!(
-        "Account: {} <{}>\nTest with: agentio dropbox list",
-        js_field(&c, "name"),
-        js_field(&c, "email")
-    );
-    Ok(profiles::SetupResult::from_suggestion(
-        info.get("email").cloned(),
-        c,
-        Some(&summary),
-    ))
+    Ok(c)
 }
