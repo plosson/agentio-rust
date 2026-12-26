@@ -65,9 +65,12 @@ impl Line {
             return Ok(Some(Key::Meta(byte)));
         }
         self.sequence.push(byte);
-        if (0x40..=0x7e).contains(&byte) {
+        // rxvt terminates shifted editing keys with '$'. Waiting for a
+        // standard CSI final byte would consume the next typed character.
+        let shifted = matches!(self.sequence.as_slice(), [27, b'[', digits @ .., b'$'] if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit));
+        if shifted || (0x40..=0x7e).contains(&byte) {
             let mut sequence = std::mem::take(&mut self.sequence);
-            self.escape(&sequence[2..]);
+            self.escape(sequence[1], &sequence[2..]);
             sequence.clear();
             self.sequence = sequence;
             return Ok(Some(Key::Sequence(byte)));
@@ -166,7 +169,7 @@ impl Line {
             _ => (),
         }
     }
-    fn escape(&mut self, key: &[u8]) {
+    fn escape(&mut self, prefix: u8, key: &[u8]) {
         self.pasted = false;
         // Xterm encodes Shift, Alt, Ctrl and Meta as a bit mask plus one.
         // Readline also accepts short forms such as ESC [ 5 D.
@@ -174,6 +177,15 @@ impl Line {
             [b'1', b';', m @ b'1'..=b'9', k @ (b'C' | b'D' | b'H' | b'F')]
             | [m @ b'1'..=b'9', k @ (b'C' | b'D' | b'H' | b'F')] => (*k, *m - b'1'),
             [b'3', b';', m @ b'1'..=b'9', b'~'] => (b'~', *m - b'1'),
+            // The same lowercase suffix means Ctrl in SS3 (ESC O)
+            // and Shift in CSI (ESC [). Readline moves by word only for Ctrl.
+            [c @ (b'c' | b'd')] if prefix == b'O' => (c.to_ascii_uppercase(), 4),
+            [b'1' | b'7', b';', m @ (b'1' | b'2'), b'~'] => (b'H', *m - b'1'),
+            [b'4' | b'8', b';', m @ (b'1' | b'2'), b'~'] => (b'F', *m - b'1'),
+            b"7$" => (b'H', 1),
+            b"8$" => (b'F', 1),
+            b"3$" => (b'~', 1),
+            b"3^" => (b'~', 4),
             b"3~" => (b'~', 0),
             b"H" | b"1~" | b"7~" => (b'H', 0),
             b"F" | b"4~" | b"8~" => (b'F', 0),

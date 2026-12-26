@@ -66,9 +66,11 @@ try{
    await choose(binary,args,[select,["Select profiles to export:","31\r"]]);
    const snapshot=JSON.parse(await decryptVault(readFileSync(path,"utf8"),key));
    assert.deepEqual(snapshot.config.profiles.notes.map(p=>p.name),["first","third"]);
-   const db=home+"/db"+index+".sqlite";
+   // Edit the actual database path using rxvt word navigation and deletion.
+   const db=home+"/db"+index+".v2sqlite.ok";
+   const editPath=home+"/db"+index+".sqlite\x1bOdv2\x1bOc.bad\x1bOd\x1b[3^\x7f\x1b[7$\x1b[8$.ok";
    await choose(binary,"sql profile add --interactive --profile test"+index,
-     [["Database type","sQl\r"],["Database file path",db+"\r"]]);
+     [["Database type","sQl\r"],["Database file path",editPath+"\r"]]);
    assert(existsSync(db));
    const query=Bun.spawnSync([rust,"sql","query","SELECT 42 AS n","--profile","test"+index],{env:process.env});
    assert.equal(query.exitCode,0);
