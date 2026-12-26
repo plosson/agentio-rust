@@ -124,6 +124,8 @@ The hub redirects `/` to `/ui`. Its Rust HTTP handlers embed the original MIT-li
 
 A signed-in browser receives current MCP service names and capabilities in the initial page. The authenticated services endpoint supplies URLs, tool counts and pending access changes. If a plugin takes the name of a stored MCP server, the dashboard still shows the stored catalog summary. The installed plugin handles profile checks and commands. Signed-out pages omit vault-defined services even while another browser has the vault unlocked. The dashboard and CLI use the same access rule for held tools, including older stored catalogs that use a numeric hold flag.
 
+Profile renames move credentials and update API key allow-lists in the same vault write. Usage history follows a successful rename and survives deletion. If an API key has a missing or malformed allow-list, renaming or deleting a profile and replacing the vault’s profile set fail before the vault is saved. Wildcard keys keep access to all profiles.
+
 The dashboard shows the read-only flag stored on each profile. Machines receive a boolean that combines the profile and API key restrictions. For imported profiles, the hub treats any nonempty string (including `"false"`) or nonzero number as read-only, matching Bun. New settings must be booleans.
 
 **Imported profiles** can display `[read-only]` for a non-boolean flag such as `1`. Bun and Rust both require boolean `true` for the standard local write check. To enforce the restriction locally, run `agentio <service> profile update --profile <name> --read-only` on the vault host.

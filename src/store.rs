@@ -554,7 +554,7 @@ impl Store {
             } else {
                 data["config"]["profiles"] = incoming["config"]["profiles"].take();
                 data["credentials"] = incoming["credentials"].take();
-                prune(&mut data);
+                crate::keys::prune(&mut data["config"])?;
             }
         }
         let mut store = Self {
@@ -713,32 +713,6 @@ impl Store {
         self.write(false)
     }
 }
-pub fn prune(data: &mut Value) {
-    let mut names = std::collections::HashSet::new();
-    if let Some(profiles) = data["config"]["profiles"].as_object() {
-        for (svc, list) in profiles {
-            for p in list
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(vault::name)
-            {
-                names.insert(format!("{svc}/{p}"));
-            }
-        }
-    }
-    for key in data["config"]
-        .get_mut("apiKeys")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(scope) = key.get_mut("allowedProfiles").and_then(Value::as_array_mut) {
-            scope.retain(|v| v.as_str().is_some_and(|s| names.contains(s)));
-        }
-    }
-}
-
 #[test]
 fn snapshot_rechecks_disk_and_discards_unsaved_edits() {
     let dir = tempfile::tempdir().unwrap();

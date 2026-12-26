@@ -1,8 +1,4 @@
-use crate::{
-    cli::*,
-    store::{Store, prune},
-    vault::name,
-};
+use crate::{cli::*, store::Store, vault::name};
 use serde_json::{Value, json};
 
 // A display marker follows the stored value's truthiness. Local write
@@ -427,7 +423,7 @@ pub(crate) fn commit_edit(store: &mut Store, svc: &str, id: &str, to: Option<&st
     let Some(to) = to else {
         if let (Some(entries), Some(index)) = (entries, index) {
             entries.remove(index);
-            prune(data);
+            crate::keys::prune(&mut data["config"])?;
         }
         let deleted = data["credentials"]
             .get_mut(svc)
@@ -461,23 +457,7 @@ pub(crate) fn commit_edit(store: &mut Store, svc: &str, id: &str, to: Option<&st
     {
         creds.insert(to.into(), c);
     }
-    let old = format!("{svc}/{id}");
-    for key in data["config"]
-        .get_mut("apiKeys")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(refs) = key.get_mut("allowedProfiles").and_then(Value::as_array_mut) {
-            let mut seen = std::collections::HashSet::new();
-            for r in refs.iter_mut() {
-                if *r == old {
-                    *r = format!("{svc}/{to}").into();
-                }
-            }
-            refs.retain(|v| seen.insert(v.clone()));
-        }
-    }
+    crate::keys::rename_profile(&mut data["config"], svc, id, to)?;
     store.save()?;
     if to != id {
         crate::usage::rename(&store.path, svc, id, to);

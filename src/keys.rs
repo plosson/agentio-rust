@@ -23,6 +23,95 @@ pub fn origin(url: &str) -> Result<String> {
         .ok_or_else(|| invalid("Invalid hub host"))?;
     Ok(format!("{scheme}://{host}"))
 }
+#[derive(Clone, Copy)]
+enum ScopeEdit {
+    Rename,
+    Prune,
+}
+
+// Profile edits update every scoped key in one vault write. Validate all
+// lists first so a malformed key cannot leave stale references behind.
+fn profile_scopes(config: &mut Value, edit: ScopeEdit) -> Result<Vec<&mut Vec<Value>>> {
+    let (method, callback) = match edit {
+        ScopeEdit::Rename => ("map", "(ref) => ref === before ? after : ref"),
+        ScopeEdit::Prune => ("filter", "(ref) => known.has(ref)"),
+    };
+    let keys = match config.get_mut("apiKeys") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(keys)) => keys,
+        Some(Value::String(s)) if s.is_empty() => return Ok(Vec::new()),
+        Some(Value::String(_)) => {
+            return Err(js_missing_object(
+                None,
+                &format!("key.allowedProfiles.{method}"),
+            ));
+        }
+        Some(value) => {
+            let kind = match value {
+                Value::Number(_) => "number".into(),
+                Value::Object(_) => "{}".into(),
+                _ => value.to_string(),
+            };
+            return Err(Error("UNKNOWN_ERROR", format!("{kind} is not iterable")));
+        }
+    };
+    let mut scopes = Vec::new();
+    for key in keys {
+        if key.is_null() {
+            return Err(js_missing_object(Some(key), "key.allowedProfiles"));
+        }
+        match key.get_mut("allowedProfiles") {
+            Some(Value::String(s)) if s == "*" => continue,
+            Some(Value::Array(scope)) => scopes.push(scope),
+            missing @ (None | Some(Value::Null)) => {
+                return Err(js_missing_object(
+                    missing.as_deref(),
+                    &format!("key.allowedProfiles.{method}"),
+                ));
+            }
+            _ => {
+                return Err(Error(
+                    "UNKNOWN_ERROR",
+                    format!(
+                        "key.allowedProfiles.{method} is not a function. (In 'key.allowedProfiles.{method}({callback})', 'key.allowedProfiles.{method}' is undefined)"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(scopes)
+}
+
+pub(crate) fn rename_profile(config: &mut Value, svc: &str, from: &str, to: &str) -> Result<()> {
+    let before = format!("{svc}/{from}");
+    let after = Value::String(format!("{svc}/{to}"));
+    for scope in profile_scopes(config, ScopeEdit::Rename)? {
+        let mut seen = std::collections::HashSet::new();
+        scope.retain_mut(|reference| {
+            if *reference == before {
+                *reference = after.clone();
+            }
+            seen.insert(reference.clone())
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn prune(config: &mut Value) -> Result<()> {
+    let mut known = std::collections::HashSet::new();
+    if let Some(profiles) = config["profiles"].as_object() {
+        for (svc, list) in profiles {
+            for id in list.as_array().into_iter().flatten().filter_map(name) {
+                known.insert(format!("{svc}/{id}"));
+            }
+        }
+    }
+    for scope in profile_scopes(config, ScopeEdit::Prune)? {
+        scope.retain(|v| v.as_str().is_some_and(|s| known.contains(s)));
+    }
+    Ok(())
+}
+
 pub fn scope(key: &Value) -> String {
     let mut s = if key["allowedProfiles"] == "*" {
         "all profiles".to_owned()

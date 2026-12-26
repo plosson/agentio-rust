@@ -66,6 +66,17 @@ async function exercise(binary:string[],home:string){
   writeFileSync(vault,await encryptVault(JSON.stringify(data),pw));
   await run("null list export",exportArgs);
   for(const version of [undefined,"unsupported","1",1.5,2,null,{invalid:true},[2,null,3]])await run("version "+version,["vault","import"],{...seed,version});
+  const keep={id:"limited",allowedProfiles:["notes/local","secrets/demo"]};
+  const incoming={version:1,config:{profiles:{secrets:["demo"]}},credentials:{secrets:seed.credentials.secrets}};
+  for(const [label,key] of [["wildcard",{allowedProfiles:"*"}],["missing",{}],["invalid",{allowedProfiles:false}]] as const){
+    const current={...seed,config:{...seed.config,apiKeys:[keep,key]}};
+    writeFileSync(vault,await encryptVault(JSON.stringify(current),pw));
+    await run("replace scopes "+label,["vault","import"],incoming);
+    const saved=await read();
+    if(label==="wildcard"){
+      assert.deepEqual(saved.config.apiKeys,[{id:"limited",allowedProfiles:["secrets/demo"]},key]);
+    }else assert.deepEqual(saved,current);
+  }
   return results;
 }
 try{

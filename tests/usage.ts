@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {decryptVault} from "../../src/vault/crypto";
+import {decryptVault,encryptVault} from "../../src/vault/crypto";
 import {Database} from "bun:sqlite";
 import {existsSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, statSync, writeFileSync} from "node:fs";
 
@@ -48,6 +48,27 @@ compare(["profile","rename","secrets","one","one"]);
 ok("profile","rename","secrets","one","moved");
 assert.deepEqual(db.query("SELECT DISTINCT profile FROM events").all(),[{profile:"moved"}]);
 ok("profile","rename","secrets","moved","one");
+// A scope update that cannot finish must leave the profile, grants and
+// history together. Seed a valid key before the broken entry to catch partial writes.
+const originalVault=readFileSync(path,"utf8");
+const profileData=JSON.parse(await decryptVault(originalVault,env.AGENTIO_PASSPHRASE));
+const key={id:"managed",allowedProfiles:["secrets/one","secrets/one"]};
+const brokenKeys=[null,{}, {allowedProfiles:null},{allowedProfiles:"secrets/one"},{allowedProfiles:{}}];
+for(const apiKeys of [...brokenKeys.map(broken=>[key,broken]),{},42,false]){
+  const corrupt=structuredClone(profileData);
+  corrupt.config.apiKeys=apiKeys;
+  const seed=await encryptVault(JSON.stringify(corrupt),env.AGENTIO_PASSPHRASE);
+  for(const args of [["profile","rename","secrets","one","moved"],["profile","remove","secrets","one"]]){
+    writeFileSync(path,seed);
+    const expected=run(args,true);
+    assert.notEqual(expected.code,0);
+    assert.equal(readFileSync(path,"utf8")===seed,true);
+    assert.deepEqual(run(args),expected);
+    assert.equal(readFileSync(path,"utf8")===seed,true);
+    assert.deepEqual(db.query("SELECT DISTINCT profile FROM events").all(),[{profile:"one"}]);
+  }
+}
+writeFileSync(path,originalVault);
 const last=()=>db.query("SELECT value FROM meta WHERE name='pruned'").get().value;
 const start=last();
 const now=Date.now();
