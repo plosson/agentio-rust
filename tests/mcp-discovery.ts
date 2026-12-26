@@ -13,7 +13,8 @@ let down=false,version=1,active=0,peak=0,calls:string[]=[],failures=0,count=0;
 function entry(id:string){
  const definition={v:1,url:"https://example.test/mcp/"+id,displayName:id+" "+version,
    catalog:{fetchedAt:"now",fromProfile:"one",hash:"fixture",tools:id==="invalid"?
-     [{name:"server_tool",slug:"tools",access:"read",inputSchema:{type:"object"}}]:[]}};
+     [{name:"server_tool",slug:"tools",access:"read",inputSchema:{type:"object"}}]:id==="badchoices"?
+     [{name:"lookup",slug:"lookup",access:"read",inputSchema:{properties:{tag:{enum:true}}}}]:[]}};
  const hash=createHash("sha256").update(JSON.stringify(definition)).digest("hex");
  return {kind:"mcp",hash,definition};
 }
@@ -97,8 +98,8 @@ try{
    ["mcp","add","secrets","invalid-url"],["fixture","--help"],["secrets","--help"],["sample","--help"],["--help"]]){
    await check(args);
  }
- ids.push("invalid");
- for(const args of [["mcp","list","--json"],["sample","--help"],["invalid","--help"],["unknown","-h"],["profile","add","invalid"],["--help"]]){
+ ids.push("invalid","badchoices");
+ for(const args of [["mcp","list","--json"],["sample","--help"],["invalid","--help"],["badchoices","--help"],["badchoices","lookup","--profile","one"],["unknown","-h"],["profile","add","invalid"],["--help"]]){
    await check(args);
  }
  assert.equal(stalled,false);

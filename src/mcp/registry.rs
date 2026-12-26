@@ -4,7 +4,7 @@ use std::path::Path;
 
 /// The CLI has the complete command catalog. Daemon workers carry only the
 /// external plugin specs, so check the built-in registry independently.
-pub(crate) fn check_id(id: &str, cat: &Value) -> Result<()> {
+fn check_id(id: &str, cat: &Value) -> Result<()> {
     if crate::plugins::find(id).is_some() || cat["external"].get(id).is_some() {
         return Err(invalid(format!("\"{id}\" is already an agentio command")));
     }
@@ -25,15 +25,29 @@ pub(crate) fn registered(id: &str, def: &Value, cat: &Value) -> bool {
     let Some(tools) = def["catalog"]["tools"].as_array() else {
         return false;
     };
-    if !available(id, cat) || text(def, "displayName").trim_matches(js_space).is_empty() {
+    if !command_name(id) || text(def, "displayName").trim_matches(js_space).is_empty() {
         return false;
     }
-    check_commands(id, tools).is_ok()
+    check_commands(id, tools, cat).is_ok()
 }
 
 // A schema can be valid JSON and still generate a command that the plugin
 // registry cannot load. Reject it on hub writes and skip it on discovery.
-pub(crate) fn check_commands(id: &str, tools: &[Value]) -> Result<()> {
+pub(crate) fn check_commands(id: &str, tools: &[Value], cat: &Value) -> Result<()> {
+    // Bun constructs the command specs before checking names in the registry.
+    // Old vaults can bypass the wire format's inputSchema and label checks.
+    for tool in tools {
+        flags::check_schema(&tool["inputSchema"])?;
+        if !["description", "title", "name"]
+            .iter()
+            .map(|k| &tool[*k])
+            .find(|v| !v.is_null())
+            .is_some_and(Value::is_string)
+        {
+            return Err(invalid("Invalid MCP tool description"));
+        }
+    }
+    check_id(id, cat)?;
     let mut paths = std::collections::HashSet::from(["tools", "refresh", "call"]);
     for tool in tools {
         let slug = text(tool, "slug");

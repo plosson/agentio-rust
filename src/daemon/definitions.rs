@@ -80,8 +80,7 @@ fn read_definition(req: &mut Request, id: &str, extensions: &Value) -> Result<(V
         return Err(invalid("ifHash must be a string"));
     }
     let definition = mcp::parse_definition(id, &v["definition"])?;
-    mcp::check_id(id, extensions)?;
-    mcp::check_commands(id, items(&definition["catalog"], "tools"))?;
+    mcp::check_commands(id, items(&definition["catalog"], "tools"), extensions)?;
     Ok((definition, v["ifHash"].clone()))
 }
 

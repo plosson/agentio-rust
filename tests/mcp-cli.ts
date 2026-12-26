@@ -232,6 +232,20 @@ try {
    ["--x1","first"],["--x-1","second"],["--x1","first","--x-1","second"],["--x-1","second","--x1","first"],
    ["--enabled","false","--enabled"],["--enabled","--enabled","0"],
  ])await check(["binding","convert",...flags,"--json"]);
+ // Skip a broken generated command without hiding other imported servers.
+ for(const env of envs){
+   const entry=(inputSchema:unknown)=>({url,displayName:"Imported",catalog:{tools:[
+     {name:"search",slug:"search",access:"read",inputSchema}
+   ]}});
+   const mcp={usable:entry({required:"xy",properties:{x:{type:"string"},xy:{type:"integer"}}}),
+     noinput:entry(null),badset:entry({required:1}),badchoices:entry({properties:{key:{enum:true}}}),
+     indexed:entry({properties:[{type:"boolean"}]})};
+   const vault={version:1,config:{profiles:{},mcp},credentials:{}};
+   writeFileSync(env.AGENTIO_HOME+"/vault.enc",await encryptVault(JSON.stringify(vault),pass));
+ }
+ for(const args of [["--help"],["skill","--list"],["usable","search","--help"],["skill","usable"],
+   ["docs","--service","usable","--format","json"],["noinput","--help"],["badset","--help"],
+   ["badchoices","--help"],["indexed","--help"]])await check(args);
  // A local catalog can predate today's hub write schema. A valid tool
  // must remain discoverable before refreshing the catalog or signing in.
  for(const env of envs){

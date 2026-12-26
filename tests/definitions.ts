@@ -73,6 +73,17 @@ async function exercise(cmd:string[]){
         {outputSchema:[]},{title:1},{description:false},{annotations:"bad"},{annotations:{readOnlyHint:"yes"}}]){
       await put({...def,catalog:{...catalog,tools:[{...tool,...change}]}});
     }
+    // A definition that cannot produce commands must not reserve its name.
+    for(const inputSchema of [{required:3},{required:{}},{required:false},
+      {properties:{x:{enum:true}}},{properties:{x:{enum:{}}}},{properties:{x:{enum:"yes"}}},
+      {properties:[{}]},{properties:"abc"},{properties:[{type:"boolean"}]}]){
+      await put({...def,catalog:{...catalog,tools:[{...tool,inputSchema}]}});
+    }
+    await request("GET",route);
+    await dashboard();
+    for(const inputSchema of [{required:"x",properties:{x:{}}},{properties:{x:{enum:null}}}]){
+      await put({...def,catalog:{...catalog,tools:[{...tool,inputSchema}]}});
+    }
     const extra={...def,extra:"discard-me",era:{checkedAt:"now",kind:"modern",protocolVersion:"2025-11-25",extra:"discard-me"},
       catalog:{...catalog,ttlMs:100,instructions:"hello",extra:"discard-me",tools:[{...tool,extra:"discard-me",held:false,
         title:"Search",description:"Find things",annotations:{title:"Title",readOnlyHint:true,extra:"discard-me"}}]}};

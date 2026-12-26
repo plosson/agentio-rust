@@ -105,10 +105,53 @@ pub struct Binding<'a> {
     property: &'a Value,
     required: bool,
 }
+// Only enforce the parts of a JSON schema needed to construct the CLI.
+// Set accepts arrays and strings. Enum choices need an array for the help text.
+pub(super) fn check_schema(schema: &Value) -> Result<()> {
+    if schema.is_null()
+        || !matches!(
+            schema["required"],
+            Value::Null | Value::Array(_) | Value::String(_)
+        )
+    {
+        return Err(invalid("Type error"));
+    }
+    let properties = &schema["properties"];
+    let broken_enum =
+        |property: &Value| js_truthy(&property["enum"]) && !property["enum"].is_array();
+    if properties
+        .as_object()
+        .is_some_and(|p| p.values().any(broken_enum))
+        || properties
+            .as_array()
+            .is_some_and(|p| p.iter().any(broken_enum))
+    {
+        return Err(invalid(
+            "s.enum.map is not a function. (In 's.enum.map(String)', 's.enum.map' is undefined)",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn invalid_option(tool: &Value) -> Option<String> {
     // Only the first occurrence of a digit-leading flag matters. Reserved
     // names and collisions receive an alphabetic prefix during binding.
-    for (name, property) in tool["inputSchema"]["properties"].as_object()? {
+    let properties = &tool["inputSchema"]["properties"];
+    // Object.entries on an array or string starts at index zero.
+    if properties.as_array().is_some_and(|a| !a.is_empty())
+        || properties.as_str().is_some_and(|s| !s.is_empty())
+    {
+        return Some(
+            Binding {
+                flag: "0".into(),
+                name: "0",
+                property: &properties[0],
+                required: false,
+            }
+            .syntax(),
+        );
+    }
+    for (name, property) in properties.as_object()? {
         let flag = kebab(name);
         if !crate::plugins::identifier(&flag) {
             return Some(
@@ -144,7 +187,10 @@ pub fn bindings(tool: &Value) -> Vec<Binding<'_>> {
             flag,
             name,
             property,
-            required: items(schema, "required").iter().any(|v| v == name),
+            required: items(schema, "required").iter().any(|v| v == name)
+                || schema["required"]
+                    .as_str()
+                    .is_some_and(|s| name.chars().count() == 1 && s.contains(name)),
         })
     }
     result

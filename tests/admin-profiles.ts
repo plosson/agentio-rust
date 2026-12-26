@@ -35,6 +35,14 @@ async function exercise(cmd:string[]){
     oldaccess:server([{...tool,access:undefined},{...tool,slug:"other",name:"other",access:"unknown"}]),
     oldfetch:{...server([]),catalog:{...server([]).catalog,fetchedAt:123}},
     around:server([tool],"  Around  "),nocatalog:{v:1,url:"https://example.test/mcp",displayName:"Old"},
+    nullurl:{...server([]),url:null},oldurl:{...server([]),url:42},
+    oldtime:{...server([]),catalog:{tools:[],fetchedAt:false}},
+    badtitle:server([{...tool,title:23}]),baddesc:server([{...tool,description:false}]),
+    badschema:server([{...tool,inputSchema:null}]),noschema:server([{...tool,inputSchema:undefined}]),
+    noid:server([{...tool,name:undefined}]),labelled:server([{...tool,name:undefined,title:"Search"}]),
+    badrequired:server([{...tool,inputSchema:{required:1}}]),
+    badchoices:server([{...tool,inputSchema:{properties:{tag:{enum:"yes"}}}}]),
+    noaccess:server([{...tool,description:" ",access:undefined}]),
     absenturl:{...server([]),url:undefined},
     workspace:server([tool,{...tool,name:"review",slug:"review",held:true},
       {...tool,name:"publish",slug:"publish",access:"write"}]),
@@ -133,6 +141,15 @@ async function exercise(cmd:string[]){
     assert.deepEqual(services.workspace.mcp,{url:"https://example.test/mcp",tools:3,write:2,held:["review"],fetchedAt:"2026-01-01"});
     // The running hub must follow catalog edits made by a separate vault writer.
     const updated=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+    // A colliding definition is summarized for the owner even when it cannot
+    // register as a service. Capture failures before replacing the catalog.
+    for(const entry of [null,{}, {catalog:{tools:null}}, {catalog:{tools:[null]}},
+        {catalog:{tools:false}}, {catalog:{tools:{}}}, {catalog:{tools:"broken"}}]){
+      updated.config.mcp={installed:entry};
+      writeFileSync(path,await encryptVault(JSON.stringify(updated),phrase));
+      await request("profiles");
+      await request("services");
+    }
     updated.config.mcp={workspace:server([tool],"Renamed"),added:server([],"Added"),escaped:server([],"Lab </script><b> & café")};
     writeFileSync(path,await encryptVault(JSON.stringify(updated),phrase));
     await request("profiles");

@@ -10,7 +10,7 @@ mod help;
 mod registry;
 pub(crate) use registry::check_commands;
 pub use registry::register;
-pub(crate) use registry::{available, check_id, registered};
+pub(crate) use registry::{available, registered};
 mod transport;
 use crate::{
     cli::*,

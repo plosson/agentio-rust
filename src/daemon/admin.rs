@@ -502,7 +502,7 @@ impl Admin {
                     let profiles = profile_rows(current, &cat["services"], None);
                     return Ok((200, json!({"profiles":profiles})));
                 }
-                "/ui/api/services" => return Ok((200, dashboard::services(current, cat))),
+                "/ui/api/services" => return Ok((200, dashboard::services(current, cat)?)),
                 "/ui/api/usage" => {
                     self.check = Some(checks::Task::Usage(sid));
                     return Ok((202, Value::Null));

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{google::items, store::Store};
+use crate::store::Store;
 
 // Shared by the initial page and the services endpoint. Do not include
 // endpoints, tools or profile data in the inline script.
@@ -38,14 +38,31 @@ pub(super) fn metadata(definitions: &Value, extensions: &Value) -> Value {
 // Only the authenticated services API includes stored server summaries.
 // A plugin can have been installed after a definition was saved. Preserve
 // its capabilities and name, while showing the owner's stored catalog.
-pub(super) fn services(data: &Value, extensions: &Value) -> Value {
+pub(super) fn services(data: &Value, extensions: &Value) -> Result<Value> {
     let definitions = &data["config"]["mcp"];
     let mut services = metadata(definitions, extensions);
     for (id, def) in definitions.as_object().into_iter().flatten() {
         let Some(service) = services.get_mut(id) else {
             continue;
         };
-        let tools = items(&def["catalog"], "tools");
+        let malformed = |message: &str| Error("API_ERROR", message.into());
+        if def.is_null() {
+            return Err(malformed(
+                "null is not an object (evaluating 'entry.catalog')",
+            ));
+        }
+        let tools = match &def["catalog"]["tools"] {
+            Value::Null => &[][..],
+            Value::Array(tools) => tools.as_slice(),
+            _ => {
+                return Err(malformed(
+                    r#"tools.filter is not a function. (In 'tools.filter((tool) => effectiveAccess(tool, void 0) === "write")', 'tools.filter' is undefined)"#,
+                ));
+            }
+        };
+        if tools.iter().any(Value::is_null) {
+            return Err(malformed("null is not an object (evaluating 'tool.name')"));
+        }
         let held = tools
             .iter()
             .filter(|t| crate::cli::js_truthy(&t["held"]))
@@ -57,15 +74,15 @@ pub(super) fn services(data: &Value, extensions: &Value) -> Value {
             .count();
         let fetched = &def["catalog"]["fetchedAt"];
         let mut summary = json!({"tools":tools.len(),"write":write,"held":held,"fetchedAt":""});
-        if let Some(url) = def["url"].as_str() {
-            summary["url"] = url.into();
+        if let Some(url) = def.get("url") {
+            summary["url"] = url.clone();
         }
-        if fetched.is_string() || fetched.is_number() {
+        if !fetched.is_null() {
             summary["fetchedAt"] = fetched.clone();
         }
         service["mcp"] = summary;
     }
-    json!({"services":services})
+    Ok(json!({"services":services}))
 }
 
 pub(super) enum Edit {
