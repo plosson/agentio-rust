@@ -290,6 +290,7 @@ impl<'a> Api<'a> {
         if value.as_ref().is_none_or(Value::is_null) {
             let expression = match op {
                 "files/get_metadata" => TAG,
+                "files/upload" | "files/upload_session/finish" => "raw.id",
                 "files/list_folder" | "files/list_folder/continue" => "page.entries",
                 "files/search_v2" => SEARCH_MATCHES,
                 "users/get_current_account" => "raw.account_id",
@@ -326,7 +327,7 @@ impl<'a> Api<'a> {
         }
         Ok(account)
     }
-    fn upload(&self, path: &Path, commit: Value) -> Result<Value> {
+    fn upload(&self, path: &Path, raw: &str, overwrite: bool) -> Result<Value> {
         let metadata = std::fs::metadata(path).map_err(|_| {
             Error(
                 "NOT_FOUND",
@@ -339,7 +340,20 @@ impl<'a> Api<'a> {
                 path.display()
             )));
         }
-        let mut file = std::fs::File::open(path)?;
+        let mut dest = normalize(raw);
+        if dest.is_empty() || raw.trim_matches(js_space).ends_with('/') {
+            dest.push('/');
+            dest.push_str(
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| invalid("Invalid filename"))?,
+            )
+        }
+        let commit = json!({
+            "path":dest, "mode":if overwrite {"overwrite"} else {"add"},
+            "autorename":false, "mute":false
+        });
+        let mut file = std::fs::File::open(path).map_err(|e| paths::file_error(path, "open", e))?;
         let size = file.metadata()?.len();
         let mut response = if size <= 150 * 1024 * 1024 {
             self.json("files/upload", commit.clone(), Body::File(&file))?
@@ -511,17 +525,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
     }
     if op == "put" {
         let file = Path::new(a.arg(0)?);
-        let raw = a.get("path").unwrap_or("");
-        let mut dest = normalize(raw);
-        if dest.is_empty() || raw.trim_matches(js_space).ends_with('/') {
-            dest.push('/');
-            dest.push_str(
-                file.file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or_else(|| invalid("Invalid filename"))?,
-            )
-        }
-        let v=api.upload(file,json!({"path":dest,"mode":if a.has("overwrite"){"overwrite"}else{"add"},"autorename":false,"mute":false}))?;
+        let v = api.upload(file, a.get("path").unwrap_or(""), a.has("overwrite"))?;
         println!(
             "Uploaded: {}\n  Size: {}",
             remote(&v),
@@ -557,15 +561,15 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 opt(&v, "content_hash", "Content hash");
             } else {
                 let folder = v[".tag"] == "folder";
-                let name = Path::new(text(&v, "name"))
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or_else(|| invalid("Invalid remote filename"))?;
-                let dest = a
-                    .get("output")
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("{name}{}", if folder { ".zip" } else { "" }));
+                let dest = if let Some(output) = a.get("output").filter(|s| !s.is_empty()) {
+                    output.to_owned()
+                } else {
+                    let name = Path::new(text(&v, "name"))
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or_else(|| invalid("Invalid remote filename"))?;
+                    format!("{name}{}", if folder { ".zip" } else { "" })
+                };
                 let mut response = api.send(
                     if folder {
                         "files/download_zip"
@@ -575,14 +579,10 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                     body,
                     Body::Download,
                 )?;
-                let mut tmp = tempfile::NamedTempFile::new_in(
-                    Path::new(&dest)
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or(".".as_ref()),
+                let size = crate::attachment::save_in_existing_dir(
+                    Path::new(&dest),
+                    response.body_mut().as_reader(),
                 )?;
-                let size = std::io::copy(&mut response.body_mut().as_reader(), &mut tmp)?;
-                tmp.persist(&dest).map_err(|e| config(e.to_string()))?;
                 println!(
                     "Downloaded: {}\n  Path: {dest}\n  Size: {}",
                     remote(&v),

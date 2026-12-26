@@ -1,6 +1,6 @@
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
-import {mkdtempSync,readFileSync,readdirSync,unlinkSync,writeFileSync} from "node:fs";
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,unlinkSync,writeFileSync} from "node:fs";
 import {gmail} from "@googleapis/gmail";
 import {redirect,compareGoogle} from "./google";
 
@@ -28,6 +28,7 @@ headers.push({name:"SUBJECT",value:"Revised"},{name:"subject",value:""});
 const part=(mimeType:string,data:string)=>({mimeType,body:{data:encoded(data)}});
 const file=(filename:string,attachmentId:string,size=2048)=>({filename,body:{attachmentId,size}});
 const files=[file("../Résumé.pdf","a"),file("_RÉSUMÉ.PDF","b",1234567),file("...","c",1),file("ab\t  c\\d.txt","d"),file("z".repeat(130)+".html","e"),file("team\ufeffnotes.txt","f"),file("TEAM notes.txt","g"),file("one\u0085two.txt","h"),file("skip",""),file("none","no-data")];
+const encodings=["/w","_x"," / w = =","ab-+","YQ==!","YQ!","abcde","Y Q\r\n","!?","TQ=z"];
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=decodeURIComponent(u.pathname);
@@ -64,6 +65,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({resultSizeEstimate:15,messages:[{id:"ignored"},{id:"one",threadId:"first",snippet:"omit"}],nextPageToken:"next"});
   }
   if(path.includes("/attachments/")){
+    if(path.includes("/encoded/"))return Response.json({data:encodings[Number(path.split("/").pop())]});
     if(path.endsWith("/no-data"))return Response.json({});
     return Response.json({data:Buffer.from([0,255,1,path.charCodeAt(path.length-1)]).toString("base64url")});
   }
@@ -95,6 +97,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/batchModify"))return body.ids.includes("bad")?Response.json({error:{message:"Rejected"}},{status:400}):new Response(null,{status:204});
   if(req.method==="POST")return Response.json({});
   const id=path.split("/").pop();
+  if(id==="encoded")return Response.json({id,threadId:"first",raw:"S GVs\r\nbG8=",
+    payload:{parts:[...encodings.map((_,i)=>file("part-"+i,String(i))),{mimeType:"text/plain",body:{data:"!?"}},part("text/html","Fallback")]}});
   if(id==="empty")return Response.json({id,threadId:"second"});
   if(u.searchParams.get("format")==="raw")return Response.json({id,threadId:"first",raw:encoded("From: Ada\r\n\r\nBody\r\n")});
   const parts=id==="fail"?[file("first","a"),file("second","missing")]:id==="blank"?[file("unused","no-data")]:id==="html"?[part("text/html","<p>HTML</p>")]:
@@ -125,7 +129,7 @@ try{
     ["search","--query","has:attachment","--ids-only","--limit","500"],
     ["list","--query","noid"],["get","noid"],["get","nothread"],
     ["get","one"],["get","one","--format","html"],["get","one","--body-only"],["get","one","--format","raw"],
-    ["get","empty"],["get","html"],["get","missing"],["get","locked"],
+    ["get","encoded","--body-only"],["get","encoded","--format","raw"],["get","empty"],["get","html"],["get","missing"],["get","locked"],
     ["mark","one","two","--read"],["mark","one","--unread"],["mark","missing","--read"],["mark","locked","--unread"],
     ["mark","one","missing","--read"],["export","one"]
   ])await check(args);
@@ -162,7 +166,7 @@ try{
     ["archive"],["label"],["label","--apply","urgent"],["archive","one","--dry-run"],
     ["label","one","two","--apply","Urgent","--thread","--dry-run"]
   ])await check(args,{invalid:true});
-  for(const args of [["one"],["one","--name","../Résumé.pdf"],["one","--name","unknown"],["empty"],["blank"],["fail"],["missing"]]){
+  for(const args of [["one"],["encoded"],["one","--name","../Résumé.pdf"],["one","--name","unknown"],["empty"],["blank"],["fail"],["missing"]]){
     const dir=mkdtempSync("/tmp/mail-");
     const snapshot=()=>readdirSync(dir).sort().map(name=>[name,readFileSync(dir+"/"+name).toString("hex")]);
     let expected:string[][]=[];
@@ -172,6 +176,20 @@ try{
     }});
     assert.deepEqual(snapshot(),expected);
   }
+  const paths=mkdtempSync("/tmp/attachment-paths-");
+  writeFileSync(paths+"/existing","original");
+  mkdirSync(paths+"/part-0");
+  for(const output of [paths,paths+"/existing",paths+"/existing/child"]){
+    await check(["attachment","encoded","--name","part-0","--output",output]);
+    assert.equal(readFileSync(paths+"/existing","utf8"),"original");
+  }
+  const normalized=paths+"/nested/part-0";
+  await check(["attachment","encoded","--name","part-0","--output",paths+"/missing/../nested"],{resetFiles(){
+    assert.deepEqual([...readFileSync(normalized)],[255]);
+    unlinkSync(normalized);
+  }});
+  assert.deepEqual([...readFileSync(normalized)],[255]);
+  assert(!existsSync(paths+"/missing"));
   const folder=mkdtempSync("/tmp/compose-");
   function file(name:string,data:string){
     const path=folder+"/"+name;

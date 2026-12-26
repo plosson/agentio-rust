@@ -80,14 +80,11 @@ pub(crate) fn save(path: &Path, source: impl std::io::Read) -> Result<u64> {
     save_in_existing_dir(path, source)
 }
 
-/// Drive and Workspace exports require an existing destination directory.
+/// Dropbox, Drive and Workspace exports require an existing destination directory.
 pub(crate) fn save_in_existing_dir(path: &Path, mut source: impl std::io::Read) -> Result<u64> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
     let open = |e| file_error(path, "open", e);
     let write = |e| file_error(path, "write", e);
+    let dir = paths::output_parent(path).map_err(open)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(open)?;
     let n = std::io::copy(&mut source, &mut tmp).map_err(write)?;
     tmp.as_file().sync_all().map_err(write)?;

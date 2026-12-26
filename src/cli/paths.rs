@@ -6,6 +6,25 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// NamedTempFile writes beside the destination. Preserve the directory
+/// requirement of a trailing slash before creating a temporary file.
+pub(crate) fn output_parent(path: &Path) -> io::Result<&Path> {
+    use io::ErrorKind;
+    let dir = path.parent().ok_or(ErrorKind::IsADirectory)?;
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    if path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        if !fs::metadata(dir)?.is_dir() {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+        return Err(ErrorKind::IsADirectory.into());
+    }
+    Ok(dir)
+}
+
 pub(crate) fn file_error(path: &Path, op: &str, err: std::io::Error) -> Error {
     use std::io::ErrorKind::*;
     let reason = match err.kind() {

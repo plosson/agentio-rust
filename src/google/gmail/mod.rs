@@ -21,17 +21,41 @@ fn header<'a>(message: &'a Value, name: &str) -> &'a str {
         .map(|h| text(h, "value"))
         .unwrap_or("")
 }
-fn decode(s: &str) -> Result<Vec<u8>> {
-    URL64
-        .decode(s.trim_end_matches('='))
-        .or_else(|_| STANDARD.decode(s))
-        .map_err(|_| Error("API_ERROR", "Invalid encoded message data".into()))
+// Gmail uses Buffer.from(data, "base64") for both MIME parts and
+// attachments. Accept wrapped lines, either alphabet and omitted padding.
+fn decode(s: &str) -> Vec<u8> {
+    if let Ok(bytes) = URL64.decode(s.trim_end_matches('=')) {
+        return bytes;
+    }
+    use base64::{
+        alphabet,
+        engine::general_purpose::{GeneralPurpose, NO_PAD},
+    };
+    const RELAXED: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::URL_SAFE,
+        NO_PAD.with_decode_allow_trailing_bits(true),
+    );
+    let mut clean: Vec<_> = s
+        .bytes()
+        .take_while(|b| *b != b'=')
+        .filter_map(|b| match b {
+            b'+' => Some(b'-'),
+            b'/' => Some(b'_'),
+            b'-' | b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => Some(b),
+            _ => None,
+        })
+        .collect();
+    if clean.len() % 4 == 1 {
+        clean.pop();
+    }
+    RELAXED.decode(clean).unwrap_or_default()
 }
-fn part<'a>(p: &'a Value, mime: &str) -> Option<&'a str> {
+fn part(p: &Value, mime: &str) -> Option<Vec<u8>> {
     if p["mimeType"] == mime
         && let Some(s) = p["body"]["data"].as_str().filter(|s| !s.is_empty())
     {
-        return Some(s);
+        let bytes = decode(s);
+        return (!bytes.is_empty()).then_some(bytes);
     }
     items(p, "parts").iter().find_map(|child| part(child, mime))
 }
@@ -204,7 +228,7 @@ fn download(client: &Client, a: &Args, parts: &[&Value]) -> Result<()> {
         any = true;
         let file = text(p, "filename");
         if wanted.is_none_or(|name| name == file) {
-            selected.push((file, decode(encoded)?));
+            selected.push((file, decode(encoded)));
         }
     }
     if !any {
@@ -217,7 +241,7 @@ fn download(client: &Client, a: &Args, parts: &[&Value]) -> Result<()> {
             format!("Attachment not found: {}", wanted.unwrap_or_default()),
         ));
     }
-    let dir = std::path::absolute(a.get("output").unwrap_or("."))?;
+    let dir = paths::resolve(a.get("output").unwrap_or("."))?;
     let multiple = selected.len() > 1;
     if multiple {
         println!("Downloading {} attachment(s)...\n", selected.len());
@@ -225,7 +249,7 @@ fn download(client: &Client, a: &Args, parts: &[&Value]) -> Result<()> {
     let mut used = HashSet::new();
     for (file, bytes) in selected {
         let dest = dir.join(unique(&safe(file, false), &mut used));
-        crate::store::private(&dest, &bytes, false)?;
+        crate::attachment::save(&dest, bytes.as_slice())?;
         println!(
             "Downloaded: {file}\n  Path: {}\n  Size: {}",
             dest.display(),
@@ -264,14 +288,13 @@ fn get(client: &Client, a: &Args, op: &str) -> Result<()> {
     } else {
         ("text/plain", "text/html")
     };
-    let encoded = if raw {
-        text(&m, "raw")
+    let bytes = if raw {
+        decode(text(&m, "raw"))
     } else {
         part(&m["payload"], main)
             .or_else(|| part(&m["payload"], fallback))
-            .unwrap_or("")
+            .unwrap_or_default()
     };
-    let bytes = decode(encoded)?;
     let body = String::from_utf8_lossy(&bytes);
     if op == "export" {
         return pdf::export(&m, &body, a.get("output").unwrap_or("message.pdf"));

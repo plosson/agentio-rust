@@ -1,5 +1,6 @@
 import {mock} from "bun:test";
-import {mkdtempSync} from "node:fs";
+import {strict as assert} from "node:assert";
+import {mkdtempSync,readFileSync} from "node:fs";
 import {drive} from "@googleapis/drive";
 import {slides} from "@googleapis/slides";
 import {sheets} from "@googleapis/sheets";
@@ -94,6 +95,11 @@ try{
       await check(["export","work","--format",fmt,"--output",dir+"/download"]);
     }
     await check(["export","work","--output",dir]);
+    const original=readFileSync(dir+"/download");
+    for(const target of [dir+"/download/",dir+"/absent/"]){
+      await check(["export","work","--output",target]);
+      assert.deepEqual(readFileSync(dir+"/download"),original);
+    }
     await check(["export","work","--output",dir+"/absent/file"]);
     // A failed export must leave the preceding successful download intact.
     for(const id of ["forward","locked","missing","expired","limited","failed"])await check(["export",id,"--output",dir+"/denied"]);

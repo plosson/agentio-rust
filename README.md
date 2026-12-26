@@ -188,6 +188,8 @@ GitHub Actions installation and removal operate on `AGENTIO_KEY` and `AGENTIO_CO
 
 Dropbox RPC, file transfers and token exchanges follow redirects under a single 120-second deadline per request. Same-origin 307 and 308 redirects replay the original upload or session chunk. Rust refuses to forward POST bodies across origins and strips both authorization and Dropbox path headers from redirected cross-origin reads. A malformed listing or search page fails before any entries are printed.
 
+Dropbox downloads require an existing destination directory. A supplied output filename takes precedence over the name returned by Dropbox.
+
 Dropbox setup uses an app key and the code Dropbox displays after browser authorization. Uploads through 150 MiB use one request. Larger uploads use 8 MiB chunks and a separate commit. Folder downloads produce ZIP archives. `dropbox delete` asks for confirmation unless you pass `--force`. Docker comparisons cover all 11 file and account commands, read-only profiles, OAuth exchange and refresh.
 
 Google commands check required response fields before using them. For example, Calendar rejects an attendee without an email address, and Gmail rejects a message without its ID or thread ID. If Google omits the access token during reauthentication, the existing vault entry stays intact.
@@ -210,7 +212,7 @@ Gmail send and draft commands accept inline text, UTF-8 files, piped input and J
 
 Gmail PDF export requires a Chromium-based browser. The browser test image includes Chromium. The standalone image does not. The Rust exporter uses an isolated browser profile, blocks scripts and remote images in the message, and checks for a PDF before replacing the output file.
 
-Gmail label and archive operations accept IDs from arguments or stdin. Use `--dry-run` to check a batch without contacting Gmail. A failed chunk does not stop later chunks. Partial failures in a batch or a multi-item draft or filter deletion return exit code 5. Gmail downloads sanitize filenames and resolve duplicates within a message without regard to case. **Existing files at the resulting paths are replaced.** All attachment requests finish before any files are written.
+Gmail label and archive operations accept IDs from arguments or stdin. Use `--dry-run` to check a batch without contacting Gmail. A failed chunk does not stop later chunks. Partial failures in a batch or a multi-item draft or filter deletion return exit code 5. Gmail decodes standard and URL-safe Base64 in message bodies and attachments, including wrapped lines. Downloads resolve the output directory before creating missing folders. Gmail downloads sanitize filenames and resolve duplicates within a message without regard to case. **Existing files at the resulting paths are replaced.** All attachment requests finish before any files are written.
 
 The Docker suite compares Google Sheets and Slides requests, terminal output and exported file bytes with the Bun client. Fixtures include quoted sheet names, range formatting, resizing, slide titles, speaker notes and read-only profiles.
 

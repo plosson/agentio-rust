@@ -67,6 +67,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,maxRequestBodySize:200*1024*
       return new Response(null,{status:307,headers:{location:"/content/replayed/append_v2"}});
     if(mode==="download-error")return new Response("missing",{status:404});
     if(path.includes("/download"))return new Response(new Uint8Array([0,10,255,194,0]));
+    if(mode.startsWith("raw:"))return new Response(mode.slice(4));
     if(path.endsWith("/start"))return Response.json({session_id:"session"});
     if(path.endsWith("/append_v2"))return new Response("");
     return Response.json(mode==="minimal"?{}:file);
@@ -138,7 +139,7 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
       const {accessToken,expiresIn}=await oauth.refreshDropboxToken("demo","fixture-refresh");
       expected=JSON.stringify({...credentials,accessToken,expiryDate:Date.now()+expiresIn*1000});
     }else await program.parseAsync(args,{from:"user"});
-  }catch(e){if(!e.code&&!((scenario.startsWith("raw:")||scenario==="bad-page")&&(e instanceof TypeError||e instanceof SyntaxError)))throw e;diagnostics+=(e.code??"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
+  }catch(e){if(!e.code&&!((scenario.startsWith("raw:")||scenario==="bad-page")&&(e instanceof TypeError||e instanceof SyntaxError)))throw e;diagnostics+=(e.syscall?"UNKNOWN_ERROR":e.code??"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
   finally{console.log=log;console.error=error}
   const reference=calls.splice(0),bytes=download(output);
   const {code,out,err}=await rust(args,ro,hub,input);
@@ -210,13 +211,20 @@ for(const n of ["0","-1","no","1foo","1.2","\ufeff2","\u00852","9".repeat(80)]){
   await check(["search","--query","test","--limit",n]);
 }
 await check(["download","/"]);
+// A slash after an existing file must not turn it into a replacement target.
+for(const output of [dir,local+"/",local+"/child",dir+"/absent/",dir+"/absent/file",dir+"/absent/../input"]){
+  await check(["download","file","--output",output]);
+  assert.deepEqual([...readFileSync(local)],[0,1,255,16]);
+  assert(!existsSync(dir+"/absent"));
+}
 await check(["download","file"],"","",false,false,"fixture.bin");
 await check(["download","folder"],"folder","",false,false,"Folder.zip");
-for(const scenario of ["","folder","download-error"])await check(["download","café/🌲","--output",dest],scenario,"",false,false,dest);
+for(const scenario of ["","folder","download-error","sparse",'raw:{".tag":"folder"}'])await check(["download","café/🌲","--output",dest],scenario,"",false,false,dest);
 await check(["put",local]);
 await check(["put",local,"--path","folder/","--overwrite"],"minimal");
 await check(["put",local,"--path","café/🌲"]);
-await check(["put",dir]);
+for(const path of [dir,".","..",dir+"/.",dir+"/..",dir+"/missing/.."])await check(["put",path]);
+for(const raw of ["","null","not JSON"])await check(["put",local],"raw:"+raw);
 await check(["put",dir+"/missing"]);
 for(const mb of [8,150]){
   truncateSync(local,mb*1024*1024+1);
