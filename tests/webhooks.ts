@@ -36,6 +36,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="partial")return new Response(service==="gchat"?"rejected chat-secret fixture-key":"rejected slack-secret",{status:400});
   if(mode==="echo")return new Response(urls[service],{status:403});
   if(Number(mode))return new Response("denied",{status:Number(mode)});
+  if(mode==="null-body")return Response.json(null);
+  if(mode==="numeric-name")return Response.json({name:42});
   if(mode==="plain")return new Response("ok");
   return Response.json({name:"spaces/demo/messages/m123"});
 }});
@@ -126,6 +128,11 @@ try{
     }
   }
   assert.equal((await compare(["slack","users","list","--profile","mixed"])).requests.length,0);
+  for(const mode of ["null-body","numeric-name"]){
+    const reply=await compare(["gchat","send","--profile","demo","Hello"],"",mode);
+    assert.equal(reply.code,0);
+    assert.equal(reply.requests.length,1);
+  }
   await compare(["gchat","send","--profile","relay","Hi"]);
   await compare(["gchat","send","--profile","demo","--thread","","Hi"]);
   assert.equal((await compare(["status","--json"])).requests.length,0);

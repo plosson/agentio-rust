@@ -226,21 +226,42 @@ fn send(ctx: &Context, api: Option<&Client>) -> Result<()> {
         if !body.is_object() {
             body = js_object_fields(&body).into_owned();
         }
-        let mut path = format!("/spaces/{}/messages", enc(&sid));
-        if let Some(thread) = a.get("thread").filter(|s| !s.is_empty()) {
-            body["thread"] = json!({"name":child(&sid,"threads",thread)?});
-            path.push_str("?messageReplyOption=REPLY_MESSAGE_OR_FAIL")
-        }
+        // Validate the target before starting any upload. Apply the thread
+        // override after attachment refs to preserve the SDK's JSON order.
+        let thread = a
+            .get("thread")
+            .filter(|s| !s.is_empty())
+            .map(|id| child(&sid, "threads", id))
+            .transpose()?;
         if let Some(files) = a.flags.get("attachment") {
             let mut list = items(&body, "attachment").to_vec();
             list.extend(attachments::upload_all(api, &sid, files)?);
             body["attachment"] = Value::Array(list)
         }
-        (
-            api.request_with_service_status("POST", &path, body)
-                .map_err(|e| api_error(e, "send message", SPACE_HINT))?,
-            Some(sid),
-        )
+        let mut path = format!("/spaces/{}/messages", enc(&sid));
+        if let Some(name) = thread {
+            body["thread"] = json!({"name":name});
+            path.push_str("?messageReplyOption=REPLY_MESSAGE_OR_FAIL")
+        }
+        let failed = |e| api_error(e, "send message", SPACE_HINT);
+        let result = api
+            .request_with_service_status("POST", &path, body)
+            .map_err(failed)?;
+        // The SDK uses optional chaining on name, not on the response itself.
+        // Webhooks instead tolerate any body on a successful HTTP status.
+        const NAME: &str = r#"(await chat.spaces.messages.create({
+          parent: `spaces/${options.spaceId}`,
+          requestBody,
+          messageReplyOption: threadName ? "REPLY_MESSAGE_OR_FAIL" : void 0
+        })).data.name"#;
+        response::present(&result, NAME).map_err(|e| failed((0, e)))?;
+        if !result["name"].is_null() && !result["name"].is_string() {
+            return Err(failed((
+                0,
+                response::invalid_method(&format!("{NAME}?.split"), r#""/""#),
+            )));
+        }
+        (result, Some(sid))
     } else {
         if a.has("attachment") {
             return Err(Error("PERMISSION_DENIED","File attachments are not supported for webhook profiles\nSuggestion: Use an OAuth profile to send attachments".into()));

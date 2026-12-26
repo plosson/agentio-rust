@@ -17,6 +17,11 @@ const msg={name:"spaces/team/messages/m1",createTime:stamp,lastUpdateTime:stamp,
     {name:"spaces/team/messages/m1/attachments/one",contentName:"Plan",contentType:"application/pdf",source:"DRIVE_FILE",driveDataRef:{driveFileId:"doc",ignored:true}},
     {name:"spaces/team/messages/m1/attachments/two",attachmentDataRef:{resourceName:"media/file",attachmentUploadToken:"private"},downloadUri:"fixture",thumbnailUri:"thumb"}
   ],cardsV2:[{cardId:"one"},{cardId:"two"}],annotations:[{type:"USER_MENTION"}],attachedGifs:[{uri:"gif"}]};
+const sendResponses:Record<string,unknown>={
+  nullresult:null,missingname:{},emptyname:{name:""},nullname:{name:null},
+  zeroname:{name:0},badresult:{name:42},objectname:{name:{}},arrayname:{name:["item"]},
+  bareid:{name:"123"},endingslash:{name:"spaces/team/messages/"},
+};
 const messageCases:Record<string,unknown>={
   typedmsg:{name:42,createTime:1234,lastUpdateTime:true,text:17,thread:{name:[1,2]},sender:{name:"users/unavailable",displayName:42}},
   richmsg:{name:"rich",createTime:stamp,text:["first","second"],cardsV2:"📫",annotations:{length:2},attachedGifs:{length:"3"}},
@@ -117,9 +122,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const parts=raw.split("--"+boundary).slice(1,3);
     const [meta,data]=parts.map(p=>p.slice(p.indexOf("\r\n\r\n")+4,-2));
     const mime=parts[1].match(/content-type: ([^\r]+)/i)![1];
-    body={...JSON.parse(meta),mime,data};
+    body={...JSON.parse(Buffer.from(meta,"latin1").toString()),mime,data};
   }else body=raw?JSON.parse(Buffer.from(raw,"latin1").toString()):null;
-  calls.push({path,method:req.method,query:[...q].sort(),body,auth:req.headers.get("authorization")});
+  const wire=req.method==="POST" && path.endsWith("/messages")?Buffer.from(raw,"latin1").toString():undefined;
+  calls.push({path,method:req.method,wire,query:[...q].sort(),body,auth:req.headers.get("authorization")});
   const failure=serviceError(body?.filename??path);
   if(failure)return failure;
   const fail=(status:number)=>Response.json({error:{message:"Fixture failure"}},{status});
@@ -305,6 +311,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       {name:"e",contentName:"no export",contentType:"application/vnd.google-apps.form",driveDataRef:{driveFileId:"abc"}}
     ]}]});
     if(path.includes("/denied/"))return fail(403);
+    if(req.method==="POST" && Object.hasOwn(sendResponses,body?.text))return Response.json(sendResponses[body.text]);
     if(req.method==="POST")return Response.json({name:"spaces/team/messages/sent"});
     if(path.includes("/empty/"))return Response.json({});
     return Response.json(q.has("pageToken")?{messages:[second]}:{messages:[msg],nextPageToken:"next"});
@@ -515,7 +522,19 @@ try{
       {scope:"https://www.googleapis.com/auth/chat.messages.readonly"+separator+"https://www.googleapis.com/auth/drive.readonly"});
   }
   const uploads=mkdtempSync("/tmp/chat-uploads-");
-  const singleUploads=[...serviceErrorIds,"demo.MD","no-ref","refused","plain-ref","null-data","string-ref","false-ref","bom-ref"];
+  const sample=uploads+"/sample.txt";
+  writeFileSync(sample,"Hello");
+  for(const key of Object.keys(sendResponses)){
+    await check(["send","--space","team",key]);
+    await check(["send","--space","team","--thread","t","--attachment",sample,"--json"],{stdin:JSON.stringify({text:key})});
+  }
+  for(const thread of ["spaces/team/threads/abc///","spaces/other/threads/bad","spaces/team/messages/m1","  ","topics/xyz","équipe"]){
+    await check(["send","--space","team","--thread",thread,"--attachment",sample,"--json"],{stdin:JSON.stringify({text:"Hi",thread:{threadKey:"existing"},attachment:[{name:"prior"}]})});
+  }
+  for(const stdin of ['{"text":"new","10":"ten","2":"two"}','{"thread":{"name":"existing"},"text":"Hi"}','{"text":"Hello","attachment":false}','{"text":"test","cardsV2":[{"value":100000000000000000000}]}']){
+    await check(["send","--space","team","--thread","t","--attachment",sample,"--json"],{stdin});
+  }
+  const singleUploads=[...serviceErrorIds,"demo.MD","Résumé 2026.PDF",".png","noext",...["png","jpg","jpeg","webp","svg","csv","json","zip","mp4","mov","mp3","wav","docx","xlsx","pptx"].map(ext=>"upload."+ext),"no-ref","refused","plain-ref","null-data","string-ref","false-ref","bom-ref"];
   for(const name of [...singleUploads,"media.gif"])writeFileSync(uploads+"/"+name,Buffer.from([0,2,255,1,13,9,10]));
   for(const name of singleUploads)await check(["send","--space","team","--attachment",uploads+"/"+name]);
   const many=["start.bin",...Array.from({length:8},(_,i)=>i+".bin"),"end.bin"];
