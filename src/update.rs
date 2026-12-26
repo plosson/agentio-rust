@@ -100,7 +100,10 @@ fn stage(dir: &Path, mut input: impl Read, digest: &str, total: u64) -> Result<N
     let show = std::io::stderr().is_terminal();
     let mut last: Option<Instant> = None;
     loop {
-        let n = input.read(&mut buf)?;
+        let n = input.read(&mut buf).map_err(|e| {
+            crate::services::body_disconnect(&e)
+                .unwrap_or_else(|| api("Could not read release download"))
+        })?;
         if n == 0 {
             break;
         }
@@ -118,6 +121,9 @@ fn stage(dir: &Path, mut input: impl Read, digest: &str, total: u64) -> Result<N
     if show {
         progress(size, total);
         eprintln!()
+    }
+    if total != 0 && size != total {
+        return Err(crate::services::incomplete_body());
     }
     if size == 0 {
         return Err(api("Downloaded file is empty"));
@@ -458,6 +464,10 @@ mod tests {
         let make =
             |s: &str| stage(d, s.as_bytes(), &format!("{:x}", Sha256::digest(s)), 0).unwrap();
         assert!(stage(d, "corrupt".as_bytes(), "abc", 0).is_err());
+        let bytes = b"short";
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let short = stage(d, bytes.as_slice(), &digest, 6).unwrap_err();
+        assert_eq!(short.1, crate::services::incomplete_body().1);
         fs::create_dir(&cli).unwrap();
         assert!(replace(&cli, make("cli"), make("worker")).is_err());
         assert_eq!(fs::read_to_string(&worker).unwrap(), "original");

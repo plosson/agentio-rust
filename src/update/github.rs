@@ -1,4 +1,5 @@
 use super::*;
+use crate::services;
 use std::time::Instant;
 
 const WEB: &str = "https://github.com/plosson/agentio-rust/releases";
@@ -22,11 +23,12 @@ fn client(timeout: Duration, redirects: u32) -> ureq::Agent {
         .build()
         .into()
 }
-fn network(error: ureq::Error) -> Error {
+fn network(url: &str, error: ureq::Error) -> Error {
+    let reason = services::fetch_reason(url, error).unwrap_or_else(|| "Request failed".into());
     Error(
         "NETWORK_ERROR",
         format!(
-            "Could not reach GitHub: {error}\nSuggestion: Check your network connection and try again"
+            "Could not reach GitHub: {reason}\nSuggestion: Check your network connection and try again"
         ),
     )
 }
@@ -76,15 +78,35 @@ fn metadata(path: &str, timeout: Duration) -> Result<Value> {
         .get(endpoint(&format!("{API}/{path}")))
         .header("Accept", "application/vnd.github.v3+json")
         .header("User-Agent", USER_AGENT);
-    if let Some(token) = ["GITHUB_TOKEN", "GH_TOKEN"]
+    let token = ["GITHUB_TOKEN", "GH_TOKEN"]
         .iter()
-        .find_map(|k| env::var(k).ok().filter(|s| !s.is_empty()))
-    {
+        .find_map(|k| env::var(k).ok().filter(|s| !s.is_empty()));
+    if let Some(token) = &token {
         request = request.header("Authorization", format!("Bearer {token}"));
     }
-    let mut res = request.call().map_err(network)?;
+    let mut res = request.call().map_err(|e| network(API, e))?;
+    if matches!(res.status().as_u16(), 204 | 205) {
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            "Unexpected end of JSON input".into(),
+        ));
+    }
     if res.status().is_success() {
-        return res.body_mut().read_json().map_err(api);
+        // Finish the transfer before accepting a tag, even when the bytes
+        // received before a disconnect already form a valid JSON document.
+        let bytes = services::response_bytes(res.body_mut(), 10 * 1024 * 1024, "GitHub release")?;
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        let raw = services::fetch_text(&bytes);
+        return parse_bounded(raw.as_bytes()).map_err(|err| {
+            let message = if token.as_deref().is_some_and(|t| raw.contains(t)) {
+                "Invalid JSON response".into()
+            } else {
+                services::json_parse_error(&raw, &err)
+            };
+            Error("UNKNOWN_ERROR", message)
+        });
     }
     if res.status() == 404 {
         return Err(Error("NOT_FOUND", "No releases found".into()));
@@ -152,7 +174,14 @@ impl Release {
             ));
         }
         let data = result?;
-        let tag = text(&data, "tag_name").to_owned();
+        if data.is_null() {
+            return Err(js_missing_object(Some(&data), "release.tag_name"));
+        }
+        let tag = match data.get("tag_name") {
+            Some(Value::String(tag)) => tag.clone(),
+            missing @ (None | Some(Value::Null)) => return Err(js_missing_object(missing, "release.tag.replace")),
+            _ => return Err(Error("UNKNOWN_ERROR", r#"release.tag.replace is not a function. (In 'release.tag.replace(/^v/, "")', 'release.tag.replace' is undefined)"#.into())),
+        };
         validate_tag(&tag)?;
         Ok(Self {
             tag,
@@ -184,7 +213,7 @@ pub(super) fn download(url: &str) -> Result<(ureq::Body, u64)> {
         .get(endpoint(url))
         .header("User-Agent", USER_AGENT)
         .call()
-        .map_err(network)?;
+        .map_err(|e| network(url, e))?;
     if !res.status().is_success() {
         return Err(api(format!(
             "Download failed: {}",
@@ -194,6 +223,7 @@ pub(super) fn download(url: &str) -> Result<(ureq::Body, u64)> {
     let size = res
         .headers()
         .get("content-length")
+        .filter(|_| !res.headers().contains_key("content-encoding"))
         .and_then(|s| s.to_str().ok()?.parse().ok())
         .unwrap_or_default();
     Ok((res.into_body(), size))

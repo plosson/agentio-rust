@@ -1,6 +1,7 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {createHash} from "node:crypto";
-import {existsSync,mkdtempSync,writeFileSync,readFileSync,statSync,symlinkSync,readlinkSync,rmSync,utimesSync} from "node:fs";
+import {existsSync,readdirSync,mkdtempSync,writeFileSync,readFileSync,statSync,symlinkSync,readlinkSync,rmSync,utimesSync} from "node:fs";
 import {getCurrentVersion,getPlatform} from "../../src/commands/update";
 
 assert(existsSync("/.dockerenv"));
@@ -12,6 +13,23 @@ const payload='#!/bin/sh\necho "relaunch:$AGENTIO_AUTO_UPDATED:$1"\nexit 23\n';
 let mode="",tag=newer;
 const cliBytes=()=>mode==="unlaunchable"?"#!/no/such/interpreter\n":payload;
 const requests:{path:string,method:string,auth:string|null}[]=[];
+function releaseAssets(){
+  return ["agentio","agentio-session"].map(bin=>{
+    const name=bin+"-"+platform;
+    const data=bin==="agentio"?cliBytes():"new session";
+    const digest=createHash("sha256").update(data).digest("hex");
+    return {name,digest:"sha256:"+digest,browser_download_url:"https://github.com/"+repo+"/releases/download/"+tag+"/"+name};
+  });
+}
+let interrupt="",chunked=false;
+const broken=await interruptedProvider(async req=>{
+  const path=new URL(req.url).pathname;
+  requests.push({path,method:req.method,auth:req.headers.get("authorization")});
+  if(req.method==="HEAD")return {status:204,data:new Response(null),complete:true};
+  const part=path.startsWith("/api.github.com/")?"metadata":path.endsWith("/agentio-"+platform)?"cli":"worker";
+  const data=part==="metadata"?{tag_name:tag,assets:releaseAssets()}:new Response(part==="cli"?cliBytes():"new session");
+  return {status:200,data,complete:part!==interrupt,chunked:chunked&&part===interrupt};
+});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=new URL(req.url).pathname.replace("plosson/agentio/","plosson/agentio-rust/");
   requests.push({path,method:req.method,auth:req.headers.get("authorization")});
@@ -27,12 +45,18 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(mode==="api404")return new Response("",{status:404});
     if(mode==="api500")return new Response("",{status:500});
     if(mode==="apiRate")return new Response("",{status:403,headers:{"x-ratelimit-remaining":"0","x-ratelimit-reset":"1"}});
-    const assets=["agentio","agentio-session"].map(bin=>{
-      const name=bin+"-"+platform;
-      const data=bin==="agentio"?cliBytes():"new session";
-      const digest=createHash("sha256").update(data).digest("hex");
-      return {name,digest:"sha256:"+digest,browser_download_url:"https://github.com/"+repo+"/releases/download/"+tag+"/"+name};
-    });
+    if(mode==="apiEcho")return new Response(req.headers.get("authorization")!.slice(7));
+    if(mode==="apiEmptyBody")return new Response("");
+    if(mode==="apiNull")return Response.json(null);
+    if(mode==="apiMissingTag")return Response.json({});
+    if(mode==="apiNullTag")return Response.json({tag_name:null});
+    if(mode==="apiNumberTag")return Response.json({tag_name:42});
+    if(mode==="apiHtml")return new Response("<html>Unavailable</html>");
+    if(mode==="apiMalformed")return new Response('{"tag_name":');
+    if(mode==="apiNoContent")return new Response(null,{status:204});
+    if(mode==="apiBom")return new Response("\ufeff"+JSON.stringify({tag_name:tag,assets:releaseAssets()}));
+    if(mode==="apiDeep")return Response.json({tag_name:tag,assets:releaseAssets(),extra:JSON.parse("[".repeat(200)+"0"+"]".repeat(200))});
+    const assets=releaseAssets();
     if(mode==="missing")assets.pop();
     if(mode==="apiEmpty")assets.length=0;
     if(mode==="wrongUrl")assets[1].browser_download_url="https://example.invalid/session";
@@ -139,6 +163,41 @@ try{
   reset();
   let count=0;
   const check=["update","--check"];
+  mode="apiEcho";
+  const echo=await run([...check,"--json"]);
+  assert.equal(JSON.parse(echo.out).message,"Invalid JSON response");
+  assert.doesNotMatch(echo.out+echo.err,/synthetic/);
+  for(mode of ["apiBom","apiDeep","apiHtml","apiMalformed","apiNoContent","apiEmptyBody","apiNull","apiMissingTag","apiNullTag","apiNumberTag"]){
+    for(const args of [check,[...check,"--json"]]){
+      const expected=await run(args,true);
+      assert.deepEqual(await run(args),expected,mode);
+      count++;
+    }
+  }
+  mode="";
+  for(chunked of [false,true]){
+    interrupt="metadata";
+    for(const args of [check,[...check,"--json"]]){
+      const expected=await run(args,true,"",broken.origin);
+      assert.match(expected.out+expected.err,/ECONNRESET/);
+      assert.deepEqual(await run(args,false,"",broken.origin),expected);
+      count++;
+    }
+    for(interrupt of ["metadata","cli","worker"]){
+      for(const automatic of [false,true]){
+        reset();
+        const result=await run(automatic?[]:["update","-y"],false,"",broken.origin);
+        assert.equal(result.code===0,automatic);
+        assert.match(result.err,/ECONNRESET/);
+        assert.equal(requests.length,interrupt==="metadata"?2:interrupt==="cli"?3:4);
+        assert.equal(read(exe),"old cli");
+        assert.equal(read(worker),"old session");
+        assert(!existsSync(lock));
+        assert(!readdirSync(home).some(file=>file.startsWith(".tmp")));
+      }
+    }
+  }
+  reset();
   for(tag of [newer,"v"+current,"v1.0.0","v"+(major+1)+".0.0",
     "v"+major,major+"."+(minor+1),newer+"-rc.1",current+"+build",current+".9",
     "v"+major+"."+minor+".1e1","v"+major+"."+minor+".0x10","nightly","vInf.0"]){
@@ -194,6 +253,8 @@ try{
   assert(requests[1].path.endsWith("/releases/latest"));
   const offline=await run([...check,"--json"],false,"","http://127.0.0.1:1");
   assert.equal(JSON.parse(offline.out).code,"NETWORK_ERROR");
+  assert.deepEqual(offline,await run([...check,"--json"],true,"","http://127.0.0.1:1"));
+  count++;
   mode="";
   for(const reply of ["","no\n","\u0085yes\n"]){
     assert.deepEqual(await run(["update"],false,reply),await run(["update"],true,reply));
@@ -313,6 +374,7 @@ try{
   assert.equal(requests.filter(r=>r.path.includes("/download/")).length,2);
   console.log(count+" Bun update comparisons and paired binary installation, recovery and relaunch passed");
 }finally{
+  broken.stop();
   server.stop(true);
   rmSync(home,{recursive:true,force:true});
 }
