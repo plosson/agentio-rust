@@ -404,10 +404,7 @@ struct Job {
 }
 impl Job {
     fn authorized(&self, id: &str, data: &Value, token: &str) -> bool {
-        let Some(entry) = items(&data["config"]["profiles"], SERVICE)
-            .iter()
-            .find(|p| vault::name(p) == Some(id))
-        else {
+        let Ok(Some(entry)) = crate::profiles::named(data, SERVICE, id) else {
             return false;
         };
         request_key(&self.req, data, token).is_some_and(|k| {
@@ -880,9 +877,7 @@ impl Sessions {
             return Err(cannot_manage());
         }
         let id = name.into_owned();
-        let entry = items(&data["config"]["profiles"], SERVICE)
-            .iter()
-            .find(|p| vault::name(p) == Some(&id));
+        let entry = crate::profiles::named(data, SERVICE, &id)?;
         if entry.is_some() && !allowed(key, SERVICE, &id) {
             return Err(Error(
                 "PERMISSION_DENIED",

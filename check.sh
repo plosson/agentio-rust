@@ -103,6 +103,7 @@ run_dev bun tests/session-store.ts
 run_dev bun tests/daemon.ts
 run_dev bun tests/admin-profiles.ts
 run_dev bun tests/profile-lists.ts
+run_dev bun tests/profile-edits.ts
 run_dev bun tests/admin-contention.ts
 run_dev bun tests/admin-passwords.ts
 run_dev bun tests/admin-access.ts

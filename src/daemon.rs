@@ -405,14 +405,10 @@ impl State {
                 ("POST", Some("credentials")) => false,
                 _ => return error_response(Error("NOT_FOUND", "Not found".into())),
             };
-            let Some(e) = crate::google::items(&data["config"]["profiles"], &svc)
-                .iter()
-                .find(|e| vault::name(e) == Some(id.as_ref()))
-            else {
-                return (
-                    404,
-                    json!({"code":"PROFILE_NOT_FOUND","error":format!("No {svc} profile \"{id}\""),"suggestion":format!("Run: agentio {svc} profile list")}),
-                );
+            let e = match crate::profiles::named(data, &svc, &id) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return error_response(crate::profiles::missing(&svc, &id)),
+                Err(error) => return error_response(error),
             };
             if !allowed(key, &svc, &id) {
                 return (
@@ -969,9 +965,7 @@ fn write_profile(
     }
     let kid = key["id"].clone();
     let profiles = &store.data["config"]["profiles"][&svc];
-    let index = profiles
-        .as_array()
-        .and_then(|v| v.iter().position(|e| vault::name(e) == Some(&id)));
+    let index = crate::profiles::stored_index(profiles, &id)?;
     if index.is_none() && method != "PUT" {
         return Err(crate::profiles::missing(&svc, &id));
     }

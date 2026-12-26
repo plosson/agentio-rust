@@ -80,6 +80,8 @@ docker build --target compatibility -t agentio-rust-compat .
 
 A damaged profile list can make a vault look incomplete. If a service has a nonempty string or object in place of its list, or the list contains a null entry, the CLI and dashboard report the error before checking profiles. The hub also stops the current keepalive pass and leaves existing key permissions unchanged when a scoped edit requires that list. A null list itself still means the service has no profiles.
 
+An explicit profile lookup stops at the first matching name. A null entry before that match blocks the lookup. A later null entry can still block a rename or removal because those operations also check for name collisions or update key scopes. Saving credentials requires a per-service object or an absent or null map that Agentio can initialize. Rust rejects an array in place of that map to avoid losing named credentials during serialization.
+
 In `status --json`, a provider can omit `info` or return an empty label. The report preserves that distinction. For example, a Drive profile with an empty email returns `"info": ""`, while a profile with no email field omits `info`. Use `status` on each row to determine whether the check succeeded.
 
 The Docker suite compares local and hub status reports for GitHub, Slack, Dropbox, Spotify, Revolut, Jira, Confluence, Falco, Jev, Picsi and Higgsfield. It checks JSON and terminal output, provider requests and the offline `--no-test` path. Jira can fall back to project search when the token lacks permission to read the current user. Spotify skips the account request after the six-month authorization expires. A new Spotify sign-in replaces both identity fields, even when the account response omits one.

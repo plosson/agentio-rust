@@ -162,10 +162,7 @@ impl Change {
                 });
             }
         };
-        let p = store.data["config"]["profiles"][svc]
-            .as_array_mut()
-            .and_then(|v| v.iter_mut().find(|p| vault::name(p) == Some(id)))
-            .ok_or_else(|| crate::profiles::missing(svc, id))?;
+        let p = crate::profiles::stored_entry_mut(&mut store.data, svc, id)?;
         crate::profiles::edit_entry(p, read_only, description)?;
         let mut response = json!({"service":svc,"name":id});
         if let Some(d) = description {

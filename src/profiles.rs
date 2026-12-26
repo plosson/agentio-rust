@@ -20,17 +20,56 @@ pub(crate) fn description_suffix(entry: &Value) -> String {
     }
 }
 
-pub fn resolve<'a>(data: &'a Value, svc: &str, a: &Args) -> Result<&'a Value> {
-    let entries = data["config"]["profiles"][svc]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if let Some(id) = a.get("profile").filter(|id| !id.is_empty()) {
-        return entries
-            .iter()
-            .find(|p| name(p) == Some(id))
-            .ok_or_else(|| Error("PROFILE_NOT_FOUND",format!("Profile \"{id}\" not found for {svc}\nSuggestion: Run: agentio {svc} profile add")));
+// Reads search normalized entries. Writes search the stored list itself,
+// where only an absent or null list means the service has no profiles.
+// Both searches stop at the first match, even in a damaged legacy vault.
+fn lookup_index(entries: &[Value], id: &str, field: &str) -> Result<Option<usize>> {
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.is_null() {
+            return Err(js_missing_object(Some(entry), field));
+        }
+        if name(entry) == Some(id) {
+            return Ok(Some(index));
+        }
     }
+    Ok(None)
+}
+
+pub(crate) fn stored_index(list: &Value, id: &str) -> Result<Option<usize>> {
+    if list.is_null() {
+        return Ok(None);
+    }
+    let Some(entries) = list.as_array() else {
+        return Err(Error("UNKNOWN_ERROR", concat!(
+            "config.profiles[service]?.findIndex is not a function. ",
+            "(In 'config.profiles[service]?.findIndex((p) => getProfileName(p) === profileName)', ",
+            "'config.profiles[service]?.findIndex' is undefined)"
+        ).into()));
+    };
+    lookup_index(entries, id, "entry.name")
+}
+
+pub(crate) fn stored_entry_mut<'a>(
+    data: &'a mut Value,
+    svc: &str,
+    id: &str,
+) -> Result<&'a mut Value> {
+    let list = &mut data["config"]["profiles"][svc];
+    let index = stored_index(list, id)?.ok_or_else(|| missing(svc, id))?;
+    Ok(&mut list[index])
+}
+
+pub(crate) fn named<'a>(data: &'a Value, svc: &str, id: &str) -> Result<Option<&'a Value>> {
+    let entries = crate::vault::configured_list(&data["config"]["profiles"][svc])?;
+    Ok(lookup_index(entries, id, "p.name")?.map(|index| &entries[index]))
+}
+
+pub fn resolve<'a>(data: &'a Value, svc: &str, a: &Args) -> Result<&'a Value> {
+    if let Some(id) = a.get("profile").filter(|id| !id.is_empty()) {
+        return named(data,svc,id)?.ok_or_else(|| Error("PROFILE_NOT_FOUND",format!("Profile \"{id}\" not found for {svc}\nSuggestion: Run: agentio {svc} profile add")));
+    }
+    let entries = crate::vault::configured_list(&data["config"]["profiles"][svc])?;
+    check_names(entries, true)?;
     match entries {
         [p] => Ok(p),
         [] => Err(Error(
@@ -46,6 +85,22 @@ pub fn resolve<'a>(data: &'a Value, svc: &str, a: &Args) -> Result<&'a Value> {
                 .join(", ")
         ))),
     }
+}
+
+// Implicit selection and allocation of a free name both enumerate the
+// candidates. A single default profile is read directly by resolveProfile.
+fn check_names(entries: &[Value], default_lookup: bool) -> Result<()> {
+    if let Some(entry) = entries.iter().find(|e| e.is_null()) {
+        return Err(js_missing_object(
+            Some(entry),
+            if default_lookup && entries.len() == 1 {
+                "serviceProfiles[0].name"
+            } else {
+                "p.name"
+            },
+        ));
+    }
+    Ok(())
 }
 pub fn gone(svc: &str, id: &str) -> Error {
     Error(
@@ -90,11 +145,7 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
             let read_only =
                 (a.has("read-only") || a.has("no-read-only")).then(|| a.has("read-only"));
             let desc = a.get("description").map(description).transpose()?;
-            let entry = store.data["config"]["profiles"]
-                .get_mut(svc)
-                .and_then(Value::as_array_mut)
-                .and_then(|entries| entries.iter_mut().find(|e| name(e) == Some(id)))
-                .ok_or_else(|| missing(svc, id))?;
+            let entry = stored_entry_mut(&mut store.data, svc, id)?;
             edit_entry(entry, read_only, desc)?;
             store.save()?;
             if let Some(ro) = read_only {
@@ -163,7 +214,7 @@ impl SetupResult {
         let id = if let Some(id) = a.get("profile").filter(|id| !id.is_empty()) {
             id.to_owned()
         } else {
-            let entries = crate::google::items(&data["config"]["profiles"], svc);
+            let entries = crate::vault::configured_list(&data["config"]["profiles"][svc])?;
             suggested_name(self.suggested_name.as_ref(), a.has("read-only"), entries)?
         };
         put(
@@ -237,6 +288,7 @@ impl Target for Store {
     }
 }
 fn suggested_name(value: Option<&Value>, read_only: bool, entries: &[Value]) -> Result<String> {
+    check_names(entries, !value.is_some_and(js_truthy))?;
     let taken = |id: &str| entries.iter().any(|e| name(e) == Some(id));
     // Bun resolves a falsy lookup to the only profile. In that case the
     // suggestion collides before validation, and suffixing converts it to text.
@@ -340,8 +392,18 @@ pub(crate) fn put(
     read_only: Option<bool>,
     desc: Option<&str>,
 ) -> Result<bool> {
+    let index = stored_index(&data["config"]["profiles"][svc], id)?;
     validate(id)?;
     let desc = desc.map(description).transpose()?;
+    // Only nullish credential maps can be initialized. Indexing another
+    // JSON type with a profile name would panic or lose stored data.
+    let grants = &data["credentials"][svc];
+    if !grants.is_null() && !grants.is_object() {
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            "Attempted to assign to readonly property.".into(),
+        ));
+    }
     let list = &mut data["config"]["profiles"][svc];
     if list.is_null() {
         *list = json!([]);
@@ -349,13 +411,10 @@ pub(crate) fn put(
     let entries = list
         .as_array_mut()
         .ok_or_else(|| config("Invalid profile list"))?;
-    let index = entries
-        .iter()
-        .position(|e| name(e) == Some(id))
-        .unwrap_or_else(|| {
-            entries.push(json!({"name":id}));
-            entries.len() - 1
-        });
+    let index = index.unwrap_or_else(|| {
+        entries.push(json!({"name":id}));
+        entries.len() - 1
+    });
     let entry = &mut entries[index];
     // A replacement inherits the current flag under the vault lock. Bun
     // coerces a truthy imported flag to true before updating the entry.
@@ -412,14 +471,13 @@ pub fn validate(id: &str) -> Result<()> {
 /// The owner can also clean up stray credentials for an absent profile.
 pub(crate) fn commit_edit(store: &mut Store, svc: &str, id: &str, to: Option<&str>) -> Result<()> {
     let data = &mut store.data;
-    let entries = match data["config"]["profiles"].get_mut(svc) {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(entries)) => Some(entries),
-        _ => return Err(config("Malformed profile list")),
-    };
-    let index = entries
-        .as_ref()
-        .and_then(|list| list.iter().position(|p| name(p) == Some(id)));
+    if let Some(to) = to {
+        validate(to)?;
+    }
+    let index = stored_index(&data["config"]["profiles"][svc], id)?;
+    let entries = data["config"]["profiles"]
+        .get_mut(svc)
+        .and_then(Value::as_array_mut);
     let Some(to) = to else {
         if let (Some(entries), Some(index)) = (entries, index) {
             entries.remove(index);
@@ -434,11 +492,10 @@ pub(crate) fn commit_edit(store: &mut Store, svc: &str, id: &str, to: Option<&st
         }
         return index.map(|_| ()).ok_or_else(|| missing(svc, id));
     };
-    validate(to)?;
     let (Some(entries), Some(index)) = (entries, index) else {
         return Err(missing(svc, id));
     };
-    if to != id && entries.iter().any(|e| name(e) == Some(to)) {
+    if to != id && lookup_index(entries, to, "entry.name")?.is_some() {
         return Err(invalid(format!(
             "Profile {svc}/{to} already exists\nSuggestion: Choose another name"
         )));

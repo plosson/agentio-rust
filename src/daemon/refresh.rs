@@ -63,10 +63,8 @@ fn safe_error(svc: &str, cat: &Value, old: &Value, mut error: Error) -> Error {
 fn request_access(req: &Request, data: &Value, token: &str, svc: &str, id: &str) -> Result<bool> {
     let key = request_key(req, data, token)
         .ok_or_else(|| Error("AUTH_FAILED", "Invalid or missing token".into()))?;
-    let entry = crate::google::items(&data["config"]["profiles"], svc)
-        .iter()
-        .find(|e| vault::name(e) == Some(id))
-        .ok_or_else(|| crate::profiles::missing(svc, id))?;
+    let entry =
+        crate::profiles::named(data, svc, id)?.ok_or_else(|| crate::profiles::missing(svc, id))?;
     if !allowed(key, svc, id) {
         return Err(Error(
             "PERMISSION_DENIED",

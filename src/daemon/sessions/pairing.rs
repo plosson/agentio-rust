@@ -57,9 +57,10 @@ impl Pending {
         false
     }
     fn permitted(&self, id: &str, data: &Value) -> bool {
-        let exists = items(&data["config"]["profiles"], SERVICE)
-            .iter()
-            .any(|e| vault::name(e) == Some(id));
+        let Ok(entry) = crate::profiles::named(data, SERVICE, id) else {
+            return false;
+        };
+        let exists = entry.is_some();
         if exists != self.replacing
             || data["credentials"][SERVICE][id]["sessionId"] != self.previous
             || fingerprint(&data["credentials"][SERVICE][id]) != self.previous_key
