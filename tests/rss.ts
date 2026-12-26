@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import sax from "sax";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync} from "node:fs";
@@ -32,7 +33,8 @@ const atom='<feed xmlns="http://www.w3.org/2005/Atom"><title type="text">Atom</t
   '<entry><title>Second</title><link href="second"/><updated>2026-03-15T11:22:33Z</updated><summary>Excerpt</summary></entry>'+
   '<entry><title>XHTML</title><content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>hello<br/>world</p><p>again &amp; again</p></div></content></entry></feed>';
 const rdf='<rdf:RDF xmlns:rdf="urn:rdf"><channel><title>RDF</title></channel><item rdf:about="site"><title>One</title><link>link</link><dc:date>2025-01-01</dc:date></item></rdf:RDF>';
-const legacyDates=["03/14/2026 10:00 AM","March 14, 2026 9:15 PM","2026/03/15 02:05:00","Mar 15 2026 12:30 PST","Sun Mar 15 2026 10:30:00 GMT+0200 (Local)"];
+const extendedDates=["+010000-01-02T03:04:05.000Z","-000001-01-01T00:00:00Z","+275760-09-13T00:00:00Z","-271821-04-20T00:00:00Z"];
+const legacyDates=["Mon, 14 Mar 2026 10:30:00 +0200","Fri, 13 Mar 2026 08:15:00 GMT","2026-03-16t02:03:04.123456z","03/14/2026 10:00 AM","March 14, 2026 9:15 PM","2026/03/15 02:05:00","Mar 15 2026 12:30 PST","Sun Mar 15 2026 10:30:00 GMT+0200 (Local)"];
 const legacyAtom='<feed><title>History</title>'+legacyDates.map((date,i)=>'<entry><title>Entry '+i+'</title><published>'+date+'</published></entry>').join("")+'</feed>';
 const richAtom='<feed xmlns="http://www.w3.org/2005/Atom"><title>Layout</title>'+
   '<entry><title>Rich</title><content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml" class="article">'+
@@ -60,6 +62,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
     case "/choices":return redirect(300,"/news");
     case "/changedLoop":return calls.length===1?xml(rss()):redirect(302,"/changedLoop");
     case "/extensions":return xml(rss('<item xmlns:blog="urn:blog"><title>Custom</title><blog:tag>one</blog:tag><vendor:score x:key="a">2</vendor:score><dc:creator>Author</dc:creator></item>'));
+    case "/space%20here":case "/r%C3%A9sum%C3%A9":return xml(rss());
+    case "/extendedAtom":return xml('<feed><title>History</title>'+extendedDates.map((date,i)=>'<entry><title>Entry '+i+'</title><published>'+date+'</published></entry>').join("")+'</feed>');
+    case "/extendedRSS":return xml(rss(extendedDates.map((date,i)=>'<item><title>Entry '+i+'</title><dc:date>'+date+'</dc:date></item>').join("")));
     case "/clock":return xml('<feed xmlns="http://www.w3.org/2005/Atom"><title>Dates</title>'+
       ["2026-03-14T08:30:00","2026-07-14T12:00","2026-03-29T02:30:00","2026-10-25T02:30:00","2026-03-14T24:00:00Z","2026-02-29"].map((date,i)=>"<entry><title>Post "+i+"</title><updated>"+date+"</updated></entry>").join("")+"</feed>");
     case "/invalidDate":return calls.length===1?xml(rss()):xml('<feed><entry><updated>bad</updated></entry></feed>');
@@ -141,6 +146,11 @@ async function compare(path:string,op:string,flags:string[]=[],ok=true){
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
   count++;
 }
+for(const path of ["space here","r%C3%A9sum%C3%A9?title=one two","news#fragment"])await compare(path,"info");
+for(const path of ["extendedAtom","extendedRSS"]){
+  await compare(path,"articles");
+  for(const value of extendedDates)await compare(path,"articles",["--since",value]);
+}
 for(const path of ["gzipXml","gzipChanged","gzipRedirect"]) {
   await compare(path,"info",[],false);
   await compare(path,"articles",[],false);
@@ -218,5 +228,21 @@ try {
   assert.equal(reached,0);
   count++;
 } finally {secure.stop(true);}
+// Bun can stall on an incomplete HTTP body. Require Rust to fail promptly
+// even when the bytes received so far form a complete XML document.
+for(const chunked of [true,false]){
+  const provider=await interruptedProvider(async req=>{
+    calls.push([req.url]);
+    return {status:200,data:new Response(rss()),complete:calls.length===1,chunked:chunked&&calls.length===2};
+  });
+  try {
+    const url=provider.origin+"/feed";
+    const result=await run(rust,["rss","info",url]);
+    assert.deepEqual(result.calls,[[url],[url]]);
+    assert.equal(result.code,5);
+    assert.equal(result.out,"");
+    assert.match(result.err,/API_ERROR.*Unable to read response/);
+  } finally {provider.stop();}
+}
 server.stop(true);
 console.log("Matched "+count+" RSS CLI cases including discovery requests, RSS, RDF, Atom, date filtering and output");

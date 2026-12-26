@@ -282,7 +282,7 @@ fn snippet(s: &str) -> String {
 }
 
 fn iso(raw: &str) -> Option<String> {
-    date(raw).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    date(raw).and_then(dates::iso_millis)
 }
 fn article(n: Node<'_, '_>, atom: bool) -> Result<Article> {
     let mut item = Article {

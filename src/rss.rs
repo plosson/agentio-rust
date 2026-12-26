@@ -1,5 +1,4 @@
 use crate::cli::*;
-use chrono::{DateTime, Utc};
 mod transport;
 use transport::Client;
 
@@ -104,19 +103,17 @@ fn advertised(html: &str, base: &str) -> Option<String> {
     None
 }
 
-fn date(raw: &str) -> Option<DateTime<Utc>> {
+fn date(raw: &str) -> Option<i64> {
     // Keep --since, Atom timestamps and Dublin Core dates on the same
     // calendar, including local time and named legacy offsets. Some RSS
     // publishers include an incorrect weekday before an RFC-style date.
-    dates::date_millis(raw)
-        .or_else(|| {
-            let (weekday, date) = raw.trim_matches(js_space).split_once(", ")?;
-            if !weekday.chars().all(|c| c.is_ascii_alphabetic()) {
-                return None;
-            }
-            dates::date_millis(date)
-        })
-        .and_then(DateTime::from_timestamp_millis)
+    dates::date_millis(raw).or_else(|| {
+        let (weekday, date) = raw.trim_matches(js_space).split_once(", ")?;
+        if !weekday.chars().all(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        dates::date_millis(date)
+    })
 }
 
 fn list(mut items: Vec<Article>, a: &Args, title: &Field) -> Result<()> {

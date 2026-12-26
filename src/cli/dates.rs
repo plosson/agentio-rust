@@ -32,6 +32,19 @@ fn javascript_date_limits() {
         (DATE_LIMIT_MS, "+275760-09-13T00:00:00.000Z"),
     ] {
         assert_eq!(iso_millis(ms).as_deref(), Some(expected));
+        assert_eq!(absolute_time(expected), Some(ms));
+    }
+    assert_eq!(
+        absolute_time("+275760-09-13T01:00:00+01:00"),
+        Some(DATE_LIMIT_MS)
+    );
+    for raw in [
+        "+275760-09-13T00:00:00.001Z",
+        "-271821-04-19T23:59:59.999Z",
+        "-000000-01-01",
+        "+10000-01-01",
+    ] {
+        assert_eq!(absolute_time(raw), None);
     }
     assert!(iso_millis(DATE_LIMIT_MS + 1).is_none());
     assert!(iso_millis(-DATE_LIMIT_MS - 1).is_none());
@@ -160,6 +173,24 @@ pub(crate) fn absolute_time(raw: &str) -> Option<i64> {
     } else {
         date
     };
+    // Map signed six-digit ISO years into a Gregorian cycle on the
+    // same side of modern time, then apply TimeClip after the UTC offset.
+    if date.starts_with(['+', '-']) {
+        let signed = date.get(..7)?;
+        let suffix = trimmed.get(7..)?;
+        if signed == "-000000"
+            || !signed[1..].bytes().all(|b| b.is_ascii_digit())
+            || (!suffix.is_empty() && !suffix.starts_with(['-', 'T', 't', ' ', 'Z', 'z']))
+        {
+            return None;
+        }
+        let year = signed.parse::<i64>().ok()?;
+        let cycle = year.div_euclid(400);
+        let cycles = cycle - cycle.clamp(0, 24);
+        let normalized = format!("{:04}{suffix}", year - cycles * 400);
+        let ms = absolute_time(&normalized)? + cycles * CYCLE_MS;
+        return (ms.abs() <= DATE_LIMIT_MS).then_some(ms);
+    }
     let mut fields = date.split('-');
     let year = fields.next()?;
     if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
