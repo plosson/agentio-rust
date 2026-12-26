@@ -89,6 +89,14 @@ async function exercise(binary:string[],home:string){
       results[id+" data"]=await read();
     }
   }
+  for(const [label,list] of Object.entries({off:false,zero:0,empty:"",number:2,object:{},nested:[null]})){
+    const current={...seed,config:{profiles:{...seed.config.profiles,unused:list}}};
+    writeFileSync(vault,await encryptVault(JSON.stringify(current),pw));
+    writeFileSync(out,"existing data");
+    await run("export list "+label,exportArgs);
+    const contents=readFileSync(out,"utf8");
+    results["exported "+label]=contents==="existing data"?contents:JSON.parse(await decryptVault(contents,key));
+  }
   await run("null credentials",["vault","import","--merge"],{...incoming,credentials:{secrets:null}});
   const local={...seed,config:{...seed.config,apiKeys:[keep],profiles:{secrets:[{name:"demo",readOnly:true}]}},
     credentials:{secrets:{demo:false,second:null,third:0}}};

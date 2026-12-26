@@ -71,6 +71,26 @@ for(const root of roots){
     credentials:{secrets:{alpha:{values:{A:"sample"}},beta:{values:{}}}}
   }),password),{mode:0o600});
 }
+// Selecting a vault proves the passphrase. Commands opening the selected
+// file must still enforce the version and leave unsupported data intact.
+for(const version of [2,"1",undefined]){
+  const encoded=await encryptVault(JSON.stringify({version,config:{profiles:{secrets:["demo"]}},credentials:{}}),password);
+  for(const root of roots)writeFileSync(root+"/future",encoded,{mode:0o600});
+  check(["set","@root/future","--passphrase","incorrect"]);
+  check(["set","@root/future"]);
+  check(["status","--json"],{pw:""});
+  check(["passphrase","--passphrase",changed]);
+  check(["export","--all","--key",key]);
+  for(const root of roots)assert.equal(text(root+"/future"),encoded);
+  check(["set","@root/custom","--passphrase",changed]);
+}
+const nullExport=await encryptVault("null",key);
+check(["import","--key",key],{env:{AGENTIO_CONFIG:nullExport},stable:true});
+for(const root of roots){
+  const nested=root+"/nested/agentio.vault";
+  mkdirSync(nested,{recursive:true});
+}
+check(["set","@root/nested"]);
 check(["set","@root/other"]);
 check(["set","@root/custom","--passphrase-stdin"],{input:"wrong\n"});
 check(["status","--json"]);

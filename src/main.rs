@@ -362,6 +362,7 @@ fn run(
     let command = a.path.iter().map(String::as_str).collect::<Vec<_>>();
     match command.as_slice() {
         ["key", op] => return keys::run(home, &a, op),
+        ["vault", "set"] => return store::select_vault(&home, &a),
         [_, "profile", "update"] => {
             profiles::update_options(&a)?;
         }
@@ -431,7 +432,7 @@ fn run(
     let mut store = store::Store::open(home, &a)?;
     match command.as_slice() {
         ["mcp", _] => mcp::manage(&mut mcp::Backend::Local(&mut store), &a, cat),
-        ["vault", "init" | "set" | "passphrase" | "import"] => Ok(()),
+        ["vault", "init" | "passphrase" | "import"] => Ok(()),
         ["vault", "clear"] => {
             if !a.has("force") && path.map(Path::new) != Some(store.path.as_path()) {
                 return Err(config("Vault changed while waiting for confirmation"));

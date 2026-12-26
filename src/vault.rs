@@ -336,6 +336,9 @@ pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
         .ok_or_else(|| Error("AUTH_FAILED",
             "Failed to decrypt configuration\nSuggestion: Check that you are using the correct encryption key".into(),
         ))?;
+    if value.is_null() {
+        return Err(js_missing_object(Some(&value), "exportData.version"));
+    }
     if !supported_version(&value) {
         return Err(invalid(format!(
             "Unsupported export version: {}\nSuggestion: This version of agentio may not support this export format",
@@ -357,18 +360,14 @@ pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Res
         .as_object()
         .ok_or_else(|| config("Malformed profiles"))?
     {
-        if profiles.is_null() {
+        if !js_truthy(profiles) {
             continue;
         }
         for entry in profiles
             .as_array()
-            .ok_or_else(|| config("Malformed profile list"))?
+            .ok_or_else(|| js_not_iterable(profiles))?
         {
-            entries.push((
-                svc,
-                name(entry).ok_or_else(|| config("Malformed profile"))?,
-                entry,
-            ))
+            entries.push((svc, checked_profile_name(entry)?, entry))
         }
     }
     if entries.is_empty() {
