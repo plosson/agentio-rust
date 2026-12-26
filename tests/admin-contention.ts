@@ -51,7 +51,7 @@ try{
   const keys="/ui/api/keys",authorize="/ui/api/authorize";
   const listKeys=async()=> (await (await send(keys)).json()).keys;
   const manager=await (await send(keys,"POST",{name:"remote",url,allowedProfiles:"*",
-    canManageProfiles:true,requestsPerMinute:8})).json();
+    canManageProfiles:true,requestsPerMinute:14})).json();
   const management=keys+"/"+manager.key.id;
   const remote=(path:string,method="GET",body?:unknown,token=manager.token)=>fetch(url+"/v1/"+path,{
     method,headers:{authorization:"Bearer "+token,"content-type":"application/json"},
@@ -80,6 +80,13 @@ try{
       assert.equal(reply.status,400);
       assert.equal((await reply.json()).code,"INVALID_PARAMS");
     }
+    for(const body of [{kind:"other"},{kind:"mcp",ifHash:42},{kind:"mcp"},
+      {kind:"mcp",definition:{v:1,url:"file:///tmp",catalog:{tools:[]}}}]){
+      const reply=await remote("services/sample","PUT",body);
+      assert.equal(reply.status,400);
+      assert.equal((await reply.json()).code,"INVALID_PARAMS");
+    }
+    assert.equal((await remote("services/sample/extra","DELETE")).status,404);
     first=remote("profiles/secrets/temp","PUT",{credentials:{values:{}}});
     await responsive();
     assert.equal((await remote("profiles")).status,200);
@@ -90,15 +97,21 @@ try{
     await responsive();
   });
   assert.equal((await first!).status,404);
+  let queuedDefinition:Promise<Response>;
   await busy(async()=>{
     first=send(management,"PATCH",{canManageProfiles:false});
     await Bun.sleep(100);
     second=remote("profiles/secrets/temp","DELETE");
+    queuedDefinition=remote("services/sample","PUT",{kind:"mcp",definition:{
+      v:1,displayName:"Sample",url:"https://example.test/mcp",
+      catalog:{fromProfile:"one",fetchedAt:"2026-01-01",hash:"fixture",tools:[]}
+    }});
     await responsive();
   });
   assert.equal((await first!).status,200);
   assert.equal((await second!).status,403);
-  // Exactly eight API calls, including the denied delete.
+  assert.equal((await queuedDefinition!).status,403);
+  // Exactly fourteen API calls, including both denied writes.
   assert.equal((await remote("profiles")).status,429);
   assert.equal((await send("/ui/api/profiles/secrets/temp","DELETE")).status,204);
   assert.equal((await send(management,"DELETE")).status,204);

@@ -1,3 +1,4 @@
+import {holdWriter} from "./hold-writer";
 import {encryptVault, decryptVault} from "../../src/vault/crypto";
 import {strict as assert} from "node:assert";
 import {existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync} from "node:fs";
@@ -113,6 +114,21 @@ async function exercise(cmd:string[]){
     const saved=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
     assert.deepEqual(saved.credentials.sample,credentials.sample);
     if(cmd===rust){
+      // Concurrent editors both read the same revision. Only one can win.
+      let writes:Promise<Response>[]=[];
+      await holdWriter(home,async()=>{
+        writes=["Alpha","Beta"].map(displayName=>fetch(url+"/v1/services/sample",{
+          method:"PUT",headers,signal:AbortSignal.timeout(6000),
+          body:JSON.stringify({kind:"mcp",ifHash:changed.hash,definition:{...numeric.definition,displayName}})
+        }));
+        await Bun.sleep(100);
+        assert.equal((await fetch(url+"/health",{signal:AbortSignal.timeout(1500)})).status,200);
+      });
+      const replies=await Promise.all(writes);
+      assert.deepEqual(replies.map(r=>r.status).sort(),[200,400]);
+      const winner=await replies.find(r=>r.ok)!.json();
+      const storedDefinition=await (await fetch(url+"/v1/services/sample",{headers})).json();
+      assert.equal(storedDefinition.hash,winner.hash);
       // A fresh key's first read updates lastUsedAt. Wait for that write
       // before simulating a vault edit while the profile lock is occupied.
       const key=cli("key","create","waiting","--url",url,"--profiles","conflict/one");
@@ -140,6 +156,21 @@ async function exercise(cmd:string[]){
       const response=await pending;
       assert.equal(response.status,409);
       assert(!("credentials" in await response.json()));
+    }
+    // A corrupt profile list must never make an occupied name free.
+    const damaged=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+    for(const entries of [{name:"one"},[null]]){
+      damaged.config.profiles.sample=entries;
+      writeFileSync(path,await encryptVault(JSON.stringify(damaged),phrase));
+      for(const method of ["PUT","DELETE"]){
+        const res=await fetch(url+"/v1/services/sample",{method,headers,signal:AbortSignal.timeout(6000),
+          body:method==="PUT"?JSON.stringify({kind:"mcp",definition}):undefined});
+        const failure=await res.json();
+        assert.equal(res.status,500,JSON.stringify(failure));
+        events.push({method,status:res.status,failure});
+        const after=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+        assert.deepEqual(after.config,damaged.config);
+      }
     }
     return events;
   } finally {

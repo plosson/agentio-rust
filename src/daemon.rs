@@ -280,8 +280,11 @@ impl State {
             .transpose();
         let profile_write = matches!(&profile, Ok(Some(target)) if target.action.is_none())
             && matches!(method, "PUT" | "PATCH" | "DELETE");
-        let mutation = profile_write
-            || (path.starts_with("/v1/services/") && matches!(method, "PUT" | "DELETE"));
+        let service = path
+            .strip_prefix("/v1/services/")
+            .filter(|id| is_service_id(id));
+        let mutation = profile_write || (service.is_some() && matches!(method, "PUT" | "DELETE"));
+        let mut definition = None;
         let mut prepared = None;
         let now = chrono::Utc::now();
         let due = |key: &Value| !std::ptr::eq(key, &*LOCAL_OWNER) && touch_due(key, now);
@@ -314,15 +317,20 @@ impl State {
             // Once lastUsedAt is current, malformed writes need neither
             // the vault lock nor an audit record. Never resolve a profile
             // or its permissions here: both can change while queued.
-            if profile_write
-                && manages(key)
-                && !touch
-                && let Ok(Some(target)) = &profile
-            {
-                prepared = Some(match ProfileWrite::parse(req, target) {
-                    Ok(edit) => edit,
-                    Err(e) => return error_response(e),
-                });
+            if mutation && manages(key) && !touch {
+                if let Ok(Some(target)) = &profile {
+                    prepared = Some(match ProfileWrite::parse(req, target) {
+                        Ok(edit) => edit,
+                        Err(e) => return error_response(e),
+                    });
+                } else if let Some(id) = service
+                    && method == "PUT"
+                {
+                    definition = Some(match definitions::parse(req, id, &self.extensions) {
+                        Ok(edit) => edit,
+                        Err(e) => return error_response(e),
+                    });
+                }
             }
             if touch || (mutation && manages(key)) {
                 if !waiting && let Some(password) = self.admin.password() {
@@ -371,8 +379,31 @@ impl State {
                 .route(vault.home, req, rest, data, key, self.json)
                 .unwrap_or_else(error_response);
         }
-        if let Some(id) = path.strip_prefix("/v1/services/") {
-            return definitions::route(writer, req, id, data, key, self.json, &self.extensions);
+        if let Some(id) = service {
+            if method == "GET" {
+                return definitions::read(data, key, id).unwrap_or_else(error_response);
+            }
+            if !mutation {
+                return missing();
+            }
+            if !manages(key) {
+                return error_response(cannot_manage());
+            }
+            if method == "PUT" && definition.is_none() {
+                definition = Some(match definitions::parse(req, id, &self.extensions) {
+                    Ok(edit) => edit,
+                    Err(e) => return error_response(e),
+                });
+            }
+            let action = if definition.is_some() {
+                "define"
+            } else {
+                "undefine"
+            };
+            let audit = Audit::new(self.json, key, action, id, "-");
+            let result = definitions::write(writer, id, key, definition);
+            audit.finish(&result);
+            return result.unwrap_or_else(error_response);
         }
         if path == "/v1/profiles" && method == "GET" {
             return list(data, key, &self.extensions["services"])

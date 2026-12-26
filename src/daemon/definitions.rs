@@ -10,71 +10,33 @@ pub(super) fn visible(data: &Value, profiles: &[Value]) -> Vec<Value> {
         .map(|(id, d)| json!({"id":id,"kind":"mcp","hash":mcp::revision(d)}))
         .collect()
 }
-fn reached(data: &Value, key: &Value, id: &str) -> bool {
-    items(&data["config"]["profiles"], id)
-        .iter()
-        .filter_map(vault::name)
-        .any(|p| allowed(key, id, p))
-}
-pub(super) fn route(
-    writer: Option<Store>,
-    req: &mut Request,
-    id: &str,
-    data: &Value,
-    key: &Value,
-    json: bool,
-    extensions: &Value,
-) -> (u16, Value) {
-    let unknown = || error_response(Error("NOT_FOUND", "Not found".into()));
-    if !is_service_id(id) {
-        return unknown();
+pub(super) fn read(data: &Value, key: &Value, id: &str) -> Result<(u16, Value)> {
+    vault::check_profile_refs(data)?;
+    let def = &data["config"]["mcp"][id];
+    if !def.is_object()
+        || !items(&data["config"]["profiles"], id)
+            .iter()
+            .filter_map(vault::name)
+            .any(|p| allowed(key, id, p))
+    {
+        return Err(missing(id));
     }
-    let action = match req.method().as_str() {
-        "GET" => {
-            if let Err(error) = vault::check_profile_refs(data) {
-                return error_response(error);
-            }
-            let def = &data["config"]["mcp"][id];
-            if !def.is_object() || !reached(data, key, id) {
-                return error_response(missing(id));
-            }
-            return (
-                200,
-                json!({"kind":"mcp","hash":mcp::revision(def),"definition":def}),
-            );
-        }
-        "PUT" => "define",
-        "DELETE" => "undefine",
-        _ => return unknown(),
-    };
-    if !manages(key) {
-        return error_response(denied());
-    }
-    let body = if action == "define" {
-        match read_definition(req, id, extensions) {
-            Ok(value) => Some(value),
-            Err(err) => return error_response(err),
-        }
-    } else {
-        None
-    };
-    let result = write(writer, id, key, body);
-    Audit::new(json, key, action, id, "-").finish(&result);
-    result.unwrap_or_else(error_response)
-}
-
-fn denied() -> Error {
-    Error(
-        "PERMISSION_DENIED",
-        "This token may not manage profiles\nSuggestion: Ask the hub owner to allow this key to manage profiles".into(),
-    )
+    Ok((
+        200,
+        json!({"kind":"mcp","hash":mcp::revision(def),"definition":def}),
+    ))
 }
 
 fn missing(id: &str) -> Error {
     Error("NOT_FOUND", format!("No service definition \"{id}\""))
 }
 
-fn read_definition(req: &mut Request, id: &str, extensions: &Value) -> Result<(Value, Value)> {
+pub(super) struct Definition {
+    value: Value,
+    expected: Value,
+}
+
+pub(super) fn parse(req: &Request, id: &str, extensions: &Value) -> Result<Definition> {
     let v = parse_object(req.body(), false)?;
     if v["kind"] != "mcp" {
         return Err(invalid("kind must be \"mcp\""));
@@ -84,26 +46,45 @@ fn read_definition(req: &mut Request, id: &str, extensions: &Value) -> Result<(V
     }
     let definition = mcp::parse_definition(id, &v["definition"])?;
     mcp::check_commands(id, items(&definition["catalog"], "tools"), extensions)?;
-    Ok((definition, v["ifHash"].clone()))
+    Ok(Definition {
+        value: definition,
+        expected: v["ifHash"].clone(),
+    })
 }
 
-fn write(
+pub(super) fn write(
     writer: Option<Store>,
     id: &str,
     key: &Value,
-    body: Option<(Value, Value)>,
+    body: Option<Definition>,
 ) -> Result<(u16, Value)> {
-    let mut store = writer.ok_or_else(denied)?;
-    let current = &store.data["config"]["mcp"][id];
-    let used = current.is_object() && !items(&store.data["config"]["profiles"], id).is_empty();
-    let hidden = used && !reached(&store.data, key, id);
-    if let Some((definition, expected)) = body {
+    let mut store = writer.ok_or_else(cannot_manage)?;
+    let config = &store.data["config"];
+    let profiles = vault::profile_list(&config["profiles"][id]).map_err(|_| {
+        Error("UNKNOWN_ERROR", "(config.profiles[id] ?? []).map is not a function. (In '(config.profiles[id] ?? []).map(getProfileName)', '(config.profiles[id] ?? []).map' is undefined)".into())
+    })?;
+    if let Some(entry) = profiles.iter().find(|entry| entry.is_null()) {
+        return Err(crate::cli::js_missing_object(Some(entry), "entry.name"));
+    }
+    if !config["mcp"].is_null() && !config["mcp"].is_object() {
+        return Err(invalid("Invalid MCP definition map"));
+    }
+    let current = &config["mcp"][id];
+    let exists = config["mcp"].get(id).is_some();
+    let used = exists && !profiles.is_empty();
+    let reachable = |p: &Value| vault::name(p).is_some_and(|name| allowed(key, id, name));
+    let hidden = used && !profiles.iter().any(reachable);
+    if let Some(Definition {
+        value: definition,
+        expected,
+    }) = body
+    {
         if hidden {
             return Err(invalid(format!(
                 "\"{id}\" is already taken on the hub\nSuggestion: Pick another name"
             )));
         }
-        let previous = current.is_object().then(|| mcp::revision(current));
+        let previous = exists.then(|| mcp::revision(current));
         if (used && expected.as_str() != previous.as_deref()) || (!used && !expected.is_null()) {
             return Err(invalid(format!(
                 "{id} changed on the hub since it was read\nSuggestion: Run the command again"
@@ -111,12 +92,7 @@ fn write(
         }
         // The URL is shared by every profile. Redirecting it also changes
         // where other clients will present their credentials.
-        if used
-            && current["url"] != definition["url"]
-            && !items(&store.data["config"]["profiles"], id)
-                .iter()
-                .all(|p| vault::name(p).is_some_and(|name| allowed(key, id, name)))
-        {
+        if used && current["url"] != definition["url"] && !profiles.iter().all(reachable) {
             return Err(Error(
                 "PERMISSION_DENIED",
                 "Changing the MCP server URL requires access to every profile of this service"
