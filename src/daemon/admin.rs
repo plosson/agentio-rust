@@ -1,3 +1,4 @@
+mod passwords;
 use super::*;
 use crate::{keys, login};
 use std::sync::{Arc, Weak};
@@ -20,7 +21,7 @@ pub(super) struct Admin {
     sessions: HashMap<String, Instant>,
     requests: HashMap<String, Pending>,
     attempts: super::limits::Limits,
-    failures: super::limits::Limits,
+    passwords: passwords::Passwords,
     options: super::limits::Limits,
     devices: super::limits::Limits,
     pub cookie: Option<String>,
@@ -199,6 +200,7 @@ impl Admin {
         self.sessions.insert(token, Instant::now());
     }
     pub fn lock(&mut self) {
+        self.passwords.cancel();
         self.resident = None;
         self.passkeys = passkeys::Passkeys::default();
         self.sessions.clear();
@@ -316,18 +318,9 @@ impl Admin {
         }
         if path == "/ui/api/unlock" && method == "POST" {
             self.limit(req)?;
-            let input = read(req)?;
-            let pw = input["passphrase"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| invalid("passphrase is required"))?;
-            let snapshot = self
-                .failures
-                .verify(|| Store::read_snapshot(vault.home, vault.path, pw))?;
-            *data = Some(snapshot);
-            self.resident = Some(Zeroizing::new(pw.into()));
-            self.signed_in(secure);
-            return Ok((200, json!({"ok":true})));
+            return self
+                .passwords
+                .schedule(&mut read(req)?, passwords::Purpose::Unlock { secure });
         }
         if let Some(op) = path.strip_prefix("/ui/api/passkeys") {
             let origin = web::origin(req);
@@ -373,7 +366,7 @@ impl Admin {
             if method == "POST" && matches!(op, "/unlock" | "/handoff" | "/register/options") {
                 self.limit(req)?
             }
-            let input = if matches!(method.as_str(), "POST" | "PUT") && op != "/notify/test" {
+            let mut input = if matches!(method.as_str(), "POST" | "PUT") && op != "/notify/test" {
                 read(req)?
             } else {
                 Value::Null
@@ -436,12 +429,12 @@ impl Admin {
                     if name.is_empty() || name.encode_utf16().count() > 64 {
                         return Err(invalid("name must be 1 to 64 characters"));
                     }
-                    let password = input["passphrase"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| invalid("passphrase is required"))?;
-                    self.failures
-                        .verify(|| Store::read_snapshot(vault.home, vault.path, password))?;
+                    let purpose = passwords::Purpose::Register {
+                        sid,
+                        origin: relying_party()?.into(),
+                        name: name.into(),
+                    };
+                    return self.passwords.schedule(&mut input, purpose);
                 }
                 let registration = self
                     .passkeys

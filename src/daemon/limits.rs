@@ -54,21 +54,20 @@ impl Limits {
             .ok_or_else(|| Error("RATE_LIMITED", message.into()))
     }
 
-    // Only failed passphrase verification consumes the shared hub budget.
-    pub fn verify<T>(&mut self, check: impl FnOnce() -> Result<T>) -> Result<T> {
+    // Charge queued checks at admission so a burst cannot overrun the
+    // shared budget. Never refund a reservation into a later window.
+    pub fn reserve_guess(&mut self) -> Result<Instant> {
         if !self.allow("*", 10) {
-            return Err(Error(
-                "RATE_LIMITED",
-                "Too many wrong passphrases on this hub, try again in a minute\nSuggestion: Sign in with a passkey, which this limit does not block".into(),
-            ));
+            return Err(Error("RATE_LIMITED","Too many wrong passphrases on this hub, try again in a minute\nSuggestion: Sign in with a passkey, which this limit does not block".into()));
         }
-        let result = check();
-        if !matches!(result, Err(Error("AUTH_FAILED", _)))
-            && let Some((_, count)) = self.hits.get_mut("*")
+        Ok(self.hits["*"].0)
+    }
+    pub fn refund_guess(&mut self, window: Instant) {
+        if let Some((start, hits)) = self.hits.get_mut("*")
+            && *start == window
         {
-            *count -= 1;
+            *hits -= 1;
         }
-        result
     }
 }
 
@@ -114,6 +113,17 @@ fn bucket(ip: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn late_password_refund_does_not_affect_a_new_window() {
+        let mut limits = Limits::default();
+        let original = limits.reserve_guess().unwrap();
+        assert!(limits.hit("*", 10, original + WINDOW));
+        limits.refund_guess(original);
+        assert_eq!(limits.hits["*"].1, 1);
+        limits.refund_guess(original + WINDOW);
+        assert_eq!(limits.hits["*"].1, 0);
+    }
+
     #[test]
     fn oldest_window_is_evicted_even_when_start_times_tie() {
         let now = Instant::now();

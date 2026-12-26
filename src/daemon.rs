@@ -568,6 +568,7 @@ pub fn run(
             pending.remove(i)
         } else {
             let interval = if state.refresh.running.is_empty()
+                && !state.admin.verifying()
                 && !state.checks.active()
                 && !edits.active()
                 && state.admin.deliveries.is_empty()
@@ -623,6 +624,7 @@ pub fn run(
             }
             modified = current;
         }
+        state.admin.poll_passwords(vault, &mut state.data);
         if let Some(data) = &state.data {
             for (job, _) in &mut state.refresh.running {
                 job.advance(data, &state.extensions, state.json);
@@ -705,6 +707,9 @@ pub fn run(
             if was_locked != state.data.is_none() {
                 keepalive.poll(&mut state, home, path, None);
             }
+            let Some(req) = state.admin.submit_password(req) else {
+                continue;
+            };
             if let Some(job) = state.admin.page.take() {
                 state.admin.deliveries.push((job, Some(req)));
                 continue;
