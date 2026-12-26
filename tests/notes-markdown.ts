@@ -119,4 +119,29 @@ for(const body of [
   "mailto:name@example.org", "https://a.org/foo@example.org", "foo@a.b@c.d", "WWW.EXAMPLE.ORG/path",
   "[site](https://example.org/é?q=%20)", "www.example.org/?abc=42&token=foo.", "foo@example.com!",
 ])cases.add(body);
+for(const text of ["a < b & c", "A &amp; B", "example@test.org", "www.example.org", "**bold**", "x < y", "a & b", "a 'quote'", "A > B", "x ~~a~~ y"]){
+ for(const tag of ["kbd","code","a","span","samp","strong","mark","del","tt","script","pre"]){
+   cases.add("Use <"+tag+">"+text+"</"+tag+"> now.");
+   cases.add("Use <"+tag+">"+text+"</"+tag+">\n\n"+text);
+ }
+}
+for(const s of ["\\*","\\_","\\~","\\!","\\&","\\<","\\>","\\'","\\\"","\\[","\\]","\\#","\\:","\\.","\\\\","\\|","\\(","\\)","\\+","\\-","\\$","\\@","\\%","\\^"]){
+ for(const text of [s, "A"+s+"B","[a"+s+"b](url)", "![a"+s+"b](img)", "https://example.org/a"+s+"b", "foo"+s+"bar@example.org"]) cases.add(text);
+}
+for(const body of [
+  "user\\@example.org", "user@example\\.org", "https\\://example.org", "www\\.example.org",
+  "www.example.org/a\\_b and foo\\@bar.org", "https://example.org/a\\_b\\*c", "a\\&amp;b",
+  "See <a href='/'>foo\\@example.org</a>", "[foo\\@example.org](/page)",
+  "![foo\\@example.org](img)", "\u0060foo\\@example.org\u0060", "~~~\nfoo\\@example.org\n~~~",
+  "A | B\n---|---\nhttps://example.org/a\\|b | foo\\@example.org",
+  "\\_user@example.org", "\\+user@example.org", "\\.user@example.org",
+  "**foo\\@bar.org**", "x\\&copy; y", "Check <a href='/'>example@test.org</a> now.",
+]) cases.add(body);
+for(const tag of ["<a>","<a href='url'>","<A HREF='url'>","<a\thref='url'>","<a\nhref='url'>","<a name='top'>","<code>","<kbd>"]){
+ for(const s of ["www.demo.org","foo\\@example.org","\\&amp;", "https://example.org/a\\_b","a\\<b"])cases.add("Before "+tag+s+(tag.toLowerCase().startsWith("<a")?"</a>":tag.replace("<","</"))+" after");
+}
+for(const prefix of ["- ","1. ","## ","  ","> ","","- [ ] "]){
+ for(const s of ["\\&amp;","a\\@example.com","a\\\\@example.com","https://example.org/x\\.","https://example.org/\\_","https://example.org/\\*a\\*","www.example.org/\\#abc","C:\\\\docs\\\\notes", "foo\\_bar@demo.test","http\\://a.com","\\_bob\\_@mail.example", "hello\\!","\\*literal\\*"])cases.add(prefix+s);
+}
+for(const body of ["[a\\&amp;b](/x)","![a\\&amp;b](/x)","<https://ex.org/a\\_b>","<https://ex.org/a\\&amp;b>","[https://ex.org/a\\_b](/x)","[foo\\@bar.org](/x)"])cases.add(body);
 console.log(JSON.stringify([...cases].map(body => [body, bodyToHtml(body, "markdown")])));

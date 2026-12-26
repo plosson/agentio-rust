@@ -1,5 +1,5 @@
 // Adapt CommonMark events to the HTML emitted by the Notes plugin's marked renderer.
-use super::links::{autolink, href};
+use super::links::{TextMode, href, inline_text};
 use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd, html};
 
 // Ordinary Markdown preserves references. Code spans and blocks escape them literally.
@@ -308,7 +308,7 @@ pub(super) fn render(input: &str) -> String {
     // CommonMark can split one URL into several text events at punctuation.
     let events = std::iter::from_fn(|| {
         if let Some(extra) = pending.take() {
-            return Some(extra);
+            return Some((extra, None));
         }
         let (event, range) = parser.next()?;
         match &event {
@@ -319,7 +319,7 @@ pub(super) fn render(input: &str) -> String {
                     matches!(e, Event::TaskListMarker(_)) && outside.contains(&span.start)
                 }) {
                     pending = Some(event);
-                    return Some(task);
+                    return Some((task, None));
                 }
                 let prefix = input[..range.start].rsplit('\n').next().unwrap_or_default();
                 if !prefix.is_empty() && prefix.bytes().all(|b| b == b' ') {
@@ -357,13 +357,23 @@ pub(super) fn render(input: &str) -> String {
                     } else {
                         range.end + padding
                     };
-                    return Some(Event::Text(input[range.start..end].into()));
+                    return Some((Event::Text(input[range.start..end].into()), None));
                 }
             }
             _ => {}
         }
         match event {
             Event::Text(s) => {
+                // Marked recognizes a bare URL before interpreting backslash
+                // escapes. Keep the original spelling for that pass only.
+                let start = if input[..range.start].ends_with('\\')
+                    && s.as_bytes().first().is_some_and(u8::is_ascii_punctuation)
+                {
+                    range.start - 1
+                } else {
+                    range.start
+                };
+                let mut end = range.end;
                 let mut text = String::new();
                 let mut append = |piece: &str, range: std::ops::Range<usize>| {
                     let source = &input[range];
@@ -379,17 +389,24 @@ pub(super) fn render(input: &str) -> String {
                 while let Some((Event::Text(piece), span)) =
                     parser.next_if(|(e, _)| matches!(e, Event::Text(_)))
                 {
+                    end = span.end;
                     append(&piece, span);
                 }
-                Some(Event::Text(text.into()))
+                let source = &input[start..end];
+                let original =
+                    (source.len() > text.len() && source.contains('\\')).then_some(source);
+                Some((Event::Text(text.into()), original))
             }
             Event::Html(s) if matches!(parser.peek(), Some((Event::End(TagEnd::HtmlBlock), _))) => {
-                Some(Event::Html(s.trim_end_matches('\n').to_string().into()))
+                Some((
+                    Event::Html(s.trim_end_matches('\n').to_string().into()),
+                    None,
+                ))
             }
-            _ => Some(event),
+            _ => Some((event, None)),
         }
     })
-    .map(|event| {
+    .map(|(event, original)| {
         if let Some((src, title, alt)) = &mut image {
             let alt: &mut String = alt;
             match &event {
@@ -497,7 +514,7 @@ pub(super) fn render(input: &str) -> String {
                 }
             }
             Event::End(TagEnd::Table) => {
-                if table.body {
+                if std::mem::take(&mut table.body) {
                     "</tbody></table>\n".into()
                 } else {
                     "</table>\n".into()
@@ -539,7 +556,8 @@ pub(super) fn render(input: &str) -> String {
                     .next()
                     .unwrap_or("");
                 match name {
-                    "a" => inside_link = !lower.starts_with("</"),
+                    "a" if lower.starts_with("</") => inside_link = false,
+                    "a" if lower.starts_with("<a ") => inside_link = true,
                     "pre" | "code" | "kbd" | "script" => raw = !lower.starts_with("</"),
                     _ => {}
                 }
@@ -549,8 +567,17 @@ pub(super) fn render(input: &str) -> String {
                 code.as_mut().unwrap().push_str(&s);
                 String::new()
             }
-            Event::Text(s) if inside_link => escape(&s),
-            Event::Text(s) => autolink(&s, raw),
+            Event::Text(s) if inside_link && original.is_none() => escape(&s),
+            Event::Text(s) => {
+                let mode = if inside_link {
+                    TextMode::LinkLabel
+                } else if raw {
+                    TextMode::Raw
+                } else {
+                    TextMode::Normal
+                };
+                inline_text(original.unwrap_or(&s), mode, table.header || table.body)
+            }
             Event::Code(s) => format!("<code>{}</code>", escape_code(&s)),
             _ => return event,
         };

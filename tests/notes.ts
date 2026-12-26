@@ -107,6 +107,8 @@ for(const filename of [".html","dotted.name.TXT","space and 🍏.HtMl","note.noe
 }
 await compare([...create,"--folder","Work"]);
 for(const text of [
+  "Contact foo\\@example.org or visit https://example.org/a\\_b",
+  "A | B\n---|---\nhttps://example.org/a\\|b | foo\\@example.org",
   "- [x] release\n\n  - [ ] follow up", "- [ ] issue\n\n    details\n- [x] done",
   "  ~~~js\n  const value = true;\n  ~~~", "> - [ ] task\n    - child",
 ]){

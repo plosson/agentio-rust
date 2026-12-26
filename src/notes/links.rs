@@ -88,14 +88,36 @@ fn domain_len(domain: &str) -> Option<usize> {
     end
 }
 
-fn next_link(word: &str) -> Option<(std::ops::Range<usize>, &'static str)> {
+enum Inline {
+    Link(&'static str),
+    Escape,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum TextMode {
+    Normal,
+    Raw,
+    LinkLabel,
+}
+
+fn next_inline(word: &str, mode: TextMode) -> Option<(std::ops::Range<usize>, Inline)> {
     let mut local = 0;
     for (i, ch) in word.char_indices() {
+        if ch == '\\'
+            && word
+                .as_bytes()
+                .get(i + 1)
+                .is_some_and(u8::is_ascii_punctuation)
+        {
+            return Some((i..i + 2, Inline::Escape));
+        }
+        if mode == TextMode::LinkLabel {
+            continue;
+        }
         if ch == '@'
             && local < i
             && let Some(n) = domain_len(&word[i + 1..])
         {
-            return Some((local..i + 1 + n, "mailto:"));
+            return Some((local..i + 1 + n, Inline::Link("mailto:")));
         }
         if !ch.is_ascii_alphanumeric() && !"._+-".contains(ch) {
             local = i + ch.len_utf8();
@@ -108,25 +130,44 @@ fn next_link(word: &str) -> Option<(std::ops::Range<usize>, &'static str)> {
             } else {
                 ""
             };
-            return Some((i..i + n, prefix));
+            return Some((i..i + n, Inline::Link(prefix)));
         }
     }
     None
 }
 
-pub(super) fn autolink(text: &str, raw: bool) -> String {
-    let plain = |s: &str| if raw { s.to_owned() } else { escape(s) };
+pub(super) fn inline_text(text: &str, mode: TextMode, table: bool) -> String {
+    // Table cell splitting consumes escaped pipes before inline parsing.
+    let unpiped;
+    let text = if table && text.contains("\\|") {
+        unpiped = text.replace("\\|", "|");
+        &unpiped
+    } else {
+        text
+    };
+    let plain = |s: &str| {
+        if mode == TextMode::Raw {
+            s.to_owned()
+        } else {
+            escape(s)
+        }
+    };
     let mut out = String::new();
     for token in text.split_inclusive(crate::cli::js_space) {
         let mut tail = token;
-        while let Some((range, prefix)) = next_link(tail.trim_end_matches(crate::cli::js_space)) {
+        while let Some((range, item)) =
+            next_inline(tail.trim_end_matches(crate::cli::js_space), mode)
+        {
             let label = &tail[range.clone()];
             out.push_str(&plain(&tail[..range.start]));
-            out.push_str(&format!(
-                "<a href=\"{prefix}{}\">{}</a>",
-                href(label),
-                escape(label)
-            ));
+            match item {
+                Inline::Escape => out.push_str(&escape(&label[1..])),
+                Inline::Link(prefix) => out.push_str(&format!(
+                    "<a href=\"{prefix}{}\">{}</a>",
+                    href(label),
+                    escape(label)
+                )),
+            }
             tail = &tail[range.end..];
         }
         out.push_str(&plain(tail));
