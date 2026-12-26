@@ -12,7 +12,7 @@ fn reminders(a: &Args) -> Result<Vec<Value>> {
                 "Invalid reminder format: {spec}\nSuggestion: Use format: method:minutes (e.g., popup:30)"
             )));
         }
-        list.push(json!({"method":method,"minutes":decimal(minutes)}));
+        list.push(json!({"method":method,"minutes":decimal_number(minutes)}));
     }
     Ok(list)
 }
@@ -327,32 +327,34 @@ impl CalendarApi<'_> {
     }
 }
 
-fn calendar_zone(client: &CalendarApi, calendar: &str, id: &str) -> Result<String> {
+fn calendar_zone(client: &CalendarApi, calendar: &str, id: &str) -> Result<Value> {
     const HINT: &str = "\nSuggestion: Pass --timezone <IANA name>, e.g. --timezone Europe/Brussels";
-    let read = |path: &str, field: &str| -> Result<Option<String>> {
-        let data =
-            client
-                .client
-                .request("GET", path, Value::Null)
-                .map_err(|Error(code, msg)| {
-                    if code == "NOT_FOUND" {
-                        Error("NOT_FOUND", format!("Calendar not found: {id}"))
-                    } else {
-                        Error(
-                            "API_ERROR",
-                            format!("Could not read the time zone of calendar {id}: {msg}{HINT}"),
-                        )
-                    }
-                })?;
-        Ok(data[field]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .map(String::from))
+    let read = |path: &str, field: &str, expression: &str| -> Result<Option<Value>> {
+        let data = client
+            .client
+            .request("GET", path, Value::Null)
+            .and_then(|data| {
+                // Only a missing or falsy field triggers the account fallback.
+                // A null response must stop the write.
+                super::response::present(&data, expression)?;
+                Ok(data)
+            })
+            .map_err(|Error(code, msg)| {
+                if code == "NOT_FOUND" {
+                    Error("NOT_FOUND", format!("Calendar not found: {id}"))
+                } else {
+                    Error(
+                        "API_ERROR",
+                        format!("Could not read the time zone of calendar {id}: {msg}{HINT}"),
+                    )
+                }
+            })?;
+        Ok(js_truthy(&data[field]).then(|| data[field].clone()))
     };
-    if let Some(zone) = read(calendar, "timeZone")? {
+    if let Some(zone) = read(calendar, "timeZone", "calendar.data.timeZone")? {
         return Ok(zone);
     }
-    read("/users/me/settings/timezone", "value")?
+    read("/users/me/settings/timezone", "value", "setting.data.value")?
         .ok_or_else(|| Error("API_ERROR", format!("Calendar {id} has no time zone{HINT}")))
 }
 
@@ -387,7 +389,7 @@ fn event_body(
     let end = a.get("to").filter(|v| create || !v.is_empty());
     let mut tz = a
         .get("timezone")
-        .map(|s| s.trim_matches(js_space).to_owned());
+        .map(|s| Value::from(s.trim_matches(js_space)));
     let needs_current = a.has("add-attendee")
         || a.has("rrule")
         || (tz.is_some() && (start.is_none() || end.is_none()))
@@ -397,26 +399,25 @@ fn event_body(
     } else {
         Value::Null
     };
-    let recurring = a.has("rrule") || !items(&current, "recurrence").is_empty();
+    let rules = &current["recurrence"];
+    let recurring = a.has("rrule")
+        || rules.as_array().is_some_and(|v| !v.is_empty())
+        || rules.as_str().is_some_and(|v| !v.is_empty())
+        || js_truthy(&rules["length"]);
     let timed = [start, end].into_iter().flatten().any(|s| s.contains('T'));
     if tz.is_none() && !all_day && recurring && (!create || timed) {
-        tz = Some(
-            match current["start"]["timeZone"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-            {
-                Some(zone) => zone.to_owned(),
-                None => calendar_zone(
-                    client,
-                    calendar,
-                    a.pos
-                        .first()
-                        .map(String::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("primary"),
-                )?,
-            },
-        );
+        tz = Some(match &current["start"]["timeZone"] {
+            zone if js_truthy(zone) => zone.clone(),
+            _ => calendar_zone(
+                client,
+                calendar,
+                a.pos
+                    .first()
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("primary"),
+            )?,
+        });
     }
     for (input, k) in [(start, "start"), (end, "end")] {
         if let Some(v) = input.map(|s| s.trim_matches(js_space)) {
@@ -425,13 +426,13 @@ fn event_body(
             } else {
                 body[k] = json!({"dateTime":v});
                 if let Some(zone) = &tz {
-                    body[k]["timeZone"] = zone.clone().into();
+                    body[k]["timeZone"] = zone.clone();
                 }
             }
         } else if let Some(zone) = &tz
-            && let Some(v) = current[k]["dateTime"].as_str().filter(|s| !s.is_empty())
+            && js_truthy(&current[k]["dateTime"])
         {
-            body[k] = json!({"dateTime":v,"timeZone":zone});
+            body[k] = json!({"dateTime":current[k]["dateTime"],"timeZone":zone});
         }
     }
     if let Some(rules) = a.flags.get("rrule") {

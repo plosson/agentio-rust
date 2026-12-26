@@ -51,14 +51,6 @@ fn prepare_description(a: &mut Args, flag: &str, create: bool) -> Result<()> {
     Ok(())
 }
 
-// Commander passes strings through to JavaScript's parseInt(value, 10).
-fn decimal(value: &str) -> Option<i64> {
-    let v = value.trim_start_matches(js_space);
-    let sign = usize::from(v.starts_with(['+', '-']));
-    let digits = v[sign..].bytes().take_while(u8::is_ascii_digit).count();
-    v[..sign + digits].parse().ok()
-}
-
 fn limit(a: &Args, default: i64, cap: i64) -> String {
     match a.get("limit") {
         None => default.to_string(),

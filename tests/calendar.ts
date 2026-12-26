@@ -16,6 +16,7 @@ const event={
   htmlLink:"https://fixture.invalid/event",hangoutLink:"https://fixture.invalid/meet"
 };
 const calls:unknown[]=[];
+let setting:unknown={value:"America/New_York"};
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=decodeURIComponent(u.pathname);
@@ -32,6 +33,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(max==="15")return Response.json({items:{}});
     if(max==="16")return Response.json(null);
   }
+  if(path.endsWith("/nullzone"))return Response.json(null);
+  if(path.endsWith("/typedzone"))return Response.json({timeZone:7});
+  if(req.method==="GET" && path.endsWith("/oldseries"))return Response.json({...event,recurrence:"RRULE:FREQ=WEEKLY"});
+  if(req.method==="GET" && path.endsWith("/typedtime"))return Response.json({...event,start:{dateTime:123,timeZone:7},end:{dateTime:false}});
   if(path.endsWith("/bademail"))return Response.json({...event,attendees:[{email:7}]});
   if(path.endsWith("/stringattendee"))return Response.json({...event,attendees:"bad"});
   if(path.endsWith("/nullrow/events"))return Response.json({items:[event,null]});
@@ -73,7 +78,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/missing"))return Response.json({error:{message:"not found"}},{status:404});
   if(path.endsWith("/blocked"))return Response.json({error:{message:"Calendar inaccessible"}},{status:403});
   if(path.endsWith("/calendarList"))return Response.json({items:[{id:"owner",primary:true,summary:"Work",description:"📅".repeat(42),accessRole:"owner",timeZone:"UTC"},{id:"unnamed"}]});
-  if(path.endsWith("/timezone"))return Response.json({value:"America/New_York"});
+  if(path.endsWith("/timezone"))return Response.json(setting);
   if(path.endsWith("/team"))return Response.json({timeZone:"Europe/London"});
   if(path.endsWith("/primary"))return Response.json({});
   if(path.endsWith("/events") && req.method==="GET")return Response.json({items:[event,{id:"day",start:{date:"2026-01-01"},end:{date:"2026-01-02"}}],nextPageToken:"more"});
@@ -168,6 +173,24 @@ try {
     ...["nullbody","nullattendee","nullpoint","nulloverride","badattendee","badpoint","badoverride"].map(id=>["get","primary",id]),
     ...["nullperiod","nullerror","nullcalendar","nullbody","badperiod","baderror"].map(id=>["freebusy",id,"--from",start,"--to",end]),
   ])await check(args);
+  for(const value of [null,{}, {value:""}, {value:"Europe/Paris"}]){
+    setting=value;
+    await check(["create","primary","--summary","Series","--from",start,"--to",end,"--rrule","RRULE:FREQ=DAILY"]);
+    await check(["update","primary","single","--rrule","RRULE:FREQ=DAILY"]);
+  }
+  setting={value:"America/New_York"};
+  for(const id of ["nullzone","typedzone"]){
+    await check(["create",id,"--summary","Series","--from",start,"--to",end,"--rrule","RRULE:FREQ=DAILY"]);
+    await check(["update",id,"single","--rrule","RRULE:FREQ=DAILY"]);
+  }
+  for(const id of ["oldseries","typedtime"]){
+    await check(["update","primary",id,"--add-attendee","a@example.org","--add-attendee","new@example.org"]);
+    await check(["update","primary",id,"--timezone","UTC"]);
+    await check(["update","primary",id,"--from",start]);
+  }
+  for(const minutes of ["10","-20mins","  +005","3.5","bad","9007199254740993","100000000000000000000","9".repeat(400)]){
+    await check(["create","--summary","Reminders","--from",start,"--to",end,"--reminder","popup:"+minutes,"--reminder","email:120"]);
+  }
   for(const args of cases)await check(args);
   for(const args of [
     ["respond","primary","abc","--status","maybe"],
