@@ -99,7 +99,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.endsWith("/files") && u.searchParams.get("pageSize")==="13")return Response.json({files:[{id:"first"},{id:null}]});
   if(path.endsWith("/files"))return Response.json({files:[{id:"work",owners:[{emailAddress:"a@example.org"}]},{id:"two",name:"Sample",webViewLink:"https://fixture.invalid/docs",modifiedTime:"2026-03-26"}]});
+  const deep="[".repeat(540)+'{"suggestedInsertionIds":["x","z"]}'+"]".repeat(540);
+  const json=(raw:string)=>new Response(raw,{headers:{"content-type":"application/json"}});
   if(path.endsWith("/comments")){
+    if(path.endsWith("/deepcomments/comments"))return json('{"metadata":'+deep+',"comments":[{"resolved":false}]}');
+    if(path.endsWith("/widepage/comments"))return u.searchParams.has("pageToken")?
+      Response.json({comments:[{}]}):json('{"size":1e400,"comments":[{"resolved":true}],"nextPageToken":"continue"}');
+    if(path.endsWith("/rowmeta/comments"))return json('{"comments":[{"context":'+deep+',"resolved":true},{"resolved":false}]}');
+    if(path.endsWith("/badflag/comments"))return json('{"comments":[{"resolved":'+deep+'}]}');
+    if(path.endsWith("/cutpage/comments"))return json('{"comments":[');
     if(path.endsWith("/paged/comments"))return Response.json(u.searchParams.has("pageToken")?
       {comments:[{resolved:false}]}:{comments:[{resolved:true}],nextPageToken:42});
     if(path.endsWith("/lateerror/comments"))return Response.json(u.searchParams.has("pageToken")?
@@ -116,6 +124,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.endsWith("/nullreply:batchUpdate"))return Response.json(null);
   if(path.endsWith(":batchUpdate"))return Response.json({replies:[{}, {insertText:{}}]});
+  if(path.endsWith("/wide"))return json('{"size":1e400,"tabs":'+JSON.stringify(complex.tabs)+'}');
+  if(path.endsWith("/deepbody"))return json('{"tabs":[{"documentTab":{"content":'+deep+'},"childTabs":[{}]}]}');
+  if(path.endsWith("/deepdoc"))return json('{"tabs":'+JSON.stringify(complex.tabs)+',"headers":'+deep+'}');
+  if(path.endsWith("/deepclean"))return json('{"tabs":[],"headers":'+deep.replace("suggestedInsertionIds","content")+'}');
+  if(path.endsWith("/cutdoc"))return json('{"tabs":[');
+  if(path.endsWith("/textdoc"))return new Response("not a document");
   if(path.endsWith("/numbers"))return new Response('{"tabs":[{"tabProperties":{"tabId":"id"},"documentTab":{"width":1.0,"scale":1e-6,"offset":1e-7,"map":{"22":"a","3":"b"}}}]}',{headers:{"content-type":"application/json"}});
   if(path.endsWith("/early"))return Response.json({tabs:[tab,null]});
   if(path.endsWith("/nodoc"))return Response.json(null);
@@ -137,6 +151,29 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const id of ["wide","deepcomments","widepage","rowmeta","deepdoc","deepbody","deepclean"]){
+    await check(["update",id,"--content","New"]);
+    assert.equal(calls.some((r:any)=>r.path.startsWith("/upload/")),id==="deepclean");
+    await check(["update",id,"--content","New","--force"]);
+    assert(calls.some((r:any)=>r.path.startsWith("/upload/")));
+  }
+  // A malformed inspection must not authorize the media upload. The
+  // metadata-only access probe can complete before the failed read.
+  for(const id of ["cutpage","cutdoc","textdoc","badflag"]){
+    calls.length=0;
+    barrier=true;
+    const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","google::comparison::fixture","--ignored","--nocapture"],{
+      env:{...process.env,GOOGLE_CASE:JSON.stringify(["gdocs","update",id,"--content","New"]),GOOGLE_FIXTURE:url+"/v1/documents"},
+      stdout:"pipe",stderr:"pipe",stdin:"ignore"
+    });
+    const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+    barrier=false;
+    assert.equal(code,0,err);
+    assert.match(out,/API_ERROR: Failed to inspect document before update: Could not decode/);
+    assert.equal(calls.length,3);
+    assert(!calls.some((r:any)=>r.path.startsWith("/upload/")));
+    await check(["update",id,"--content","New","--force"]);
+  }
   for(const format of ["markdown","docx"])await checkMedia(check,calls,id=>["get",id,"--format",format]);
   const md=mkdtempSync("/tmp/markdown-")+"/report.md";
   for(const id of ["string-md","binary-md","object-md","large-md"]) {

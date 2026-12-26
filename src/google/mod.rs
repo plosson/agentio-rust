@@ -430,10 +430,12 @@ fn read_sdk_fields(
     fields: SdkFields<'_>,
 ) -> Result<Value> {
     match sdk_payload_with_fields(reply, limit, fields)? {
-        // The script API replaces all files in one request. A non-JSON
-        // reply is not evidence that the remote project is empty.
+        // Only a decoded object can establish that a replacement is safe.
+        // Leave JSON null to the service's existing missing-object checks.
         SdkPayload::Data(v) if v.is_object() || v.is_null() => Ok(v),
-        _ if matches!(fields, SdkFields::Rows { .. }) => Err(fields.decode_error()),
+        _ if matches!(fields, SdkFields::Rows { .. } | SdkFields::Inspection(_)) => {
+            Err(fields.decode_error())
+        }
         SdkPayload::Data(v) => Ok(v),
         SdkPayload::Blob(..) => Ok(json!({})),
     }

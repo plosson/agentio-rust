@@ -118,6 +118,74 @@ fn suggestions<'a>(v: &'a Value, ids: &mut HashSet<&'a str>) {
         _ => (),
     }
 }
+// Suggestions can occur anywhere in the document, including headers and
+// nested tabs. Walk raw containers without recursive stack growth. Only
+// tabs and childTabs contribute to the replacement's tab count.
+fn recover_document(text: &str) -> Option<Value> {
+    type Raw<'a> = &'a serde_json::value::RawValue;
+    type Fields<'a> = std::collections::HashMap<String, Raw<'a>>;
+    #[derive(Clone, Copy)]
+    enum Role {
+        Document,
+        Tabs,
+        Tab,
+        Suggested,
+        Other,
+    }
+    let mut pending = vec![(text.trim(), Role::Document)];
+    let mut ids = HashSet::new();
+    let mut tabs = 0;
+    // RawValue rescans nested subtrees. Bound total work on pathological input.
+    let mut budget = 128usize * 1024 * 1024;
+    while let Some((raw, role)) = pending.pop() {
+        budget = budget.checked_sub(raw.len())?;
+        if matches!(role, Role::Tabs) && raw != "null" && !raw.starts_with('[') {
+            return None;
+        }
+        match raw.as_bytes().first()? {
+            b'{' => {
+                let object: Fields = serde_json::from_str(raw).ok()?;
+                for (key, value) in object {
+                    let child = match (role, key.as_str()) {
+                        (Role::Document, "tabs") | (Role::Tab, "childTabs") => Role::Tabs,
+                        _ if key.starts_with("suggested") => Role::Suggested,
+                        _ => Role::Other,
+                    };
+                    if matches!(role, Role::Suggested) {
+                        ids.insert(key);
+                    }
+                    if matches!(child, Role::Tabs) || value.get().starts_with(['{', '[']) {
+                        pending.push((value.get(), child));
+                    }
+                }
+            }
+            b'[' => {
+                let rows: Vec<Raw> = serde_json::from_str(raw).ok()?;
+                for row in rows {
+                    let child = if matches!(role, Role::Tabs) {
+                        if row.get() == "null" {
+                            return None;
+                        }
+                        tabs += 1;
+                        Role::Tab
+                    } else {
+                        if matches!(role, Role::Suggested) && row.get().starts_with('"') {
+                            ids.insert(serde_json::from_str(row.get()).ok()?);
+                        }
+                        Role::Other
+                    };
+                    if row.get().starts_with(['{', '[']) {
+                        pending.push((row.get(), child));
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    // The replacement check needs the flattened count and distinct IDs only.
+    Some(json!({"tabs":vec![json!({});tabs], "suggestedInsertionIds":ids}))
+}
+
 const INSPECT: &str = "inspect document before update";
 
 #[derive(Default)]
@@ -134,12 +202,17 @@ fn inspect_comments(drive: &Client, file: &str) -> Result<Comments> {
         ("fields", "nextPageToken,comments(resolved)".into()),
     ];
     loop {
-        let v = Document.request(
+        let v = Document.request_fields(
             drive,
             "GET",
             &query(&format!("/files/{file}/comments"), &params),
             Value::Null,
             INSPECT,
+            SdkFields::Rows {
+                key: "comments",
+                columns: &["resolved"],
+                fields: &["nextPageToken"],
+            },
         )?;
         let invalid_page =
             |message: &str| Error("API_ERROR", format!("Failed to {INSPECT}: {message}"));
@@ -217,12 +290,13 @@ fn inspect(api: &Client, drive: &Client, file: &str) -> Result<(Value, Comments)
     })?;
     launch(api, |client, file| {
         Document
-            .request(
+            .request_fields(
                 client,
                 "GET",
                 &format!("/{file}?includeTabsContent=true&suggestionsViewMode=SUGGESTIONS_INLINE"),
                 Value::Null,
                 INSPECT,
+                SdkFields::Inspection(recover_document),
             )
             .map(Inspection::DocumentData)
     })?;

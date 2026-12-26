@@ -59,6 +59,7 @@ fn save(dir: &Path, name: &str, data: &str) -> Result<std::path::PathBuf> {
 const CONTENT_FIELDS: SdkFields<'static> = SdkFields::Rows {
     key: "files",
     columns: &["name", "type", "source"],
+    fields: &[],
 };
 
 fn push(api: &Client, project: &str, files: &[Value]) -> Result<()> {

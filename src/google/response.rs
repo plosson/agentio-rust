@@ -82,9 +82,11 @@ pub(super) fn preview(value: &Value, limit: usize, expression: &str) -> Result<S
 pub(super) enum SdkFields<'a> {
     All,
     Object(&'a [&'a str]),
+    Inspection(fn(&str) -> Option<Value>),
     Rows {
         key: &'a str,
         columns: &'a [&'a str],
+        fields: &'a [&'a str],
     },
 }
 
@@ -93,6 +95,10 @@ type RawObject<'a> = std::collections::HashMap<String, &'a serde_json::value::Ra
 impl SdkFields<'_> {
     pub(super) fn decode_error(self) -> Error {
         let message = match self {
+            Self::Inspection(_)
+            | Self::Rows {
+                key: "comments", ..
+            } => "Could not decode the document inspection response",
             Self::Rows { .. } => "Could not decode the Google response file list",
             _ => "Could not decode the Google response needed for this edit",
         };
@@ -114,6 +120,9 @@ impl SdkFields<'_> {
         if matches!(self, Self::All) || !text.trim_start().starts_with('{') {
             return Ok(None);
         }
+        if let Self::Inspection(decode) = self {
+            return decode(text).map(Some).ok_or_else(|| self.decode_error());
+        }
         let Ok(object) = serde_json::from_str::<RawObject<'_>>(text) else {
             // Preserve the SDK fallback for malformed JSON, but never silently
             // discard valid object keys that cannot be represented in Rust.
@@ -122,14 +131,24 @@ impl SdkFields<'_> {
             }
             return Ok(None);
         };
-        let (key, columns) = match self {
-            Self::All => return Ok(None),
+        let (key, columns, fields) = match self {
+            Self::All | Self::Inspection(_) => return Ok(None),
             Self::Object(keys) => return self.select(&object, keys).map(Some),
-            Self::Rows { key, columns } => (key, columns),
+            Self::Rows {
+                key,
+                columns,
+                fields,
+            } => (key, columns, fields),
         };
+        let mut data = self.select(&object, fields)?;
         let Some(raw) = object.get(key) else {
-            return Ok(Some(json!({})));
+            return Ok(Some(data));
         };
+        if !raw.get().starts_with('[') {
+            // Preserve each service's own null and malformed-list handling.
+            data[key] = parse_bounded(raw.get().as_bytes()).map_err(|_| self.decode_error())?;
+            return Ok(Some(data));
+        }
         // RawValue validates each complete row without materializing unused
         // metadata. Retain duplicates and reject the entire snapshot if even
         // one of the selected fields cannot be decoded.
@@ -146,7 +165,6 @@ impl SdkFields<'_> {
             };
             projected.push(item);
         }
-        let mut data = json!({});
         data[key] = Value::Array(projected);
         Ok(Some(data))
     }
