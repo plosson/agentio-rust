@@ -304,6 +304,7 @@ pub(super) fn render(input: &str) -> String {
     let mut image = None;
     let mut nested_images = 0usize;
     let mut item_depth = 0usize;
+    let mut image_depth = 0usize;
     let mut parser = Parser::new_ext(input, opts).into_offset_iter().peekable();
     // CommonMark can split one URL into several text events at punctuation.
     let events = std::iter::from_fn(|| {
@@ -312,6 +313,19 @@ pub(super) fn render(input: &str) -> String {
         }
         let (event, range) = parser.next()?;
         match &event {
+            Event::Start(Tag::Image { .. }) => image_depth += 1,
+            Event::End(TagEnd::Image) => image_depth -= 1,
+            Event::Start(tag @ (Tag::Emphasis | Tag::Strong))
+                if let Some(fragment) = super::emphasis::overlapping(
+                    &input[range.clone()],
+                    if matches!(tag, Tag::Strong) { 2 } else { 1 },
+                    image_depth != 0,
+                ) =>
+            {
+                let end = Event::End(tag.to_end());
+                parser.find(|(e, span)| *e == end && *span == range);
+                return Some((Event::InlineHtml(fragment.into()), None));
+            }
             Event::Start(Tag::BlockQuote(_)) => quotes += 1,
             Event::End(TagEnd::BlockQuote(_)) => quotes -= 1,
             Event::Start(Tag::Paragraph) => {

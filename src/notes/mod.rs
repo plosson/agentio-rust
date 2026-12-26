@@ -2,6 +2,7 @@ use crate::{cli::*, google::text, profiles, services::encode_component};
 use serde_json::{Value, json};
 
 mod client;
+mod emphasis;
 mod links;
 mod markdown;
 mod output;

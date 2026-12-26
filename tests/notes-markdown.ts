@@ -144,4 +144,26 @@ for(const prefix of ["- ","1. ","## ","  ","> ","","- [ ] "]){
  for(const s of ["\\&amp;","a\\@example.com","a\\\\@example.com","https://example.org/x\\.","https://example.org/\\_","https://example.org/\\*a\\*","www.example.org/\\#abc","C:\\\\docs\\\\notes", "foo\\_bar@demo.test","http\\://a.com","\\_bob\\_@mail.example", "hello\\!","\\*literal\\*"])cases.add(prefix+s);
 }
 for(const body of ["[a\\&amp;b](/x)","![a\\&amp;b](/x)","<https://ex.org/a\\_b>","<https://ex.org/a\\&amp;b>","[https://ex.org/a\\_b](/x)","[foo\\@bar.org](/x)"])cases.add(body);
+for(const mark of ["*","_"]){
+ for(const a of [1,2,3,4]){
+   for(const b of [1,2,3,4]){
+     const left=mark.repeat(a),right=mark.repeat(b);
+     for(const x of [left+"bold"+left+" and "+right+"italic"+right,"~~"+right+"word"+right+"~~","~"+right+"word"+right+"~"])cases.add(left+x+left);
+   }
+ }
+}
+for(const text of ["**bold** and *italic*", "~~**a**~~", "*one* and **two**", "**one** or *two* or **three**"]){
+ for(const marker of ["*","**","_","__","~~","~"])cases.add(marker+text+marker);
+}
+for(const content of ["***bold** and *italic**","****bold** and *italic***","**~~**a**~~**","**one* and **two***","**A *new* and ~~old~~ term**","**a ~~first~~ *second* ~~third~~**", "**foo*bar*baz**","__foo_bar_baz__","__école_été_hiver__","**un *été* très chaud**","**a *b* c ~d~**","**a *b* c ~~d~~**"]){
+ for(const [a,b] of [["",""],["- [x] ",""],["## ",""],["Read "," now."],["[","](url)"],["![","](img)"],["\u0060","\u0060"],["A|B\n---|---\n","|OK"],["> ",""]])cases.add(a+content+b);
+}
+for(const marker of ["*","_"]){
+ for(const n of [1,2,3,4,5,6]){
+   const run=marker.repeat(n);
+   for(const body of ["word","a phrase","~~word~~","~a phrase~","naïve"]){
+     cases.add("!["+run+body+run+"](icon)");
+   }
+ }
+}
 console.log(JSON.stringify([...cases].map(body => [body, bodyToHtml(body, "markdown")])));
