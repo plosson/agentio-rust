@@ -1,5 +1,4 @@
 use super::*;
-use chrono::{DateTime, SecondsFormat};
 
 pub(super) fn group<'a>(input: &'a str, label: &str) -> Result<&'a str> {
     let s = input.trim_matches(js_space);
@@ -31,8 +30,7 @@ pub(super) fn count(a: &Args, key: &str, default: usize, max: usize) -> Result<u
 }
 fn timestamp(input: &str) -> Result<String> {
     dates::date_millis(input)
-        .and_then(DateTime::from_timestamp_millis)
-        .map(|t| t.to_rfc3339_opts(SecondsFormat::Millis, true))
+        .and_then(dates::iso_millis)
         .ok_or_else(|| invalid(format!(
             "--time must be a date or an ISO 8601 time, not \"{input}\"\nSuggestion: For example: --time 2026-03-14 or --time 2026-03-14T09:30:00Z"
         )))

@@ -91,13 +91,20 @@ pub(crate) fn date_millis(raw: &str) -> Option<i64> {
         if time.nanosecond() >= 1_000_000_000 {
             return None;
         }
-        let year_first = calendar.find(['/', '-']) == Some(4);
+        // US locale output separates the date and clock with a comma.
+        let calendar = calendar.strip_suffix(',').unwrap_or(calendar);
+        let year_first = calendar.find(['/', '-', '.']) == Some(4);
         let formats: &[&str] = if year_first {
-            &["%Y/%m/%d", "%Y-%m-%d"]
+            &["%Y/%m/%d", "%Y-%m-%d", "%Y.%m.%d"]
         } else {
             &[
                 "%m/%d/%Y",
                 "%m-%d-%Y",
+                "%m.%d.%Y",
+                "%d-%b-%Y",
+                "%d-%B-%Y",
+                "%b-%d-%Y",
+                "%a, %d %b %Y",
                 "%B %d, %Y",
                 "%B %d %Y",
                 "%b %d %Y",
@@ -117,7 +124,7 @@ pub(crate) fn date_millis(raw: &str) -> Option<i64> {
         }
         let dt = date.and_time(time);
         Some(if let Some(offset) = offset {
-            dt.and_local_timezone(offset).single()?.timestamp_millis()
+            dt.and_utc().timestamp_millis() - offset
         } else {
             local_datetime(dt)?.timestamp_millis()
         })
@@ -126,13 +133,23 @@ pub(crate) fn date_millis(raw: &str) -> Option<i64> {
 
 // Legacy JS dates accept the North American abbreviations as fixed
 // offsets, regardless of daylight saving rules on the local machine.
-fn legacy_zone(input: &str) -> (&str, Option<chrono::FixedOffset>) {
+fn legacy_zone(input: &str) -> (&str, Option<i64>) {
     let Some((date, suffix)) = input.rsplit_once(' ') else {
         return (input, None);
     };
+    // A legacy clock may carry its offset directly (04:30:00+0530).
+    // Only split the last whitespace-delimited clock, so ISO timestamps
+    // with T still require the complete offset in absolute_time.
+    let (date, suffix) = if let Some(i) = suffix.find(['+', '-', 'Z', 'z'])
+        && suffix[..i].contains(':')
+    {
+        input.split_at(input.len() - suffix.len() + i)
+    } else {
+        (date, suffix)
+    };
     let zone = suffix.to_ascii_uppercase();
     let hours = match zone.as_str() {
-        "GMT" | "UTC" => 0,
+        "GMT" | "UTC" | "Z" => 0,
         "EDT" => -4,
         "EST" | "CDT" => -5,
         "CST" | "MDT" => -6,
@@ -143,13 +160,20 @@ fn legacy_zone(input: &str) -> (&str, Option<chrono::FixedOffset>) {
                 .strip_prefix("GMT")
                 .or_else(|| zone.strip_prefix("UTC"))
                 .unwrap_or(&zone);
+            if raw.starts_with(['+', '-'])
+                && raw.len() <= 3
+                && raw[1..].bytes().all(|b| b.is_ascii_digit())
+                && let Ok(hours) = raw.parse::<i64>()
+            {
+                return (date, Some(hours * 3_600_000));
+            }
             return match raw.parse::<chrono::FixedOffset>() {
-                Ok(offset) => (date, Some(offset)),
+                Ok(offset) => (date, Some(i64::from(offset.local_minus_utc()) * 1000)),
                 Err(_) => (input, None),
             };
         }
     };
-    (date, chrono::FixedOffset::east_opt(hours * 3600))
+    (date, Some(hours * 3_600_000))
 }
 
 // Date-only ISO values use UTC. Local date-times use the host time zone,

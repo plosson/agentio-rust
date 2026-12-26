@@ -88,17 +88,17 @@ fn imported_sign_in_dates_and_expiry_boundaries() {
         "2020-01-01",
         "2020-01-01T04:30:00+0430",
         "Wed, 01 Jan 2020 00:00:00 GMT",
+        "01-Jan-2020 00:00 UTC",
+        "2020/01/01 04:30:00+0430",
+        "1/1/2020, 12:00 AM GMT",
     ] {
         let c = json!({"authorizedAt":date,"clientId":"demo","refreshToken":"fixture"});
         let end = expiry(&c).unwrap();
-        assert_eq!(end.to_rfc3339(), "2020-07-01T00:00:00+00:00");
-        assert_eq!(SignIn::at(end, end), SignIn::Expired);
-        let warning = end - chrono::Duration::days(14);
+        assert_eq!(end.iso().unwrap(), "2020-07-01T00:00:00.000Z");
+        assert_eq!(SignIn::at(end, end.0), SignIn::Expired);
+        let warning = end.0 - 14 * DAY_MS;
         assert_eq!(SignIn::at(end, warning), SignIn::Warning);
-        assert_eq!(
-            SignIn::at(end, warning - chrono::Duration::milliseconds(1)),
-            SignIn::Fresh
-        );
+        assert_eq!(SignIn::at(end, warning - 1), SignIn::Fresh);
         for policy in [Refresh::Forced, Refresh::Hub, Refresh::Local] {
             assert_eq!(
                 refresh_at(&c, policy, "http://127.0.0.1:0").unwrap_err().0,

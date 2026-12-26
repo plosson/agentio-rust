@@ -22,7 +22,7 @@ use crate::{
     profiles, services,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Days, SecondsFormat, Utc};
+use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 const BASE: &str = "https://api.spotify.com/v1";
@@ -409,9 +409,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                     out[key] = value.clone()
                 }
             }
-            out["signInExpiresAt"] = expiry(c)?
-                .to_rfc3339_opts(SecondsFormat::Millis, true)
-                .into();
+            out["signInExpiresAt"] = expiry(c)?.iso()?.into();
             if !a.has("json") {
                 if a.has("uris-only") {
                     return Ok(());

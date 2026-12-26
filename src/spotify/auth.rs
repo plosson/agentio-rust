@@ -125,7 +125,8 @@ fn refresh_at(
     {
         return Ok(None);
     }
-    if expiry(c).is_ok_and(|end| SignIn::at(end, Utc::now()) == SignIn::Expired) {
+    if expiry(c).is_ok_and(|end| SignIn::at(end, Utc::now().timestamp_millis()) == SignIn::Expired)
+    {
         return Err(expired());
     }
     tokens(
@@ -255,7 +256,7 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         "Account: {} ({})\nSign-in expires: {}\nTest with: agentio spotify account",
         js_field(&c, "displayName"),
         js_field(&c, "userId"),
-        expiry(&c)?.to_rfc3339_opts(SecondsFormat::Millis, true)
+        expiry(&c)?.iso()?
     );
     Ok(profiles::SetupResult::from_suggestion(
         c.get("userId").cloned(),
@@ -271,23 +272,37 @@ pub(crate) enum SignIn {
     Warning,
     Expired,
 }
+const DAY_MS: i64 = 86_400_000;
+
+// Date.parse and Spotify's 182-day lifetime operate on epoch milliseconds.
+// Only formatting applies the JavaScript Date range to the resulting sum.
+#[derive(Clone, Copy)]
+pub(crate) struct Expiry(i64);
+
+impl Expiry {
+    pub(crate) fn iso(self) -> Result<String> {
+        dates::iso_millis(self.0).ok_or_else(invalid_date)
+    }
+}
 impl SignIn {
-    pub(crate) fn at(end: DateTime<Utc>, now: DateTime<Utc>) -> Self {
-        let remaining = end.signed_duration_since(now);
-        if remaining <= chrono::Duration::zero() {
+    pub(crate) fn at(end: Expiry, now_ms: i64) -> Self {
+        let remaining = end.0 - now_ms;
+        if remaining <= 0 {
             Self::Expired
-        } else if remaining <= chrono::Duration::days(14) {
+        } else if remaining <= 14 * DAY_MS {
             Self::Warning
         } else {
             Self::Fresh
         }
     }
 }
-pub(crate) fn expiry(c: &Value) -> Result<DateTime<Utc>> {
-    crate::cli::dates::date_millis(&js_field(c, "authorizedAt"))
-        .and_then(DateTime::from_timestamp_millis)
-        .and_then(|d| d.checked_add_days(Days::new(182)))
-        .ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid Date".into()))
+fn invalid_date() -> Error {
+    Error("UNKNOWN_ERROR", "Invalid Date".into())
+}
+pub(crate) fn expiry(c: &Value) -> Result<Expiry> {
+    dates::date_millis(&js_field(c, "authorizedAt"))
+        .map(|ms| Expiry(ms + 182 * DAY_MS))
+        .ok_or_else(invalid_date)
 }
 pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
     validate_with(&Api::new(c), c).map(|name| Some(Value::String(name)))
@@ -297,7 +312,7 @@ pub(super) fn validate_with(api: &Api, c: &Value) -> Result<String> {
     let end = expiry(c);
     // An invalid timestamp is only formatted after /me succeeds. Provider
     // failures take precedence, while known expired logins skip /me.
-    let now = Utc::now();
+    let now = Utc::now().timestamp_millis();
     if let Ok(expires) = &end
         && SignIn::at(*expires, now) == SignIn::Expired
     {
@@ -305,20 +320,18 @@ pub(super) fn validate_with(api: &Api, c: &Value) -> Result<String> {
             "AUTH_EXPIRED",
             format!(
                 "Spotify sign-in expired on {} — reauth required",
-                expires.to_rfc3339_opts(SecondsFormat::Millis, true)
+                expires.iso()?
             ),
         ));
     }
     let v = api.get("/me")?;
     let expires = end?;
+    let label = expires.iso()?;
     let mut name = display_name(&v)
         .map(js_label)
         .unwrap_or_else(|| "undefined".into());
     if SignIn::at(expires, now) == SignIn::Warning {
-        name.push_str(&format!(
-            " ⚠ sign-in expires {}",
-            expires.to_rfc3339_opts(SecondsFormat::Millis, true)
-        ))
+        name.push_str(&format!(" ⚠ sign-in expires {label}"))
     }
     Ok(name)
 }

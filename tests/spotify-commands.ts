@@ -318,6 +318,8 @@ async function checkValidation(){
   const {SpotifyClient}=await import("../../src/plugins/spotify/client");
   const now=new Date().toISOString(),warn=new Date(Date.now()-175*86400000).toISOString();
   for(const [authorizedAt,scenario] of [[now,""],[now,"payload:{}"],[now,'payload:{"id":42}'],[warn,"sparse"],[warn,"blank-name"],[now,"forbidden"],
+    ["03/14/2020, 9:17:12 AM",""],["01-Jan-2020",""],["2020/01/01 04:30:00+0100",""],
+    ["-270000-01-02",""],["+270000-01-02",""],["+275760-09-13T00:00:00.000Z",""],["+275760-09-13T00:00:00.000Z","forbidden"],
     ["2020-01-01",""],["2020-02-01T04:30:12",""],["2020-02-01T04:30:12+0230",""],
     [now,"refused"],[now,"reset"],[now,"json:"],[now,"json:{"],[now,"json:bad"],[now,"json:<html>"],["invalid",""],["invalid","forbidden"],["",""]]){
     mode=scenario;
@@ -588,6 +590,9 @@ try{
     await check(["account","--json"],scenario);
   rmSync(dir,{recursive:true,force:true});
   for(const time of [
+    "03/14/2020, 9:17:12 AM","January 2, 2020, 10:34 AM","01-Jan-2020","Jan-02-2020","02-January-2020",
+    "2020/01/01 04:30:00+0100","1/2/2020 04:30:12Z","2020-01-02 10:34:12+01","2020-01-02 10:34:12-05",
+    "2020-01-02 10:34:12+24","2020-01-02 10:34:12+01:60","01.02.2020","2020.01.02",
     "03/14/26","January 2, 2020 10:34:12 GMT","2020-01-02 01:34:12 GMT+05:30",
     "Thu Jan 02 2020 10:00:00 GMT+0100 (Central European Standard Time)","20-01-02","2020-01-01 01:59:60",
     "2025-03-30T02:15","2025-10-26T02:15","2025-03-30T01:15Z","2025-10-26T02:15+01:00",

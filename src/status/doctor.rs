@@ -65,7 +65,7 @@ fn spotify_check(
     }
     let mut details = vec![];
     let mut failed = false;
-    let now = chrono::Utc::now();
+    let now = chrono::Utc::now().timestamp_millis();
     for entry in refs {
         let name = js_field(&row(entry), "profile");
         let name = name.as_str();
@@ -81,6 +81,7 @@ fn spotify_check(
             continue;
         }
         let end = crate::spotify::expiry(c)?;
+        let expires = end.iso()?;
         let status = match SignIn::at(end, now) {
             SignIn::Fresh => continue,
             SignIn::Warning => "expires",
@@ -89,10 +90,7 @@ fn spotify_check(
                 "expired"
             }
         };
-        details.push(format!(
-            "    {name}: {status} {}",
-            end.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        ));
+        details.push(format!("    {name}: {status} {expires}"));
     }
     if details.is_empty() {
         return Ok((
