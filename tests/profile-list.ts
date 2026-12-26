@@ -109,6 +109,21 @@ try{
      if(remote&&reads)assert(result.overlap);
    }
  }
+ // A single imported non-string name can still be displayed and used
+ // for a listing detail. Sorting can also fail before any detail read.
+ for(const labels of [[42],[42,"text"],["text",42],["text",null],["text",undefined]]){
+   const entries=labels.map(name=>({name,readOnly:true,description:"legacy"}));
+   const seeded=Bun.spawnSync(["bun","-e",`
+     import {updateVault} from "../src/vault/vault";
+     await updateVault(v=>{
+       v.config.profiles.github=${JSON.stringify(entries)};
+       v.credentials.github={"42":{username:"legacy-user"}};
+     });
+   `],{env});
+   assert.equal(seeded.exitCode,0,seeded.stderr.toString());
+   await compare(["profile","list","github"],false);
+   await compare(["github","profile","list","--strict"],false);
+ }
  mixed=true;
  for(const flags of [[],["--strict"]]){
    const result=await compare(["github","profile","list",...flags],true);

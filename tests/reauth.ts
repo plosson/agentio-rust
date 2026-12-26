@@ -23,6 +23,12 @@ function ok(...args:string[]) {
 }
 ok('vault','init','--no-migrate');
 const {updateVault,loadVault,clearVaultCache}=await import('../../src/vault/vault');
+// Direct selection preserves the imported identity like bulk renewal.
+for(const names of [[42],[false],[undefined],[null],[42,"42"],[null,undefined,"last"]]){
+  await updateVault(v=>{v.config.profiles.notes=names.map(name=>({name}))});
+  const args=["profile","reauth","notes"];
+  assert.deepEqual(run(args),run(args,true));
+}
 // Bulk renewal runs on the owner machine. A missing credential for a
 // service without a renewal hook should give setup instructions and continue.
 await updateVault(v=>{v.config.profiles.notes=[{name:'missing'}]});

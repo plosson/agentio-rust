@@ -175,6 +175,33 @@ fn check_profile(id: &str, name: &str, a: &Args, cat: &Value, source: Source<'_>
     Ok(result)
 }
 
+// The hub uses strict equality on the original JSON names before converting
+// a selected name to text for transport. Distinct arrays and objects in a
+// listing never share an identity, even when their contents are identical.
+#[derive(PartialEq, Eq, Hash)]
+enum RemoteName<'a> {
+    Missing,
+    Null,
+    Bool(bool),
+    Number(u64),
+    Text(&'a str),
+    Structured(usize),
+}
+
+fn remote_name((index, entry): (usize, &Value)) -> RemoteName<'_> {
+    match vault::name_value(entry) {
+        None => RemoteName::Missing,
+        Some(Value::Null) => RemoteName::Null,
+        Some(Value::Bool(b)) => RemoteName::Bool(*b),
+        Some(Value::Number(n)) => {
+            let value = n.as_f64().unwrap();
+            RemoteName::Number(if value == 0. { 0 } else { value.to_bits() })
+        }
+        Some(Value::String(s)) => RemoteName::Text(s),
+        Some(Value::Array(_) | Value::Object(_)) => RemoteName::Structured(index),
+    }
+}
+
 fn collect(
     mut report: Value,
     home: &Path,
@@ -199,18 +226,15 @@ fn collect(
     for id in ids {
         // The hub advertises stored credentials by service/name. Imported
         // duplicate entries share the grant but retain their own labels.
-        let entries = profiles[id].as_array().into_iter().flatten();
+        let entries = profiles[id].as_array().into_iter().flatten().enumerate();
         let stored = matches!(source, Source::Remote(..)).then(|| {
             entries
                 .clone()
-                .filter(|entry| js_truthy(&entry["hasCredentials"]))
-                .filter_map(vault::name)
+                .filter(|(_, entry)| js_truthy(&entry["hasCredentials"]))
+                .map(remote_name)
                 .collect::<std::collections::HashSet<_>>()
         });
-        for entry in entries {
-            if vault::name(entry).is_none() && matches!(source, Source::Remote(..)) {
-                return Err(config("Malformed profile"));
-            }
+        for (position, entry) in entries {
             let mut row = row(entry);
             let name = js_field(&row, "profile");
             let name = name.as_str();
@@ -232,7 +256,10 @@ fn collect(
                 other => other,
             };
             let missing = match source {
-                Source::Remote(..) => !stored.as_ref().unwrap().contains(name),
+                Source::Remote(..) => !stored
+                    .as_ref()
+                    .unwrap()
+                    .contains(&remote_name((position, entry))),
                 Source::Local(st) => {
                     let stored = &st.data["credentials"][id][name];
                     crate::usage::local_read(&st.path, id, name, a, stored);

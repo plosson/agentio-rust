@@ -103,6 +103,35 @@ impl Listing<'_> {
     }
 }
 
+// Both list commands sort with a.name.localeCompare(b.name). A legacy
+// value in the first position is coerced as an argument, while later names
+// must provide the method. A singleton never invokes the comparator.
+pub(crate) fn sorted_profiles(entries: &[Value]) -> Result<Vec<(String, &Value)>> {
+    let mut rows = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.is_null() {
+            return Err(Error(
+                "UNKNOWN_ERROR",
+                "Cannot destructure property 'name' from null or undefined value".into(),
+            ));
+        }
+        let name = crate::vault::name_value(entry);
+        if index > 0 {
+            match name {
+                None | Some(Value::Null) => return Err(js_missing_object(name, "a.name.localeCompare")),
+                Some(Value::String(_)) => {}
+                _ => return Err(Error("UNKNOWN_ERROR", "a.name.localeCompare is not a function. (In 'a.name.localeCompare(b.name)', 'a.name.localeCompare' is undefined)".into())),
+            }
+        }
+        rows.push((
+            name.map(js_label).unwrap_or_else(|| "undefined".into()),
+            entry,
+        ));
+    }
+    rows.sort_by(|a, b| compare_names(&a.0, &b.0));
+    Ok(rows)
+}
+
 pub fn list(svc: &str, a: &Args, entries: &[Value], source: Listing<'_>) -> Result<()> {
     if entries.is_empty() {
         println!(
@@ -111,21 +140,7 @@ pub fn list(svc: &str, a: &Args, entries: &[Value], source: Listing<'_>) -> Resu
         );
         return Ok(());
     }
-    let mut sorted: Vec<_> = entries
-        .iter()
-        .map(|e| {
-            if e.is_null() {
-                return Err(Error(
-                    "UNKNOWN_ERROR",
-                    "Cannot destructure property 'name' from null or undefined value".into(),
-                ));
-            }
-            name(e)
-                .map(|id| (id, e))
-                .ok_or_else(|| config("Malformed profile"))
-        })
-        .collect::<Result<_>>()?;
-    sorted.sort_by(|a, b| compare_names(a.0, b.0));
+    let sorted = sorted_profiles(entries)?;
     let mut failures = vec![];
     let format = crate::plugins::lookup(svc).and_then(|plugin| plugin.listing);
     // Keep local usage writes serial. Only the rendered strings and errors
@@ -140,13 +155,13 @@ pub fn list(svc: &str, a: &Args, entries: &[Value], source: Listing<'_>) -> Resu
             .map(|(id, _)| source.detail(format, svc, id, a))
             .collect(),
     };
-    for (&(id, e), result) in sorted.iter().zip(results) {
+    for ((id, e), result) in sorted.iter().zip(results) {
         let ro = read_only_marker(e);
         let desc = description_suffix(e);
         let extra = match result {
             Ok(info) => info,
             Err(error) => {
-                failures.push((error.0, id));
+                failures.push((error.0, id.as_str()));
                 format!(" - ERROR {}: {}", error.0, error.message())
             }
         };

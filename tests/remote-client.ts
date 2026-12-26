@@ -138,6 +138,19 @@ async function check(...args:string[]){
  catch(e){failures++;console.error(mode,args.join(" "),JSON.stringify({expected,actual}).slice(0,900))}
 }
 try{
+ // A hub may expose legacy names alongside newer text profiles. The
+ // listing determines presence before encoding a name into a request URL.
+ for(const names of [[42], [null], [undefined], [false], [["a"]], [{id:"x"}], [{id:"x"},{id:"x"}],
+                     [42,"42",42], ["a",42], [42,"a"], ["n","n"], [null,"null",undefined,"undefined"]]){
+   mode="names-"+JSON.stringify(names);
+   listingReply=()=>Response.json({canManageProfiles:true,profiles:names.map((name,i)=>({
+     service:"secrets",name,description:"entry "+i,hasCredentials:i===names.length-1
+   }))});
+   for(const args of [["status","--json"],["status","--json","--no-test"],["status"],["profile","list"],["secrets","profile","list"],["profile","reauth","secrets"]]){
+     await check(...args);
+   }
+ }
+ listingReply=undefined;
  for(mode of ["deep-list","deep-grant","deep-error"])await check("secrets","get","sample","--profile",name);
  for(mode of ["denied","legacy"]){
    await check("mcp","add","sample","invalid-url");

@@ -221,16 +221,13 @@ pub fn profiles(data: &Value, order: &Value, filter: Option<&str>) -> crate::cli
         if filter.is_some_and(|s| s != id) {
             continue;
         }
-        let mut entries = configured_list(&profiles[id])?.iter().collect::<Vec<_>>();
+        let entries = configured_list(&profiles[id])?;
         if entries.is_empty() {
             continue;
         }
         lines.push(format!("{id}:"));
-        entries.sort_by(|a, b| {
-            crate::cli::compare_names(name(a).unwrap_or_default(), name(b).unwrap_or_default())
-        });
-        for e in entries {
-            let mut line = format!("  {}", name(e).ok_or_else(unknown)?);
+        for (label, e) in crate::profiles::sorted_profiles(entries)? {
+            let mut line = format!("  {label}");
             line.push_str(crate::profiles::read_only_marker(e));
             line.push_str(&crate::profiles::description_suffix(e));
             lines.push(line);

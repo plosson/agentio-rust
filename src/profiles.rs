@@ -80,7 +80,10 @@ pub fn resolve<'a>(data: &'a Value, svc: &str, a: &Args) -> Result<&'a Value> {
             "Multiple {svc} profiles exist: {}.\nSuggestion: Use --profile <name> to pick one.",
             entries
                 .iter()
-                .filter_map(name)
+                .map(|entry| crate::vault::name_value(entry)
+                    .filter(|value| !value.is_null())
+                    .map(js_label)
+                    .unwrap_or_default())
                 .collect::<Vec<_>>()
                 .join(", ")
         ))),
@@ -612,9 +615,9 @@ fn display_name(svc: &str) -> String {
     .into()
 }
 mod listing;
-pub(crate) use listing::{Detail, Listing, list};
+pub(crate) use listing::{Detail, Listing, list, sorted_profiles};
 
-pub fn renewal_name(data: &Value, a: &Args) -> Result<String> {
+pub fn renewal_name<'a>(data: &'a Value, a: &Args) -> Result<Option<&'a Value>> {
     let svc = a.arg(0)?;
     let requested = a.pos.get(1).filter(|id| !id.is_empty());
     let mut args = Args::default();
@@ -635,9 +638,12 @@ pub fn renewal_name(data: &Value, a: &Args) -> Result<String> {
             format!("{message}\nSuggestion: Add one with: agentio profile add {svc}"),
         )
     })?;
-    name(selected)
-        .map(str::to_owned)
-        .ok_or_else(|| config("Malformed profile"))
+    // A null name enters Bun's unresolved branch without a list of
+    // alternatives. A missing property remains undefined instead.
+    match crate::vault::name_value(selected) {
+        Some(Value::Null) => Err(js_missing_object(None, "names.join")),
+        value => Ok(value),
+    }
 }
 /// Global profile commands share the registered service list. Orphaned
 /// profiles remain listable and removable after a plugin is uninstalled.
@@ -779,8 +785,8 @@ pub fn merge_renewal(existing: &Value, mut replacement: Value) -> Value {
     replacement
 }
 pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
-    let id = renewal_name(&store.data, a)?;
-    renew_selected(store, a, cat, Some(&Value::String(id)))
+    let selected = renewal_name(&store.data, a)?.cloned();
+    renew_selected(store, a, cat, selected.as_ref())
 }
 
 // A bulk selection is already resolved. Never interpret an imported empty
