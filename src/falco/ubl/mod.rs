@@ -22,7 +22,11 @@ impl<'a> Field<'a> {
         }))
     }
     fn value(self, path: &str) -> &'a str {
-        self.at(path).0.and_then(|n| n.text()).unwrap_or("").trim()
+        self.at(path)
+            .0
+            .and_then(|n| n.text())
+            .unwrap_or("")
+            .trim_matches(crate::cli::js_space)
     }
     fn attr(self, key: &str) -> &'a str {
         self.0.and_then(|n| n.attribute(key)).unwrap_or("")
@@ -51,16 +55,16 @@ fn date(s: &str) -> String {
     }
 }
 fn number(s: &str) -> String {
-    s.parse::<f64>()
-        .map(|n| n.to_string())
-        .unwrap_or_else(|_| s.to_string())
+    crate::cli::numeric_option(s)
+        .map(crate::cli::decimal_string)
+        .unwrap_or_else(|| "NaN".into())
 }
 fn money(s: &str, currency: &str) -> String {
     if s.is_empty() {
         return "—".into();
     }
-    match s.parse::<f64>() {
-        Ok(n) if n.is_finite() => format!("{n:.2} {currency}"),
+    match crate::cli::numeric_option(s) {
+        Some(n) if n.is_finite() => format!("{} {currency}", crate::cli::fixed_two(n)),
         _ => format!("{s} {currency}"),
     }
 }
@@ -87,7 +91,7 @@ fn party(d: &mut Layout, p: Field, x: f32) {
         ("", name(p)),
         ("", a.value("StreetName")),
         ("", a.value("AdditionalStreetName")),
-        ("", city.trim()),
+        ("", city.trim_matches(crate::cli::js_space)),
         ("", a.value("Country/IdentificationCode")),
         ("VAT: ", vat),
         ("Reg. #: ", if reg == vat { "" } else { reg }),
@@ -102,21 +106,7 @@ fn party(d: &mut Layout, p: Field, x: f32) {
         }
         let size = if i == 0 { 10. } else { 9. };
         let full = format!("{prefix}{s}");
-        let mut line = String::new();
-        let mut used = 0;
-        for c in full.chars() {
-            used += width(c, i == 0);
-            if used as f32 * size > 247600. {
-                used = used - width(c, i == 0) + 1000;
-                while used as f32 * size > 247600. {
-                    let Some(last) = line.pop() else { break };
-                    used -= width(last, i == 0);
-                }
-                line.push('…');
-                break;
-            }
-            line.push(c);
-        }
+        let line = pdf::truncate(&full, size, i == 0, 247.64);
         d.put(x, &line, size, i == 0, if i >= 5 { MUTED } else { INK });
         d.y -= size + 2.;
     }
@@ -148,7 +138,7 @@ fn table(d: &mut Layout, root: Field, credit: bool, currency: &str) {
             row.value("Item/Description"),
             row.value("Note"),
         ]);
-        let lines = wrap(desc, 258);
+        let lines = wrap(desc, 258.);
         let qty = if credit {
             "CreditedQuantity"
         } else {
@@ -165,17 +155,19 @@ fn table(d: &mut Layout, root: Field, credit: bool, currency: &str) {
         } else {
             format!("{}%", number(tax))
         };
-        d.space((lines.len().clamp(1, 65) * 11 + 8) as f32);
+        // A fresh A4 page has 745.89 points between margins. Leave 8 for row padding.
+        const PAGE_LINES: usize = 67;
+        let height = (lines.len().min(PAGE_LINES) * 11 + 4).max(12) as f32;
+        d.space(height + 4.);
+        let top = d.y;
         d.y -= 10.;
         d.put(COL[0], &(i + 1).to_string(), 9., false, INK);
-        d.put(
-            COL[1],
-            lines.first().map_or("", String::as_str),
-            9.,
-            false,
-            INK,
-        );
-        d.put(COL[2], q.trim(), 9., false, INK);
+        for (index, line) in lines.iter().take(PAGE_LINES).enumerate() {
+            d.y = top - 10. - index as f32 * 11.;
+            d.put(COL[1], line, 9., false, INK);
+        }
+        d.y = top - 10.;
+        d.put(COL[2], q.trim_matches(crate::cli::js_space), 9., false, INK);
         d.put(
             COL[3],
             &money(first(&[row.value("Price/PriceAmount"), "0"]), currency),
@@ -191,7 +183,8 @@ fn table(d: &mut Layout, root: Field, credit: bool, currency: &str) {
             false,
             INK,
         );
-        for line in lines.iter().skip(1) {
+        d.y = top - height + 5.;
+        for line in lines.iter().skip(PAGE_LINES) {
             d.space(16.);
             d.y -= 11.;
             d.put(COL[1], line, 9., false, INK);
@@ -278,7 +271,7 @@ fn payment(d: &mut Layout, p: Field) {
         p.at("InstructionID").attr("schemeID"),
         if structured { "structured" } else { "free" },
     ]);
-    d.space(78.);
+    d.space(60.);
     d.y -= 6.;
     d.rule();
     d.y -= 12.;
@@ -365,7 +358,7 @@ pub(super) fn render(node: Node) -> Result<Vec<u8>> {
     d.y = d.y.min(end) - 12.;
     let note = root.value("Note");
     if !note.is_empty() {
-        for l in wrap(note, 515).iter().take(4) {
+        for l in wrap(note, 515.28).iter().take(4) {
             d.put(40., l, 9., false, MUTED);
             d.y -= 11.;
         }
@@ -390,14 +383,22 @@ mod tests {
     #[test]
     fn long_words_wrap_without_loss() {
         let text = "€".repeat(300);
-        let lines = wrap(&text, 258);
+        let lines = wrap(&text, 258.);
         assert!(lines.len() > 1);
         assert_eq!(lines.join(""), text);
     }
     #[test]
     #[ignore = "requires the pinned Bun reference in the Docker dev image"]
     fn compare_bun() {
-        use std::process::Command;
+        let measurements = std::process::Command::new("bun")
+            .arg("tests/ubl-metrics.ts")
+            .output()
+            .unwrap();
+        assert!(measurements.status.success());
+        assert!(
+            measurements.stdout == include_bytes!("pdf/metrics.rs"),
+            "Regenerate Helvetica metrics with tests/ubl-metrics.ts"
+        );
         let dir = tempfile::tempdir().unwrap();
         for (kind, count, qty) in [
             ("Invoice", 95, "InvoicedQuantity"),
@@ -421,21 +422,39 @@ mod tests {
             </{kind}>"#,
                 line.repeat(count)
             );
-            let doc = roxmltree::Document::parse(&xml).unwrap();
-            std::fs::write(dir.path().join("input.xml"), xml.as_bytes()).unwrap();
-            std::fs::write(
-                dir.path().join("output.pdf"),
-                render(doc.root_element()).unwrap(),
-            )
-            .unwrap();
-            assert!(
-                Command::new("bun")
-                    .arg("tests/ubl.ts")
-                    .arg(dir.path())
-                    .status()
-                    .unwrap()
-                    .success()
-            );
+            compare_pdf(&dir, &xml);
         }
+        let description = "AVANT WAVE Design &amp; développement – atelier ".repeat(4);
+        let line = format!(
+            r#"<InvoiceLine><InvoicedQuantity unitCode="DAY">1.25</InvoicedQuantity><LineExtensionAmount currencyID="USD">0.125</LineExtensionAmount><Item><Name>{description}</Name></Item><Price><PriceAmount>1.125</PriceAmount></Price></InvoiceLine>"#
+        );
+        let xml = format!(
+            r#"<Invoice><ID>123–A</ID><AccountingSupplierParty><Party><PartyName><Name>AVATAR Wide Works &amp; Associates — International Design Studio</Name></PartyName></Party></AccountingSupplierParty>
+        <Note>{description}</Note>{}<LegalMonetaryTotal><PayableAmount>-10.125</PayableAmount></LegalMonetaryTotal></Invoice>"#,
+            line.repeat(27)
+        );
+        compare_pdf(&dir, &xml);
+        compare_pdf(
+            &dir,
+            "<CreditNote><ID>B-42</ID><CreditNoteLine><Item/></CreditNoteLine><LegalMonetaryTotal><PayableAmount>0</PayableAmount></LegalMonetaryTotal></CreditNote>",
+        );
+    }
+    fn compare_pdf(dir: &tempfile::TempDir, xml: &str) {
+        use std::process::Command;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        std::fs::write(dir.path().join("input.xml"), xml.as_bytes()).unwrap();
+        std::fs::write(
+            dir.path().join("output.pdf"),
+            render(doc.root_element()).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            Command::new("bun")
+                .arg("tests/ubl.ts")
+                .arg(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 }

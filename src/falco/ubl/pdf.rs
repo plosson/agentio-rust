@@ -6,81 +6,124 @@ pub const MUTED: &str = "0.45 0.45 0.45";
 pub const ACCENT: &str = "0.1 0.35 0.6";
 const TOP: f32 = 793.89;
 
+mod metrics;
+struct Metrics {
+    widths: &'static [u16; 256],
+    rows: &'static [u16; 256],
+    columns: &'static [u8; 256],
+    kern: &'static [i16],
+}
+fn font(bold: bool) -> &'static Metrics {
+    if bold {
+        &metrics::BOLD
+    } else {
+        &metrics::REGULAR
+    }
+}
+impl Metrics {
+    // Pair adjustments and advances are in thousandths of an em.
+    fn advance(&self, prev: u8, next: u8) -> u64 {
+        let adjustment = if prev == 0 {
+            0
+        } else {
+            self.kern[self.rows[prev as usize] as usize + self.columns[next as usize] as usize]
+        };
+        (i32::from(self.widths[next as usize]) + i32::from(adjustment)) as u64
+    }
+    fn measure(&self, s: &str) -> u64 {
+        let mut prev = 0;
+        glyphs(s)
+            .map(|next| {
+                let step = self.advance(prev, next);
+                prev = next;
+                step
+            })
+            .sum()
+    }
+}
+fn winansi(c: char) -> u8 {
+    match c {
+        ' '..='~' | '\u{a0}'..='ÿ' => c as u8,
+        _ => "€?‚ƒ„…†‡ˆ‰Š‹Œ?Ž??‘’“”•–—˜™š›œ?žŸ"
+            .chars()
+            .position(|v| v == c)
+            .map_or(b'?', |i| 128 + i as u8),
+    }
+}
+fn glyphs(s: &str) -> impl Iterator<Item = u8> + '_ {
+    s.chars().filter(|c| !c.is_control()).map(winansi)
+}
 fn hex(s: &str) -> String {
     let mut out = String::new();
-    for c in s.chars().filter(|c| !c.is_control()) {
-        let b = match c {
-            ' '..='~' | '\u{a0}'..='ÿ' => c as u8,
-            _ => "€?‚ƒ„…†‡ˆ‰Š‹Œ?Ž??‘’“”•–—˜™š›œ?žŸ"
-                .chars()
-                .position(|v| v == c)
-                .map_or(b'?', |i| 128 + i as u8),
-        };
+    for b in glyphs(s) {
         write!(out, "{b:02X}").unwrap();
     }
     out
 }
-
-// Widths in thousandths of an em, used for the numeric columns and wrapping.
-pub(super) fn width(c: char, bold: bool) -> u32 {
-    match c {
-        ' ' | '.' | ',' | ':' | ';' | '/' => 278,
-        'i' | 'j' | 'l' | 'I' => {
-            if bold {
-                278
-            } else {
-                222
-            }
-        }
-        'f' | 't' => {
-            if bold {
-                333
-            } else {
-                278
-            }
-        }
-        'r' | '(' | ')' | '-' => 333,
-        'm' => 833,
-        'w' => 722,
-        'W' => 944,
-        'M' => 833,
-        'A' | 'B' | 'E' | 'K' | 'P' | 'S' | 'V' | 'X' | 'Y' => 667,
-        'C' | 'D' | 'H' | 'N' | 'R' | 'U' => 722,
-        'O' | 'G' | 'Q' => 778,
-        'F' | 'T' | 'Z' => 611,
-        's' | 'v' | 'x' | 'y' | 'z' | 'c' | 'k' | 'J' => 500,
-        '%' => 889,
-        '—' | '…' => 1000,
-        _ => 556,
+fn metadata(s: &str) -> String {
+    let mut out = String::from("FEFF");
+    for unit in s.encode_utf16() {
+        write!(out, "{unit:04X}").unwrap();
     }
+    out
 }
-pub fn wrap(s: &str, points: u32) -> Vec<String> {
-    let max = points * 1000 / 9;
+
+pub(super) fn truncate(s: &str, size: f32, bold: bool, points: f64) -> String {
+    let font = font(bold);
+    let max = (points * 1000. / size as f64) as u64;
+    let mut prev = 0;
+    let mut used = 0;
+    let mut end = 0;
+    for (i, c) in s.char_indices().filter(|(_, c)| !c.is_control()) {
+        let next = winansi(c);
+        used += font.advance(prev, next);
+        if used > max {
+            return format!("{}…", &s[..end]);
+        }
+        if used + font.advance(next, winansi('…')) <= max {
+            end = i + c.len_utf8();
+        }
+        prev = next;
+    }
+    s.to_owned()
+}
+pub fn wrap(s: &str, points: f64) -> Vec<String> {
+    let max = (points * 1000. / 9.) as u64;
+    let font = font(false);
     let mut lines = Vec::new();
     let mut line = String::new();
     let mut used = 0;
-    for word in s.split_whitespace() {
-        let len = word
-            .chars()
-            .map(|c| width(c, false))
-            .fold(0u32, u32::saturating_add);
+    let mut prev = 0;
+    for word in s.split(crate::cli::js_space).filter(|w| !w.is_empty()) {
         if !line.is_empty() {
-            if len.saturating_add(used + 278) > max {
-                lines.push(std::mem::take(&mut line));
-                used = 0;
-            } else {
+            let space = font.advance(prev, b' ');
+            let mut last = b' ';
+            let fits = glyphs(word).try_fold(used + space, |total, next| {
+                let width = total + font.advance(last, next);
+                last = next;
+                (width <= max).then_some(width)
+            });
+            if let Some(width) = fits {
+                used = width;
+                prev = last;
                 line.push(' ');
-                used += 278;
+                line.push_str(word);
+                continue;
             }
+            lines.push(std::mem::take(&mut line));
+            used = 0;
+            prev = 0;
         }
-        for c in word.chars() {
-            let w = width(c, false);
-            if used + w > max {
+        for c in word.chars().filter(|c| !c.is_control()) {
+            let next = winansi(c);
+            if used + font.advance(prev, next) > max && !line.is_empty() {
                 lines.push(std::mem::take(&mut line));
                 used = 0;
+                prev = 0;
             }
             line.push(c);
-            used += w;
+            used += font.advance(prev, next);
+            prev = next;
         }
     }
     if !line.is_empty() {
@@ -124,7 +167,7 @@ impl Layout {
     // A negative x marks the right edge of a right-aligned cell.
     pub fn put(&mut self, x: f32, s: &str, size: f32, bold: bool, color: &str) {
         let x = if x < 0. {
-            -x - s.chars().map(|c| width(c, bold) as f32).sum::<f32>() * size / 1000.
+            -x - font(bold).measure(s) as f32 * size / 1000.
         } else {
             x
         };
@@ -140,11 +183,16 @@ impl Layout {
         }
     }
     pub fn finish(self, title: &str, author: &str) -> Vec<u8> {
+        let author = if author.is_empty() {
+            String::new()
+        } else {
+            format!("/Author <{}>", metadata(author))
+        };
         let mut objects=vec![
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),String::new(),
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>".into(),
-            format!("<< /Title <{}> /Author <{}> /Creator (agentio) /Producer (agentio) >>",hex(title),hex(author)),
+            format!("<< /Title <{}> {author} /Creator (agentio) /Producer (agentio) >>",metadata(title)),
         ];
         let mut kids = vec![];
         for stream in self.pages {

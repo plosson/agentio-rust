@@ -10,7 +10,15 @@ async function inspect(data: Uint8Array) {
     const text = streams.flatMap(ref => {
       const stream = doc.context.lookup(ref, PDFRawStream);
       const raw = Buffer.from(decodePDFRawStream(stream).decode()).toString("ascii");
-      return Array.from(raw.matchAll(/<([a-fA-F0-9]+)>\s*Tj/g), ([, hex]) => Buffer.from(hex,"hex").toString("latin1"));
+      return Array.from(raw.matchAll(/\bBT\s+([\s\S]*?)\s+ET\b/g), ([,block]) => {
+        const glyphs=block.match(/<([a-fA-F0-9]*)>\s*Tj/);
+        if(!glyphs?.[1])return;
+        const [,font,size]=block.match(/\/(\S+)\s+([\d.]+)\s+Tf/)!;
+        const [,x,y]=block.match(/([-\d.]+)\s+([-\d.]+)\s+T[md]/)!;
+        const [,color]=block.match(/([\d.]+\s+[\d.]+\s+[\d.]+)\s+rg/)!;
+        return {value:Buffer.from(glyphs[1],"hex").toString("latin1"),bold:font==="B"||font.startsWith("Helvetica-Bold"),
+          size:Number(size),color,x:Number(x),y:Number(y)};
+      }).filter(t=>t!==undefined);
     });
     assert.ok(text.length);
     return { text, ...page.getSize() };
@@ -20,4 +28,19 @@ async function inspect(data: Uint8Array) {
 const dir = process.argv[2];
 const expected = await renderUblXmlToPdf(await Bun.file(dir+"/input.xml").text());
 const actual = await Bun.file(dir+"/output.pdf").bytes();
-assert.deepEqual(await inspect(actual), await inspect(expected));
+const a=await inspect(actual),b=await inspect(expected);
+assert.equal(a.pages.length,b.pages.length);
+for(const [i,page] of b.pages.entries()){
+  const native=a.pages[i];
+  assert.equal(native.text.length,page.text.length,"text runs on page "+(i+1));
+  for(const [j,run] of page.text.entries()){
+    const item=native.text[j];
+    for(const axis of ["x","y"] as const){
+      assert(Math.abs(item[axis]-run[axis])<0.006,
+        "Page "+(i+1)+", "+run.value+" "+axis+": "+item[axis]+" vs "+run[axis]);
+      item[axis]=run[axis];
+    }
+    assert.deepEqual(item,run);
+  }
+}
+assert.deepEqual(a,b);
