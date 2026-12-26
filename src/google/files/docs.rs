@@ -37,11 +37,64 @@ pub fn prepare(a: &mut Args) -> Result<()> {
     Ok(())
 }
 
-fn flatten<'a>(tabs: &'a [Value], depth: usize, out: &mut Vec<(usize, &'a Value)>) {
-    for tab in tabs {
-        out.push((depth, tab));
-        flatten(items(tab, "childTabs"), depth + 1, out)
+// Preserve Bun's diagnostics for invalid tab collections. Treat absent
+// tabs as empty, but never silently approve a malformed replacement.
+const BAD_TABS: &str = r#"tabs.flatMap is not a function. (In 'tabs.flatMap((tab) => [
+      {
+        id: tab.tabProperties?.tabId ?? "",
+        title: tab.tabProperties?.title ?? "",
+        depth
+      },
+      ...this.flattenTabs(tab.childTabs ?? [], depth + 1)
+    ])', 'tabs.flatMap' is undefined)"#;
+
+fn flatten<'a>(
+    tabs: &'a Value,
+    depth: usize,
+    out: &mut Vec<(usize, &'a Value)>,
+    find: Option<&str>,
+) -> Result<bool> {
+    if tabs.is_null() {
+        return Ok(false);
     }
+    let Some(rows) = tabs.as_array() else {
+        let msg = if find.is_some() {
+            if tabs.is_object() {
+                "{} is not iterable".into()
+            } else {
+                format!("{tabs} is not iterable")
+            }
+        } else {
+            BAD_TABS.into()
+        };
+        return Err(Error("UNKNOWN_ERROR", msg));
+    };
+    for tab in rows {
+        if tab.is_null() {
+            return Err(Error(
+                "UNKNOWN_ERROR",
+                "null is not an object (evaluating 'tab.tabProperties')".into(),
+            ));
+        }
+        out.push((depth, tab));
+        if find.is_some_and(|id| tab["tabProperties"]["tabId"] == id)
+            || flatten(&tab["childTabs"], depth + 1, out, find)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+fn tabs<'a>(doc: &'a Value, find: Option<&str>) -> Result<Vec<(usize, &'a Value)>> {
+    if doc.is_null() {
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            "null is not an object (evaluating 'document.tabs')".into(),
+        ));
+    }
+    let mut result = vec![];
+    flatten(&doc["tabs"], 0, &mut result, find)?;
+    Ok(result)
 }
 fn suggestions<'a>(v: &'a Value, ids: &mut HashSet<&'a str>) {
     match v {
@@ -82,10 +135,29 @@ fn open_comments(drive: &Client, file: &str) -> Result<usize> {
             Value::Null,
             INSPECT,
         )?;
-        open += items(&v, "comments")
-            .iter()
-            .filter(|c| c["resolved"] != true)
-            .count();
+        let invalid_page =
+            |message: &str| Error("API_ERROR", format!("Failed to {INSPECT}: {message}"));
+        if v.is_null() {
+            return Err(invalid_page(
+                "null is not an object (evaluating 'response.data.comments')",
+            ));
+        }
+        if !v["comments"].is_null() && !v["comments"].is_array() {
+            return Err(invalid_page(
+                "Spread syntax requires ...iterable[Symbol.iterator] to be a function",
+            ));
+        }
+        for comment in items(&v, "comments") {
+            if comment.is_null() {
+                return Err(Error(
+                    "UNKNOWN_ERROR",
+                    "null is not an object (evaluating 'comment.resolved')".into(),
+                ));
+            }
+            if !js_truthy(&comment["resolved"]) {
+                open += 1;
+            }
+        }
         let next = text(&v, "nextPageToken");
         if next.is_empty() {
             break;
@@ -99,43 +171,87 @@ fn open_comments(drive: &Client, file: &str) -> Result<usize> {
     Ok(open)
 }
 
-fn check_replace(api: &Client, drive: &Client, file: &str, force: bool) -> Result<()> {
-    // Drive can apply media even on a failed upload. Always probe with metadata alone.
-    let probe = || {
+// The access probe is an empty metadata patch. The inspection workers
+// never receive the Markdown or issue a media write.
+fn probe(drive: &Client, file: &str) -> Result<()> {
+    Document
+        .request(
+            drive,
+            "PATCH",
+            &format!("/files/{file}?fields=id"),
+            json!({}),
+            "check write access to document",
+        )
+        .map(|_| ())
+}
+
+enum Inspection {
+    Access,
+    DocumentData(Value),
+    OpenComments(usize),
+}
+
+fn inspect(api: &Client, drive: &Client, file: &str) -> Result<(Value, usize)> {
+    // Promise.all reports the first failure. Scoped threads would join the
+    // other requests before returning it, even on a stalled comments page.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let launch = |client: &Client, check: fn(&Client, &str) -> Result<Inspection>| -> Result<()> {
+        let tx = tx.clone();
+        let base = client.base.to_owned();
+        let token = client
+            .token
+            .as_deref()
+            .map(|s| zeroize::Zeroizing::new(s.to_owned()));
+        let file = file.to_owned();
+        std::thread::Builder::new().spawn(move || {
+            let client = Client {
+                base: &base,
+                token: token.as_ref().map(|t| Cow::Borrowed(t.as_str())),
+            };
+            let _ = tx.send(check(&client, &file));
+        })?;
+        Ok(())
+    };
+    launch(drive, |client, file| {
+        probe(client, file).map(|_| Inspection::Access)
+    })?;
+    launch(api, |client, file| {
         Document
             .request(
-                drive,
-                "PATCH",
-                &format!("/files/{file}?fields=id"),
-                json!({}),
-                "check write access to document",
-            )
-            .map(|_| ())
-    };
-    if force {
-        return probe();
-    }
-    // The three checks are independent. Never send media until all have succeeded.
-    let (doc, open) = std::thread::scope(|scope| -> Result<_> {
-        let comments = scope.spawn(|| open_comments(drive, file));
-        let document = scope.spawn(|| {
-            Document.request(
-                api,
+                client,
                 "GET",
                 &format!("/{file}?includeTabsContent=true&suggestionsViewMode=SUGGESTIONS_INLINE"),
                 Value::Null,
                 INSPECT,
             )
-        });
-        probe()?;
-        let failed = |_| config("Document inspection failed");
-        Ok((
-            document.join().map_err(failed)??,
-            comments.join().map_err(failed)??,
-        ))
+            .map(Inspection::DocumentData)
     })?;
-    let mut tabs = vec![];
-    flatten(items(&doc, "tabs"), 0, &mut tabs);
+    launch(drive, |client, file| {
+        open_comments(client, file).map(Inspection::OpenComments)
+    })?;
+    drop(tx);
+    let mut access = false;
+    let mut doc = None;
+    let mut open = None;
+    for response in rx {
+        match response? {
+            Inspection::Access => access = true,
+            Inspection::DocumentData(data) => doc = Some(data),
+            Inspection::OpenComments(count) => open = Some(count),
+        }
+    }
+    match (access, doc, open) {
+        (true, Some(doc), Some(open)) => Ok((doc, open)),
+        _ => Err(config("Document inspection failed")),
+    }
+}
+
+fn check_replace(api: &Client, drive: &Client, file: &str, force: bool) -> Result<()> {
+    if force {
+        return probe(drive, file);
+    }
+    let (doc, open) = inspect(api, drive, file)?;
+    let tabs = tabs(&doc, None)?;
     let mut losses = vec![];
     if tabs.len() > 1 {
         losses.push(format!("{} tabs (all but one are deleted)", tabs.len()));
@@ -300,9 +416,10 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                 Value::Null,
                 action,
             )?;
-            let mut tabs = vec![];
-            flatten(items(&doc, "tabs"), 0, &mut tabs);
             if op == "tabs" {
+                let tabs = tabs(&doc, None).map_err(|Error(_, msg)| {
+                    Error("API_ERROR", format!("Failed to {action}: {msg}"))
+                })?;
                 if tabs.is_empty() {
                     println!("No tabs found (document has a single untitled tab)");
                 } else {
@@ -318,6 +435,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                     );
                 }
             } else if let Some(t) = tab_id {
+                let tabs = tabs(&doc, Some(t))?;
                 let tab = tabs
                     .iter()
                     .find(|(_, v)| v["tabProperties"]["tabId"] == t)
@@ -340,9 +458,9 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                             format!("Tab not found: {t}\nSuggestion: {hint}"),
                         )
                     })?;
-                println!("{:#}", tab.1["documentTab"]);
+                println!("{}", js_json(&tab.1["documentTab"], true));
             } else {
-                println!("{doc:#}");
+                println!("{}", js_json(&doc, true));
             }
         }
         _ => return Err(invalid("Unknown Docs command")),

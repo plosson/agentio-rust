@@ -1,3 +1,4 @@
+import {strict as assert} from "node:assert";
 import {mock} from "bun:test";
 import {mkdtempSync} from "node:fs";
 import {drive} from "@googleapis/drive";
@@ -12,7 +13,18 @@ const complex={tabs:[{...tab,childTabs:[{
   tabProperties:{tabId:"child",title:"More"},
   documentTab:{body:{content:[{suggestedInsertionIds:["x"]},{suggestedDeletionIds:["x"]},{suggestedTextStyleChanges:{y:{}}}]}}
 }]}]};
-let inspections=0;
+let inspections=0,barrier=false;
+function race(){
+  return {started:0,ready:Promise.withResolvers<void>(),release:Promise.withResolvers<void>(),timedOut:false};
+}
+let round=race();
+function verifyFailure(){
+  round.release.resolve();
+  assert.equal(round.started,3);
+  assert(!round.timedOut,"failed update waited for the other checks");
+  assert(!calls.some((r:any)=>r.path.startsWith("/upload/")),"unexpected media upload");
+  round=race();
+}
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=u.pathname;
@@ -26,7 +38,23 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }else if(type.startsWith("text/markdown")) body={markdown:text};
   else body=text?JSON.parse(text):null;
   calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
-  if(path.includes("/parallel") && !path.startsWith("/upload/")){
+  const racing=path.match(/\/race-(access|document|comments)(?:\/comments)?$/);
+  if(racing && !path.startsWith("/upload/")){
+    const current=round;
+    const task=req.method==="PATCH"?"access":path.endsWith("/comments")?"comments":"document";
+    if(++current.started===3)current.ready.resolve();
+    const timeout=()=>Bun.sleep(1500).then(()=>false);
+    if(!await Promise.race([current.ready.promise.then(()=>true),timeout()]))current.timedOut=true;
+    if(task===racing[1]){
+      const status=task==="document"?404:task==="comments"?429:403;
+      return Response.json({error:{message:"First error"}},{status});
+    }
+    if(!await Promise.race([current.release.promise.then(()=>true),timeout()]))current.timedOut=true;
+    return Response.json({error:{message:"Delayed failure"}},{status:500});
+  }
+  // Ensure the other checks have reached the server before returning an
+  // error. The CLI may exit as soon as the first response fails.
+  if((barrier||path.includes("/parallel")) && !path.startsWith("/upload/") && !u.searchParams.has("pageToken")){
     const group=Math.floor(inspections++/3);
     const deadline=Date.now()+2000;
     while(inspections<3*(group+1) && Date.now()<deadline)await Bun.sleep(5);
@@ -51,10 +79,22 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/files") && u.searchParams.get("pageSize")==="13")return Response.json({files:[{id:"first"},{id:null}]});
   if(path.endsWith("/files"))return Response.json({files:[{id:"work",owners:[{emailAddress:"a@example.org"}]},{id:"two",name:"Sample",webViewLink:"https://fixture.invalid/docs",modifiedTime:"2026-03-26"}]});
   if(path.endsWith("/comments")){
+    if(path.endsWith("/nocomments/comments"))return Response.json(null);
+    if(path.endsWith("/badcomments/comments"))return Response.json({comments:{}});
+    if(path.endsWith("/nullcomment/comments"))return Response.json({comments:[null]});
+    if(path.endsWith("/badpage/comments"))return Response.json(u.searchParams.has("pageToken")?
+      {comments:{}}:{comments:[{resolved:true}],nextPageToken:"second"});
+    if(path.endsWith("/closed/comments"))return Response.json({comments:[{resolved:1}]});
     if(path.includes("/complex/"))return Response.json(u.searchParams.has("pageToken")?{comments:[{}]}:{comments:[{resolved:true},{resolved:false}],nextPageToken:"more"});
     return Response.json({comments:[{resolved:true}]});
   }
   if(path.endsWith(":batchUpdate"))return Response.json({replies:[{}, {insertText:{}}]});
+  if(path.endsWith("/numbers"))return new Response('{"tabs":[{"tabProperties":{"tabId":"id"},"documentTab":{"width":1.0,"scale":1e-6,"offset":1e-7,"map":{"22":"a","3":"b"}}}]}',{headers:{"content-type":"application/json"}});
+  if(path.endsWith("/early"))return Response.json({tabs:[tab,null]});
+  if(path.endsWith("/nodoc"))return Response.json(null);
+  if(path.endsWith("/badtabs"))return Response.json({tabs:{}});
+  if(path.endsWith("/badchild"))return Response.json({tabs:[{...tab,childTabs:{}}]});
+  if(path.endsWith("/nulltab"))return Response.json({tabs:[null]});
   if(path.endsWith("/complex"))return Response.json(complex);
   if(path.endsWith("/empty"))return Response.json({});
   return Response.json({tabs:[tab],suggestionsViewMode:"SUGGESTIONS_INLINE",suggestedDeletionIds:[]});
@@ -70,6 +110,21 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const task of ["access","document","comments"]){
+    await check(["update","race-"+task,"--content","New"],{resetFiles:verifyFailure});
+    verifyFailure();
+  }
+  for(const file of ["badcomments","badpage","nullcomment","badtabs","badchild","nulltab","nodoc","nocomments"]){
+    barrier=true;
+    await check(["update",file,"--content","New"]);
+    barrier=false;
+    assert(!calls.some((r:any)=>r.path.startsWith("/upload/")));
+    if(["badtabs","badchild","nulltab"].includes(file)){
+      await check(["tabs",file]);
+      await check(["structure",file,"--tab","missing"]);
+    }
+  }
+  await check(["update","closed","--content","New"]);
   const dir=mkdtempSync("/tmp/google-docs-");
   await Bun.write(dir+"/body.md",sample);
   await Bun.write(dir+"/requests.json","[{}]");
@@ -89,6 +144,8 @@ try{
     ["batch","work","--file",dir+"/requests.json"],
     ["list","--query","name contains 'office'","--limit","101"],
     ["tabs","complex"],["tabs","empty"],["get","work"],
+    ["structure","numbers","--all-tabs"],["structure","numbers","--tab","id"],
+    ["structure","early","--tab","main"],["structure","early","--all-tabs"],
     ["structure","work"],["structure","complex","--all-tabs"],
     ["structure","complex","--tab","child"],["structure","complex","--tab","missing"],["structure","empty","--tab","missing"],
     ["batch","work","--requests-json",'[{"insertText":{"text":"Hello"}}]'],
