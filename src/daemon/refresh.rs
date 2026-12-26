@@ -64,8 +64,13 @@ impl Job {
     pub fn supported(svc: &str, data: &Value, extensions: &Value) -> bool {
         crate::lifecycle::supported(svc, data, extensions)
     }
-    pub fn start(home: &Path, service: String, name: String) -> Result<Self> {
-        Self::start_with(home, service, name, Refresh::Hub, Default::default())
+    pub fn start(
+        home: &Path,
+        service: String,
+        name: String,
+        runtime: crate::external::Runtime,
+    ) -> Result<Self> {
+        Self::start_with(home, service, name, Refresh::Hub, runtime)
     }
     pub fn start_with(
         home: &Path,

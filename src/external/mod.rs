@@ -55,25 +55,29 @@ fn exception(v: &Value) -> Option<Error> {
         ),
     ))
 }
-// A CLI invocation, status report or keepalive pass owns one lazy host.
-// Its sequential workers can move between threads without re-importing the
-// plugin between hooks. Independent operations never wait on this lock.
-#[derive(Clone, Default)]
-pub(crate) struct Runtime {
-    host: std::sync::Arc<std::sync::Mutex<Option<Host>>>,
+mod worker;
+pub(crate) use worker::Runtime;
+
+#[derive(Default)]
+struct Context {
+    host: Option<Host>,
+    daemon: Option<Runtime>,
     redirect_logs: bool,
 }
 thread_local! {
-    static RUNTIME: std::cell::RefCell<Runtime> = Default::default();
+    static RUNTIME: std::cell::RefCell<Context> = Default::default();
 }
 
 pub struct Session;
 impl Session {
     // Set the policy before a worker imports its first module. A replacement
     // host after a transport failure must inherit the same output policy.
-    pub(crate) fn worker(mut runtime: Runtime, json: bool) -> Self {
-        runtime.redirect_logs = json;
-        RUNTIME.set(runtime);
+    pub(crate) fn worker(runtime: Runtime, json: bool) -> Self {
+        RUNTIME.set(Context {
+            daemon: Some(runtime),
+            redirect_logs: json,
+            host: None,
+        });
         Self
     }
     pub fn redirect_logs(&self) {
@@ -82,7 +86,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        RUNTIME.with_borrow_mut(|runtime| *runtime = Runtime::default());
+        RUNTIME.with_borrow_mut(|runtime| *runtime = Context::default());
     }
 }
 
@@ -167,17 +171,17 @@ impl Host {
 fn invoke(path: &Path, mut input: Value) -> Result<Value> {
     input["path"] = json!(path);
     let mut reply = RUNTIME.with_borrow_mut(|runtime| {
-        let mut slot = runtime
-            .host
-            .lock()
-            .map_err(|_| config("Plugin worker stopped"))?;
+        if runtime.redirect_logs {
+            input["redirectLogs"] = json!(true);
+        }
+        if let Some(worker) = &runtime.daemon {
+            return worker.request(input);
+        }
+        let slot = &mut runtime.host;
         if slot.is_none() {
             *slot = Some(Host::start()?);
         }
         let host = slot.as_mut().unwrap();
-        if runtime.redirect_logs {
-            input["redirectLogs"] = json!(true);
-        }
         let result = host.request(&input);
         // Discard a broken transport. Never replay a possibly mutating hook.
         if result.is_err() {

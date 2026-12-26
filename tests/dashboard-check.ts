@@ -21,7 +21,8 @@ async function exercise(cmd:string[]){
     const root=process.env.HOME+"/";
     // The full dashboard check runs each plugin's hooks in profile order.
     // Track module-local state across stale and forced exchanges and retries.
-    let chain=[];
+    let chain=[],visits=0;
+    let active=0,refreshes=0;
     async function record(c,step){
       if(existsSync(root+"track")){
         if(c.name==="holdFirst")chain=[];
@@ -46,7 +47,23 @@ async function exercise(cmd:string[]){
         async setup(){return {credentials:{}}},
         async validate({credentials:c}){
           if(typeof c==="string"||Array.isArray(c))return {valid:true,info:JSON.stringify(c)};
-          await record(c,"validate");
+          if(existsSync(root+"crash")){
+            if(c.name==="static"){
+              appendFileSync(root+"events","exit\\n");
+              process.exit(7);
+            }
+            if(c.name==="retry"){
+              appendFileSync(root+"events","pending\\n");
+              await Bun.sleep(10000);
+            }
+          }
+          if(existsSync(root+"burst")&&["stale","retry","static"].includes(c.name)){
+            return {valid:true,info:c.name.repeat(120000)};
+          }
+          if(c.name==="observe"&&existsSync(root+"track"))return {valid:true};
+          if(c.name==="observe")return {valid:true,info:[++visits,active,refreshes].join("/")};
+          if(c.name==="holdFirst")active++;
+          try{await record(c,"validate")}finally{if(c.name==="holdFirst")active--}
           if(c.name==="static"&&existsSync(root+"track"))return {valid:true,info:chain.join(", ")};
           if(c.name==="interactive")return {valid:false,error:"re-authenticate first"};
           if((c.name==="retry"||existsSync(root+"race"))&&c.count===0)return {valid:false,error:"try again"};
@@ -56,6 +73,7 @@ async function exercise(cmd:string[]){
           isStale:(c,now,buffer)=>buffer===300000&&c.count===0&&
             (process.env.RACE_OWNER==="1"||c.name.startsWith("pause")||["stale","expired"].includes(c.name)),
           async run(c){
+            refreshes++;
             await record(c,"exchange");
             if(c.name==="expired")throw new CliError("TOKEN_EXPIRED","Expired");
             return {...c,count:c.count+1};
@@ -66,9 +84,9 @@ async function exercise(cmd:string[]){
   `);
   cli(["vault","init","--no-migrate"]);
   const path=readFileSync(home+"/vault.path","utf8").trim();
-  const names=["holdFirst","stale","retry","expired","interactive","static","pauseProbe","holdLogout","pauseLock"];
+  const names=["observe","holdFirst","stale","retry","expired","interactive","static","pauseProbe","holdLogout","pauseLock"];
   const data={version:1,config:{profiles:{
-    rotator:["legacy","array",...names.map(name=>({name,readOnly:name==="retry"})),"empty"],
+    rotator:["legacy","array",...names.map(name=>({name,readOnly:name==="retry"})),{name:"observe",description:"imported duplicate"},"empty"],
     retired:["gone"],whatsapp:["device"],secrets:["shared"]
   }},credentials:{
     rotator:{legacy:"demo",array:["one","two"],...Object.fromEntries(names.map(name=>[name,{name,count:0,privateKey:"PRIVATE original"}]))},
@@ -105,12 +123,20 @@ async function exercise(cmd:string[]){
     events.push(await call("status?test=false"));
     assert.equal(trace(),"");
     events.push(await probe("legacy"),await probe("array"));
+    const observe=async()=>{
+      const answer=await probe("observe");
+      assert.equal(answer.status,200);
+      events.push(answer);
+      return answer.value.info;
+    };
+    assert.equal(await observe(),"1/0/0");
     const slow=probe("holdFirst");
     await waitFor("holdFirst validate");
     try{
       const health=await fetch(url+"/health",{signal:AbortSignal.timeout(2000)});
       assert.equal(health.status,200);
       events.push(await call("status?test=false",undefined,2000),await probe("static"));
+      assert.equal(await observe(),"2/1/0");
       const edit=await fetch(url+"/ui/api/profiles/rotator/static",{method:"PATCH",
         headers:{cookie,"content-type":"application/json"},body:JSON.stringify({description:"Updated while validating"}),
         signal:AbortSignal.timeout(3000)});
@@ -134,6 +160,7 @@ async function exercise(cmd:string[]){
     assert.deepEqual(credentials,{name:"pauseProbe",count:1});
     assert.equal(refreshed,false);
     assert.equal(trace().match(/pauseProbe exchange/g)?.length,1);
+    assert.equal(await observe(),"3/0/1");
     if(cmd===rust){
       const pending=probe("holdLogout");
       await waitFor("holdLogout validate");
@@ -151,6 +178,7 @@ async function exercise(cmd:string[]){
       await unlock();
       const data=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
       assert.equal(data.credentials.rotator.pauseLock.count,0);
+      assert.equal((await probe("observe")).value.info,"1/0/0");
     }else{
       release("holdLogout");release("pauseLock");
     }
@@ -182,6 +210,27 @@ async function exercise(cmd:string[]){
       assert.notEqual((await check).status,200);
       assert.equal(trace().match(/holdFirst exchange/g)?.length,1);
       console.log("Dashboard discarded a forced refresh after a concurrent CLI rotation");
+      // Replies exceed socket buffers and must never interleave.
+      release("burst");
+      await Promise.all(["stale","retry","static"].map(async name=>{
+        const row=await probe(name);
+        assert.equal(row.status,200);
+        assert(row.value.info===name.repeat(120000));
+      }));
+      rmSync(home+"/burst");
+      // A broken plugin host wakes every waiter. A later check imports a
+      // new instance without replaying either hook on the new process.
+      release("crash");
+      const pending=probe("retry");
+      await waitFor("pending");
+      const failed=await Promise.all([pending,probe("static")]);
+      for(const row of failed)assert.notEqual(row.status,200);
+      assert.equal(trace().match(/pending/g)?.length,1);
+      assert.equal(trace().match(/exit/g)?.length,1);
+      rmSync(home+"/crash");
+      rmSync(home+"/track");
+      assert.equal((await probe("observe")).value.info,"1/0/0");
+      console.log("Concurrent large replies, host failure and recovery passed");
     }
     return events;
   }finally{

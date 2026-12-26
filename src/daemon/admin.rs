@@ -15,6 +15,7 @@ struct Pending {
 }
 #[derive(Default)]
 pub(super) struct Admin {
+    pub runtime: crate::external::Runtime,
     json: bool,
     passkeys: passkeys::Passkeys,
     resident: Option<Zeroizing<String>>,
@@ -204,6 +205,7 @@ impl Admin {
         self.resident = None;
         self.passkeys = passkeys::Passkeys::default();
         self.sessions.clear();
+        self.runtime = Default::default();
     }
     pub fn switch_vault(&mut self) {
         self.lock();

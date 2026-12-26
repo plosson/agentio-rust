@@ -9,13 +9,15 @@ const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
 const phrase="temporary daemon fixture",root=mkdtempSync("/tmp/daemon-hooks-");
 const file=root+"/fixture.ts";
 writeFileSync(file,`
+let checks=0;
 export default {apiVersion:1,id:"hooks",displayName:"Hooks",description:"Daemon hooks",
   profile:{
     setup(){},
-    validate({credentials:c}){console.log("hook validate",c.name);return {valid:true,info:"healthy"}},
+    validate({credentials:c}){console.log("hook validate",c.name);return {valid:true,info:"healthy "+checks}},
     refresh:{
       secretFields:["private"],
       applies(c){
+        if(c.name==="ok")checks++;
         console.log("hook check",c.name);
         if(c.name==="plain")throw "Provider offline";
         if(c.name==="library")throw Object.assign(Error("Provider unavailable"),{code:"NETWORK_ERROR"});
@@ -67,7 +69,8 @@ async function exercise(cmd:string[],home:string,echo=false){
     assert(response.ok);
     assert.deepEqual((await response.json()).credentials,{name:"ok",fresh:true});
     const status=await fetch(url+"/ui/api/profiles/hooks/ok/status",{headers:{cookie},signal:AbortSignal.timeout(6000)});
-    assert.equal((await status.json()).info,"healthy");
+    // Keepalive, a hub credential request and the dashboard use one plugin instance.
+    assert.equal((await status.json()).info,"healthy 3");
     for(const [name,reason] of [["plain","Provider offline"],["library","Provider unavailable"]]){
       const row=await fetch(url+"/ui/api/profiles/hooks/"+name+"/status",{headers:{cookie},signal:AbortSignal.timeout(6000)});
       assert.equal(row.status,200);

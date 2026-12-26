@@ -41,7 +41,6 @@ fn report(json: bool, message: &str) {
 #[derive(Default)]
 struct Pass {
     queue: VecDeque<(String, String)>,
-    runtime: crate::external::Runtime,
     refreshed: usize,
     fresh: usize,
     skipped: usize,
@@ -193,7 +192,7 @@ impl Keepalive {
                 svc,
                 id,
                 crate::lifecycle::Refresh::Hub,
-                pass.runtime.clone(),
+                state.admin.runtime.clone(),
             ) {
                 Ok(job) => self.job = Some(job),
                 Err(e) => {

@@ -21,7 +21,6 @@ pub(super) struct Report {
     single: Option<String>,
     rows: VecDeque<(String, String, usize)>,
     step: Step,
-    runtime: crate::external::Runtime,
 }
 
 impl Report {
@@ -56,6 +55,10 @@ impl Report {
                     rows.push_back((svc.clone(), id.to_owned(), list.len()));
                 }
                 list.push(row);
+                // getProfileStatus uses the first match in an imported vault.
+                if only.is_some() {
+                    break;
+                }
             }
             if !list.is_empty() {
                 report["services"][svc] = list.into()
@@ -72,7 +75,6 @@ impl Report {
             single: only.map(|(svc, _)| svc.to_owned()),
             rows,
             step: Step::Start,
-            runtime: Default::default(),
         };
         result.skip_missing(data);
         Ok(result)
@@ -134,7 +136,7 @@ impl Report {
             };
             let def = data["config"]["mcp"][&svc].clone();
             let c = data["credentials"][&svc][&id].clone();
-            let runtime = self.runtime.clone();
+            let runtime = state.admin.runtime.clone();
             let worker = std::thread::Builder::new().spawn(move || {
                 let _session = crate::external::Session::worker(runtime, json);
                 let result = status::validate_profile(&svc, &id, &cat, &def, &c, !forced);
@@ -166,7 +168,7 @@ impl Report {
                                 svc.clone(),
                                 id.clone(),
                                 Refresh::Local,
-                                self.runtime.clone(),
+                                state.admin.runtime.clone(),
                             )?,
                             None,
                         )
@@ -241,7 +243,7 @@ impl Report {
                             svc.clone(),
                             id.clone(),
                             Refresh::Forced,
-                            self.runtime.clone(),
+                            state.admin.runtime.clone(),
                         )?,
                         Some((result.clone(), old, def)),
                     );

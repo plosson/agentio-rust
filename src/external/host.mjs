@@ -183,12 +183,28 @@ async function handle(request) {
   }
   return result;
 }
+// Daemon requests never use the interactive exchange protocol. Run them
+// concurrently and queue whole replies so large JSON frames cannot interleave.
+let writes=Promise.resolve();
+async function daemonRequest(request){
+  const {requestId}=request;
+  let reply;
+  try {
+    if(!["validate","refresh"].includes(request.action))throw Error("Invalid daemon action");
+    reply={requestId,result:await handle(request)};
+  }catch(error){reply={requestId,...exception(error)}}
+  writes=writes.then(async()=>{
+    try{await send(reply)}
+    catch(error){await send({requestId,...exception(error)})}
+  }).catch(()=>process.exit(1));
+}
 while(true){
   const line=await lines.next();
   if(line.done)process.exit(0);
   try {
     const request=JSON.parse(line.value);
     if(request.redirectLogs)console.log=console.error;
+    if(request.requestId!==undefined){void daemonRequest(request);continue}
     const result=await handle(request);
     await send({result});
   } catch(error) {

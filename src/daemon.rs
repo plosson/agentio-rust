@@ -440,7 +440,12 @@ impl State {
                 if self.refresh.running.len() >= 16 {
                     return error_response(Error("RATE_LIMITED", "Refresh queue full".into()));
                 }
-                return match refresh::Job::start(vault.home, svc.into_owned(), id.into_owned()) {
+                return match refresh::Job::start(
+                    vault.home,
+                    svc.into_owned(),
+                    id.into_owned(),
+                    self.admin.runtime.clone(),
+                ) {
                     Ok(job) => {
                         self.refresh.next = Some(job);
                         (202, Value::Null)
