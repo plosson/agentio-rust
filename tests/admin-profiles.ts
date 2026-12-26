@@ -180,6 +180,11 @@ async function exercise(cmd:string[]){
       await request("profiles/secrets/"+id,"PATCH",{description:" ",readOnly:false});
       await request(api+"secrets/"+id,"PUT",{credentials:{values:{}},readOnly:false});
     }
+    for(const name of ["flagged","text","zero","unset"]){
+      const route=api+"imported/"+name;
+      await request(route,"PUT",{credentials:{updated:true},replaceOnly:true});
+      await request(route);
+    }
     await request(api+"whatsapp/new","PUT");
     await request(api+"secrets/a%2Fb","PUT",{credentials:{values:{}},replaceOnly:true});
     await request(api+"secrets/constructor","PUT",{credentials:{values:{}}});

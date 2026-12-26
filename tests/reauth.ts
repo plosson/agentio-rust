@@ -101,7 +101,7 @@ export default {
         writeFileSync(process.env.AGENTIO_HOME+"/vault.path",process.env.HOME+"/other.vault");
       }
       if(p==="next")writeFileSync(process.env.HOME+"/unexpected","1");
-      if(p==="race"){
+      if(p==="race"||p.startsWith("pending-")){
         writeFileSync(process.env.HOME+"/waiting","1");
         while(!existsSync(process.env.HOME+"/resume"))await Bun.sleep(20);
       }
@@ -138,10 +138,28 @@ for(const value of [false,0,"",{},[],true,"legacy"]){
   assert.deepEqual(await renew(false),expected);
   comparisons++;
 }
+// A replacement inherits the owner's current permissions, even if a
+// legacy entry did not use a boolean. Unrelated metadata stays intact.
+for(const readOnly of [1,"false",0,null,false,true]){
+  async function replace(reference:boolean){
+    await updateVault(v=>{
+      const profile=v.config.profiles.renewable.find(p=>p.name==="missing");
+      Object.assign(profile,{readOnly,description:"preserved",extra:123});
+    });
+    const result=run(["profile","reauth","renewable","missing","--no-browser"],reference);
+    assert.equal(result.status,0,result.err);
+    return (await snapshot()).config.profiles.renewable.find(p=>p.name==="missing");
+  }
+  const expected=await replace(true);
+  assert.deepEqual(await replace(false),expected);
+  comparisons++;
+}
 // Pause inside the hook and let a second writer update the same vault.
-async function duringRenewal(edit,expectedError?:RegExp){
+async function duringRenewal(edit,expectedError?:RegExp,profile="race",token="",reference=false){
   for(const name of ['waiting','resume'])rmSync(home+'/'+name,{force:true});
-  const race=Bun.spawn([rust,'profile','reauth','renewable','race'],{env:{...process.env},stderr:'pipe',timeout:15000});
+  const env=token?{...process.env,AGENTIO_HOME:home+"/client",AGENTIO_TOKEN:token}:process.env;
+  const command=reference?["bun","../src/index.ts"]:[rust];
+  const race=Bun.spawn([...command,"profile","reauth","renewable",profile,"--no-browser"],{env,stderr:"pipe",timeout:15000});
   try {
     for(let i=0;i<200 && !existsSync(home+'/waiting');i++)await Bun.sleep(25);
     if(!existsSync(home+'/waiting')){race.kill();throw Error(await new Response(race.stderr).text())}
@@ -175,6 +193,12 @@ const deleted=await duringRenewal(v=>{
 },/Profile "race" no longer exists/);
 assert(!deleted.config.profiles.renewable.some(p=>p.name==='race'));
 assert(!('race' in deleted.credentials.renewable));
+await updateVault(v=>{
+  for(const name of ["pending-bun","pending-rust"]){
+    v.config.profiles.renewable.push({name});
+    v.credentials.renewable[name]={value:"before"};
+  }
+});
 const hub=spawn(rust,['daemon','start','--host','127.0.0.1','--port','0','--json'],{
   env:{...process.env,AGENTIO_KEEPALIVE_HOURS:'0'}
 });
@@ -184,7 +208,7 @@ try{
   const {url}=JSON.parse((await once(lines,'line'))[0]);
   const reader=ok('key','create','reader','--profiles','notes/demo','--url',url);
   compare('notes demo',reader);
-  const manager=ok('key','create','manager','--profiles','renewable/remote,notes/demo','--url',url,'--can-manage-profiles');
+  const manager=ok('key','create','manager','--profiles','renewable/remote,renewable/pending-rust,renewable/pending-bun,notes/demo','--url',url,'--can-manage-profiles');
   compare('notes demo',manager);
   for(const args of [['reauth','--all'],['key','list'],['usage'],['vault','init']]){
     const expected=run(args,true,manager);
@@ -198,6 +222,25 @@ try{
   const v=await snapshot();
   assert.deepEqual(v.config.profiles.renewable[0],meta);
   assert.deepEqual(v.credentials.renewable.remote,{wasMissing:false,old:'initial',name:'remote',privateKey:'new'});
+  // Run both clients against the actual hub, changing the owner metadata
+  // after the credential read but before the replacement PUT.
+  for(const reference of [true,false]){
+    const name=reference?"pending-bun":"pending-rust";
+    const saved=await duringRenewal(v=>{
+      const entry=v.config.profiles.renewable.find(p=>p.name===name);
+      Object.assign(entry,{description:"owner edit",readOnly:1,extra:"keep"});
+    },undefined,name,manager,reference);
+    assert.deepEqual(saved.config.profiles.renewable.find(p=>p.name===name),
+      {name,description:"owner edit",readOnly:true,extra:"keep"});
+    assert.equal(saved.credentials.renewable[name].old,"before");
+    const gone=await duringRenewal(v=>{
+      v.config.profiles.renewable=v.config.profiles.renewable.filter(p=>p.name!==name);
+      delete v.credentials.renewable[name];
+    },/no longer exists for renewable/,name,manager,reference);
+    assert(!gone.config.profiles.renewable.some(p=>p.name===name));
+    assert(!Object.hasOwn(gone.credentials.renewable,name));
+  }
+  comparisons+=2;
 }finally{
   clearTimeout(timer);
   hub.kill();

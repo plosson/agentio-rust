@@ -65,10 +65,18 @@ function compare(command:string|string[],mode="local"){
 try{
   const empty=["secrets","list","--profile",""];
   // Imported labels and actual local write checks follow different
-  // upstream rules. Exercise both, then verify an explicit restriction.
+  // upstream rules. Saving credentials normalizes the inherited restriction.
   assert.match(compare("profile list secrets").out,/imported \[read-only\]/);
+  assert.equal(compare("secrets profile update --profile imported --description updated").status,0);
+  for(const client of clients){
+    const imported=(await client.state()).profiles.secrets.find(entry=>entry.name==="imported");
+    assert.equal(imported.readOnly,1);
+  }
   assert.equal(compare("secrets set EXAMPLE sample --profile imported").status,0);
-  assert.equal(compare("secrets profile update --profile imported --read-only").status,0);
+  for(const client of clients){
+    const imported=(await client.state()).profiles.secrets.find(entry=>entry.name==="imported");
+    assert.equal(imported.readOnly,true);
+  }
   const denied=compare("secrets set EXAMPLE replaced --profile imported");
   assert.notEqual(denied.status,0);
   for(const client of clients)assert.equal((await client.state()).credentials.secrets.imported.values.EXAMPLE,"sample");

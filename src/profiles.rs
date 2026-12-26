@@ -361,7 +361,10 @@ pub(crate) fn put(
             entries.len() - 1
         });
     let entry = &mut entries[index];
-    edit_entry(entry, read_only, desc)?;
+    // A replacement inherits the current flag under the vault lock. Bun
+    // coerces a truthy imported flag to true before updating the entry.
+    let inherited = read_only.or_else(|| js_truthy(&entry["readOnly"]).then_some(true));
+    edit_entry(entry, inherited, desc)?;
     let ro = entry["readOnly"] == true;
     data["credentials"][svc][id] = credentials;
     Ok(ro)
