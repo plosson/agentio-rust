@@ -5,12 +5,16 @@ assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/account-status-"),phrase="temporary account probes";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
   AGENTIO_TOKEN:"",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
-const services=["github","slack","dropbox","spotify","revolut","jira","confluence"];
+const services=["github","slack","dropbox","spotify","revolut","jira","confluence","falco","jev","picsi","higgsfield"];
 const scenarios=["normal","missing","blank","nil","false","number","array","object","empty","zero","null","bad","denied","forbidden","deniedNull","limited"];
 const additional:Record<string,string[]>={
   spotify:["expired","warning","badDate","emptyIdentity","missingIdentity"],
   jira:["fallback","siteOnly"],
   revolut:["none","mixed"],
+  falco:["noOrg","otherOrg","nullOrg","noOrgs","badOrgs","nullOrgs","noEmail"],
+  picsi:["bom","large","small","micro","noAccount","expiredSession"],
+  jev:["bom","customModel","modelNumber","noAnswer"],
+  higgsfield:["notFound","unavailable","bom"],
 };
 const cases=(service:string)=>scenarios.concat(additional[service]??[]);
 const profiles:any[]=[],credentials:any={},config:any={profiles:{}};
@@ -24,6 +28,10 @@ for(const service of services){
     config.profiles[service].push(profile);
     const common={accessToken:token,expiryDate:Date.now()+3600000};
     credentials[service][name]=service==="slack"?{type:"token",token}:
+      service==="falco"?{...common,organizationId:"org"}:
+      service==="jev"?{apiKey:token,model:name==="modelNumber"?123:name==="customModel"?"custom":undefined}:
+      service==="picsi"?{token}:
+      service==="higgsfield"?{key:token}:
       service==="spotify"?{...common,authorizedAt:name==="badDate"?"invalid":
         new Date(Date.now()-({expired:190,warning:177}[name]??0)*86400000).toISOString()}:
       service==="revolut"?{...common,environment:"sandbox"}:
@@ -33,18 +41,21 @@ for(const service of services){
 let calls:any[]=[];
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=new URL(req.url).pathname;
-  calls.push([req.method,path+new URL(req.url).search,await req.text(),req.headers.get("authorization")]);
+  const credential=req.headers.get("authorization")??req.headers.get("uk");
+  calls.push([req.method,path+new URL(req.url).search,await req.text(),credential]);
   if(path==="/v1/profiles")return Response.json({profiles});
   if(path.startsWith("/v1/profiles/")){
     const [,,,service,name]=path.split("/");
     return Response.json({credentials:credentials[service][name],readOnly:true});
   }
-  const service={"/me":"spotify","/sandbox/api/1.0/accounts":"revolut",
+  const service={"/user/me":"falco","/user/info":"picsi","/v1/systemone":"jev",
+    "/requests/00000000-0000-0000-0000-000000000000/status":"higgsfield","/me":"spotify","/sandbox/api/1.0/accounts":"revolut",
     "/ex/jira/cloud/rest/api/3/myself":"jira","/ex/jira/cloud/rest/api/3/project/search":"jira",
     "/ex/confluence/cloud/wiki/api/v2/spaces":"confluence","/user":"github","/api/auth.test":"slack","/2/users/get_current_account":"dropbox"}[path];
-  const auth=req.headers.get("authorization")!;
+  const auth=credential!;
   const name=auth.split("-").at(-1)!;
-  assert.equal(auth,"Bearer synthetic-"+service+"-"+name);
+  const prefix=service==="picsi"?"":service==="higgsfield"?"Key ":"Bearer ";
+  assert.equal(auth,prefix+"synthetic-"+service+"-"+name);
   if(name==="expired")throw Error("Expired Spotify grant reached provider");
   if(name==="emptyIdentity")return Response.json({display_name:"",id:""});
   if(name==="missingIdentity"||name==="siteOnly")return Response.json({});
@@ -62,6 +73,22 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       {status,headers:{"retry-after":"0.001"}});
   }
   const value={normal:"sample",blank:"",nil:null,false:false,number:42,array:["a","b"],object:{a:true}}[name];
+  const json=(data:unknown)=>new Response((name==="bom"?"\ufeff":"")+JSON.stringify(data),{headers:{"content-type":"application/json"}});
+  if(service==="falco"){
+    const organizations={noOrg:[],otherOrg:[{id:"different"}],nullOrg:[null],noOrgs:undefined,badOrgs:{},nullOrgs:null};
+    return json({email:name==="noEmail"?undefined:"demo@example.org",
+      organizations:name in organizations?organizations[name]:[{id:"org",name:value}]});
+  }
+  if(service==="picsi"){
+    if(name==="expiredSession")return json({code:90401,message:"Expired"});
+    const quantity=name==="large"?1e25:name==="small"?1e-7:name==="micro"?1e-6:12;
+    return json({code:0,data:name==="noAccount"?null:{uid:123,name:value,role:value,creditsAll:quantity,creditsRemain:quantity}});
+  }
+  if(service==="jev")return json({answers:name==="noAnswer"?{}:{answer:{type:"noul",noul:value??1}}});
+  if(service==="higgsfield"){
+    if(name==="notFound"||name==="unavailable")return new Response(null,{status:name==="notFound"?404:503});
+    return json({request_id:"example",status:["normal","bom"].includes(name)?"completed":value});
+  }
   if(service==="spotify")return Response.json({display_name:value,id:"user"});
   if(service==="jira")return Response.json({displayName:value,emailAddress:"me@example.org"});
   if(service==="confluence")return Response.json({results:[]});
@@ -83,6 +110,8 @@ try{
       const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","status::comparison::probe_cli","--ignored","--nocapture"]:
         ["bun","--preload","./tests/account-status-preload.ts","../src/index.ts",...args];
       const child=Bun.spawn(cmd,{env:{...env,AGENTIO_TOKEN:remote?hub:"",STATUS_ARGS:JSON.stringify(args),
+        JEV_FIXTURE:server.url.origin+"/v1/systemone",HF_TEST_ORIGIN:server.url.origin,
+        FALCO_FIXTURE:server.url.origin,PICSI_FIXTURE:server.url.origin,
         STATUS_PORT:String(server.port),SLACK_FIXTURE:server.url.origin,SPOTIFY_AUTH_FIXTURE:server.url.origin,REVOLUT_FIXTURE:server.url.origin},stdout:"pipe",stderr:"pipe",stdin:"ignore",timeout:30000});
       const [stdout,err,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
       const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;

@@ -26,7 +26,7 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     jev(
         &js_field(c, "apiKey"),
-        c["model"].as_str(),
+        c["model"].clone(),
         json!("Hello there"),
         json!({"type":"noul","instructions":"Is this a greeting?"}),
     )?;
@@ -60,8 +60,12 @@ fn api_error(status: u16, data: &Value, key: &str) -> Error {
         _=>Error("API_ERROR",match detail{Some(msg)=>format!("Jev error ({status}): {msg}"),None=>format!("Jev answered {status}")})
     }
 }
-fn jev(key: &str, model: Option<&str>, state: Value, q: Value) -> Result<Value> {
-    let model = model.unwrap_or("jev-latest");
+fn jev(key: &str, model: Value, state: Value, q: Value) -> Result<Value> {
+    let model = if model.is_null() {
+        Value::from("jev-latest")
+    } else {
+        model
+    };
     let payload = json!({"model":model,"state":state,"questions":{"answer":q}});
     let url = "https://api.typesafe.ai/v1/systemone";
     #[cfg(test)]
@@ -128,7 +132,7 @@ fn jev(key: &str, model: Option<&str>, state: Value, q: Value) -> Result<Value> 
             "Jev answered without a usable answer".into(),
         ));
     }
-    answer["model"] = reply["model"].as_str().unwrap_or(model).into();
+    answer["model"] = reply["model"].as_str().map(Value::from).unwrap_or(model);
     answer["usage"] = reply["usage"].clone();
     Ok(answer)
 }
@@ -240,7 +244,9 @@ pub fn run(ctx: &Context) -> Result<()> {
         .ok()
         .filter(|v| v.is_array() || v.is_object())
         .unwrap_or_else(|| raw.into());
-    let model = optional(a, "model")?.or(ctx.credentials["model"].as_str());
+    let model = optional(a, "model")?
+        .map(Value::from)
+        .unwrap_or_else(|| ctx.credentials["model"].clone());
     let key = ctx.credentials["apiKey"]
         .as_str()
         .filter(|s| !s.is_empty())

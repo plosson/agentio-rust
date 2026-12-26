@@ -114,17 +114,24 @@ impl<'a> Client<'a> {
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             return Err(network());
         }
-        let v: Value = res
+        let unreadable = || {
+            Error(
+                "API_ERROR",
+                format!("Picsi returned an unreadable response (HTTP {status})"),
+            )
+        };
+        let bytes = res
             .body_mut()
             .with_config()
             .limit(96 * 1024 * 1024)
-            .read_json()
-            .map_err(|_| {
-                Error(
-                    "API_ERROR",
-                    format!("Picsi returned an unreadable response (HTTP {status})"),
-                )
-            })?;
+            .read_to_vec()
+            .map_err(|_| unreadable())?;
+        let body = crate::services::fetch_text(&bytes);
+        let v: Value = if body.is_empty() && !matches!(status, 204 | 205) {
+            Value::Null
+        } else {
+            serde_json::from_str(&body).map_err(|_| unreadable())?
+        };
         let code = v["code"]
             .as_f64()
             .ok_or_else(|| Error("API_ERROR", "Picsi returned an unexpected response".into()))?;
@@ -136,10 +143,12 @@ impl<'a> Client<'a> {
                 429 => "RATE_LIMITED",
                 _ => "API_ERROR",
             };
-            let mut msg = v["message"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("Request failed (HTTP {status}, code {code})"));
+            let mut msg = v["message"].as_str().map(str::to_owned).unwrap_or_else(|| {
+                format!(
+                    "Request failed (HTTP {status}, code {})",
+                    decimal_string(code)
+                )
+            });
             msg = msg.replace(self.token, "[redacted]");
             if let Some(token) = ticket {
                 msg = msg.replace(token, "[redacted]")
@@ -154,7 +163,7 @@ impl<'a> Client<'a> {
         let d = &v["data"];
         let id = match &d["uid"] {
             Value::String(s) if !s.is_empty() => s.clone(),
-            Value::Number(n) => n.to_string(),
+            Value::Number(_) => js_json(&d["uid"], false),
             _ => {
                 return Err(Error(
                     "AUTH_FAILED",
@@ -341,8 +350,8 @@ fn account_info(v: &Value) -> String {
         "{} ({}), {}/{} credits",
         text(v, "name"),
         text(v, "plan"),
-        v["creditsRemaining"],
-        v["creditsTotal"]
+        js_json(&v["creditsRemaining"], false),
+        js_json(&v["creditsTotal"], false)
     )
 }
 pub fn run(ctx: &Context) -> Result<()> {
@@ -352,7 +361,7 @@ pub fn run(ctx: &Context) -> Result<()> {
         "account" => {
             let v = client.account()?;
             if a.has("json") {
-                println!("{v:#}")
+                println!("{}", js_json(&v, true))
             } else {
                 println!(
                     "{}{}\n  Plan: {}\n  Credits: {}/{}",
@@ -363,8 +372,8 @@ pub fn run(ctx: &Context) -> Result<()> {
                         .map(|s| format!(" <{s}>"))
                         .unwrap_or_default(),
                     text(&v, "plan"),
-                    v["creditsRemaining"],
-                    v["creditsTotal"]
+                    js_json(&v["creditsRemaining"], false),
+                    js_json(&v["creditsTotal"], false)
                 )
             }
         }
@@ -372,11 +381,11 @@ pub fn run(ctx: &Context) -> Result<()> {
             ctx.writable("submit face swaps")?;
             let v = client.submit(a)?;
             if a.has("json") {
-                println!("{v:#}")
+                println!("{}", js_json(&v, true))
             } else {
                 println!("{}", text(&v, "saved"));
                 if let Some(n) = v.get("creditsRemaining") {
-                    eprintln!("Credits remaining: {n}")
+                    eprintln!("Credits remaining: {}", js_json(n, false))
                 }
             }
         }

@@ -45,6 +45,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    return json(tokens);
  }
  if(path==="/user/me"){
+   if(mode==="missing-account")return json(null);
+   if(mode==="missing-user")return json({organizations:[{id:"org",name:"Branch"}]});
+   if(mode==="numeric-name")return json({organizations:[{id:"org",name:42}]});
+   if(mode==="null-name")return json({organizations:[{id:"org",name:null}]});
+   if(mode==="missing-name")return json({organizations:[{id:"org"}]});
+   if(mode==="no-orgs")return json({email:"user@example.test"});
+   if(mode==="nameless")return json({email:"user@example.test",organizations:[{id:"org"},null]});
+   if(mode==="null-org"||(mode==="broken-update"&&calls.filter(c=>c[0]==="/user/me").length===2))return json({organizations:[null]});
    if(mode==="forbidden")return new Response("lost access",{status:403});
    const organizations=mode==="none"?[]:[{name:"Été & Co",id:"org",vatNumber:"BE123"}];
    if(mode==="choice")organizations.push({name:"Other",id:"org2",vatNumber:"BE777"});
@@ -119,12 +127,15 @@ async function check(args:string[],scenario:string,ok:boolean){
   assert.deepEqual(actual,expected);
   assert.equal(expected.status===0,ok,expected.err);
   if(!ok)assert(!actual.calls.some(c=>c[0]==="/revoke-refresh-token"));
+  if(!ok&&args===renew)assert.deepEqual(actual.credentials.demo,original);
   if(ok&&args===renew)assert(actual.calls.at(-1)[0].endsWith("/revoke-refresh-token"));
  }catch(e){failures++;console.error(args.join(" "),mode,(e as Error).message.slice(0,950))}
  count++;
 }
+for(const s of ["missing-account","numeric-name","null-name","missing-name","no-orgs","null-org","missing-user"])await check(setup,s,s==="missing-user");
 for(const s of ["","two","badcode","repeat","invalid","bom","fail","unexpected","malformed","missing","none","choice","forbidden"])await check(setup,s,["","two"].includes(s));
 await check([...setup,"--profile","reader","--read-only"],"",true);
+for(const s of ["no-orgs","null-org","broken-update","nameless"])await check(renew,s,s==="nameless");
 for(const s of ["","two","none","forbidden","revoke-error","fail","missing"])await check(renew,s,["","two","revoke-error"].includes(s));
 for(const s of ["","fresh","fail","missing","expired"])await check(refresh,s,["","fresh"].includes(s));
 for(const s of ["expired-string","expired-null","fresh-string","malformed-date"])await check(refresh,s,["fresh-string","malformed-date"].includes(s));

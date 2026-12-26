@@ -254,25 +254,67 @@ impl<'a> Api<'a> {
         Ok(rows)
     }
 }
+fn missing_field(value: &str, field: &str) -> Error {
+    Error(
+        "UNKNOWN_ERROR",
+        format!("{value} is not an object (evaluating '{field}')"),
+    )
+}
+enum MembershipCheck {
+    Validate,
+    RefreshName,
+}
+// A missing membership and a malformed account response need different
+// diagnostics. Like Array.find, stop inspecting entries after a match.
+fn membership<'a>(me: &'a Value, c: &Value, check: MembershipCheck) -> Result<Option<&'a Value>> {
+    if me.is_null() {
+        return Err(missing_field("null", "me.organizations"));
+    }
+    let (variable, owner) = match check {
+        MembershipCheck::Validate => ("o", "this"),
+        MembershipCheck::RefreshName => ("org", "replacement"),
+    };
+    let organizations = match me.get("organizations") {
+        None => return Err(missing_field("undefined", "me.organizations.find")),
+        Some(Value::Null) => return Err(missing_field("null", "me.organizations.find")),
+        Some(Value::Array(rows)) => rows,
+        _ => {
+            let predicate = format!("({variable}) => {variable}.id === {owner}.organizationId");
+            return Err(Error(
+                "UNKNOWN_ERROR",
+                format!(
+                    "me.organizations.find is not a function. (In 'me.organizations.find({predicate})', 'me.organizations.find' is undefined)"
+                ),
+            ));
+        }
+    };
+    for org in organizations {
+        if org.is_null() {
+            return Err(missing_field("null", &format!("{variable}.id")));
+        }
+        if org.get("id") == c.get("organizationId")
+            && !org["id"].is_object()
+            && !org["id"].is_array()
+        {
+            return Ok(Some(org));
+        }
+    }
+    Ok(None)
+}
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    // The account check does not use an organization-scoped URL. Check
-    // membership against the returned list, even for an incomplete profile.
     let api = Api::client(text(c, "accessToken"), text(c, "organizationId"));
     let me = api.me()?;
-    let org = items(&me, "organizations")
-        .iter()
-        .find(|x| x.get("id") == c.get("organizationId"))
-        .ok_or_else(|| {
-            Error(
-                "AUTH_FAILED",
-                format!(
-                    "{} is no longer a member of organization {}",
-                    text(&me, "email"),
-                    js_field(c, "organizationId")
-                ),
-            )
-        })?;
-    Ok(format!("{} — {}", text(&me, "email"), text(org, "name")))
+    let email = js_field(&me, "email");
+    let org = membership(&me, c, MembershipCheck::Validate)?.ok_or_else(|| {
+        Error(
+            "AUTH_FAILED",
+            format!(
+                "{email} is no longer a member of organization {}",
+                js_field(c, "organizationId")
+            ),
+        )
+    })?;
+    Ok(format!("{email} — {}", js_field(org, "name")))
 }
 pub fn prepare(a: &Args) -> Result<()> {
     match a.path.join(" ").as_str() {

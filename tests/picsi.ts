@@ -28,6 +28,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const fail=(status:number,code:number,message?:string)=>Response.json({code,message},{status});
  if(path==="/user/info"){
    calls.push([path,req.method]);
+   if(mode==="empty")return new Response("");
+   if(mode==="empty204")return new Response(null,{status:204});
+   if(mode==="bom")return new Response("\ufeff"+JSON.stringify({code:0,data:account}));
+   if(mode==="numeric")return Response.json({code:0,data:{uid:1e-6,creditsRemain:1e-6,creditsAll:1e21}});
    if(mode==="invalid")return new Response("oops");
    if(mode==="malformed")return Response.json({code:"0"});
    if(mode==="anonymous")return Response.json({code:0,data:{}});
@@ -206,8 +210,8 @@ await compare([...setup,"--read-only"],"",true,"reader");
 await compare(setup,"expired",false,"bad");
 for(const v of [" ","abc def","abc\ndef","naïve","x".repeat(8193)])await compare(["profile","add","--token",v],"",false,"bad");
 for(const flags of [[],["--json"]]){
- for(const mode of ["","minimal","unusual"])await compare(["account",...flags],mode);
- for(const mode of ["invalid","malformed","anonymous","expired","redirect","400","401","403","404","429","502"])await compare(["account",...flags],mode,false);
+ for(const mode of ["","minimal","unusual","bom","numeric"])await compare(["account",...flags],mode);
+ for(const mode of ["empty","empty204","invalid","malformed","anonymous","expired","redirect","400","401","403","404","429","502"])await compare(["account",...flags],mode,false);
 }
 const swap=["swap","--source",source,"--target",target,"-o",out];
 await compare(swap);

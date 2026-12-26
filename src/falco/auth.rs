@@ -203,6 +203,9 @@ fn signin() -> Result<(Value, String)> {
     let email = setup::ask(&json!({"label":"Email","kind":"email"}))?;
     let mut c = login(&json!({}), &email)?;
     let me = Api::client(text(&c, "accessToken"), "").me()?;
+    if me.is_null() {
+        return Err(missing_field("null", "me.organizations"));
+    }
     let org = match items(&me, "organizations") {
         [] => return Err(config("This Falco account has no organizations")),
         [org] => org,
@@ -216,16 +219,27 @@ fn signin() -> Result<(Value, String)> {
             }
         })?,
     };
-    c["userEmail"] = me["email"].clone();
-    c["userId"] = me["id"].clone();
+    if org.is_null() {
+        return Err(missing_field("null", "organization.id"));
+    }
+    for (field, key) in [("email", "userEmail"), ("id", "userId")] {
+        if let Some(value) = me.get(field) {
+            c[key] = value.clone();
+        }
+    }
     c["organizationId"] = org["id"].clone();
-    c["organizationName"] = org["name"].clone();
+    c["organizationName"] = match org.get("name"){
+        Some(Value::String(name))=>name.clone().into(),
+        None=>return Err(missing_field("undefined","name.toLowerCase")),
+        Some(Value::Null)=>return Err(missing_field("null","name.toLowerCase")),
+        _=>return Err(Error("UNKNOWN_ERROR", "name.toLowerCase is not a function. (In 'name.toLowerCase()', 'name.toLowerCase' is undefined)".into())),
+    };
     Api::from(&c)?;
     let info = format!(
         "{} {} <{}>\nOrganization: {} ({})",
-        text(&me, "firstName"),
-        text(&me, "lastName"),
-        text(&me, "email"),
+        js_field(&me, "firstName"),
+        js_field(&me, "lastName"),
+        js_field(&me, "email"),
         text(org, "name"),
         text(org, "id")
     );
@@ -255,11 +269,12 @@ pub fn renew(_: &Args, id: &str, c: &Value) -> Result<Value> {
         )
     })?;
     let me = Api::from(&next)?.me()?;
-    if let Some(org) = items(&me, "organizations")
-        .iter()
-        .find(|o| o["id"] == next["organizationId"])
-    {
-        next["organizationName"] = org["name"].clone()
+    if let Some(org) = membership(&me, &next, MembershipCheck::RefreshName)? {
+        if let Some(name) = org.get("name") {
+            next["organizationName"] = name.clone();
+        } else if let Some(fields) = next.as_object_mut() {
+            fields.remove("organizationName");
+        }
     }
     if let Some(old) = c["refreshToken"]
         .as_str()

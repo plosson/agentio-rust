@@ -80,7 +80,7 @@ docker build --target compatibility -t agentio-rust-compat .
 
 In `status --json`, a provider can omit `info` or return an empty label. The report preserves that distinction. For example, a Drive profile with an empty email returns `"info": ""`, while a profile with no email field omits `info`. Use `status` on each row to determine whether the check succeeded.
 
-The Docker suite compares local and hub status reports for GitHub, Slack, Dropbox, Spotify, Revolut, Jira and Confluence. It checks JSON and terminal output, provider requests and the offline `--no-test` path. Jira can fall back to project search when the token lacks permission to read the current user. Spotify skips the account request after the six-month authorization expires. A new Spotify sign-in replaces both identity fields, even when the account response omits one.
+The Docker suite compares local and hub status reports for GitHub, Slack, Dropbox, Spotify, Revolut, Jira, Confluence, Falco, Jev, Picsi and Higgsfield. It checks JSON and terminal output, provider requests and the offline `--no-test` path. Jira can fall back to project search when the token lacks permission to read the current user. Spotify skips the account request after the six-month authorization expires. A new Spotify sign-in replaces both identity fields, even when the account response omits one.
 
 GitHub status reports the login returned by the account API. A successful response without a login can show `ok` with no label. Rust requires a nonempty login before saving a new or renewed GitHub profile. Dropbox renewal replaces the stored account ID, email and display name with the latest account data, clearing stale identity fields if the response omits them.
 
@@ -253,6 +253,8 @@ Falco resolves billing customers by ID, VAT number or name. Invoice and credit n
 Falco sync tracks document IDs in a private `.manifest.json` in the output directory. It reports page progress, reuses local XML to produce missing PDFs and returns a failure status after reporting partial downloads. Retrying without `--force` skips completed downloads. The Docker suite compares saved files and manifest entries with Bun across consecutive runs.
 
 Falco follows document redirects and strips authorization when a download moves to another origin. Peppol rejects HTML responses. Billing sync saves the bytes returned by a successful request as a PDF, even if the server sent an empty file or an HTML page. Use `--force` to replace a bad download after the provider fixes it.
+
+Falco checks that the signed-in user still belongs to the profile’s organization. Renewal checks membership and retrieves the current organization name before revoking the old refresh token. A malformed account response during either check leaves the saved credentials unchanged.
 
 Falco preserves embedded PDFs. When a Peppol invoice or credit note contains no PDF, the CLI renders an A4 document with seller and buyer information, line items, VAT, totals and payment instructions. The original XML remains the legal document. The renderer uses Helvetica with WinAnsi encoding and kerning measurements from the pinned Bun renderer. Docker tests compare text, positions, styling, pagination and document metadata. Unsupported characters in page text appear as question marks. Exceptionally long words and rows can continue across multiple lines and pages.
 
