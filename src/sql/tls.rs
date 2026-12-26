@@ -12,13 +12,58 @@ enum Mode {
     VerifyFull,
 }
 
+// Keep driver details (hostnames, paths, and certificate contents) out
+// of diagnostics. SQLx wraps rustls handshake failures in an I/O error.
+pub(super) fn diagnostic(error: &sqlx::Error) -> Option<&'static str> {
+    use rustls::CertificateError::*;
+    let tls = match error {
+        sqlx::Error::Io(io) => io.get_ref()?.downcast_ref::<rustls::Error>()?,
+        sqlx::Error::Tls(cause) if cause.to_string() == "server does not support TLS" => {
+            return Some("Server does not support SSL");
+        }
+        sqlx::Error::Tls(cause) => cause.downcast_ref::<rustls::Error>()?,
+        _ => return None,
+    };
+    let rustls::Error::InvalidCertificate(reason) = tls else {
+        return None;
+    };
+    Some(match reason {
+        NotValidForName | NotValidForNameContext { .. } => {
+            "Hostname/IP does not match certificate's altnames"
+        }
+        UnknownIssuer => "unable to verify the first certificate",
+        Expired | ExpiredContext { .. } => "certificate has expired",
+        NotValidYet | NotValidYetContext { .. } => "certificate is not yet valid",
+        Revoked => "certificate revoked",
+        _ => "certificate verification failed",
+    })
+}
+
+// Bun checks these files before opening the socket, even for a single
+// client key or certificate. SQLx would silently ignore an unpaired file.
+fn check_files(files: &[Option<String>; 3]) -> Result<()> {
+    for (value, label) in files.iter().zip(["keyFile", "certFile", "caFile"]) {
+        let Some(file) = value else { continue };
+        if label == "caFile" && file == "system" {
+            continue;
+        }
+        if !std::path::Path::new(file).is_file() || std::fs::File::open(file).is_err() {
+            return Err(Error(
+                "API_ERROR",
+                format!("Query failed: Unable to access {label} path"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn normalize(url: &mut Url) -> Result<()> {
     use Mode::*;
     let postgres = matches!(url.scheme(), "postgres" | "postgresql");
     let mut other = Vec::new();
     let mut settings: Vec<(String, String)> = Vec::new();
-    let mut client_cert = false;
-    let mut root_cert = false;
+    let mut files: [Option<String>; 3] = Default::default();
+    let names = ["sslkey", "sslcert", "sslrootcert"];
     for (key, value) in url.query_pairs() {
         let lower = key.to_ascii_lowercase();
         if matches!(
@@ -34,22 +79,24 @@ pub(super) fn normalize(url: &mut Url) -> Result<()> {
             }
             continue;
         }
-        if postgres && !value.is_empty() {
-            match lower.as_str() {
-                "sslrootcert" => root_cert = true,
-                "sslcert" | "sslkey" => client_cert = true,
-                _ => {}
+        if postgres && let Some(index) = names.iter().position(|k| *k == lower) {
+            if let Some(previous) = &mut files[index] {
+                previous.push(',');
+                previous.push_str(&value);
+            } else {
+                files[index] = Some(value.into_owned());
             }
+            continue;
         }
         other.push((key.into_owned(), value.into_owned()));
     }
-    if settings.is_empty() && !client_cert && !root_cert {
+    if settings.is_empty() && files.iter().all(Option::is_none) {
         // Preserve the driver's default, including PGSSLMODE.
         return Ok(());
     }
 
     let mut mode = Disable;
-    let mut required = client_cert;
+    let mut required = false;
     for (key, value) in settings {
         let boolean = key.eq_ignore_ascii_case("ssl") || key.eq_ignore_ascii_case("tls");
         let value = value.to_ascii_lowercase();
@@ -88,7 +135,27 @@ pub(super) fn normalize(url: &mut Url) -> Result<()> {
             }
         };
     }
-    if root_cert && mode < VerifyCa {
+    if files.iter().any(Option::is_some) {
+        // Constructor errors take precedence over file access.
+        super::connection_timeout(url.as_str())?;
+        for file in &mut files {
+            if file.as_deref() == Some("") {
+                *file = None;
+            }
+        }
+        check_files(&files)?;
+        required |= files[0].is_some() || files[1].is_some();
+        for (name, file) in names.into_iter().zip(&files) {
+            if let Some(file) = file {
+                // "system" selects the driver's built-in trust roots.
+                if name == "sslrootcert" && file == "system" {
+                    continue;
+                }
+                other.push((name.into(), file.clone()));
+            }
+        }
+    }
+    if files[2].is_some() && mode < VerifyCa {
         mode = VerifyFull;
     } else if required {
         mode = mode.max(Require);
@@ -134,9 +201,8 @@ fn connection_modes() {
         }
     }
     for (setting, expected) in [
-        ("sslrootcert=cert.pem", "verify-full"),
-        ("sslrootcert=cert.pem&sslmode=verify-ca", "verify-ca"),
-        ("sslcert=client.pem&sslkey=key.pem", "require"),
+        ("sslrootcert=system", "verify-full"),
+        ("sslrootcert=system&sslmode=verify-ca", "verify-ca"),
     ] {
         let mut url = Url::parse(&format!("postgres://demo@server/test?{setting}")).unwrap();
         normalize(&mut url).unwrap();

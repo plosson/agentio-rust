@@ -111,13 +111,8 @@ fn readonly_statement_controls() {
 }
 
 fn failure(e: sqlx::Error) -> Error {
-    if let sqlx::Error::Tls(cause) = &e
-        && cause.to_string() == "server does not support TLS"
-    {
-        return Error(
-            "API_ERROR",
-            "Query failed: Server does not support SSL".into(),
-        );
+    if let Some(reason) = tls::diagnostic(&e) {
+        return Error("API_ERROR", format!("Query failed: {reason}"));
     }
     let Some(db) = e.as_database_error() else {
         return Error("API_ERROR", "Database connection or decoding failed".into());

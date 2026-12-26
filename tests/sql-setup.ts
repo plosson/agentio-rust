@@ -32,6 +32,11 @@ try{
     for(const option of [
       "ssl=BAD","tls=off","sslmode=0","SSL_MODE=true","ssl-mode=unknown",
       "ssl=invalid&max=0","sslmode=require&sslmode=disable","ssl=true&ssl=false",
+      ...(scheme==="postgres"?[
+        "sslrootcert=/missing/ca","sslcert=/missing/client","sslkey=/missing/key",
+        "sslrootcert=/missing/ca&sslkey=/missing/key&sslcert=/missing/client",
+        "sslrootcert=/missing/ca&max=0","sslkey=/missing/key&sslmode=invalid"
+      ]:[]),
       "max=0","max=0.25","max=-1","max=2147483649","max=inf","max=+",
       "max=0x%2B1","max=1&max=2","MAX=0&max=1","max=2&MAX=0",
       "idle_timeout=-1","idle_timeout=bad","IDLE_TIMEOUT=2&IDLE_TIMEOUT=3",

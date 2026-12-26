@@ -117,6 +117,9 @@ try{
     for(const native of [false,true]){
       const failure=run(native,args,input,2);
       assert(!failure.err.includes("fixture"));
+      // rustls reports an unknown issuer without distinguishing a
+      // self-signed root from an omitted issuer.
+      assert.match(failure.err,native ? /unable to verify the first certificate/ : /self signed certificate in certificate chain/);
     }
     count++;
   }

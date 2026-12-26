@@ -14,7 +14,7 @@ trap 'exit 1' HUP INT TERM
 build_test_image dev
 docker network create --internal "$network" >/dev/null
 trap cleanup EXIT
-docker run --network "$network" --name "$network-pg" --network-alias pg -d -e POSTGRES_PASSWORD=fixture -e POSTGRES_DB=test postgres:17 >/dev/null
+docker run --network "$network" --name "$network-pg" --network-alias pg --network-alias pg-other -d -e POSTGRES_PASSWORD=fixture -e POSTGRES_DB=test postgres:17 >/dev/null
 docker run --network "$network" --name "$network-my" --network-alias my -d -e MYSQL_ROOT_PASSWORD=fixture -e MYSQL_DATABASE=test -e MYSQL_USER=demo -e MYSQL_PASSWORD=fixture mysql:8.4 >/dev/null
 for i in $(seq 1 90); do
   if docker exec "$network-pg" pg_isready -h 127.0.0.1 >/dev/null 2>&1 &&
@@ -62,6 +62,25 @@ url="mysql://demo:fixture@my:3306/test?ssl-ca=$HOME/ca.pem"
 echo "$url&ssl_mode=verify_ca" | r sql profile add --profile trusted >"$HOME/setup"
 r sql query --profile trusted "SHOW SESSION STATUS LIKE \"Ssl_version\"" > "$HOME/output"
 grep -q TLSv "$HOME/output"
-if echo "$url&sslmode=verify-full" | r sql profile add --profile mismatch >"$HOME/setup"; then exit 1; else test "$?" = 2; fi
+if echo "$url&sslmode=verify-full" | r sql profile add --profile mismatch >"$HOME/setup" 2>"$HOME/error"; then exit 1; else test "$?" = 2; fi
+grep -q "Hostname/IP does not match" "$HOME/error"
 echo "Trusted MySQL CA and host mismatch checks passed"
 '
+# Enable TLS after the plaintext-only fixture tests. Only the public CA
+# leaves PostgreSQL's disposable data volume.
+docker exec -u postgres "$network-pg" sh -ec '
+cd "$PGDATA"
+openssl req -new -x509 -nodes -days 1 -newkey rsa:2048 -subj /CN=TestCA -keyout ca.key -out ca.crt 2>/dev/null
+openssl req -new -nodes -newkey rsa:2048 -subj /CN=pg -keyout server.key -out server.csr 2>/dev/null
+printf "subjectAltName=DNS:pg\nbasicConstraints=CA:FALSE\n" > extensions
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -extfile extensions -out server.crt 2>/dev/null
+chmod 600 server.key
+psql -d test -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ssl TO on" -c "SELECT pg_reload_conf()"
+for i in $(seq 1 100); do
+  if [ "$(psql -d test -Atc "SHOW ssl")" = on ]; then exit 0; fi
+  sleep .1
+done
+exit 1
+'
+docker exec "$network-pg" sh -ec 'cat "$PGDATA/ca.crt"' |
+  docker run --rm -i --network "$network" "$image_prefix:dev" bun tests/postgres-tls.ts
