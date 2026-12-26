@@ -359,7 +359,13 @@ fn plugin<'a>(cat: &'a Value, id: &str) -> (&'a Path, &'a Value) {
     let p = &cat["external"][id];
     (Path::new(text(p, "file")), &p["spec"])
 }
-pub fn reauth(cat: &Value, id: &str, profile: &str, c: &str, manual: bool) -> Result<Value> {
+pub fn reauth(
+    cat: &Value,
+    id: &str,
+    profile: &str,
+    c: Option<&str>,
+    manual: bool,
+) -> Result<Value> {
     let (path, _) = plugin(cat, id);
     let result = invoke(
         path,

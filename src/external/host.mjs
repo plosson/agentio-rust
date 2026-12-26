@@ -87,7 +87,7 @@ async function handle(request) {
   if (!plugin) throw Error(`External plugin ${request.path} has no default or named "plugin" export`);
   if (typeof plugin !== "object" || !("commands" in plugin)) throw Error(`External plugin ${request.path} must use the declarative Agentio plugin contract`);
   const {profile,commands}=plugin;
-  if(request.credentialsJson!==undefined)request.credentials=JSON.parse(request.credentialsJson);
+  if(request.credentialsJson!=null)request.credentials=JSON.parse(request.credentialsJson);
   const runContext = {
     credentials:request.credentials ?? {},profile:request.profile ?? "",
     fetch,log:console.error,fail,signal:new AbortController().signal,
@@ -139,7 +139,7 @@ async function handle(request) {
       const retry=!valid && request.initialLocal && !result.error?.includes("re-authenticate");
       return {valid,info:result.info,error:result.error,retry};
     }
-    case "reauth":result=await profile.reauthenticate(request.credentials ?? null,runContext.profile,setupContext);break;
+    case "reauth":result=await profile.reauthenticate(request.credentials,runContext.profile,setupContext);break;
     case "refresh":{
       const r=profile.refresh, c=runContext.credentials;
       // Deciding whether to refresh is separate from exchanging a credential.

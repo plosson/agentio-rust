@@ -145,7 +145,7 @@ fn check_profile(id: &str, name: &str, a: &Args, cat: &Value, source: Source<'_>
         Source::Remote(hub, _) => {
             if external {
                 let grant = hub
-                    .sdk_credentials(id, name, a, true)?
+                    .sdk_credentials(id, name, a)?
                     .ok_or_else(|| crate::plugins::no_credentials(id, name))?;
                 return crate::external::check(cat, id, name, grant.json.get(), false);
             }

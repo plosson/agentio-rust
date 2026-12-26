@@ -157,40 +157,28 @@ impl Hub {
             .filter(|reply| vault::credential_present(&reply["credentials"]))
             .ok_or_else(|| crate::plugins::no_credentials(svc, id))
     }
-    // Keep the credential JSON intact for the SDK. JavaScript accepts
-    // individual escaped UTF-16 units that cannot be held in a Rust String.
     pub(crate) fn sdk_credentials(
         &self,
         svc: &str,
         id: &str,
         a: &Args,
-        refresh: bool,
     ) -> Result<Option<SdkGrant>> {
-        use serde_json::value::RawValue;
-        let mut path = format!("{}/credentials", route(svc, id));
-        if !refresh {
-            path.push_str("?refresh=false");
-        }
-        let mut res = match self.strict_read(svc, id, self.credential_response(&path, a))? {
-            Some(res) => res,
-            None => return Ok(None),
-        };
-        let bytes = grant_bytes(res.body_mut()).ok_or_else(invalid_envelope)?;
-        let mut envelope: std::collections::HashMap<String, Box<RawValue>> =
-            serde_json::from_str(&fetch_text(&bytes)).map_err(|_| invalid_envelope())?;
-        let Some(json) = envelope.remove("credentials") else {
+        let path = format!("{}/credentials", route(svc, id));
+        let Some(mut response) = self.strict_read(svc, id, self.credential_response(&path, a))?
+        else {
             return Ok(None);
         };
-        if json.get() == "null"
-            || (refresh
-                && !json.get().starts_with(['{', '['])
-                && serde_json::from_str::<Value>(json.get())
-                    .is_ok_and(|v| !vault::credential_present(&v)))
-        {
-            return Ok(None);
-        }
-        let read_only = envelope.get("readOnly").is_none_or(|v| v.get() != "false");
-        Ok(Some(SdkGrant { read_only, json }))
+        Ok(sdk_grant(response.body_mut())?.filter(|grant| {
+            // The grant is already valid JSON. Check JS truthiness without
+            // decoding strings, which may contain lone UTF-16 code units.
+            match grant.json.get() {
+                "null" | "false" | "\"\"" => false,
+                raw if matches!(raw.as_bytes()[0], b'-' | b'0'..=b'9') => {
+                    raw.parse::<f64>().is_ok_and(|n| n != 0.0)
+                }
+                _ => true,
+            }
+        }))
     }
     // A profile may exist before its first sign-in. Only an explicit
     // "No credentials stored" response can turn a 404 into an empty grant.
@@ -280,8 +268,18 @@ impl Hub {
         // Never attempt a refresh before renewal. The rejected refresh token
         // may be precisely why the user is signing in again.
         let renewed = if matches!(hook, crate::profiles::RenewalHook::External) {
-            let grant = self.sdk_credentials(svc, &id, a, false)?;
-            let raw = grant.as_ref().map_or("null", |v| v.json.get());
+            let response =
+                self.credential_response(&format!("{path}/credentials?refresh=false"), a);
+            let mut response = self.strict_read(svc, &id, response)?;
+            // A missing stored grant returns null. A successful response without
+            // a credentials property passes undefined to the renewal hook.
+            let grant;
+            let raw = if let Some(res) = response.as_mut() {
+                grant = sdk_grant(res.body_mut())?;
+                grant.as_ref().map(|v| v.json.get())
+            } else {
+                Some("null")
+            };
             crate::profiles::RenewedProfile {
                 credentials: crate::external::reauth(cat, svc, &id, raw, a.has("no-browser"))?,
                 definition: None,
@@ -501,7 +499,7 @@ impl Hub {
                 let profile = vault::name(entry).ok_or_else(|| config("Malformed profile"))?;
                 command.authorize(profile, entry["readOnly"] == true, true)?;
                 let grant = self
-                    .sdk_credentials(svc, profile, a, true)?
+                    .sdk_credentials(svc, profile, a)?
                     .ok_or_else(|| plugins::no_credentials(svc, profile))?;
                 command.authorize(profile, grant.read_only, true)?;
                 return command.execute_json(profile, grant.json.get());
@@ -640,6 +638,27 @@ pub fn device_request(base: &str, suffix: &str, body: Value) -> Result<Value> {
     .fetch("POST", &path, Some(&body), None, HUB_TIMEOUT)?;
     Ok(hub_json(res.body_mut()))
 }
+// Keep credential JSON intact for the SDK, including individual escaped
+// UTF-16 units. Like JavaScript property access, only null or invalid JSON
+// fails here. Arrays and primitives have no credentials property.
+fn sdk_grant(body: &mut ureq::Body) -> Result<Option<SdkGrant>> {
+    use serde_json::value::RawValue;
+    let bytes = grant_bytes(body).ok_or_else(invalid_envelope)?;
+    let text = fetch_text(&bytes);
+    if !text.trim_start().starts_with('{') {
+        return match serde_json::from_str::<&RawValue>(&text) {
+            Ok(raw) if raw.get() != "null" => Ok(None),
+            _ => Err(invalid_envelope()),
+        };
+    }
+    let mut envelope: std::collections::HashMap<String, Box<RawValue>> =
+        serde_json::from_str(&text).map_err(|_| invalid_envelope())?;
+    let read_only = envelope.get("readOnly").is_none_or(|v| v.get() != "false");
+    Ok(envelope
+        .remove("credentials")
+        .map(|json| SdkGrant { read_only, json }))
+}
+
 // A returned grant includes metadata outside the uploaded credentials.
 // Keep the default HTTP limit for errors and other small hub responses.
 fn grant_bytes(body: &mut ureq::Body) -> Option<Zeroizing<Vec<u8>>> {

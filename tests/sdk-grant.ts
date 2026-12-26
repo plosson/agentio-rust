@@ -7,7 +7,7 @@ const inspect=c=>Object.values(c).map(s=>s.charCodeAt(0)).join(",");
 export default {apiVersion:1,id:"example",displayName:"Example",description:"Inspect character codes",
   profile:{
     setup(){},
-    reauthenticate(c){return {codes:inspect(c)}},
+    reauthenticate(c){return {type:typeof c,codes:c==null?"absent":inspect(c)}},
     validate({credentials}){return {valid:true,info:inspect(credentials)}}
   },
   commands:[{path:"show",description:"Show",examples:["agentio example show"],
@@ -20,7 +20,11 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  events.push(req.method+" "+pathname+search);
  if(pathname==="/v1/profiles")return Response.json({profiles:[{service:"example",name:"demo",readOnly:false,hasCredentials:true}],canManageProfiles:true});
  if(pathname.endsWith("/credentials")){
+   if(mode==="unit")return Response.json({credentials:"\ud83d",readOnly:false});
    if(mode==="units")return Response.json({credentials:{0:"\ud83d",2:"λ",3:"\ude80"},readOnly:false});
+   if(mode==="denied")return Response.json({code:"NOT_FOUND",error:"Sign-in is required",suggestion:"Sign in again"},{status:404});
+   if(mode==="omitted")return Response.json({readOnly:true});
+   if(mode.startsWith("envelope:"))return new Response(mode.slice(9));
    if(mode==="empty")return Response.json({credentials:null});
    if(mode==="error")return Response.json({code:"AUTH_EXPIRED",error:"Rejected"},{status:401});
    if(mode==="missing")return Response.json({error:"No credentials stored for example/demo"},{status:404});
@@ -44,16 +48,22 @@ async function run(command:string[],args:string[]){
 }
 let count=0;
 try{
- for(mode of ["units","empty","error","missing","malformed","false","0",'""']){
-   const cases=[["example","show","--json"]];
-   if(mode==="units")cases.push(["status","--json"],["profile","reauth","example","demo"]);
+ for(mode of ["unit","units","empty","error","missing","malformed","false","0",'""',"denied","omitted","envelope:[]","envelope:false","envelope:null","envelope:42",'envelope:"text"',"envelope:  null ","envelope:{bad"]){
+   const cases=[["example","show","--json"],["status","--json"],["profile","reauth","example","demo"]];
    for(const args of cases){
      const expected=await run(["bun","../src/index.ts"],args),actual=await run(["./target/release/agentio"],args);
-     if(mode==="units"){
+     if(mode==="units"||mode==="unit"){
        assert.equal(expected.status,0,expected.err);
-       assert(JSON.stringify(expected).includes("55357,955,56960"));
-     }else assert.notEqual(expected.status,0);
-     assert.deepEqual(actual,expected);
+       assert(JSON.stringify(expected).includes(mode==="unit"?"55357":"55357,955,56960"));
+     }else if(args[0]==="example")assert.notEqual(expected.status,0);
+     if(args[0]==="profile"){
+       assert(expected.events.includes("POST /v1/profiles/example/demo/credentials?refresh=false"));
+       const writes=expected.events.filter(e=>e.startsWith("PUT "));
+       assert.equal(writes.length,expected.status===0?1:0,mode);
+       if(mode==="omitted")assert.equal(JSON.parse(expected.events.at(-1)!).credentials.type,"undefined");
+       if(mode==="empty"||mode==="missing")assert.equal(JSON.parse(expected.events.at(-1)!).credentials.type,"object");
+     }
+     assert.deepEqual(actual,expected,mode+" "+args.join(" "));
      count++;
    }
  }

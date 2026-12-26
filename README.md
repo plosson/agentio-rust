@@ -108,6 +108,8 @@ Use `agentio profile reauth <service> [name]` for one profile. On the vault host
 
 External plugin setup and renewal hooks can start helper programs with `ctx.runInTerminal(argv)`. Helpers share the CLI’s terminal and use the hook’s working directory and environment changes. Rust removes `AGENTIO_TOKEN`, `AGENTIO_PASSPHRASE` and `AGENTIO_VAULT_KEY` before launch. Hooks receive the exit code, including 128 plus the signal number for interrupted helpers. A launch failure throws an error the hook can catch.
 
+When an external plugin signs in again through a hub, the CLI requests the stored credentials with `refresh=false`. The plugin receives `null` if the hub reports no stored credentials. If a successful response omits the `credentials` field, the plugin receives `undefined`. A failed read stops renewal before any replacement is sent.
+
 External plugins can use `ctx.fail(code, message, suggestion)` to return an Agentio error. During `status`, an ordinary exception from a provider marks that profile invalid and checks continue, even if the exception has its own `code` field. A session failure reported through the SDK, such as `ctx.fail("NETWORK_ERROR", "Offline")`, stops the report. Bulk renewal reports individual sign-in failures and continues with the remaining profiles.
 
 ### Browser administration and connecting machines
