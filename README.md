@@ -223,7 +223,9 @@ GitHub Actions installation and removal operate on `AGENTIO_KEY` and `AGENTIO_CO
 
 Dropbox RPC, file transfers and token exchanges follow redirects under a single 120-second deadline per request. Same-origin 307 and 308 redirects replay the original upload or session chunk. Rust refuses to forward POST bodies across origins and strips both authorization and Dropbox path headers from redirected cross-origin reads. A malformed listing or search page fails before any entries are printed.
 
-Dropbox downloads require an existing destination directory. A supplied output filename takes precedence over the name returned by Dropbox.
+Dropbox downloads require an existing destination directory. With `--output`, Rust finishes the transfer in a temporary file before opening the destination. An interrupted transfer leaves an existing file intact. A successful transfer writes in place, preserving permissions and hard links. Without `--output`, Rust uses the last component of the name returned by Dropbox and replaces the directory entry atomically to avoid following links chosen by a remote filename.
+
+Dropbox move, copy and delete commands require metadata in the success response. If the response is incomplete, check the remote path before retrying. Dropbox may already have applied the change.
 
 Dropbox setup uses an app key and the code Dropbox displays after browser authorization. Uploads through 150 MiB use one request. Larger uploads use 8 MiB chunks and a separate commit. Folder downloads produce ZIP archives. `dropbox delete` asks for confirmation unless you pass `--force`. Docker comparisons cover all 11 file and account commands, read-only profiles, OAuth exchange and refresh.
 

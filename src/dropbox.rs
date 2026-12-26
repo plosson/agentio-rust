@@ -48,14 +48,6 @@ const SEARCH_MATCHES: &str = r#"(await this.rpc("files/search_v2", {
     })).matches"#;
 const TAG: &str = r#"raw[".tag"]"#;
 
-fn missing(value: Option<&Value>, expression: &str) -> Error {
-    let kind = if value.is_some() { "null" } else { "undefined" };
-    Error(
-        "UNKNOWN_ERROR",
-        format!("{kind} is not an object (evaluating '{expression}')"),
-    )
-}
-
 fn page_items(page: &Value, search: bool) -> Result<&[Value]> {
     let (key, expression, mapper, row) = if search {
         (
@@ -71,7 +63,7 @@ fn page_items(page: &Value, search: bool) -> Result<&[Value]> {
     let Some(rows) = entries.and_then(Value::as_array) else {
         let map = format!("{expression}.map");
         if entries.is_none_or(Value::is_null) {
-            return Err(missing(entries, &map));
+            return Err(js_missing_object(entries, &map));
         }
         return Err(Error(
             "UNKNOWN_ERROR",
@@ -79,7 +71,7 @@ fn page_items(page: &Value, search: bool) -> Result<&[Value]> {
         ));
     };
     if let Some(null) = rows.iter().find(|r| r.is_null()) {
-        return Err(missing(Some(null), row));
+        return Err(js_missing_object(Some(null), row));
     }
     Ok(rows)
 }
@@ -275,18 +267,32 @@ impl<'a> Api<'a> {
         if value.as_ref().is_none_or(Value::is_null) {
             let expression = match op {
                 "files/get_metadata" => TAG,
+                "files/create_folder_v2"
+                | "files/move_v2"
+                | "files/copy_v2"
+                | "files/delete_v2" => "response.metadata",
                 "files/upload" | "files/upload_session/finish" => "raw.id",
                 "files/list_folder" | "files/list_folder/continue" => "page.entries",
                 "files/search_v2" => SEARCH_MATCHES,
                 "users/get_current_account" => "raw.account_id",
                 _ => return Ok(Value::Null),
             };
-            return Err(missing(value.as_ref(), expression));
+            return Err(js_missing_object(value.as_ref(), expression));
         }
         Ok(value.unwrap())
     }
     fn rpc(&self, op: &str, args: Value) -> Result<Value> {
         self.json(op, args, Body::Rpc)
+    }
+    // A successful HTTP status alone does not confirm the mutation. The
+    // entry mapper needs the returned metadata before printing a receipt.
+    fn change_entry(&self, op: &str, args: Value) -> Result<Value> {
+        let mut reply = self.rpc(op, args)?;
+        let metadata = reply.get_mut("metadata");
+        match metadata {
+            Some(value) if !value.is_null() => Ok(value.take()),
+            missing => Err(js_missing_object(missing.as_deref(), TAG)),
+        }
     }
     // Keep absent fields distinct from explicit nulls in the stored grant.
     fn account(&self) -> Result<Value> {
@@ -546,7 +552,8 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 opt(&v, "content_hash", "Content hash");
             } else {
                 let folder = v[".tag"] == "folder";
-                let dest = if let Some(output) = a.get("output").filter(|s| !s.is_empty()) {
+                let output = a.get("output").filter(|s| !s.is_empty());
+                let dest = if let Some(output) = output {
                     output.to_owned()
                 } else {
                     let name = Path::new(text(&v, "name"))
@@ -564,10 +571,14 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                     body,
                     Body::Download,
                 )?;
-                let size = crate::attachment::save_in_existing_dir(
-                    Path::new(&dest),
-                    response.body_mut().as_reader(),
-                )?;
+                let source = response.body_mut().as_reader();
+                let size = if output.is_some() {
+                    crate::attachment::write_download(Path::new(&dest), source)?
+                } else {
+                    // A server-selected name must never redirect writes via
+                    // an existing symlink or hard link.
+                    crate::attachment::save_in_existing_dir(Path::new(&dest), source)?
+                };
                 println!(
                     "Downloaded: {}\n  Path: {dest}\n  Size: {}",
                     remote(&v),
@@ -579,14 +590,14 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
             }
         }
         "move" | "copy" => {
-            let v = api.rpc(
+            let v = api.change_entry(
                 &format!("files/{op}_v2"),
                 json!({"from_path":path,"to_path":normalize(a.arg(1)?),"autorename":false}),
             )?;
             println!(
                 "{} to: {}",
                 if op == "move" { "Moved" } else { "Copied" },
-                remote(&v["metadata"])
+                remote(&v)
             )
         }
         "mkdir" => {
@@ -609,8 +620,8 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                     return Ok(());
                 }
             }
-            let v = api.rpc("files/delete_v2", body)?;
-            println!("Deleted: {}", remote(&v["metadata"]))
+            let v = api.change_entry("files/delete_v2", body)?;
+            println!("Deleted: {}", remote(&v))
         }
         "link" => {
             let temporary = a.has("temporary");

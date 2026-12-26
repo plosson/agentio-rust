@@ -1,4 +1,4 @@
-//! Naming and output rules shared by Slack, Google Chat and Gmail downloads.
+//! Naming and output rules for downloaded files.
 use crate::cli::{Error, Result, js_json, js_label, js_space, paths};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -84,6 +84,20 @@ pub(crate) fn save(path: &Path, source: impl std::io::Read) -> Result<u64> {
         std::fs::create_dir_all(dir).map_err(|e| file_error(path, "open", e))?;
     }
     save_in_existing_dir(path, source)
+}
+
+/// For explicit writeFile destinations, finish reading before opening
+/// the target. Truncating in place preserves existing links and permissions.
+/// Keep memory bounded even for large archives.
+pub(crate) fn write_download(path: &Path, mut source: impl std::io::Read) -> Result<u64> {
+    use std::io::Seek;
+    let mut spool = tempfile::tempfile()?;
+    let size = std::io::copy(&mut source, &mut spool)
+        .map_err(|e| crate::services::body_disconnect(&e).unwrap_or_else(|| e.into()))?;
+    spool.rewind()?;
+    let mut dest = std::fs::File::create(path).map_err(|e| file_error(path, "open", e))?;
+    std::io::copy(&mut spool, &mut dest).map_err(|e| file_error(path, "write", e))?;
+    Ok(size)
 }
 
 /// Dropbox, Drive and Workspace exports require an existing destination directory.

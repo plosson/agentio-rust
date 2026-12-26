@@ -1,20 +1,19 @@
 //! Cover metadata and uploads use the Spotify API. Image downloads go to
 //! the URL supplied by the catalog, without API headers or credentials.
 use super::*;
-use std::io::{ErrorKind, Read, Seek};
+use std::io::{ErrorKind, Read};
 
-fn file_error(file: &str, err: std::io::Error, reading: bool) -> Error {
+fn file_error(file: &str, err: std::io::Error) -> Error {
     let detail = match err.kind() {
         ErrorKind::NotFound => "ENOENT: no such file or directory",
         ErrorKind::PermissionDenied => "EACCES: permission denied",
         ErrorKind::NotADirectory => "ENOTDIR: not a directory",
-        ErrorKind::IsADirectory if reading => {
+        ErrorKind::IsADirectory => {
             return Error(
                 "UNKNOWN_ERROR",
                 "EISDIR: illegal operation on a directory, read".into(),
             );
         }
-        ErrorKind::IsADirectory => "EISDIR: illegal operation on a directory",
         _ => return Error("UNKNOWN_ERROR", err.to_string()),
     };
     Error("UNKNOWN_ERROR", format!("{detail}, open '{file}'"))
@@ -53,12 +52,10 @@ fn download(url: &str, file: &str) -> Result<()> {
     .map_err(|Error(_, detail)| Error("UNKNOWN_ERROR", detail))?;
     // Bun writes the fetched bytes, including response bodies with a non-2xx
     // status. Finish the transfer before touching an existing destination.
-    let mut spool = tempfile::tempfile()?;
-    let size = std::io::copy(&mut response.body_mut().as_reader(), &mut spool)
-        .map_err(|e| services::body_disconnect(&e).unwrap_or_else(|| e.into()))?;
-    spool.rewind()?;
-    let mut dest = std::fs::File::create(file).map_err(|e| file_error(file, e, false))?;
-    std::io::copy(&mut spool, &mut dest)?;
+    let size = crate::attachment::write_download(
+        std::path::Path::new(file),
+        response.body_mut().as_reader(),
+    )?;
     eprintln!("Wrote {file} ({size} bytes)");
     Ok(())
 }
@@ -72,7 +69,7 @@ pub(super) fn run(ctx: &Context, api: &Api, path: &str, uri: &str) -> Result<()>
         let mut bytes = vec![];
         std::fs::File::open(file)
             .and_then(|f| f.take(MAX + 1).read_to_end(&mut bytes))
-            .map_err(|e| file_error(file, e, true))?;
+            .map_err(|e| file_error(file, e))?;
         if bytes.len() as u64 > MAX {
             return Err(invalid("Cover JPEG must be at most 256 KB"));
         }

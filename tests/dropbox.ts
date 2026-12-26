@@ -3,7 +3,7 @@ import {randomBytes} from "node:crypto";
 import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,writeFileSync,truncateSync,readFileSync,unlinkSync} from "node:fs";
+import {existsSync,linkSync,symlinkSync,statSync,mkdtempSync,writeFileSync,truncateSync,readFileSync,unlinkSync} from "node:fs";
 import {Command} from "commander";
 assert(existsSync("/.dockerenv"));
 
@@ -109,10 +109,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,maxRequestBodySize:200*1024*
 const broken=await interruptedProvider(async req=>{
   const path=new URL(req.url).pathname;
   calls.push([path,req.method,req.headers.get("authorization")!==null]);
+  if(mode.startsWith("cut-download:")){
+    if(path.endsWith("get_metadata"))return {status:200,data:mode.includes("folder")?folder:file,complete:true};
+    return {status:200,data:new Response(payload),chunked:mode.endsWith(":chunked")};
+  }
   const status=Number(mode.split(":")[1]);
   return {status,data:status===200?{id:"fixture",access_token:"new",refresh_token:"rotated",expires_in:3600}:{error:"invalid_grant"},chunked:mode.endsWith(":chunked")};
 });
-const origin=()=>mode.startsWith("cut:")?broken.origin:server.url.origin;
+const origin=()=>mode.startsWith("cut:")||mode.startsWith("cut-download:")?broken.origin:server.url.origin;
 const originalFetch=globalThis.fetch;
 globalThis.fetch=((input,init)=>{
   const u=new URL(String(input));
@@ -137,6 +141,16 @@ async function rust(args:readonly string[],ro=false,hub=false,input=""){
 }
 async function check(argv:string[],scenario="",input="",ro=false,hub=false,output?:string){
   mode=scenario; stdin=input; readOnly=ro; remote=hub; diagnostics="";
+  const seed=()=>{
+    if(!output||!(scenario.startsWith("cut-download:")||scenario==="replace"))return;
+    writeFileSync(output,"original",{mode:0o640});
+    linkSync(output,output+".link");
+  };
+  const existing=()=>{
+    if(!output||!existsSync(output+".link"))return;
+    return {mode:statSync(output).mode&0o777,linked:download(output+".link")};
+  };
+  seed();
   const start=Date.now();
   const token=["initial","refresh"].includes(argv[0]);
   const args=token||argv[0]==="authorize"?argv:["dropbox",...argv];
@@ -157,13 +171,20 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
     }else await program.parseAsync(args,{from:"user"});
   }catch(e){if(!e.code&&!((scenario.startsWith("raw:")||scenario==="bad-page")&&(e instanceof TypeError||e instanceof SyntaxError)))throw e;diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
   finally{console.log=log;console.error=error}
-  const reference=calls.splice(0),bytes=download(output);
+  const reference=calls.splice(0),before=existing(),bytes=download(output);
+  seed();
   const {code,out,err}=await rust(args,ro,hub,input);
   const actual=out.split("BEGIN OUTPUT\n")[1]?.split("END OUTPUT")[0];
-  const requests=calls.splice(0),received=download(output);
+  const requests=calls.splice(0),after=existing(),received=download(output);
   try{
     assert.equal(code,0,err);
     assert.deepEqual(requests,reference);
+    assert.deepEqual(after,before);
+    if(scenario.startsWith("cut-download:")){
+      assert.equal(requests.length,2);
+      assert.match(diagnostics,/ECONNRESET/);
+      if(output)assert.equal(bytes?.toString(),"original");
+    }
     if(scenario.startsWith("cut:")){
       assert.equal(requests.length,1);
       assert.match(diagnostics,/ECONNRESET/);
@@ -197,6 +218,14 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
 }
 const dir=mkdtempSync("/tmp/dbx-"),local=dir+"/input",dest=dir+"/out";
 writeFileSync(local,new Uint8Array([0,1,255,16]));
+for(const args of [["move","from","to"],["copy","from","to"],["delete","path","--force"],["mkdir","path"]]){
+  for(const raw of ["","null","{}",'{"metadata":null}','{"metadata":{"path_lower":"/path"}}'])await check(args,"raw:"+raw);
+}
+await check(["download","file","--output",dest],"replace","",false,false,dest);
+for(const scenario of ["cut-download:file","cut-download:folder","cut-download:file:chunked","cut-download:folder:chunked"]){
+  await check(["download","file","--output",dest],scenario,"",false,false,dest);
+  await check(["download","file","--output",dir+"/absent/file"],scenario);
+}
 for(const mode of ["cut:200","cut:409","cut:200:chunked"]){
   for(const args of [["get","file"],["put",local,"--path","file"],["initial"],["refresh"]])await check(args,mode);
 }
@@ -268,6 +297,20 @@ await check(["link","file","--temporary"],"","",true);
 for(const scenario of ["existing","empty"])await check(["link","path"],scenario);
 for(const scenario of ["400","401","403","404","429","500","err-path/not_found","err-malformed_path","err-conflict","err-no_write_permission","err-insufficient_space"])await check(["get","file"],scenario);
 for(const op of ["initial","refresh"])for(const scenario of ["","short","string","omitted","null","bad-life","missing","raw:null","invalid","400","401","403","429","500"])await check([op],scenario);
+// A provider-supplied filename must not redirect a write to another file.
+for(const link of [linkSync,symlinkSync]){
+  mode="";
+  const original=readFileSync(local);
+  link(local,file.name);
+  try{
+    const {code,err}=await rust(["dropbox","download","file"]);
+    assert.equal(code,0);
+    assert.equal(err,"");
+    assert.equal(calls.splice(0).length,2);
+    assert.deepEqual(readFileSync(local),original);
+    assert.deepEqual([...readFileSync(file.name)],[0,10,255,194,0]);
+  }finally{unlinkSync(file.name)}
+}
 // Rust additionally protects file paths on redirected reads and refuses
 // to forward file or OAuth bodies to a different origin.
 for(const [scenario,args] of [
