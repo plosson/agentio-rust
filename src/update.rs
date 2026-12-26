@@ -67,7 +67,11 @@ fn asset<'a>(release: &'a Value, bin: &str) -> Result<(&'a str, &'a str)> {
         "https://github.com/plosson/agentio-rust/releases/download/{}/{name}",
         text(release, "tag_name")
     );
-    if !url.eq_ignore_ascii_case(&expected) {
+    // Build metadata can include a plus sign. GitHub may percent-encode
+    // it in browser_download_url. Keep every other path delimiter literal.
+    if !url.eq_ignore_ascii_case(&expected)
+        && !url.eq_ignore_ascii_case(&expected.replace('+', "%2B"))
+    {
         return Err(api("Unexpected release URL"));
     }
     let digest = text(entry, "digest")

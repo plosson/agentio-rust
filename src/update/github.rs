@@ -15,14 +15,46 @@ fn endpoint(url: &str) -> String {
     url.to_owned()
 }
 
-fn client(timeout: Duration, redirects: u32) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .max_redirects(redirects)
-        .http_status_as_error(false)
-        .build()
-        .into()
+enum Resource<'a> {
+    Metadata(Option<&'a str>),
+    Binary,
 }
+
+// Metadata supplies the trusted checksums, so it must stay on the API
+// origin even for anonymous requests. Binary downloads can move to a CDN
+// and never carry credentials. Each chain shares one transfer deadline.
+fn get(
+    url: &str,
+    timeout: Duration,
+    resource: Resource<'_>,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    let agent = services::http_agent(timeout);
+    services::follow_redirects(
+        "GET",
+        &endpoint(url),
+        timeout,
+        services::FETCH_REDIRECT_LIMIT,
+        |_, target, same_origin, remaining| {
+            let mut request = agent
+                .get(target)
+                .config()
+                .timeout_global(Some(remaining))
+                .build()
+                .header("User-Agent", USER_AGENT);
+            if let Resource::Metadata(token) = resource {
+                if !same_origin {
+                    return Err(api("Unexpected release metadata redirect"));
+                }
+                request = request.header("Accept", "application/vnd.github.v3+json");
+                if let Some(token) = token {
+                    request = request.header("Authorization", format!("Bearer {token}"));
+                }
+            }
+            request.call().map_err(|e| network(target, e))
+        },
+    )
+}
+
 fn network(url: &str, error: ureq::Error) -> Error {
     let reason = services::fetch_reason(url, error).unwrap_or_else(|| "Request failed".into());
     Error(
@@ -47,7 +79,7 @@ fn validate_tag(tag: &str) -> Result<()> {
 }
 
 fn redirect(timeout: Duration) -> Option<String> {
-    let res = client(timeout, 0)
+    let res = services::http_agent(timeout)
         .head(endpoint(&format!("{WEB}/latest")))
         .header("User-Agent", USER_AGENT)
         .call()
@@ -74,17 +106,14 @@ fn redirect(timeout: Duration) -> Option<String> {
 fn metadata(path: &str, timeout: Duration) -> Result<Value> {
     // Authentication is confined to the API. Neither the redirect probe nor
     // release asset requests receive the user's GitHub token.
-    let mut request = client(timeout, 0)
-        .get(endpoint(&format!("{API}/{path}")))
-        .header("Accept", "application/vnd.github.v3+json")
-        .header("User-Agent", USER_AGENT);
     let token = ["GITHUB_TOKEN", "GH_TOKEN"]
         .iter()
         .find_map(|k| env::var(k).ok().filter(|s| !s.is_empty()));
-    if let Some(token) = &token {
-        request = request.header("Authorization", format!("Bearer {token}"));
-    }
-    let mut res = request.call().map_err(|e| network(API, e))?;
+    let mut res = get(
+        &format!("{API}/{path}"),
+        timeout,
+        Resource::Metadata(token.as_deref()),
+    )?;
     if matches!(res.status().as_u16(), 204 | 205) {
         return Err(Error(
             "UNKNOWN_ERROR",
@@ -209,11 +238,7 @@ impl Release {
 }
 
 pub(super) fn download(url: &str) -> Result<(ureq::Body, u64)> {
-    let res = client(Duration::from_secs(180), 10)
-        .get(endpoint(url))
-        .header("User-Agent", USER_AGENT)
-        .call()
-        .map_err(|e| network(url, e))?;
+    let res = get(url, Duration::from_secs(180), Resource::Binary)?;
     if !res.status().is_success() {
         return Err(api(format!(
             "Download failed: {}",

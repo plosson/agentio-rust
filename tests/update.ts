@@ -1,3 +1,4 @@
+import {deflateSync} from "node:zlib";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {createHash} from "node:crypto";
@@ -31,7 +32,9 @@ const broken=await interruptedProvider(async req=>{
   return {status:200,data,complete:part!==interrupt,chunked:chunked&&part===interrupt};
 });
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
-  const path=new URL(req.url).pathname.replace("plosson/agentio/","plosson/agentio-rust/");
+  const url=new URL(req.url);
+  const hop=Number(url.searchParams.get("hop"));
+  const path=url.pathname.replace("plosson/agentio/","plosson/agentio-rust/");
   requests.push({path,method:req.method,auth:req.headers.get("authorization")});
   if(path==="/github.com/"+repo+"/releases/latest"){
     if(mode==="slow")await Bun.sleep(4000);
@@ -41,6 +44,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return new Response(null,{status:302,headers:{location:"https://github.com/"+target+"/releases/tag/"+tag}});
   }
   if(path.startsWith("/api.github.com/")){
+    if(mode==="apiMoved"&&hop<2)return new Response(null,{status:hop?307:301,headers:{location:"?hop="+(hop+1)}});
+    if(mode==="apiForeign")return Response.redirect(cdn.url.origin+"/untrusted",302);
+    if(mode==="apiDeflate"||mode==="apiZstd"){
+      const body=Buffer.from(JSON.stringify({tag_name:tag,assets:releaseAssets()}));
+      const deflate=mode==="apiDeflate";
+      return new Response(deflate?deflateSync(body):Bun.zstdCompressSync(body),{headers:{"content-encoding":deflate?"deflate":"zstd"}});
+    }
     if(mode==="apiSlow")await Bun.sleep(4000);
     if(mode==="api404")return new Response("",{status:404});
     if(mode==="api500")return new Response("",{status:500});
@@ -59,9 +69,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const assets=releaseAssets();
     if(mode==="missing")assets.pop();
     if(mode==="apiEmpty")assets.length=0;
+    if(mode==="encodedTag")for(const a of assets)a.browser_download_url=a.browser_download_url.replace("+","%2B");
     if(mode==="wrongUrl")assets[1].browser_download_url="https://example.invalid/session";
     if(mode==="noDigest")assets[1].digest="";
     return Response.json({tag_name:mode==="changed"?"v1.0.0":tag,assets});
+  }
+  if(mode==="cdn"){
+    if(hop<12)return new Response(null,{status:302,headers:{location:"?hop="+(hop+1)}});
+    return Response.redirect(cdn.url.origin+path,307);
   }
   if(path.endsWith("/agentio-"+platform))return new Response(cliBytes());
   if(path.endsWith("/agentio-session-"+platform)){
@@ -69,6 +84,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return new Response(mode==="corrupt"?"corrupt":"new session");
   }
   return new Response("unexpected route",{status:500});
+}});
+const cdn=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
+  const path=new URL(req.url).pathname;
+  requests.push({path:"/cdn"+path,method:req.method,auth:req.headers.get("authorization")});
+  const cli=path.endsWith("/agentio-"+platform);
+  const raw=Buffer.from(cli?cliBytes():"new session");
+  return new Response(cli?deflateSync(raw):Bun.zstdCompressSync(raw),{headers:{"content-encoding":cli?"deflate":"zstd"}});
 }});
 const root=server.url.origin;
 writeFileSync(home+"/mock.ts",`
@@ -163,6 +185,30 @@ try{
   reset();
   let count=0;
   const check=["update","--check"];
+  for(mode of ["apiMoved","apiDeflate","apiZstd"]){
+    for(const args of [check,[...check,"--json"]]){
+      const expected=await run(args,true);
+      assert.equal(expected.code,0,expected.err);
+      assert.deepEqual(await run(args),expected,mode);
+      assert.equal(requests.length,mode==="apiMoved"?4:2);
+      count++;
+    }
+  }
+  mode="apiForeign";
+  const foreign=await run(check);
+  assert.notEqual(foreign.code,0);
+  assert.equal(requests.length,2);
+  for(mode of ["cdn","encodedTag"]){
+    reset();
+    tag=mode==="encodedTag"?newer+"+build":newer;
+    const updated=await run(["update","-y"]);
+    assert.equal(updated.code,0,updated.err);
+    assert.equal(read(exe),payload);
+    assert.equal(read(worker),"new session");
+    if(mode==="cdn")assert.equal(requests.filter(r=>r.path.startsWith("/cdn/")).length,2);
+  }
+  reset();
+  tag=newer;
   mode="apiEcho";
   const echo=await run([...check,"--json"]);
   assert.equal(JSON.parse(echo.out).message,"Invalid JSON response");
@@ -376,5 +422,6 @@ try{
 }finally{
   broken.stop();
   server.stop(true);
+  cdn.stop(true);
   rmSync(home,{recursive:true,force:true});
 }
