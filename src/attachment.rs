@@ -125,7 +125,7 @@ impl Download {
                 ensure_parent(path)?;
                 write_download(path, source)
             }
-            Self::Named(path) => save_attachment(path, source),
+            Self::Named(path) => save(path, source),
         }
     }
 }
@@ -152,27 +152,18 @@ pub(crate) fn write_staged(path: &Path, mut source: impl std::io::Read) -> Resul
     std::io::copy(&mut source, &mut dest).map_err(|e| file_error(path, "write", e))
 }
 
-fn copy_to_temp(
-    path: &Path,
-    mut source: impl std::io::Read,
-    tmp: &mut tempfile::NamedTempFile,
-) -> Result<u64> {
-    let write =
-        |e| crate::services::body_disconnect(&e).unwrap_or_else(|| file_error(path, "write", e));
-    let n = std::io::copy(&mut source, tmp).map_err(write)?;
-    tmp.as_file().sync_all().map_err(write)?;
-    Ok(n)
-}
-
-/// Slack and Chat use Bun.write for both attachments and manifests. Let
-/// the filesystem apply the umask at creation, inside a private directory.
-fn save_attachment(path: &Path, source: impl std::io::Read) -> Result<u64> {
+/// Preserve writeFile's directory requirements for Dropbox and Apps Script.
+/// Callers using Bun.write go through save() to create any missing parents.
+/// Stage privately so file creation honors the umask without exposing partial data.
+pub(crate) fn save_in_existing_dir(path: &Path, mut source: impl std::io::Read) -> Result<u64> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let open = |e| file_error(path, "open", e);
-    ensure_parent(path)?;
+    let write =
+        |e| crate::services::body_disconnect(&e).unwrap_or_else(|| file_error(path, "write", e));
     let dir = paths::output_parent(path).map_err(open)?;
     let (_staging, mut tmp) = stage_media(dir).map_err(open)?;
-    let n = copy_to_temp(path, source, &mut tmp)?;
+    let n = std::io::copy(&mut source, &mut tmp).map_err(write)?;
+    tmp.as_file().sync_all().map_err(write)?;
     let tmp = match tmp.persist_noclobber(path) {
         Ok(_) => return Ok(n),
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => e.file,
@@ -190,16 +181,6 @@ fn save_attachment(path: &Path, source: impl std::io::Read) -> Result<u64> {
     tmp.as_file()
         .set_permissions(std::fs::Permissions::from_mode(mode))
         .map_err(open)?;
-    tmp.persist(path).map_err(|e| open(e.error))?;
-    Ok(n)
-}
-
-/// Replace a directory entry without following a provider-selected filename through a link.
-pub(crate) fn save_in_existing_dir(path: &Path, source: impl std::io::Read) -> Result<u64> {
-    let open = |e| file_error(path, "open", e);
-    let dir = paths::output_parent(path).map_err(open)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(open)?;
-    let n = copy_to_temp(path, source, &mut tmp)?;
     tmp.persist(path).map_err(|e| open(e.error))?;
     Ok(n)
 }
@@ -235,8 +216,8 @@ pub(crate) fn manifests(
     let csvfile = paths::normalized(dir.join("manifest.csv"));
     let mut json = js_json(&Value::Array(entries), true).into_bytes();
     json.push(b'\n');
-    save_attachment(&jsonfile, json.as_slice())?;
-    save_attachment(&csvfile, body.as_bytes())?;
+    save(&jsonfile, json.as_slice())?;
+    save(&csvfile, body.as_bytes())?;
     Ok((jsonfile, csvfile))
 }
 
@@ -262,6 +243,32 @@ fn media_staging_is_private_and_keeps_default_file_permissions() {
 }
 
 #[test]
+fn named_exports_respect_parent_and_permission_rules() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("nested/report");
+    let mode = || target.metadata().unwrap().permissions().mode() & 0o777;
+    let error = save_in_existing_dir(&target, &b"first"[..]).unwrap_err();
+    assert!(error.message().starts_with("ENOENT:"));
+    assert!(!target.parent().unwrap().exists());
+
+    let reference = fs::File::create(dir.path().join("reference")).unwrap();
+    save(&target, &b"first"[..]).unwrap();
+    assert_eq!(
+        mode(),
+        reference.metadata().unwrap().permissions().mode() & 0o777
+    );
+    // A replacement may carry over sharing settings, never executable bits.
+    for existing in [0o600, 0o640, 0o750] {
+        fs::set_permissions(&target, fs::Permissions::from_mode(existing)).unwrap();
+        save_in_existing_dir(&target, &b"next"[..]).unwrap();
+        assert_eq!(mode(), existing & 0o666);
+        assert_eq!(fs::read(&target).unwrap(), b"next");
+    }
+    assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
 fn failed_stream_preserves_previous_download() {
     use std::io::{self, Read};
     let dir = tempfile::tempdir().unwrap();
@@ -275,7 +282,7 @@ fn failed_stream_preserves_previous_download() {
         }
     }
     for result in [
-        save(&target, partial.chain(Interrupted)),
+        save_in_existing_dir(&target, partial.chain(Interrupted)),
         Download::Named(target.clone()).write(partial.chain(Interrupted)),
         Download::Explicit(target.clone()).write(partial.chain(Interrupted)),
     ] {

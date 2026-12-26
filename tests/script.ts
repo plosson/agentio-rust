@@ -1,6 +1,6 @@
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
-import {mkdtempSync,writeFileSync,readFileSync,mkdirSync,unlinkSync,symlinkSync,existsSync} from "node:fs";
+import {statSync,chmodSync,mkdtempSync,writeFileSync,readFileSync,mkdirSync,unlinkSync,symlinkSync,existsSync} from "node:fs";
 import {drive} from "@googleapis/drive";
 import {script} from "@googleapis/script";
 import {redirect,compareGoogle,serviceError,serviceErrorIds} from "./google";
@@ -136,10 +136,22 @@ try{
   writeFileSync(clasp,JSON.stringify({scriptId:"other"}));
   await check(["pull","work",dir],{invalid:true});
   await check(["pull","unsafe",dir,"--force"]);
-  await check(["pull","work",dir,"--force"],{resetFiles(){
-    for(const name of ["Code.gs","View.html","appsscript.json"])unlinkSync(dir+"/"+name);
+  const projectFiles=["Code.gs","View.html","appsscript.json",".clasp.json"];
+  const projectModes=()=>projectFiles.map(name=>statSync(dir+"/"+name).mode&0o777);
+  const seedProject=()=>{
     writeFileSync(clasp,JSON.stringify({scriptId:"other"}));
+    chmodSync(clasp,0o600);
+    writeFileSync(dir+"/Code.gs","previous");
+    chmodSync(dir+"/Code.gs",0o640);
+  };
+  seedProject();
+  let expectedModes:number[]=[];
+  await check(["pull","work",dir,"--force"],{resetFiles(){
+    expectedModes=projectModes();
+    for(const name of projectFiles)unlinkSync(dir+"/"+name);
+    seedProject();
   }});
+  assert.deepEqual(projectModes(),expectedModes);
   assert.equal(readFileSync(clasp,"utf8"),JSON.stringify({scriptId:"work",rootDir:"."},null,2)+"\n");
   for(const [i,name] of ["Code.gs","View.html","appsscript.json"].entries())assert.equal(readFileSync(dir+"/"+name,"utf8"),files[i].source);
   await check(["pull","work",dir+"/unused/.."]);

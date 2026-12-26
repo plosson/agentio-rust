@@ -1,6 +1,6 @@
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
-import {existsSync,mkdirSync,mkdtempSync,writeFileSync,rmSync,readdirSync,readFileSync} from "node:fs";
+import {statSync,existsSync,mkdirSync,mkdtempSync,writeFileSync,rmSync,readdirSync,readFileSync} from "node:fs";
 import {generateKeyPairSync,verify} from "node:crypto";
 import {transaction,expense,cp,draft,link} from "./revolut-data";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
@@ -128,7 +128,7 @@ async function run(args:string[],input:string,rust:boolean){
    mkdirSync(dir);
    if(mode==="blocked")writeFileSync(dir+"/file","original");
    else for(const prefix of ["","exp-"])for(const suffix of ["","-2","-3"])
-     writeFileSync(dir+"/"+prefix+"Bill 1"+suffix+".pdf","prior");
+     writeFileSync(dir+"/"+prefix+"Bill 1"+suffix+".pdf","prior",{mode:0o640});
  }
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","revolut::comparison::fixture","--ignored","--nocapture"]:
  ["bun","--preload","./tests/revolut-preload.ts","../src/index.ts",...args];
@@ -136,7 +136,10 @@ async function run(args:string[],input:string,rust:boolean){
  const [status,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
  const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
  assert(out!==undefined&&![token,refresh,code,"BEGIN PRIVATE KEY"].some(s=>out.includes(s)||err.includes(s)),err);
- return {status,out,err,calls:calls.slice(),saved:existsSync(dir)?readdirSync(dir).sort().map(p=>[p,readFileSync(dir+"/"+p,"hex")]):[]};
+ const names=existsSync(dir)?readdirSync(dir).sort():[];
+ return {status,out,err,calls:calls.slice(),
+   modes:names.map(p=>statSync(dir+"/"+p).mode&0o777),
+   saved:names.map(p=>[p,readFileSync(dir+"/"+p,"hex")])};
 }
 const commands:string[]=require("../catalog.json").docs.commands.map(c=>c.command).filter(c=>c.startsWith("agentio revolut "));
 const covered=new Set<string>();

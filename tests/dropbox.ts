@@ -143,12 +143,12 @@ async function rust(args:readonly string[],ro=false,hub=false,input=""){
 async function check(argv:string[],scenario="",input="",ro=false,hub=false,output?:string){
   mode=scenario; stdin=input; readOnly=ro; remote=hub; diagnostics="";
   const seed=()=>{
-    if(!output||!(scenario.startsWith("cut-download:")||scenario==="replace"))return;
+    if(!output||!(scenario.startsWith("cut-download:")||scenario==="replace"||scenario==="named-replace"))return;
     writeFileSync(output,"original",{mode:0o640});
-    linkSync(output,output+".link");
+    if(scenario!=="named-replace")linkSync(output,output+".link");
   };
   const existing=()=>{
-    if(!output||!existsSync(output+".link"))return;
+    if(!output||!existsSync(output))return;
     return {mode:statSync(output).mode&0o777,linked:download(output+".link")};
   };
   seed();
@@ -273,6 +273,7 @@ for(const output of [dir,local+"/",local+"/child",dir+"/absent/",dir+"/absent/fi
   assert(!existsSync(dir+"/absent"));
 }
 await check(["download","file"],"","",false,false,"fixture.bin");
+await check(["download","file"],"named-replace","",false,false,"fixture.bin");
 await check(["download","folder"],"folder","",false,false,"Folder.zip");
 for(const scenario of ["","folder","deflate","zstd","download-error","sparse",'raw:{".tag":"folder"}'])await check(["download","café/🌲","--output",dest],scenario,"",false,false,dest);
 await check(["put",local]);

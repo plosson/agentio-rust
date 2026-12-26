@@ -1,6 +1,6 @@
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,unlinkSync,writeFileSync} from "node:fs";
+import {statSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,unlinkSync,writeFileSync} from "node:fs";
 import {gmail} from "@googleapis/gmail";
 import {redirect,compareGoogle} from "./google";
 
@@ -382,7 +382,9 @@ try{
   }
   for(const args of [...Object.keys(payloads).map(id=>[id]),["invalidData","--name","first.txt"],["invalidName","--name","first.txt"],["one"],["encoded"],["one","--name","../Résumé.pdf"],["one","--name","unknown"],["empty"],["blank"],["fail"],["missing"]]){
     const dir=mkdtempSync("/tmp/mail-");
-    const snapshot=()=>readdirSync(dir).sort().map(name=>[name,readFileSync(dir+"/"+name).toString("hex")]);
+    const snapshot=()=>readdirSync(dir).sort().map(name=>[
+      name,(statSync(dir+"/"+name).mode&0o777).toString(8),readFileSync(dir+"/"+name).toString("hex")
+    ]);
     let expected:string[][]=[];
     await check(["attachment",...args,"--output",dir],{resetFiles(){
       expected=snapshot();
@@ -404,6 +406,18 @@ try{
   }});
   assert.deepEqual([...readFileSync(normalized)],[255]);
   assert(!existsSync(paths+"/missing"));
+  const seed=()=>{
+    unlinkSync(normalized);
+    writeFileSync(normalized,"original",{mode:0o640});
+  };
+  seed();
+  let expectedMode=0;
+  await check(["attachment","encoded","--name","part-0","--output",paths+"/nested"],{resetFiles(){
+    expectedMode=statSync(normalized).mode;
+    seed();
+  }});
+  assert.equal(statSync(normalized).mode,expectedMode);
+  assert.deepEqual([...readFileSync(normalized)],[255]);
   const folder=mkdtempSync("/tmp/compose-");
   function file(name:string,data:string){
     const path=folder+"/"+name;
