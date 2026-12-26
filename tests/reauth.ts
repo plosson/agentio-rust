@@ -68,6 +68,22 @@ const skipped=run(bulk,true);
 assert.match(skipped.err,/Skipping notes \/ :/);
 assert.match(skipped.err,/Skipping notes \/ named:/);
 assert.deepEqual(run(bulk),skipped);
+let comparisons=3;
+// Malformed names in an imported vault must not abort later renewals.
+for(const service of ['notes','falco','revolut']){
+  await updateVault(v=>{
+    v.config.profiles={[service]:[{}, {name:null}, {name:42}, {name:false}, {name:['a']}, {name:{}}, {name:'last'}]};
+  });
+  const path=home+'/config/vault.enc',before=readFileSync(path);
+  for(const args of [bulk,['reauth']]){
+    const expected=run(args,true);
+    assert.equal(expected.status,0,expected.err);
+    assert(expected.err.includes(service+' / last:'),expected.err);
+    assert.deepEqual(run(args),expected);
+    assert(readFileSync(path).equals(before));
+    comparisons++;
+  }
+}
 const creds={
   claude:{key:{kind:'apiKey'},setup:{kind:'setupToken'}},
   chatgpt:{key:{kind:'apiKey'}}, notes:{demo:{}}, kite:{demo:{}},
@@ -79,7 +95,7 @@ await updateVault(v=>{
     v.credentials[service]=Object.fromEntries(Object.entries(profiles).filter(([,c])=>c!==null));
   }
 });
-let comparisons=3;
+
 function compare(s:string,token=''){
   const args=['profile','reauth',...s.split(' '),'--no-browser'];
   const actual=run(args,false,token), expected=run(args,true,token);
@@ -103,6 +119,7 @@ export default {
   profile:{
     async setup(){return {credentials:{},suggestedProfileName:"demo"}},
     async validate(){return {valid:true}},    async reauthenticate(c,p,ctx){
+      if(typeof p!=="string")return {};
       if(p==="ask")return {key:await ctx.ask({kind:"secret",label:"Token",default:"unused"})};
       if(p==="switch"){
         writeFileSync(process.env.AGENTIO_HOME+"/vault.path",process.env.HOME+"/other.vault");
@@ -112,7 +129,8 @@ export default {
         writeFileSync(process.env.HOME+"/waiting","1");
         while(!existsSync(process.env.HOME+"/resume"))await Bun.sleep(20);
       }
-      return {wasMissing:c===null, old:c?.value, name:p, privateKey:"new"};
+      // Keep the mock secret distinct from words in hub diagnostics.
+      return {wasMissing:c===null, old:c?.value, name:p, privateKey:"fixture-replacement-key"};
     },
     refresh:{secretFields:["privateKey"],applies:()=>true,isStale:()=>true,
       async run(){throw Error("Refresh must not run during renewal")}}
@@ -129,7 +147,7 @@ async function snapshot(){
   clearVaultCache();
   return loadVault();
 }
-assert.deepEqual((await snapshot()).credentials.renewable.missing,{wasMissing:true,name:'missing',privateKey:'new'});
+assert.deepEqual((await snapshot()).credentials.renewable.missing,{wasMissing:true,name:'missing',privateKey:'fixture-replacement-key'});
 // The local token store presents absent grants as null, but empty
 // objects and arrays are stored credentials. Compare the saved hook result.
 for(const value of [false,0,"",{},[],true,"legacy"]){
@@ -228,7 +246,7 @@ try{
   assert.equal(result.err.trim(),'Stored on the vault hub at '+url);
   const v=await snapshot();
   assert.deepEqual(v.config.profiles.renewable[0],meta);
-  assert.deepEqual(v.credentials.renewable.remote,{wasMissing:false,old:'initial',name:'remote',privateKey:'new'});
+  assert.deepEqual(v.credentials.renewable.remote,{wasMissing:false,old:'initial',name:'remote',privateKey:'fixture-replacement-key'});
   // Run both clients against the actual hub, changing the owner metadata
   // after the credential read but before the replacement PUT.
   for(const reference of [true,false]){
@@ -275,10 +293,27 @@ for(const flags of [bulk,['reauth']]){
   const expected=await mixed(true);
   assert.match(expected.output.err,/Invalid profile name ""/);
   assert.match(expected.output.err,/Invalid profile name "bad\/name"/);
-  assert.deepEqual(expected.grants,{ok:{wasMissing:true,name:'ok',privateKey:'new'}});
+  assert.deepEqual(expected.grants,{ok:{wasMissing:true,name:'ok',privateKey:'fixture-replacement-key'}});
   assert.deepEqual(await mixed(false),expected);
   comparisons++;
 }
+
+// A numeric name and its text share a credential key. Only the string
+// profile may publish a renewal, and it should still see a missing grant.
+async function aliases(reference:boolean){
+  await updateVault(v=>{
+    v.config.profiles={renewable:[{name:42},{name:'42'},{},{name:null},{name:false},{name:[]},{name:{}}]};
+    v.credentials={};
+  });
+  const output=run(bulk,reference);
+  const {config,credentials}=await snapshot();
+  return {output,profiles:config.profiles.renewable,grants:credentials.renewable};
+}
+const aliasResult=await aliases(true);
+assert.match(aliasResult.output.err,/Failed to reauth renewable \/ 42: profileName.trim/);
+assert.deepEqual(aliasResult.grants,{'42':{wasMissing:true,name:'42',privateKey:'fixture-replacement-key'}});
+assert.deepEqual(await aliases(false),aliasResult);
+comparisons++;
 
 // EOF during bulk renewal must stop before the next hook can run.
 await updateVault(v=>{

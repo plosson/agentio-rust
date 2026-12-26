@@ -780,17 +780,26 @@ pub fn merge_renewal(existing: &Value, mut replacement: Value) -> Value {
 }
 pub fn renew_local(store: Store, a: &Args, cat: &Value) -> Result<()> {
     let id = renewal_name(&store.data, a)?;
-    renew_selected(store, a, cat, &id)
+    renew_selected(store, a, cat, Some(&Value::String(id)))
 }
 
 // A bulk selection is already resolved. Never interpret an imported empty
 // name as a request to choose a default from the current vault.
-pub(crate) fn renew_selected(store: Store, a: &Args, cat: &Value, id: &str) -> Result<()> {
+pub(crate) fn renew_selected(
+    store: Store,
+    a: &Args,
+    cat: &Value,
+    selected: Option<&Value>,
+) -> Result<()> {
+    // The label is also the credential map key, but it does not identify
+    // a profile uniquely. A legacy numeric name can coexist with its text.
+    let label = selected.map(js_label).unwrap_or_else(|| "undefined".into());
+    let id = label.as_str();
     let svc = a.arg(0)?;
     let present = |data: &Value| {
         crate::google::items(&data["config"]["profiles"], svc)
             .iter()
-            .any(|entry| name(entry) == Some(id))
+            .any(|entry| crate::vault::name_value(entry) == selected)
     };
     if !present(&store.data) {
         return Err(gone(svc, id));
@@ -811,6 +820,14 @@ pub(crate) fn renew_selected(store: Store, a: &Args, cat: &Value, id: &str) -> R
         &Value::Null
     };
     let replacement = hook.run(cat, a, id, grant, mcp)?;
+    // Bun checks identity again before validating the name on save.
+    // Object references cannot survive a vault reload.
+    match selected {
+        Some(Value::String(_)) => {}
+        Some(Value::Array(_) | Value::Object(_)) => return Err(gone(svc, id)),
+        None | Some(Value::Null) => return Err(js_missing_object(selected, "profileName.trim")),
+        _ => return Err(Error("UNKNOWN_ERROR", "profileName.trim is not a function. (In 'profileName.trim()', 'profileName.trim' is undefined)".into())),
+    }
     let mut store = snapshot.reopen_checked("Profile changed during sign-in")?;
     if !present(&store.data) {
         return Err(gone(svc, id));

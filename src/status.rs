@@ -208,9 +208,7 @@ fn collect(
                 .collect::<std::collections::HashSet<_>>()
         });
         for entry in entries {
-            if vault::name(entry).is_none()
-                && (a.path != ["status"] || matches!(source, Source::Remote(..)))
-            {
+            if vault::name(entry).is_none() && matches!(source, Source::Remote(..)) {
                 return Err(config("Malformed profile"));
             }
             let mut row = row(entry);
@@ -395,7 +393,7 @@ pub fn reauth(home: std::path::PathBuf, command: &Args, cat: &Value) -> Result<(
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .unwrap_or("no credentials");
-                invalid.push((svc, crate::google::text(row, "profile"), reason));
+                invalid.push((svc, js_field(row, "profile"), row.get("profile"), reason));
             }
         }
     }
@@ -408,12 +406,12 @@ pub fn reauth(home: std::path::PathBuf, command: &Args, cat: &Value) -> Result<(
     } else {
         let options = invalid
             .iter()
-            .map(|(svc, name, reason)| format!("{svc} / {name} ({reason})"))
+            .map(|(svc, name, _, reason)| format!("{svc} / {name} ({reason})"))
             .collect::<Vec<_>>();
         checkbox("Select profiles to re-authenticate:", &options, true)?
     };
     for index in selected {
-        let (svc, name, _) = invalid[index];
+        let (svc, ref name, selected, _) = invalid[index];
         let args = Args {
             path: command.path.clone(),
             reads: command.reads.clone(),
@@ -422,7 +420,7 @@ pub fn reauth(home: std::path::PathBuf, command: &Args, cat: &Value) -> Result<(
         };
         let result = snapshot
             .reopen()
-            .and_then(|store| crate::profiles::renew_selected(store, &args, cat, name));
+            .and_then(|store| crate::profiles::renew_selected(store, &args, cat, selected));
         if let Err(e) = result {
             if e.0 == "PROMPT_CLOSED" {
                 return Err(e);
