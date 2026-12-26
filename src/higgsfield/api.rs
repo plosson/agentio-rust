@@ -403,7 +403,7 @@ pub(super) fn save(urls: &[String], id: &str, output: Option<&str>) -> Result<Ve
 fn save_file(p: &Path, size: Option<u64>, mut reader: impl std::io::Read) -> Result<()> {
     let dir = p.parent().ok_or_else(|| invalid("Invalid destination"))?;
     std::fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let (_staging, mut tmp) = crate::attachment::stage_media(dir)?;
     let copied = std::io::copy(&mut reader, &mut tmp)
         .map_err(|e| crate::services::body_disconnect(&e).unwrap_or_else(|| Error::from(e)))?;
     if size.is_some_and(|expected| expected != copied) {

@@ -112,7 +112,7 @@ async function run(args:string[],rust:boolean,hub:boolean,input:string){
   if(statSync(path).isDirectory()){files[f]="directory";continue}
   const hash=createHash("sha256");
   for await(const chunk of Bun.file(path).stream())hash.update(chunk);
-  files[f]=[statSync(path).size,hash.digest("hex")];
+  files[f]=[statSync(path).size,hash.digest("hex"),statSync(path).mode&0o777];
  }
  return {status,stdout:args.includes("--json")&&stdout.trim()?stdout.trim().split("\n").map(line=>JSON.parse(line)):stdout,err,calls,files};
 }

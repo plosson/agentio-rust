@@ -1,7 +1,8 @@
+import {nestedMetadata} from "./nested-json";
 import {relative} from "node:path";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,symlinkSync,truncateSync,readdirSync} from "node:fs";
+import {existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,symlinkSync,truncateSync,readdirSync,statSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/picsi-"),out=home+"/out.png",source=home+"/Source.JPEG",target=home+"/target.webp";
 const token="synthetic-picsi-session",ticket="synthetic-slot+/=";
@@ -34,6 +35,8 @@ async function respond(req:Request):Promise<Response>{
    if(mode==="empty")return new Response("");
    if(mode==="empty204")return new Response(null,{status:204});
    if(mode==="bom")return new Response("\ufeff"+JSON.stringify({code:0,data:account}));
+   if(mode==="deep")return Response.json({code:0,data:{...account,extra:nestedMetadata}});
+   if(mode==="radix")return Response.json({code:0,data:{uid:7,creditsAll:"0x10000000000000000",creditsRemain:"0b+1"}});
    if(mode==="numeric")return Response.json({code:0,data:{uid:1e-6,creditsRemain:1e-6,creditsAll:1e21}});
    if(mode==="invalid")return new Response("oops");
    if(mode==="malformed")return Response.json({code:"0"});
@@ -50,6 +53,7 @@ async function respond(req:Request):Promise<Response>{
    assert(Math.abs(Date.now()-start)<30000);
    calls.push([path,req.method,req.headers.get("content-type"),data.count]);
    if(mode==="busy"&&data.count===1)return Response.json({code:9031});
+   if(mode==="deep-ticket")return Response.json({code:0,data:{token:ticket,time:1,count:1,extra:nestedMetadata}});
    if(mode==="no-slot")return Response.json({code:0});
    if(mode==="slot-error")return fail(403,999,"No credits");
    if(mode==="no-ticket")return Response.json({code:0,data:false});
@@ -74,7 +78,7 @@ async function respond(req:Request):Promise<Response>{
  const outputs:Record<string,string>={inline:"data:image/png;base64,"+bytes.toString("base64"),invalid:"not an address",unsafe:"http://example.test/x",scheme:"data:text/plain;base64,QQ==",missing:""};
  const origin=mode.startsWith("broken-")?broken.origin:server.url.origin;
  const output=mode.startsWith("base64:")?"data:image/png;base64,"+mode.slice(7):outputs[mode]??origin+"/files/result";
- return Response.json({code:0,data:{output,userInfo:mode==="no-credits"?{creditsAll:9}:account}});
+ return Response.json({code:0,data:{output,extra:mode==="deep-result"?nestedMetadata:undefined,userInfo:mode==="no-credits"?{creditsAll:9}:account}});
 }
 const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch:respond});
 const broken=await interruptedProvider(async req=>{
@@ -99,7 +103,7 @@ async function run(args:string[],rust:boolean,input=""){
  const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
  assert(stdout!==undefined&&![token,ticket].some(s=>stdout.includes(s)||err.includes(s)),"credential exposed");
  assert(!readdirSync(home).some(p=>p.startsWith(".tmp")),"leaked temporary file");
- return {status,stdout,err,calls:calls.slice(),saved:existsSync(out)?readFileSync(out,"hex"):null};
+ return {status,stdout,err,calls:calls.slice(),saved:existsSync(out)?[readFileSync(out,"hex"),statSync(out).mode&0o777]:null};
 }
 const commands:string[]=require("../catalog.json").docs.commands.map(c=>c.command).filter(c=>c.startsWith("agentio picsi "));
 const covered=new Set<string>();
@@ -128,6 +132,8 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
 }
 const setup=["profile","add","--token",token];
 await compare(["profile","add"],"",false,"missing-browser");
+await compare(setup,"deep",true,"nested");
+await compare(["profile","remove"],"",true,"nested");
 await compare(setup);
 await compare(["profile","add","--token","\ufeff"+token+"\ufeff"],"",true,"trimmed");
 await compare(["profile","remove"],"",true,"trimmed");
@@ -247,7 +253,7 @@ await compare([...setup,"--read-only"],"",true,"reader");
 await compare(setup,"expired",false,"bad");
 for(const v of [" ","abc def","abc\ndef","naïve","x".repeat(8193)])await compare(["profile","add","--token",v],"",false,"bad");
 for(const flags of [[],["--json"]]){
- for(const mode of ["","minimal","unusual","bom","numeric"])await compare(["account",...flags],mode);
+ for(const mode of ["","minimal","unusual","bom","numeric","deep","radix"])await compare(["account",...flags],mode);
  for(const mode of ["empty","empty204","invalid","malformed","anonymous","expired","redirect","400","401","403","404","429","502"])await compare(["account",...flags],mode,false);
 }
 const swap=["swap","--source",source,"--target",target,"-o",out];
@@ -263,14 +269,14 @@ for(const framing of ["length","chunked"]){
  }
 }
 broken.stop();
-for(const scenario of ["chain","decimal-ticket","space-ticket","base64:QR==","base64:Qg","base64:QUJDA"])await compare([...swap,"--json"],scenario);
+for(const scenario of ["deep-ticket","deep-result","chain","decimal-ticket","space-ticket","base64:QR==","base64:Qg","base64:QUJDA"])await compare([...swap,"--json"],scenario);
 for(const scenario of ["no-ticket","base64:A","base64:A===","base64:AB_C","base64:QQ=Q"])await compare([...swap,"--json"],scenario,false);
 await compare([...swap,"--output","\ufeff"],"",false,"absent");
 await compare([...swap,"--json","--at"," 0.125,100 ","--no-dax","--no-optimize","--fix-hairline","--fix-eyes","--fix-ears","--retain-mouth","--fix-occlusion","--fix-jawline","--shapify","1e3"],"inline");
 for(const mode of ["inline","redirect","no-credits"])await compare([...swap,"--json"],mode);
 for(const mode of ["occupied","incomplete","no-slot","slot-error","refused","submit-redirect","submit-busy","missing","invalid","unsafe","scheme","html","gone","empty","race","race-download"])await compare(swap,mode,false);
-for(const at of ["bad","1,","-1,0","1,2,3","20,101","0,NaN"])await compare([...swap,"--at",at],"",false,"absent");
-for(const n of ["-1","1.5","bad","1001"])await compare([...swap,"--shapify",n],"",false);
+for(const at of ["0x+1,2","bad","1,","-1,0","1,2,3","20,101","0,NaN"])await compare([...swap,"--at",at],"",false,"absent");
+for(const n of ["0b+1","-1","1.5","bad","1001"])await compare([...swap,"--shapify",n],"",false);
 for(const v of [" ",home+"/link.jpg",home+"/absent/result.jpg",source])await compare([...swap,"--output",v],"",false,"absent");
 for(const v of ["absent.png","empty.png","big.png","wrong.gif"])await compare([...swap,"--source",home+"/"+v],"",false);
 await compare(swap,"",false,"reader");

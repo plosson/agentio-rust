@@ -125,7 +125,7 @@ impl<'a> Client<'a> {
         let v: Value = if body.is_empty() && !matches!(status, 204 | 205) {
             Value::Null
         } else {
-            serde_json::from_str(&body).map_err(|_| unreadable())?
+            parse_bounded(body.as_bytes()).map_err(|_| unreadable())?
         };
         let code = v["code"]
             .as_f64()
@@ -174,7 +174,7 @@ impl<'a> Client<'a> {
     fn submit(&self, a: &Args) -> Result<Value> {
         let fields = settings(a)?;
         let dest = files::destination(a)?;
-        let file = files::reserve(&dest)?;
+        let (_staging, file) = files::reserve(&dest)?;
         let boundary = crate::memory::uuid();
         let mut form = Vec::new();
         for (k, v) in fields.as_object().unwrap() {

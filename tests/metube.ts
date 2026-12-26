@@ -1,6 +1,6 @@
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,mkdirSync,readFileSync,readdirSync,rmSync,writeFileSync} from "node:fs";
+import {existsSync,mkdtempSync,mkdirSync,readFileSync,readdirSync,rmSync,statSync,writeFileSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/metube-"),dir=home+"/Downloads";
 const rust=["./target/release/agentio"],bun=["bun","../src/index.ts"];
@@ -130,7 +130,7 @@ async function run(client:string[],args:string[],input="",side=client===rust?"ru
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   for(const secret of [key,auth])assert(!out.includes(secret)&&!err.includes(secret),"credential exposed");
   assert.equal(readFileSync(dir+"/one !'()*.mp4","utf8"),"existing");
-  const files=readdirSync(dir).sort().map(f=>[f,readFileSync(dir+"/"+f).toString("hex")]);
+  const files=readdirSync(dir).sort().map(f=>[f,readFileSync(dir+"/"+f).toString("hex"),statSync(dir+"/"+f).mode&0o777]);
   return {code,out,err,calls:calls.splice(0),files};
 }
 for(const side of ["rust","bun"])assert.equal((await run(rust,["vault","init","--no-migrate"],"",side)).code,0);

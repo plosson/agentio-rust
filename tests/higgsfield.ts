@@ -115,7 +115,7 @@ async function run(args:string[],input:string,rust:boolean){
   const folder=env(side).AGENTIO_HOME+"/cache/higgsfield/"+createHash("sha256").update("demo").digest("hex").slice(0,24);
   const cache=folder+"/requests.json";
   if(existsSync(cache)){assert.equal(statSync(cache).mode&0o777,0o600);assert.equal(statSync(folder).mode&0o777,0o700)}
-  return {code,out:normalize(out),err,calls:calls.slice(),saved:readdirSync(dest).sort().map(p=>[p,readFileSync(dest+"/"+p,"utf8")]),
+  return {code,out:normalize(out),err,calls:calls.slice(),saved:readdirSync(dest).sort().map(p=>[p,readFileSync(dest+"/"+p,"utf8"),statSync(dest+"/"+p).mode&0o777]),
     records:existsSync(cache)?JSON.parse(normalize(readFileSync(cache,"utf8"))):[]};
 }
 async function compare(args:string[],scenario="",ok=true,input="",profile="demo"){
@@ -169,7 +169,7 @@ for(const flags of [[],["--json"]]){
     const expected=await run(cmd,"",false),actual=await run(cmd,"",true);
     assert.equal(expected.code,1);
     assert.equal(expected.calls.length,3);
-    assert.deepEqual(expected.saved,[["job-1.png","/storage/first.png"],["job-2.png","/storage/second.png"]]);
+    assert.deepEqual(expected.saved.map(row=>row.slice(0,2)),[["job-1.png","/storage/first.png"],["job-2.png","/storage/second.png"]]);
     assert.deepEqual(actual,{...expected,saved:[expected.saved[0]]});
     count++;
   }

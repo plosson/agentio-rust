@@ -311,7 +311,7 @@ await compare([...pay,"--to","b","--force"],"uuid");
 for(const answer of ["no\n","Y\n","yes\n","yes","no\ryes\n","yes\rno\n"])await compare(owned,"",true,"demo",answer);
 for(const extra of [["--to-account","acc"],["--to-card","card"],["--on","2026-01-01"],["--title","Draft"],["--charge-bearer","shared"],["--reason-code","r"],["--currency","usd"]])
  await compare([...owned,...extra],"",false);
-for(const extra of [["--amount","bad"],["--amount","0"],["--amount","-1"],["--amount","Infinity"],["--on","bad"],["--charge-bearer","wrong"]])await compare([...owned,...extra],"",false,"absent");
+for(const extra of [["--amount","0x+1"],["--amount","0b+1"],["--amount","bad"],["--amount","0"],["--amount","-1"],["--amount","Infinity"],["--on","bad"],["--charge-bearer","wrong"]])await compare([...owned,...extra],"",false,"absent");
 await compare([...pay,"--to","c"],"",false);
 await compare([...pay,"--to","cp"],"",false);
 await compare([...pay,"--to","missing","--reference","x"],"",false);

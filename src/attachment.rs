@@ -5,6 +5,22 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
+/// Stage user-requested media in a private directory on the destination
+/// filesystem. Bun creates the final file with 0666 filtered by the caller's
+/// umask. Keep the directory guard alive until persist_noclobber succeeds.
+pub(crate) fn stage_media(
+    parent: &Path,
+) -> std::io::Result<(tempfile::TempDir, tempfile::NamedTempFile)> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    let file = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(dir.path())?;
+    Ok((dir, file))
+}
+
 /// Only strings can be normalized into filesystem names. A typed API
 /// value can still be displayed in a message without becoming a path.
 pub(crate) fn filename(value: &Value) -> Result<&str> {
@@ -185,6 +201,27 @@ pub(crate) fn manifests(
     save(&jsonfile, json.as_slice())?;
     save(&csvfile, body.as_bytes())?;
     Ok((jsonfile, csvfile))
+}
+
+#[test]
+fn media_staging_is_private_and_keeps_default_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = tempfile::tempdir().unwrap();
+    let direct = std::fs::File::create(parent.path().join("direct")).unwrap();
+    let target = parent.path().join("published");
+    {
+        let (staging, file) = stage_media(parent.path()).unwrap();
+        assert_eq!(
+            staging.path().metadata().unwrap().permissions().mode() & 0o077,
+            0
+        );
+        file.persist_noclobber(&target).unwrap();
+    }
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o777,
+        direct.metadata().unwrap().permissions().mode() & 0o777
+    );
+    assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 2);
 }
 
 #[test]

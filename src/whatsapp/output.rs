@@ -197,8 +197,8 @@ fn save_media(
     // until the complete response is available. The remote worker sets its
     // own size policy. Stream the response without buffering it in memory.
     let staging = dir.ancestors().find(|p| p.is_dir()).unwrap_or(dir);
-    let mut f =
-        tempfile::NamedTempFile::new_in(staging).map_err(|e| file_error(&dest, "open", e))?;
+    let (_staging, mut f) =
+        crate::attachment::stage_media(staging).map_err(|e| file_error(&dest, "open", e))?;
     let bytes = std::io::copy(&mut body, &mut f).map_err(write)?;
     mkdir(dir)?;
     if bulk && dest.exists() {

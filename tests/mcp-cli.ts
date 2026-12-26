@@ -179,6 +179,8 @@ try {
  await check([...base,"--data","@"+home+"/input.json","--tags","3","4","--tags","5","--json"]);
  await check([...base,"--active","--arg-profile","a","--arg-arg-profile","b","--arg-no-cache","false","--accept-changes","c","--json"]);
  await check([...base,"--record-id","0x20","--cost","1e3","--json"]);
+ for(const raw of ["0x+1","0B+1","0o+1","0xF_F","0x10000000000000000","0x10000000000000801","0b"+"1".repeat(1025)])
+   await check([...base,"--record-id",raw,"--json"]);
  await check([...base,"--json","--input-json",'{"recordId":1,"extra":2}'],"",'{"team":"stdin","stuff":"ok"}');
  for(const input of ["bad","  \n","\ufeff",' \ufeff{"team":"x"}\ufeff ', '{"x": [1,]}', '{"x": not}', '{"x":"☃","z":}', '{"n":1.0,"3":0.000001,"2":9007199254740993}', '[1,2]', 'false'])
    await check([...base,"--json"],"",input);

@@ -624,12 +624,44 @@ pub(crate) fn provider_number(value: &Value) -> f64 {
 /// Numeric options whose reference parser uses Number rather than parseInt.
 pub fn numeric_option(input: &str) -> Option<f64> {
     let raw = input.trim_matches(js_space);
-    match raw.get(..2) {
-        Some("0x" | "0X") => u64::from_str_radix(&raw[2..], 16).ok().map(|n| n as f64),
-        Some("0o" | "0O") => u64::from_str_radix(&raw[2..], 8).ok().map(|n| n as f64),
-        Some("0b" | "0B") => u64::from_str_radix(&raw[2..], 2).ok().map(|n| n as f64),
-        _ => raw.parse::<f64>().ok(),
+    let radix = match raw.get(..2) {
+        Some("0x" | "0X") => 16,
+        Some("0o" | "0O") => 8,
+        Some("0b" | "0B") => 2,
+        _ => return raw.parse::<f64>().ok(),
+    };
+    // Number accepts unsigned radix literals of any length. Validate before
+    // conversion so Rust's optional sign and digit separators are rejected.
+    let digits = &raw[2..];
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
     }
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(0.);
+    }
+    if digits.len() > 1024 {
+        return Some(f64::INFINITY);
+    }
+    use num_traits::ToPrimitive;
+    num_bigint::BigUint::parse_bytes(digits.as_bytes(), radix)?.to_f64()
+}
+
+#[test]
+fn javascript_radix_options() {
+    for s in ["0x+1", "0B+1", "0o+1", "0x_1", "0b1_0", "0x", "0o8", "0b2"] {
+        assert_eq!(numeric_option(s), None, "{s}");
+    }
+    assert_eq!(numeric_option("0o000"), Some(0.));
+    assert_eq!(numeric_option(" 0X10000000000000000 "), Some(2f64.powi(64)));
+    assert_eq!(
+        numeric_option(&format!("0b{}1", "0".repeat(1025))),
+        Some(1.)
+    );
+    assert_eq!(
+        numeric_option(&format!("0b{}", "1".repeat(1025))),
+        Some(f64::INFINITY)
+    );
 }
 
 /// Number(text) for comparisons and diagnostics that distinguish NaN,
@@ -640,16 +672,8 @@ pub(crate) fn js_string_number(input: &str) -> f64 {
         "" => 0.,
         "Infinity" | "+Infinity" => f64::INFINITY,
         "-Infinity" => f64::NEG_INFINITY,
-        // Rust accepts "inf" and case variations, and from_str_radix
-        // accepts a leading plus even after the radix prefix.
-        _ if raw.trim_start_matches(['+', '-']).starts_with(['i', 'I'])
-            || matches!(
-                raw.get(..3),
-                Some("0x+" | "0X+" | "0o+" | "0O+" | "0b+" | "0B+")
-            ) =>
-        {
-            f64::NAN
-        }
+        // Rust also accepts "inf" and case variations.
+        _ if raw.trim_start_matches(['+', '-']).starts_with(['i', 'I']) => f64::NAN,
         _ => numeric_option(raw).unwrap_or(f64::NAN),
     }
 }

@@ -327,7 +327,7 @@ impl Api {
             .join("/");
         let mut body = self.send(&format!("{kind}/{path}"), &Value::Null, Some(&title))?;
         std::fs::create_dir_all(dir)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        let (_staging, mut tmp) = crate::attachment::stage_media(dir)?;
         std::io::copy(&mut body.as_reader(), &mut tmp)
             .map_err(|e| crate::services::body_disconnect(&e).unwrap_or_else(|| e.into()))?;
         tmp.as_file().sync_all()?;

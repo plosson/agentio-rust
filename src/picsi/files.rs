@@ -24,11 +24,11 @@ pub(super) fn destination(a: &Args) -> Result<PathBuf> {
     }
     Ok(dest)
 }
-pub(super) fn reserve(dest: &Path) -> Result<tempfile::NamedTempFile> {
+pub(super) fn reserve(dest: &Path) -> Result<(tempfile::TempDir, tempfile::NamedTempFile)> {
     let dir = dest
         .parent()
         .ok_or_else(|| invalid("--output must name a file"))?;
-    tempfile::NamedTempFile::new_in(dir).map_err(|_| {
+    crate::attachment::stage_media(dir).map_err(|_| {
         invalid(format!(
             "Output folder is missing or not writable: {}",
             dir.display()
