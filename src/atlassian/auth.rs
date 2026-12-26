@@ -16,14 +16,9 @@ fn response(
     private: &[&str],
 ) -> Result<Value> {
     if res.status().is_success() {
-        return client::decode(res.body_mut(), 4 * 1024 * 1024, private);
+        return client::decode(res, 4 * 1024 * 1024, private);
     }
-    let body = res
-        .body_mut()
-        .with_config()
-        .limit(4 * 1024 * 1024)
-        .read_to_vec()
-        .map_err(|_| Error("API_ERROR", "Cannot read Atlassian response".into()))?;
+    let body = services::response_bytes(res.body_mut(), 4 * 1024 * 1024, "Atlassian")?;
     let body = crate::oauth::redact(
         services::fetch_text(&body).into_owned(),
         private.iter().copied(),

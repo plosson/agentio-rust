@@ -72,12 +72,8 @@ fn response(
     mut res: ureq::http::Response<ureq::Body>,
     private: &[&str],
 ) -> std::result::Result<Value, String> {
-    let raw = res
-        .body_mut()
-        .with_config()
-        .limit(4 * 1024 * 1024)
-        .read_to_vec()
-        .map_err(|_| "Invalid JSON response".to_owned())?;
+    let raw = crate::services::response_bytes(res.body_mut(), 4 * 1024 * 1024, "GitHub")
+        .map_err(|error| error.1)?;
     // Bun fetch parses a zero-byte body as null. A status that forbids a
     // body has no JSON reader and instead reports an empty-input error.
     if raw.is_empty() && !matches!(res.status().as_u16(), 204 | 205 | 304) {

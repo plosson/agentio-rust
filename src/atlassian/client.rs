@@ -65,12 +65,20 @@ pub(super) fn request(
     )
 }
 
-pub(super) fn decode(body: &mut ureq::Body, limit: u64, private: &[&str]) -> Result<Value> {
-    let bytes = body
-        .with_config()
-        .limit(limit)
-        .read_to_vec()
-        .map_err(|_| Error("API_ERROR", "Cannot read Atlassian response".into()))?;
+pub(super) fn decode(
+    mut response: ureq::http::Response<ureq::Body>,
+    limit: u64,
+    private: &[&str],
+) -> Result<Value> {
+    // Fetch's JSON reader distinguishes a null body from a stream
+    // containing zero bytes. API methods handle 204 separately.
+    if matches!(response.status().as_u16(), 204 | 205) {
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            "Unexpected end of JSON input".into(),
+        ));
+    }
+    let bytes = services::response_bytes(response.body_mut(), limit, "Atlassian")?;
     let raw = services::fetch_text(&bytes);
     if raw.is_empty() {
         return Ok(Value::Null);
@@ -142,6 +150,8 @@ impl<'a> Client<'a> {
                         .and_then(|v| v.to_str().ok()),
                     retries,
                 );
+                // Jira explicitly ignores body failures on these intermediate
+                // responses. The final attempt must surface any read error.
                 let _ = res
                     .body_mut()
                     .with_config()
@@ -152,14 +162,9 @@ impl<'a> Client<'a> {
                 continue;
             }
             if !res.status().is_success() {
-                let detail = res
-                    .body_mut()
-                    .with_config()
-                    .limit(1024 * 1024)
-                    .read_to_vec()
-                    .map(|bytes| services::fetch_text(&bytes).into_owned())
-                    .unwrap_or_else(|_| format!("HTTP {status}"));
-                let detail = crate::oauth::redact(detail, [self.token]);
+                let body = services::response_bytes(res.body_mut(), 1024 * 1024, "Atlassian")?;
+                let detail =
+                    crate::oauth::redact(services::fetch_text(&body).into_owned(), [self.token]);
                 let code = services::http_code(status);
                 let hint = if self.jira
                     && matches!(status, 401 | 403)
@@ -174,7 +179,7 @@ impl<'a> Client<'a> {
             if status == 204 {
                 return Ok(json!({}));
             }
-            return decode(res.body_mut(), 128 * 1024 * 1024, &[self.token]);
+            return decode(res, 128 * 1024 * 1024, &[self.token]);
         }
     }
 }

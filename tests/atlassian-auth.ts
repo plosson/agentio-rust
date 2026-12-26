@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
 import {CliError} from "../../src/utils/errors";
 import {strict as assert} from "node:assert";
@@ -23,6 +24,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push([req.method,u.pathname+u.search,req.headers.get("authorization"),grant,req.headers.get("accept"),req.headers.get("content-type")]);
   if(mode.startsWith("move")&&!u.pathname.startsWith("/moved/"))return new Response(null,{status:307,headers:{location:"/moved"+u.pathname+u.search}});
   if(mode==="bom-error")return new Response("\ufeffdenied",{status:403});
+  if(mode.startsWith("no-body:")&&(!grant||!mode.endsWith(":sites")))return new Response(null,{status:Number(mode.split(":")[1])});
   if(mode==="empty-body")return new Response("");
   if(mode==="bad-json")return new Response("not JSON");
   if(mode==="bom")return new Response("\ufeff"+JSON.stringify(grant?
@@ -57,11 +59,21 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   return new Response(null,{status:Number(mode)||204});
 }});
+const broken=await interruptedProvider(async req=>{
+  const u=new URL(req.url);
+  const grant=req.method==="POST"?await req.json():null;
+  calls.push([req.method,u.pathname+u.search,req.headers.get("authorization"),grant,req.headers.get("accept"),req.headers.get("content-type")]);
+  const data=grant?{access_token:"new-access",refresh_token:"new-refresh",expires_in:3600}:sites;
+  if(grant&&mode.endsWith(":sites"))return {status:200,data,complete:true};
+  const status=Number(mode.split(":")[1]);
+  return {status,data:status===200?data:{error:"denied"},chunked:mode.includes(":chunked")};
+});
+const origin=()=>mode.startsWith("cut:")?broken.origin:server.url.origin;
 const originalFetch=globalThis.fetch;
 globalThis.fetch=((input,init)=>{
   const u=new URL(String(input));
   assert.equal(u.origin,u.pathname==="/oauth/token"?"https://auth.atlassian.com":"https://api.atlassian.com");
-  return originalFetch(server.url.origin+u.pathname+u.search,init);
+  return originalFetch(origin()+u.pathname+u.search,init);
 }) as typeof fetch;
 
 function authorization(url:string){
@@ -116,11 +128,15 @@ async function check(svc:string,op:string,scenario=""){
   }catch(e){
     expected={error:e instanceof CliError?e.code:"UNKNOWN_ERROR",detail:e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")};
   }
+  if(mode.startsWith("cut:")&&op!=="validate"){
+    assert.match(expected.detail,/ECONNRESET/);
+    assert.equal(calls.length,mode.endsWith(":sites")?2:1);
+  }
   const reference=calls.splice(0);
   const args=[process.env.RUST_TEST_BIN!,"--exact","atlassian::comparison::fixture","--ignored","--nocapture"];
   const child=Bun.spawn(tty?["script","-qec",args.join(" "),"/dev/null"]:args,{
     env:{...process.env,AGENTIO_ATLASSIAN_CLIENT_ID:app.clientId,AGENTIO_ATLASSIAN_CLIENT_SECRET:app.clientSecret,
-      ATL_INPUT:JSON.stringify(c),ATL_SERVICE:svc,ATL_OP:op,ATL_BASE:server.url.origin},
+      ATL_INPUT:JSON.stringify(c),ATL_SERVICE:svc,ATL_OP:op,ATL_BASE:origin()},
     stdin:op==="setup"||op==="renew"?Buffer.from("fixture-code\n"+(tty?"\x1b[B\n":"")):"ignore",
     stdout:"pipe",stderr:"pipe",timeout:10000
   });
@@ -158,5 +174,14 @@ for(const svc of ["jira","confluence"])for(const op of ["setup","renew","forced"
   if(op==="renew")cases.push("tty");
   for(const scenario of cases)await check(svc,op,scenario);
 }
+for(const service of ["jira","confluence"])for(const mode of ["cut:200","cut:403","cut:200:chunked"]){
+  for(const op of ["setup","renew","forced","validate"])await check(service,op,mode);
+  for(const op of ["setup","renew"])await check(service,op,mode+":sites");
+}
+for(const service of ["jira","confluence"])for(const mode of ["no-body:204","no-body:205"]){
+  for(const op of ["setup","renew","forced","validate"])await check(service,op,mode);
+  for(const op of ["setup","renew"])await check(service,op,mode+":sites");
+}
+broken.stop();
 server.stop(true);
 console.log("Matched "+count+" Jira and Confluence setup, validation and token refresh cases");

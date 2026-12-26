@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
@@ -48,6 +49,20 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   return Response.json({login:"tester",email:scenario==="absent"?undefined:"owner@example.org"});
 }});
 const closed=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response()}});
+const broken=await interruptedProvider(async req=>{
+  const path=new URL(req.url).pathname;
+  calls.push(path);
+  const grant=path==="/login/oauth/access_token";
+  if(grant){
+    redirect=(await req.json()).redirect_uri;
+    if(scenario.includes(":user"))return {status:200,data:{access_token:access},complete:true};
+  }else{
+    assert.equal(path,"/user");
+    assert.equal(req.headers.get("authorization"),"Bearer "+access);
+  }
+  const status=Number(scenario.split(":")[1]);
+  return {status,data:status!==200?{message:"Denied"}:grant?{access_token:access}:{login:"tester"},chunked:scenario.endsWith(":chunked")};
+});
 const refused=closed.url.origin;
 closed.stop(true);
 const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
@@ -67,7 +82,7 @@ try{
     const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","github::comparison::signin_cli","--ignored","--nocapture"]:
       ["bun","--preload","./tests/github-signin-preload.ts","../src/index.ts",...args];
     const pasted=scenario==="pasted";
-    const child=Bun.spawn(cmd,{env:{...env,GH_ARGS:JSON.stringify(args),GH_FIXTURE:scenario==="refused"?refused:scenario==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin},
+    const child=Bun.spawn(cmd,{env:{...env,GH_ARGS:JSON.stringify(args),GH_FIXTURE:scenario.startsWith("cut:")?broken.origin:scenario==="refused"?refused:scenario==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin},
       stdout:"pipe",stderr:"pipe",stdin:pasted?"pipe":Buffer.from(code+"\n"),timeout:10000});
     async function readPrompts(){
       let log="",answered=false;
@@ -111,8 +126,12 @@ try{
     return {out,err,status,calls,profiles,grant};
   }
   let count=0,failed=0;
-  for(const renew of [false,true])for(scenario of ["success","pasted","absent","moved","denied-after-move","expired","conflict","typed-error","numeric-description","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
+  for(const renew of [false,true])for(scenario of ["cut:200","cut:400","cut:200:chunked","cut:200:user","cut:403:user","cut:200:user:chunked","success","pasted","absent","moved","denied-after-move","expired","conflict","typed-error","numeric-description","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
     const expected=await run(false,renew);
+    if(scenario.startsWith("cut:")){
+      assert.match(expected.err,/ECONNRESET/);
+      assert.equal(expected.calls.length,scenario.includes(":user")?2:1);
+    }
     assert.equal(expected.status===0,["success","pasted","absent","moved"].includes(scenario));
     try{assert.deepEqual(await run(true,renew),expected);count++}
     catch(e){failed++;console.error(scenario,renew,e.message.slice(0,900))}
@@ -134,4 +153,4 @@ try{
   assert(!rejected.err.includes(encodeURIComponent(code)));
   assert.equal(failed,0);
   console.log(count+" GitHub CLI sign-in and vault comparisons passed");
-}finally{reset.stop(true);server.stop(true);rmSync(home,{recursive:true,force:true})}
+}finally{broken.stop();reset.stop(true);server.stop(true);rmSync(home,{recursive:true,force:true})}

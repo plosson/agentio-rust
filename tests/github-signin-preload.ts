@@ -6,7 +6,7 @@ mock.module("../../src/config/credentials",()=>({GITHUB_OAUTH_CONFIG:{clientId:"
 const original=globalThis.fetch;
 globalThis.fetch=((input,init)=>{
   const u=new URL(String(input));
-  if(u.origin===base)return original(input,init);
+  if(u.origin===base||u.origin===process.env.GH_HUB_FIXTURE)return original(input,init);
   if(u.origin==="https://api.github.com" && u.pathname.startsWith("/repos/owner/repo/actions/secrets/"))return original(base+u.pathname,init);
   assert(["https://github.com/login/oauth/access_token","https://api.github.com/user"].includes(u.href));
   return original(base+u.pathname,init);

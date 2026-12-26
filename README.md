@@ -194,7 +194,7 @@ Jira and Confluence allow 60 seconds per request attempt, including redirects. R
 
 Before submitting a transition, the Jira client checks the destination and status category of every available transition. The Confluence client checks the current page body and version before sending an update.
 
-Jira search follows continuation tokens up to `--limit` and accepts `--limit all`. Truncated results include a token for `--page-token`. Issue comments and changelogs are read separately in pages of 100. Jira retries HTTP 429 and 503 up to four times, respecting `Retry-After` up to 30 seconds. For writes, a lost connection leaves the outcome uncertain and does not trigger an automatic retry.
+Jira search follows continuation tokens up to `--limit` and accepts `--limit all`. Truncated results include a token for `--page-token`. Issue comments and changelogs are read separately in pages of 100. Jira retries HTTP 429 and 503 up to four times, respecting `Retry-After` up to 30 seconds. Jira uses the HTTP status to decide whether to retry, even if the 429 or 503 response body is interrupted. Confluence makes one attempt. If the connection drops before either service returns a status, the client stops. Check the outcome before repeating a write.
 
 GitHub sign-in and Actions API requests follow same-origin redirects, including repository moves. Each request has a 60-second deadline across all hops. Rust rejects cross-origin redirects, including public key and identity lookups, so only the configured GitHub endpoint can supply these values.
 

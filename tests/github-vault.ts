@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import sodium from "libsodium-wrappers";
@@ -29,12 +30,23 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   return new Response(null,{status:204});
 }});
+let cutoff="";
+const broken=await interruptedProvider(async req=>{
+  const path=new URL(req.url).pathname;
+  assert.equal(req.headers.get("authorization"),"Bearer "+credentials.accessToken);
+  calls.push(req.method+" "+path);
+  const lookup=req.method==="GET";
+  const complete=lookup?cutoff!=="cut-public":cutoff==="cut-second"&&path.endsWith("AGENTIO_KEY");
+  const data=lookup?{key_id:"fixture",key:sodium.to_base64(keys.publicKey,format)}:{};
+  return {status:cutoff==="cut-denied"&&!complete?403:200,data,complete,chunked:!complete&&cutoff==="cut-second"};
+});
 const token="agio1."+Buffer.from(JSON.stringify({v:1,url:server.url.origin,kid:"fixture"})).toString("base64url")+".demo";
 try{
   assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);
   const vault=readFileSync(home+"/vault.path","utf8").trim();
   let count=0;
-  for(const mode of ["success","reader","missing","invalid","denied","ambiguous","named"]){
+  for(const mode of ["success","reader","missing","invalid","denied","ambiguous","named","cut-public","cut-first","cut-denied","cut-second"]){
+    cutoff=mode.startsWith("cut-")?mode:"";
     readOnly=mode==="reader";deny=mode==="denied";
     profiles=[{name:"demo",readOnly}];
     if(mode==="ambiguous"||mode==="named")profiles.unshift({name:"other",readOnly:true});
@@ -46,6 +58,7 @@ try{
     const raw=JSON.stringify(data).replace('"2":"two","10":"ten"','"10":"ten","2":"two"');
     const seed=await encryptVault(raw,phrase);
     for(const remote of [false,true])for(const op of ["install","uninstall"]){
+      if(cutoff&&(remote&&op==="install"||mode==="cut-public"&&op==="uninstall"))continue;
       if(remote&&deny&&op==="install")continue;
       const args=["github",op,mode==="invalid"?"broken":"owner/repo"];
       if(mode==="named")args.push("--profile","demo");
@@ -56,7 +69,7 @@ try{
         const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","github::comparison::signin_cli","--ignored","--nocapture"]:
           ["bun","--preload","./tests/github-signin-preload.ts","../src/index.ts",...args];
         const child=Bun.spawn(cmd,{env:{...env,AGENTIO_TOKEN:remote?token:"",GH_ARGS:JSON.stringify(args),
-          GH_FIXTURE:server.url.origin},stdout:"pipe",stderr:"pipe",stdin:"ignore",timeout:10000});
+          GH_HUB_FIXTURE:server.url.origin,GH_FIXTURE:cutoff?broken.origin:server.url.origin},stdout:"pipe",stderr:"pipe",stdin:"ignore",timeout:10000});
         const [stdout,err,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
         const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
         for(const secret of [token,credentials.accessToken,"synthetic-vault-value",key])
@@ -66,10 +79,15 @@ try{
         return {code,out,err,calls};
       }
       const expected=await run(false);
+      if(cutoff){
+        assert.match(expected.err,/ECONNRESET/);
+        const requests=expected.calls.filter(c=>c.includes("/repos/"));
+        assert.equal(requests.length,mode==="cut-public"?1:(op==="install"?2:1)*(mode==="cut-second"?2:1));
+      }
       assert.equal(expected.code===0,success&&(!remote||op==="uninstall"),JSON.stringify(expected));
       assert.deepEqual(await run(true),expected,mode+" "+op+" remote="+remote);
       count++;
     }
   }
   console.log(count+" GitHub local and remote vault CLI comparisons passed");
-}finally{server.stop(true);rmSync(home,{recursive:true,force:true})}
+}finally{broken.stop();server.stop(true);rmSync(home,{recursive:true,force:true})}
