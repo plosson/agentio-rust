@@ -6,7 +6,7 @@ pub(crate) fn prepare(a: &mut Args) -> Result<()> {
     }
     let message = a.pos.first().filter(|s| !s.is_empty());
     let content = if let Some(source) = a.get("json") {
-        crate::webhook::read_payload(a, source)?.to_string()
+        crate::webhook::read_payload(a, source)?
     } else {
         let text = match message {
             Some(s) => s.clone(),
@@ -94,15 +94,49 @@ fn target(api: &Api, key: &str) -> Result<(String, String)> {
     Ok((text(&c, "id").into(), format!("#{}", text(&c, "name"))))
 }
 
+// Slack omits literal null fields, but JSON.stringify on a non-finite
+// number supplies the string "null". Inspect the original tokens only when
+// the parsed object has nulls that need disambiguation.
+fn block_fields(raw: &str, payload: &Value, params: &mut Value) -> Result<()> {
+    use serde_json::value::RawValue;
+    let fields = js_object_fields(payload);
+    let fields = fields.as_object().unwrap();
+    let mut tokens = std::collections::HashMap::<String, &RawValue>::new();
+    if fields.values().any(Value::is_null) {
+        let bad = |_| invalid("Invalid JSON payload");
+        if payload.is_array() {
+            tokens = serde_json::from_str::<Vec<&RawValue>>(raw)
+                .map_err(bad)?
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| (i.to_string(), v))
+                .collect();
+        } else {
+            tokens = serde_json::from_str(raw).map_err(bad)?;
+        }
+    }
+    for (key, value) in fields {
+        if matches!(key.as_str(), "channel" | "__proto__")
+            || (value.is_null() && tokens.get(key).is_none_or(|v| v.get() == "null"))
+        {
+            continue;
+        }
+        params[key] = match value {
+            Value::String(_) => value.clone(),
+            _ => js_json(value, false).into(),
+        };
+    }
+    Ok(())
+}
+
 pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
     let raw = a.arg(0)?;
-    let payload: Value = if a.has("json") {
-        serde_json::from_str(raw).map_err(|_| invalid("Invalid JSON payload"))?
+    let (payload, is_block) = if a.has("json") {
+        crate::webhook::parse_payload(raw)?
     } else {
-        json!({"text":raw})
+        (json!({"text":raw}), false)
     };
-    let is_block = a.has("json") && crate::webhook::rich(&payload);
     if let Auth::Webhook(url) = api.auth {
         if a.get("channel").is_some_and(|s| !s.is_empty()) {
             return Err(invalid(
@@ -120,28 +154,10 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
         }
         let (id, label) = target(api, key)?;
         let mut params = json!({"channel":id});
-        match payload {
-            Value::Object(map) => {
-                for (k, v) in map {
-                    if k != "channel" && !v.is_null() {
-                        params[k] = v
-                    }
-                }
-            }
-            Value::Array(values) => {
-                for (i, v) in values.into_iter().enumerate() {
-                    if !v.is_null() {
-                        params[i.to_string()] = v
-                    }
-                }
-            }
-            Value::String(s) if is_block => {
-                for (i, c) in s.chars().enumerate() {
-                    params[i.to_string()] = c.to_string().into()
-                }
-            }
-            _ if !is_block => params["text"] = "".into(),
-            _ => (),
+        if is_block {
+            block_fields(raw, &payload, &mut params)?;
+        } else {
+            params["text"] = if a.has("json") { "" } else { raw }.into();
         }
         let result = api.call("chat.postMessage", params)?;
         println!("Message sent");

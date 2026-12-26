@@ -89,10 +89,14 @@ impl<'a> Api<'a> {
     fn call(&self, method: &str, params: Value) -> Result<Value> {
         let token = self.token()?;
         let mut form = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in params
+        let mut fields: Vec<_> = params
             .as_object()
             .ok_or_else(|| invalid("Invalid Slack parameters"))?
-        {
+            .iter()
+            .collect();
+        // URLSearchParams enumerates indexed keys before ordinary fields.
+        fields.sort_by_key(|(key, _)| js_index(key));
+        for (k, v) in fields {
             if !v.is_null() {
                 form.append_pair(
                     k,

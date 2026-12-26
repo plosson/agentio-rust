@@ -153,7 +153,7 @@ pub fn prepare(a: &mut Args) -> Result<()> {
     let msg = a.pos.first().filter(|s| !s.is_empty());
     if let Some(source) = a.get("json") {
         let body = crate::webhook::read_payload(a, source)?;
-        a.flags.insert("json".into(), vec![body.to_string()]);
+        a.flags.insert("json".into(), vec![body]);
     } else if msg.is_none() {
         let text = read_stdin()?.unwrap_or_default();
         if text.is_empty() && !a.has("attachment") {
@@ -168,14 +168,13 @@ pub fn prepare(a: &mut Args) -> Result<()> {
 fn send(ctx: &Context, api: Option<&Client>) -> Result<()> {
     ctx.writable("send message")?;
     let a = ctx.args;
-    let mut body = if let Some(source) = a.get("json") {
-        serde_json::from_str::<Value>(source).map_err(|_| invalid("Invalid JSON payload"))?
+    let (mut body, rich) = if let Some(source) = a.get("json") {
+        crate::webhook::parse_payload(source)?
     } else if let Some(msg) = a.pos.first().filter(|s| !s.is_empty()) {
-        json!({"text":msg.replace("\\!","!")})
+        (json!({"text":msg.replace("\\!","!")}), false)
     } else {
-        json!({})
+        (json!({}), false)
     };
-    let rich = a.has("json") && crate::webhook::rich(&body);
     let (result, sid) = if let Some(api) = api {
         let sid = space(
             api,

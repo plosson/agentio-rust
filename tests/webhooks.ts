@@ -10,6 +10,15 @@ const calls:any[]=[];
 let mode="",count=0;
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const service=new URL(req.url).pathname.slice(1);
+  if(service.startsWith("v1/")){
+    const readOnly=mode==="hub-reader";
+    calls.push([service,req.method,await req.text()]);
+    if(service==="v1/profiles")return Response.json({profiles:Object.keys(urls).map(service=>({service,name:"demo",readOnly,hasCredentials:true}))});
+    const id=service.split("/")[2];
+    if(Object.hasOwn(urls,id)&&service==="v1/profiles/"+id+"/demo/credentials")
+      return Response.json({credentials:{type:"webhook",webhookUrl:urls[id]},readOnly});
+    return new Response(null,{status:404});
+  }
   if(service.startsWith("api/")){
     assert.equal(req.headers.get("authorization"),"Bearer xoxp-fixture-example");
     calls.push([service,req.method,await req.text()]);
@@ -39,7 +48,8 @@ async function run(native:boolean,args:string[],input:string){
   const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","webhook::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/webhook-preload.ts","../src/index.ts",...args];
   const origin=mode==="refused"?unavailable:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
-  const child=Bun.spawn(cmd,{env:{...process.env,WEBHOOK_FIXTURE:origin,SLACK_FIXTURE:server.url.origin,WEBHOOK_ARGS:JSON.stringify(args)},
+  const hub=mode.startsWith("hub-")?{AGENTIO_TOKEN:"agio1."+Buffer.from(JSON.stringify({v:1,url:origin,kid:"fixture"})).toString("base64url")+".demo"}:{};
+  const child=Bun.spawn(cmd,{env:{...process.env,...hub,WEBHOOK_FIXTURE:origin,SLACK_FIXTURE:server.url.origin,WEBHOOK_ARGS:JSON.stringify(args)},
     stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
   const [code,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   for(const secret of ["slack-secret","chat-secret","fixture-key","xoxp-fixture-example"]){
@@ -98,7 +108,9 @@ try{
     for(const path of [file,bytes,bom])await compare([...send,"--json",path]);
     for(const input of ['{"value":1.0,"7":0.000001,"2":9007199254740993,"data":[-0,1e21]}','["hello",null,1e-7]',"true",'"message"'])
       await compare([...send,"--json"],input);
-    for(const bad of ['{"text": not}', '{"a":[1,]}','{"a":1','{"a" 1}','<html>','{"é":}', '"unclosed','[1 2]','{"a":1,'])
+    for(const input of ['{"text":"card","blocks":[1e309,-1e999,"1e309"]}',"1e309","-1e309","1e-500"])
+      await compare([...send,"--json"],input);
+    for(const bad of ['{"n":1e309,}', '{"text": not}', '{"a":[1,]}','{"a":1','{"a" 1}','<html>','{"é":}', '"unclosed','[1 2]','{"a":1,'])
       assert.equal((await compare([...send,"--json"],bad)).requests.length,0);
     for(const flags of [["--json","true"],["--json=true"],["--json","--json=true"],["--json=true","--json"]]){
       await compare([...send,...flags],"{}");
@@ -174,6 +186,20 @@ try{
       assert.notEqual(users.code,0);
       assert.deepEqual(users.requests.map(r=>r[0]),["api/users.list"]);
     }
+  }
+  for(const service of ["slack","gchat"]){
+    const args=[service,"send","--profile","demo","--json"];
+    const message='{"text":"private-message","items":[1e309,"1e309"]}';
+    for(const mode of ["hub-write","hub-reader"]){
+      const response=await compare(args,message,mode);
+      const deliveries=response.requests.filter(r=>r[0]===service);
+      assert.equal(deliveries.length,mode==="hub-write"?1:0);
+      assert.equal(response.code===0,mode==="hub-write");
+      assert(!JSON.stringify(response.requests.filter(r=>r[0].startsWith("v1/"))).includes("private-message"));
+    }
+    const invalid=await compare(args,'{"text":1e309,}',"hub-write");
+    assert.notEqual(invalid.code,0);
+    assert.deepEqual(invalid.requests,[["v1/profiles","GET",""]]);
   }
   console.log("Both terminal webhook selectors, hidden credentials and test deliveries passed");
   console.log("Matched "+count+" Slack and Google Chat webhook sends, failures, status and renewal cases");

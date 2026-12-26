@@ -348,6 +348,8 @@ try{
   for(const payload of ["null","false","true","0","42",'""','"abc"','[{"text":"card"}]', '{"attachment":123}']){
     await check(["send","--space","team","--attachment",uploads+"/demo.MD","--json"],{stdin:payload});
   }
+  for(const stdin of ['{"text":"card","cardsV2":[{"n":1e309,"label":"1e309"}]}',"1e309","-1e309","1e-500"])
+    await check(["send","--space","team","--json"],{stdin});
   const payload=uploads+"/rich.json";
   writeFileSync(payload,JSON.stringify({text:"Hi",attachment:[{name:"existing"}]}));
   await check(["send","--space","team","--json",payload,"--thread","t","--attachment",uploads+"/media.gif","--attachment",uploads+"/demo.MD"]);

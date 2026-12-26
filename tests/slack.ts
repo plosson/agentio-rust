@@ -76,7 +76,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return new Response(new Uint8Array([0,2,4,255,1]),{headers:{"content-type":"application/octet-stream"}});
   }
   const raw=await req.text(),p=hook?JSON.parse(raw):Object.fromEntries(new URLSearchParams(raw));
-  calls.push([method,req.method,req.headers.get("content-type"),p]);
+  calls.push([method,req.method,req.headers.get("content-type"),p,...(method==="chat.postMessage"?[raw]:[])]);
   assert.equal(req.headers.get("authorization"),hook?null:"Bearer "+token);
   if(hook)return new Response(mode?"invalid_payload":"ok",{status:mode?400:200});
   const ok=(data={})=>Response.json({ok:true,...data});
@@ -603,6 +603,13 @@ for(const target of ["U01","D01","G02","#news","@Ali","@ALICE","bob@example.org"
 for(const target of ["@","@Team","@nobody"," ","#wrong"])await compare(["send","Hi","--channel",target],"",false);
 const block=JSON.stringify({channel:"C99",text:"hello",blocks:[{type:"divider"}],unfurl_links:false,extra:null});
 writeFileSync(home+"/block.json",block);
+for(const input of [
+  '{"text":"test","channel":"C99","metadata":{"k":1.0,"3":1e-6,"1":9007199254740993},"blocks":[{"count":1e20}],"skip":null}',
+  '{"text":"card","value":1e309,"optional":null,"blocks":[-1e400,1e-500,"1e309"]}',
+  '[1e309,null,"item",{"n":1e-6}]','"a😀b"','1e309','null','false',
+  '{"__proto__":"skip","text":"hello"}',
+  '{"text":"x y!+~","10":true,"2":3.0,"attachments":[{"2":1,"1":2}]}',
+])await compare(["send","--channel","C01","--json"],"",true,"demo",input);
 await compare(["send","--channel","C01","--json"],"",true,"demo",block);
 await compare(["send","--channel","C01","--json",home+"/block.json"]);
 await compare(["send","--channel","C01"],"",true,"demo","  piped\n");

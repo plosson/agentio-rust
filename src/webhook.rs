@@ -35,11 +35,6 @@ impl Webhook {
                 "Invalid webhook URL - must be HTTPS\nSuggestion: Check the webhook URL configuration",
             ));
         }
-        let payload = if payload.is_null() {
-            json!({})
-        } else {
-            payload
-        };
         self.post(url, payload, false)
     }
 
@@ -161,7 +156,7 @@ impl Webhook {
 }
 
 /// Both send commands read their JSON argument before opening the vault.
-pub(crate) fn read_payload(args: &Args, source: &str) -> Result<Value> {
+pub(crate) fn read_payload(args: &Args, source: &str) -> Result<String> {
     let service = &args.path[0];
     let message = args.pos.first().is_some_and(|s| !s.is_empty());
     if message {
@@ -190,18 +185,30 @@ pub(crate) fn read_payload(args: &Args, source: &str) -> Result<Value> {
         // the initial BOM. Only piped text goes through read_stdin's trim.
         String::from_utf8_lossy(&bytes).into_owned()
     };
-    serde_json::from_str(&raw).map_err(|e| {
+    // Validate before profile resolution, but keep the input until we know
+    // whether it will be sent as JSON or as Slack form fields.
+    json_for_output(&raw).map_err(|e| {
         invalid(format!(
             "Invalid JSON: JSON Parse error: {}\nSuggestion: Check that the JSON is valid",
             json_error(&raw, &e)
         ))
-    })
+    })?;
+    Ok(raw)
 }
 
-pub(crate) fn rich(payload: &Value) -> bool {
-    !matches!(payload, Value::Null | Value::Bool(false))
-        && payload != ""
-        && payload.as_f64() != Some(0.)
+pub(crate) fn parse_payload(raw: &str) -> Result<(Value, bool)> {
+    let payload = json_for_output(raw).map_err(|_| invalid("Invalid JSON payload"))?;
+    // Literal null selects the empty default message. An overflowing number
+    // also serializes as null, but is truthy when Bun selects the message type.
+    if payload.is_null() {
+        return if raw.trim() == "null" {
+            Ok((json!({}), false))
+        } else {
+            Ok((Value::Null, true))
+        };
+    }
+    let rich = js_truthy(&payload);
+    Ok((payload, rich))
 }
 
 #[test]
