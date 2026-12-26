@@ -21,7 +21,7 @@ fn read(value: &str) -> Result<String> {
 }
 
 fn object(raw: &str, source: &str) -> Result<Value> {
-    let value: Value = serde_json::from_str(raw).map_err(|e| {
+    let value: Value = json_for_output(raw).map_err(|e| {
         invalid(format!(
             "{source} is not valid JSON: JSON Parse error: {}",
             json_error(raw, &e)

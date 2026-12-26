@@ -97,6 +97,7 @@ try{
       count++;
     }
     for(const args of [["batch","nullreply","--requests-json","[{}]"],["copy","nullreply","Copy"],["create","Null data"]])await check(args);
+    await check(["batch","work","--requests-json",'[{"item":{"width":1e309,"height":-1e999,"note":"1e309"}}]']);
     const other=presentation?"spreadsheets":"presentation";
     for(const id of ["file%2Fname?view=sample","opaque:book","file +#?%2F","https://docs.google.com/"+other+"/d/work/edit","https://drive.google.com/drive/folders/work","https://example.invalid/?id=work.extra"]){
       await check(["metadata",id]);
@@ -118,7 +119,7 @@ try{
       }
       for(const args of [["get","nullreply","A1"],["get","invalidvalues","A1"],["clear","nullreply","A1"],["append","nullreply","A1","1"],["update","nullreply","A1","1"]])await check(args);
       for(const id of ["numbers","badrow","nullrow","zerolength","objectvalues","scalarvalues"])await check(["get",id,"A1"]);
-      const decimals = "[[-3.9976766516930117e-13,1000000000000000.25,1e21,9007199254740993]]";
+      const decimals = '[[-3.9976766516930117e-13,1000000000000000.25,1e21,9007199254740993],[1e309,-1e999,"1e309",1e-500]]';
       for(const op of ["append","update"])await check([op,"work","A:D","--values-json",decimals]);
       for(const range of ["9007199254740993:9007199254740995","1:9999999999999999999999","Z:ZZZZZZZZZZZZZZZZZZ"]){
         await check(["format","work",range,"--bold"]);

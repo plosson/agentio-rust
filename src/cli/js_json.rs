@@ -2,6 +2,41 @@ use super::decimal_string;
 use serde_json::Value;
 use std::fmt::Write;
 
+/// For JSON that will be serialized again: JSON.parse accepts overflowing
+/// number literals as infinities, which JSON.stringify then writes as null.
+/// Do not use this for numbers that will participate in calculations.
+pub(crate) fn json_for_output(raw: &str) -> serde_json::Result<Value> {
+    let error = match serde_json::from_str(raw) {
+        Err(e) if e.to_string().starts_with("number out of range") => e,
+        result => return result,
+    };
+
+    // Only retry on overflow. Ask serde for each complete string or number
+    // token so digits in keys, escaped strings and malformed numbers are safe.
+    let mut normalized = raw.as_bytes().to_vec();
+    let mut offset = 0;
+    while let Some(next) = raw[offset..].find(|c: char| matches!(c, '"' | '-' | '0'..='9')) {
+        let start = offset + next;
+        let mut tokens = serde_json::Deserializer::from_str(&raw[start..])
+            .into_iter::<&serde_json::value::RawValue>();
+        let Some(Ok(token)) = tokens.next() else {
+            break;
+        };
+        let token = token.get();
+        offset = start + token.len();
+        if !token.starts_with('"') && token.parse::<f64>().is_ok_and(f64::is_infinite) {
+            // The shortest overflowing literal (1e309) has five bytes.
+            // Keep columns stable for any later syntax error.
+            normalized[start..start + 4].copy_from_slice(b"null");
+            normalized[start + 4..offset].fill(b' ');
+        }
+    }
+    if normalized == raw.as_bytes() {
+        return Err(error);
+    }
+    serde_json::from_slice(&normalized)
+}
+
 /// Enumerable fields copied by JavaScript object spread. Arrays and
 /// strings have indexed properties. Other primitives contribute no fields.
 pub(crate) fn js_object_fields(value: &Value) -> std::borrow::Cow<'_, Value> {
@@ -115,4 +150,28 @@ fn javascript_float_round_trips() {
     assert_eq!(decimal_string(f64::NAN), "NaN");
     assert_eq!(decimal_string(f64::INFINITY), "Infinity");
     assert_eq!(decimal_string(f64::NEG_INFINITY), "-Infinity");
+}
+
+#[test]
+fn overflow_only_changes_complete_unquoted_numbers() {
+    let v = json_for_output(
+        r#"{"1e309":"a\"-1e400\\","値":[1e309,-1E+400,1e-500,1.79e308,true,null,"1e309"]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        js_json(&v, false),
+        r#"{"1e309":"a\"-1e400\\","値":[null,null,0,1.79e+308,true,null,"1e309"]}"#
+    );
+    assert_eq!(json_for_output("1e309").unwrap(), Value::Null);
+    for invalid in [
+        "[1e309,]",
+        "[1e309,01e309]",
+        "[1e309,1e+]",
+        "[1e309false]",
+        "[1e309 2]",
+        "[1e309,NaN]",
+        r#"{"x":1e309,"y":"unterminated}"#,
+    ] {
+        assert!(json_for_output(invalid).is_err(), "{invalid}");
+    }
 }

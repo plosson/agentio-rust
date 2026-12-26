@@ -162,6 +162,12 @@ try {
  await check(["demo","find-record","--record-id"]);
  await check(["demo","find-record","--json"]);
  const base=["demo","find-record","--record-id","3","--team","dev"];
+ const overflow='{"limit":1e309,"scores":[-1e500,"1e309",1e-500]}';
+ await check([...base,"--data",overflow,"--json"]);
+ await check([...base,"--input-json",overflow,"--json"]);
+ await check([...base,"--json"],"",overflow);
+ await check(["demo","call","findRecord","--input-json",overflow,"--json"]);
+ await check([...base,"--cost","1e309","--json"]);
  for(const flags of [["--cost","NaN"],["--active","bad"],["--mode","wrong"],["--rank","0"],["--tags","3","a"],["--data","oops"],["--input-json","[]"],["--input-json","false"],["--input-json","{"],["--record-id","4.1"]])await check([...base,...flags]);
  writeFileSync(home+"/input.json",'{"team":"file","recordId":7}');
  await check(["demo","find-record","--input-json","@"+home+"/input.json","--json"]);

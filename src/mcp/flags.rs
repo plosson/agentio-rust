@@ -40,21 +40,7 @@ fn json_arg(v: &str, flag: &str) -> Result<Value> {
     } else {
         v.into()
     };
-    serde_json::from_str(&s).map_err(|_| invalid(format!("Invalid JSON for --{flag}")))
-}
-fn label(v: &Value) -> String {
-    match v {
-        Value::Number(n) => decimal_string(n.as_f64().unwrap()),
-        Value::Array(values) => join_choices(values, ","),
-        _ => js_label(v),
-    }
-}
-fn join_choices(values: &[Value], separator: &str) -> String {
-    values
-        .iter()
-        .map(|v| if v.is_null() { String::new() } else { label(v) })
-        .collect::<Vec<_>>()
-        .join(separator)
+    json_for_output(&s).map_err(|_| invalid(format!("Invalid JSON for --{flag}")))
 }
 fn convert(values: &[String], schema: &Value, flag: &str) -> Result<Value> {
     let v = values.last().expect("supplied CLI option");
@@ -105,11 +91,11 @@ fn convert(values: &[String], schema: &Value, flag: &str) -> Result<Value> {
             if out.is_number() {
                 c.as_f64() == out.as_f64()
             } else {
-                label(c) == v
+                js_label(c) == v
             }
         })
     {
-        return Err(err(&format!("one of {}", join_choices(choices, ", "))));
+        return Err(err(&format!("one of {}", js_join(choices, ", "))));
     }
     Ok(out)
 }
@@ -181,7 +167,7 @@ pub fn parse(metadata: Value, raw: &[&str]) -> Result<(Args, Value)> {
     if !matches!(raw[1], "tools" | "refresh")
         && let Some(s) = read_stdin()?
     {
-        match serde_json::from_str::<Value>(&s).map_err(|e| {
+        match json_for_output(&s).map_err(|e| {
             invalid(format!(
                 "Invalid JSON on stdin: JSON Parse error: {}",
                 json_error(&s, &e)
@@ -241,7 +227,7 @@ impl Binding<'_> {
     pub fn description(&self) -> String {
         let mut parts = vec![];
         if js_truthy(&self.property["description"]) {
-            let description = label(&self.property["description"]);
+            let description = js_label(&self.property["description"]);
             parts.push(
                 description
                     .split('\n')
@@ -254,7 +240,7 @@ impl Binding<'_> {
         if let Some(values) = self.property["enum"].as_array() {
             parts.push(format!(
                 "one of: {}",
-                values.iter().map(label).collect::<Vec<_>>().join(", ")
+                values.iter().map(js_label).collect::<Vec<_>>().join(", ")
             ))
         } else {
             match ty(self.property) {

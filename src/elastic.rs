@@ -225,7 +225,7 @@ impl Endpoint {
             .map_err(|_| Error("API_ERROR", "Cannot read response".into()))?;
         let content = crate::services::fetch_text(&bytes);
         let data =
-            serde_json::from_str(&content).unwrap_or_else(|_| Value::String(content.into_owned()));
+            json_for_output(&content).unwrap_or_else(|_| Value::String(content.into_owned()));
         if !status.is_success() {
             return Err(self.error(status.as_u16(), &origin, &data, &key));
         }

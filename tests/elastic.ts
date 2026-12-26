@@ -12,6 +12,7 @@ const scores=[0.8455124082255701,0.30000000000000004,1000000000000000.25,1.23456
   ...Array.from({length:256},(_,i)=>(i-127.25)*Math.PI*10**(i%31-15))];
 const page=JSON.stringify({search_after:[scores[11],"last"],sort:["score","id"],from:0,size:3,
   query:{geo_distance:{distance:"1km",location:[4.351710300000001,50.850339599999995]}},ext:{scores}});
+const overflow='{"limit":1e309,"values":[-2E+500,1e-500,1.7976931348623157e308,'+"9".repeat(400)+'],"text":"1e309"}';
 const calls:any[]=[];
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
@@ -22,6 +23,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const body=await req.text();
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),req.headers.get("kbn-xsrf"),body]);
   if(mode==="redirect")return new Response("",{status:302,headers:{location:server.url.origin+"/unwanted"}});
+  if(mode==="overflow")return new Response(overflow);
   if(mode==="scores")return new Response(page);
   if(mode==="precision")return new Response('{"z":1.0,"20":-0,"3":9007199254740993,"hits":[{"score":1e-7,"small":1e-6}]}');
   if(mode==="bom")return new Response('\ufeff{"items":[1,2]}');
@@ -67,6 +69,11 @@ const kb=["--kibana-url",base+"/kb","--kibana-api-key",key+"-kb"];
 const cloud=["--cloud-url",base+"/cloud","--cloud-api-key",key+"-cloud"];
 const all=[...setup,...es,...kb,...cloud];
 await compare(all);
+await compare(["search","logs","--body","-","--json"],"overflow",overflow);
+await compare(["index","logs","doc","--body","-"],"overflow",overflow);
+await compare(["es","POST","/logs/_search","--body","-"],"overflow",overflow);
+await compare(["kb","GET","/api/items","--json"],"overflow");
+await compare(["index","logs","doc","--body","-"],"",'{"n":1e309,}',false);
 await compare(["search","logs","--body","-","--size","5","--json"],"scores",page);
 await compare(["index","logs","doc","--body","-"],"scores",page);
 await compare(["es","POST","/logs/_search","--body","-"],"scores",page);

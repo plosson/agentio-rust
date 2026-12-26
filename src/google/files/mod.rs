@@ -15,7 +15,7 @@ fn parse(s: &str) -> Result<Value> {
     parse_input(s, "JSON")
 }
 fn parse_input(raw: &str, label: &str) -> Result<Value> {
-    serde_json::from_str(raw).map_err(|err| {
+    json_for_output(raw).map_err(|err| {
         invalid(format!(
             "Invalid {label}: {}",
             services::json_parse_error(raw, &err)
