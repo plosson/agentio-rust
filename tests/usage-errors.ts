@@ -56,6 +56,9 @@ try{
     const setStamp=db.prepare("UPDATE meta SET value=? WHERE name='pruned'");
     for(const [stamp,due] of [
       ["bad timestamp",true],["",true],[new Uint8Array([0,2]),true],
+      // Only JavaScript's exact Infinity spelling suppresses a cleanup.
+      ["inf",true],["+INF",true],["infinity",true],["Infinity",false],["+Infinity",false],
+      [Infinity,false],[-Infinity,true],
       ["0x"+now.toString(16),false],["0x1",true],[now-2*day,true],[now,false],
     ] as const){
       for(const reference of [true,false]){
@@ -67,7 +70,8 @@ try{
         assert.equal(result.code,0,result.err);
         assert(!result.err.includes("usage not recorded"));
         const rows=db.query("SELECT ts FROM events WHERE service='notes' ORDER BY ts").all();
-        assert.deepEqual(rows,due?[{ts:now-89*day}]:[{ts:now-91*day},{ts:now-89*day}]);
+        assert.deepEqual(rows,due?[{ts:now-89*day}]:[{ts:now-91*day},{ts:now-89*day}],
+          (reference?"Bun":"Rust")+" marker "+String(stamp));
         const saved=db.query("SELECT value FROM meta WHERE name='pruned'").get().value;
         if(due)assert(typeof saved==="number"&&saved>=now);
         else assert.equal(saved,stamp);
@@ -93,6 +97,28 @@ try{
       assert(db.query("SELECT value FROM meta WHERE name='pruned'").get().value>=now);
     }
     count++;
+    // Several processes can see an overdue marker. Every read should
+    // survive, and only the first cleanup should advance the marker.
+    db.exec("DELETE FROM events");
+    insert.run(now-91*day);
+    insert.run(now-89*day);
+    setStamp.run(0);
+    db.exec(`CREATE TABLE cleanups (stamp INTEGER);
+      CREATE TRIGGER count_prunes AFTER UPDATE OF value ON meta WHEN new.name='pruned'
+      BEGIN INSERT INTO cleanups VALUES(new.value); END`);
+    try{
+      const writers=Array.from({length:4},()=>Bun.spawn(["./target/release/agentio","secrets","list"],
+        {env,stdin:"ignore",stdout:"ignore",stderr:"pipe",timeout:10000}));
+      for(const child of writers){
+        const err=await new Response(child.stderr).text();
+        assert.equal(await child.exited,0,err);
+        assert(!err.includes("usage not recorded"),err);
+      }
+      assert.equal(db.query("SELECT COUNT(*) AS n FROM cleanups").get().n,1);
+      assert.equal(db.query("SELECT COUNT(*) AS n FROM events WHERE service='secrets'").get().n,writers.length);
+      assert.deepEqual(db.query("SELECT ts FROM events WHERE service='notes'").all(),[{ts:now-89*day}]);
+      console.log("Concurrent CLI reads recorded all four events and ran one cleanup");
+    }finally{db.exec("DROP TRIGGER count_prunes; DROP TABLE cleanups")}
     setStamp.finalize();
     // JSON keeps SQLite's binary value. A table cannot format it as a label.
     for(const [column,by] of [["command","command"],["key_name","key"],["service","service"]]){

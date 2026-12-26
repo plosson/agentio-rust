@@ -90,6 +90,24 @@ for (const by of ["machine","key","service","profile","command","day"]) {
   compare(["usage","--by",by,"--since","90d"],locked);
   compare(["usage","--by",by,"--since","07d","--json"],locked);
 }
+// A pre-upgrade store has only a key_id index. Capture the reference
+// order before Rust adds its lookup index, including a tie at the newest
+// timestamp, a stale label on another host, and another key of the same name.
+db.exec("DROP INDEX IF EXISTS events_key_latest");
+const shared=db.prepare("INSERT INTO events VALUES(?, 'notes','fixture','notes list',?,'shared',?,'ok',NULL,'1.2.3')");
+for(let i=0;i<40;i++)shared.run(now-i-1,"desk-"+i,"previous");
+shared.run(now,"desk-1","renamed");
+shared.run(now,"desk-2","same-time");
+shared.finalize();
+const groups=["machine","key"].map(by=>["usage","--by",by,"--json"]);
+const before=groups.map(args=>run(args,true,locked));
+for(const [i,args] of groups.entries()){
+  assert.equal(before[i].code,0);
+  assert.deepEqual(run(args,false,locked),before[i]);
+}
+const hosts=JSON.parse(before[0].out).rows.filter((r:any)=>r.group.startsWith("desk-"));
+assert.equal(hosts.length,40);
+assert(hosts.every((r:any)=>r.group.endsWith(" · renamed")));
 assert.match(ok("usage").out,/<1%/);
 db.exec("BEGIN IMMEDIATE");
 try {

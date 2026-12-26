@@ -19,6 +19,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
  refreshed INTEGER, version TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
  CREATE INDEX IF NOT EXISTS events_key ON events(key_id);
+ CREATE INDEX IF NOT EXISTS events_key_latest ON events(key_id,ts DESC);
  CREATE INDEX IF NOT EXISTS events_profile ON events(service,profile);
  CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY,value INTEGER NOT NULL);";
 fn error(err: sqlx::Error) -> Error {
@@ -182,24 +183,13 @@ async fn insert(db: &mut SqliteConnection, e: Event<'_>) -> Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
     sqlx::query("INSERT INTO events(ts,service,profile,command,host,key_id,key_name,outcome,refreshed,version) VALUES(?,?,?,?,?,?,?,?,?,?)")
           .bind(now).bind(clean(e.svc,"label")).bind(clean(e.profile,"label")).bind(clean(e.command,"command")).bind(clean(e.host,"host")).bind(clean(e.id,"label")).bind(clean(e.name,"label")).bind(clean(e.outcome,"outcome")).bind(e.refreshed).bind(clean(e.version,"version")).execute(&mut *db).await.map_err(error)?;
-    // Keep the event committed even if maintenance fails. Serialize the
-    // timestamp check and cleanup so simultaneous writers prune only once.
+    // A normal read needs only one writer lock for its event. When pruning
+    // is due, recheck after acquiring the lock in case another CLI won it.
+    if !prune_due(db, now).await? {
+        return Ok(());
+    }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await.map_err(error)?;
-    // SQLite permits text and blobs in INTEGER columns. Its native ordering
-    // puts both above numbers, which can suppress retention indefinitely.
-    // Bun coerces text to a number and treats an invalid date as due.
-    let last =
-        sqlx::query("SELECT value FROM meta WHERE name='pruned' AND typeof(value) <> 'blob'")
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(error)?
-            .map(|row| crate::sql::sqlite(&row, 0))
-            .transpose()?;
-    if !last
-        .as_ref()
-        .and_then(numeric_value)
-        .is_some_and(|stamp| now as f64 - stamp < DAY as f64)
-    {
+    if prune_due(&mut tx, now).await? {
         sqlx::query("DELETE FROM events WHERE ts < ?")
             .bind(now - 90 * DAY)
             .execute(&mut *tx)
@@ -209,6 +199,28 @@ async fn insert(db: &mut SqliteConnection, e: Event<'_>) -> Result<()> {
             .bind(now).execute(&mut *tx).await.map_err(error)?;
     }
     tx.commit().await.map_err(error)
+}
+
+async fn prune_due(db: &mut SqliteConnection, now: i64) -> Result<bool> {
+    // SQLite's INTEGER affinity still admits arbitrary text and real
+    // values. Apply JS Number to text and keep numeric infinities intact
+    // instead of passing them through JSON (which turns them into null).
+    let Some(row) = sqlx::query("SELECT typeof(value), value FROM meta WHERE name='pruned'")
+        .fetch_optional(db)
+        .await
+        .map_err(error)?
+    else {
+        return Ok(true);
+    };
+    let stamp = match row.try_get::<&str, _>(0).map_err(error)? {
+        "integer" => row.try_get::<i64, _>(1).map_err(error)? as f64,
+        "real" => row.try_get::<f64, _>(1).map_err(error)?,
+        "text" => js_string_number(&String::from_utf8_lossy(
+            row.try_get::<&[u8], _>(1).map_err(error)?,
+        )),
+        _ => return Ok(true),
+    };
+    Ok(stamp.is_nan() || now as f64 - stamp >= DAY as f64)
 }
 
 // The hub serializes credential responses. Keep its SQLite worker and
@@ -335,6 +347,8 @@ pub fn rename(path: &Path, svc: &str, from: &str, to: &str) {
         db.close().await.map_err(error)
     }));
 }
+// events_key_latest lets every machine sharing a key find its current
+// label without sorting all that key's events again for each host.
 const KEY_NAME: &str =
     "(SELECT n.key_name FROM events n WHERE n.key_id=events.key_id ORDER BY n.ts DESC LIMIT 1)";
 const UTC_DAY: &str = "strftime('%Y-%m-%d', ts / 1000, 'unixepoch')";
