@@ -70,6 +70,15 @@ pub(super) fn put(client: &Client, a: &Args) -> Result<()> {
         }
         body["mimeType"] = format!("application/vnd.google-apps.{kind}").into()
     }
+    // Opening a directory as a file succeeds on Unix. Reject it before
+    // sending the multipart prefix and leaving an incomplete request.
+    if meta.is_dir() {
+        return Err(api_error(
+            0,
+            "upload file",
+            "EISDIR: illegal operation on a directory, read",
+        ));
+    }
     let file = fs::File::open(path).map_err(|e| failed("open", e))?;
     let result = upload(client, body, ty, file)?;
     workspace::check_data(&result, "upload file", "response.data.id")?;
@@ -90,33 +99,6 @@ pub(super) fn put(client: &Client, a: &Args) -> Result<()> {
     Ok(())
 }
 
-fn checked(
-    client: &Client,
-    op: &str,
-    response: ureq::http::Response<ureq::Body>,
-) -> Result<ureq::http::Response<ureq::Body>> {
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
-    }
-    // The SDK treats binary responses as opaque, including on failure.
-    if op == "download file" {
-        return Err(api_error(
-            status.as_u16(),
-            op,
-            &format!("Request failed with status code {}", status.as_u16()),
-        ));
-    }
-    let error = read_api_error(response, client.token()?);
-    let msg = error["error"]["message"]
-        .as_str()
-        .unwrap_or("Google API error");
-    Err(api_error(
-        service_status(status.as_u16(), &error["error"]["code"]),
-        op,
-        msg,
-    ))
-}
 fn upload(client: &Client, metadata: Value, ty: &str, file: fs::File) -> Result<Value> {
     if ty.contains(['\r', '\n']) {
         return Err(invalid("Invalid MIME type"));
@@ -128,19 +110,10 @@ fn upload(client: &Client, metadata: Value, ty: &str, file: fs::File) -> Result<
     let suffix = format!("\r\n--{boundary}--\r\n");
     let mut stream = prefix.as_bytes().chain(file).chain(suffix.as_bytes());
     let base = client.base.replace("/drive/v3", "/upload/drive/v3");
-    let reply = services::http_agent(Duration::from_secs(120))
-        .post(format!(
-            "{base}/files?uploadType=multipart&fields=id,name,mimeType,size,webViewLink"
-        ))
-        .header("Authorization", format!("Bearer {}", client.token()?))
-        .header(
-            "Content-Type",
-            format!("multipart/related; boundary={boundary}"),
-        )
-        .send(ureq::SendBody::from_reader(&mut stream))
-        .map_err(|_| api_error(0, "upload file", "Transfer failed"))?;
-    read_sdk_data(checked(client, "upload file", reply)?, 10 * 1024 * 1024)
-        .map_err(|_| api_error(0, "upload file", "Invalid Google response"))
+    let url = format!("{base}/files?uploadType=multipart&fields=id,name,mimeType,size,webViewLink");
+    client
+        .upload_stream(&url, &boundary, &mut stream, Duration::from_secs(120))
+        .map_err(|(status, Error(_, msg))| api_error(status, "upload file", &msg))
 }
 pub(super) fn download(client: &Client, a: &Args, path: &str, v: &Value) -> Result<()> {
     let ty = text(v, "mimeType");
@@ -176,7 +149,16 @@ pub(super) fn download(client: &Client, a: &Args, path: &str, v: &Value) -> Resu
     let out = a.get("output").ok_or_else(|| invalid("Missing --output"))?;
     let fail = |e: Error| api_error(0, "download file", &e.1);
     let reply = client.media(&format!("{}{route}", client.base), "download file")?;
-    let mut body = checked(client, "download file", reply)?.into_body();
+    // The SDK treats binary responses as opaque, including on failure.
+    if !reply.status().is_success() {
+        let status = reply.status().as_u16();
+        return Err(api_error(
+            status,
+            "download file",
+            &format!("Request failed with status code {status}"),
+        ));
+    }
+    let mut body = reply.into_body();
     let n = save_download(body.as_reader(), out).map_err(fail)?;
     println!(
         "Downloaded: {}\n  Path: {out}\n  Size: {}\n  Type: {ty}",

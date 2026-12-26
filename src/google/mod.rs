@@ -199,6 +199,82 @@ impl<'a> Client<'a> {
             )
         })
     }
+    // Drive and Chat both send a one-shot multipart stream. A 303 can
+    // retrieve a receipt, but no redirect may send the file a second time.
+    fn upload_stream(
+        &self,
+        url: &str,
+        boundary: &str,
+        stream: &mut impl std::io::Read,
+        timeout: Duration,
+    ) -> std::result::Result<Value, (u16, Error)> {
+        let offline = |err| (0, err);
+        let token = self.token().map_err(offline)?;
+        let reply = services::follow_redirects(
+            "POST",
+            url,
+            timeout,
+            services::FETCH_REDIRECT_LIMIT,
+            |method, url, authorized, remaining| {
+                let agent = services::http_agent(remaining);
+                if method == "GET" {
+                    return services::request_with(
+                        &agent,
+                        method,
+                        url,
+                        authorized.then_some(token),
+                        &Value::Null,
+                        "*/*",
+                    );
+                }
+                let response = agent
+                    .post(url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header(
+                        "Content-Type",
+                        format!("multipart/related; boundary={boundary}"),
+                    )
+                    .send(ureq::SendBody::from_reader(&mut *stream))
+                    .map_err(|e| {
+                        Error(
+                            "NETWORK_ERROR",
+                            services::fetch_reason(url, e)
+                                .unwrap_or_else(|| "Upload failed".into()),
+                        )
+                    })?;
+                if matches!(response.status().as_u16(), 301 | 302 | 307 | 308)
+                    && response.headers().contains_key("location")
+                {
+                    return Err(Error(
+                        "NETWORK_ERROR",
+                        "Request body is a ReadableStream and cannot be replayed for this redirect"
+                            .into(),
+                    ));
+                }
+                Ok(response)
+            },
+        )
+        .map_err(offline)?;
+        // A dropped error response is a transport failure too. Never use
+        // partial metadata to share a file or post a message.
+        let status = reply.status();
+        let limit = if status.is_success() {
+            10 * 1024 * 1024
+        } else {
+            1024 * 1024
+        };
+        let data = read_sdk_data(reply, limit).map_err(offline)?;
+        if status.is_success() {
+            return Ok(data);
+        }
+        let error = api_error_data(status.as_u16(), data, token);
+        let code = service_status(status.as_u16(), &error["error"]["code"]);
+        let message = error["error"]["message"]
+            .as_str()
+            .unwrap_or("Google API error");
+        Err((code, Error("API_ERROR", message.into())))
+    }
+
     // Gaxios completes the body within each GET attempt. Stage it before
     // returning so retries restart at the original URL and a partial body
     // can never truncate a previous export. Large responses spill to disk.
@@ -329,7 +405,13 @@ fn sdk_payload(mut reply: ureq::http::Response<ureq::Body>, limit: u64) -> Resul
         .with_config()
         .limit(limit)
         .read_to_vec()
-        .map_err(|_| Error("API_ERROR", "Invalid JSON response".into()))?;
+        .map_err(|e| {
+            let detail = services::transport_detail(e);
+            match detail.strip_prefix(": ") {
+                Some(reason) => Error("NETWORK_ERROR", reason.into()),
+                None => Error("API_ERROR", "Invalid JSON response".into()),
+            }
+        })?;
     // Other media types become a Blob in Gaxios, with no API fields.
     if let Some(ty) = content_type
         && !is_json
@@ -400,9 +482,13 @@ fn transfer_errors_hide_reflected_credentials() {
 // the Google JSON envelope. Check for the token after JSON decoding.
 fn read_api_error(reply: ureq::http::Response<ureq::Body>, token: &str) -> Value {
     let status = reply.status().as_u16();
-    let Ok(mut value) = read_sdk_data(reply, 1024 * 1024) else {
+    let Ok(value) = read_sdk_data(reply, 1024 * 1024) else {
         return Value::Null;
     };
+    api_error_data(status, value, token)
+}
+
+fn api_error_data(status: u16, mut value: Value, token: &str) -> Value {
     // Only a structured error may override the HTTP status used for
     // retries. Preserve nested reasons for Docs write-access checks.
     let mut error = value.get_mut("error").map(Value::take).unwrap_or_default();
@@ -1572,6 +1658,12 @@ mod comparison {
     #[ignore = "Docker with the Bun reference"]
     fn compare_bun_drive() {
         compare("tests/drive.ts")
+    }
+
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_google_uploads() {
+        compare("tests/google-uploads.ts")
     }
     #[test]
     #[ignore = "Docker with the Bun reference"]
