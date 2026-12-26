@@ -173,24 +173,82 @@ pub struct Event<'a> {
     pub refreshed: Option<bool>,
     pub version: &'a str,
 }
-pub fn record(path: &Path, e: Event) {
-    let file = path.with_file_name("usage.db");
-    warn_once(crate::sql::block(async {
-        let mut db = open(&file).await?;
-        let now = chrono::Utc::now().timestamp_millis();
-        sqlx::query("INSERT INTO events(ts,service,profile,command,host,key_id,key_name,outcome,refreshed,version) VALUES(?,?,?,?,?,?,?,?,?,?)")
-          .bind(now).bind(clean(e.svc,"label")).bind(clean(e.profile,"label")).bind(clean(e.command,"command")).bind(clean(e.host,"host")).bind(clean(e.id,"label")).bind(clean(e.name,"label")).bind(clean(e.outcome,"outcome")).bind(e.refreshed).bind(clean(e.version,"version")).execute(&mut db).await.map_err(error)?;
-        let mut tx = db.begin().await.map_err(error)?;
-        let due = sqlx::query("INSERT INTO meta(name,value) VALUES ('pruned',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value WHERE meta.value<=?")
+async fn insert(db: &mut SqliteConnection, e: Event<'_>) -> Result<()> {
+    let now = chrono::Utc::now().timestamp_millis();
+    sqlx::query("INSERT INTO events(ts,service,profile,command,host,key_id,key_name,outcome,refreshed,version) VALUES(?,?,?,?,?,?,?,?,?,?)")
+          .bind(now).bind(clean(e.svc,"label")).bind(clean(e.profile,"label")).bind(clean(e.command,"command")).bind(clean(e.host,"host")).bind(clean(e.id,"label")).bind(clean(e.name,"label")).bind(clean(e.outcome,"outcome")).bind(e.refreshed).bind(clean(e.version,"version")).execute(&mut *db).await.map_err(error)?;
+    let mut tx = db.begin().await.map_err(error)?;
+    let due = sqlx::query("INSERT INTO meta(name,value) VALUES ('pruned',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value WHERE meta.value<=?")
             .bind(now).bind(now - DAY).execute(&mut *tx).await.map_err(error)?;
-        if due.rows_affected() != 0 {
-            sqlx::query("DELETE FROM events WHERE ts < ?")
-                .bind(now - 90 * DAY)
-                .execute(&mut *tx)
-                .await
-                .map_err(error)?;
+    if due.rows_affected() != 0 {
+        sqlx::query("DELETE FROM events WHERE ts < ?")
+            .bind(now - 90 * DAY)
+            .execute(&mut *tx)
+            .await
+            .map_err(error)?;
+    }
+    tx.commit().await.map_err(error)
+}
+
+// The hub serializes credential responses. Keep its SQLite worker and
+// prepared statements for the selected vault, separate from report readers.
+#[derive(Default)]
+pub(crate) struct Recorder {
+    connection: Option<Writer>,
+}
+
+struct Writer {
+    file: std::path::PathBuf,
+    id: (u64, u64),
+    db: SqliteConnection,
+}
+
+fn identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path)?;
+    Ok((m.dev(), m.ino()))
+}
+
+impl Recorder {
+    pub fn close(&mut self) {
+        if let Some(Writer { db, .. }) = self.connection.take() {
+            warn_once(crate::sql::block(async { db.close().await.map_err(error) }));
         }
-        tx.commit().await.map_err(error)?;
+    }
+
+    pub fn record(&mut self, path: &Path, e: Event) {
+        let file = path.with_file_name("usage.db");
+        // A reset or external replacement must never keep writing to an
+        // unlinked database, even if the vault pointer stayed the same.
+        if self
+            .connection
+            .as_ref()
+            .is_some_and(|writer| writer.file != file || identity(&file).ok() != Some(writer.id))
+        {
+            self.close();
+        }
+        let result = crate::sql::block(async {
+            let writer = match &mut self.connection {
+                Some(writer) => writer,
+                None => {
+                    let db = open(&file).await?;
+                    let id = identity(&file)?;
+                    self.connection.insert(Writer { file, id, db })
+                }
+            };
+            insert(&mut writer.db, e).await
+        });
+        if result.is_err() {
+            self.close();
+        }
+        warn_once(result);
+    }
+}
+
+fn record(path: &Path, e: Event) {
+    warn_once(crate::sql::block(async {
+        let mut db = open(&path.with_file_name("usage.db")).await?;
+        insert(&mut db, e).await?;
         db.close().await.map_err(error)
     }));
 }

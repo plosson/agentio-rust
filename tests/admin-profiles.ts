@@ -168,6 +168,16 @@ async function exercise(cmd:string[]){
         "secrets/","secrets/%FF","secrets/%zz","%73ecrets/%6Fne","secrets/one/more"])
       await request("profiles/"+name+"/status");
     const api="/v1/profiles/";
+    // Only credential routes contribute usage. A decoded name may refer to a
+    // legacy entry even if a new profile with that name could not be created.
+    for(const name of ["bad.name/a","constructor/a","secrets/%zz","secrets/%FF","secrets/a%2Fb",
+        "secrets/constructor","secrets/%20","%73ecrets/%61bsent","secrets/two","secrets/one/extra"])
+      await request(api+name+"/credentials?refresh=false","POST");
+    const log=new Database(home+"/usage.db",{readonly:true});
+    try{
+      const rows=log.query("SELECT service,profile,outcome,refreshed FROM events WHERE key_name='manager' ORDER BY rowid").all();
+      events.push({route:"remote usage",rows});
+    }finally{log.close()}
     for(const name of ["bad.name/a","constructor/a","secrets/%zz","secrets/%FF","secrets/a%2Fb",
         "secrets/one","%73ecrets/%6Fne","secrets/two","uninstalled/retired","secrets/absent","secrets/one/"])
       await request(api+name);

@@ -1,6 +1,6 @@
 // Run from lifecycle.sh in the disposable development container.
 import { strict as assert } from "node:assert";
-import { existsSync,readFileSync,writeFileSync,unlinkSync,renameSync } from "node:fs";
+import { existsSync,readFileSync,writeFileSync,unlinkSync,renameSync,readdirSync,readlinkSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
@@ -41,7 +41,7 @@ async function run(hours:string,locked:boolean,task:(ctx:any)=>Promise<void>,cmd
       return res.status===204?null:res.json();
     }
     const unlock=()=>call("/ui/api/unlock",{passphrase:process.env.AGENTIO_PASSPHRASE});
-    await task({url,call,unlock,logs:()=>logs});
+    await task({url,call,unlock,logs:()=>logs,pid:child.pid});
   }catch(e){console.error(logs,events());throw e}
   finally{
     clearTimeout(timeout);
@@ -249,11 +249,19 @@ const original=pointer(owner);
 command(other,"vault","init","--no-migrate");
 command(other,"secrets","profile","add","--profile","new");
 const second=pointer(other);
-await run("1",true,async({url,call,unlock,logs})=>{
+await run("1",true,async({url,call,unlock,logs,pid})=>{
+  const handles="/proc/"+pid+"/fd";
+  const hasWriter=(dir:string)=>readdirSync(handles).some(fd=>{
+    try{return readlinkSync(handles+"/"+fd)===dir+"/usage.db"}catch{return false}
+  });
   await unlock();
   await waitFor(()=>events().includes("blocked refresh"));
   const old=command(owner,"key","create","prior","--url",url,"--all");
   const next=command(other,"key","create","current","--url",url,"--all");
+  const missing=await fetch(url+"/v1/profiles/secrets/missing/credentials",{
+    method:"POST",headers:{authorization:"Bearer "+old}});
+  assert.equal(missing.status,404);
+  assert(hasWriter(owner));
   const active=await call("/v1/device",{name:"pending"});
   const before=readFileSync(original);
   const oldSession=await call("/ui/api/session");
@@ -261,6 +269,7 @@ await run("1",true,async({url,call,unlock,logs})=>{
   command(owner,"vault","set",second);
   const after=await call("/ui/api/session");
   assert(after.locked && !after.authenticated,"old session survived a vault switch");
+  assert(!hasWriter(owner),"usage writer survived vault switch");
   await unlock();
   assert.deepEqual((await call("/ui/api/authorize")).requests,[]);
   const poll=await fetch(url+"/v1/device/token",{method:"POST",body:JSON.stringify({deviceCode:active.deviceCode})});
@@ -278,10 +287,12 @@ await run("1",true,async({url,call,unlock,logs})=>{
     method:"POST",headers:{authorization:"Bearer "+next}});
   assert.equal(result.status,200);
   assert(existsSync(other+"/usage.db"));
+  assert(hasWriter(other));
   command(other,"secrets","profile","add","--profile","later");
   assert.deepEqual((await call("/ui/api/profiles")).profiles.map(p=>p.name),["new","later"]);
   command(owner,"vault","set",original);
   assert((await call("/health")).locked);
   assert.equal((await profiles(next)).status,503);
+  assert(!hasWriter(other));
 });
 console.log("Live vault switches isolated browser sessions, device approvals, refreshes, API keys and usage");

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
 import {Database} from "bun:sqlite";
-import {existsSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, statSync, writeFileSync} from "node:fs";
+import {existsSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, statSync, writeFileSync, unlinkSync} from "node:fs";
 
 if (!existsSync("/.dockerenv")) throw Error("Docker only");
 const home = mkdtempSync("/tmp/usage-");
@@ -187,6 +187,32 @@ try {
     assert.equal(response.status,200);
     assert.deepEqual(await response.json(),expected);
   }
+  // Usage is best effort. A busy writer must neither break the credential
+  // request nor leave subsequent requests writing to an obsolete database.
+  const token=ok("key","create","writer","--profiles","secrets/one","--url",url).out.trim();
+  const read=async()=>{
+    const r=await fetch(url+"/v1/profiles/secrets/one/credentials",{
+      method:"POST",headers:{authorization:"Bearer "+token},signal:AbortSignal.timeout(5000)});
+    assert.equal(r.status,200);
+    assert.equal((await r.json()).credentials.values.PRIVATE,"sensitive-value");
+  };
+  const writesByKey=(db:Database)=>db.query("SELECT COUNT(*) AS n FROM events WHERE key_name='writer'").get().n;
+  await read();
+  const busy=new Database(file);
+  try{
+    assert.equal(writesByKey(busy),1);
+    busy.exec("BEGIN IMMEDIATE");
+    await read();
+    busy.exec("ROLLBACK");
+    await read();
+    assert.equal(writesByKey(busy),2);
+  }finally{busy.close()}
+  // Simulate clearing the history beside a still-selected test vault.
+  for(const name of [file,file+"-wal",file+"-shm"])if(existsSync(name))unlinkSync(name);
+  await read();
+  const replacement=new Database(file,{readonly:true});
+  try{assert.equal(writesByKey(replacement),1)}finally{replacement.close()}
+  console.log("Hub usage recovered after contention and database replacement");
   const lock=await fetch(url+"/ui/api/lock",{method:"POST",headers:{cookie:other,"Content-Type":"application/json"},body:"{}"});
   assert.equal(lock.status,204);
   assert.equal((await usage(other)).status,401);

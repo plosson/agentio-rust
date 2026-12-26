@@ -515,6 +515,7 @@ pub fn run(
         signal_hook::flag::register_usize(signal, stopping.clone(), signal as usize)?;
     }
     let mut selected = Path::new(path).to_owned();
+    let mut usage = crate::usage::Recorder::default();
     let mut modified = stamp(&selected);
     let data = if let Some(pw) = password.as_deref() {
         let data = Store::read_snapshot(home, &selected, pw)?;
@@ -605,6 +606,7 @@ pub fn run(
             // A new vault is a new authentication boundary. Never carry the
             // previous browser sessions, device approvals or workers across it.
             state.data = None;
+            usage.close();
             state.admin.switch_vault();
             // The very request that observes the switch may unlock the
             // next vault. Discard old exchanges before dispatching it,
@@ -749,22 +751,22 @@ pub fn run(
         let mut encoded_grant = None;
         if req.method().as_str() == "POST"
             && code != 429
-            && let Some(route) = req
+            && let Some(rest) = req
                 .url()
                 .split('?')
                 .next()
                 .and_then(|p| p.strip_prefix("/v1/profiles/"))
-                .and_then(|p| p.strip_suffix("/credentials"))
-            && let Some((svc, id)) = route.split_once('/')
-            && !id.contains('/')
-            && !svc.is_empty()
-            && let Ok(profile) = decode_name(id)
+            && let Ok(ProfilePath {
+                service: svc,
+                name: profile,
+                action: Some("credentials"),
+            }) = profile_path(rest)
             && let Some(data) = &state.data
             && let Some(key) = request_key(&req, data, &state.sessions.token)
         {
-            let svc = percent_encoding::percent_decode_str(svc).decode_utf8_lossy();
             let outcome = if code == 200 {
-                if let Some(original) = data["credentials"][svc.as_ref()][&profile].as_str() {
+                if let Some(original) = data["credentials"][svc.as_ref()][profile.as_ref()].as_str()
+                {
                     encoded_grant = encode_indexed_string(&body, original);
                 }
                 "ok".to_owned()
@@ -785,7 +787,7 @@ pub fn run(
                 Audit::new(state.json, key, "credentials", &svc, &profile)
                     .log(&outcome, body["refreshed"].as_bool());
             }
-            crate::usage::record(
+            usage.record(
                 path,
                 crate::usage::Event {
                     svc: &svc,
@@ -822,6 +824,7 @@ pub fn run(
     };
     log(json, &format!("\nReceived {signal}, shutting down..."));
     drop(server);
+    usage.close();
     drop(keepalive);
     drop(pending);
     state.sessions.shutdown(home);
@@ -910,14 +913,6 @@ fn is_service_id(id: &str) -> bool {
     crate::plugins::identifier(id) && id != "constructor"
 }
 
-fn decode_name(segment: &str) -> Result<String> {
-    let id = percent_encoding::percent_decode_str(segment)
-        .decode_utf8()
-        .map_err(|_| invalid("Invalid profile encoding"))?
-        .into_owned();
-    crate::profiles::validate(&id)?;
-    Ok(id)
-}
 fn write_profile(
     writer: Option<Store>,
     req: &mut Request,
