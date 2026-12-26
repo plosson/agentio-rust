@@ -318,6 +318,12 @@ for(const flags of [[],["--json"]]){
  await compare(["companies","list","--vat","BE0100",...flags]);
  await compare(["companies","get","c_1",...flags]);
 }
+writeFileSync(home+"/blocked","not a directory");
+for(const op of ["download","render"]){
+  for(const dest of [home,home+"/blocked/sub",home+"/new/",home+"/blocked/sub/child",""]){
+    await compare(["documents",op,"d1","--out",dest],"",false);
+  }
+}
 for(const sub of [["download","d1","--pdf","when-missing"],["render","d1","--as","html"],["render","d1"]]){
  for(const dest of [outPath,"-"])await compare(["documents",...sub,"--out",dest]);
 }

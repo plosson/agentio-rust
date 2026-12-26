@@ -1,6 +1,6 @@
 import {falcoProvider} from "./falco-network";
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,readdirSync,mkdirSync,statSync} from "node:fs";
+import {existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,readdirSync,mkdirSync,statSync,chmodSync,linkSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/falco-"),token="xoxp-synthetic-falco";
 Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHRASE:"synthetic falco fixture password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
@@ -117,7 +117,7 @@ async function run(args:string[],rust:boolean,scenario:string){
      assert.equal(stat.mode&0o777,0o600);
      assert.equal(new Date(m.updated_at).toISOString(),m.updated_at);
      files[f]=raw.replace(m.updated_at,"<timestamp>");
-   }else files[f]=stat.isDirectory()?"dir":readFileSync(path,"hex");
+   }else files[f]=stat.isDirectory()?"dir":{mode:stat.mode&0o777,bytes:readFileSync(path,"hex")};
  }
  return {status,stdout:args.includes("json")&&stdout.trim()?JSON.parse(stdout):stdout,err,calls,files};
 }
@@ -125,14 +125,25 @@ type Step=[string[],string?,boolean?,string?];
 async function sequence(steps:Step[],seed=""){
  async function replay(rust:boolean){
    rmSync(root,{recursive:true,force:true});mkdirSync(root);
-   if(seed){
+   if(seed==="overwrite"){
+     for(const name of ["custom.XML","custom.pdf"]){
+       writeFileSync(root+"/"+name,"previous content");
+       chmodSync(root+"/"+name,0o604);
+     }
+     linkSync(root+"/custom.XML",root+"/alias");
+   }else if(seed){
      mkdirSync(out);
      const entries=seed==="mixed"?{z:null,p1:"old",p8:"reserved"}:seed==="empty-name"?{p1:""}:seed==="reserved"?{z:"2026-03-01_ete-co_INV-12",old:"old",p8:"reserved"}:{p1:"old",b1:"old"};
      writeFileSync(out+"/.manifest.json",seed==="bad"?"{bad":JSON.stringify({version:1,entries}));
      if(seed==="rename")for(const ext of ["pdf","xml"])writeFileSync(out+"/old."+ext,"original");
    }
    const results=[];
-   for(const [args,scenario="",,profile="demo"] of steps)results.push(await run(["falco",...args,"--profile",profile],rust,scenario));
+   for(const [args,scenario="",,profile="demo"] of steps){
+     if(args.includes("--force")&&existsSync(out)){
+       for(const name of readdirSync(out))if(/\.(pdf|xml)$/.test(name))chmodSync(out+"/"+name,0o604);
+     }
+     results.push(await run(["falco",...args,"--profile",profile],rust,scenario));
+   }
    return results;
  }
  const expected=await replay(false),actual=await replay(true);
@@ -156,6 +167,15 @@ async function sequence(steps:Step[],seed=""){
 }
 const check=(...args:Step)=>sequence([args]);
 const p="peppol",fmt=["--format","json"],list=[p,"list"],get=[p,"get","p1","--output"],sync=[p,"sync","--output",out],extract=[...sync,"--extract-pdf"],billing=["invoices","sync","--output",out],mark=[p,"mark-paid","p1"],imp=[p,"import","p1"];
+const mask=process.umask(0o027);
+try{
+  await check([...get,root,"--extract-pdf"]);
+  await sequence([[[...get,root+"/custom.XML","--extract-pdf"]]],"overwrite");
+  await check([...get,root+"/.xml","--extract-pdf"]);
+  await check([p,"get","invoice #1","--output",root,"--extract-pdf"]);
+  await sequence([[extract],[[...extract,"--force"]]]);
+  await sequence([[billing],[[...billing,"--force"]]]);
+}finally{process.umask(mask)}
 for(const value of [1,"yes","false",{},[],0,"",false,null]){
   await check([...imp,...fmt],"blocked:"+JSON.stringify(value),!value);
 }

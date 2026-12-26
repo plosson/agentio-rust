@@ -374,10 +374,13 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
             if out == "-" {
                 std::io::stdout().write_all(&bytes)?
             } else {
-                if let Some(dir) = Path::new(out).parent() {
-                    std::fs::create_dir_all(dir)?
+                let path = Path::new(out);
+                if a.get("out").is_some() {
+                    crate::attachment::ensure_parent(path)?;
+                    crate::attachment::write_staged(path, bytes.as_slice())?;
+                } else {
+                    crate::attachment::save(path, bytes.as_slice())?;
                 }
-                std::fs::write(out, &bytes)?;
                 eprintln!("Wrote {out} ({} bytes)", bytes.len())
             }
             return Ok(());

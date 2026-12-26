@@ -1,4 +1,5 @@
 use super::*;
+use crate::attachment::{mkdir, save_in_existing_dir, write_staged};
 #[cfg(test)]
 use base64::engine::general_purpose::STANDARD;
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
@@ -66,14 +67,12 @@ fn binary(api: &Api, id: &str, billing: bool) -> Result<zeroize::Zeroizing<Vec<u
     }
     Ok(bytes)
 }
-fn save(path: &Path, data: &[u8]) -> Result<()> {
-    let dir = path
-        .parent()
-        .filter(|s| !s.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)?;
-    let mut f = tempfile::NamedTempFile::new_in(dir)?;
+fn save_manifest(path: &Path, data: &[u8]) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     f.write_all(data)?;
+    f.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
     f.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
@@ -295,14 +294,15 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
         let mut writing_pdf = false;
         let result = (|| -> Result<()> {
             if !reuse {
-                save(if bill { &pdf_path } else { &xml }, &binary(api, id, bill)?)?;
+                let data = binary(api, id, bill)?;
+                save_in_existing_dir(if bill { &pdf_path } else { &xml }, data.as_slice())?;
                 wrote += 1;
             }
             if write_pdf {
                 let data = fs::read(&xml)?;
                 writing_pdf = true;
                 let file = pdf(&data)?;
-                save(&pdf_path, &file.bytes)?;
+                save_in_existing_dir(&pdf_path, file.bytes.as_slice())?;
                 if file.embedded {
                     extracted += 1
                 } else {
@@ -349,7 +349,7 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
         }
     }
     let m = json!({"version":1,"updated_at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"entries":entries});
-    save(&manifest, js_json(&m, true).as_bytes())?;
+    save_manifest(&manifest, js_json(&m, true).as_bytes())?;
     let counts = if bill {
         String::new()
     } else {
@@ -374,33 +374,43 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     if op == "peppol get" {
         let id = a.arg(0)?;
         let bytes = binary(api, id, false)?;
-        let name = format!("{}.xml", segment(id)?);
-        let mut path = PathBuf::from(a.get("output").unwrap_or(&name));
-        if path.is_dir() {
-            path.push(&name)
-        }
-        if path == Path::new("-") {
+        // URL escaping belongs to the request. Keep the local name readable
+        // without letting an identifier introduce directory components.
+        let name = format!("{}.xml", id.replace('/', "%2F"));
+        let output = a.get("output").filter(|s| !s.is_empty());
+        let mut path = PathBuf::from(&name);
+        if output == Some("-") {
             let xml = services::fetch_text(&bytes);
             std::io::stdout().write_all(xml.as_bytes())?;
-            if !bytes.ends_with(b"\n") {
+            if !xml.ends_with('\n') {
                 println!()
             }
-            path = name.into()
         } else {
-            save(&path, &bytes)?;
+            if let Some(target) = output.filter(|s| !Path::new(s).is_dir()) {
+                path = target.into();
+                if let Some(parent) = path.parent() {
+                    mkdir(parent)?;
+                }
+                write_staged(&path, bytes.as_slice())?;
+            } else {
+                if let Some(dir) = output {
+                    path = crate::cli::paths::normalized(Path::new(dir).join(name));
+                }
+                save_in_existing_dir(&path, bytes.as_slice())?;
+            }
             eprintln!("wrote {} ({} bytes)", path.display(), bytes.len())
         }
         if a.has("extract-pdf") {
-            if path
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("xml"))
-            {
-                path.set_extension("pdf");
+            // Bun replaces the trailing .xml even for the basename ".xml".
+            let name = path.to_string_lossy();
+            let stem = if name.to_ascii_lowercase().ends_with(".xml") {
+                &name[..name.len() - 4]
             } else {
-                path.as_mut_os_string().push(".pdf")
-            }
+                &name
+            };
+            let path = PathBuf::from(format!("{stem}.pdf"));
             let file = pdf(&bytes).map_err(|e| Error("UNKNOWN_ERROR", e.1))?;
-            save(&path, &file.bytes)?;
+            save_in_existing_dir(&path, file.bytes.as_slice())?;
             let note = if file.embedded {
                 file.name
                     .map(|s| format!("extracted [original name: {s}]"))
@@ -417,10 +427,10 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         return Ok(Value::Null);
     }
     if op.ends_with(" sync") {
-        fs::create_dir_all(
+        mkdir(Path::new(
             a.get("output")
                 .ok_or_else(|| invalid("Missing output folder"))?,
-        )?;
+        ))?;
     }
     let bill = op == "invoices sync";
     let mut rows = if bill {
