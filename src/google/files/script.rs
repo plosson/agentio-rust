@@ -11,13 +11,23 @@ fn kind(path: &Path) -> Option<&'static str> {
         .find(|(e, _)| e.eq_ignore_ascii_case(ext))
         .map(|(_, k)| *k)
 }
-// A name without an extension is already an API name, including any slashes.
-fn bare(name: &str) -> &str {
-    let path = Path::new(name);
+// These are remote names. Node's extname examines only the last literal
+// component, whereas Path::new("Code.gs/.") would select Code.gs itself.
+// Only a name with an extension loses its directory and suffix.
+fn file_spec(raw: &str) -> (&str, Option<&'static str>) {
+    let leaf = raw
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let path = Path::new(leaf);
     if path.extension().is_none() {
-        return name;
+        return (raw, None);
     }
-    path.file_stem().and_then(|v| v.to_str()).unwrap_or(name)
+    (
+        path.file_stem().and_then(|v| v.to_str()).unwrap_or(raw),
+        kind(path),
+    )
 }
 
 fn save(dir: &Path, name: &str, data: &str) -> Result<std::path::PathBuf> {
@@ -90,24 +100,30 @@ fn list_scripts(a: &Args, drive: &Client) -> Result<()> {
     }
     println!("{label} ({})\n", rows.len());
     for (i, f) in rows.iter().enumerate() {
-        print!("[{}] {}", i + 1, title(f));
-        if let Some(p) = f["parents"][0].as_str().filter(|p| !p.is_empty()) {
-            print!("  [bound to {p}]")
+        print!("[{}] {}", i + 1, file_label(f, "name", "Untitled"));
+        let parents = &f["parents"];
+        if let Some(parent) = parents
+            .get(0)
+            .or_else(|| parents.get("0"))
+            .filter(|v| js_truthy(v))
+        {
+            print!("  [bound to {}]", js_label(parent));
+        } else if let Some(unit) = parents.as_str().and_then(|s| s.encode_utf16().next()) {
+            print!("  [bound to {}]", String::from_utf16_lossy(&[unit]));
         }
         println!("\n    ID: {}", js_field(f, "id"));
-        opt(f, "modifiedTime", "    Modified");
+        optional_field(f, "modifiedTime", "    Modified");
         println!();
     }
     Ok(())
 }
 
-fn title(v: &Value) -> &str {
-    v["title"]
-        .as_str()
-        .or_else(|| v["name"].as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Untitled")
+fn optional_field(data: &Value, key: &str, label: &str) {
+    if js_truthy(&data[key]) {
+        println!("{label}: {}", js_field(data, key));
+    }
 }
+
 fn directory(a: &Args, n: usize) -> Result<std::path::PathBuf> {
     let path = Path::new(a.pos.get(n).map_or(".", String::as_str));
     paths::resolve(path)
@@ -296,16 +312,19 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                 "get script project metadata"
             };
             let sid = response::project_id(&v, action)?;
-            println!("Script ID: {sid}\nTitle: {}", title(&v));
+            println!(
+                "Script ID: {sid}\nTitle: {}",
+                file_label(&v, "title", "Untitled")
+            );
             for (k, l) in [
                 ("parentId", "Bound to"),
                 ("createTime", "Created"),
                 ("updateTime", "Updated"),
             ] {
-                opt(&v, k, l)
+                optional_field(&v, k, l)
             }
-            opt(&v["creator"], "email", "Creator");
-            opt(&v["lastModifyUser"], "email", "Last modified by");
+            optional_field(&v["creator"], "email", "Creator");
+            optional_field(&v["lastModifyUser"], "email", "Last modified by");
             println!("URL: https://script.google.com/d/{sid}/edit")
         }
         "delete" => {
@@ -320,7 +339,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                 let sid = response::project_id(&v, "get script project metadata")?;
                 eprintln!(
                     "About to delete script project: {} ({})\nPass --force to confirm.",
-                    title(&v),
+                    file_label(&v, "title", "Untitled"),
                     sid
                 );
                 return Ok(());
@@ -373,8 +392,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
             }
         }
         "get" | "put" => {
-            let p = Path::new(a.arg(1)?);
-            let name = bare(a.arg(1)?);
+            let (name, inferred_type) = file_spec(a.arg(1)?);
             let mut files = content(api, &path)?;
             let found = files.iter().position(|f| f["name"] == name);
             if op == "get" {
@@ -408,7 +426,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                         file["source"] = src.into();
                     }
                 } else {
-                    let ty = kind(p).unwrap_or("SERVER_JS");
+                    let ty = inferred_type.unwrap_or("SERVER_JS");
                     if ty == "JSON" && name != "appsscript" {
                         return Err(invalid("JSON files must be named \"appsscript\""));
                     }

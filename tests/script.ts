@@ -12,7 +12,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=decodeURIComponent(u.pathname);
   const raw=await req.text(),body=raw?JSON.parse(raw):null;
-  calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),raw,auth:req.headers.get("authorization")});
+  calls.push({path,encodedPath:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),raw,auth:req.headers.get("authorization")});
   const failure=serviceError(path);
   if(failure)return failure;
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
@@ -27,6 +27,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   for(const [id,payload] of Object.entries(malformed)){
     if(path.endsWith("/"+id+"/content")||path.endsWith("/write-"+id+"/content")&&body)return Response.json(payload);
   }
+  if(path.endsWith("/typed")||body?.title==="Typed")return Response.json({scriptId:42,title:["Script",7],parentId:123,createTime:true,updateTime:1234,creator:{email:123},lastModifyUser:{email:["editor"]}});
+  if(path.endsWith("/untitled")||body?.title==="Untitled")return Response.json({scriptId:"fallback",name:"Unexpected",title:null});
+  if(path.endsWith("/files")&&u.searchParams.get("q")?.includes("'typed'"))return Response.json({files:[
+    {id:42,name:["Project","A"],parents:[123],modifiedTime:7},{id:"two",title:"Unexpected",parents:"folder"},{id:3,name:true,parents:{"0":"sheet"}}
+  ]});
+  if(path.endsWith("/retry/content")&&req.method==="PUT"&&calls.filter((c:any)=>c.method==="PUT").length===1)return Response.json({error:{message:"Busy"}},{status:503});
   if(path.endsWith("/nullbody")||body?.title==="Null project")return Response.json(null);
   if(path.endsWith("/unusual/content"))return Response.json(body??{files:[{name:23,type:true,source:7},{name:"Code",type:"SERVER_JS",source:"old"}]});
   if(path.endsWith("/falsey/content"))return Response.json(body??{files:[{name:"Code",type:"",source:false}]});
@@ -53,6 +59,21 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  await check(["list","--parent","typed"]);
+  for(const id of ["typed","untitled"]){
+    await check(["metadata",id]);
+    await check(["delete",id]);
+    await check(["create","--title",id==="typed"?"Typed":"Untitled"]);
+  }
+  for(const file of ["Code.gs/.","src/Code.gs/","View.html/.","View.html/..","Code.gs//","Code.gs/./","Code.gs.","Code.GS","Code.other","Code","src/.gs",".gs",".html","..html","...","pkg/Code.gs","lib/X.HTML","appsscript.json/.","src/appsscript.json","Code.json"]){
+    await check(["get","work",file]);
+    await check(["put","work",file,"--source","changed"]);
+  }
+  for(const id of ["a+b/c%2F#?","script:demo","https://script.google.com/d/work/edit","é雪","A!*'()~"]){
+    await check(["put",id,"Code","--source","replacement"]);
+    await check(["delete",id,"--force"]);
+  }
+  await check(["put","retry","Code","--source","same snapshot"]);
   for(const id of serviceErrorIds)await check(["metadata",id]);
   const dir=mkdtempSync("/tmp/script-"),clasp=dir+"/.clasp.json";
   writeFileSync(clasp,"null");
