@@ -249,12 +249,18 @@ fn reference(input: &str) -> Result<String> {
 }
 fn pick(v: &Value, keys: &str) -> Value {
     let mut out = json!({});
+    fields(&mut out, v, keys);
+    out
+}
+// Keep the plugin's field order and omit absent properties in JSON.
+// A source:target pair renames a response field for the CLI.
+fn fields(out: &mut Value, v: &Value, keys: &str) {
     for k in keys.split_whitespace() {
-        if let Some(x) = v.get(k) {
-            out[k] = x.clone()
+        let (source, name) = k.split_once(':').unwrap_or((k, k));
+        if let Some(value) = v.get(source) {
+            out[name] = value.clone();
         }
     }
-    out
 }
 // Kite treats non-JSON responses as null. Lists allow this, but a
 // successful command that promises a record must not fabricate one.
@@ -305,11 +311,149 @@ fn number(s: &str) -> Result<u64> {
         .filter(|v| value.bytes().all(|b|b.is_ascii_digit())&&(1..=9007199254740991).contains(v))
         .ok_or_else(|| invalid(format!("Not a version number: \"{s}\"\nSuggestion: Use a whole number from 1 up; see: agentio kite versions <id>")))
 }
+// A missing collection defaults to an empty list. A present non-array
+// is a provider error, even when the response had a successful status.
+fn collection<'a>(value: &'a Value, source: &str, callback: &str) -> Result<&'a [Value]> {
+    match value {
+        Value::Array(rows) => Ok(rows),
+        Value::Null => Ok(&[]),
+        _ => Err(Error(
+            "UNKNOWN_ERROR",
+            format!(
+                "{source}.map is not a function. (In '{source}.map({callback})', '{source}.map' is undefined)"
+            ),
+        )),
+    }
+}
+
 fn workspaces(api: &Api) -> Result<Vec<Value>> {
-    Ok(items(&api.get(WS)?, "workspaces")
+    let raw = api.get(WS)?;
+    collection(
+        &raw["workspaces"],
+        r#"((await this.request("GET", "/api/workspaces"))?.workspaces ?? [])"#,
+        "toWorkspace",
+    )?
+    .iter()
+    .map(|w| {
+        require_record(w, "raw.id")?;
+        Ok(pick(w, "id name description count"))
+    })
+    .collect()
+}
+
+fn resolve_workspace<'a>(spaces: &'a [Value], wanted: &str) -> Result<&'a Value> {
+    let name = wanted.trim_matches(js_space);
+    if name.is_empty() {
+        return Err(invalid(
+            "A workspace is required\nSuggestion: Pass a workspace name or id, or inbox",
+        ));
+    }
+    if let Some(w) = spaces.iter().find(|w| w["id"] == name) {
+        return Ok(w);
+    }
+    let key = name.to_lowercase();
+    for w in spaces {
+        let Some(label) = w["name"].as_str() else {
+            let msg = if w["name"].is_null() {
+                format!(
+                    "{} is not an object (evaluating 'w.name.trim')",
+                    js_field(w, "name")
+                )
+            } else {
+                "w.name.trim is not a function. (In 'w.name.trim()', 'w.name.trim' is undefined)"
+                    .into()
+            };
+            return Err(Error("UNKNOWN_ERROR", msg));
+        };
+        if label.trim_matches(js_space).to_lowercase() == key {
+            return Ok(w);
+        }
+    }
+    let names = spaces
         .iter()
-        .map(|w| pick(w, "id name description count"))
-        .collect())
+        .map(|w| text(w, "name"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let hint = if names.is_empty() {
+        "Run: agentio kite workspaces list".to_owned()
+    } else {
+        format!("Choose one of: {names}")
+    };
+    Err(Error(
+        "NOT_FOUND",
+        format!("No workspace called \"{wanted}\"\nSuggestion: {hint}"),
+    ))
+}
+
+fn documents(raw: &Value, organize: bool) -> Result<Vec<Value>> {
+    let (source, callback) = if organize {
+        (
+            "(listing?.artifacts ?? [])",
+            r#"(raw) => ({ ...toDocument(raw), workspace: raw.workspaceId ?? "inbox" })"#,
+        )
+    } else {
+        (
+            r#"((await this.request("GET", "/api/artifacts"))?.artifacts ?? [])"#,
+            "toDocument",
+        )
+    };
+    collection(&raw["artifacts"], source, callback)?
+        .iter()
+        .map(|v| {
+            let mut d = doc(v)?;
+            if organize {
+                d["workspace"] = if v["workspaceId"].is_null() {
+                    "inbox".into()
+                } else {
+                    v["workspaceId"].clone()
+                };
+            }
+            Ok(d)
+        })
+        .collect()
+}
+
+fn organize(api: &Api) -> Result<Value> {
+    enum Part {
+        Listing(Value),
+        Workspaces(Vec<Value>),
+    }
+    // Like Promise.all, return the first failure without joining a stalled
+    // sibling. Both requests are read-only and use the normal Kite deadline.
+    let (tx, rx) = std::sync::mpsc::channel();
+    for path in [DOC, WS] {
+        let tx = tx.clone();
+        let base = api.base.to_owned();
+        let token = zeroize::Zeroizing::new(api.token.to_owned());
+        std::thread::Builder::new().spawn(move || {
+            let api = Api {
+                base: &base,
+                token: &token,
+            };
+            let result = if path == DOC {
+                api.get(DOC).map(Part::Listing)
+            } else {
+                workspaces(&api).map(Part::Workspaces)
+            };
+            let _ = tx.send(result);
+        })?;
+    }
+    drop(tx);
+    let mut listing = None;
+    let mut spaces = None;
+    for part in rx {
+        match part? {
+            Part::Listing(v) => listing = Some(v),
+            Part::Workspaces(v) => spaces = Some(v),
+        }
+    }
+    let (Some(raw), Some(spaces)) = (listing, spaces) else {
+        return Err(config("Kite library request stopped"));
+    };
+    let documents = documents(&raw, true)?;
+    Ok(
+        json!({"workspaces":spaces,"documents":documents,"instructions":include_str!("organize.txt").trim()}),
+    )
 }
 fn execute(ctx: &Context, api: &Api) -> Result<Value> {
     let a = ctx.args;
@@ -396,18 +540,14 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
                 api.get(&reference(a.arg(0)?)?)?
             } else {
                 let n = number(a.arg(1)?)?;
-                api.get(&format!(
-                    "{DOC}/{}/versions/{n}?record=false",
-                    api.id(a.arg(0)?)?
-                ))?
+                api.version(&api.id(a.arg(0)?)?, n)?
             };
             let mut d = doc(&v)?;
             if !a.has("out") {
                 d["content"] = json!(text(&v, "content"))
             }
             if op != "get" {
-                d["currentVersion"] = v["currentVersion"].clone();
-                d["current"] = v["isCurrent"].clone()
+                fields(&mut d, &v, "currentVersion isCurrent:current")
             }
             if let Some(f) = a.get("out") {
                 std::fs::write(f, text(&v, "content"))
@@ -416,65 +556,25 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
             }
             Ok(d)
         }
-        "list" | "organize" => {
-            let raw = api.get(DOC)?;
-            let mut list = vec![];
-            for v in items(&raw, "artifacts") {
-                let mut d = doc(v)?;
-                if op == "organize" {
-                    d["workspace"] = json!(v["workspaceId"].as_str().unwrap_or("inbox"))
-                }
-                list.push(d)
-            }
-            if op == "organize" {
-                Ok(
-                    json!({"workspaces":workspaces(api)?,"documents":list,"instructions":include_str!("organize.txt").trim()}),
-                )
-            } else {
-                Ok(json!({"documents":list}))
-            }
-        }
+        "list" => Ok(json!({"documents":documents(&api.get(DOC)?,false)?})),
+        "organize" => organize(api),
         "workspaces list" => Ok(json!({"workspaces":workspaces(api)?})),
         "workspaces create" => {
             let v=api.call("POST",WS,json!({"name":a.arg(0)?,"description":a.get("description").ok_or_else(||invalid("Missing description"))?}))?;
             let mut w = pick(&v, "id name description");
-            w["count"] = json!(v["count"].as_u64().unwrap_or(0));
+            require_record(&v, "raw.count")?;
+            w["count"] = if v["count"].is_null() {
+                0.into()
+            } else {
+                v["count"].clone()
+            };
             Ok(w)
         }
         "move" => {
             let key = id(a.arg(0)?)?;
             let ws = workspaces(api)?;
             let wanted = a.arg(1)?;
-            let name = wanted.trim_matches(js_space);
-            if name.is_empty() {
-                return Err(invalid(
-                    "A workspace is required\nSuggestion: Pass a workspace name or id, or inbox",
-                ));
-            }
-            let w = ws
-                .iter()
-                .find(|w| w["id"] == name)
-                .or_else(|| {
-                    ws.iter().find(|w| {
-                        text(w, "name").trim_matches(js_space).to_lowercase() == name.to_lowercase()
-                    })
-                })
-                .ok_or_else(|| {
-                    let names = ws
-                        .iter()
-                        .map(|w| text(w, "name"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let hint = if names.is_empty() {
-                        "Run: agentio kite workspaces list".to_owned()
-                    } else {
-                        format!("Choose one of: {names}")
-                    };
-                    Error(
-                        "NOT_FOUND",
-                        format!("No workspace called \"{wanted}\"\nSuggestion: {hint}"),
-                    )
-                })?;
+            let w = resolve_workspace(&ws, wanted)?;
             api.call(
                 "PUT",
                 &format!("{DOC}/{key}/workspace"),
@@ -526,7 +626,7 @@ mod tests {
                     "GET",
                     "/api/artifacts/art_A/versions",
                     200,
-                    json!({"versions":[{"version":4,"isCurrent":true}]}),
+                    json!({"artifactId":"art_A","versions":[{"version":4,"isCurrent":true,"views":{"views":0,"ownerViews":0,"otherViews":0}}]}),
                     Value::Null,
                 ),
                 (
@@ -547,7 +647,7 @@ mod tests {
                     "POST",
                     "/api/artifacts/art_A/sharing/people",
                     201,
-                    json!({"artifactId":"art_A"}),
+                    json!({"artifactId":"art_A","people":[],"domains":[],"isPublic":false}),
                     json!({"email":"a@example.test"}),
                 ),
                 (

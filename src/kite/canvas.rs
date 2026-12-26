@@ -1,9 +1,6 @@
 use super::*;
 use std::path::Path;
 mod style;
-fn parse(s: &str) -> Result<Value> {
-    serde_json::from_str(s).map_err(|_| invalid("Invalid JSON"))
-}
 fn read_text(file: &str) -> Result<String> {
     services::input(file).map_err(|_| invalid(format!("Cannot read {file}")))
 }
@@ -12,12 +9,16 @@ pub(super) fn content(a: &Args) -> Result<Value> {
         return Ok(json!(r#"{"nodes":[],"edges":[]}"#));
     };
     let text = read_text(file)?;
+    parse_canvas(&text, file)?;
+    Ok(Value::String(text))
+}
+fn parse_canvas(text: &str, file: &str) -> Result<Value> {
     let bad = |reason: &str| {
         invalid(format!(
             "{file} is not {reason}\nSuggestion: A canvas is JSON Canvas 1.0: {{\"nodes\": [...], \"edges\": [...]}}"
         ))
     };
-    let data: Value = serde_json::from_str(&text).map_err(|_| bad("JSON"))?;
+    let data: Value = serde_json::from_str(text).map_err(|_| bad("JSON"))?;
     if !data.is_object()
         || ["nodes", "edges"]
             .iter()
@@ -25,7 +26,7 @@ pub(super) fn content(a: &Args) -> Result<Value> {
     {
         return Err(bad("a canvas"));
     }
-    Ok(Value::String(text))
+    Ok(data)
 }
 pub(super) fn numeric(s: &str, what: &str, min: f64) -> Result<Value> {
     let n = numeric_option(s)
@@ -318,7 +319,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 (data, json!({"id":id,"version":version}))
             } else {
                 let n = number(a.arg(1)?)?;
-                let v = api.get(&format!("{path}/versions/{n}?record=false"))?;
+                let v = api.version(&id, n)?;
                 if v["type"] != "canvas" {
                     let hint = if op == "restore" {
                         "Only a canvas version can be restored here.".into()
@@ -334,18 +335,32 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                     let version = base
                         .or(v["currentVersion"].as_u64())
                         .ok_or_else(|| config("Missing current version"))?;
-                    let mut d = doc(&api.call(
-                        "PUT",
-                        &path,
-                        json!({"baseVersion":version,"type":"canvas","content":v["content"]}),
-                    )?)?;
+                    let body =
+                        json!({"type":"canvas","content":v["content"],"baseVersion":version});
+                    let restored = api.call("PUT", &path, body).map_err(|err| {
+                        let message = err.1.to_ascii_lowercase();
+                        if message.contains("changed this document") || message.contains("version_conflict") {
+                            Error(
+                                "API_ERROR",
+                                format!(
+                                    "The canvas {id} changed since version {version}\nSuggestion: Nothing was changed. Run it again: agentio kite canvas restore {id} {n}"
+                                ),
+                            )
+                        } else {
+                            err
+                        }
+                    })?;
+                    let mut d = doc(&restored)?;
                     d["restoredFrom"] = json!(n);
                     return Ok(d);
                 }
-                (
-                    pick(&parse(text(&v, "content"))?, "nodes edges"),
-                    json!({"id":id,"version":n,"title":v["title"],"currentVersion":v["currentVersion"],"current":v["isCurrent"],"created":v["updatedAt"]}),
-                )
+                let mut old = parse_canvas(text(&v, "content"), &format!("Version {n}"))?;
+                let data = json!({"nodes":old["nodes"].take(),"edges":old["edges"].take()});
+                let meta = pick(
+                    &v,
+                    "id version title currentVersion isCurrent:current updatedAt:created",
+                );
+                (data, meta)
             };
             for k in ["nodes", "edges"] {
                 if data[k].is_null() {

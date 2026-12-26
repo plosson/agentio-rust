@@ -29,14 +29,54 @@ fn duration(input: &str) -> Result<String> {
     }
     Ok(format!("{n}{suffix}"))
 }
-fn comment(c: &Value) -> Value {
-    json!({"author":c["author"]["email"],"body":c["body"],"createdAt":c["createdAt"]})
+fn comment(c: &Value) -> Result<Value> {
+    require_record(c, "c.author")?;
+    let mut out = json!({"author":c["author"]["email"]});
+    fields(&mut out, c, "body createdAt");
+    Ok(out)
 }
 fn thread(v: &Value) -> Result<Value> {
     require_record(v, "raw.id")?;
     let mut t = pick(v, "id status anchor anchorLost anchorDrifted");
-    t["comments"] = items(v, "comments").iter().map(comment).collect();
+    let rows = collection(
+        required(v, "comments", "raw.comments.map")?,
+        "raw.comments",
+        "(c) => ({ author: c.author?.email ?? null, body: c.body, createdAt: c.createdAt })",
+    )?;
+    t["comments"] = rows.iter().map(comment).collect::<Result<Vec<_>>>()?.into();
     Ok(t)
+}
+fn sharing(v: &Value) -> Result<Value> {
+    require_record(v, "raw.artifactId")?;
+    let mut out = pick(v, "artifactId:id isPublic");
+    let people = collection(
+        required(v, "people", "raw.people.map")?,
+        "raw.people",
+        "(p) => ({ email: p.email, pending: p.pending })",
+    )?;
+    out["people"] = people
+        .iter()
+        .map(|p| {
+            require_record(p, "p.email")?;
+            Ok(pick(p, "email pending"))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into();
+    let domains = collection(
+        required(v, "domains", "raw.domains.map")?,
+        "raw.domains",
+        "(d) => d.domain",
+    )?;
+    out["domains"] = domains
+        .iter()
+        .map(|d| {
+            require_record(d, "d.domain")?;
+            Ok(d["domain"].clone())
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into();
+    fields(&mut out, v, "expiresAt");
+    Ok(out)
 }
 pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     let input = a.arg(0)?;
@@ -60,10 +100,9 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         if op == "comments reply" {
             let v = api.call("POST", &format!("{p}/replies"), json!({"body":body()?}))?;
             require_record(&v, "data.id")?;
-            let mut r = json!({"id":v["id"],"author":v["author"]["email"],"body":v["body"],"createdAt":v["createdAt"]});
-            if let Some(m) = v.get("mentions") {
-                r["mentions"] = m.clone()
-            }
+            let mut r = pick(&v, "id");
+            r["author"] = v["author"]["email"].clone();
+            fields(&mut r, &v, "body createdAt mentions");
             return Ok(r);
         }
         return thread(&api.call(
@@ -92,9 +131,13 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             q.push(("since", s.trim_matches(js_space).into()))
         }
         let v = api.get(&query(&format!("{}/comments", document()?), &q))?;
-        return Ok(
-            json!({"threads":items(&v,"threads").iter().map(thread).collect::<Result<Vec<_>>>()?}),
-        );
+        let rows = collection(
+            &v["threads"],
+            r#"((await this.request("GET", `/api/artifacts/${enc(requireDocumentId(id))}/comments`, { query }))?.threads ?? [])"#,
+            "toThread",
+        )?;
+        let threads = rows.iter().map(thread).collect::<Result<Vec<_>>>()?;
+        return Ok(json!({"threads":threads}));
     }
     if op == "comments add" {
         let p = document()?;
@@ -120,20 +163,20 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         }
         return Ok(result);
     }
-    let sharing = || document().map(|p| format!("{p}/sharing"));
+    let sharing_path = || document().map(|p| format!("{p}/sharing"));
     let mut notified = None;
     let v = match op {
-        "share show" => api.get(&sharing()?)?,
+        "share show" => api.get(&sharing_path()?)?,
         "share public" | "share private" => api.call(
             "PUT",
-            &format!("{}/public", sharing()?),
+            &format!("{}/public", sharing_path()?),
             json!({"isPublic":op=="share public"}),
         )?,
         "share expiry" => {
             let expires = duration(a.arg(1)?)?;
             api.call(
                 "PUT",
-                &format!("{}/expiry", sharing()?),
+                &format!("{}/expiry", sharing_path()?),
                 json!({"expiresIn":expires}),
             )?
         }
@@ -155,7 +198,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             if matches!(s, "" | "." | "..") || kind == "domain" && s.contains('@') {
                 return Err(invalid(format!("Not an email or a domain: {raw}")));
             }
-            let p = sharing()?;
+            let p = sharing_path()?;
             if op == "share remove" {
                 api.call("DELETE", &format!("{p}/{path}/{}", enc(s)), Value::Null)?
             } else {
@@ -169,92 +212,139 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         }
         _ => return Err(invalid("Unknown Kite operation")),
     };
-    require_record(&v, "raw.artifactId")?;
-    let mut d = json!({"id":v["artifactId"],"isPublic":v["isPublic"],"people":items(&v,"people").iter().map(|x|pick(x,"email pending")).collect::<Vec<_>>(),"domains":items(&v,"domains").iter().map(|x|&x["domain"]).collect::<Vec<_>>()});
-    if let Some(expires) = v.get("expiresAt") {
-        d["expiresAt"] = expires.clone()
-    }
+    let mut d = sharing(&v)?;
     if let Some(n) = notified {
         d["notified"] = json!(n)
     }
     Ok(d)
 }
-fn counts(d: &mut Value, v: &Value) {
-    d["views"] = v["views"].clone();
-    d["ownerViews"] = json!(v["ownerViews"].as_u64().unwrap_or(0));
-    d["otherViews"] = v["otherViews"]
-        .as_u64()
-        .map(Value::from)
-        .unwrap_or_else(|| v["views"].clone());
-    d["uniqueViewers"] = v["uniqueViewers"].clone();
-    d["agentReads"] = v["agentFetches"].clone()
+fn required<'a>(v: &'a Value, key: &str, expression: &str) -> Result<&'a Value> {
+    let value = v.get(key).ok_or_else(|| {
+        Error(
+            "UNKNOWN_ERROR",
+            format!("undefined is not an object (evaluating '{expression}')"),
+        )
+    })?;
+    require_record(value, expression)?;
+    Ok(value)
 }
-pub(super) fn history(api: &Api, a: &Args, op: &str) -> Result<Value> {
-    if op == "views" && a.pos.is_empty() {
-        let v = api.get("/api/views")?;
-        let mut d = pick(&v, "retentionDays totals");
-        d["documents"] = items(&v, "artifacts")
-            .iter()
-            .map(|x| {
-                let mut y = pick(x, "title url version lastViewedAt openedSinceLatestVersion");
-                y["id"] = x["artifactId"].clone();
-                counts(&mut y, x);
-                y
-            })
-            .collect();
-        return Ok(d);
+fn counts(out: &mut Value, v: &Value, detail: bool) {
+    fields(out, v, "views");
+    out["ownerViews"] = if v["ownerViews"].is_null() {
+        0.into()
+    } else {
+        v["ownerViews"].clone()
+    };
+    // Kite 1.2.0 counted only other viewers. 1.2.1 adds owner counts.
+    if v["otherViews"].is_null() {
+        fields(out, v, "views:otherViews")
+    } else {
+        fields(out, v, "otherViews")
     }
-    let key = api.id(a.arg(0)?)?;
-    if op != "views" {
-        let v = api.get(&format!("{DOC}/{key}/versions"))?;
-        let mut out = json!({"id":v.get("artifactId").cloned().unwrap_or(json!(key)),"url":v["url"],"currentVersion":v["currentVersion"],"retentionDays":v["retentionDays"]});
-        out["versions"] = items(&v, "versions")
+    fields(out, v, "uniqueViewers");
+    if detail {
+        if v["otherViewers"].is_null() {
+            fields(out, v, "uniqueViewers:otherViewers")
+        } else {
+            fields(out, v, "otherViewers")
+        }
+    }
+    fields(out, v, "agentFetches:agentReads");
+}
+
+fn version_row(v: &Value) -> Result<Value> {
+    require_record(v, "v.version")?;
+    let mut row = pick(
+        v,
+        "version kind title type bytes createdAt:created isCurrent:current",
+    );
+    fields(
+        &mut row,
+        required(v, "views", "v.views.views")?,
+        "views ownerViews otherViews",
+    );
+    Ok(row)
+}
+
+fn reader(v: &Value, recent: bool) -> Result<Value> {
+    require_record(v, if recent { "e.viewedAt" } else { "v.viewer" })?;
+    let mut row = if recent {
+        pick(v, "viewedAt:at version")
+    } else {
+        json!({})
+    };
+    let who = required(v, "viewer", "viewer.kind")?;
+    if who["kind"] == "user" {
+        fields(&mut row, who, "email:who");
+    } else {
+        row["who"] = format!("anonymous {}", js_field(who, "id")).into();
+    }
+    if recent {
+        fields(&mut row, v, "access client");
+    } else {
+        row["you"] = (v["isOwner"] == true).into();
+        fields(&mut row, v, "access views lastViewedAt lastVersion");
+    }
+    Ok(row)
+}
+
+pub(super) fn history(api: &Api, a: &Args, op: &str) -> Result<Value> {
+    use http::Feature;
+    if op == "views" && a.pos.is_empty() {
+        let raw = api.newer("/api/views", Feature::ViewsSummary)?;
+        let mut out = pick(&raw, "retentionDays totals");
+        let documents = items(&raw, "artifacts")
             .iter()
-            .map(|x| {
-                let mut y = pick(x, "version kind title type bytes");
-                y["created"] = x["createdAt"].clone();
-                y["current"] = x["isCurrent"].clone();
-                for k in ["views", "ownerViews", "otherViews"] {
-                    if let Some(t) = x["views"].get(k) {
-                        y[k] = t.clone()
-                    }
-                }
-                y
+            .map(|doc| {
+                require_record(doc, "a.artifactId")?;
+                let mut row = pick(doc, "artifactId:id title url version");
+                counts(&mut row, doc, false);
+                fields(&mut row, doc, "lastViewedAt openedSinceLatestVersion");
+                Ok(row)
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
+        out["documents"] = documents.into();
         return Ok(out);
     }
-    let v = api.get(&format!("{DOC}/{key}/views"))?;
-    let mut d = pick(
-        &v,
-        "version retentionDays lastViewedAt lastViewedVersion openedSinceLatestVersion",
-    );
-    d["id"] = json!(key);
-    let t = &v["totals"];
-    counts(&mut d, t);
-    d["otherViewers"] = t.get("otherViewers").unwrap_or(&t["uniqueViewers"]).clone();
-    for k in ["viewers", "recent"] {
-        d[k] = items(&v, k)
+    let id = api.id(a.arg(0)?)?;
+    if op != "views" {
+        let raw = api.newer(&format!("{DOC}/{id}/versions"), Feature::Versions)?;
+        let mut out = pick(&raw, "artifactId:id url currentVersion retentionDays");
+        out["versions"] = items(&raw, "versions")
             .iter()
-            .map(|x| {
-                let mut y = if k == "viewers" {
-                    let mut y = pick(x, "access views lastViewedAt lastVersion");
-                    y["you"] = json!(x["isOwner"] == true);
-                    y
-                } else {
-                    let mut y = pick(x, "version access client");
-                    y["at"] = x["viewedAt"].clone();
-                    y
-                };
-                let who = &x["viewer"];
-                y["who"] = if who["kind"] == "user" {
-                    who["email"].clone()
-                } else {
-                    json!(format!("anonymous {}", text(who, "id")))
-                };
-                y
-            })
-            .collect()
+            .map(version_row)
+            .collect::<Result<Vec<_>>>()?
+            .into();
+        return Ok(out);
     }
-    Ok(d)
+    let raw = api.newer(&format!("{DOC}/{id}/views"), Feature::Views)?;
+    let mut out = pick(&raw, "artifactId:id version retentionDays");
+    counts(&mut out, required(&raw, "totals", "t.views")?, true);
+    fields(
+        &mut out,
+        &raw,
+        "lastViewedAt lastViewedVersion openedSinceLatestVersion",
+    );
+    out["viewers"] = items(&raw, "viewers")
+        .iter()
+        .map(|v| reader(v, false))
+        .collect::<Result<Vec<_>>>()?
+        .into();
+    let recent = collection(
+        &raw["recent"],
+        "(raw.recent ?? [])",
+        "(e) => ({
+      at: e.viewedAt,
+      version: e.version,
+      who: viewerName(e.viewer),
+      access: e.access,
+      client: e.client
+    })",
+    )?;
+    out["recent"] = recent
+        .iter()
+        .map(|v| reader(v, true))
+        .collect::<Result<Vec<_>>>()?
+        .into();
+    Ok(out)
 }

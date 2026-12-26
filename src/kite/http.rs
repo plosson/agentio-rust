@@ -9,7 +9,7 @@ pub(super) struct Reply {
 impl Reply {
     pub(super) fn missing_route(&self) -> bool {
         matches!(self.status, 404 | 405)
-            && (self.data["error"].is_null()
+            && (!js_truthy(&self.data["error"])
                 || text(&self.data["error"], "message")
                     .to_ascii_lowercase()
                     .contains("no such endpoint"))
@@ -39,6 +39,13 @@ fn clean(s: &str, token: &str) -> String {
     }
     out
 }
+pub(super) enum Feature {
+    Versions,
+    Version,
+    Views,
+    ViewsSummary,
+}
+
 impl Api<'_> {
     pub(super) fn send(
         &self,
@@ -86,6 +93,41 @@ impl Api<'_> {
             data,
             headers: res.headers().clone(),
         })
+    }
+    // Older Kite servers can send a successful fallback page or a
+    // document on these routes. Never treat it as a version to restore.
+    pub(super) fn newer(&self, path: &str, feature: Feature) -> Result<Value> {
+        let res = self.raw("GET", path, Value::Null)?;
+        if (200..300).contains(&res.status) {
+            let available = match feature {
+                Feature::Version => res.data["content"].is_string(),
+                Feature::Versions => res.data["versions"].is_array(),
+                Feature::Views => res.data["viewers"].is_array(),
+                Feature::ViewsSummary => res.data["artifacts"].is_array(),
+            };
+            if available {
+                return Ok(res.data);
+            }
+        } else if !res.missing_route() {
+            return Err(self.error(&res));
+        }
+        let (feature, since) = match feature {
+            Feature::Versions | Feature::Version => ("version history", "1.3.0"),
+            Feature::Views | Feature::ViewsSummary => ("view tracking", "1.2.0"),
+        };
+        Err(Error(
+            "API_ERROR",
+            format!(
+                "Kite at {} does not have {feature} yet\nSuggestion: It needs Kite {since} or later; ask whoever runs the server to update it",
+                self.base
+            ),
+        ))
+    }
+    pub(super) fn version(&self, id: &str, n: u64) -> Result<Value> {
+        self.newer(
+            &format!("{DOC}/{id}/versions/{n}?record=false"),
+            Feature::Version,
+        )
     }
     pub(super) fn checked(&self, method: &str, path: &str, body: Value) -> Result<Reply> {
         let base = body["baseVersion"].as_u64();
@@ -144,24 +186,11 @@ impl Api<'_> {
                 ),
             ));
         }
-        if res.missing_route() {
-            if path.contains("/canvas") {
-                return Err(unsupported_canvas());
-            }
-            if path.contains("/versions") || path.ends_with("/views") {
-                let (feature, since) = if path.contains("/versions") {
-                    ("version history", "1.3.0")
-                } else {
-                    ("view tracking", "1.2.0")
-                };
-                return Err(Error(
-                    "API_ERROR",
-                    format!(
-                        "Kite at {} does not have {feature} yet\nSuggestion: It needs Kite {since} or later; ask whoever runs the server to update it",
-                        self.base
-                    ),
-                ));
-            }
+        if res.missing_route()
+            && !route.contains("/by-slug/")
+            && (route.ends_with("/canvas") || route.contains("/canvas/"))
+        {
+            return Err(unsupported_canvas());
         }
         Err(self.error(&res))
     }

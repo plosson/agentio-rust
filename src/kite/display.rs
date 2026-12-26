@@ -21,19 +21,19 @@ fn views(v: &Value) -> String {
 fn title(d: &Value) -> String {
     format!(
         "{} ({}, version {})",
-        text(d, "title"),
-        text(d, "type"),
-        d["version"]
+        js_field(d, "title"),
+        js_field(d, "type"),
+        js_field(d, "version")
     )
 }
 fn document(out: &mut Lines, d: &Value, old: bool) {
     if old {
         out.push(format!(
             "{} ({}, version {} of {}{})",
-            text(d, "title"),
-            text(d, "type"),
-            d["version"],
-            d["currentVersion"],
+            js_field(d, "title"),
+            js_field(d, "type"),
+            js_field(d, "version"),
+            js_field(d, "currentVersion"),
             if d["current"] == true {
                 ", the current one"
             } else {
@@ -42,17 +42,16 @@ fn document(out: &mut Lines, d: &Value, old: bool) {
         ));
     } else {
         out.push(title(d));
-        let desc = text(d, "description");
-        if !desc.is_empty() {
-            out.push(format!("  {desc}"))
+        if js_truthy(&d["description"]) {
+            out.push(format!("  {}", js_label(&d["description"])))
         }
     }
-    out.push(format!("  ID: {}", text(d, "id")));
-    out.push(format!("  URL: {}", text(d, "url")));
+    out.push(format!("  ID: {}", js_field(d, "id")));
+    out.push(format!("  URL: {}", js_field(d, "url")));
     out.push(format!(
         "  {}: {}",
         if old { "Written" } else { "Updated" },
-        text(d, "updated")
+        js_field(d, "updated")
     ));
     if let Some(file) = d["file"].as_str() {
         out.push(format!("  Written to: {file}"))
@@ -62,30 +61,40 @@ fn document(out: &mut Lines, d: &Value, old: bool) {
 }
 fn workspace(out: &mut Lines, w: &Value) {
     out.push(format!(
-        "{} ({})",
-        text(w, "name"),
-        plural(n(w, "count"), "document")
+        "{} ({} document{})",
+        js_field(w, "name"),
+        js_field(w, "count"),
+        if w["count"].as_f64() == Some(1.) {
+            ""
+        } else {
+            "s"
+        }
     ));
-    out.push(format!("  ID: {}", text(w, "id")));
-    out.push(format!("  {}", text(w, "description")));
+    out.push(format!("  ID: {}", js_field(w, "id")));
+    out.push(format!("  {}", js_field(w, "description")));
 }
 fn library(out: &mut Lines, v: &Value) {
     let ws = items(v, "workspaces");
     let docs = items(v, "documents");
     out.push("Workspaces\n".into());
+    let mut names = std::collections::HashMap::with_capacity(ws.len());
     for w in ws {
+        if let Some(id) = w["id"].as_str() {
+            names.insert(id, &w["name"]);
+        }
         workspace(out, w);
         out.push(String::new())
     }
     out.push(format!("Documents ({})\n", docs.len()));
     for d in docs {
         out.push(title(d));
-        out.push(format!("  ID: {}", text(d, "id")));
-        let name = ws
-            .iter()
-            .find(|w| w["id"] == d["workspace"])
-            .map(|w| text(w, "name"))
-            .unwrap_or(text(d, "workspace"));
+        out.push(format!("  ID: {}", js_field(d, "id")));
+        let name = d["workspace"]
+            .as_str()
+            .and_then(|id| names.get(id).copied())
+            .filter(|value| !value.is_null())
+            .unwrap_or(&d["workspace"]);
+        let name = js_label(name);
         out.push(format!("  Workspace: {name}"));
         out.push(format!(
             "  Description: {}",
@@ -165,7 +174,7 @@ fn thread(out: &mut Lines, v: &Value) {
         }
         let mut s = String::new();
         for ch in String::from_utf16_lossy(&units).chars() {
-            if ch.is_whitespace() {
+            if js_space(ch) {
                 if !s.ends_with(' ') {
                     s.push(' ')
                 }
@@ -373,7 +382,7 @@ pub(super) fn render(op: &str, v: &Value) -> Lines {
             }
         }
         "workspaces create" => workspace(&mut out, v),
-        "move" => out.push(format!("Moved {id} to {}", text(v, "workspace"))),
+        "move" => out.push(format!("Moved {id} to {}", js_field(v, "workspace"))),
         "delete" => out.push(format!("Deleted {id}")),
         "views" => readership(&mut out, v),
         "versions" | "versions list" | "canvas versions" | "canvas versions list" => {
