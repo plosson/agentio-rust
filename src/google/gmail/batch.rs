@@ -23,10 +23,10 @@ fn retry(
             .unwrap_or_default();
         let reason = error.1.to_ascii_lowercase();
         let delay = match status {
-            403 if reason.contains("ratelimitexceeded") || reason.contains("quotaexceeded") => {
+            403.0 if reason.contains("ratelimitexceeded") || reason.contains("quotaexceeded") => {
                 60250 - (now.as_millis() % 60000) as u64
             }
-            429 | 500..=599 => {
+            n if n == 429.0 || (500.0..600.0).contains(&n) => {
                 let base = 500u64 << attempt.min(16);
                 base * 3 / 4 + u64::from(now.subsec_nanos()) % (base / 2 + 1)
             }

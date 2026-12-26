@@ -53,7 +53,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 // Use the upstream SDK serializers and error handling with loopback transport.
 function redirect(resource:any,method:string){
   const original=resource[method].bind(resource);
-  resource[method]=(params:any)=>original(params,{rootUrl:server.url.href,retry:false,
+  resource[method]=(params:any)=>original(params,{rootUrl:server.url.href,
     headers:{Authorization:"Bearer "+token}});
 }
 const mail=gmail({version:"v1"}),cal=calendar({version:"v3"}),task=tasks({version:"v1"}),
@@ -253,7 +253,7 @@ try{
       status=code;body=data;
       const result=await plugin.profile.createClient(credentials).validate();
       const reference=calls.splice(0);
-      assert.equal(reference.length,email==="webhook"?0:1,id+" "+JSON.stringify(result));
+      assert.equal(reference.length,email==="webhook"?0:(code===429 || code>=500)?4:1,id+" "+JSON.stringify(result));
       assert.equal(result.valid,status===200);
       const retry=!result.valid&&!result.error.includes("re-authenticate");
       const actual=await rust(id,credentials);

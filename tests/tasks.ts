@@ -34,6 +34,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(limit==="15")return Response.json({items:{}});
     if(limit==="16")return Response.json({items:[{id:42,title:33,updated:true}],nextPageToken:1});
   }
+  // Use the SDK defaults. The status on the wire controls automatic retries.
+  const transient=path.match(/\/recover(408|429|503|403)(?:\/|$)/);
+  if(transient && calls.length===1)return Response.json({error:{code:400,message:"temporary"}},{status:Number(transient[1])});
+  for(const [id,code] of Object.entries({zero:0,grpc:5,large:700,stringcode:"404",nullcode:null,wrong:400})){
+    if(path.endsWith("/"+id))return Response.json({error:{code,message:"Unknown task"}},{status:404});
+  }
   if(path.includes("/gateway"))return new Response("Try later",{status:503});
   if(path.includes("/failure"))return Response.json({error:{errors:[{message:"first"},{message:"second"}]}},{status:400});
   if(path.endsWith("/noid/move")||body?.title==="No ID")return Response.json({id:null});
@@ -95,6 +101,14 @@ try{
       ["move","work",id,"--previous","before"],["delete","work",id],
       ["update","work",id,"--title","New"],["done","work",id],["undo","work",id]
     ])await check(args);
+  }
+  for(const id of ["zero","grpc","large","stringcode","nullcode","wrong"])await check(["get","work",id]);
+  for(const status of [408,429,503,403]){
+    const id="recover"+status;
+    await check(["get","work",id]);
+    await check(["delete","work",id]);
+    await check(["add",id,"--title","Retry"]);
+    await check(["update","work",id,"--title","Retry"]);
   }
   for(const status of [301,302,303,307,308]){
     const id="via"+status;

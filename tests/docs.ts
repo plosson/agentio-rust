@@ -18,9 +18,11 @@ function race(){
   return {started:0,ready:Promise.withResolvers<void>(),release:Promise.withResolvers<void>(),timedOut:false};
 }
 let round=race();
-function verifyFailure(){
+function verifyFailure(task:string){
   round.release.resolve();
-  assert.equal(round.started,3);
+  // Only the comments read returns 429. Its three retries must finish
+  // before the blocked checks are released, without starting an upload.
+  assert.equal(round.started,task==="comments"?6:3);
   assert(!round.timedOut,"failed update waited for the other checks");
   assert(!calls.some((r:any)=>r.path.startsWith("/upload/")),"unexpected media upload");
   round=race();
@@ -43,14 +45,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const current=round;
     const task=req.method==="PATCH"?"access":path.endsWith("/comments")?"comments":"document";
     if(++current.started===3)current.ready.resolve();
-    const timeout=()=>Bun.sleep(1500).then(()=>false);
+    const timeout=()=>Bun.sleep(racing[1]==="comments"?5000:1500).then(()=>false);
     if(!await Promise.race([current.ready.promise.then(()=>true),timeout()]))current.timedOut=true;
     if(task===racing[1]){
       const status=task==="document"?404:task==="comments"?429:403;
       return Response.json({error:{message:"First error"}},{status});
     }
     if(!await Promise.race([current.release.promise.then(()=>true),timeout()]))current.timedOut=true;
-    return Response.json({error:{message:"Delayed failure"}},{status:500});
+    return Response.json({error:{message:"Delayed failure"}},{status:400});
   }
   // Ensure the other checks have reached the server before returning an
   // error. The CLI may exit as soon as the first response fails.
@@ -112,8 +114,8 @@ async function check(args:string[],options={}){
 }
 try{
   for(const task of ["access","document","comments"]){
-    await check(["update","race-"+task,"--content","New"],{resetFiles:verifyFailure});
-    verifyFailure();
+    await check(["update","race-"+task,"--content","New"],{resetFiles:()=>verifyFailure(task)});
+    verifyFailure(task);
   }
   for(const file of ["badcomments","badpage","nullcomment","badtabs","badchild","nulltab","nodoc","nocomments"]){
     barrier=true;

@@ -27,6 +27,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=decodeURIComponent(u.pathname);
   const raw=await req.text();
   calls.push({path,encodedPath:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),raw,auth:req.headers.get("authorization")});
+  if(path.includes("/recover/") && calls.length===1)return Response.json({error:{message:"Busy"}},{status:503});
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
   }
@@ -120,7 +121,10 @@ try{
       for(const args of [["get","nullreply","A1"],["get","invalidvalues","A1"],["clear","nullreply","A1"],["append","nullreply","A1","1"],["update","nullreply","A1","1"]])await check(args);
       for(const id of ["numbers","badrow","nullrow","zerolength","objectvalues","scalarvalues"])await check(["get",id,"A1"]);
       const decimals = '[[-3.9976766516930117e-13,1000000000000000.25,1e21,9007199254740993],[1e309,-1e999,"1e309",1e-500]]';
-      for(const op of ["append","update"])await check([op,"work","A:D","--values-json",decimals]);
+      for(const op of ["append","update"]){
+        await check([op,"work","A:D","--values-json",decimals]);
+        await check([op,"recover","A:D","--values-json",decimals]);
+      }
       for(const range of ["9007199254740993:9007199254740995","1:9999999999999999999999","Z:ZZZZZZZZZZZZZZZZZZ"]){
         await check(["format","work",range,"--bold"]);
         await check(["resize","work",range,"--auto"]);

@@ -98,6 +98,43 @@ fn access_field(service: &str) -> &'static str {
     }
 }
 
+// googleapis enables Gaxios retries for idempotent methods. This layer
+// uses the HTTP status, before Gmail's separate batch retry policy reads
+// the service code from the JSON body.
+fn sdk_request(
+    method: &str,
+    mut send: impl FnMut() -> Result<ureq::http::Response<ureq::Body>>,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    if !matches!(method, "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE") {
+        return send();
+    }
+    for (attempt, delay) in [100, 500, 1500].into_iter().enumerate() {
+        let reply = send();
+        match &reply {
+            Ok(response) if matches!(response.status().as_u16(), 100..=199 | 408 | 429 | 500..=599) =>
+                {}
+            Err(Error("NETWORK_ERROR", _)) if attempt < 2 => {}
+            _ => return reply,
+        }
+        drop(reply);
+        std::thread::sleep(Duration::from_millis(delay));
+    }
+    send()
+}
+
+#[test]
+fn google_transport_retry_limits() {
+    for (method, expected) in [("GET", 3), ("POST", 1), ("PATCH", 1)] {
+        let mut attempts = 0;
+        let result = sdk_request(method, || {
+            attempts += 1;
+            Err(Error("NETWORK_ERROR", "connection closed".into()))
+        });
+        assert!(matches!(result, Err(Error("NETWORK_ERROR", _))));
+        assert_eq!(attempts, expected);
+    }
+}
+
 pub struct Client<'a> {
     base: &'a str,
     token: Option<Cow<'a, str>>,
@@ -138,26 +175,31 @@ impl<'a> Client<'a> {
         payload: Value,
     ) -> Result<ureq::http::Response<ureq::Body>> {
         let url = format!("{}{path}", self.base);
-        services::request_following_redirects(
-            method,
-            &url,
-            Some(token),
-            &payload,
-            "*/*",
-            Duration::from_secs(60),
-            services::FETCH_REDIRECT_LIMIT,
-        )
+        sdk_request(method, || {
+            services::request_following_redirects(
+                method,
+                &url,
+                Some(token),
+                &payload,
+                "*/*",
+                Duration::from_secs(60),
+                services::FETCH_REDIRECT_LIMIT,
+            )
+        })
     }
     fn media(&self, url: &str) -> Result<ureq::http::Response<ureq::Body>> {
-        services::request_following_redirects(
-            "GET",
-            url,
-            Some(self.token()?),
-            &Value::Null,
-            "*/*",
-            Duration::from_secs(120),
-            20,
-        )
+        let token = self.token()?;
+        sdk_request("GET", || {
+            services::request_following_redirects(
+                "GET",
+                url,
+                Some(token),
+                &Value::Null,
+                "*/*",
+                Duration::from_secs(120),
+                20,
+            )
+        })
     }
     fn request_with_status(
         &self,
@@ -176,21 +218,22 @@ impl<'a> Client<'a> {
         method: &str,
         path: &str,
         payload: Value,
-    ) -> std::result::Result<Value, (u16, u16, Error)> {
-        let token = self.token().map_err(|e| (0, 0, e))?;
+    ) -> std::result::Result<Value, (u16, f64, Error)> {
+        let token = self.token().map_err(|e| (0, 0.0, e))?;
         let mut response = self
             .send(method, path, token, payload)
-            .map_err(|e| (0, 0, e))?;
+            .map_err(|e| (0, 0.0, e))?;
         let status = response.status();
         if status.as_u16() == 204 {
             return Ok(Value::Null);
         }
         if !status.is_success() {
             let error = read_api_error(response.body_mut(), token);
-            let code = error["error"]["code"]
-                .as_u64()
-                .filter(|n| (400..=599).contains(n))
-                .map_or(status.as_u16(), |n| n as u16);
+            // Gaxios copies an explicit service code even when it is not
+            // an HTTP status. Only a numeric 404 matches the SDK's strict
+            // not-found check. Batch retry falls back to HTTP for nonnumbers.
+            let wire = f64::from(status.as_u16());
+            let code = error["error"].get("code").map_or(Some(wire), Value::as_f64);
             let message = error["error"]["message"]
                 .as_str()
                 .map(str::to_owned)
@@ -203,9 +246,9 @@ impl<'a> Client<'a> {
                 });
             return Err((
                 status.as_u16(),
-                code,
+                code.unwrap_or(wire),
                 Error(
-                    if code == 404 {
+                    if code == Some(404.0) {
                         "NOT_FOUND"
                     } else {
                         "API_ERROR"
@@ -215,7 +258,7 @@ impl<'a> Client<'a> {
             ));
         }
         read_api_json(response.body_mut(), 32 * 1024 * 1024)
-            .map_err(|e| (status.as_u16(), status.as_u16(), e))
+            .map_err(|e| (status.as_u16(), f64::from(status.as_u16()), e))
     }
 }
 fn api_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {

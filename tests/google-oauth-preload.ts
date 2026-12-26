@@ -23,7 +23,7 @@ if(process.env.GOOGLE_CHAT_SETUP==="1"){
   mock.module("@googleapis/chat",()=>({chat:(options:any)=>{
     const api=chat(options);
     const list=api.spaces.list.bind(api.spaces);
-    api.spaces.list=(params:any)=>list(params,{rootUrl:endpoint.href,retry:false});
+    api.spaces.list=(params:any)=>list(params,{rootUrl:endpoint.href});
     return api;
   }}));
 }

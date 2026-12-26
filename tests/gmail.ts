@@ -182,6 +182,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.includes("/threads/"))return Response.json({messages:path.endsWith("/single")?[{id:"one"},{}]:[{id:"one"},{id:"two"}]});
   if(path.endsWith("/batchModify") && calls.length===1){
+    for(const [id,code] of Object.entries({grpc:5,zero:0,unusual:600,astext:"403"})){
+      if(body.ids.includes(id))return Response.json({error:{code,message:"Temporary failure"}},{status:503});
+    }
     if(body.ids.includes("servicecode"))return Response.json({error:{message:"Busy",code:429}},{status:400});
     if(body.ids.includes("statuscode"))return Response.json({error:{message:"Refused",code:400}},{status:503});
   }
@@ -239,6 +242,7 @@ try{
   for(const args of [
     ["list","--query","nullmessage","--limit","1"],
     ["label","ratethread","--thread","--apply","urgent","--max-retries","1"],
+    ...["grpc","zero","unusual","astext"].map(id=>["archive",id,"two","--max-retries","1"]),
     ["archive","servicecode","two","--max-retries","1"],["archive","statuscode","two","--max-retries","1"],
     ["archive","one","two","--chunk-size","-123456789012345678901"],
     ["archive","bad","two","three","four","five","six"],
