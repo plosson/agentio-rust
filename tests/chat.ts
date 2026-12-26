@@ -4,7 +4,7 @@ import {strict as assert} from "node:assert";
 import {mkdtempSync,existsSync,readFileSync,writeFileSync,unlinkSync,mkdirSync,statSync,readdirSync} from "node:fs";
 import {dirname} from "node:path";
 import {chat} from "@googleapis/chat";
-import {redirect,compareGoogle} from "./google";
+import {redirect,compareGoogle,serviceError,serviceErrorIds} from "./google";
 
 process.env.AGENTIO_HOME=mkdtempSync("/tmp/chat-");
 const api=chat({version:"v1"});
@@ -77,6 +77,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     body={...JSON.parse(meta),mime,data};
   }else body=raw?JSON.parse(Buffer.from(raw,"latin1").toString()):null;
   calls.push({path,method:req.method,query:[...q].sort(),body,auth:req.headers.get("authorization")});
+  const failure=serviceError(body?.filename??path);
+  if(failure)return failure;
   const fail=(status:number)=>Response.json({error:{message:"Fixture failure"}},{status});
   if(path.startsWith("/upload/")){
     if(body.filename==="start.bin" && !await released(lastUpload.promise))return fail(403);
@@ -129,9 +131,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       return new Response(path);
     }finally{activeDownloads--}
   }
+  if(path.endsWith("/unavailable"))return fail(503);
   if(path.endsWith("/object-error"))return Response.json({error:{message:["not","found"]}},{status:404});
   if(path.includes("/media/"))return path.endsWith("/bad")?fail(404):new Response(Uint8Array.from([0,3,7,9]));
   if(path.endsWith("/people:listDirectoryPeople")){
+    if(q.get("syncToken")==="unavailable")return fail(503);
     if(q.get("syncToken")==="expired" && q.has("pageToken"))return fail(410);
     if(q.has("syncToken")){
       if(!q.has("pageToken"))return Response.json({people:[{resourceName:"people/9",metadata:{deleted:true}},person("8","New")],nextPageToken:"updates"});
@@ -174,6 +178,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(!path.endsWith("/2"))return fail(404);
     return Response.json({...person("2","Joe"),phoneNumbers:[{value:"123"}],photos:[{url:"avatar"}],locations:[{value:"London"}],organizations:[{title:"Designer",department:"Team",name:"Co"}]});
   }
+  if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/98")return fail(503);
+  if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/97")return Response.json({error:{code:404,message:"Refused"}},{status:403});
   if(path.endsWith("/spaces:findDirectMessage"))return q.get("name")==="users/99"?fail(404):Response.json({name:"spaces/dm"});
   if(path.endsWith("/spaces"))return Response.json(q.has("pageToken")?{spaces:[room]}:{spaces:[{name:"spaces/dm",spaceType:"DIRECT_MESSAGE",type:"ROOM"}],nextPageToken:"next"});
   if(path.endsWith("/members"))return Response.json({memberships:[{role:"ROLE_MANAGER",member:{name:"users/2"},state:"JOINED"},{member:{name:"users/1",type:"BOT"},state:"INVITED"},{}]});
@@ -275,6 +281,7 @@ async function check(args:string[],options:any={},seed:any=null){
   count++;
 }
 try{
+  for(const id of serviceErrorIds)await check(["get",id,"--space","team"]);
   for(const format of ["text","json"]){
     for(const space of ["references","badtitle","badname"])await check(["list","--space",space,"--format",format]);
     await check(["get","typed-files","--space","team","--format",format]);
@@ -296,8 +303,8 @@ try{
     verifyOverlap();
   }
   for(const args of [
-    ["spaces"],["spaces","--filter","ENG"],["spaces","--filter","no"],["spaces","--with","1"],["spaces","--with","users/2"],["spaces","--with","ADA@example.org"],["spaces","--with","99"],["spaces","--with","none@example.org"],["spaces","--with","foo"],
-    ["members","--space","team"],["user","1"],["user","users/2"],["user","none"],["user","broken"],["directory","refresh"],
+    ["spaces"],["spaces","--filter","ENG"],["spaces","--filter","no"],["spaces","--with","1"],["spaces","--with","users/2"],["spaces","--with","ADA@example.org"],["spaces","--with","98"],["spaces","--with","97"],["spaces","--with","99"],["spaces","--with","none@example.org"],["spaces","--with","foo"],
+    ["members","--space","team"],["user","1"],["user","users/2"],["user","unavailable"],["user","none"],["user","broken"],["directory","refresh"],
     ["get","m1","--space","team"],["get","m2","--space","team"],["get","spaces/team/messages/m1","--space","spaces/team/","--format","json"],
     ["get","missing","--space","team"],["get","limited","--space","team"],["get","expired","--space","team"],
     ["get","spaces/other/messages/x","--space","team"],["get","spaces/team/threads/t","--space","team"],
@@ -324,7 +331,7 @@ try{
       fetchedAt,syncToken:"current",users:{"users/1":{displayName:"Cached"}}
     });
   }
-  for(const syncToken of ["current","expired","fresh"]){
+  for(const syncToken of ["current","expired","fresh","unavailable"]){
     await check(["get","m1","--space","team"],{},{
       fetchedAt:syncToken==="fresh"?new Date().toISOString():"2020-01-01T00:00:00Z",syncToken,
       users:{"users/9":{displayName:"Stale"},"users/1":{displayName:"Cached"}}
@@ -340,7 +347,7 @@ try{
     ["attachments","--space","sparse"],["attachments","--space","sparse","--dry-run"],
     ["attachments","--space","team","--dry-run"],["attachments","--space","team","--format","json"],
     ["attachments","--space","empty"],["attachments","--space","partial"],["attachments","--space","partial","--format","json"],
-    ["download","media/direct"],["download","forward"],["download","bad"],
+    ["download","unavailable"],["download","media/direct"],["download","forward"],["download","bad"],
     ...[...Object.keys(references),...driveCases,"one","two","native","none","restricted","missing"].map(id=>["download","spaces/team/messages/m1/attachments/"+id])
   ]){
     const dir=mkdtempSync("/tmp/chat-files-");
@@ -361,8 +368,8 @@ try{
       {scope:"https://www.googleapis.com/auth/chat.messages.readonly"+separator+"https://www.googleapis.com/auth/drive.readonly"});
   }
   const uploads=mkdtempSync("/tmp/chat-uploads-");
-  for(const name of ["demo.MD","media.gif","no-ref","refused"])writeFileSync(uploads+"/"+name,Buffer.from([0,2,255,1,13,9,10]));
-  for(const name of ["demo.MD","no-ref","refused"])await check(["send","--space","team","--attachment",uploads+"/"+name]);
+  for(const name of [...serviceErrorIds,"demo.MD","media.gif","no-ref","refused"])writeFileSync(uploads+"/"+name,Buffer.from([0,2,255,1,13,9,10]));
+  for(const name of [...serviceErrorIds,"demo.MD","no-ref","refused"])await check(["send","--space","team","--attachment",uploads+"/"+name]);
   const many=["start.bin",...Array.from({length:8},(_,i)=>i+".bin"),"end.bin"];
   const failures=["slow.bin","fast.bin"];
   for(const name of [...many,...failures])writeFileSync(uploads+"/"+name,name);

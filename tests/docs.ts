@@ -3,7 +3,7 @@ import {mock} from "bun:test";
 import {mkdtempSync} from "node:fs";
 import {drive} from "@googleapis/drive";
 import {docs} from "@googleapis/docs";
-import {redirect,compareGoogle} from "./google";
+import {redirect,compareGoogle,serviceError,serviceErrorIds} from "./google";
 
 const driveApi=drive({version:"v3"}),docsApi=docs({version:"v1"});
 const calls:unknown[]=[];
@@ -40,6 +40,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }else if(type.startsWith("text/markdown")) body={markdown:text};
   else body=text?JSON.parse(text):null;
   calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  const failure=serviceError(path);
+  if(failure)return failure;
   const racing=path.match(/\/race-(access|document|comments)(?:\/comments)?$/);
   if(racing && !path.startsWith("/upload/")){
     const current=round;
@@ -113,6 +115,7 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const id of serviceErrorIds)await check(["tabs",id]);
   for(const task of ["access","document","comments"]){
     await check(["update","race-"+task,"--content","New"],{resetFiles:()=>verifyFailure(task)});
     verifyFailure(task);

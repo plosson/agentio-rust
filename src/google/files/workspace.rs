@@ -105,7 +105,7 @@ impl Kind {
             format!("Insufficient permissions to access this {}", self.noun())
         };
         let missing = format!("{} not found", self.label());
-        let (code, message) = match status {
+        let (code, message) = match service_status(status, &error["error"]["code"]) {
             401 => ("AUTH_FAILED", "OAuth token expired or invalid"),
             403 => ("PERMISSION_DENIED", denied.as_str()),
             404 => ("NOT_FOUND", missing.as_str()),

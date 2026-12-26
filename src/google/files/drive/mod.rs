@@ -119,18 +119,23 @@ fn show(raw: &Value, json: bool) {
 const WRITE_FIELDS: &str = "id,name,mimeType,size,createdTime,modifiedTime,owners,parents,webViewLink,webContentLink,starred,trashed,shared,description";
 
 fn api_error(status: u16, op: &str, msg: &str) -> Error {
-    let code = match status {
-        401 => "AUTH_FAILED",
-        403 => "PERMISSION_DENIED",
-        404 => "NOT_FOUND",
-        429 => "RATE_LIMITED",
-        _ => "API_ERROR",
+    let code = services::http_code(status);
+    let msg = if msg.trim_matches(js_space).is_empty() {
+        match status {
+            401 => "OAuth token expired or invalid",
+            403 => "Insufficient permissions to access this file",
+            404 => "File not found",
+            429 => "Rate limit exceeded, please try again later",
+            _ => msg,
+        }
+    } else {
+        msg
     };
     Error(code, format!("Failed to {op}: {msg}"))
 }
 fn request(client: &Client, op: &str, method: &str, path: &str, payload: Value) -> Result<Value> {
     client
-        .request_with_status(method, path, payload)
+        .request_with_service_status(method, path, payload)
         .map_err(|(status, Error(_, msg))| api_error(status, op, &msg))
 }
 fn validate_file(file: &Value, op: &str) -> Result<()> {

@@ -2,7 +2,7 @@ import {mkdtempSync,writeFileSync,unlinkSync,existsSync} from "node:fs";
 import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
 import {drive} from "@googleapis/drive";
-import {redirect,compareGoogle} from "./google";
+import {redirect,compareGoogle,serviceError,serviceErrorIds} from "./google";
 
 const api=drive({version:"v3"});
 const calls:unknown[]=[];
@@ -75,6 +75,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     body={meta:JSON.parse(metadata),data,mime};
   }else body=raw?JSON.parse(raw):null;
   calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  const failure=serviceError(body?.meta?.name??path);
+  if(failure)return failure;
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
   }
@@ -167,6 +169,7 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const id of serviceErrorIds)await check(["get",id]);
   for(const [operation,status,chunked] of [["GET",401,false],["GET",200,true],["PATCH",200,false],["POST",503,true]] as const){
     const interrupted=await interruptedProvider(async req=>{
       const body=await req.text();
@@ -297,7 +300,7 @@ try{
     writeFileSync(path,name==="empty.txt"?Buffer.alloc(0):Buffer.from([0,255,0,13,10,128,100]));
     await check(["put",path,...(name.endsWith(".bin")?[]:["--convert"])]);
   }
-  for(const name of ["noid","fallback","bom","bom-refused","refused-text"])await check(["put",csv,"--name",name]);
+  for(const name of [...serviceErrorIds,"noid","fallback","bom","bom-refused","refused-text"])await check(["put",csv,"--name",name]);
   await check(["put",csv,"--name","share-refused","--public"]);
   for(const path of [dir+"/absent/document",csv+"/document"]){
     await check(["put",path],{invalid:true});

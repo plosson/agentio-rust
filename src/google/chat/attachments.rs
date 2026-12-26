@@ -18,7 +18,7 @@ fn error(msg: impl Into<String>) -> Error {
     Error("API_ERROR", msg.into())
 }
 fn get(api: &Client, route: &str, drive: bool) -> Result<Reply> {
-    let mut res = api.media(&format!("{}{route}", api.base))?;
+    let mut res = fetch(api, route)?;
     let status = res.status().as_u16();
     if res.status().is_success() {
         return Ok(res);
@@ -182,7 +182,7 @@ pub(super) fn one(ctx: &Context, api: &Client, drive: &Client) -> Result<()> {
         raw.split('/').collect::<Vec<_>>().as_slice(),
         ["spaces", _, "messages", _, "attachments", _, ..]
     ) {
-        api.request_with_status("GET", &format!("/{}", path(raw)?), Value::Null)
+        api.request_with_service_status("GET", &format!("/{}", path(raw)?), Value::Null)
             .map_err(|e| {
                 api_error(
                     e,
@@ -541,13 +541,13 @@ fn upload(api: &Client, sid: &str, name: &str) -> Result<Value> {
         .send(ureq::SendBody::from_reader(&mut body))
         .map_err(|_| api_error((0, error("Upload failed")), &op, hint))?;
     let status = response.status();
-    let mut data = response.body_mut().read_json::<Value>().unwrap_or_default();
     if !status.is_success() {
-        let reason = nonempty(&data["error"], "message")
-            .filter(|s| !api.token.as_deref().is_some_and(|t| s.contains(t)))
-            .unwrap_or("Upload failed");
-        return Err(api_error((status.as_u16(), error(reason)), &op, hint));
+        let data = read_api_error(response.body_mut(), api.token()?);
+        let reason = data["error"]["message"].as_str().unwrap_or("Upload failed");
+        let code = service_status(status.as_u16(), &data["error"]["code"]);
+        return Err(api_error((code, error(reason)), &op, hint));
     }
+    let mut data = response.body_mut().read_json::<Value>().unwrap_or_default();
     if !data["attachmentDataRef"].is_object() {
         return Err(error(format!(
             "Upload of \"{filename}\" returned no attachmentDataRef\nSuggestion: Retry, or check that the file size is under the Chat API limit (200MB)"

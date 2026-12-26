@@ -4,7 +4,7 @@ import {mkdtempSync,readFileSync} from "node:fs";
 import {drive} from "@googleapis/drive";
 import {slides} from "@googleapis/slides";
 import {sheets} from "@googleapis/sheets";
-import {redirect,compareGoogle} from "./google";
+import {redirect,compareGoogle,serviceError,serviceErrorIds} from "./google";
 
 const driveApi=drive({version:"v3"}), decks=slides({version:"v1"}), books=sheets({version:"v4"});
 const calls:unknown[]=[];
@@ -27,6 +27,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=decodeURIComponent(u.pathname);
   const raw=await req.text();
   calls.push({path,encodedPath:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),raw,auth:req.headers.get("authorization")});
+  const failure=serviceError(path);
+  if(failure)return failure;
   if(path.includes("/recover/") && calls.length===1)return Response.json({error:{message:"Busy"}},{status:503});
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
@@ -97,6 +99,7 @@ try{
       await compareGoogle(register,[service,...args],base,calls,options);
       count++;
     }
+    for(const id of serviceErrorIds)await check(["metadata",id]);
     for(const args of [["batch","nullreply","--requests-json","[{}]"],["copy","nullreply","Copy"],["create","Null data"]])await check(args);
     await check(["batch","work","--requests-json",'[{"item":{"width":1e309,"height":-1e999,"note":"1e309"}}]']);
     const other=presentation?"spreadsheets":"presentation";

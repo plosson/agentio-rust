@@ -3,7 +3,7 @@ import {strict as assert} from "node:assert";
 import {mkdtempSync,writeFileSync,readFileSync,mkdirSync,unlinkSync,symlinkSync,existsSync} from "node:fs";
 import {drive} from "@googleapis/drive";
 import {script} from "@googleapis/script";
-import {redirect,compareGoogle} from "./google";
+import {redirect,compareGoogle,serviceError,serviceErrorIds} from "./google";
 
 const driveApi=drive({version:"v3"}),api=script({version:"v1"});
 const calls:unknown[]=[];
@@ -13,6 +13,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=decodeURIComponent(u.pathname);
   const raw=await req.text(),body=raw?JSON.parse(raw):null;
   calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),raw,auth:req.headers.get("authorization")});
+  const failure=serviceError(path);
+  if(failure)return failure;
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
   }
@@ -51,6 +53,7 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const id of serviceErrorIds)await check(["metadata",id]);
   const dir=mkdtempSync("/tmp/script-"),clasp=dir+"/.clasp.json";
   writeFileSync(clasp,"null");
   await check(["pull","work",dir],{invalid:true});

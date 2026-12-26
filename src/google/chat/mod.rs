@@ -3,6 +3,19 @@ use std::{fs, path::Path};
 mod attachments;
 mod directory;
 const SPACE_HINT: &str = "Check that the space ID is valid and OAuth token is not expired";
+// Chat's directory, direct-message lookup and attachment downloads use
+// fetch directly. They do not inherit Gaxios retries or JSON service codes.
+fn fetch(api: &Client, route: &str) -> Result<ureq::http::Response<ureq::Body>> {
+    services::request_following_redirects(
+        "GET",
+        &format!("{}{route}", api.base),
+        Some(api.token()?),
+        &Value::Null,
+        "*/*",
+        Duration::from_secs(120),
+        services::FETCH_REDIRECT_LIMIT,
+    )
+}
 fn api_error((status, Error(_, msg)): (u16, Error), op: &str, hint: &str) -> Error {
     let (code, message) = match status {
         401 => ("AUTH_FAILED", "OAuth token expired or invalid"),
@@ -50,7 +63,7 @@ fn pages(
             _ => ("list messages", SPACE_HINT),
         };
         let v = api
-            .request_with_status("GET", &query(path, &params), Value::Null)
+            .request_with_service_status("GET", &query(path, &params), Value::Null)
             .map_err(|e| api_error(e, op, hint))?;
         if matches!(key, "messages" | "memberships") && js_truthy(&v[key]) && !v[key].is_array() {
             let error =
@@ -194,7 +207,7 @@ fn send(ctx: &Context, api: Option<&Client>) -> Result<()> {
             body["attachment"] = Value::Array(list)
         }
         (
-            api.request_with_status("POST", &path, body)
+            api.request_with_service_status("POST", &path, body)
                 .map_err(|e| api_error(e, "send message", SPACE_HINT))?,
             Some(sid),
         )
@@ -462,7 +475,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
             )
         };
         let msg = api
-            .request_with_status(
+            .request_with_service_status(
                 "GET",
                 &format!(
                     "/{}",
@@ -515,7 +528,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
             let len = params.len();
             loop {
                 let response = api
-                    .request_with_status("GET", &query(&path, &params), Value::Null)
+                    .request_with_service_status("GET", &query(&path, &params), Value::Null)
                     .map_err(|e| api_error(e, "list messages", SPACE_HINT))?;
                 if js_truthy(&response["messages"]) && !response["messages"].is_array() {
                     return Err(malformed(

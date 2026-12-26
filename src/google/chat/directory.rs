@@ -3,6 +3,25 @@ use crate::plugin_cache;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
+fn fetch_json(api: &Client, route: &str) -> std::result::Result<Value, (u16, Error)> {
+    let mut reply = fetch(api, route).map_err(|e| (0, e))?;
+    let status = reply.status().as_u16();
+    if !reply.status().is_success() {
+        let bytes = reply
+            .body_mut()
+            .with_config()
+            .limit(1024 * 1024)
+            .read_to_vec()
+            .unwrap_or_default();
+        let detail = crate::oauth::redact(api_text(&bytes).into_owned(), api.token.as_deref());
+        return Err((
+            status,
+            Error(services::http_code(status), format!("{status} {detail}")),
+        ));
+    }
+    read_api_json(reply.body_mut(), 32 * 1024 * 1024).map_err(|e| (status, e))
+}
+
 fn path(ctx: &Context) -> Result<std::path::PathBuf> {
     let email = nonempty(ctx.credentials, "email")
         .ok_or_else(|| config("Directory cache requires an OAuth profile with an email"))?
@@ -47,10 +66,17 @@ fn sync(people: &Client, previous: &Value) -> Result<Value> {
         if !page.is_empty() {
             params.push(("pageToken", page));
         }
-        let response = people.request(
-            "GET",
-            &query("/people:listDirectoryPeople", &params),
-            Value::Null,
+        let response = fetch_json(people, &query("/people:listDirectoryPeople", &params)).map_err(
+            |(status, e)| {
+                if status >= 300 {
+                    Error(
+                        "UNKNOWN_ERROR",
+                        format!("listDirectoryPeople failed: {}", e.1),
+                    )
+                } else {
+                    e
+                }
+            },
         )?;
         for p in items(&response, "people") {
             let raw = text(p, "resourceName");
@@ -171,13 +197,11 @@ pub(super) fn resolve(
     }
     let found = lookup_people(&missing, |name| {
         let id = name.strip_prefix("users/").unwrap_or(name);
-        let p = people
-            .request(
-                "GET",
-                &format!("/people/{}?personFields=names,emailAddresses", enc(id)),
-                Value::Null,
-            )
-            .ok()?;
+        let p = fetch_json(
+            people,
+            &format!("/people/{}?personFields=names,emailAddresses", enc(id)),
+        )
+        .ok()?;
         nonempty(&p["names"][0], "displayName")?;
         user(&p)
     });
@@ -195,7 +219,7 @@ fn person(
     let name = format!("users/{id}");
     let fields = "names,emailAddresses,phoneNumbers,organizations,photos,locations";
     let url = format!("/people/{}?personFields={fields}", enc(id));
-    let result = match api.request_with_status("GET", &url, Value::Null) {
+    let result = match fetch_json(api, &url) {
         Ok(v) if !v.is_null() => Some(v),
         Err((status, _)) if status >= 300 => None,
         // A transport failure or undecodable success is not a directory miss.
@@ -325,9 +349,11 @@ fn direct(ctx: &Context, api: &Client, people: &Client, input: &str) -> Result<V
         )));
     };
     let route = query("/spaces:findDirectMessage", &[("name", name.clone())]);
-    let mut room=api.request("GET",&route,Value::Null).map_err(|e|if e.0=="NOT_FOUND"{
-        Error("NOT_FOUND",format!("No direct message space exists with {input}\nSuggestion: Open the chat once in Google Chat to create the DM space"))
-    }else{e})?;
+    let mut room = fetch_json(api,&route).map_err(|(status,e)| match status {
+        404 => Error("NOT_FOUND",format!("No direct message space exists with {input}\nSuggestion: Open the chat once in Google Chat to create the DM space")),
+        300.. => Error(e.0,format!("findDirectMessage failed: {}\nSuggestion: Check that the OAuth scope includes chat.spaces.readonly",e.1)),
+        _ => e,
+    })?;
     if nonempty(&room, "displayName").is_none()
         && let Ok(data) = dir
     {

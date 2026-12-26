@@ -22,6 +22,21 @@ mock.module("../../src/plugins/google/token-manager",()=>({createGoogleAuth:()=>
 mock.module("../../src/utils/client-factory",()=>({createClientGetter:({createClient})=>async()=>({client:createClient({accessToken:token,accessLevel,scope,type:webhook?"webhook":"oauth",email:"test@example.org"}),profile:"demo"})}));
 mock.module("../../src/utils/command-tree",()=>({addExamples:cmd=>cmd}));
 
+// Gaxios exposes HTTP status and the JSON service code separately.
+const serviceErrors:Record<string,[number,unknown,string]>={
+  codeDenied:[400,403,"Document policy"],codeMissing:[403,404,"Gone"],
+  codeExpired:[400,401,""],codeQuota:[400,429,"  "],codeOther:[404,5,"Rejected"],
+  codeString:[403,"404","Text code"],codeZero:[404,0,""],codeNull:[401,null,""],
+  codeEmpty:[403,"",""],codeFraction:[403,404.5,"Bad code"],
+};
+export const serviceErrorIds=Object.keys(serviceErrors);
+export function serviceError(path:string){
+  const id=path.split("/").at(-1)!;
+  if(!Object.hasOwn(serviceErrors,id))return;
+  const [status,code,message]=serviceErrors[id];
+  return Response.json({error:{code,message}},{status});
+}
+
 export function redirect(url:string,resources:any[]){
   for(const resource of resources){
     for(const name of ["list","get","upload","getContent","updateContent","modify","batchModify","getProfile","send","insert","patch","delete","query","move","clear","export","batchUpdate","create","update","copy","append"]){

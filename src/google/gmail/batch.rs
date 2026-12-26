@@ -13,7 +13,7 @@ fn retry(
     loop {
         let (status, error) = match client.request_with_codes(method, path, body.clone()) {
             Ok(data) => return Ok(data),
-            Err((_, code, error)) => (code, error),
+            Err((http, code, error)) => (code.as_f64().unwrap_or(f64::from(http)), error),
         };
         if attempt >= retries {
             return Err(error);

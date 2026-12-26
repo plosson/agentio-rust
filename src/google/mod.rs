@@ -135,6 +135,21 @@ fn google_transport_retry_limits() {
     }
 }
 
+// Drive, the Workspace editors and Chat use error.code || error.status.
+// Gaxios only exposes numbers and strings as codes. A nonempty string
+// overrides the HTTP status but cannot match a numeric error category.
+fn service_status(http: u16, code: &Value) -> u16 {
+    match code {
+        Value::String(s) if !s.is_empty() => 0,
+        Value::Number(n) => match n.as_f64() {
+            Some(0.0) => http,
+            Some(v) if v.fract() == 0.0 => v as u16,
+            _ => 0,
+        },
+        _ => http,
+    }
+}
+
 pub struct Client<'a> {
     base: &'a str,
     token: Option<Cow<'a, str>>,
@@ -211,6 +226,16 @@ impl<'a> Client<'a> {
             .map_err(|(status, _, error)| (status, error))
     }
 
+    fn request_with_service_status(
+        &self,
+        method: &str,
+        path: &str,
+        payload: Value,
+    ) -> std::result::Result<Value, (u16, Error)> {
+        self.request_with_codes(method, path, payload)
+            .map_err(|(http, code, error)| (service_status(http, &code), error))
+    }
+
     // The SDK exposes both the HTTP status and the service code. Gmail
     // uses the latter for retry decisions, including quota responses.
     fn request_with_codes(
@@ -218,11 +243,11 @@ impl<'a> Client<'a> {
         method: &str,
         path: &str,
         payload: Value,
-    ) -> std::result::Result<Value, (u16, f64, Error)> {
-        let token = self.token().map_err(|e| (0, 0.0, e))?;
+    ) -> std::result::Result<Value, (u16, Value, Error)> {
+        let token = self.token().map_err(|e| (0, Value::Null, e))?;
         let mut response = self
             .send(method, path, token, payload)
-            .map_err(|e| (0, 0.0, e))?;
+            .map_err(|e| (0, Value::Null, e))?;
         let status = response.status();
         if status.as_u16() == 204 {
             return Ok(Value::Null);
@@ -232,8 +257,11 @@ impl<'a> Client<'a> {
             // Gaxios copies an explicit service code even when it is not
             // an HTTP status. Only a numeric 404 matches the SDK's strict
             // not-found check. Batch retry falls back to HTTP for nonnumbers.
-            let wire = f64::from(status.as_u16());
-            let code = error["error"].get("code").map_or(Some(wire), Value::as_f64);
+            let code = error["error"]
+                .get("code")
+                .cloned()
+                .unwrap_or_else(|| status.as_u16().into());
+            let missing = code.as_f64() == Some(404.0);
             let message = error["error"]["message"]
                 .as_str()
                 .map(str::to_owned)
@@ -246,19 +274,12 @@ impl<'a> Client<'a> {
                 });
             return Err((
                 status.as_u16(),
-                code.unwrap_or(wire),
-                Error(
-                    if code == Some(404.0) {
-                        "NOT_FOUND"
-                    } else {
-                        "API_ERROR"
-                    },
-                    message,
-                ),
+                code,
+                Error(if missing { "NOT_FOUND" } else { "API_ERROR" }, message),
             ));
         }
         read_api_json(response.body_mut(), 32 * 1024 * 1024)
-            .map_err(|e| (status.as_u16(), f64::from(status.as_u16()), e))
+            .map_err(|e| (status.as_u16(), Value::Null, e))
     }
 }
 fn api_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {

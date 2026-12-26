@@ -114,9 +114,12 @@ fn checked(
     let error = read_api_error(&mut body, client.token()?);
     let msg = error["error"]["message"]
         .as_str()
-        .filter(|s| !s.is_empty())
         .unwrap_or("Google API error");
-    Err(api_error(status.as_u16(), op, msg))
+    Err(api_error(
+        service_status(status.as_u16(), &error["error"]["code"]),
+        op,
+        msg,
+    ))
 }
 fn upload(client: &Client, metadata: Value, ty: &str, file: fs::File) -> Result<Value> {
     if ty.contains(['\r', '\n']) {
