@@ -23,6 +23,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="sparse")return Response.json({note:{},folders:[{}],notes:[{}]});
   if(mode==="decimal")return new Response('{"note":{"id":"a","score":1.0,"properties":{"z":0,"1":-0.0}}}');
   if(mode==="mixed-validation")return Response.json({error:"ValidationError",issues:{formErrors:["bad",null,1],fieldErrors:{name:["missing",false],folder:null}}},{status:422});
+  if(mode.startsWith("issues-")){
+    const cases:Record<string,unknown>={
+      "issues-form":{formErrors:"bad"},
+      "issues-object":{formErrors:{}},
+      "issues-field":{fieldErrors:{name:"required"}},
+      "issues-list":{fieldErrors:[["first"],null,["last"]]},
+      "issues-order":{fieldErrors:{title:["blank"],"10":["tenth"],"2":["second"]}}
+    };
+    return Response.json({error:"ValidationError",issues:cases[mode]},{status:422});
+  }
   if(mode==="bad")return new Response("html");
   if(mode==="html")return new Response("<html>",{status:500});
   if(Number(mode))return Response.json({},{status:Number(mode)});
@@ -67,8 +77,17 @@ for(const flags of [["--api-key"," "],["--url",""],["--url","file:///tmp"]])
   await compare([...setup,"--profile","bad",...flags],"","",false);
 const create=["create","--title"," Project "],update=["update",id];
 await compare([...create,"--folder","Work"]);
+for(const text of [
+  "- [x] release\n\n  - [ ] follow up", "- [ ] issue\n\n    details\n- [x] done",
+  "  ~~~js\n  const value = true;\n  ~~~", "> - [ ] task\n    - child",
+]){
+  await compare([...create,"--body",text]);
+  await compare([...update,"--file","-","--format","markdown"],"",text);
+}
 await compare(["get",id,"--json"],"decimal");
-await compare([...update,"--body","demo"],"mixed-validation","",false);
+for(const scenario of ["mixed-validation","issues-form","issues-object","issues-field","issues-list","issues-order"]){
+  for(const flags of [[],["--json"]])await compare([...update,"--body","demo",...flags],scenario,"",false);
+}
 for(const flags of [[],["--json"]]){
   await compare(["delete","\ufeff"+id+"\ufeff",...flags],"empty");
   for(const scenario of ["empty","null-note","sparse"]){

@@ -71,4 +71,34 @@ for(const alt of ["![inner](icon)", "before ![inner](icon) after", "[caption](pa
   cases.add("!["+alt+"](cover)");
   cases.add("[!["+alt+"](cover)](destination)");
 }
+for(const body of [
+  "| A | B |\n|---|---|\n| x\\|y | \u0060a\\|b\u0060 |",
+  "|A|B|\n|:-|:-:|\n|a|b|\n|c|d|\n\n**end**",
+  "a | b\n---|---\n[link](https://a.org) | &copy;",
+  "x\n\n> [!NOTE]\n> hi\n> **bold**",
+  "x\n\n---\n\nend",
+  "## Title\n\n- [x] **done**\n- [ ] next\n\n> block\n\n---\n\nlast",
+  "<details>\n<summary>info</summary>\n\n**yes**\n\n</details>",
+  "first\n\n<!-- comment -->\n\nsecond",
+  "line\n\n---\n\n# Title",
+  "long\n\n  > nested\n  > next\n",
+  "a\n\n    four spaces\n    line 2\n",
+  "a\n\n  ~~~rust\n  let x = 1;\n  ~~~\n",
+  "Visit https://example.com/a?foo=bar&cat=fox\nor https://example.net",
+  "foo  \n    bar",
+  "foo\\\n    bar",
+  "---\ntitle: Test\n---\n\nHello",
+])cases.add(body);
+for(const prefix of ["- ","1. ","- [ ] ","- [x] ","> ","- a\n  - ","> - [ ] "]){
+ for(const [line,next] of [["first","second"],["**first**","second"],["a","- next"],["a","> quote"],["a","1. next"],["first","  - child"],["first","    - child"],["first","  - [x] child"],["first","  paragraph"],["first","    nested"],["first","      code"]]){
+   for(const sep of ["\n","\n\n"])cases.add(prefix+line+sep+next);
+ }
+}
+for(const body of [
+  "- [ ] a\n- [x] b\n\n  details", "- [ ] a\n\n  details\n- [x] b",
+  "- [ ] a\n\n  details\n\n- [x] b", "- [x] a\n\n  details\n- [x] b\n\n- [ ] c",
+  "- [x] a\n\n  details\n  - [x] nested", "- [x] a\r\n\r\n  details",
+  "  ~~~rust\n x\n   b\n  ~~~", "  \u0060\u0060\u0060rust\n  let x = true;\n  \u0060\u0060\u0060",
+  "> - a\n    - child\n    - next","> a\n>     text", "1. a\n b\n  c\n   d",
+])cases.add(body);
 console.log(JSON.stringify([...cases].map(body => [body, bodyToHtml(body, "markdown")])));

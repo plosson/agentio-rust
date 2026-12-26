@@ -166,20 +166,133 @@ fn limit_nested_labels(input: &str, opts: Options) -> std::borrow::Cow<'_, str> 
     result.into()
 }
 
-fn continuation(input: &str, skip: usize) -> &str {
+// Marked knows about blank lines between sibling items before it parses
+// checkboxes. Blank lines inside an item make the list loose only after
+// that item's checkbox has been emitted. In the latter case the checkbox
+// precedes the paragraph, even though CommonMark wraps it in the paragraph.
+fn outside_tasks(input: &str, opts: Options) -> std::collections::HashSet<usize> {
+    #[derive(Default)]
+    struct List {
+        loose: bool,
+        separated: bool,
+        trailing_blank: bool,
+        tasks: Vec<usize>,
+    }
+    let mut outside = std::collections::HashSet::new();
+    if !input.contains("[ ]") && !input.contains("[x]") && !input.contains("[X]") {
+        return outside;
+    }
+    let mut lists = Vec::new();
+    for (event, span) in Parser::new_ext(input, opts).into_offset_iter() {
+        match event {
+            Event::Start(Tag::List(_)) => lists.push(List::default()),
+            Event::End(TagEnd::List(_)) => {
+                let list = lists.pop().unwrap();
+                if !list.separated {
+                    outside.extend(list.tasks);
+                }
+            }
+            Event::Start(Tag::Item) => {
+                let list = lists.last_mut().unwrap();
+                list.separated |= list.trailing_blank;
+            }
+            Event::TaskListMarker(_) => {
+                let list = lists.last_mut().unwrap();
+                if !list.loose {
+                    list.tasks.push(span.start);
+                }
+            }
+            Event::End(TagEnd::Item) => {
+                let list = lists.last_mut().unwrap();
+                let item = &input[span];
+                let trimmed = item.trim_end();
+                list.trailing_blank = item[trimmed.len()..].matches('\n').count() > 1;
+                list.loose |= trimmed.lines().any(|line| line.trim().is_empty());
+            }
+            _ => {}
+        }
+    }
+    outside
+}
+
+// CommonMark removes the opening fence's indentation from every code line.
+// Marked does this only for backticks. Move a tilde opener left without
+// changing the body or the surrounding list/quote markers.
+fn block_layout(input: &str, opts: Options) -> std::borrow::Cow<'_, str> {
+    if !input.contains(" ~~~") && !(input.contains('>') && input.contains("\n    ")) {
+        return input.into();
+    }
+    let mut result = String::new();
+    let mut cursor = 0;
+    let mut quotes = 0;
+    let mut items = 0;
+    for (event, span) in Parser::new_ext(input, opts).into_offset_iter() {
+        match event {
+            Event::Start(Tag::BlockQuote(_)) => quotes += 1,
+            Event::End(TagEnd::BlockQuote(_)) => quotes -= 1,
+            Event::Start(Tag::Item) => items += 1,
+            Event::End(TagEnd::Item) => items -= 1,
+            Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(_)))
+                if items == 0 && quotes == 0 && input[span.start..].starts_with("~~~") =>
+            {
+                let start = input[..span.start].trim_end_matches(' ').len();
+                result.push_str(&input[cursor..start]);
+                cursor = span.start;
+            }
+            // In a quoted list Marked keeps an indented sublist inside
+            // the quote even if the continuation omits its '>' marker.
+            Event::SoftBreak if quotes == 1 && items > 0 => {
+                let next = &input[span.end..];
+                if next.starts_with("    ")
+                    && ["- ", "* ", "+ "]
+                        .iter()
+                        .any(|marker| next.trim_start_matches(' ').starts_with(marker))
+                {
+                    result.push_str(&input[cursor..span.end]);
+                    result.push_str("> ");
+                    cursor = span.end;
+                }
+            }
+            _ => {}
+        }
+    }
+    if cursor == 0 {
+        return input.into();
+    }
+    result.push_str(&input[cursor..]);
+    result.into()
+}
+
+fn continuation<'a>(input: &'a str, indents: &[usize], quoted: bool) -> &'a str {
     let line = input.split_once('\n').map_or(input, |(line, _)| line);
     let rest = line
         .rsplit_once('>')
         .map_or(line, |(_, after)| after.strip_prefix(' ').unwrap_or(after));
     let padding = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-    &rest[skip.min(padding)..padding]
+    // A lazy continuation can cover only the outer list markers.
+    // Preserve any indentation left after the last complete marker.
+    let skip = indents
+        .iter()
+        .rev()
+        .copied()
+        .find(|&n| n <= padding)
+        .unwrap_or(0);
+    let spaces = &rest[skip..padding];
+    if skip > 0 || (quoted && !line.contains('>')) {
+        spaces.strip_prefix("    ").unwrap_or(spaces)
+    } else {
+        spaces
+    }
 }
 
 pub(super) fn render(input: &str) -> String {
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    let labels = limit_nested_labels(input, opts);
+    let layout = block_layout(input, opts);
+    let labels = limit_nested_labels(&layout, opts);
     let prepared = preserve_link_entities(&labels, opts);
     let input = prepared.as_ref();
+    let outside = outside_tasks(input, opts);
+    let mut quotes = 0;
     let mut indents = Vec::new();
     let mut pending = None;
     let mut table = Table::default();
@@ -195,14 +308,25 @@ pub(super) fn render(input: &str) -> String {
     // CommonMark can split one URL into several text events at punctuation.
     let events = std::iter::from_fn(|| {
         if let Some(extra) = pending.take() {
-            return Some(Event::Text(extra));
+            return Some(extra);
         }
         let (event, range) = parser.next()?;
         match &event {
-            Event::Start(Tag::Paragraph) if indents.is_empty() => {
+            Event::Start(Tag::BlockQuote(_)) => quotes += 1,
+            Event::End(TagEnd::BlockQuote(_)) => quotes -= 1,
+            Event::Start(Tag::Paragraph) => {
+                if let Some((task, _)) = parser.next_if(|(e, span)| {
+                    matches!(e, Event::TaskListMarker(_)) && outside.contains(&span.start)
+                }) {
+                    pending = Some(event);
+                    return Some(task);
+                }
                 let prefix = input[..range.start].rsplit('\n').next().unwrap_or_default();
                 if !prefix.is_empty() && prefix.bytes().all(|b| b == b' ') {
-                    pending = Some(prefix.into());
+                    let skip = indents.last().copied().unwrap_or(0);
+                    if prefix.len() > skip {
+                        pending = Some(Event::Text(prefix[skip..].into()));
+                    }
                 }
             }
             Event::Start(Tag::Item) => {
@@ -218,12 +342,9 @@ pub(super) fn render(input: &str) -> String {
                 if let Some((_, next)) = parser.peek()
                     && next.start > range.end
                 {
-                    let ws = continuation(
-                        &input[range.end..next.start],
-                        indents.last().copied().unwrap_or(0),
-                    );
+                    let ws = continuation(&input[range.end..next.start], &indents, quotes > 0);
                     if !ws.is_empty() {
-                        pending = Some(ws.into());
+                        pending = Some(Event::Text(ws.into()));
                     }
                 }
             }

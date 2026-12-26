@@ -5,32 +5,6 @@ pub(super) struct Client<'a> {
     key: &'a str,
 }
 
-fn issues(data: &Value) -> String {
-    let mut parts: Vec<String> = items(data, "formErrors")
-        .iter()
-        .map(|v| {
-            if v.is_null() {
-                String::new()
-            } else {
-                js_label(v)
-            }
-        })
-        .collect();
-    if let Some(fields) = data["fieldErrors"].as_object() {
-        for (field, errors) in fields {
-            let list = errors
-                .as_array()
-                .map(|values| js_join(values, ", "))
-                .unwrap_or_default();
-            parts.push(format!("{field}: {list}"))
-        }
-    }
-    if parts.is_empty() {
-        "invalid request".into()
-    } else {
-        parts.join("; ")
-    }
-}
 impl<'a> Client<'a> {
     pub fn new(c: &'a Value) -> Result<Self> {
         let base = crate::services::profile_base(c, "notes")?;
@@ -53,6 +27,49 @@ impl<'a> Client<'a> {
     fn clean(&self, message: &str) -> String {
         crate::oauth::redact_with(message.to_owned(), [self.key], "[api key]")
     }
+    fn validation_error(&self, data: &Value) -> Error {
+        // Match the form-level spread and Object.entries field order. Clean
+        // string errors before spreading so a reflected key stays private.
+        let mut parts: Vec<String> = match &data["formErrors"] {
+            Value::Null => Vec::new(),
+            Value::Array(values) => values
+                .iter()
+                .map(|value| {
+                    if value.is_null() {
+                        String::new()
+                    } else {
+                        js_label(value)
+                    }
+                })
+                .collect(),
+            Value::String(message) => self.clean(message).chars().map(|c| c.to_string()).collect(),
+            _ => {
+                return Error(
+                    "UNKNOWN_ERROR",
+                    "Spread syntax requires ...iterable[Symbol.iterator] to be a function".into(),
+                );
+            }
+        };
+        let fields = js_object_fields(&data["fieldErrors"]);
+        if let Some(fields) = fields.as_object() {
+            let mut entries: Vec<_> = fields.iter().collect();
+            entries.sort_by_key(|(name, _)| js_index(name));
+            for (field, errors) in entries {
+                let list = match errors {
+                    Value::Null => String::new(),
+                    Value::Array(values) => js_join(values, ", "),
+                    _ => return Error("UNKNOWN_ERROR", r#"(errors ?? []).join is not a function. (In '(errors ?? []).join(", ")', '(errors ?? []).join' is undefined)"#.into()),
+                };
+                parts.push(format!("{field}: {list}"));
+            }
+        }
+        let reason = if parts.is_empty() {
+            "invalid request".into()
+        } else {
+            self.clean(&parts.join("; "))
+        };
+        invalid(format!("The Notes server refused the request: {reason}"))
+    }
     fn error(&self, status: u16, data: &Value) -> Error {
         let base = self.base;
         let msg = self.clean(text(data, "message").trim_matches(js_space));
@@ -73,7 +90,7 @@ impl<'a> Client<'a> {
                 let why=if msg.is_empty(){"Not found"}else{&msg};
                 Error("NOT_FOUND",format!("{why}\nSuggestion: List note ids with: agentio notes list, and folder names with: agentio notes folders"))
             }
-            "ValidationError"=>invalid(format!("The Notes server refused the request: {}",self.clean(&issues(&data["issues"])))),
+            "ValidationError"=>self.validation_error(&data["issues"]),
             "PlatformUnsupported"=>config("The Notes server is not running on macOS, so it cannot reach Notes.app\nSuggestion: Run apple-notes-api on the Mac that has Notes"),
             _ if status==401=>auth(),
             _ if status==404=>{
