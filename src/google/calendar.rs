@@ -17,6 +17,25 @@ fn reminders(a: &Args) -> Result<Vec<Value>> {
     Ok(list)
 }
 
+fn valid_time_zone(zone: &str) -> bool {
+    // Intl still accepts these retired links. Preserve the user's spelling
+    // in the request, just as for names in the current IANA database.
+    if zone.eq_ignore_ascii_case("US/Pacific-New")
+        || zone.eq_ignore_ascii_case("Canada/East-Saskatchewan")
+    {
+        return true;
+    }
+    zone.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && zone.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-+".contains(&c))
+        })
+        && !zone.eq_ignore_ascii_case("Factory")
+        && jiff_tzdb::get(zone).is_some()
+}
+
 // The reference checks these before resolving the profile or reading credentials.
 pub fn prepare(a: &mut Args) -> Result<()> {
     match a.path.get(1).map(String::as_str) {
@@ -26,22 +45,12 @@ pub fn prepare(a: &mut Args) -> Result<()> {
                 return Err(invalid("Cannot use both --attendee and --add-attendee"));
             }
             reminders(a)?;
-            if let Some(raw) = a.get("timezone") {
-                let zone = raw.trim_matches(js_space);
-                if !zone.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                    || !zone.split('/').all(|segment| {
-                        !segment.is_empty()
-                            && segment
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || b"_-+".contains(&c))
-                    })
-                    || zone.eq_ignore_ascii_case("Factory")
-                    || jiff_tzdb::get(zone).is_none()
-                {
-                    return Err(invalid(format!(
-                        "\"{raw}\" is not an IANA time zone name\nSuggestion: Use a name such as Europe/Brussels, America/New_York or UTC (not an offset like +01:00)"
-                    )));
-                }
+            if let Some(raw) = a.get("timezone")
+                && !valid_time_zone(raw.trim_matches(js_space))
+            {
+                return Err(invalid(format!(
+                    "\"{raw}\" is not an IANA time zone name\nSuggestion: Use a name such as Europe/Brussels, America/New_York or UTC (not an offset like +01:00)"
+                )));
             }
         }
         Some("respond") => {

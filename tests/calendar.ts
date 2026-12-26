@@ -113,7 +113,7 @@ const url=server.url.origin;
 redirect(url,[sdk.calendarList,sdk.events,sdk.calendars,sdk.settings,sdk.freebusy]);
 mock.module("@googleapis/calendar",()=>({calendar:()=>sdk}));
 const {isIanaTimeZone}=await import("../../src/plugins/google/gcal/timezone");
-const zones=process.env.GOOGLE_TEST_ZONES!.split(",");
+const zones=new Set([...process.env.GOOGLE_TEST_ZONES!.split(","),...Intl.supportedValuesOf("timeZone")]);
 delete process.env.GOOGLE_TEST_ZONES;
 const {registerGCalCommands}=await import("../../src/plugins/google/gcal/commands");
 const cases=[
@@ -232,6 +232,11 @@ try {
     await check(["create",id,"--summary","Series","--from",start,"--to",end,"--rrule","RRULE:FREQ=DAILY"]);
     await check(["update",id,"single","--rrule","RRULE:FREQ=DAILY"]);
   }
+  // Intl accepts retired links that no longer appear in the IANA database.
+  for(const zone of ["US/Pacific-New","Canada/East-Saskatchewan"," us/pacific-new ","CANADA/EAST-SASKATCHEWAN"]){
+    await check(["create","--summary","Series","--from",start,"--to",end,"--rrule","RRULE:FREQ=WEEKLY","--timezone",zone]);
+    await check(["update","primary","abc","--from",start,"--timezone",zone]);
+  }
   for(const id of ["oldseries","typedtime"]){
     await check(["update","primary",id,"--add-attendee","a@example.org","--add-attendee","new@example.org"]);
     await check(["update","primary",id,"--timezone","UTC"]);
@@ -245,7 +250,8 @@ try {
     ["respond","primary","abc","--status","maybe"],
     ["update","primary","abc","--attendee","a","--add-attendee","b"],
     ["update","primary","abc","--timezone","Factory"],
-    ["update","primary","abc","--timezone","Mars/Olympus"],
+    ...["Mars/Olympus","+01:00","Europe/Nowhere","CET+1","","Europe/","../etc","US/Pacific-New/","Canada/East-Saskatchewan2"]
+      .map(zone=>["update","primary","abc","--timezone",zone]),
     ["freebusy","\ufeff, ,","--from",start,"--to",end],
     ["create","--summary","Demo","--from",start,"--to",end,"--reminder","popup:"],
   ])await check(args,{invalid:true});
@@ -295,5 +301,5 @@ try {
   for(const zone of zones){
     await check(["update","primary","abc","--timezone",zone],{invalid:!isIanaTimeZone(zone)});
   }
-  console.log("Matched "+zones.length+" embedded time zone names against Bun");
+  console.log("Matched "+zones.size+" embedded and Intl time zone names against Bun");
 } finally {setSystemTime();server.stop(true);}
