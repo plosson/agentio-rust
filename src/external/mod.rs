@@ -303,17 +303,6 @@ pub fn register(cat: &mut Value, raw: &[&str]) -> Result<bool> {
     crate::dynamic::install(cat, rows, &profiles, docs);
     Ok(found)
 }
-fn camel(k: &str) -> String {
-    let mut segments = k.split('-');
-    let mut out = segments.next().unwrap_or("").to_owned();
-    for s in segments {
-        if let Some(c) = s.chars().next() {
-            out.push(c.to_ascii_uppercase());
-            out.push_str(&s[c.len_utf8()..])
-        }
-    }
-    out
-}
 fn options(a: &Args, cat: &Value) -> Value {
     let path = format!("agentio {}", a.path.join(" "));
     let mut o = json!({});
@@ -328,14 +317,14 @@ fn options(a: &Args, cat: &Value) -> Value {
         let k = text(flag, "long").trim_start_matches('-');
         if let Some(name) = k.strip_prefix("no-") {
             if !flags.iter().any(|f| f["long"] == format!("--{name}")) {
-                o[camel(name)] = true.into()
+                o[option_key(name)] = true.into()
             }
         } else if flag["repeatable"] != true
             && let Some(v) = cat["pluginDefaults"][&path]
                 .get(text(flag, "long"))
                 .or_else(|| flag.get("defaultValue"))
         {
-            o[camel(k)] = v.clone()
+            o[option_key(k)] = v.clone()
         }
     }
     for (name, bare) in &a.supplied {
@@ -346,10 +335,10 @@ fn options(a: &Args, cat: &Value) -> Value {
             continue;
         };
         if let Some(key) = name.strip_prefix("no-") {
-            o[camel(key)] = false.into();
+            o[option_key(key)] = false.into();
             continue;
         }
-        o[camel(name)] = if flag["repeatable"] == true || flag["variadic"] == true {
+        o[option_key(name)] = if flag["repeatable"] == true || flag["variadic"] == true {
             json!(a.flags.get(name))
         } else if *bare {
             true.into()

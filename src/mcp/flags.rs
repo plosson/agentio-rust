@@ -36,18 +36,43 @@ fn ty(v: &Value) -> &str {
 }
 fn json_arg(v: &str, flag: &str) -> Result<Value> {
     let s = if let Some(path) = v.strip_prefix('@') {
-        String::from_utf8_lossy(&std::fs::read(path)?).into_owned()
+        paths::input_file(path)?
     } else {
         v.into()
     };
     serde_json::from_str(&s).map_err(|_| invalid(format!("Invalid JSON for --{flag}")))
 }
 fn label(v: &Value) -> String {
-    v.as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| v.to_string())
+    match v {
+        Value::Number(n) => decimal_string(n.as_f64().unwrap()),
+        Value::Array(values) => join_choices(values, ","),
+        _ => js_label(v),
+    }
 }
-fn scalar(v: &str, schema: &Value, flag: &str) -> Result<Value> {
+fn join_choices(values: &[Value], separator: &str) -> String {
+    values
+        .iter()
+        .map(|v| if v.is_null() { String::new() } else { label(v) })
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+fn convert(values: &[String], schema: &Value, flag: &str) -> Result<Value> {
+    let v = values.last().expect("supplied CLI option");
+    if ty(schema) == "array" {
+        if values.len() == 1 && v.trim_start_matches(js_space).starts_with('[') {
+            return json_arg(v, flag);
+        }
+        let item = &schema["items"];
+        if item.is_null() {
+            return Ok(json!(values));
+        }
+        return values
+            .iter()
+            .map(|s| convert(std::slice::from_ref(s), item, flag))
+            .collect::<Result<Vec<_>>>()
+            .map(Value::Array);
+    }
+    let v = v.as_str();
     let err = |what: &str| invalid(format!("--{flag} must be {what}"));
     let out = match ty(schema) {
         kind @ ("integer" | "number") => {
@@ -84,10 +109,7 @@ fn scalar(v: &str, schema: &Value, flag: &str) -> Result<Value> {
             }
         })
     {
-        return Err(err(&format!(
-            "one of {}",
-            choices.iter().map(label).collect::<Vec<_>>().join(", ")
-        )));
+        return Err(err(&format!("one of {}", join_choices(choices, ", "))));
     }
     Ok(out)
 }
@@ -144,7 +166,16 @@ pub fn bindings(tool: &Value) -> Vec<Binding<'_>> {
 pub fn parse(metadata: Value, raw: &[&str]) -> Result<(Args, Value)> {
     let path = text(&metadata, "command");
     let cat = json!({"docs":{"commands":[metadata]},"syntax":{(path):metadata["argumentDetails"]}});
-    let a = Args::parse(&cat, raw)?;
+    // Commander stores values under the camel-cased option key. Bind before
+    // accumulating variadic values so aliases like x1 and x-1 keep input order.
+    let a = if matches!(raw[1], "tools" | "refresh" | "call") {
+        Args::parse(&cat, raw)?
+    } else {
+        Args::parse_with_keys(&cat, raw, |flag| match flag {
+            "input-json" => flag.to_owned(),
+            _ => option_key(flag),
+        })?
+    };
     crate::update::maybe(&a.path);
     let mut args = json!({});
     if !matches!(raw[1], "tools" | "refresh")
@@ -182,24 +213,8 @@ pub fn arguments(a: &Args, bindings: &[Binding], mut args: Value) -> Result<Valu
         required,
     } in bindings
     {
-        if let Some(v) = a.get(flag) {
-            let values = &a.flags[flag];
-            args[*name] = if ty(property) == "array" {
-                if values.len() == 1 && v.trim_start_matches(js_space).starts_with('[') {
-                    json_arg(v, flag)?
-                } else {
-                    let default = json!({"type":"string"});
-                    let item = property.get("items").unwrap_or(&default);
-                    Value::Array(
-                        values
-                            .iter()
-                            .map(|s| scalar(s, item, flag))
-                            .collect::<Result<_>>()?,
-                    )
-                }
-            } else {
-                scalar(v, property, flag)?
-            };
+        if let Some(values) = a.flags.get(&option_key(flag)) {
+            args[*name] = convert(values, property, flag)?;
         }
         if *required && args.get(*name).is_none() {
             missing.push(format!("--{flag}"))
@@ -225,8 +240,16 @@ impl Binding<'_> {
     }
     pub fn description(&self) -> String {
         let mut parts = vec![];
-        if let Some(line) = text(self.property, "description").lines().next() {
-            parts.push(line.trim().to_owned())
+        if js_truthy(&self.property["description"]) {
+            let description = label(&self.property["description"]);
+            parts.push(
+                description
+                    .split('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_matches(js_space)
+                    .to_owned(),
+            );
         }
         if let Some(values) = self.property["enum"].as_array() {
             parts.push(format!(
@@ -243,10 +266,11 @@ impl Binding<'_> {
         if self.required {
             parts.push("required".into())
         }
-        if parts.is_empty() {
+        let description = parts.join(" - ");
+        if description.is_empty() {
             self.name.into()
         } else {
-            parts.join(" - ")
+            description
         }
     }
 }

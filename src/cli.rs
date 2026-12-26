@@ -35,6 +35,19 @@ pub(crate) fn js_space(c: char) -> bool {
     c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
 }
 
+// Commander exposes a flag through its camel-cased attribute name.
+pub(crate) fn option_key(k: &str) -> String {
+    let mut segments = k.split('-');
+    let mut out = segments.next().unwrap_or("").to_owned();
+    for s in segments {
+        if let Some(c) = s.chars().next() {
+            out.push(c.to_ascii_uppercase());
+            out.push_str(&s[c.len_utf8()..])
+        }
+    }
+    out
+}
+
 pub(crate) fn js_truthy(value: &Value) -> bool {
     match value {
         Value::Null | Value::Bool(false) => false,
@@ -183,6 +196,13 @@ impl Args {
             .ok_or_else(|| invalid("Missing argument"))
     }
     pub fn parse(cat: &Value, raw: &[&str]) -> Result<Self> {
+        Self::parse_with_keys(cat, raw, str::to_owned)
+    }
+    pub(crate) fn parse_with_keys(
+        cat: &Value,
+        raw: &[&str],
+        key_for: impl Fn(&str) -> String,
+    ) -> Result<Self> {
         let mut args = Self::default();
         let mut rest = raw;
         let mut path = "agentio".to_string();
@@ -334,7 +354,7 @@ impl Args {
                     && inline.is_none()
                     && rest.len() == tail.len());
             args.supplied.push((name.into(), bare));
-            args.flags.entry(name.into()).or_default().extend(values);
+            args.flags.entry(key_for(name)).or_default().extend(values);
         }
         if help {
             return Err(Error("CLI_HELP", args.path.join(" ")));
@@ -342,7 +362,7 @@ impl Args {
         for opt in options {
             if opt["required"] == true
                 && let Some(long) = opt["long"].as_str()
-                && !args.has(long.trim_start_matches('-'))
+                && !args.has(&key_for(long.trim_start_matches('-')))
             {
                 return Err(syntax(format!(
                     "required option '{}' not specified",

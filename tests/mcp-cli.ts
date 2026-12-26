@@ -36,6 +36,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(method==="initialize")return reply({protocolVersion:"2025-03-26",serverInfo:{name:"Legacy"}},{"mcp-session-id":"session-"+(++attempt)});
  if(method==="notifications/initialized")return new Response(null,{status:202});
  if(method==="tools/list"){
+   if(scenario==="binding")return reply({tools:[{name:"convert",inputSchema:{type:"object",properties:{
+     arr1:{type:"array",items:{type:"integer"}},"arr-1":{type:"array",items:{type:"integer"}},
+     matrix:{type:"array",items:{type:"array",items:{type:"integer"}}},
+     switches:{type:"array",items:{type:"array",items:{type:"boolean"}}},
+     records:{type:"array",items:{type:"object"}},items:{type:"array",items:null},
+     group:{type:"string",enum:["a",null,{},["b","c"]]},meta:{type:"object"},
+     sample:{type:"number",enum:[1e-6,1.5,null]},word:{type:"string",description:"\ufeff Label \ufeff\nMore"},
+     empty:{type:"string",description:"  "},x1:{type:"string"},"x-1":{type:"string"},
+     numbers:{type:"array",items:{type:"integer"}},enabled:{type:"boolean"},
+   }}}]});
    if(scenario==="bad-flags")return reply({tools:[{name:"numbers",inputSchema:{properties:{"2":{type:"number"}}}}]});
    if(scenario==="catalog-numeric"||scenario==="catalog-equivalent"){
      const schema=scenario==="catalog-numeric"?'{"type":"object","properties":{"size":{"type":"number","minimum":1.0,"multipleOf":1e-6,"default":{"3":{},"2":{}}}}}':'{"type":"object","properties":{"size":{"type":"number","minimum":1,"multipleOf":0.000001,"default":{"2":{},"3":{}}}}}';
@@ -199,6 +209,23 @@ try {
    if(data.config.mcp.demo.catalog.ttlMs!==2000){failures++;console.error("missing ttl",env.AGENTIO_HOME);}
  }
  assert.equal(saved[1],saved[0],"stored MCP catalogs including field order");
+ // Schema conversion and argument merging on the actual JSON-RPC wire.
+ await check(["mcp","add","binding",url,"--bearer","fixture"],"binding");
+ await check(["binding","convert","--help"]);
+ await check(["docs","--service","binding","--format","json"]);
+ for(const flags of [
+   ["--arr1","1","2","--arr-1","3"],["--arr-1","3","--arr1","1","2","--arr-1","4"],
+   ["--numbers","1","2","--numbers","[3,4]"],["--numbers","--enabled"],
+   ["--matrix","1","[2,3]","4"],["--records","{}","[]"],["--word","yes","--word","no"],
+   ["--input-json","@missing.json"],["--meta","@"],["--meta","@./missing.json"],
+   ["--matrix","1","2"],["--matrix","[1,2]","[3,4]"],["--matrix","[[1,2],[3,4]]"],["--matrix","1","bad"],
+   ["--switches","true","0"],["--switches","1","bad"],["--items","alpha","beta"],
+   ["--group","[object Object]"],["--group","b,c"],["--group","other"],["--sample","2"],["--sample","1e-6"],
+   ["--meta","@"+home+"/missing.json"],["--input-json","@"+home],["--records","@"+home+"/missing.json"],
+   ["--numbers=1","2","3"],["--numbers","1","--numbers=2","3"],["--numbers","1","--numbers","2","3"],
+   ["--x1","first"],["--x-1","second"],["--x1","first","--x-1","second"],["--x-1","second","--x1","first"],
+   ["--enabled","false","--enabled"],["--enabled","--enabled","0"],
+ ])await check(["binding","convert",...flags,"--json"]);
  // A local catalog can predate today's hub write schema. A valid tool
  // must remain discoverable before refreshing the catalog or signing in.
  for(const env of envs){

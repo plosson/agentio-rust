@@ -37,10 +37,12 @@ pub(crate) fn file_error(path: &Path, op: &str, err: std::io::Error) -> Error {
         PermissionDenied => "EACCES: permission denied",
         _ => return Error("UNKNOWN_ERROR", err.to_string()),
     };
-    Error(
-        "UNKNOWN_ERROR",
-        format!("{reason}, {op} '{}'", path.display()),
-    )
+    let detail = if path.as_os_str().is_empty() {
+        format!("{reason}, {op}")
+    } else {
+        format!("{reason}, {op} '{}'", path.display())
+    };
+    Error("UNKNOWN_ERROR", detail)
 }
 
 pub(crate) fn input_file(path: impl AsRef<std::path::Path>) -> Result<String> {
