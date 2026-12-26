@@ -209,8 +209,12 @@ pub(super) fn resolve(
     let ids = rows
         .iter()
         .filter(|m| !export || has_attachments(m))
-        .filter_map(|m| nonempty(&m["sender"], "name"))
-        .filter(|&name| !users[name].is_object() && seen.insert(name))
+        .map(|m| &m["sender"]["name"])
+        .filter(|name| js_truthy(name))
+        .filter(|name| {
+            name.as_str()
+                .is_none_or(|id| !users[id].is_object() && seen.insert(id))
+        })
         .collect::<Vec<_>>();
     if ids.is_empty() {
         return;
@@ -218,7 +222,9 @@ pub(super) fn resolve(
     let mut data = directory(ctx, people, false)
         .unwrap_or_else(|_| path(ctx).map(|p| cached(&p)).unwrap_or_default());
     let mut missing = Vec::new();
-    for name in ids {
+    // A non-string name triggers directory refresh but cannot be used
+    // to construct a People resource path.
+    for name in ids.into_iter().filter_map(Value::as_str) {
         if data["users"][name].is_object() {
             users[name] = data["users"][name].take();
         } else {
@@ -232,7 +238,9 @@ pub(super) fn resolve(
             &format!("/people/{}?personFields=names,emailAddresses", enc(id)),
         )
         .ok()?;
-        nonempty(&p["names"][0], "displayName")?;
+        if !js_truthy(&p["names"][0]["displayName"]) {
+            return None;
+        }
         user(&p)
     });
     for (name, entry) in found {

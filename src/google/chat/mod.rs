@@ -263,11 +263,17 @@ fn malformed(message: &str) -> Error {
 fn list_error(e: Error) -> Error {
     api_error((0, e), "list messages", SPACE_HINT)
 }
+// Chat tests .length before copying optional collections. Strings count
+// UTF-16 code units, and objects can supply their own length property.
+fn field_length(value: &Value) -> Option<Value> {
+    match value {
+        Value::Array(a) if !a.is_empty() => Some(a.len().into()),
+        Value::String(s) if !s.is_empty() => Some(s.encode_utf16().count().into()),
+        _ => value.get("length").filter(|v| js_truthy(v)).cloned(),
+    }
+}
 fn has_attachments(m: &Value) -> bool {
-    let a = &m["attachment"];
-    !items(m, "attachment").is_empty()
-        || a.as_str().is_some_and(|s| !s.is_empty())
-        || js_truthy(&a["length"])
+    field_length(&m["attachment"]).is_some()
 }
 fn map_message(m: &Value, users: &Value) -> Result<Value> {
     if has_attachments(m) && !m["attachment"].is_array() {
@@ -275,25 +281,43 @@ fn map_message(m: &Value, users: &Value) -> Result<Value> {
             "msg.attachment.map is not a function. (In 'msg.attachment.map(mapAttachment)', 'msg.attachment.map' is undefined)",
         ));
     }
-    let created = nonempty(m, "createTime")
-        .map(str::to_owned)
-        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
-    let mut v = json!({"name":text(m,"name"),"createTime":created,"updateTime":nonempty(m,"lastUpdateTime").unwrap_or(&created)});
-    if let Some(msg) = nonempty(m, "text") {
-        v["text"] = msg.into();
-    }
-    if let Some(name) = nonempty(&m["sender"], "name") {
-        let u = &users[name];
-        let display = nonempty(u, "displayName")
-            .or_else(|| nonempty(&m["sender"], "displayName"))
-            .unwrap_or(name);
-        v["sender"] = json!({"name":name,"displayName":display});
-        if let Some(email) = nonempty(u, "email") {
-            v["sender"]["email"] = email.into();
+    let created = m
+        .get("createTime")
+        .filter(|v| js_truthy(v))
+        .cloned()
+        .unwrap_or_else(|| {
+            chrono::Utc::now()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                .into()
+        });
+    let updated = m
+        .get("lastUpdateTime")
+        .filter(|v| js_truthy(v))
+        .unwrap_or(&created);
+    let mut v = json!({"name":"","createTime":created,"updateTime":updated});
+    for key in ["name", "text"] {
+        if js_truthy(&m[key]) {
+            v[key] = m[key].clone();
         }
     }
-    if let Some(name) = nonempty(&m["thread"], "name") {
-        v["thread"] = json!({"name":name});
+    let sender = &m["sender"];
+    let name = &sender["name"];
+    if js_truthy(name) {
+        let cached = name
+            .as_str()
+            .and_then(|id| users.get(id))
+            .unwrap_or(&Value::Null);
+        let display = [&cached["displayName"], &sender["displayName"]]
+            .into_iter()
+            .find(|v| js_truthy(v))
+            .unwrap_or(name);
+        v["sender"] = json!({"name":name,"displayName":display});
+        if let Some(email) = cached.get("email") {
+            v["sender"]["email"] = email.clone();
+        }
+    }
+    if js_truthy(&m["thread"]["name"]) {
+        v["thread"] = json!({"name":m["thread"]["name"]});
     }
     let mut files = vec![];
     for a in items(m, "attachment") {
@@ -328,7 +352,7 @@ fn map_message(m: &Value, users: &Value) -> Result<Value> {
         v["attachment"] = files.into();
     }
     for key in ["cardsV2", "annotations", "attachedGifs"] {
-        if !items(m, key).is_empty() {
+        if field_length(&m[key]).is_some() {
             v[key] = m[key].clone();
         }
     }
@@ -361,53 +385,60 @@ fn markers(m: &Value) -> Result<Vec<String>> {
         result.push(format!("[attachment: {label}{detail}]"));
     }
     for (key, label) in [("cardsV2", "cards"), ("attachedGifs", "gif")] {
-        let n = items(m, key).len();
-        if n > 0 {
-            result.push(format!("[{label}: {n}]"));
+        if let Some(n) = field_length(&m[key]) {
+            result.push(format!("[{label}: {}]", js_label(&n)));
         }
     }
     Ok(result)
 }
+fn snippet(value: &Value) -> Result<String> {
+    if let Some(text) = value.as_str() {
+        let units = text.encode_utf16().take(101).collect::<Vec<_>>();
+        return Ok(if units.len() > 100 {
+            format!("{}...", String::from_utf16_lossy(&units[..100]))
+        } else {
+            text.to_owned()
+        });
+    }
+    if field_length(value)
+        .as_ref()
+        .and_then(numeric_value)
+        .is_some_and(|n| n > 100.)
+    {
+        let err = response::invalid_method("msg.text.substring", "0, 100");
+        return Err(malformed(&err.1));
+    }
+    Ok(js_label(value))
+}
 fn print_message(m: &Value, index: Option<usize>) -> Result<()> {
     let pad = if let Some(i) = index {
-        println!("[{}] {}", i + 1, text(m, "name"));
+        println!("[{}] {}", i + 1, js_field(m, "name"));
         "    "
     } else {
-        println!("ID: {}", text(m, "name"));
+        println!("ID: {}", js_field(m, "name"));
         ""
     };
     if m["sender"].is_object() {
-        let s = &m["sender"];
-        println!(
-            "{pad}From: {}{}",
-            s["displayName"].as_str().unwrap_or("Unknown"),
-            s["email"]
-                .as_str()
-                .map(|s| format!(" <{s}>"))
-                .unwrap_or_default()
-        )
+        let sender = &m["sender"];
+        let mut from = field_or(sender, "displayName", "Unknown");
+        if js_truthy(&sender["email"]) {
+            from.push_str(&format!(" <{}>", js_field(sender, "email")));
+        }
+        println!("{pad}From: {from}");
     }
-    let msg = text(m, "text");
+    let msg = &m["text"];
     if index.is_none() {
-        println!("Date: {}", text(m, "createTime"));
-        opt(&m["thread"], "name", "Thread");
+        println!("Date: {}", js_field(m, "createTime"));
+        optional_field(&m["thread"], "name", "Thread");
+    } else if js_truthy(msg) {
+        println!("    > {}", snippet(msg)?);
     }
     let markers = markers(m)?;
-    if index.is_none() {
-        if !msg.is_empty() || !markers.is_empty() {
-            println!("---")
+    if index.is_none() && (js_truthy(msg) || !markers.is_empty()) {
+        println!("---");
+        if js_truthy(msg) {
+            println!("{}", js_label(msg));
         }
-        if !msg.is_empty() {
-            println!("{msg}")
-        }
-    } else if !msg.is_empty() {
-        let units = msg.encode_utf16().take(101).collect::<Vec<_>>();
-        let snippet = if units.len() > 100 {
-            format!("{}...", String::from_utf16_lossy(&units[..100]))
-        } else {
-            msg.to_owned()
-        };
-        println!("    > {snippet}");
     }
     for marker in markers {
         println!("{pad}{marker}");
@@ -424,7 +455,7 @@ fn print_message(m: &Value, index: Option<usize>) -> Result<()> {
         }
     }
     if index.is_some() {
-        println!("    Date: {}\n", text(m, "createTime"))
+        println!("    Date: {}\n", js_field(m, "createTime"))
     }
     Ok(())
 }
@@ -501,6 +532,9 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
                 Value::Null,
             )
             .map_err(get_error)?;
+        if !js_truthy(&msg) {
+            return Err(get_error((0, malformed("Message not found"))));
+        }
         directory::resolve(ctx, people, std::slice::from_ref(&msg), false, &mut users);
         let v = map_message(&msg, &users).map_err(|e| get_error((0, e)))?;
         if as_json {
@@ -592,7 +626,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
     for m in &mut rows {
         *m = map_message(m, &users).map_err(list_error)?;
     }
-    let last_time = rows.last().map(|m| text(m, "createTime").to_owned());
+    let last_time = rows.last().map(|m| js_field(m, "createTime"));
     if as_json {
         println!("{}", js_json(&Value::Array(rows), true));
     } else if rows.is_empty() {

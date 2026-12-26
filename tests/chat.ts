@@ -17,6 +17,18 @@ const msg={name:"spaces/team/messages/m1",createTime:stamp,lastUpdateTime:stamp,
     {name:"spaces/team/messages/m1/attachments/one",contentName:"Plan",contentType:"application/pdf",source:"DRIVE_FILE",driveDataRef:{driveFileId:"doc",ignored:true}},
     {name:"spaces/team/messages/m1/attachments/two",attachmentDataRef:{resourceName:"media/file",attachmentUploadToken:"private"},downloadUri:"fixture",thumbnailUri:"thumb"}
   ],cardsV2:[{cardId:"one"},{cardId:"two"}],annotations:[{type:"USER_MENTION"}],attachedGifs:[{uri:"gif"}]};
+const messageCases:Record<string,unknown>={
+  typedmsg:{name:42,createTime:1234,lastUpdateTime:true,text:17,thread:{name:[1,2]},sender:{name:"users/unavailable",displayName:42}},
+  richmsg:{name:"rich",createTime:stamp,text:["first","second"],cardsV2:"📫",annotations:{length:2},attachedGifs:{length:"3"}},
+  emptymsg:{name:0,createTime:stamp,lastUpdateTime:0,text:false,thread:{name:false},sender:{name:0},cardsV2:{length:0}},
+  longmsg:{name:"long",createTime:stamp,text:{length:101}},
+  cutmsg:{name:"cut",createTime:stamp,text:"a".repeat(99)+"📫xyz"},
+  badmarker:{name:"marker",createTime:stamp,text:"before marker",attachment:[{name:42}]},
+  cachename:{name:"cached",createTime:stamp,sender:{name:"users/1",displayName:"original"}},
+  lookupmsg:{name:"person",createTime:stamp,sender:{name:"users/typedperson",displayName:"Original"}},
+  mixedmsg:{...msg,name:"mixed",text:"A short note",lastUpdateTime:"2026-03-10T12:05:00Z"},
+  typeduser:{name:"typed",createTime:stamp,sender:{name:77,displayName:"original"}},
+};
 const second={name:"spaces/team/messages/m2",createTime:stamp,sender:{name:"users/2"},text:"",cardsV2:[{cardId:"sample"}],attachment:[]};
 const person=(id:string,name:string)=>({resourceName:"people/"+id,names:[{displayName:name}],emailAddresses:[{value:name.toLowerCase()+"@example.org"}]});
 const directoryPages:Record<string,unknown>={
@@ -201,6 +213,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       pending--;
       return id==="32"?fail(404):Response.json(person(id,"User"+id));
     }
+    if(id==="typedperson")return Response.json({names:[{displayName:42}],emailAddresses:[{value:null}]});
     if(id==="broken")return new Response("bad json");
     if(id==="email")return Response.json({emailAddresses:[{value:"user@example.org"}]});
     if(path.endsWith("/1"))return Response.json({});
@@ -217,6 +230,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json(spacesPage);
   }
   if(path.endsWith("/spaces"))return Response.json(q.has("pageToken")?{spaces:[room]}:{spaces:[{name:"spaces/dm",spaceType:"DIRECT_MESSAGE",type:"ROOM"}],nextPageToken:"next"});
+  if(Object.hasOwn(messageCases,path.split("/").pop()!) && !path.includes("/messages/"))return Response.json(room);
   if(path.endsWith("/tokenpage")||path.endsWith("/samepage")||Object.hasOwn(pageCases,path.split("/").pop()!))return Response.json(room);
   if(path.endsWith("/members")){
     const key=path.split("/").at(-2)!;
@@ -238,6 +252,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/partial")||path.endsWith("/team")||path.endsWith("/empty")||path.endsWith("/denied"))return Response.json(room);
   if(path.endsWith("/messages")){
     const space=path.split("/").at(-2)!;
+    if(Object.hasOwn(messageCases,space))return Response.json({messages:[messageCases[space]]});
     if(space==="stringpage" && q.has("pageToken"))return Response.json(null);
     if(Object.hasOwn(malformed,space))return Response.json(malformed[space]);
     if(space==="tokenpage")return Response.json(q.has("pageToken")?{messages:[second]}:{nextPageToken:42});
@@ -277,6 +292,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.includes("/empty/"))return Response.json({});
     return Response.json(q.has("pageToken")?{messages:[second]}:{messages:[msg],nextPageToken:"next"});
   }
+  if(path.endsWith("/missingbody")||path.endsWith("/falsebody"))return Response.json(path.endsWith("/falsebody")?false:null);
+  if(path.includes("/messages/") && Object.hasOwn(messageCases,path.split("/").pop()!))return Response.json(messageCases[path.split("/").pop()!]);
   if(path.endsWith("/typed-files"))return Response.json({...second,attachment:Object.values(references)});
   if(path.endsWith("/badfiles"))return Response.json(malformed.badfiles.messages[0]);
   if(path.endsWith("/nullfile"))return Response.json(malformed.nullfile.messages[0]);
@@ -325,6 +342,13 @@ async function check(args:string[],options:any={},seed:any=null){
   count++;
 }
 try{
+  for(const key of ["missingbody","falsebody"])await check(["get",key,"--space","team"]);
+  for(const key of Object.keys(messageCases)){
+    for(const args of [["get",key,"--space","team"],["list","--space",key]]){
+      const seed=key==="cachename"?{fetchedAt:new Date().toISOString(),users:{"users/1":{displayName:42,email:""}}}:null;
+      for(const format of [[],["--format","json"]])await check([...args,...format],{},seed);
+    }
+  }
   for(spacesPage of [null,{spaces:{}},{spaces:[null]},{spaces:"ab"},{nextPageToken:42}]){
     await check(["spaces"]);
   }
