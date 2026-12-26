@@ -1,3 +1,4 @@
+import {tokenVariants} from "./hub-token";
 import {interruptedProvider} from "./interrupted-provider";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync} from "node:fs";
@@ -120,6 +121,16 @@ try{
       const result=await run(reference,[origin]);
       assert(!result.err.includes(stored));
       assert.deepEqual(replacements.splice(0),[same?stored:undefined]);
+    }
+    count++;
+  }
+  for(const variant of tokenVariants(issued)){
+    stored=variant;
+    writeFileSync(env.AGENTIO_HOME+"/token",stored);
+    for(const reference of [true,false]){
+      const result=await run(reference,[origin]);
+      assert(!result.err.includes(stored));
+      assert.deepEqual(replacements.splice(0),[stored]);
     }
     count++;
   }

@@ -1,6 +1,5 @@
 use crate::services::{self, encode_component, fetch_text};
 use crate::{cli::*, keys, plugins, vault};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde_json::{Value, json};
 use std::{env, fs, path::Path, time::Duration};
 use zeroize::Zeroizing;
@@ -172,23 +171,13 @@ impl Hub {
                 "Malformed AGENTIO_TOKEN\nSuggestion: Paste the token exactly as the hub showed it",
             )
         };
-        let parts = token.split('.').collect::<Vec<_>>();
-        let ["agio1", meta, secret] = parts.as_slice() else {
-            return Err(malformed());
-        };
-        let meta: Value = serde_json::from_slice(&B64.decode(meta).map_err(|_| malformed())?)
-            .map_err(|_| malformed())?;
-        if secret.is_empty() || meta["v"] != 1 || !meta["kid"].is_string() {
-            return Err(malformed());
-        }
-        let base = meta["url"].as_str().ok_or_else(malformed)?;
-        keys::origin(base)?;
+        let url = keys::decode_token(&token).ok_or_else(malformed)?.url;
+        keys::origin(&url)?;
         // A reverse proxy can mount the API under a path in the token.
         // Query strings and fragments would swallow the appended route.
-        if base.contains(['?', '#', '\\']) {
+        if url.contains(['?', '#', '\\']) {
             return Err(invalid("Invalid hub URL"));
         }
-        let url = base.to_owned();
         Ok(Self {
             url,
             token,

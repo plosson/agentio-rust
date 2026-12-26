@@ -1,3 +1,4 @@
+import {tokenVariants} from "./hub-token";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,statSync,writeFileSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
@@ -15,13 +16,15 @@ let calls:string[]=[];
 const hub=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   const path=new URL(req.url).pathname;
   const source=req.headers.get("authorization")==="Bearer "+stored?"file":
-    req.headers.get("authorization")==="Bearer "+override?"env":"unknown";
+    overrides.has(req.headers.get("authorization")??"")?"env":"unknown";
   calls.push(req.method+" "+path+" "+source);
   if(path!=="/v1/profiles"||source==="unknown")return new Response(null,{status:401});
   return Response.json({profiles:[{service:"secrets",name:source,readOnly:true,hasCredentials:true}],canManageProfiles:source==="env"});
 }});
 const token=(kid:string)=>"agio1."+Buffer.from(JSON.stringify({v:1,url:hub.url.origin,kid})).toString("base64url")+".demo";
 const stored=token("stored"),override=token("override");
+const variants=tokenVariants(override);
+const overrides=new Set([override,...variants].map(value=>"Bearer "+value));
 const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
 async function run(command:string[],args:string[],value=""){
   calls=[];
@@ -44,6 +47,11 @@ async function exercise(cmd:string[]){
     await add(["vault","status","--json"],value);
     await add(["profile","list","--json"],value);
     await add(["doctor"],value);
+  }
+  for(const value of variants){
+    await add(["profile","list"],value);
+    assert.equal(rows.at(-1).code,0,rows.at(-1).err);
+    assert.deepEqual(rows.at(-1).calls,["GET /v1/profiles env"]);
   }
   for(const path of paths){
     await add(["fixture",...path.split(" ")]);

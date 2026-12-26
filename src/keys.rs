@@ -489,6 +489,55 @@ pub fn run(home: std::path::PathBuf, a: &Args, op: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct TokenParts<'a> {
+    pub url: String,
+    pub kid: String,
+    pub secret: &'a str,
+}
+
+// Decode the shared wire format for both the client and the daemon. The
+// client checks the destination separately. Only the daemon verifies the
+// secret against the selected key, including for device replacements.
+pub(crate) fn decode_token(token: &str) -> Option<TokenParts<'_>> {
+    let mut parts = token.trim_matches(js_space).split('.');
+    if parts.next()? != "agio1" {
+        return None;
+    }
+    let encoded = parts.next()?;
+    let secret = parts.next()?;
+    if parts.next().is_some() || secret.is_empty() {
+        return None;
+    }
+    let engine = if encoded.ends_with('=') {
+        base64::engine::general_purpose::URL_SAFE
+    } else {
+        B64
+    };
+    let meta = parse_bounded(&engine.decode(encoded).ok()?).ok()?;
+    if meta["v"].as_f64() != Some(1.) {
+        return None;
+    }
+    Some(TokenParts {
+        url: meta["url"].as_str()?.to_owned(),
+        kid: meta["kid"].as_str()?.to_owned(),
+        secret,
+    })
+}
+
+#[test]
+fn token_metadata_requires_numeric_version_and_string_fields() {
+    for meta in [
+        json!({"v":"1","url":"https://example.test","kid":"key"}),
+        json!({"v":true,"url":"https://example.test","kid":"key"}),
+        json!({"v":2,"url":"https://example.test","kid":"key"}),
+        json!({"v":1,"url":false,"kid":"key"}),
+        json!({"v":1,"url":"https://example.test","kid":null}),
+    ] {
+        let encoded = B64.encode(meta.to_string());
+        assert!(decode_token(&format!("agio1.{encoded}.fixture")).is_none());
+    }
+}
+
 fn issue(k: &mut Value, url: &str) -> String {
     let secret = random::<32>();
     k["secretHash"] = format!("{:x}", Sha256::digest(secret.as_bytes())).into();

@@ -1,3 +1,4 @@
+import {tokenVariants} from "./hub-token";
 import assert from "node:assert/strict";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
 import {existsSync,mkdtempSync,readFileSync,writeFileSync} from "node:fs";
@@ -82,6 +83,11 @@ async function exercise(cmd:string[]){
   assert.equal(first.key.name,"lab");
   assert.equal(first.key.requestsPerMinute,120);
   assert.deepEqual(first.key.allowedProfiles,["secrets/one"]);
+  const variants=tokenVariants(first.token);
+  for(const token of variants){
+    const result=await call("/v1/profiles",undefined,"GET",200,token);
+    assert.deepEqual(result.profiles.map((p:any)=>p.name),["one"]);
+  }
   const path=keys+"/"+first.key.id;
   for(const patch of [{name:"edited",requestsPerMinute:0,canManageProfiles:true},{readOnly:true,requestsPerMinute:400},{allowedProfiles:"*",requestsPerMinute:null}]){
     const changed=await call(path,patch,"PATCH");
@@ -94,7 +100,7 @@ async function exercise(cmd:string[]){
   for(const invalid of [{name:"\uFEFF"},{name:""},{nameIsDefault:"yes"},{scopes:[]},{scopes:[3]},{scopes:Array(17).fill("profiles:read")},{scopes:["x","y","x"]}]){
     await call(device,{name:"client",...invalid},"POST",400);
   }
-  const start=await call(device,{name:"workstation",nameIsDefault:true,replaces:first.token,scopes:["profiles:manage","profiles:read","profiles:read"]},"POST",201);
+  const start=await call(device,{name:"workstation",nameIsDefault:true,replaces:variants.at(-1),scopes:["profiles:manage","profiles:read","profiles:read"]},"POST",201);
   const later=await call(device,{name:"laptop"},"POST",201);
   const code=auth+"/"+start.userCode.toLowerCase().replace("-","%20");
   const pending=await call(code);
@@ -107,6 +113,7 @@ async function exercise(cmd:string[]){
   record(next.key);
   assert.notEqual(next.token,first.token);
   await call("/v1/profiles",undefined,"GET",401,first.token);
+  for(const token of variants)await call("/v1/profiles",undefined,"GET",401,token);
   await call("/v1/profiles",undefined,"GET",200,next.token);
   const stale=await call(code);
   assert.equal(stale.name,"workstation");

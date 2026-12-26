@@ -30,18 +30,10 @@ use transport::{Request, Server};
 pub(crate) const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 
 fn token_proof(token: &str) -> Option<(String, String)> {
-    let mut parts = token.trim().split('.');
-    if parts.next()? != "agio1" {
-        return None;
-    }
-    let meta: Value = serde_json::from_slice(&B64.decode(parts.next()?).ok()?).ok()?;
-    let secret = parts.next()?;
-    if parts.next().is_some() || secret.is_empty() || meta["v"] != 1 || !meta["url"].is_string() {
-        return None;
-    }
+    let parts = crate::keys::decode_token(token)?;
     Some((
-        meta["kid"].as_str()?.to_owned(),
-        format!("{:x}", Sha256::digest(secret.as_bytes())),
+        parts.kid,
+        format!("{:x}", Sha256::digest(parts.secret.as_bytes())),
     ))
 }
 fn authenticate<'a>(request: &Request, data: &'a Value) -> Option<&'a Value> {
