@@ -10,8 +10,8 @@ struct Row {
 }
 fn row(target: &str, parent: &str, name: Option<&str>) -> Result<Row> {
     Ok(Row {
-        target: id(target.trim_matches(js_space))?.into(),
-        parent: id(parent.trim_matches(js_space))?.into(),
+        target: id(target)?.into(),
+        parent: id(parent)?.into(),
         name: name
             .map(|s| s.trim_matches(js_space))
             .filter(|s| !s.is_empty())
@@ -156,7 +156,7 @@ fn rows(a: &Args, shortcut: bool, legacy: bool) -> Result<Vec<Row>> {
         .collect()
 }
 fn move_file(client: &Client, row: &Row) -> Result<Value> {
-    let path = format!("/files/{}", row.target);
+    let path = format!("/files/{}", enc(&row.target));
     let meta = request(
         client,
         "move file",
@@ -226,7 +226,7 @@ fn lookup(id: &str, fields: &str) -> Call {
     Call(
         "GET",
         query(
-            &format!("/files/{id}"),
+            &format!("/files/{}", services::encode_component(id)),
             &[
                 ("supportsAllDrives", "true".into()),
                 ("fields", fields.into()),
@@ -287,7 +287,10 @@ fn plan_move(row: &Row, r: &Reply, out: &mut Value, dry: bool) -> Result<Option<
     }
     Ok(Some(Call(
         "PATCH",
-        query(&format!("/files/{}", row.target), &params),
+        query(
+            &format!("/files/{}", services::encode_component(&row.target)),
+            &params,
+        ),
         Some(json!({})),
     )))
 }

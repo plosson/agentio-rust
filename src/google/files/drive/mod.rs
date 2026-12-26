@@ -5,6 +5,25 @@ mod media;
 const FOLDER: &str = "application/vnd.google-apps.folder";
 const SHORTCUT: &str = "application/vnd.google-apps.shortcut";
 const FIELDS: &str = "id,name,mimeType,size,md5Checksum,createdTime,modifiedTime,owners(displayName,emailAddress),parents,webViewLink,webContentLink,starred,trashed,shared,description,shortcutDetails(targetId,targetMimeType)";
+fn id(raw: &str) -> Result<&str> {
+    let file = link_id(raw, &["/file/d/"])
+        .or_else(|| {
+            link_id(
+                raw,
+                &[
+                    "/document/d/",
+                    "/spreadsheets/d/",
+                    "/presentation/d/",
+                    "/drawings/d/",
+                    "/forms/d/",
+                ],
+            )
+        })
+        .or_else(|| link_id(raw, &["/folders/"]))
+        .or_else(|| link_id(raw, &["id="]))
+        .unwrap_or(raw);
+    checked_id(file)
+}
 fn quote(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
 }
@@ -67,7 +86,7 @@ fn normalize(v: &Value, location: Option<(&str, usize)>) -> Value {
 fn show(raw: &Value, json: bool) {
     let f = normalize(raw, None);
     if json {
-        println!("{f:#}");
+        println!("{}", js_json(&f, true));
         return;
     }
     println!(
@@ -76,8 +95,13 @@ fn show(raw: &Value, json: bool) {
         js_field(&f, "name"),
         js_field(&f, "mimeType")
     );
-    if let Some(size) = f["size"].as_u64() {
-        println!("Size: {} ({size} bytes)", bytes(size))
+    if js_truthy(&raw["size"]) {
+        let size = decimal_number(&js_label(&raw["size"]));
+        println!(
+            "Size: {} ({} bytes)",
+            format_bytes(size),
+            decimal_string(size)
+        )
     }
     println!("MD5: {}", file_label(&f, "md5Checksum", "-"));
     let shortcut = &f["shortcutDetails"];
@@ -207,7 +231,8 @@ fn permissions(client: &Client, file: &str) -> Result<Vec<Value>> {
         "list permissions",
         "GET",
         &format!(
-            "/files/{file}/permissions?supportsAllDrives=true&fields=permissions(id,type,role,emailAddress,domain,displayName,allowFileDiscovery)"
+            "/files/{}/permissions?supportsAllDrives=true&fields=permissions(id,type,role,emailAddress,domain,displayName,allowFileDiscovery)",
+            enc(file)
         ),
         Value::Null,
     )?;
@@ -289,7 +314,8 @@ pub(super) fn prepare(a: &mut Args) -> Result<()> {
     }
     Ok(())
 }
-fn share(client: &Client, file: &str, a: &Args) -> Result<()> {
+fn share(client: &Client, raw: &str, a: &Args) -> Result<()> {
+    let file = id(raw)?;
     let kind = target(a)?;
     let role = a.get("role").unwrap_or("reader");
     let mut body = json!({"type":kind,"role":role});
@@ -310,7 +336,7 @@ fn share(client: &Client, file: &str, a: &Args) -> Result<()> {
         client,
         "share file",
         "POST",
-        &query(&format!("/files/{file}/permissions"), &params),
+        &query(&format!("/files/{}/permissions", enc(file)), &params),
         body,
     )?;
     workspace::required(&result["id"], "ID", "share file")?;
@@ -323,7 +349,11 @@ fn share(client: &Client, file: &str, a: &Args) -> Result<()> {
     opt(&result, "emailAddress", "  Email");
     opt(&result, "domain", "  Domain");
     if result["type"] == "anyone" {
-        println!("  Public URL: https://drive.google.com/uc?id={file}")
+        // The CLI's printed link recognizes fewer URL shapes than the API.
+        let public_id = link_id(raw, &["/file/d/"])
+            .or_else(|| link_id(raw, &["id="]))
+            .unwrap_or(raw);
+        println!("  Public URL: https://drive.google.com/uc?id={public_id}")
     }
     Ok(())
 }
@@ -363,7 +393,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
     }
     if op == "mkdir" {
         let mut body = json!({"name":a.arg(0)?,"mimeType":FOLDER});
-        if let Some(parent) = a.get("parent") {
+        if let Some(parent) = a.get("parent").filter(|s| !s.is_empty()) {
             body["parents"] = json!([id(parent)?])
         }
         let v = file_request(
@@ -377,8 +407,11 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
         print_link(&v);
         return Ok(());
     }
+    if op == "share" {
+        return share(client, a.arg(0)?, a);
+    }
     let file = id(a.arg(0)?)?;
-    let path = format!("/files/{file}");
+    let path = format!("/files/{}", enc(file));
     let metadata = || {
         file_request(
             client,
@@ -474,7 +507,6 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 }
             }
         }
-        "share" => share(client, file, a)?,
         "unshare" => {
             let permission = if let Some(pid) = a.get("permission-id").filter(|s| !s.is_empty()) {
                 pid.to_owned()
@@ -505,4 +537,15 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
         _ => return Err(invalid("Unknown Drive operation")),
     }
     Ok(())
+}
+
+#[test]
+fn drive_ids_keep_opaque_paths_and_reject_dot_segments() {
+    for raw in ["", ".", ".."] {
+        assert!(id(raw).is_err());
+    }
+    assert_eq!(id("/d/raw").unwrap(), "/d/raw");
+    assert_eq!(id("/document/d/one/file/d/two?x=3").unwrap(), "two");
+    assert_eq!(id("/forms/d/one.extra/drawings/d/two").unwrap(), "one");
+    assert_eq!(enc(id("file/a?#%2F").unwrap()), "file%2Fa%3F%23%252F");
 }

@@ -154,16 +154,7 @@ impl Kind {
             Self::Presentation => "/presentation/d/",
             Self::Script => unreachable!("Apps Script uses opaque project IDs"),
         };
-        let extract = |marker: &str| {
-            raw.match_indices(marker).find_map(|(i, _)| {
-                let tail = &raw[i + marker.len()..];
-                let length = tail
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                    .count();
-                (length > 0).then_some(&tail[..length])
-            })
-        };
+        let extract = |marker: &str| link_id(raw, &[marker]);
         let file = extract(marker)
             .or_else(|| {
                 if self == Self::Document {
@@ -173,10 +164,7 @@ impl Kind {
                 }
             })
             .unwrap_or(raw);
-        if matches!(file, "" | "." | "..") {
-            return Err(invalid("Invalid Google file ID or URL"));
-        }
-        Ok(file)
+        checked_id(file)
     }
 
     fn noun(self) -> &'static str {

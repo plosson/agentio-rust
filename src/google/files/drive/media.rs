@@ -88,7 +88,7 @@ pub(super) fn put(client: &Client, a: &Args) -> Result<()> {
     );
     opt(&result, "webViewLink", "  Link");
     if a.has("public") {
-        share(client, id(text(&result, "id"))?, a)?
+        share(client, text(&result, "id"), a)?
     }
     Ok(())
 }

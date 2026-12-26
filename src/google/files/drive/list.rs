@@ -52,9 +52,9 @@ fn print_list(rows: &[Value], title: &str, extra: &[String]) -> Result<()> {
     for f in rows {
         let kind = short(text(f, "mimeType"));
         let size = f["size"]
-            .as_u64()
-            .filter(|n| *n != 0)
-            .map(bytes)
+            .as_f64()
+            .filter(|n| *n != 0.0)
+            .map(format_bytes)
             .unwrap_or_else(|| "-".into());
         let date = text(f, "modifiedTime");
         let date = if date.is_empty() {
@@ -347,7 +347,7 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                             ""
                         };
                         if !target.is_empty() && seen.insert(target.to_owned()) {
-                            queue.push_back((id(target)?.to_owned(), format!("{path}/"), level + 1))
+                            queue.push_back((target.to_owned(), format!("{path}/"), level + 1))
                         }
                     }
                 }
@@ -376,7 +376,7 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
         .into()
     };
     if a.has("json") {
-        println!("{:#}", json!(rows))
+        println!("{}", js_json(&Value::Array(rows), true))
     } else {
         print_list(&rows, &title, &extra)?
     }

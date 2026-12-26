@@ -22,22 +22,32 @@ fn parse_input(raw: &str, label: &str) -> Result<Value> {
         ))
     })
 }
-fn id(raw: &str) -> Result<&str> {
-    let s = raw
-        .split_once("/d/")
-        .or_else(|| raw.split_once("/folders/"))
-        .or_else(|| raw.split_once("id="))
-        .map(|(_, v)| v.split(['/', '?', '#', '&']).next().unwrap_or(""))
-        .unwrap_or(raw);
-    if s.is_empty()
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+// Within one family of Google links, the first matching marker wins.
+// Only the identifier prefix belongs to the link. Opaque IDs are encoded
+// separately when inserted into a request path.
+fn link_id<'a>(raw: &'a str, markers: &[&str]) -> Option<&'a str> {
+    markers
+        .iter()
+        .flat_map(|marker| raw.match_indices(*marker))
+        .filter_map(|(i, marker)| {
+            let tail = &raw[i + marker.len()..];
+            let length = tail
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            (length > 0).then_some((i, &tail[..length]))
+        })
+        .min_by_key(|(i, _)| *i)
+        .map(|(_, file)| file)
+}
+
+fn checked_id(file: &str) -> Result<&str> {
+    if matches!(file, "" | "." | "..") {
         return Err(invalid("Invalid Google file ID or URL"));
     }
-    Ok(s)
+    Ok(file)
 }
+
 pub(super) fn mime(fmt: &str) -> Result<&'static str> {
     Ok(match fmt {
         "jpeg" | "jpg" => "image/jpeg",

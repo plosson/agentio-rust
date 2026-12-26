@@ -90,7 +90,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const data=bytes.subarray(headers+4,bytes.lastIndexOf("\r\n--"+boundary)).toString("base64");
     body={meta:JSON.parse(metadata),data,mime};
   }else body=raw?JSON.parse(raw):null;
-  calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  calls.push({path,encodedPath:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
   const failure=serviceError(body?.meta?.name??path);
   if(failure)return failure;
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
@@ -126,6 +126,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const child={id:"child",name:"Shared",mimeType:folder};
     const alias={id:"shortcut",name:"Link",mimeType:"application/vnd.google-apps.shortcut",shortcutDetails:{targetId:"other",targetMimeType:folder}};
     const token=u.searchParams.get("pageToken");
+    if(q.includes("'branch' in parents")){
+      if(token)return Response.json({files:[{...alias,shortcutDetails:{targetId:"branch",targetMimeType:folder}}]});
+      return Response.json({files:[{...child,id:"folder/d/raw",name:"Parent"},alias],nextPageToken:"continue"});
+    }
+    if(q.includes("'folder/d/raw' in parents"))return Response.json({files:[entry,alias]});
+    if(q.includes("'brokenBranch' in parents"))return Response.json({files:[child,{...child,id:"later"}]});
+    if(q.includes("'later' in parents"))return Response.json({error:{message:"Lost access"}},{status:403});
+    if(q.includes("'decimal' in parents"))return Response.json({files:[{...entry,id:1e-6,parents:[1e-7,1e-6],size:"100000000000000000000"}]});
     if(q.includes("LARGE_FILES"))return Response.json({files:[{...entry,id:123,name:9,starred:1,size:"1099511627776",owners:[{emailAddress:42}],parents:[null,false,3],webViewLink:45}],nextPageToken:token?null:7});
     if(q.includes("FILE_SIZES"))return Response.json({files:[0,"0","  +123MB","1.5","bad",42].map((size,i)=>({id:String(i),size}))});
     if(q.includes("STRING_LIST"))return Response.json({files:"oops"});
@@ -160,6 +168,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.endsWith("/refused"))return Response.json({error:{message:"Denied"}},{status:403});
     return new Response(new Uint8Array([0,1,2,255,0,13,10]));
   }
+  if(path.endsWith("/bigsize"))return Response.json({...entry,size:"100000000000000000000",parents:[1e-6,1e-7]});
+  if(path.endsWith("/badsize"))return Response.json({...entry,size:"unknown"});
+  if(path.endsWith("/negsize"))return Response.json({...entry,size:"-1"});
   if(path.includes("/typedfile"))return Response.json({id:42,name:7,mimeType:true,parents:[false],webViewLink:123});
   if(path.includes("/ownerlist"))return Response.json({...entry,owners:{}});
   if(path.includes("/nullowner"))return Response.json({...entry,owners:[null]});
@@ -185,6 +196,40 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  // Compare the actual URL path and body for IDs that contain reserved
+  // characters and links whose different ID markers compete.
+  const refs=[
+    "raw/d/no-link","unrelated/d/wrong?other=1","opaque+a/b?# %2F","A!*'()~","  spaces  ","é雪",
+    "https://drive.google.com/drive/folders/parent.extra?x=3","https://drive.google.com/open?id=id-1.extra",
+    "/document/d/first/file/d/second","/drawings/d/first/forms/d/second","/other/d/input/folders/dest",
+    ...["file","spreadsheets","document","presentation","drawings","forms"].map(k=>"/"+k+"/d/file_1-A.more"),
+  ];
+  for(const id of refs){
+    await check(["get",id,"--json"]);
+    await check(["list","--recursive","--folder",id,"--max-depth","1"]);
+    await check(["move",id,"--to","dest","--dry-run"]);
+  }
+  for(const id of ["opaque+a/b?# %2F","raw/d/no-link","/file/d/work.extra"]){
+    for(const args of [
+      ["copy",id],["rename",id,"New"],["trash",id],["permissions",id],
+      ["share",id,"--anyone"],["unshare",id,"--permission-id","abc"],
+      ["mkdir","New","--parent",id],["move",id,"destination"],["move",id,"--to","dest"],
+      ["shortcut",id,"--parent","root"],["shortcut","doc","--parent",id],
+    ])await check(args);
+  }
+  for(const folder of ["branch","brokenBranch","decimal"]){
+    for(const flags of [[],["--json"],["--limit","1"],["--query","starred=true","--json"]]){
+      await check(["list","--recursive","--folder",folder,"--follow-shortcuts",...flags]);
+    }
+  }
+  for(const id of ["bigsize","badsize","negsize"]){
+    await check(["get",id]);
+    await check(["get",id,"--json"]);
+  }
+  for(const id of ["/document/d/first/file/d/second","/folders/target","/forms/d/first","/file/d/abc?other=id=second"]){
+    await check(["share",id,"--anyone"]);
+  }
+  await check(["mkdir","New","--parent",""]);
   for(batchRedirect of [301,302,303,307,308]){
     await check(["move","doc","same","--to","dest"]);
     await check(["shortcut","doc","--parent","root"]);
