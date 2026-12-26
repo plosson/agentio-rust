@@ -97,6 +97,7 @@ run_dev bun tests/choice-search.ts
 run_dev bun tests/profiles.ts
 run_dev bun tests/profile-list.ts
 run_dev bun tests/secrets.ts
+run_dev bun tests/secrets-exec.ts
 run_dev bun tests/secret-terminal.ts
 run_dev bun tests/prompt-terminal.ts
 run_dev bun tests/session-status.ts

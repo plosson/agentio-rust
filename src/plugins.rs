@@ -473,7 +473,7 @@ pub static REGISTRY: &[Service] = &[
         id: "secrets",
         describe: Some(|c| Description::account(secrets::count(c))),
         setup: secrets::setup,
-        prepare: None,
+        prepare: Some(secrets::prepare),
         listing: None,
         handler: CommandHandler::Profile(secrets::run),
         validate: Validator::Summary(secrets::validate),

@@ -65,9 +65,14 @@ fn dotenv(text: &str) -> Result<Values> {
                 let c = chars.next().ok_or_else(|| fail("no closing quote"))?;
                 if c == q {
                     let tail = chars.as_str();
+                    // Bun's trailing comment pattern uses a non-dotall
+                    // wildcard. A line terminator inside the comment fails
+                    // the entire import, even without an LF delimiter.
+                    let comment = tail.trim_start_matches(js_space);
                     if !tail.is_empty()
                         && !(tail.starts_with(js_space)
-                            && tail.trim_start_matches(js_space).starts_with('#'))
+                            && comment.starts_with('#')
+                            && !comment.contains(['\r', '\n', '\u{2028}', '\u{2029}']))
                     {
                         return Err(fail("text after the closing quote"));
                     }
@@ -119,34 +124,61 @@ fn read_value(key: &str) -> Result<String> {
     }
     Ok(value)
 }
+// Bun resolves a bare name before spawning. In particular a missing
+// interpreter must not cause another program of the same name to run.
+fn executable(cmd: &str, values: &Values) -> Option<std::path::PathBuf> {
+    use rustix::fs::{Access, access};
+    if cmd.contains('/') {
+        return Some(cmd.into());
+    }
+    let path = values
+        .get("PATH")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))?;
+    std::env::split_paths(&path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(cmd))
+        .find(|file| file.is_file() && access(file, Access::EXEC_OK).is_ok())
+}
+
 fn run_attached(args: &[String], values: Values) -> Result<()> {
+    use std::io::ErrorKind;
+    use std::os::unix::process::CommandExt;
     let cmd = &args[0];
-    let status = Command::new(cmd)
+    let failure = |reason: String| {
+        Error(
+            "NOT_FOUND",
+            format!("Cannot run {cmd}: {reason}\nSuggestion: Check the command name and PATH"),
+        )
+    };
+    let file = executable(cmd, &values)
+        .ok_or_else(|| failure(format!("Executable not found in $PATH: \"{cmd}\"")))?;
+    let status = Command::new(file)
+        .arg0(cmd)
         .args(&args[1..])
         .envs(values.iter().filter_map(|(k, v)| Some((k, v.as_str()?))))
         .status()
         .map_err(|e| {
             let reason = match e.kind() {
-                std::io::ErrorKind::NotFound if !cmd.contains('/') => {
-                    format!("Executable not found in $PATH: \"{cmd}\"")
+                ErrorKind::NotFound => "ENOENT: no such file or directory",
+                ErrorKind::NotADirectory => "ENOTDIR: not a directory",
+                ErrorKind::PermissionDenied => "EACCES: permission denied",
+                _ if e.raw_os_error() == Some(rustix::io::Errno::NOEXEC.raw_os_error()) => {
+                    "ENOEXEC: unknown error"
                 }
-                std::io::ErrorKind::NotFound => {
-                    format!("ENOENT: no such file or directory, posix_spawn '{cmd}'")
-                }
-                std::io::ErrorKind::PermissionDenied => {
-                    format!("EACCES: permission denied, posix_spawn '{cmd}'")
-                }
-                _ => e.to_string(),
+                _ => return failure(e.to_string()),
             };
-            Error(
-                "NOT_FOUND",
-                format!("Cannot run {cmd}: {reason}\nSuggestion: Check the command name and PATH"),
-            )
+            failure(format!("{reason}, posix_spawn '{cmd}'"))
         })?;
     std::process::exit(child_exit_code(status))
 }
-pub fn run(mut store: Backend, a: &Args) -> Result<()> {
-    let action = a.path[1].as_str();
+
+pub(crate) fn prepare(a: &mut Args) -> Result<()> {
+    let Some(action) = a.path.get(1).map(String::as_str) else {
+        return Ok(());
+    };
     if action == "set" && !valid(a.arg(0)?) {
         return Err(invalid(format!(
             "Invalid secret name \"{}\"\nSuggestion: Use letters, digits and _, not starting with a digit, so the name can be an environment variable",
@@ -158,6 +190,11 @@ pub fn run(mut store: Backend, a: &Args) -> Result<()> {
             "No command to run\nSuggestion: Usage: agentio secrets exec --profile <name> -- <command> [args...]",
         ));
     }
+    Ok(())
+}
+
+pub fn run(mut store: Backend, a: &Args) -> Result<()> {
+    let action = a.path[1].as_str();
     let entry = profiles::resolve(store.data(), "secrets", a)?;
     let id = name(entry)
         .ok_or_else(|| config("Malformed profile"))?

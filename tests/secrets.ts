@@ -78,6 +78,12 @@ for(const text of [valid,"","GOOD=1\nBROKEN","GOOD=1\nBAD-NAME=fixture-value","A
  writeFileSync(file,text);
  await check(["import",file],text===valid||!text?0:1);
 }
+// A line break embedded in a quoted value's trailing comment is not
+// part of that comment. Reject the file before writing even its first key.
+for(const separator of ["\r","\u2028","\u2029"]){
+ writeFileSync(file,'FIRST=fixture-value\nSECOND="quoted" # comment'+separator+'THIRD=fixture-value');
+ await check(["import",file],1);
+}
 await check(["import",home],1);
 await check(["import",home+"/missing"],1);
 await check(["list","--reveal","--json"]);
