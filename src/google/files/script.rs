@@ -56,13 +56,19 @@ fn save(dir: &Path, name: &str, data: &str) -> Result<std::path::PathBuf> {
     Ok(target)
 }
 
+const CONTENT_FIELDS: SdkFields<'static> = SdkFields::Rows {
+    key: "files",
+    columns: &["name", "type", "source"],
+};
+
 fn push(api: &Client, project: &str, files: &[Value]) -> Result<()> {
-    let out = Script.request(
+    let out = Script.request_fields(
         api,
         "PUT",
         &format!("/{}/content", enc(project)),
         json!({"files":files}),
         Content::Write.action(),
+        CONTENT_FIELDS,
     )?;
     let updated = Content::Write.files(&out)?;
     println!("Pushed {} file(s) to {project}", updated.len());
@@ -245,7 +251,14 @@ pub(super) fn prepare(a: &mut Args) -> Result<()> {
     Ok(())
 }
 fn content(api: &Client, path: &str) -> Result<Vec<Value>> {
-    let response = Script.request(api, "GET", path, Value::Null, Content::Read.action())?;
+    let response = Script.request_fields(
+        api,
+        "GET",
+        path,
+        Value::Null,
+        Content::Read.action(),
+        CONTENT_FIELDS,
+    )?;
     Content::Read.files(&response)
 }
 // Project IDs are opaque SDK path parameters. In particular, never turn a

@@ -128,11 +128,23 @@ impl Kind {
         payload: Value,
         op: &str,
     ) -> Result<Value> {
+        self.request_fields(client, method, path, payload, op, SdkFields::All)
+    }
+
+    pub(super) fn request_fields(
+        self,
+        client: &Client,
+        method: &str,
+        path: &str,
+        payload: Value,
+        op: &str,
+        fields: SdkFields<'_>,
+    ) -> Result<Value> {
         let token = client
             .token()
             .map_err(|Error(code, msg)| Error(code, format!("Failed to {op}: {msg}")))?;
         let reply = client
-            .send(method, path, token, payload)
+            .send(method, path, token, payload, fields)
             .map_err(|Error(_, msg)| Error("API_ERROR", format!("Failed to {op}: {msg}")))?;
         if !reply.status().is_success() {
             return Err(self.api_error(reply.status().as_u16(), reply.body(), op));

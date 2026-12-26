@@ -74,3 +74,80 @@ pub(super) fn preview(value: &Value, limit: usize, expression: &str) -> Result<S
     }
     Ok(text)
 }
+
+// A response may contain unrelated metadata outside the decoder's range.
+// Most calls use full SDK decoding. An edit that relies on specific fields
+// can recover those fields independently without reissuing the request.
+#[derive(Clone, Copy)]
+pub(super) enum SdkFields<'a> {
+    All,
+    Object(&'a [&'a str]),
+    Rows {
+        key: &'a str,
+        columns: &'a [&'a str],
+    },
+}
+
+type RawObject<'a> = std::collections::HashMap<String, &'a serde_json::value::RawValue>;
+
+impl SdkFields<'_> {
+    pub(super) fn decode_error(self) -> Error {
+        let message = match self {
+            Self::Rows { .. } => "Could not decode the Google response file list",
+            _ => "Could not decode the Google response needed for this edit",
+        };
+        Error("API_ERROR", message.into())
+    }
+
+    fn select(self, object: &RawObject<'_>, keys: &[&str]) -> Result<Value> {
+        let mut data = json!({});
+        for &key in keys {
+            if let Some(raw) = object.get(key) {
+                data[key] = parse_bounded(raw.get().as_bytes()).map_err(|_| self.decode_error())?;
+            }
+        }
+        Ok(data)
+    }
+
+    pub(super) fn recover(self, text: &str) -> Result<Option<Value>> {
+        use serde_json::value::RawValue;
+        if matches!(self, Self::All) || !text.trim_start().starts_with('{') {
+            return Ok(None);
+        }
+        let Ok(object) = serde_json::from_str::<RawObject<'_>>(text) else {
+            // Preserve the SDK fallback for malformed JSON, but never silently
+            // discard valid object keys that cannot be represented in Rust.
+            if serde_json::from_str::<&RawValue>(text).is_ok() {
+                return Err(self.decode_error());
+            }
+            return Ok(None);
+        };
+        let (key, columns) = match self {
+            Self::All => return Ok(None),
+            Self::Object(keys) => return self.select(&object, keys).map(Some),
+            Self::Rows { key, columns } => (key, columns),
+        };
+        let Some(raw) = object.get(key) else {
+            return Ok(Some(json!({})));
+        };
+        // RawValue validates each complete row without materializing unused
+        // metadata. Retain duplicates and reject the entire snapshot if even
+        // one of the selected fields cannot be decoded.
+        let rows =
+            serde_json::from_str::<Vec<&RawValue>>(raw.get()).map_err(|_| self.decode_error())?;
+        let mut projected = Vec::with_capacity(rows.len());
+        for row in rows {
+            let item = if row.get().starts_with('{') {
+                let item = serde_json::from_str::<RawObject<'_>>(row.get())
+                    .map_err(|_| self.decode_error())?;
+                self.select(&item, columns)?
+            } else {
+                parse_bounded(row.get().as_bytes()).map_err(|_| self.decode_error())?
+            };
+            projected.push(item);
+        }
+        let mut data = json!({});
+        data[key] = Value::Array(projected);
+        Ok(Some(data))
+    }
+}

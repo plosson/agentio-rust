@@ -33,6 +33,23 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/files")&&u.searchParams.get("q")?.includes("'typed'"))return Response.json({files:[
     {id:42,name:["Project","A"],parents:[123],modifiedTime:7},{id:"two",title:"Unexpected",parents:"folder"},{id:3,name:true,parents:{"0":"sheet"}}
   ]});
+  if(req.method==="GET"&&path.endsWith("/unreadable/content")){
+    const source="[".repeat(540)+"0"+"]".repeat(540);
+    return new Response(JSON.stringify({files:[files[0],{...files[1],source:"tag"},files[2]]}).replace('"tag"',source),
+      {headers:{"Content-Type":"application/json"}});
+  }
+  if(req.method==="GET"&&path.endsWith("/truncated/content"))
+    return new Response('{"files":[', {headers:{"Content-Type":"application/json"}});
+  if(req.method==="GET"&&path.endsWith("/notjson/content"))return new Response("unavailable");
+  if(["envelope","filemeta","largevalue","receipt"].some(id=>path.endsWith("/"+id+"/content"))){
+    const snapshot=body?.files??files;
+    const tagged={...snapshot[1],functionSet:"tag"};
+    const extra=path.endsWith("/largevalue/content")?"1e400":"[".repeat(540)+"0"+"]".repeat(540);
+    const data=path.endsWith("/envelope/content")?{metadata:"tag",files:snapshot}:
+      {files:[snapshot[0],tagged,...snapshot.slice(2)]};
+    if(path.endsWith("/receipt/content")&&!body)return Response.json({files});
+    return new Response(JSON.stringify(data).replace('"tag"',extra),{headers:{"Content-Type":"application/json"}});
+  }
   if(path.endsWith("/retry/content")&&req.method==="PUT"&&calls.filter((c:any)=>c.method==="PUT").length===1)return Response.json({error:{message:"Busy"}},{status:503});
   if(path.endsWith("/nullbody")||body?.title==="Null project")return Response.json(null);
   if(path.endsWith("/unusual/content"))return Response.json(body??{files:[{name:23,type:true,source:7},{name:"Code",type:"SERVER_JS",source:"old"}]});
@@ -60,6 +77,48 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  // Every put sends a full replacement, including unchanged files.
+  for(const id of ["envelope","filemeta","largevalue","receipt"]){
+    await check(["put",id,"Code.gs","--source","updated"]);
+    assert.deepEqual(calls.map((r:any)=>r.method),["GET","PUT"]);
+    assert.deepEqual(JSON.parse((calls[1] as any).raw).files,[{...files[0],source:"updated"},...files.slice(1)]);
+    await check(["get",id,"View.html"]);
+    await check(["put",id,"New.gs","--source","first"]);
+    assert.deepEqual(JSON.parse((calls[1] as any).raw).files,[...files,{name:"New",type:"SERVER_JS",source:"first"}]);
+  }
+  const protectedDir=mkdtempSync("/tmp/script-preserve-");
+  writeFileSync(protectedDir+"/Code.gs","local");
+  writeFileSync(protectedDir+"/.clasp.json",JSON.stringify({scriptId:"old"}));
+  // These are deliberate refusal cases. An unreadable project must not
+  // become a one-file replacement or overwrite the local project pointer.
+  for(const id of ["unreadable","truncated","notjson"]){
+    for(const args of [["put",id,"Code.gs","--source","updated"],["pull",id,protectedDir,"--force"]]){
+      calls.length=0;
+      const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","google::comparison::fixture","--ignored","--nocapture"],{
+        env:{...process.env,GOOGLE_CASE:JSON.stringify(["gscript",...args]),GOOGLE_FIXTURE:url+"/v1/projects"},
+        stdout:"pipe",stderr:"pipe",stdin:"ignore"
+      });
+      const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+      assert.equal(code,0,err);
+      assert.match(out,/API_ERROR: Failed to get script content: Could not decode/);
+      assert.deepEqual(calls.map((r:any)=>r.method),["GET"]);
+      assert.equal(readFileSync(protectedDir+"/Code.gs","utf8"),"local");
+      assert(!existsSync(protectedDir+"/View.html"));
+      assert.deepEqual(JSON.parse(readFileSync(protectedDir+"/.clasp.json","utf8")),{scriptId:"old"});
+    }
+  }
+  const recovered=mkdtempSync("/tmp/script-recovered-");
+  const names=["Code.gs","View.html","appsscript.json",".clasp.json"];
+  const snapshot=()=>names.map(name=>readFileSync(recovered+"/"+name,"utf8"));
+  let expected:string[]=[];
+  await check(["pull","filemeta",recovered],{resetFiles(){
+    expected=snapshot();
+    for(const name of names)unlinkSync(recovered+"/"+name);
+  }});
+  assert.deepEqual(snapshot(),expected);
+  await check(["push",recovered,"--id","receipt"]);
+  assert.deepEqual(calls.map((r:any)=>r.method),["PUT"]);
+  console.log("Six unsafe Apps Script read checks passed");
   await check(["list","--parent","typed"]);
   for(const id of ["typed","untitled"]){
     await check(["metadata",id]);
