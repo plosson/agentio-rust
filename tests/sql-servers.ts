@@ -109,6 +109,9 @@ try{
     ["options","postgres://postgres:fixture@pg:5432/test?options=-c+search_path%3Dteam&agentio.fixture=one%26two%3Dthree&max=3&idle_timeout=3&prepare=false",[
       "SELECT value, current_setting('agentio.fixture') AS custom FROM selected_schema",
     ]],
+    ["pgpool","postgres://postgres:fixture@pg:5432/test?max=1&idle_timeout=0.5&max_lifetime=60&connect_timeout=3",[
+      "SELECT 12 AS value",
+    ]],
     ["pgtimeout","postgres://postgres:fixture@pg:5432/test?connect_timeout=0.5",[
       "SELECT 12 AS value FROM pg_sleep(0.7)",
     ]],
@@ -117,6 +120,9 @@ try{
       "SELECT ARRAY['2020-03-29 01:00:00'::timestamptz, '1980-01-01 03:00:00'::timestamptz] AS dates",
     ]],
     ["mysql","mysql://demo:fixture@my:3306/test",my],
+    ["mypool","mysql://demo:fixture@my:3306/test?max=1&idle_timeout=0.5&max_lifetime=60&connect_timeout=3",[
+      "SELECT 12 AS value",
+    ]],
     ["mytimeout","mysql://demo:fixture@my:3306/test?connect_timeout=0.5",[
       "SELECT SLEEP(0.7) AS value",
     ]],

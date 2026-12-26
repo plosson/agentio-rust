@@ -307,37 +307,91 @@ fn sqlite_options(raw: &str, profile_readonly: bool) -> Result<sqlx::sqlite::Sql
         .create_if_missing(create && !readonly))
 }
 
-// connect_timeout is in seconds, including fractional seconds. Bound
-// connection establishment only. Query deadlines are server settings.
+// A CLI query owns a single connection for its whole lifetime. Pool limits
+// cannot evict this active connection, but Bun validates them at construction.
+fn connection_timeout(raw: &str) -> Result<u64> {
+    let url = url::Url::parse(raw)
+        .map_err(|_| Error("API_ERROR", "Database connection or decoding failed".into()))?;
+    // The URL parser groups repeated spellings before the driver does a
+    // case-insensitive lookup. A repeated key becomes a comma-separated
+    // value, which is never a number.
+    let mut fields = std::collections::HashMap::new();
+    let mut order = Vec::new();
+    for (key, value) in url.query_pairs() {
+        use std::collections::hash_map::Entry;
+        match fields.entry(key.clone()) {
+            Entry::Vacant(slot) => {
+                order.push(key);
+                slot.insert(Some(value));
+            }
+            Entry::Occupied(mut slot) => {
+                slot.insert(None);
+            }
+        }
+    }
+    let mut seconds = 0.;
+    for (key, name) in [
+        ("idle_timeout", "idle_timeout"),
+        ("connect_timeout", "connection_timeout"),
+        ("max_lifetime", "max_lifetime"),
+        ("max", "max"),
+    ] {
+        let Some(field) = order
+            .iter()
+            .find(|k| k.eq_ignore_ascii_case(key) && fields[*k].as_deref() != Some(""))
+        else {
+            continue;
+        };
+        let n = fields[field].as_deref().map_or(f64::NAN, js_string_number);
+        let (min, range) = if key == "max" {
+            (1., "between 1 and 2^31")
+        } else {
+            (0., "less than 2^31")
+        };
+        // The driver accepts the endpoint and fractions despite its wording.
+        if !(min..=2147483648.).contains(&n) {
+            return Err(Error(
+                "API_ERROR",
+                format!(
+                    "The property 'options.{name}' must be a non-negative integer {range}. Received {}",
+                    decimal_string(n)
+                ),
+            ));
+        }
+        if key == "connect_timeout" {
+            seconds = n;
+        }
+    }
+    Ok((seconds * 1000.) as u64)
+}
+
+#[test]
+fn server_connection_settings() {
+    let timeout = |query: &str| connection_timeout(&format!("postgres://localhost/test?{query}"));
+    assert_eq!(timeout("max=2147483648&idle_timeout=2147483648&max_lifetime=2147483648&connect_timeout=2147483648").unwrap(), 2_147_483_648_000);
+    assert_eq!(
+        timeout("connect_timeout=0.25&CONNECT_TIMEOUT=bad").unwrap(),
+        250
+    );
+    assert_eq!(
+        timeout("connect_timeout=&CONNECT_TIMEOUT=0.25").unwrap(),
+        250
+    );
+    assert_eq!(
+        timeout("connect_timeout=0.5&connect_timeout=1")
+            .unwrap_err()
+            .1,
+        "The property 'options.connection_timeout' must be a non-negative integer less than 2^31. Received NaN"
+    );
+    assert_eq!(timeout("max=4#?connect_timeout=-1").unwrap(), 0);
+}
+
+// Bound connection establishment only. Query deadlines are server settings.
 async fn connect<T>(
     url: &str,
     opening: impl std::future::Future<Output = std::result::Result<T, sqlx::Error>>,
 ) -> Result<T> {
-    let query = url
-        .split_once('?')
-        .map_or("", |(_, q)| q.split('#').next().unwrap_or_default());
-    let mut timeouts = url::form_urlencoded::parse(query.as_bytes())
-        .filter(|(k, _)| k.eq_ignore_ascii_case("connect_timeout"));
-    let Some((_, raw)) = timeouts.next() else {
-        return opening.await.map_err(failure);
-    };
-    let seconds = if timeouts.next().is_some() {
-        f64::NAN
-    } else if raw.trim_matches(js_space).is_empty() {
-        0.
-    } else {
-        numeric_option(&raw).unwrap_or(f64::NAN)
-    };
-    if !seconds.is_finite() || seconds < 0. {
-        return Err(Error(
-            "API_ERROR",
-            format!(
-                "The property 'options.connection_timeout' must be a non-negative integer less than 2^31. Received {}",
-                decimal_string(seconds)
-            ),
-        ));
-    }
-    let ms = (seconds * 1000.) as u64;
+    let ms = connection_timeout(url)?;
     if ms == 0 {
         return opening.await.map_err(failure);
     }

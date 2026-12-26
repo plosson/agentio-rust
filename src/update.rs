@@ -40,17 +40,8 @@ fn platform() -> Result<String> {
 fn version(v: &str) -> [f64; 3] {
     let mut parts = v.strip_prefix('v').unwrap_or(v).split('.');
     std::array::from_fn(|_| {
-        let part = parts.next().unwrap_or_default();
-        // Rust also accepts case-insensitive "inf" and "infinity".
-        let unsigned = part.trim_start_matches(['+', '-']);
-        if unsigned.eq_ignore_ascii_case("inf")
-            || (unsigned.eq_ignore_ascii_case("infinity") && unsigned != "Infinity")
-        {
-            return 0.;
-        }
-        numeric_option(part)
-            .filter(|n| !n.is_nan())
-            .unwrap_or_default()
+        let n = js_string_number(parts.next().unwrap_or_default());
+        if n.is_nan() { 0. } else { n }
     })
 }
 fn asset<'a>(release: &'a Value, bin: &str) -> Result<(&'a str, &'a str)> {

@@ -607,6 +607,28 @@ pub fn numeric_option(input: &str) -> Option<f64> {
     }
 }
 
+/// Number(text) for comparisons and diagnostics that distinguish NaN,
+/// infinity, and zero (including an empty string).
+pub(crate) fn js_string_number(input: &str) -> f64 {
+    let raw = input.trim_matches(js_space);
+    match raw {
+        "" => 0.,
+        "Infinity" | "+Infinity" => f64::INFINITY,
+        "-Infinity" => f64::NEG_INFINITY,
+        // Rust accepts "inf" and case variations, and from_str_radix
+        // accepts a leading plus even after the radix prefix.
+        _ if raw.trim_start_matches(['+', '-']).starts_with(['i', 'I'])
+            || matches!(
+                raw.get(..3),
+                Some("0x+" | "0X+" | "0o+" | "0O+" | "0b+" | "0B+")
+            ) =>
+        {
+            f64::NAN
+        }
+        _ => numeric_option(raw).unwrap_or(f64::NAN),
+    }
+}
+
 pub(crate) fn numeric_value(value: &Value) -> Option<f64> {
     match value {
         Value::Null => Some(0.0),

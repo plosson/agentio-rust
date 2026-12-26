@@ -25,6 +25,29 @@ try{
     "postgres://demo:fake%40secret@127.0.0.1:bad/db",
     ...["postgres","postgresql","mysql"].map(s=>s+"://demo:fake%40secret@127.0.0.1:1/db"),
     "sqlite://"+root+"/demo.db","file://"+root+"/demo.db"];
+  // Use a closed loopback port. Invalid settings must win over the
+  // connection error, and valid settings must reach the driver.
+  let checked=0;
+  for(const scheme of ["postgres","mysql"]){
+    for(const option of [
+      "max=0","max=0.25","max=-1","max=2147483649","max=inf","max=+",
+      "max=0x%2B1","max=1&max=2","MAX=0&max=1","max=2&MAX=0",
+      "idle_timeout=-1","idle_timeout=bad","IDLE_TIMEOUT=2&IDLE_TIMEOUT=3",
+      "max_lifetime=Infinity","MAX_LIFETIME=-0.1","max_lifetime=2147483649",
+      "connect_timeout=2147483649","connect_timeout=bad&max_lifetime=-3",
+      "max=0&max_lifetime=-3","max=0&connect_timeout=-2&max_lifetime=-3&idle_timeout=-4",
+      "max=&idle_timeout=&max_lifetime=","max=2.5&idle_timeout=0.5&max_lifetime=1",
+      "max=0x2&connect_timeout=1&CONNECT_TIMEOUT=bad"
+    ]){
+      const url=scheme+"://demo:fake%40secret@127.0.0.1:1/db?"+option;
+      const args=["sql","profile","add","--profile","settings"];
+      const expected=run(reference,args,url);
+      assert.equal(expected.status,2,option);
+      assert.deepEqual(run(rust,args,url),expected,scheme+" "+option);
+      checked++;
+    }
+  }
+  console.log("Matched "+checked+" SQL connection option checks");
   // Accept the TCP connection but never finish the server handshake.
   // The driver identifies its precise phase only on Bun.
   let accepted=0;
