@@ -77,6 +77,11 @@ fn response(
         .limit(4 * 1024 * 1024)
         .read_to_vec()
         .map_err(|_| "Invalid JSON response".to_owned())?;
+    // Bun fetch parses a zero-byte body as null. A status that forbids a
+    // body has no JSON reader and instead reports an empty-input error.
+    if raw.is_empty() && !matches!(res.status().as_u16(), 204 | 205 | 304) {
+        return Ok(Value::Null);
+    }
     let raw = fetch_text(&raw);
     if raw.is_empty() {
         return Err("Unexpected end of JSON input".into());
@@ -108,6 +113,12 @@ pub(super) fn exchange(
     // The setup context uses fetch directly for the OAuth exchange. Only
     // GitHub API calls wrap transport and parsing errors as NETWORK_ERROR.
     let v = response(res, &[secret, code]).map_err(|msg| Error("UNKNOWN_ERROR", msg))?;
+    if v.is_null() {
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            "null is not an object (evaluating 'tokenData.error')".into(),
+        ));
+    }
     let access = text(&v, "access_token");
     if access.is_empty() || !text(&v, "error").is_empty() {
         let reason = ["error_description", "error"]
@@ -142,11 +153,7 @@ impl<'a> Client<'a> {
         }
     }
     pub fn user(&self, base: &str) -> Result<Value> {
-        let u = self.request("GET", &format!("{base}/user"), Value::Null)?;
-        if text(&u, "login").is_empty() {
-            return Err(config("Missing GitHub login"));
-        }
-        Ok(u)
+        self.request("GET", &format!("{base}/user"), Value::Null)
     }
     pub fn request(&self, method: &str, url: &str, body: Value) -> Result<Value> {
         let network = |reason: String| {
@@ -164,6 +171,11 @@ impl<'a> Client<'a> {
         let data = response(res, &[self.token]).map_err(network)?;
         if status.is_success() {
             return Ok(data);
+        }
+        if data.is_null() {
+            return Err(network(
+                "null is not an object (evaluating 'data.message')".into(),
+            ));
         }
         let detail = data
             .get("message")

@@ -1,0 +1,21 @@
+#[test]
+#[ignore = "Status CLI subprocess with loopback APIs"]
+fn probe_cli() {
+    let args: Vec<String> = serde_json::from_str(&std::env::var("STATUS_ARGS").unwrap()).unwrap();
+    println!("BEGIN OUTPUT");
+    crate::cli_main(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    std::process::exit(0)
+}
+
+#[test]
+#[ignore = "Docker with pinned Bun reference"]
+fn compare_bun_account_status() {
+    assert!(
+        std::process::Command::new("bun")
+            .arg("tests/account-status.ts")
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    )
+}

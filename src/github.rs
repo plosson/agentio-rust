@@ -4,9 +4,22 @@ pub(crate) const API: &str = "https://api.github.com";
 mod client;
 pub(crate) use client::Client;
 
-pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let user = Client::with_token(&js_field(c, "accessToken")).user(API)?;
-    Ok(text(&user, "login").into())
+pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
+    #[cfg(test)]
+    let fixture = crate::status::fixture("");
+    #[cfg(test)]
+    let base = fixture.as_deref().unwrap_or(API);
+    #[cfg(not(test))]
+    let base = API;
+    let user = Client::with_token(&js_field(c, "accessToken")).user(base)?;
+    if user.is_null() {
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            "null is not an object (evaluating '(await this.getUser()).login')".into(),
+        ));
+    }
+    // Status preserves an omitted field separately from an explicit null.
+    Ok(user.get("login").cloned())
 }
 fn sign_in(
     api: &str,
@@ -18,6 +31,15 @@ fn sign_in(
 ) -> Result<Value> {
     let access = client::exchange(endpoint, id, secret, code, redirect)?;
     let user = Client::new(&access)?.user(api)?;
+    if user.is_null() {
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            "null is not an object (evaluating 'user.login')".into(),
+        ));
+    }
+    if text(&user, "login").is_empty() {
+        return Err(config("Missing GitHub login"));
+    }
     let mut credentials = json!({"accessToken":access,"username":user["login"]});
     if let Some(email) = user.get("email") {
         credentials["email"] = email.clone();

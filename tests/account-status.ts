@@ -1,0 +1,86 @@
+import assert from "node:assert/strict";
+import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {encryptVault} from "../../src/vault/crypto";
+assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+const home=mkdtempSync("/tmp/account-status-"),phrase="temporary account probes";
+const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
+  AGENTIO_TOKEN:"",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+const services=["github","slack","dropbox"];
+const scenarios=["normal","missing","blank","nil","false","number","array","object","empty","zero","null","bad","denied","forbidden","deniedNull","limited"];
+const profiles:any[]=[],credentials:any={},config:any={profiles:{}};
+for(const service of services){
+  credentials[service]={};
+  config.profiles[service]=[];
+  for(const name of scenarios){
+    const token="synthetic-"+service+"-"+name;
+    const profile={name,readOnly:true};
+    profiles.push({service,...profile,hasCredentials:true});
+    config.profiles[service].push(profile);
+    credentials[service][name]=service==="slack"?{type:"token",token}:{accessToken:token};
+  }
+}
+let calls:any[]=[];
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const path=new URL(req.url).pathname;
+  calls.push([req.method,path,await req.text(),req.headers.get("authorization")]);
+  if(path==="/v1/profiles")return Response.json({profiles});
+  if(path.startsWith("/v1/profiles/")){
+    const [,,,service,name]=path.split("/");
+    return Response.json({credentials:credentials[service][name],readOnly:true});
+  }
+  const service={"/user":"github","/api/auth.test":"slack","/2/users/get_current_account":"dropbox"}[path];
+  const auth=req.headers.get("authorization")!;
+  const name=auth.split("-").at(-1)!;
+  assert.equal(auth,"Bearer synthetic-"+service+"-"+name);
+  if(name==="empty")return new Response(null,{status:204});
+  if(name==="zero")return new Response("");
+  if(name==="null")return Response.json(null);
+  if(name==="bad")return new Response("not JSON");
+  if(name==="deniedNull")return Response.json(null,{status:401});
+  if(["denied","forbidden","limited"].includes(name)){
+    const status={denied:401,forbidden:403,limited:429}[name]!;
+    return Response.json({message:"Rejected",ok:false,error:"invalid_auth",error_summary:"rejected"},
+      {status,headers:{"retry-after":"0.001"}});
+  }
+  const value={normal:"sample",blank:"",nil:null,false:false,number:42,array:["a","b"],object:{a:true}}[name];
+  if(service==="github")return Response.json({login:value});
+  if(service==="slack")return Response.json({ok:true,user:value,team:value});
+  return Response.json({email:value,account_type:{".tag":value}});
+}});
+const hub="agio1."+Buffer.from(JSON.stringify({v:1,url:server.url.origin,kid:"fixture"})).toString("base64url")+".demo";
+try{
+  assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);
+  const vault=readFileSync(home+"/vault.path","utf8").trim();
+  writeFileSync(vault,await encryptVault(JSON.stringify({version:1,config,credentials}),phrase));
+  let count=0;
+  for(const remote of [false,true])for(const flags of [["--json"],[],["--no-test","--json"]]){
+    const args=["status",...flags];
+    async function run(native:boolean){
+      calls=[];
+      const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","status::comparison::probe_cli","--ignored","--nocapture"]:
+        ["bun","--preload","./tests/account-status-preload.ts","../src/index.ts",...args];
+      const child=Bun.spawn(cmd,{env:{...env,AGENTIO_TOKEN:remote?hub:"",STATUS_ARGS:JSON.stringify(args),
+        STATUS_PORT:String(server.port),SLACK_FIXTURE:server.url.origin},stdout:"pipe",stderr:"pipe",stdin:"ignore",timeout:30000});
+      const [stdout,err,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
+      const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+      assert.equal(code,0,err);
+      assert(!(out+err).includes("synthetic-")&&!(out+err).includes(hub));
+      return {out,err,calls};
+    }
+    const expected=await run(false),actual=await run(true);
+    assert.equal(expected.calls.some(c=>!c[1].startsWith("/v1/")),!flags.includes("--no-test"));
+    if(flags.includes("--json")){
+      const a=JSON.parse(actual.out).services,b=JSON.parse(expected.out).services;
+      for(const service of services){
+        assert.equal(b[service].length,scenarios.length);
+        for(const [i,row] of b[service].entries()){
+          assert.deepEqual(a[service][i],row,service+" "+row.profile+" remote="+remote);
+        }
+      }
+    }
+    assert.deepEqual(actual.calls,expected.calls);
+    assert.deepEqual(actual,expected);
+    count+=profiles.length;
+  }
+  console.log(count+" local and hub account status rows matched for GitHub, Slack and Dropbox");
+}finally{server.stop(true);rmSync(home,{recursive:true,force:true})}

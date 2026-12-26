@@ -80,6 +80,8 @@ docker build --target compatibility -t agentio-rust-compat .
 
 In `status --json`, a provider can omit `info` or return an empty label. The report preserves that distinction. For example, a Drive profile with an empty email returns `"info": ""`, while a profile with no email field omits `info`. Use `status` on each row to determine whether the check succeeded.
 
+GitHub status reports the login returned by the account API. A successful response without a login can show `ok` with no label. Rust requires a nonempty login before saving a new or renewed GitHub profile. Dropbox renewal replaces the stored account ID, email and display name with the latest account data, clearing stale identity fields if the response omits them.
+
 Status checks for Discourse, Elastic, Kite, Memory, MeTube, Notes, Pocket Pager and Recommand are compared with Bun using complete, incomplete and malformed stored profiles. The Docker suite checks provider requests as well as each reported result. Discourse, Kite, Memory and Notes drop credentials when a redirect crosses origins.
 
 ChatGPT and Claude status checks inspect stored fields locally. As in Bun, an imported profile with an unknown credential type can show `ok`. This does not confirm that a prompt will run. Prompt execution requires a recognized credential type. SQL status checks report connection failures without printing the connection URL or password.

@@ -1,6 +1,7 @@
 //! Dropbox displays a short-lived sign-in code instead of redirecting to localhost.
 use super::*;
 
+const ACCOUNT_FIELDS: [&str; 3] = ["accountId", "email", "name"];
 const TOKEN_URL: &str = "https://api.dropboxapi.com/oauth2/token";
 const SCOPES: &str = "account_info.read files.metadata.read files.content.read files.content.write sharing.read sharing.write";
 pub(super) fn authorize_url(key: &str, challenge: &str) -> String {
@@ -111,9 +112,18 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
         return Err(Error("AUTH_FAILED", "Dropbox app key is missing".into()));
     }
     eprintln!("\nRe-authenticating dropbox / {id}...");
-    let next = profiles::renew_via_setup(a, id, &[("app-key", key)])?;
-    eprintln!("  Done ({})", text(&next, "email"));
-    Ok(profiles::merge_renewal(c, next))
+    let mut next = profiles::renew_via_setup(a, id, &[("app-key", key)])?;
+    eprintln!("  Done ({})", js_field(&next, "email"));
+    // The new account replaces all identity fields, even if an old field
+    // was omitted by the latest response. Preserve unrelated profile data.
+    if let (Some(old), Some(new)) = (c.as_object(), next.as_object_mut()) {
+        for (key, value) in old {
+            if !ACCOUNT_FIELDS.contains(&key.as_str()) {
+                new.entry(key).or_insert_with(|| value.clone());
+            }
+        }
+    }
+    Ok(next)
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     #[cfg(test)]
@@ -162,14 +172,18 @@ fn setup_at(a: &Args, token_url: &str, rpc: &str) -> Result<profiles::SetupResul
     }
     let mut api = Api::new(&c)?;
     api.rpc = rpc;
-    let info = api.rpc("users/get_current_account", Value::Null)?;
-    c["accountId"] = info["account_id"].clone();
-    c["email"] = info["email"].clone();
-    c["name"] = text(&info["name"], "display_name").into();
+    let info = api.account()?;
+    for key in ACCOUNT_FIELDS {
+        if let Some(value) = info.get(key) {
+            c[key] = value.clone();
+        } else if let Some(fields) = c.as_object_mut() {
+            fields.remove(key);
+        }
+    }
     let summary = format!(
         "Account: {} <{}>\nTest with: agentio dropbox list",
-        text(&c, "name"),
-        text(&c, "email")
+        js_field(&c, "name"),
+        js_field(&c, "email")
     );
     Ok(profiles::SetupResult::new(
         text(&info, "email"),

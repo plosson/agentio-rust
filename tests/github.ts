@@ -78,6 +78,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path==="/user"&&scenario==="user-bom")return new Response('\ufeff{"login":"demo","email":null}');
   if(path==="/user")return Response.json({login:"demo",email:scenario==="email"?"user@example.org":null});
   if(path.endsWith("/public-key"))return Response.json({key_id:"fixture",key:sodium.to_base64(keys.publicKey,format)});
+  if(req.method==="PUT"&&scenario==="created-empty")return new Response("",{status:201});
   if(req.method==="PUT"&&scenario==="created")return Response.json({},{status:201});
   return new Response(null,{status:204});
 }});
@@ -138,6 +139,7 @@ for(const op of ["install","uninstall"]){
   for(const mode of ["","reader","hub"])await check(op,mode);
   for(const repo of ["bad","/repo","owner/","a/b/c"])await check(op,"",0,0,repo);
 }
+await check("install","created-empty");
 await check("install","created",0,0,"sample-org/example.js");
 for(let at=1;at<=4;at++)await check("install","",at,403);
 for(const http of [400,401,403,404,422,429,500]){

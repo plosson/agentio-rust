@@ -96,12 +96,6 @@ fn entry_type(v: &Value) -> &'static str {
         _ => "file",
     }
 }
-fn account_type(v: &Value) -> &str {
-    v["account_type"][".tag"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown")
-}
 fn api_error(status: u16, op: &str, raw: &str) -> Error {
     let parsed = serde_json::from_str::<Value>(raw).unwrap_or_default();
     let summary = parsed["error_summary"]
@@ -308,6 +302,30 @@ impl<'a> Api<'a> {
     fn rpc(&self, op: &str, args: Value) -> Result<Value> {
         self.json(op, args, Body::Rpc)
     }
+    // Keep absent fields distinct from explicit nulls in the stored grant.
+    fn account(&self) -> Result<Value> {
+        let raw = self.rpc("users/get_current_account", Value::Null)?;
+        let mut account = json!({"name":"","accountType":"unknown","emailVerified":false});
+        for (src, dst) in [
+            ("account_id", "accountId"),
+            ("email", "email"),
+            ("country", "country"),
+        ] {
+            if let Some(value) = raw.get(src) {
+                account[dst] = value.clone();
+            }
+        }
+        for (value, key) in [
+            (&raw["name"]["display_name"], "name"),
+            (&raw["account_type"][".tag"], "accountType"),
+            (&raw["email_verified"], "emailVerified"),
+        ] {
+            if js_truthy(value) {
+                account[key] = value.clone();
+            }
+        }
+        Ok(account)
+    }
     fn upload(&self, path: &Path, commit: Value) -> Result<Value> {
         let metadata = std::fs::metadata(path).map_err(|_| {
             Error(
@@ -470,20 +488,22 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
         _ => (),
     }
     if op == "account" {
-        let v = api.rpc("users/get_current_account", Value::Null)?;
+        let v = api.account()?;
         println!(
             "Account: {}\n  Email: {}{}\n  Type: {}",
-            text(&v["name"], "display_name"),
+            js_field(&v, "name"),
             js_field(&v, "email"),
-            if js_truthy(&v["email_verified"]) {
+            if js_truthy(&v["emailVerified"]) {
                 ""
             } else {
                 " (unverified)"
             },
-            account_type(&v)
+            js_field(&v, "accountType")
         );
-        opt(&v, "country", "  Country");
-        println!("  ID: {}", js_field(&v, "account_id"));
+        if js_truthy(&v["country"]) {
+            println!("  Country: {}", js_field(&v, "country"));
+        }
+        println!("  ID: {}", js_field(&v, "accountId"));
         return Ok(());
     }
     if op == "list" || op == "search" {
@@ -658,7 +678,19 @@ mod tests {
 }
 
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let v = Api::with_token(&js_field(c, "accessToken"))
-        .rpc("users/get_current_account", Value::Null)?;
-    Ok(format!("{} ({})", js_field(&v, "email"), account_type(&v)))
+    let token = js_field(c, "accessToken");
+    let api = Api::with_token(&token);
+    #[cfg(test)]
+    let fixture = crate::status::fixture("/2");
+    #[cfg(test)]
+    let api = Api {
+        rpc: fixture.as_deref().unwrap_or(RPC),
+        ..api
+    };
+    let v = api.account()?;
+    Ok(format!(
+        "{} ({})",
+        js_field(&v, "email"),
+        js_field(&v, "accountType")
+    ))
 }

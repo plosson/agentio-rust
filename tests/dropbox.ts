@@ -193,6 +193,9 @@ await check(["list"],"bad-page");
 await check(["list"],"sizes");
 await check(["list"],"missing-cursor");
 await check(["account"],"sparse");
+for(const value of [false,null,0,42,["a","b"],{label:"demo"}]){
+  await check(["account"],"raw:"+JSON.stringify({name:{display_name:value},country:value,account_type:{".tag":value},email:value,email_verified:value}));
+}
 await check(["put",local,"--path","folder/\ufeff"]);
 await check(["authorize"]);
 await check(["account"]);

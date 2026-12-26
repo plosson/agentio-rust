@@ -322,7 +322,7 @@ pub static REGISTRY: &[Service] = &[
         id: "github",
         setup: crate::github::setup,
         handler: CommandHandler::GithubVault,
-        validate: Validator::Summary(crate::github::validate),
+        validate: Validator::Optional(crate::github::validate),
         describe: Some(description::github),
         listing: Some(Detail::Github),
         reauthenticate: Some(crate::github::renew),

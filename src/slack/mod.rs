@@ -418,7 +418,11 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
         });
     }
     let v = Api::new(BASE, Auth::from_profile(c)).call("auth.test", json!({}))?;
-    Ok(format!("{} @ {}", text(&v, "user"), text(&v, "team")))
+    Ok(format!(
+        "{} @ {}",
+        js_field(&v, "user"),
+        js_field(&v, "team")
+    ))
 }
 
 #[test]

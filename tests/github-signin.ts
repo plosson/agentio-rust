@@ -23,6 +23,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(scenario==="expired")return Response.json({error:"bad_verification_code",error_description:"Code expired"},{status:400});
     if(scenario==="echo-code")return new Response(grant.code);
     if(scenario==="html")return new Response("<html>Unavailable</html>",{status:503});
+    if(scenario==="zero-token")return new Response("");
+    if(scenario==="null-token")return Response.json(null);
     if(scenario==="empty")return new Response(null,{status:204});
     if(scenario==="bad-token")return new Response("not JSON");
     return Response.json({access_token:access});
@@ -32,6 +34,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(scenario==="denied-after-move"&&path===route)return new Response(null,{status:301,headers:{location:"/moved/user"}});
   if(scenario==="denied-after-move"||scenario==="denied")return Response.json({message:"Forbidden"},{status:403});
   if(scenario==="echo-access")return new Response(access);
+  if(scenario==="no-login")return Response.json({});
+  if(scenario==="zero-user")return new Response("");
+  if(scenario==="null-user")return Response.json(null);
   if(scenario==="bad-user")return new Response("not JSON");
   return Response.json({login:"tester",email:scenario==="absent"?undefined:"owner@example.org"});
 }});
@@ -100,7 +105,7 @@ try{
     return {out,err,status,calls,profiles,grant};
   }
   let count=0,failed=0;
-  for(const renew of [false,true])for(scenario of ["success","pasted","absent","moved","denied-after-move","expired","denied","bad-token","bad-user","refused","reset","html","empty"]){
+  for(const renew of [false,true])for(scenario of ["success","pasted","absent","moved","denied-after-move","expired","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
     const expected=await run(false,renew);
     try{assert.deepEqual(await run(true,renew),expected);count++}
     catch(e){failed++;console.error(scenario,renew,e.message.slice(0,900))}
@@ -108,6 +113,8 @@ try{
   for(scenario of ["echo-code","echo-access"]){
     assert.match((await run(true,true)).err,/Invalid JSON response/);
   }
+  scenario="no-login";
+  for(const renew of [false,true])assert.match((await run(true,renew)).err,/Missing GitHub login/);
   scenario="encoded-error";
   const rejected=await run(true,true);
   assert.match(rejected.err,/Rejected \[redacted\]/);

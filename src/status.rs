@@ -480,3 +480,12 @@ pub(crate) fn apply(row: &mut Value, result: &Value) {
         }
     }
 }
+
+#[cfg(test)]
+mod comparison;
+
+#[cfg(test)]
+pub(crate) fn fixture(path: &str) -> Option<String> {
+    let port = std::env::var("STATUS_PORT").ok()?.parse::<u16>().unwrap();
+    Some(format!("http://127.0.0.1:{port}{path}"))
+}
