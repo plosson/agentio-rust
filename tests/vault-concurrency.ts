@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { existsSync, mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 assert(existsSync("/.dockerenv"));
 const home = mkdtempSync("/tmp/vault-concurrency-");
 const config = home+"/config", binary = "./target/release/agentio";
@@ -53,6 +53,25 @@ await rotate.send(next);
 assert.equal((await rotate.finish()).status,0);
 assert.equal(command(["secrets","get","CONCURRENT"]),"kept");
 assert.equal(readFileSync(config+"/vault.passphrase","utf8"),next);
+
+// Path equality ignores redundant separators. A confirmation still belongs
+// to the exact pointer text the command saw when it asked the question.
+for(const [action,prompt,answer] of [
+  ["clear","Are you sure?","yes"],
+  ["set "+config+"/vault.enc","Vault passphrase:",next],
+]){
+  const pending=start(action);
+  await pending.waitFor(prompt);
+  const pointer=config+"/vault.path",changed=config+"//vault.enc\n";
+  writeFileSync(pointer,changed);
+  await pending.send(answer);
+  const stopped=await pending.finish();
+  assert.notEqual(stopped.status,0);
+  assert.match(stopped.output,/Vault changed while waiting/);
+  assert.equal(readFileSync(pointer,"utf8"),changed);
+  writeFileSync(pointer,config+"/vault.enc\n");
+  assert.equal(command(["secrets","get","CONCURRENT"]),"kept");
+}
 
 const reset=start("reset");
 await reset.waitFor("Continue?");

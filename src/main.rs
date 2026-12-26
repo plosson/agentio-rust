@@ -429,7 +429,7 @@ fn run(
         ["mcp", _] => mcp::manage(&mut mcp::Backend::Local(&mut store), &a, cat),
         ["vault", "init" | "passphrase" | "import"] => Ok(()),
         ["vault", "clear"] => {
-            if !a.has("force") && path.map(Path::new) != Some(store.path.as_path()) {
+            if !a.has("force") && path != store.path.to_str() {
                 return Err(config("Vault changed while waiting for confirmation"));
             }
             let empty = serde_json::json!({"profiles":{}});

@@ -120,6 +120,11 @@ pub fn status(home: &Path, path: Option<&str>, json: bool) -> crate::cli::Result
                 }
                 Err(Error("VAULT_LOCKED" | "AUTH_FAILED", _)) => report["locked"] = true.into(),
                 Err(Error(code, msg)) => {
+                    let code = if code == "UNKNOWN_ERROR" {
+                        "VAULT_CORRUPT"
+                    } else {
+                        code
+                    };
                     report["error"] =
                         json!({"code":code,"message":msg.lines().next().unwrap_or_default()});
                 }

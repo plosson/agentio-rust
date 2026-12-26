@@ -80,9 +80,8 @@ pub(crate) fn file_error(path: &Path, op: &str, err: std::io::Error) -> Error {
     Error("UNKNOWN_ERROR", detail)
 }
 
-pub(crate) fn input_file(path: impl AsRef<std::path::Path>) -> Result<String> {
-    let path = path.as_ref();
-    let bytes = fs::read(path).map_err(|e| {
+pub(crate) fn input_bytes(path: &Path) -> Result<Vec<u8>> {
+    fs::read(path).map_err(|e| {
         if e.kind() == io::ErrorKind::IsADirectory {
             Error(
                 "UNKNOWN_ERROR",
@@ -91,7 +90,11 @@ pub(crate) fn input_file(path: impl AsRef<std::path::Path>) -> Result<String> {
         } else {
             file_error(path, "open", e)
         }
-    })?;
+    })
+}
+
+pub(crate) fn input_file(path: impl AsRef<Path>) -> Result<String> {
+    let bytes = input_bytes(path.as_ref())?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 

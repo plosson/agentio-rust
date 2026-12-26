@@ -193,9 +193,9 @@ fn remove_file(path: &Path) -> Result<()> {
     }
 }
 
-fn selected_path(home: &Path) -> Result<Option<PathBuf>> {
+fn selected_path(home: &Path) -> Result<Option<String>> {
     match vault::read_pointer(home) {
-        Ok(s) => Ok(Some(PathBuf::from(s))),
+        Ok(s) => Ok(Some(s)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -243,12 +243,12 @@ pub(crate) fn select_vault(home: &Path, a: &Args) -> Result<()> {
         .and_then(|plain| parse_bounded(&plain).ok())
         .ok_or_else(|| Error("AUTH_FAILED", format!("Could not decrypt {}\nSuggestion: Wrong passphrase, or the file is not an agentio vault",path.display())))?;
     select_path(home, &path, &pw)?;
-    if previous.as_ref() == Some(&path) {
+    if previous.as_deref().map(std::ffi::OsStr::new) == Some(path.as_os_str()) {
         println!("Vault unchanged: {}", path.display());
     } else {
         println!("Vault set to {}", path.display());
-        if let Some(prev) = previous {
-            println!("Previous: {} (left on disk)", prev.display());
+        if let Some(prev) = previous.filter(|s| !s.is_empty()) {
+            println!("Previous: {prev} (left on disk)");
         }
     }
     println!("{} profile(s) available", vault::profile_count(&data));
@@ -324,7 +324,7 @@ impl Snapshot {
     /// credentials for a later row. Only decrypt again if the file changed.
     pub(crate) fn updated(&self) -> Result<Option<Self>> {
         let pointer = vault::read_pointer(&self.home)?;
-        if Path::new(&pointer) != self.path {
+        if Path::new(&pointer).as_os_str() != self.path.as_os_str() {
             return Err(config("Vault changed during profile check"));
         }
         if self.encrypted.is_some_and(|digest| {
@@ -348,7 +348,7 @@ impl Snapshot {
             self.persisted,
             self.encrypted,
         )?;
-        if current.path != self.path {
+        if current.path.as_os_str() != self.path.as_os_str() {
             return Err(config(changed));
         }
         Ok(current)
@@ -368,7 +368,8 @@ impl Store {
     ) -> Result<Self> {
         if let (Some(plain), Some(cipher)) = (persisted, encrypted) {
             let lock = writer_lock(home)?;
-            if vault::read_pointer(home).is_ok_and(|s| Path::new(&s) == path)
+            if vault::read_pointer(home)
+                .is_ok_and(|s| Path::new(&s).as_os_str() == path.as_os_str())
                 && fs::read(path)
                     .is_ok_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == cipher)
                 && Self::digest(data)? == plain
@@ -416,12 +417,12 @@ impl Store {
     /// Writers atomically replace the file. A read-only reload sees either
     /// complete version and need not wait for the next writer to finish.
     pub(crate) fn read_snapshot(home: &Path, path: &Path, password: &str) -> Result<Value> {
-        if !path.is_absolute() || !path.is_file() {
+        if !path.is_file() {
             return Err(config("Invalid vault path"));
         }
         let bytes = fs::read(path)?;
         let data = decode(&String::from_utf8_lossy(&bytes), password, false)?;
-        if Path::new(&vault::read_pointer(home)?) != path {
+        if Path::new(&vault::read_pointer(home)?).as_os_str() != path.as_os_str() {
             return Err(Error("VAULT_LOCKED", "Vault changed during request".into()));
         }
         Ok(data)
@@ -452,8 +453,9 @@ impl Store {
         let pointer = home.join("vault.path");
         let action = a.path.join(" ");
         let previous = selected_path(&home)?;
+        let selected = previous.as_deref().map(Path::new);
         let create = action == "vault init"
-            || (action == "vault import" && previous.as_ref().is_none_or(|p| !p.exists()));
+            || (action == "vault import" && selected.is_none_or(|p| !p.exists()));
         if let Some(value) = &incoming {
             vault::validate_import(value, !create && a.has("merge"))?;
         }
@@ -466,10 +468,10 @@ impl Store {
                 "No vault configured\nSuggestion: Run: agentio vault init".into(),
             ));
         }
-        if create && previous.as_ref().is_some_and(|p| p.exists()) {
+        if create && selected.is_some_and(Path::exists) {
             return Err(config(format!(
                 "A vault is already configured at {}\nSuggestion: Use `agentio vault set` to switch, `vault passphrase` to change it, or `vault reset` to wipe it",
-                previous.as_ref().unwrap().display()
+                selected.unwrap().display()
             )));
         }
         // A terminal or a pipe can wait indefinitely. While reading it, let
@@ -500,25 +502,25 @@ impl Store {
                 default
             }
         } else {
-            previous.clone().unwrap()
+            selected.unwrap().to_owned()
         };
         let supplied = if create {
             Some(password(a, true)?)
         } else {
             None
         };
-        if !path.is_absolute() {
+        if create && !path.is_absolute() {
             return Err(invalid(
                 "Vault path must be absolute\nSuggestion: Use a path like /Users/you/agentio.vault",
             ));
         }
-        if path.is_dir() || path.as_os_str().to_string_lossy().ends_with('/') {
+        // Directory arguments are expanded when selecting or creating a
+        // vault. A stored pointer is already the final filename.
+        if create && (path.is_dir() || path.as_os_str().as_encoded_bytes().ends_with(b"/")) {
             path = paths::normalized(path.join("agentio.vault"));
-            if create {
-                println!("Path is a directory; using {}", path.display());
-            }
+            println!("Path is a directory; using {}", path.display());
         }
-        if !create && !path.is_file() {
+        if !create && !path.is_file() && !path.is_dir() {
             return Err(config(format!(
                 "Vault file missing at {}\nSuggestion: Run `agentio vault set <path>` to point at an existing vault, or `agentio vault init` to create one",
                 path.display()
@@ -542,7 +544,7 @@ impl Store {
             None => {
                 let lock = writer_lock(&home)?;
                 if selected_path(&home)? != previous
-                    || (create && previous.as_ref().is_some_and(|p| p.exists()))
+                    || (create && selected.is_some_and(Path::exists))
                 {
                     return Err(config("Vault changed while waiting for input"));
                 }
@@ -563,7 +565,7 @@ impl Store {
         } else {
             let stored =
                 resident.is_none() && !env::var("AGENTIO_PASSPHRASE").is_ok_and(|s| !s.is_empty());
-            let bytes = fs::read(&path)?;
+            let bytes = paths::input_bytes(&path)?;
             encrypted = Some(Sha256::digest(&bytes).into());
             match decode(&String::from_utf8_lossy(&bytes), &pw, stored) {
                 Err(err @ Error("AUTH_FAILED", _)) if stored => {
@@ -666,7 +668,7 @@ impl Store {
             self.persisted,
             self.encrypted,
         )?;
-        if current.path != self.path {
+        if current.path.as_os_str() != self.path.as_os_str() {
             return Err(config("Vault changed during operation"));
         }
         *self = current;
@@ -724,7 +726,7 @@ impl Store {
         drop(lock);
         let input = read()?;
         let current = Self::open_with(home, a, Some(&pw))?;
-        if current.path != path {
+        if current.path.as_os_str() != path.as_os_str() {
             return Err(config("Vault changed while waiting for input"));
         }
         Ok((current, input))

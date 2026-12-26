@@ -67,6 +67,31 @@ async function exercise(cmd:string[]){
         await decryptVault(encrypted,phrase));
       assert(!existsSync(home+"/missing"));
     }
+    // A selected path is a filename, even if a vault exists inside a
+    // directory with that name. Only an explicit set may select the child.
+    const archive=home+"/archive",nested=archive+"/agentio.vault";
+    mkdirSync(archive);
+    writeFileSync(nested,encrypted);
+    for(const path of ["",archive,archive+"/",home+"/./primary.enc",file+"/",
+        home+"//primary.enc",home+"/missing/","primary.enc"]){
+      writeFileSync(pointer,path);
+      status();
+      run("vault","export","--all","--file","snapshot","--key",key);
+      if(path===archive||path===archive+"/"){
+        assert.equal(results.at(-1).status,1);
+        assert(!existsSync(home+"/snapshot"));
+        run("secrets","set","DEMO","changed");
+        assert.notEqual(results.at(-1).status,0);
+        assert.equal(readFileSync(nested,"utf8"),encrypted);
+      }
+      rmSync(home+"/snapshot",{force:true});
+      run("vault","set",file);
+      assert.equal(readFileSync(pointer,"utf8"),file+"\n");
+    }
+    run("vault","set",archive);
+    assert.equal(readFileSync(pointer,"utf8"),nested+"\n");
+    status();
+    run("vault","set",file);
     run("vault","set",file);
     run("vault","reset","--force");
     results.push({removed:!existsSync(file)});
