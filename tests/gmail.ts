@@ -6,7 +6,7 @@ import {redirect,compareGoogle} from "./google";
 
 const api=gmail({version:"v1"}).users;
 const calls:unknown[]=[];
-let labelResponse:unknown;
+let labelResponse:unknown,filterResponse:unknown;
 let active=0, peak=0, arrived=0;
 const invalidPages:Record<string,unknown>={
   nullbody:null, badmessages:{messages:{}},
@@ -15,6 +15,9 @@ const invalidPages:Record<string,unknown>={
 };
 // A failed filter can reject Promise.all before the independent labels
 // request arrives. Hold the first response until both requests are logged.
+const heldReads=new Set<()=>void>();
+let expiredReads=0;
+let slowRead:"filter"|"labels"|"second"|undefined;
 let paired=false, pairs=0, release:(()=>void)|undefined;
 async function pairReads(){
   if(!paired||calls.length>2)return;
@@ -75,7 +78,18 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     message.raw=mime;
   }
   calls.push({path,method:req.method,query:[...u.searchParams].sort(),body,auth:req.headers.get("authorization")});
+  const delay=slowRead,position=calls.length;
   await pairReads();
+  if(delay){
+    const labels=path.endsWith("/labels");
+    const slow=delay==="second"?position===2:delay==="labels"?labels:!labels;
+    if(slow)await new Promise<void>(resolve=>{
+      const finish=()=>{clearTimeout(timer);heldReads.delete(finish);resolve()};
+      const timer=setTimeout(()=>{expiredReads++;finish()},5000);
+      heldReads.add(finish);
+    });
+    return Response.json({error:{message:slow?"Delayed failure":"First failure"}},{status:403});
+  }
   if(path.includes("/missing")||path.includes("/locked")||u.searchParams.get("q")==="bad")
     return Response.json({error:{message:"Fixture failure"}},{status:path.includes("/missing")?404:403});
   if(path.endsWith("/noid"))return Response.json({threadId:"first"});
@@ -148,6 +162,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   ]});
   if(path.includes("/labels"))return Response.json({id:"L1",...body});
   if(path.includes("/settings/filters")){
+    if(filterResponse!==undefined)return Response.json(filterResponse);
     const f={id:"rule",criteria:{from:"ada",to:"bob",subject:"hi",query:"has:star",negatedQuery:"spam",hasAttachment:true,excludeChats:true,sizeComparison:"smaller",size:0},action:{addLabelIds:["L1","unknown"],removeLabelIds:["INBOX"],forward:"a@example.org"}};
     return Response.json(body?{id:"new",...body}:path.endsWith("/filters")?{filter:[f,{id:"x"}]}:f);
   }
@@ -217,7 +232,65 @@ try{
     ["labels","delete","same"],["labels","rename","same","New"],
     ["filters","create","--subject","example","--apply","SAME"]
   ])await check(args);
+  // A numeric ID is distinct from a string ID in label maps. Only URL
+  // construction converts the selected ID to text.
+  labelResponse={labels:[{id:42,name:"Number"},{id:"42",name:"String"},{id:"L",name:"Alpha"},{id:"L",name:"Zulu"}]};
+  for(const args of [
+    ["labels","list"],["labels","rename","Number","Other"],["labels","delete","Number"],
+    ["label","one","--apply","Number"],["label","one","two","--apply","42"],
+    ["filters","create","--subject","demo","--apply","Number","--remove","42"]
+  ])await check(args);
+  const typedLabels=labelResponse;
+  for(const id of [0,false,""]){
+    labelResponse={labels:[{id,name:"Example"}]};
+    await check(["labels","delete","Example"]);
+    await check(["labels","rename","Example","New"]);
+  }
+  labelResponse=typedLabels;
+  // Both reads are dispatched. A rejected read should neither wait for
+  // the other provider timeout nor allow a dependent write.
+  for(const [delay,args] of [
+    ["filter",["filters","get","demo"]],["labels",["filters","list"]],
+    ["second",["label","one","--apply","Number","--remove","String"]],
+    ["second",["filters","create","--from","Ada","--apply","Number","--remove","String"]]
+  ] as const){
+    slowRead=delay;
+    try{
+      await check([...args]);
+      assert.equal(calls.length,2);
+      assert.equal(expiredReads,0,"waited for the second Gmail read");
+      assert.equal(heldReads.size,2,"Bun and Rust both returned before the slower response");
+    }finally{
+      for(const finish of heldReads)finish();
+    }
+  }
+  slowRead=undefined;
+  const rich={id:"📬",criteria:{from:["a","b"],to:false,subject:7,query:{},hasAttachment:0,excludeChats:1,size:1e-7,sizeComparison:"larger"},
+    action:{addLabelIds:[42,"42","L",null],removeLabelIds:["unknown",123],forward:["a","b"]}};
+  const create=["filters","create","--subject","demo","--forward","demo@example.org"];
+  for(const row of [rich,null,{}, {id:123}, {id:"bad",criteria:{from:"Ada"},action:{addLabelIds:"L"}}, {id:"bad",action:{removeLabelIds:{length:1}}}]){
+    filterResponse={filter:[{id:"abc"},row]};
+    await check(["filters","list"]);
+    filterResponse=row;
+    await check(["filters","get","demo"]);
+    await check(create);
+  }
+  for(const response of [null,{filter:{}},{filter:false},{filter:"oops"},{filter:[]}]){
+    filterResponse=response;
+    await check(["filters","list"]);
+  }
+  filterResponse=undefined;
+  for(const labels of [[{id:"bad",name:9}],[{id:"ok",name:"Good"},{id:"bad",name:9}],[{id:"bad",name:9},{id:"ok",name:"Good"}]]){
+    labelResponse={labels};
+    for(const args of [
+      ["labels","list"],["labels","delete","bad"],["labels","rename","Good","New"],
+      ["label","one","--apply","bad"],["filters","create","--subject","demo","--apply","bad"]
+    ])await check(args);
+  }
   labelResponse=undefined;
+  for(const size of ["9007199254740993","123456789012345678901","1"+"0".repeat(21),"9".repeat(400),"-0","  +25x"]){
+    await check(["filters","create","--size",size,"--size-comparison","larger","--apply","Urgent"],{invalid:size.length>309});
+  }
   for(const args of [
     ["list","--query","paged"],["list","--query","late"],["list","--query","vanished"],
     ["search","--query","\ufeffpaged\ufeff","--limit","\ufeff1","--ids-only"],

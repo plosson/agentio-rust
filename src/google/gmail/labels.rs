@@ -1,9 +1,28 @@
 use super::*;
+use std::collections::HashMap;
+
+fn method_error(method: &str, args: &str) -> Error {
+    Error("UNKNOWN_ERROR", response::invalid_method(method, args).1)
+}
+
+fn folded_name(row: &Value) -> Result<String> {
+    row["name"]
+        .as_str()
+        .map(str::to_lowercase)
+        .ok_or_else(|| method_error("l.name.toLowerCase", ""))
+}
 
 fn validate_label(label: &Value) -> Result<()> {
     response::present(label, "label.id")?;
     require_id(label)?;
     require_field(&label["name"], "label name")
+}
+
+fn name_text(row: &Value) -> Cow<'_, str> {
+    row["name"]
+        .as_str()
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| Cow::Owned(js_label(&row["name"])))
 }
 
 fn all_labels(client: &Client) -> Result<Vec<Value>> {
@@ -18,33 +37,49 @@ fn all_labels(client: &Client) -> Result<Vec<Value>> {
     .map_err(failed)?
     .to_vec();
     all.iter().try_for_each(validate_label).map_err(failed)?;
+    // localeCompare is invoked on the incoming name. Its argument can
+    // be coerced to text, but a non-string receiver fails the lookup.
+    let mut seen = [false; 2];
+    for row in &all {
+        let kind = usize::from(row["type"] == "system");
+        if seen[kind] && !row["name"].is_string() {
+            return Err(failed(response::invalid_method(
+                "a.name.localeCompare",
+                "b.name",
+            )));
+        }
+        seen[kind] = true;
+    }
     all.sort_by(|a, b| {
         (a["type"] != "system")
             .cmp(&(b["type"] != "system"))
-            .then_with(|| crate::cli::compare_names(text(a, "name"), text(b, "name")))
+            .then_with(|| compare_names(&name_text(a), &name_text(b)))
     });
     Ok(all)
 }
 
 fn label<'a>(all: &'a [Value], s: &str) -> Result<&'a Value> {
-    all.iter()
-        .find(|l| l["id"] == s)
-        .or_else(|| {
-            all.iter()
-                .find(|l| text(l, "name").to_lowercase() == s.to_lowercase())
-        })
-        .ok_or_else(|| Error("NOT_FOUND", format!("Label not found: {s}")))
+    if let Some(row) = all.iter().find(|row| row["id"] == s) {
+        return Ok(row);
+    }
+    let wanted = s.to_lowercase();
+    for row in all {
+        if folded_name(row)? == wanted {
+            return Ok(row);
+        }
+    }
+    Err(Error("NOT_FOUND", format!("Label not found: {s}")))
 }
 fn resolve(all: &[Value], names: &[String]) -> Result<Vec<Value>> {
     // Bulk operations use maps, where later entries replace earlier ones.
     // Rename/delete use the first match in the sorted list instead.
-    let mut ids = std::collections::HashMap::new();
-    let mut by_name = std::collections::HashMap::new();
+    let mut ids = HashMap::new();
+    let mut by_name = HashMap::new();
     for row in all {
         if let Some(id) = row["id"].as_str() {
             ids.insert(id, &row["id"]);
         }
-        by_name.insert(text(row, "name").to_lowercase(), &row["id"]);
+        by_name.insert(folded_name(row)?, &row["id"]);
     }
     names
         .iter()
@@ -60,6 +95,51 @@ fn resolve(all: &[Value], names: &[String]) -> Result<Vec<Value>> {
 pub(super) fn flags<'a>(a: &'a Args, key: &str) -> &'a [String] {
     a.flags.get(key).map(Vec::as_slice).unwrap_or_default()
 }
+// Promise.all rejects on the first failure. Only independent GETs may
+// outlive the caller. All mutations require both successful results.
+fn paired_reads<A: Send + 'static, B: Send + 'static>(
+    client: &Client,
+    left: impl FnOnce(&Client) -> Result<A> + Send + 'static,
+    right: impl FnOnce(&Client) -> Result<B> + Send + 'static,
+) -> Result<(A, B)> {
+    enum Side<A, B> {
+        Left(A),
+        Right(B),
+    }
+    fn spawn<T: Send + 'static>(
+        client: &Client,
+        tx: std::sync::mpsc::Sender<Result<T>>,
+        read: impl FnOnce(&Client) -> Result<T> + Send + 'static,
+    ) -> Result<()> {
+        let base = client.base.to_owned();
+        let token = client
+            .token
+            .as_deref()
+            .map(|s| zeroize::Zeroizing::new(s.to_owned()));
+        std::thread::Builder::new().spawn(move || {
+            let client = Client {
+                base: &base,
+                token: token.as_ref().map(|s| Cow::Borrowed(s.as_str())),
+            };
+            let _ = tx.send(read(&client));
+        })?;
+        Ok(())
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn(client, tx.clone(), move |c| left(c).map(Side::Left))?;
+    spawn(client, tx, move |c| right(c).map(Side::Right))?;
+    let mut a = None;
+    let mut b = None;
+    for response in rx {
+        match response? {
+            Side::Left(value) => a = Some(value),
+            Side::Right(value) => b = Some(value),
+        }
+    }
+    a.zip(b)
+        .ok_or_else(|| Error("API_ERROR", "Gmail read did not finish".into()))
+}
+
 pub(super) fn actions(client: &Client, a: &Args) -> Result<Value> {
     let mut action = json!({});
     let lookup = |flag| {
@@ -69,13 +149,15 @@ pub(super) fn actions(client: &Client, a: &Args) -> Result<Value> {
     match (a.has("apply"), a.has("remove")) {
         (true, true) => {
             // Both lookups run before any message or filter mutation.
-            let (add, remove) = std::thread::scope(|scope| {
-                let add = scope.spawn(|| lookup("apply"));
-                let remove = lookup("remove");
-                (add.join().unwrap(), remove)
-            });
-            action["addLabelIds"] = json!(add?);
-            action["removeLabelIds"] = json!(remove?);
+            let apply = flags(a, "apply").to_vec();
+            let remove = flags(a, "remove").to_vec();
+            let (add, remove) = paired_reads(
+                client,
+                move |c| resolve(&all_labels(c)?, &apply),
+                move |c| resolve(&all_labels(c)?, &remove),
+            )?;
+            action["addLabelIds"] = Value::Array(add);
+            action["removeLabelIds"] = Value::Array(remove);
         }
         (true, false) => action["addLabelIds"] = json!(lookup("apply")?),
         (false, true) => action["removeLabelIds"] = json!(lookup("remove")?),
@@ -109,10 +191,11 @@ pub(super) fn criteria(a: &Args) -> Result<Value> {
     }
     match (a.get("size"), a.get("size-comparison")) {
         (Some(s), Some(cmp @ ("larger" | "smaller"))) => {
-            c["size"] = decimal(s)
-                .filter(|n| *n >= 0)
-                .ok_or_else(|| invalid("--size must be a non-negative integer (bytes)"))?
-                .into();
+            let n = decimal_number(s);
+            if !n.is_finite() || n < 0. {
+                return Err(invalid("--size must be a non-negative integer (bytes)"));
+            }
+            c["size"] = json!(n);
             c["sizeComparison"] = cmp.into();
         }
         (Some(_), Some(_)) => {
@@ -135,11 +218,14 @@ pub(super) fn criteria(a: &Args) -> Result<Value> {
     }
     Ok(c)
 }
-fn filter_lines(f: &Value, all: &[Value], detail: bool) -> (String, String) {
+fn validate_filter(filter: &Value) -> Result<()> {
+    response::present(filter, "filter.criteria")?;
+    require_id(filter)
+}
+
+fn filter_criteria(f: &Value, detail: bool) -> String {
     let c = &f["criteria"];
-    let action = &f["action"];
     let mut left = vec![];
-    let mut right = vec![];
     for (key, short, long) in [
         ("from", "from", "From"),
         ("to", "to", "To"),
@@ -150,13 +236,11 @@ fn filter_lines(f: &Value, all: &[Value], detail: bool) -> (String, String) {
         ("excludeChats", "exclude", "Exclude chats"),
         ("size", "size", "Size"),
     ] {
-        if c[key].is_null()
-            || c[key] == false
-            || c[key] == ""
-            || (key == "size"
-                && (!c[key].is_number()
-                    || !matches!(text(c, "sizeComparison"), "larger" | "smaller")))
-        {
+        if key == "size" {
+            if !c[key].is_number() || !matches!(text(c, "sizeComparison"), "larger" | "smaller") {
+                continue;
+            }
+        } else if !js_truthy(&c[key]) {
             continue;
         }
         let val = match key {
@@ -164,12 +248,12 @@ fn filter_lines(f: &Value, all: &[Value], detail: bool) -> (String, String) {
             "excludeChats" => if detail { "yes" } else { "chats" }.into(),
             "size" => {
                 if detail {
-                    format!("{} {} bytes", text(c, "sizeComparison"), c[key])
+                    format!("{} {} bytes", text(c, "sizeComparison"), js_label(&c[key]))
                 } else {
-                    format!("{}:{}", text(c, "sizeComparison"), c[key])
+                    format!("{}:{}", text(c, "sizeComparison"), js_label(&c[key]))
                 }
             }
-            _ => text(c, key).into(),
+            _ => js_label(&c[key]),
         };
         left.push(if detail {
             format!("  {:16}{val}", format!("{long}:"))
@@ -177,43 +261,83 @@ fn filter_lines(f: &Value, all: &[Value], detail: bool) -> (String, String) {
             format!("{short}:{val}")
         });
     }
+    if left.is_empty() && !detail {
+        return "(no criteria)".into();
+    }
+    left.join(if detail { "\n" } else { " " })
+}
+
+// Preserve the SDK's distinction between numeric IDs and strings.
+// Later rows replace earlier ones in the filter display directory.
+type Directory<'a> = HashMap<&'a Value, &'a Value>;
+fn directory(all: &[Value]) -> Directory<'_> {
+    all.iter().map(|l| (&l["id"], &l["name"])).collect()
+}
+
+fn filter_action(f: &Value, labels: &Directory<'_>, detail: bool) -> Result<String> {
+    let action = &f["action"];
+    let mut right = vec![];
     for (k, sign, name) in [
         ("addLabelIds", "+", "Apply labels:"),
         ("removeLabelIds", "-", "Remove labels:"),
     ] {
+        let ids = &action[k];
+        if !ids.is_array()
+            && (ids.as_str().is_some_and(|s| !s.is_empty()) || js_truthy(&ids["length"]))
+        {
+            return Err(method_error(
+                "ids.map",
+                "(id) => labelNamesById.get(id) ?? id",
+            ));
+        }
         let names = items(action, k)
             .iter()
-            .filter_map(Value::as_str)
-            .map(|id| {
-                all.iter()
-                    .find(|l| l["id"] == id)
-                    .map_or(id, |l| text(l, "name"))
-            })
-            .collect::<Vec<_>>();
-        if detail && !names.is_empty() {
-            right.push(format!("  {name:16}{}", names.join(", ")));
+            .map(|id| labels.get(id).copied().unwrap_or(id));
+        if detail && !items(action, k).is_empty() {
+            let list = names
+                .map(|v| {
+                    if v.is_null() {
+                        String::new()
+                    } else {
+                        js_label(v)
+                    }
+                })
+                .collect::<Vec<_>>();
+            right.push(format!("  {name:16}{}", list.join(", ")));
         } else {
-            right.extend(names.iter().map(|n| format!("{sign}{n}")));
+            right.extend(names.map(|v| format!("{sign}{}", js_label(v))));
         }
     }
-    if let Some(email) = action["forward"].as_str().filter(|s| !s.is_empty()) {
+    if js_truthy(&action["forward"]) {
+        let email = js_label(&action["forward"]);
         right.push(if detail {
             format!("  Forward:        {email}")
         } else {
             format!("forward:{email}")
         });
     }
-    if !detail {
-        if left.is_empty() {
-            left.push("(no criteria)".into());
-        }
-        if right.is_empty() {
-            right.push("(no action)".into());
-        }
+    if !detail && right.is_empty() {
+        return Ok("(no action)".into());
     }
-    let sep = if detail { "\n" } else { " " };
-    (left.join(sep), right.join(sep))
+    Ok(right.join(if detail { "\n" } else { " " }))
 }
+
+fn column_width(rows: &[Value], key: &str, min: usize) -> usize {
+    let mut width = min;
+    for row in rows {
+        let Some(s) = row[key].as_str() else { return 0 };
+        width = width.max(s.encode_utf16().count())
+    }
+    width
+}
+
+fn padded(s: &str, width: usize) -> String {
+    format!(
+        "{s}{}",
+        " ".repeat(width.saturating_sub(s.encode_utf16().count()))
+    )
+}
+
 fn delete_many(client: &Client, a: &Args, draft: bool) -> Result<()> {
     let (kind, base) = if draft {
         ("draft", "/drafts")
@@ -243,8 +367,39 @@ fn delete_many(client: &Client, a: &Args, draft: bool) -> Result<()> {
     }
     Ok(())
 }
+fn read_filters(client: &Client, id: Option<&str>) -> Result<Value> {
+    let failed = |e| mail_error(e, None, "Gmail API error");
+    if let Some(id) = id {
+        let filter = client
+            .request(
+                "GET",
+                &format!("/settings/filters/{}", enc(id)),
+                Value::Null,
+            )
+            .map_err(|e| {
+                if e.0 == "NOT_FOUND" {
+                    Error("NOT_FOUND", format!("Filter not found: {id}"))
+                } else {
+                    failed(e)
+                }
+            })?;
+        validate_filter(&filter).map_err(failed)?;
+        return Ok(filter);
+    }
+    let data = fetch(client, "/settings/filters", None)?;
+    response::rows(
+        &data,
+        "filter",
+        r#"(await this.gmail.users.settings.filters.list({ userId: "me" })).data.filter"#,
+        "(f) => this.mapFilter(f)",
+    )
+    .and_then(|rows| rows.iter().try_for_each(validate_filter))
+    .map_err(failed)?;
+    Ok(data)
+}
+
 pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
-    let (filter, labels) = match op {
+    let (filter, all) = match op {
         "archive" | "label" => return batch::run(Some(client), a, op),
         "filters delete" | "draft delete" => return delete_many(client, a, op == "draft delete"),
         "labels create" => {
@@ -253,8 +408,8 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
             validate_label(&l).map_err(|e| mail_error(e, None, "Failed to create label"))?;
             println!(
                 "Created label: {}\nID: {}",
-                text(&l, "name"),
-                text(&l, "id")
+                js_field(&l, "name"),
+                js_field(&l, "id")
             );
             return Ok(());
         }
@@ -268,76 +423,49 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                     json!({"criteria":criteria,"action":action}),
                 )
                 .map_err(|e| mail_error(e, None, "Failed to create filter"))?;
-            require_id(&created).map_err(|e| mail_error(e, None, "Failed to create filter"))?;
-            (created, all_labels(client))
+            validate_filter(&created)
+                .map_err(|e| mail_error(e, None, "Failed to create filter"))?;
+            (created, all_labels(client)?)
         }
         "filters list" | "filters get" => {
-            // The label directory is independent of the requested filters.
-            std::thread::scope(|scope| {
-                let labels = scope.spawn(|| all_labels(client));
-                let filter = if op == "filters list" {
-                    fetch(client, "/settings/filters", None)
-                } else {
-                    let id = a.arg(0)?;
-                    client
-                        .request(
-                            "GET",
-                            &format!("/settings/filters/{}", enc(id)),
-                            Value::Null,
-                        )
-                        .map_err(|e| {
-                            if e.0 == "NOT_FOUND" {
-                                Error("NOT_FOUND", format!("Filter not found: {id}"))
-                            } else {
-                                mail_error(e, None, "Gmail API error")
-                            }
-                        })
-                };
-                Ok::<_, Error>((filter?, labels.join().unwrap()))
-            })?
+            let id = if op == "filters get" {
+                Some(a.arg(0)?.to_owned())
+            } else {
+                None
+            };
+            paired_reads(client, move |c| read_filters(c, id.as_deref()), all_labels)?
         }
-        _ => (Value::Null, all_labels(client)),
+        _ => (Value::Null, all_labels(client)?),
     };
-    match op {
-        "filters list" => items(&filter, "filter").iter().try_for_each(require_id),
-        "filters get" => require_id(&filter),
-        _ => Ok(()),
-    }
-    .map_err(|e| mail_error(e, None, "Gmail API error"))?;
-    let all = labels?;
     match op {
         "labels list" => {
             if all.is_empty() {
                 println!("No labels found");
                 return Ok(());
             }
-            let w = all
-                .iter()
-                .map(|l| text(l, "name").encode_utf16().count())
-                .max()
-                .unwrap_or(4)
-                .max(4);
+            let w = column_width(&all, "name", 4);
             println!("{:w$}  {:6}  ID", "NAME", "TYPE");
             for l in &all {
-                let name = text(l, "name");
-                let w = w - name.encode_utf16().count() + name.chars().count();
+                let name = l["name"]
+                    .as_str()
+                    .ok_or_else(|| method_error("label.name.padEnd", "nameWidth"))?;
                 println!(
-                    "{:w$}  {:6}  {}",
-                    name,
+                    "{}  {:6}  {}",
+                    padded(name, w),
                     if l["type"] == "system" {
                         "system"
                     } else {
                         "user"
                     },
-                    text(l, "id")
+                    js_field(l, "id")
                 );
             }
             println!("\n{} label(s)", all.len());
         }
         "labels delete" | "labels rename" => {
             let old = label(&all, a.arg(0)?)?;
-            let id = text(old, "id");
-            let name = text(old, "name");
+            let id = js_field(old, "id");
+            let name = js_field(old, "name");
             if old["type"] == "system" {
                 let verb = if op == "labels delete" {
                     "delete"
@@ -346,7 +474,7 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                 };
                 return Err(invalid(format!("Cannot {verb} system label: {name}")));
             }
-            let path = format!("/labels/{}", enc(id));
+            let path = format!("/labels/{}", enc(&id));
             if op == "labels delete" {
                 client
                     .request("DELETE", &path, Value::Null)
@@ -360,7 +488,7 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                 println!(
                     "Renamed label: {} -> {}\nID: {}",
                     a.arg(0)?,
-                    text(&l, "name"),
+                    js_field(&l, "name"),
                     js_field(&l, "id")
                 );
             }
@@ -372,33 +500,36 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                 println!("No filters found");
                 return Ok(());
             }
-            let w = filters
-                .iter()
-                .map(|f| text(f, "id").len())
-                .max()
-                .unwrap_or(2)
-                .max(2);
+            let w = column_width(filters, "id", 2);
+            let names = directory(&all);
             for f in filters {
-                let (c, act) = filter_lines(f, &all, false);
-                println!("{:w$}  {c}  ->  {act}", text(f, "id"));
+                let c = filter_criteria(f, false);
+                let act = filter_action(f, &names, false)?;
+                let id = f["id"]
+                    .as_str()
+                    .ok_or_else(|| method_error("filter.id.padEnd", "idWidth"))?;
+                println!("{}  {c}  ->  {act}", padded(id, w));
             }
             println!("\n{} filter(s)", filters.len());
         }
         "filters get" => {
             let f = filter;
-            let (c, act) = filter_lines(&f, &all, true);
-            println!("ID:       {}", text(&f, "id"));
+            let c = filter_criteria(&f, true);
+            println!("ID:       {}", js_field(&f, "id"));
             if !c.is_empty() {
                 println!("Criteria:\n{c}");
             }
+            let act = filter_action(&f, &directory(&all), true)?;
             if !act.is_empty() {
                 println!("Action:\n{act}");
             }
         }
         "filters create" => {
             let f = filter;
-            let (c, act) = filter_lines(&f, &all, false);
-            println!("Created filter: {}\n  {c}  ->  {act}", text(&f, "id"));
+            println!("Created filter: {}", js_field(&f, "id"));
+            let c = filter_criteria(&f, false);
+            let act = filter_action(&f, &directory(&all), false)?;
+            println!("  {c}  ->  {act}");
         }
         _ => return Err(invalid("Unknown Gmail command")),
     }
