@@ -4,9 +4,9 @@ fn page(target: &Value, title: &str, message: &str) -> Result<()> {
     if target.is_null() {
         return Err(Error("NOT_FOUND", "No restart notification is set".into()));
     }
-    crate::pagerio::post(
+    crate::pagerio::send(
         text(target, "url"),
-        Some(json!({"title":title,"message":message,"url":format!("{}/ui",text(target,"hubUrl"))})),
+        json!({"title":title,"message":message,"url":format!("{}/ui",text(target,"hubUrl"))}),
         None,
     )?;
     Ok(())
@@ -26,11 +26,9 @@ fn boot_outcome(home: &Path, unlocked: bool) -> String {
     if target.is_null() {
         return "no-target".into();
     }
-    if crate::pagerio::parse_url(text(target, "url")).is_err() {
-        return "failed reason=store".into();
-    }
     match page(target, "agentio hub restarted", "Tap to unlock the vault.") {
         Ok(()) => "sent".into(),
+        Err(Error("UNKNOWN_ERROR", _)) => "failed reason=store".into(),
         Err(e) => {
             let reason = if e.0 == "NETWORK_ERROR" {
                 "network"

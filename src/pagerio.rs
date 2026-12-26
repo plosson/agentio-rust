@@ -37,18 +37,30 @@ fn host(url: &url::Url) -> &str {
 }
 
 fn failure(status: u16, data: &Value, url: &url::Url) -> Error {
-    let token = url.path().rsplit('/').next().unwrap_or_default();
+    let token = url
+        .path()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
     let detail = data["error"]["message"]
         .as_str()
         .map(|s| s.trim_matches(js_space))
         .filter(|s| !s.is_empty())
         .map(|s| {
-            let clean = s.replace(url.as_str(), "[pager url]");
-            if token.is_empty() {
-                clean
-            } else {
-                clean.replace(token, "[token]")
-            }
+            // Relays sometimes echo the request URL (without its fragment)
+            // or just a credential from its query string.
+            let clean = crate::oauth::redact_with(
+                s.to_owned(),
+                [url.as_str(), &url[..url::Position::AfterQuery]],
+                "[pager url]",
+            );
+            let query = url.query_pairs().map(|(_, v)| v).collect::<Vec<_>>();
+            crate::oauth::redact_with(
+                clean,
+                std::iter::once(token).chain(query.iter().map(|v| v.as_ref())),
+                "[token]",
+            )
         });
     match status {
         400 | 413 => invalid(format!(
@@ -75,9 +87,17 @@ fn failure(status: u16, data: &Value, url: &url::Url) -> Error {
         ),
     }
 }
-pub(crate) fn post(raw: &str, input: Option<Value>, key: Option<&str>) -> Result<Value> {
-    let url = parse_url(raw)?;
-    deliver(&url, input, key)
+// A stored profile or restart target can predate the dashboard URL
+// format. Use the same transport restrictions for probes and real pages.
+fn stored_url(raw: &str) -> Result<url::Url> {
+    url::Url::parse(raw)
+        .ok()
+        .filter(safe_endpoint)
+        .ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid URL".into()))
+}
+
+pub(crate) fn send(raw: &str, input: Value, key: Option<&str>) -> Result<Value> {
+    deliver(&stored_url(raw)?, Some(input), key)
 }
 fn deliver(url: &url::Url, input: Option<Value>, key: Option<&str>) -> Result<Value> {
     // A known pager rejects malformed JSON after checking the token. Never send
@@ -140,7 +160,7 @@ fn deliver(url: &url::Url, input: Option<Value>, key: Option<&str>) -> Result<Va
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let raw = setup::answer_or_ask(&json!({"label":"Pager URL","kind":"secret"}), a.get("url"))?;
     let url = parse_url(&raw)?;
-    post(url.as_str(), None, None)?;
+    deliver(&url, None, None)?;
     Ok(profiles::SetupResult::new(
         "default",
         json!({"url":url.as_str()}),
@@ -183,12 +203,9 @@ pub fn run(ctx: &Context) -> Result<()> {
             body[k] = s.trim_matches(js_space).into()
         }
     }
-    let url = ctx.credentials["url"]
-        .as_str()
-        .ok_or_else(|| config("Missing pager URL"))?;
-    let v = post(
-        url,
-        Some(body),
+    let v = send(
+        crate::google::text(ctx.credentials, "url"),
+        body,
         a.get("idempotency-key").map(|s| s.trim_matches(js_space)),
     )?;
     if a.has("json") {
@@ -203,13 +220,7 @@ pub fn run(ctx: &Context) -> Result<()> {
     Ok(())
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    // A legacy profile can point to a relay. Check it with invalid JSON
-    // without relaxing the URL rules for setup or actual delivery.
-    let url = url::Url::parse(crate::google::text(c, "url"))
-        .map_err(|_| Error("UNKNOWN_ERROR", "Invalid URL".into()))?;
-    if !safe_endpoint(&url) {
-        return Err(Error("UNKNOWN_ERROR", "Invalid URL".into()));
-    }
+    let url = stored_url(crate::google::text(c, "url"))?;
     deliver(&url, None, None)?;
     Ok(host(&url).into())
 }

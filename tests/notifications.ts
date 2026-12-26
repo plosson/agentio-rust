@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {existsSync,mkdtempSync,rmSync} from "node:fs";
+import {existsSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
 import {createInterface} from "node:readline";
@@ -13,9 +13,10 @@ const events:any[]=[];
 const pager=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const raw=await req.text();
  if(raw==="{")return Response.json({},{status:400});
- assert.equal(new URL(req.url).pathname,"/p/"+token);
+ const path=new URL(req.url).pathname;
+ assert(["/p/"+token,"/legacy/"+token].includes(path));
  const page=JSON.parse(raw);
- events.push({method:req.method,page});
+ events.push({method:req.method,page,relay:path.startsWith("/legacy/")});
  const status=mode;
  if(status===-1)await new Promise<void>(resolve=>waiting.push(resolve));
  if(status===0)await new Promise<void>(resolve=>{release=resolve});
@@ -85,6 +86,21 @@ async function exercise(cmd:string[]){
       report.pages.push(events.pop());
     }
   }
+  // A pre-existing restart target can point at a relay. Compare both
+  // providers via the same passkey store format and authenticated API.
+  const path=home+"/passkeys.json",saved=await Bun.file(path).json();
+  const notify={profile:"phone",url:pager.url.origin+"/legacy/"+token,hubUrl:"https://hub.example.test"};
+  writeFileSync(path,JSON.stringify({...saved,notify}));
+  for(mode of [200,413]){
+    const response=await test();
+    assert.equal(response.status,mode===200?204:400);
+    results.push(response);
+    const relay=events.pop();
+    assert.equal(relay.relay,true);
+    assert.equal(relay.page.url,notify.hubUrl+"/ui");
+    report.pages.push(relay);
+  }
+  mode=200;
   if(cmd===rust){
     for(const action of ["logout","lock"]){
       assert.equal((await set("phone")).status,204);

@@ -1,5 +1,6 @@
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,statSync,writeFileSync} from "node:fs";
+import {encryptVault,decryptVault} from "../../src/vault/crypto";
 import {once} from "node:events";
 import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
@@ -12,8 +13,9 @@ const calls:any[]=[];
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const raw=await req.text();
-  calls.push([req.method,u.pathname==="/p/"+token,req.headers.get("content-type"),req.headers.get("accept"),req.headers.get("idempotency-key"),raw]);
+  calls.push([req.method,u.pathname.replaceAll(token,"[token]"),req.headers.get("content-type"),req.headers.get("accept"),req.headers.get("idempotency-key"),raw]);
   if(mode.startsWith("redirect:")&&u.pathname.startsWith("/p/"))return new Response(null,{status:Number(mode.slice(9)),headers:{location:"/delivered"}});
+  if(mode==="relay-error")return Response.json({error:{message:"refused "+req.url+" or "+token}},{status:413});
   if(mode==="numbers")return new Response('{"id":"one","view_url":"local","delivery":{"b":1.0,"3":0.000001,"2":9007199254740993,"c":1e21,"zero":-0}}');
   if(mode==="bom")return new Response('\ufeff{"id":"one","view_url":"https://example.invalid/page/one"}');
   if(mode==="bad-byte")return new Response(new Blob(['{"error":{"message":"bad ',new Uint8Array([255]),'"}}']),{status:413});
@@ -70,12 +72,37 @@ for(const json of [[],["--json"]]){
   for(const scenario of ["400","413","404","429","500","missing","invalid","plain","empty","rate"])
     await compare(["send","test",...main,...json],scenario,false);
 }
+// Previously imported vaults can use a relay instead of a dashboard URL.
+const relay=server.url.origin+"/legacy/pages/"+token;
+for(const side of ["rust","bun"]){
+  const path=home+"/"+side+"/vault.enc";
+  const vault=JSON.parse(await decryptVault(await Bun.file(path).text(),passphrase));
+  const queryRelay={url:server.url.origin+"/legacy/send?key="+token+"#local"};
+  const userInfo={url:relay.replace("//","//user:password@")};
+  for(const [name,creds] of Object.entries({relay:{url:relay},absent:{},badUrl:{url:"invalid"},readRelay:{url:relay},queryRelay,userInfo})){
+    vault.config.profiles.pagerio.push({name,readOnly:name==="readRelay"});
+    vault.credentials.pagerio[name]=creds;
+  }
+  writeFileSync(path,await encryptVault(JSON.stringify(vault),passphrase));
+}
+await compare([...setup,relay,"--profile","newRelay"],"",false);
+await compare(["send","test","--profile","relay","--idempotency-key","relay-1","--json"]);
+await compare(["send","test","--profile","relay"],"relay-error",false);
+for(const profile of ["readRelay","badUrl","absent"])await compare(["send","test","--profile",profile],"",false);
+mode="relay-error";
+const rejected=await run(rust,["pagerio","send","test","--profile","queryRelay"]);
+assert.equal(rejected.code,1);
+assert.equal(rejected.calls.length,1);
+assert(rejected.err.includes("refused [pager url] or [token]"));
+const blocked=await run(rust,["pagerio","send","test","--profile","userInfo"]);
+assert.equal(blocked.code,1);
+assert.equal(blocked.calls.length,0);
 console.log("Matched "+count+" Pocket Pager CLI cases including redaction, validation probes and request bodies");
 
 // Run a fresh daemon for each startup outcome. It must still serve requests
 // while locked and must never print the stored target or the pager's error.
 const file=home+"/rust/passkeys.json";
-let hubUrl="";
+let hubUrl="",expectedPath="/p/[token]";
 async function boot(expected:string,action?:(api:Function,origin:string)=>Promise<void>){
   calls.length=0;
   const proc=spawn(rust[0],["daemon","start","--host","127.0.0.1","--port","0","--json"],{
@@ -104,7 +131,7 @@ async function boot(expected:string,action?:(api:Function,origin:string)=>Promis
     assert.equal((await api("session")).locked,expected!=="unlocked");
     if(expected==="sent"||expected.startsWith("failed reason=pager")){
       assert.equal(calls.length,1);
-      assert.equal(calls[0][1],true);
+      assert.equal(calls[0][1],expectedPath);
       assert.deepEqual(JSON.parse(calls[0][5]),{title:"agentio hub restarted",message:"Tap to unlock the vault.",url:hubUrl+"/ui"});
     }else assert.equal(calls.length,0);
     if(action)await action(api,origin);
@@ -138,6 +165,17 @@ const saved=await Bun.file(file).json();
 mode="";
 await boot("unlocked");
 await boot("sent");
+expectedPath="/legacy/pages/[token]";
+writeFileSync(file,JSON.stringify({...saved,notify:{...saved.notify,url:relay}}));
+await boot("sent",async api=>{
+  await api("unlock","POST",{passphrase});
+  await api("passkeys/notify/test","POST",{},204);
+  assert.equal(calls.length,2);
+  assert.equal(calls[1][1],expectedPath);
+  await api("passkeys/notify","PUT",{profile:"relay"},400);
+});
+expectedPath="/p/[token]";
+writeFileSync(file,JSON.stringify(saved));
 mode="500";
 await boot("failed reason=pager code=API_ERROR");
 mode="404";
