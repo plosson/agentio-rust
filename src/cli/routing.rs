@@ -14,6 +14,45 @@ pub fn alias(service: &str, op: &str) -> Option<&'static str> {
     }
 }
 
+// Commander continues dispatching literal operands after a group-level --.
+// Move the separator past each recognized child so the action receives its
+// arguments literally. Once at an action, leave its option values untouched.
+pub fn canonicalize(cat: &Value, args: &mut [&str]) {
+    let [service, op, ..] = args else { return };
+    if let Some(name) = alias(service, op) {
+        *op = name;
+    }
+    let Some(mut i) = args.iter().position(|s| *s == "--") else {
+        return;
+    };
+    if i == 0 || i + 1 == args.len() || args[..i].iter().any(|s| s.contains(' ')) {
+        return;
+    }
+    let mut path = args[..i].join(" ");
+    while let Some(&word) = args.get(i + 1) {
+        let full = format!("agentio {path}");
+        if word.contains(' ')
+            || !cat["help"][&path].is_string()
+            || cat["docs"]["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["command"] == full)
+        {
+            break;
+        }
+        let child = alias(&path, word).unwrap_or(word);
+        path.push(' ');
+        path.push_str(child);
+        if !cat["help"][&path].is_string() {
+            break;
+        }
+        args[i] = child;
+        args[i + 1] = "--";
+        i += 1;
+    }
+}
+
 fn display(cat: &Value, path: &str, missing: bool) -> Result<bool> {
     let help = cat["help"][path]
         .as_str()
@@ -96,8 +135,11 @@ fn resolve_group<'a, 'b>(
     default: bool,
     children: impl IntoIterator<Item = &'b str>,
 ) -> Result<Group<'a>> {
+    let literal = rest.first() == Some(&"--");
+    let rest = if literal { &rest[1..] } else { rest };
+    let option = |s: &str| !literal && s.starts_with('-') && s.len() > 1;
     if rest.first() == Some(&"help") {
-        let Some(&child) = rest.get(1).filter(|s| !looks_like_option(s)) else {
+        let Some(&child) = rest.get(1).filter(|s| !option(s)) else {
             return Ok(Group::Help(None));
         };
         let child = alias(name, child).unwrap_or(child);
@@ -106,7 +148,7 @@ fn resolve_group<'a, 'b>(
         }
         return Ok(Group::Missing);
     }
-    if help_requested(rest) {
+    if !literal && help_requested(rest) {
         return Ok(Group::Help(None));
     }
     if default {
@@ -115,7 +157,7 @@ fn resolve_group<'a, 'b>(
     let Some(&word) = rest.first() else {
         return Ok(Group::Missing);
     };
-    if looks_like_option(word) {
+    if option(word) {
         return Err(unknown_option(word, &[]));
     }
     let aliases: &[&str] = match name {
@@ -186,7 +228,7 @@ pub fn route(cat: &Value, raw: &[&str]) -> Result<bool> {
     let Some((&first, mut rest)) = raw.split_first() else {
         return Ok(false);
     };
-    if !cat["help"][first].is_string() {
+    if first.contains(' ') || !cat["help"][first].is_string() {
         return root(cat, raw);
     }
     if matches!(first, "setup" | "config") {
@@ -213,7 +255,7 @@ pub fn route(cat: &Value, raw: &[&str]) -> Result<bool> {
         );
         if let Some((&word, tail)) = rest.split_first() {
             let next = format!("{path} {word}");
-            if cat["help"][&next].is_string() {
+            if !word.contains(' ') && cat["help"][&next].is_string() {
                 path = next;
                 rest = tail;
                 continue;

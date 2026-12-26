@@ -29,6 +29,24 @@ function groups(cmd:Command,path:string[]){
   for(const child of cmd.commands)groups(child,[...path,child.name()]);
 }
 try{
+  // One shell argument must never dispatch multiple levels of the command tree.
+  for(const args of [
+    ["gmail list","--help"],["gmail","filters list","--help"],["gmail","filters list"],
+    ["secrets","profile remove","demo"],["help","gmail list"],["gmail","help","filters list"],
+    ["gmail","-1"],["gmail","-2e5"],["gmail","help","-1"],["gmail","líšt"],
+    ["gmail","list","--límít"],["gmail","list","--lim😀"],["gcal","évent"],
+    ["gmail","--","list"],["gmail","--","list","--help"],["gmail","--","filters","list","--json"],
+    ["gmail","--","--help"],["gmail","--"],["gmail","--","help","list"],
+    ["--","gmail","list"],["--","gmail","list","--help"],["--","help","gmail"],
+    ["--","status","--json"],["--","--help"],["gtasks","--","complete","id"],
+    ["gmail","--","list","--profile","demo"],["gmail","filters","--","list","--json"],
+    ["gmail","filters","--","list"],["gmail","--","filters","--help"],
+    ["gtasks","--","lists","--json"],["gtasks","lists","--","--json"],
+    ["gtasks","lists","--","list","--json"],["gtasks","lists","--","list"],
+    ["whatsapp","--","inbox","--help"],["whatsapp","--","status"],
+    ["gmail","draft","--","delete","demo"],["gmail","--","draft","delete","demo"],
+    ["gmail","--","draft","delete","--profile","demo"],
+  ])check(args);
   const cases=[
     "help","help gmail","help gmail list","status --help extra","--help gmail","--version hi",
     "gmal list","not-a-service","--versin","--version=hi","--unknown --help",

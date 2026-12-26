@@ -454,8 +454,10 @@ fn run(
 fn main() {
     let raw: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = raw.iter().map(String::as_str).collect();
+    // The Bun script launcher consumes one leading separator before Commander.
+    let args = args.strip_prefix(&["--"]).unwrap_or(&args);
     let mut password = None;
-    if args.starts_with(&["daemon", "start"]) {
+    if args.starts_with(&["daemon", "start"]) || args.starts_with(&["daemon", "--", "start"]) {
         password = env::var("AGENTIO_PASSPHRASE")
             .ok()
             .filter(|s| !s.is_empty())
@@ -466,7 +468,7 @@ fn main() {
             env::remove_var("AGENTIO_PASSPHRASE");
         }
     }
-    dispatch_cli(&args, password);
+    dispatch_cli(args, password);
     if streams::output_failed() {
         std::process::exit(1);
     }
@@ -478,13 +480,9 @@ fn cli_main(args: &[&str]) {
 }
 
 fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String>>) {
-    // Commander aliases share the canonical handler and help page.
+    let mut cat = catalog::load();
     let mut canonical = args.to_vec();
-    if let [service, op, ..] = args
-        && let Some(name) = routing::alias(service, op)
-    {
-        canonical[1] = name;
-    }
+    routing::canonicalize(&cat, &mut canonical);
     let args = &canonical[..];
     // A successful negative answer reserves exit 1 for Jev scripts.
     let failure = if args.starts_with(&["jev", "yesno"]) {
@@ -492,7 +490,6 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
     } else {
         1
     };
-    let mut cat = catalog::load();
     if let Err(error) = run(&mut cat, args, daemon_password) {
         let unlabelled = error.0 == "UNKNOWN_ERROR";
         let code = error.public_code();

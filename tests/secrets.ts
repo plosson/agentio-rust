@@ -66,6 +66,12 @@ for(const value of ["line1\r\nline2\r\n","\n\n","  padded  ","end\r"]){
 }
 for(const key of ["__proto__","constructor","toString","_2","Z9","SHARED"])await check(["set",key,"fixture-value"]);
 for(const value of ["--profile","--help","-h","--not-a-flag"])await check(["set","DASH","--",value]);
+for(const value of ["--profile","--help","-h","--","two words"]){
+ await check(["--","set","DASH",value]);
+ await check(["--","get","DASH"]);
+ assert.equal((await run(["get","DASH"],true,"")).out,value);
+}
+await check(["profile remove","--profile","default"],1);
 await check(["set","EMPTY",""]);
 await check(["get","EMPTY"]);
 await check(["get","DASH"]);

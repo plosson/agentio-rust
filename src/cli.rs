@@ -220,6 +220,9 @@ impl Args {
         let mut path = "agentio".to_string();
         let cmds = cat["docs"]["commands"].as_array().unwrap();
         while let Some((part, tail)) = rest.split_first() {
+            if part.contains(' ') {
+                break;
+            }
             let next = format!("{path} {part}");
             if !cmds.iter().any(|c| {
                 c["command"] == next
@@ -533,26 +536,43 @@ fn unknown_name<'a>(
     let Some(source) = word.strip_prefix(prefix) else {
         return syntax(message);
     };
-    let mut best = 3;
+    // Commander measures edits in JavaScript UTF-16 code units. A literal
+    // command name starting with -- also triggers its option-style display.
+    const MAX_NAME: usize = 128;
+    const MAX_EDITS: usize = 3;
+    let option_style = prefix.is_empty() && word.starts_with("--");
+    let source = source
+        .encode_utf16()
+        .skip(if option_style { 2 } else { 0 })
+        .take(MAX_NAME + MAX_EDITS + 1)
+        .collect::<Vec<_>>();
+    let mut best = MAX_EDITS;
     let mut hits = std::collections::BTreeSet::new();
     for name in names {
         let Some(target) = name.strip_prefix(prefix) else {
             continue;
         };
-        if target.len() <= 1 || target.len().abs_diff(source.len()) > best || target.len() > 128 {
+        let target = target
+            .encode_utf16()
+            .skip(if option_style { 2 } else { 0 })
+            .take(MAX_NAME + 1)
+            .collect::<Vec<_>>();
+        if target.len() <= 1
+            || target.len().abs_diff(source.len()) > best
+            || target.len() > MAX_NAME
+        {
             continue;
         }
         let mut prev = (0..=target.len()).collect::<Vec<_>>();
         let mut older = prev.clone();
         let mut row = prev.clone();
-        for (i, a) in source.bytes().enumerate() {
+        for (i, a) in source.iter().copied().enumerate() {
             row[0] = i + 1;
-            for (j, b) in target.bytes().enumerate() {
+            for (j, b) in target.iter().copied().enumerate() {
                 row[j + 1] = (prev[j + 1] + 1)
                     .min(row[j] + 1)
                     .min(prev[j] + usize::from(a != b));
-                if i > 0 && j > 0 && a == target.as_bytes()[j - 1] && b == source.as_bytes()[i - 1]
-                {
+                if i > 0 && j > 0 && a == target[j - 1] && b == source[i - 1] {
                     row[j + 1] = row[j + 1].min(older[j - 1] + 1)
                 }
             }
@@ -567,7 +587,11 @@ fn unknown_name<'a>(
             hits.clear();
             best = distance;
         }
-        hits.insert(name);
+        hits.insert(if option_style {
+            format!("--{}", String::from_utf16_lossy(&target))
+        } else {
+            name.to_owned()
+        });
     }
     if !hits.is_empty() {
         let prefix = if hits.len() > 1 { "one of " } else { "" };
