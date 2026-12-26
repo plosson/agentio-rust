@@ -211,6 +211,19 @@ pub(crate) fn merge(data: &mut Value, mut incoming: Value) -> crate::cli::Result
     Ok(())
 }
 
+// Bun passes absolute file arguments through unchanged and uses
+// path.join(cwd, file) for relative ones, keeping a final separator.
+fn transfer_path(file: &str) -> crate::cli::Result<std::path::PathBuf> {
+    if file.starts_with('/') {
+        return Ok(file.into());
+    }
+    let mut path = resolve_path(file)?;
+    if file.ends_with('/') {
+        path.push("");
+    }
+    Ok(path)
+}
+
 pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
     use crate::cli::*;
     let key = a.get("key").filter(|s| !s.is_empty()).map(str::to_owned)
@@ -220,8 +233,8 @@ pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
         ))?;
     let key = export_key(&key)?;
     let blob = if let Some(file) = a.pos.first().filter(|s| !s.is_empty()) {
-        let path = resolve_path(file)?;
-        if !path.try_exists()? {
+        let path = transfer_path(file)?;
+        if !path.exists() {
             return Err(Error(
                 "NOT_FOUND",
                 format!(
@@ -230,7 +243,7 @@ pub fn incoming(a: &crate::cli::Args) -> crate::cli::Result<Value> {
                 ),
             ));
         }
-        fs::read_to_string(path)?
+        paths::input_file(path)?
     } else {
         env::var("AGENTIO_CONFIG").ok().filter(|s| !s.is_empty()).ok_or_else(|| invalid(
             "No configuration source provided\nSuggestion: Provide a file path or set AGENTIO_CONFIG environment variable",
@@ -325,14 +338,13 @@ pub fn export(home: std::path::PathBuf, a: &crate::cli::Args) -> crate::cli::Res
             out["credentials"][svc][profile] = data["credentials"][svc][profile].clone();
         }
     }
-    let plain =
-        Zeroizing::new(serde_json::to_vec(&out).map_err(|_| config("Unable to serialize export"))?);
-    let encrypted = crypto::encrypt(&plain, &key);
+    let encrypted = encrypted_export(&out, &key);
     let noun = if count == 1 { "profile" } else { "profiles" };
     let file = a.get("file").filter(|s| !s.is_empty());
     if let Some(file) = file {
-        let dest = resolve_path(file)?;
-        crate::store::private(&dest, encrypted.as_bytes(), false)?;
+        let dest = transfer_path(file)?;
+        crate::store::private_in_existing_dir(&dest, encrypted.as_bytes(), false)
+            .map_err(|err| paths::file_error(&dest, "open", err))?;
         eprintln!("Exported {count} {noun} to {}", dest.display());
     } else {
         eprintln!("Exported {count} {noun}")
@@ -355,14 +367,16 @@ fn export_path_and_profile_count() {
     );
 }
 
+fn encrypted_export(data: &Value, key: &str) -> String {
+    let plain = Zeroizing::new(crate::cli::js_json(data, false));
+    crypto::encrypt(plain.as_bytes(), key)
+}
+
 /// Only the host can read the entire vault. GitHub receives the portable
 /// configuration and credentials, as in the Bun export helper.
 pub fn github_export(data: &Value) -> crate::cli::Result<(Zeroizing<String>, String)> {
     let export = json!({"version":1,"config":data["config"],"credentials":data["credentials"]});
     let key = Zeroizing::new(crypto::random_key());
-    let plain = Zeroizing::new(
-        serde_json::to_vec(&export).map_err(|_| crate::cli::config("Cannot serialize vault"))?,
-    );
-    let encrypted = crypto::encrypt(&plain, &key);
+    let encrypted = encrypted_export(&export, &key);
     Ok((key, encrypted))
 }

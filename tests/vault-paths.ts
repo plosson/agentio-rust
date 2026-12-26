@@ -1,14 +1,14 @@
 import {strict as assert} from "node:assert";
 import {existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync} from "node:fs";
 import {resolve} from "node:path";
-import {encryptVault} from "../../src/vault/crypto";
+import {encryptVault,decryptVault} from "../../src/vault/crypto";
 
 assert(existsSync("/.dockerenv"));
 const phrase="temporary path fixture passphrase";
 const encrypted=await encryptVault(JSON.stringify({version:1,config:{profiles:{secrets:[{name:"one"}]}},
   credentials:{secrets:{one:{values:{DEMO:"synthetic"}}}}}),phrase);
 const rust=[resolve("./target/release/agentio")],bun=["bun",resolve("../src/index.ts")];
-function exercise(cmd:string[]){
+async function exercise(cmd:string[]){
   const home=mkdtempSync("/tmp/vault-paths-"),config=home+"/config";
   mkdirSync(config);
   const env={...process.env,HOME:home,AGENTIO_HOME:config,AGENTIO_PASSPHRASE:phrase,NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1"};
@@ -46,6 +46,27 @@ function exercise(cmd:string[]){
     status();
     run("status","--no-test","--json");
     run("secrets","get","DEMO");
+    const key="1a".repeat(32);
+    const invalid=Buffer.from([255,254,13,10]);
+    writeFileSync(home+"/keep",invalid);
+    for(const target of ["config", "keep/", "keep/child", "missing/child", "missing/child/",
+        home+"/missing/../keep", home+"/config/../keep/", "missing/../absent/"]){
+      run("vault","import",target,"--key",key);
+      run("vault","export","--all","--file",target,"--key",key);
+      assert.deepEqual(readFileSync(home+"/keep"),invalid);
+      assert(!existsSync(home+"/missing")&&!existsSync(home+"/absent"));
+      assert(!results.at(-1).out.includes(key));
+    }
+    run("vault","import","keep","--key",key);
+    assert.equal(results.at(-1).status,2);
+    assert.equal(readFileSync(file,"utf8"),"\uFEFF"+encrypted+"\r\n");
+    for(const path of ["missing/../copy", home+"/config/../copy"]){
+      run("vault","export","--all","--file",path,"--key",key);
+      assert.equal(results.at(-1).status,0);
+      assert.equal(await decryptVault(readFileSync(home+"/copy","utf8"),key),
+        await decryptVault(encrypted,phrase));
+      assert(!existsSync(home+"/missing"));
+    }
     run("vault","set",file);
     run("vault","reset","--force");
     results.push({removed:!existsSync(file)});
@@ -56,7 +77,7 @@ function exercise(cmd:string[]){
     return results;
   }finally{rmSync(home,{recursive:true,force:true})}
 }
-const expected=exercise(bun),actual=exercise(rust);
+const expected=await exercise(bun),actual=await exercise(rust);
 assert.equal(expected[0].status,0);
 assert.equal(JSON.parse(expected[0].out).profiles,1);
 assert(expected.some(r=>r.out.trim()==="synthetic"));

@@ -53,12 +53,15 @@ async function exercise(binary:string[],home:string){
   writeFileSync(vault,await encryptVault(JSON.stringify(legacy),pw));
   await run("legacy merge",["vault","import","--merge"],seed);
   results.legacy=await read();
-  const values={empty:"",off:false,zero:0,absent:null,valid:{},populated:{label:"sample"}};
+  const values={empty:"",off:false,zero:0,absent:null,valid:{},populated:{label:"sample",ratio:1e-7,ids:{"2":"two","10":"ten"}}};
   const data={version:1,config:{profiles:{secrets:Object.keys(values)}},credentials:{secrets:values}};
-  writeFileSync(vault,await encryptVault(JSON.stringify(data),pw));
+  const raw=JSON.stringify(data).replace('"2":"two","10":"ten"','"10":"ten","2":"two"');
+  writeFileSync(vault,await encryptVault(raw,pw));
   const exportArgs=["vault","export","--all","--file",out,"--key",key];
   await run("filtered export",exportArgs);
-  results.exported=JSON.parse(await decryptVault(readFileSync(out,"utf8"),key));
+  const portable=await decryptVault(readFileSync(out,"utf8"),key);
+  results.exported=JSON.parse(portable);
+  assert.equal(portable,JSON.stringify(results.exported));
   Object.assign(data.config.profiles,{notes:null});
   writeFileSync(vault,await encryptVault(JSON.stringify(data),pw));
   await run("null list export",exportArgs);

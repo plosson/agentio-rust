@@ -1,6 +1,43 @@
 //! Lexical path handling used by the Bun CLI's path.join and path.resolve.
 //! Output files need not exist yet, so filesystem canonicalization is unsuitable.
-use std::path::{Component, Path, PathBuf};
+use super::{Error, Result};
+use std::{
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
+
+pub(crate) fn file_error(path: &Path, op: &str, err: std::io::Error) -> Error {
+    use std::io::ErrorKind::*;
+    let reason = match err.kind() {
+        AlreadyExists if op == "open" => "ENOTDIR: not a directory",
+        AlreadyExists => "EEXIST: file already exists",
+        NotADirectory => "ENOTDIR: not a directory",
+        IsADirectory => "EISDIR: illegal operation on a directory",
+        InvalidFilename => "ENAMETOOLONG: name too long",
+        NotFound => "ENOENT: no such file or directory",
+        PermissionDenied => "EACCES: permission denied",
+        _ => return Error("UNKNOWN_ERROR", err.to_string()),
+    };
+    Error(
+        "UNKNOWN_ERROR",
+        format!("{reason}, {op} '{}'", path.display()),
+    )
+}
+
+pub(crate) fn input_file(path: impl AsRef<std::path::Path>) -> Result<String> {
+    let path = path.as_ref();
+    let bytes = fs::read(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::IsADirectory {
+            Error(
+                "UNKNOWN_ERROR",
+                "EISDIR: illegal operation on a directory, read".into(),
+            )
+        } else {
+            file_error(path, "open", e)
+        }
+    })?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
 
 pub(crate) fn normalized(path: impl AsRef<Path>) -> PathBuf {
     let mut result = PathBuf::new();

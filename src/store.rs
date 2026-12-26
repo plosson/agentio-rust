@@ -21,6 +21,20 @@ fn directory(path: &Path) -> Result<()> {
 pub fn private(path: &Path, bytes: &[u8], new: bool) -> Result<()> {
     let dir = path.parent().ok_or_else(|| config("Invalid file path"))?;
     directory(dir)?;
+    Ok(private_in_existing_dir(path, bytes, new)?)
+}
+
+/// Export targets are user-supplied files. Unlike internal store paths,
+/// their parent directories must already exist.
+pub(crate) fn private_in_existing_dir(path: &Path, bytes: &[u8], new: bool) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let dir = path.parent().ok_or(ErrorKind::IsADirectory)?;
+    if path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        if !fs::metadata(dir)?.is_dir() {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+        return Err(ErrorKind::IsADirectory.into());
+    }
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;

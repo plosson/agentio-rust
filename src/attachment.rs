@@ -1,5 +1,5 @@
 //! Naming and output rules shared by Slack, Google Chat and Gmail downloads.
-use crate::cli::{Error, Result, js_space, paths};
+use crate::cli::{Result, js_space, paths};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -67,23 +67,7 @@ pub(crate) fn unique(base: &str, used: &mut HashSet<String>) -> String {
     name
 }
 
-pub(crate) fn file_error(path: &Path, op: &str, err: std::io::Error) -> Error {
-    use std::io::ErrorKind::*;
-    let reason = match err.kind() {
-        AlreadyExists if op == "open" => "ENOTDIR: not a directory",
-        AlreadyExists => "EEXIST: file already exists",
-        NotADirectory => "ENOTDIR: not a directory",
-        IsADirectory => "EISDIR: illegal operation on a directory",
-        InvalidFilename => "ENAMETOOLONG: name too long",
-        NotFound => "ENOENT: no such file or directory",
-        PermissionDenied => "EACCES: permission denied",
-        _ => return Error("UNKNOWN_ERROR", err.to_string()),
-    };
-    Error(
-        "UNKNOWN_ERROR",
-        format!("{reason}, {op} '{}'", path.display()),
-    )
-}
+pub(crate) use paths::file_error;
 
 pub(crate) fn mkdir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| file_error(dir, "mkdir", e))

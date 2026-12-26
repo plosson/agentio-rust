@@ -2,20 +2,7 @@
 use super::*;
 use ureq::http::Response;
 
-pub(super) fn input_file(path: impl AsRef<std::path::Path>) -> Result<String> {
-    let path = path.as_ref();
-    let bytes = fs::read(path).map_err(|e| {
-        if e.kind() == io::ErrorKind::IsADirectory {
-            Error(
-                "UNKNOWN_ERROR",
-                "EISDIR: illegal operation on a directory, read".into(),
-            )
-        } else {
-            crate::attachment::file_error(path, "open", e)
-        }
-    })?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
+pub(super) use crate::cli::paths::input_file;
 
 pub fn prepare(a: &mut Args) -> Result<()> {
     if a.path[0] == "gdrive" {

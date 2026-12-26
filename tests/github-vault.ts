@@ -25,7 +25,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const plain=sodium.to_string(sodium.crypto_box_seal_open(
       sodium.from_base64(value.encrypted_value,format),keys.publicKey,keys.privateKey));
     if(path.endsWith("AGENTIO_KEY"))key=plain;
-    else exported=JSON.parse(await decryptVault(plain,key));
+    else exported=await decryptVault(plain,key);
   }
   return new Response(null,{status:204});
 }});
@@ -39,9 +39,12 @@ try{
     profiles=[{name:"demo",readOnly}];
     if(mode==="ambiguous"||mode==="named")profiles.unshift({name:"other",readOnly:true});
     const success=mode==="success"||mode==="named";
-    const data={version:1,config:{profiles:{github:profiles,secrets:["tools"]}},
+    const data={version:1,config:{profiles:{github:profiles,secrets:["tools"]},extra:{fraction:1e-7,ids:{"2":"two","10":"ten"}}},
       credentials:{github:{demo:credentials,...profiles.length===2?{other:{...credentials,accessToken:"other-token"}}:{}},secrets:{tools:{value:"synthetic-vault-value"}}}};
-    const seed=await encryptVault(JSON.stringify(data),phrase);
+    // Exercise JSON.stringify order and exponent formatting, even if the
+    // stored JSON came from another runtime.
+    const raw=JSON.stringify(data).replace('"2":"two","10":"ten"','"10":"ten","2":"two"');
+    const seed=await encryptVault(raw,phrase);
     for(const remote of [false,true])for(const op of ["install","uninstall"]){
       if(remote&&deny&&op==="install")continue;
       const args=["github",op,mode==="invalid"?"broken":"owner/repo"];
@@ -58,7 +61,7 @@ try{
         const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
         for(const secret of [token,credentials.accessToken,"synthetic-vault-value",key])
           if(secret)assert(!(out+err).includes(secret));
-        if(success&&op==="install"&&!remote)assert.deepEqual(exported,data);
+        if(success&&op==="install"&&!remote)assert.equal(exported,JSON.stringify(data));
         if((remote&&op==="install")||readOnly||mode==="ambiguous")assert(!calls.some(c=>c.includes("/repos/")));
         return {code,out,err,calls};
       }
