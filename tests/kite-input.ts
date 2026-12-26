@@ -1,6 +1,6 @@
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
-import {existsSync,readFileSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
+import {existsSync,readFileSync,statSync,chmodSync,linkSync,symlinkSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/kite-input-"),file=home+"/notes.md",summary=home+"/summary";
 writeFileSync(file,"# Notes\n");
@@ -9,6 +9,15 @@ let scenario="",plain=false;
 const canvasFile=home+"/board.canvas";
 const nested="[".repeat(150)+"1"+"]".repeat(150);
 const node='{"id":"n","x":1.0,"y":1e-6,"data":{"20":2,"1":1,"width":9007199254740993}}';
+// A complete response just beyond the former 64 MiB buffer limit.
+const largeSize=64*1024*1024+37;
+function largeImage(){
+ const data=Buffer.alloc(largeSize,0xab);
+ for(let i=0;i<data.length;i+=65537)data[i]=i%251;
+ data[data.length-1]=0x7f;
+ return data;
+}
+const svgBody="<svg><!--"+"x".repeat(2*1024*1024)+"--></svg>";
 const broken=await interruptedProvider(async req=>{
  const {pathname,search}=new URL(req.url);
  assert.equal(req.headers.get("authorization"),"Bearer fixture-secret");
@@ -16,7 +25,7 @@ const broken=await interruptedProvider(async req=>{
  calls.push([req.method,pathname+search,text?JSON.parse(text):null]);
  const image=pathname.endsWith("/canvas/image");
  const status=Number(scenario.split("-")[1]);
- const data=image?new Response("partial",{headers:{"content-type":scenario.endsWith("png")?"image/png":"text/plain"}}):
+ const data=image?new Response(scenario.includes("spilled")?new Uint8Array(2*1024*1024):"partial",{headers:{"content-type":scenario.includes("png")?"image/png":"text/plain"}}):
    {id:"art_a",version:7,tree:[],artifacts:[{id:"art_a"}],content:"partial"};
  return {status,data,chunked:scenario.endsWith("chunked")};
 });
@@ -68,7 +77,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    if(missing)return new Response(null,{status:404});
    if(!legacy){
      const svg=search.includes("format=svg");
-     return new Response(new Uint8Array([0,255,42]),{headers:{
+     if(scenario==="compressed")return new Response(Bun.gzipSync(Buffer.from(svgBody)),{
+       headers:{"content-type":"image/svg+xml","content-encoding":"gzip","content-disposition":disposition}
+     });
+     const body=scenario==="large"?largeImage():scenario==="empty"?new Uint8Array():new Uint8Array([0,255,42]);
+     return new Response(body,{headers:{
        "content-type":svg?"Image/SVG+XML; charset=utf-8":"image/png",
        "content-disposition":disposition,
        ...(svg?{}:{"x-artifact-version":"0004","x-canvas-origin":"-3.25, 16"})
@@ -85,6 +98,12 @@ const token="agio1."+Buffer.from(JSON.stringify({v:1,url:server.url.origin,kid:"
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_TOKEN:token,NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1"};
 async function run(binary:string[],command:string,input:string){
  calls=[];
+ const existing=home+"/existing.png",alias=home+"/alias.png";
+ if(scenario==="large"){
+   writeFileSync(existing,"old");
+   chmodSync(existing,0o640);
+   linkSync(existing,alias);
+ }
  const p=Bun.spawn([...binary,"kite",...command.split(" "),...(plain?[]:["--json"])],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:14000});
  const [status,out,err]=await Promise.all([p.exited,new Response(p.stdout).text(),new Response(p.stderr).text()]);
  assert.notEqual(status,null);
@@ -94,10 +113,26 @@ async function run(binary:string[],command:string,input:string){
    if(command.includes("--out"))assert.equal(readFileSync(home+"/keep.png","utf8"),"original");
  }
  if(command.startsWith("canvas image ")&&status===0){
-   const path=JSON.parse(out).file;
+   const path=plain?out.trimEnd():JSON.parse(out).file;
    assert(path.startsWith(home+"/"));
-   assert.deepEqual([...readFileSync(path)],[0,255,42]);
+   if(scenario==="large"){
+     assert.equal(path,existing);
+     assert.equal(JSON.parse(out).bytes,largeSize);
+     assert.equal(statSync(path).ino,statSync(alias).ino);
+     assert.equal(statSync(path).mode&0o777,0o640);
+     assert(readFileSync(alias).equals(largeImage()));
+   }else if(scenario==="compressed"){
+     assert.equal(readFileSync(path,"utf8"),svgBody);
+     if(!plain)assert.equal(JSON.parse(out).bytes,Buffer.byteLength(svgBody));
+   }else if(scenario==="empty"){
+     assert.equal(statSync(path).size,0);
+     assert.equal(JSON.parse(out).bytes,0);
+   }else assert.deepEqual([...readFileSync(path)],[0,255,42]);
    rmSync(path);
+ }
+ if(scenario==="large"){
+   rmSync(alias);
+   rmSync(existing,{force:true});
  }
  let saved;
  if(command.includes("--out ")&&existsSync(canvasFile)){
@@ -124,6 +159,17 @@ async function check(command:string,input="",kind="invalid"){
  }catch(e){failures++;console.error(command,JSON.stringify(b).slice(0,600),JSON.stringify(r).slice(0,600))}
 }
 try{
+ scenario="large";
+ await check("canvas image art_a --out "+home+"/existing.png","","success");
+ scenario="compressed";
+ disposition='attachment; filename="Poster.svg"';
+ for(plain of [true,false]){
+   await check("canvas image art_a --out "+home+" --format svg","","success");
+   await check("canvas image art_a --out "+home+"/exact.svg","","success");
+ }
+ disposition="";
+ scenario="empty";
+ await check("canvas image art_a --out "+home+"/empty.svg","","success");
  for(scenario of ["history-missing","history-null","history-number","history-ok","history-conflict","history-invalid","history-markdown"])
    await check("canvas restore art_a 1","","compare");
  for(scenario of ["history-markdown","history-broken","history-ok"])
@@ -185,12 +231,25 @@ try{
    "attachment; filename*=UTF-8''..%2Fsecret%3F%2A.png",
    "attachment; filename*=UTF-8''%ZZ; filename=\"Plan; A.png\"",
    "attachment; filename=\"...\"",
+   "attachment; filename*=UTF-8''%EF%BB%BFCanvas%EF%BB%BFOne.png",
+   "attachment; filename*=UTF-8''A%C2%85B.png",
+   "attachment; filename*=other; filename*=UTF-8''Plan%20B.png",
+   "attachment; filename=bare; filename=\"Quoted.png\"",
    "attachment; filename=\"Plan.png\""
  ]){
    disposition=name;
    await check("canvas image art_a --out "+home+" --version 0004 --node n --scale 2.00 --padding 0x10 --transparent","","success");
  }
  await check("canvas image art_a --out "+home+"/plan.svg","","success");
+ // Only explicitly named destinations are updated in place. A provider
+ // filename inside an output directory must not redirect a local write.
+ const original=home+"/original.txt";
+ writeFileSync(original,"keep");
+ symlinkSync(original,home+"/Plan.png");
+ const named=await run(["./target/release/agentio"],"canvas image art_a --out "+home,"");
+ assert.equal(named.status,0);
+ assert.equal(JSON.parse(named.out).file,home+"/Plan.png");
+ assert.equal(readFileSync(original,"utf8"),"keep");
  const edit="canvas delete art_a n --base-version 2";
  for(scenario of ["status-201","status-202","status-204","status-206","nulls","fraction"]){
    await check(edit,"","compare");
@@ -210,7 +269,7 @@ try{
      await check(cmd,"","compare");
    }
  }
- for(scenario of ["broken-200-png","broken-200","broken-404","broken-403"])await check("canvas image art_a --out "+home+"/keep.png","","compare");
+ for(scenario of ["broken-200-png","broken-200-png-spilled","broken-200-png-spilled-chunked","broken-200","broken-404","broken-403"])await check("canvas image art_a --out "+home+"/keep.png","","compare");
  scenario="";
  missing=true;
  await check("canvas image art_a --out "+home,"","legacy");

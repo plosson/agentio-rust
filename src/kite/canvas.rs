@@ -464,25 +464,28 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
 }
 fn image_name(header: &str, fallback: String) -> String {
     let lower = header.to_ascii_lowercase();
-    let parameter = |key: &str| {
-        lower.match_indices(key).find_map(|(offset, _)| {
+    let parameters = |key: &'static str| {
+        lower.match_indices(key).filter_map(move |(offset, _)| {
             header[offset + key.len()..]
-                .trim_start()
+                .trim_start_matches(js_space)
                 .strip_prefix('=')
-                .map(str::trim_start)
+                .map(|s| s.trim_start_matches(js_space))
         })
     };
-    let encoded = parameter("filename*").and_then(|v| {
+    // Match the first complete UTF-8 parameter. A malformed percent
+    // escape in that match falls back to the quoted name.
+    let extended = parameters("filename*").find_map(|v| {
         if !v.get(..7)?.eq_ignore_ascii_case("UTF-8''") {
             return None;
         }
-        let value = v[7..].split(';').next()?.trim();
-        if value.is_empty()
-            || value.split('%').skip(1).any(|s| {
-                !s.get(..2)
-                    .is_some_and(|hex| hex.bytes().all(|c| c.is_ascii_hexdigit()))
-            })
-        {
+        let value = v[7..].split(';').next()?;
+        (!value.is_empty()).then(|| value.trim_matches(js_space))
+    });
+    let encoded = extended.and_then(|value| {
+        if value.split('%').skip(1).any(|s| {
+            !s.get(..2)
+                .is_some_and(|hex| hex.bytes().all(|c| c.is_ascii_hexdigit()))
+        }) {
             return None;
         }
         percent_encoding::percent_decode_str(value)
@@ -490,12 +493,12 @@ fn image_name(header: &str, fallback: String) -> String {
             .ok()
     });
     let quoted =
-        parameter("filename").and_then(|s| s.strip_prefix('"')?.split_once('"').map(|x| x.0));
+        parameters("filename").find_map(|s| s.strip_prefix('"')?.split_once('"').map(|x| x.0));
     let safe = encoded
         .as_deref()
         .or(quoted)
         .unwrap_or_default()
-        .split(|c: char| c.is_whitespace() || c.is_ascii_control() || r#"/\:*?"<>|"#.contains(c))
+        .split(|c: char| js_space(c) || c.is_ascii_control() || r#"/\:*?"<>|"#.contains(c))
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
@@ -516,6 +519,7 @@ fn header_number(v: &str) -> Value {
 
 fn image(api: &Api, a: &Args) -> Result<Value> {
     let mut file = paths::resolve(a.get("out").unwrap_or("."))?;
+    let directory = file.is_dir();
     let format = a.get("format").unwrap_or("png");
     let mime = if format == "svg" {
         "image/svg+xml"
@@ -562,20 +566,17 @@ fn image(api: &Api, a: &Args) -> Result<Value> {
             api.error(&reply)
         });
     }
-    let bytes = res
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024 * 1024)
-        .read_to_vec()
-        .map_err(|_| {
-            Error(
-                "NETWORK_ERROR",
-                format!(
-                    "Kite at {} stopped before the whole file arrived\nSuggestion: Try again",
-                    api.base
-                ),
-            )
-        })?;
+    // Finish the response before checking its type or opening the output.
+    // The shared spool spills large canvases to disk after the first MiB.
+    let staged = crate::attachment::stage_download(res.body_mut().as_reader()).map_err(|_| {
+        Error(
+            "NETWORK_ERROR",
+            format!(
+                "Kite at {} stopped before the whole file arrived\nSuggestion: Try again",
+                api.base
+            ),
+        )
+    })?;
     let header = |k: &str| {
         res.headers()
             .get(k)
@@ -595,17 +596,19 @@ fn image(api: &Api, a: &Args) -> Result<Value> {
     let mut coords = header("x-canvas-origin").split(',').map(header_number);
     let origin =
         json!({"x":coords.next().unwrap_or(json!(0)),"y":coords.next().unwrap_or(json!(0))});
-    if file.is_dir() {
+    let bytes = if directory {
         file.push(image_name(
             header("content-disposition"),
             format!("{id}.{format}"),
         ));
+        // The server chose this name. Replace a directory entry without
+        // following a pre-existing link to an unrelated local file.
+        crate::attachment::save_in_existing_dir(&file, staged)
+    } else {
+        crate::attachment::write_staged(&file, staged)
     }
-    std::fs::write(&file, &bytes)
-        .map_err(|_| invalid(format!("Cannot write {}", file.display())))?;
-    Ok(
-        json!({"id":id,"version":version,"format":format,"file":file,"origin":origin,"bytes":bytes.len()}),
-    )
+    .map_err(|_| invalid(format!("Cannot write {}", file.display())))?;
+    Ok(json!({"id":id,"version":version,"format":format,"file":file,"origin":origin,"bytes":bytes}))
 }
 
 pub(super) fn image_format(a: &Args) -> Result<String> {
