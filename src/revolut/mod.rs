@@ -57,12 +57,7 @@ fn check_status(
         }
         _ => "",
     };
-    let body = res
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024)
-        .read_to_vec()
-        .unwrap_or_default();
+    let body = crate::services::response_bytes(res.body_mut(), 64 * 1024, "Revolut")?;
     let body = crate::oauth::redact(services::fetch_text(&body).into_owned(), [token]);
     Err(Error(
         code,
@@ -141,12 +136,7 @@ impl<'a> Api<'a> {
         if res.status() == 204 {
             return Ok(None);
         }
-        let bytes = res
-            .body_mut()
-            .with_config()
-            .limit(32 * 1024 * 1024)
-            .read_to_vec()
-            .map_err(|_| malformed())?;
+        let bytes = crate::services::response_bytes(res.body_mut(), 32 * 1024 * 1024, "Revolut")?;
         let raw = services::fetch_text(&bytes);
         let value: Value = if raw.is_empty() {
             Value::Null

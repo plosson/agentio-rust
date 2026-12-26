@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,writeFileSync,rmSync,readdirSync,readFileSync} from "node:fs";
 import {generateKeyPairSync,verify} from "node:crypto";
@@ -102,7 +103,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    default:throw Error(path);
  }
 }});
-const env=(rust:boolean)=>({...process.env,HOME:home,AGENTIO_HOME:home+(rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic revolut fixture password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",REVOLUT_FIXTURE:server.url.origin});
+const broken=await interruptedProvider(async req=>{
+ const path=new URL(req.url).pathname;
+ calls.push([req.method,path,req.headers.get("authorization")!==null]);
+ if(path.endsWith("/expenses/exp"))return {status:200,data:{...expense,receipt_ids:["pdf"]},complete:true};
+ const status=Number(mode.split(":")[1]);
+ return {status,data:status!==200?{error:"incomplete"}:path.endsWith("/token")?{access_token:token,refresh_token:refresh,expires_in:3600}:accounts,chunked:mode.endsWith(":chunked")};
+});
+const env=(rust:boolean)=>({...process.env,HOME:home,AGENTIO_HOME:home+(rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic revolut fixture password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",REVOLUT_FIXTURE:mode.startsWith("cut:")?broken.origin:server.url.origin});
 for(const rust of [false,true]){
  const init=Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:env(rust)});
  assert.equal(init.exitCode,0,init.stderr.toString());
@@ -126,6 +134,10 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
  const expected=await run(cmd,input,false),actual=await run(cmd,input,true);
  try{
    assert.deepEqual(actual,expected);
+   if(scenario.startsWith("cut:")){
+     assert.equal(actual.calls.length,args[0]==="receipt"?2:1);
+     assert.match(expected.err,/ECONNRESET/);
+   }
    if(scenario==="signed")assert.deepEqual(actual.calls.filter(c=>c[0]==="foreign"),[["foreign","GET",false,""],["foreign","GET",false,""]]);
    assert.equal(expected.status===0,ok,expected.err);
    if(args[0]==="pay"){
@@ -139,6 +151,8 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
  count++;
 }
 const setup=["profile","add","--environment","sandbox","--client-id","demo client","--private-key",pem,"--redirect-uri","https://example.test:8090/oauth/callback"];
+for(const scenario of ["cut:200","cut:400","cut:200:chunked"])
+ await compare(setup,scenario,false,"cut",code+"\n");
 // Match the setup defaults and the first value of each OAuth callback parameter.
 for(const flag of [["--private-key","~"],["--private-key","~/binary.pem"],["--private-key",pem+"/nested"],
     ["--private-key"," "+pem+" "],["--private-key"," "],["--environment","  "]])
@@ -221,6 +235,7 @@ for(const rust of [false,true]){
  const edit=Bun.spawnSync(["bun","-e","import {updateVault} from '../src/vault/vault';await updateVault(v=>{v.credentials.revolut.demo.expiryDate=1})"],{env:env(rust)});
  assert.equal(edit.exitCode,0,edit.stderr.toString());
 }
+for(const scenario of ["cut:200","cut:403","cut:200:chunked"])await compare(["accounts"],scenario,false);
 await compare(["accounts","--format","json"]);
 assert.equal(calls.filter(c=>c[1].endsWith("/auth/token")).length,1);
 for(const rust of [false,true]){
@@ -250,6 +265,7 @@ for(const args of [["transactions","--count"],["expenses","--count"],["links","l
  for(const val of ["1.5","+12","3items"])await compare([...args,val]);
 }
 const receipt=["receipt","exp","--output",dir];
+for(const scenario of ["cut:200","cut:403","cut:200:chunked"])await compare(receipt,scenario,false);
 for(const scenario of ["","fallback","empty","partial","receipt-auth"])await compare(receipt,scenario,!["partial","receipt-auth"].includes(scenario));
 await compare([...receipt,"--receipt","image"]);
 await compare([...receipt,"--receipt","missing"],"",false);
@@ -308,5 +324,5 @@ await compare(["profile","rename","--to","other"],"",true,"prod");
 await compare(["profile","remove"],"",true,"other");
 assert.equal(failures,0);
 assert.deepEqual(commands.filter(c=>!covered.has(c)),[]);
-foreign.stop(true);server.stop(true);
+broken.stop();foreign.stop(true);server.stop(true);
 console.log("Matched",count,"Revolut cases across",covered.size,"commands");

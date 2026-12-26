@@ -259,12 +259,7 @@ impl<'a> Api<'a> {
         )?;
         if !res.status().is_success() {
             let status = res.status().as_u16();
-            let raw = res
-                .body_mut()
-                .with_config()
-                .limit(1024 * 1024)
-                .read_to_vec()
-                .unwrap_or_default();
+            let raw = crate::services::response_bytes(res.body_mut(), 1024 * 1024, "Dropbox")?;
             let Error(code, detail) = api_error(status, op, &fetch_text(&raw));
             return Err(Error(code, crate::oauth::redact(detail, [self.token])));
         }
@@ -272,12 +267,7 @@ impl<'a> Api<'a> {
     }
     fn json(&self, op: &str, args: Value, data: Body<'_>) -> Result<Value> {
         let mut res = self.send(op, args, data)?;
-        let s = res
-            .body_mut()
-            .with_config()
-            .limit(32 * 1024 * 1024)
-            .read_to_vec()
-            .map_err(|_| config("Invalid Dropbox response"))?;
+        let s = crate::services::response_bytes(res.body_mut(), 32 * 1024 * 1024, "Dropbox")?;
         let s = fetch_text(&s);
         let value = if s.is_empty() {
             None

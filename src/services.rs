@@ -292,6 +292,33 @@ pub(crate) fn body_disconnect(error: &std::io::Error) -> Option<Error> {
     })
 }
 
+/// Read a fetch response in full before decoding its JSON, interpreting a
+/// provider error, or deciding whether the request can be retried.
+pub(crate) fn response_bytes(
+    body: &mut ureq::Body,
+    limit: u64,
+    source: &str,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    body.with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map(zeroize::Zeroizing::new)
+        .map_err(|error| {
+            if let ureq::Error::BodyExceedsLimit(n) = error {
+                return Error("API_ERROR", format!("{source} response exceeds {n} bytes"));
+            }
+            let detail = transport_detail(error);
+            if detail.is_empty() {
+                Error(
+                    "NETWORK_ERROR",
+                    format!("Could not read the {source} response"),
+                )
+            } else {
+                Error("UNKNOWN_ERROR", detail.trim_start_matches(": ").into())
+            }
+        })
+}
+
 /// Static fetch diagnostics shared by provider requests and the vault hub.
 pub(crate) fn transport_detail(error: ureq::Error) -> &'static str {
     // Do not include raw errors which can contain bearer headers or paths.

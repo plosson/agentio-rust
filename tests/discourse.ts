@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {setupForum} from "./discourse-setup";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync} from "node:fs";
@@ -91,6 +92,7 @@ async function setup(url:string,scenario="",apiKey=key,user=username){
   try{
     result=await discourseProfileAdd({},{ask:async spec=>checkAnswer(spec,answers[i++]),log:s=>messages.push(s)} as any);
   }catch(e){if(!e.code)throw e;expected="Error ["+e.code+"]: "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
+  if(scenario.startsWith("cut:"))assert.match(expected,/NETWORK_ERROR.*Cannot connect/);
   const requests=calls.splice(0);
   const cli={...await setupForum(answers,["--read-only"],bun,referenceEnv),requests:calls.splice(0)};
   const actual={...await setupForum(answers,["--read-only"]),requests:calls.splice(0)};
@@ -115,6 +117,13 @@ for(const input of ["","ftp://invalid.test","https://u:pass@example.org","http:/
 await setup("Forum.Example.org:443/path///?q=a#part","","");
 await setup(base,"",key,"");
 for(const scenario of ["401","403","404","429","plain","malformed"])await setup(base,scenario);
+const broken=await interruptedProvider(async req=>{
+  if(mode==="connected")return {status:200,data:{category_list:{categories}},complete:true};
+  const status=Number(mode.split(":")[1]);
+  calls.push([req.method,new URL(req.url).pathname,req.headers.get("api-username")]);
+  return {status,data:status===200?{category_list:{categories}}:{errors:["Denied"]},chunked:mode.endsWith(":chunked")};
+});
+for(const scenario of ["cut:200","cut:403","cut:200:chunked"])await setup(broken.origin,scenario);
 for(const scenario of ["bad-cat","cat-map"]){
   mode=scenario;
   const answers=[base,key,username];
@@ -164,4 +173,13 @@ assert(redacted.err.includes("Bad [redacted]"));
 server.stop(true);
 await compare(["discourse","categories"]);
 await compare(["status","--json"]);
+mode="connected";
+const connected=await setupForum([broken.origin,key,username],["--profile","interrupted"]);
+assert.equal(connected.code,0,connected.err);
+for(const scenario of ["cut:200","cut:403","cut:200:chunked"]){
+  const result=await compare(["discourse","categories","--profile","interrupted"],scenario);
+  assert.equal(result.requests.length,1);
+  assert.match(result.err,/NETWORK_ERROR.*ECONNRESET/s);
+}
+broken.stop();
 console.log("Matched "+count+" Discourse setup, credential, request, output and error cases");

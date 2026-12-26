@@ -65,14 +65,17 @@ impl<'a> Client<'a> {
             },
         )?;
         let status = res.status().as_u16();
-        if !res.status().is_success() {
-            let raw = res
-                .body_mut()
-                .with_config()
-                .limit(1024 * 1024)
-                .read_to_vec()
-                .map(|bytes| crate::services::fetch_text(&bytes).into_owned())
-                .unwrap_or_default();
+        let success = res.status().is_success();
+        let limit = if success {
+            64 * 1024 * 1024
+        } else {
+            1024 * 1024
+        };
+        let bytes = crate::services::response_bytes(res.body_mut(), limit, "Discourse")
+            .map_err(|e| network(&e.1))?;
+        let body = crate::services::fetch_text(&bytes);
+        if !success {
+            let raw = body.into_owned();
             let fallback = || format!("Discourse API error: {status}");
             let mut message = match serde_json::from_str::<Value>(&raw) {
                 Ok(data) if data["errors"].is_array() => js_join(items(&data, "errors"), ", "),
@@ -85,14 +88,7 @@ impl<'a> Client<'a> {
             }
             return Err(Error(crate::services::http_code(status), message));
         }
-        let body = res
-            .body_mut()
-            .with_config()
-            .limit(64 * 1024 * 1024)
-            .read_to_vec()
-            .map(|bytes| crate::services::fetch_text(&bytes).into_owned())
-            .map_err(|_| network("Invalid JSON response"))?;
-        let body = body.as_str();
+        let body = body.as_ref();
         if body.is_empty() {
             return Ok(Value::Null);
         }

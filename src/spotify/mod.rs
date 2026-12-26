@@ -151,6 +151,10 @@ impl Api<'_> {
             if matches!(status, 202 | 204) {
                 return Ok(Value::Null);
             }
+            // The 429 body distinguishes an exhausted quota from a temporary
+            // throttle. If it is incomplete, do not replay a possible write.
+            let bytes = services::response_bytes(response.body_mut(), 32 * 1024 * 1024, "Spotify")?;
+            let raw = services::fetch_text(&bytes);
             if !(200..300).contains(&status) {
                 let retry = response
                     .headers()
@@ -159,13 +163,7 @@ impl Api<'_> {
                     .and_then(numeric_option)
                     .filter(|x| x.is_finite())
                     .unwrap_or(1.);
-                let reason = response
-                    .body_mut()
-                    .with_config()
-                    .limit(32 * 1024 * 1024)
-                    .read_to_vec()
-                    .unwrap_or_default();
-                let mut err = errors::api(status, original, path, &services::fetch_text(&reason));
+                let mut err = errors::api(status, original, path, &raw);
                 // Providers may JSON-escape a token in the diagnostic.
                 if !self.token.is_empty() {
                     err.1 = err.1.replace(self.token, "[token]");
@@ -185,13 +183,6 @@ impl Api<'_> {
                 .get("Content-Type")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|s| s.contains("application/json"));
-            let raw = response
-                .body_mut()
-                .with_config()
-                .limit(32 * 1024 * 1024)
-                .read_to_vec()
-                .map_err(|_| config("Invalid Spotify response"))?;
-            let raw = services::fetch_text(&raw);
             if raw.is_empty() {
                 return Ok(Value::Null);
             }

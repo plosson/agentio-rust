@@ -355,7 +355,8 @@ fn download(
     std::io::copy(
         &mut r.body_mut().with_config().limit(128 * 1024 * 1024).reader(),
         &mut f,
-    )?;
+    )
+    .map_err(|e| crate::services::body_disconnect(&e).unwrap_or_else(|| e.into()))?;
     let file = std::path::Path::new(&name);
     for i in 1..=10000 {
         let path = directory.join(if i == 1 {

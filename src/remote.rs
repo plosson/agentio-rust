@@ -816,21 +816,11 @@ fn sdk_grant(body: &mut ureq::Body) -> Result<Option<SdkGrant>> {
 // Read the whole body before acknowledging any operation, even when the
 // caller only needs the status. Never turn a truncated reply into success.
 fn hub_bytes(body: &mut ureq::Body) -> Result<Zeroizing<Vec<u8>>> {
-    body.with_config()
-        .limit((crate::daemon::MAX_REQUEST_BYTES + 1024 * 1024) as u64)
-        .read_to_vec()
-        .map(Zeroizing::new)
-        .map_err(|error| {
-            let detail = services::transport_detail(error);
-            if detail.is_empty() {
-                Error(
-                    "NETWORK_ERROR",
-                    "Could not read the vault hub response".into(),
-                )
-            } else {
-                Error("UNKNOWN_ERROR", detail.trim_start_matches(": ").into())
-            }
-        })
+    services::response_bytes(
+        body,
+        (crate::daemon::MAX_REQUEST_BYTES + 1024 * 1024) as u64,
+        "vault hub",
+    )
 }
 
 // hubCall maps complete empty or malformed JSON to null. A failed transfer

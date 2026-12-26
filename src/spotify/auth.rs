@@ -27,12 +27,7 @@ fn tokens(endpoint: &str, existing: Option<&Value>, fields: &[(&str, &str)]) -> 
         },
     )?;
     let status = res.status();
-    let raw = res
-        .body_mut()
-        .with_config()
-        .limit(1024 * 1024)
-        .read_to_vec()
-        .map_err(|_| config("Invalid Spotify token response"))?;
+    let raw = services::response_bytes(res.body_mut(), 1024 * 1024, "Spotify token")?;
     let raw = services::fetch_text(&raw);
     let parsed = serde_json::from_str::<Value>(&raw);
     let valid_json = parsed.is_ok();

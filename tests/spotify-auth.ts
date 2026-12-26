@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from "node:fs";
 import {createHash} from "node:crypto";
@@ -90,6 +91,16 @@ const refused=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response
 const refusedOrigin=refused.url.origin;
 refused.stop(true);
 const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
+const broken=await interruptedProvider(async req=>{
+  const path=new URL(req.url).pathname;
+  assert.equal(path,"/token");
+  const fields=Object.fromEntries(new URLSearchParams(await req.text()));
+  const verifier=fields.code_verifier;
+  delete fields.code_verifier;
+  calls.push({path,method:req.method,fields,accept:req.headers.get("accept"),challenge:verifier?createHash("sha256").update(verifier).digest("base64url"):undefined});
+  const status=Number(scenario.split(":")[1]);
+  return {status,data:status===200?{access_token:access,refresh_token:refresh,expires_in:3600}:{error:"invalid_grant"},chunked:scenario.endsWith(":chunked")};
+});
 let written:any;
 const token="agio1."+Buffer.from(JSON.stringify({v:1,url:provider.url.origin,kid:"fixture"})).toString("base64url")+".demo";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_NO_AUTO_UPDATE:"1",
@@ -122,7 +133,7 @@ async function run(rust:boolean,args:string[],input:string){
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","spotify::auth::tests::cli","--ignored","--nocapture"]:
     ["bun","--preload","./tests/spotify-auth-preload.ts","../src/index.ts",...args];
   const start=Date.now();
-  const endpoint=scenario==="refused"?refusedOrigin:scenario==="reset"?"http://127.0.0.1:"+reset.port:provider.url.origin;
+  const endpoint=scenario.startsWith("cut:")?broken.origin:scenario==="refused"?refusedOrigin:scenario==="reset"?"http://127.0.0.1:"+reset.port:provider.url.origin;
   const child=Bun.spawn(cmd,{env:{...env,SPOTIFY_AUTH_FIXTURE:endpoint,AGENTIO_TOKEN:remote?token:"",SPOTIFY_ARGS:JSON.stringify(args)},stdout:"pipe",stderr:"pipe",
     stdin:scenario==="callback"||args===setup?"pipe":input?Buffer.from(input):"ignore",timeout:14000});
   let err="",answered=false,identified=false;
@@ -214,12 +225,19 @@ async function run(rust:boolean,args:string[],input:string){
 async function compare(args:string[],mode:string,ok:boolean,input=code+"\n"){
   scenario=mode;
   const expected=await run(false,args,input),actual=await run(true,args,input);
+  if(mode.startsWith("cut:")){
+    assert.equal(expected.calls.length,1);
+    assert.match(args===account?expected.out:expected.err,/ECONNRESET/);
+  }
   assert.equal(expected.status===0,ok,mode+" "+expected.err);
   assert.deepEqual(actual,expected);
   count++;
 }
 try{
   const add=[...setup,"--client-id",client,"--read-only"];
+  for(const mode of ["cut:200","cut:400","cut:200:chunked"]){
+    for(const args of [add,renew,account])await compare(args,mode,false,args===account?"":code+"\n");
+  }
   for(const mode of ["missing-identity","null-id","number-id","only-name"]){
     await compare(add,mode,false);
     await compare([...add,"--profile","demo"],mode,true);
@@ -259,4 +277,4 @@ try{
   const busy=Bun.serve({hostname:"127.0.0.1",port:3010,fetch(){return new Response(null,{status:500})}});
   try{await compare(renew,"busy",false);await compare(add,"busy",true)}finally{busy.stop(true)}
   console.log("Matched",count,"Spotify setup, callback, renewal, refresh rotation and failure cases");
-}finally{reset.stop(true);provider.stop(true);rmSync(home,{recursive:true,force:true})}
+}finally{broken.stop();reset.stop(true);provider.stop(true);rmSync(home,{recursive:true,force:true})}

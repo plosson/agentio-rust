@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,writeFileSync,truncateSync,readFileSync,unlinkSync} from "node:fs";
@@ -98,12 +99,19 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,maxRequestBodySize:200*1024*
     default:return Response.json({metadata});
   }
 }});
+const broken=await interruptedProvider(async req=>{
+  const path=new URL(req.url).pathname;
+  calls.push([path,req.method,req.headers.get("authorization")!==null]);
+  const status=Number(mode.split(":")[1]);
+  return {status,data:status===200?{id:"fixture",access_token:"new",refresh_token:"rotated",expires_in:3600}:{error:"invalid_grant"},chunked:mode.endsWith(":chunked")};
+});
+const origin=()=>mode.startsWith("cut:")?broken.origin:server.url.origin;
 const originalFetch=globalThis.fetch;
 globalThis.fetch=((input,init)=>{
   const u=new URL(String(input));
   assert(["content.dropboxapi.com","api.dropboxapi.com"].includes(u.hostname));
   const prefix=u.hostname==="content.dropboxapi.com"?"/content":u.pathname==="/oauth2/token"?"":"/rpc";
-  return originalFetch(server.url.origin+prefix+u.pathname,init);
+  return originalFetch(origin()+prefix+u.pathname,init);
 }) as typeof fetch;
 let count=0, failures=0;
 function download(path?:string){
@@ -114,7 +122,7 @@ function download(path?:string){
 }
 async function rust(args:readonly string[],ro=false,hub=false,input=""){
   const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","dropbox::comparison::fixture","--ignored","--nocapture"],{
-    env:{...process.env,DROPBOX_ARGS:JSON.stringify(args),DROPBOX_FIXTURE:server.url.origin,...(ro?{DROPBOX_READ_ONLY:"1"}:{}),...(hub?{DROPBOX_REMOTE:"1"}:{})},
+    env:{...process.env,DROPBOX_ARGS:JSON.stringify(args),DROPBOX_FIXTURE:origin(),...(ro?{DROPBOX_READ_ONLY:"1"}:{}),...(hub?{DROPBOX_REMOTE:"1"}:{})},
     stdout:"pipe",stderr:"pipe",stdin:input?Buffer.from(input):"ignore"
   });
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
@@ -140,7 +148,7 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
       const {accessToken,expiresIn}=await oauth.refreshDropboxToken("demo","fixture-refresh");
       expected=JSON.stringify({...credentials,accessToken,expiryDate:Date.now()+expiresIn*1000});
     }else await program.parseAsync(args,{from:"user"});
-  }catch(e){if(!e.code&&!((scenario.startsWith("raw:")||scenario==="bad-page")&&(e instanceof TypeError||e instanceof SyntaxError)))throw e;diagnostics+=(e.syscall?"UNKNOWN_ERROR":e.code??"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
+  }catch(e){if(!e.code&&!((scenario.startsWith("raw:")||scenario==="bad-page")&&(e instanceof TypeError||e instanceof SyntaxError)))throw e;diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n"}
   finally{console.log=log;console.error=error}
   const reference=calls.splice(0),bytes=download(output);
   const {code,out,err}=await rust(args,ro,hub,input);
@@ -149,6 +157,10 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
   try{
     assert.equal(code,0,err);
     assert.deepEqual(requests,reference);
+    if(scenario.startsWith("cut:")){
+      assert.equal(requests.length,1);
+      assert.match(diagnostics,/ECONNRESET/);
+    }
     if(scenario==="redirect-cross"){
       assert.deepEqual(requests[1],["external","GET",null,null,0]);
       assert.equal(requests[2][2],null);
@@ -177,6 +189,9 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
 }
 const dir=mkdtempSync("/tmp/dbx-"),local=dir+"/input",dest=dir+"/out";
 writeFileSync(local,new Uint8Array([0,1,255,16]));
+for(const mode of ["cut:200","cut:409","cut:200:chunked"]){
+  for(const args of [["get","file"],["put",local,"--path","file"],["initial"],["refresh"]])await check(args,mode);
+}
 for(const status of [301,302,303,307,308]){
   await check(["get","file"],"redirect-"+status);
   await check(["put",local,"--path","café/🌲"],"redirect-"+status);
@@ -270,6 +285,6 @@ for(const [scenario,args] of [
   }
 }
 console.log("Dropbox foreign redirect, body replay and decoded token redaction guards passed");
-server.stop(true);other.stop(true);
+broken.stop();server.stop(true);other.stop(true);
 assert.equal(failures,0);
 console.log("Matched "+count+" Dropbox operations, transfers and OAuth exchanges");

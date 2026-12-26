@@ -24,12 +24,7 @@ fn exchange(
 ) -> Result<Value> {
     let mut response = post(&agent(), endpoint, None, &Value::Null, Body::Token(fields))?;
     let status = response.status();
-    let raw = response
-        .body_mut()
-        .with_config()
-        .limit(1024 * 1024)
-        .read_to_vec()
-        .map_err(|_| Error("API_ERROR", "Invalid Dropbox token response".into()))?;
+    let raw = crate::services::response_bytes(response.body_mut(), 1024 * 1024, "Dropbox token")?;
     let raw = fetch_text(&raw).into_owned();
     let parsed = serde_json::from_str::<Value>(&raw);
     if !status.is_success() || parsed.is_err() {

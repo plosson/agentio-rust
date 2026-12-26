@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {existsSync,writeFileSync,mkdtempSync,readFileSync,rmSync} from "node:fs";
@@ -112,6 +113,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     calls.at(-1).accept=req.headers.get("accept");
     if(req.method==="PUT")return new Response(null,{status:202});
     if(mode.startsWith("art:"))return Response.json(JSON.parse(mode.slice(4)));
+    if(mode==="cover-cut")return Response.json([{url:broken.origin+"/art"}]);
     if(mode==="cover-reset")return Response.json([{url:"http://127.0.0.1:"+reset.port+"/art"}]);
     if(mode==="cover-refused")return Response.json([{url:refusedOrigin+"/art"}]);
     if(mode==="no-cover")return Response.json([]);
@@ -215,11 +217,19 @@ const refused=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response
 const refusedOrigin=refused.url.origin;
 refused.stop(true);
 const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
-const origin=()=>mode==="refused"?refusedOrigin:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
+const broken=await interruptedProvider(async req=>{
+  const u=new URL(req.url);
+  const path=u.pathname;
+  calls.push({path,method:req.method,query:u.search,body:await req.text(),auth:req.headers.get("authorization")});
+  if(path==="/v1/me/player/devices")return {status:200,data:{devices},complete:true};
+  const status=Number(mode.split(":")[1]||200);
+  return {status,data:status===200?{id:"owner",snapshot_id:"changed"}:{error:{message:"incomplete"}},chunked:mode.endsWith(":chunked")};
+});
+const origin=()=>mode.startsWith("cut:")?broken.origin:mode==="refused"?refusedOrigin:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
 const originalFetch=globalThis.fetch;
 globalThis.fetch=((input,init)=>{
   const u=new URL(String(input));
-  if(u.origin===images.url.origin||u.origin==="http://127.0.0.1:"+reset.port||u.origin===refusedOrigin)return originalFetch(input,init);
+  if(u.origin===broken.origin||u.origin===images.url.origin||u.origin==="http://127.0.0.1:"+reset.port||u.origin===refusedOrigin)return originalFetch(input,init);
   assert.equal(u.origin,"https://api.spotify.com");
   return originalFetch(origin()+u.pathname+u.search,init);
 }) as typeof fetch;
@@ -230,7 +240,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   const program=new Command();
   const output=argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
   const previous=Buffer.from("old, longer cover bytes");
-  const preserve=["cover-reset","cover-loop","cover-refused","no-cover"].includes(scenario);
+  const preserve=["cover-cut","cover-reset","cover-loop","cover-refused","no-cover"].includes(scenario);
   const seed=()=>{if(output && (scenario==="redirect"||preserve))writeFileSync(output,previous)};
   seed();
   registerSpotifyCommands(program);
@@ -283,6 +293,10 @@ async function check(argv:string[],scenario="",input="",ro=false){
         assert.equal(writes[1].body.snapshot_id,"changed");
       }
     }
+    if(scenario.startsWith("cut:")||scenario==="cover-cut"){
+      assert.match(diagnostics,/ECONNRESET/);
+      assert.equal(requests.filter(r=>r.path!=="/v1/me/player/devices"&&!r.path.startsWith("/playlists/")).length,1);
+    }
     if(scenario==="large-quota")assert.equal(requests.length,1);
     if(output){
       assert.deepEqual(existsSync(output)?readFileSync(output):undefined,downloaded);
@@ -321,6 +335,10 @@ async function checkValidation(){
   }
 }
 try{
+  for(const mode of ["cut:200","cut:403","cut:429","cut:503","cut:200:chunked","cut:429:chunked"]){
+    for(const args of [["account"],["library","save","spotify:track:song"],["player","pause"],
+      ["player","queue","add","spotify:track:song","spotify:track:another"]])await check(args,mode);
+  }
   for(const flags of [[],["--json"]]){
     for(const total of ["17","0",false,true,-1,3.5,"unknown",[5],{}]){
       await check(["top","tracks","--offset","1",...flags],"payload:"+JSON.stringify({total,items:[track]}));
@@ -528,7 +546,7 @@ try{
   writeFileSync(cover,Buffer.from([1,2,3]));
   for(const art of [{},{items:[]},42,false,"art",[null],[{url:"first",width:20},null],[{}, {width:0,height:false,url:null}]])
     await check(["playlist","cover",list],"art:"+JSON.stringify(art));
-  for(const mode of ["cover","redirect","cover-cross","cover-chain","expired","no-cover","cover-refused","cover-reset","cover-loop"])await check(["playlist","cover",list,"--output",dir+"/download.jpg"],mode,"",true);
+  for(const mode of ["cover","redirect","cover-cross","cover-chain","expired","no-cover","cover-refused","cover-reset","cover-cut","cover-loop"])await check(["playlist","cover",list,"--output",dir+"/download.jpg"],mode,"",true);
   await check(["playlist","cover",list,"--output",dir+"/absent/cover.jpg"],"missing-parent");
   await check(["playlist","cover",list,"--set",dir+"/missing.jpg"]);
   await check(["playlist","cover",list,"--set",dir]);
@@ -641,4 +659,4 @@ try{
   for(const op of ["add","remove","replace"])await check(["playlist",op,list,...batch,...(op==="replace"?["--yes"]:[])]);
   assert.equal(failures,0);
   console.log("Matched "+count+" Spotify validation and command cases against Bun");
-}finally{images.stop(true);reset.stop(true);server.stop(true)}
+}finally{broken.stop();images.stop(true);reset.stop(true);server.stop(true)}

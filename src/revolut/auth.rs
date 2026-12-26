@@ -127,12 +127,7 @@ fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
         )
     })?;
     let status = res.status().as_u16();
-    let raw = res
-        .body_mut()
-        .with_config()
-        .limit(1024 * 1024)
-        .read_to_vec()
-        .map_err(|_| Error("API_ERROR", "Incomplete Revolut token response".into()))?;
+    let raw = crate::services::response_bytes(res.body_mut(), 1024 * 1024, "Revolut token")?;
     let raw = services::fetch_text(&raw);
     // Never echo credentials reflected by a proxy or an error response.
     let diagnostic = || {

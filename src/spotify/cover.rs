@@ -54,7 +54,8 @@ fn download(url: &str, file: &str) -> Result<()> {
     // Bun writes the fetched bytes, including response bodies with a non-2xx
     // status. Finish the transfer before touching an existing destination.
     let mut spool = tempfile::tempfile()?;
-    let size = std::io::copy(&mut response.body_mut().as_reader(), &mut spool)?;
+    let size = std::io::copy(&mut response.body_mut().as_reader(), &mut spool)
+        .map_err(|e| services::body_disconnect(&e).unwrap_or_else(|| e.into()))?;
     spool.rewind()?;
     let mut dest = std::fs::File::create(file).map_err(|e| file_error(file, e, false))?;
     std::io::copy(&mut spool, &mut dest)?;
