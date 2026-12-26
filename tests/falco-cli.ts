@@ -35,6 +35,9 @@ const server=await falcoProvider(()=>mode,async req=>{
  if(mode==="bad")return new Response("not JSON");
  if(mode==="empty")return new Response(null,{status:204});
  const json=Response.json;
+ const overrides=mode.startsWith("billing:")?JSON.parse(mode.slice(8)):{};
+ if(overrides.org&&p==="organizations/org/detail")return json({...org,...overrides.org});
+ if(overrides.customer&&p.startsWith("customers/customer/"))return json({Id:customer.Id,...overrides.customer});
  if(mode.startsWith("terms:")){
    const [customerTerms,orgTerms]=JSON.parse(mode.slice(6));
    if(p==="organizations/org/detail")return json({...org,dueDateFormat:orgTerms});
@@ -48,7 +51,7 @@ const server=await falcoProvider(()=>mode,async req=>{
  if(p.startsWith("customers/customer/"))return json({...customer,Id:decodeURIComponent(p.split("/")[2]),IsPeppolRecipient:mode==="recipient-number"?1:mode!=="unregistered"});
  if(p.startsWith("customers/update/")||method==="DELETE")return new Response(null,{status:204});
  if(p==="billing-documents")return json(mode==="noid"?{}:{Id:"doc"});
- if(p.endsWith("/details"))return json({Id:"doc",Status:sent||mode==="sent"?"Sent":"Draft",Type:mode==="estimate"?"Estimate":mode==="credit"?"CreditNote":"Invoice",CreationDate:mode.startsWith("created:")?JSON.parse(mode.slice(8)):"2026-03-01T00:00:00",CustomerId:customer.Id,CustomerName:customer.Name,FinalAmount:"121.00",PaymentStatus:"Open",ReceiverEmailAddress:mode==="noemail"?null:customer.EmailAddress,InvoiceRows:mode==="norows"?[]:mode==="copy"?[{...rows[0],ArticleReference:"  Original  ",Unit:"",ArticleDescription:""}]:mode==="badcopy"?[{...rows[0],VatRate:"bad"}]:rows,IsVatIncluded:true});
+ if(p.endsWith("/details"))return json({Id:"doc",Status:sent||mode==="sent"?"Sent":"Draft",Type:mode==="estimate"?"Estimate":mode==="credit"?"CreditNote":"Invoice",CreationDate:mode.startsWith("created:")?JSON.parse(mode.slice(8)):"2026-03-01T00:00:00",CustomerId:customer.Id,CustomerName:customer.Name,FinalAmount:"121.00",PaymentStatus:"Open",ReceiverEmailAddress:mode==="noemail"?null:customer.EmailAddress,InvoiceRows:mode==="norows"?[]:mode==="copy"?[{...rows[0],ArticleReference:"  Original  ",Unit:"",ArticleDescription:""}]:mode==="badcopy"?[{...rows[0],VatRate:"bad"}]:rows,IsVatIncluded:mode==="no-vat-flag"?undefined:true,...overrides.document});
  if(p.startsWith("billing-documents/new-"))return json({NextNumber:mode==="missing"?null:mode==="overflow"?1e9:123,NoNumberLeft:mode.startsWith("limit:")?JSON.parse(mode.slice(6)):mode==="exhausted"});
  if(p==="billing-documents/send"){sent=true;if(mode==="delivery-flags")return json({HasError:1,HasEmailError:"yes",HasPeppolError:[]});return json({HasEmailError:mode==="delivery"})}
  return new Response("unexpected "+p,{status:500});
@@ -73,6 +76,14 @@ async function check(args:string[],scenario="",ok=true,profile="demo",input=""){
  const expected=await run(cmd,false,input),actual=await run(cmd,true,input);
  try{
    assert(!expected.waited&&!actual.waited,"draft lookup waited on a stalled request");
+   if(scenario===billing({IsVatIncluded:1})&&!args.includes("--dry-run")){
+     const posted=actual.calls.filter(c=>c[1].endsWith("/billing-documents"));
+     assert.equal(posted.length,1);
+     assert.equal(posted[0][2].FinalAmount,"163.35","copied price already includes VAT");
+   }
+   if(scenario.startsWith("billing:")&&!ok){
+     assert(!actual.calls.some(c=>c[1].endsWith("/billing-documents")),"invalid billing data must stop before draft submission");
+   }
    if(scenario.startsWith("created:")&&!ok){
      assert.equal(actual.calls.length,1,"invalid creation dates must stop before number lookup or send");
    }
@@ -96,6 +107,39 @@ async function check(args:string[],scenario="",ok=true,profile="demo",input=""){
  count++;
 }
 const c="customers",i="invoices",j="--json",draft=[i,"create","--date","2026-01-31"],line=["--line","Service|day|1.50|12.55|21"],create=[...draft,"--customer","Acme",...line],send=[i,"send","doc"],del=[i,"delete","doc"];
+// A copied document must use the same VAT basis for the source unit
+// price, computed totals and serialized flag.
+const billing=(document={},org={},customer?:object)=>"billing:"+JSON.stringify({document,org,customer});
+const copy=[...draft,"--from","doc","--dry-run",j];
+for(const value of [true,false,1,0,"true",null]){
+  await check(copy,billing({IsVatIncluded:value}));
+  await check([...copy,"--credit-note"],billing({IsVatIncluded:value}));
+}
+await check(copy,"no-vat-flag");
+await check([...draft,"--from","doc",j],billing({IsVatIncluded:1}));
+await check([...copy,"--line","New|1|10|21"],billing({IsVatIncluded:1}));
+await check([...copy,"--lines",""],billing({IsVatIncluded:true}));
+await check([...copy,"--vat-included"],billing({IsVatIncluded:false}));
+for(const InvoiceRows of [[null],[...rows,null],{},false]){
+  await check(copy,billing({InvoiceRows}),false);
+}
+await check([...draft,"--from","doc",j],billing({InvoiceRows:[...rows,null]}),false);
+await check(copy,billing({InvoiceRows:[{RowType:"Title"},...rows,{RowType:"Comment"}]}));
+await check([...create,"--lines","-","--dry-run",j],"",true,"demo",
+  '[{"label":"Parts","quantity":1,"unitPrice":3,"vat":6,"extra":'+"[".repeat(150)+"0"+"]".repeat(150)+"}]");
+const recipients=["a@example.test","b@example.test"];
+await check([...send,"--email",j],billing({AdditionalEmails:recipients}));
+await check([...send,"--email","--cc","",j],billing({AdditionalEmails:recipients}));
+await check([...send,"--email","--cc","\ufeffa@example.test; ;\ufeffb@example.test\ufeff",j]);
+await check([...send,"--email",j],billing({Language:"de",Type:"CreditNote"},{creditNoteEmail:{contentDE:"Gutschrift"}}));
+await check([...create,"--dry-run",j],billing({},{invoiceFooter:{contentNL:"Bedankt"},additionalBankAccounts:[{iban:"example"}]}));
+for(const key of ["email","replyToEmail"]){
+  await check([...create,j],billing({},{[key]:123}),false);
+}
+await check([c,"update",customer.Id,"--memo","updated",j],billing({},{},{LanguageCode:"de"}));
+await check([c,"create","--name","\ufeffAcme\ufeff","--country","\ufeffbe","--language","fr\ufeff","--vat-liable","\ufeffyes",j]);
+await check([c,"update",customer.Id,"--cc","\ufeffa@example.test; \ufeff ;b@example.test","--memo","\u0085keep\u0085",j]);
+await check([c,"search","--vat","BE\ufeff123.456.7890",j]);
 // Pin both child clocks across local month and year boundaries. An
 // undated draft uses the local month for its document number lookup.
 const originalTZ=process.env.TZ;

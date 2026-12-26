@@ -1,13 +1,13 @@
 use super::*;
 fn vat(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, '.' | '-'))
+        .filter(|c| !js_space(*c) && !matches!(c, '.' | '-'))
         .collect::<String>()
         .to_uppercase()
 }
 pub(super) fn emails(s: &str) -> String {
     s.split([',', ';'])
-        .map(str::trim)
+        .map(|s| s.trim_matches(js_space))
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(";")
@@ -176,6 +176,9 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 &v,
                 "Name Name2 ContactName Address1 Address2 ZipCode Locality CountryCode VatNumber IsVatLiable IsReducedVat EmailAddress AdditionalEmails PhoneNumber LanguageCode Memo IsPeppolRecipient PeppolIdentifier SearchKey FiduciaryId DueDateFormat EstimateDueDateFormat DefaultInvoiceText DefaultCreditNoteText DefaultEstimateText DefaultEmailContent ExternalReferences",
             );
+            if v.get("Name").is_none() {
+                b["Name"] = json!("");
+            }
             if let Some(x) = v.get("FiduciaryId") {
                 b["IdAccountantDb"] = x.clone()
             }
@@ -253,17 +256,18 @@ pub(super) fn fields(a: &Args) -> Result<Value> {
         ("peppol-id", "PeppolIdentifier"),
     ] {
         if let Some(raw) = a.get(k) {
-            let s = raw.trim();
+            let s = raw.trim_matches(js_space);
             b[f] = match k {
                 "name" if s.is_empty() => return Err(invalid("--name cannot be empty")),
                 "vat" => json!(vat(s)),
                 "country" => {
-                    if s.len() != 2 || !s.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    let country = s.to_uppercase();
+                    if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_uppercase()) {
                         return Err(invalid(format!(
                             "--country must be a two-letter code such as BE, not \"{raw}\""
                         )));
                     }
-                    json!(s.to_uppercase())
+                    json!(country)
                 }
                 "cc" => json!(emails(s)),
                 "language" => {

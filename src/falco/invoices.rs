@@ -268,14 +268,23 @@ fn create(api: &Api, a: &Args) -> Result<Value> {
         let setting = format!("{}{}", k[..1].to_lowercase(), &k[1..]);
         b[k] = Value::Bool(js_truthy(&o[setting]) || credit && k == "DisablePaymentInfo");
     }
-    let email = |key: &str| o[key].as_str().map(|s| s.trim_matches(js_space));
+    let email = |key: &str| match &o[key] {
+        Value::Null => Ok(None),
+        Value::String(value) => Ok(Some(value.trim_matches(js_space))),
+        _ => Err(Error(
+            "UNKNOWN_ERROR",
+            format!(
+                "org.{key}?.trim is not a function. (In 'org.{key}?.trim()', 'org.{key}?.trim' is undefined)"
+            ),
+        )),
+    };
     let extra = json!({
         "OrganizationId":api.org,"CustomerId":c["Id"],
         "DocumentType":if credit{"CreditNote"}else{"Invoice"},
         "BillingDocumentStatus":"Draft","CommunicationType":"Vcs",
         "ReceiverCountryCode":c["CountryCode"].as_str().unwrap_or("BE"),
         "AdditionalEmails":c["AdditionalEmails"],
-        "SenderEmailAddress":email("email"),"ReplyToEmail":email("replyToEmail"),
+        "SenderEmailAddress":email("email")?,"ReplyToEmail":email("replyToEmail")?,
         "AdditionalBankAccounts":items(&o,"additionalBankAccounts"),
         "CurrencyCode":o["currencyCode"].as_str().unwrap_or("EUR"),
         "Language":lang,"CustomerLanguage":lang,"DiscountEnabled":false,
@@ -461,7 +470,12 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     let cc = a
         .get("cc")
         .map(customers::emails)
-        .unwrap_or_else(|| text(&d, "AdditionalEmails").to_owned());
+        .or_else(|| {
+            d.get("AdditionalEmails")
+                .filter(|v| !v.is_null())
+                .map(js_label)
+        })
+        .unwrap_or_default();
     let mut b = json!({"OrganizationId":api.org,"BillingDocumentId":id,"DocumentNumber":n,"Communication":reference,"SendByEmail":a.has("email"),"SendByPeppol":a.has("peppol"),"ReceiverEmail":receiver,"SenderEmail":text(&org,"email"),"AdditionalEmails":cc,"EmailContent":msg,"UsePeppolTestServer":false});
     if let Some(x) = d.get("PaymentStatus") {
         b["PaymentStatus"] = x.clone()

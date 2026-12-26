@@ -191,8 +191,8 @@ fn inputs(a: &Args, src: &Value) -> Result<Vec<Input>> {
         if data.trim_matches(js_space).is_empty() {
             return Err(invalid("--lines - reads stdin, and nothing was piped"));
         }
-        let parsed: Value =
-            serde_json::from_str(&data).map_err(|_| invalid("The lines file is not valid JSON"))?;
+        let parsed: Value = parse_bounded(data.as_bytes())
+            .map_err(|_| invalid("The lines file is not valid JSON"))?;
         let rows = parsed
             .as_array()
             .ok_or_else(|| invalid("The lines file must hold a JSON array of lines"))?;
@@ -201,10 +201,24 @@ fn inputs(a: &Args, src: &Value) -> Result<Vec<Input>> {
         }
     }
     if list.is_empty() && !src.is_null() {
-        for row in items(src, "InvoiceRows")
-            .iter()
-            .filter(|r| r["RowType"] == "Article")
-        {
+        let rows = match &src["InvoiceRows"] {
+            Value::Null => &[][..],
+            Value::Array(rows) => rows.as_slice(),
+            _ => {
+                let method = "(document.InvoiceRows ?? []).filter";
+                let predicate = r#"(row) => row.RowType === "Article""#;
+                return Err(Error(
+                    "UNKNOWN_ERROR",
+                    format!(
+                        "{method} is not a function. (In '{method}({predicate})', '{method}' is undefined)"
+                    ),
+                ));
+            }
+        };
+        if let Some(row) = rows.iter().find(|row| row.is_null()) {
+            return Err(js_missing_object(Some(row), "row.RowType"));
+        }
+        for row in rows.iter().filter(|r| r["RowType"] == "Article") {
             list.push(Input::copied(
                 row,
                 list.len() + 1,
@@ -295,8 +309,18 @@ struct Group {
 }
 
 pub(super) fn compute(a: &Args, src: &Value) -> Result<Value> {
-    let included = a.has("vat-included")
-        || (!a.has("line") && !a.has("lines") && src["IsVatIncluded"] == true);
+    // The source flag selects the copied price and the calculation basis.
+    // Preserve its wire value on the draft, including a missing field.
+    let inherited = !src.is_null()
+        && !a.has("vat-included")
+        && !a.has("line")
+        && a.get("lines").is_none_or(str::is_empty);
+    let vat_flag = if inherited {
+        src.get("IsVatIncluded").cloned()
+    } else {
+        Some(json!(a.has("vat-included")))
+    };
+    let included = vat_flag.as_ref().is_some_and(js_truthy);
     let mut lines = inputs(a, src)?
         .into_iter()
         .enumerate()
@@ -346,9 +370,12 @@ pub(super) fn compute(a: &Args, src: &Value) -> Result<Value> {
     }
     let has_discount = lines.iter().any(|l| !l.row["DiscountAmount"].is_null());
     let mut result = json!({
-        "VatRows":vat,"IsVatIncluded":included,"HasDiscount":has_discount,
+        "VatRows":vat,"HasDiscount":has_discount,
         "IntermediateAmount":fmt(&net,2),"TotalTax":fmt(&(&total-&net),2),"FinalAmount":fmt(&total,2)
     });
+    if let Some(flag) = vat_flag {
+        result["IsVatIncluded"] = flag;
+    }
     result["DocumentRows"] = Value::Array(lines.into_iter().map(|l| l.row).collect());
     Ok(result)
 }
