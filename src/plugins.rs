@@ -292,7 +292,7 @@ pub static REGISTRY: &[Service] = &[
         id: "falco",
         describe: Some(description::falco),
         setup: crate::falco::setup,
-        prepare: Some(|a| crate::falco::prepare(a)),
+        prepare: Some(crate::falco::prepare),
         listing: Some(Detail::Falco),
         handler: CommandHandler::Service(crate::falco::run),
         validate: Validator::Summary(crate::falco::validate),

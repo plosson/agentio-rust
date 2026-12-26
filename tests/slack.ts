@@ -326,6 +326,17 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
   catch(e){console.error(cmd,scenario,expected,actual);throw e}
   count++;
 }
+// Readable timestamps must use the same local zone as the input filters.
+const originalTZ=process.env.TZ;
+try {
+  for(const zone of ["US/Pacific-New","Canada/East-Saskatchewan","europe/brussels"]){
+    process.env.TZ=zone;
+    await compare(["messages","--since","2023-12-31T00:00","--until","2024-01-02T00:00"]);
+  }
+} finally {
+  if(originalTZ===undefined)delete process.env.TZ;
+  else process.env.TZ=originalTZ;
+}
 // Compare setup with the reference plugin using a synthetic terminal context.
 // Prompt decoration differs, so compare service calls, logs and vault records.
 const {slackProfileAdd}=await import("../../src/plugins/slack/commands");

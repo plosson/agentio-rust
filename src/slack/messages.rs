@@ -72,11 +72,7 @@ fn timestamp(m: &Value) -> Option<DateTime<Utc>> {
 }
 fn when(m: &Value) -> String {
     timestamp(m)
-        .map(|d| {
-            d.with_timezone(&chrono::Local)
-                .format("%m-%d %H:%M")
-                .to_string()
-        })
+        .map(|d| dates::local_instant(d).format("%m-%d %H:%M").to_string())
         .unwrap_or_default()
 }
 fn body(m: &Value, indent: usize) -> String {

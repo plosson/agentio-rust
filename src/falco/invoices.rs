@@ -79,18 +79,31 @@ fn kind(v: &Value) -> Result<&'static str> {
     }
 }
 fn calendar_day(value: &str, flag: &str) -> Result<NaiveDate> {
-    day(value).ok().filter(|d| d.year() >= 100).ok_or_else(|| {
-        invalid(format!(
-            "{flag} must be a real date as YYYY-MM-DD, not \"{value}\""
-        ))
-    })
+    day(value)
+        .ok()
+        .filter(|d| (100..=9999).contains(&d.year()))
+        .ok_or_else(|| {
+            invalid(format!(
+                "{flag} must be a real date as YYYY-MM-DD, not \"{value}\""
+            ))
+        })
 }
+fn today() -> NaiveDate {
+    #[cfg(test)]
+    let now = std::env::var("FALCO_TEST_NOW")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or_else(|_| chrono::Utc::now());
+    #[cfg(not(test))]
+    let now = chrono::Utc::now();
+    dates::local_instant(now).date_naive()
+}
+
 pub(super) fn dates(a: &Args) -> Result<(NaiveDate, Option<NaiveDate>)> {
     let option = |key: &str| a.get(key).filter(|s| !s.is_empty());
     let date = option("date")
         .map(|s| calendar_day(s, "--date"))
         .transpose()?
-        .unwrap_or_else(|| chrono::Local::now().date_naive());
+        .unwrap_or_else(today);
     if option("due").is_some() && option("due-in").is_some() {
         return Err(invalid("Give --due or --due-in, not both"));
     }
@@ -176,9 +189,10 @@ fn create(api: &Api, a: &Args) -> Result<Value> {
     if c["Id"].is_null() || o["id"] != api.org {
         return Err(malformed());
     }
+    // The billing API can supply a plain number of days, including zero.
     let deadline = explicit
-        .or_else(|| due(date, text(&c, "DueDateFormat")))
-        .or_else(|| due(date, text(&o, "dueDateFormat")))
+        .or_else(|| due(date, &js_label(&c["DueDateFormat"])))
+        .or_else(|| due(date, &js_label(&o["dueDateFormat"])))
         .unwrap_or(date);
     let credit = a.has("credit-note");
     let lang = c["LanguageCode"]
@@ -329,10 +343,18 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             text(&d, "Status")
         )));
     }
-    let date = if let Some(s) = d["CreationDate"].as_str().filter(|s| !s.is_empty()) {
-        calendar_day(s.get(..10).unwrap_or(s), "CreationDate")?
-    } else {
-        chrono::Local::now().date_naive()
+    // A malformed creation date must never select today's number series.
+    let date = match &d["CreationDate"] {
+        value if !js_truthy(value) => today(),
+        Value::String(s) => {
+            let raw = String::from_utf16_lossy(&s.encode_utf16().take(10).collect::<Vec<_>>());
+            calendar_day(&raw, "CreationDate")?
+        }
+        Value::Array(values) => {
+            let raw = js_join(&values[..values.len().min(10)], ",");
+            return Err(invalid(format!("CreationDate must be a real date as YYYY-MM-DD, not \"{raw}\"")));
+        }
+        _ => return Err(Error("UNKNOWN_ERROR", "document.CreationDate.slice is not a function. (In 'document.CreationDate.slice(0, 10)', 'document.CreationDate.slice' is undefined)".into())),
     };
     let info = api.billing(
         "GET",

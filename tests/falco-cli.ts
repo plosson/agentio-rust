@@ -35,6 +35,11 @@ const server=await falcoProvider(()=>mode,async req=>{
  if(mode==="bad")return new Response("not JSON");
  if(mode==="empty")return new Response(null,{status:204});
  const json=Response.json;
+ if(mode.startsWith("terms:")){
+   const [customerTerms,orgTerms]=JSON.parse(mode.slice(6));
+   if(p==="organizations/org/detail")return json({...org,dueDateFormat:orgTerms});
+   if(p==="customers/org/page"||p==="customers/search/")return json({Customers:[{...customer,DueDateFormat:customerTerms}]});
+ }
  if(p==="organizations/org/detail"&&mode==="branding")return json({...org,logoId:"logo",logoSize:87.5,showPeriod:1,hideArticlePrice:1,email:"\ufeffa@example.org\ufeff"});
  if(p==="organizations/org/detail")return json(org);
  if(p==="customers/org/page"||p==="customers/search/")return json({Customers:mode==="pages"&&!body.Offset?Array(50).fill(customer):mode==="many"?[customer,{...customer,Id:"two",Name:"Acme NV"}]:[customer]});
@@ -43,7 +48,7 @@ const server=await falcoProvider(()=>mode,async req=>{
  if(p.startsWith("customers/customer/"))return json({...customer,Id:decodeURIComponent(p.split("/")[2]),IsPeppolRecipient:mode==="recipient-number"?1:mode!=="unregistered"});
  if(p.startsWith("customers/update/")||method==="DELETE")return new Response(null,{status:204});
  if(p==="billing-documents")return json(mode==="noid"?{}:{Id:"doc"});
- if(p.endsWith("/details"))return json({Id:"doc",Status:sent||mode==="sent"?"Sent":"Draft",Type:mode==="estimate"?"Estimate":mode==="credit"?"CreditNote":"Invoice",CreationDate:"2026-03-01T00:00:00",CustomerId:customer.Id,CustomerName:customer.Name,FinalAmount:"121.00",PaymentStatus:"Open",ReceiverEmailAddress:mode==="noemail"?null:customer.EmailAddress,InvoiceRows:mode==="norows"?[]:mode==="copy"?[{...rows[0],ArticleReference:"  Original  ",Unit:"",ArticleDescription:""}]:mode==="badcopy"?[{...rows[0],VatRate:"bad"}]:rows,IsVatIncluded:true});
+ if(p.endsWith("/details"))return json({Id:"doc",Status:sent||mode==="sent"?"Sent":"Draft",Type:mode==="estimate"?"Estimate":mode==="credit"?"CreditNote":"Invoice",CreationDate:mode.startsWith("created:")?JSON.parse(mode.slice(8)):"2026-03-01T00:00:00",CustomerId:customer.Id,CustomerName:customer.Name,FinalAmount:"121.00",PaymentStatus:"Open",ReceiverEmailAddress:mode==="noemail"?null:customer.EmailAddress,InvoiceRows:mode==="norows"?[]:mode==="copy"?[{...rows[0],ArticleReference:"  Original  ",Unit:"",ArticleDescription:""}]:mode==="badcopy"?[{...rows[0],VatRate:"bad"}]:rows,IsVatIncluded:true});
  if(p.startsWith("billing-documents/new-"))return json({NextNumber:mode==="missing"?null:mode==="overflow"?1e9:123,NoNumberLeft:mode.startsWith("limit:")?JSON.parse(mode.slice(6)):mode==="exhausted"});
  if(p==="billing-documents/send"){sent=true;if(mode==="delivery-flags")return json({HasError:1,HasEmailError:"yes",HasPeppolError:[]});return json({HasEmailError:mode==="delivery"})}
  return new Response("unexpected "+p,{status:500});
@@ -68,6 +73,9 @@ async function check(args:string[],scenario="",ok=true,profile="demo",input=""){
  const expected=await run(cmd,false,input),actual=await run(cmd,true,input);
  try{
    assert(!expected.waited&&!actual.waited,"draft lookup waited on a stalled request");
+   if(scenario.startsWith("created:")&&!ok){
+     assert.equal(actual.calls.length,1,"invalid creation dates must stop before number lookup or send");
+   }
    if(scenario.startsWith("limit:")){
      const posts=actual.calls.filter(c=>c[1].endsWith("/billing-documents/send"));
      assert.equal(posts.length,ok?1:0);
@@ -88,6 +96,35 @@ async function check(args:string[],scenario="",ok=true,profile="demo",input=""){
  count++;
 }
 const c="customers",i="invoices",j="--json",draft=[i,"create","--date","2026-01-31"],line=["--line","Service|day|1.50|12.55|21"],create=[...draft,"--customer","Acme",...line],send=[i,"send","doc"],del=[i,"delete","doc"];
+// Pin both child clocks across local month and year boundaries. An
+// undated draft uses the local month for its document number lookup.
+const originalTZ=process.env.TZ;
+try {
+  for(const [zone,now] of [
+    ["US/Pacific-New","2026-01-01T06:00:00Z"],
+    ["Canada/East-Saskatchewan","2024-03-01T04:30:00Z"],
+    ["europe/brussels","2026-03-31T22:30:00Z"]
+  ]){
+    process.env.TZ=zone;
+    process.env.FALCO_TEST_NOW=now;
+    await check([i,"create","--customer","Acme",...line,"--dry-run",j]);
+    await check([...send,"--email","--dry-run",j],"created:null");
+  }
+} finally {
+  delete process.env.FALCO_TEST_NOW;
+  if(originalTZ===undefined)delete process.env.TZ;
+  else process.env.TZ=originalTZ;
+}
+for(const value of [20260101,{},["2026-01-01"],"2026-02-29","not a date"]){
+  await check([...send,"--email",j],"created:"+JSON.stringify(value),false);
+}
+for(const terms of [[30,"1M"],[0,30],["invalid",15],[null,"1Mf"],["30JF",7]]){
+  await check([...create,"--dry-run",j],"terms:"+JSON.stringify(terms));
+}
+await check([...create,"--due-in","3J","--dry-run",j],"terms:[15,30]");
+for(const flag of ["--date","--due"]){
+  await check([...create,flag,"+10000-01-01","--dry-run",j],"",false);
+}
 for(const value of [1,"yes","false",{},[],0,"",false,null]){
   await check([...send,"--email",j],"limit:"+JSON.stringify(value),!value);
 }

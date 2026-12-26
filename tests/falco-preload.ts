@@ -1,6 +1,10 @@
 import {strict as assert} from "node:assert";
 const origin=process.env.FALCO_FIXTURE!;
 assert(origin.startsWith("http://127.0.0.1:"));
+if(process.env.FALCO_TEST_NOW){
+ const {setSystemTime}=await import("bun:test");
+ setSystemTime(new Date(process.env.FALCO_TEST_NOW));
+}
 const original=globalThis.fetch;
 globalThis.fetch=((input,options)=>{
  const u=new URL(String(input));

@@ -324,7 +324,7 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
     })?;
     Ok(format!("{email} — {}", js_field(org, "name")))
 }
-pub fn prepare(a: &Args) -> Result<()> {
+pub fn prepare(a: &mut Args) -> Result<()> {
     match a.path.join(" ").as_str() {
         "falco peppol list" | "falco peppol sync" | "falco invoices sync" => files::prepare(a)?,
         "falco peppol mark-paid" => {
@@ -341,7 +341,10 @@ pub fn prepare(a: &Args) -> Result<()> {
             customers::fields(a)?;
         }
         "falco invoices create" => {
-            invoices::dates(a)?;
+            // Resolve today before profile lookup so a slow lookup crossing
+            // midnight cannot change the validated invoice or due date.
+            let (date, _) = invoices::dates(a)?;
+            a.flags.insert("date".into(), vec![date.to_string()]);
         }
         _ => {}
     }

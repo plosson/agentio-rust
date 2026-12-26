@@ -293,10 +293,15 @@ pub(crate) fn zone_data(zone: &str) -> Option<(&'static str, &'static [u8])> {
     jiff_tzdb::get(name)
 }
 
-fn named_zone() -> Option<jiff::tz::TimeZone> {
-    let name = std::env::var("TZ").ok()?;
-    let (canonical, bytes) = zone_data(&name)?;
-    jiff::tz::TimeZone::tzif(canonical, bytes).ok()
+fn named_zone() -> Option<&'static jiff::tz::TimeZone> {
+    // TZ is inherited at process startup. A Slack export can format
+    // thousands of messages with the same set of transition rules.
+    static ZONE: std::sync::LazyLock<Option<jiff::tz::TimeZone>> = std::sync::LazyLock::new(|| {
+        let name = std::env::var("TZ").ok()?;
+        let (canonical, bytes) = zone_data(&name)?;
+        jiff::tz::TimeZone::tzif(canonical, bytes).ok()
+    });
+    ZONE.as_ref()
 }
 
 // Calendar ranges must derive both today's date and each boundary using
