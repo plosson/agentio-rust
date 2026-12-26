@@ -42,7 +42,7 @@ const {check,finish,transport}=commands("jira",registerJiraCommands,(url,method,
   const first=params.get("startAt")==="0";
   if(path.endsWith("/comment")){
     if(method==="POST")return Response.json({id:"42"});
-    return Response.json({total:mode==="no-total"?undefined:2,isLast:true,comments:mode==="empty"?[]:[
+    return Response.json({total:mode==="no-total"?undefined:mode==="string-total"?"2":2,isLast:true,comments:mode==="empty"?[]:[
       {id:first?"1":"2",body:description,author:first?user:{accountId:""},created:"today",updated:"now"}]});
   }
   if(path.endsWith("/changelog"))return Response.json({isLast:!first,values:mode==="empty"?[]:[
@@ -70,7 +70,7 @@ for(const flag of [[],["--json"]]){
   await check(["search","--jql","updated >= -7d","--project","OPS","--status","In Progress","--assignee","demo","--limit","ALL",...flag]);
   await check(["search","--page-token","","--project","",...flag]);
   for(const mode of ["empty","stop","transient"])await check(["search",...flag],mode);
-  for(const mode of ["","empty","minimal","no-total"])await check(["get","OPS-1","--comments","--changelog",...extras,...flag],mode);
+  for(const mode of ["","empty","minimal","no-total","string-total"])await check(["get","OPS-1","--comments","--changelog",...extras,...flag],mode);
   await check(["get","é /+?",...flag]);
   await check(["get","OPS-1","--comments",...flag]);
   await check(["get","OPS-1","--changelog",...flag]);
@@ -118,4 +118,34 @@ for(const value of ["\ufeff","\u0085"]){
 }
 await check(["projects","--limit","1"+"0".repeat(25)]);
 await check(["search","--project",'a"b',"--assignee","a + ~ *"]);
+// Every transition must map successfully before a write, including
+// rows after the requested transition. Compare the full request trace.
+const validTransition={id:"12",name:"Close",to:{name:"Done",statusCategory:{key:"done"}}};
+const raw=(value:unknown)=>"raw:"+JSON.stringify(value);
+for(const data of [null,{}, {transitions:null},
+  ...[null,{}, {to:null},{to:{}},{to:{statusCategory:null}}].map(row=>({transitions:[validTransition,row]}))]){
+  for(const args of [["transitions","OPS-1"],["transition","OPS-1","12"]]){
+    const calls=await check(args,raw(data));
+    assert.deepEqual(calls.map(c=>c[0]),["GET"]);
+  }
+}
+for(const data of [null,{}, {fields:null},...[{}, {status:null},{status:{}},{status:{statusCategory:null}},
+    {status:fields.status},{status:fields.status,project:fields.project},
+    {...fields,description:{content:{}}},{...fields,components:[null]},{...fields,components:{}},{...fields,fixVersions:[null]}].map(fields=>({fields}))]){
+  const calls=await check(["get","OPS-1","--comments","--changelog","--json"],raw(data));
+  assert.equal(calls.length,1);
+  assert.equal((await check(["search","--json"],raw({issues:[issue,data],nextPageToken:"later"}))).length,1);
+}
+for(const data of [null,{issues:{}}])await check(["search"],raw(data));
+for(const data of [null,{}, {values:null},{values:[null]}])await check(["projects"],raw(data));
+for(const data of [null,{}, {bad:"value"},false,3])await check(["users","search","user"],raw(data));
+for(const data of [null,{}])await check(["comment","OPS-1","hello"],raw(data));
+for(const flags of [[],["--json"]]){
+  await check(["get","OPS-1","--fields","10,2,custom",...flags],raw({...issue,fields:{...fields,custom:1e-7,10:123,2:"a"}}));
+  await check(["get","OPS-1",...flags],raw({fields:{status:{statusCategory:{}},issuetype:{},project:{}}}));
+}
+for(const data of [{comments:[null]},{comments:{}},{values:[null]},{values:[{items:[null]}]},{values:{}}]){
+  const calls=await check(["get","OPS-1",...("comments" in data?["--comments"]:[]),"--changelog"],raw({...issue,isLast:true,...data}));
+  assert.equal(calls.length,2);
+}
 finish();

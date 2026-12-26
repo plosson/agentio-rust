@@ -32,7 +32,7 @@ fn show(v: &Value, detail: bool) {
             ("issueType", "Type"),
             ("projectKey", "Project"),
         ] {
-            opt(v, k, l)
+            println!("{l}: {}", js_field(v, k))
         }
         if parent.is_object() {
             let info = ["issueType", "summary"]
@@ -54,14 +54,14 @@ fn show(v: &Value, detail: bool) {
     } else {
         println!(
             "{} [{}] {}",
-            text(v, "key"),
-            text(v, "status"),
-            text(v, "summary")
+            js_field(v, "key"),
+            js_field(v, "status"),
+            js_field(v, "summary")
         );
         println!(
             "    Type: {} | Project: {}{}",
-            text(v, "issueType"),
-            text(v, "projectKey"),
+            js_field(v, "issueType"),
+            js_field(v, "projectKey"),
             parent["key"]
                 .as_str()
                 .map(|k| format!(" | Parent: {k}"))
@@ -87,20 +87,20 @@ fn show(v: &Value, detail: bool) {
                 println!("{l}: {}", names.join(", "))
             }
         }
-        for (k, l) in [
-            ("created", "Created"),
-            ("updated", "Updated"),
-            ("resolution", "Resolution"),
-            ("resolutionDate", "Resolved"),
-        ] {
+        println!(
+            "Created: {}\nUpdated: {}",
+            js_field(v, "created"),
+            js_field(v, "updated")
+        );
+        for (k, l) in [("resolution", "Resolution"), ("resolutionDate", "Resolved")] {
             opt(v, k, l)
         }
     } else {
         opt(v, "priority", "    Priority");
         println!(
             "    Created: {} | Updated: {}",
-            text(v, "created"),
-            text(v, "updated")
+            js_field(v, "created"),
+            js_field(v, "updated")
         );
         if v["resolution"].is_string() || v["resolutionDate"].is_string() {
             println!(
@@ -114,12 +114,14 @@ fn show(v: &Value, detail: bool) {
         }
     }
     if let Some(obj) = v["extraFields"].as_object() {
-        for (k, val) in obj {
+        let mut fields: Vec<_> = obj.iter().collect();
+        fields.sort_by_key(|(k, _)| js_index(k));
+        for (k, val) in fields {
             println!(
                 "{indent}{k}: {}",
                 val.as_str()
                     .map(str::to_owned)
-                    .unwrap_or_else(|| val.to_string())
+                    .unwrap_or_else(|| js_json(val, false))
             )
         }
     }

@@ -105,4 +105,18 @@ for(const status of [400,401,403,404,429,500,503]){
 await transport(["spaces"],[...update,"--content","updated"]);
 await check([...comment,"reply"],"move-307");
 await check(["search","--space",'a"b',"--text",'a"b + ~ *']);
+// A broken current page must not be overwritten.
+for(const data of [null,{}, {version:null}, {...page,body:{storage:{value:{}}}}, {...page,body:{storage:{value:42}}}]){
+  for(const args of [["get","77"],[...update,"--content","replacement"]]){
+    const calls=await check(args,"raw:"+JSON.stringify(data));
+    assert.deepEqual(calls.map(c=>c[0]),["GET"]);
+  }
+}
+// Even a successful HTTP response can lack the mapped page or comment.
+for(const data of [null,{}, {version:null},{version:{}}]){
+  for(const args of [[...create,"--content","hi"],[...comment,"hello"],[...update,"--content","hi"]]){
+    const calls=await check(args,"raw:write:"+JSON.stringify(data));
+    assert.equal(calls.filter(c=>c[0]!=="GET").length,1);
+  }
+}
 finish();

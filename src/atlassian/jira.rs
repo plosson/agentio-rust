@@ -2,6 +2,36 @@ use super::*;
 mod output;
 
 const FIELDS: &str = "summary,status,priority,assignee,reporter,created,updated,resolution,resolutiondate,project,issuetype,parent,labels,components,fixVersions,description";
+fn iterable(v: &Value) -> Result<&[Value]> {
+    if v.is_null() {
+        return Ok(&[]);
+    }
+    v.as_array().map(Vec::as_slice).ok_or_else(|| {
+        let kind = match v {
+            Value::Object(_) => "{}",
+            Value::Number(_) => "number",
+            Value::Bool(true) => "true",
+            Value::Bool(false) => "false",
+            _ => "string",
+        };
+        Error("UNKNOWN_ERROR", format!("{kind} is not iterable"))
+    })
+}
+fn map_error(source: &str, callback: &str) -> Error {
+    Error(
+        "UNKNOWN_ERROR",
+        format!(
+            "{source}.map is not a function. (In '{source}.map({callback})', '{source}.map' is undefined)"
+        ),
+    )
+}
+fn document(value: &Value) -> Result<String> {
+    let content = &value["content"];
+    if js_truthy(content) && !content.is_array() {
+        return Err(map_error("doc.content", "(block) => extractText(block)"));
+    }
+    Ok(adf(value))
+}
 fn compact(mut v: Value) -> Value {
     if let Some(obj) = v.as_object_mut() {
         obj.retain(|_, val| !val.is_null())
@@ -20,9 +50,32 @@ fn user(v: &Value) -> Value {
     }
     compact(u)
 }
-fn issue(v: &Value, extras: &[&str]) -> Value {
-    let f = &v["fields"];
-    let names = |k| items(f, k).iter().map(|x| &x["name"]).collect::<Vec<_>>();
+fn issue(v: &Value, extras: &[&str]) -> Result<Value> {
+    required(Some(v), "issue.fields")?;
+    let f = required(v.get("fields"), "f.summary")?;
+    let status = required(f.get("status"), "f.status.name")?;
+    required(status.get("statusCategory"), "f.status.statusCategory.key")?;
+    required(f.get("project"), "f.project.key")?;
+    required(f.get("issuetype"), "f.issuetype.name")?;
+    let names = |key: &str, var: &str| -> Result<Vec<&Value>> {
+        let Some(list) = f.get(key).filter(|v| !v.is_null()) else {
+            return Ok(vec![]);
+        };
+        let list = list.as_array().ok_or_else(|| {
+            map_error(
+                &format!("(f.{key} ?? [])"),
+                &format!("({var}) => {var}.name"),
+            )
+        })?;
+        list.iter()
+            .map(|item| {
+                required(Some(item), &format!("{var}.name"))?;
+                Ok(&item["name"])
+            })
+            .collect()
+    };
+    let components = names("components", "c")?;
+    let versions = names("fixVersions", "v")?;
     let parent = f.get("parent").filter(|p| p.is_object()).map(|p| {
         compact(json!({
             "id":p["id"], "key":p["key"], "summary":p["fields"]["summary"],
@@ -36,13 +89,13 @@ fn issue(v: &Value, extras: &[&str]) -> Value {
         "created":f["created"], "updated":f["updated"], "resolution":f["resolution"]["name"],
         "resolutionDate":f["resolutiondate"], "projectKey":f["project"]["key"],
         "issueType":f["issuetype"]["name"], "parent":parent, "labels":items(f,"labels"),
-        "components":names("components"), "fixVersions":names("fixVersions"),
-        "description":adf(&f["description"])
+        "components":components, "fixVersions":versions,
+        "description":document(&f["description"])?
     }));
     for &k in extras {
         out["extraFields"][k] = f[k].clone()
     }
-    out
+    Ok(out)
 }
 fn history(api: &Client, path: &str, comments: bool) -> Result<Value> {
     let (suffix, key) = if comments {
@@ -56,20 +109,33 @@ fn history(api: &Client, path: &str, comments: bool) -> Result<Value> {
             "{path}/{suffix}?startAt={}&maxResults=100",
             rows.len()
         ))?;
-        let page = items(&v, key);
+        required(
+            Some(&v),
+            if comments {
+                "response.comments"
+            } else {
+                "response.values"
+            },
+        )?;
+        let page = iterable(&v[key])?;
         for r in page {
+            required(Some(r), if comments { "c.id" } else { "entry.id" })?;
             let who = &r["author"];
             rows.push(if comments {
                 compact(json!({
                     "id":r["id"],"author":text(who,"displayName"),
                     "authorAccountId":who["accountId"].as_str().filter(|s| !s.is_empty()),
-                    "body":adf(&r["body"]),"created":r["created"],"updated":r["updated"]
+                    "body":document(&r["body"])?,"created":r["created"],"updated":r["updated"]
                 }))
             } else {
-                let changes = items(r, "items")
+                let changes = iterable(&r["items"])?
                     .iter()
                     .map(|x| {
-                        let mut item = json!({"field":x["field"]});
+                        required(Some(x), "item.field")?;
+                        let mut item = json!({});
+                        if let Some(field) = x.get("field") {
+                            item["field"] = field.clone()
+                        }
                         if !text(x, "fieldId").is_empty() {
                             item["fieldId"] = x["fieldId"].clone()
                         }
@@ -81,9 +147,9 @@ fn history(api: &Client, path: &str, comments: bool) -> Result<Value> {
                         if let Some(value) = x.get("toString") {
                             item["toString"] = value.clone();
                         }
-                        item
+                        Ok(item)
                     })
-                    .collect::<Vec<_>>();
+                    .collect::<Result<Vec<_>>>()?;
                 compact(
                     json!({"id":r["id"],"created":r["created"],"author":user(who),"items":changes}),
                 )
@@ -91,9 +157,8 @@ fn history(api: &Client, path: &str, comments: bool) -> Result<Value> {
         }
         if page.is_empty()
             || (!comments && v["isLast"] == true)
-            || v["total"]
-                .as_u64()
-                .map_or(comments, |n| rows.len() as u64 >= n)
+            || v.get("total")
+                .map_or(comments, |n| rows.len() as f64 >= provider_number(n))
         {
             break;
         }
@@ -146,8 +211,17 @@ fn search(api: &Client, a: &Args, limit: usize, fields: &str, extras: &[&str]) -
             params.push(("nextPageToken", t))
         }
         let v = api.get(&query("/search/jql", &params))?;
-        let page = items(&v, "issues");
-        rows.extend(page.iter().map(|x| issue(x, extras)));
+        required(Some(&v), "response.issues")?;
+        let page = if v["issues"].is_null() {
+            &[][..]
+        } else {
+            v["issues"]
+                .as_array()
+                .ok_or_else(|| map_error("page", "(issue) => this.mapIssue(issue, extras)"))?
+        };
+        for row in page {
+            rows.push(issue(row, extras)?);
+        }
         if v["isLast"] == true {
             break;
         }
@@ -234,10 +308,14 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
     let result = match op.as_str() {
         "projects" => {
             let v = api.get(&project_path(a.get("limit").unwrap_or("50")))?;
-            if v.is_null() {
-                return Err(Error("UNKNOWN_ERROR",r#"null is not an object (evaluating '(await this.request("GET", path)).values')"#.into()));
+            required(Some(&v), r#"(await this.request("GET", path)).values"#)?;
+            let rows = iterable(required(
+                v.get("values"),
+                r#"(await this.request("GET", path)).values.map"#,
+            )?)?;
+            for project in rows {
+                required(Some(project), "p.id")?;
             }
-            let rows = items(&v, "values");
             if rows.is_empty() {
                 println!("No projects found")
             } else {
@@ -260,7 +338,7 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
         }
         "search" => search(api, a, limit(a)?, &fields, extras)?,
         "get" => {
-            let mut out = issue(&api.get(&query(&path, &[("fields", fields)]))?, extras);
+            let mut out = issue(&api.get(&query(&path, &[("fields", fields)]))?, extras)?;
             for k in ["comments", "changelog"] {
                 if a.has(k) {
                     out[k] = history(api, &path, k == "comments")?
@@ -295,9 +373,7 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
                         ("maxResults", want.to_string()),
                     ],
                 ))?;
-                let page = v
-                    .as_array()
-                    .ok_or_else(|| config("Invalid Jira user response"))?;
+                let page = iterable(required(Some(&v), "raw of page")?)?;
                 rows.extend(page.iter().map(user).filter(|u| !u.is_null()));
                 start += page.len();
                 if page.len() < want {
@@ -315,9 +391,15 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
                 &format!("{path}/comment"),
                 json!({"body":comment(body)}),
             )?;
+            required(
+                Some(&v),
+                r#"(await this.request("POST", `/issue/${issueKey}/comment`, {
+        body: adfBody
+      })).id"#,
+            )?;
             println!(
                 "Comment added\nIssue: {key}\nComment ID: {}",
-                text(&v, "id")
+                js_field(&v, "id")
             );
             return Ok(());
         }
@@ -327,7 +409,21 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
             }
             let url = format!("{path}/transitions");
             let v = api.get(&url)?;
-            let rows = items(&v, "transitions");
+            // The reference maps the entire list before selecting a transition.
+            // A malformed later entry must also prevent the POST.
+            required(
+                Some(&v),
+                r#"(await this.request("GET", `/issue/${issueKey}/transitions`)).transitions"#,
+            )?;
+            let rows = iterable(required(
+                v.get("transitions"),
+                r#"(await this.request("GET", `/issue/${issueKey}/transitions`)).transitions.map"#,
+            )?)?;
+            for t in rows {
+                required(Some(t), "t.id")?;
+                let to = required(t.get("to"), "t.to.id")?;
+                required(to.get("statusCategory"), "t.to.statusCategory.key")?;
+            }
             if op == "transition" {
                 let id = a.arg(1)?;
                 let t = rows.iter().find(|t| t["id"] == id).ok_or_else(|| {
@@ -339,8 +435,8 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
                 api.call("POST", &url, json!({"transition":{"id":id}}))?;
                 println!(
                     "Issue transitioned\nIssue: {key}\nTransition: {}\nNew Status: {}",
-                    text(t, "name"),
-                    text(&t["to"], "name")
+                    js_field(t, "name"),
+                    js_field(&t["to"], "name")
                 );
             } else if rows.is_empty() {
                 println!("No transitions available for {key}")
@@ -349,9 +445,9 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
                 for t in rows {
                     println!(
                         "[{}] {} → {}",
-                        text(t, "id"),
-                        text(t, "name"),
-                        text(&t["to"], "name")
+                        js_field(t, "id"),
+                        js_field(t, "name"),
+                        js_field(&t["to"], "name")
                     )
                 }
             }
@@ -360,7 +456,7 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
         _ => return Err(invalid("Unknown Jira command")),
     };
     if a.has("json") {
-        println!("{result}")
+        println!("{}", js_json(&result, false))
     } else {
         output::print(&op, &result)
     }
@@ -387,7 +483,7 @@ fn mapping_and_pagination() {
                     .starts_with("/search/jql?jql=project+%3D+%22OPS%22&")
             );
             assert_eq!(req.url().contains("nextPageToken=2"), i == 2);
-            let reply = json!({"issues":[{"key":format!("OPS-{i}"),"fields":{"description":comment("a\nb\n\nc"),"custom":4,"assignee":{"displayName":"Joe","accountId":"id","active":false,"extra":"private"}}}],"nextPageToken":(i+1).to_string()});
+            let reply = json!({"issues":[{"key":format!("OPS-{i}"),"fields":{"status":{"name":"Open","statusCategory":{"key":"new"}},"issuetype":{"name":"Task"},"project":{"key":"OPS"},"description":comment("a\nb\n\nc"),"custom":4,"assignee":{"displayName":"Joe","accountId":"id","active":false,"extra":"private"}}}],"nextPageToken":(i+1).to_string()});
             req.respond(tiny_http::Response::from_string(reply.to_string()))
                 .unwrap();
         }

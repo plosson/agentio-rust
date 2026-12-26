@@ -31,7 +31,9 @@ export function commands(service:string,register:(cmd:Command)=>void,reply:(url:
       u.pathname=u.pathname.slice(6);
     }
     if(mode==="bom-error")return new Response("\ufeffForbidden",{status:403});
-    if(mode.startsWith("raw:"))return new Response(mode.slice(4));
+    if(mode.startsWith("raw:write:")){
+      if(req.method!=="GET")return new Response(mode.slice(10));
+    }else if(mode.startsWith("raw:"))return new Response(mode.slice(4));
     if(mode==="bom")return new Response("\ufeff"+await reply(u,req.method,mode,calls.length).text());
     return reply(u,req.method,mode,calls.length);
   }});

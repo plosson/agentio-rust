@@ -100,6 +100,29 @@ fn plain(mut raw: &str) -> String {
         })
         .collect()
 }
+// Updating a page uses the same page read as "get". Decode the current
+// representation before constructing a PUT, even when replacing its body.
+fn page_details(page: &Value, fmt: &str) -> Result<()> {
+    required(Some(page), "response.body")?;
+    let selected = &page["body"][fmt]["value"];
+    let html = if !js_truthy(selected) {
+        &page["body"]["storage"]["value"]
+    } else if fmt == "atlas_doc_format" {
+        &Value::Null
+    } else {
+        selected
+    };
+    if js_truthy(html) && !html.is_string() {
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            r#"html.replace is not a function. (In 'html.replace(/<br\s*\/?>/gi, `
+`)', 'html.replace' is undefined)"#
+                .into(),
+        ));
+    }
+    required(page.get("version"), "response.version.number")?;
+    Ok(())
+}
 fn body(page: &Value, fmt: &str) -> String {
     let raw = text(&page["body"][fmt], "value");
     if raw.is_empty() {
@@ -280,13 +303,14 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
         "get" => {
             let fmt = a.get("format").unwrap_or("storage");
             let r = api.get(&format!("{}?body-format={fmt}", page()?))?;
+            page_details(&r, fmt)?;
             println!(
                 "ID: {}\nTitle: {}\nSpace: {}\nStatus: {}\nVersion: {}",
-                text(&r, "id"),
-                text(&r, "title"),
-                text(&r, "spaceId"),
-                text(&r, "status"),
-                r["version"]["number"]
+                js_field(&r, "id"),
+                js_field(&r, "title"),
+                js_field(&r, "spaceId"),
+                js_field(&r, "status"),
+                js_field(&r["version"], "number")
             );
             opt(&r, "parentId", "Parent");
             opt(&r, "authorId", "Author");
@@ -313,7 +337,20 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
             if op == "comment" {
                 let id = a.arg(0)?;
                 let r = api.call("POST", "/footer-comments", json!({"pageId":id,"body":body}))?;
-                println!("Comment added\nPage: {id}\nComment ID: {}", text(&r, "id"));
+                required(
+                    Some(&r),
+                    r#"(await this.request("POST", this.baseV2, "/footer-comments", {
+        pageId,
+        body: {
+          representation: "storage",
+          value: storage
+        }
+      })).id"#,
+                )?;
+                println!(
+                    "Comment added\nPage: {id}\nComment ID: {}",
+                    js_field(&r, "id")
+                );
             } else if op == "create" {
                 let id =
                     space(api, a)?.ok_or_else(|| invalid("--space or --space-id is required"))?;
@@ -322,16 +359,18 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
                     payload["parentId"] = parent.into()
                 }
                 let r = api.call("POST", "/pages", payload)?;
+                required(Some(&r), "response.id")?;
                 println!(
                     "Page created\nID: {}\nTitle: {}\nSpace: {}",
-                    text(&r, "id"),
-                    text(&r, "title"),
-                    text(&r, "spaceId")
+                    js_field(&r, "id"),
+                    js_field(&r, "title"),
+                    js_field(&r, "spaceId")
                 );
                 link(text(&r["_links"], "webui"), "");
             } else {
                 let path = page()?;
                 let current = api.get(&format!("{path}?body-format=storage"))?;
+                page_details(&current, "storage")?;
                 let version = current["version"]["number"]
                     .as_u64()
                     .and_then(|n| n.checked_add(1))
@@ -342,11 +381,13 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
                     "body":body, "version":{"number":version}
                 });
                 let r = api.call("PUT", &path, payload)?;
+                required(Some(&r), "response.id")?;
+                required(r.get("version"), "response.version.number")?;
                 println!(
                     "Page updated\nID: {}\nTitle: {}\nVersion: {}",
-                    text(&r, "id"),
-                    text(&r, "title"),
-                    r["version"]["number"]
+                    js_field(&r, "id"),
+                    js_field(&r, "title"),
+                    js_field(&r["version"], "number")
                 );
             }
         }

@@ -57,6 +57,18 @@ fn piped(missing: &str) -> Result<String> {
         .ok_or_else(|| invalid(missing))
 }
 
+// Preserve the distinction between an absent property and JSON null when
+// the Bun client dereferences a required part of an API response.
+fn required<'a>(value: Option<&'a Value>, expression: &str) -> Result<&'a Value> {
+    value.filter(|v| !v.is_null()).ok_or_else(|| {
+        let kind = if value.is_some() { "null" } else { "undefined" };
+        Error(
+            "UNKNOWN_ERROR",
+            format!("{kind} is not an object (evaluating '{expression}')"),
+        )
+    })
+}
+
 fn adf(v: &Value) -> String {
     fn inner(n: &Value) -> String {
         match text(n, "type") {
@@ -155,7 +167,7 @@ mod tests {
                     "GET",
                     "/issue/A-1/transitions",
                     Value::Null,
-                    json!({"transitions":[{"id":"12","name":"Close","to":{"name":"Done"}}]}),
+                    json!({"transitions":[{"id":"12","name":"Close","to":{"name":"Done","statusCategory":{"key":"done"}}}]}),
                 ),
                 (
                     "POST",

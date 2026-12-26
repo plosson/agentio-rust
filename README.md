@@ -178,6 +178,8 @@ Confluence uses the v2 API for spaces, pages and footer comments, and the v1 API
 
 Jira and Confluence allow 60 seconds per request attempt, including redirects. Reads that cross origins drop the bearer token for the rest of the redirect chain. The client refuses to forward request bodies or exchange OAuth tokens across origins. Jira retries start from the original URL.
 
+Before submitting a transition, the Jira client checks the destination and status category of every available transition. The Confluence client checks the current page body and version before sending an update.
+
 Jira search follows continuation tokens up to `--limit` and accepts `--limit all`. Truncated results include a token for `--page-token`. Issue comments and changelogs are read separately in pages of 100. Jira retries HTTP 429 and 503 up to four times, respecting `Retry-After` up to 30 seconds. For writes, a lost connection leaves the outcome uncertain and does not trigger an automatic retry.
 
 GitHub sign-in and Actions API requests follow same-origin redirects, including repository moves. Each request has a 60-second deadline across all hops. Rust rejects cross-origin redirects, including public key and identity lookups, so only the configured GitHub endpoint can supply these values.
