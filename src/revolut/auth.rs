@@ -37,13 +37,27 @@ fn signing_key(c: &Value) -> Result<signature::RsaKeyPair> {
     .map_err(|_| bad())?;
     Ok(key)
 }
+fn issuer(c: &Value) -> Result<String> {
+    let redirect = js_field(c, "redirectUri");
+    let uri = url::Url::parse(&redirect).map_err(|_| invalid(format!(
+        "Redirect URI \"{redirect}\" is not a valid URL\nSuggestion: Use the full URI registered with Revolut, e.g. https://example.com/callback"
+    )))?;
+    // URL.hostname is empty for a hostless custom scheme.
+    Ok(uri.host_str().unwrap_or_default().into())
+}
+
 fn assertion(c: &Value) -> Result<String> {
-    let uri = url::Url::parse(text(c, "redirectUri"))
-        .map_err(|_| invalid("Invalid OAuth redirect URI"))?;
-    let host = uri
-        .host_str()
-        .ok_or_else(|| invalid("Missing redirect host"))?;
-    let key = signing_key(c)?;
+    let host = issuer(c)?;
+    let key = signing_key(c).map_err(|e| {
+        let reason = if !js_truthy(&c["privateKey"]) {
+            "No key provided to sign"
+        } else if !text(c, "privateKey").contains("-----BEGIN ") {
+            "error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE"
+        } else {
+            e.message()
+        };
+        Error("AUTH_FAILED", format!("Failed to sign the client assertion: {reason}\nSuggestion: Check the stored private key is a valid PEM matching the certificate uploaded to Revolut"))
+    })?;
     let claims = json!({"iss":host,"sub":c["clientId"],"aud":"https://revolut.com","exp":Utc::now().timestamp()+3600});
     let data = format!(
         "{}.{}",
@@ -182,8 +196,16 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
     exchange(c, None).map(Some)
 }
 pub fn signin(c: &Value, renew: Option<&str>, manual: bool) -> Result<Value> {
+    sign_in_with(c, renew, manual, &mut setup::Questions::default())
+}
+fn sign_in_with(
+    c: &Value,
+    renew: Option<&str>,
+    manual: bool,
+    questions: &mut setup::Questions,
+) -> Result<Value> {
     if let Some(id) = renew {
-        if !c.is_object() {
+        if !js_truthy(c) {
             return Err(Error(
                 "AUTH_FAILED",
                 "Revolut client configuration is missing".into(),
@@ -207,8 +229,8 @@ pub fn signin(c: &Value, renew: Option<&str>, manual: bool) -> Result<Value> {
     let mut url =
         url::Url::parse(&format!("https://{prefix}business.revolut.com/app-confirm")).unwrap();
     url.query_pairs_mut()
-        .append_pair("client_id", text(c, "clientId"))
-        .append_pair("redirect_uri", text(c, "redirectUri"))
+        .append_pair("client_id", &js_field(c, "clientId"))
+        .append_pair("redirect_uri", &js_field(c, "redirectUri"))
         .append_pair("response_type", "code");
     let url = url.as_str();
     if let Some(id) = renew {
@@ -225,10 +247,14 @@ pub fn signin(c: &Value, renew: Option<&str>, manual: bool) -> Result<Value> {
     if !manual {
         crate::oauth::launch_browser(url);
     }
-    let code = authorization_code(&prompt(
-        "? Paste the redirect URL (or just the code)",
-        true,
-    )?)?;
+    use std::io::IsTerminal;
+    let label = "? Paste the redirect URL (or just the code)";
+    let answer = if std::io::stdin().is_terminal() {
+        prompt(label, true)?
+    } else {
+        questions.visible(&format!("{label}: "))?
+    };
+    let code = authorization_code(&answer)?;
     if renew.is_none() {
         eprintln!("\nExchanging the authorisation code...");
     }
@@ -264,24 +290,45 @@ fn authorization_code(input: &str) -> Result<String> {
         return Ok(s.into());
     }
     let u = url::Url::parse(s).map_err(|_| invalid("Could not parse the pasted redirect URL"))?;
-    if let Some((_, error)) = u.query_pairs().find(|(k, v)| k == "error" && !v.is_empty()) {
+    if let Some((_, error)) = u
+        .query_pairs()
+        .find(|(k, _)| k == "error")
+        .filter(|(_, v)| !v.is_empty())
+    {
         return Err(Error(
             "AUTH_FAILED",
             format!("Revolut denied the authorisation: {error}"),
         ));
     }
-    u.query_pairs().find(|(k,v)|k=="code"&&!v.is_empty()).map(|(_,code)|code.into_owned()).ok_or_else(||invalid("No \"code\" parameter found in the pasted redirect URL\nSuggestion: Copy the full URL from the browser address bar after approving access"))
+    u.query_pairs()
+        .find(|(k, _)| k == "code")
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(_, code)| code.into_owned())
+        .ok_or_else(|| {
+            invalid(concat!(
+                "No \"code\" parameter found in the pasted redirect URL\n",
+                "Suggestion: Copy the full URL from the browser address bar after approving access"
+            ))
+        })
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     eprintln!("\nRevolut Business Setup\n");
     eprintln!("Prerequisite: in the Revolut Business app, go to Settings > APIs > Business API,");
     eprintln!("upload your X.509 public certificate, and register an OAuth redirect URI.\n");
-    let env = match a.get("environment") {
+    let mut questions = setup::Questions::default();
+    let env = match a.get("environment").filter(|v| !v.is_empty()) {
         Some(s) => s.to_owned(),
-        None => prompt("? Environment (production/sandbox) [production]", false)?,
+        None => {
+            let input = questions.visible("? Environment (production/sandbox) [production]: ")?;
+            if input.is_empty() {
+                "production".into()
+            } else {
+                input
+            }
+        }
     };
     let env = match env.trim_matches(js_space).to_ascii_lowercase().as_str() {
-        "" | "prod" | "production" => "production",
+        "prod" | "production" => "production",
         "sandbox" => "sandbox",
         _ => {
             return Err(invalid(format!(
@@ -291,10 +338,11 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     };
     let mut c = json!({"environment":env});
     base(&c)?;
-    let field = |key: &str, label: &str, message: &str| -> Result<String> {
+    let mut field = |key: &str, label: &str, message: &str| -> Result<String> {
         let value = match a.get(key).filter(|v| !v.is_empty()) {
+            Some(s) if key == "private-key" => s.to_owned(),
             Some(s) => s.trim_matches(js_space).to_owned(),
-            None => prompt(label, false)?,
+            None => questions.visible(&format!("{label}: "))?,
         };
         if value.is_empty() {
             return Err(invalid(format!("{message} is required")));
@@ -308,37 +356,23 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         "Private key path",
     )?;
     let path = if f == "~" || f.starts_with("~/") {
-        std::path::PathBuf::from(
-            std::env::var_os("HOME").ok_or_else(|| config("Missing home directory"))?,
-        )
-        .join(f.strip_prefix("~/").unwrap_or(""))
+        let mut home = std::env::var_os("HOME").ok_or_else(|| config("Missing home directory"))?;
+        // Concatenate the suffix so a second slash cannot replace HOME.
+        home.push(&f[1..]);
+        std::path::PathBuf::from(home)
     } else {
         f.clone().into()
     };
-    c["privateKey"] = std::fs::read_to_string(&path)
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                invalid(format!(
-                    "Could not read the private key: ENOENT: no such file or directory, open '{}'",
-                    path.display()
-                ))
-            } else {
-                invalid(format!("Could not read the private key: {e}"))
-            }
-        })?
+    c["privateKey"] = paths::input_file(&path)
+        .map_err(|e| invalid(format!("Could not read the private key: {}", e.1)))?
         .into();
     signing_key(&c).map_err(|_|invalid(format!("The file \"{f}\" is not a valid PEM private key\nSuggestion: Point --private-key at the key you generated alongside the certificate uploaded to Revolut")))?;
     c["redirectUri"] = field("redirect-uri", "? OAuth redirect URI", "Redirect URI")?.into();
-    if url::Url::parse(text(&c, "redirectUri")).is_err() {
-        return Err(invalid(format!(
-            "Redirect URI \"{}\" is not a valid URL\nSuggestion: Use the full URI registered with Revolut, e.g. https://example.com/callback",
-            text(&c, "redirectUri")
-        )));
-    }
+    issuer(&c)?;
 
     Ok(profiles::SetupResult::new(
         env,
-        signin(&c, None, a.has("no-browser"))?,
+        sign_in_with(&c, None, a.has("no-browser"), &mut questions)?,
         Some(r#"Test with: agentio revolut accounts"#),
     ))
 }

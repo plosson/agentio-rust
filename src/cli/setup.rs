@@ -10,17 +10,17 @@ pub(crate) fn question(label: &str, secret: bool) -> Result<String> {
     Questions::default().visible(label)
 }
 
-// Bun's password widget closes its readline interface after submission.
+// Bun closes the readline interface on a password submission or on EOF.
 // A subsequent question on an exhausted pipe ends this setup invocation.
 #[derive(Default)]
 pub(crate) struct Questions {
-    after_password: bool,
+    check_eof: bool,
 }
 
 impl Questions {
     pub(crate) fn password(&mut self, label: &str) -> Result<String> {
         let answer = super::editor::setup_password(label)?;
-        self.after_password = !io::stdin().is_terminal();
+        self.check_eof = !io::stdin().is_terminal();
         Ok(answer)
     }
 
@@ -37,32 +37,40 @@ impl Questions {
         }
         eprint!("{label}");
         let mut input = io::stdin().lock();
-        if std::mem::take(&mut self.after_password) && input.fill_buf()?.is_empty() {
+        if std::mem::take(&mut self.check_eof) && input.fill_buf()?.is_empty() {
             return Err(Error("PROMPT_CLOSED", String::new()));
         }
-        piped_answer(&mut input)
+        match piped_answer(&mut input)? {
+            Some(answer) => Ok(answer),
+            None => {
+                self.check_eof = true;
+                Ok(String::new())
+            }
+        }
     }
 }
 
 // Bun opens a new readline interface for each question. Only a terminated
 // line counts as an answer. Closing the interface drops any additional
 // lines in the same input chunk, so they cannot confirm a later action.
-fn piped_answer(input: &mut impl BufRead) -> Result<String> {
+fn piped_answer(input: &mut impl BufRead) -> Result<Option<String>> {
     let mut line = zeroize::Zeroizing::new(Vec::new());
     loop {
         let chunk = input.fill_buf()?;
         if chunk.is_empty() {
             eprintln!();
-            return Ok(String::new());
+            return Ok(None);
         }
         let end = chunk.iter().position(|b| matches!(b, b'\r' | b'\n'));
         let len = chunk.len();
         line.extend_from_slice(&chunk[..end.unwrap_or(len)]);
         input.consume(len);
         if end.is_some() {
-            return Ok(String::from_utf8_lossy(&line)
-                .trim_matches(js_space)
-                .to_owned());
+            return Ok(Some(
+                String::from_utf8_lossy(&line)
+                    .trim_matches(js_space)
+                    .to_owned(),
+            ));
         }
     }
 }

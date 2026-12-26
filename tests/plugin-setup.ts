@@ -125,6 +125,14 @@ exit 12
  for(const input of ["first\nyes\n","first\ryes\r","first\r\nyes\r\n"]){
    check(add,{mode:"pair"},input);
  }
+ // Closing stdin before the first answer must not commit a partial setup or renewal.
+ for(const args of [add,renewal]){
+   for(const input of ["","unterminated"]){
+     const before=envs.map(env=>readFileSync(env.AGENTIO_HOME+"/vault.enc"));
+     check(args,{mode:"pair"},input);
+     envs.forEach((env,i)=>assert(before[i].equals(readFileSync(env.AGENTIO_HOME+"/vault.enc"))));
+   }
+ }
  const choices=[{value:"blue",label:"Blue"},{value:"red",label:"Red"}];
  const cases:[any,string][]=[
   [{kind:"text"},"\ufeff  text\ufeff\n"],[{kind:"text",default:"default"},"\ufeff\n"],

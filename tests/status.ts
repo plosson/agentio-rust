@@ -89,6 +89,13 @@ try{
         {name:"🌿",description:"label\\ufeff",readOnly:true},
         {name:"other",description:"note\\u0085"}
       ];
+      // A stale imported grant must fail locally without interrupting the other rows.
+      v.config.profiles.revolut=["baduri","nokey","badkey"];
+      v.credentials.revolut=Object.fromEntries(v.config.profiles.revolut.map(name=>[name,{
+        environment:"sandbox",expiryDate:1,refreshToken:"private-fixture",
+        redirectUri:name==="baduri"?"bad":"https://example.test/callback",
+        privateKey:name==="badkey"?"invalid":null
+      }]));
       v.credentials.secrets={blank:{values:{demo:"private-fixture"}}};
     });
   `],{env});

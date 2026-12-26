@@ -7,6 +7,7 @@ const home=mkdtempSync("/tmp/revolut-"),dir=home+"/receipts",pem=home+"/syntheti
 const {privateKey,publicKey}=generateKeyPairSync("rsa",{modulusLength:2048});
 writeFileSync(pem,privateKey.export({format:"pem",type:"pkcs8"}));
 writeFileSync(home+"/invalid.pem","invalid");
+writeFileSync(home+"/binary.pem",new Uint8Array([0xff,0x80,0]));
 const token="fixture-revolut-access",refresh="fixture-revolut-refresh",code="synthetic+code";
 const accounts=[{id:"a",name:"Team",state:"active",balance:1.125,currency:"EUR"},{id:"b",balance:-1.125,state:"inactive",currency:"EUR"},{id:"c",balance:2,state:"active",currency:"USD"}];
 let mode="",count=0,failures=0;
@@ -29,7 +30,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    assert(verify("sha256",Buffer.from(header+"."+payload),publicKey,Buffer.from(signature,"base64url")));
    assert.deepEqual(JSON.parse(Buffer.from(header,"base64url").toString()),{alg:"RS256",typ:"JWT"});
    const claims=JSON.parse(Buffer.from(payload,"base64url").toString());
-   assert.equal(claims.iss,"example.test");
+   assert.equal(claims.iss,mode==="custom-uri"?"":"example.test");
    assert.equal(claims.sub,"demo client");
    assert.equal(claims.aud,"https://revolut.com");
    assert(Math.abs(claims.exp-Date.now()/1000-3600)<10);
@@ -138,6 +139,17 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
  count++;
 }
 const setup=["profile","add","--environment","sandbox","--client-id","demo client","--private-key",pem,"--redirect-uri","https://example.test:8090/oauth/callback"];
+// Match the setup defaults and the first value of each OAuth callback parameter.
+for(const flag of [["--private-key","~"],["--private-key","~/binary.pem"],["--private-key",pem+"/nested"],
+    ["--private-key"," "+pem+" "],["--private-key"," "],["--environment","  "]])
+ await compare([...setup,...flag],"",false,"error");
+await compare([...setup,"--environment",""],"",true,"no-input");
+for(const path of ["~/synthetic.pem","~//synthetic.pem"])
+ await compare([...setup,"--private-key",path],"",true,"expanded",code+"\n");
+await compare([...setup,"--redirect-uri","demo:callback"],"custom-uri",true,"custom",code+"\n");
+for(const [query,ok] of [["code=&code=synthetic%2Bcode",false],["error=&error=denied&code=synthetic%2Bcode",true],
+   ["code=synthetic%2Bcode&error=denied",false],["code=synthetic%2Bcode&code=ignored",true]] as const)
+ await compare(setup,"",ok,"callback","https://example.test/?"+query+"\n");
 await compare(setup,"",false,"incomplete",code);
 await compare(setup,"",true,"cr",code+"\rignored\n");
 await compare(setup,"",true,"demo","https://example.test/?code=synthetic%2Bcode\n");
@@ -176,6 +188,28 @@ for(const scenario of ["","short","omitted","oauth-401","403"]){
  const expected=await run(cmd,code+"\n",false),actual=await run(cmd,code+"\n",true);
  try{assert.deepEqual(actual,expected);assert.equal(actual.status===0,["","short","omitted"].includes(scenario))}
  catch(e){failures++;console.error("reauth",scenario,(e as Error).message.slice(0,800))}
+ count++;
+}
+// Invalid imported configuration must fail before contacting the token endpoint.
+for(const rust of [false,true]){
+ const edit=Bun.spawnSync(["bun","-e",`
+   import {updateVault} from '../src/vault/vault';
+   await updateVault(v=>{
+     for(const [name,fields] of Object.entries({baduri:{redirectUri:"bad"},nokey:{privateKey:null},badkey:{privateKey:"invalid"},nouri:{redirectUri:undefined}})){
+       v.config.profiles.revolut.push({name});
+       v.credentials.revolut[name]={...v.credentials.revolut.demo,...fields,expiryDate:1};
+     }
+   })`],{env:env(rust)});
+ assert.equal(edit.exitCode,0,edit.stderr.toString());
+}
+for(const profile of ["baduri","nokey","badkey","nouri"]){
+ await compare(["accounts","--format","json"],"",false,profile);
+ const cmd=["profile","reauth","revolut",profile,"--no-browser"];
+ const expected=await run(cmd,code+"\n",false),actual=await run(cmd,code+"\n",true);
+ assert.notEqual(expected.status,0);
+ assert.deepEqual(expected.calls,[]);
+ try{assert.deepEqual(actual,expected)}
+ catch(e){failures++;console.error("reauth",profile,(e as Error).message.slice(0,800))}
  count++;
 }
 // Even error responses from a misconfigured proxy must not expose credentials.
