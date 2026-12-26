@@ -11,6 +11,14 @@ mod script;
 mod sheets;
 mod slides;
 
+fn file_label(file: &Value, key: &str, fallback: &str) -> String {
+    if js_truthy(&file[key]) {
+        js_label(&file[key])
+    } else {
+        fallback.into()
+    }
+}
+
 fn parse(s: &str) -> Result<Value> {
     parse_input(s, "JSON")
 }

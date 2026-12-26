@@ -120,8 +120,14 @@ fn suggestions<'a>(v: &'a Value, ids: &mut HashSet<&'a str>) {
 }
 const INSPECT: &str = "inspect document before update";
 
-fn open_comments(drive: &Client, file: &str) -> Result<usize> {
-    let mut open = 0;
+#[derive(Default)]
+struct Comments {
+    open: usize,
+    has_null: bool,
+}
+
+fn inspect_comments(drive: &Client, file: &str) -> Result<Comments> {
+    let mut comments = Comments::default();
     let mut pages = HashSet::new();
     let mut params = vec![
         ("pageSize", "100".into()),
@@ -142,33 +148,37 @@ fn open_comments(drive: &Client, file: &str) -> Result<usize> {
                 "null is not an object (evaluating 'response.data.comments')",
             ));
         }
-        if !v["comments"].is_null() && !v["comments"].is_array() {
-            return Err(invalid_page(
-                "Spread syntax requires ...iterable[Symbol.iterator] to be a function",
-            ));
-        }
-        for comment in items(&v, "comments") {
-            if comment.is_null() {
-                return Err(Error(
-                    "UNKNOWN_ERROR",
-                    "null is not an object (evaluating 'comment.resolved')".into(),
+        // Bun spreads each page, then evaluates comment.resolved only
+        // after pagination and tab inspection have both succeeded.
+        match &v["comments"] {
+            Value::Null => (),
+            Value::String(s) => comments.open += s.chars().count(),
+            Value::Array(rows) => {
+                for row in rows {
+                    if row.is_null() {
+                        comments.has_null = true;
+                    } else if !js_truthy(&row["resolved"]) {
+                        comments.open += 1;
+                    }
+                }
+            }
+            _ => {
+                return Err(invalid_page(
+                    "Spread syntax requires ...iterable[Symbol.iterator] to be a function",
                 ));
             }
-            if !js_truthy(&comment["resolved"]) {
-                open += 1;
-            }
         }
-        let next = text(&v, "nextPageToken");
-        if next.is_empty() {
+        if !js_truthy(&v["nextPageToken"]) {
             break;
         }
-        if !pages.insert(next.to_owned()) {
+        let next = js_label(&v["nextPageToken"]);
+        if !pages.insert(next.clone()) {
             return Err(config("Repeated comment page token"));
         }
         params.truncate(2);
-        params.push(("pageToken", next.into()));
+        params.push(("pageToken", next));
     }
-    Ok(open)
+    Ok(comments)
 }
 
 // The access probe is an empty metadata patch. The inspection workers
@@ -188,10 +198,10 @@ fn probe(drive: &Client, file: &str) -> Result<()> {
 enum Inspection {
     Access,
     DocumentData(Value),
-    OpenComments(usize),
+    CommentData(Comments),
 }
 
-fn inspect(api: &Client, drive: &Client, file: &str) -> Result<(Value, usize)> {
+fn inspect(api: &Client, drive: &Client, file: &str) -> Result<(Value, Comments)> {
     // Promise.all reports the first failure. Scoped threads would join the
     // other requests before returning it, even on a stalled comments page.
     let (tx, rx) = std::sync::mpsc::channel();
@@ -217,21 +227,21 @@ fn inspect(api: &Client, drive: &Client, file: &str) -> Result<(Value, usize)> {
             .map(Inspection::DocumentData)
     })?;
     launch(drive, |client, file| {
-        open_comments(client, file).map(Inspection::OpenComments)
+        inspect_comments(client, file).map(Inspection::CommentData)
     })?;
     drop(tx);
     let mut access = false;
     let mut doc = None;
-    let mut open = None;
+    let mut comments = None;
     for response in rx {
         match response? {
             Inspection::Access => access = true,
             Inspection::DocumentData(data) => doc = Some(data),
-            Inspection::OpenComments(count) => open = Some(count),
+            Inspection::CommentData(data) => comments = Some(data),
         }
     }
-    match (access, doc, open) {
-        (true, Some(doc), Some(open)) => Ok((doc, open)),
+    match (access, doc, comments) {
+        (true, Some(doc), Some(comments)) => Ok((doc, comments)),
         _ => Err(config("Document inspection failed")),
     }
 }
@@ -240,7 +250,7 @@ fn check_replace(api: &Client, drive: &Client, file: &str, force: bool) -> Resul
     if force {
         return probe(drive, file);
     }
-    let (doc, open) = inspect(api, drive, file)?;
+    let (doc, comments) = inspect(api, drive, file)?;
     let tabs = tabs(&doc, None)?;
     let mut losses = vec![];
     if tabs.len() > 1 {
@@ -255,6 +265,10 @@ fn check_replace(api: &Client, drive: &Client, file: &str, force: bool) -> Resul
             if ids.len() == 1 { "" } else { "s" }
         ));
     }
+    if comments.has_null {
+        return Err(js_missing_object(Some(&Value::Null), "comment.resolved"));
+    }
+    let open = comments.open;
     if open > 0 {
         losses.push(format!(
             "{open} open comment{} (may be detached from their text)",
@@ -322,14 +336,13 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
     let reply = Document.checked(reply, &format!("{op} document"), drive.token()?)?;
     let data =
         read_sdk_data(reply, 10 * 1024 * 1024).map_err(|_| config("Invalid Google response"))?;
-    workspace::required(&data["id"], "ID", &format!("{op} document"))?;
-    let name = data["name"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(if create { title } else { "" });
+    let action = format!("{op} document");
+    workspace::check_data(&data, &action, "response.data.id")?;
+    workspace::required(&data["id"], "ID", &action)?;
+    let name = file_label(&data, "name", if create { title } else { "" });
     println!(
         "Document {op}d\nID: {}\nTitle: {name}\nLink: {}",
-        text(&data, "id"),
+        js_label(&data["id"]),
         Document.link(&data)
     );
     Ok(())

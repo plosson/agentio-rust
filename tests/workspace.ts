@@ -4,7 +4,7 @@ import {mkdtempSync,readFileSync} from "node:fs";
 import {drive} from "@googleapis/drive";
 import {slides} from "@googleapis/slides";
 import {sheets} from "@googleapis/sheets";
-import {redirect,compareGoogle,serviceError,serviceErrorIds} from "./google";
+import {redirect,compareGoogle,serviceError,serviceErrorIds,editorListReply} from "./google";
 
 const driveApi=drive({version:"v3"}), decks=slides({version:"v1"}), books=sheets({version:"v4"});
 const calls:unknown[]=[];
@@ -32,6 +32,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.includes("/recover/") && calls.length===1)return Response.json({error:{message:"Busy"}},{status:503});
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
+  }
+  if(path.endsWith("/files")){
+    const reply=editorListReply(u.searchParams.get("pageSize"));
+    if(reply)return reply;
   }
   if(path.endsWith("/files") && u.searchParams.get("pageSize")==="13")return Response.json({files:[{id:"first"},{id:null}]});
   if(path.endsWith("/files"))return Response.json({files:[{id:"work",owners:[{emailAddress:"a@example.org"}]},{id:"two",name:"Sample",webViewLink:"https://fixture.invalid/deck",modifiedTime:"2026-03-26"}]});
@@ -99,6 +103,7 @@ try{
       await compareGoogle(register,[service,...args],base,calls,options);
       count++;
     }
+    for(const size of ["14","15","16","17"])await check(["list","--limit",size]);
     for(const id of serviceErrorIds)await check(["metadata",id]);
     for(const args of [["batch","nullreply","--requests-json","[{}]"],["copy","nullreply","Copy"],["create","Null data"]])await check(args);
     await check(["batch","work","--requests-json",'[{"item":{"width":1e309,"height":-1e999,"note":"1e309"}}]']);

@@ -183,14 +183,6 @@ fn validate_owners(file: &Value, op: &str) -> Result<()> {
     Ok(())
 }
 
-fn file_label(file: &Value, key: &str, fallback: &str) -> String {
-    if js_truthy(&file[key]) {
-        js_label(&file[key])
-    } else {
-        fallback.into()
-    }
-}
-
 fn print_change(label: &str, file: &Value) {
     println!(
         "{label}: {} ({})",

@@ -49,6 +49,15 @@ export function serviceError(path:string){
   return Response.json({error:{code,message}},{status});
 }
 
+export function editorListReply(size:string|null){
+  switch(size){
+    case "14":return Response.json(null);
+    case "15":return Response.json({files:[{id:"valid"},null]});
+    case "16":return Response.json({files:[{id:42,name:["Report","2026"],owners:[{displayName:true}],modifiedTime:123,webViewLink:456},{id:false,name:0,owners:[{emailAddress:7}]}]});
+    case "17":return Response.json({files:{}});
+  }
+}
+
 export function redirect(url:string,resources:any[]){
   for(const resource of resources){
     for(const name of ["list","get","upload","getContent","updateContent","modify","batchModify","getProfile","send","insert","patch","delete","query","move","clear","export","batchUpdate","create","update","copy","append"]){

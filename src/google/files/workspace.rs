@@ -56,12 +56,6 @@ pub(super) fn required(value: &Value, label: &str, action: &str) -> Result<()> {
         .map_err(|Error(_, msg)| Error("API_ERROR", format!("Failed to {action}: {msg}")))
 }
 
-pub(super) fn validate_files(files: &[Value], action: &str) -> Result<()> {
-    files
-        .iter()
-        .try_for_each(|file| required(&file["id"], "ID", action))
-}
-
 type Reply = Response<ureq::Body>;
 impl Kind {
     pub(super) fn checked(self, reply: Reply, op: &str, token: &str) -> Result<Reply> {
@@ -187,11 +181,41 @@ impl Kind {
         format!("https://docs.google.com/{path}/d/{id}")
     }
     pub(super) fn link(self, file: &Value) -> String {
-        file["webViewLink"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| self.url(text(file, "id")))
+        if js_truthy(&file["webViewLink"]) {
+            js_label(&file["webViewLink"])
+        } else {
+            self.url(&js_label(&file["id"]))
+        }
+    }
+
+    fn list_rows<'a>(self, data: &'a Value, action: &str) -> Result<&'a [Value]> {
+        let rows = response::rows(
+            data,
+            "files",
+            r#"(await this.drive.files.list({
+        pageSize: Math.min(limit, 100),
+        q,
+        fields: "files(id,name,owners,createdTime,modifiedTime,webViewLink)",
+        orderBy: "modifiedTime desc"
+      })).data.files"#,
+            &format!(
+                r#"(file) => ({{
+        id: required(file.id, "ID in Google response"),
+        title: file.name || "Untitled",
+        owner: file.owners?.[0]?.displayName || file.owners?.[0]?.emailAddress || void 0,
+        createdTime: file.createdTime || void 0,
+        modifiedTime: file.modifiedTime || void 0,
+        webViewLink: file.webViewLink || `{}`
+      }})"#,
+                self.url("${file.id}")
+            ),
+        )
+        .map_err(|Error(_, msg)| Error("API_ERROR", format!("Failed to {action}: {msg}")))?;
+        for file in rows {
+            check_data(file, action, "file.id")?;
+            required(&file["id"], "ID", action)?;
+        }
+        Ok(rows)
     }
     pub(super) fn list(self, a: &Args, drive: &Client) -> Result<()> {
         let kind = self.noun();
@@ -211,31 +235,28 @@ impl Kind {
                 ("orderBy", "modifiedTime desc".into()),
             ],
         );
-        let data = self.request(drive, "GET", &path, Value::Null, &format!("list {kind}s"))?;
-        let docs = items(&data, "files");
-        validate_files(docs, &format!("list {kind}s"))?;
+        let action = format!("list {kind}s");
+        let data = self.request(drive, "GET", &path, Value::Null, &action)?;
+        let docs = self.list_rows(&data, &action)?;
         if docs.is_empty() {
             println!("No {kind}s found");
             return Ok(());
         }
         println!("{}s ({})\n", self.label(), docs.len());
         for (i, f) in docs.iter().enumerate() {
-            let name = f["name"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Untitled");
-            println!("[{}] {name}\n    ID: {}", i + 1, text(f, "id"));
+            let name = file_label(f, "name", "Untitled");
+            println!("[{}] {name}\n    ID: {}", i + 1, js_label(&f["id"]));
             let owner = &f["owners"][0];
-            opt(
-                owner,
-                if text(owner, "displayName").is_empty() {
-                    "emailAddress"
-                } else {
-                    "displayName"
-                },
-                "    Owner",
-            );
-            opt(f, "modifiedTime", "    Modified");
+            if let Some(value) = ["displayName", "emailAddress"]
+                .iter()
+                .map(|k| &owner[*k])
+                .find(|v| js_truthy(v))
+            {
+                println!("    Owner: {}", js_label(value));
+            }
+            if js_truthy(&f["modifiedTime"]) {
+                println!("    Modified: {}", js_label(&f["modifiedTime"]));
+            }
             println!("    Link: {}\n", self.link(f));
         }
         Ok(())

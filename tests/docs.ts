@@ -3,7 +3,7 @@ import {mock} from "bun:test";
 import {mkdtempSync} from "node:fs";
 import {drive} from "@googleapis/drive";
 import {docs} from "@googleapis/docs";
-import {redirect,compareGoogle,serviceError,serviceErrorIds} from "./google";
+import {redirect,compareGoogle,serviceError,serviceErrorIds,editorListReply} from "./google";
 
 const driveApi=drive({version:"v3"}),docsApi=docs({version:"v1"});
 const calls:unknown[]=[];
@@ -71,6 +71,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({error:{message:"denied",errors:[{reason}]}},{status:403});
   }
   if(path.startsWith("/upload/")){
+    if(body.markdown==="Typed")return Response.json({id:42,name:["New","Title"],webViewLink:123});
+    if(body.markdown==="Fallback")return Response.json({id:7,name:0});
+    if(body.markdown==="Null")return Response.json(null);
     if(body.markdown==="No ID")return Response.json({name:"Missing"});
     if(path.endsWith("/limited"))return Response.json({error:{message:"rate"}},{status:429});
     return Response.json({id:"work"});
@@ -80,9 +83,18 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/encoded/export"))return new Response(new Uint8Array([239,187,191,65,255,66,10]),{headers:{"content-type":"text/markdown"}});
   if(path.endsWith("/export") && u.searchParams.get("mimeType")?.includes("wordprocessingml"))return new Response(Uint8Array.from([80,75,3,4,0,255,1,13]));
   if(path.endsWith("/export"))return new Response(sample, {headers:{"content-type":"text/markdown"}});
+  if(path.endsWith("/files")){
+    const reply=editorListReply(u.searchParams.get("pageSize"));
+    if(reply)return reply;
+  }
   if(path.endsWith("/files") && u.searchParams.get("pageSize")==="13")return Response.json({files:[{id:"first"},{id:null}]});
   if(path.endsWith("/files"))return Response.json({files:[{id:"work",owners:[{emailAddress:"a@example.org"}]},{id:"two",name:"Sample",webViewLink:"https://fixture.invalid/docs",modifiedTime:"2026-03-26"}]});
   if(path.endsWith("/comments")){
+    if(path.endsWith("/paged/comments"))return Response.json(u.searchParams.has("pageToken")?
+      {comments:[{resolved:false}]}:{comments:[{resolved:true}],nextPageToken:42});
+    if(path.endsWith("/lateerror/comments"))return Response.json(u.searchParams.has("pageToken")?
+      {comments:{}}:{comments:[null],nextPageToken:"more"});
+    if(path.endsWith("/textcomments/comments"))return Response.json({comments:"a😀"});
     if(path.endsWith("/nocomments/comments"))return Response.json(null);
     if(path.endsWith("/badcomments/comments"))return Response.json({comments:{}});
     if(path.endsWith("/nullcomment/comments"))return Response.json({comments:[null]});
@@ -115,6 +127,17 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const markdown of ["Typed","Fallback","Null"]){
+    await check(["create","--title","New","--content",markdown]);
+    await check(["update","work","--content",markdown,"--force"]);
+  }
+  for(const id of ["paged","lateerror","textcomments"]){
+    barrier=true;
+    await check(["update",id,"--content","New"]);
+    barrier=false;
+    assert(!calls.some((r:any)=>r.path.startsWith("/upload/")));
+  }
+  for(const size of ["14","15","16","17"])await check(["list","--limit",size]);
   for(const id of serviceErrorIds)await check(["tabs",id]);
   for(const task of ["access","document","comments"]){
     await check(["update","race-"+task,"--content","New"],{resetFiles:()=>verifyFailure(task)});
