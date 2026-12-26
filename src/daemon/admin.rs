@@ -76,22 +76,33 @@ impl Pending {
         self.answer["status"] == "pending" && self.deciding.strong_count() == 0
     }
 
-    fn approve(&mut self, store: &mut crate::store::Store, mut body: Value) -> Result<Value> {
+    fn prepare(&self, data: &Value, body: &Value) -> Result<keys::NewKey> {
+        let Some(scopes) = self.view["scopes"].as_array() else {
+            return keys::NewKey::for_hub(data, body);
+        };
+        // Scoped requests use the access requested by the device, ignoring
+        // browser overrides. The replacement's name is resolved at commit.
+        keys::NewKey::for_hub(
+            data,
+            &json!({
+                "url":body["url"], "name":self.view["name"], "allowedProfiles":"*",
+                "readOnly":!scopes.iter().any(|s|s=="profiles:write"),
+                "canManageProfiles":scopes.iter().any(|s|s=="profiles:manage")
+            }),
+        )
+    }
+
+    fn approve(&mut self, store: &mut crate::store::Store, mut new: keys::NewKey) -> Result<Value> {
         // A rotation or revocation may have invalidated the proof while we waited.
         let old = lookup(&store.data, &self.proof);
         let replaced = old.as_ref().and_then(|k| k["id"].as_str());
-        if let Some(scopes) = self.view["scopes"].as_array() {
-            let name = old
-                .as_ref()
-                .filter(|_| self.default_name)
-                .map_or(&self.view["name"], |key| &key["name"]);
-            body = json!({
-                "url":body["url"], "name":name, "allowedProfiles":"*",
-                "readOnly":!scopes.iter().any(|s|s=="profiles:write"),
-                "canManageProfiles":scopes.iter().any(|s|s=="profiles:manage")
-            });
+        if self.default_name
+            && self.view["scopes"].is_array()
+            && let Some(key) = &old
+        {
+            new.set_name(&key["name"])?;
         }
-        let mut issued = keys::create(&mut store.data, &body, replaced)?;
+        let mut issued = keys::insert(&mut store.data, new, replaced)?;
         store.save()?;
         let response = json!({"key":issued["key"],"replaced":replaced});
         issued["status"] = "approved".into();
@@ -570,9 +581,10 @@ impl Admin {
                 request.answer = json!({"status":"denied"});
                 return Ok((204, Value::Null));
             }
+            let new = request.prepare(current, &body)?;
             let claim = Arc::new(());
             request.deciding = Arc::downgrade(&claim);
-            Access::Approve(claim, body)
+            Access::Approve(claim, new)
         } else if let Some(s) = path.strip_prefix("/ui/api/keys/") {
             let id = s.strip_suffix("/rotate").unwrap_or(s);
             if id.contains('/') || id.is_empty() {
@@ -582,11 +594,17 @@ impl Admin {
             match (method.as_str(), s != id) {
                 ("DELETE", false) => Access::Revoke(key),
                 ("PATCH", false) => Access::Update(key, read(req)?),
-                ("POST", true) => Access::Rotate(key, read(req)?),
+                ("POST", true) => {
+                    let body = read(req)?;
+                    Access::Rotate(
+                        key,
+                        keys::hub_url(body["url"].as_str().unwrap_or_default())?,
+                    )
+                }
                 _ => return Err(missing()),
             }
         } else if path == "/ui/api/keys" && method == "POST" {
-            Access::Create(read(req)?)
+            Access::Create(keys::NewKey::for_hub(current, &read(req)?)?)
         } else {
             return Err(missing());
         };
@@ -596,24 +614,24 @@ impl Admin {
 }
 
 pub(super) enum Access {
-    Create(Value),
+    Create(keys::NewKey),
     Update(String, Value),
-    Rotate(String, Value),
+    Rotate(String, String),
     Revoke(String),
-    Approve(Arc<()>, Value),
+    Approve(Arc<()>, keys::NewKey),
 }
 
 impl Access {
     pub fn apply(self, admin: &mut Admin, store: &mut crate::store::Store) -> Result<(u16, Value)> {
         let reply = match self {
-            Self::Create(body) => (201, keys::create(&mut store.data, &body, None)?),
+            Self::Create(new) => (201, keys::insert(&mut store.data, new, None)?),
             Self::Update(id, body) => (200, keys::update(&mut store.data, &id, &body)?),
-            Self::Rotate(id, body) => (200, keys::rotate(&mut store.data, &id, &body)?),
+            Self::Rotate(id, url) => (200, keys::rotate_at(&mut store.data, &id, &url)?),
             Self::Revoke(id) => {
                 keys::revoke(&mut store.data, &id)?;
                 (204, Value::Null)
             }
-            Self::Approve(claim, body) => {
+            Self::Approve(claim, new) => {
                 let ticket = Arc::downgrade(&claim);
                 let request = admin
                     .requests
@@ -622,7 +640,7 @@ impl Access {
                         r.deciding.ptr_eq(&ticket) && r.started.elapsed() < Duration::from_secs(600)
                     })
                     .ok_or_else(unknown_code)?;
-                return Ok((201, request.approve(store, body)?));
+                return Ok((201, request.approve(store, new)?));
             }
         };
         store.save()?;

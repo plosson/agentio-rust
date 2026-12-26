@@ -50,6 +50,19 @@ try{
   let first:Promise<Response>,second:Promise<Response>;
   const keys="/ui/api/keys",authorize="/ui/api/authorize";
   const listKeys=async()=> (await (await send(keys)).json()).keys;
+  // Invalid key requests never depend on the vault writer. A failed
+  // rotation must not need a key lookup when the URL itself is invalid.
+  await busy(async()=>{
+    const valid={name:"remote",url,allowedProfiles:"*"};
+    for(const patch of [{name:" "},{readOnly:"true"},{canManageProfiles:42},
+      {requestsPerMinute:-1},{url:"bad"},{allowedProfiles:[]},{allowedProfiles:["secrets/missing"]}]){
+      const response=await send(keys,"POST",{...valid,...patch});
+      assert.equal(response.status,400);
+      assert.equal((await response.json()).code,"INVALID_PARAMS");
+    }
+    assert.equal((await send(keys+"/absent/rotate","POST",{url:"bad"})).status,400);
+    assert.deepEqual(await listKeys(),[]);
+  });
   const manager=await (await send(keys,"POST",{name:"remote",url,allowedProfiles:"*",
     canManageProfiles:true,requestsPerMinute:14})).json();
   const management=keys+"/"+manager.key.id;
@@ -124,6 +137,9 @@ try{
   const device=await start();
   const decision=authorize+"/"+device.userCode;
   await busy(async()=>{
+    assert.equal((await send(decision,"POST",{approve:true,url:"bad"})).status,400);
+    assert.equal((await send(decision)).status,200);
+    assert.equal((await (await poll(device.deviceCode)).json()).status,"pending");
     first=send(decision,"POST",{approve:true,url,readOnly:false,name:"override"});
     await Bun.sleep(100);
     const health=await fetch(url+"/health",{signal:AbortSignal.timeout(1500)});
@@ -188,17 +204,21 @@ try{
   assert.equal((await second!).status,404);
   assert.equal((await send("/ui/api/profiles/secrets/moved","PATCH",{name:"demo"})).status,200);
   assert.deepEqual((await (await send("/ui/api/profiles")).json()).profiles,rows);
+  let staleCreation:Promise<Response>;
   // Key scope validation sees the earlier rename even when both were
   // requested while the same writer held the vault.
   await busy(async()=>{
     first=send(path,"PATCH",{name:"moved"});
     await Bun.sleep(100);
+    staleCreation=send(keys,"POST",{name:"stale",url,allowedProfiles:["secrets/demo"]});
     second=send(key,"PATCH",{allowedProfiles:["secrets/moved"]});
     await Bun.sleep(100);
   });
   assert.equal((await first!).status,200);
   assert.equal((await second!).status,200);
   assert.equal((await send("/ui/api/profiles/secrets/moved","PATCH",{name:"demo"})).status,200);
+  assert.equal((await staleCreation!).status,400);
+  assert(!(await listKeys()).some(k=>k.name==="stale"));
   assert.deepEqual((await listKeys()).find(k=>k.id===result.key.id).allowedProfiles,["secrets/demo"]);
   // A different session at the head of the queue must neither delay
   // cancellation nor lose its own edit when this browser signs out.

@@ -184,30 +184,33 @@ pub fn hub_url(input: &str) -> Result<String> {
     }
     Ok(parsed.origin().ascii_serialization())
 }
-enum Scope<'a> {
+enum Scope {
     All,
-    Profiles(&'a [Value]),
+    Profiles(Vec<String>),
 }
-fn parse_scope(scope: &Value) -> Result<Scope<'_>> {
+fn parse_scope(scope: &Value) -> Result<Scope> {
     if scope == "*" {
         return Ok(Scope::All);
     }
-    let refs = scope
+    scope
         .as_array()
-        .filter(|r| !r.is_empty() && r.iter().all(Value::is_string))
-        .ok_or_else(|| {
-            invalid("allowedProfiles must be \"*\" or a non-empty list of service/name")
-        })?;
-    Ok(Scope::Profiles(refs))
+        .filter(|refs| !refs.is_empty())
+        .and_then(|refs| {
+            refs.iter()
+                .map(|r| r.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .map(Scope::Profiles)
+        .ok_or_else(|| invalid("allowedProfiles must be \"*\" or a non-empty list of service/name"))
 }
-fn validate_scope(data: &Value, scope: Scope<'_>) -> Result<Value> {
+fn validate_scope(data: &Value, scope: &Scope) -> Result<Value> {
     let Scope::Profiles(refs) = scope else {
         return Ok(json!("*"));
     };
     crate::vault::check_profile_refs(data)?;
     let mut unknown = vec![];
     let mut unique = vec![];
-    for pair in refs.iter().filter_map(Value::as_str) {
+    for pair in refs.iter().map(String::as_str) {
         if !pair.split_once('/').is_some_and(|(svc, id)| {
             crate::google::items(&data["config"]["profiles"], svc)
                 .iter()
@@ -284,12 +287,12 @@ fn apply_flags(key: &mut Value, body: &Value, creating: bool) -> Result<()> {
 }
 // Parse the parts that do not need a vault before prompting for access
 // or taking the writer lock. Resolve profile references under that lock.
-struct NewKey<'a> {
+pub(crate) struct NewKey {
     key: Value,
     url: String,
-    scope: Scope<'a>,
+    scope: Scope,
 }
-fn prepare_create(body: &Value) -> Result<NewKey<'_>> {
+fn prepare_create(body: &Value) -> Result<NewKey> {
     let name = validate_name(&body["name"])?;
     let mut key = json!({"name":name,"readOnly":false,"canManageProfiles":false});
     apply_flags(&mut key, body, true)?;
@@ -297,11 +300,23 @@ fn prepare_create(body: &Value) -> Result<NewKey<'_>> {
     let scope = parse_scope(&body["allowedProfiles"])?;
     Ok(NewKey { key, url, scope })
 }
-/// Replace only a key whose proof was checked under this same vault lock.
-pub fn create(data: &mut Value, body: &Value, replaces: Option<&str>) -> Result<Value> {
-    insert(data, prepare_create(body)?, replaces)
+impl NewKey {
+    // Reject invalid dashboard requests before joining the writer queue.
+    // Recheck the scope in insert: a pending edit can rename a profile.
+    pub(crate) fn for_hub(data: &Value, body: &Value) -> Result<Self> {
+        let new = prepare_create(body)?;
+        validate_scope(data, &new.scope)?;
+        Ok(new)
+    }
+
+    pub(crate) fn set_name(&mut self, value: &Value) -> Result<()> {
+        self.key["name"] = validate_name(value)?.into();
+        Ok(())
+    }
 }
-fn insert(data: &mut Value, new: NewKey<'_>, replaces: Option<&str>) -> Result<Value> {
+
+/// Replace only a key whose proof was checked under this same vault lock.
+pub(crate) fn insert(data: &mut Value, new: NewKey, replaces: Option<&str>) -> Result<Value> {
     let NewKey {
         mut key,
         url,
@@ -310,7 +325,7 @@ fn insert(data: &mut Value, new: NewKey<'_>, replaces: Option<&str>) -> Result<V
     key["createdAt"] = chrono::Utc::now()
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
         .into();
-    key["allowedProfiles"] = validate_scope(data, scope)?;
+    key["allowedProfiles"] = validate_scope(data, &scope)?;
     let keys = records(data)?;
     loop {
         let id = random::<6>();
@@ -335,18 +350,14 @@ pub fn update(data: &mut Value, id: &str, body: &Value) -> Result<Value> {
         key["name"] = validate_name(n)?.into();
     }
     if let Some(scope) = body.get("allowedProfiles") {
-        key["allowedProfiles"] = validate_scope(data, parse_scope(scope)?)?;
+        key["allowedProfiles"] = validate_scope(data, &parse_scope(scope)?)?;
     }
     apply_flags(&mut key, body, false)?;
     let out = view(&key);
     records(data)?[i] = key;
     Ok(out)
 }
-pub fn rotate(data: &mut Value, id: &str, body: &Value) -> Result<Value> {
-    let url = hub_url(body["url"].as_str().unwrap_or_default())?;
-    rotate_at(data, id, &url)
-}
-fn rotate_at(data: &mut Value, id: &str, url: &str) -> Result<Value> {
+pub(crate) fn rotate_at(data: &mut Value, id: &str, url: &str) -> Result<Value> {
     let i = index(data, id)?;
     let key = &mut records(data)?[i];
     normalize(key);
