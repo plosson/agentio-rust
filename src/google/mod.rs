@@ -249,9 +249,6 @@ impl<'a> Client<'a> {
             .send(method, path, token, payload)
             .map_err(|e| (0, Value::Null, e))?;
         let status = response.status();
-        if status.as_u16() == 204 {
-            return Ok(Value::Null);
-        }
         if !status.is_success() {
             let error = read_api_error(response.body_mut(), token);
             // Gaxios copies an explicit service code even when it is not
@@ -278,13 +275,58 @@ impl<'a> Client<'a> {
                 Error(if missing { "NOT_FOUND" } else { "API_ERROR" }, message),
             ));
         }
-        read_api_json(response.body_mut(), 32 * 1024 * 1024)
-            .map_err(|e| (status.as_u16(), Value::Null, e))
+        read_sdk_data(response, 32 * 1024 * 1024).map_err(|e| (status.as_u16(), Value::Null, e))
     }
 }
 fn api_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
     String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
 }
+// Gaxios selects the decoder by Content-Type. In particular a plain-text
+// body that looks like a list of IDs must never drive a follow-up write.
+// A completed malformed JSON response becomes text, but a broken transfer
+// is still an error. Raw fetch callers use the strict JSON reader below.
+fn read_sdk_data(mut reply: ureq::http::Response<ureq::Body>, limit: u64) -> Result<Value> {
+    if reply.status() == 204 {
+        return Ok(Value::String(String::new()));
+    }
+    let is_json = reply
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ty| ty.to_ascii_lowercase().contains("application/json"));
+    let bytes = reply
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|_| Error("API_ERROR", "Invalid JSON response".into()))?;
+    let text = api_text(&bytes);
+    if is_json && let Ok(value) = serde_json::from_str(&text) {
+        return Ok(value);
+    }
+    Ok(Value::String(text.into_owned()))
+}
+
+#[test]
+fn sdk_content_type_and_transfer_limits() {
+    let decode = |ty: &str, data: &'static str, limit| {
+        let reply = ureq::http::Response::builder()
+            .header("Content-Type", ty)
+            .body(ureq::Body::builder().data(data))
+            .unwrap();
+        read_sdk_data(reply, limit)
+    };
+    let data = r#"{"id":"abc"}"#;
+    assert_eq!(
+        decode("Application/JSON; charset=UTF-8", data, 32).unwrap()["id"],
+        "abc"
+    );
+    assert_eq!(decode("text/plain", data, 32).unwrap(), data);
+    assert_eq!(decode("application/json", "{", 32).unwrap(), "{");
+    assert!(decode("application/json", data, 3).is_err());
+    assert!(decode("text/plain", data, 3).is_err());
+}
+
 fn read_api_json(body: &mut ureq::Body, limit: u64) -> Result<Value> {
     let invalid = || Error("API_ERROR", "Invalid JSON response".into());
     let bytes = body
@@ -851,8 +893,16 @@ mod wire_tests {
                         assert_eq!(actual, expected);
                     }
                 }
-                req.respond(Response::from_string(reply.to_string()))
-                    .unwrap();
+                req.respond(
+                    Response::from_string(reply.to_string()).with_header(
+                        tiny_http::Header::from_bytes(
+                            "Content-Type",
+                            "application/json; charset=utf-8",
+                        )
+                        .unwrap(),
+                    ),
+                )
+                .unwrap();
             }
         });
         let a = Args::parse(&crate::catalog::load(), argv).unwrap();

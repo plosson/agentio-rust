@@ -94,12 +94,12 @@ fn checked(
     client: &Client,
     op: &str,
     response: ureq::http::Response<ureq::Body>,
-) -> Result<ureq::Body> {
+) -> Result<ureq::http::Response<ureq::Body>> {
     let status = response.status();
-    let mut body = response.into_body();
     if status.is_success() {
-        return Ok(body);
+        return Ok(response);
     }
+    let mut body = response.into_body();
     // The SDK treats binary responses as opaque, including on failure.
     if op == "download file" {
         return Err(api_error(
@@ -140,15 +140,8 @@ fn upload(client: &Client, metadata: Value, ty: &str, file: fs::File) -> Result<
         )
         .send(ureq::SendBody::from_reader(&mut stream))
         .map_err(|_| api_error(0, "upload file", "Transfer failed"))?;
-    let bytes = checked(client, "upload file", reply)?
-        .with_config()
-        .limit(10 * 1024 * 1024)
-        .read_to_vec()
-        .map_err(|_| api_error(0, "upload file", "Invalid Google response"))?;
-    // Gaxios falls back to text on a complete non-JSON response. The
-    // upload then fails the required ID check, without replaying the POST.
-    let text = api_text(&bytes);
-    Ok(serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.into_owned())))
+    read_sdk_data(checked(client, "upload file", reply)?, 10 * 1024 * 1024)
+        .map_err(|_| api_error(0, "upload file", "Invalid Google response"))
 }
 pub(super) fn download(client: &Client, a: &Args, path: &str, v: &Value) -> Result<()> {
     let ty = text(v, "mimeType");
@@ -186,7 +179,7 @@ pub(super) fn download(client: &Client, a: &Args, path: &str, v: &Value) -> Resu
     let reply = client
         .media(&format!("{}{route}", client.base))
         .map_err(fail)?;
-    let mut body = checked(client, "download file", reply)?;
+    let mut body = checked(client, "download file", reply)?.into_body();
     let n = save_download(body.as_reader(), out).map_err(fail)?;
     println!(
         "Downloaded: {}\n  Path: {out}\n  Size: {}\n  Type: {ty}",

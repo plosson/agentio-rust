@@ -96,7 +96,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
   }
+  if(path.includes("/nobody/"))return new Response(null,{status:204});
+  if(path.includes("/notjson/"))return new Response("{",{headers:{"content-type":"application/json"}});
+  if(path.includes("/plainreply/"))return new Response(JSON.stringify({id:"created",permissions}),{headers:{"content-type":"text/plain"}});
   if(req.method==="GET"){
+    if(path.endsWith("/several/permissions"))return Response.json({permissions:[...permissions,{id:"second",type:"anyone",role:"writer"}]});
+    if(path.endsWith("/opaque/permissions"))return Response.json({permissions:[{id:"a+b/雪 #%?&",type:"anyone",role:"reader"}]});
+    if(path.endsWith("/revoked/permissions"))return Response.json({permissions:[{id:"locked",type:"anyone",role:"reader"}]});
     if(path.endsWith("/nullbody")||path.endsWith("/nullbody/permissions"))return Response.json(null);
     if(path.endsWith("/badparents"))return Response.json({parents:"old"});
     if(path.endsWith("/mixed"))return Response.json({parents:[null,"old",7]});
@@ -115,6 +121,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/partial/permissions"))return Response.json({id:0});
   if(path.endsWith("/nullshare/permissions"))return Response.json(null);
   if(path.startsWith("/upload/")){
+    if(body.meta.name==="plainupload")return new Response(JSON.stringify(entry),{headers:{"content-type":"text/plain"}});
     if(body.meta.name==="typed")return Response.json({id:42,name:["one","two"],mimeType:true,webViewLink:123});
     if(body.meta.name==="nullupload")return Response.json(null);
     if(body.meta.name==="emptyupload")return new Response(null,{status:204});
@@ -204,6 +211,12 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const id of ["nobody","notjson","plainreply","several","opaque","revoked"]){
+    await check(["permissions",id]);
+    await check(["unshare",id,"--anyone"]);
+    await check(["unshare",id,"--permission-id","admin/a+b?%#"]);
+    await check(["share",id,"--anyone"]);
+  }
   // Compare the actual URL path and body for IDs that contain reserved
   // characters and links whose different ID markers compete.
   const refs=[
@@ -378,6 +391,7 @@ try{
     await check(["put",path,...(name.endsWith(".bin")?[]:["--convert"])]);
   }
   for(const name of [...serviceErrorIds,"noid","fallback","bom","bom-refused","refused-text"])await check(["put",csv,"--name",name]);
+  await check(["put",csv,"--name","plainupload","--public"]);
   await check(["put",csv,"--name","typed","--public"]);
   for(const name of ["typed","nullupload","emptyupload","textupload","brokenupload"])await check(["put",csv,"--name",name]);
   for(const id of ["typed","partial","nullshare"])await check(["share",id,"--anyone"]);

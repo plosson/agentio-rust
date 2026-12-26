@@ -137,12 +137,8 @@ impl Kind {
         let reply = client
             .send(method, path, token, payload)
             .map_err(|Error(_, msg)| Error("API_ERROR", format!("Failed to {op}: {msg}")))?;
-        let mut reply = self.checked(reply, op, token)?;
-        if reply.status() == 204 {
-            return Ok(Value::Null);
-        }
-        read_api_json(reply.body_mut(), 32 * 1024 * 1024)
-            .map_err(|_| config("Invalid Google response"))
+        let reply = self.checked(reply, op, token)?;
+        read_sdk_data(reply, 32 * 1024 * 1024).map_err(|_| config("Invalid Google response"))
     }
 
     // Each editor recognizes its own URL shape. Passing a link for a
