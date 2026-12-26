@@ -1,0 +1,100 @@
+import {strict as assert} from "node:assert";
+import {existsSync,mkdtempSync,rmSync,mkdirSync,writeFileSync,readFileSync} from "node:fs";
+
+assert(existsSync("/.dockerenv"));
+const home=mkdtempSync("/tmp/hub-errors-");
+const deviceCode="fixture+device/code";
+const secret="fixture+stored/key";
+const token=(url:string)=>"agio1."+Buffer.from(JSON.stringify({v:1,url,kid:"fixture"})).toString("base64url")+".private-fixture";
+let calls:string[]=[],target="",reply:unknown,code=503;
+const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+  const path=new URL(req.url).pathname;
+  const route=req.method+" "+path;
+  calls.push(route);
+  const raw=await req.text();
+  if(route===target){
+    if(reply!==undefined)return Response.json(reply,{status:code});
+    const body=raw?JSON.parse(raw):{};
+    const value=body.replaces??body.deviceCode??body.credentials?.values.KEY??req.headers.get("authorization");
+    assert(value);
+    return Response.json({error:"Rejected "+value,suggestion:"Remove "+encodeURIComponent(value)},{status:code});
+  }
+  if(path==="/v1/device")return Response.json({deviceCode,userCode:"TEST",interval:0.01,expiresIn:10});
+  if(path==="/v1/profiles")return Response.json({profiles:["secrets","whatsapp"].map(service=>({
+    service,name:"demo",readOnly:false,hasCredentials:true})),canManageProfiles:true});
+  if(path.endsWith("/credentials"))return Response.json({credentials:{values:{}},readOnly:false});
+  return new Response(null,{status:500});
+}});
+const base=hub.url.origin;
+async function run(args:string[],reference=false,url=base){
+  calls=[];
+  const env={...process.env,HOME:home,AGENTIO_HOME:home+(reference?"/bun":"/rust"),
+    AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_TOKEN:token(url)};
+  if(args[0]==="login"){
+    mkdirSync(env.AGENTIO_HOME,{recursive:true});
+    writeFileSync(env.AGENTIO_HOME+"/token",env.AGENTIO_TOKEN);
+    env.AGENTIO_TOKEN="";
+  }
+  const proc=Bun.spawn([...(reference?["bun","../src/index.ts"]:["./target/release/agentio"]),...args],
+    {env,stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
+  const [status,out,err]=await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()]);
+  assert(status!==null&&status!==137&&status!==143);
+  if(args[0]==="login")assert.equal(readFileSync(env.AGENTIO_HOME+"/token","utf8"),token(url));
+  return {status,out,err,calls};
+}
+try{
+  let count=0;
+  target="POST /v1/profiles/secrets/demo/credentials";
+  for(const detail of [false,0,42,["busy",null,"retry"],{message:"failed"},null,""]){
+    for(code of [401,503]){
+      reply={error:detail,suggestion:"Try later"};
+      const args=["secrets","list","--json"];
+      const expected=await run(args,true);
+      assert.notEqual(expected.status,0);
+      assert.deepEqual(expected.calls,["GET /v1/profiles",target]);
+      assert.deepEqual(await run(args),expected);
+      count++;
+    }
+  }
+  const offline="http://hub.invalid";
+  const args=["secrets","list","--json"];
+  const expected=await run(args,true,offline);
+  assert.equal(expected.status,4);
+  assert.deepEqual(await run(args,false,offline),expected);
+  count++;
+  reply=undefined;
+  const login=["login",base,"--no-browser","--name","test","--json"];
+  for(const [route,command] of [
+    ["GET /v1/profiles",["profile","list"]],
+    ["POST /v1/profiles/secrets/demo/credentials",["secrets","list","--json"]],
+    ["PUT /v1/profiles/secrets/demo",["secrets","set","KEY",secret]],
+    ["PATCH /v1/profiles/secrets/demo",["profile","rename","secrets","demo","other"]],
+    ["DELETE /v1/profiles/secrets/demo",["profile","remove","secrets","demo"]],
+    ["GET /v1/sessions/whatsapp/demo",["whatsapp","status","--profile","demo"]],
+    ["POST /v1/device",login],
+    ["POST /v1/device/token",login],
+  ] as const){
+    target=route;
+    code=503;
+    const result=await run([...command]);
+    assert.equal(result.status,5,route);
+    assert.equal(result.calls.filter(c=>c===route).length,1,route);
+    const output=result.out+result.err;
+    for(const value of [token(base),deviceCode,secret]){
+      assert(!output.includes(value)&&!output.includes(encodeURIComponent(value)),route);
+    }
+    assert.equal(output.split("[redacted]").length-1,2,route);
+  }
+  // An error quoting the last item in a large import is still private.
+  target="PUT /v1/profiles/secrets/demo";
+  const file=home+"/batch.env";
+  writeFileSync(file,Array.from({length:5000},(_,i)=>"VAR_"+i+"=value-"+i+"\n").join("")+"KEY="+secret+"\n");
+  reply={code:"PERMISSION_DENIED",error:"x".repeat(8192)+secret,suggestion:"Review permissions"};
+  const result=await run(["secrets","import",file]);
+  assert.equal(result.status,2);
+  assert.deepEqual(result.calls,["GET /v1/profiles","POST /v1/profiles/secrets/demo/credentials",target]);
+  assert(!result.err.includes(secret));
+  assert.match(result.err,/\[redacted\]/);
+  assert.match(result.err,/Review permissions/);
+  console.log(count+" hub error comparisons, 8 single-request redaction checks and large secret import passed");
+}finally{hub.stop(true);rmSync(home,{recursive:true,force:true})}

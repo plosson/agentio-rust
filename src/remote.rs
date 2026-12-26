@@ -761,10 +761,13 @@ impl HubHttp<'_> {
                     }
                     _ => return Err(invalid("Invalid hub method")),
                 }
-                .map_err(|e| offline(services::transport_detail(e)))
+                .map_err(|e| match services::fetch_reason(url, e) {
+                    Some(reason) => offline(&format!(": {reason}")),
+                    None => offline(""),
+                })
             },
         )?;
-        check_response(base, method, path, &mut res)?;
+        check_response(base, method, path, &mut res, self.token, body)?;
         Ok(res)
     }
 }
@@ -817,12 +820,63 @@ pub(crate) fn hub_json(body: &mut ureq::Body) -> Result<Value> {
     let bytes = hub_bytes(body)?;
     Ok(parse_bounded(fetch_text(&bytes).as_bytes()).unwrap_or(Value::Null))
 }
+
+/// A proxy or hub may quote a rejected request in either error field. Scrub
+/// only those fields, leaving the error code and local instructions intact.
+fn hub_diagnostic(message: String, token: Option<&str>, body: Option<&Value>) -> String {
+    let body = body.unwrap_or(&Value::Null);
+    let credentials = &body["credentials"];
+    let grants = [
+        "accessToken",
+        "access_token",
+        "refreshToken",
+        "refresh_token",
+        "token",
+        "apiKey",
+        "password",
+        "privateKey",
+        "clientSecret",
+    ]
+    .into_iter()
+    .filter_map(|key| credentials[key].as_str());
+    let values = credentials["values"]
+        .as_object()
+        .into_iter()
+        .flat_map(|map| map.values())
+        .filter_map(Value::as_str);
+    let secrets = token
+        .into_iter()
+        .chain(body["replaces"].as_str())
+        .chain(body["deviceCode"].as_str())
+        .chain(grants)
+        .chain(values)
+        .filter(|s| !s.is_empty() && s.len() <= message.len());
+    // Bound repeated scans for a large import. Suppress the whole field on
+    // a match so overlapping values cannot leave fragments of one another.
+    let mut budget = 32 * 1024 * 1024usize;
+    for secret in secrets {
+        let Some(left) = budget.checked_sub(message.len()) else {
+            return "[redacted]".into();
+        };
+        budget = left;
+        if crate::oauth::secret_forms(secret)
+            .iter()
+            .any(|form| message.contains(form))
+        {
+            return "[redacted]".into();
+        }
+    }
+    message
+}
+
 /// Leave successful bodies untouched so session media can stream directly to disk.
 fn check_response(
     base: &str,
     method: &str,
     path: &str,
     res: &mut ureq::http::Response<ureq::Body>,
+    token: Option<&str>,
+    body: Option<&Value>,
 ) -> Result<()> {
     if !res.status().is_success() {
         let status = res.status().as_u16();
@@ -866,13 +920,14 @@ fn check_response(
                 429 => "RATE_LIMITED",
                 _ => "API_ERROR",
             });
-        let detail = answer["error"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("HTTP {status}"));
+        let detail = if answer["error"].is_null() {
+            format!("HTTP {status}")
+        } else {
+            hub_diagnostic(js_label(&answer["error"]), token, body)
+        };
         if code == "NOT_FOUND"
             && path.starts_with("/v1/services/")
-            && (method == "PUT" || (method == "DELETE" && detail == "Not found"))
+            && (method == "PUT" || (method == "DELETE" && answer["error"] == "Not found"))
         {
             return Err(config(format!(
                 "The vault hub at {base} cannot change MCP servers from another machine\nSuggestion: Update the hub, or run the command on the hub host"
@@ -910,7 +965,10 @@ fn check_response(
             _ => Error(
                 code,
                 match answer["suggestion"].as_str() {
-                    Some(s) => format!("{detail}\nSuggestion: {s}"),
+                    Some(s) => format!(
+                        "{detail}\nSuggestion: {}",
+                        hub_diagnostic(s.to_owned(), token, body)
+                    ),
                     None => detail,
                 },
             ),

@@ -8,6 +8,17 @@ pub(crate) mod desktop;
 #[cfg(test)]
 pub(crate) static CALLBACK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Raw, form-encoded, URI-encoded and JSON-escaped versions of a secret.
+pub(crate) fn secret_forms(secret: &str) -> [String; 4] {
+    let escaped = serde_json::to_string(secret).unwrap();
+    [
+        secret.to_owned(),
+        url::form_urlencoded::byte_serialize(secret.as_bytes()).collect(),
+        crate::services::encode_component(secret),
+        escaped[1..escaped.len() - 1].to_owned(),
+    ]
+}
+
 /// A token endpoint can echo either the decoded grant or a fragment of
 /// the posted form. Match longer values first when one token prefixes another.
 pub(crate) fn redact<'a>(detail: String, secrets: impl IntoIterator<Item = &'a str>) -> String {
@@ -20,11 +31,7 @@ pub(crate) fn redact_with<'a>(
 ) -> String {
     let mut variants = Vec::new();
     for secret in secrets.into_iter().filter(|v| !v.is_empty()) {
-        variants.push(secret.to_owned());
-        variants.push(url::form_urlencoded::byte_serialize(secret.as_bytes()).collect());
-        variants.push(crate::services::encode_component(secret));
-        let escaped = serde_json::to_string(secret).unwrap();
-        variants.push(escaped[1..escaped.len() - 1].to_owned());
+        variants.extend(secret_forms(secret));
     }
     variants.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
     variants.dedup();
