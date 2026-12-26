@@ -34,6 +34,11 @@ function largeResponse(){
 }
 function snapshot(path:string,size:number){
  if(size<1024*1024)return readFileSync(path,"hex");
+ if(mode==="large-embedded"){
+   const bytes=readFileSync(path);
+   if(path.endsWith(".pdf"))assert(bytes.equals(pdfChunk));
+   return Bun.SHA256.hash(bytes,"hex");
+ }
  assert.equal(size,largeSize);
  const fd=openSync(path,"r"),buf=Buffer.alloc(block.length);
  try{
@@ -51,6 +56,10 @@ const foreign=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
  assert.equal(req.headers.get("authorization"),null);
  return new Response("%PDF-offsite",{headers:{"Content-Type":"application/pdf"}});
 }});
+const pdfCases=["unbound","letter-prefix","case-tag","partial-xml","trailing-bits","lone-sextet","extra-padding","punctuation","empty-first","blank-first","zero-byte","missing-mime","space-mime","later-pdf","large-embedded"];
+const pdfChunk=Buffer.alloc(3*1024*1024+2,0x63);
+Buffer.from("%PDF-1.6").copy(pdfChunk);
+pdfChunk[pdfChunk.length-1]=0xff;
 const server=await falcoProvider(()=>mode,async req=>{
  const u=new URL(req.url),p=u.pathname.replace(/^\/moved\//,"/"),last=u.searchParams.get("last"),method=req.method;
  const body=req.body?await req.json():null;
@@ -118,6 +127,21 @@ const server=await falcoProvider(()=>mode,async req=>{
  if(p.startsWith("/peppol/document/")){
    const data=Buffer.from("%PDF-"+p.slice(-2)).toString("base64");
    let xml="<Invoice><EmbeddedDocumentBinaryObject mimeCode='text/plain'>YWJj</EmbeddedDocumentBinaryObject><EmbeddedDocumentBinaryObject mimeCode='application/pdf' filename='original.pdf'>"+data+"</EmbeddedDocumentBinaryObject></Invoice>";
+   if(mode==="unbound")xml=xml.replaceAll("EmbeddedDocumentBinaryObject","cbc:EmbeddedDocumentBinaryObject");
+   if(mode==="letter-prefix")xml=xml.replaceAll("EmbeddedDocumentBinaryObject","Custom:EmbeddedDocumentBinaryObject");
+   if(mode==="case-tag")xml=xml.replaceAll("EmbeddedDocumentBinaryObject","EMBEDDEDDOCUMENTBINARYOBJECT");
+   if(mode==="partial-xml")xml=xml.replace("</Invoice>","");
+   if(mode==="trailing-bits")xml=xml.replace(data,"JVBERi0xLjZ=");
+   if(mode==="lone-sextet")xml=xml.replace(data,"JVBERi0xLjYhA");
+   if(mode==="extra-padding")xml=xml.replace(data,"JVBERi0xLjY===");
+   if(mode==="punctuation")xml=xml.replace(data,"JVBE!Ri0xLjY=");
+   if(mode==="empty-first")xml=xml.replace("YWJj","  ").replace("text/plain","application/pdf");
+   if(mode==="blank-first")xml=xml.replace("YWJj","\ufeff\u00a0\r\n").replace("text/plain","application/pdf");
+   if(mode==="zero-byte")xml=xml.replace(data,"A");
+   if(mode==="missing-mime")xml=xml.replace("mimeCode='application/pdf' ","");
+   if(mode==="space-mime")xml=xml.replace("mimeCode='application/pdf'","MimeCode   =  'Application/PDF; version=1.6'");
+   if(mode==="later-pdf")xml=xml.replace("</Invoice>","<EmbeddedDocumentBinaryObject mimeCode='application/pdf'>bGF0ZXI=</EmbeddedDocumentBinaryObject></Invoice>");
+   if(mode==="large-embedded")xml=xml.replace(data,pdfChunk.toString("base64").match(/.{1,76}/g)!.join("\r\n"));
    if(mode==="namespaced")xml=xml.replace("<Invoice>","<Invoice xmlns:cbc='urn:fixture'>").replaceAll("EmbeddedDocumentBinaryObject","cbc:EmbeddedDocumentBinaryObject");
    if(mode==="wrapped")xml=xml.replace(data,data.slice(0,4)+"\n  "+data.slice(4));
    if(mode==="unpadded")xml=xml.replace(data,data.replace(/=+$/,""));
@@ -207,6 +231,8 @@ async function sequence(steps:Step[],seed=""){
 }
 const check=(...args:Step)=>sequence([args]);
 const p="peppol",fmt=["--format","json"],list=[p,"list"],get=[p,"get","p1","--output"],sync=[p,"sync","--output",out],extract=[...sync,"--extract-pdf"],billing=["invoices","sync","--output",out],mark=[p,"mark-paid","p1"],imp=[p,"import","p1"];
+for(const kind of pdfCases)await check([...get,root,"--extract-pdf"],kind);
+for(const kind of ["unbound","trailing-bits","large-embedded"])await sequence([[sync,kind],[extract,kind]]);
 for(const seed of ["owner-decimal","owner-depth","owner-overflow","owner-bom"]){
  await sequence([[sync],[[...sync,"--force"]]],seed);
 }

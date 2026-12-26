@@ -1,8 +1,8 @@
 use super::*;
 use crate::attachment::{mkdir, save_in_existing_dir, write_staged};
 #[cfg(test)]
-use base64::engine::general_purpose::STANDARD;
-use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+use base64::{Engine, engine::general_purpose::STANDARD};
+mod pdf;
 use std::{
     collections::HashMap,
     fs,
@@ -117,58 +117,6 @@ fn save_manifest(path: &Path, data: &[u8]) -> Result<()> {
         .set_permissions(fs::Permissions::from_mode(0o600))?;
     f.persist(path).map_err(|e| e.error)?;
     Ok(())
-}
-struct Pdf {
-    bytes: Vec<u8>,
-    embedded: bool,
-    name: Option<String>,
-}
-fn pdf(data: &[u8]) -> Result<Pdf> {
-    let xml = services::fetch_text(data);
-    let doc = roxmltree::Document::parse(&xml).map_err(|_| invalid("Invalid UBL XML"))?;
-    for n in doc.descendants().filter(|n| {
-        n.tag_name()
-            .name()
-            .eq_ignore_ascii_case("EmbeddedDocumentBinaryObject")
-    }) {
-        // Keep the original attribute spelling in the extraction notice.
-        let attr = |name: &str| {
-            n.attributes()
-                .find(|a| a.name().eq_ignore_ascii_case(name))
-                .and_then(|a| xml.get(a.range_value()))
-                .filter(|s| !s.is_empty())
-        };
-        if attr("mimeCode").is_some_and(|s| !s.to_ascii_lowercase().starts_with("application/pdf"))
-        {
-            continue;
-        }
-        // Bun accepts wrapped, unpadded and URL-safe Base64 attachments.
-        let encoded = n
-            .text()
-            .unwrap_or("")
-            .chars()
-            .filter(|c| !js_space(*c))
-            .map(|c| match c {
-                '-' => '+',
-                '_' => '/',
-                c => c,
-            })
-            .collect::<String>();
-        if let Ok(bytes) = STANDARD_NO_PAD.decode(encoded.trim_end_matches('='))
-            && !bytes.is_empty()
-        {
-            return Ok(Pdf {
-                bytes,
-                embedded: true,
-                name: attr("filename").map(String::from),
-            });
-        }
-    }
-    Ok(Pdf {
-        bytes: super::ubl::render(doc.root_element())?,
-        embedded: false,
-        name: None,
-    })
 }
 fn matches(v: &Value, a: &Args, bill: bool) -> bool {
     let (date, fallback, filter, keys) = if bill {
@@ -333,10 +281,10 @@ fn sync(api: &Api, a: &Args, bill: bool, rows: &[Value]) -> Result<Value> {
                 wrote += 1;
             }
             if write_pdf {
-                let data = fs::read(&xml)?;
+                let data = fs::File::open(&xml)?;
                 writing_pdf = true;
-                let file = pdf(&data)?;
-                save_in_existing_dir(&pdf_path, file.bytes.as_slice())?;
+                let file = pdf::read(data)?;
+                save_in_existing_dir(&pdf_path, file.bytes)?;
                 if file.embedded {
                     extracted += 1
                 } else {
@@ -488,12 +436,9 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 &name
             };
             let path = PathBuf::from(format!("{stem}.pdf"));
-            // Only PDF extraction needs a materialized XML document.
             bytes.rewind()?;
-            let mut xml = zeroize::Zeroizing::new(Vec::new());
-            bytes.read_to_end(&mut xml)?;
-            let file = pdf(&xml).map_err(|e| Error("UNKNOWN_ERROR", e.1))?;
-            save_in_existing_dir(&path, file.bytes.as_slice())?;
+            let file = pdf::read(bytes).map_err(|e| Error("UNKNOWN_ERROR", e.1))?;
+            let size = save_in_existing_dir(&path, file.bytes)?;
             let note = if file.embedded {
                 file.name
                     .map(|s| format!("extracted [original name: {s}]"))
@@ -501,11 +446,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             } else {
                 "rendered from UBL".into()
             };
-            eprintln!(
-                "wrote {} ({} bytes, {note})",
-                path.display(),
-                file.bytes.len()
-            )
+            eprintln!("wrote {} ({size} bytes, {note})", path.display())
         }
         return Ok(Value::Null);
     }
