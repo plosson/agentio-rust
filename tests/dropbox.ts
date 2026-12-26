@@ -1,3 +1,5 @@
+import {deflateSync} from "node:zlib";
+import {randomBytes} from "node:crypto";
 import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
@@ -5,6 +7,7 @@ import {existsSync,mkdtempSync,writeFileSync,truncateSync,readFileSync,unlinkSyn
 import {Command} from "commander";
 assert(existsSync("/.dockerenv"));
 
+const payload=randomBytes(128*1024+53);
 let mode="", stdin="", diagnostics="", readOnly=false, remote=false;
 const credentials={accessToken:"fixture-bearer",refreshToken:"fixture-refresh",appKey:"demo",accountId:"owner",email:"user@example.org"};
 mock.module("../../src/utils/client-factory",()=>({createClientGetter:({createClient})=>async()=>({client:createClient(credentials),profile:"demo"})}));
@@ -67,6 +70,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,maxRequestBodySize:200*1024*
     calls.push([path,req.method,auth,JSON.parse(req.headers.get("Dropbox-API-Arg")!),bytes.byteLength,Bun.hash(bytes).toString()]);
     if(mode==="session-move"&&path.endsWith("append_v2")&&calls.length===2)
       return new Response(null,{status:307,headers:{location:"/content/replayed/append_v2"}});
+    if(mode==="deflate"||mode==="zstd") {
+      const wire=mode==="zstd"?Bun.zstdCompressSync(payload):deflateSync(payload);
+      return new Response(wire,{headers:{"content-encoding":mode}});
+    }
     if(mode==="download-error")return new Response("missing",{status:404});
     if(path.includes("/download"))return new Response(new Uint8Array([0,10,255,194,0]));
     if(mode.startsWith("raw:"))return new Response(mode.slice(4));
@@ -170,6 +177,7 @@ async function check(argv:string[],scenario="",input="",ro=false,hub=false,outpu
       assert.equal(requests[2][0],"/content/replayed/append_v2");
       assert.deepEqual(requests[1].slice(1),requests[2].slice(1));
     }
+    if(scenario==="deflate"||scenario==="zstd")assert.deepEqual(bytes,payload);
     assert.deepEqual(received,bytes);
     assert.equal(err,diagnostics);
     if(token&&expected){
@@ -235,7 +243,7 @@ for(const output of [dir,local+"/",local+"/child",dir+"/absent/",dir+"/absent/fi
 }
 await check(["download","file"],"","",false,false,"fixture.bin");
 await check(["download","folder"],"folder","",false,false,"Folder.zip");
-for(const scenario of ["","folder","download-error","sparse",'raw:{".tag":"folder"}'])await check(["download","café/🌲","--output",dest],scenario,"",false,false,dest);
+for(const scenario of ["","folder","deflate","zstd","download-error","sparse",'raw:{".tag":"folder"}'])await check(["download","café/🌲","--output",dest],scenario,"",false,false,dest);
 await check(["put",local]);
 await check(["put",local,"--path","folder/","--overwrite"],"minimal");
 await check(["put",local,"--path","café/🌲"]);

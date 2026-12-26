@@ -5,12 +5,7 @@ pub(super) struct Api<'a> {
     pub key: &'a str,
 }
 fn agent(timeout: Option<Duration>) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(timeout)
-        .http_status_as_error(false)
-        .build()
-        .into()
+    crate::services::http_agent(timeout)
 }
 use super::errors::Failure;
 use aes_gcm::aead::{OsRng, rand_core::RngCore};

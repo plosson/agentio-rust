@@ -509,12 +509,7 @@ fn upload(api: &Client, sid: &str, name: &str) -> Result<Value> {
     );
     let op = format!("upload attachment \"{filename}\"");
     let hint = "Check that the space ID is valid, OAuth scope includes chat.messages.create, and the file is under 200MB";
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(300)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let agent: ureq::Agent = crate::services::http_agent(Duration::from_secs(300));
     let mut response = agent
         .post(url)
         .header("Authorization", format!("Bearer {}", api.token()?))

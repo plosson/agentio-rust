@@ -127,12 +127,7 @@ fn decode(raw: &str, boundary: &str, count: usize) -> Vec<Reply> {
     replies
 }
 fn send(client: &Client, calls: &[&Call]) -> Result<Vec<Reply>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(60)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let agent: ureq::Agent = crate::services::http_agent(Duration::from_secs(60));
     let base = client.base.strip_suffix("/drive/v3").unwrap_or(client.base);
     let boundary = format!("agentio_{}", crate::keys::random::<18>());
     let response = agent

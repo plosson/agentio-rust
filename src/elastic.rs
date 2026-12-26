@@ -141,12 +141,7 @@ impl Endpoint {
         target.set_fragment(None);
         let url = target.as_str();
         let origin = origin.ascii_serialization();
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(60)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let agent: ureq::Agent = crate::services::http_agent(Duration::from_secs(60));
         let ndjson = path
             .split('/')
             .skip(1)

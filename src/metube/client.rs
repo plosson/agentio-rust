@@ -51,11 +51,7 @@ impl Api {
             .map(|(user, password)| {
                 format!("Basic {}", STANDARD.encode(format!("{user}:{password}")))
             });
-        let agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let agent = crate::services::http_agent(None);
         Ok(Self {
             url: url.as_str().trim_end_matches('/').to_owned(),
             host,

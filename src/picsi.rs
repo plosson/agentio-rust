@@ -72,12 +72,7 @@ impl<'a> Client<'a> {
         Ok(Self {
             token,
             base: endpoint(),
-            http: ureq::Agent::config_builder()
-                .max_redirects(0)
-                .http_status_as_error(false)
-                .timeout_global(Some(Duration::from_secs(180)))
-                .build()
-                .into(),
+            http: crate::services::http_agent(Duration::from_secs(180)),
             poll: Duration::from_secs(10),
             wait: Duration::from_secs(180),
         })

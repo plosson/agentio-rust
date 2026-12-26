@@ -14,12 +14,7 @@ use std::{
 const RPC: &str = "https://api.dropboxapi.com/2";
 const CONTENT: &str = "https://content.dropboxapi.com/2";
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(120)))
-        .http_status_as_error(false)
-        .build()
-        .into()
+    crate::services::http_agent(Duration::from_secs(120))
 }
 mod auth;
 pub use auth::{refresh, renew, setup};

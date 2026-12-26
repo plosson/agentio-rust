@@ -1,3 +1,4 @@
+import {brotliCompressSync,deflateRawSync,deflateSync,gzipSync} from "node:zlib";
 import {messageDates,invalidMessageDates} from "./message-dates";
 import {strict as assert} from "node:assert";
 import {statSync,existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,readdirSync,mkdirSync} from "node:fs";
@@ -27,10 +28,17 @@ const channels=[
 let mode="",count=0;
 const calls:any[]=[];
 let native=false,active=0,peak=0;
+function encoded(req:Request,data:Uint8Array,type:string) {
+  assert.equal(req.headers.get("accept-encoding"),"gzip, deflate, br, zstd");
+  const codec=mode.split(":")[1];
+  const compress=({zstd:Bun.zstdCompressSync,gzip:gzipSync,deflate:deflateSync,raw:deflateRawSync,br:brotliCompressSync} as const)[codec];
+  return new Response(compress(data),{headers:{"content-encoding":codec==="raw"?"deflate":codec,"content-type":type}});
+}
 const cdn=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   const u=new URL(req.url);
   calls.push(["cdn",u.pathname+u.search,req.headers.has("authorization")]);
   if(req.headers.has("authorization"))return new Response(null,{status:403});
+  if(mode.startsWith("cdn:"))return encoded(req,Buffer.from([0,8,7,128,255]),"application/octet-stream");
   if(mode==="api-cross")return Response.json({ok:true,members:users});
   if(mode==="cdn-chain"&&u.pathname==="/signed")return new Response(null,{status:307,headers:{location:"/finished"}});
   if(mode==="cdn-return"){
@@ -61,6 +69,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(method.startsWith("/storage/")){
     assert.equal(req.headers.get("authorization"),"Bearer "+token);
     calls.push([method,req.method]);
+    if(mode.startsWith("binary:")) return encoded(req,Buffer.from([0,8,7,128,255]),"application/octet-stream");
+    if(mode.startsWith("canvas:")) return encoded(req,Buffer.from("<div class=quip-canvas-content><p>Compressed 🌿</p></div>"),"text/html");
     if(mode==="many-redirects"){
       const hop=Number(method.split("/").pop())||0;
       if(hop<24)return new Response(null,{status:307,headers:{location:String(hop+1)}});
@@ -94,6 +104,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(hook)return new Response(mode?"invalid_payload":"ok",{status:mode?400:200});
   const ok=(data={})=>Response.json({ok:true,...data});
   const fail=(error:string)=>Response.json({ok:false,error,needed:"users:read"});
+  if(mode.startsWith("compressed:"))return encoded(req,Buffer.from(JSON.stringify({ok:true,members:users})),"application/json");
   if(mode.startsWith("reply:")){
     const [target,data]=JSON.parse(mode.slice(6));
     if(method===target)return ok(data);
@@ -321,6 +332,15 @@ async function setup(kind:string,secret:string,scenario="",channel=""){
     assert.deepEqual(vault.credentials.slack[result.suggestedProfileName],JSON.parse(JSON.stringify(result.credentials)));
   }
   count++;
+}
+for(const codec of ["deflate","raw","br","gzip","zstd"]){
+  await compare(["download","F000001","--json","--out",folder],"binary:"+codec);
+  assert.deepEqual(readFileSync(folder+"/report.bin"),Buffer.from([0,8,7,128,255]));
+  await compare(["download","F000001","--json","--out",folder],"cdn:"+codec);
+  assert.deepEqual(calls.at(-1),["cdn","/signed?file=letter%20one",false]);
+  assert.deepEqual(readFileSync(folder+"/report.bin"),Buffer.from([0,8,7,128,255]));
+  await compare(["canvases","get","F000002","--json"],"canvas:"+codec);
+  await compare(["users","list","--json"],"compressed:"+codec);
 }
 const replyFor=(method:string,data:object)=>"reply:"+JSON.stringify([method,data]);
 // A successful HTTP exchange may still lack the object needed for the

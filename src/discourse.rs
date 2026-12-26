@@ -17,12 +17,7 @@ impl<'a> Client<'a> {
     fn new(c: &'a Value) -> Result<Self> {
         let base = crate::services::profile_base(c, "discourse")?;
         Ok(Self {
-            agent: ureq::Agent::config_builder()
-                .max_redirects(0)
-                .timeout_global(Some(std::time::Duration::from_secs(30)))
-                .http_status_as_error(false)
-                .build()
-                .into(),
+            agent: crate::services::http_agent(std::time::Duration::from_secs(30)),
             base,
             key: js_field(c, "apiKey"),
             username: js_field(c, "username"),

@@ -67,12 +67,16 @@ pub fn input(file: &str) -> Result<String> {
     std::io::stdin().read_to_string(&mut s)?;
     Ok(s)
 }
+mod encoding;
+
 /// Service clients handle status codes and redirects themselves so a
 /// credential never follows an HTTP redirect implicitly.
-pub(crate) fn http_agent(timeout: Duration) -> ureq::Agent {
+pub(crate) fn http_agent(timeout: impl Into<Option<Duration>>) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .middleware(encoding::decode)
+        .accept_encoding("gzip, deflate, br, zstd")
         .max_redirects(0)
-        .timeout_global(Some(timeout))
+        .timeout_global(timeout.into())
         .http_status_as_error(false)
         .build()
         .into()

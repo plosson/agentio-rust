@@ -7,12 +7,7 @@ fn auth(s: &str) -> Error {
     Error("AUTH_FAILED", s.into())
 }
 fn http() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(15)))
-        .http_status_as_error(false)
-        .build()
-        .into()
+    crate::services::http_agent(Duration::from_secs(15))
 }
 fn local(u: &Url) -> bool {
     match u.host() {

@@ -19,12 +19,7 @@ impl<'a> Transport<'a> {
         let mut t = Self {
             url,
             creds,
-            agent: ureq::Agent::config_builder()
-                .max_redirects(0)
-                .timeout_global(Some(Duration::from_secs(60)))
-                .http_status_as_error(false)
-                .build()
-                .into(),
+            agent: crate::services::http_agent(Duration::from_secs(60)),
             session: None,
             id: 0,
             version: MODERN.into(),

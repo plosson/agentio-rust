@@ -89,12 +89,7 @@ impl Api<'_> {
                 js_field(self.0, "apiSecret")
             ))
         );
-        let client: ureq::Agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .timeout_global(Some(std::time::Duration::from_secs(60)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let client: ureq::Agent = crate::services::http_agent(std::time::Duration::from_secs(60));
         macro_rules! headers {
             ($r:expr) => {
                 $r.header("Authorization", &auth).header("Accept", accept)
