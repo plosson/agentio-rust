@@ -45,6 +45,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/prefixed"))return new Response("\ufeff"+JSON.stringify(path.includes("presentations")?deck:book),{headers:{"content-type":"application/json"}});
   if(path.endsWith("/export"))return new Response(Uint8Array.from([0,2,255,1,13,9,10]));
   if(path.endsWith("/noid")||path.endsWith("/noid/copy")||raw.includes('"No ID"'))return Response.json({properties:{}});
+  if(path.endsWith("/tabs"))return Response.json({...book,sheets:[
+    {properties:{title:"Cover",sheetId:6}},
+    {properties:{title:"A1",sheetId:7}},
+    {properties:{title:"Jane's work",sheetId:9}},
+    {properties:{title:"Résumé 😃",sheetId:11}},
+    {properties:{title:"Cover",sheetId:12}},
+  ]});
+  if(path.endsWith("/objecttabs"))return Response.json({sheets:{0:{properties:{title:"First",sheetId:5}}}});
   if(path.endsWith("/stringid"))return Response.json({...book,sheets:[{properties:{title:"First",sheetId:"73"}}]});
   if(path.endsWith("/negativeid"))return Response.json({...book,sheets:[{properties:{title:"First",sheetId:-4}}]});
   if(path.endsWith("/nulltab"))return Response.json({...book,sheets:[null,...book.sheets]});
@@ -137,6 +145,21 @@ try{
         await check(["get",id,"--slide","0"]);
       }
     }else{
+      for(const range of ["A1","A1!A:C","'A1'!1:2","Cover!A:","Cover!A:3","Cover!1:B","Cover!0:0","Cover!A:C:E","Cover!A1:","Cover!:C","Cover!A1:B","Cover!1:4","Cover!A:Z","Cover!a:b","Cover!A0:B1","Cover!$A$1","Cover!12","Cover!A:B!C","Cover\\!A:C","'Jane''s work'!B:D","Résumé 😃!B:D","!C:D","''!C:D","'!B:D"]){
+        await check(["format","tabs",range,"--bold"]);
+        await check(["resize","tabs",range,"--auto"]);
+      }
+      for(const id of ["typedbook","objecttabs"]){
+        await check(["format",id,"B:D","--bold"]);
+        await check(["resize",id,"B:D","--auto"]);
+      }
+      for(const flags of [
+        ["--raw",'{"textFormat":{"italic":true},"horizontalAlignment":"CENTER"}',"--bold","--align","left"],
+        ["--raw",'{"numberFormat":{"type":"NUMBER"},"20":2,"1":1,"03":3}'],
+        ["--underline","--font-family","Arial","--text-color","#123456","--background","654321","--border","outer"],
+        ["--clear-format","--merge","--border","none"],["--font-size","0"],["--font-family",""],
+        ["--number-format",""],["--background",""],["--text-color",""],["--wrap",""],["--border",""]
+      ])await check(["format","tabs","Cover!A1:C3",...flags]);
       for(const id of ["stringid","negativeid","nulltab","badtabs","nullbook"]){
         await check(["metadata",id]);
         await check(["format",id,"First!A:B","--bold"]);

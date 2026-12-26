@@ -2,11 +2,16 @@ use super::*;
 // Distinguish bare A1 references from a whole tab named without a bang.
 fn split_range(range: &str) -> (Option<String>, &str) {
     if let Some((sheet, cells)) = range.split_once('!') {
-        let name = sheet
-            .strip_prefix('\'')
-            .and_then(|s| s.strip_suffix('\''))
-            .map(|s| s.replace("''", "'"))
-            .unwrap_or_else(|| sheet.into());
+        // The SDK tests the two ends independently, so even a single
+        // quote is an empty tab selector after slice(1, -1).
+        let name = if sheet.starts_with('\'') && sheet.ends_with('\'') {
+            sheet[1..]
+                .strip_suffix('\'')
+                .unwrap_or_default()
+                .replace("''", "'")
+        } else {
+            sheet.to_owned()
+        };
         return (Some(name).filter(|s| !s.is_empty()), cells);
     }
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -139,7 +144,11 @@ fn style(a: &Args, grid: &Value, options: &Value) -> Result<(Vec<Value>, Vec<Str
         }
     }
     if let Some(raw) = options["raw"].as_object() {
-        for (k, v) in raw {
+        // Object.keys orders array indices before other properties. Use
+        // the same order in both the field mask and the printed summary.
+        let mut fields = raw.iter().collect::<Vec<_>>();
+        fields.sort_by_key(|(key, _)| js_index(key));
+        for (k, v) in fields {
             fmt[k] = v.clone();
             if !mask
                 .iter()
@@ -233,7 +242,7 @@ pub(super) fn apply(ctx: &Context, api: &Client, path: &str, range: &str) -> Res
         }
         found
     } else {
-        tabs.get(0)
+        tabs.get(0).or_else(|| tabs.get("0"))
     };
     let p = sheet
         .map(|s| &s["properties"])
@@ -252,7 +261,7 @@ pub(super) fn apply(ctx: &Context, api: &Client, path: &str, range: &str) -> Res
         .filter(|v| !v.is_null())
         .cloned()
         .unwrap_or_else(|| json!(0));
-    let title = text(p, "title");
+    let title = file_label(p, "title", "");
     let mut grid = json!({"sheetId":sheet_id});
     let mut start = [None; 2];
     let mut end = [None; 2];
