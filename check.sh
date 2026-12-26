@@ -60,6 +60,7 @@ run_dev sh tests/sql-terminal.sh
 run_dev sh tests/db.sh
 run_dev bun tests/usage.ts
 run_dev bun tests/usage-errors.ts
+run_dev bun tests/usage-renames.ts
 run_dev bun tests/usage-reads.ts
 docker run --network none --rm --hostname fixture_invalid "$image_prefix:dev" bun tests/usage-reads.ts
 run_dev sh tests/services.sh

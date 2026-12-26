@@ -861,13 +861,6 @@ pub fn run(
                     .unwrap_or("error")
                     .to_ascii_lowercase()
             };
-            let header = |name: &'static str| {
-                req.headers()
-                    .iter()
-                    .find(|h| h.field.equiv(name))
-                    .map(|h| h.value.as_str())
-                    .unwrap_or("")
-            };
             if code == 200 || code == 409 || service_error.is_some_and(|e| e != "error") {
                 Audit::new(state.json, key, "credentials", &svc, &profile)
                     .log(&outcome, body["refreshed"].as_bool());
@@ -877,11 +870,11 @@ pub fn run(
                 crate::usage::Event {
                     svc: &svc,
                     profile: &profile,
-                    command: header("X-Agentio-Command"),
-                    host: header("X-Agentio-Host"),
+                    command: &req.combined_header("X-Agentio-Command"),
+                    host: &req.combined_header("X-Agentio-Host"),
                     id: key["id"].as_str().unwrap_or(""),
                     name: key["name"].as_str().unwrap_or(""),
-                    version: header("X-Agentio-Version"),
+                    version: &req.combined_header("X-Agentio-Version"),
                     outcome: &outcome,
                     refreshed: body["refreshed"].as_bool(),
                 },

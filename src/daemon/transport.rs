@@ -139,6 +139,22 @@ impl Request {
     pub fn headers(&self) -> &[Header] {
         &self.headers
     }
+    /// Fetch Headers.get joins repeated fields before the caller validates
+    /// the value. Borrow the common single-field case without allocating.
+    pub fn combined_header(&self, name: &'static str) -> std::borrow::Cow<'_, str> {
+        let mut values = self
+            .headers
+            .iter()
+            .filter(|header| header.field.equiv(name))
+            .map(|header| header.value.as_str());
+        let mut combined = std::borrow::Cow::Borrowed(values.next().unwrap_or_default());
+        for value in values {
+            let buffer = combined.to_mut();
+            buffer.push_str(", ");
+            buffer.push_str(value);
+        }
+        combined
+    }
     pub fn mcp_too_large(&self) -> bool {
         self.mcp_too_large
     }
