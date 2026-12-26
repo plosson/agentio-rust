@@ -35,15 +35,32 @@ trap 'rm -rf "$stage"' EXIT
 cli="agentio-$platform"
 worker="agentio-session-$platform"
 manifest="SHA256SUMS-$platform"
+bundle="agentio-$cli_version-$platform"
+archive="agentio-$platform.tar.gz"
 install -m 755 target/release/agentio "$stage/$cli"
 install -m 755 session/target/release/agentio-session "$stage/$worker"
+# Check the actual files as well as Cargo.toml. In particular a cached
+# worker can be left over from an older checkout with a different version.
+for binary in "$cli" "$worker"; do
+  if [ "$(HOME="$PWD/$stage" AGENTIO_HOME="$PWD/$stage/config" AGENTIO_SAFE_MODE=1 AGENTIO_NO_AUTO_UPDATE=1 "$stage/$binary" --version </dev/null)" != "$cli_version" ]; then
+    echo "$binary does not report version $cli_version" >&2
+    exit 1
+  fi
+done
 (
   cd "$stage"
+  # The updater fetches individual assets. A fresh install needs both
+  # executables with their runtime names in the same directory.
+  mkdir -m 755 "$bundle"
+  ln "$cli" "$bundle/agentio"
+  ln "$worker" "$bundle/agentio-session"
+  install -m 644 ../../LICENSE "$bundle/LICENSE"
+  COPYFILE_DISABLE=1 tar -czf "$archive" "$bundle"
   if command -v sha256sum >/dev/null; then
-    sha256sum "$cli" "$worker"
+    sha256sum "$cli" "$worker" "$archive"
   else
-    shasum -a 256 "$cli" "$worker"
+    shasum -a 256 "$cli" "$worker" "$archive"
   fi
 ) > "$stage/$manifest"
-mv "$stage/$cli" "$stage/$worker" "$stage/$manifest" dist/
+mv "$stage/$cli" "$stage/$worker" "$stage/$archive" "$stage/$manifest" dist/
 printf 'Packaged agentio %s for %s in dist/\n' "$cli_version" "$platform"

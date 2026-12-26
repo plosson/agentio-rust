@@ -35,7 +35,7 @@ docker run --rm --network none --entrypoint sh agentio-rust -ec '
 '
 ```
 
-To package the two Linux binaries for the Docker builder’s architecture, run the following command. The `release` target exports both executables and a SHA-256 manifest to `dist/`. It enables automatic updates in the CLI. The `release-test` target checks the exported files in a clean Debian image.
+To package the two Linux binaries for the Docker builder’s architecture, run the following command. The `release` target exports an installable archive, both individual executables for the updater and a SHA-256 manifest to `dist/`. It enables automatic updates in the CLI. The `release-test` target checks the exported files in a clean Debian image.
 
 ```sh
 docker build --target release --output type=local,dest=dist .
@@ -43,7 +43,21 @@ docker build --target release-test -t agentio-release-test .
 docker run --network none --rm agentio-release-test
 ```
 
-For a native release build, run `sh scripts/release.sh` from the repository root on the target machine. It checks both package versions, builds with the lockfiles and writes the pair and their SHA-256 manifest to `dist/`. The asset names use `darwin` or `linux` and `arm64` or `x64`, matching the updater. The script does not install binaries or publish releases. The Docker suite tests Linux packaging and a Cargo installation from a disposable Git repository. Native macOS packaging remains unverified.
+For a native release build, run `sh scripts/release.sh` from the repository root on the target machine. It builds with the lockfiles, verifies that both binaries report the same version as the manifests and creates the same distribution files in `dist/`. The asset names use `darwin` or `linux` and `arm64` or `x64`, matching the updater. The script does not install binaries or publish releases. The Docker suite tests Linux packaging and a Cargo installation from a disposable Git repository. Native macOS packaging remains unverified.
+
+### Installing from a release build
+
+For a fresh install, extract the archive into an empty directory. It contains a versioned folder with `agentio`, `agentio-session` and the license. Keep both executables together. A symlink to the CLI can live elsewhere. The worker needs the OpenSSL runtime used by the build. The Linux Docker build uses Debian trixie and `libcrypto.so.3`.
+
+For example, to verify and unpack the files from the Docker build above on Linux ARM64, run the following from the repository root. The manifest checks all three files. Use a trusted build or a separately trusted manifest.
+
+```sh
+(cd dist && sha256sum -c SHA256SUMS-linux-arm64) &&
+  mkdir dist/unpacked &&
+  tar -xzf dist/agentio-linux-arm64.tar.gz -C dist/unpacked
+```
+
+The versioned directory name describes the original build. An in-place update replaces the executables inside that directory.
 
 The optional `compatibility` target adds Bun for explicitly trusted external JavaScript and TypeScript plugins. Both images run the same Rust CLI and WhatsApp worker. Neither image contains the upstream CLI. The reference source is used only for comparisons and catalog generation.
 

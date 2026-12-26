@@ -330,6 +330,12 @@ fn store_event(db: &mut Archive, event: &Event, own: &str) -> Result<(), Failure
 }
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<std::process::ExitCode, Failure> {
+    // Packaging can check the prebuilt worker before pairing it with a CLI.
+    // The daemon launches without arguments and uses stdin for initialization.
+    if std::env::args_os().skip(1).eq(["--version"]) {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     match run().await {
         Ok(()) => Ok(std::process::ExitCode::SUCCESS),
         // SQLCipher returns SQLITE_NOTADB when the supplied key cannot

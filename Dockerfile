@@ -52,6 +52,7 @@ CMD ["sh", "/work/source-install.sh"]
 FROM build-base AS release-build
 COPY --from=session /work/session/Cargo.toml session/Cargo.toml
 COPY --from=session /work/session/target/release/agentio-session session/target/release/agentio-session
+COPY LICENSE ./
 COPY scripts/release.sh scripts/release.sh
 RUN CARGO_NET_OFFLINE=true sh scripts/release.sh --worker-built
 
@@ -61,7 +62,7 @@ COPY --from=release-build /work/rust/dist/ /
 FROM debian:trixie-slim AS release-test
 COPY --from=release / /dist/
 COPY tests/release.sh /work/release.sh
-CMD ["sh", "/work/release.sh"]
+CMD ["timeout", "60", "sh", "/work/release.sh"]
 
 FROM build-deps AS dev
 # Keep large reference layers reusable when only Rust sources change.
