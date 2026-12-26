@@ -3,7 +3,7 @@ import {mock} from "bun:test";
 import {mkdtempSync} from "node:fs";
 import {drive} from "@googleapis/drive";
 import {docs} from "@googleapis/docs";
-import {redirect,compareGoogle,serviceError,serviceErrorIds,editorListReply} from "./google";
+import {redirect,compareGoogle,serviceError,serviceErrorIds,editorListReply,editorBatchReply,editorBatches} from "./google";
 
 const driveApi=drive({version:"v3"}),docsApi=docs({version:"v1"});
 const calls:unknown[]=[];
@@ -40,6 +40,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }else if(type.startsWith("text/markdown")) body={markdown:text};
   else body=text?JSON.parse(text):null;
   calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  const batchReply=editorBatchReply(path);
+  if(batchReply)return batchReply;
   const failure=serviceError(path);
   if(failure)return failure;
   const racing=path.match(/\/race-(access|document|comments)(?:\/comments)?$/);
@@ -137,6 +139,7 @@ try{
     barrier=false;
     assert(!calls.some((r:any)=>r.path.startsWith("/upload/")));
   }
+  for(const id of Object.keys(editorBatches))await check(["batch",id,"--requests-json","[{}]"]);
   for(const size of ["14","15","16","17"])await check(["list","--limit",size]);
   for(const id of serviceErrorIds)await check(["tabs",id]);
   for(const task of ["access","document","comments"]){

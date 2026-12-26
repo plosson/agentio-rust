@@ -262,11 +262,12 @@ impl Kind {
         Ok(())
     }
 
-    pub(super) fn created(self, id: &str, title: &str, url: &str) {
-        let url = if url.is_empty() {
-            self.url(id)
+    pub(super) fn created(self, id: &Value, title: String, url: &Value) {
+        let id = js_label(id);
+        let url = if js_truthy(url) {
+            js_label(url)
         } else {
-            url.into()
+            self.url(&id)
         };
         println!(
             "{} created\nID: {id}\nTitle: {title}\nURL: {url}",
@@ -293,12 +294,9 @@ impl Kind {
         check_data(&res, &action, "response.data.id")?;
         required(&res["id"], "ID", &action)?;
         self.created(
-            text(&res, "id"),
-            res["name"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(title),
-            text(&res, "webViewLink"),
+            &res["id"],
+            file_label(&res, "name", title),
+            &res["webViewLink"],
         );
         Ok(())
     }
@@ -309,7 +307,7 @@ impl Kind {
         if requests.as_array().is_none_or(Vec::is_empty) {
             return Err(invalid("requests must be a non-empty array"));
         }
-        let data = self.request(
+        let mut data = self.request(
             api,
             "POST",
             &format!("/{}:batchUpdate", enc(file)),
@@ -333,15 +331,27 @@ impl Kind {
             Self::Script => unreachable!(),
         };
         check_data(&data, "execute batch update", expression)?;
-        let replies = items(&data, "replies");
+        // Docs prints the complete response, including a separate count on
+        // stderr. Sheets and Slides only expose replies?.length ?? 0.
+        let replies = data
+            .get_mut("replies")
+            .map(Value::take)
+            .filter(|value| !value.is_null())
+            .unwrap_or_else(|| json!([]));
+        let count = match &replies {
+            Value::Array(rows) => rows.len().to_string(),
+            Value::String(text) => text.encode_utf16().count().to_string(),
+            _ if self == Self::Document => js_field(&replies, "length"),
+            _ if replies["length"].is_null() => "0".into(),
+            _ => js_label(&replies["length"]),
+        };
         if self == Self::Document {
-            eprintln!("Batch update applied to {file} ({} replies)", replies.len());
-            println!("{:#}", json!({"documentId":file,"replies":replies}));
+            eprintln!("Batch update applied to {file} ({count} replies)");
+            let mut output = json!({"documentId":file});
+            output["replies"] = replies;
+            println!("{}", js_json(&output, true));
         } else {
-            println!(
-                "Batch update applied to {file}\n  Replies: {}",
-                replies.len()
-            );
+            println!("Batch update applied to {file}\n  Replies: {count}");
         }
         Ok(())
     }

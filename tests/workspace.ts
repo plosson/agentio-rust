@@ -4,7 +4,7 @@ import {mkdtempSync,readFileSync} from "node:fs";
 import {drive} from "@googleapis/drive";
 import {slides} from "@googleapis/slides";
 import {sheets} from "@googleapis/sheets";
-import {redirect,compareGoogle,serviceError,serviceErrorIds,editorListReply} from "./google";
+import {redirect,compareGoogle,serviceError,serviceErrorIds,editorListReply,editorBatchReply,editorBatches} from "./google";
 
 const driveApi=drive({version:"v3"}), decks=slides({version:"v1"}), books=sheets({version:"v4"});
 const calls:unknown[]=[];
@@ -27,6 +27,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=decodeURIComponent(u.pathname);
   const raw=await req.text();
   calls.push({path,encodedPath:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),raw,auth:req.headers.get("authorization")});
+  const batchReply=editorBatchReply(path);
+  if(batchReply)return batchReply;
   const failure=serviceError(path);
   if(failure)return failure;
   if(path.includes("/recover/") && calls.length===1)return Response.json({error:{message:"Busy"}},{status:503});
@@ -64,6 +66,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/nullslide"))return Response.json({...deck,slides:[deck.slides[0],null]});
   if(path.endsWith("/noprops"))return Response.json({spreadsheetId:"noprops"});
   if(path.endsWith("/nullreply:batchUpdate")||path.endsWith("/nullreply/copy")||raw.includes('"Null data"'))return Response.json(null);
+  if(path.endsWith("/typed/copy"))return Response.json({id:42,name:["Report","2026"],webViewLink:true});
+  if(path.endsWith("/fallback/copy"))return Response.json({id:7,name:0,webViewLink:false});
+  if(raw.includes('"Typed title"'))return Response.json({presentationId:42,spreadsheetId:42,title:["Deck"],properties:{title:["Book"]},spreadsheetUrl:true});
+  if(raw.includes('"Fallback title"'))return Response.json({presentationId:7,spreadsheetId:7,title:0,properties:{title:false}});
+  if(path.endsWith("/typedbook"))return Response.json({spreadsheetId:42,properties:{title:123,locale:["en"],timeZone:1},spreadsheetUrl:true,sheets:[{properties:{title:["Budget"]}}]});
+  if(path.includes("/typedbook/values/")){
+    const result={updatedRange:["A","B"],updatedCells:3,updatedRows:2,updatedColumns:1};
+    return Response.json({...result,updates:result,range:123,values:[[1]],clearedRange:true});
+  }
   if(path.endsWith("/copy"))return Response.json(path.includes("/link/")?{id:"copy",name:"Server",webViewLink:"https://fixture.invalid/copy"}:{id:"copy"});
   if(path.endsWith(":batchUpdate"))return Response.json({replies:[{},{}]});
   if(path.endsWith("/presentations"))return Response.json({presentationId:"new"});
@@ -103,6 +114,11 @@ try{
       await compareGoogle(register,[service,...args],base,calls,options);
       count++;
     }
+    for(const args of [["create","Typed title"],["create","Fallback title"],["copy","typed","Copy"],["copy","fallback","Copy"]])await check(args);
+    if(!presentation){
+      for(const args of [["metadata","typedbook"],["get","typedbook","A1"],["clear","typedbook","A1"],["update","typedbook","A1","1"],["append","typedbook","A1","1"]])await check(args);
+    }
+    for(const id of Object.keys(editorBatches))await check(["batch",id,"--requests-json","[{}]"]);
     for(const size of ["14","15","16","17"])await check(["list","--limit",size]);
     for(const id of serviceErrorIds)await check(["metadata",id]);
     for(const args of [["batch","nullreply","--requests-json","[{}]"],["copy","nullreply","Copy"],["create","Null data"]])await check(args);

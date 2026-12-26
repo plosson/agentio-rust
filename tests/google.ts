@@ -49,6 +49,15 @@ export function serviceError(path:string){
   return Response.json({error:{code,message}},{status});
 }
 
+export const editorBatches:Record<string,unknown>={
+  unicode:"A😀",customLength:{length:"5"},missingLength:{done:true},emptyReplies:null,
+  falseReplies:false,numericReplies:[{width:1e-7,small:1e-6,large:1e21,rounded:9007199254740993,keys:{"22":"a","3":"b"}}],
+};
+export function editorBatchReply(path:string){
+  const id=path.split("/").at(-1)?.split(":batchUpdate")[0];
+  if(id && path.endsWith(":batchUpdate") && Object.hasOwn(editorBatches,id))return Response.json({replies:editorBatches[id]});
+}
+
 export function editorListReply(size:string|null){
   switch(size){
     case "14":return Response.json(null);

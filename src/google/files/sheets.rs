@@ -17,17 +17,6 @@ pub(super) fn validate(a: &Args) -> Result<()> {
     }
     Ok(())
 }
-fn nonempty<'a>(v: &'a Value, k: &str, fallback: &'a str) -> &'a str {
-    v[k].as_str().filter(|s| !s.is_empty()).unwrap_or(fallback)
-}
-fn count(v: &Value, k: &str) -> String {
-    if js_truthy(&v[k]) {
-        js_field(v, k)
-    } else {
-        "0".into()
-    }
-}
-
 fn bad_row() -> Error {
     Error(
         "UNKNOWN_ERROR",
@@ -59,9 +48,9 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
         workspace::check_data(&v, "create spreadsheet", "response.data.spreadsheetId")?;
         workspace::required(&v["spreadsheetId"], "spreadsheet ID", "create spreadsheet")?;
         Spreadsheet.created(
-            text(&v, "spreadsheetId"),
-            nonempty(&v["properties"], "title", a.arg(0)?),
-            text(&v, "spreadsheetUrl"),
+            &v["spreadsheetId"],
+            file_label(&v["properties"], "title", a.arg(0)?),
+            &v["spreadsheetUrl"],
         );
         return Ok(());
     }
@@ -88,24 +77,27 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
         workspace::required(&v["spreadsheetId"], "spreadsheet ID", "get metadata")?;
         println!(
             "ID: {}\nTitle: {}",
-            text(&v, "spreadsheetId"),
-            nonempty(&v["properties"], "title", "Untitled")
+            js_label(&v["spreadsheetId"]),
+            file_label(&v["properties"], "title", "Untitled")
         );
-        opt(&v["properties"], "locale", "Locale");
-        opt(&v["properties"], "timeZone", "TimeZone");
+        for (field, label) in [("locale", "Locale"), ("timeZone", "TimeZone")] {
+            if js_truthy(&v["properties"][field]) {
+                println!("{label}: {}", js_label(&v["properties"][field]));
+            }
+        }
         println!(
             "URL: {}\n\nSheets:",
-            nonempty(&v, "spreadsheetUrl", &Spreadsheet.url(file))
+            file_label(&v, "spreadsheetUrl", &Spreadsheet.url(file))
         );
         for s in sheets {
             let p = &s["properties"];
             let g = &p["gridProperties"];
             println!(
                 "  [{}] {} ({} rows x {} cols)",
-                count(p, "sheetId"),
-                nonempty(p, "title", "Untitled"),
-                count(g, "rowCount"),
-                count(g, "columnCount")
+                file_label(p, "sheetId", "0"),
+                file_label(p, "title", "Untitled"),
+                file_label(g, "rowCount", "0"),
+                file_label(g, "columnCount", "0")
             )
         }
         return Ok(());
@@ -138,7 +130,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
                 println!("No data found");
                 return Ok(());
             }
-            println!("Range: {}\n", nonempty(&v, "range", &range));
+            println!("Range: {}\n", file_label(&v, "range", &range));
             if malformed && !v["values"].is_string() {
                 return Err(js_not_iterable(&v["values"]));
             }
@@ -169,7 +161,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
           range: cleanedRange
         })).data.clearedRange",
             )?;
-            println!("Cleared {}", nonempty(&v, "clearedRange", &range))
+            println!("Cleared {}", file_label(&v, "clearedRange", &range))
         }
         "append" | "update" => {
             let rows = if let Some(raw) = a.get("values-json").filter(|s| !s.is_empty()) {
@@ -231,11 +223,11 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
             };
             println!(
                 "{label} {} cells {} {}\n  Rows: {}\n  Columns: {}",
-                count(res, "updatedCells"),
+                file_label(res, "updatedCells", "0"),
                 if append { "to" } else { "in" },
-                nonempty(res, "updatedRange", &range),
-                count(res, "updatedRows"),
-                count(res, "updatedColumns")
+                file_label(res, "updatedRange", &range),
+                file_label(res, "updatedRows", "0"),
+                file_label(res, "updatedColumns", "0")
             );
         }
         _ => return Err(invalid("Unknown Sheets command")),

@@ -174,12 +174,9 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
             "create presentation",
         )?;
         Presentation.created(
-            text(&v, "presentationId"),
-            v["title"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(title),
-            "",
+            &v["presentationId"],
+            file_label(&v, "title", title),
+            &Value::Null,
         );
         return Ok(());
     }
