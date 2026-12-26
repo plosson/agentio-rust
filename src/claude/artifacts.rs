@@ -126,7 +126,8 @@ impl Client<'_> {
                         self.call("read_artifact", json!({"slug":slug,"offset":offset}))?;
                     let meta = summary(&result)?;
                     same_version(&meta, text(info, "version"))?;
-                    let tag = document_tag(text(&meta, "notice")).ok_or_else(|| {
+                    let notice = js_label(&meta["notice"]);
+                    let tag = document_tag(&notice).ok_or_else(|| {
                         error("The artifact service did not identify its document envelope")
                     })?;
                     let open = format!("<{tag}>");
@@ -181,6 +182,9 @@ impl Client<'_> {
             return Err(error(
                 "Claude artifacts did not return the complete index.html resource",
             ));
+        }
+        if resource.is_null() {
+            return Err(Error::required("value"));
         }
         let data = if let Some(blob) = resource["blob"].as_str() {
             RESOURCE_BASE64
@@ -310,6 +314,33 @@ fn summary(v: &Value) -> Result<Value> {
         })
         .ok_or_else(|| error("The artifact service returned no JSON summary"))
 }
+// The whole document has passed revision, pagination and size checks
+// before we open the destination. Like writeFile, --force truncates the
+// existing file so its permissions and hard links remain intact.
+fn save(path: &std::path::Path, data: &[u8], force: bool) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let write = || -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .create_new(!force)
+            .truncate(force)
+            .mode(0o600)
+            .open(path)?
+            .write_all(data)
+    };
+    write().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            invalid("The destination already exists\nSuggestion: Choose another file, or pass --force to replace it")
+        } else {
+            config(format!("Cannot save the artifact to {}", path.display()))
+        }
+    })
+}
+
 pub(super) fn run(ctx: &Context) -> Result<()> {
     let token = text(ctx.credentials, "token");
     if !matches!(text(ctx.credentials, "kind"), "account" | "oauth")
@@ -354,14 +385,7 @@ fn execute(ctx: &Context, client: &mut Client) -> Result<()> {
                     let path = paths::resolve(
                         a.get("output").ok_or_else(|| invalid("Missing --output"))?,
                     )?;
-                    if !a.has("force") && path.symlink_metadata().is_ok() {
-                        return Err(invalid(
-                            "The destination already exists\nSuggestion: Choose another file, or pass --force to replace it",
-                        ));
-                    }
-                    crate::store::private(&path, &data, !a.has("force")).map_err(|_| {
-                        config(format!("Cannot save the artifact to {}", path.display()))
-                    })?;
+                    save(&path, &data, a.has("force"))?;
                     info["path"] = json!(path);
                     info["bytes"] = data.len().into();
                     info["sha256"] = format!("{:x}", Sha256::digest(&data)).into()

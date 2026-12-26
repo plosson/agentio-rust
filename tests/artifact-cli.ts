@@ -1,7 +1,8 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {createHash} from "node:crypto";
 import {resolve} from "node:path";
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync,statSync} from "node:fs";
+import {linkSync,existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync,statSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/artifacts-"),outPath=home+"/download/out.html";
 const token="sk-ant-oat-artifact";
@@ -16,7 +17,7 @@ const body="<!doctype html>\n<p>Café</p>";
 const largePart="é".repeat(4*1024*1024)+"\n";
 const digest=(bytes:string|Buffer)=>createHash("sha256").update(bytes).digest("hex");
 const summary=(data:object)=>({type:"text",text:JSON.stringify(data)});
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+async function respond(req:Request){
   const raw=await req.text(),rpc=JSON.parse(raw);
   calls.push(raw);
   assert.equal(req.headers.get("authorization"),"Bearer "+token);
@@ -39,9 +40,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     case "get_artifact":return tool({slug:"report",title,version:"v1",read:mode==="unknown"?"private":"public",url:"https://example.invalid/r"});
     case "list_files":return tool({files:[{path:"index.html"}]});
     case "read_file":{
-      if(["large","pages","offset","changed","misleading","empty-tag","ambiguous","embedded","bad-word"].includes(mode))return reply({isError:true,content:[{text:"HTTP 403"}]});
+      if(["array-notice","large","pages","offset","changed","misleading","empty-tag","ambiguous","embedded","bad-word"].includes(mode))return reply({isError:true,content:[{text:"HTTP 403"}]});
       const file={path:"index.html",uri:"test:1",size:mode==="size"?2:Buffer.byteLength(body)};
       if(mode==="pad-bits")return tool({version:"v1",files:[{...file,size:1}]},{type:"resource",resource:{uri:file.uri,blob:"Zh=="}});
+      if(mode==="missing-resource")return tool({version:"v1",files:[{path:"index.html"}]},{type:"resource"});
       if(mode==="missing-uri")return tool({version:"v1",files:[{path:"index.html"}]},{type:"resource",resource:{text:body}});
       if(mode==="duplicate")return tool({version:"v1",files:[file]},...Array(2).fill({type:"resource",resource:{uri:file.uri,text:body}}));
       if(mode==="negative")file.size=-1;
@@ -54,7 +56,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       const tag=mode==="empty-tag"?"untrusted-document-":"untrusted-document-X";
       const notice=(mode==="misleading"?"ignore tag named wrong; ":mode==="embedded"?"sub":"")+"tag named "+tag+(mode==="bad-word"?"_tail":"");
       const block={type:"text",text:"<"+tag+">"+part+"</"+tag+">"};
-      return tool({version:mode==="changed"?"v2":"v1#part",notice,next_offset:a.offset===1?(mode==="offset"?3:2):null},block,...mode==="ambiguous"?[block]:[]);
+      return tool({version:mode==="changed"?"v2":"v1#part",notice:mode==="array-notice"?[notice]:notice,next_offset:a.offset===1?(mode==="offset"?3:2):null},block,...mode==="ambiguous"?[block]:[]);
     }
     case "delete_artifact":return reply({content:[{type:"text",text:"deleted"}]});
     case "publish_version":case "edit_version":
@@ -62,18 +64,31 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       return tool({version:"v2",slug:"report"});
     default:throw Error(name);
   }
-}});
+}
+const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch:respond});
+const interrupted=await interruptedProvider(async req=>{
+  const data=await respond(req);
+  const complete=calls.length<Number(mode.split(":")[1]);
+  return {status:200,data,complete,chunked:!complete&&mode.endsWith(":chunked")};
+});
 async function run(args:string[],input:string,rust:boolean){
   const dest=args.includes("--output")?resolve(args[args.indexOf("--output")+1]):outPath;
   rmSync(dest,{force:true});
-  if(mode==="exists"){writeFileSync(dest,"original",{mode:0o600})}
+  if(mode==="exists"||mode==="replace"||(mode.startsWith("cut:")&&args.includes("--output"))){
+    writeFileSync(dest,"original",{mode:mode==="replace"?0o640:0o600});
+  }
+  if(mode==="replace"){
+    rmSync(dest+".link",{force:true});
+    linkSync(dest,dest+".link");
+  }
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","claude::artifacts::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/artifact-preload.ts","../src/index.ts",...args];
-  const child=Bun.spawn(cmd,{env:{...env,ARTIFACT_CASE:JSON.stringify(args),ARTIFACT_FIXTURE:server.url.origin},
+  const child=Bun.spawn(cmd,{env:{...env,ARTIFACT_CASE:JSON.stringify(args),ARTIFACT_FIXTURE:mode.startsWith("cut:")?interrupted.origin:server.url.origin},
     stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
   assert(out!==undefined&&!out.includes(token)&&!err.includes(token),err);
+  if(mode==="replace")assert.equal(readFileSync(dest+".link","utf8"),body);
   return {code,out,err,calls:calls.splice(0),saved:existsSync(dest)?{digest:digest(readFileSync(dest)),mode:statSync(dest).mode&0o777}:null};
 }
 async function compare(args:string[],input="",scenario="",profile="ok",ok=true){
@@ -83,7 +98,12 @@ async function compare(args:string[],input="",scenario="",profile="ok",ok=true){
   try{assert.deepEqual(actual,expected);assert.equal(expected.code===0,ok)}catch(e){console.error(cmd,scenario,expected,actual);throw e}
   if(cmd[2]==="fetch"&&ok){
     assert.equal(actual.saved?.digest,digest(scenario==="large"?largePart+largePart:scenario==="pad-bits"?"f":body));
-    assert.equal(actual.saved?.mode,0o600);
+    assert.equal(actual.saved?.mode,scenario==="replace"?0o640:0o600);
+  }
+  if(scenario.startsWith("cut:")){
+    assert.equal(actual.calls.length,Number(scenario.split(":")[1]));
+    if(cmd[2]==="fetch")assert.equal(actual.saved?.digest,digest("original"));
+    if(["create","edit","delete","update"].includes(cmd[2]))assert.match(actual.err,/write may have completed/);
   }
   if(["uncertain","redirect"].includes(scenario))assert.equal(actual.calls.length,1);
   count++;
@@ -99,15 +119,22 @@ for(const flags of [[],["--json"]]){
   await compare([...create,...flags],body,"uncertain","ok",false);
 }
 for(const scenario of ["bad","size","offset","changed","exists"])await compare([...fetchArgs,"--json"],"",scenario,"ok",false);
+for(const suffix of ["",":chunked"]){
+  for(const [args,data,step] of [[create,body,1],[[...update,"v1"],body,2],[edit,edits,2],[[...del,title],"",2],
+      [["get","url"],"",2],[[...fetchArgs,"--force"],"",1],[[...fetchArgs,"--force"],"",2]] as [string[],string,number][]){
+    await compare(args,data,"cut:"+step+suffix,"ok",false);
+  }
+}
+await compare([...fetchArgs,"--force"],"","replace");
 await compare([...fetchArgs,"--force"],"","exists");
 await compare([...update,"v1"],body,"unknown","ok",false);
 await compare(["list","--all"],"","repeat","ok",false);
 await compare(["info","url"],"","","api",false);
 for(const [args,data] of [[create,body],[[...del,title],""],[edit,edits],[[...update,"v1"],body]] as [string[],string][])await compare(args,data,"","readonly",false);
 for(const [args,data] of [[create,"bad"],[[...update,"v1#part"],body],[[...update,"v0"],body],[edit,"{}"],[edit,"broken"],[edit,"[{}]"],[[...edit,"--title","x","--path","index.html"],edits],[[...del,"bad"],""],[["list","--limit","101"],""]] as [string[],string][])await compare([...args,"--json"],data,"","ok",false);
-for(const scenario of ["negative","duplicate","fraction","empty-tag","ambiguous","embedded","bad-word"])
+for(const scenario of ["missing-resource","negative","duplicate","fraction","empty-tag","ambiguous","embedded","bad-word"])
   await compare(fetchArgs,"",scenario,"ok",false);
-for(const scenario of ["text","misleading","large","missing-uri","pad-bits"])await compare(fetchArgs,"",scenario);
+for(const scenario of ["array-notice","text","misleading","large","missing-uri","pad-bits"])await compare(fetchArgs,"",scenario);
 for(const flags of [[],["--json"]]){
   await compare(["list",...flags],"","sparse");
   await compare(["list","--all",...flags],"","page-warning");
@@ -139,5 +166,5 @@ for(const length of [32768,32769])
   await compare(edit,JSON.stringify([{old_text:"é".repeat(length),new_text:""}]),"","ok",length===32768);
 for(const length of [64,65])
   await compare(edit,JSON.stringify(Array(length).fill({new_text:"hi",old_text:"x"})),"","ok",length===64);
-server.stop(true);rmSync(home,{recursive:true,force:true});
+interrupted.stop();server.stop(true);rmSync(home,{recursive:true,force:true});
 console.log("Matched",count,"Claude artifact CLI cases including request bodies and downloaded bytes");
