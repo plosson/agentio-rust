@@ -270,23 +270,26 @@ fn map_message(m: &Value, users: &Value) -> Result<Value> {
         if a.is_null() {
             return Err(malformed("null is not an object (evaluating 'a.name')"));
         }
-        let mut f = json!({"name":text(a,"name")});
+        let mut f = json!({"name":""});
+        if js_truthy(&a["name"]) {
+            f["name"] = a["name"].clone();
+        }
         for key in ["contentName", "contentType", "source"] {
-            if let Some(val) = nonempty(a, key) {
-                f[key] = val.into();
+            if js_truthy(&a[key]) {
+                f[key] = a[key].clone();
             }
         }
         for (k, key) in [
             ("attachmentDataRef", "resourceName"),
             ("driveDataRef", "driveFileId"),
         ] {
-            if let Some(val) = nonempty(&a[k], key) {
-                f[k] = json!({(key):val});
+            if js_truthy(&a[k][key]) {
+                f[k] = json!({(key):a[k][key]});
             }
         }
         for key in ["thumbnailUri", "downloadUri"] {
-            if let Some(val) = nonempty(a, key) {
-                f[key] = val.into();
+            if js_truthy(&a[key]) {
+                f[key] = a[key].clone();
             }
         }
         files.push(f);
@@ -301,18 +304,24 @@ fn map_message(m: &Value, users: &Value) -> Result<Value> {
     }
     Ok(v)
 }
-fn markers(m: &Value) -> Vec<String> {
+fn attachment_tail(f: &Value) -> Result<Option<&str>> {
+    let name=f["name"].as_str().ok_or_else(||malformed(r#"a.name.split is not a function. (In 'a.name.split("/")', 'a.name.split' is undefined)"#))?;
+    Ok(name.rsplit('/').next().filter(|s| !s.is_empty()))
+}
+fn markers(m: &Value) -> Result<Vec<String>> {
     let mut result = vec![];
     for f in items(m, "attachment") {
-        let label = nonempty(f, "contentName")
-            .or_else(|| text(f, "name").rsplit('/').next().filter(|s| !s.is_empty()))
-            .unwrap_or("file");
+        let label = if let Some(name) = f.get("contentName") {
+            js_label(name)
+        } else {
+            attachment_tail(f)?.unwrap_or("file").to_owned()
+        };
         let mut meta = vec![];
-        if let Some(ty) = nonempty(f, "contentType") {
-            meta.push(ty);
+        if js_truthy(&f["contentType"]) {
+            meta.push(js_label(&f["contentType"]));
         }
         if f["driveDataRef"].is_object() {
-            meta.push("drive");
+            meta.push("drive".into());
         }
         let detail = if meta.is_empty() {
             String::new()
@@ -327,9 +336,9 @@ fn markers(m: &Value) -> Vec<String> {
             result.push(format!("[{label}: {n}]"));
         }
     }
-    result
+    Ok(result)
 }
-fn print_message(m: &Value, index: Option<usize>) {
+fn print_message(m: &Value, index: Option<usize>) -> Result<()> {
     let pad = if let Some(i) = index {
         println!("[{}] {}", i + 1, text(m, "name"));
         "    "
@@ -349,10 +358,12 @@ fn print_message(m: &Value, index: Option<usize>) {
         )
     }
     let msg = text(m, "text");
-    let markers = markers(m);
     if index.is_none() {
         println!("Date: {}", text(m, "createTime"));
         opt(&m["thread"], "name", "Thread");
+    }
+    let markers = markers(m)?;
+    if index.is_none() {
         if !msg.is_empty() || !markers.is_empty() {
             println!("---")
         }
@@ -373,16 +384,19 @@ fn print_message(m: &Value, index: Option<usize>) {
     }
     if index.is_none() {
         for f in items(m, "attachment") {
-            println!("Attachment: {}", text(f, "name"));
+            println!("Attachment: {}", js_field(f, "name"));
             if f["driveDataRef"].is_object() || f["attachmentDataRef"].is_object() {
-                println!("  Download: agentio gchat download {}", text(f, "name"))
+                println!("  Download: agentio gchat download {}", js_field(f, "name"))
             }
-            opt(&f["driveDataRef"], "driveFileId", "  Drive file");
+            if let Some(id) = f["driveDataRef"].get("driveFileId") {
+                println!("  Drive file: {}", js_label(id));
+            }
         }
     }
     if index.is_some() {
         println!("    Date: {}\n", text(m, "createTime"))
     }
+    Ok(())
 }
 pub fn run(ctx: &Context) -> Result<()> {
     if ctx.credentials["type"] == "webhook" {
@@ -460,9 +474,9 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
         directory::resolve(ctx, people, std::slice::from_ref(&msg), false, &mut users);
         let v = map_message(&msg, &users).map_err(|e| get_error((0, e)))?;
         if as_json {
-            println!("{v:#}");
+            println!("{}", js_json(&v, true));
         } else {
-            print_message(&v, None);
+            print_message(&v, None)?;
         }
         return Ok(());
     }
@@ -546,21 +560,22 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
     for m in &mut rows {
         *m = map_message(m, &users).map_err(list_error)?;
     }
+    let last_time = rows.last().map(|m| text(m, "createTime").to_owned());
     if as_json {
-        println!("{:#}", json!(rows));
+        println!("{}", js_json(&Value::Array(rows), true));
     } else if rows.is_empty() {
         println!("No messages found");
     } else {
         println!("Messages ({})\n", rows.len());
         for (i, m) in rows.iter().enumerate() {
-            print_message(m, Some(i));
+            print_message(m, Some(i))?;
         }
     }
-    if truncated && let Some(last) = rows.last() {
+    if truncated && let Some(last) = last_time {
         eprintln!(
             "Warning: reached --limit {}; more messages exist before {}. Raise --limit or narrow the window with --since/--until.",
             decimal_string(requested),
-            text(last, "createTime")
+            last
         );
     }
     Ok(())

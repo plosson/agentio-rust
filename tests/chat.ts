@@ -23,7 +23,18 @@ const malformed={
   badpage:{messages:{}},
   nullrow:{messages:[null]},
   badfiles:{messages:[{createTime:stamp,attachment:"invalid"}]},
+  badtitle:{messages:[{createTime:stamp,attachment:[{name:"fallback",contentName:42,attachmentDataRef:{resourceName:"media/file"}}]}]},
+  badname:{messages:[{createTime:stamp,attachment:[{name:42,attachmentDataRef:{resourceName:"media/file"}}]}]},
   nullfile:{messages:[{createTime:stamp,attachment:[null]}]},
+};
+const references={
+  numericName:{name:42,contentName:"label",attachmentDataRef:{resourceName:"media/file"}},
+  typed:{name:"typed",contentType:42,source:["A","B"],attachmentDataRef:{resourceName:"media/file"},thumbnailUri:{"2":"two","1":"one"},downloadUri:true},
+  invalidResource:{name:"invalidResource",attachmentDataRef:{resourceName:42}},
+  invalidType:{name:"invalidType",contentType:42,driveDataRef:{driveFileId:"doc"}},
+  numericDrive:{name:"numericDrive",driveDataRef:{driveFileId:42},attachmentDataRef:{resourceName:"other"}},
+  nonTextError:{name:"nonTextError",attachmentDataRef:{resourceName:"object-error"}},
+  empty:{name:"empty",contentType:false,attachmentDataRef:{resourceName:"media/file"}},
 };
 const driveCases=["empty-meta","null-meta","bad-meta","wrong-mime","forbidden","spreadsheet","presentation","drawing","script"];
 // Hold the first two responses until the third request arrives. A serial
@@ -85,6 +96,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.includes("/attachments/")){
     const id=path.split("/").pop()!;
+    if(Object.hasOwn(references,id))return Response.json(references[id]);
     if(driveCases.includes(id))return Response.json({contentName:id,driveDataRef:{driveFileId:id}});
     if(path.endsWith("/one"))return Response.json(msg.attachment[0]);
     if(path.endsWith("/two"))return Response.json(msg.attachment[1]);
@@ -117,6 +129,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       return new Response(path);
     }finally{activeDownloads--}
   }
+  if(path.endsWith("/object-error"))return Response.json({error:{message:["not","found"]}},{status:404});
   if(path.includes("/media/"))return path.endsWith("/bad")?fail(404):new Response(Uint8Array.from([0,3,7,9]));
   if(path.endsWith("/people:listDirectoryPeople")){
     if(q.get("syncToken")==="expired" && q.has("pageToken"))return fail(410);
@@ -172,12 +185,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     }))};
     return Response.json({messages:[row],nextPageToken:last?undefined:"next"});
   }
+  if(path.endsWith("/references"))return Response.json(room);
   if(path.endsWith("/repeat")||path.endsWith("/sparse")||(path.split("/").at(-2)==="spaces" && Object.hasOwn(malformed,path.split("/").pop()!)))return Response.json(room);
   if(path.endsWith("/many")||path.endsWith("/paged")||path.endsWith("/late"))return Response.json(room);
   if(path.endsWith("/partial")||path.endsWith("/team")||path.endsWith("/empty")||path.endsWith("/denied"))return Response.json(room);
   if(path.endsWith("/messages")){
     const space=path.split("/").at(-2)!;
     if(Object.hasOwn(malformed,space))return Response.json(malformed[space]);
+    if(space==="references")return Response.json({messages:[{...second,attachment:Object.values(references)}]});
     if(space==="many")return Response.json({messages:Array(10).fill(msg),nextPageToken:"more"});
     if(space==="repeat"){
       const row={...second,attachment:[{contentName:"photo.png",attachmentDataRef:{resourceName:"photo"}}]};
@@ -212,6 +227,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.includes("/empty/"))return Response.json({});
     return Response.json(q.has("pageToken")?{messages:[second]}:{messages:[msg],nextPageToken:"next"});
   }
+  if(path.endsWith("/typed-files"))return Response.json({...second,attachment:Object.values(references)});
   if(path.endsWith("/badfiles"))return Response.json(malformed.badfiles.messages[0]);
   if(path.endsWith("/nullfile"))return Response.json(malformed.nullfile.messages[0]);
   if(path.endsWith("/m1"))return Response.json(msg);
@@ -259,6 +275,10 @@ async function check(args:string[],options:any={},seed:any=null){
   count++;
 }
 try{
+  for(const format of ["text","json"]){
+    for(const space of ["references","badtitle","badname"])await check(["list","--space",space,"--format",format]);
+    await check(["get","typed-files","--space","team","--format",format]);
+  }
   for(const limit of ["0","bad","-0","10more"])
     await check(["list","--space","many","--limit",limit]);
   for(const limit of ["-1","-2abc","-123456789012345678901","0","NaN","2.5","", "+2"])
@@ -315,12 +335,13 @@ try{
   for(const args of [
     ...["2024-01-01T00:00","2024-01-01T02:00:00+0200","2023-02-29","2023-12-31T24:00Z","2023-10-29T02:30:00","2023-03-26T02:30:00","2023-12","2023"].map(since=>["attachments","--space","team","--since",since,"--until","2024-01-03","--dry-run"]),
     ...Object.keys(malformed).map(space=>["attachments","--space",space,"--dry-run"]),
+    ["attachments","--space","references","--dry-run"],["attachments","--space","references"],
     ["attachments","--space","pipeline"],["attachments","--space","repeat"],["attachments","--space","repeat","--dry-run"],
     ["attachments","--space","sparse"],["attachments","--space","sparse","--dry-run"],
     ["attachments","--space","team","--dry-run"],["attachments","--space","team","--format","json"],
     ["attachments","--space","empty"],["attachments","--space","partial"],["attachments","--space","partial","--format","json"],
     ["download","media/direct"],["download","forward"],["download","bad"],
-    ...[...driveCases,"one","two","native","none","restricted","missing"].map(id=>["download","spaces/team/messages/m1/attachments/"+id])
+    ...[...Object.keys(references),...driveCases,"one","two","native","none","restricted","missing"].map(id=>["download","spaces/team/messages/m1/attachments/"+id])
   ]){
     const dir=mkdtempSync("/tmp/chat-files-");
     const snapshot=()=>readdirSync(dir).sort().map(f=>[f,readFileSync(dir+"/"+f).toString("base64")]);
@@ -333,6 +354,11 @@ try{
     }});
     if(args.includes("pipeline"))verifyDownloads();
     assert.deepEqual(snapshot(),expected,args.join(" "));
+  }
+  for(const separator of ["\ufeff","\u0085"]){
+    const dir=mkdtempSync("/tmp/chat-grant-");
+    await check(["download","spaces/team/messages/m1/attachments/one","--out",dir+"/file"],
+      {scope:"https://www.googleapis.com/auth/chat.messages.readonly"+separator+"https://www.googleapis.com/auth/drive.readonly"});
   }
   const uploads=mkdtempSync("/tmp/chat-uploads-");
   for(const name of ["demo.MD","media.gif","no-ref","refused"])writeFileSync(uploads+"/"+name,Buffer.from([0,2,255,1,13,9,10]));

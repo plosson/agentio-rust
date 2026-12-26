@@ -1,5 +1,5 @@
 use super::*;
-use crate::attachment::{safe, unique};
+use crate::attachment::{filename, safe, unique};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex, mpsc},
@@ -37,12 +37,15 @@ fn get(api: &Client, route: &str, drive: bool) -> Result<Reply> {
             && safe_message(&raw, token)
             && safe_message(&v.to_string(), token)
         {
-            let detail = nonempty(&v["error"], "message")
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    String::from_utf16_lossy(&raw.encode_utf16().take(200).collect::<Vec<_>>())
-                });
-            msg.push_str(&format!(": {detail}"));
+            let message = &v["error"]["message"];
+            let detail = if js_truthy(message) {
+                js_label(message)
+            } else {
+                String::from_utf16_lossy(&raw.encode_utf16().take(200).collect::<Vec<_>>())
+            };
+            if safe_message(&detail, token) {
+                msg.push_str(&format!(": {detail}"));
+            }
         }
     }
     if drive && matches!(status, 401 | 403) {
@@ -60,7 +63,7 @@ struct Downloads<'a> {
 impl<'a> Downloads<'a> {
     fn new(ctx: &Context, chat: &'a Client, drive: &'a Client) -> Self {
         let allowed = nonempty(ctx.credentials, "scope").is_none_or(|s| {
-            s.split_whitespace().any(|scope| {
+            s.split(js_space).any(|scope| {
                 matches!(
                     scope,
                     "https://www.googleapis.com/auth/drive.readonly"
@@ -75,10 +78,13 @@ impl<'a> Downloads<'a> {
         }
     }
     fn open(&self, f: &Value) -> Result<(Reply, &'static str)> {
-        let Some(id) = nonempty(&f["driveDataRef"], "driveFileId") else {
-            if f["source"] != "DRIVE_FILE"
-                && let Some(resource) = nonempty(&f["attachmentDataRef"], "resourceName")
-            {
+        // A Drive reference takes precedence over an uploaded resource,
+        // even when a provider returns a numeric identifier.
+        let id = &f["driveDataRef"]["driveFileId"];
+        if !js_truthy(id) {
+            let resource = &f["attachmentDataRef"]["resourceName"];
+            if f["source"] != "DRIVE_FILE" && js_truthy(resource) {
+                let resource=resource.as_str().ok_or_else(||error(r#"resourceName.split is not a function. (In 'resourceName.split("/")', 'resourceName.split' is undefined)"#))?;
                 return Ok((
                     get(
                         self.chat,
@@ -97,9 +103,15 @@ impl<'a> Downloads<'a> {
                 "This profile was signed in without Drive access. {REAUTH}"
             )));
         }
-        let id = enc(id);
+        let id = enc(&js_label(id));
         const PREFIX: &str = "application/vnd.google-apps.";
-        let mut mime = text(f, "contentType").to_owned();
+        let mime_type = |value: &Value| -> Result<String> {
+            if !js_truthy(value) {
+                return Ok(String::new());
+            }
+            value.as_str().map(str::to_owned).ok_or_else(||error(r#"mimeType?.startsWith is not a function. (In 'mimeType?.startsWith("application/vnd.google-apps.")', 'mimeType?.startsWith' is undefined)"#))
+        };
+        let mut mime = mime_type(&f["contentType"])?;
         if !mime.starts_with(PREFIX) {
             let mut meta = get(
                 self.drive,
@@ -126,7 +138,7 @@ impl<'a> Downloads<'a> {
                 ));
             }
             if js_truthy(&info["mimeType"]) {
-                mime = info["mimeType"].as_str().ok_or_else(||error(r#"mimeType?.startsWith is not a function. (In 'mimeType?.startsWith("application/vnd.google-apps.")', 'mimeType?.startsWith' is undefined)"#))?.to_owned();
+                mime = mime_type(&info["mimeType"])?;
             }
         }
         if let Some(ty) = mime.strip_prefix(PREFIX) {
@@ -185,15 +197,19 @@ pub(super) fn one(ctx: &Context, api: &Client, drive: &Client) -> Result<()> {
         .open(&f)
         .map_err(|e| error(format!("Failed to download attachment: {}", e.1)))?;
     let explicit = a.get("out").filter(|s| !s.is_empty());
-    let mut dest = explicit
-        .map(String::from)
-        .unwrap_or_else(|| safe(text(&f, "contentName"), false));
+    let mut dest = match explicit {
+        Some(path) => path.to_owned(),
+        None if js_truthy(&f["contentName"]) => safe(filename(&f["contentName"])?, false),
+        None => "attachment".into(),
+    };
     if explicit.is_none() && !ext.is_empty() && !dest.to_lowercase().ends_with(&format!(".{ext}")) {
         dest.push_str(&format!(".{ext}"));
     }
     let n = crate::attachment::save(Path::new(&dest), res.body_mut().as_reader())?;
     println!("Saved: {dest}\nBytes: {n}");
-    opt(&f, "contentType", "Type");
+    if js_truthy(&f["contentType"]) {
+        println!("Type: {}", js_label(&f["contentType"]));
+    }
     Ok(())
 }
 const COLUMNS: [&str; 12] = [
@@ -219,9 +235,9 @@ fn sender(s: &Value) -> &str {
     if let Some(email) = nonempty(s, "email") {
         return email.split('@').next().unwrap_or(email);
     }
-    nonempty(s, "name")
-        .map(|v| v.trim_start_matches("users/"))
-        .unwrap_or("unknown")
+    let name = text(s, "name");
+    let id = name.strip_prefix("users/").unwrap_or(name);
+    if id.is_empty() { "unknown" } else { id }
 }
 
 const DOWNLOADS: usize = 4;
@@ -356,9 +372,11 @@ impl Export<'_> {
             let who = sender(&m["sender"]);
             let time = text(&m, "createTime");
             for f in items(&m, "attachment") {
-                let name = nonempty(f, "contentName")
-                    .or_else(|| text(f, "name").rsplit('/').next().filter(|s| !s.is_empty()))
-                    .unwrap_or("attachment");
+                let name = if let Some(value) = f.get("contentName") {
+                    filename(value)?
+                } else {
+                    attachment_tail(f)?.unwrap_or("attachment")
+                };
                 let base = unique(
                     &crate::attachment::message_filename(time, who, name),
                     &mut self.files.used.lock().unwrap(),
@@ -369,14 +387,14 @@ impl Export<'_> {
                 }
                 entry["attachmentName"] = f["name"].clone();
                 entry["contentName"] = name.into();
-                entry["contentType"] = text(f, "contentType").into();
-                entry["source"] = nonempty(f, "source")
-                    .unwrap_or(if f["driveDataRef"].is_object() {
-                        "DRIVE_FILE"
+                entry["contentType"] = f.get("contentType").cloned().unwrap_or_else(|| "".into());
+                entry["source"] = f.get("source").cloned().unwrap_or_else(|| {
+                    if f["driveDataRef"].is_object() {
+                        "DRIVE_FILE".into()
                     } else {
-                        "UPLOADED_CONTENT"
-                    })
-                    .into();
+                        "UPLOADED_CONTENT".into()
+                    }
+                });
                 entry["savedPath"] =
                     json!(crate::cli::paths::normalized(self.files.dir.join(&base)));
                 entry["status"] = "planned".into();
@@ -410,24 +428,32 @@ impl Export<'_> {
         }
         let dir = self.files.dir;
         let entries = self.entries;
-        let (jsonfile, csvfile) = crate::attachment::manifests(dir, &COLUMNS, &entries)?;
+        let total = entries.len();
         let saved = entries.iter().filter(|e| e["status"] == "saved").count();
+        let failed = entries.iter().filter(|e| e["status"] == "failed").count();
         let failures = entries
             .iter()
             .filter(|e| e["status"] == "failed")
+            .take(20)
+            .map(|entry| {
+                format!(
+                    "  {} ({}): {}",
+                    text(entry, "contentName"),
+                    text(entry, "messageName"),
+                    text(entry, "error")
+                )
+            })
             .collect::<Vec<_>>();
-        let failed = failures.len();
+        let (jsonfile, csvfile) = crate::attachment::manifests(dir, &COLUMNS, entries)?;
         if as_json {
             println!(
                 "{:#}",
-                json!({"outDir":dir,"messagesScanned":self.scanned,"messagesWithAttachments":self.with,"attachments":entries.len(),"saved":saved,"failed":failed,"manifestJson":jsonfile,"manifestCsv":csvfile})
+                json!({"outDir":dir,"messagesScanned":self.scanned,"messagesWithAttachments":self.with,"attachments":total,"saved":saved,"failed":failed,"manifestJson":jsonfile,"manifestCsv":csvfile})
             );
         } else {
             println!(
                 "Messages scanned: {}\nMessages with attachments: {}\nAttachments: {}",
-                self.scanned,
-                self.with,
-                entries.len()
+                self.scanned, self.with, total
             );
             if self.files.dry {
                 println!("Dry run: nothing downloaded");
@@ -442,13 +468,8 @@ impl Export<'_> {
             );
             if failed > 0 {
                 println!("\nFailures:");
-                for entry in failures.iter().take(20) {
-                    println!(
-                        "  {} ({}): {}",
-                        text(entry, "contentName"),
-                        text(entry, "messageName"),
-                        text(entry, "error")
-                    );
+                for line in failures {
+                    println!("{line}");
                 }
                 if failed > 20 {
                     println!("  … {} more in the manifest", failed - 20);

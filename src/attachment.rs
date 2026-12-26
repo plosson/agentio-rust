@@ -1,9 +1,15 @@
 //! Naming and output rules shared by Slack, Google Chat and Gmail downloads.
-use crate::cli::{Result, js_space, paths};
+use crate::cli::{Error, Result, js_json, js_label, js_space, paths};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
+
+/// Only strings can be normalized into filesystem names. A typed API
+/// value can still be displayed in a message without becoming a path.
+pub(crate) fn filename(value: &Value) -> Result<&str> {
+    value.as_str().ok_or_else(|| Error("UNKNOWN_ERROR",r#"input.normalize is not a function. (In 'input.normalize("NFC")', 'input.normalize' is undefined)"#.into()))
+}
 
 pub(crate) fn safe(raw: &str, sender: bool) -> String {
     let cleaned = raw
@@ -95,9 +101,8 @@ pub(crate) fn save_in_existing_dir(path: &Path, mut source: impl std::io::Read) 
 
 fn csv(v: &Value) -> String {
     let s = match v {
-        Value::String(s) => s.clone(),
         Value::Null => String::new(),
-        _ => v.to_string(),
+        _ => js_label(v),
     };
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
@@ -108,10 +113,10 @@ fn csv(v: &Value) -> String {
 pub(crate) fn manifests(
     dir: &Path,
     columns: &[&str],
-    entries: &[Value],
+    entries: Vec<Value>,
 ) -> Result<(PathBuf, PathBuf)> {
     let mut body = format!("{}\n", columns.join(","));
-    for entry in entries {
+    for entry in &entries {
         body.push_str(
             &columns
                 .iter()
@@ -123,7 +128,7 @@ pub(crate) fn manifests(
     }
     let jsonfile = paths::normalized(dir.join("manifest.json"));
     let csvfile = paths::normalized(dir.join("manifest.csv"));
-    let mut json = serde_json::to_vec_pretty(entries).expect("JSON values serialize");
+    let mut json = js_json(&Value::Array(entries), true).into_bytes();
     json.push(b'\n');
     save(&jsonfile, json.as_slice())?;
     save(&csvfile, body.as_bytes())?;

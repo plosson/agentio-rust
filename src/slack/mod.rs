@@ -1,6 +1,6 @@
 use crate::{
     cli::*,
-    google::{items, opt, text},
+    google::{items, text},
     plugins::Context,
     profiles,
 };

@@ -1,5 +1,5 @@
 use super::*;
-use crate::attachment::{mkdir, safe, unique};
+use crate::attachment::{filename, mkdir, safe, unique};
 use std::path::{Path, PathBuf};
 
 pub(super) fn file(f: &Value) -> Value {
@@ -51,10 +51,6 @@ fn file_info(api: &Api, id: &str) -> Result<Value> {
             ))
         }
     }
-}
-
-fn filename(file: &Value) -> Result<&str> {
-    file["name"].as_str().ok_or_else(|| Error("UNKNOWN_ERROR",r#"input.normalize is not a function. (In 'input.normalize("NFC")', 'input.normalize' is undefined)"#.into()))
 }
 
 fn destination(out: Option<&str>, name: &str) -> Result<PathBuf> {
@@ -116,13 +112,18 @@ fn store_response(
 pub(super) fn download(api: &Api, a: &Args) -> Result<()> {
     let id = canvases::file_id(a.arg(0)?.trim_matches(js_space))?;
     let info = file_info(api, &id)?;
-    let path = destination(a.get("out"), filename(&info)?)?;
+    let path = destination(a.get("out"), filename(&info["name"])?)?;
     let (n, f) = save(api, &info, &path)?;
     if a.has("json") {
-        println!("{:#}", json!({"path":path,"bytes":n,"file":f}))
+        println!(
+            "{}",
+            js_json(&json!({"path":path,"bytes":n,"file":f}), true)
+        )
     } else {
         println!("Saved: {}\nBytes: {n}", path.display());
-        opt(&f, "mimetype", "Type")
+        if js_truthy(&f["mimetype"]) {
+            println!("Type: {}", js_label(&f["mimetype"]));
+        }
     }
     Ok(())
 }
@@ -174,7 +175,8 @@ fn visit_files<'a>(
                 .find(|s| !s.is_empty())
                 .unwrap_or("unknown");
             for f in files {
-                let base = crate::attachment::message_filename(&time, sender, filename(f)?);
+                let base =
+                    crate::attachment::message_filename(&time, sender, filename(&f["name"])?);
                 let name = unique(&base, &mut used);
                 let path = absolute.join(name);
                 let mut e = json!({"conversationId":c["id"],"conversation":c["name"],"messageTs":m["ts"],"time":time});
@@ -295,21 +297,22 @@ pub(super) fn export(api: &Api, a: &Args, data: &Value) -> Result<bool> {
         "bytes",
         "error",
     ];
-    let (j, f) = crate::attachment::manifests(dir, &fields, &entries)?;
+    let total = entries.len();
+    let (j, f) = crate::attachment::manifests(dir, &fields, entries)?;
     if a.has("json") {
         println!(
             "{:#}",
-            json!({"outDir":dir,"messagesScanned":scan,"messagesWithFiles":with,"files":entries.len(),"saved":saved,"failed":failed,"skipped":skipped,"manifestJson":j,"manifestCsv":f})
+            json!({"outDir":dir,"messagesScanned":scan,"messagesWithFiles":with,"files":total,"saved":saved,"failed":failed,"skipped":skipped,"manifestJson":j,"manifestCsv":f})
         )
     } else {
         let (verb, n) = if a.has("dry-run") {
-            ("Would save", entries.len() - skipped)
+            ("Would save", total - skipped)
         } else {
             ("Saved", saved)
         };
         println!(
             "{verb} {n} of {} from {} into {}",
-            plural(entries.len(), "file"),
+            plural(total, "file"),
             plural(with, "message"),
             dir.display()
         );

@@ -45,7 +45,7 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
         return Ok(());
     }
     if a.has("json") {
-        println!("{data:#}");
+        println!("{}", js_json(&data, true));
         return Ok(());
     }
     println!("{}", render(&data));
@@ -84,7 +84,7 @@ fn body(m: &Value, indent: usize) -> String {
         .chain(
             items(m, "files")
                 .iter()
-                .map(|f| format!("[file: {}]", text(f, "name"))),
+                .map(|f| format!("[file: {}]", js_field(f, "name"))),
         )
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
