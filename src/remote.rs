@@ -67,7 +67,15 @@ fn profile_rows<'a>(listing: &'a Value, path: &[&str]) -> Result<&'a [Value]> {
     }
     let rows = listing["profiles"]
         .as_array()
-        .ok_or_else(|| config("Invalid profile listing"))?;
+        .ok_or_else(|| {
+            let (method, callback) = if inventory {
+                ("map", "(profile) => profile.service")
+            } else {
+                ("filter", "(r) => r.service === service")
+            };
+            let expression = format!("(await remoteProfiles()).{method}");
+            Error("UNKNOWN_ERROR",format!("{expression} is not a function. (In '{expression}({callback})', '{expression}' is undefined)"))
+        })?;
     if let Some(row) = rows.iter().find(|row| row.is_null()) {
         return Err(js_missing_object(
             Some(row),
@@ -479,6 +487,16 @@ impl Hub {
                 }
                 continue;
             };
+            // Match profilesOf when importing the hub listing for this
+            // invocation. Older hubs can return non-text descriptions.
+            let mut entry = p.clone();
+            if let Some(fields) = entry.as_object_mut() {
+                fields.retain(|k, v| match k.as_str() {
+                    "readOnly" => js_truthy(v),
+                    "description" => v.as_str().is_some_and(|s| !s.is_empty()),
+                    _ => true,
+                });
+            }
             data["config"]["profiles"]
                 .as_object_mut()
                 .unwrap()
@@ -486,7 +504,7 @@ impl Hub {
                 .or_insert(json!([]))
                 .as_array_mut()
                 .unwrap()
-                .push(p.clone());
+                .push(entry);
         }
         let manage = listing["canManageProfiles"] == true;
         let ids: Vec<_> = if crate::plugins::safe_mode() {

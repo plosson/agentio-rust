@@ -135,11 +135,7 @@ pub fn list(svc: &str, a: &Args, entries: &[Value], source: Listing<'_>) -> Resu
             .collect(),
     };
     for (&(id, e), result) in sorted.iter().zip(results) {
-        let ro = if e["readOnly"] == true {
-            " [read-only]"
-        } else {
-            ""
-        };
+        let ro = read_only_marker(e);
         let desc = description_suffix(e);
         let extra = match result {
             Ok(info) => info,

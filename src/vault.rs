@@ -133,9 +133,7 @@ pub fn profiles(data: &Value, order: &Value, filter: Option<&str>) -> Option<Str
         });
         for e in entries {
             let mut line = format!("  {}", name(e)?);
-            if e["readOnly"] == true {
-                line.push_str(" [read-only]");
-            }
+            line.push_str(crate::profiles::read_only_marker(e));
             line.push_str(&crate::profiles::description_suffix(e));
             lines.push(line);
         }

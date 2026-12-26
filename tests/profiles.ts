@@ -30,8 +30,8 @@ const clients=["bun","rust"].map((kind)=>{
   const seed=Bun.spawnSync(["bun","-e",`
     import {updateVault} from "../src/vault/vault";
     await updateVault(v=>{
-      v.config.profiles.secrets=["legacy",{name:"flag",readOnly:false,extra:"keep"}];
-      v.credentials.secrets={legacy:{values:{}},flag:{values:{}},orphan:{values:{}},stray:{values:{}}};
+      v.config.profiles.secrets=["legacy",{name:"flag",readOnly:false,extra:"keep"},{name:"imported",readOnly:1}];
+      v.credentials.secrets={legacy:{values:{}},flag:{values:{}},imported:{values:{}},orphan:{values:{}},stray:{values:{}}};
       v.config.profiles.notes=["empty"];
       v.config.apiKeys=[{id:"fixture",name:"fixture",allowedProfiles:["secrets/legacy","secrets/legacy","notes/empty"]}];
       v.config.profiles.retired=[{name:"old"}];
@@ -64,6 +64,15 @@ function compare(command:string|string[],mode="local"){
 }
 try{
   const empty=["secrets","list","--profile",""];
+  // Imported labels and actual local write checks follow different
+  // upstream rules. Exercise both, then verify an explicit restriction.
+  assert.match(compare("profile list secrets").out,/imported \[read-only\]/);
+  assert.equal(compare("secrets set EXAMPLE sample --profile imported").status,0);
+  assert.equal(compare("secrets profile update --profile imported --read-only").status,0);
+  const denied=compare("secrets set EXAMPLE replaced --profile imported");
+  assert.notEqual(denied.status,0);
+  for(const client of clients)assert.equal((await client.state()).credentials.secrets.imported.values.EXAMPLE,"sample");
+  compare("profile remove secrets imported");
   compare(empty);
   compare("secrets profile update --profile flag --no-read-only");
   compare(["secrets","profile","update","--profile","legacy","--description","  "]);

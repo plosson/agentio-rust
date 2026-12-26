@@ -29,7 +29,8 @@ function grant(service:string,name:string){
  return creds[service];
 }
 const profiles=Object.keys(creds).flatMap(service=>names.map((name,i)=>({
-  service,name,readOnly:i===3,hasCredentials:i!==0,description:i===5?"example":undefined
+  service,name,readOnly:[1,"false",0,true,null,[],{}][i],hasCredentials:i!==0,
+  description:[null,0,42,["legacy","text"],{}, "example",false][i]
 })));
 let large=false,release:()=>void=()=>{},stalled=false;
 let mixed=false,active=0,peak=0,calls:string[]=[];
@@ -99,6 +100,7 @@ try{
  assert.equal(seed.exitCode,0,seed.stderr.toString());
  for(const remote of [false,true]){
    await compare(["profile","list","github"],remote);
+   await compare(["profile","list"],remote);
    for(const service of Object.keys(creds)){
      const result=await compare([service,"profile","list","--strict"],remote);
      assert.equal(result.status,0,result.err);

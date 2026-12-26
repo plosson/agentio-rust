@@ -171,6 +171,8 @@ try{
    invalidJson:()=>new Response("<html>Proxy error</html>"),
    missingProfiles:()=>Response.json({}),
    nullProfiles:()=>Response.json({profiles:null}),
+   objectProfiles:()=>Response.json({profiles:{legacy:[]}}),
+   stringProfiles:()=>Response.json({profiles:"legacy"}),
    nullRow:()=>Response.json({profiles:[null]}),
    deniedMalformed:()=>Response.json({canManageProfiles:false}),
    rejected:()=>Response.json({error:"Rejected"},{status:401}),

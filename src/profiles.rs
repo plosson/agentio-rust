@@ -5,12 +5,23 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+// A display marker follows the stored value's truthiness. Local write
+// authorization uses the separate strict boolean check in the plugin host.
+pub(crate) fn read_only_marker(entry: &Value) -> &'static str {
+    if js_truthy(&entry["readOnly"]) {
+        " [read-only]"
+    } else {
+        ""
+    }
+}
+
 pub(crate) fn description_suffix(entry: &Value) -> String {
-    entry["description"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(|s| format!(" — {s}"))
-        .unwrap_or_default()
+    let desc = &entry["description"];
+    if js_truthy(desc) {
+        format!(" — {}", js_label(desc))
+    } else {
+        String::new()
+    }
 }
 
 pub fn resolve<'a>(data: &'a Value, svc: &str, a: &Args) -> Result<&'a Value> {

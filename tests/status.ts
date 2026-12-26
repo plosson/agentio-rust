@@ -37,10 +37,12 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path==="/v1/profiles"){
     if(mode.startsWith("listing-"))return failure(mode.slice(8),401);
+    if(mode==="object")return Response.json({profiles:{legacy:[]}});
+    if(mode==="string")return Response.json({profiles:"legacy"});
     if(mode==="imported")return Response.json({profiles:[
       {service:"secrets",name:"shared",hasCredentials:false,description:"first"},
       {service:"secrets",name:"shared",hasCredentials:true,description:"second",readOnly:true},
-      {service:"secrets",name:"old",hasCredentials:1,readOnly:1},
+      {service:"secrets",name:"old",hasCredentials:1,readOnly:1,description:42},
       {service:"secrets",name:"empty",hasCredentials:0,readOnly:0},
       {service:"orphan",name:"shared",hasCredentials:false}
     ]});
@@ -81,6 +83,8 @@ try{
     import {updateVault} from "../src/vault/vault";
     await updateVault(v=>{
       v.config.profiles.secrets=[
+        {name:"imported",description:42,readOnly:1},
+        {name:"array",description:["a","b"],readOnly:"false"},
         {name:"blank",description:"",readOnly:false},
         {name:"🌿",description:"label\\ufeff",readOnly:true},
         {name:"other",description:"note\\u0085"}
@@ -93,7 +97,7 @@ try{
     mode="local metadata";await compare(flags,{});
     mode="locked";await compare(flags,{AGENTIO_PASSPHRASE:"wrong"});
     mode="bad-token";await compare(flags,{AGENTIO_TOKEN:"bad"});
-    for(mode of ["","imported","legacy","listing-AUTH_FAILED","listing-VAULT_LOCKED","listing-RATE_LIMITED",
+    for(mode of ["","imported","object","string","legacy","listing-AUTH_FAILED","listing-VAULT_LOCKED","listing-RATE_LIMITED",
       ...(!flags.includes("--no-test")?["no-store","PERMISSION_DENIED","TOKEN_EXPIRED","AUTH_EXPIRED","AUTH_FAILED","RATE_LIMITED","VAULT_LOCKED","NOT_FOUND"]:[])]){
       await compare(flags,{AGENTIO_TOKEN:token});
     }

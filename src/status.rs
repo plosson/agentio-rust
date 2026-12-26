@@ -225,14 +225,6 @@ fn collect(
                 other => other,
             };
             let mut row = row(entry, name);
-            if matches!(source, Source::Remote(..)) {
-                let fields = row.as_object_mut().unwrap();
-                fields.retain(|k, v| match k.as_str() {
-                    "readOnly" => js_truthy(v),
-                    "description" => v.as_str().is_some_and(|s| !s.is_empty()),
-                    _ => true,
-                });
-            }
             let missing = match source {
                 Source::Remote(..) => !stored.as_ref().unwrap().contains(name),
                 Source::Local(st) => {
