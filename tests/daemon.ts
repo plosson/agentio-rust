@@ -35,6 +35,39 @@ compare(["start","--host","\ufeff "],{AGENTIO_PASSPHRASE:"wrong"});
 compare(["start","--json"],{AGENTIO_DAEMON_PORT:"http"});
 compare(["start","--json"],{AGENTIO_DAEMON_HOST:"   "});
 compare(["start","--json","--port","0"],{AGENTIO_PASSPHRASE:"wrong"});
+// A supervisor can cancel a restart during vault unlock. The current
+// daemon must remain discoverable, and no new URL should be announced.
+async function interruptStartup(cmd:string[],signal:"SIGTERM"|"SIGINT",password:string){
+  const original=JSON.stringify({pid:process.pid,url:"http://127.0.0.1:1",token:"previous-owner"});
+  writeFileSync(record,original,{mode:0o600});
+  const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],
+    {env:{...env,AGENTIO_PASSPHRASE:password}});
+  const timer=setTimeout(()=>child.kill("SIGKILL"),6000);
+  const exit=once(child,"close");
+  let err="",out="",sent=false;
+  child.stdout!.on("data",chunk=>out+=chunk);
+  child.stderr!.on("data",chunk=>{
+    err+=chunk;
+    if(!sent && err.includes("daemon starting")){
+      sent=true;
+      setTimeout(()=>child.kill(signal),8);
+    }
+  });
+  try{
+    assert.equal((await exit)[0],0,err);
+    assert(sent);
+    assert.deepEqual(out.trim().split("\n").map(line=>JSON.parse(line)),[{v:1,event:"stopped"}]);
+    assert.equal(readFileSync(record,"utf8"),original);
+    assert(!err.includes("previous-owner")&&!err.includes(phrase));
+    assert(err.includes("Received "+signal)&&err.includes("Daemon stopped"));
+    return err.replace(pidLine,"PID");
+  }finally{clearTimeout(timer);rmSync(record,{force:true})}
+}
+for(const [signal,password] of [["SIGINT",phrase],["SIGTERM","wrong"]] as const){
+  const expected=await interruptStartup(reference,signal,password);
+  assert.equal(await interruptStartup(rust,signal,password),expected);
+  checks++;
+}
 // Starting an unlocked daemon only reads the atomically replaced vault.
 for(const cmd of [reference,rust])await holdWriter(config,async()=>{
   const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],
@@ -203,6 +236,8 @@ async function exercise(cmd:string[],mode:string){
       }
       assert(!log.includes(token)&&!log.includes("test-value"));
       if(mode==="override")writeFileSync(record,JSON.stringify({pid:process.pid,url}));
+      if(mode==="malformed")writeFileSync(record,JSON.stringify({pid,url:null}));
+      if(mode==="decimal")writeFileSync(record,JSON.stringify({pid,url}).replace('"pid":'+pid,'"pid":'+pid+'.0'));
     }
     const signal=mode==="override"?"SIGINT":"SIGTERM";
     child.kill(signal);
@@ -213,16 +248,55 @@ async function exercise(cmd:string[],mode:string){
     assert(!log.includes(phrase));
     assert(log.includes("Daemon API listening on "+(mode==="default"?"0.0.0.0":"127.0.0.1")+":"+new URL(base).port));
     if(mode==="unrecorded")assert(log.includes("Could not record the daemon address"));
-    if(mode==="override"||mode==="unrecorded"){
+    if(mode==="override"||mode==="malformed"||mode==="unrecorded"){
       assert(existsSync(record));rmSync(record,{recursive:true});
     } else assert(!existsSync(record));
     return events;
   } finally {clearTimeout(timer);if(child.exitCode===null)child.kill("SIGKILL");}
 }
-for(const mode of ["default","env","override","unrecorded"]){
+for(const mode of ["default","env","override","unrecorded","malformed","decimal"]){
   const expected=await exercise(reference,mode);
   const actual=await exercise(rust,mode);
   assert.deepEqual(actual,expected);
 }
+// A rolling restart can overlap the old daemon. A crash can also
+// leave an otherwise well-formed record pointing to a dead process.
+async function restart(cmd:string[]){
+  const children=new Set<ReturnType<typeof spawn>>();
+  async function start(){
+    const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{env});
+    children.add(child);
+    const exit=once(child,"exit"),lines=createInterface({input:child.stdout!});
+    const timer=setTimeout(()=>child.kill("SIGKILL"),12000);
+    exit.then(()=>{children.delete(child);clearTimeout(timer);lines.close()});
+    const [line]=await Promise.race([once(lines,"line"),exit.then(()=>{throw Error("unexpected exit")})]);
+    const info=JSON.parse(readFileSync(record,"utf8"));
+    assert.equal(info.pid,child.pid);
+    assert.equal(info.url,JSON.parse(line).url);
+    return {child,exit,info};
+  }
+  const status=()=>JSON.parse(cli(cmd,["daemon","status","--json"]).out);
+  try{
+    const old=await start(),next=await start();
+    assert(old.info.token!==next.info.token);
+    old.child.kill("SIGTERM");
+    assert.equal((await old.exit)[0],0);
+    assert.equal(status().url,next.info.url);
+    assert(JSON.parse(readFileSync(record,"utf8")).token===next.info.token);
+    next.child.kill("SIGKILL");
+    await next.exit;
+    assert(existsSync(record));
+    assert.equal(status().running,false);
+    const recovered=await start();
+    assert(recovered.info.token!==next.info.token);
+    const health=status();
+    assert.equal(health.url,recovered.info.url);
+    assert(health.running);
+    recovered.child.kill("SIGTERM");
+    assert.equal((await recovered.exit)[0],0);
+    assert(!existsSync(record));
+  }finally{for(const child of children)child.kill("SIGKILL")}
+}
+for(const cmd of [reference,rust])await restart(cmd);
 rmSync(home,{recursive:true,force:true});
-console.log("Matched "+checks+" daemon CLI cases and 4 lifecycle scenarios with owner requests");
+console.log("Matched "+checks+" daemon CLI cases and 6 lifecycle scenarios, overlapping starts and crash recovery");

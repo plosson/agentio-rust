@@ -487,15 +487,19 @@ fn log(json: bool, message: &str) {
     }
 }
 
-fn clear_record(record: &Path) {
-    if paths::test_writable(record, "daemon record").is_ok()
-        && fs::read(record)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .is_some_and(|v| v["pid"] == std::process::id())
-    {
-        let _ = fs::remove_file(record);
+fn shutdown(json: bool, signal: usize, cleanup: impl FnOnce()) -> Result<()> {
+    let name = if signal == signal_hook::consts::SIGINT as usize {
+        "SIGINT"
+    } else {
+        "SIGTERM"
+    };
+    log(json, &format!("\nReceived {name}, shutting down..."));
+    cleanup();
+    log(json, "Daemon stopped");
+    if json {
+        println!("{}", json!({"v":1,"event":"stopped"}))
     }
+    Ok(())
 }
 
 pub fn run(
@@ -509,7 +513,6 @@ pub fn run(
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    let record = home.join("daemon.json");
     let json = a.has("json");
     if a.path[1] == "status" {
         client::status(home, json);
@@ -522,26 +525,37 @@ pub fn run(
         )
     })?;
     let (host, port) = address::resolve(a)?;
-    log(
-        json,
-        &format!("agentio-daemon starting (PID {})", std::process::id()),
-    );
     let stopping = Arc::new(AtomicUsize::new(0));
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register_usize(signal, stopping.clone(), signal as usize)?;
     }
+    log(
+        json,
+        &format!("agentio-daemon starting (PID {})", std::process::id()),
+    );
     let mut selected = Path::new(path).to_owned();
     let mut usage = crate::usage::Recorder::default();
     let mut modified = stamp(&selected);
-    let data = if let Some(pw) = password.as_deref() {
-        let data = Store::read_snapshot(home, &selected, pw)?;
-        log(json, "Vault unlocked from AGENTIO_PASSPHRASE");
-        Some(data)
-    } else {
-        log(json, "Vault is locked");
-        None
-    };
+    // A shutdown requested while opening the vault takes precedence
+    // over the unlock result. Do not bind or publish a cancelled restart.
+    let snapshot = password
+        .as_deref()
+        .map(|pw| Store::read_snapshot(home, &selected, pw))
+        .transpose();
+    let signal = stopping.load(Ordering::Relaxed);
+    if signal != 0 {
+        return shutdown(json, signal, || {});
+    }
+    let data = snapshot?;
     let unlocked = data.is_some();
+    log(
+        json,
+        if unlocked {
+            "Vault unlocked from AGENTIO_PASSPHRASE"
+        } else {
+            "Vault is locked"
+        },
+    );
     let server = Server::http((host.as_str(), port)).map_err(|e| config(format!(
         "Cannot listen on {host}:{port}: {e}\nSuggestion: Pick another port with --port (0 picks a free one), or stop what is using it"
     )))?;
@@ -561,18 +575,23 @@ pub fn run(
         limits: Default::default(),
         bad_tokens: Default::default(),
     };
-    let info = json!({"url":url,"pid":std::process::id(),"token":state.sessions.token});
-    if let Err(Error(_, message)) = paths::test_writable(&record, "daemon record")
-        .and_then(|_| crate::store::private(&record, format!("{info}\n").as_bytes(), false))
-    {
-        eprintln!("Could not record the daemon address: {message}");
+    let signal = stopping.load(Ordering::Relaxed);
+    if signal != 0 {
+        return shutdown(json, signal, || drop(server));
+    }
+    let registration = match client::Registration::publish(home, &url, &state.sessions.token) {
+        Ok(record) => Some(record),
+        Err(Error(_, message)) => {
+            eprintln!("Could not record the daemon address: {message}");
+            None
+        }
+    };
+    let signal = stopping.load(Ordering::Relaxed);
+    if signal != 0 {
+        return shutdown(json, signal, || drop((server, registration)));
     }
     if json {
-        let listening = json!({"v":1,"event":"listening","url":url,"locked":!unlocked});
-        if let Err(error) = streams::progress(&listening) {
-            clear_record(&record);
-            return Err(error);
-        }
+        streams::progress(&json!({"v":1,"event":"listening","url":url,"locked":!unlocked}))?;
     }
     passkeys::page_on_boot(home, unlocked, json);
     log(json, "Daemon ready");
@@ -845,24 +864,15 @@ pub fn run(
             state.admin.cookie.take(),
         );
     }
-    let signal = if stopping.load(Ordering::Relaxed) == signal_hook::consts::SIGINT as usize {
-        "SIGINT"
-    } else {
-        "SIGTERM"
-    };
-    log(json, &format!("\nReceived {signal}, shutting down..."));
-    drop(server);
-    usage.close();
-    drop(keepalive);
-    drop(pending);
-    state.sessions.shutdown(home);
-    state.admin.lock();
-    clear_record(&record);
-    log(json, "Daemon stopped");
-    if json {
-        println!("{}", json!({"v":1,"event":"stopped"}))
-    }
-    Ok(())
+    shutdown(json, stopping.load(Ordering::Relaxed), || {
+        drop(server);
+        usage.close();
+        drop(keepalive);
+        drop(pending);
+        state.sessions.shutdown(home);
+        state.admin.lock();
+        drop(registration);
+    })
 }
 
 fn cannot_manage() -> Error {

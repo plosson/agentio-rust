@@ -23,6 +23,9 @@ function probe(port:number){
       case "/slow/health":await Bun.sleep(2000);break;
       case "/legacy/health":return Response.json({locked:1,uptime:null});
       case "/missing/health":return Response.json({});
+      case "/decimal/health":return new Response('{"locked":false,"uptime":60.0}');
+      case "/large/health":return new Response('{"locked":false,"uptime":9007199254740993}');
+      case "/fraction/health":return new Response('{"locked":true,"uptime":1e-6}');
       case "/false/health":return Response.json(false);
       case "/zero/health":return Response.json(0);
       case "/blank/health":return Response.json("");
@@ -59,7 +62,7 @@ try{
     fractional:JSON.stringify({...record,pid:process.pid+.5}),
     decimal:JSON.stringify(record).replace('"pid":'+process.pid,'"pid":'+process.pid+'.0')
   }))await compare(label,raw,args.slice(0,1));
-  for(const label of ["locked","redirect","unavailable","empty","broken","bom","legacy","missing","false","zero","blank","null","slow"]){
+  for(const label of ["decimal","large","fraction","locked","redirect","unavailable","empty","broken","bom","legacy","missing","false","zero","blank","null","slow"]){
     await compare(label,JSON.stringify({...record,url:record.url+"/"+label}),label==="slow"?args.slice(0,1):args);
   }
   await compare("loop",JSON.stringify({...record,url:record.url+"/loop"}),args.slice(0,1));
