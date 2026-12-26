@@ -501,7 +501,7 @@ pub static REGISTRY: &[Service] = &[
         handler: CommandHandler::Service(crate::spotify::run),
         refresh: Some(crate::spotify::refresh),
         reauthenticate: Some(crate::spotify::renew),
-        validate: Validator::Summary(crate::spotify::validate),
+        validate: Validator::Optional(crate::spotify::validate),
         private_fields: &["refreshToken"],
     }),
     Service::Profile(

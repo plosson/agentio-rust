@@ -71,6 +71,9 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push({path,method:req.method});
   if(rejected||scenario==="retry-fails"||(scenario==="rotate"&&calls.length===2))return Response.json({error:{status:401,message:"Token rejected"}},{status:401});
   if(scenario==="forbidden")return Response.json({error:{status:403,message:"Workspace denied"}},{status:403});
+  if(scenario.endsWith("missing-identity"))return Response.json({});
+  if(scenario==="only-name")return Response.json({display_name:"New account"});
+  if(scenario==="numeric-name")return Response.json({id:"owner",display_name:42});
   return Response.json({id:"owner",display_name:scenario==="no-scope"?null:"Demo"});
 }});
 const refused=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response("")}});
@@ -159,7 +162,7 @@ async function run(rust:boolean,args:string[],input:string){
   if(scenario==="local-deleted")assert(after===empty,"profile was recreated");
   else if(status!==0||remote)assert.equal(after===before,true,"unexpected local vault change");
   if(remote){
-    assert.equal(!!written,["remote-success","remote-deleted","remote-legacy"].includes(scenario));
+    assert.equal(!!written,["remote-success","remote-deleted","remote-legacy","remote-missing-identity"].includes(scenario));
     if(written){
       assert.equal(written.refreshToken,refresh);
       assert.equal(written.extra,"preserved");
@@ -227,6 +230,8 @@ try{
   for(const mode of ["ok","no-scope","invalid","bad","plain","forbidden","omit","refused","reset"]){
     for(const args of [add,renew])await compare(args,mode,["ok","no-scope"].includes(mode));
   }
+  for(const mode of ["missing-identity","remote-missing-identity","only-name","numeric-name"])await compare(renew,mode,true);
+  for(const mode of ["missing-identity","only-name","numeric-name"])await compare([...add,"--profile","demo"],mode,true);
   await compare(renew,"callback",true);
   await compare(renew,"local-deleted",false);
   await compare(renew,"local-edit",true);

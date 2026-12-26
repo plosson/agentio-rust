@@ -88,7 +88,7 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
         .trim_matches(js_space)
         .to_uppercase();
     let raw = api.get("/accounts")?;
-    let accounts = list_rows("accounts", &raw)?;
+    let accounts = list_rows("accounts", raw.as_ref())?;
     let source = accounts
         .iter()
         .find(|x| x["id"] == from)

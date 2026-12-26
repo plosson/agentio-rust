@@ -202,7 +202,8 @@ for(const args of reads){
  await compare(args);
  await compare([...args,"--format","json"]);
  if(args.length===1||args[1]==="list")await compare(args,"empty");
- else {await compare(args,"array-null",false);await compare(args,"no-body",false)}
+ else await compare(args,"array-null",false);
+ await compare(args,"no-body",false);
 }
 for(const status of ["400","401","403","404","429","502"])await compare(["accounts"],status,false);
 await compare(["transaction","t/x"]);
@@ -246,6 +247,7 @@ await compare([...pay,"--to","c"],"",false);
 await compare([...pay,"--to","cp"],"",false);
 await compare([...pay,"--to","missing","--reference","x"],"",false);
 await compare([...owned,"--from","missing"],"",false);
+await compare([...owned,"--force"],"no-body",false);
 await compare(external);
 await compare([...external,"--format","json","--to-account","acc","--title","Demo","--reason-code","work","--on","2027-01-01","--charge-bearer"," Debtor "]);
 await compare([...external,"--to-card","card","--charge-bearer","shared","--force","--request-id","ignored"]);

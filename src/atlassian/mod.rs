@@ -215,6 +215,10 @@ mod tests {
 }
 
 pub fn validate(id: &str, c: &Value) -> Result<Option<Value>> {
+    #[cfg(test)]
+    if let Some(base) = crate::status::fixture("") {
+        return validate_at(&base, id, c);
+    }
     validate_at("https://api.atlassian.com", id, c)
 }
 
@@ -233,6 +237,12 @@ fn validate_at(base: &str, id: &str, c: &Value) -> Result<Option<Value>> {
     };
     let response = if id == "jira" {
         let mut me = get("/rest/api/3/myself")?;
+        if me.status() == 204 {
+            return Err(Error(
+                "UNKNOWN_ERROR",
+                "Unexpected end of JSON input".into(),
+            ));
+        }
         if me.status().is_success() {
             let v = client::decode(me.body_mut(), 4 * 1024 * 1024, &[&token])?;
             if v.is_null() {

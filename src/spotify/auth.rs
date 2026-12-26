@@ -201,8 +201,15 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     if next["scopes"].as_array().is_some_and(Vec::is_empty) {
         next.as_object_mut().unwrap().remove("scopes");
     }
-    eprintln!("  Done ({})", text(&next, "displayName"));
-    Ok(profiles::merge_renewal(c, next))
+    eprintln!("  Done ({})", js_field(&next, "displayName"));
+    // The new /me response owns both identity fields. An omitted field
+    // must not be inherited from the previously authorized account.
+    let mut previous = c.clone();
+    if let Some(fields) = previous.as_object_mut() {
+        fields.remove("userId");
+        fields.remove("displayName");
+    }
+    Ok(profiles::merge_renewal(&previous, next))
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     eprintln!("\nSpotify Setup\n");
@@ -225,8 +232,9 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let c = signin(&id, a.has("read-only"), a.has("no-browser"), true)?;
     let name = text(&c, "userId").to_owned();
     let info = format!(
-        "Account: {} ({name})\nSign-in expires: {}\nTest with: agentio spotify account",
-        text(&c, "displayName"),
+        "Account: {} ({})\nSign-in expires: {}\nTest with: agentio spotify account",
+        js_field(&c, "displayName"),
+        js_field(&c, "userId"),
         expiry(&c)?.to_rfc3339_opts(SecondsFormat::Millis, true)
     );
     Ok(profiles::SetupResult::new(&name, c, Some(&info)))
@@ -257,8 +265,8 @@ pub(crate) fn expiry(c: &Value) -> Result<DateTime<Utc>> {
         .and_then(|d| d.checked_add_days(Days::new(182)))
         .ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid Date".into()))
 }
-pub fn validate(_: &str, c: &Value) -> Result<String> {
-    validate_with(&Api::new(c), c)
+pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
+    validate_with(&Api::new(c), c).map(|name| Some(Value::String(name)))
 }
 
 pub(super) fn validate_with(api: &Api, c: &Value) -> Result<String> {

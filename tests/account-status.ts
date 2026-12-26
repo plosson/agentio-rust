@@ -5,33 +5,52 @@ assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/account-status-"),phrase="temporary account probes";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
   AGENTIO_TOKEN:"",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
-const services=["github","slack","dropbox"];
+const services=["github","slack","dropbox","spotify","revolut","jira","confluence"];
 const scenarios=["normal","missing","blank","nil","false","number","array","object","empty","zero","null","bad","denied","forbidden","deniedNull","limited"];
+const additional:Record<string,string[]>={
+  spotify:["expired","warning","badDate","emptyIdentity","missingIdentity"],
+  jira:["fallback","siteOnly"],
+  revolut:["none","mixed"],
+};
+const cases=(service:string)=>scenarios.concat(additional[service]??[]);
 const profiles:any[]=[],credentials:any={},config:any={profiles:{}};
 for(const service of services){
   credentials[service]={};
   config.profiles[service]=[];
-  for(const name of scenarios){
+  for(const name of cases(service)){
     const token="synthetic-"+service+"-"+name;
     const profile={name,readOnly:true};
     profiles.push({service,...profile,hasCredentials:true});
     config.profiles[service].push(profile);
-    credentials[service][name]=service==="slack"?{type:"token",token}:{accessToken:token};
+    const common={accessToken:token,expiryDate:Date.now()+3600000};
+    credentials[service][name]=service==="slack"?{type:"token",token}:
+      service==="spotify"?{...common,authorizedAt:name==="badDate"?"invalid":
+        new Date(Date.now()-({expired:190,warning:177}[name]??0)*86400000).toISOString()}:
+      service==="revolut"?{...common,environment:"sandbox"}:
+      ["jira","confluence"].includes(service)?{...common,cloudId:"cloud",siteUrl:"https://site.example"}:common;
   }
 }
 let calls:any[]=[];
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=new URL(req.url).pathname;
-  calls.push([req.method,path,await req.text(),req.headers.get("authorization")]);
+  calls.push([req.method,path+new URL(req.url).search,await req.text(),req.headers.get("authorization")]);
   if(path==="/v1/profiles")return Response.json({profiles});
   if(path.startsWith("/v1/profiles/")){
     const [,,,service,name]=path.split("/");
     return Response.json({credentials:credentials[service][name],readOnly:true});
   }
-  const service={"/user":"github","/api/auth.test":"slack","/2/users/get_current_account":"dropbox"}[path];
+  const service={"/me":"spotify","/sandbox/api/1.0/accounts":"revolut",
+    "/ex/jira/cloud/rest/api/3/myself":"jira","/ex/jira/cloud/rest/api/3/project/search":"jira",
+    "/ex/confluence/cloud/wiki/api/v2/spaces":"confluence","/user":"github","/api/auth.test":"slack","/2/users/get_current_account":"dropbox"}[path];
   const auth=req.headers.get("authorization")!;
   const name=auth.split("-").at(-1)!;
   assert.equal(auth,"Bearer synthetic-"+service+"-"+name);
+  if(name==="expired")throw Error("Expired Spotify grant reached provider");
+  if(name==="emptyIdentity")return Response.json({display_name:"",id:""});
+  if(name==="missingIdentity"||name==="siteOnly")return Response.json({});
+  if(name==="fallback"&&path.endsWith("/myself"))return new Response(null,{status:403});
+  if(name==="none")return Response.json([]);
+  if(name==="mixed")return Response.json([{}, {currency:null}, {},{currency:""},{currency:"USD"},{currency:["USD"]},{currency:10},{currency:"10"}]);
   if(name==="empty")return new Response(null,{status:204});
   if(name==="zero")return new Response("");
   if(name==="null")return Response.json(null);
@@ -43,6 +62,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       {status,headers:{"retry-after":"0.001"}});
   }
   const value={normal:"sample",blank:"",nil:null,false:false,number:42,array:["a","b"],object:{a:true}}[name];
+  if(service==="spotify")return Response.json({display_name:value,id:"user"});
+  if(service==="jira")return Response.json({displayName:value,emailAddress:"me@example.org"});
+  if(service==="confluence")return Response.json({results:[]});
+  if(service==="revolut")return Response.json([{currency:value},{currency:"USD"},{currency:"AUD"},{currency:"USD"}]);
   if(service==="github")return Response.json({login:value});
   if(service==="slack")return Response.json({ok:true,user:value,team:value});
   return Response.json({email:value,account_type:{".tag":value}});
@@ -60,7 +83,7 @@ try{
       const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","status::comparison::probe_cli","--ignored","--nocapture"]:
         ["bun","--preload","./tests/account-status-preload.ts","../src/index.ts",...args];
       const child=Bun.spawn(cmd,{env:{...env,AGENTIO_TOKEN:remote?hub:"",STATUS_ARGS:JSON.stringify(args),
-        STATUS_PORT:String(server.port),SLACK_FIXTURE:server.url.origin},stdout:"pipe",stderr:"pipe",stdin:"ignore",timeout:30000});
+        STATUS_PORT:String(server.port),SLACK_FIXTURE:server.url.origin,SPOTIFY_AUTH_FIXTURE:server.url.origin,REVOLUT_FIXTURE:server.url.origin},stdout:"pipe",stderr:"pipe",stdin:"ignore",timeout:30000});
       const [stdout,err,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
       const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
       assert.equal(code,0,err);
@@ -72,15 +95,20 @@ try{
     if(flags.includes("--json")){
       const a=JSON.parse(actual.out).services,b=JSON.parse(expected.out).services;
       for(const service of services){
-        assert.equal(b[service].length,scenarios.length);
+        assert.equal(b[service].length,cases(service).length);
         for(const [i,row] of b[service].entries()){
           assert.deepEqual(a[service][i],row,service+" "+row.profile+" remote="+remote);
         }
       }
     }
+    for(const result of [actual,expected]){
+      assert(!result.calls.some(c=>c[3]==="Bearer synthetic-spotify-expired"));
+      const fallback=result.calls.filter(c=>c[3]==="Bearer synthetic-jira-fallback");
+      assert.equal(fallback.length,flags.includes("--no-test")?0:2);
+    }
     assert.deepEqual(actual.calls,expected.calls);
     assert.deepEqual(actual,expected);
     count+=profiles.length;
   }
-  console.log(count+" local and hub account status rows matched for GitHub, Slack and Dropbox");
+  console.log(count+" local and hub account status rows matched for "+services.join(", "));
 }finally{server.stop(true);rmSync(home,{recursive:true,force:true})}

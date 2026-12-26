@@ -117,9 +117,6 @@ impl<'a> Api<'a> {
         check_status(&mut res, receipt, self.token)?;
         Ok(res)
     }
-    fn call(&self, m: &str, p: &str, b: Value) -> Result<Value> {
-        self.json(m, p, b, None)
-    }
     // A missing object must fail before displaying a successful payment or
     // building a confirmation prompt from an empty record.
     fn object(&self, op: &str, path: &str, body: Value) -> Result<Value> {
@@ -131,15 +128,18 @@ impl<'a> Api<'a> {
             _ => "raw.id",
         };
         let method = if body.is_null() { "GET" } else { "POST" };
-        self.json(method, path, body, Some(field))
+        match self.call(method, path, body)? {
+            None => Err(missing("undefined", field)),
+            Some(Value::Null) => Err(missing("null", field)),
+            Some(value) => Ok(value),
+        }
     }
-    fn json(&self, m: &str, p: &str, b: Value, required: Option<&str>) -> Result<Value> {
+    // A 204 resolves to undefined in Bun. Preserve the distinction from a
+    // JSON null until the caller consumes or discards the response.
+    fn call(&self, m: &str, p: &str, b: Value) -> Result<Option<Value>> {
         let mut res = self.request(m, p, &b, false)?;
         if res.status() == 204 {
-            if let Some(field) = required {
-                return Err(missing("undefined", field));
-            }
-            return Ok(Value::Null);
+            return Ok(None);
         }
         let bytes = res
             .body_mut()
@@ -158,14 +158,9 @@ impl<'a> Api<'a> {
                 Error("UNKNOWN_ERROR", services::json_parse_error(&raw, &err))
             })?
         };
-        if let Some(field) = required
-            && value.is_null()
-        {
-            return Err(missing("null", field));
-        }
-        Ok(value)
+        Ok(Some(value))
     }
-    fn get(&self, p: &str) -> Result<Value> {
+    fn get(&self, p: &str) -> Result<Option<Value>> {
         self.call("GET", p, Value::Null)
     }
 }
@@ -177,8 +172,18 @@ fn missing(value: &str, field: &str) -> Error {
 }
 // Two list endpoints also accept a missing array in an envelope.
 // A malformed array must not be reported as a successful empty export.
-fn list_rows<'a>(op: &str, raw: &'a Value) -> Result<&'a [Value]> {
-    let null = |expr: &str| missing("null", expr);
+fn list_rows<'a>(op: &str, response: Option<&'a Value>) -> Result<&'a [Value]> {
+    let absent = |expr: &str| {
+        missing(
+            if response.is_none() {
+                "undefined"
+            } else {
+                "null"
+            },
+            expr,
+        )
+    };
+    let raw = response.unwrap_or(&Value::Null);
     let (rows, expression, mapper, first_field) = match op {
         "accounts" => (
             raw,
@@ -206,7 +211,7 @@ fn list_rows<'a>(op: &str, raw: &'a Value) -> Result<&'a [Value]> {
         ),
         "expenses" => {
             if raw.is_null() {
-                return Err(null("raw.expenses"));
+                return Err(absent("raw.expenses"));
             }
             let rows = if raw.is_array() {
                 raw
@@ -225,7 +230,7 @@ fn list_rows<'a>(op: &str, raw: &'a Value) -> Result<&'a [Value]> {
         }
         "drafts list" => {
             if raw.is_null() {
-                return Err(null(
+                return Err(absent(
                     r#"(await this.request("GET", `/payment-drafts${query}`)).payment_orders"#,
                 ));
             }
@@ -235,14 +240,14 @@ fn list_rows<'a>(op: &str, raw: &'a Value) -> Result<&'a [Value]> {
             }
             let rows = rows.as_array().ok_or_else(malformed)?;
             if rows.iter().any(Value::is_null) {
-                return Err(null("order.id"));
+                return Err(absent("order.id"));
             }
             return Ok(rows);
         }
         _ => return Err(malformed()),
     };
     if rows.is_null() {
-        return Err(null(&format!("{expression}.map")));
+        return Err(absent(&format!("{expression}.map")));
     }
     let rows = rows.as_array().ok_or_else(|| {
         let detail = format!(
@@ -252,7 +257,7 @@ fn list_rows<'a>(op: &str, raw: &'a Value) -> Result<&'a [Value]> {
         Error("UNKNOWN_ERROR", detail)
     })?;
     if rows.iter().any(Value::is_null) {
-        return Err(null(first_field));
+        return Err(absent(first_field));
     }
     Ok(rows)
 }
@@ -269,10 +274,25 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
         token: &token,
     }
     .get("/accounts")?;
-    let list = list_rows("accounts", &v)?;
-    let mut currencies = list.iter().map(|x| text(x, "currency")).collect::<Vec<_>>();
-    currencies.sort();
-    currencies.dedup();
+    let list = list_rows("accounts", v.as_ref())?;
+    // Set deduplicates primitive values before sorting by UTF-16. Objects
+    // have distinct identities and undefined sorts after all defined values.
+    let mut seen = std::collections::HashSet::new();
+    let mut currencies = list
+        .iter()
+        .map(|account| account.get("currency"))
+        .filter(|value| value.is_some_and(|v| v.is_object() || v.is_array()) || seen.insert(*value))
+        .collect::<Vec<_>>();
+    currencies.sort_by_cached_key(|value| {
+        (
+            value.is_none(),
+            value
+                .map(js_label)
+                .unwrap_or_default()
+                .encode_utf16()
+                .collect::<Vec<_>>(),
+        )
+    });
     Ok(format!(
         "{} - {} account(s): {}",
         text(c, "environment"),
@@ -280,7 +300,11 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
         if list.is_empty() {
             "no accounts".into()
         } else {
-            currencies.join(", ")
+            currencies
+                .into_iter()
+                .map(|v| v.filter(|c| !c.is_null()).map(js_label).unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(", ")
         }
     ))
 }
@@ -398,7 +422,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
             | "links list"
     ) {
         let raw = api.get(&path)?;
-        let list = list_rows(op, &raw)?;
+        let list = list_rows(op, raw.as_ref())?;
         Ok(list.iter().map(|v| output::map(op, v)).collect())
     } else {
         Ok(output::map(op, &api.object(op, &path, Value::Null)?))
