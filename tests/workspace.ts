@@ -26,7 +26,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=decodeURIComponent(u.pathname);
   const raw=await req.text();
-  calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),raw,auth:req.headers.get("authorization")});
+  calls.push({path,encodedPath:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),raw,auth:req.headers.get("authorization")});
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
   }
@@ -36,13 +36,38 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/prefixed"))return new Response("\ufeff"+JSON.stringify(path.includes("presentations")?deck:book),{headers:{"content-type":"application/json"}});
   if(path.endsWith("/export"))return new Response(Uint8Array.from([0,2,255,1,13,9,10]));
   if(path.endsWith("/noid")||path.endsWith("/noid/copy")||raw.includes('"No ID"'))return Response.json({properties:{}});
+  if(path.endsWith("/stringid"))return Response.json({...book,sheets:[{properties:{title:"First",sheetId:"73"}}]});
+  if(path.endsWith("/negativeid"))return Response.json({...book,sheets:[{properties:{title:"First",sheetId:-4}}]});
+  if(path.endsWith("/nulltab"))return Response.json({...book,sheets:[null,...book.sheets]});
+  if(path.endsWith("/badtabs"))return Response.json({...book,sheets:{}});
+  if(path.endsWith("/nullbook"))return Response.json(null);
+  if(path.endsWith("/oddtext"))return Response.json({...deck,slides:[
+    {objectId:"odd",pageElements:[shape("TITLE","\ufeffTitle\ufeff"),shape("BODY","\u0085body\u0085")],
+     slideProperties:{notesPage:{pageElements:[shape("BODY","\ufeff"),shape("BODY","Next")]}}}
+  ]});
+  const pages:Record<string,unknown>={
+    badlist:{}, nullshape:[{pageElements:[null]}], badshape:[{pageElements:{}}],
+    badtext:[{pageElements:[{shape:{placeholder:{type:"TITLE"},text:{textElements:{}}}}]}],
+    nulltext:[{pageElements:[{shape:{placeholder:{type:"TITLE"},text:{textElements:[null]}}}]}],
+    nullnote:[{slideProperties:{notesPage:{pageElements:[null]}}}],
+    badnote:[{slideProperties:{notesPage:{pageElements:{}}}}],
+  };
+  const page=path.split("/").at(-1)!;
+  if(Object.hasOwn(pages,page))return Response.json({...deck,slides:pages[page]});
+  if(path.endsWith("/nullslide"))return Response.json({...deck,slides:[deck.slides[0],null]});
   if(path.endsWith("/noprops"))return Response.json({spreadsheetId:"noprops"});
+  if(path.endsWith("/nullreply:batchUpdate")||path.endsWith("/nullreply/copy")||raw.includes('"Null data"'))return Response.json(null);
   if(path.endsWith("/copy"))return Response.json(path.includes("/link/")?{id:"copy",name:"Server",webViewLink:"https://fixture.invalid/copy"}:{id:"copy"});
   if(path.endsWith(":batchUpdate"))return Response.json({replies:[{},{}]});
   if(path.endsWith("/presentations"))return Response.json({presentationId:"new"});
   if(path.startsWith("/v1/presentations/"))return Response.json(path.endsWith("/empty")?{presentationId:"empty"}:deck);
   if(path.endsWith("/spreadsheets"))return Response.json({spreadsheetId:"new",spreadsheetUrl:"https://fixture.invalid/new"});
   if(path.includes("/values/")){
+    if(path.includes("/nullreply/"))return Response.json(null);
+    if(path.includes("/invalidvalues/"))return Response.json({values:{}});
+    if(path.includes("/numbers/"))return Response.json({values:[[1e-7,1e21,9007199254740993,-0,1.0,1e-6,null,true,{},["x",null,"y"]]]});
+    if(path.includes("/badrow/"))return Response.json({values:[["first"],{oops:true}]});
+    if(path.includes("/nullrow/"))return Response.json({values:[["first"],null]});
     if(path.includes("/empty/"))return Response.json({});
     if(path.endsWith(":clear"))return Response.json({clearedRange:"First!A:B"});
     if(path.endsWith(":append"))return Response.json({updates});
@@ -67,6 +92,33 @@ try{
     async function check(args:string[],options={}){
       await compareGoogle(register,[service,...args],base,calls,options);
       count++;
+    }
+    for(const args of [["batch","nullreply","--requests-json","[{}]"],["copy","nullreply","Copy"],["create","Null data"]])await check(args);
+    const other=presentation?"spreadsheets":"presentation";
+    for(const id of ["file%2Fname?view=sample","opaque:book","file +#?%2F","https://docs.google.com/"+other+"/d/work/edit","https://drive.google.com/drive/folders/work","https://example.invalid/?id=work.extra"]){
+      await check(["metadata",id]);
+      await check(["batch",id,"--requests-json","[{}]"]);
+      await check(["copy",id,"Copy","--parent","https://drive.google.com/drive/folders/folder"]);
+    }
+    if(presentation){
+      for(const slide of ["bad","", "999999999999999999999999","-99999999999999999999999","-0"])await check(["get","work","--slide",slide]);
+      for(const id of ["oddtext","nullslide","nullbook","badlist","nullshape","badshape","badtext","nulltext","nullnote","badnote"]){
+        await check(["metadata",id]);
+        await check(["get",id]);
+        await check(["get",id,"--slide","0"]);
+      }
+    }else{
+      for(const id of ["stringid","negativeid","nulltab","badtabs","nullbook"]){
+        await check(["metadata",id]);
+        await check(["format",id,"First!A:B","--bold"]);
+        await check(["resize",id,"First!A:B","--auto"]);
+      }
+      for(const args of [["get","nullreply","A1"],["get","invalidvalues","A1"],["clear","nullreply","A1"],["append","nullreply","A1","1"],["update","nullreply","A1","1"]])await check(args);
+      for(const id of ["numbers","badrow","nullrow"])await check(["get",id,"A1"]);
+      for(const value of ["not-a-number","9007199254740993","12345678901234567890123","-2","12px"]){
+        await check(["resize","work","A:B","--size",value]);
+        await check(["format","work","A1","--font-size",value]);
+      }
     }
     if(!presentation)await check(["metadata","noprops"]);
     for(const args of [["list","--limit","13"],["metadata","noid"],["create","No ID"],["copy","noid","Copy"]])await check(args);

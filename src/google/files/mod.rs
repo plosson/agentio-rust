@@ -92,7 +92,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
     let file = if kind == Kind::Script || matches!(op.as_str(), "create" | "list") {
         ""
     } else {
-        id(a.arg(0)?)?
+        kind.editor_id(a.arg(0)?)?
     };
     match kind {
         Kind::Script => script::execute(ctx, api, drive),
@@ -100,9 +100,9 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
         _ if op == "batch" => kind.batch(ctx, api, file),
         _ if op == "copy" => kind.copy(ctx, drive, file),
         _ if op == "export" => kind.export(a, drive, file),
-        Kind::Document => docs::execute(ctx, api, drive),
-        Kind::Presentation => slides::execute(ctx, api, &format!("/{file}")),
-        Kind::Spreadsheet => sheets::execute(ctx, api, &format!("/{file}")),
+        Kind::Document => docs::execute(ctx, api, drive, &enc(file)),
+        Kind::Presentation => slides::execute(ctx, api, file),
+        Kind::Spreadsheet => sheets::execute(ctx, api, file),
     }
 }
 fn multipart_body(metadata: &Value, kind: &str, data: &[u8]) -> Result<(String, Vec<u8>)> {

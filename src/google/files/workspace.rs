@@ -44,6 +44,13 @@ pub(super) enum Kind {
     Script,
 }
 
+// A null SDK reply is distinct from an object with no optional fields.
+// Report the operation that failed without retrying a possible write.
+pub(super) fn check_data(data: &Value, action: &str, expression: &str) -> Result<()> {
+    response::present(data, expression)
+        .map_err(|Error(_, msg)| Error("API_ERROR", format!("Failed to {action}: {msg}")))
+}
+
 pub(super) fn required(value: &Value, label: &str, action: &str) -> Result<()> {
     require_field(value, label)
         .map_err(|Error(_, msg)| Error("API_ERROR", format!("Failed to {action}: {msg}")))
@@ -136,6 +143,40 @@ impl Kind {
         }
         read_api_json(reply.body_mut(), 32 * 1024 * 1024)
             .map_err(|_| config("Invalid Google response"))
+    }
+
+    // Each editor recognizes its own URL shape. Passing a link for a
+    // different service must not select a writable file by accident.
+    pub(super) fn editor_id(self, raw: &str) -> Result<&str> {
+        let marker = match self {
+            Self::Document => "/document/d/",
+            Self::Spreadsheet => "/spreadsheets/d/",
+            Self::Presentation => "/presentation/d/",
+            Self::Script => unreachable!("Apps Script uses opaque project IDs"),
+        };
+        let extract = |marker: &str| {
+            raw.match_indices(marker).find_map(|(i, _)| {
+                let tail = &raw[i + marker.len()..];
+                let length = tail
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    .count();
+                (length > 0).then_some(&tail[..length])
+            })
+        };
+        let file = extract(marker)
+            .or_else(|| {
+                if self == Self::Document {
+                    None
+                } else {
+                    extract("id=")
+                }
+            })
+            .unwrap_or(raw);
+        if matches!(file, "" | "." | "..") {
+            return Err(invalid("Invalid Google file ID or URL"));
+        }
+        Ok(file)
     }
 
     fn noun(self) -> &'static str {
@@ -235,16 +276,18 @@ impl Kind {
         let title = a.arg(1)?;
         let mut fields = json!({"name":title});
         if let Some(parent) = a.get("parent").filter(|s| !s.is_empty()) {
-            fields["parents"] = json!([id(parent)?]);
+            fields["parents"] = json!([parent]);
         }
         let res = self.request(
             drive,
             "POST",
-            &format!("/files/{file}/copy?fields=id,name,webViewLink"),
+            &format!("/files/{}/copy?fields=id,name,webViewLink", enc(file)),
             fields,
             &format!("copy {}", self.noun()),
         )?;
-        required(&res["id"], "ID", &format!("copy {}", self.noun()))?;
+        let action = format!("copy {}", self.noun());
+        check_data(&res, &action, "response.data.id")?;
+        required(&res["id"], "ID", &action)?;
         self.created(
             text(&res, "id"),
             res["name"]
@@ -265,10 +308,27 @@ impl Kind {
         let data = self.request(
             api,
             "POST",
-            &format!("/{file}:batchUpdate"),
+            &format!("/{}:batchUpdate", enc(file)),
             json!({"requests":requests}),
             "execute batch update",
         )?;
+        let expression = match self {
+            Self::Document => "response.data.replies",
+            Self::Spreadsheet => {
+                "(await this.sheets.spreadsheets.batchUpdate({
+          spreadsheetId,
+          requestBody: { requests }
+        })).data.replies"
+            }
+            Self::Presentation => {
+                "(await this.slides.presentations.batchUpdate({
+          presentationId,
+          requestBody: { requests }
+        })).data.replies"
+            }
+            Self::Script => unreachable!(),
+        };
+        check_data(&data, "execute batch update", expression)?;
         let replies = items(&data, "replies");
         if self == Self::Document {
             eprintln!("Batch update applied to {file} ({} replies)", replies.len());
@@ -303,7 +363,7 @@ impl Kind {
             .get("output")
             .ok_or_else(|| invalid("Output file required"))?;
         let url = query(
-            &format!("{}/files/{file}/export", drive.base),
+            &format!("{}/files/{}/export", drive.base, enc(file)),
             &[("mimeType", mime(&fmt)?.into())],
         );
         let reply = drive.media(&url)?;

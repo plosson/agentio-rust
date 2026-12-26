@@ -301,7 +301,7 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
     if create {
         meta["mimeType"] = "application/vnd.google-apps.document".into();
         if let Some(p) = a.get("folder").filter(|p| !p.is_empty()) {
-            meta["parents"] = json!([id(p)?]);
+            meta["parents"] = json!([p]);
         }
     }
     let base = drive.base.replace("/drive/v3", "/upload/drive/v3");
@@ -345,14 +345,13 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()> {
+pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client, file: &str) -> Result<()> {
     let a = ctx.args;
     let op = ctx.op();
     match op.as_str() {
         "create" | "update" => ctx.writable(&format!("{op} document"))?,
         _ => (),
     }
-    let file = if op == "create" { "" } else { id(a.arg(0)?)? };
     match op.as_str() {
         "create" | "update" => write_doc(a, api, drive, file)?,
         "get" => {

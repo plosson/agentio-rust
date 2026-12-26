@@ -88,6 +88,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.includes("/complex/"))return Response.json(u.searchParams.has("pageToken")?{comments:[{}]}:{comments:[{resolved:true},{resolved:false}],nextPageToken:"more"});
     return Response.json({comments:[{resolved:true}]});
   }
+  if(path.endsWith("/nullreply:batchUpdate"))return Response.json(null);
   if(path.endsWith(":batchUpdate"))return Response.json({replies:[{}, {insertText:{}}]});
   if(path.endsWith("/numbers"))return new Response('{"tabs":[{"tabProperties":{"tabId":"id"},"documentTab":{"width":1.0,"scale":1e-6,"offset":1e-7,"map":{"22":"a","3":"b"}}}]}',{headers:{"content-type":"application/json"}});
   if(path.endsWith("/early"))return Response.json({tabs:[tab,null]});
@@ -127,6 +128,12 @@ try{
   await check(["update","closed","--content","New"]);
   const dir=mkdtempSync("/tmp/google-docs-");
   await Bun.write(dir+"/body.md",sample);
+  for(const id of ["https://docs.google.com/document/d/work/edit","https://docs.google.com/spreadsheets/d/work/edit","https://drive.google.com/open?id=work","opaque:doc"]){
+    await check(["tabs",id]);
+    await check(["batch",id,"--requests-json","[{}]"]);
+    await check(["update",id,"--content","New","--force"]);
+  }
+  await check(["create","--title","New","--content","Body","--folder","https://drive.google.com/drive/folders/folder"]);
   await Bun.write(dir+"/requests.json","[{}]");
   await Bun.write(dir+"/empty.md","");
   await Bun.write(dir+"/bad.md",new Uint8Array([65,255,66]));
@@ -141,6 +148,7 @@ try{
     ["update","parallel","--content","New"],
     ["update","parallel-denied","--content","New"],
     ["update","work","--file",dir+"/empty.md","--force"],
+    ["batch","nullreply","--requests-json","[{}]"],
     ["batch","work","--file",dir+"/requests.json"],
     ["list","--query","name contains 'office'","--limit","101"],
     ["tabs","complex"],["tabs","empty"],["get","work"],

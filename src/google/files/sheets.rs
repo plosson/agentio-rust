@@ -20,11 +20,23 @@ pub(super) fn validate(a: &Args) -> Result<()> {
 fn nonempty<'a>(v: &'a Value, k: &str, fallback: &'a str) -> &'a str {
     v[k].as_str().filter(|s| !s.is_empty()).unwrap_or(fallback)
 }
-fn count(v: &Value, k: &str) -> u64 {
-    v[k].as_u64().unwrap_or_default()
+fn count(v: &Value, k: &str) -> String {
+    if js_truthy(&v[k]) {
+        js_field(v, k)
+    } else {
+        "0".into()
+    }
 }
 
-pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
+fn bad_row() -> Error {
+    Error(
+        "UNKNOWN_ERROR",
+        response::invalid_method("row.map", r#"(cell) => String(cell ?? "")"#).1,
+    )
+}
+
+pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
+    let path = &format!("/{}", enc(file));
     let a = ctx.args;
     let op = ctx.op();
     match op.as_str() {
@@ -44,6 +56,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
             );
         }
         let v = Spreadsheet.request(api, "POST", "", body, "create spreadsheet")?;
+        workspace::check_data(&v, "create spreadsheet", "response.data.spreadsheetId")?;
         workspace::required(&v["spreadsheetId"], "spreadsheet ID", "create spreadsheet")?;
         Spreadsheet.created(
             text(&v, "spreadsheetId"),
@@ -54,7 +67,24 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
     }
     if op == "metadata" {
         let v = Spreadsheet.request(api, "GET", path, Value::Null, "get metadata")?;
+        let failed = |Error(_, msg)| Error("API_ERROR", format!("Failed to get metadata: {msg}"));
+        response::present(&v, "response.data.properties").map_err(failed)?;
         workspace::required(&v["properties"], "spreadsheet properties", "get metadata")?;
+        let sheets = response::rows(
+            &v,
+            "sheets",
+            "response.data.sheets",
+            r#"(sheet) => ({
+        id: sheet.properties?.sheetId || 0,
+        title: sheet.properties?.title || "Untitled",
+        rowCount: sheet.properties?.gridProperties?.rowCount || 0,
+        columnCount: sheet.properties?.gridProperties?.columnCount || 0
+      })"#,
+        )
+        .map_err(failed)?;
+        for sheet in sheets {
+            response::present(sheet, "sheet.properties").map_err(failed)?;
+        }
         workspace::required(&v["spreadsheetId"], "spreadsheet ID", "get metadata")?;
         println!(
             "ID: {}\nTitle: {}",
@@ -65,13 +95,9 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
         opt(&v["properties"], "timeZone", "TimeZone");
         println!(
             "URL: {}\n\nSheets:",
-            nonempty(
-                &v,
-                "spreadsheetUrl",
-                &Spreadsheet.url(path.trim_start_matches('/'))
-            )
+            nonempty(&v, "spreadsheetUrl", &Spreadsheet.url(file))
         );
-        for s in items(&v, "sheets") {
+        for s in sheets {
             let p = &s["properties"];
             let g = &p["gridProperties"];
             println!(
@@ -105,24 +131,37 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
                 Value::Null,
                 "get values",
             )?;
+            workspace::check_data(&v, "get values", "response.data.range")?;
             let rows = items(&v, "values");
-            if rows.is_empty() {
+            let malformed = js_truthy(&v["values"]) && !v["values"].is_array();
+            if rows.is_empty() && !malformed {
                 println!("No data found");
                 return Ok(());
             }
             println!("Range: {}\n", nonempty(&v, "range", &range));
+            if malformed && !v["values"].is_string() {
+                return Err(Error(
+                    "UNKNOWN_ERROR",
+                    format!("{} is not iterable", v["values"]),
+                ));
+            }
+            if malformed {
+                return Err(bad_row());
+            }
             for row in rows {
-                let cells = row
-                    .as_array()
-                    .ok_or_else(|| config("Malformed Sheets row"))?
+                if row.is_null() {
+                    return Err(js_missing_object(Some(row), "row.map"));
+                }
+                let cells = row.as_array().ok_or_else(bad_row)?;
+                let values = cells
                     .iter()
-                    .map(|v| match v {
-                        Value::String(s) => s.clone(),
+                    .map(|cell| match cell {
                         Value::Null => String::new(),
-                        _ => v.to_string(),
+                        Value::Number(_) => js_json(cell, false),
+                        _ => js_label(cell),
                     })
                     .collect::<Vec<_>>();
-                println!("{}", cells.join("\t"));
+                println!("{}", values.join("\t"));
             }
         }
         "clear" => {
@@ -132,6 +171,14 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
                 &format!("{values}:clear"),
                 Value::Null,
                 "clear values",
+            )?;
+            workspace::check_data(
+                &v,
+                "clear values",
+                "(await this.sheets.spreadsheets.values.clear({
+          spreadsheetId,
+          range: cleanedRange
+        })).data.clearedRange",
             )?;
             println!("Cleared {}", nonempty(&v, "clearedRange", &range))
         }
@@ -174,7 +221,25 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
                 json!({"values":rows}),
                 &format!("{op} values"),
             )?;
-            let res = if append { &v["updates"] } else { &v };
+            let res = if append {
+                workspace::check_data(
+                    &v,
+                    "append values",
+                    "(await this.sheets.spreadsheets.values.append({
+        spreadsheetId,
+        range: cleanedRange,
+        valueInputOption,
+        insertDataOption: options.insertDataOption,
+        requestBody: {
+          values
+        }
+      })).data.updates",
+                )?;
+                &v["updates"]
+            } else {
+                workspace::check_data(&v, "update values", "response.data.updatedRange")?;
+                &v
+            };
             println!(
                 "{label} {} cells {} {}\n  Rows: {}\n  Columns: {}",
                 count(res, "updatedCells"),

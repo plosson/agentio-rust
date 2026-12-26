@@ -123,7 +123,7 @@ fn style(a: &Args, grid: &Value, options: &Value) -> Result<(Vec<Value>, Vec<Str
         }
     }
     if let Some(n) = a.get("font-size") {
-        fmt["textFormat"]["fontSize"] = json!(decimal(n))
+        fmt["textFormat"]["fontSize"] = json!(decimal_number(n))
     }
     if let Some(f) = a.get("font-family") {
         fmt["textFormat"]["fontFamily"] = f.into()
@@ -212,11 +212,35 @@ pub(super) fn apply(ctx: &Context, api: &Client, path: &str, range: &str) -> Res
         ));
     }
     let meta = Spreadsheet.request(api, "GET", path, Value::Null, action)?;
-    let p = items(&meta, "sheets")
-        .iter()
+    let failed = |Error(_, msg)| Error("API_ERROR", format!("Failed to {action}: {msg}"));
+    response::present(
+        &meta,
+        "(await this.sheets.spreadsheets.get({ spreadsheetId })).data.sheets",
+    )
+    .map_err(failed)?;
+    let tabs = &meta["sheets"];
+    let sheet = if let Some(name) = &title {
+        if js_truthy(tabs) && !tabs.is_array() {
+            return Err(failed(response::invalid_method(
+                "sheets.find",
+                "(s) => s.properties?.title === requestedTitle",
+            )));
+        }
+        let mut found = None;
+        for tab in items(&meta, "sheets") {
+            response::present(tab, "s.properties").map_err(failed)?;
+            if tab["properties"]["title"].as_str() == Some(name) {
+                found = Some(tab);
+                break;
+            }
+        }
+        found
+    } else {
+        tabs.get(0)
+    };
+    let p = sheet
         .map(|s| &s["properties"])
-        .find(|p| title.as_ref().is_none_or(|t| text(p, "title") == t))
-        .filter(|p| p.is_object())
+        .filter(|p| js_truthy(p))
         .ok_or_else(|| {
             Error(
                 "NOT_FOUND",
@@ -226,7 +250,11 @@ pub(super) fn apply(ctx: &Context, api: &Client, path: &str, range: &str) -> Res
                 ),
             )
         })?;
-    let sheet_id = count(p, "sheetId");
+    let sheet_id = p
+        .get("sheetId")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!(0));
     let title = text(p, "title");
     let mut grid = json!({"sheetId":sheet_id});
     let mut start = [None; 2];
@@ -267,11 +295,8 @@ pub(super) fn apply(ctx: &Context, api: &Client, path: &str, range: &str) -> Res
         }
         let (req, size) = if let Some(n) = a.get("size") {
             (
-                json!({"updateDimensionProperties":{"range":dim,"properties":{"pixelSize":decimal(n)},"fields":"pixelSize"}}),
-                format!(
-                    "{}px",
-                    decimal(n).map(|v| v.to_string()).unwrap_or("NaN".into())
-                ),
+                json!({"updateDimensionProperties":{"range":dim,"properties":{"pixelSize":decimal_number(n)},"fields":"pixelSize"}}),
+                format!("{}px", decimal_prefix(n)),
             )
         } else {
             (

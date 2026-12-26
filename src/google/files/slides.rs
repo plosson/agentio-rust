@@ -1,19 +1,161 @@
 use super::*;
 use workspace::Kind::Presentation;
-fn content(el: &Value) -> String {
-    items(&el["shape"]["text"], "textElements")
+fn read_id(raw: &str) -> String {
+    use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+    // Do not let URL normalization move the read outside /presentations/.
+    if raw
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .split('/')
+        .any(|part| {
+            let decoded = percent_encoding::percent_decode_str(part).decode_utf8_lossy();
+            matches!(decoded.as_ref(), "." | "..")
+        })
+    {
+        return enc(raw);
+    }
+    const ESC: &AsciiSet = &CONTROLS
+        .add(b' ')
+        .add(b'"')
+        .add(b'<')
+        .add(b'>')
+        .add(b'[')
+        .add(b']')
+        .add(b'\\')
+        .add(b'^')
+        .add(b'`')
+        .add(b'{')
+        .add(b'|')
+        .add(b'}');
+    utf8_percent_encode(raw, ESC).to_string()
+}
+
+fn elements(page: &Value) -> Result<&[Value]> {
+    let list = &page["pageElements"];
+    if js_truthy(list) && !list.is_array() && !list.is_string() {
+        return Err(Error("API_ERROR", format!("{list} is not iterable")));
+    }
+    Ok(items(page, "pageElements"))
+}
+
+fn content(shape: &Value) -> Result<String> {
+    let mut result = String::new();
+    for run in response::rows(
+        &shape["text"],
+        "textElements",
+        "textContent.textElements",
+        r#"(el) => el.textRun?.content || """#,
+    )? {
+        response::present(run, "el.textRun")?;
+        let value = &run["textRun"]["content"];
+        if js_truthy(value) {
+            result.push_str(&js_label(value))
+        }
+    }
+    Ok(result.trim_matches(js_space).into())
+}
+
+fn placeholder(page: &Value, notes: bool) -> Result<String> {
+    for el in elements(page)? {
+        response::present(el, "element.shape")?;
+        let shape = &el["shape"];
+        let kind = text(&shape["placeholder"], "type");
+        let matches = if notes {
+            kind == "BODY"
+        } else {
+            matches!(kind, "TITLE" | "CENTERED_TITLE")
+        };
+        if matches && js_truthy(&shape["text"]) {
+            let value = content(shape)?;
+            if !notes || !value.is_empty() {
+                return Ok(value);
+            }
+        }
+    }
+    Ok(String::new())
+}
+
+fn titles(data: &Value) -> Result<Vec<String>> {
+    response::present(data, "data.pageSize")?;
+    let slides = response::rows(
+        data,
+        "slides",
+        "data.slides",
+        r#"(slide, index) => ({
+        index,
+        objectId: slide.objectId || "",
+        title: this.extractSlideTitle(slide) || void 0
+      })"#,
+    )?;
+    slides
         .iter()
-        .map(|t| text(&t["textRun"], "content"))
-        .collect::<String>()
-        .trim()
-        .into()
+        .map(|slide| {
+            response::present(slide, "slide.objectId")?;
+            placeholder(slide, false)
+        })
+        .collect()
 }
-fn placeholder<'a>(page: &'a Value, kinds: &[&str]) -> Option<&'a Value> {
-    items(page, "pageElements").iter().find(|e| {
-        e["shape"]["text"].is_object() && kinds.contains(&text(&e["shape"]["placeholder"], "type"))
-    })
+
+// The SDK parses every selected slide before the CLI prints the first one.
+fn read_slides(data: &Value, index: Option<&str>) -> Result<Vec<String>> {
+    response::present(
+        data,
+        "(await this.slides.presentations.get({ presentationId })).data.slides",
+    )?;
+    let slides = items(data, "slides");
+    let malformed = js_truthy(&data["slides"]) && !data["slides"].is_array();
+    let selected = if let Some(raw) = index {
+        let n = decimal_number(raw);
+        if n < 0. || (!malformed && n >= slides.len() as f64) {
+            let last = slides.len() as i64 - 1;
+            return Err(invalid(format!(
+                "Slide index {} out of range (0–{last})\nSuggestion: Use --slide 0 to {last}",
+                decimal_string(n)
+            )));
+        }
+        if n.is_nan() || malformed {
+            return Err(js_missing_object(None, "slide.pageElements"));
+        }
+        n as usize..n as usize + 1
+    } else {
+        if malformed {
+            return Err(response::invalid_method(
+                "allSlides.map",
+                "(slide, i) => this.parseSlide(slide, i)",
+            ));
+        }
+        0..slides.len()
+    };
+    let mut results = Vec::new();
+    for i in selected {
+        let slide = &slides[i];
+        response::present(slide, "slide.pageElements")?;
+        let mut lines = vec![];
+        for el in elements(slide)? {
+            response::present(el, "element.shape")?;
+            if js_truthy(&el["shape"]["text"]) {
+                let line = content(&el["shape"])?;
+                if !line.is_empty() {
+                    lines.push(line)
+                }
+            }
+        }
+        let notes = placeholder(&slide["slideProperties"]["notesPage"], true)?;
+        let mut rendered = format!("\n--- Slide {} ({}) ---\n", i + 1, text(slide, "objectId"));
+        if lines.is_empty() {
+            rendered.push_str("(no text content)")
+        } else {
+            rendered.push_str(&lines.join("\n"))
+        }
+        if !notes.is_empty() {
+            rendered.push_str(&format!("\n\nNotes:\n{notes}"))
+        }
+        results.push(rendered);
+    }
+    Ok(results)
 }
-pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
+pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
     let a = ctx.args;
     if ctx.op() == "create" {
         ctx.writable("create presentation")?;
@@ -25,6 +167,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
             json!({"title":title}),
             "create presentation",
         )?;
+        workspace::check_data(&v, "create presentation", "response.data.presentationId")?;
         workspace::required(
             &v["presentationId"],
             "presentation ID",
@@ -45,10 +188,21 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
     } else {
         "get slide content"
     };
-    let v = Presentation.request(api, "GET", path, Value::Null, action)?;
+    // The Slides SDK uses {+presentationId} for reads, but a single
+    // escaped path segment for batch writes, copies and exports.
+    let path = format!("/{}", read_id(file));
+    let v = Presentation.request(api, "GET", &path, Value::Null, action)?;
+    let failed = |Error(code, msg)| {
+        if code == "INVALID_PARAMS" {
+            Error(code, msg)
+        } else {
+            Error("API_ERROR", format!("Failed to {action}: {msg}"))
+        }
+    };
     let slides = items(&v, "slides");
     let id = text(&v, "presentationId");
     if ctx.op() == "metadata" {
+        let titles = titles(&v).map_err(failed)?;
         workspace::required(&v["presentationId"], "presentation ID", action)?;
         println!(
             "ID: {id}\nTitle: {}\nURL: https://docs.google.com/presentation/d/{id}\nSlides: {}",
@@ -76,53 +230,17 @@ pub(super) fn execute(ctx: &Context, api: &Client, path: &str) -> Result<()> {
         if !slides.is_empty() {
             println!("\nSlide index:")
         }
-        for (i, s) in slides.iter().enumerate() {
-            let title = placeholder(s, &["TITLE", "CENTERED_TITLE"])
-                .map(content)
-                .filter(|s| !s.is_empty())
-                .map(|s| format!(" — {s}"))
-                .unwrap_or_default();
-            println!("  [{i}] {}{title}", text(s, "objectId"));
+        for (i, (slide, title)) in slides.iter().zip(titles).enumerate() {
+            let sep = if title.is_empty() { "" } else { " — " };
+            println!("  [{i}] {}{sep}{title}", text(slide, "objectId"));
         }
     } else {
-        let index = if let Some(raw) = a.get("slide") {
-            let n = decimal(raw).ok_or_else(|| invalid("Invalid slide index"))?;
-            let last = slides.len() as i64 - 1;
-            if n < 0 || n > last {
-                return Err(invalid(format!(
-                    "Slide index {n} out of range (0–{last})\nSuggestion: Use --slide 0 to {last}"
-                )));
-            }
-            Some(n as usize)
-        } else {
-            None
-        };
-        if slides.is_empty() {
+        let pages = read_slides(&v, a.get("slide")).map_err(failed)?;
+        if pages.is_empty() {
             println!("No slides found")
         }
-        for (i, s) in slides.iter().enumerate() {
-            if index.is_some_and(|n| i != n) {
-                continue;
-            }
-            println!("\n--- Slide {} ({}) ---", i + 1, text(s, "objectId"));
-            let lines = items(s, "pageElements")
-                .iter()
-                .map(content)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>();
-            if lines.is_empty() {
-                println!("(no text content)")
-            } else {
-                println!("{}", lines.join("\n"))
-            }
-            if let Some(notes) = items(&s["slideProperties"]["notesPage"], "pageElements")
-                .iter()
-                .filter(|el| el["shape"]["placeholder"]["type"] == "BODY")
-                .map(content)
-                .find(|s| !s.is_empty())
-            {
-                println!("\nNotes:\n{notes}")
-            }
+        for page in pages {
+            println!("{page}")
         }
     }
     Ok(())
