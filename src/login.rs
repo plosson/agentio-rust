@@ -1,10 +1,6 @@
 use crate::{cli::*, keys, remote::Hub, store};
 use serde_json::{Value, json};
-use std::{
-    path::Path,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{path::Path, thread, time::Instant};
 fn scope_error(message: impl std::fmt::Display) -> Error {
     invalid(format!(
         "{message}\nSuggestion: Known scopes: profiles:read, profiles:write, profiles:manage"
@@ -132,12 +128,7 @@ pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Hub>) -> Result<
     while started.elapsed().as_secs_f64() < expires {
         // The deadline governs starting another wait. Shortening a wait
         // would poll earlier than the hub requested, especially after a 429.
-        let delay = if (1.0..=i32::MAX as f64).contains(&interval_ms) {
-            interval_ms as u64
-        } else {
-            1
-        };
-        thread::sleep(Duration::from_millis(delay));
+        thread::sleep(crate::services::timer_delay(interval_ms));
         let reply = match post("/token", json!({"deviceCode":device})) {
             Err(Error("NOT_FOUND", _)) => break,
             Err(Error("RATE_LIMITED", _)) => {

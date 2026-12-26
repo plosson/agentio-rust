@@ -3,6 +3,26 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 use std::{fs, io::Read, time::Duration};
 
+/// Bun's setTimeout accepts a signed 32-bit millisecond delay. It truncates
+/// fractional milliseconds and schedules out-of-range values after 1 ms.
+pub(crate) fn timer_delay(ms: f64) -> Duration {
+    Duration::from_millis(if (1.0..=f64::from(i32::MAX)).contains(&ms) {
+        ms as u64
+    } else {
+        1
+    })
+}
+
+#[test]
+fn timer_delay_matches_bun_limits() {
+    let max = f64::from(i32::MAX);
+    for ms in [-1., 0., 0.9, max + 1., 1e30, f64::INFINITY, f64::NAN] {
+        assert_eq!(timer_delay(ms).as_millis(), 1);
+    }
+    assert_eq!(timer_delay(84.75).as_millis(), 84);
+    assert_eq!(timer_delay(max).as_millis(), i32::MAX as u128);
+}
+
 /// Fetch decodes HTTP bodies as UTF-8, dropping exactly one leading BOM.
 /// Binary downloads and JSON read directly from files have separate rules.
 pub(crate) fn fetch_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {

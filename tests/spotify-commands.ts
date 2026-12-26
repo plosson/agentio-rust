@@ -163,6 +163,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="sparse" && path.endsWith("/items"))return Response.json({items:[{item:track,added_at:null}]});
   if(mode==="premium")return fail(403,"PREMIUM_REQUIRED");
   if(mode==="quota")return fail(429,"QUOTA_EXCEEDED");
+  if(mode==="overflow-retry" && calls.length===2)
+    return new Response("throttle",{status:429,headers:{"retry-after":"1e30"}});
   if(mode==="throttle" || (mode==="retry" && calls.length<4))return fail(429,"throttle");
   if(mode==="forbidden")return fail(403,"denied");
   if(mode==="inactive"||mode==="none"||mode==="failed-recheck")return fail(404,"NO_ACTIVE_DEVICE");
@@ -304,6 +306,10 @@ async function check(argv:string[],scenario="",input="",ro=false){
       assert.match(diagnostics,/ECONNRESET/);
       assert.equal(requests.filter(r=>r.path!=="/v1/me/player/devices"&&!r.path.startsWith("/playlists/")).length,1);
     }
+    if(scenario==="overflow-retry"){
+      assert.equal(requests.length,3);
+      assert.deepEqual(requests[2],requests[1]);
+    }
     if(scenario==="large-quota")assert.equal(requests.length,1);
     if(output){
       assert.deepEqual(existsSync(output)?readFileSync(output):undefined,downloaded);
@@ -344,6 +350,8 @@ async function checkValidation(){
   }
 }
 try{
+  for(const action of [["pause"],["play","spotify:track:song"],["queue","add","spotify:episode:pod"]])
+    await check(["player",...action],"overflow-retry");
   for(const mode of ["deep-error","deep-json","deep-text"]){
     for(const flags of [[],["--json"]])await check(["account",...flags],mode);
   }

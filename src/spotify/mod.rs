@@ -156,23 +156,20 @@ impl Api<'_> {
             let bytes = services::response_bytes(response.body_mut(), 32 * 1024 * 1024, "Spotify")?;
             let raw = services::fetch_text(&bytes);
             if !(200..300).contains(&status) {
-                let retry = response
-                    .headers()
-                    .get("Retry-After")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(numeric_option)
-                    .filter(|x| x.is_finite())
-                    .unwrap_or(1.);
                 let mut err = errors::api(status, original, path, &raw);
                 // Providers may JSON-escape a token in the diagnostic.
                 if !self.token.is_empty() {
                     err.1 = err.1.replace(self.token, "[token]");
                 }
                 if err.0 == "RATE_LIMITED" && attempts < 3 {
-                    let Ok(delay) = std::time::Duration::try_from_secs_f64(retry.max(0.)) else {
-                        return Err(err);
-                    };
-                    std::thread::sleep(delay);
+                    let retry = response
+                        .headers()
+                        .get("Retry-After")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(numeric_option)
+                        .filter(|x| x.is_finite())
+                        .unwrap_or(1.);
+                    std::thread::sleep(services::timer_delay(retry * 1000.));
                     attempts += 1;
                     continue;
                 }
