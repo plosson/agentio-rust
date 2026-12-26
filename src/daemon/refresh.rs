@@ -276,7 +276,7 @@ impl State {
                     format!("This token is not allowed to use {svc}/{id}"),
                 ));
             }
-            Ok(key["readOnly"] == true || entry["readOnly"] == true)
+            Ok(effective_read_only(key, entry))
         };
         if let Err(e) = check(data) {
             return error_response(e);

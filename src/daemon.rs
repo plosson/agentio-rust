@@ -125,6 +125,12 @@ fn allowed(key: &Value, svc: &str, id: &str) -> bool {
             .as_array()
             .is_some_and(|s| s.iter().any(|r| r == &format!("{svc}/{id}")))
 }
+// Imported profiles may predate flag validation. The hub treats every
+// truthy restriction on either side as read-only, including during rechecks.
+fn effective_read_only(key: &Value, entry: &Value) -> bool {
+    js_truthy(&key["readOnly"]) || js_truthy(&entry["readOnly"])
+}
+
 // An authenticated owner sees the stored description, including an explicit
 // empty string. A machine sees scoped rows with effective access and grant
 // availability, and only nonempty descriptions.
@@ -141,17 +147,22 @@ fn profile_rows(data: &Value, order: &Value, machine: Option<&Value>) -> Vec<Val
             if machine.is_some_and(|key| !allowed(key, svc, id)) {
                 continue;
             }
-            let read_only =
-                e["readOnly"] == true || machine.is_some_and(|key| key["readOnly"] == true);
-            let mut item = json!({"service":svc,"name":id,"readOnly":read_only});
-            if machine.is_some() {
+            let mut item = json!({"service":svc,"name":id});
+            if let Some(key) = machine {
+                item["readOnly"] = effective_read_only(key, e).into();
                 item["hasCredentials"] = vault::has_stored(data, svc, id).into();
+            } else {
+                item["readOnly"] = e
+                    .get("readOnly")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .unwrap_or(Value::Bool(false));
             }
-            if let Some(desc) = e["description"]
-                .as_str()
-                .filter(|d| machine.is_none() || !d.is_empty())
+            if let Some(desc) = e
+                .get("description")
+                .filter(|d| machine.is_none() || js_truthy(d))
             {
-                item["description"] = desc.into();
+                item["description"] = desc.clone();
             }
             profiles.push(item);
         }
@@ -400,7 +411,7 @@ impl State {
                     json!({"code":"PERMISSION_DENIED","error":format!("This token is not allowed to use {svc}/{id}")}),
                 );
             }
-            let ro = key["readOnly"] == true || e["readOnly"] == true;
+            let ro = effective_read_only(key, e);
             let status =
                 |value: &str, read_only: bool| (200, json!({"status":value,"readOnly":read_only}));
             let credentials = &data["credentials"][svc.as_ref()][id.as_ref()];
@@ -457,7 +468,7 @@ impl State {
             let credentials = public_credentials(&self.extensions, &svc, credentials);
             return (
                 200,
-                json!({"service":svc,"name":id,"readOnly":key["readOnly"]==true||e["readOnly"]==true,"refreshed":false,"credentials":credentials}),
+                json!({"service":svc,"name":id,"readOnly":ro,"refreshed":false,"credentials":credentials}),
             );
         }
         missing()

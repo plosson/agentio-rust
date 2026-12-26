@@ -18,7 +18,7 @@ async function exercise(cmd:string[]){
   cli(["vault","init","--no-migrate"]);
   const path=readFileSync(home+"/vault.path","utf8").trim();
   const data={version:1,config:{profiles:{
-    whatsapp:["one",{name:"two",readOnly:true},"hidden","lost"],secrets:["shared"]
+    whatsapp:["one",{name:"imported",readOnly:"true"},{name:"two",readOnly:true},"hidden","lost"],secrets:["shared"]
   }},credentials:{whatsapp:{lost:{storeKey:"synthetic",sessionId:"a".repeat(64),sessionKey:"b".repeat(64)}}}};
   writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
   const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{env});
@@ -29,7 +29,7 @@ async function exercise(cmd:string[]){
   try {
     const {url}=JSON.parse((await once(lines,"line"))[0]);
     function create(name:string,...flags:string[]){
-      return cli(["key","create",name,"--url",url,"--profiles","whatsapp/one,whatsapp/two,whatsapp/lost",...flags]);
+      return cli(["key","create",name,"--url",url,"--profiles","whatsapp/one,whatsapp/two,whatsapp/lost,whatsapp/imported",...flags]);
     }
     const reader=create("reader","--read-only");
     const manager=create("manager","--can-manage-profiles");
@@ -45,6 +45,8 @@ async function exercise(cmd:string[]){
         "whatsapp/%FF","whatsapp/%zz","whatsapp/a%2Fb","whatsapp/constructor",
         "whatsapp/absent","whatsapp/hidden","whatsapp/one","whatsapp/two","%77hatsapp/%6Fne"])
       await request(route);
+    await request("whatsapp/imported");
+    await request("whatsapp/imported/send","POST","{}");
     await request("whatsapp/lost");
     await request("whatsapp/lost/contacts","POST");
     await request("whatsapp/one","GET",undefined,reader);

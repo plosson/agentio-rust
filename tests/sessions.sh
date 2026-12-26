@@ -77,7 +77,7 @@ for await(const line of createInterface({input:process.stdin})) {
  case 'conversations':result=[{id:'demo',name:'Demo',unread:2}];break;
  case 'media':
    if(params.id==='bad'){result={bytes:'!!!'};break}
-   if(params.id==='hold'||params.id==='lock'){
+   if(['hold','lock','restrict'].includes(params.id)){
      await Bun.write(home+'/'+params.id,'started');
      while(!await Bun.file(home+'/'+params.id+'.release').exists())await Bun.sleep(20);
    }

@@ -342,9 +342,8 @@ impl Job {
         else {
             return false;
         };
-        let writable = entry["readOnly"] != true;
         request_key(&self.req, data, token).is_some_and(|k| {
-            allowed(k, SERVICE, id) && (self.command.ro || writable && k["readOnly"] != true)
+            allowed(k, SERVICE, id) && (self.command.ro || !effective_read_only(k, entry))
         })
     }
     fn finish(self, result: Result<Value>) {
@@ -744,7 +743,7 @@ impl Sessions {
             return result;
         }
         let entry = entry.ok_or_else(|| crate::profiles::missing(SERVICE, &id))?;
-        let ro = entry["readOnly"] == true || key["readOnly"] == true;
+        let ro = effective_read_only(key, entry);
         let op = action.unwrap_or("status");
         if ro && op == "send" {
             Audit::new(json, key, "session.send", SERVICE, &id).log("read_only", None);

@@ -47,6 +47,7 @@ async function exercise(cmd:string[]){
   const data={version:1,config:{mcp,profiles:{
     secrets:["legacy",{name:"flag",readOnly:false,description:"",extra:7},{name:"one",readOnly:true,description:"First"},"two",{name:"missing"}],
     sql:[{name:"create",readOnly:true},{name:"existing"},{name:"readonly"},{name:"explicit"},{name:"memory"},{name:"blank"}],
+    imported:[{name:"flagged",readOnly:1,description:42},{name:"text",readOnly:"false"},{name:"zero",readOnly:0,description:null},{name:"unset",readOnly:null}],
     installed:[{name:"lab"}],uninstalled:[{name:"retired"}]
   }},credentials:{secrets:{one:{values:{A:"PRIVATE"}},two:{values:{}},stray:{values:{B:"PRIVATE"}}},
     sql:{
@@ -75,7 +76,7 @@ async function exercise(cmd:string[]){
   try {
     const {url}=JSON.parse((await once(lines,"line"))[0]);
     cli(["key","create","fixture","--url",url,"--profiles","secrets/one,secrets/two"]);
-    const manager=cli(["key","create","manager","--url",url,"--profiles","secrets/one,secrets/legacy,secrets/flag","--can-manage-profiles"]);
+    const manager=cli(["key","create","manager","--url",url,"--profiles","secrets/one,secrets/legacy,secrets/flag,imported/flagged,imported/text,imported/zero,imported/unset","--can-manage-profiles"]);
     let cookie="";
     async function request(route:string,method="GET",body?:unknown){
       const response=await fetch(url+(route.startsWith("/v1/")?"":"/ui/api/")+route,{method,
@@ -114,6 +115,8 @@ async function exercise(cmd:string[]){
     assert((await request("session")).authenticated);
     await request("profiles");
     const hubProfiles=(await request("/v1/profiles")).profiles;
+    // Stored values remain visible to the owner. Machines receive a boolean.
+    for(const name of ["flagged","text","zero","unset"])await request("/v1/profiles/imported/"+name);
     const flag=hubProfiles.find(p=>p.name==="flag");
     assert(flag && !("description" in flag));
     await page(cookie,"after unlock");

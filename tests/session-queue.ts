@@ -37,6 +37,30 @@ assert(!await Bun.file(HOME+'/unauthorized').exists());
 const unlock=await fetch(url+'/ui/api/unlock',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({passphrase:AGENTIO_PASSPHRASE})});
 assert.equal(unlock.status,200);
 const cookie=unlock.headers.get('set-cookie')!.split(';')[0];
+// A queued send must lose access if the owner restricts its profile
+// while another operation occupies the same worker.
+const setReadOnly=async(readOnly:boolean)=>{
+  const response=await fetch(url+'/ui/api/profiles/whatsapp/demo',{
+    method:'PATCH',headers:{cookie,'content-type':'application/json'},body:JSON.stringify({readOnly})
+  });
+  assert.equal(response.status,200);
+  assert.equal((await response.json()).readOnly,readOnly);
+};
+const blocked=post('demo/media',{chat:'demo',id:'restrict'});
+await started('restrict');
+const queued=post('demo/send',{to:'demo',text:'queued'});
+await Bun.sleep(100);
+try{
+  await setReadOnly(true);
+}finally{
+  await Bun.write(HOME+'/restrict.release','ok');
+}
+assert.equal((await blocked).status,403);
+assert.equal((await queued).status,403);
+assert(!await Bun.file(HOME+'/unauthorized').exists());
+assert.equal((await (await post('demo/read',{chat:'demo'})).json()).receiptsSent,0);
+await setReadOnly(false);
+assert.equal((await (await post('demo/read',{chat:'demo'})).json()).receiptsSent,1);
 // A delayed probe shares the device channel with ordinary commands, but
 // it must neither stall the hub nor consume the next command's response.
 await Bun.write(HOME+'/pause-probe','pause');

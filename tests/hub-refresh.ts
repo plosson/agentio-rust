@@ -56,10 +56,10 @@ async function exercise(cmd:string[]){
   `);
   cli(["vault","init","--no-migrate"]);
   const path=readFileSync(home+"/vault.path","utf8").trim();
-  const names=["config","api","gate","provider","plain","malformed","static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","slow5","slow6","fast","readonly","probe","echo"];
+  const names=["config","api","gate","provider","plain","malformed","static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","slow5","slow6","fast","readonly","imported","probe","echo"];
   const data={version:1,config:{profiles:{
     spotify:["legacy","array","flag","unicode"],
-    rotator:["legacy","array","flag","upgrade","arrayecho","unicode","tail",...names.map(name=>({name,readOnly:name==="readonly"})),"empty"],
+    rotator:["legacy","array","flag","upgrade","arrayecho","unicode","tail",...names.map(name=>({name,readOnly:name==="imported"?1:name==="readonly"})),"empty"],
     retired:["gone","empty"],whatsapp:["device"],secrets:["shared","legacy","absent"]
   }},credentials:{
     spotify:{unicode:"🚀λ",legacy:"demo",array:["one","two"],flag:true},
@@ -89,7 +89,7 @@ async function exercise(cmd:string[]){
       return {route,status:res.status,value};
     }
     for(const id of ["rotator/config","rotator/api","rotator/gate","rotator/provider","rotator/plain","rotator/malformed","secrets/legacy","secrets/absent","retired/gone","retired/empty","whatsapp/device","secrets/shared","rotator/empty",
-        "rotator/unknown","rotator/static","rotator/expired","rotator/auth","rotator/broken","rotator/readonly"]){
+        "rotator/unknown","rotator/static","rotator/expired","rotator/auth","rotator/broken","rotator/readonly","rotator/imported"]){
       events.push(await request(id,true),await request(id),await request(id,false,"?refresh=false"));
     }
     for(const id of ["rotator/legacy","rotator/flag","rotator/array","spotify/legacy","spotify/flag","spotify/array"]){
