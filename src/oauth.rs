@@ -177,7 +177,6 @@ pub(crate) fn wait<T>(
     eprintln!(
         "Waiting for the browser to come back.\nOn a remote machine the redirect lands on this host and your browser cannot\nreach it - approve access anyway, then paste the address bar contents here.\n"
     );
-    eprint!("? Redirect URL (or code): ");
     receive(&server, redirect, parse)
 }
 
@@ -199,7 +198,8 @@ fn receive<T>(
     use std::io::BufRead;
     let input = std::io::stdin();
     let mut reading = true;
-    let mut pasted = Vec::new();
+    let mut terminal = RedirectPrompt::start("? Redirect URL (or code): ")?;
+    let mut pasted = zeroize::Zeroizing::new(Vec::new());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     let expected = url::Url::parse(&redirect).map_err(|_| config("Invalid callback address"))?;
     let origin = expected.origin().ascii_serialization();
@@ -228,22 +228,39 @@ fn receive<T>(
                 let n = end.map_or(bytes.len(), |i| {
                     i + 1 + usize::from(bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n'))
                 });
-                pasted.extend_from_slice(&bytes[..n]);
-                stdin.consume(n);
-                if pasted.len() > 64 * 1024 {
-                    return Err(invalid("Redirect URL too long"));
-                }
-                if n == 0 {
-                    reading = false
-                }
-                if end.is_some() || !reading && !pasted.is_empty() {
-                    let raw = std::str::from_utf8(&pasted)
-                        .map_err(|_| invalid("Invalid redirect URL"))?
-                        .trim_matches(js_space);
-                    if raw.is_empty() {
-                        return Err(invalid("An authorization code is required"));
+                if let Some(editor) = terminal.as_mut() {
+                    let event = editor.feed(&bytes[..n])?;
+                    stdin.consume(n);
+                    match event {
+                        RedirectEvent::Pending => (),
+                        RedirectEvent::Submitted("") => {
+                            return Err(invalid("An authorization code is required"));
+                        }
+                        RedirectEvent::Submitted(answer) => return parse(answer, true),
+                        RedirectEvent::Closed => {
+                            // Readline closes only the paste side of the race.
+                            terminal = None;
+                            reading = false;
+                        }
                     }
-                    return parse(raw, true);
+                } else {
+                    pasted.extend_from_slice(&bytes[..n]);
+                    stdin.consume(n);
+                    if pasted.len() > 64 * 1024 {
+                        return Err(invalid("Redirect URL too long"));
+                    }
+                    if n == 0 {
+                        reading = false
+                    }
+                    if end.is_some() || !reading && !pasted.is_empty() {
+                        let raw = std::str::from_utf8(&pasted)
+                            .map_err(|_| invalid("Invalid redirect URL"))?
+                            .trim_matches(js_space);
+                        if raw.is_empty() {
+                            return Err(invalid("An authorization code is required"));
+                        }
+                        return parse(raw, true);
+                    }
                 }
             }
         }
@@ -265,6 +282,13 @@ fn receive<T>(
         }
         let _ = req.respond(tiny_http::Response::from_string("Not found").with_status_code(404));
     };
+    if terminal.is_some() {
+        // The callback can wake recv_timeout before the next stdin poll.
+        // Discard keys still queued for the cancelled question only on a TTY.
+        use rustix::termios::{QueueSelector, tcflush};
+        let _ = tcflush(&input, QueueSelector::IFlush);
+    }
+    drop(terminal);
     let code = parse(&format!("{origin}{}", req.url()), false);
     let (status, html) = match &code {
         Ok(_) => (

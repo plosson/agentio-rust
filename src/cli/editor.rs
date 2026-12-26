@@ -196,12 +196,7 @@ impl Line {
             23 => self.erase_previous(),
             25 => self.paste(false),
             32..=126 | 194..=244 => {
-                let len = match byte {
-                    0..=127 => 1,
-                    194..=223 => 2,
-                    224..=239 => 3,
-                    _ => 4,
-                };
+                let len = key_len(byte);
                 let mut bytes = Zeroizing::new([0u8; 4]);
                 bytes[0] = byte;
                 input.read_exact(&mut bytes[1..len])?;
@@ -213,6 +208,101 @@ impl Line {
             _ => (),
         }
         Ok(())
+    }
+}
+
+/// OAuth accepts a browser callback while the user edits a redirect. Never
+/// block on the next key, even if a UTF-8 character spans two terminal reads.
+pub(crate) struct RedirectPrompt {
+    _restore: super::choice::Restore,
+    line: Line,
+    partial: Zeroizing<Vec<u8>>,
+}
+
+pub(crate) enum RedirectEvent<'a> {
+    Pending,
+    Submitted(&'a str),
+    Closed,
+}
+
+impl RedirectPrompt {
+    pub(crate) fn start(label: &str) -> Result<Option<Self>> {
+        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            eprint!("{label}");
+            return Ok(None);
+        }
+        let restore = super::choice::raw_input()?;
+        eprint!("{label}\x1b[s");
+        Ok(Some(Self {
+            _restore: restore,
+            line: Line::default(),
+            partial: Zeroizing::new(Vec::new()),
+        }))
+    }
+
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Result<RedirectEvent<'_>> {
+        if bytes.is_empty() {
+            return Ok(RedirectEvent::Closed);
+        }
+        self.partial.extend_from_slice(bytes);
+        let mut input = self.partial.as_slice();
+        let before = self.line.value.len();
+        let mut append = self.line.cursor == before && self.line.sequence.is_empty();
+        let mut submitted = false;
+        while let Some((&byte, rest)) = input.split_first() {
+            match byte {
+                b'\r' | b'\n' => {
+                    submitted = true;
+                    break;
+                }
+                3 => return Ok(RedirectEvent::Closed),
+                4 if self.line.value.is_empty() => return Ok(RedirectEvent::Closed),
+                _ => {}
+            }
+            if self.line.sequence.is_empty() && input.len() < key_len(byte) {
+                break;
+            }
+            append &= matches!(byte, 32..=126 | 194..=244);
+            input = rest;
+            self.line.key(byte, &mut input)?;
+            if self.line.value.len() > 64 * 1024 {
+                return Err(invalid("Redirect URL too long"));
+            }
+        }
+        let consumed = self.partial.len() - input.len();
+        self.partial.drain(..consumed);
+        let mut output = io::stderr().lock();
+        if append {
+            write!(output, "{}", &self.line.value[before..])?;
+        } else {
+            write!(output, "\x1b[u\x1b[J{}", &*self.line.value)?;
+            if self.line.cursor != self.line.value.len() {
+                write!(output, "\x1b[u{}", &self.line.value[..self.line.cursor])?;
+            }
+        }
+        output.flush()?;
+        if submitted {
+            Ok(RedirectEvent::Submitted(
+                self.line.text().trim_matches(js_space),
+            ))
+        } else {
+            Ok(RedirectEvent::Pending)
+        }
+    }
+}
+
+impl Drop for RedirectPrompt {
+    fn drop(&mut self) {
+        let _ = write!(io::stderr(), "\r\n");
+    }
+}
+
+fn key_len(byte: u8) -> usize {
+    match byte {
+        194..=223 => 2,
+        224..=239 => 3,
+        240..=244 => 4,
+        _ => 1,
     }
 }
 
