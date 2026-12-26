@@ -163,21 +163,64 @@ pub(crate) fn wait<T>(
     parse: impl FnOnce(&str, bool) -> Result<T>,
 ) -> Result<T> {
     let callback = Callback::start(listener, redirect, svc, auth, manual)?;
-    let mut input = RedirectInput::start()?;
-    loop {
-        if let Some(raw) = input.poll()? {
-            return parse(raw, true);
+    wait_for_answer(callback, RedirectInput::start()?, parse)
+}
+
+fn wait_for_answer<T>(
+    callback: Callback,
+    mut input: RedirectInput,
+    parse: impl FnOnce(&str, bool) -> Result<T>,
+) -> Result<T> {
+    // tiny_http waits on a queue, not a pollable descriptor. Closing this
+    // socket wakes the same poll that waits for pasted input. Only the main
+    // thread ever reads stdin, so cancellation cannot steal a later answer.
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (wake, ready) = UnixStream::pair()?;
+    let stopped = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let browser = std::thread::Builder::new().spawn_scoped(scope, || {
+            let _wake_on_exit = wake;
+            while !stopped.load(Ordering::Acquire) {
+                if let Some(incoming) = callback.poll(Duration::from_secs(300))? {
+                    return Ok(incoming);
+                }
+            }
+            Err(sign_in_failed("OAuth listener stopped"))
+        })?;
+        // Unblock the listener on every paste or input error before the
+        // scope joins it, including when the prompt unwinds.
+        struct Stop<'a>(&'a AtomicBool, &'a tiny_http::Server);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+                self.1.unblock();
+            }
         }
-        let delay = if input.reading {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_secs(300)
-        };
-        if let Some(incoming) = callback.poll(delay)? {
-            input.cancel();
-            return incoming.finish(parse);
+        let _stop = Stop(&stopped, &callback.server);
+        while input.reading {
+            use rustix::event::{PollFd, PollFlags, poll};
+            let stdin = std::io::stdin();
+            let mut fds = [
+                PollFd::new(&ready, PollFlags::IN),
+                PollFd::new(&stdin, PollFlags::IN),
+            ];
+            match poll(&mut fds, None) {
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(std::io::Error::from(e).into()),
+                Ok(_) if !fds[0].revents().is_empty() => break,
+                Ok(_) => {}
+            }
+            if let Some(raw) = input.poll()? {
+                return parse(raw, true);
+            }
         }
-    }
+        let incoming = browser
+            .join()
+            .map_err(|_| sign_in_failed("OAuth listener stopped"))??;
+        input.cancel();
+        incoming.finish(parse)
+    })
 }
 
 /// Each authorization owns its listener and deadline. Native commands can
@@ -459,6 +502,34 @@ pub(crate) fn answer(
         issuer: param("iss"),
     })
 }
+#[test]
+fn callback_timeout_after_input_closes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let expected = url::Url::parse(&format!("http://{addr}/callback")).unwrap();
+    let callback = Callback {
+        server: tiny_http::Server::from_listener(listener, None).unwrap(),
+        expected,
+        deadline: Instant::now() + Duration::from_millis(20),
+    };
+    let closed = RedirectInput {
+        reading: false,
+        terminal: None,
+        pasted: Default::default(),
+    };
+    let error = wait_for_answer(callback, closed, |_, _| Ok(())).unwrap_err();
+    assert_eq!(error.0, "AUTH_FAILED");
+    assert!(error.1.starts_with("OAuth flow timed out after 5 minutes"));
+    // tiny_http closes its accept thread asynchronously on drop.
+    for _ in 0..100 {
+        if TcpListener::bind(addr).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("OAuth listener stayed open after the timeout");
+}
+
 #[test]
 fn validate_redirect() {
     let callback = |raw: &str, redirect: &str, state: &str| {

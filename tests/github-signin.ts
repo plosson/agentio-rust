@@ -81,7 +81,7 @@ try{
     if(named)args.push("--profile","work");
     const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","github::comparison::signin_cli","--ignored","--nocapture"]:
       ["bun","--preload","./tests/github-signin-preload.ts","../src/index.ts",...args];
-    const pasted=scenario==="pasted";
+    const pasted=["pasted","paste-first","browser-first","partial","closed-input"].includes(scenario);
     const child=Bun.spawn(cmd,{env:{...env,GH_ARGS:JSON.stringify(args),GH_FIXTURE:scenario.startsWith("cut:")?broken.origin:scenario==="refused"?refused:scenario==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin},
       stdout:"pipe",stderr:"pipe",stdin:pasted?"pipe":Buffer.from(code+"\n"),timeout:10000});
     async function readPrompts(){
@@ -94,8 +94,35 @@ try{
           const reply=new URL(auth.searchParams.get("redirect_uri")!);
           reply.searchParams.set("state",auth.searchParams.get("state")!);
           reply.searchParams.set("code",code);
-          child.stdin.write(reply.href+"\n");
-          child.stdin.end();
+          if(scenario==="paste-first"){
+            // Send a complete answer while the callback listener is idle.
+            // A later denial must not override an already submitted grant.
+            await Bun.sleep(10);
+            child.stdin.write(reply.href+"\n");
+            await child.stdin.flush();
+            await Bun.sleep(45);
+            const late=new URL(reply);
+            late.hostname="127.0.0.1";
+            late.searchParams.delete("code");
+            late.searchParams.set("error","late_denial");
+            await fetch(late,{signal:AbortSignal.timeout(1000)}).catch(()=>{});
+          }else if(scenario!=="pasted"){
+            if(scenario==="closed-input"){
+              child.stdin.end();
+              await Bun.sleep(30);
+            }else if(scenario==="partial"){
+              child.stdin.write("unfinished");
+              await child.stdin.flush();
+              await Bun.sleep(30);
+            }
+            reply.hostname="127.0.0.1";
+            const result=await fetch(reply);
+            assert.equal(result.status,200);
+            assert.match(await result.text(),/Authorization Successful/);
+          }else{
+            child.stdin.write(reply.href+"\n");
+            child.stdin.end();
+          }
           answered=true;
         }
       }
@@ -126,13 +153,13 @@ try{
     return {out,err,status,calls,profiles,grant};
   }
   let count=0,failed=0;
-  for(const renew of [false,true])for(scenario of ["cut:200","cut:400","cut:200:chunked","cut:200:user","cut:403:user","cut:200:user:chunked","success","pasted","absent","moved","denied-after-move","expired","conflict","typed-error","numeric-description","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
+  for(const renew of [false,true])for(scenario of ["cut:200","cut:400","cut:200:chunked","cut:200:user","cut:403:user","cut:200:user:chunked","success","pasted","paste-first","browser-first","partial","closed-input","absent","moved","denied-after-move","expired","conflict","typed-error","numeric-description","denied","bad-token","bad-user","refused","reset","html","empty","zero-token","null-token","zero-user","null-user"]){
     const expected=await run(false,renew);
     if(scenario.startsWith("cut:")){
       assert.match(expected.err,/ECONNRESET/);
       assert.equal(expected.calls.length,scenario.includes(":user")?2:1);
     }
-    assert.equal(expected.status===0,["success","pasted","absent","moved"].includes(scenario));
+    assert.equal(expected.status===0,["success","pasted","paste-first","browser-first","partial","closed-input","absent","moved"].includes(scenario));
     try{assert.deepEqual(await run(true,renew),expected);count++}
     catch(e){failed++;console.error(scenario,renew,e.message.slice(0,900))}
   }
