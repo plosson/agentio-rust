@@ -105,37 +105,77 @@ impl<'a> Client<'a> {
         })
     }
     fn categories(&self) -> Result<Vec<Value>> {
-        let data = self.get("/categories.json")?;
-        Ok(rows(
-            &data,
-            "category_list",
-            "categories",
-            r#"(await this.request("GET", "/categories.json"))"#,
-        )?
-        .to_vec())
+        let mut data = self.get("/categories.json")?;
+        Collection::Categories.rows(&data)?;
+        let Value::Array(categories) = data["category_list"]["categories"].take() else {
+            unreachable!("validated category array")
+        };
+        Ok(categories)
     }
 }
 
-// Absence of a required array signals a broken server response. Do not
-// render it as a valid empty collection or print a partial topic first.
-fn rows<'a>(data: &'a Value, parent: &str, key: &str, root: &str) -> Result<&'a [Value]> {
-    fn required<'a>(value: Option<&'a Value>, expression: &str) -> Result<&'a Value> {
-        if let Some(v) = value.filter(|v| !v.is_null()) {
-            return Ok(v);
+fn method_error(method: &str, args: &str) -> Error {
+    Error(
+        "UNKNOWN_ERROR",
+        format!("{method} is not a function. (In '{method}({args})', '{method}' is undefined)"),
+    )
+}
+
+fn required<'a>(value: Option<&'a Value>, expression: &str) -> Result<&'a Value> {
+    value
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| js_missing_object(value, expression))
+}
+
+// Bun maps the entire collection before rendering. A null element or bad
+// poster list fails the request even if earlier records were usable.
+#[derive(Clone, Copy)]
+enum Collection {
+    Categories,
+    Topics,
+    Posts,
+}
+impl Collection {
+    fn rows(self, data: &Value) -> Result<&[Value]> {
+        let (root, parent, key, callback) = match self {
+            Self::Categories => (
+                r#"(await this.request("GET", "/categories.json"))"#,
+                "category_list",
+                "categories",
+                "(cat) => this.parseCategory(cat)",
+            ),
+            Self::Topics => (
+                "data",
+                "topic_list",
+                "topics",
+                "(topic) => this.parseTopic(topic)",
+            ),
+            Self::Posts => ("data", "post_stream", "posts", "(p) => this.parsePost(p)"),
+        };
+        let first = if matches!(self, Self::Posts) {
+            "data.id".into()
+        } else {
+            format!("{root}.{parent}")
+        };
+        let container = required(Some(data), &first)?.get(parent);
+        let list = required(container, &format!("{root}.{parent}.{key}"))?.get(key);
+        let expr = format!("{root}.{parent}.{key}.map");
+        let rows = required(list, &expr)?
+            .as_array()
+            .ok_or_else(|| method_error(&expr, callback))?;
+        for row in rows {
+            required(Some(row), "raw.id")?;
+            if matches!(self, Self::Topics) && !row["posters"].is_null() {
+                let posters = row["posters"].as_array().ok_or_else(|| {
+                    method_error("raw.posters?.map", "(p) => ({ userId: p.user_id })")
+                })?;
+                for poster in posters {
+                    required(Some(poster), "p.user_id")?;
+                }
+            }
         }
-        let kind = if value.is_none() { "undefined" } else { "null" };
-        Err(Error(
-            "UNKNOWN_ERROR",
-            format!("{kind} is not an object (evaluating '{expression}')"),
-        ))
+        Ok(rows)
     }
-    let container = required(Some(data), &format!("{root}.{parent}"))?.get(parent);
-    let list = required(container, &format!("{root}.{parent}.{key}"))?.get(key);
-    let expr = format!("{root}.{parent}.{key}.map");
-    required(list, &expr)?
-        .as_array()
-        .map(Vec::as_slice)
-        .ok_or_else(|| Error("UNKNOWN_ERROR", format!("{expr} is not a function")))
 }
 
 pub fn setup(_: &Args) -> Result<profiles::SetupResult> {
@@ -182,7 +222,7 @@ fn strip(mut s: &str, space: bool) -> String {
     }
     out.push_str(s);
     if space {
-        out.split(|c: char| c.is_whitespace() || c == '\u{feff}')
+        out.split(js_space)
             .filter(|v| !v.is_empty())
             .collect::<Vec<_>>()
             .join(" ")
@@ -197,15 +237,50 @@ pub fn topic_id(a: &Args) -> Result<String> {
     }
     Ok(id)
 }
-fn names(rows: &[Value]) -> HashMap<i64, &str> {
+fn field(row: &Value, key: &str) -> String {
+    row[key]
+        .as_f64()
+        .map(decimal_string)
+        .unwrap_or_else(|| js_field(row, key))
+}
+
+// Preserve the distinction between string and numeric IDs in the forum's
+// category map. Missing IDs and explicit nulls are also distinct keys.
+type Names<'a> = HashMap<Option<String>, &'a Value>;
+fn category_key(id: Option<&Value>) -> Option<String> {
+    // Normalize JSON numbers such as 3.0 and 3 to the same JS Number.
+    id.map(|id| js_json(id, false))
+}
+fn names(rows: &[Value]) -> Names<'_> {
     rows.iter()
-        .filter_map(|row| Some((row["id"].as_i64()?, text(row, "name"))))
+        .map(|row| (category_key(row.get("id")), &row["name"]))
         .collect()
 }
-fn topic(t: &Value, categories: &HashMap<i64, &str>, index: Option<usize>) {
+
+fn find_category<'a>(categories: &'a [Value], filter: &str) -> Result<&'a Value> {
+    let lower = filter.to_lowercase();
+    for cat in categories {
+        if cat["slug"] == filter {
+            return Ok(cat);
+        }
+        let name = required(cat.get("name"), "c.name.toLowerCase")?
+            .as_str()
+            .ok_or_else(|| method_error("c.name.toLowerCase", ""))?;
+        if name.to_lowercase() == lower {
+            return Ok(cat);
+        }
+    }
+    Err(Error(
+        "NOT_FOUND",
+        format!("Category \"{filter}\" not found"),
+    ))
+}
+
+fn topic(t: &Value, categories: &Names<'_>, index: Option<usize>) -> Result<()> {
+    let value = |key: &str| field(t, key);
     let flags = ["pinned", "closed", "archived"]
         .into_iter()
-        .filter(|k| t[*k] == true)
+        .filter(|k| js_truthy(&t[*k]))
         .collect::<Vec<_>>()
         .join(", ");
     let suffix = if flags.is_empty() {
@@ -214,54 +289,61 @@ fn topic(t: &Value, categories: &HashMap<i64, &str>, index: Option<usize>) {
         format!(" [{flags}]")
     };
     let pad = if let Some(i) = index {
-        println!("[{}] {} | {}{suffix}", i + 1, t["id"], text(t, "title"));
+        println!("[{}] {} | {}{suffix}", i + 1, value("id"), value("title"));
         "    "
     } else {
         println!(
             "ID: {}\nTitle: {}{suffix}\nSlug: {}",
-            t["id"],
-            text(t, "title"),
-            text(t, "slug")
+            value("id"),
+            value("title"),
+            value("slug")
         );
         ""
     };
-    if let Some(name) = t["category_id"]
-        .as_i64()
-        .and_then(|id| categories.get(&id))
-        .filter(|n| !n.is_empty())
+    if let Some(name) = categories
+        .get(&category_key(t.get("category_id")))
+        .filter(|n| js_truthy(n))
     {
-        println!("{pad}Category: {name}")
+        println!("{pad}Category: {}", js_label(name))
     }
     println!(
         "{pad}Posts: {} | Replies: {} | Views: {} | Likes: {}\n{pad}Created: {}",
-        t["posts_count"],
-        t["reply_count"],
-        t["views"],
-        t["like_count"],
-        text(t, "created_at")
+        value("posts_count"),
+        value("reply_count"),
+        value("views"),
+        value("like_count"),
+        value("created_at")
     );
-    if index.is_none() || t["last_posted_at"] != t["created_at"] {
-        println!("{pad}Last Post: {}", text(t, "last_posted_at"))
+    if index.is_none() || t.get("last_posted_at") != t.get("created_at") {
+        println!("{pad}Last Post: {}", value("last_posted_at"))
     }
     if index.is_some() {
         println!();
-        return;
+        return Ok(());
     }
     println!("---");
     for p in items(&t["post_stream"], "posts") {
-        let author = p["display_username"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| text(p, "username"));
-        println!(
-            "\n[Post #{}] by {author} ({})\nLikes: {} | Replies: {}\n{}",
-            p["post_number"],
-            text(p, "created_at"),
-            p["like_count"],
-            p["reply_count"],
-            strip(text(p, "cooked"), true)
+        let author = field(
+            p,
+            if js_truthy(&p["display_username"]) {
+                "display_username"
+            } else {
+                "username"
+            },
         );
+        println!(
+            "\n[Post #{}] by {author} ({})\nLikes: {} | Replies: {}",
+            field(p, "post_number"),
+            field(p, "created_at"),
+            field(p, "like_count"),
+            field(p, "reply_count")
+        );
+        let body = required(p.get("cooked"), "post.cooked.replace")?
+            .as_str()
+            .ok_or_else(|| method_error("post.cooked.replace", r#"/<[^>]*>/g, " ""#))?;
+        println!("{}", strip(body, true));
     }
+    Ok(())
 }
 pub fn run(ctx: &Context) -> Result<()> {
     let client = Client::new(ctx.credentials)?;
@@ -277,17 +359,20 @@ pub fn run(ctx: &Context) -> Result<()> {
             for cat in &categories {
                 println!(
                     "[{}] {}{}\n    Slug: {}\n    Topics: {} | Posts: {}",
-                    cat["id"],
-                    text(cat, "name"),
-                    if cat["parent_category_id"].as_i64().is_some_and(|n| n != 0) {
+                    field(cat, "id"),
+                    field(cat, "name"),
+                    if js_truthy(&cat["parent_category_id"]) {
                         " (subcategory)"
                     } else {
                         ""
                     },
-                    text(cat, "slug"),
-                    cat["topic_count"],
-                    cat["post_count"]
+                    field(cat, "slug"),
+                    field(cat, "topic_count"),
+                    field(cat, "post_count")
                 );
+                if js_truthy(&cat["description"]) && !cat["description"].is_string() {
+                    return Err(method_error("cat.description.replace", r#"/<[^>]*>/g, """#));
+                }
                 let raw = text(cat, "description");
                 let desc = strip(raw, false);
                 if !desc.is_empty() {
@@ -310,14 +395,12 @@ pub fn run(ctx: &Context) -> Result<()> {
             let mut categories = Vec::new();
             let mut path = if let Some(filter) = a.get("category").filter(|s| !s.is_empty()) {
                 categories = client.categories()?;
-                let lower = filter.to_lowercase();
-                let cat = categories
-                    .iter()
-                    .find(|cat| cat["slug"] == filter || text(cat, "name").to_lowercase() == lower)
-                    .ok_or_else(|| {
-                        Error("NOT_FOUND", format!("Category \"{filter}\" not found"))
-                    })?;
-                format!("/c/{}/{}/l/latest.json", enc(text(cat, "slug")), cat["id"])
+                let cat = find_category(&categories, filter)?;
+                format!(
+                    "/c/{}/{}/l/latest.json",
+                    enc(&field(cat, "slug")),
+                    enc(&field(cat, "id"))
+                )
             } else {
                 "/latest.json".into()
             };
@@ -330,22 +413,22 @@ pub fn run(ctx: &Context) -> Result<()> {
                 categories = client.categories()?
             }
             let categories = names(&categories);
-            let topics = rows(&data, "topic_list", "topics", "data")?;
+            let topics = Collection::Topics.rows(&data)?;
             if topics.is_empty() {
                 println!("No topics found")
             } else {
                 println!("Topics ({})\n", topics.len())
             }
             for (i, t) in topics.iter().enumerate() {
-                topic(t, &categories, Some(i))
+                topic(t, &categories, Some(i))?
             }
         }
         "get" => {
             let id = topic_id(a)?;
             let data = client.get(&format!("/t/{id}.json"))?;
             let categories = client.categories()?;
-            rows(&data, "post_stream", "posts", "data")?;
-            topic(&data, &names(&categories), None)
+            Collection::Posts.rows(&data)?;
+            topic(&data, &names(&categories), None)?
         }
         _ => return Err(invalid("Unknown forum operation")),
     }

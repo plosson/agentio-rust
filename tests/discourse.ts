@@ -26,6 +26,27 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   assert.equal(req.headers.get("api-username"),username);
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type")]);
   const path=u.pathname.replace(/^\/forum/,"");
+  if(path==="/categories.json"){
+    if(mode==="sparse")return Response.json({category_list:{categories:[{id:"3",name:"Team",slug:"team",parent_category_id:"1"},{}]}});
+    if(mode==="numeric")return new Response('{"category_list":{"categories":[{"id":3.0,"name":"Team","slug":"team"}]}}');
+    if(mode==="bad-cat")return Response.json({category_list:{categories:[category,null]}});
+    if(mode==="cat-map")return Response.json({category_list:{categories:{}}});
+    if(mode==="bad-desc")return Response.json({category_list:{categories:[{...category,description:42}]}});
+    if(mode==="missing-name")return Response.json({category_list:{categories:[{slug:"odd"},category]}});
+  }else if(path.endsWith("latest.json")){
+    if(mode==="sparse")return Response.json({topic_list:{topics:[{id:"7",category_id:"3",closed:1,views:null,last_posted_at:null},{}]}});
+    if(mode==="bad-topic")return Response.json({topic_list:{topics:[topic,null]}});
+    if(mode==="topic-map")return Response.json({topic_list:{topics:false}});
+    if(mode==="bad-poster")return Response.json({topic_list:{topics:[topic,{...topic,posters:[null]}]}});
+    if(mode==="poster-map")return Response.json({topic_list:{topics:[{...topic,posters:{}}]}});
+  }else if(path.startsWith("/t/")){
+    if(mode==="sparse")return Response.json({id:"7",category_id:"3",post_stream:{posts:[{cooked:"a\u0085b\ufeffc"}]}});
+    if(mode==="bad-post")return Response.json({...topic,post_stream:{posts:[posts[0],null]}});
+    if(mode==="post-map")return Response.json({...topic,post_stream:{posts:"broken"}});
+    if(mode==="null-topic")return Response.json(null);
+    if(mode==="missing-body")return Response.json({...topic,post_stream:{posts:[posts[0],{}]}});
+    if(mode==="bad-body")return Response.json({...topic,post_stream:{posts:[{...posts[0],cooked:10}]}});
+  }
   if(mode==="partial"&&path!=="/categories.json")return Response.json({});
   if(mode==="missing")return Response.json({});
   if(mode==="null")return Response.json(null);
@@ -94,6 +115,15 @@ for(const input of ["","ftp://invalid.test","https://u:pass@example.org","http:/
 await setup("Forum.Example.org:443/path///?q=a#part","","");
 await setup(base,"",key,"");
 for(const scenario of ["401","403","404","429","plain","malformed"])await setup(base,scenario);
+for(const scenario of ["bad-cat","cat-map"]){
+  mode=scenario;
+  const answers=[base,key,username];
+  const expected=await setupForum(answers,[],bun,referenceEnv);
+  assert.notEqual(expected.code,0);
+  assert.deepEqual(await setupForum(answers),expected);
+  assert(!(await loadVault()).credentials.discourse?.[username]);
+  count++;
+}
 await setup("  "+base+"///?ignored#anchor  ",""," "+key+" "," "+username+" ");
 async function compare(args:string[],scenario=""){
   mode=scenario;
@@ -119,6 +149,15 @@ for(const scenario of ["malformed","html","blank-ok","null","missing","bad-array
   await compare(["status","--json"],scenario);
 }
 for(const op of [["list"],["get","7"]])await compare(["discourse",...op],"partial");
+for(const scenario of ["sparse","bad-cat","cat-map","bad-desc"]){
+  await compare(["discourse","categories"],scenario);
+  await compare(["status","--json"],scenario);
+}
+for(const scenario of ["sparse","bad-cat","topic-map","bad-topic","poster-map","bad-poster"])
+  await compare(["discourse","list"],scenario);
+for(const scenario of ["sparse","numeric","missing-name"])await compare(["discourse","list","--category","team","--page","2"],scenario);
+for(const scenario of ["sparse","bad-cat","bad-post","post-map","null-topic","missing-body","bad-body"])
+  await compare(["discourse","get","7"],scenario);
 mode="redact";
 const redacted=await run(rust,["discourse","categories"]);
 assert(redacted.err.includes("Bad [redacted]"));
