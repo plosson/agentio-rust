@@ -21,7 +21,10 @@ use crate::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::{
+    collections::{HashMap, HashSet},
+    io::Read,
+};
 use transport::Transport;
 pub fn command_name(s: &str) -> bool {
     (2..=32).contains(&s.len()) && crate::plugins::identifier(s)
@@ -39,16 +42,14 @@ fn list_tools(client: &mut Transport<'_>) -> Result<(Vec<Value>, Option<Value>)>
     let mut params = json!({});
     let mut ttl = None;
     for _ in 0..100 {
-        let page = transport::require_result(
+        let mut page = transport::require_result(
             client.request("tools/list", params.clone())?,
             "result.tools",
         )?;
-        match &page["tools"] {
-            Value::Null => (),
-            Value::Array(tools) => raw.extend_from_slice(tools),
-            Value::String(s) => {
-                raw.extend(s.chars().take(2001).map(|c| Value::String(c.to_string())))
-            }
+        match page.get_mut("tools") {
+            None | Some(Value::Null) => (),
+            Some(Value::Array(tools)) => raw.append(tools),
+            Some(Value::String(s)) => raw.extend(s.chars().map(|c| Value::String(c.to_string()))),
             _ => {
                 return Err(Error(
                     "UNKNOWN_ERROR",
@@ -58,9 +59,6 @@ fn list_tools(client: &mut Transport<'_>) -> Result<(Vec<Value>, Option<Value>)>
         }
         if page["ttlMs"].is_number() {
             ttl = Some(page["ttlMs"].clone())
-        }
-        if raw.len() > 2000 {
-            return Err(invalid("Too many MCP tools"));
         }
         let cursor = &page["nextCursor"];
         if !js_truthy(cursor) {
@@ -118,9 +116,13 @@ fn catalog(
         .map(|t| (text(t, "name"), t))
         .collect::<std::collections::HashMap<_, _>>();
     let mut tools = vec![];
-    let mut used = std::collections::HashSet::new();
+    let mut used = HashSet::new();
+    let mut suffixes = HashMap::new();
     for tool in raw.as_array().unwrap() {
-        let name = text(&tool, "name");
+        if tool.is_null() {
+            return Err(js_missing_object(Some(tool), "entry.name"));
+        }
+        let name = text(tool, "name");
         if name.is_empty() {
             continue;
         }
@@ -132,17 +134,15 @@ fn catalog(
             base.push_str("-tool")
         }
         let mut slug = base.clone();
-        let mut n = 2;
-        while !used.insert(slug.clone()) {
-            slug = format!("{base}-{n}");
-            n += 1
-        }
-        if slug.is_empty()
-            || slug.len() > 64
-            || !slug.as_bytes()[0].is_ascii_lowercase()
-            || name.encode_utf16().count() > 256
-        {
-            return Err(invalid("Invalid MCP tool name"));
+        if !used.insert(slug.clone()) {
+            let n = suffixes.entry(base.clone()).or_insert(2);
+            loop {
+                slug = format!("{base}-{n}");
+                *n += 1;
+                if used.insert(slug.clone()) {
+                    break;
+                }
+            }
         }
         let read = tool["annotations"]["readOnlyHint"] == true;
         let before = previous.get(name);
@@ -192,9 +192,9 @@ fn catalog(
         entry["catalog"]["instructions"] = v.clone()
     }
     entry["catalog"]["tools"] = Value::Array(tools);
-    // Validate before publishing. Local catalogs retain the original server
-    // annotations and property order used for refresh comparisons.
-    parse_definition(cmd, &entry)?;
+    // A server's local catalog retains its original schemas and metadata.
+    // The hub import schema is enforced at save_remote_definition and again
+    // by the daemon. Command registration independently checks generated paths.
     Ok(entry)
 }
 fn add(store: &mut Backend, a: &Args, cmd: &str, url: &str) -> Result<()> {
@@ -423,9 +423,13 @@ fn render(v: &Value) -> String {
 }
 fn diff(old: &[Value], next: &[Value]) -> Value {
     let mut d = json!({"tools":next.len(),"added":[],"removed":[],"changed":[],"held":[]});
+    // Index by exact server name, taking the last occurrence for duplicates.
+    // Iterate the original slices for stable output and duplicate rows.
+    let before: HashMap<_, _> = old.iter().map(|t| (text(t, "name"), t)).collect();
+    let after: HashSet<_> = next.iter().map(|t| text(t, "name")).collect();
     for t in next {
         let name = &t["name"];
-        match old.iter().rev().find(|v| v["name"] == *name) {
+        match before.get(text(t, "name")) {
             None => d["added"].as_array_mut().unwrap().push(name.clone()),
             Some(prev)
                 if ["inputSchema", "annotations", "description"]
@@ -441,7 +445,7 @@ fn diff(old: &[Value], next: &[Value]) -> Value {
         }
     }
     for t in old {
-        if !next.iter().any(|v| v["name"] == t["name"]) {
+        if !after.contains(text(t, "name")) {
             d["removed"].as_array_mut().unwrap().push(t["name"].clone())
         }
     }
@@ -692,7 +696,7 @@ fn authorize(url: &str, a: &Args, cred: &mut Value, existing: &Value) -> Result<
     Ok(())
 }
 // Registered local commands can predate the current wire schema. Connecting
-// checks the endpoint, while a newly discovered catalog must pass full validation.
+// checks the endpoint independently of the schema for hub imports.
 pub fn validate(def: &Value, c: &Value) -> Result<String> {
     let mut client = Transport::connect(text(def, "url"), c, &def["era"])?;
     let (tools, _) = list_tools(&mut client)?;

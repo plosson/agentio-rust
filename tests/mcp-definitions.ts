@@ -60,7 +60,13 @@ async function exercise(cmd:string[]){
       await request(displayName==="\ufeff"?400:200,update);
     }
     const revision=await request(200);
-    for(const overrides of [{inputSchema:{properties:{"30":{type:"boolean"}}}},{description:"   "}]){
+    // Local discovery accepts these server fields, but a hub import still
+    // enforces its wire schema and cannot replace the last valid revision.
+    const oversized=Array.from({length:2001},(_,i)=>({...revision.definition.catalog.tools[0],name:"get"+i,slug:"get"+i}));
+    await request(400,{...change,ifHash:revision.hash,definition:{...revision.definition,
+      catalog:{...revision.definition.catalog,tools:oversized}}});
+    for(const overrides of [{inputSchema:{properties:{"30":{type:"boolean"}}}},{description:"   "},
+      {slug:"x".repeat(65)},{description:"a".repeat(20001)},{outputSchema:null},{annotations:{readOnlyHint:"yes"}}]){
       const entry=revision.definition;
       const tools=[{...entry.catalog.tools[0],...overrides}];
       await request(400,{...change,ifHash:revision.hash,definition:{...entry,catalog:{...entry.catalog,tools}}});

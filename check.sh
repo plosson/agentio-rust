@@ -125,6 +125,7 @@ run_dev bun tests/mcp-discovery.ts
 run_dev bun tests/mcp-management.ts
 run_dev bun tests/mcp-definitions.ts
 run_dev bun tests/mcp-cli.ts
+run_dev bun tests/mcp-refresh.ts
 run_dev bun tests/mcp-grants.ts
 run_dev bun tests/mcp-oauth.ts
 run_dev bun tests/help.ts
