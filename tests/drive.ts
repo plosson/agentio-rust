@@ -30,14 +30,37 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       const id=path.split("/").at(-1)!;
       let code=200,body:any;
       if(id==="denied"){code=403;body={error:{message:"Access denied"}};}
+      else if(method==="POST" && data.name==="No ID")body={};
+      else if(method==="POST" && data.name==="Empty name")body={id:"created",name:""};
       else if(method==="POST")body={id:"created",name:data.name};
       else if(method==="PATCH")body={id,name:"Moved",parents:[query.addParents]};
+      else if(query.q?.includes("'badfiles'"))body={files:{}};
+      else if(query.q?.includes("'badparents'"))body={files:[{id:"bad",parents:"root"}]};
+      else if(query.q?.includes("'nullfile'"))body={files:[null]};
+      else if(query.q?.includes("'untitled'"))body={files:[{id:"old",name:"",parents:["root"]}]};
+      else if(query.q?.includes("'emptyid'"))body={files:[{id:"",parents:["root"]}]};
+      else if(query.q?.includes("'numericid'"))body={files:[{id:7,parents:["root"]}]};
+      else if(id==="noparents")body={id,name:null};
+      else if(id==="mixed")body={id,parents:[null,"old",7,"dest"]};
+      else if(id==="nameless")body={id,name:""};
       else if(query.q)body={files:query.q.includes("'existing'")?[{id:"old",name:"Present",parents:["root"]}]:[]};
       else if(query.fields.includes("capabilities"))body={id,mimeType:id==="doc"?"text/plain":"application/vnd.google-apps.folder",capabilities:{canAddChildren:id!=="blocked"}};
       else body={id,name:"Sample "+id,parents:[id==="same"?"dest":"old"],trashed:id==="deleted"};
       return "--reply\r\nContent-Type: application/http\r\nContent-ID: <response-item-"+i+">\r\n\r\nHTTP/1.1 "+code+" Test\r\nContent-Type: application/json\r\n\r\n"+JSON.stringify(body)+"\r\n";
     });
-    return new Response(replies.reverse().join("")+"--reply--\r\n",{headers:{"Content-Type":"multipart/mixed; boundary=reply"}});
+    const has=(id:string)=>parts.some(p=>p.path.endsWith("/"+id));
+    let payload=replies.toReversed().join("")+"--reply--\r\n";
+    let contentType="multipart/mixed; boundary=reply";
+    if(has("upper"))payload=payload.replaceAll("response-item-","RESPONSE-ITEM-");
+    if(has("quote")){
+      payload=payload.replaceAll("--reply","--quoted;part");
+      contentType='multipart/mixed; boundary="quoted;part"; charset=utf-8';
+    }
+    if(has("withoutid")){
+      payload="--reply\r\n"+replies.join("").replace(/Content-ID: .+\r\n/g,"")+"--reply--\r\n";
+    }
+    if(has("nobody"))payload="--reply\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 204 No Content\r\n--reply--\r\n";
+    return new Response(payload,{headers:{"Content-Type":contentType}});
   }
   let body:any;
   if(type.startsWith("multipart/related")){
@@ -52,6 +75,18 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
+  }
+  if(req.method==="GET"){
+    if(path.endsWith("/nullbody")||path.endsWith("/nullbody/permissions"))return Response.json(null);
+    if(path.endsWith("/badparents"))return Response.json({parents:"old"});
+    if(path.endsWith("/mixed"))return Response.json({parents:[null,"old",7]});
+    if(path.endsWith("/badlist/permissions"))return Response.json({permissions:{}});
+    if(path.endsWith("/nullrow/permissions"))return Response.json({permissions:[...permissions,null]});
+    if(path.endsWith("/utf16/permissions"))return Response.json({permissions:[{id:"role",role:"📖reader",type:"user"}]});
+    if(path.endsWith("/norole/permissions"))return Response.json({permissions:[...permissions,{id:"last"}]});
+    if(path.endsWith("/badrole/permissions"))return Response.json({permissions:[{id:"bad",role:42}]});
+    if(path.endsWith("/mixed/permissions"))return Response.json({permissions:[{id:7,type:"anyone",allowFileDiscovery:1,role:"reader",displayName:42}]});
+    if(path.endsWith("/blank/permissions"))return Response.json({permissions:[{id:"blank",emailAddress:"",domain:"acme",type:"domain",role:"reader"}]});
   }
   if(path.endsWith("/noid/permissions")&&req.method==="GET")return Response.json({permissions:[...permissions,{role:"reader"}]});
   if(path.includes("/noid")||body?.meta?.name==="noid"||body?.name==="noid")return Response.json({name:"Missing"});
@@ -119,6 +154,20 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  await check(["shortcut","--batch","-"],{stdin:"doc,root\nbadfiles,root\n"});
+  await check(["shortcut","--batch","-","--chunk","1"],{stdin:"doc,root\nnullfile,root\n"});
+  for(const args of [
+    ["permissions","utf16"],
+    ["move","upper","same","--to","dest"],
+    ["move","withoutid","same","--to","dest","--dry-run"],
+    ["move","quote","same","--to","dest","--dry-run"],
+    ["move","nobody","--to","dest","--dry-run"],
+    ...["nullbody","badparents","mixed"].map(id=>["move",id,"dest"]),
+    ...["nullbody","badlist","nullrow","blank","norole","badrole","mixed"].flatMap(id=>[["permissions",id],["unshare",id,"--anyone"]]),
+    ...["badfiles","badparents","nullfile","untitled","emptyid","numericid","nameless"].map(id=>["shortcut",id,"--parent","root"]),
+    ...["No ID","Empty name"].map(name=>["shortcut","doc","--parent","root","--name",name]),
+    ["move","mixed","noparents","--to","dest"],["move","mixed","noparents","--to","dest","--dry-run"],
+  ])await check(args);
   for(const args of [
     ["list","--query","BIGPAGE","--limit","1001","--json"],
     ["folders","--query","BIGPAGE","--limit","-2"],

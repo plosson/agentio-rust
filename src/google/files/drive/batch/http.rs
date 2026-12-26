@@ -21,7 +21,7 @@ impl Reply {
         }
     }
     fn retry(&self) -> bool {
-        matches!(self.0, 0 | 429 | 500..=599)
+        matches!(self.0, 0 | 429 | 500..)
             || self.0 == 403
                 && items(&self.1["error"], "errors").iter().any(|e| {
                     matches!(
@@ -54,39 +54,74 @@ fn reply(status: u16, body: &str) -> Reply {
         serde_json::from_str(body).unwrap_or_else(|_| body.into()),
     )
 }
+fn response_boundary(content_type: &str) -> Option<&str> {
+    let (_, value) = content_type
+        .split_at(content_type.to_ascii_lowercase().find("boundary=")? + "boundary=".len());
+    let boundary = if let Some(value) = value.strip_prefix('"') {
+        value.split_once('"')?.0
+    } else {
+        value.split([';', ' ', '\t']).next()?
+    };
+    (!boundary.is_empty()).then_some(boundary)
+}
+
+fn response_id(headers: &str) -> Option<usize> {
+    for line in headers.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !key.eq_ignore_ascii_case("content-id") {
+            continue;
+        }
+        let value = value
+            .trim_start()
+            .trim_start_matches('<')
+            .to_ascii_lowercase();
+        let digits = value
+            .strip_prefix("response-item-")?
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?;
+        // Oversized IDs are out of range, not positional replies.
+        if !digits.is_empty() {
+            return Some(digits.parse().unwrap_or(usize::MAX));
+        }
+    }
+    None
+}
+
+fn status_code(head: &str) -> Option<u16> {
+    let rest = head.strip_prefix("HTTP/")?;
+    let (version, status) = rest.split_once(char::is_whitespace)?;
+    if version.is_empty() || !version.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+        return None;
+    }
+    let code = status.trim_start().get(..3)?;
+    if !code.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    code.parse().ok()
+}
+
 fn decode(raw: &str, boundary: &str, count: usize) -> Vec<Reply> {
     let mut replies = vec![Reply(0, json!("No response for this call in the batch")); count];
     let input = raw.replace("\r\n", "\n");
-    for (index, segment) in input.split(&format!("--{boundary}")).skip(1).enumerate() {
-        if segment.starts_with("--") {
-            break;
-        }
-        let Some((headers, message)) = segment.trim_start_matches('\n').split_once("\n\n") else {
-            continue;
-        };
-        let id = headers
-            .lines()
-            .filter_map(|s| s.split_once(':'))
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-id"))
-            .and_then(|(_, v)| {
-                v.trim()
-                    .trim_matches(['<', '>'])
-                    .strip_prefix("response-item-")?
-                    .parse::<usize>()
-                    .ok()
-            })
-            .unwrap_or(index);
-        let Some((status, body)) = message.split_once("\n\n") else {
-            continue;
-        };
-        if let Some(slot) = replies.get_mut(id)
-            && status.starts_with("HTTP/")
-            && let Some(code) = status
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse().ok())
-        {
-            *slot = reply(code, body.trim());
+    let delimiter = format!("--{boundary}");
+    let parts = input
+        .split(&delimiter)
+        .skip(1)
+        .take_while(|part| !part.starts_with("--"))
+        .filter(|part| !part.trim_matches(js_space).is_empty());
+    for (index, segment) in parts.enumerate() {
+        let part = segment.strip_prefix('\n').unwrap_or(segment);
+        let (headers, message) = part.split_once("\n\n").unwrap_or((part, ""));
+        let id = response_id(headers).unwrap_or(index);
+        if let Some(slot) = replies.get_mut(id) {
+            // A 204 may end immediately after the HTTP status line.
+            let (head, body) = message.split_once("\n\n").unwrap_or((message, ""));
+            *slot = reply(
+                status_code(head).unwrap_or_default(),
+                body.trim_matches(js_space),
+            );
         }
     }
     replies
@@ -125,13 +160,8 @@ fn send(client: &Client, calls: &[&Call]) -> Result<Vec<Reply>> {
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            s.split(';')
-                .filter_map(|p| p.trim().split_once('='))
-                .find(|(k, _)| k.eq_ignore_ascii_case("boundary"))
-        })
-        .map(|(_, v)| v.trim_matches('"').to_owned())
-        .filter(|b| !b.is_empty() && b.len() <= 128);
+        .and_then(response_boundary)
+        .map(str::to_owned);
     let raw = response
         .body_mut()
         .with_config()

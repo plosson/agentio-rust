@@ -154,8 +154,30 @@ fn permissions(client: &Client, file: &str) -> Result<Vec<Value>> {
         ),
         Value::Null,
     )?;
-    let rows = items(&v, "permissions");
-    workspace::validate_files(rows, "list permissions")?;
+    let failed = |Error(_, msg)| api_error(0, "list permissions", &msg);
+    let rows = response::rows(
+        &v,
+        "permissions",
+        r#"(await this.drive.permissions.list({
+        fileId,
+        supportsAllDrives: !0,
+        fields: "permissions(id,type,role,emailAddress,domain,displayName,allowFileDiscovery)"
+      })).data.permissions"#,
+        r#"(p) => ({
+        id: required(p.id, "ID in Google response"),
+        type: p.type,
+        role: p.role,
+        emailAddress: p.emailAddress || void 0,
+        domain: p.domain || void 0,
+        displayName: p.displayName || void 0,
+        allowFileDiscovery: p.allowFileDiscovery ?? void 0
+      })"#,
+    )
+    .map_err(failed)?;
+    for permission in rows {
+        response::present(permission, "p.id").map_err(failed)?;
+        workspace::required(&permission["id"], "ID", "list permissions")?;
+    }
     Ok(rows.to_vec())
 }
 fn target(a: &Args) -> Result<&'static str> {
@@ -365,21 +387,37 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 println!("Permissions ({})\n", rows.len())
             }
             for p in rows {
-                let target = p["emailAddress"]
-                    .as_str()
-                    .or(p["domain"].as_str())
-                    .unwrap_or_else(|| text(&p, "type"));
-                let discovery = if p["type"] == "anyone" && p["allowFileDiscovery"] == true {
+                let key = ["emailAddress", "domain"]
+                    .into_iter()
+                    .find(|k| js_truthy(&p[*k]))
+                    .unwrap_or("type");
+                let target = js_field(&p, key);
+                let discovery = if p["type"] == "anyone" && js_truthy(&p["allowFileDiscovery"]) {
                     " (discoverable)"
                 } else {
                     ""
                 };
+                let role = match p.get("role") {
+                    Some(Value::String(role)) => role,
+                    value @ (None | Some(Value::Null)) => {
+                        return Err(js_missing_object(value, "p.role.padEnd"));
+                    }
+                    _ => {
+                        return Err(Error(
+                            "UNKNOWN_ERROR",
+                            response::invalid_method("p.role.padEnd", "10").1,
+                        ));
+                    }
+                };
+                let padding = 10usize.saturating_sub(role.encode_utf16().count());
                 println!(
-                    "  {:<10} {target}{discovery}\n    ID: {}",
-                    text(&p, "role"),
-                    text(&p, "id")
+                    "  {role}{:padding$} {target}{discovery}\n    ID: {}",
+                    "",
+                    js_field(&p, "id")
                 );
-                opt(&p, "displayName", "    Name")
+                if js_truthy(&p["displayName"]) {
+                    println!("    Name: {}", js_field(&p, "displayName"));
+                }
             }
         }
         "share" => share(client, file, a)?,
@@ -390,7 +428,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 permissions(client, file)?
                     .iter()
                     .find(|p| p["type"] == "anyone")
-                    .map(|p| text(p, "id").to_owned())
+                    .map(|p| js_field(p, "id"))
                     .ok_or_else(|| {
                         Error(
                             "NOT_FOUND",

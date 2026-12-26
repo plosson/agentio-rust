@@ -169,11 +169,22 @@ fn move_file(client: &Client, row: &Row) -> Result<Value> {
         ("fields", WRITE_FIELDS.into()),
         ("supportsAllDrives", "true".into()),
     ];
-    let previous = items(&meta, "parents")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join(",");
+    // A failed lookup must stop before PATCH. Only absent or falsy parents
+    // default to an empty list in the single-file SDK path.
+    const PARENTS: &str = r#"(await this.drive.files.get({
+        fileId,
+        supportsAllDrives: !0,
+        fields: "parents"
+      })).data.parents"#;
+    let failed = |Error(_, msg)| api_error(0, "move file", &msg);
+    response::present(&meta, PARENTS).map_err(failed)?;
+    if js_truthy(&meta["parents"]) && !meta["parents"].is_array() {
+        return Err(failed(response::invalid_method(
+            &format!("({PARENTS} || []).join"),
+            r#"",""#,
+        )));
+    }
+    let previous = js_join(items(&meta, "parents"), ",");
     if !previous.is_empty() {
         params.push(("removeParents", previous))
     }
@@ -249,14 +260,14 @@ fn plan_move(row: &Row, r: &Reply, out: &mut Value, dry: bool) -> Result<Option<
         return Err(invalid(r.message()));
     }
     let parents = items(&r.1, "parents");
-    if r.1["name"].is_string() {
+    if r.1.get("name").is_some() {
         out["name"] = r.1["name"].clone()
     }
     out["previousParents"] = json!(parents);
     let remove = parents
         .iter()
-        .filter_map(Value::as_str)
-        .filter(|p| *p != row.parent)
+        .filter(|p| *p != &row.parent)
+        .cloned()
         .collect::<Vec<_>>();
     if !parents.is_empty() && remove.is_empty() {
         out["parents"] = json!(parents);
@@ -272,7 +283,7 @@ fn plan_move(row: &Row, r: &Reply, out: &mut Value, dry: bool) -> Result<Option<
         ("fields", "id,name,parents".into()),
     ];
     if !remove.is_empty() {
-        params.push(("removeParents", remove.join(",")))
+        params.push(("removeParents", js_join(&remove, ",")))
     }
     Ok(Some(Call(
         "PATCH",
@@ -280,6 +291,37 @@ fn plan_move(row: &Row, r: &Reply, out: &mut Value, dry: bool) -> Result<Option<
         Some(json!({})),
     )))
 }
+// A malformed duplicate check aborts the chunk before any queued writes.
+// Stop at the first matching parent, including aliases like "root".
+fn existing_link<'a>(body: &'a Value, row: &Row, parent: &Value) -> Result<Option<&'a Value>> {
+    let files = &body["files"];
+    if files.is_null() {
+        return Ok(None);
+    }
+    let files = files.as_array().ok_or_else(|| {
+        response::invalid_method(
+            "(driveBody(existing.body)?.files ?? []).find",
+            "(f) => f.parents?.some((p) => parentIds.includes(p))",
+        )
+    })?;
+    for file in files {
+        response::present(file, "f.parents")?;
+        if file["parents"].is_null() {
+            continue;
+        }
+        let parents = file["parents"].as_array().ok_or_else(|| {
+            response::invalid_method("f.parents?.some", "(p) => parentIds.includes(p)")
+        })?;
+        if parents
+            .iter()
+            .any(|id| id == &row.parent || (js_truthy(&parent["id"]) && id == &parent["id"]))
+        {
+            return Ok(js_truthy(&file["id"]).then_some(file));
+        }
+    }
+    Ok(None)
+}
+
 fn plan_link(row: &Row, replies: &[Reply], out: &mut Value, dry: bool) -> Result<Option<Call>> {
     let target = &replies[0];
     let parent = &replies[1];
@@ -297,7 +339,7 @@ fn plan_link(row: &Row, replies: &[Reply], out: &mut Value, dry: bool) -> Result
             p["mimeType"].as_str().unwrap_or("unknown type")
         )));
     }
-    if p["trashed"] == true {
+    if js_truthy(&p["trashed"]) {
         return Err(invalid(format!("Parent {} is in the trash", row.parent)));
     }
     if p["capabilities"]["canAddChildren"] == false {
@@ -307,13 +349,14 @@ fn plan_link(row: &Row, replies: &[Reply], out: &mut Value, dry: bool) -> Result
         )));
     }
     if target.ok() {
-        out["name"] = row
-            .name
-            .as_deref()
-            .or(target.1["name"].as_str())
-            .unwrap_or(&row.target)
-            .into();
-        if target.1["trashed"] == true {
+        if row.name.is_none() {
+            out["name"] = if js_truthy(&target.1["name"]) {
+                target.1["name"].clone()
+            } else {
+                row.target.clone().into()
+            };
+        }
+        if js_truthy(&target.1["trashed"]) {
             out["note"] = "Target is in the trash".into()
         }
     } else if dry || row.name.is_none() {
@@ -335,17 +378,12 @@ fn plan_link(row: &Row, replies: &[Reply], out: &mut Value, dry: bool) -> Result
     }
     if let Some(found) = replies.get(2) {
         if found.ok() {
-            if let Some(file) = items(&found.1, "files").iter().find(|f| {
-                f["id"].is_string()
-                    && items(f, "parents")
-                        .iter()
-                        .any(|id| id == &row.parent || id == &p["id"])
-            }) {
+            if let Some(file) = existing_link(&found.1, row, p)? {
                 out["shortcutId"] = file["id"].clone();
                 out["existing"] = true.into();
                 out["note"] =
                     "A shortcut to this target already exists in the parent; none created".into();
-                if file["name"].is_string() {
+                if js_truthy(&file["name"]) {
                     out["name"] = file["name"].clone()
                 }
                 return Ok(None);
@@ -445,6 +483,7 @@ fn process(
             }
             Ok(None) if dry => out["dryRun"] = true.into(),
             Ok(None) => (),
+            Err(Error("API_ERROR", msg)) => return Err(Error("UNKNOWN_ERROR", msg)),
             Err(e) => {
                 out["status"] = "error".into();
                 out["error"] = e.1.into()
@@ -458,13 +497,24 @@ fn process(
             out["error"] = r.message().into();
             continue;
         }
-        if r.1["name"].is_string() {
-            out["name"] = r.1["name"].clone()
-        }
         if links {
-            out["shortcutId"] = r.1["id"].clone()
-        } else if r.1["parents"].is_array() {
-            out["parents"] = r.1["parents"].clone()
+            if let Some(id) = r.1.get("id") {
+                out["shortcutId"] = id.clone()
+            }
+            if js_truthy(&r.1["name"]) {
+                out["name"] = r.1["name"].clone()
+            }
+        } else {
+            if !r.1["name"].is_null() {
+                // In Bun the input slot reserves name before previousParents,
+                // even if only the write returns a name.
+                out.as_object_mut()
+                    .unwrap()
+                    .shift_insert(3, "name".into(), r.1["name"].clone());
+            }
+            if let Some(parents) = r.1.get("parents") {
+                out["parents"] = parents.clone()
+            }
         }
     }
     Ok(output)
@@ -491,7 +541,7 @@ pub(super) fn run(client: &Client, a: &Args, links: bool) -> Result<()> {
                 errors += 1
             } else if out["existing"] == true {
                 existing += 1
-            } else if out["shortcutId"].is_string() && !dry {
+            } else if js_truthy(&out["shortcutId"]) && !dry {
                 created += 1
             }
             println!("{out}")
