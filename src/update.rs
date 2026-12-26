@@ -35,22 +35,27 @@ fn platform() -> Result<String> {
     };
     Ok(format!("{os}-{arch}"))
 }
-fn version(v: &str) -> Result<[u64; 3]> {
+// Bun compares the first three Number() values, using zero for a
+// missing part or NaN. Display the original version even for short tags.
+fn version(v: &str) -> [f64; 3] {
     let mut parts = v.strip_prefix('v').unwrap_or(v).split('.');
-    let mut n = [0; 3];
-    for digit in &mut n {
-        *digit = parts
-            .next()
-            .filter(|s| s.bytes().all(|c| c.is_ascii_digit()))
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| api("Invalid release version"))?;
-    }
-    if parts.next().is_some() {
-        return Err(api("Invalid release version"));
-    }
-    Ok(n)
+    std::array::from_fn(|_| {
+        let part = parts.next().unwrap_or_default();
+        // Rust also accepts case-insensitive "inf" and "infinity".
+        let unsigned = part.trim_start_matches(['+', '-']);
+        if unsigned.eq_ignore_ascii_case("inf")
+            || (unsigned.eq_ignore_ascii_case("infinity") && unsigned != "Infinity")
+        {
+            return 0.;
+        }
+        numeric_option(part)
+            .filter(|n| !n.is_nan())
+            .unwrap_or_default()
+    })
 }
-fn asset<'a>(release: &'a Value, name: &str) -> Result<(&'a str, &'a str)> {
+fn asset<'a>(release: &'a Value, bin: &str) -> Result<(&'a str, &'a str)> {
+    let platform = platform()?;
+    let name = format!("{bin}-{platform}");
     let entry = items(release, "assets")
         .iter()
         .find(|a| a["name"] == name)
@@ -60,9 +65,10 @@ fn asset<'a>(release: &'a Value, name: &str) -> Result<(&'a str, &'a str)> {
                 .map(|a| text(a, "name"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let target = if bin == "agentio" { &platform } else { &name };
             Error(
                 "NOT_FOUND",
-                format!("No binary found for {name}\nSuggestion: Available assets: {names}"),
+                format!("No binary found for {target}\nSuggestion: Available assets: {names}"),
             )
         })?;
     let url = text(entry, "browser_download_url");
@@ -162,7 +168,7 @@ fn replace(exe: &Path, cli: NamedTempFile, worker: NamedTempFile) -> Result<()> 
 }
 fn install(exe: &Path, release: &Value) -> Result<()> {
     let download = |bin: &str| {
-        let (url, sha) = asset(release, &format!("{bin}-{}", platform()?))?;
+        let (url, sha) = asset(release, bin)?;
         let (body, size) = github::download(url)?;
         stage(exe.parent().unwrap(), body.into_reader(), sha, size)
     };
@@ -192,8 +198,8 @@ pub fn run(a: &Args) -> Result<()> {
     }
     let release = Release::latest(30)?;
     let tag = release.version();
-    let current = version(CURRENT)?;
-    let next = version(tag)?;
+    let current = version(CURRENT);
+    let next = version(tag);
     if a.has("json") {
         println!(
             "{}",
@@ -359,8 +365,8 @@ fn automatic(home: &Path) -> Result<()> {
     )?;
     let release = Release::latest(3)?;
     let tag = release.version();
-    let next = version(tag)?;
-    let current = version(CURRENT)?;
+    let next = version(tag);
+    let current = version(CURRENT);
     if next <= current {
         return Ok(());
     }
@@ -433,12 +439,23 @@ mod tests {
     }
     #[test]
     fn release_policy() {
-        assert!(version("v3.10.0").unwrap() > version("3.9.9").unwrap());
-        assert!(version("v3.10.0-dev").is_err());
+        assert!(version("v3.10.0") > version("3.9.9"));
+        assert_eq!(version("v3.10.1-dev"), version("3.10"));
+        assert_eq!(version("3.10.1.2"), version("3.10.1"));
+        assert_eq!(version("nightly"), [0.; 3]);
         assert!(!due(&json!({"lastCheck":1}), 86_400_000));
         assert!(due(&json!({"lastCheck":1}), 86_400_001));
         assert!(due(&json!({"lastCheck":1}), 0));
-        assert!(asset(&json!({"tag_name":"v1.2.3","assets":[{"name":"agentio","browser_download_url":"https://github.com/plosson/agentio/releases/download/v1.2.3/agentio","digest":"sha256:abc"}]}),"agentio").is_err());
+        let name = format!("agentio-{}", platform().unwrap());
+        let release = json!({"tag_name":"v1.2.3","assets":[{
+            "name":name,
+            "browser_download_url":format!("https://github.com/plosson/agentio/releases/download/v1.2.3/{name}"),
+            "digest":format!("sha256:{}", "a".repeat(64))
+        }]});
+        assert_eq!(
+            asset(&release, "agentio").unwrap_err().1,
+            "Unexpected release URL"
+        );
     }
     #[test]
     fn verified_pair_and_rollback() {

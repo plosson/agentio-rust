@@ -31,6 +31,19 @@ fn network(error: ureq::Error) -> Error {
     )
 }
 
+// Version comparison is permissive, but a tag used in the metadata and
+// asset URLs must remain a single path segment after redirect decoding.
+fn validate_tag(tag: &str) -> Result<()> {
+    if matches!(tag, "" | "." | "..")
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._+".contains(&b))
+    {
+        return Err(api("Invalid release version"));
+    }
+    Ok(())
+}
+
 fn redirect(timeout: Duration) -> Option<String> {
     let res = client(timeout, 0)
         .head(endpoint(&format!("{WEB}/latest")))
@@ -52,7 +65,7 @@ fn redirect(timeout: Duration) -> Option<String> {
     let tag = percent_encoding::percent_decode_str(tag)
         .decode_utf8()
         .ok()?;
-    version(&tag).ok()?;
+    validate_tag(&tag).ok()?;
     Some(tag.into_owned())
 }
 
@@ -140,7 +153,7 @@ impl Release {
         }
         let data = result?;
         let tag = text(&data, "tag_name").to_owned();
-        version(&tag)?;
+        validate_tag(&tag)?;
         Ok(Self {
             tag,
             metadata: Some(data),
@@ -160,7 +173,7 @@ impl Release {
             return Err(api("Release tag mismatch"));
         }
         for bin in ["agentio", "agentio-session"] {
-            asset(&data, &format!("{bin}-{}", platform()?))?;
+            asset(&data, bin)?;
         }
         Ok(data)
     }

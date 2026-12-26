@@ -34,6 +34,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       return {name,digest:"sha256:"+digest,browser_download_url:"https://github.com/"+repo+"/releases/download/"+tag+"/"+name};
     });
     if(mode==="missing")assets.pop();
+    if(mode==="apiEmpty")assets.length=0;
     if(mode==="wrongUrl")assets[1].browser_download_url="https://example.invalid/session";
     if(mode==="noDigest")assets[1].digest="";
     return Response.json({tag_name:mode==="changed"?"v1.0.0":tag,assets});
@@ -138,7 +139,9 @@ try{
   reset();
   let count=0;
   const check=["update","--check"];
-  for(tag of [newer,"v"+current,"v1.0.0","v"+(major+1)+".0.0"]){
+  for(tag of [newer,"v"+current,"v1.0.0","v"+(major+1)+".0.0",
+    "v"+major,major+"."+(minor+1),newer+"-rc.1",current+"+build",current+".9",
+    "v"+major+"."+minor+".1e1","v"+major+"."+minor+".0x10","nightly","vInf.0"]){
     for(const flags of [[],["--json"],["--force"]]){
       const args=[...check,...flags];
       const expected=await run(args,true);
@@ -158,6 +161,16 @@ try{
       count++;
     }
   }
+  mode="api";
+  for(tag of [major+"."+(minor+1),newer+"-rc.1","v"+current+".4"]){
+    const args=[...check,"--json"];
+    assert.deepEqual(await run(args),await run(args,true));
+    count++;
+  }
+  tag=newer;
+  mode="apiEmpty";
+  assert.deepEqual(await run(["update","-y"]),await run(["update","-y"],true));
+  count++;
   mode="apiRate";
   const rate=await run([...check,"--json"]);
   assert.equal(JSON.parse(rate.out).code,"RATE_LIMITED");
@@ -167,6 +180,15 @@ try{
   assert.deepEqual(await run(check),canonical);
   assert.deepEqual(requests.map(r=>r.method),["HEAD"]);
   count++;
+  for(const unsafe of ["v3%2Ftest","v3%3Ftest","v3%23test","%2E%2E"]){
+    tag=unsafe;
+    const rejected=await run(["update","-y"]);
+    assert.notEqual(rejected.code,0,unsafe);
+    assert(requests.every(r=>r.path.endsWith("/releases/latest")));
+    assert.equal(read(exe),"old cli");
+    assert.equal(read(worker),"old session");
+  }
+  tag=newer;
   mode="foreign";
   assert.equal((await run(check)).code,0);
   assert(requests[1].path.endsWith("/releases/latest"));
@@ -198,6 +220,10 @@ try{
   assert.equal(statSync(worker).mode&0o777,0o700);
   assert(requests[1].path.endsWith("/tags/"+tag));
   reset();
+  for(tag of ["v"+(major+1),"v"+current+".4",current+"+build","nightly"]){
+    assert.deepEqual(await policy(false,"due"),await policy(true,"due"),tag);
+    count++;
+  }
   tag="v"+(major+1)+".0.0";
   for(const condition of ["fresh","stale","recent","fraction","old","future","string","garbage","empty","CI","AGENTIO_AUTO_UPDATED","AGENTIO_NO_AUTO_UPDATE","daemon","update"]){
     const expected=await policy(true,condition);
@@ -252,6 +278,12 @@ try{
   assert.equal(auto.code,23,auto.err);
   assert(!existsSync(lock));
   assert.match(auto.out,/relaunch:1:--exact/);
+  assert.equal(read(worker),"new session");
+  reset();
+  tag=major+"."+(minor+1);
+  const short=await run([]);
+  assert.equal(short.code,23,short.err);
+  assert(requests[1].path.endsWith("/tags/"+tag));
   assert.equal(read(worker),"new session");
   reset();
   mode="api";
