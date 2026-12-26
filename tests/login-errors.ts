@@ -114,9 +114,20 @@ try{
   mkdirSync(env.AGENTIO_HOME,{recursive:true});
   // Skip discovery so the old hub is never contacted during replacement.
   env.AGENTIO_SAFE_MODE="1";
-  for(const [url,same] of [[origin+"/agent",true],[origin+"/",true],["http://127.0.0.1:1",false]] as const){
+  for(const [url,same] of [
+    [origin+"/agent",true],[origin+"/",true],
+    [origin+"/agent?next=https://example.invalid",true],[origin+"/#settings",true],
+    [origin+"/a b",true],["http://127.0.0.1:1",false],
+    ["http://127.0.0.1:1/?next="+origin,false],["http://127.0.0.1:1/#"+origin,false],
+  ] as const){
     stored="agio1."+Buffer.from(JSON.stringify({v:1,url,kid:"fixture"})).toString("base64url")+".demo";
     writeFileSync(env.AGENTIO_HOME+"/token",stored);
+    // A replacement may compare origins even when the URL would hide an appended API route.
+    if(url.includes("?")||url.includes("#")){
+      const result=Bun.spawnSync(["./target/release/agentio","profile","list"],{env});
+      assert.notEqual(result.exitCode,0);
+      assert.match(result.stderr.toString(),/Invalid hub URL/);
+    }
     for(const reference of [true,false]){
       const result=await run(reference,[origin]);
       assert(!result.err.includes(stored));

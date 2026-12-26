@@ -39,14 +39,7 @@ pub fn scopes(input: &[String]) -> Result<Vec<&'static str>> {
         .filter(|s| input.iter().any(|v| v == s))
         .collect())
 }
-pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Hub>) -> Result<()> {
-    if crate::present("AGENTIO_TOKEN") {
-        return Err(config(
-            "AGENTIO_TOKEN is set, so a stored login would be ignored\nSuggestion: Unset AGENTIO_TOKEN first, or keep using it",
-        ));
-    }
-    let requested = a.flags.get("scope").map(|v| scopes(v)).transpose()?;
-    let input = a.arg(0)?;
+fn hub_origin(input: &str) -> Result<String> {
     // A redirect URL embedded in a path or query is not the hub's scheme.
     let explicit_scheme = input.split_once("://").is_some_and(|(scheme, _)| {
         scheme.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -54,11 +47,20 @@ pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Hub>) -> Result<
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
     });
-    let url = if explicit_scheme {
-        keys::hub_url(input)?
+    if explicit_scheme {
+        keys::hub_url(input)
     } else {
-        keys::hub_url(&format!("https://{input}"))?
-    };
+        keys::hub_url(&format!("https://{input}"))
+    }
+}
+pub fn run(home: &Path, a: &Args, cat: &Value) -> Result<()> {
+    if crate::present("AGENTIO_TOKEN") {
+        return Err(config(
+            "AGENTIO_TOKEN is set, so a stored login would be ignored\nSuggestion: Unset AGENTIO_TOKEN first, or keep using it",
+        ));
+    }
+    let requested = a.flags.get("scope").map(|v| scopes(v)).transpose()?;
+    let url = hub_origin(a.arg(0)?)?;
     let name = a
         .get("name")
         .map(|s| s.trim_matches(js_space))
@@ -68,10 +70,13 @@ pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Hub>) -> Result<
     if let Some(requested) = requested {
         body["scopes"] = json!(requested)
     }
-    if let Some(current) = current
-        && keys::hub_url(&current.url).is_ok_and(|origin| origin == url)
+    // Replacement only compares origins. The stored URL never supplies
+    // a request path, so a query or fragment cannot hide the device route.
+    if let Some(token) = Hub::stored_token(home)
+        && let Some(current) = keys::decode_token(&token)
+        && hub_origin(&current.url).is_ok_and(|origin| origin == url)
     {
-        body["replaces"] = current.token.as_str().into()
+        body["replaces"] = token.as_str().into()
     }
     let post = |path: &str, body| crate::remote::device_request(&url, path, body);
     let unsupported = || {

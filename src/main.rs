@@ -341,7 +341,7 @@ fn run(
         _ => (),
     }
     if a.path == ["login"] {
-        return login::run(&home, &a, cat, hub.as_ref().ok().and_then(Option::as_ref));
+        return login::run(&home, &a, cat);
     }
     if matches!(a.path.first().map(String::as_str), Some("gmail"))
         && matches!(a.path.get(1).map(String::as_str), Some("archive" | "label"))

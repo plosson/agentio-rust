@@ -154,15 +154,15 @@ impl Hub {
         {
             return Self::parse(&Zeroizing::new(token), "env").map(Some);
         }
-        let Ok(bytes) = fs::read(home.join("token")) else {
-            return Ok(None);
-        };
-        let bytes = Zeroizing::new(bytes);
+        Self::stored_token(home)
+            .map(|token| Self::parse(&token, "file"))
+            .transpose()
+    }
+    pub(crate) fn stored_token(home: &Path) -> Option<Zeroizing<String>> {
+        let bytes = Zeroizing::new(fs::read(home.join("token")).ok()?);
         let token = String::from_utf8_lossy(&bytes);
-        if token.trim_matches(js_space).is_empty() {
-            return Ok(None);
-        }
-        Self::parse(&token, "file").map(Some)
+        let token = token.trim_matches(js_space);
+        (!token.is_empty()).then(|| Zeroizing::new(token.to_owned()))
     }
     pub fn parse(token: &str, source: &'static str) -> Result<Self> {
         let token = Zeroizing::new(token.trim_matches(js_space).to_owned());
