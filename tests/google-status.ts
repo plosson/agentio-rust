@@ -106,6 +106,8 @@ async function compareTokens(plugin:any,snake:boolean){
   const fresh={access_token:"fresh"};
   const failed={...old,[expiry]:1};
   for(const [mode,credentials,code,response] of [
+    ["forced",{...failed,[snake?"refresh_token":"refreshToken"]:123},200,{...fresh,refresh_token:"ignored"}],
+    ["forced",{...failed,[snake?"refresh_token":"refreshToken"]:false},200,fresh],
     ["local",old,200,fresh],
     ["local",{...old,[expiry]:null},200,fresh],
     ["local",{...old,[expiry]:"1"},200,fresh],
@@ -182,8 +184,10 @@ async function compareTokens(plugin:any,snake:boolean){
     }
   }
   tokenStatus=200;
-  for(const [mode,seconds,tokens] of [
+  for(const [mode,seconds,tokens,accessLevel] of [
     ["local",1,{access_token:"fresh",expires_in:3600,scope:"new",token_type:"Bearer"}],
+    ["forced",1,{access_token:"typed",scope:["read","write"],token_type:42}],
+    ["signin",1,{access_token:"typed",scope:["read"],token_type:["Bearer"]}],
     ["forced",1,{access_token:"brief",expires_in:30.5}],
     ["forced",1,{access_token:"immediate",expires_in:"0"}],
     ["forced",1,{access_token:"absolute",expiry_date:1750000000000}],
@@ -191,7 +195,8 @@ async function compareTokens(plugin:any,snake:boolean){
     ["local",480,{access_token:"unused"}],
     ["hub",480,{access_token:"fresh",expires_in:"7200"}],
     ["forced",3600,{access_token:"fresh",refresh_token:"ignored",scope:""}],
-    ...(plugin.id==="gdrive"?[["signin",1,{access_token:"readonly-account"}] as const]:[]),
+    ...(plugin.id==="gdrive"?["readonly","legacy","",false,42].map(accessLevel=>
+      ["signin",1,{access_token:"drive-account"},accessLevel] as const):[]),
     ["signin",1,{access_token:"new-account"}],
     ["signin",1,{access_token:"redirected"}],
     ["signin",1,{access_token:"prefixed"}],
@@ -204,7 +209,7 @@ async function compareTokens(plugin:any,snake:boolean){
   ] as const){
     const start=Date.now();
     const credentials={...old,[expiry]:start+seconds*1000};
-    if(tokens.access_token==="readonly-account")credentials.accessLevel="readonly";
+    if(tokens.access_token==="drive-account")credentials.accessLevel=accessLevel;
     body=tokens;
     let expected=null;
     if(mode==="signin"){

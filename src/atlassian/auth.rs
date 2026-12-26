@@ -42,10 +42,19 @@ fn exchange(endpoint: &str, mut grant: Value) -> Result<Value> {
         operation,
         &[
             text(&grant, "client_secret"),
-            text(&grant, "refresh_token"),
+            &grant.get("refresh_token").map(js_label).unwrap_or_default(),
             text(&grant, "code"),
         ],
-    )?;
+    )
+    .map_err(|error| {
+        // A provider can reflect an individual field from a structured
+        // legacy token, which cannot be scrubbed as a single string.
+        if matches!(grant["refresh_token"], Value::Array(_) | Value::Object(_)) {
+            Error(error.0, format!("Failed to {operation}: [redacted]"))
+        } else {
+            error
+        }
+    })?;
     if data.is_null() {
         return Err(Error(
             "UNKNOWN_ERROR",
@@ -79,7 +88,7 @@ pub(super) fn refresh_at(
     c: &Value,
     policy: crate::lifecycle::Refresh,
 ) -> Result<Option<Value>> {
-    if !policy.due(c.get("expiryDate"), false) || text(c, "refreshToken").is_empty() {
+    if !policy.due(c.get("expiryDate"), false) || !js_truthy(&c["refreshToken"]) {
         return Ok(None);
     }
     let data = exchange(

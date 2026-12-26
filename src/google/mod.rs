@@ -588,17 +588,17 @@ fn merge_tokens(mut c: Value, tokens: &Value, camel: bool) -> Value {
         ("access_token", "refresh_token", "token_type", "expiry_date")
     };
     c[access] = tokens["access_token"].clone();
-    if text(&c, refresh).is_empty() && !text(tokens, "refresh_token").is_empty() {
+    if !js_truthy(&c[refresh]) && !text(tokens, "refresh_token").is_empty() {
         c[refresh] = tokens["refresh_token"].clone();
     }
-    if !text(tokens, "scope").is_empty() {
+    if js_truthy(&tokens["scope"]) {
         c["scope"] = tokens["scope"].clone();
     }
-    c[kind] = tokens["token_type"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-        .unwrap_or("Bearer")
-        .into();
+    c[kind] = tokens
+        .get("token_type")
+        .filter(|v| js_truthy(v))
+        .cloned()
+        .unwrap_or_else(|| "Bearer".into());
     // The SDK applies JavaScript truthiness before converting seconds to
     // milliseconds. A string "0" means immediate expiry, numeric 0 does not.
     let seconds = &tokens["expires_in"];
@@ -648,16 +648,18 @@ fn refresh(c: &Value, policy: crate::lifecycle::Refresh, camel: bool) -> Result<
     if !policy.due(expires, false) {
         return Ok(None);
     }
-    let Some(token) = c[if camel {
+    let token = &c[if camel {
         "refreshToken"
     } else {
         "refresh_token"
-    }]
-    .as_str()
-    .filter(|s| !s.is_empty()) else {
+    }];
+    if !js_truthy(token) {
         return Ok(None);
-    };
-    let updated = exchange(&[("grant_type", "refresh_token"), ("refresh_token", token)])?;
+    }
+    let updated = exchange(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &js_label(token)),
+    ])?;
     Ok(Some(merge_tokens(c.clone(), &updated, camel)))
 }
 pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
@@ -673,12 +675,17 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
         _ => &[],
     };
     eprintln!("\nRe-authenticating {svc} / {id}...");
-    let next = crate::profiles::renew_via_setup(a, id, opts)?;
+    let mut next = crate::profiles::renew_via_setup(a, id, opts)?;
     if svc == "gdrive" {
+        // Only "full" grants write scopes. Preserve legacy access labels
+        // independently of the scope chosen for the authorization request.
+        if js_truthy(&c["accessLevel"]) {
+            next["accessLevel"] = c["accessLevel"].clone();
+        }
         eprintln!(
             "  Done ({}, {})",
             js_field(&next, "email"),
-            text(&next, "accessLevel")
+            js_field(&next, "accessLevel")
         );
     } else {
         eprintln!("  Done ({})", js_field(&next, "email"));

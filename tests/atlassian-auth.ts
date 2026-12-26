@@ -31,6 +31,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     {access_token:"new-access",refresh_token:"new-refresh",expires_in:3600}:
     u.pathname.endsWith("/myself")?{displayName:"User"}:sites.slice(0,1)));
   if(grant){
+    if(mode==="reflected-token")return new Response(grant.refresh_token.value,{status:400});
     if(mode==="issued-error")return Response.json({error:"failed",nested:{access_token:"private-issued"}},{status:400});
     if(mode==="nested")return Response.json({access_token:"new-access",refresh_token:"new-refresh",expires_in:3600,extra:JSON.parse("[".repeat(200)+"0"+"]".repeat(200))});
     if(mode==="null-token")return Response.json(null);
@@ -90,7 +91,9 @@ async function check(svc:string,op:string,scenario=""){
   const jira=svc==="jira";
   const lifecycle=jira?jiraCredentialLifecycle:confluenceCredentialLifecycle;
   const now=Date.now();
-  const c={accessToken:"old-access",refreshToken:mode==="absent"?undefined:"old-refresh",
+  const refreshToken=mode==="absent"?undefined:mode==="reflected-token"?{value:"private-field"}:
+    mode==="numeric-token"?123:mode==="empty-token"?false:"old-refresh";
+  const c={accessToken:"old-access",refreshToken,
     cloudId:"a",siteUrl:sites[0].url,other:"keep",expiryDate:mode==="unset"?undefined:now+(mode==="expired"?-1:450000)};
   if(mode==="site-absent"){delete c.siteUrl;delete c.cloudId}
   if(mode==="site-empty")c.siteUrl="";
@@ -146,6 +149,11 @@ async function check(svc:string,op:string,scenario=""){
   assert.equal(code,0,err+out);
   const result=out.match(/RESULT ([^\r\n]+)/);
   assert(result,err+out);
+  if(mode==="reflected-token"){
+    assert.match(expected.detail,/private-field/);
+    assert.doesNotMatch(out+err,/private-field/);
+    expected.detail=expected.detail.replace("private-field","[redacted]");
+  }
   if(mode==="issued-error"){
     assert.match(expected.detail,/private-issued/);
     assert.doesNotMatch(out+err,/private-issued/);
@@ -168,7 +176,7 @@ async function check(svc:string,op:string,scenario=""){
 for(const svc of ["jira","confluence"]){
   for(const mode of ["","short","string","omitted","none","multiple","reject","forbidden","tty"])await check(svc,"setup",mode);
   for(const mode of ["","retain","reject","none","multiple"])await check(svc,"renew",mode);
-  for(const op of ["local","hub","forced"])for(const mode of ["","short","string","omitted","absent","unset","expired","retain","reject","string-expiry","fractional-expiry","null-expiry","invalid-expiry"])await check(svc,op,mode);
+  for(const op of ["local","hub","forced"])for(const mode of ["","numeric-token","empty-token","short","string","omitted","absent","unset","expired","retain","reject","string-expiry","fractional-expiry","null-expiry","invalid-expiry"])await check(svc,op,mode);
   for(const mode of ["","401","403","404","429","500","site-absent","site-empty","site-null"])await check(svc,"validate",mode);
 }
 for(const service of ["jira","confluence"])for(const op of ["setup","forced","validate"]){
@@ -179,6 +187,7 @@ for(const svc of ["jira","confluence"])for(const op of ["setup","renew","forced"
   const cases=["issued-error","nested","null-token","null-refresh","empty-refresh"];
   if(op!=="forced")cases.push("international","slow","null-list","object-list","null-entry","null-choice","missing-url","null-url","bad-url");
   if(op==="renew")cases.push("tty");
+  if(op==="forced")cases.push("reflected-token");
   for(const scenario of cases)await check(svc,op,scenario);
 }
 for(const service of ["jira","confluence"])for(const mode of ["cut:200","cut:403","cut:200:chunked"]){

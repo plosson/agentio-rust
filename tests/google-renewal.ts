@@ -68,9 +68,10 @@ try{
       ?{access_token:"old-access",refresh_token:"old-refresh",expiry_date:1}
       :{accessToken:"old-access",refreshToken:"old-refresh",expiryDate:1,
         ...(id==="gdrive"?{accessLevel:"full"}:id==="gchat"?{type:"oauth"}:{})})};
-    const seed=await encryptVault(JSON.stringify({version:1,config:{profiles:{[id]:[entry]}},
-      credentials:{[id]:{demo:original}}}),phrase);
-    async function run(native:boolean,add=false){
+    const vaultWith=(credentials:unknown)=>encryptVault(JSON.stringify({version:1,config:{profiles:{[id]:[entry]}},
+      credentials:{[id]:{demo:credentials}}}),phrase);
+    const standard=await vaultWith(original);
+    async function run(native:boolean,add=false,seed=standard){
       const chatSetup=add&&id==="gchat";
       const args=add?[id,"profile","add","--read-only","--profile","added"]:["profile","reauth",id,"demo","--no-browser"];
       calls=[];
@@ -125,6 +126,16 @@ try{
       const expected=await run(false,true);
       assert.deepEqual(await run(true,true),expected,id+" add "+scenario);
       count++;
+    }
+    if(id==="gdrive"){
+      scenario="success";
+      for(const accessLevel of ["legacy",null]){
+        const seed=await vaultWith({...original,accessLevel});
+        const expected=await run(false,false,seed);
+        assert.equal(expected.grant.accessLevel,accessLevel||"readonly");
+        assert.deepEqual(await run(true,false,seed),expected);
+        count++;
+      }
     }
     if(id==="gmail"){
       scenario="echo-account";
