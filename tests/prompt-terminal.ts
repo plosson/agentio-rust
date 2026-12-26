@@ -6,6 +6,16 @@ assert(existsSync("/.dockerenv"));
 const rust="./target/release/agentio",phrase="terminal editor test passphrase";
 const cases:[string,string,string|boolean][]=[
   ["raw-secret","  masked-fixtureX\x7f  \r","  masked-fixture  "],
+  ["raw-secret","masked-fixture\tvalue\r","masked-fixture\tvalue"],
+  ["secret","aa\tbb\r","aa\tbb"],
+  ["prompt","ab\tcd\r","ab\tcd"],
+  ["text","aa\x1b[200~bb\tcc\x1b[201~dd\r","aabb\tccdd"],
+  ["text","one two\x1bB-new\r","one -newtwo"],
+  ["text","one two\x01\x06\x1bD!\r","o!two"],
+  ["text","one two\x1b[1;2H!\x1b[1;2F?\r","!one two?"],
+  ["text","one two\x1b[1;7D!\r","one !two"],
+  ["text","one two\x01\x06\x1b[3;6~!\x19\r","o!ne two"],
+  ["text","one two\x01\x06\x1b[3;4~!\r","o!two"],
   ["text","team-west  \x17east\r","team-east"],
   ["text","folder/old.txt\x1bbnew-\r","folder/old.new-txt"],
   ["text","abc....  xyz\x01\x1bf\x1bfnew-\r","abc....  new-xyz"],
@@ -25,6 +35,10 @@ const cases:[string,string,string|boolean][]=[
   ["text","first last\x17new\r","first new"],
   ["text","\x04","default"],
   ["prompt","before-after\x01\x06\x0b!\r","b!"],
+  // The second line of a paste belongs to the first prompt. Only
+  // the separately typed "no" should reach the confirmation.
+  ["pair","alice\ryes\r",false],
+  ["secret-pair","masked-fixture\ryes\r",false],
   ["confirm","ys\x1b[De\r",true],
   ["confirm","yes\x01\x0bno\r",false],
   ["confirm","\x04",false]
@@ -37,6 +51,9 @@ async function exercise(binary:string){
   writeFileSync(file,[
     'export default {apiVersion:1,id:"example",displayName:"Example",description:"Visible terminal fixture",',
     'profile:{validate(){return {valid:true}},async setup(_,ctx){',
+    'if(process.env.MODE.endsWith("pair")){',
+    'await ctx.prompt("Edit:",{secret:process.env.MODE==="secret-pair"});',
+    'return {credentials:{answer:await ctx.confirm("Proceed?")}};}',
     'const answer=process.env.MODE==="secret"?await ctx.ask({label:"Edit",kind:"secret",default:"default"}):',
     'process.env.MODE==="raw-secret"?await ctx.prompt("Edit",{secret:true}):',
     'process.env.MODE==="prompt"?await ctx.prompt("Edit:"):',
@@ -53,7 +70,7 @@ async function exercise(binary:string){
         "code=$?",'[ "$(stty -g)" = "$before" ] || exit 99','exit "$code"'].join("; ");
       const child=Bun.spawn(["script","-qec",command,"/dev/null"],{
         env:{...env,MODE:mode},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
-      let sent=false,output="";
+      let sent=false,confirmed=false,output="";
       try{
         for await(const part of child.stdout){
           output+=Buffer.from(part).toString();
@@ -62,9 +79,15 @@ async function exercise(binary:string){
             await Bun.sleep(125);
             child.stdin.write(keys);
             await child.stdin.flush();
+          }else if(mode.endsWith("pair") && !confirmed && output.includes("Proceed?")){
+            confirmed=true;
+            await Bun.sleep(125);
+            child.stdin.write("no\r");
+            await child.stdin.flush();
           }
         }
-        if(mode==="raw-secret")assert(!output.includes("masked-fixture"),"secret echoed to terminal");
+        if(mode.endsWith("pair"))assert(confirmed);
+        if(mode==="raw-secret" || mode==="secret-pair")assert(!output.includes("masked-fixture"),"secret echoed to terminal");
         assert(sent,output);
         assert.equal(await child.exited,code,binary+" "+name+" "+output);
       }finally{child.kill()}

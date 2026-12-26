@@ -135,6 +135,7 @@ exit 12
  // Check redraws separately from the answer committed to the vault.
  for(const [label,keys] of [
    ["鍵","ab\n"],["🏡 Secret","ab\n"],["Name: ","ab\n"],["Cafe\u0301","ab\n"],
+   ["Token","abc\tcd\x1b[D!\n"],["Key","a\tb\tc\n"],
    ["Token","鍵a\n"],["Token","e\u0301a\n"],["Token","ab\x1b[D!\r"],
    ["Token","x".repeat(90)+"\n"],["Token","\x03"],
  ]){
@@ -181,6 +182,7 @@ exit 12
    const spec={mode,kind:"secret",label:"Token",default:"fallback"};
    for(const [keys,expected] of [
      ["  fixture-aX\x7fb  \n",mode==="prompt"?"  fixture-ab  ":"fixture-ab"],
+     ["fixture-\tvalue\n","fixture-\tvalue"],
      ["fixture-🌿\x7fvalue\x1b[D!\r","fixture-valu!e"],
      ["\n",mode==="prompt"?"":"fallback"],
    ]){

@@ -152,6 +152,7 @@ impl Line {
         self.pasted = true;
     }
     fn meta(&mut self, key: u8) {
+        let key = key.to_ascii_lowercase();
         if key == b'y' {
             self.paste(true);
             return;
@@ -167,15 +168,29 @@ impl Line {
     }
     fn escape(&mut self, key: &[u8]) {
         self.pasted = false;
-        match key {
-            b"C" | b"1;2C" => self.right(),
-            b"D" | b"1;2D" => self.left(),
-            b"1;5C" | b"5C" => self.cursor = self.next_word(),
-            b"1;5D" | b"5D" => self.cursor = self.previous_word(),
-            b"H" | b"1~" | b"7~" => self.cursor = 0,
-            b"F" | b"4~" | b"8~" => self.cursor = self.value.len(),
-            b"3~" | b"3;2~" => self.delete(),
-            b"3;3~" | b"3;5~" => self.erase_next(),
+        // Xterm encodes Shift, Alt, Ctrl and Meta as a bit mask plus one.
+        // Readline also accepts short forms such as ESC [ 5 D.
+        let (key, modifier) = match key {
+            [b'1', b';', m @ b'1'..=b'9', k @ (b'C' | b'D' | b'H' | b'F')]
+            | [m @ b'1'..=b'9', k @ (b'C' | b'D' | b'H' | b'F')] => (*k, *m - b'1'),
+            [b'3', b';', m @ b'1'..=b'9', b'~'] => (b'~', *m - b'1'),
+            b"3~" => (b'~', 0),
+            b"H" | b"1~" | b"7~" => (b'H', 0),
+            b"F" | b"4~" | b"8~" => (b'F', 0),
+            b"C" | b"c" => (b'C', 0),
+            b"D" | b"d" => (b'D', 0),
+            _ => return,
+        };
+        match (key, modifier) {
+            (b'C', 0 | 1) => self.right(),
+            (b'D', 0 | 1) => self.left(),
+            (b'C', 4 | 6) => self.cursor = self.next_word(),
+            (b'D', 4 | 6) => self.cursor = self.previous_word(),
+            (b'H', 0 | 1) => self.cursor = 0,
+            (b'F', 0 | 1) => self.cursor = self.value.len(),
+            (b'~', 0 | 1) => self.delete(),
+            (b'~', 5 | 7) => self.cut(self.cursor..self.value.len()),
+            (b'~', _) => self.erase_next(),
             _ => (),
         }
     }
@@ -195,7 +210,7 @@ impl Line {
             21 => self.cut(0..self.cursor),
             23 => self.erase_previous(),
             25 => self.paste(false),
-            32..=126 | 194..=244 => {
+            b'\t' | 32..=126 | 194..=244 => {
                 let len = key_len(byte);
                 let mut bytes = Zeroizing::new([0u8; 4]);
                 bytes[0] = byte;
@@ -343,6 +358,18 @@ impl MaskedPrompt {
         })
     }
 
+    // Readline places tabs at eight-column stops relative to the screen.
+    // The mask itself still uses one star per UTF-16 code unit.
+    fn cursor_width(&self, text: &str) -> usize {
+        let start = self.base - 1;
+        let mut parts = text.split('\t');
+        let mut column = start + parts.next().unwrap_or_default().width();
+        for part in parts {
+            column += 8 - column % 8 + part.width();
+        }
+        column - start
+    }
+
     fn update(&mut self, width: usize, cursor: usize, submitted: Option<&[u8]>) -> io::Result<()> {
         let mut out = io::stdout().lock();
         let column = self.base + cursor;
@@ -367,7 +394,7 @@ impl MaskedPrompt {
                 let column = if plain {
                     self.column + 1
                 } else {
-                    self.base + width + line.value[..line.cursor].width()
+                    self.base + width + self.cursor_width(&line.value[..line.cursor])
                 };
                 if column != self.column {
                     write!(out, "\x1b[{column}G")?;
@@ -561,11 +588,13 @@ fn edit_line(
         let Some((&first, rest)) = chunk.split_first() else {
             return Err(Error("PROMPT_CLOSED", String::new()));
         };
-        if let Some(prompt) = &mut piped
-            && matches!(first, b'\n' | b'\r')
-        {
+        if (terminal || piped.is_some()) && matches!(first, b'\n' | b'\r') {
+            // Each readline interface owns its input chunk. A multiline
+            // paste must not answer the next question or confirmation.
             let len = chunk.len();
-            prompt.update(prompt.width, 0, Some(rest))?;
+            if let Some(prompt) = &mut piped {
+                prompt.update(prompt.width, 0, Some(rest))?;
+            }
             input.consume(len);
         } else {
             input.consume(1);
@@ -686,7 +715,7 @@ fn edit_line(
             let cursor = if !escaped && matches!(first, 32..=126) {
                 cursor
             } else {
-                line.value[..line.cursor].width()
+                prompt.cursor_width(&line.value[..line.cursor])
             };
             prompt.update(width, cursor, None)?;
             masked = width;
