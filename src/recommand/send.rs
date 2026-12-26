@@ -379,7 +379,25 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
         };
         writable(ctx, &operation)?;
     }
-    let id = api.company(a)?;
+    let company = api.company(a)?;
+    let company_path = || match company.as_ref() {
+        Some(Value::String(id)) => segment(id, "company id"),
+        None | Some(Value::Null) => {
+            let value = if company.is_none() {
+                "undefined"
+            } else {
+                "null"
+            };
+            Err(Error(
+                "UNKNOWN_ERROR",
+                format!("{value} is not an object (evaluating 'value.trim')"),
+            ))
+        }
+        _ => Err(Error(
+            "UNKNOWN_ERROR",
+            "value.trim is not a function. (In 'value.trim()', 'value.trim' is undefined)".into(),
+        )),
+    };
     let customer = if let Some(s) = a.get("customer") {
         api.get(&format!("customers/{}", segment(s, "customer id")?))?["customer"].clone()
     } else {
@@ -406,11 +424,7 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
             ));
         }
         body.as_object_mut().unwrap().shift_remove("email");
-        let v = api.call(
-            "POST",
-            &format!("{}/generate", segment(&id, "company id")?),
-            body,
-        )?;
+        let v = api.call("POST", &format!("{}/generate", company_path()?), body)?;
         if a.has("json") {
             print(a, v)
         } else {
@@ -429,6 +443,10 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
                 .find_map(|k| doc[*k].as_str()),
         };
         number.filter(|n| !n.is_empty()).map(|n| {
+            let id = company
+                .as_ref()
+                .map(js_label)
+                .unwrap_or_else(|| "undefined".into());
             format!("agentio:{id}:{kind}:{n}")
                 .encode_utf16()
                 .map(|c| {
@@ -453,7 +471,7 @@ pub(super) fn run(ctx: &Context, api: &Api, op: &str) -> Result<()> {
     }
     let v = api.json(
         "POST",
-        &format!("v1/{}/send", segment(&id, "company id")?),
+        &format!("v1/{}/send", company_path()?),
         body,
         key.as_deref(),
     )?;

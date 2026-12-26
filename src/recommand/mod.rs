@@ -49,6 +49,14 @@ fn required_field<'a>(response: &'a Value, field: &str, expression: &str) -> Res
     }
 }
 
+fn cell(value: &Value) -> String {
+    if value.is_null() {
+        "-".to_owned()
+    } else {
+        js_label(value)
+    }
+}
+
 fn query(path: &str, pairs: &[(&str, String)]) -> String {
     if pairs.is_empty() {
         return path.to_owned();
@@ -66,7 +74,7 @@ impl Api<'_> {
         data: Value,
         key: Option<&str>,
         accept: &str,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         let base = text(self.0, "url").trim_end_matches('/');
         let origin = url::Url::parse(base)
             .map_err(|_| Error("UNKNOWN_ERROR", "Invalid URL".into()))?
@@ -124,13 +132,11 @@ impl Api<'_> {
             )
         })?;
         let code = res.status().as_u16();
-        let raw = res
-            .body_mut()
-            .with_config()
-            .limit(256 * 1024 * 1024)
-            .read_to_vec()
-            .map_err(|_| Error("API_ERROR", "Incomplete Recommand response".into()))?;
-        if !(200..300).contains(&code) {
+        let raw = services::response_bytes(res.body_mut(), 256 * 1024 * 1024, "Recommand");
+        if !res.status().is_success() {
+            // HTTP errors retain their status and Retry-After even when the
+            // optional error details could not be read in full.
+            let raw = raw.unwrap_or_default();
             let after = res
                 .headers()
                 .get("retry-after")
@@ -153,7 +159,7 @@ impl Api<'_> {
             );
             return Err(err);
         }
-        Ok(raw)
+        raw
     }
     fn call(&self, method: &str, path: &str, data: Value) -> Result<Value> {
         self.json(method, &format!("v1/{path}"), data, None)
@@ -186,7 +192,7 @@ impl Api<'_> {
     fn environment(&self) -> Result<(&'static str, Value)> {
         match self.get("playgrounds/current") {
             Ok(v) if v["playground"].is_object() => Ok((
-                if v["playground"]["useTestNetwork"] == true {
+                if js_truthy(&v["playground"]["useTestNetwork"]) {
                     "test-network"
                 } else {
                     "playground"
@@ -205,35 +211,64 @@ impl Api<'_> {
         self.json("GET", "core/auth/verify", Value::Null, None)?;
         self.environment()
     }
-    fn company(&self, a: &Args) -> Result<String> {
+    // Keep a missing id distinct from JSON null. Queries omit an absent
+    // value, while delivery requires a string when building the URL.
+    fn company(&self, a: &Args) -> Result<Option<Value>> {
         let given = a.get("company").map(|s| s.trim_matches(js_space));
         if let Some(s) = given.filter(|s| s.starts_with("c_")) {
-            return Ok(s.into());
+            return Ok(Some(s.into()));
         }
-        if given.is_none()
-            && let Some(s) = self.0["defaultCompanyId"].as_str()
-        {
-            return Ok(s.into());
+        if given.is_none() && js_truthy(&self.0["defaultCompanyId"]) {
+            return Ok(Some(self.0["defaultCompanyId"].clone()));
         }
         let v = self.get("companies")?;
-        let mut list = items(&v, "companies").iter().filter(|x| {
-            given.is_none_or(|s| {
-                !s.is_empty()
-                    && (text(x, "vatNumber").eq_ignore_ascii_case(s) || x["enterpriseNumber"] == s)
-            })
-        });
-        let first = list.next().and_then(|x| x["id"].as_str());
-        if let Some(id) = first
-            && list.next().is_none()
-        {
-            return Ok(id.into());
-        }
-        if let Some(raw) = a.get("company") {
+        let rows = items(&v, "companies");
+        if let Some(wanted) = given {
+            if !v["companies"].is_null() && !v["companies"].is_array() {
+                return Err(Error("UNKNOWN_ERROR", concat!(
+                    "(await client.listCompanies()).filter is not a function. ",
+                    "(In '(await client.listCompanies()).filter((c) => c.vatNumber?.toUpperCase() === text.toUpperCase() || c.enterpriseNumber === text)', ",
+                    "'(await client.listCompanies()).filter' is undefined)"
+                ).into()));
+            }
+            // Bun filters the entire list before using a match. A malformed
+            // later row must stop delivery even if the first row matched.
+            let vat = wanted.to_uppercase();
+            let mut found = None;
+            let mut ambiguous = false;
+            for row in rows {
+                if row.is_null() {
+                    return Err(Error(
+                        "UNKNOWN_ERROR",
+                        "null is not an object (evaluating 'c.vatNumber')".into(),
+                    ));
+                }
+                let vat_matches = match &row["vatNumber"] {
+                    Value::Null => false,
+                    Value::String(number) => number.to_uppercase() == vat,
+                    _ => return Err(Error("UNKNOWN_ERROR", "c.vatNumber?.toUpperCase is not a function. (In 'c.vatNumber?.toUpperCase()', 'c.vatNumber?.toUpperCase' is undefined)".into())),
+                };
+                if vat_matches || row["enterpriseNumber"] == wanted {
+                    ambiguous |= found.replace(row).is_some();
+                }
+            }
+            if !ambiguous && let Some(company) = found {
+                return Ok(company.get("id").cloned());
+            }
+            let raw = a.get("company").unwrap_or(wanted);
             return Err(invalid(format!(
                 "No single company matches \"{raw}\"\nSuggestion: Give a company id: agentio recommand companies list"
             )));
         }
-        let rows = items(&v, "companies");
+        if let [company] = rows {
+            if company.is_null() {
+                return Err(Error(
+                    "UNKNOWN_ERROR",
+                    "null is not an object (evaluating 'companies[0].id')".into(),
+                ));
+            }
+            return Ok(company.get("id").cloned());
+        }
         if rows.is_empty() {
             return Err(invalid(
                 "The team has no company yet\nSuggestion: Create one: agentio recommand companies create",
@@ -306,19 +341,31 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         if id.trim_matches(js_space).is_empty() {
             return Err(invalid("Company id is required"));
         }
-        Some(api.get(&format!("companies/{}", segment(id, "company id")?))?["company"].clone())
+        let response = api.get(&format!("companies/{}", segment(id, "company id")?))?;
+        let company = required_field(
+            &response,
+            "company",
+            r#"(await probe.getCompany(checkAnswer({ label: "Company id", kind: "text" }, options.company))).id"#,
+        )?;
+        company.get("id").cloned()
     } else {
         let v = api.get("companies")?;
         let list = items(&v, "companies");
         if list.len() == 1 {
-            eprintln!("Default company: {}", text(&list[0], "name"))
+            if list[0].is_null() {
+                return Err(Error(
+                    "UNKNOWN_ERROR",
+                    "null is not an object (evaluating 'companies[0].id')".into(),
+                ));
+            }
+            eprintln!("Default company: {}", js_field(&list[0], "name"))
         } else {
             eprintln!(
                 "{} companies: commands that act for one take --company",
                 list.len()
             )
         }
-        (list.len() == 1).then(|| list[0].clone())
+        (list.len() == 1).then(|| list[0]["id"].clone())
     };
     if env == "live" {
         eprintln!(
@@ -330,11 +377,8 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         c["teamId"] = p["id"].clone();
         c["teamName"] = p["name"].clone()
     }
-    if let Some(v) = company {
-        c["defaultCompanyId"] = v["id"]
-            .as_str()
-            .ok_or_else(|| config("Missing company id"))?
-            .into()
+    if let Some(id) = company.filter(js_truthy) {
+        c["defaultCompanyId"] = id;
     }
     use unicode_normalization::UnicodeNormalization;
     let slug = text(&p, "name")
@@ -516,17 +560,23 @@ fn collection(ctx: &Context, api: &Api, group: &str, op: &str) -> Result<()> {
                 println!("No companies.")
             }
             for r in rows {
+                if r.is_null() {
+                    return Err(Error(
+                        "UNKNOWN_ERROR",
+                        "null is not an object (evaluating 'company.id')".into(),
+                    ));
+                }
                 println!(
                     "{}  {}  {}  {}  {}",
-                    text(r, "id"),
-                    text(r, "name"),
-                    r["vatNumber"].as_str().unwrap_or("-"),
-                    if r["isVerified"] == true {
+                    cell(&r["id"]),
+                    cell(&r["name"]),
+                    cell(&r["vatNumber"]),
+                    if js_truthy(&r["isVerified"]) {
                         "verified"
                     } else {
                         "not verified"
                     },
-                    if r["isSmpRecipient"] == true {
+                    if js_truthy(&r["isSmpRecipient"]) {
                         "receives"
                     } else {
                         "sends only"
@@ -556,18 +606,30 @@ pub fn run(ctx: &Context) -> Result<()> {
         "whoami" => {
             let (env, p) = api.verify()?;
             let list = api.get("companies")?;
+            if !list["companies"].is_null() && !list["companies"].is_array() {
+                return Err(Error("UNKNOWN_ERROR", concat!(
+                    "companies.map is not a function. (In 'companies.map((c) => ({ id: c.id, name: c.name, ",
+                    "vatNumber: c.vatNumber, isVerified: c.isVerified, isSmpRecipient: c.isSmpRecipient }))', 'companies.map' is undefined)"
+                ).into()));
+            }
             let companies = items(&list, "companies")
                 .iter()
                 .map(|row| {
+                    if row.is_null() {
+                        return Err(Error(
+                            "UNKNOWN_ERROR",
+                            "null is not an object (evaluating 'c.id')".into(),
+                        ));
+                    }
                     let mut out = json!({});
                     for key in ["id", "name", "vatNumber", "isVerified", "isSmpRecipient"] {
                         if let Some(v) = row.get(key) {
                             out[key] = v.clone()
                         }
                     }
-                    out
+                    Ok(out)
                 })
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>>>()?;
             let mut v = json!({"profile":ctx.profile,"environment":env});
             if !p.is_null() {
                 v["team"] = json!({"id":p["id"],"name":p["name"]})

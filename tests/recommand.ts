@@ -1,5 +1,6 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
-import {existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync} from "node:fs";
+import {existsSync,mkdirSync,mkdtempSync,writeFileSync,rmSync,readFileSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/recommand-"),outPath=home+"/download/out.bin";
 const key="key_synthetic_recommand",secret="secret_synthetic_recommand";
@@ -8,7 +9,7 @@ let mode="",count=0,failures=0;
 const calls:any[]=[];
 const company={name:"Acme",id:"c_1",vatNumber:"BE0100",enterpriseNumber:"0100",isVerified:true,isSmpRecipient:false};
 const customer={name:"Client",address:"Port 1",city:"Gent",postalCode:"9000",country:"BE",peppolAddresses:["0208:0100"],email:"a@b",phone:"123"};
-const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+async function reply(req:Request){
  const u=new URL(req.url),path=u.pathname.replace(/^\/base\/api\/(v1\/)?/,"");
  assert.equal(req.headers.get("authorization"),auth);
  const raw=await req.text();
@@ -32,14 +33,27 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    return Response.json({code,errors:{root:["Refused"],"buyer.name":["missing","again",23]}},{status:Number(status),headers:code?{"retry-after":"4"}:{}});
  }
  if(path==="core/auth/verify")return ok();
+ if(mode==="typed-team"&&path==="playgrounds/current")return ok({playground:{name:"Équipe Test",id:"p_1",useTestNetwork:1}});
+ if(mode.startsWith("rows:")&&path==="companies")return ok({companies:JSON.parse(mode.slice(5))});
  if(path==="playgrounds/current")return mode==="live"?new Response(null,{status:404}):ok({playground:{name:"Équipe Test",id:"p_1",useTestNetwork:mode==="test"}});
  if(path==="companies"&&req.method==="GET")return ok({companies:mode==="none"?[]:mode==="many"?[company,{id:"c_2",name:"Two"}]:[company]});
+ if(path==="companies/c_1"&&mode.endsWith("-company"))return ok(mode==="no-company"?{}:{company:null});
  if(path==="companies/c_1")return ok({company});
  if(path==="customers/cu_1")return ok({customer});
  if(path==="documents"||path==="inbox"||path==="documents/d1"){
    const page=Number(u.searchParams.get("page")||1);
    const document={id:"d"+page,createdAt:page===1?"2025-01-03T00:00:00Z":"2025-01-01T10:00:00Z",direction:"outgoing",type:"invoice",
      receiverId:"0208:0100",deliveryStatus:"delivered",parsed:{invoiceNumber:mode==="letters"?"ABC":"INV-0099-A"},xml:mode==="no-xml"?null:"<invoice/>"};
+   if(mode.startsWith("pages:")){
+     const totalPages=JSON.parse(mode.slice(6));
+     assert(page<=3);
+     return ok({documents:[document],pagination:{page,totalPages,total:"2"}});
+   }
+   if(mode==="typed-document")Object.assign(document,{id:47,receiverId:23,deliveryStatus:false,readAt:1,createdAt:"2026-03-01T04:05:06Z"});
+   if(mode==="null-first"&&page===1||mode==="null-last"&&page===2)return ok({documents:[null],pagination:{page,totalPages:2,total:2}});
+   if(mode==="null-date")document.createdAt=null;
+   if(mode==="no-date")delete document.createdAt;
+   if(mode==="numeric-date")document.createdAt=2000;
    if(mode==="date-only")document.createdAt=page===1?"2025-01-02":"2025-01-03";
    if(mode==="month-only")document.createdAt=page===1?"2025-01":"2025-02";
    if(mode==="local-time")document.createdAt=page===1?"2025-03-30T01:15":"2025-03-30T03:45";
@@ -55,12 +69,25 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(path.endsWith("/send"))return ok({documentId:"d1"});
  if(path.endsWith("/identifiers"))return ok({identifiers:[{id:"id1"}]});
  return ok({result:{secret:"private-webhook",nested:[{secret:"private-webhook"}]}});
-}});
+}
+const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch:reply});
+const broken=await interruptedProvider(async req=>{
+ const response=await reply(req);
+ const [,code,target,framing]=mode.split(":");
+ if(!mode.startsWith("cut:")||!new URL(req.url).pathname.endsWith(target))
+   return {status:response.status,data:response,complete:true};
+ const status=Number(code);
+ return {status,data:status===200?response:{code:"idempotency_conflict",errors:{root:["incomplete"]}},chunked:framing==="chunked"};
+});
 const base=server.url.origin+"/base";
 const rust=["./target/release/agentio"],bun=["bun","../src/index.ts"];
 async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun"){
  calls.length=0;
  rmSync(outPath,{force:true});
+ if(mode.startsWith("cut:")&&args.includes(outPath)){
+   mkdirSync(home+"/download",{recursive:true});
+   writeFileSync(outPath,"previous");
+ }
  const env={...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic recommand passphrase",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
  const child=Bun.spawn([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
  const [code,bytes,err]=await Promise.all([child.exited,new Response(child.stdout).arrayBuffer(),new Response(child.stderr).text()]);
@@ -101,6 +128,11 @@ await compare([...setup,"--company","c_1","--read-only"],"test",true,"reader");
 await compare(setup,"many",true,"multi");
 await compare(setup,"401",false,"invalid");
 await compare([...setup,"--company"," "],"",false,"blank");
+for(const mode of ["no-company","null-company"])await compare([...setup,"--company","c_1"],mode,false,mode);
+await compare(setup,"rows:[null]",false,"null-row");
+await compare(setup,"rows:[{}]",true,"unnamed");
+await compare(setup,'rows:[{"id":7,"name":"Seven"}]',true,"numeric");
+await compare(setup,"typed-team",true,"network");
 function readProfiles(side:string){
  const result=Bun.spawnSync(["bun","-e",`
    import {loadVault} from "../src/vault/vault";
@@ -115,7 +147,25 @@ assert.deepEqual(profiles,readProfiles("bun"));
 assert.equal(profiles.credentials["equipe-test"].environment,"test-network");
 assert.equal(profiles.credentials.demo.defaultCompanyId,"c_1");
 assert.equal(profiles.credentials.multi.defaultCompanyId,undefined);
+assert.equal(profiles.credentials.network.environment,"test-network");
+assert.equal(profiles.credentials.numeric.defaultCompanyId,7);
+assert.equal(profiles.credentials.unnamed.defaultCompanyId,undefined);
+for(const pages of ["02",1.5,null,false,0,"",["2"]]){
+  const mode="pages:"+JSON.stringify(pages);
+  await compare(["documents","list","--all"],mode);
+  await compare(["documents","next-number","--json"],mode);
+}
+for(const mode of ["typed-document","null-date","no-date","numeric-date","null-first","null-last"]){
+  await compare(["documents","list","--all"],mode,mode==="typed-document");
+  await compare(["documents","inbox","--json"],mode);
+  await compare(["documents","last","--json"],mode,mode!=="null-last");
+}
 await compare(["whoami"]);
+for(const mode of ["rows:[null]","rows:"+JSON.stringify([company,null]),"rows:{}"]){
+ await compare(["whoami"],mode,false);
+ await compare(["companies","list"],mode,mode==="rows:{}");
+}
+
 for(const mode of ["missing","nulls"]){
  await compare(["playground","show"],mode,false);
  await compare(["documents","get","d1"],mode);
@@ -166,6 +216,53 @@ await compare(xml,"unknown",false,"demo","<doc/>");
 await compare(xml,"",true,"demo","<doc/>");
 await compare([...xml,"--dry-run"],"",false,"demo","<doc/>");
 await compare([...xml,"--email-html-body-file","-"],"",false,"demo","<doc/>");
+// Company resolution must finish before the customer lookup or delivery.
+for(const rows of [[company,null],[null,company],[company,{vatNumber:123}],[{vatNumber:false},company],[company,{vatNumber:{}}],{}]){
+ const result=await compare([...invoice,"--company","be0100"],"rows:"+JSON.stringify(rows),false);
+ assert.equal(result.calls.length,1);
+}
+await compare([...invoice,"--company","äß"],"rows:"+JSON.stringify([{...company,vatNumber:"ÄSS"}]));
+await compare(["companies","list"],"rows:"+JSON.stringify([{...company,isVerified:1,isSmpRecipient:"yes"},{id:42}]));
+await compare(["playground","show"],"typed-team");
+await compare(["whoami","--json"],"typed-team");
+for(const id of [undefined,null,7,""]){
+ const mode="rows:"+JSON.stringify([{id,vatNumber:"BE0100"}]);
+ await compare(["documents","next-number","--company","be0100","--json"],mode);
+ for(const flags of [[],["--dry-run"]]){
+  const result=await compare([...invoice,"--company","be0100",...flags],mode,false);
+  assert(!result.calls.some(c=>c[0]==="POST"));
+ }
+}
+await compare(invoice,"",false,"numeric");
+await compare(["documents","next-number","--json"],"",true,"numeric");
+const interruptedSetup=[...setup,"--url",broken.origin+"/base"];
+await compare(interruptedSetup,"",true,"interrupted");
+await compare(interruptedSetup,"cut:404:/playgrounds/current",true,"live-interrupted");
+const blocked=await compare(invoice,"",false,"live-interrupted");
+assert(!blocked.calls.some(c=>c[1].endsWith("/send")));
+
+for(const status of [200,401,403,409,429,503]){
+ for(const framing of ["","chunked"]){
+   const result=await compare(invoice,"cut:"+status+":/send:"+framing,false,"interrupted");
+   assert.equal(result.calls.filter(c=>c[1].endsWith("/send")).length,1);
+   assert.equal(result.calls.at(-1)[4],'"agentio:c_1:invoice:INV_1"');
+ }
+}
+for(const status of [200,403]){
+ await compare(interruptedSetup,"cut:"+status+":/core/auth/verify",false,"interrupted-setup");
+ await compare(invoice,"cut:"+status+":/customers/cu_1",false,"interrupted");
+ const batch=await compare(["documents","mark-read","d1","d2","d3"],"cut:"+status+":/d2/mark-as-read:chunked",false,"interrupted");
+ assert.equal(batch.calls.length,2);
+ for(const [op,path] of [["download","/download-package"],["render","/render/pdf"]]){
+   const file=await compare(["documents",op,"d1","--out",outPath],"cut:"+status+":"+path,false,"interrupted");
+   assert.equal(file.saved,Buffer.from("previous").toString("hex"));
+ }
+}
+for(const side of ["rust","bun"]){
+ const saved=readProfiles(side).credentials;
+ assert.equal(saved["live-interrupted"].environment,"live");
+ assert.equal(saved["interrupted-setup"],undefined);
+}
 const attempt=await compare(invoice,"send-unknown",false);
 const retry=await compare(invoice);
 const sent=attempt.calls.filter(c=>c[1].endsWith("/send"));
@@ -260,5 +357,5 @@ await compare(["profile","remove"],"",true,"other");
 await compare(["profile","list"],"",true,"");
 assert.equal(failures,0);
 assert.deepEqual(commands.filter(c=>!covered.has(c)),[]);
-server.stop(true);
+broken.stop();server.stop(true);
 console.log("Matched",count,"Recommand CLI cases across",covered.size,"commands including delivery errors, document bodies and downloads");

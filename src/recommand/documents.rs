@@ -65,21 +65,28 @@ fn all(api: &Api, mut params: Vec<(&str, String)>, progress: bool) -> Result<Vec
             )
         })?;
         let p = required_field(&v, "pagination", "answer.pagination.totalPages")?;
-        let total = p["totalPages"]
-            .as_u64()
+        let total = p
+            .get("totalPages")
+            .map(provider_number)
+            .filter(|n| n.is_finite())
             .ok_or_else(|| config("Invalid pagination"))?;
         rows.extend_from_slice(documents);
         if progress {
-            eprintln!("  [page {page}/{total}] {} of {}", rows.len(), p["total"])
+            eprintln!(
+                "  [page {page}/{}] {} of {}",
+                js_field(p, "totalPages"),
+                rows.len(),
+                js_field(p, "total")
+            )
         }
-        if page >= total {
+        if page as f64 >= total {
             return Ok(rows);
         }
     }
     unreachable!()
 }
 fn created_at(row: &Value) -> f64 {
-    dates::date_millis(text(row, "createdAt")).map_or(f64::NAN, |ms| ms as f64)
+    dates::date_millis(&js_field(row, "createdAt")).map_or(f64::NAN, |ms| ms as f64)
 }
 fn latest(api: &Api, a: &Args, op: &str) -> Result<()> {
     let kind = match a.get("type").unwrap_or("invoice") {
@@ -88,25 +95,34 @@ fn latest(api: &Api, a: &Args, op: &str) -> Result<()> {
         _ => return Err(invalid("--type must be invoice or credit-note")),
     };
     let id = api.company(a)?;
-    let list = all(
-        api,
-        vec![
-            ("companyId", id.clone()),
-            ("direction", "outgoing".into()),
-            ("type", kind.into()),
-            ("excludeAttachments", "true".into()),
-        ],
-        false,
-    )?;
+    let mut params = vec![];
+    if let Some(id) = &id {
+        params.push(("companyId", js_label(id)));
+    }
+    params.extend([
+        ("direction", "outgoing".into()),
+        ("type", kind.into()),
+        ("excludeAttachments", "true".into()),
+    ]);
+    let list = all(api, params, false)?;
     // A strict comparison keeps the first result on ties and when Date.parse
     // produces NaN. API timestamps sometimes include sub-millisecond digits.
-    let last = list.iter().reduce(|best, row| {
-        if created_at(row) > created_at(best) {
-            row
-        } else {
-            best
+    let mut last: Option<&Value> = None;
+    for row in &list {
+        if let Some(best) = last {
+            if row.is_null() {
+                return Err(Error(
+                    "UNKNOWN_ERROR",
+                    "null is not an object (evaluating 'document.createdAt')".into(),
+                ));
+            }
+            if created_at(row) > created_at(best) {
+                last = Some(row);
+            }
+        } else if js_truthy(row) {
+            last = Some(row);
         }
-    });
+    }
     let num = last.and_then(|r| number(&r["parsed"]));
     let doc = last.map(|r| {
         let mut summary = json!({});
@@ -128,10 +144,14 @@ fn latest(api: &Api, a: &Args, op: &str) -> Result<()> {
             print(a, json!({"document":doc}))
         }
     } else if a.has("json") {
-        print(
-            a,
-            json!({"companyId":id,"type":kind,"last":doc,"nextNumber":next}),
-        )
+        let mut result = json!({});
+        if let Some(id) = id {
+            result["companyId"] = id;
+        }
+        result["type"] = kind.into();
+        result["last"] = json!(doc);
+        result["nextNumber"] = json!(next);
+        print(a, result)
     } else {
         let r =
             last.ok_or_else(|| Error("NOT_FOUND", "No outgoing document of this type yet\nSuggestion: Choose the first number yourself".into()))?;
@@ -148,8 +168,10 @@ fn latest(api: &Api, a: &Args, op: &str) -> Result<()> {
 }
 fn list(api: &Api, a: &Args, inbox: bool) -> Result<()> {
     let mut params = vec![];
-    if a.has("company") {
-        params.push(("companyId", api.company(a)?))
+    if a.has("company")
+        && let Some(id) = api.company(a)?
+    {
+        params.push(("companyId", js_label(&id)))
     }
     let result = if inbox {
         let v = api.get(&query("inbox", &params))?;
@@ -209,29 +231,37 @@ fn list(api: &Api, a: &Args, inbox: bool) -> Result<()> {
         println!("No documents.")
     }
     for r in rows {
-        let get = |k: &str| r[k].as_str().unwrap_or("-");
+        if r.is_null() {
+            return Err(Error(
+                "UNKNOWN_ERROR",
+                "null is not an object (evaluating 'document.direction')".into(),
+            ));
+        }
+        let date = match required_field(r,"createdAt","document.createdAt.slice")? {
+            Value::String(s) => String::from_utf16_lossy(&s.encode_utf16().take(10).collect::<Vec<_>>()),
+            Value::Array(values) => js_join(&values[..values.len().min(10)], ","),
+            _ => return Err(Error("UNKNOWN_ERROR", "document.createdAt.slice is not a function. (In 'document.createdAt.slice(0, 10)', 'document.createdAt.slice' is undefined)".into())),
+        };
+        let counterparty = if r["direction"] == "incoming" {
+            "senderId"
+        } else {
+            "receiverId"
+        };
         println!(
-            "{}",
-            [
-                get("id"),
-                get("createdAt").get(..10).unwrap_or(get("createdAt")),
-                get("direction"),
-                get("type"),
-                number(&r["parsed"]).unwrap_or("-"),
-                get(if r["direction"] == "incoming" {
-                    "senderId"
-                } else {
-                    "receiverId"
-                }),
-                get("deliveryStatus"),
-                if text(r, "readAt").is_empty() {
-                    "unread"
-                } else {
-                    "read"
-                }
-            ]
-            .join("  ")
-        )
+            "{}  {}  {}  {}  {}  {}  {}  {}",
+            cell(&r["id"]),
+            date,
+            cell(&r["direction"]),
+            cell(&r["type"]),
+            number(&r["parsed"]).unwrap_or("-"),
+            cell(&r[counterparty]),
+            cell(&r["deliveryStatus"]),
+            if js_truthy(&r["readAt"]) {
+                "read"
+            } else {
+                "unread"
+            }
+        );
     }
     if !inbox && !a.has("all") {
         let p = required_field(&result, "pagination", "answer.pagination.page")?;
