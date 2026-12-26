@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,mkdirSync,readFileSync,readdirSync,rmSync,writeFileSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
@@ -15,6 +16,13 @@ const calls:any[]=[];
 const bytes=Buffer.from([0,5,0,9,255,1,3]);
 function rows(){
   history++;
+  if(mode==="untitled")return {queue:[{...queued,title:null,id:17}],done:[{...video,title:undefined,filename:null}]};
+  if(mode==="badFilename")return {done:[{...video,filename:17}]};
+  if(mode==="primitive")return {queue:[42,"",false],done:[video]};
+  if(mode==="titlePercent"){
+    const entry={...queued,title:"Save 50% today"};
+    return history>=4?{done:[{...entry,status:"finished"}]}:{queue:[{...entry,percent:history*15}]};
+  }
   if(mode==="typed")return {done:[{...video,url:123,folder:42},{...failed,url:0,msg:["offline","retry"]}]};
   if(mode==="repeated")return {done:added};
   if(mode==="badQueue")return {queue:{},done:[video,failed]};
@@ -45,6 +53,16 @@ const cdn=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
 const broken=Bun.listen({hostname:"127.0.0.1",port:0,socket:{
   data(socket){socket.end("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\npartial")}
 }});
+const interrupted=await interruptedProvider(async req=>{
+  const [,phase,code,framing]=mode.split("-");
+  const path=new URL(req.url).pathname.slice(1).split("/")[0];
+  const body=req.method==="POST"?await req.json():null;
+  calls.push([req.method,path,req.headers.get("authorization")===auth,body]);
+  const data=path==="history"?rows():path==="version"?{version:"2","yt-dlp":"fixture"}:
+    path==="download"?new Response(bytes):{status:"ok"};
+  const complete=path!==phase;
+  return {status:complete?200:Number(code),data,complete,chunked:!complete&&framing==="chunked"};
+});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const path=u.pathname.replace(/^\/media\//,"");
@@ -128,6 +146,30 @@ async function compare(args:string[],scenario="",input="",ok=true){
 const setup=["profile","add","--url",base+"///?ignored#anchor"];
 const user=["--username"," user ","--password"," "+key+" "];
 await compare([...setup,...user]);
+const remote=["--profile","interrupted"];
+const connect=["profile","add","--url",interrupted.origin,...user,...remote];
+for(const phase of ["version","history"])await compare(connect,"cut-"+phase+"-200","",false);
+await compare(connect);
+for(const framing of ["length","chunked"]){
+  for(const [phase,args] of [["history",["get","fixture:1"]],["add",["get","fixture:1"]],
+      ["delete",["delete","v","q"]],["delete",["fetch","v","a"]]] as const){
+    for(const code of [200,400,503])await compare([...args,...remote,"--json"],"cut-"+phase+"-"+code+"-"+framing,"",false);
+  }
+  mode="cut-download-200-"+framing;
+  const cmd=["metube","fetch","v","a",...remote,"--json"];
+  const expected=await run(bun,cmd),actual=await run(rust,cmd);
+  assert.notEqual(expected.code,0);
+  assert.deepEqual(actual.calls.map(c=>c[1]),["history","download"]);
+  assert.equal(actual.files.length,1,"interrupted transfer published a file");
+  assert.deepEqual(actual,{...expected,files:actual.files});
+  count++;
+}
+interrupted.stop();
+await compare(["list"],"untitled");
+for(const id of ["key-q","v"])await compare(["fetch",id],"untitled","",false);
+await compare(["fetch","v"],"badFilename","",false);
+for(const args of [["list"],["list","--json"],["status","v"]])await compare(args,"primitive");
+await compare(["status","q","--follow"],"titlePercent");
 for(const args of [["list"],["list","--json"],["status","v"],["delete","v","fail"],["clear","--failed"],["fetch","v"]])
   await compare(args,"typed");
 await compare(["status","fail","--follow"],"typed","",false);

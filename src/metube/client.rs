@@ -1,5 +1,7 @@
 use super::*;
-use crate::services::{FETCH_REDIRECT_LIMIT, RedirectFailure, redirect_chain};
+use crate::services::{
+    FETCH_REDIRECT_LIMIT, RedirectFailure, fetch_text, redirect_chain, response_bytes,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -213,8 +215,11 @@ impl Api {
     }
 
     fn json(&self, path: &str, data: Value) -> Result<Value> {
-        let v=crate::services::response_json(&mut self.send(path,&data,None)?,128*1024*1024)
-            .ok_or_else(||Error("API_ERROR",format!("MeTube at {} answered /{path} with something that is not JSON\nSuggestion: Check the profile URL points at MeTube",self.host)))?;
+        let mut body = self.send(path, &data, None)?;
+        let bytes = response_bytes(&mut body, 128 * 1024 * 1024, "MeTube")?;
+        let v: Value = serde_json::from_str(&fetch_text(&bytes)).map_err(|_| {
+            Error("API_ERROR", format!("MeTube at {} answered /{path} with something that is not JSON\nSuggestion: Check the profile URL points at MeTube", self.host))
+        })?;
         if !data.is_null() && v.is_null() {
             return Err(js_missing_object(Some(&v), "result.status"));
         }
@@ -256,10 +261,13 @@ impl Api {
                         format!("null is not an object (evaluating 'd.{field}')"),
                     ));
                 }
-                let mut x = item.clone();
-                if !x.is_object() {
-                    return Err(config("Invalid MeTube history"));
-                }
+                // Only named properties are used. Primitives and arrays
+                // have none of the fields read by the MeTube client.
+                let mut x = if item.is_object() {
+                    item.clone()
+                } else {
+                    json!({})
+                };
                 x["state"] = if group != "done" {
                     "queued"
                 } else if item["status"] == "finished" {
@@ -290,14 +298,17 @@ impl Api {
         Ok(())
     }
     pub fn fetch(&self, x: &Value, dir: &Path) -> Result<PathBuf> {
-        let file = text(x, "filename");
-        let title = text(x, "title");
-        if file.is_empty() {
+        let title = field(x, "title");
+        if !js_truthy(&x["filename"]) {
             return Err(Error(
                 "NOT_FOUND",
                 format!("MeTube has no file for \"{title}\""),
             ));
         }
+        let file = x["filename"].as_str().ok_or_else(|| Error(
+            "UNKNOWN_ERROR",
+            r#"download.filename.split is not a function. (In 'download.filename.split("/")', 'download.filename.split' is undefined)"#.into(),
+        ))?;
         if file.split('/').any(|p| matches!(p, "" | "." | "..")) {
             return Err(Error(
                 "NOT_FOUND",
@@ -314,10 +325,11 @@ impl Api {
             .map(crate::services::encode_component)
             .collect::<Vec<_>>()
             .join("/");
-        let mut body = self.send(&format!("{kind}/{path}"), &Value::Null, Some(title))?;
+        let mut body = self.send(&format!("{kind}/{path}"), &Value::Null, Some(&title))?;
         std::fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        std::io::copy(&mut body.as_reader(), &mut tmp)?;
+        std::io::copy(&mut body.as_reader(), &mut tmp)
+            .map_err(|e| crate::services::body_disconnect(&e).unwrap_or_else(|| e.into()))?;
         tmp.as_file().sync_all()?;
         let name = Path::new(file);
         let stem = name.file_stem().unwrap().to_string_lossy();

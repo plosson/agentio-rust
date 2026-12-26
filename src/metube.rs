@@ -229,7 +229,12 @@ fn display(rows: Vec<Value>, op: &str, json: bool) {
             }
             opt("folder", "  Folder");
         } else {
-            let mut line = format!("[{}] {} ({})", t("state"), t("title"), t("id"));
+            let title = if x["title"].is_null() {
+                String::new()
+            } else {
+                t("title")
+            };
+            let mut line = format!("[{}] {} ({})", t("state"), title, t("id"));
             if x["state"] == "queued" {
                 line.push_str(&format!(" {}", t("status")));
                 if let Some(n) = percent {
@@ -252,6 +257,26 @@ fn display(rows: Vec<Value>, op: &str, json: bool) {
         }
     }
 }
+// Bun groups the rendered line by its first space-prefixed percentage.
+// A title can contain that percentage before the download statistics.
+fn progress_key(line: &str) -> String {
+    for (offset, _) in line.match_indices('%') {
+        let before = line[..offset].trim_end_matches(|c: char| c.is_ascii_digit());
+        let digits = &line[before.len()..offset];
+        if digits.is_empty() || !before.ends_with(' ') {
+            continue;
+        }
+        let percentage = digits.parse::<f64>().unwrap_or(f64::INFINITY);
+        let bucket = decimal_string((percentage / 10.).floor() * 10.);
+        let rest = &line[offset + 1..];
+        let end = rest
+            .find(['\n', '\r', '\u{2028}', '\u{2029}'])
+            .unwrap_or(rest.len());
+        return format!("{before}{bucket}%{}", &rest[end..]);
+    }
+    line.to_owned()
+}
+
 fn wait_for(api: &Api, keys: &[ServerKey]) -> Result<Vec<Value>> {
     let mut progress = HashMap::new();
     loop {
@@ -274,12 +299,10 @@ fn wait_for(api: &Api, keys: &[ServerKey]) -> Result<Vec<Value>> {
         for x in &rows {
             let key = x.get("url").cloned();
             let mut line = format!("{}: ", field(x, "title"));
-            let mut bucket = None;
             if x["state"] == "queued" {
                 line.push_str(&field(x, "status"));
                 if let Some(n) = x["percent"].as_f64() {
-                    bucket = Some(format!("{line} {}%", (n / 10.).floor() * 10.));
-                    line.push_str(&format!(" {}%", n.floor()))
+                    line.push_str(&format!(" {}%", decimal_string(n.floor())))
                 }
                 if let Some(n) = x["speed"].as_f64() {
                     line.push_str(&format!(" {}/s", size(n)))
@@ -290,7 +313,7 @@ fn wait_for(api: &Api, keys: &[ServerKey]) -> Result<Vec<Value>> {
             } else {
                 line.push_str(text(x, "state"))
             }
-            let bucket = bucket.unwrap_or_else(|| line.clone());
+            let bucket = progress_key(&line);
             if progress.get(&key) != Some(&bucket) {
                 eprintln!("{line}");
                 progress.insert(key, bucket);
@@ -384,9 +407,9 @@ pub fn run(ctx: &Context) -> Result<()> {
         {
             return Err(invalid(format!(
                 "\"{}\" is {}, not finished\nSuggestion: agentio metube status {}",
-                text(x, "title"),
+                field(x, "title"),
                 text(x, "state"),
-                text(x, "id")
+                field(x, "id")
             )));
         }
         let dir = output_dir(a)?;
