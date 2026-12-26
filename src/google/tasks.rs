@@ -81,22 +81,6 @@ fn validate_response(op: &str, data: &Value) -> Result<()> {
     }
 }
 
-fn field(task: &Value, key: &str) -> String {
-    if js_truthy(&task[key]) {
-        js_field(task, key)
-    } else if key == "status" {
-        "needsAction".into()
-    } else {
-        String::new()
-    }
-}
-
-fn print_optional(task: &Value, key: &str, label: &str) {
-    if js_truthy(&task[key]) {
-        println!("{label}: {}", js_field(task, key));
-    }
-}
-
 pub fn run(ctx: &Context) -> Result<()> {
     let client = Client::new(ctx, "https://tasks.googleapis.com/tasks/v1");
     execute(ctx, &client)
@@ -212,8 +196,8 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
         .map_err(|e| api_error(op, a, e))?;
     validate_response(op, &data).map_err(|e| api_error(op, a, e))?;
     let id = js_field(&data, "id");
-    let title = field(&data, "title");
-    let status = field(&data, "status");
+    let title = field_or(&data, "title", "");
+    let status = field_or(&data, "status", "needsAction");
     match op {
         "lists list" | "list" => {
             let rows = items(&data, "items");
@@ -238,10 +222,10 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                     println!(
                         "[{}] {}\n    ID: {}",
                         i + 1,
-                        field(t, "title"),
+                        field_or(t, "title", ""),
                         js_field(t, "id")
                     );
-                    print_optional(t, "updated", "    Updated");
+                    optional_field(t, "updated", "    Updated");
                 } else {
                     if js_truthy(&t["due"]) && !t["due"].is_string() {
                         return Err(Error("UNKNOWN_ERROR",r#"task.due.split is not a function. (In 'task.due.split("T")', 'task.due.split' is undefined)"#.into()));
@@ -259,22 +243,14 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                         } else {
                             "[ ]"
                         },
-                        field(t, "title"),
+                        field_or(t, "title", ""),
                         js_field(t, "id"),
-                        field(t, "status")
+                        field_or(t, "status", "needsAction")
                     );
                     if js_truthy(&t["notes"]) {
-                        let notes = field(t, "notes");
                         println!(
-                            "    > {}{}",
-                            String::from_utf16_lossy(
-                                &notes.encode_utf16().take(60).collect::<Vec<_>>()
-                            ),
-                            if notes.encode_utf16().count() > 60 {
-                                "..."
-                            } else {
-                                ""
-                            }
+                            "    > {}",
+                            response::preview(&t["notes"], 60, "task.notes")?
                         );
                     }
                 }
@@ -294,7 +270,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
         "clear" => println!("Completed tasks cleared\nTask List: {}", a.arg(0)?),
         "move" => {
             println!("Task moved: {title}\nID: {id}");
-            print_optional(&data, "parent", "Parent");
+            optional_field(&data, "parent", "Parent");
         }
         "done" | "undo" => println!(
             "Task {}completed: {title}\nID: {id}\nStatus: {status}",
@@ -305,17 +281,17 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 println!("Task created");
             }
             println!("ID: {id}\nTitle: {title}\nStatus: {status}");
-            print_optional(&data, "due", "Due");
+            optional_field(&data, "due", "Due");
             if op != "add" {
                 for (k, label) in [
                     ("completed", "Completed"),
                     ("updated", "Updated"),
                     ("parent", "Parent"),
                 ] {
-                    print_optional(&data, k, label);
+                    optional_field(&data, k, label);
                 }
             }
-            print_optional(&data, "webViewLink", "Link");
+            optional_field(&data, "webViewLink", "Link");
             if op != "add" && js_truthy(&data["notes"]) {
                 println!("---\n{}", js_field(&data, "notes"));
             }

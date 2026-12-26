@@ -119,7 +119,7 @@ fn dt(v: &Value) -> String {
 fn title(v: &Value) -> String {
     field_or(v, "summary", "(no title)")
 }
-fn print_list(v: &Value, calendars: bool) {
+fn print_list(v: &Value, calendars: bool) -> Result<()> {
     let rows = items(v, "items");
     if rows.is_empty() {
         println!(
@@ -130,7 +130,7 @@ fn print_list(v: &Value, calendars: bool) {
                 "No events found"
             }
         );
-        return;
+        return Ok(());
     }
     println!(
         "{} ({})\n",
@@ -152,18 +152,11 @@ fn print_list(v: &Value, calendars: bool) {
                 field_or(e, "accessRole", "")
             );
             optional_field(e, "timeZone", "    Timezone");
-            if let Some(desc) = e["description"].as_str().filter(|s| !s.is_empty()) {
+            if js_truthy(&e["description"]) {
                 println!(
-                    "    > {}{}",
-                    String::from_utf16_lossy(&desc.encode_utf16().take(80).collect::<Vec<_>>()),
-                    if desc.encode_utf16().count() > 80 {
-                        "..."
-                    } else {
-                        ""
-                    }
+                    "    > {}",
+                    super::response::preview(&e["description"], 80, "cal.description")?
                 );
-            } else if js_truthy(&e["description"]) {
-                println!("    > {}", js_field(e, "description"));
             }
         } else {
             println!(
@@ -189,8 +182,9 @@ fn print_list(v: &Value, calendars: bool) {
             js_field(v, "nextPageToken")
         );
     }
+    Ok(())
 }
-fn print_event(e: &Value, created: bool) {
+fn print_event(e: &Value, created: bool) -> Result<()> {
     if created {
         println!("Event created");
     }
@@ -238,6 +232,11 @@ fn print_event(e: &Value, created: bool) {
         let rules = items(e, "recurrence");
         if !rules.is_empty() {
             println!("Recurrence: {}", js_join(rules, "; "));
+        } else if e["recurrence"].as_str().is_some_and(|s| !s.is_empty())
+            || js_truthy(&e["recurrence"]["length"])
+        {
+            let err = super::response::invalid_method("event.recurrence.join", r#""; ""#);
+            return Err(Error("UNKNOWN_ERROR", err.1));
         }
         let r = &e["reminders"];
         if js_truthy(&r["useDefault"]) {
@@ -262,6 +261,7 @@ fn print_event(e: &Value, created: bool) {
         }
     }
     optional_field(e, "htmlLink", "Link");
+    Ok(())
 }
 mod response;
 
@@ -283,7 +283,7 @@ impl CalendarApi<'_> {
     fn call(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
         self.client
             .request(method, path, payload)
-            .and_then(|data| {
+            .and_then(|mut data| {
                 // Update and RSVP read the raw event to build a patch.
                 // Only parse the event returned by the final write.
                 match (self.op, method) {
@@ -292,7 +292,7 @@ impl CalendarApi<'_> {
                     ("get", _) | ("create", "POST") | ("update" | "respond", "PATCH") => {
                         response::event(&data)?
                     }
-                    ("freebusy", _) => response::freebusy(&data)?,
+                    ("freebusy", _) => response::freebusy(&mut data)?,
                     _ => {}
                 }
                 Ok(data)
@@ -495,7 +495,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 limit(a, 100, 250)
             ))?,
             true,
-        ),
+        )?,
         "events" | "search" => {
             let search = op == "search";
             let (start, end) = range(a, search)?;
@@ -519,9 +519,9 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             {
                 params.push(("q", q.into()));
             }
-            print_list(&client.get(&query(&events, &params))?, false);
+            print_list(&client.get(&query(&events, &params))?, false)?;
         }
-        "get" => print_event(&client.get(&path)?, false),
+        "get" => print_event(&client.get(&path)?, false)?,
         "create" | "update" | "delete" => {
             ctx.writable(&format!("{op} event"))?;
             params.push(("sendUpdates", a.get("send-updates").unwrap_or("all").into()));
@@ -541,7 +541,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                         body,
                     )?,
                     create,
-                );
+                )?;
             }
         }
         "respond" => {
@@ -591,7 +591,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             for (id, v) in cal {
                 println!("Calendar: {id}");
                 for e in items(v, "errors") {
-                    println!("  Error: {}", text(e, "reason"));
+                    println!("  Error: {}", field_or(e, "reason", ""));
                 }
                 let busy = items(v, "busy");
                 if busy.is_empty() {

@@ -19,6 +19,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const forward=path.match(/\/via(301|302|303|307|308)(?:\/|$)/);
   if(forward)return new Response(null,{status:Number(forward[1]),headers:{location:"/tasks/v1/lists/work/tasks/abc"}});
   const variants:Record<string,unknown>={
+    arraynotes:{items:[{id:"a",notes:["x".repeat(65),"end"]},{id:"b",notes:Array.from({length:61},(_,i)=>i)}]},
+    objectnotes:{items:[{id:"a",notes:{length:65}},{id:"b"}]},
     broken:{items:{}},nullrow:{items:[task,null]},nullbody:null,
     mixed:{items:[{id:2,title:17,status:true,notes:23}],nextPageToken:1},
     invaliddue:{items:[task,{id:"second",due:42}]},
@@ -68,6 +70,16 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const args of [["list","arraynotes"],["list","objectnotes"]])await check(args);
+  for(const [list,id] of [["@default","abc"],["","abc"],["work",""],["work /?#%","task+雪/1"],["a%2Fb","a!*'()~"],["x:y"," x "]]){
+    for(const args of [
+      ["lists","delete",list],["list",list],["clear",list],["get",list,id],
+      ["add",list,"--title","Nested","--parent",id,"--previous","a+b ?#&"],
+      ["move",list,id,"--parent","parent /+","--previous","prev&?%"],
+      ["update",list,id,"--title","Changed","--due","","--notes",""],
+      ["done",list,id],["undo",list,id],["delete",list,id],
+    ])await check(args);
+  }
   for(const args of [
     ...["broken","nullrow","nullbody","mixed","invaliddue","preview"].map(id=>["list",id]),
     ...["14","15","16"].map(n=>["lists","--limit",n]),

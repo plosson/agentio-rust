@@ -79,9 +79,23 @@ pub(super) fn event(event: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn freebusy(data: &Value) -> Result<()> {
+pub(super) fn freebusy(data: &mut Value) -> Result<()> {
     present(data, "response.data.calendars")?;
-    for (_, calendar) in data["calendars"].as_object().into_iter().flatten() {
+    // Object.entries determines both the first validation failure and the
+    // order of printed calendars. Normalize once before either operation.
+    let Some(value) = data.get_mut("calendars") else {
+        return Ok(());
+    };
+    if !value.is_object() {
+        *value = js_object_fields(value).into_owned();
+    }
+    let calendars = value.as_object_mut().unwrap();
+    if !calendars.keys().map(|k| js_index(k)).is_sorted() {
+        let mut entries = std::mem::take(calendars).into_iter().collect::<Vec<_>>();
+        entries.sort_by_key(|(k, _)| js_index(k));
+        calendars.extend(entries);
+    }
+    for calendar in calendars.values() {
         for period in rows(
             calendar,
             "busy",

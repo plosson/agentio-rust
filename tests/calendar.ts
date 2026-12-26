@@ -32,6 +32,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push({path,encodedPath:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
   if(path.endsWith("/calendarList")){
     const max=u.searchParams.get("maxResults");
+    if(max==="18")return Response.json({items:[{id:"a",description:["a".repeat(90),"end"]},{id:"b",description:Array.from({length:81},(_,i)=>i)}]});
+    if(max==="19")return Response.json({items:[{id:"a",description:{length:"81"}},{id:"b"}]});
     if(max==="17")return Response.json({items:[{id:42,summary:["Room",1],description:123,primary:1,accessRole:7,timeZone:8}]});
     if(max==="14")return Response.json({items:[event,null]});
     if(max==="15")return Response.json({items:{}});
@@ -44,6 +46,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   ]});
   if(path.endsWith("/typed/events")&&req.method==="GET")return Response.json({items:[typed],nextPageToken:42});
   if(path.endsWith("/typed")||body?.summary==="Typed")return Response.json(typed);
+  if(path.endsWith("/badrules"))return Response.json({...event,recurrence:"RRULE:FREQ=DAILY"});
+  if(path.endsWith("/freeBusy")){
+    const id=body.items[0].id;
+    if(id==="arraycal")return Response.json({calendars:[{busy:[{start,end}]},{errors:[{reason:42}]}]});
+    if(id==="orderedcal")return new Response('{"calendars":{"work":{},"22":{},"3":{"errors":[{"reason":true}]}}}',{headers:{"Content-Type":"application/json"}});
+    if(id==="badcal")return Response.json({calendars:[{busy:[{end}]}]});
+  }
   if(path.endsWith("/nullzone"))return Response.json(null);
   if(path.endsWith("/typedzone"))return Response.json({timeZone:7});
   if(req.method==="GET" && path.endsWith("/oldseries"))return Response.json({...event,recurrence:"RRULE:FREQ=WEEKLY"});
@@ -176,6 +185,11 @@ async function check(args:string[],options={}){
   count++;
 }
 try {
+  for(const args of [
+    ["calendars","--limit","18"],["calendars","--limit","19"],
+    ["get","primary","badrules"],["update","primary","badrules","--summary","New"],
+    ...["arraycal","orderedcal","badcal"].map(id=>["freebusy",id,"--from",start,"--to",end]),
+  ])await check(args);
   for(const args of [
     ["calendars","--limit","17"],["events","typed","--from",start,"--to",end],
     ["create","--summary","Typed","--from",start,"--to",end],

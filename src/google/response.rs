@@ -49,3 +49,28 @@ pub(super) fn rows<'a>(
         .map(Vec::as_slice)
         .ok_or_else(|| invalid_method(&format!("({expression} || []).map"), callback))
 }
+
+// Both previews slice the original value before interpolating it. String
+// offsets count UTF-16 code units, while arrays count elements.
+pub(super) fn preview(value: &Value, limit: usize, expression: &str) -> Result<String> {
+    let (mut text, truncated) = match value {
+        Value::String(s) => {
+            let mut units = s.encode_utf16();
+            let prefix = units.by_ref().take(limit).collect::<Vec<_>>();
+            (String::from_utf16_lossy(&prefix), units.next().is_some())
+        }
+        Value::Array(values) => (
+            js_join(&values[..values.len().min(limit)], ","),
+            values.len() > limit,
+        ),
+        _ if numeric_value(&value["length"]).is_some_and(|n| n > limit as f64) => {
+            let err = invalid_method(&format!("{expression}.slice"), &format!("0, {limit}"));
+            return Err(Error("UNKNOWN_ERROR", err.1));
+        }
+        _ => return Ok(js_label(value)),
+    };
+    if truncated {
+        text.push_str("...");
+    }
+    Ok(text)
+}
