@@ -32,6 +32,7 @@ pub struct PgConnectOptions {
     pub(crate) log_settings: LogSettings,
     pub(crate) extra_float_digits: Option<Cow<'static, str>>,
     pub(crate) options: Option<String>,
+    pub(crate) startup_parameters: Vec<(String, String)>,
 }
 
 impl Default for PgConnectOptions {
@@ -50,6 +51,12 @@ pub(crate) struct SslOptions {
 }
 
 impl PgConnectOptions {
+    /// Agentio sends each session setting as an individual protocol field.
+    pub fn startup_parameters(mut self, parameters: Vec<(String, String)>) -> Self {
+        self.startup_parameters = parameters;
+        self
+    }
+
     /// Create a default set of connection options populated from the current environment.
     ///
     /// This behaves as if parsed from the connection string `postgres://`
@@ -111,6 +118,7 @@ impl PgConnectOptions {
             extra_float_digits: Some("2".into()),
             log_settings: Default::default(),
             options: var("PGOPTIONS").ok(),
+            startup_parameters: Vec::new(),
         }
     }
 

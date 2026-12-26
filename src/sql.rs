@@ -307,6 +307,53 @@ fn sqlite_options(raw: &str, profile_readonly: bool) -> Result<sqlx::sqlite::Sql
         .create_if_missing(create && !readonly))
 }
 
+// connect_timeout is in seconds, including fractional seconds. Bound
+// connection establishment only. Query deadlines are server settings.
+async fn connect<T>(
+    url: &str,
+    opening: impl std::future::Future<Output = std::result::Result<T, sqlx::Error>>,
+) -> Result<T> {
+    let query = url
+        .split_once('?')
+        .map_or("", |(_, q)| q.split('#').next().unwrap_or_default());
+    let mut timeouts = url::form_urlencoded::parse(query.as_bytes())
+        .filter(|(k, _)| k.eq_ignore_ascii_case("connect_timeout"));
+    let Some((_, raw)) = timeouts.next() else {
+        return opening.await.map_err(failure);
+    };
+    let seconds = if timeouts.next().is_some() {
+        f64::NAN
+    } else if raw.trim_matches(js_space).is_empty() {
+        0.
+    } else {
+        numeric_option(&raw).unwrap_or(f64::NAN)
+    };
+    if !seconds.is_finite() || seconds < 0. {
+        return Err(Error(
+            "API_ERROR",
+            format!(
+                "The property 'options.connection_timeout' must be a non-negative integer less than 2^31. Received {}",
+                decimal_string(seconds)
+            ),
+        ));
+    }
+    let ms = (seconds * 1000.) as u64;
+    if ms == 0 {
+        return opening.await.map_err(failure);
+    }
+    tokio::time::timeout(std::time::Duration::from_millis(ms), opening)
+        .await
+        .map_err(|_| {
+            let duration = if ms.is_multiple_of(1000) {
+                format!("{}s", ms / 1000)
+            } else {
+                format!("{ms}ms")
+            };
+            Error("API_ERROR", format!("Connection timeout after {duration}"))
+        })?
+        .map_err(failure)
+}
+
 async fn execute(
     url: &str,
     query: &str,
@@ -337,13 +384,8 @@ async fn execute(
             sqlite_query(&mut db, query, readonly, limit).await
         }
         "postgres" | "postgresql" => {
-            let options = url
-                .parse::<sqlx::postgres::PgConnectOptions>()
-                .map_err(failure)?
-                .extra_float_digits(None);
-            let mut db = PgConnection::connect_with(&options)
-                .await
-                .map_err(failure)?;
+            let options = postgres::connect_options(url)?;
+            let mut db = connect(url, PgConnection::connect_with(&options)).await?;
             server::execute::<sqlx::Postgres>(
                 &mut db,
                 "BEGIN READ ONLY",
@@ -356,17 +398,17 @@ async fn execute(
         }
         "mysql" | "mariadb" => {
             let endpoint = format!("mysql:{address}");
-            let mut options = endpoint
+            let options = endpoint
                 .parse::<sqlx::mysql::MySqlConnectOptions>()
                 .map_err(failure)?
                 .pipes_as_concat(false)
-                .no_engine_substitution(false);
-            if options.get_charset() == "utf8mb4" && options.get_collation().is_none() {
-                options = options.collation("utf8mb4_general_ci");
-            }
-            let mut db = MySqlConnection::connect_with(&options)
-                .await
-                .map_err(failure)?;
+                .no_engine_substitution(false)
+                // Bun uses these session settings even when a URL contains
+                // SQLx-specific charset, collation or timezone parameters.
+                .charset("utf8mb4")
+                .collation("utf8mb4_general_ci")
+                .timezone(Some("+00:00".into()));
+            let mut db = connect(url, MySqlConnection::connect_with(&options)).await?;
             // SQLx also negotiates IGNORE_SPACE in the handshake. Restore
             // server SQL semantics before accepting any user statements.
             sqlx::raw_sql("SET SESSION sql_mode = DEFAULT")

@@ -101,17 +101,44 @@ try{
   run(true,["vault","init","--no-migrate"]);
   for(const [name,url,queries] of [
     ["postgres","postgres://postgres:fixture@pg:5432/test",pg],
+    ["settings","postgres://postgres:fixture@pg:5432/test?search_path=team&search_path=public&TimeZone=Asia%2FKathmandu&statement_timeout=3500&extra_float_digits=0&DateStyle=ISO%2C+DMY&application_name=agentio+test&application_name=second&connect_timeout=4&ssl=false",[
+      "SELECT current_setting('application_name') AS app, current_setting('TimeZone') AS zone, current_setting('search_path') AS path, current_setting('statement_timeout') AS timeout, current_setting('extra_float_digits') AS precision, current_setting('DateStyle') AS style",
+      "SELECT value FROM selected_schema",
+      "SELECT '02/03/2024'::date AS d, '2024-01-01 01:02:03'::timestamptz AS moment",
+    ]],
+    ["options","postgres://postgres:fixture@pg:5432/test?options=-c+search_path%3Dteam&agentio.fixture=one%26two%3Dthree&max=3&idle_timeout=3&prepare=false",[
+      "SELECT value, current_setting('agentio.fixture') AS custom FROM selected_schema",
+    ]],
+    ["pgtimeout","postgres://postgres:fixture@pg:5432/test?connect_timeout=0.5",[
+      "SELECT 12 AS value FROM pg_sleep(0.7)",
+    ]],
     ["localtime","postgres://postgres:fixture@pg:5432/localtime_test",[
       "SELECT current_setting('TimeZone') AS zone, current_setting('DateStyle') AS style, '02/03/2024'::date AS d, '2024-01-01 01:02:03'::timestamptz AS moment, extract(hour FROM '2024-01-01 01:02:03+00'::timestamptz) AS hour",
       "SELECT ARRAY['2020-03-29 01:00:00'::timestamptz, '1980-01-01 03:00:00'::timestamptz] AS dates",
     ]],
     ["mysql","mysql://demo:fixture@my:3306/test",my],
+    ["mytimeout","mysql://demo:fixture@my:3306/test?connect_timeout=0.5",[
+      "SELECT SLEEP(0.7) AS value",
+    ]],
+    ["mysqloptions","mysql://demo:fixture@my:3306/test?charset=utf8mb4&collation=utf8mb4_bin&timezone=%2B02%3A00",[
+      "SELECT @@session.time_zone as zone, @@session.character_set_connection AS encoding, @@session.collation_connection AS coll, 'A' = 'a' AS same",
+    ]],
     ["mariadb","mariadb://demo:fixture@my:3306/test",my.slice(-2)],
     ["upper","MYSQL://demo:fixture@my:3306/test",my.slice(-2)],
     ["upperpg","POSTGRESQL://postgres:fixture@pg:5432/test",pg.slice(-2)]
   ] as const){
     run(true,["sql","profile","add","--profile",name],url+"\n");
     if(name==="postgres"){
+      run(true,["sql","query","CREATE SCHEMA team; CREATE TABLE team.selected_schema AS SELECT 1 AS value; CREATE TABLE public.selected_schema AS SELECT 2 AS value","--profile",name]);
+      for(const field of ["schema=public","nonexistent_option=123","options%5Bsearch_path%5D=team"]){
+        const args=["sql","profile","add","--profile","bad-setting"];
+        const input=url+"?"+field+"\n";
+        const expected=run(false,args,input,2);
+        const actual=run(true,args,input,2);
+        assert(!actual.err.includes("fixture") && !actual.err.includes("postgres://postgres:"));
+        assert.deepEqual(actual.err.split("Validating connection...").at(-1),expected.err.split("Validating connection...").at(-1));
+        count++;
+      }
       for(const sql of [
         ...["SQL, DMY","German","Postgres, MDY"].map(style=>
           `SET DateStyle TO '${style}'; SELECT DATE '2024-12-30' AS d, ARRAY[DATE '2024-01-03'] AS dates, TIMESTAMP '2024-01-03 04:05:06.789' AS t, 42 AS n`),

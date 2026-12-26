@@ -25,6 +25,33 @@ try{
     "postgres://demo:fake%40secret@127.0.0.1:bad/db",
     ...["postgres","postgresql","mysql"].map(s=>s+"://demo:fake%40secret@127.0.0.1:1/db"),
     "sqlite://"+root+"/demo.db","file://"+root+"/demo.db"];
+  // Accept the TCP connection but never finish the server handshake.
+  // The driver identifies its precise phase only on Bun.
+  let accepted=0;
+  const stalled=Bun.listen({hostname:"127.0.0.1",port:0,socket:{open(){accepted++},data(){}}});
+  try {
+    for(const scheme of ["postgres","mysql"]){
+      const base=scheme+"://demo:fake%40secret@127.0.0.1:"+stalled.port+"/test?max=1&connect_timeout=";
+      for(const value of ["invalid","-1","1&connect_timeout=2"]) {
+        const a=["sql","profile","add","--profile","timeout"];
+        const expected=run(reference,a,base+value);
+        assert.equal(expected.status,2);
+        assert.deepEqual(run(rust,a,base+value),expected);
+      }
+      for(const cmd of [reference,rust]){
+        const before=accepted;
+        const child=Bun.spawn([...cmd,"sql","profile","add","--profile","timeout"],{
+          env:environment(cmd),stdin:Buffer.from(base+"0.25\n"),stdout:"pipe",stderr:"pipe",timeout:5000
+        });
+        const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+        assert.equal(code,2);
+        assert.equal(accepted,before+1);
+        assert.match(err,/Connection timeout after 250ms/);
+        assert.doesNotMatch(out+err,/fake(@|%40)secret/);
+      }
+    }
+  } finally {stalled.stop(true)}
+  console.log("SQL connection timeout, invalid settings and password redaction passed");
   const file=root+"/demo.db";
   const add=["sql","profile","add","--read-only"];
   // Closing a masked question differs from submitting a blank answer.

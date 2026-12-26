@@ -45,6 +45,13 @@ impl PgConnection {
             params.push(("options", options));
         }
 
+        for (key, value) in &options.startup_parameters {
+            if key.is_empty() || key.contains('\0') || value.contains('\0') {
+                return Err(Error::Configuration("invalid PostgreSQL startup parameter".into()));
+            }
+            params.push((key.as_str(), value.as_str()));
+        }
+
         stream.write(Startup {
             username: Some(&options.username),
             database: options.database.as_deref(),

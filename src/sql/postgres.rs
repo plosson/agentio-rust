@@ -1,12 +1,89 @@
 //! PostgreSQL's text protocol preserves the display scale of numeric values
 //! and the server's rendering of ranges, intervals, enums and extension types.
 use super::{
-    Error, Result, failure,
+    Error, Result, failure, invalid,
     server::{buffer, number},
 };
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, SecondsFormat, TimeDelta};
 use serde_json::{Value, json};
 use sqlx::{Column, Row, TypeInfo, ValueRef, postgres::PgRow};
+
+// Bun consumes connection and pool options locally. Other URL fields are
+// PostgreSQL startup settings, including extension-defined dotted names.
+pub(super) fn connect_options(raw: &str) -> Result<sqlx::postgres::PgConnectOptions> {
+    use sqlx::ConnectOptions;
+    let mut url = url::Url::parse(raw)
+        .map_err(|_| Error("API_ERROR", "Database connection or decoding failed".into()))?;
+    let mut driver = Vec::new();
+    let mut session: Vec<(String, String)> = Vec::new();
+    for (key, value) in url.query_pairs() {
+        let lower = key.to_ascii_lowercase();
+        match lower.as_str() {
+            "host"
+            | "hostaddr"
+            | "port"
+            | "user"
+            | "password"
+            | "dbname"
+            | "sslmode"
+            | "ssl-mode"
+            | "sslrootcert"
+            | "ssl-root-cert"
+            | "ssl-ca"
+            | "sslcert"
+            | "ssl-cert"
+            | "sslkey"
+            | "ssl-key"
+            | "statement-cache-capacity" => {
+                driver.push((lower, value.into_owned()));
+            }
+            "ssl" => {
+                let mode = match value.as_ref() {
+                    "true" | "1" => "require",
+                    "false" | "0" => "disable",
+                    other => other,
+                };
+                driver.push(("sslmode".into(), mode.into()));
+            }
+            "max"
+            | "max_lifetime"
+            | "idle_timeout"
+            | "connect_timeout"
+            | "prepare"
+            | "keepalives"
+            | "keepalives_idle"
+            | "keepalives_interval"
+            | "keepalives_count"
+            | "tcp_user_timeout"
+            | "fallback_application_name"
+            | "target_session_attrs"
+            | "sslpassword"
+            | "sslnegotiation"
+            | "sslcompression"
+            | "gssencmode"
+            | "channel_binding"
+            | "load_balance_hosts" => {}
+            _ => {
+                if key.is_empty() || key.contains('\0') || value.contains('\0') {
+                    return Err(invalid("Invalid PostgreSQL connection parameter"));
+                }
+                // Repeated keys are comma-joined in their first position.
+                if let Some((_, previous)) = session.iter_mut().find(|(k, _)| k == key.as_ref()) {
+                    previous.push(',');
+                    previous.push_str(&value);
+                } else {
+                    session.push((key.into_owned(), value.into_owned()));
+                }
+            }
+        }
+    }
+    url.set_query(None);
+    url.query_pairs_mut().extend_pairs(driver);
+    Ok(sqlx::postgres::PgConnectOptions::from_url(&url)
+        .map_err(failure)?
+        .extra_float_digits(None)
+        .startup_parameters(session))
+}
 
 pub(super) fn row(r: &PgRow) -> Result<Value> {
     let mut obj = json!({});
@@ -206,4 +283,26 @@ fn array(
         }
     }
     Ok(Value::Array(out))
+}
+
+#[test]
+fn postgres_connection_fields() {
+    use sqlx::postgres::PgSslMode;
+    for (flag, expected) in [
+        ("ssl=true", PgSslMode::Require),
+        ("ssl=1", PgSslMode::Require),
+        ("ssl=verify-full", PgSslMode::VerifyFull),
+        ("sslmode=verify-ca", PgSslMode::VerifyCa),
+        ("ssl=false", PgSslMode::Disable),
+    ] {
+        let options =
+            connect_options(&format!("postgres://demo@pg/test?{flag}&search_path=team")).unwrap();
+        assert_eq!(
+            std::mem::discriminant(&options.get_ssl_mode()),
+            std::mem::discriminant(&expected)
+        );
+    }
+    for query in ["foo%00bar=a", "application_name=x%00y", "ssl=invalid"] {
+        assert!(connect_options(&format!("postgres://demo@pg/test?{query}")).is_err());
+    }
 }
