@@ -3,7 +3,7 @@ use crate::cli::setup::Questions;
 
 // The JS bridge uses its stdin for the host protocol. A terminal child
 // must inherit the CLI's actual streams, including when input is piped.
-fn terminal(command: &Value) -> Result<Value> {
+fn terminal(command: &Value) -> Result<Command> {
     let argv = command["argv"]
         .as_array()
         .and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
@@ -26,21 +26,67 @@ fn terminal(command: &Value) -> Result<Value> {
         .env_remove("AGENTIO_TOKEN")
         .env_remove("AGENTIO_PASSPHRASE")
         .env_remove("AGENTIO_VAULT_KEY");
-    match child.status() {
-        Ok(status) => Ok(crate::cli::child_exit_code(status).into()),
-        // Let the SDK bridge expose a native spawn error to the hook. A
-        // helper that cannot start is distinct from a nonzero exit.
-        Err(err) => match err.raw_os_error() {
-            Some(errno) => Ok(json!({"errno": -errno})),
-            None => Err(err.into()),
-        },
+    Ok(child)
+}
+
+// Keep the real terminal in the Rust host. A helper may wait for a later
+// helper (or for the plugin to act on its exit status), so never block
+// the channel on Child::wait while the hook is active.
+#[derive(Default)]
+pub(super) struct Helpers(Vec<(u64, std::process::Child)>);
+
+impl Helpers {
+    pub fn start(&mut self, id: u64, command: &Value) -> Result<Option<Value>> {
+        match terminal(command)?.spawn() {
+            Ok(child) => {
+                self.0.push((id, child));
+                Ok(None)
+            }
+            // Let the hook distinguish a native spawn failure from a nonzero exit.
+            Err(err) => match err.raw_os_error() {
+                Some(errno) => Ok(Some(json!({"errno": -errno}))),
+                None => Err(err.into()),
+            },
+        }
+    }
+
+    pub fn wait_for_input(&mut self, host: &mut Host) -> Result<()> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        while !self.0.is_empty() {
+            for i in (0..self.0.len()).rev() {
+                if let Some(status) = self.0[i].1.try_wait()? {
+                    let (id, _) = self.0.swap_remove(i);
+                    host.respond(id, reply(Ok(crate::cli::child_exit_code(status).into())))?;
+                }
+            }
+            if self.0.is_empty() || !host.channel.buffer().is_empty() {
+                break;
+            }
+            let mut socket = [PollFd::new(host.channel.get_ref(), PollFlags::IN)];
+            let interval = Timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            match poll(&mut socket, Some(&interval)) {
+                Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                Ok(_) => break,
+                Err(err) => return Err(std::io::Error::from(err).into()),
+            }
+        }
+        Ok(())
     }
 }
 
-fn answer(questions: &mut Questions, msg: &Value, action: &str) -> Result<Value> {
-    if !matches!(action, "setup" | "reauth") {
-        return Err(invalid("Unexpected plugin setup request"));
+impl Drop for Helpers {
+    fn drop(&mut self) {
+        for (_, child) in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
+}
+
+fn answer(questions: &mut Questions, msg: &Value) -> Result<Value> {
     if let Some(spec) = msg.get("ask") {
         return questions.ask(spec).map(Value::from);
     }
@@ -56,27 +102,17 @@ fn answer(questions: &mut Questions, msg: &Value, action: &str) -> Result<Value>
     if let Some(label) = msg["confirm"].as_str() {
         return questions.confirm(label).map(Value::from);
     }
-    terminal(&msg["terminal"])
+    Err(invalid("Invalid plugin setup request"))
 }
 
-pub(super) fn respond(
-    questions: &mut Questions,
-    msg: &Value,
-    action: &str,
-) -> Option<Result<Value>> {
-    if !["ask", "prompt", "confirm", "terminal"]
-        .iter()
-        .any(|key| msg.get(key).is_some())
-    {
-        return None;
-    }
+pub(super) fn respond(questions: &mut Questions, msg: &Value) -> Result<Value> {
     // Return validation errors to the plugin so it can catch and retry a question.
-    Some(match answer(questions, msg, action) {
+    match answer(questions, msg) {
         // EOF ends the invocation. Do not let a plugin mistake it for a
         // validation failure and retry forever or save fallback credentials.
         Err(e @ Error("PROMPT_CLOSED", _)) => Err(e),
         result => Ok(reply(result)),
-    })
+    }
 }
 
 pub(super) fn reply(answer: Result<Value>) -> Value {

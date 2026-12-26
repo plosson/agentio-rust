@@ -128,19 +128,37 @@ impl Host {
         self.channel.get_mut().write_all(&bytes)?;
         Ok(())
     }
+    fn respond(&mut self, id: u64, mut message: Value) -> Result<()> {
+        message["exchangeId"] = id.into();
+        self.send(&message)
+    }
     fn request(&mut self, input: &Value) -> Result<Value> {
         self.send(input)?;
         let mut questions = crate::cli::setup::Questions::default();
         let mut pending = None;
+        let mut helpers = setup::Helpers::default();
         loop {
+            helpers.wait_for_input(self)?;
             let mut line = zeroize::Zeroizing::new(String::new());
             if self.channel.read_line(&mut line)? == 0 {
                 return Err(config("External plugin stopped without returning a result"));
             }
             let v: Value =
                 serde_json::from_str(&line).map_err(|_| config("Invalid plugin response"))?;
-            if let Some(spec) = v.get("oauthReserve") {
-                if pending.is_some() || !matches!(text(input, "action"), "setup" | "reauth") {
+            let Some(id) = v["exchangeId"].as_u64() else {
+                return Ok(v);
+            };
+            if !matches!(text(input, "action"), "setup" | "reauth") {
+                return Err(invalid("Unexpected plugin setup request"));
+            }
+            if let Some(command) = v.get("terminal") {
+                match helpers.start(id, command) {
+                    Ok(None) => continue,
+                    Ok(Some(value)) => self.respond(id, setup::reply(Ok(value)))?,
+                    Err(error) => self.respond(id, setup::reply(Err(error)))?,
+                }
+            } else if let Some(spec) = v.get("oauthReserve") {
+                if pending.is_some() {
                     return Err(invalid("Unexpected OAuth setup request"));
                 }
                 let result = oauth::Pending::reserve(spec).map(|flow| {
@@ -148,22 +166,20 @@ impl Host {
                     pending = Some(flow);
                     value
                 });
-                self.send(&setup::reply(result))?;
+                self.respond(id, setup::reply(result))?;
             } else if v["oauthCancel"] == true {
                 pending.take();
-                self.send(&setup::reply(Ok(Value::Null)))?;
+                self.respond(id, setup::reply(Ok(Value::Null)))?;
             } else if let Some(auth) = v["oauthAuthorize"].as_str() {
                 let flow = pending
                     .take()
                     .ok_or_else(|| invalid("OAuth callback was not reserved"))?;
-                self.send(&setup::reply(
-                    flow.finish(auth, input["options"]["noBrowser"] == true),
-                ))?;
-            } else if let Some(response) = setup::respond(&mut questions, &v, text(input, "action"))
-            {
-                self.send(&response?)?;
+                self.respond(
+                    id,
+                    setup::reply(flow.finish(auth, input["options"]["noBrowser"] == true)),
+                )?;
             } else {
-                return Ok(v);
+                self.respond(id, setup::respond(&mut questions, &v)?)?;
             }
         }
     }

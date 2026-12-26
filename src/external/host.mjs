@@ -5,7 +5,6 @@ import { writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 const lines = createInterface({input:process.stdin})[Symbol.asyncIterator]();
-const receive = async () => JSON.parse((await lines.next()).value);
 // The socket can accept only part of a large credential or catalog.
 async function send(data) {
   const bytes=Buffer.from(JSON.stringify(data)+"\n");
@@ -22,10 +21,20 @@ async function send(data) {
   }
 }
 
+// A setup hook can await several helpers at once. Serialize complete
+// frames on the socket, but resolve each promise as its own reply arrives.
+const exchanges=new Map();
+let nextExchange=0;
 async function exchange(message) {
-  await send(message);
-  const reply=await receive();
-  if (reply.error) fail(reply.code,reply.error,reply.suggestion);
+  const exchangeId=++nextExchange;
+  const reply=await new Promise((resolve,reject)=>{
+    exchanges.set(exchangeId,resolve);
+    writes=writes.then(()=>send({...message,exchangeId})).catch(error=>{
+      exchanges.delete(exchangeId);
+      reject(error);
+    });
+  });
+  if (reply.error!==undefined) fail(reply.code,reply.error,reply.suggestion);
   return reply.answer;
 }
 class CliError extends Error {
@@ -183,16 +192,18 @@ async function handle(request) {
   }
   return result;
 }
-// Daemon requests never use the interactive exchange protocol. Run them
-// concurrently and queue whole replies so large JSON frames cannot interleave.
+// One reader routes replies to interactive hooks and dispatches independent
+// daemon checks. Only the daemon sends multiple top-level requests at once.
 let writes=Promise.resolve();
-async function daemonRequest(request){
+async function dispatch(request){
   const {requestId}=request;
   let reply;
   try {
-    if(!["validate","refresh"].includes(request.action))throw Error("Invalid daemon action");
+    if(requestId!==undefined && !["validate","refresh"].includes(request.action))
+      throw Error("Invalid daemon action");
     reply={requestId,result:await handle(request)};
   }catch(error){reply={requestId,...exception(error)}}
+  if(requestId===undefined)exchanges.clear();
   writes=writes.then(async()=>{
     try{await send(reply)}
     catch(error){await send({requestId,...exception(error)})}
@@ -201,13 +212,13 @@ async function daemonRequest(request){
 while(true){
   const line=await lines.next();
   if(line.done)process.exit(0);
-  try {
-    const request=JSON.parse(line.value);
-    if(request.redirectLogs)console.log=console.error;
-    if(request.requestId!==undefined){void daemonRequest(request);continue}
-    const result=await handle(request);
-    await send({result});
-  } catch(error) {
-    await send(exception(error));
+  const request=JSON.parse(line.value);
+  if(request.exchangeId!==undefined){
+    const resolve=exchanges.get(request.exchangeId);
+    exchanges.delete(request.exchangeId);
+    resolve?.(request);
+    continue;
   }
+  if(request.redirectLogs)console.log=console.error;
+  void dispatch(request);
 }

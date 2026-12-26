@@ -21,6 +21,28 @@ async function input(ctx){
    process.env.AGENTIO_VAULT_KEY="test";
    return ctx.runInTerminal(["sh","-c",'test -z "$AGENTIO_TOKEN$AGENTIO_PASSPHRASE$AGENTIO_VAULT_KEY"']);
  }
+ if(spec.mode==="abandon"){
+   const pidFile=process.env.AGENTIO_HOME+"/helper-pid";
+   void ctx.runInTerminal(["sh","-c",'echo $$ > "$1"; exec sleep 15',"wait",pidFile]);
+   for(let i=0;i<200;i++){
+     if(await Bun.file(pidFile).exists())throw Error("setup interrupted");
+     await Bun.sleep(10);
+   }
+   throw Error("missing helper");
+ }
+ if(spec.mode==="parallel"){
+   const marker=process.env.AGENTIO_HOME+"/helper-ready";
+   const first=ctx.runInTerminal(["sh","-c",'i=0; while [ ! -f "$1" ]; do i=$((i+1)); [ "$i" -lt 100 ] || exit 91; sleep .02; done; exit 21',"wait",marker]);
+   // A concurrent question larger than the channel buffer must stay in
+   // one frame, and a spawn error must reach just the rejected promise.
+   const choice=ctx.ask({kind:"choice",label:"Pick",choices:[{value:"one",label:"x".repeat(300000)}],default:"one"});
+   const missing=ctx.runInTerminal(["./missing-helper"]).catch(e=>e.code);
+   const second=ctx.runInTerminal(["sh","-c","exit 22"]).then(async code=>{
+     await Bun.write(marker,"ready");
+     return code;
+   });
+   return Promise.all([first,second,choice,missing]);
+ }
  if(spec.mode==="helpers"){
    const cwd=process.cwd();
    try{
@@ -70,6 +92,30 @@ function check(args:string[],spec:any,input:string|Buffer=""){
 const add=["example","profile","add","--profile","work"];
 try{
  for(const env of envs)assert.equal(Bun.spawnSync([binary,"vault","init","--no-migrate"],{env}).exitCode,0);
+ // The first helper depends on the second promise resolving. Each
+ // completion must reach its own caller even when they finish in reverse.
+ for(const args of [["example","profile","add","--profile","parallel"],["profile","reauth","example","parallel"]]){
+   const results=[];
+   for(const [index,env] of envs.entries()){
+     rmSync(env.AGENTIO_HOME+"/helper-ready",{force:true});
+     const result=run(args,!!index,{mode:"parallel"});
+     assert.equal(result.status,0,result.err);
+     const data=await decryptVault(readFileSync(env.AGENTIO_HOME+"/vault.enc","utf8"),pass);
+     results.push({result,answer:JSON.parse(data).credentials.example.parallel.answer});
+   }
+   assert.deepEqual(results[0].answer,[21,22,"one","ENOENT"]);
+   assert.deepEqual(results[1],results[0]);
+   count++;
+ }
+ // The Rust host must reap an outstanding helper if a hook fails.
+ const location=envs[1].AGENTIO_HOME;
+ const beforeFailure=readFileSync(location+"/vault.enc");
+ const failedSetup=run(add,true,{mode:"abandon"});
+ assert.match(failedSetup.err,/setup interrupted/);
+ const pid=Number(readFileSync(location+"/helper-pid","utf8"));
+ assert(pid>1);
+ assert.throws(()=>process.kill(pid,0),{code:"ESRCH"});
+ assert(beforeFailure.equals(readFileSync(location+"/vault.enc")));
  const context={mode:"context"};
  const addDynamic=["example","profile","add"];
  const suggestions=[undefined,null,42,[],{},false,0,"","constructor"];
