@@ -443,8 +443,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
         "history" => return player::history(api, a),
         _ => return collections::catalog(api, a),
     };
-    render(a, &kind, &result);
-    Ok(())
+    render(a, &kind, &result)
 }
 #[test]
 fn identifiers_in_paths_and_request_data() {

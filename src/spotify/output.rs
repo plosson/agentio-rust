@@ -69,10 +69,57 @@ fn suffix(s: &str) -> String {
         format!(" · {s}")
     }
 }
+// These fields are read only by the text formatter. Preserve them as
+// received in JSON, and avoid dereferencing them in URI-only mode.
+fn genres(value: &Value, single: bool) -> Result<Option<String>> {
+    if let Some(rows) = value.as_array() {
+        let shown = if single {
+            rows.as_slice()
+        } else {
+            &rows[..rows.len().min(3)]
+        };
+        return Ok((!shown.is_empty()).then(|| js_join(shown, ", ")));
+    }
+    let string = value.as_str().is_some_and(|s| !s.is_empty());
+    if !string && !js_truthy(&value["length"]) {
+        return Ok(None);
+    }
+    let (method, args) = if single {
+        ("a.genres.join", r#"", ""#)
+    } else if string {
+        ("a.genres.slice(0, 3).join", r#"", ""#)
+    } else {
+        ("a.genres.slice", "0, 3")
+    };
+    Err(Error(
+        "UNKNOWN_ERROR",
+        format!("{method} is not a function. (In '{method}({args})', '{method}' is undefined)"),
+    ))
+}
+
+fn list_label(kind: &str, row: &Value) -> Result<String> {
+    let extra = match kind {
+        "artist" => genres(&row["genres"], false)?
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default(),
+        "audiobook" => {
+            for author in decode::Array::Authors.read(&row["authors"])? {
+                decode::required(Some(author), "a.name")?;
+            }
+            format!(" — {}", names(row, "authors", ", "))
+        }
+        _ => return Ok(label(kind, row, false)),
+    };
+    Ok(format!(
+        "{}{extra}  {}",
+        js_field(row, "name"),
+        js_field(row, "uri")
+    ))
+}
+
 fn label(k: &str, v: &Value, single: bool) -> String {
     let name = js_field(v, "name");
     let uri = js_field(v, "uri");
-    let genres = items(v, "genres");
     let date = optional_label(&v["releaseDate"]);
     let mut label = match k {
         "track" => format!(
@@ -87,10 +134,6 @@ fn label(k: &str, v: &Value, single: bool) -> String {
             if date.is_empty() { "?" } else { &date }
         ),
         "album" => format!("{}{}", caption(v), suffix(&date)),
-        "artist" if !single => format!(
-            "{name}{}",
-            suffix(&js_join(&genres[..genres.len().min(3)], ", "))
-        ),
         "playlist" if !single => format!(
             "{name} — {} (owner: {}, {})",
             v.get("totalItems")
@@ -100,7 +143,6 @@ fn label(k: &str, v: &Value, single: bool) -> String {
             visibility(v)
         ),
         "show" => format!("{name} — {}", optional_label(&v["publisher"])),
-        "audiobook" if !single => format!("{name} — {}", names(v, "authors", ", ")),
         "episode" | "chapter" => {
             let mut s = format!("{name} · {}", duration(&v["durationMs"]));
             let resume = &v["resumePoint"]["resumePositionMs"];
@@ -118,9 +160,6 @@ fn label(k: &str, v: &Value, single: bool) -> String {
                 if let Some(n) = v.get("totalTracks") {
                     label += &format!("\nTracks: {}", js_label(n))
                 }
-            }
-            "artist" if !genres.is_empty() => {
-                label += &format!("\nGenres: {}", js_join(genres, ", "))
             }
             "playlist" => {
                 label += &format!(
@@ -180,13 +219,19 @@ pub(super) fn account(v: &Value, mut emit: impl FnMut(String)) -> Result<()> {
     Ok(())
 }
 
-fn lines(kind: &str, v: &Value, offset: f64, uris: bool) -> Vec<String> {
-    let mut out = vec![];
+// Emit each row immediately so a later formatting error retains prior output.
+fn lines(
+    kind: &str,
+    v: &Value,
+    offset: f64,
+    uris: bool,
+    mut write: impl FnMut(String),
+) -> Result<()> {
     let mut emit = |line: String, id: Option<String>| {
         if !uris {
-            out.push(line)
+            write(line)
         } else if let Some(id) = id {
-            out.push(id)
+            write(id)
         }
     };
     // Only some commands filter empty URIs. Lists preserve one line per result.
@@ -195,7 +240,7 @@ fn lines(kind: &str, v: &Value, offset: f64, uris: bool) -> Vec<String> {
         "status" => {
             if v["playing"] == false {
                 emit("Nothing playing".into(), None);
-                return out;
+                return Ok(());
             }
             let item = &v["item"];
             let uri = item
@@ -357,8 +402,9 @@ fn lines(kind: &str, v: &Value, offset: f64, uris: bool) -> Vec<String> {
                             present(&row["uri"]).or_else(|| present(&item["uri"])),
                         );
                     }
+                    _ if uris => emit(String::new(), Some(js_field(row, "uri"))),
                     _ => emit(
-                        format!("{n:>2}. {}", label(kind, row, false)),
+                        format!("{n:>2}. {}", list_label(kind, row)?),
                         Some(js_field(row, "uri")),
                     ),
                 }
@@ -375,14 +421,22 @@ fn lines(kind: &str, v: &Value, offset: f64, uris: bool) -> Vec<String> {
                 )
             }
         }
-        _ => emit(label(kind, v, true), present(&v["uri"])),
+        _ => {
+            emit(label(kind, v, true), present(&v["uri"]));
+            if !uris
+                && kind == "artist"
+                && let Some(s) = genres(&v["genres"], true)?
+            {
+                emit(format!("Genres: {s}"), None);
+            }
+        }
     }
-    out
+    Ok(())
 }
-pub(super) fn render(a: &Args, kind: &str, v: &Value) {
+pub(super) fn render(a: &Args, kind: &str, v: &Value) -> Result<()> {
     if a.has("json") {
         println!("{}", js_json(v, true));
-        return;
+        return Ok(());
     }
     let offset =
         if a.path.get(1).is_some_and(|s| s == "search") || text(v, "title") == "Followed artists" {
@@ -392,9 +446,9 @@ pub(super) fn render(a: &Args, kind: &str, v: &Value) {
                 .and_then(|s| page_number(s, "--offset", true).ok())
                 .unwrap_or(0.)
         };
-    for line in lines(kind, v, offset, a.has("uris-only")) {
+    lines(kind, v, offset, a.has("uris-only"), |line| {
         println!("{line}")
-    }
+    })
 }
 
 #[test]
@@ -413,20 +467,21 @@ fn compare_bun() {
     assert_eq!(items(&fixtures, "examples").len(), 28);
     for f in items(&fixtures, "examples") {
         for mode in ["uris", "text"] {
-            let out = if text(f, "kind") == "account" {
-                let mut out = vec![];
+            let mut out = vec![];
+            if text(f, "kind") == "account" {
                 if mode == "text" {
                     account(&f["data"], |line| out.push(line)).unwrap();
                 }
-                out
             } else {
                 lines(
                     text(f, "kind"),
                     &f["data"],
                     f["offset"].as_f64().unwrap(),
                     mode == "uris",
+                    |line| out.push(line),
                 )
-            };
+                .unwrap();
+            }
             let actual = out.into_iter().map(|line| line + "\n").collect::<String>();
             assert_eq!(actual, text(f, mode), "{mode} for {f}");
         }

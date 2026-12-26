@@ -57,8 +57,7 @@ pub(super) fn history(api: &Api, a: &Args) -> Result<()> {
             Ok(row)
         })
         .collect::<Result<Vec<_>>>()?;
-    render(a, "history", &json!({"items":rows}));
-    Ok(())
+    render(a, "history", &json!({"items":rows}))
 }
 fn device(v: &Value) -> Value {
     let mut result = json!({"id":v["id"]});
@@ -136,8 +135,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
     if op == "player status" {
         let v = api.call("GET", "/me/player", Value::Null)?;
         if !js_truthy(&v) {
-            render(a, "status", &json!({"playing":false}));
-            return Ok(());
+            return render(a, "status", &json!({"playing":false}));
         }
         let repeat = if v["repeat_state"].is_null() {
             Value::from("off")
@@ -165,8 +163,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         if let Some(t) = v.get("currently_playing_type") {
             out["currentlyPlayingType"] = t.clone()
         }
-        render(a, "status", &out);
-        return Ok(());
+        return render(a, "status", &out);
     }
     if op == "player queue" {
         let v = api.get("/me/player/queue")?;
@@ -178,23 +175,21 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 rows.push(item);
             }
         }
-        render(
+        return render(
             a,
             "queue",
             &json!({"currentlyPlaying":current,"queue":rows}),
         );
-        return Ok(());
     }
 
     if op == "player devices" {
         let devices = api.get("/me/player/devices")?;
         let rows = decode::devices(&devices)?;
-        render(
+        return render(
             a,
             "devices",
             &json!({"devices":rows.iter().map(device).collect::<Vec<_>>() }),
         );
-        return Ok(());
     }
     writable(ctx)?;
     let mut queue = vec![];

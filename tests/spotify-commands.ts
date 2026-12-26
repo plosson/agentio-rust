@@ -486,6 +486,19 @@ try{
   // collection. A playlist edit or device command must fail before writing.
   const payload=(args:string[],body:unknown)=>check(args,"payload:"+JSON.stringify(body));
   for(const flags of [[],["--json"],["--uris-only"]]){
+    // Rendering a later result can fail after a heading and earlier rows
+    // have already been printed. JSON and URI-only views skip text formatting.
+    for(const genres of ["rock",{length:1},[""],[null,"pop"],[],null]){
+      const artist={...catalog.artist,genres};
+      await payload(["get",artist.uri,...flags],artist);
+      await payload(["search","artist","--type","artist",...flags],{artists:{items:[catalog.artist,artist]}});
+      await payload(["library","list","--type","artists",...flags],{artists:{items:[catalog.artist,artist]}});
+    }
+    for(const authors of ["writer",{},[null],[{name:"A"},null],[],null]){
+      const book={...catalog.audiobook,authors};
+      await payload(["search","book","--type","audiobook",...flags],{audiobooks:{items:[catalog.audiobook,book]}});
+      await payload(["library","list","--type","audiobooks",...flags],{items:[catalog.audiobook,book]});
+    }
     for(const user of [{},{id:"owner",uri:null,display_name:null},{display_name:"Name"},{id:17,display_name:42}]){
       await payload(["account",...flags],user);
     }

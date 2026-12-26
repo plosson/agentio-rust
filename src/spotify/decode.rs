@@ -22,6 +22,7 @@ pub(super) enum Array {
     Devices,
     History,
     Artists,
+    Authors,
 }
 impl Array {
     pub(super) fn read(self, value: &Value) -> Result<&[Value]> {
@@ -44,6 +45,7 @@ impl Array {
                 r#"((await this.request("GET", `/me/player/recently-played?${params}`)).items ?? [])"#,
                 "(item) => ({\n      playedAt: item.played_at,\n      track: asTrack(item.track),\n      contextUri: item.context?.uri\n    })",
             ),
+            Self::Authors => ("(b.authors ?? [])", "(a) => a.name"),
             Self::Artists => (
                 "(raw.artists ?? [])",
                 "(a) => ({ id: a.id, name: a.name, uri: a.uri })",

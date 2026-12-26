@@ -189,8 +189,7 @@ pub(super) fn catalog(api: &Api, a: &Args) -> Result<()> {
         a,
         child.trim_end_matches('s'),
         &json!({"title":title,"total":total,"items":rows}),
-    );
-    Ok(())
+    )
 }
 pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
     let q = a.arg(0)?;
@@ -254,7 +253,7 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
             }
             g["title"] = format!("{}{}s", k[..1].to_uppercase(), &k[1..]).into();
             g["total"] = items(&g, "items").len().into();
-            render(a, &k, &g)
+            render(a, &k, &g)?
         }
     }
     Ok(())
@@ -380,9 +379,9 @@ pub(super) fn library(ctx: &Context, api: &Api) -> Result<()> {
             } else {
                 kind.trim_end_matches('s')
             };
-            render(a, view, &library_page(api, a, kind, false)?)
+            render(a, view, &library_page(api, a, kind, false)?)?
         }
-        "search" => render(a, "hits", &library_search(api, a)?),
+        "search" => render(a, "hits", &library_search(api, a)?)?,
         "save" | "remove" | "contains" => {
             if op != "contains" {
                 writable(ctx)?
@@ -511,12 +510,11 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         } else {
             format!("Playlists matching \"{}\"", a.arg(0)?)
         };
-        render(
+        return render(
             a,
             "playlist",
             &json!({"title":title,"total":if op=="list"{total}else{rows.len().into()},"items":rows}),
         );
-        return Ok(());
     }
     if !matches!(op, "items" | "get" | "export" | "cover") {
         writable(ctx)?
@@ -558,7 +556,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             a,
             "playlist",
             &decode::catalog(Some(&api.get(&path)?), "playlist")?,
-        ),
+        )?,
         "items" | "export" => {
             let (rows, total) = page(api, a, &entries, "entry", op == "export")?;
             if op == "export" {
@@ -576,7 +574,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                 a,
                 "entry",
                 &json!({"playlist":pl,"total":total,"items":rows}),
-            )
+            )?
         }
         "update" => {
             let mut body = json!({});
