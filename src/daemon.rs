@@ -543,7 +543,7 @@ pub fn run(
         extensions: json!({"services":cat["services"],"external":cat["external"]}),
         started: Instant::now(),
         data,
-        admin: admin::Admin::new(password, json),
+        admin: admin::Admin::new(password, json, crate::external::Runtime::registered()?),
         sessions: sessions::Sessions::new(json),
         refresh: Default::default(),
         checks: Default::default(),

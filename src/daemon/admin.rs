@@ -136,8 +136,13 @@ fn user_code() -> String {
     s
 }
 impl Admin {
-    pub fn new(resident: Option<Zeroizing<String>>, json: bool) -> Self {
+    pub fn new(
+        resident: Option<Zeroizing<String>>,
+        json: bool,
+        runtime: crate::external::Runtime,
+    ) -> Self {
         Self {
+            runtime,
             json,
             resident,
             ..Self::default()
@@ -202,12 +207,18 @@ impl Admin {
     }
     pub fn lock(&mut self) {
         self.passwords.cancel();
-        self.resident = None;
+        // A vault file change while already locked must not discard the
+        // startup registry. Retire a host whenever it could have seen grants.
+        if self.resident.take().is_some() {
+            self.runtime = self.runtime.fresh();
+        }
         self.passkeys = passkeys::Passkeys::default();
         self.sessions.clear();
-        self.runtime = Default::default();
     }
     pub fn switch_vault(&mut self) {
+        if self.resident.is_none() {
+            self.runtime = self.runtime.fresh();
+        }
         self.lock();
         self.requests.clear();
     }

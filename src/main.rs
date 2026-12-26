@@ -375,7 +375,6 @@ fn run(
         return status::doctor(&home, path, &a);
     }
     if a.path[0] == "daemon" {
-        drop(plugin_session);
         return daemon::run(&home, path, &a, cat, daemon_password);
     }
     if a.path == ["vault", "status"] {

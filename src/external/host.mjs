@@ -89,13 +89,47 @@ async function runInTerminal(command) {
   const message = code + ": " + getSystemErrorMessage(errno) + ", posix_spawn '" + path + "'";
   throw Object.assign(new Error(message), {code,errno,path,syscall:"posix_spawn"});
 }
+// Keep the export selected at import time. A later module can extend
+// that object before the registry reads any of its command metadata.
+const plugins=new Map();
+const registeredCommands=new Map();
+async function load(paths) {
+  for(const path of paths){
+    const module=await import(pathToFileURL(path).href);
+    const plugin=module.default ?? module.plugin;
+    if (!plugin) throw Error(`External plugin ${path} has no default or named "plugin" export`);
+    if (typeof plugin !== "object" || !("commands" in plugin)) throw Error(`External plugin ${path} must use the declarative Agentio plugin contract`);
+    plugins.set(path,plugin);
+  }
+}
+
+// Only transport public SDK data. A command may be a class instance
+// with inherited properties or references to a cyclic application object.
+function fields(value,names){
+  if(value==null)return value;
+  return Object.fromEntries(names.map(name=>[name,value[name]]));
+}
+function entries(values,project){
+  return Array.isArray(values)?values.map(project):values;
+}
+function option(spec){
+  return fields(spec,["flags","description","defaultValue","repeatable"]);
+}
+function describe(command){
+  if(!command)return null;
+  return {
+    ...fields(command,["path","description","access","input","examples"]),
+    arguments:entries(command.arguments,arg=>fields(arg,["name","description","required","variadic"])),
+    options:entries(command.options,option),
+    run:typeof command.run==="function"
+  };
+}
 let prepared;
 async function handle(request) {
-  const module = await import(pathToFileURL(request.path).href);
-  const plugin = module.default ?? module.plugin;
-  if (!plugin) throw Error(`External plugin ${request.path} has no default or named "plugin" export`);
-  if (typeof plugin !== "object" || !("commands" in plugin)) throw Error(`External plugin ${request.path} must use the declarative Agentio plugin contract`);
-  const {profile,commands}=plugin;
+  if(request.action==="load")return load(request.paths);
+  const plugin=plugins.get(request.path);
+  if(!plugin)throw Error("Plugin module was not loaded");
+  const {profile}=plugin;
   if(request.credentialsJson!=null)request.credentials=JSON.parse(request.credentialsJson);
   const runContext = {
     credentials:request.credentials ?? {},profile:request.profile ?? "",
@@ -136,11 +170,14 @@ async function handle(request) {
   };
   let result;
   switch(request.action){
-    case "describe":
-      result={apiVersion:plugin.apiVersion,id:plugin.id,displayName:plugin.displayName,brand:plugin.brand,description:plugin.description,
-        profile:profile?{setup:typeof profile.setup==="function",validate:typeof profile.validate==="function",browserSignIn:profile.browserSignIn,addOptions:profile.addOptions,refresh:profile.refresh?(profile.refresh.secretFields??[]):undefined,reauth:typeof profile.reauthenticate==="function"}:null,
-        commands:Array.isArray(commands)?commands.map(c=>({...c,run:typeof c?.run==="function"})):null};
+    case "describe":{
+      const commands=plugin.commands;
+      registeredCommands.set(request.path,commands);
+      result={apiVersion:plugin.apiVersion,id:plugin.id,displayName:plugin.displayName,brand:fields(plugin.brand,["color","iconPath","url"]),description:plugin.description,
+        profile:profile?{setup:typeof profile.setup==="function",validate:typeof profile.validate==="function",browserSignIn:profile.browserSignIn,addOptions:entries(profile.addOptions,option),refresh:profile.refresh?(profile.refresh.secretFields??[]):undefined,reauth:typeof profile.reauthenticate==="function"}:null,
+        commands:Array.isArray(commands)?commands.map(describe):null};
       break;
+    }
     case "setup":result=await profile.setup(request.options,setupContext);break;
     case "validate":{
       result=await profile.validate(runContext);
@@ -161,7 +198,7 @@ async function handle(request) {
       break;
     }
     case "prepare":{
-      const command=commands.find(c=>c.path===request.command);
+      const command=registeredCommands.get(request.path).find(c=>c.path===request.command);
       const {args,options}=request.input;
       for(const spec of command.arguments??[]){
         if(!Object.hasOwn(args,spec.name))args[spec.name]=undefined;

@@ -7,10 +7,18 @@ import {encryptVault,decryptVault} from "../../src/vault/crypto";
 assert(existsSync("/.dockerenv"));
 const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
 const phrase="temporary daemon fixture",root=mkdtempSync("/tmp/daemon-hooks-");
-const file=root+"/fixture.ts";
+const file=root+"/fixture.ts",extension=root+"/extension.ts";
+writeFileSync(extension,`
+  import plugin from "./fixture.ts";
+  const validate=plugin.profile.validate;
+  plugin.profile.validate=ctx=>({...validate(ctx),info:"extended "+plugin.count()});
+  export default {apiVersion:1,id:"extension",displayName:"Extension",description:"Extend hooks",commands:[]};
+`);
 writeFileSync(file,`
+import {appendFileSync} from "node:fs";
+if(process.env.IMPORT_TRACE)appendFileSync(process.env.IMPORT_TRACE,"hooks\\n");
 let checks=0;
-export default {apiVersion:1,id:"hooks",displayName:"Hooks",description:"Daemon hooks",
+export default {count:()=>checks,apiVersion:1,id:"hooks",displayName:"Hooks",description:"Daemon hooks",
   profile:{
     setup(){},
     validate({credentials:c}){console.log("hook validate",c.name);return {valid:true,info:"healthy "+checks}},
@@ -35,7 +43,7 @@ export default {apiVersion:1,id:"hooks",displayName:"Hooks",description:"Daemon 
 `);
 async function exercise(cmd:string[],home:string,echo=false){
   const env={...process.env,ECHO_FAILURE:echo?"yes":"",HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,AGENTIO_TOKEN:"",
-    AGENTIO_PLUGIN_PATHS:file,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_KEEPALIVE_HOURS:"\ufeff2\ufeff"};
+    AGENTIO_PLUGIN_PATHS:file+":"+extension,AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test",AGENTIO_KEEPALIVE_HOURS:"\ufeff2\ufeff"};
   function cli(...args:string[]){
     const child=Bun.spawnSync([...rust,...args],{env,timeout:12000});
     assert.equal(child.exitCode,0,child.stderr.toString());
@@ -48,7 +56,7 @@ async function exercise(cmd:string[],home:string,echo=false){
   data.credentials.hooks=Object.fromEntries(names.slice(0,-1).map(name=>[name,{name,private:"synthetic-private"}]));
   writeFileSync(path,await encryptVault(JSON.stringify(data),phrase));
   const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{
-    env:{...env,AGENTIO_PASSPHRASE:""}});
+    env:{...env,IMPORT_TRACE:home+"/imports",AGENTIO_PASSPHRASE:""}});
   const exit=once(child,"close"),timer=setTimeout(()=>child.kill("SIGKILL"),30000);
   const stdout:string[]=[],lines=createInterface({input:child.stdout!});
   lines.on("line",line=>stdout.push(line));
@@ -70,13 +78,25 @@ async function exercise(cmd:string[],home:string,echo=false){
     assert.deepEqual((await response.json()).credentials,{name:"ok",fresh:true});
     const status=await fetch(url+"/ui/api/profiles/hooks/ok/status",{headers:{cookie},signal:AbortSignal.timeout(6000)});
     // Keepalive, a hub credential request and the dashboard use one plugin instance.
-    assert.equal((await status.json()).info,"healthy 3");
+    assert.equal((await status.json()).info,"extended 3");
+    assert.equal(readFileSync(home+"/imports","utf8"),"hooks\n");
     for(const [name,reason] of [["plain","Provider offline"],["library","Provider unavailable"]]){
       const row=await fetch(url+"/ui/api/profiles/hooks/"+name+"/status",{headers:{cookie},signal:AbortSignal.timeout(6000)});
       assert.equal(row.status,200);
       const report=await row.json();
       assert.equal(report.status,"invalid");
       assert.equal(report.error,reason);
+    }
+    if(echo){
+      // A new vault session gets a new module instance. All extension
+      // modules must be present even when only one service is requested.
+      assert((await post("/ui/api/lock",{},{cookie})).ok);
+      const again=await post("/ui/api/unlock",{passphrase:phrase});
+      assert(again.ok);
+      const next=again.headers.get("set-cookie")!.split(";")[0];
+      const check=await fetch(url+"/ui/api/profiles/hooks/ok/status",{headers:{cookie:next},signal:AbortSignal.timeout(6000)});
+      assert.match((await check.json()).info,/^extended [12]$/);
+      assert.equal(readFileSync(home+"/imports","utf8"),"hooks\nhooks\n");
     }
   }finally{
     child.kill("SIGTERM");

@@ -60,6 +60,7 @@ pub(crate) use worker::Runtime;
 
 #[derive(Default)]
 struct Context {
+    paths: Vec<PathBuf>,
     host: Option<Host>,
     daemon: Option<Runtime>,
     redirect_logs: bool,
@@ -76,7 +77,7 @@ impl Session {
         RUNTIME.set(Context {
             daemon: Some(runtime),
             redirect_logs: json,
-            host: None,
+            ..Context::default()
         });
         Self
     }
@@ -119,6 +120,14 @@ impl Host {
             child,
             channel: BufReader::new(parent),
         })
+    }
+    fn load(&mut self, paths: &[PathBuf], redirect_logs: bool) -> Result<()> {
+        let reply =
+            self.request(&json!({"action":"load","paths":paths,"redirectLogs":redirect_logs}))?;
+        if let Some(error) = exception(&reply) {
+            return Err(error);
+        }
+        Ok(())
     }
     fn send(&mut self, message: &Value) -> Result<()> {
         let mut bytes = zeroize::Zeroizing::new(
@@ -202,7 +211,9 @@ fn invoke(path: &Path, mut input: Value) -> Result<Value> {
         }
         let slot = &mut runtime.host;
         if slot.is_none() {
-            *slot = Some(Host::start()?);
+            let mut host = Host::start()?;
+            host.load(&runtime.paths, runtime.redirect_logs)?;
+            *slot = Some(host);
         }
         let host = slot.as_mut().unwrap();
         let result = host.request(&input);
@@ -270,12 +281,25 @@ fn load(paths: impl Iterator<Item = PathBuf>, mut ids: HashSet<String>) -> Resul
     // Import all modules before checking the registry. A load failure in
     // a later file takes precedence over a schema error in an earlier one.
     let mut list = Vec::with_capacity(files.len());
+    if files.is_empty() {
+        return Ok(list);
+    }
+    RUNTIME.with_borrow_mut(|runtime| -> Result<()> {
+        if runtime.host.is_none() {
+            runtime.host = Some(Host::start()?);
+        }
+        runtime
+            .host
+            .as_mut()
+            .unwrap()
+            .load(&files, runtime.redirect_logs)?;
+        runtime.paths.extend_from_slice(&files);
+        Ok(())
+    })?;
     for file in files {
         let spec = invoke(&file, json!({"action":"describe"}))?;
+        schema::validate(&spec, &mut ids)?;
         list.push(Plugin { file, spec });
-    }
-    for plugin in &list {
-        schema::validate(&plugin.spec, &mut ids)?;
     }
     Ok(list)
 }

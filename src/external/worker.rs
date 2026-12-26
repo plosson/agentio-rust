@@ -5,13 +5,17 @@ use super::{Host, Result, Value, config};
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader},
+    path::PathBuf,
     sync::{Arc, Mutex, mpsc},
 };
 
 type Pending = Arc<Mutex<Option<HashMap<u64, mpsc::Sender<Value>>>>>;
 
 #[derive(Clone, Default)]
-pub(crate) struct Runtime(Arc<Mutex<Option<Worker>>>);
+pub(crate) struct Runtime {
+    worker: Arc<Mutex<Option<Worker>>>,
+    paths: Arc<Vec<PathBuf>>,
+}
 
 struct Worker {
     host: Host,
@@ -24,8 +28,7 @@ fn stopped() -> crate::cli::Error {
 }
 
 impl Worker {
-    fn start() -> Result<Self> {
-        let host = Host::start()?;
+    fn attach(host: Host) -> Result<Self> {
         let mut reader = BufReader::new(host.channel.get_ref().try_clone()?);
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let replies = pending.clone();
@@ -64,15 +67,40 @@ impl Worker {
 }
 
 impl Runtime {
+    // Transfer the host that performed CLI discovery to the daemon.
+    // The last synchronous response was read before the reader takes over.
+    pub(crate) fn registered() -> Result<Self> {
+        let (paths, host) = super::RUNTIME
+            .with_borrow_mut(|runtime| (std::mem::take(&mut runtime.paths), runtime.host.take()));
+        let worker = host.map(Worker::attach).transpose()?;
+        Ok(Self {
+            worker: Arc::new(Mutex::new(worker)),
+            paths: Arc::new(paths),
+        })
+    }
+
+    pub(crate) fn fresh(&self) -> Self {
+        Self {
+            paths: self.paths.clone(),
+            worker: Default::default(),
+        }
+    }
+
+    fn restart(&self, redirect_logs: bool) -> Result<Worker> {
+        let mut host = Host::start()?;
+        host.load(&self.paths, redirect_logs)?;
+        Worker::attach(host)
+    }
+
     pub(super) fn request(&self, mut input: Value) -> Result<Value> {
         let (send, receive) = mpsc::channel();
         {
-            let mut slot = self.0.lock().map_err(|_| stopped())?;
+            let mut slot = self.worker.lock().map_err(|_| stopped())?;
             if slot
                 .as_ref()
                 .is_none_or(|worker| worker.pending.lock().unwrap().is_none())
             {
-                *slot = Some(Worker::start()?);
+                *slot = Some(self.restart(input["redirectLogs"] == true)?);
             }
             let worker = slot.as_mut().unwrap();
             worker.next += 1;
