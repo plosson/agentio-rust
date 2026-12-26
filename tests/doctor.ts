@@ -22,15 +22,16 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
     service,name:"demo",readOnly:false,hasCredentials:true}))});
 }});
 const token="agio1."+Buffer.from(JSON.stringify({v:1,url:hub.url.origin,kid:"fixture"})).toString("base64url")+".demo";
-async function compare(label:string,extra:Record<string,string>={},cwd=process.cwd()){
+async function compare(label:string,extra:Record<string,string>={},cwd=process.cwd(),args=["doctor"]){
   mode=label;
   async function run(cmd:string[]){
     calls.length=0;
     for(const name of ["claude","codex"])rmSync(home+"/"+name+".started",{force:true});
-    const p=Bun.spawn([...cmd,"doctor"],{cwd,env:{...env,...extra},stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
+    const p=Bun.spawn([...cmd,...args],{cwd,env:{...env,...extra},stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
     const [code,out,err]=await Promise.all([p.exited,new Response(p.stdout).text(),new Response(p.stderr).text()]);
     assert(![pass,token].some(value=>out.includes(value)||err.includes(value)));
-    return {code,out,err,calls:[...calls]};
+    const probes=["claude","codex"].filter(name=>existsSync(home+"/"+name+".started"));
+    return {code,out,err,calls:[...calls],probes};
   }
   const expected=await run(reference),actual=await run(rust);
   count++;
@@ -40,6 +41,9 @@ try{
   await compare("unconfigured");
   assert.equal(Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env}).exitCode,0);
   await compare("empty");
+  writeFileSync(config+"/vault.path",config+"\n");
+  await compare("pointer to directory");
+  writeFileSync(config+"/vault.path",path+"\n");
   await compare("wrong",{AGENTIO_PASSPHRASE:"wrong"});
   await compare("absent",{AGENTIO_PASSPHRASE:""});
   const data=JSON.parse(await decryptVault(readFileSync(path,"utf8"),pass));
@@ -105,6 +109,24 @@ exit 3
   for(const PATH of ["",":",":/bin","/bin:","/bin::/usr/bin",".:/bin"]){
     await compare("path "+PATH,{PATH},home);
   }
+  // Counting stored profiles is separate from listing the references
+  // needed for provider checks. A failed listing must skip both probes.
+  for(const name of ["claude","codex"]){
+    writeFileSync(home+"/"+name,`#!/bin/sh
+touch "$HOME/${name}.started"
+echo "fixture version"
+`,{mode:0o700});
+  }
+  const original=data.config.profiles;
+  for(const list of [[null],"a🌿",false,{length:2},{length:"3"},null]){
+    data.config.profiles={claude:["one"],bad:list,chatgpt:["two"],spotify:[{}, {name:null}, {name:7}]};
+    writeFileSync(path,await encryptVault(JSON.stringify(data),pass));
+    for(const args of [["doctor"],["vault","status"],["vault","status","--json"],["vault","set",path]]){
+      await compare(JSON.stringify(list)+" "+args.join(" "),{},process.cwd(),args);
+    }
+  }
+  data.config.profiles=original;
+  await save([]);
   // Version probes have no use for vault or hub credentials.
   for(const name of ["claude","codex"]){
     writeFileSync(home+"/"+name,`#!/bin/sh
@@ -115,5 +137,5 @@ if env | grep -Eq '^AGENTIO_(PASSPHRASE|TOKEN|VAULT_KEY|KEY|CONFIG)='; then echo
   assert.equal(probe.exitCode,0);
   assert.equal(probe.stdout.toString().match(/found, isolated/g)?.length,2);
   assert.equal(failed,0);
-  console.log(count+" local and remote doctor reports matched Bun, including Spotify expiry, daemon health and simultaneous CLI checks");
+  console.log(count+" doctor and vault diagnostic reports matched Bun, including Spotify expiry, daemon health and simultaneous CLI checks");
 }finally{hub.stop(true);rmSync(home,{recursive:true,force:true})}

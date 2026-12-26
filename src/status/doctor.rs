@@ -3,10 +3,13 @@ use super::*;
 use crate::{ask::external::Tool, spotify::SignIn};
 
 pub fn doctor(home: &Path, path: Option<&str>, a: &Args) -> Result<()> {
-    let path = path.filter(|p| Path::new(p).is_file());
-    let data = path.and_then(|p| vault::read(home, p));
+    let path = path.filter(|p| Path::new(p).exists());
+    let data = path
+        .filter(|p| Path::new(p).is_file())
+        .and_then(|p| vault::read(home, p));
     let profiles = data
         .as_ref()
+        .filter(|d| vault::check_profile_refs(d).is_ok())
         .map(|d| &d["config"]["profiles"])
         .unwrap_or(&Value::Null);
     let (daemon, tools, spotify) = thread::scope(|scope| {
@@ -29,16 +32,12 @@ pub fn doctor(home: &Path, path: Option<&str>, a: &Args) -> Result<()> {
         println!("✗ Vault              — not configured\n    fix: agentio vault init");
     }
     println!("{daemon}");
-    let Some(entries) = profiles.as_object() else {
+    let Some(data) = data.as_ref() else {
         println!("✗ Profiles           — cannot read config");
         std::process::exit(1);
     };
-    let n: usize = entries
-        .values()
-        .filter_map(Value::as_array)
-        .map(Vec::len)
-        .sum();
-    if n == 0 {
+    let n = vault::profile_count(data);
+    if matches!(n, vault::ProfileCount::Number(0.)) {
         println!(
             "! Profiles           — no services configured\n    fix: agentio <service> profile add (e.g. gmail, slack, jira)"
         );
@@ -68,9 +67,8 @@ fn spotify_check(
     let mut failed = false;
     let now = chrono::Utc::now();
     for entry in refs {
-        let Some(name) = vault::name(entry) else {
-            continue;
-        };
+        let name = js_field(&row(entry), "profile");
+        let name = name.as_str();
         let c = &credentials[name];
         if let Some(path) = path {
             crate::usage::local_read(path, "spotify", name, a, c);

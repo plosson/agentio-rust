@@ -55,14 +55,53 @@ pub fn name(entry: &Value) -> Option<&str> {
 }
 
 pub(crate) use crate::cli::paths::resolve as resolve_path;
-pub fn profile_count(data: &Value) -> usize {
-    data["config"]["profiles"]
+// The diagnostic commands count stored entries even when profile
+// enumeration fails. Preserve Bun's (entries ?? []).length reduction for
+// legacy data, including NaN in terminal output and null in JSON.
+pub(crate) enum ProfileCount {
+    Number(f64),
+    Text(String),
+}
+
+impl std::fmt::Display for ProfileCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Number(n) => f.write_str(&crate::cli::decimal_string(*n)),
+            Self::Text(s) => f.write_str(s),
+        }
+    }
+}
+
+pub(crate) fn profile_count(data: &Value) -> ProfileCount {
+    use crate::cli::{decimal_string, js_index, js_label, provider_number};
+    let mut entries: Vec<_> = data["config"]["profiles"]
         .as_object()
         .into_iter()
-        .flat_map(|m| m.values())
-        .filter_map(Value::as_array)
-        .map(Vec::len)
-        .sum()
+        .flatten()
+        .collect();
+    entries.sort_by_key(|(id, _)| js_index(id));
+    let mut count = ProfileCount::Number(0.);
+    for (_, list) in entries {
+        let length = match list {
+            Value::Null => Some(0.into()),
+            Value::Array(rows) => Some(rows.len().into()),
+            Value::String(s) => Some(s.encode_utf16().count().into()),
+            _ => list.get("length").cloned(),
+        };
+        match (&mut count, length.as_ref()) {
+            (ProfileCount::Text(s), value) => {
+                s.push_str(&value.map(js_label).unwrap_or_else(|| "undefined".into()))
+            }
+            (
+                ProfileCount::Number(n),
+                Some(value @ (Value::String(_) | Value::Object(_) | Value::Array(_))),
+            ) => {
+                count = ProfileCount::Text(decimal_string(*n) + &js_label(value));
+            }
+            (ProfileCount::Number(n), value) => *n += value.map_or(f64::NAN, provider_number),
+        }
+    }
+    count
 }
 
 pub fn status(home: &Path, path: Option<&str>, json: bool) -> crate::cli::Result<()> {
@@ -72,11 +111,12 @@ pub fn status(home: &Path, path: Option<&str>, json: bool) -> crate::cli::Result
         let exists = Path::new(path).exists();
         report["path"] = path.into();
         report["exists"] = exists.into();
+        let mut count = None;
         if exists {
             match crate::store::Store::open(home.to_owned(), &Args::default()) {
                 Ok(s) => {
                     report["locked"] = false.into();
-                    report["profiles"] = profile_count(&s.data).into();
+                    count = Some(profile_count(&s.data));
                 }
                 Err(Error("VAULT_LOCKED" | "AUTH_FAILED", _)) => report["locked"] = true.into(),
                 Err(Error(code, msg)) => {
@@ -87,13 +127,18 @@ pub fn status(home: &Path, path: Option<&str>, json: bool) -> crate::cli::Result
         }
         if !json {
             println!("Path: {path}");
-            if exists && report["profiles"].is_null() {
-                println!("Exists: yes\nProfiles: unreadable (wrong or missing passphrase)");
+            if let Some(count) = count {
+                println!("Exists: yes\nProfiles: {count}");
             } else if exists {
-                println!("Exists: yes\nProfiles: {}", report["profiles"]);
+                println!("Exists: yes\nProfiles: unreadable (wrong or missing passphrase)");
             } else {
                 println!("Exists: no (file is missing)");
             }
+        } else if let Some(count) = count {
+            report["profiles"] = match count {
+                ProfileCount::Number(n) => n.into(),
+                ProfileCount::Text(s) => s.into(),
+            };
         }
     } else if !json {
         return Err(Error(
@@ -102,7 +147,7 @@ pub fn status(home: &Path, path: Option<&str>, json: bool) -> crate::cli::Result
         ));
     }
     if json {
-        println!("{report}");
+        println!("{}", crate::cli::js_json(&report, false));
     }
     Ok(())
 }
@@ -441,8 +486,9 @@ fn export_path_and_profile_count() {
         Path::new("/tmp/export")
     );
     assert_eq!(
-        profile_count(&json!({"config":{"profiles":{"first":["a",{"name":"b"}],"second":["c"]}}})),
-        3
+        profile_count(&json!({"config":{"profiles":{"first":["a",{"name":"b"}],"second":["c"]}}}))
+            .to_string(),
+        "3"
     );
 }
 
