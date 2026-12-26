@@ -75,7 +75,7 @@ fn spotify_check(
         if let Some(path) = path {
             crate::usage::local_read(path, "spotify", name, a, c);
         }
-        if crate::google::text(c, "authorizedAt").is_empty() {
+        if !js_truthy(&c["authorizedAt"]) {
             details.push(format!("    {name}: missing authorizedAt"));
             // Bun resets the summary to a warning here even if an earlier
             // profile expired. Keep every individual finding in the report.

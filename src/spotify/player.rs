@@ -24,7 +24,7 @@ fn time(input: &str) -> Result<String> {
             ));
         }
     }
-    crate::cli::dates::absolute_time(raw)
+    crate::cli::dates::date_millis(raw)
         .map(|ms| ms.to_string())
         .ok_or_else(bad)
 }

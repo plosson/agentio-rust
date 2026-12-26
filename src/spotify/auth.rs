@@ -260,7 +260,7 @@ impl SignIn {
     }
 }
 pub(crate) fn expiry(c: &Value) -> Result<DateTime<Utc>> {
-    crate::cli::dates::absolute_time(text(c, "authorizedAt"))
+    crate::cli::dates::date_millis(&js_field(c, "authorizedAt"))
         .and_then(DateTime::from_timestamp_millis)
         .and_then(|d| d.checked_add_days(Days::new(182)))
         .ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid Date".into()))

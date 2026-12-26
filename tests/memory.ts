@@ -111,7 +111,8 @@ for(const flags of [["--token-stdin"],["--group","a b"],["--profile","x"],["--ur
   await compare([...setup,"bad","--url",base,...flags],"","",false);
 const main=["--profile","main"],add=["add","--ref"," doc 1 ",...main],forget=["forget","--ref","doc 1",...main];
 for(const time of ["2026","2026-03","2026-02-29","2026-03-14T01:00Z","2026-03-14T24:00:00Z","2026-03-14T01:02:03.1234567+0200",
- "2026-03-14T00:00:00z","2026-03-29T02:30","2026-10-25T02:30","03/14/2026","2026/03/14","March 14, 2026","14 March 2026"])
+ "2026-03-14T00:00:00z","2026-03-29T02:30","2026-10-25T02:30","03/14/2026","2026/03/14","March 14, 2026","14 March 2026",
+ "March 14, 2026 10:34:12 GMT","2026-03-14 10:34:56 UTC","Sat Mar 14 2026 11:34:12 GMT+0100 (Central European Standard Time)"])
   await compare([...add,"--time",time,"--text","meeting"]);
 for(const time of [" 2026-03-14T00:00:00Z ","2026-03-14T24:01Z","2026-03-14T23:59:60Z","2026-00-01","2026-03-32"])
   await compare([...add,"--time",time,"--text","invalid"],"","",false);

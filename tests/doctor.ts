@@ -15,6 +15,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   calls.push(route);
   if(route==="/health")return Response.json({locked:mode==="locked"});
   if(route!=="/v1/profiles")return new Response(null,{status:404});
+  if(mode.startsWith("custom-"))return Response.json(JSON.parse(mode.slice(7)));
   if(mode.startsWith("error-"))return Response.json({code:mode.slice(6),error:"fixture failure",suggestion:"try again"},{status:403});
   return Response.json({canManageProfiles:mode==="manager",profiles:["spotify","chatgpt","claude"].map(service=>({
     service,name:"demo",readOnly:false,hasCredentials:true}))});
@@ -41,7 +42,7 @@ try{
   await compare("wrong",{AGENTIO_PASSPHRASE:"wrong"});
   await compare("absent",{AGENTIO_PASSPHRASE:""});
   const data=JSON.parse(await decryptVault(readFileSync(path,"utf8"),pass));
-  async function save(dates:(string|null)[]){
+  async function save(dates:unknown[]){
     const ids=dates.map((_,i)=>"demo"+i);
     data.config.profiles.spotify=ids.map(name=>({name}));
     data.credentials.spotify=Object.fromEntries(ids.map((id,i)=>[id,{authorizedAt:dates[i]}]));
@@ -49,7 +50,13 @@ try{
   }
   const ago=(days:number)=>new Date(Date.now()-days*86400000).toISOString();
   for(const dates of [[ago(1)],[ago(175)],[null],["2020-01-01"],["2020-02-01T04:30:12"],
-    ["2020-02-01T04:30:12+0230"],["2020-02-01T04:30:12.123Z",null],[null,ago(200),ago(175)],["invalid"]]){
+    ["2020-02-01T04:30:12+0230"],["2020-02-01T04:30:12.123Z",null],[null,ago(200),ago(175)],["invalid"],
+    ["01/02/2020","2020/01/02","January 2, 2020","02 Jan 2020"],["January 2, 2020 10:34:12 GMT"],
+    ["Thu Jan 02 2020 10:00:00 GMT+0100 (Central European Standard Time)"],
+    [["2020-01-02"]],[true],[2020],[0],[{}],
+    ["2020-01-02 01:34:12 GMT+05:30","2020-01-02 01:34:12 GMT+0200 (test)"],
+    ["12/31/49","12/31/50","01-02-2020","1/12/20"],["20-01-02"],["2020-01-01 01:59:60"],
+    ["2020-01-02 10:34:56 UTC"],["2020-01-02T10:34:56.123+01:00"]]){
     await save(dates);
     await compare(JSON.stringify(dates));
   }
@@ -74,6 +81,11 @@ echo timed-out
   await compare("unlocked");
   for(const label of ["manager","reader","error-VAULT_LOCKED","error-AUTH_FAILED","error-RATE_LIMITED"]){
     await compare(label,{AGENTIO_TOKEN:token});
+  }
+  // Hub reachability uses profiles.length even when references cannot be listed.
+  // A null row invalidates the probe list, so neither CLI should launch.
+  for(const profiles of ["a🌿",{},false,[],[{service:"claude",name:"demo"},null]]){
+    await compare("custom-"+JSON.stringify({profiles,canManageProfiles:1}),{AGENTIO_TOKEN:token});
   }
   // A found executable may return a nonzero exit code or print no version.
   for(const [label,output] of [["multiline","\ufeff  build 17\r\nsecond"],["blank","\ufeff \n"],["control","\u0085build 9\u0085"]]){

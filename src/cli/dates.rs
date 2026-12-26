@@ -1,4 +1,4 @@
-use chrono::{DateTime, Days, Utc};
+use chrono::{DateTime, Datelike, Days, Timelike, Utc};
 
 pub(crate) fn option(raw: &str, flag: &str) -> super::Result<DateTime<Utc>> {
     absolute_time(raw)
@@ -10,30 +10,69 @@ pub(crate) fn option(raw: &str, flag: &str) -> super::Result<DateTime<Utc>> {
         })
 }
 
-/// Date constructor inputs used for Graphiti timestamps and Recommand
-/// document ordering. Legacy calendar formats use local midnight.
+/// Imported timestamps and provider results may use legacy calendar dates
+/// or the string emitted by JavaScript Date.toString().
 pub(crate) fn date_millis(raw: &str) -> Option<i64> {
     absolute_time(raw).or_else(|| {
         let input = raw.trim_matches(super::js_space);
-        [
-            "%m/%d/%Y",
-            "%Y/%m/%d",
-            "%B %d, %Y",
-            "%d %B %Y",
-            "%b %d, %Y",
-            "%d %b %Y",
-        ]
-        .iter()
-        .find_map(|format| chrono::NaiveDate::parse_from_str(input, format).ok())
-        .and_then(|date| local_datetime(date.and_time(chrono::NaiveTime::MIN)))
-        .map(|t| t.timestamp_millis())
+        let input = input
+            .strip_suffix(')')
+            .and_then(|s| s.split_once(" ("))
+            .map_or(input, |(date, _)| date);
+        let (input, offset) = match input.rsplit_once(' ') {
+            Some((date, "GMT" | "UTC")) => (date, chrono::FixedOffset::east_opt(0)),
+            Some((date, zone)) if zone.starts_with("GMT") || zone.starts_with("UTC") => {
+                (date, Some(zone[3..].parse::<chrono::FixedOffset>().ok()?))
+            }
+            _ => (input, None),
+        };
+        let (calendar, time) = match input.rsplit_once(' ') {
+            Some((date, clock)) if clock.contains(':') => {
+                let time = ["%H:%M:%S%.f", "%H:%M"]
+                    .iter()
+                    .find_map(|fmt| chrono::NaiveTime::parse_from_str(clock, fmt).ok())?;
+                (date, time)
+            }
+            _ => (input, chrono::NaiveTime::MIN),
+        };
+        if time.nanosecond() >= 1_000_000_000 {
+            return None;
+        }
+        let year_first = calendar.find(['/', '-']) == Some(4);
+        let formats: &[&str] = if year_first {
+            &["%Y/%m/%d", "%Y-%m-%d"]
+        } else {
+            &[
+                "%m/%d/%Y",
+                "%m-%d-%Y",
+                "%B %d, %Y",
+                "%d %B %Y",
+                "%b %d, %Y",
+                "%d %b %Y",
+                "%a %b %d %Y",
+            ]
+        };
+        let mut date = formats
+            .iter()
+            .find_map(|format| chrono::NaiveDate::parse_from_str(calendar, format).ok())?;
+        // JavaScript's legacy parser uses a 1950–2049 window.
+        if !year_first && (0..100).contains(&date.year()) {
+            let century = if date.year() < 50 { 2000 } else { 1900 };
+            date = date.with_year(date.year() + century)?;
+        }
+        let dt = date.and_time(time);
+        Some(if let Some(offset) = offset {
+            dt.and_local_timezone(offset).single()?.timestamp_millis()
+        } else {
+            local_datetime(dt)?.timestamp_millis()
+        })
     })
 }
 
 // Date-only ISO values use UTC. Local date-times use the host time zone,
 // while Z and explicit offsets describe an instant regardless of local time.
 pub(crate) fn absolute_time(raw: &str) -> Option<i64> {
-    use chrono::{NaiveDate, NaiveTime, Timelike};
+    use chrono::{NaiveDate, NaiveTime};
     if let Ok(date) = DateTime::parse_from_rfc2822(raw) {
         return Some(date.timestamp_millis());
     }

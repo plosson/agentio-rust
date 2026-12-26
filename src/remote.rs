@@ -57,10 +57,18 @@ fn profile_rows<'a>(listing: &'a Value, path: &[&str]) -> Result<&'a [Value]> {
         };
         return Err(js_missing_object(profiles, expression));
     }
+    // Doctor checks reachability separately from enumerating CLI tools.
+    // A failed listProfileRefs leaves no probes, even for a partial list.
+    if doctor {
+        return Ok(listing["profiles"]
+            .as_array()
+            .filter(|rows| !rows.iter().any(Value::is_null))
+            .map_or(&[][..], Vec::as_slice));
+    }
     let rows = listing["profiles"]
         .as_array()
         .ok_or_else(|| config("Invalid profile listing"))?;
-    if !doctor && let Some(row) = rows.iter().find(|row| row.is_null()) {
+    if let Some(row) = rows.iter().find(|row| row.is_null()) {
         return Err(js_missing_object(
             Some(row),
             if inventory {
@@ -506,8 +514,17 @@ impl Hub {
             }
 
             ["doctor"] => {
-                let n = rows.len();
-                let rights = if manage { ", can manage profiles" } else { "" };
+                let n = match &listing["profiles"] {
+                    Value::Array(rows) => rows.len().to_string(),
+                    Value::String(s) => s.encode_utf16().count().to_string(),
+                    value => js_field(value, "length"),
+                };
+                // Diagnostic display only. Management still requires true.
+                let rights = if js_truthy(&listing["canManageProfiles"]) {
+                    ", can manage profiles"
+                } else {
+                    ""
+                };
                 println!(
                     "✓ Hub                — {}, {n} profile(s) allowed for this token{rights}",
                     self.url

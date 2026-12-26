@@ -8,7 +8,7 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
 const services=["github","slack","dropbox","spotify","revolut","jira","confluence","falco","jev","picsi","higgsfield"];
 const scenarios=["normal","missing","blank","nil","false","number","array","object","empty","zero","null","bad","denied","forbidden","deniedNull","limited"];
 const additional:Record<string,string[]>={
-  spotify:["expired","warning","badDate","emptyIdentity","missingIdentity"],
+  spotify:["expired","legacy","numericYear","warning","badDate","emptyIdentity","missingIdentity"],
   jira:["fallback","siteOnly"],
   revolut:["none","mixed"],
   falco:["noOrg","otherOrg","nullOrg","noOrgs","badOrgs","nullOrgs","noEmail"],
@@ -33,6 +33,8 @@ for(const service of services){
       service==="picsi"?{token}:
       service==="higgsfield"?{key:token}:
       service==="spotify"?{...common,authorizedAt:name==="badDate"?"invalid":
+        name==="legacy"?"Thu Jan 02 2020 10:00:00 GMT+0100 (Central European Standard Time)":
+        name==="numericYear"?2020:
         new Date(Date.now()-({expired:190,warning:177}[name]??0)*86400000).toISOString()}:
       service==="revolut"?{...common,environment:"sandbox"}:
       ["jira","confluence"].includes(service)?{...common,cloudId:"cloud",siteUrl:"https://site.example"}:common;
@@ -131,7 +133,7 @@ try{
       }
     }
     for(const result of [actual,expected]){
-      assert(!result.calls.some(c=>c[3]==="Bearer synthetic-spotify-expired"));
+      assert(!result.calls.some(c=>/^(Bearer synthetic-spotify-)(expired|legacy|numericYear)$/.test(c[3])));
       const fallback=result.calls.filter(c=>c[3]==="Bearer synthetic-jira-fallback");
       assert.equal(fallback.length,flags.includes("--no-test")?0:2);
     }

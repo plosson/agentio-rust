@@ -195,7 +195,17 @@ fn collect(
     let mut index = 0;
     let mut latest = None;
     for id in ids {
-        for entry in profiles[id].as_array().into_iter().flatten() {
+        // The hub advertises stored credentials by service/name. Imported
+        // duplicate entries share the grant but retain their own labels.
+        let entries = profiles[id].as_array().into_iter().flatten();
+        let stored = matches!(source, Source::Remote(..)).then(|| {
+            entries
+                .clone()
+                .filter(|entry| js_truthy(&entry["hasCredentials"]))
+                .filter_map(vault::name)
+                .collect::<std::collections::HashSet<_>>()
+        });
+        for entry in entries {
             let name = vault::name(entry).ok_or_else(|| config("Malformed profile"))?;
             index += 1;
             let progress = output
@@ -218,13 +228,13 @@ fn collect(
             if matches!(source, Source::Remote(..)) {
                 let fields = row.as_object_mut().unwrap();
                 fields.retain(|k, v| match k.as_str() {
-                    "readOnly" => v == true,
+                    "readOnly" => js_truthy(v),
                     "description" => v.as_str().is_some_and(|s| !s.is_empty()),
                     _ => true,
                 });
             }
             let missing = match source {
-                Source::Remote(..) => entry["hasCredentials"] != true,
+                Source::Remote(..) => !stored.as_ref().unwrap().contains(name),
                 Source::Local(st) => {
                     let stored = &st.data["credentials"][id][name];
                     crate::usage::local_read(&st.path, id, name, a, stored);
@@ -327,7 +337,11 @@ impl TextOutput {
         let label = format!(
             "{}{}",
             row["profile"].as_str().unwrap(),
-            if row["readOnly"] == true { " [RO]" } else { "" }
+            if js_truthy(&row["readOnly"]) {
+                " [RO]"
+            } else {
+                ""
+            }
         );
         let detail = |key: &str| {
             if js_truthy(&row[key]) {
