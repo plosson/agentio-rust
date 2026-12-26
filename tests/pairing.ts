@@ -101,14 +101,38 @@ assert.equal((await pair('interrupted',token)).message,'pairing was cancelled');
 assert.deepEqual(stores(),committed);
 console.log('Pairing expiry event, Ctrl+C and provisional store cleanup checks passed');
 
-await pair('second',token,'POST',202);
+// The phone links on the second probe. Retire both types of pairing
+// material immediately, even when the vault cannot yet publish the result.
+for(const phone of [undefined,'+12345673']){
+  await holdWriter(AGENTIO_HOME!,async()=>{
+    const res=await fetch(url+'/v1/sessions/whatsapp/second/pair',{
+      method:'POST',headers:{authorization:'Bearer '+token},body:JSON.stringify({phone,readOnly:true})
+    });
+    assert.equal(res.status,202);
+    await res.json();
+    let progress;
+    for(let i=0;i<30;i++){
+      progress=await pair('second',token);
+      if(progress.code||progress.qr)break;
+      await Bun.sleep(40);
+    }
+    assert.deepEqual(progress,{state:'waiting',...phone?{code:'ABCD1234'}:{qr:'test-qr'}});
+    await Bun.sleep(2000);
+    assert.deepEqual(await pair('second',token),{state:'waiting'});
+    assert.equal((await profile('second')).readOnly,false);
+    if(!phone){
+      await pair('second',token,'DELETE',204);
+      assert.deepEqual(stores(),committed);
+    }
+  });
+}
 let state;
 for(let i=0;i<80;i++){
   state=await pair('second',token);
   if(state.state!=='waiting')break;
   await Bun.sleep(125);
 }
-assert.equal(state.state,'paired');
+assert.deepEqual(state,{state:'paired'});
 assert.equal((await profile('second')).readOnly,true);
 assert.equal(stores().length,committed.length);
 assert.equal(stores().filter(name=>committed.includes(name)).length,committed.length-1);

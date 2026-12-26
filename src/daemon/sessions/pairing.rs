@@ -16,13 +16,21 @@ pub(super) struct Pending {
     previous: Value,
     previous_key: [u8; 32],
     replacing: bool,
-    created: Instant,
     worker: Worker,
     creds: Value,
     read_only: Option<bool>,
-    waiting: Value,
-    linked: Option<Value>,
-    next_probe: Option<Instant>,
+    phase: Phase,
+}
+
+enum Phase {
+    Linking {
+        started: Instant,
+        waiting: Value,
+        next_probe: Option<Instant>,
+    },
+    // The phone has finished. Discard its code and scan deadline while
+    // the daemon waits for the writer, keeping the account private.
+    Saving(Value),
 }
 
 impl Pending {
@@ -46,17 +54,29 @@ impl Pending {
                 && (!exists || allowed(k, SERVICE, id))
         })
     }
+    fn progress(&self) -> Value {
+        match &self.phase {
+            Phase::Linking { waiting, .. } => waiting.clone(),
+            Phase::Saving(_) => json!({"state":"waiting"}),
+        }
+    }
+
     fn advance(&mut self) -> Result<Option<Value>> {
-        if self.created.elapsed() >= Duration::from_secs(180) {
+        let (started, waiting, next_probe) = match &mut self.phase {
+            Phase::Saving(status) => return Ok(Some(status.clone())),
+            Phase::Linking {
+                started,
+                waiting,
+                next_probe,
+            } => (started, waiting, next_probe),
+        };
+        if started.elapsed() >= Duration::from_secs(180) {
             return Ok(Some(json!({"state":"expired"})));
         }
-        if self.linked.is_some() {
-            return Ok(self.linked.take());
-        }
-        if let Some(next) = self.next_probe {
+        if let Some(next) = *next_probe {
             if Instant::now() >= next {
                 self.worker.start("status", &Value::Null, true)?;
-                self.next_probe = None;
+                *next_probe = None;
             }
             return Ok(None);
         }
@@ -66,7 +86,14 @@ impl Pending {
             Err(TryRecvError::Disconnected) => return Err(down()),
         };
         match text(&v, "state") {
-            "connected" => Ok(Some(json!({"state":"paired","account":v["account"]}))),
+            "connected" => {
+                let mut status = json!({"state":"paired"});
+                if let Some(account) = v.get("account") {
+                    status["account"] = account.clone();
+                }
+                self.phase = Phase::Saving(status.clone());
+                Ok(Some(status))
+            }
             "needs_pairing" | "closed" | "replaced" => {
                 Ok(Some(json!({"state":"error","message":v["detail"]})))
             }
@@ -76,13 +103,13 @@ impl Pending {
             "expired" => Ok(Some(json!({"state":"expired"}))),
             "error" => Ok(Some(json!({"state":"error","message":v["message"]}))),
             _ => {
-                self.waiting = json!({"state":"waiting"});
+                *waiting = json!({"state":"waiting"});
                 for field in ["qr", "code"] {
                     if let Some(value) = v[field].as_str() {
-                        self.waiting[field] = value.into()
+                        waiting[field] = value.into()
                     }
                 }
-                self.next_probe = Some(Instant::now() + Duration::from_millis(1250));
+                *next_probe = Some(Instant::now() + Duration::from_millis(1250));
                 Ok(None)
             }
         }
@@ -214,11 +241,7 @@ impl Sessions {
             };
             if status["state"] == "paired" {
                 match p.commit(id, vault, pw) {
-                    Ok(None) => {
-                        // The worker already linked. Retry only the commit.
-                        p.linked = Some(status);
-                        continue;
-                    }
+                    Ok(None) => continue,
                     Ok(Some(updated)) => {
                         *data = updated;
                         changed = true
@@ -326,11 +349,12 @@ impl Sessions {
                     replacing,
                     worker,
                     creds,
-                    created: Instant::now(),
                     read_only: body["readOnly"].as_bool(),
-                    linked: None,
-                    waiting: json!({"state":"waiting"}),
-                    next_probe: None,
+                    phase: Phase::Linking {
+                        started: Instant::now(),
+                        waiting: json!({"state":"waiting"}),
+                        next_probe: None,
+                    },
                 },
             );
             return Ok((202, json!({"state":"waiting"})));
@@ -339,12 +363,12 @@ impl Sessions {
             .pending
             .get(id)
             .filter(|p| p.owner == owner)
-            .map(|p| &p.waiting)
+            .map(Pending::progress)
             .or_else(|| {
                 self.outcomes
                     .get(id)
                     .filter(|o| o.owner == owner)
-                    .map(|o| &o.status)
+                    .map(|o| o.status.clone())
             })
             .ok_or_else(|| {
                 Error(
@@ -353,7 +377,7 @@ impl Sessions {
                 )
             })?;
         match method {
-            "GET" => Ok((200, status.clone())),
+            "GET" => Ok((200, status)),
             "DELETE" => {
                 if let Some(p) = self.pending.remove(id) {
                     p.discard(home);

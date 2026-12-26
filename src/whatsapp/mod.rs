@@ -7,11 +7,7 @@ use crate::{
     vault,
 };
 use serde_json::{Value, json};
-use std::{
-    io::IsTerminal,
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{io::IsTerminal, path::Path, time::Duration};
 use zeroize::Zeroizing;
 mod output;
 pub use output::filename;
@@ -174,10 +170,11 @@ impl Client {
             }
         }
         let mut code_shown = false;
-        let start = Instant::now();
         let mut last = String::new();
         let mut qr_lines = 0;
-        while start.elapsed() < Duration::from_secs(185) {
+        // The daemon owns expiry. After the phone connects it may need
+        // longer than the scan window to acquire the vault writer.
+        loop {
             if interrupted.load(Ordering::Relaxed) {
                 let _ = self.request("DELETE", &p, Value::Null);
                 std::process::exit(130)
@@ -188,15 +185,18 @@ impl Client {
                     if a.has("json") {
                         println!("{}", {
                             let mut event = json!({"v":1,"event":"paired","profile":id});
-                            if let Some(account) = v["account"].as_str() {
-                                event["number"] = account.into()
+                            if let Some(account) = v.get("account") {
+                                event["number"] = account.clone()
                             }
                             event
                         })
                     } else {
                         println!(
                             "Profile \"{id}\" paired with {}",
-                            v["account"].as_str().unwrap_or("WhatsApp")
+                            v.get("account")
+                                .filter(|account| !account.is_null())
+                                .map(js_label)
+                                .unwrap_or_else(|| "WhatsApp".into())
                         );
                         if a.has("read-only") {
                             println!("Access: read-only")
@@ -210,7 +210,7 @@ impl Client {
                         "API_ERROR",
                         format!(
                             "Pairing failed: {}\nSuggestion: Run the command again",
-                            text(&v, "message")
+                            js_field(&v, "message")
                         ),
                     ));
                 }
@@ -220,7 +220,10 @@ impl Client {
                 if k == "code" && code_shown {
                     continue;
                 }
-                if let Some(raw) = v[k].as_str().filter(|s| !s.is_empty() && *s != last) {
+                if let Some(raw) = v[k]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && (k != "qr" || *s != last))
+                {
                     let val = if k == "code" && raw.is_ascii() && raw.len() == 8 {
                         format!("{}-{}", &raw[..4], &raw[4..])
                     } else {
@@ -266,8 +269,6 @@ impl Client {
                 std::thread::sleep(Duration::from_millis(50))
             }
         }
-        let _ = self.request("DELETE", &p, Value::Null);
-        expired(a)
     }
 }
 fn expired(a: &Args) -> Result<()> {

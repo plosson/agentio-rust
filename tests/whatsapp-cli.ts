@@ -31,6 +31,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  case "pair":
   if(method!=="GET")return json({ok:true});
   if(mode==="expired")return json({state:"expired"});
+  if(mode==="saving"){
+    if(polls++===0)return json({state:"waiting",code:"ABCD1234"});
+    if(polls===2)return json({state:"waiting"});
+    return json({state:"paired"});
+  }
+  if(mode.startsWith("outcome:"))return json(JSON.parse(mode.slice(8)));
   if(mode==="error")return json({state:"error",message:"rejected"});
   if(mode==="code"&&polls++===0)return json({state:"pairing",code:"ABCD1234"});
   if(mode==="qr"&&polls++===0)return json({state:"pairing",qr:"synthetic-pairing-payload"});
@@ -97,6 +103,10 @@ for(const hub of [false,true]){
  for(const code of [...Object.keys(failuresByCode),"plain"])await check(read,code,false,hub);
  for(const scenario of ["partial","cached"])await check(batch,scenario,scenario!=="partial",hub);
  for(const s of ["encoded","bad","broken","escape","bare","existing"])await check(download,s,s!=="existing",hub);
+ for(const outcome of [{state:"paired"},{state:"paired",account:null},{state:"paired",account:12345678},
+                       {state:"error"},{state:"error",message:null}]){
+  for(const flags of [[],["--json"]])await check([...pair,...flags],"outcome:"+JSON.stringify(outcome),outcome.state==="paired",hub);
+ }
  for(const s of ["expired","error","AUTH_FAILED","VAULT_LOCKED",""])await check([...pair,"--json"],s,!s,hub);
  await check([...pair,"--read-only"],"",true,hub,"");
  await check([...pair,"--phone","+1 (234) 567-890","--json"],"",true,hub,"");
@@ -113,6 +123,7 @@ await check([...pair,"--phone","\ufeff+12\ufeff345678","--json"],"code");
 for(const value of ["\ufeff","+12\u0085345678","","abc","invalid@domain","123@lid","0","+","123","00334455"])await check([...pair,"--phone",value,"--json"],"",false);
 await check([...pair,"--phone","+12345678","--json"],"code");
 await check([...pair,"--json"],"qr");
+await check([...pair,"--json"],"saving",true,true);
 await check([...pair,"--phone","+12345678","--read-only"],"code");
 await check(["download","Team","doc","--out",out+"/nested/"]);
 await check(["download","Team","doc","--out",out+"/nested/../custom"]);

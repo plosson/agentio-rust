@@ -59,7 +59,7 @@ for await(const line of createInterface({input:process.stdin})) {
  switch(op){
  case 'logout':
    if(!params?.provisional)await Bun.write(home+'/logged-out',process.cwd());
-   else if(phone==='+12345672')await Bun.write(home+'/provisional-logout',process.cwd());
+   else await Bun.write(home+'/provisional-logout',process.cwd());
    result=null;break;
  case 'status':
    if(await Bun.file(home+'/pause-probe').exists()){
@@ -70,7 +70,10 @@ for await(const line of createInterface({input:process.stdin})) {
      result={state:'pairing',code:'ABCD1234'};
      await Bun.write(home+'/provisional-linked',process.cwd());break;
    }
-   result=phone==='+12345670'?{state:'expired'}:fresh||phone==='+12345671'?{state:'pairing',code:'ABCD1234'}:{state:'connected',account:'+12345678'};fresh=false;break;
+   if(phone==='+12345670')result={state:'expired'};
+   else if(fresh||phone==='+12345671')result=phone?{state:'pairing',code:'ABCD1234'}:{state:'pairing',qr:'test-qr'};
+   else result=phone==='+12345673'?{state:'connected'}:{state:'connected',account:'+12345678'};
+   fresh=false;break;
  case 'read':assert.equal(params.receipts,!readOnly);result={chat:{id:'demo'},messages:[{id:'one',text:'hello',at:10,fromMe:false,sender:'sample',media:{type:'image',mimetype:'image/png'}}],receiptsSent:readOnly?0:1};break;
  case 'send':if(params.text==='queued')await Bun.write(home+'/unauthorized','sent');assert.equal(readOnly,false);assert.equal(params.text,'fixture');result={id:'two',to:params.to,timestamp:22};break;
  case 'contacts':result=[{jid:'demo',source:'push',name:'Demo'}];break;
@@ -149,6 +152,9 @@ export MANAGER="$(r key create editor --profiles whatsapp/background --url "$url
 timeout 30 bun tests/session-edit.ts
 export WRITER="$(r key create writer --profiles whatsapp/demo --url "$url")"
 timeout 35 bun tests/session-queue.ts
+DAEMON_PID=$pid timeout 20 bun tests/session-shutdown.ts
+wait "$pid"
+trap - EXIT
 grep -Fq 'action=session.send key=local (local owner) profile=whatsapp/demo outcome=ok' "$HOME/audit"
 grep -Eq 'action=session.send .*\(reader\) profile=whatsapp/demo outcome=read_only' "$HOME/audit"
 grep -Eq 'action=session.send .*\(writer\) profile=whatsapp/demo outcome=permission_denied' "$HOME/audit"
@@ -158,5 +164,5 @@ for fields in 'demo outcome=pairing method=code' 'demo outcome=paired' 'demo out
 done
 # Pairing can use a phone number as the profile name. Only that label may include it.
 if sed -E 's#profile=(whatsapp/)?[+]12345678(-readonly|-2)? #profile=whatsapp/name #g' "$HOME/audit" |
-  grep -Eq 'agio1[.]|1234567[0128]|ABCD1234|[a-f0-9]{64}|queued|fixture|action=session.send .*[(]writer[)].*outcome=ok'; then exit 1; fi
+  grep -Eq 'agio1[.]|1234567[01238]|test-qr|ABCD1234|[a-f0-9]{64}|queued|fixture|action=session.send .*[(]writer[)].*outcome=ok'; then exit 1; fi
 echo 'Session result audit and sensitive field checks passed'
