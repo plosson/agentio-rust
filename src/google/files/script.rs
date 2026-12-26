@@ -1,4 +1,6 @@
 use super::*;
+mod response;
+use response::Content;
 use std::path::Path;
 use workspace::Kind::Script;
 const TYPES: [(&str, &str); 3] = [("gs", "SERVER_JS"), ("html", "HTML"), ("json", "JSON")];
@@ -44,24 +46,18 @@ fn save(dir: &Path, name: &str, data: &str) -> Result<std::path::PathBuf> {
     Ok(target)
 }
 
-fn file_type(file: &Value) -> &str {
-    file["type"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("SERVER_JS")
-}
-
 fn push(api: &Client, project: &str, files: &[Value]) -> Result<()> {
     let out = Script.request(
         api,
         "PUT",
         &format!("/{}/content", enc(project)),
         json!({"files":files}),
-        "update script content",
+        Content::Write.action(),
     )?;
-    println!("Pushed {} file(s) to {project}", items(&out, "files").len());
-    for f in items(&out, "files") {
-        println!("  {} ({})", text(f, "name"), file_type(f))
+    let updated = Content::Write.files(&out)?;
+    println!("Pushed {} file(s) to {project}", updated.len());
+    for f in &updated {
+        println!("  {} ({})", js_field(f, "name"), js_field(f, "type"))
     }
     Ok(())
 }
@@ -70,7 +66,7 @@ fn list_scripts(a: &Args, drive: &Client) -> Result<()> {
     let kind = "script";
     let mut q = format!("mimeType='application/vnd.google-apps.{kind}' and trashed=false");
     if let Some(parent) = a.get("parent").filter(|p| !p.is_empty()) {
-        q.push_str(&format!(" and '{}' in parents", id(parent)?))
+        q.push_str(&format!(" and '{parent}' in parents"))
     }
     let response = Script.request(
         drive,
@@ -87,8 +83,7 @@ fn list_scripts(a: &Args, drive: &Client) -> Result<()> {
         Value::Null,
         "list script projects",
     )?;
-    let rows = items(&response, "files");
-    workspace::validate_files(rows, "list script projects")?;
+    let rows = response::projects(&response)?;
     if rows.is_empty() {
         println!("No {} found", label.to_lowercase());
         return Ok(());
@@ -99,7 +94,7 @@ fn list_scripts(a: &Args, drive: &Client) -> Result<()> {
         if let Some(p) = f["parents"][0].as_str().filter(|p| !p.is_empty()) {
             print!("  [bound to {p}]")
         }
-        println!("\n    ID: {}", text(f, "id"));
+        println!("\n    ID: {}", js_field(f, "id"));
         opt(f, "modifiedTime", "    Modified");
         println!();
     }
@@ -122,7 +117,7 @@ fn pull_target(a: &Args) -> Result<std::path::PathBuf> {
     crate::attachment::mkdir(&dir)?;
     let clasp = dir.join(".clasp.json");
     if !a.has("force") && clasp.exists() {
-        let old = clasp_config(&clasp)?;
+        let old = clasp_config(&clasp, "existing.scriptId")?;
         let existing = js_field(&old, "scriptId");
         if js_truthy(&old["scriptId"]) && old["scriptId"] != a.arg(0)? {
             return Err(invalid(format!(
@@ -133,10 +128,14 @@ fn pull_target(a: &Args) -> Result<std::path::PathBuf> {
     }
     Ok(dir)
 }
-fn clasp_config(path: &Path) -> Result<Value> {
+fn clasp_config(path: &Path, expression: &str) -> Result<Value> {
     let raw = workspace::input_file(path)?;
-    serde_json::from_str(&raw)
-        .map_err(|e| Error("UNKNOWN_ERROR", services::json_parse_error(&raw, &e)))
+    let config: Value = serde_json::from_str(&raw)
+        .map_err(|e| Error("UNKNOWN_ERROR", services::json_parse_error(&raw, &e)))?;
+    if config.is_null() {
+        return Err(js_missing_object(Some(&config), expression));
+    }
+    Ok(config)
 }
 
 fn collect_files(dir: &Path) -> Result<Vec<Value>> {
@@ -222,7 +221,7 @@ pub(super) fn prepare(a: &mut Args) -> Result<()> {
                         dir.display()
                     )));
                 }
-                let cfg = clasp_config(&clasp)?;
+                let cfg = clasp_config(&clasp, "config.scriptId")?;
                 let project = text(&cfg, "scriptId");
                 if project.is_empty() {
                     return Err(invalid(".clasp.json missing scriptId field"));
@@ -236,14 +235,8 @@ pub(super) fn prepare(a: &mut Args) -> Result<()> {
     Ok(())
 }
 fn content(api: &Client, path: &str) -> Result<Vec<Value>> {
-    let response = Script.request(api, "GET", path, Value::Null, "get script content")?;
-    Ok(items(&response, "files")
-        .iter()
-        .map(|f| {
-            let ty = file_type(f);
-            json!({"name":text(f,"name"),"type":ty,"source":text(f,"source")})
-        })
-        .collect())
+    let response = Script.request(api, "GET", path, Value::Null, Content::Read.action())?;
+    Content::Read.files(&response)
 }
 // Project IDs are opaque SDK path parameters. In particular, never turn a
 // pasted URL into a different target for a destructive operation.
@@ -302,8 +295,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
             } else {
                 "get script project metadata"
             };
-            workspace::required(&v["scriptId"], "script ID", action)?;
-            let sid = text(&v, "scriptId");
+            let sid = response::project_id(&v, action)?;
             println!("Script ID: {sid}\nTitle: {}", title(&v));
             for (k, l) in [
                 ("parentId", "Bound to"),
@@ -325,11 +317,11 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                     Value::Null,
                     "get script project metadata",
                 )?;
-                workspace::required(&v["scriptId"], "script ID", "get script project metadata")?;
+                let sid = response::project_id(&v, "get script project metadata")?;
                 eprintln!(
                     "About to delete script project: {} ({})\nPass --force to confirm.",
                     title(&v),
-                    text(&v, "scriptId")
+                    sid
                 );
                 return Ok(());
             }
@@ -353,11 +345,17 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                     .find(|(_, t)| *t == ty)
                     .ok_or_else(|| invalid("Unknown script file type"))?
                     .0;
-                let name = format!("{}.{ext}", text(f, "name"));
+                let name = format!("{}.{ext}", js_field(f, "name"));
                 if paths::normalized(dir.join(&name)) == dir.join(".clasp.json") {
                     return Err(invalid("Invalid script name"));
                 }
-                let target = save(&dir, &name, text(f, "source"))?;
+                let source = f["source"].as_str().ok_or_else(|| {
+                    Error(
+                        "UNKNOWN_ERROR",
+                        r#"The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView"#.into(),
+                    )
+                })?;
+                let target = save(&dir, &name, source)?;
                 lines.push(format!("  {} ({ty})", target.display()));
             }
             save(
@@ -383,7 +381,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                 let Some(i) = found else {
                     let names = files
                         .iter()
-                        .map(|f| text(f, "name"))
+                        .map(|f| js_field(f, "name"))
                         .collect::<Vec<_>>()
                         .join(", ");
                     let names = if names.is_empty() { "(empty)" } else { &names };
@@ -394,7 +392,13 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
                         ),
                     ));
                 };
-                print!("{}", text(&files[i], "source"));
+                let source = files[i]["source"].as_str().ok_or_else(|| {
+                    Error(
+                        "UNKNOWN_ERROR",
+                        "write() expects a string, ArrayBufferView, or ArrayBuffer".into(),
+                    )
+                })?;
+                print!("{source}");
             } else {
                 let src = a
                     .get("source")

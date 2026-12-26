@@ -49,7 +49,12 @@ export async function compareGoogle(
   const original=snapshot();
   let expected="", expectedErr="";
   const write=process.stdout.write;
-  if(argv[0]==="gdrive" || (argv[0]==="gscript" && argv[1]==="get"))process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
+  if(argv[0]==="gdrive" || (argv[0]==="gscript" && argv[1]==="get"))process.stdout.write=((s)=>{
+    // Let Bun reject a malformed script source instead of coercing it to text.
+    if(argv[0]==="gscript" && typeof s!=="string")return write.call(process.stdout,s);
+    expected+=s;
+    return true;
+  }) as typeof write;
   const log=console.log, error=console.error;
   const exit=process.exit;
   const stopped=Symbol();
@@ -58,7 +63,7 @@ export async function compareGoogle(
   console.error=(s="")=>{expectedErr+=s+"\n"};
   console.log=(s="")=>{expected+=s+"\n"};
   try {await program.parseAsync(argv,{from:"user"});}
-  catch(e) {if(e!==stopped){const native=e.syscall || (["gchat","gdocs","gtasks","gdrive"].includes(argv[0]) && e instanceof TypeError) || (argv[0]==="gscript" && e instanceof SyntaxError);if(!e.code && !native)throw e; expected+=(native && !(e instanceof errors.CliError)?"UNKNOWN_ERROR":e.code)+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";}}
+  catch(e) {if(e!==stopped){const native=e.syscall || (["gchat","gdocs","gtasks","gdrive","gscript"].includes(argv[0]) && e instanceof TypeError) || (argv[0]==="gscript" && e instanceof SyntaxError);if(!e.code && !native)throw e; expected+=(native && !(e instanceof errors.CliError)?"UNKNOWN_ERROR":e.code)+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";}}
   finally {process.exit=exit;process.stdout.write=write;console.log=log;console.error=error;}
   if(argv[0]==="gchat" && process.exitCode){expectedCode=Number(process.exitCode);process.exitCode=0;}
   // Bun writes a replacement character for a lone surrogate when a

@@ -17,6 +17,19 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.includes("/"+id))return Response.json({error:{message:"Fixture failure"}},{status});
   }
   if(req.method==="DELETE")return new Response(null,{status:204});
+  const malformed:Record<string,unknown>={nullbody:null,badfiles:{files:{}},nullrow:{files:[files[0],null]}};
+  if(path.endsWith("/files")){
+    const id=Object.keys(malformed).find(id=>u.searchParams.get("q")?.includes("'"+id+"'"));
+    if(id)return Response.json(id==="nullrow"?{files:[{id:"first"},null]}:malformed[id]);
+  }
+  for(const [id,payload] of Object.entries(malformed)){
+    if(path.endsWith("/"+id+"/content")||path.endsWith("/write-"+id+"/content")&&body)return Response.json(payload);
+  }
+  if(path.endsWith("/nullbody")||body?.title==="Null project")return Response.json(null);
+  if(path.endsWith("/unusual/content"))return Response.json(body??{files:[{name:23,type:true,source:7},{name:"Code",type:"SERVER_JS",source:"old"}]});
+  if(path.endsWith("/falsey/content"))return Response.json(body??{files:[{name:"Code",type:"",source:false}]});
+  if(path.endsWith("/badsource/content"))return Response.json({files:[{name:"Code",source:123}]});
+  if(path.endsWith("/extra/content"))return Response.json(body??{files:[{...files[0],lastModifyUser:{email:"person@example.org"}},{name:"Unknown",type:"OTHER",source:"keep"}]});
   if(path.endsWith("/files") && u.searchParams.get("pageSize")==="13")return Response.json({files:[{id:"first"},{id:null}]});
   if(path.endsWith("/files"))return Response.json({files:[{id:"work",parents:["sheet"],modifiedTime:"2025"},{id:"two",name:"Sample"}]});
   if(path.endsWith("/nested/content"))return Response.json({files:[{name:"lib/Utils",type:"SERVER_JS",source:"// helper"}]});
@@ -39,7 +52,36 @@ async function check(args:string[],options={}){
 }
 try{
   const dir=mkdtempSync("/tmp/script-"),clasp=dir+"/.clasp.json";
+  writeFileSync(clasp,"null");
+  await check(["pull","work",dir],{invalid:true});
+  await check(["push",dir],{invalid:true});
+  assert.equal(readFileSync(clasp,"utf8"),"null");
+  unlinkSync(clasp);
+  await check(["get","badsource","Code"]);
+  await check(["get","falsey","Code"]);
+  await check(["put","falsey","New","--source","extra"]);
+  const badsource=mkdtempSync("/tmp/script-source-");
+  await check(["pull","badsource",badsource]);
+  assert(!existsSync(badsource+"/Code.gs")&&!existsSync(badsource+"/.clasp.json"));
+  for(const id of ["nullbody","badfiles","nullrow"]){
+    await check(["list","--parent",id]);
+    await check(["get",id,"Code"]);
+    await check(["put",id,"Code","--source","new"]);
+    await check(["put","write-"+id,"Code","--source","new"]);
+    const dest=mkdtempSync("/tmp/script-pull-");
+    writeFileSync(dest+"/Code.gs","original");
+    writeFileSync(dest+"/.clasp.json",JSON.stringify({scriptId:"old"}));
+    const unchanged=()=>{
+      assert.equal(readFileSync(dest+"/Code.gs","utf8"),"original");
+      assert.deepEqual(JSON.parse(readFileSync(dest+"/.clasp.json","utf8")),{scriptId:"old"});
+    };
+    await check(["pull",id,dest,"--force"],{resetFiles:unchanged});
+    unchanged();
+  }
   for(const args of [
+    ["list","--parent","book:1"],["list","--parent","https://docs.google.com/spreadsheets/d/book/edit"],
+    ["metadata","nullbody"],["delete","nullbody"],["create","--title","Null project"],
+    ["put","extra","Code","--source","new"],["put","unusual","Code","--source","new"],["get","unusual","Other"],
     ["list","--limit","100000000000000000000"],["list","--limit","\ufeff2items"],["list"],["list","--limit","200","--parent","sheet"],["create","--title","Demo"],["create","--title","Demo","--parent","sheet"],
     ["list","--parent",""],["list","--limit","-3"],
     ["list","--limit","13"],["metadata","noid"],["delete","noid"],["create","--title","No ID"],
@@ -91,6 +133,7 @@ try{
   writeFileSync(dir+"/ignored.txt","notes");
   mkdirSync(dir+"/subdir.gs");
   await check(["push",dir]);
+  for(const id of ["write-nullbody","write-badfiles","write-nullrow"])await check(["push",dir,"--id",id]);
   writeFileSync(dir+"/Extra.GS",new Uint8Array([0x41,0xff,0x42]));
   writeFileSync(dir+"/Page.Html","html");
   symlinkSync("Code.gs",dir+"/Alias.gs");
