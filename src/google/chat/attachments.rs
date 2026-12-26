@@ -562,45 +562,11 @@ pub(super) fn upload_all(api: &Client, sid: &str, paths: &[String]) -> Result<Ve
     }
     // Return the first failure without waiting for a stalled sibling. Workers
     // can only upload media. The caller alone can publish the final message.
-    let jobs = paths
-        .iter()
-        .cloned()
-        .enumerate()
-        .collect::<std::collections::VecDeque<_>>();
-    let queue = Arc::new(Mutex::new(jobs));
-    let (tx, rx) = mpsc::channel();
-    for _ in 0..paths.len().min(8) {
-        let tx = tx.clone();
-        let queue = queue.clone();
-        let base = api.base.to_owned();
-        let sid = sid.to_owned();
-        let token = zeroize::Zeroizing::new(api.token()?.to_owned());
-        std::thread::Builder::new().spawn(move || {
-            let api = Client {
-                base: &base,
-                token: Some(Cow::Borrowed(&token)),
-            };
-            loop {
-                let Some((index, name)) = queue.lock().unwrap().pop_front() else {
-                    break;
-                };
-                let result = upload(&api, &sid, &name);
-                if result.is_err() {
-                    queue.lock().unwrap().clear();
-                    let _ = tx.send((index, result));
-                    break;
-                }
-                if tx.send((index, result)).is_err() {
-                    break;
-                }
-            }
-        })?;
-    }
-    drop(tx);
+    api.token()?;
+    let sid = sid.to_owned();
     let mut refs = vec![Value::Null; paths.len()];
-    for _ in paths {
-        let (index, result) = rx.recv().map_err(|_| error("Attachment upload stopped"))?;
-        refs[index] = result?;
+    for (index, reference) in api.concurrent(paths, move |api, name, _| upload(api, &sid, name))? {
+        refs[index] = reference;
     }
     Ok(refs)
 }

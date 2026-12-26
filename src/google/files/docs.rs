@@ -197,20 +197,10 @@ fn inspect(api: &Client, drive: &Client, file: &str) -> Result<(Value, usize)> {
     let (tx, rx) = std::sync::mpsc::channel();
     let launch = |client: &Client, check: fn(&Client, &str) -> Result<Inspection>| -> Result<()> {
         let tx = tx.clone();
-        let base = client.base.to_owned();
-        let token = client
-            .token
-            .as_deref()
-            .map(|s| zeroize::Zeroizing::new(s.to_owned()));
         let file = file.to_owned();
-        std::thread::Builder::new().spawn(move || {
-            let client = Client {
-                base: &base,
-                token: token.as_ref().map(|t| Cow::Borrowed(t.as_str())),
-            };
-            let _ = tx.send(check(&client, &file));
-        })?;
-        Ok(())
+        client.spawn_worker(move |client| {
+            let _ = tx.send(check(client, &file));
+        })
     };
     launch(drive, |client, file| {
         probe(client, file).map(|_| Inspection::Access)

@@ -1,7 +1,14 @@
 use super::*;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-fn retry(client: &Client, method: &str, path: &str, body: &Value, retries: u32) -> Result<Value> {
+fn retry(
+    client: &Client,
+    method: &str,
+    path: &str,
+    body: &Value,
+    retries: u32,
+    stop: Option<&workers::Cancellation>,
+) -> Result<Value> {
     let mut attempt = 0;
     loop {
         let (status, error) = match client.request_with_codes(method, path, body.clone()) {
@@ -25,56 +32,46 @@ fn retry(client: &Client, method: &str, path: &str, body: &Value, retries: u32) 
             }
             _ => return Err(error),
         };
-        std::thread::sleep(Duration::from_millis(delay));
+        let delay = Duration::from_millis(delay);
+        if let Some(stop) = stop {
+            if stop.cancelled_during(delay) {
+                return Err(error);
+            }
+        } else {
+            std::thread::sleep(delay);
+        }
         attempt += 1;
     }
 }
 
+fn thread_messages(
+    client: &Client,
+    id: &str,
+    retries: u32,
+    stop: &workers::Cancellation,
+) -> Result<Vec<Value>> {
+    let path = format!("/threads/{}?format=minimal", enc(id));
+    let thread = match retry(client, "GET", &path, &Value::Null, retries, Some(stop)) {
+        Err(Error("NOT_FOUND", _)) => return Ok(vec![]),
+        other => other?,
+    };
+    let mut ids = Vec::new();
+    for row in message_rows(&thread)? {
+        response::present(row, "m.id")?;
+        if js_truthy(&row["id"]) {
+            ids.push(row["id"].clone())
+        }
+    }
+    Ok(ids)
+}
+
 fn expand(client: &Client, ids: &[String], retries: u32) -> Result<Vec<Value>> {
-    let mut messages = vec![];
-    let queue = std::sync::Mutex::new(ids.iter());
-    std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        for _ in 0..ids.len().min(8) {
-            let tx = tx.clone();
-            let queue = &queue;
-            scope.spawn(move || {
-                loop {
-                    let Some(id) = queue.lock().unwrap().next() else {
-                        break;
-                    };
-                    let path = format!("/threads/{}?format=minimal", enc(id));
-                    let thread = match retry(client, "GET", &path, &Value::Null, retries) {
-                        Err(Error("NOT_FOUND", _)) => continue,
-                        other => other,
-                    };
-                    let result = thread
-                        .and_then(|thread| {
-                            let mut ids = Vec::new();
-                            for row in message_rows(&thread)? {
-                                response::present(row, "m.id")?;
-                                if js_truthy(&row["id"]) {
-                                    ids.push(row["id"].clone());
-                                }
-                            }
-                            Ok(ids)
-                        })
-                        .map_err(|Error(_, msg)| {
-                            Error("API_ERROR", format!("Failed to expand thread {id}: {msg}"))
-                        });
-                    let failed = result.is_err();
-                    if tx.send(result).is_err() || failed {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(tx);
-        for response in rx {
-            messages.extend(response?);
-        }
-        Ok(messages)
-    })
+    let threads = client.concurrent(ids, move |client, id, stop| {
+        thread_messages(client, id, retries, stop).map_err(|Error(_, msg)| {
+            Error("API_ERROR", format!("Failed to expand thread {id}: {msg}"))
+        })
+    })?;
+    Ok(threads.into_iter().flat_map(|(_, ids)| ids).collect())
 }
 
 pub(super) fn run(client: Option<&Client>, a: &Args, op: &str) -> Result<()> {
@@ -165,7 +162,7 @@ pub(super) fn run(client: Option<&Client>, a: &Args, op: &str) -> Result<()> {
         req["ids"] = json!(slice);
         let tag = format!("[{op}] chunk {}/{count} ({} ids)", index + 1, slice.len());
         let start = Instant::now();
-        let result = retry(client, "POST", "/messages/batchModify", &req, retries);
+        let result = retry(client, "POST", "/messages/batchModify", &req, retries, None);
         let ms = start.elapsed().as_millis();
         match result {
             Ok(_) => {

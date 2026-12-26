@@ -17,6 +17,13 @@ const invalidPages:Record<string,unknown>={
 // request arrives. Hold the first response until both requests are logged.
 const heldReads=new Set<()=>void>();
 let expiredReads=0;
+function holdRead(){
+  return new Promise<void>(resolve=>{
+    const finish=()=>{clearTimeout(timer);heldReads.delete(finish);resolve()};
+    const timer=setTimeout(()=>{expiredReads++;finish()},5000);
+    heldReads.add(finish);
+  });
+}
 let slowRead:"filter"|"labels"|"second"|undefined;
 let paired=false, pairs=0, release:(()=>void)|undefined;
 async function pairReads(){
@@ -83,11 +90,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(delay){
     const labels=path.endsWith("/labels");
     const slow=delay==="second"?position===2:delay==="labels"?labels:!labels;
-    if(slow)await new Promise<void>(resolve=>{
-      const finish=()=>{clearTimeout(timer);heldReads.delete(finish);resolve()};
-      const timer=setTimeout(()=>{expiredReads++;finish()},5000);
-      heldReads.add(finish);
-    });
+    if(slow)await holdRead();
     return Response.json({error:{message:slow?"Delayed failure":"First failure"}},{status:403});
   }
   if(path.includes("/missing")||path.includes("/locked")||u.searchParams.get("q")==="bad")
@@ -134,6 +137,17 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.includes("/threads/")){
     const id=path.split("/").pop()!;
     if(Object.hasOwn(replyThreads,id))return Response.json(replyThreads[id]);
+    if(id.startsWith("parallelFail")||id==="parallelHeld"){
+      if(id==="parallelHeld"){
+        await holdRead();
+        return Response.json({messages:[{id:"not-to-be-modified"}]});
+      }
+      // Fail only after both requests are in flight, independent of dispatch order.
+      const deadline=Date.now()+2000;
+      while(calls.length<3 && Date.now()<deadline)await Bun.sleep(2);
+      if(id==="parallelFailPage")return Response.json({messages:[{id:"skip"},null]});
+      return Response.json({error:{message:"Thread unavailable"}},{status:403});
+    }
     if(id.startsWith("parallel")){
       // Hold the first wave open to measure the worker limit. The first
       // request returns last so the write must follow completion order.
@@ -207,6 +221,16 @@ try{
     }
   });
   assert.equal(peak,8,"Rust expansion concurrency");
+  for(const id of ["parallelFailHttp","parallelFailPage"]){
+    try{
+      await check(["label","parallelHeld",id,"--thread","--apply","urgent"]);
+      assert.equal(calls.length,3,"only directory and two thread reads");
+      assert.equal(expiredReads,0,"thread expansion waited for a stalled read");
+      assert.equal(heldReads.size,2,"Bun and Rust returned with a thread read pending");
+    }finally{
+      for(const finish of heldReads)finish();
+    }
+  }
   for(const id of Object.keys(invalidPages)){
     await check(["label",id,"--thread","--apply","urgent"]);
     await check(["search","--query",id,"--ids-only"]);

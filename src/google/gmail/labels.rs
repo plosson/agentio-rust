@@ -106,28 +106,14 @@ fn paired_reads<A: Send + 'static, B: Send + 'static>(
         Left(A),
         Right(B),
     }
-    fn spawn<T: Send + 'static>(
-        client: &Client,
-        tx: std::sync::mpsc::Sender<Result<T>>,
-        read: impl FnOnce(&Client) -> Result<T> + Send + 'static,
-    ) -> Result<()> {
-        let base = client.base.to_owned();
-        let token = client
-            .token
-            .as_deref()
-            .map(|s| zeroize::Zeroizing::new(s.to_owned()));
-        std::thread::Builder::new().spawn(move || {
-            let client = Client {
-                base: &base,
-                token: token.as_ref().map(|s| Cow::Borrowed(s.as_str())),
-            };
-            let _ = tx.send(read(&client));
-        })?;
-        Ok(())
-    }
     let (tx, rx) = std::sync::mpsc::channel();
-    spawn(client, tx.clone(), move |c| left(c).map(Side::Left))?;
-    spawn(client, tx, move |c| right(c).map(Side::Right))?;
+    let first = tx.clone();
+    client.spawn_worker(move |c| {
+        let _ = first.send(left(c).map(Side::Left));
+    })?;
+    client.spawn_worker(move |c| {
+        let _ = tx.send(right(c).map(Side::Right));
+    })?;
     let mut a = None;
     let mut b = None;
     for response in rx {

@@ -4,6 +4,7 @@ pub mod files;
 pub mod gmail;
 mod response;
 pub mod tasks;
+mod workers;
 use crate::{cli::*, plugins::Context, services};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
