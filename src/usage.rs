@@ -182,15 +182,31 @@ async fn insert(db: &mut SqliteConnection, e: Event<'_>) -> Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
     sqlx::query("INSERT INTO events(ts,service,profile,command,host,key_id,key_name,outcome,refreshed,version) VALUES(?,?,?,?,?,?,?,?,?,?)")
           .bind(now).bind(clean(e.svc,"label")).bind(clean(e.profile,"label")).bind(clean(e.command,"command")).bind(clean(e.host,"host")).bind(clean(e.id,"label")).bind(clean(e.name,"label")).bind(clean(e.outcome,"outcome")).bind(e.refreshed).bind(clean(e.version,"version")).execute(&mut *db).await.map_err(error)?;
-    let mut tx = db.begin().await.map_err(error)?;
-    let due = sqlx::query("INSERT INTO meta(name,value) VALUES ('pruned',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value WHERE meta.value<=?")
-            .bind(now).bind(now - DAY).execute(&mut *tx).await.map_err(error)?;
-    if due.rows_affected() != 0 {
+    // Keep the event committed even if maintenance fails. Serialize the
+    // timestamp check and cleanup so simultaneous writers prune only once.
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await.map_err(error)?;
+    // SQLite permits text and blobs in INTEGER columns. Its native ordering
+    // puts both above numbers, which can suppress retention indefinitely.
+    // Bun coerces text to a number and treats an invalid date as due.
+    let last =
+        sqlx::query("SELECT value FROM meta WHERE name='pruned' AND typeof(value) <> 'blob'")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(error)?
+            .map(|row| crate::sql::sqlite(&row, 0))
+            .transpose()?;
+    if !last
+        .as_ref()
+        .and_then(numeric_value)
+        .is_some_and(|stamp| now as f64 - stamp < DAY as f64)
+    {
         sqlx::query("DELETE FROM events WHERE ts < ?")
             .bind(now - 90 * DAY)
             .execute(&mut *tx)
             .await
             .map_err(error)?;
+        sqlx::query("INSERT INTO meta(name,value) VALUES ('pruned',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value")
+            .bind(now).execute(&mut *tx).await.map_err(error)?;
     }
     tx.commit().await.map_err(error)
 }
@@ -439,7 +455,13 @@ pub fn report(path: &Path, a: &Args) -> Result<()> {
             let time = iso[..16].replace('T', " ");
             let label = r["group"]
                 .as_str()
-                .ok_or_else(|| js_missing_object(r.get("group"), "s.replace"))?
+                .ok_or_else(|| {
+                    if r["group"].is_null() {
+                        js_missing_object(r.get("group"), "s.replace")
+                    } else {
+                        Error("UNKNOWN_ERROR", r#"s.replace is not a function. (In 's.replace(/[\r\n\t]/g, " ")', 's.replace' is undefined)"#.into())
+                    }
+                })?
                 .replace(['\r', '\n', '\t'], " ");
             lines.push(format!("{count:>6}  {rate:>6}  {time}  {label}"));
         }

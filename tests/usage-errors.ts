@@ -50,6 +50,57 @@ try{
       reports(String(ts));
       reports(String(ts),"day");
     }
+    // A nonnumeric marker must not silently disable the retention window.
+    // Seed each implementation separately because cleanup changes the store.
+    const now=Date.now(),day=86400000;
+    const setStamp=db.prepare("UPDATE meta SET value=? WHERE name='pruned'");
+    for(const [stamp,due] of [
+      ["bad timestamp",true],["",true],[new Uint8Array([0,2]),true],
+      ["0x"+now.toString(16),false],["0x1",true],[now-2*day,true],[now,false],
+    ] as const){
+      for(const reference of [true,false]){
+        db.exec("DELETE FROM events");
+        insert.run(now-91*day);
+        insert.run(now-89*day);
+        setStamp.run(stamp);
+        const result=run(reference,["secrets","list"]);
+        assert.equal(result.code,0,result.err);
+        assert(!result.err.includes("usage not recorded"));
+        const rows=db.query("SELECT ts FROM events WHERE service='notes' ORDER BY ts").all();
+        assert.deepEqual(rows,due?[{ts:now-89*day}]:[{ts:now-91*day},{ts:now-89*day}]);
+        const saved=db.query("SELECT value FROM meta WHERE name='pruned'").get().value;
+        if(due)assert(typeof saved==="number"&&saved>=now);
+        else assert.equal(saved,stamp);
+      }
+      count++;
+    }
+    // Maintenance errors leave the event committed and the marker due.
+    // Once SQLite permits deletion again the next read retries cleanup.
+    for(const reference of [true,false]){
+      db.exec("DELETE FROM events");
+      insert.run(now-91*day);
+      setStamp.run(0);
+      db.exec("CREATE TRIGGER keep_history BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'history busy'); END");
+      try{
+        const result=run(reference,["secrets","list"]);
+        assert.equal(result.code,0,result.err);
+        assert.match(result.err,/usage not recorded: history busy/);
+        assert.equal(db.query("SELECT value FROM meta WHERE name='pruned'").get().value,0);
+        assert.equal(db.query("SELECT COUNT(*) AS n FROM events").get().n,2);
+      }finally{db.exec("DROP TRIGGER keep_history")}
+      assert.equal(run(reference,["secrets","list"]).code,0);
+      assert.deepEqual(db.query("SELECT service FROM events").all(),[{service:"secrets"},{service:"secrets"}]);
+      assert(db.query("SELECT value FROM meta WHERE name='pruned'").get().value>=now);
+    }
+    count++;
+    setStamp.finalize();
+    // JSON keeps SQLite's binary value. A table cannot format it as a label.
+    for(const [column,by] of [["command","command"],["key_name","key"],["service","service"]]){
+      db.exec("DELETE FROM events");
+      insert.run(now);
+      db.exec("UPDATE events SET "+column+"=x'4142'");
+      reports("binary "+column,by);
+    }
     // Fail on the second group after formatting a valid first row.
     db.exec("DELETE FROM events");
     insert.run(Date.now());
