@@ -218,58 +218,85 @@ fn content(node: Node<'_, '_>, key: &str) -> String {
     out
 }
 
+// JavaScript's (?:.|\n) accepts LF but excludes the other three line
+// terminators. A block replacement also requires a non-LF after '>', so
+// its lazy match can extend past several closing brackets.
+fn strip_tags(s: &str, blocks: bool) -> String {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut cursor = 0;
+    let mut consumed = 0;
+    'tags: while let Some(offset) = s[cursor..].find('<') {
+        let start = cursor + offset;
+        cursor = start + 1;
+        if blocks {
+            let tail = s[cursor..].strip_prefix('/').unwrap_or(&s[cursor..]);
+            if start == consumed
+                || s.as_bytes()[start - 1] == b'\n'
+                || ![
+                    "h",
+                    "br",
+                    "p",
+                    "ul",
+                    "ol",
+                    "li",
+                    "blockquote",
+                    "section",
+                    "table",
+                    "tr",
+                    "div",
+                ]
+                .iter()
+                .any(|prefix| tail.starts_with(prefix))
+            {
+                continue;
+            }
+        }
+        // Each candidate scans only to a successful match or a hard
+        // boundary. No later '<' within a failed span can succeed either.
+        loop {
+            let Some(offset) = s[cursor..].find(['>', '\r', '\u{2028}', '\u{2029}']) else {
+                break 'tags;
+            };
+            let end = cursor + offset;
+            let ch = s[end..].chars().next().unwrap();
+            cursor = end + ch.len_utf8();
+            if ch != '>' {
+                break;
+            }
+            if blocks {
+                let Some(next) = s[cursor..].chars().next().filter(|c| *c != '\n') else {
+                    continue;
+                };
+                out.push_str(&s[copied..start]);
+                out.push('\n');
+                // The regexp consumes one UTF-16 unit on each side.
+                // A supplementary character still has a second unit
+                // available as the prefix of the next replacement.
+                if next.len_utf16() == 1 {
+                    cursor += next.len_utf8();
+                    consumed = cursor;
+                }
+            } else {
+                out.push_str(&s[copied..start]);
+            }
+            copied = end + 1;
+            break;
+        }
+    }
+    out.push_str(&s[copied..]);
+    out
+}
+
 fn snippet(s: &str) -> String {
-    // Match the parser's block boundary substitution first. Each match consumes
-    // both adjacent characters, even when the next character starts another tag.
-    let mut spaced = String::new();
-    let mut from = 0;
-    for (pos, _) in s.match_indices('<') {
-        if pos <= from || s.as_bytes()[pos - 1] == b'\n' {
-            continue;
-        }
-        let tail = s[pos + 1..].strip_prefix('/').unwrap_or(&s[pos + 1..]);
-        if ![
-            "h",
-            "br",
-            "p",
-            "ul",
-            "ol",
-            "li",
-            "blockquote",
-            "section",
-            "table",
-            "tr",
-            "div",
-        ]
-        .iter()
-        .any(|prefix| tail.starts_with(prefix))
-        {
-            continue;
-        }
-        let Some(end) = s[pos..].find('>').map(|n| pos + n + 1) else {
-            break;
-        };
-        let Some(next) = s[end..].chars().next().filter(|c| *c != '\n') else {
-            continue;
-        };
-        spaced.push_str(&s[from..pos]);
-        spaced.push('\n');
-        spaced.push(next);
-        from = end + next.len_utf8();
-    }
-    spaced.push_str(&s[from..]);
-    let mut plain = String::new();
-    let mut rest = spaced.as_str();
-    while let Some((before, after)) = rest.split_once('<') {
-        let Some((_, tail)) = after.split_once('>') else {
-            break;
-        };
-        plain.push_str(before);
-        rest = tail
-    }
-    plain.push_str(rest);
+    let mut plain = if s.contains('<') {
+        strip_tags(&strip_tags(s, true), false)
+    } else {
+        s.to_owned()
+    };
     if plain.contains('&') {
-        plain = scraper::Html::parse_fragment(&plain.replace('<', "&lt;"))
+        // HTML parsing normalizes literal CRs, unlike decodeHTML.
+        plain = scraper::Html::parse_fragment(&plain.replace('<', "&lt;").replace('\r', "&#13;"))
             .root_element()
             .text()
             .collect();
@@ -280,6 +307,17 @@ fn snippet(s: &str) -> String {
     } else {
         clean.into()
     }
+}
+
+#[test]
+fn preview_boundaries() {
+    assert_eq!(snippet("one<br>\ntwo<br>three"), "one\nthree");
+    assert_eq!(snippet("a<br>🙂<br>b"), "a\n🙂\nb");
+    assert_eq!(snippet("a<br>x<br>b"), "a\nxb");
+    assert_eq!(snippet("A\r\nB &amp; C"), "A\r\nB & C");
+    assert_eq!(snippet("A<em\r>B</em>"), "A<em\r>B");
+    let incomplete = "Text <p".repeat(20_000);
+    assert_eq!(snippet(&incomplete), incomplete);
 }
 
 fn iso(raw: &str) -> Option<String> {
@@ -366,7 +404,13 @@ fn parse_root(root: Node<'_, '_>) -> Result<Feed> {
             // Feed metadata also resolves the self link, even when the CLI
             // displays the URL it discovered instead.
             atom_link(root, "self", 1)?;
-            feed.updated = field(root, "updated");
+            // Atom copies the entire updated element, without unwrapping
+            // an xml2js object containing attributes and text.
+            feed.updated = if child(root, "updated").is_some_and(structured) {
+                Field::Object
+            } else {
+                field(root, "updated")
+            };
             (root, "entry")
         }
         "rss" | "rdf:RDF"

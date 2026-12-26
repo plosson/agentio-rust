@@ -43,6 +43,31 @@ const richAtom='<feed xmlns="http://www.w3.org/2005/Atom"><title>Layout</title>'
   '<entry><title>External</title><content src="https://example.test/text"/></entry>'+
   '<entry><title>Namespaces</title><content type="xhtml"><section data-a="&quot;" xmlns:m="urn:test" m:title="a > b" data-b="end"><m:x>Yes</m:x></section></content></entry>'+
   '<entry><title>Inline</title><content type="xhtml"><div><a title="a &amp; b &gt; c" href="relative">here</a></div></content></entry></feed>';
+// Multi-line markup passes through rss-parser's two HTML substitutions
+// before character references are decoded. The full article stays intact.
+const excerpts=[
+  "<p>Paris</p>\nBetween <b>bold</b> and plain",
+  "One<br>\nTwo<br>Three",
+  "<p>One</p>\n<p>Two</p>\n<p>Three</p>",
+  "Before<div>\nAfter</div> end",
+  "a<p>\nb<section>c</section> tail",
+  "Leading<h2>\nnew title</h2> after",
+  "🦊<br>🌎<br>last",
+  "One<br>🦊<br>two",
+  "A<p>🌎<p>🙂<p>last",
+  "Text <b>bold</b>\r\n\t<em>after</em>",
+  "Text <b class='a\u2029b'>bold</b> after",
+  "One<p data-a='1\r2'>two</p>three",
+  "One<em data-a='1\u20282'>two</em>three",
+  "A\r\nB\rC &amp; D &eacute;",
+  "A &lt;mark&gt; &#x1f642; &NewLine; Final",
+  "left <span>middle</span> <div>\nend",
+  "Keep </p>\nno following tag",
+  "First\n<br/>Second\n<div>Third</div>",
+  "Story <p>\nsecond</p>\nthird</p> Last",
+  "Link <a\n href='url'>read</a> &amp; more",
+  "<p>First</p>\n\n<!-- split -->Second",
+];
 const brokenLink="<feed><title>Invalid link</title><link>https://site.test</link></feed>";
 const calls:string[][]=[];
 let count=0;
@@ -53,6 +78,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   const hop=Number(u.searchParams.get("hop")??0);
   const redirect=(status:number,location:string)=>new Response(null,{status,headers:{Connection:"close",Location:location}});
   switch(u.pathname){
+    case "/lines":return xml(rss('<item>\r\n<title>About\r\nthis</title>\r\n<guid>id</guid><description>A &amp; B\r\nC\rD</description><content:encoded>AB\r\nCD\rEF</content:encoded></item>',"Daily\r\nNews"));
+    case "/split":return xml(rss('<item><title>Mixed</title><description>Left &lt;<![CDATA[\r\nA &lt; <em>&copy;</em>\r]]>&gt; Right</description></item>'));
+    case "/linesAtom":return xml('<feed>\r\n<title>Daily\r\nNews</title>\r\n<entry><title>Mixed</title><content type="xhtml"><div><p title="A\tB\r\nC">A\r\nB</p></div></content></entry></feed>');
+    case "/paragraphs":return xml(rss(excerpts.map((body,i)=>'<item><title>News '+i+'</title><description><![CDATA['+body+']]></description></item>').join("")));
+    case "/atomParagraphs":return xml('<feed><title>News</title>'+excerpts.map((body,i)=>'<entry><title>News '+i+'</title><content type="html"><![CDATA['+body+']]></content></entry>').join("")+'</feed>');
+    case "/atomUpdated":return xml('<feed><title>Daily</title><updated type="date">2026-03-14T09:00:00Z</updated><entry><title>News</title></entry></feed>');
     case "/entities":return xml(rss('<item><title>&COPY; &eacute; &AMP;</title><guid>chars</guid><description><![CDATA[&copy; &unknown;]]></description></item>', Object.keys(sax.ENTITIES).map(name=>"&"+name+";").join("|")));
     case "/multiline":return calls.length===1?xml(rss()):xml(rss("","First\nEmoji 🕊 </other>"));
     case "/multilineEntity":return calls.length===1?xml(rss()):xml(rss("","First\nEmoji 🕊 &unknown;"));
@@ -146,6 +177,17 @@ async function compare(path:string,op:string,flags:string[]=[],ok=true){
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
   count++;
 }
+for(const path of ["lines","split","linesAtom"]){
+  await compare(path,"info");
+  await compare(path,"articles");
+  await compare(path,"get",[path==="lines"?"id":"Mixed"]);
+}
+for(const path of ["paragraphs","atomParagraphs"]){
+  await compare(path,"articles",["--limit","50"]);
+  for(let i=0;i<excerpts.length;i++)await compare(path,"get",["News "+i]);
+}
+await compare("atomUpdated","info",[],false);
+await compare("atomUpdated","articles");
 for(const path of ["space here","r%C3%A9sum%C3%A9?title=one two","news#fragment"])await compare(path,"info");
 for(const path of ["extendedAtom","extendedRSS"]){
   await compare(path,"articles");
