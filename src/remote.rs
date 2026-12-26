@@ -6,7 +6,7 @@ use std::{env, fs, path::Path, time::Duration};
 use zeroize::Zeroizing;
 
 fn invalid_envelope() -> Error {
-    Error("UNKNOWN_ERROR", r#"null is not an object (evaluating '(await hubCall(hub().url, path, { method: "POST", token: remoteToken(), headers: usageHeaders() })).credentials')"#.into())
+    Error("UNKNOWN_ERROR", r#"null is not an object (evaluating '(await hubCall(hub().url, path, { method: "POST", token: required(remoteToken()), headers: usageHeaders() })).credentials')"#.into())
 }
 pub(crate) struct SdkGrant {
     pub read_only: bool,
@@ -22,8 +22,12 @@ pub struct Hub {
 }
 impl Hub {
     pub fn local_only(&self, command: &str) -> Error {
+        self.remote_mode_error(&format!("`agentio {command}`"))
+    }
+
+    pub(crate) fn remote_mode_error(&self, action: &str) -> Error {
         config(format!(
-            "`agentio {command}` is not available in remote mode\nSuggestion: This machine uses the vault hub at {}. Manage profiles and keys there.",
+            "{action} is not available in remote mode\nSuggestion: This machine uses the vault hub at {}. Manage profiles and keys there.",
             self.url
         ))
     }
@@ -395,10 +399,7 @@ impl Hub {
         if matches!(path.as_slice(), ["profile", "add"] | [_, "profile", "add"])
             && a.has("description")
         {
-            return Err(config(format!(
-                "Setting a profile description is not available in remote mode\nSuggestion: This machine uses the vault hub at {}. Manage profiles and keys there.",
-                self.url
-            )));
+            return Err(self.remote_mode_error("Setting a profile description"));
         }
         match path.as_slice() {
             ["profile", "add"] if ids.contains(&a.arg(0)?) => {

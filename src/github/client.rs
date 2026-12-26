@@ -124,7 +124,7 @@ pub(super) fn exchange(
     Ok(access.to_owned())
 }
 
-pub(super) struct Client<'a> {
+pub(crate) struct Client<'a> {
     agent: ureq::Agent,
     token: &'a str,
 }

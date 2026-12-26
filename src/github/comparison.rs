@@ -1,4 +1,5 @@
 use super::*;
+use crate::plugins::{Context, github_vault};
 
 fn invoke() -> Result<()> {
     let base = std::env::var("GH_FIXTURE").unwrap();
@@ -27,14 +28,7 @@ fn invoke() -> Result<()> {
         credentials: &vault["credentials"]["github"]["demo"],
         read_only: std::env::var_os("GH_READ_ONLY").is_some(),
     };
-    repository(&args)?;
-    if op == "install" {
-        ctx.writable("install secrets")?;
-        let (key, config) = crate::vault::github_export(&vault)?;
-        change(&ctx, &base, Some([&key, &config]))
-    } else {
-        change(&ctx, &base, None)
-    }
+    github_vault::change(&ctx, &base, || crate::vault::github_export(&vault))
 }
 #[test]
 #[ignore = "Docker subprocess with loopback GitHub fixture"]
@@ -74,6 +68,19 @@ fn compare_bun_github_signin() {
     assert!(
         std::process::Command::new("bun")
             .arg("tests/github-signin.ts")
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    )
+}
+
+#[test]
+#[ignore = "Docker with pinned Bun reference"]
+fn compare_bun_github_vault() {
+    assert!(
+        std::process::Command::new("bun")
+            .arg("tests/github-vault.ts")
             .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
             .status()
             .unwrap()

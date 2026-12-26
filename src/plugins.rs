@@ -1,6 +1,7 @@
 //! Shared service host. A remote command and a local command resolve the same
 //! profile and invoke the same handler. Credentials are fetched only on use.
 mod description;
+pub(crate) mod github_vault;
 use crate::google::text;
 use crate::profiles::Detail;
 use crate::{cli::*, elastic, memory, notes, profiles, remote::Hub, secrets, store::Store, vault};
@@ -73,6 +74,7 @@ type Handler = fn(&Context<'_>) -> Result<()>;
 pub type Reauthenticate = fn(&Args, &str, &Value) -> Result<Value>;
 enum CommandHandler {
     Service(Handler),
+    GithubVault,
     // A profile editor validates input before obtaining credentials and
     // writes the resulting profile back through its original backend.
     Profile(fn(Backend, &Args) -> Result<()>),
@@ -316,26 +318,26 @@ pub static REGISTRY: &[Service] = &[
             .with_listing(Detail::Drive)
             .with_prepare(crate::google::files::prepare),
     ),
-    Service::Profile(
-        Plugin::new(
-            "github",
-            crate::github::setup,
-            crate::github::uninstall,
-            crate::github::validate,
-        )
-        .with_description(description::github)
-        .with_listing(Detail::Github)
-        .with_renewal(crate::github::renew)
-        .with_prepare(|a| {
+    Service::Profile(Plugin {
+        id: "github",
+        setup: crate::github::setup,
+        handler: CommandHandler::GithubVault,
+        validate: Validator::Summary(crate::github::validate),
+        describe: Some(description::github),
+        listing: Some(Detail::Github),
+        reauthenticate: Some(crate::github::renew),
+        refresh: None,
+        private_fields: &[],
+        prepare: Some(|a| {
             if matches!(
                 a.path.get(1).map(String::as_str),
                 Some("install" | "uninstall")
             ) {
-                crate::github::repository(a)?;
+                github_vault::repository(a)?;
             }
             Ok(())
         }),
-    ),
+    }),
     Service::Profile(
         Plugin::google_snake("gmail", crate::google::gmail::run)
             .with_prepare(crate::google::gmail::prepare),
@@ -604,14 +606,27 @@ pub(crate) fn no_credentials(svc: &str, id: &str) -> Error {
         ),
     )
 }
-pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
+pub fn dispatch(backend: Backend, a: &Args) -> Result<()> {
     let svc = a.path[0].as_str();
     let plugin = lookup(svc)
         .ok_or_else(|| invalid(format!("No native handler for {}", a.path.join(" "))))?;
-    let handler = match plugin.handler {
-        CommandHandler::Profile(run) => return run(backend, a),
-        CommandHandler::Service(run) => run,
-    };
+    match plugin.handler {
+        CommandHandler::Profile(run) => run(backend, a),
+        CommandHandler::GithubVault => with_context(backend, a, github_vault::run),
+        CommandHandler::Service(run) => with_context(backend, a, |backend, ctx| {
+            // Network calls and long-running commands must not hold the vault writer lock.
+            drop(backend);
+            run(ctx)
+        }),
+    }
+}
+
+fn with_context(
+    mut backend: Backend,
+    a: &Args,
+    run: impl FnOnce(Backend, &Context<'_>) -> Result<()>,
+) -> Result<()> {
+    let svc = a.path[0].as_str();
     let entry = profiles::resolve(backend.data(), svc, a)?;
     let id = vault::name(entry)
         .ok_or_else(|| config("Malformed profile"))?
@@ -651,20 +666,7 @@ pub fn dispatch(mut backend: Backend, a: &Args) -> Result<()> {
         credentials: &credentials,
         read_only,
     };
-    if svc == "github" && ctx.op() == "install" {
-        ctx.writable("install secrets")?;
-        let Backend::Local(store) = &backend else {
-            return Err(config(
-                "Installing GitHub Actions secrets requires a local vault",
-            ));
-        };
-        let (key, encrypted) = vault::github_export(&store.data)?;
-        drop(backend);
-        return crate::github::install(&ctx, &key, &encrypted);
-    }
-    // Network calls and long-running commands must not hold the vault writer lock.
-    drop(backend);
-    handler(&ctx)
+    run(backend, &ctx)
 }
 
 #[test]
