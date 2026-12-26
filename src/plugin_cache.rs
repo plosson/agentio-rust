@@ -1,5 +1,5 @@
 //! Disposable, account-scoped plugin data shared with the Bun client.
-use crate::cli::{Result, config};
+use crate::cli::{Result, config, json_depth_ok, parse_bounded};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -30,7 +30,7 @@ pub fn path(home: &Path, plugin: &str, scope: &str, name: &str) -> Result<PathBu
 }
 
 pub fn read(path: &Path) -> Option<Value> {
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
+    parse_bounded(&fs::read(path).ok()?).ok()
 }
 
 pub fn write(path: &Path, value: &Value) -> Result<()> {
@@ -47,12 +47,32 @@ pub fn write(path: &Path, value: &Value) -> Result<()> {
         return Err(config("Invalid plugin cache directory"));
     }
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    crate::store::private(path, value.to_string().as_bytes(), false)
+    // Wrapping a provider response in a history or directory entry can
+    // add depth. Never replace a readable cache with one we cannot reload.
+    let bytes = value.to_string();
+    if !json_depth_ok(bytes.as_bytes()) {
+        return Err(config("Plugin cache exceeds the JSON nesting limit"));
+    }
+    crate::store::private(path, bytes.as_bytes(), false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_history_preserves_the_previous_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let file = path(home.path(), "higgsfield", "demo", "requests").unwrap();
+        let mut history = Value::Null;
+        for _ in 0..512 {
+            history = Value::Array(vec![history]);
+        }
+        write(&file, &history).unwrap();
+        let wrapped = Value::Array(vec![history]);
+        assert!(write(&file, &wrapped).is_err());
+        assert_eq!(read(&file).unwrap(), wrapped[0]);
+    }
+
     #[test]
     fn cache_paths_are_scoped_and_confined() {
         let home = Path::new("/test");

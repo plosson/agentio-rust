@@ -1,3 +1,4 @@
+import {nestedMetadata} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,mkdirSync,readFileSync,readdirSync,rmSync,statSync,writeFileSync} from "node:fs";
@@ -16,6 +17,7 @@ const calls:any[]=[];
 const bytes=Buffer.from([0,5,0,9,255,1,3]);
 function rows(){
   history++;
+  if(mode==="nestedHistory")return {done:[{...video,extra:nestedMetadata},...added]};
   if(mode==="untitled")return {queue:[{...queued,title:null,id:17}],done:[{...video,title:undefined,filename:null}]};
   if(mode==="badFilename")return {done:[{...video,filename:17}]};
   if(mode==="primitive")return {queue:[42,"",false],done:[video]};
@@ -88,6 +90,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path==="history"&&mode==="sparse")return new Response(JSON.stringify(rows()).replace('"large-bytes"',"9007199254740993"));
   if(path==="history")return Response.json(rows());
   if(path==="add"||path==="delete"){
+    if(mode==="nestedWrite")return Response.json({extra:nestedMetadata,status:"ok"});
+    if(mode==="nestedRefused")return Response.json({extra:nestedMetadata,status:"error",msg:"busy"});
     if(mode==="nullWrite")return Response.json(null);
     if(mode==="arrayError")return Response.json({status:"error",msg:["refused",42]});
     if(mode==="falseError")return Response.json({status:"error",msg:false});
@@ -188,6 +192,9 @@ for(const scenario of ["badQueue","badDone","nullItem","nullHistory"]){
   await compare(["get","fixture:1","--no-wait"],scenario,"",false);
   await compare(["clear","--done"],scenario,"",scenario==="badQueue");
 }
+await compare(["get","fixture:1"],"nestedHistory");
+await compare(["fetch","v"],"nestedWrite");
+await compare(["fetch","v","--json"],"nestedRefused","",false);
 await compare(["get","fixture:1"],"stringTime");
 await compare(["get","fixture:1","--no-wait"],"sameTime","",false);
 await compare([...setup,...user,"--profile","numeric"],"versionNumbers");

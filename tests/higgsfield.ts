@@ -1,4 +1,4 @@
-import {nestedJson} from "./nested-json";
+import {nestedJson,nestedMetadata} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,readFileSync,readdirSync,rmSync,statSync,writeFileSync,mkdirSync} from "node:fs";
@@ -58,6 +58,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(status===502)return new Response("<html>",{status});
     return json({detail:status===422?[{loc:["body","images",1],msg:"missing"},{msg:"bad"}]:status===429?{message:"later"}:"reason"},status);
   }
+  if(mode==="nestedError")return json({extra:nestedMetadata,detail:[{loc:["body","prompt"],msg:"required"}]},422);
   if(mode==="fieldErrors")return json({detail:[{loc:["body",null,"video",2],msg:"missing"},{loc:["body","options"],value:2.0}]},422);
   if(mode==="plain")return new Response(" plain failure ",{status:400});
   if(mode==="invalid")return new Response("not JSON");
@@ -75,6 +76,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const request_id=decodeURIComponent(path.split("/")[2]);
     poll++;
     if(mode==="numbered")return new Response('{"request_id":"job","status":"completed","10":{"url":"'+server.url.origin+'/storage/b.png"},"2":{"url":"'+server.url.origin+'/storage/a.png"}}');
+    if(mode==="nestedFailure")return json({request_id,status:"failed",error:{message:"invalid input",fields:nestedMetadata}});
     if(mode==="structured")return json({request_id,status:"failed",error:{message:"invalid input",fields:["image"]}});
     if(mode==="noStatusId")return json({status:"queued"});
     if(mode==="recovered"&&poll!==5&&poll<10)return json({detail:"unavailable"},503);
@@ -90,6 +92,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   submission++;
   if(mode==="retryBody"&&submission===1)return new Response(JSON.stringify({detail:{message:"busy",retry_after_seconds:0.01}}),{status:429,headers:{"retry-after":"invalid"}});
   if(mode==="retry"&&submission<=2)return json({detail:"busy"},submission===1?429:503);
+  if(mode==="nestedJob")return json({extra:nestedMetadata,request_id:id,status:"queued"});
   if(mode==="typedState")return json({request_id:id,status:7});
   if(mode==="noState")return json({request_id:id});
   if(mode==="missingId")return json({status:"queued"});
@@ -181,6 +184,9 @@ await compare(["upload","missing.png"],"",false);
 for(const scenario of ["putFailed","missingTicket"])await compare(["upload",first],scenario,false);
 for(const args of [submit,["upload",first],["cancel","job"],["delete","job"]])await compare(args,"",false,"","reader");
 await compare([...estimate,"--json"],"",true,"","reader");
+await compare([...submit,"--json"],"nestedJob");
+assert.equal(submission,1);
+await compare([...estimate,"--json"],"nestedError",false);
 await compare([...submit,"--json"],"missingId",false);
 await compare(submit,"429",false);
 await compare(submit,"retry");
@@ -237,6 +243,9 @@ await compare(["status","job","--follow","--json"],"recovered");
 await compare(submit,"retryBody");
 const tracked="job-"+(count-1);
 await compare(["fetch",tracked,"-o",dest,"--json"],"secondFailed",false);
+// A fresh CLI invocation must still be able to read and update the history.
+await compare(["status",tracked,"--json"],"nestedFailure");
+await compare(["list","--json"]);
 await compare(["status",tracked,"--json"],"structured");
 await compare(["status",tracked,"--json"],"noStatusId");
 await compare(["status",tracked,"--follow"],"structured",false);

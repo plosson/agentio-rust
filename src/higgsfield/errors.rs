@@ -44,7 +44,7 @@ impl Failure {
         }
     }
     pub fn http(status: u16, what: &str, raw: &str, header: Option<&str>, key: &str) -> Self {
-        let data = serde_json::from_str::<Value>(raw).unwrap_or_default();
+        let data = parse_bounded(raw.as_bytes()).unwrap_or_default();
         let d = &data["detail"];
         let detail = detail_of(d, raw).replace(key, "[redacted]");
         let (code, msg) = match status {

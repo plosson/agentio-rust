@@ -141,7 +141,7 @@ impl Api<'_> {
         if method == "POST" && data.is_null() {
             return Ok(Value::Null);
         }
-        serde_json::from_str::<Value>(&raw)
+        parse_bounded(raw.as_bytes())
             .ok()
             .filter(|v| v.is_object() || v.is_array())
             .ok_or_else(|| {

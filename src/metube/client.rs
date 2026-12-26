@@ -217,7 +217,7 @@ impl Api {
     fn json(&self, path: &str, data: Value) -> Result<Value> {
         let mut body = self.send(path, &data, None)?;
         let bytes = response_bytes(&mut body, 128 * 1024 * 1024, "MeTube")?;
-        let v: Value = serde_json::from_str(&fetch_text(&bytes)).map_err(|_| {
+        let v: Value = parse_bounded(fetch_text(&bytes).as_bytes()).map_err(|_| {
             Error("API_ERROR", format!("MeTube at {} answered /{path} with something that is not JSON\nSuggestion: Check the profile URL points at MeTube", self.host))
         })?;
         if !data.is_null() && v.is_null() {
@@ -238,7 +238,7 @@ impl Api {
         Ok(v)
     }
     pub fn history(&self, selection: History) -> Result<Vec<Value>> {
-        let v = self.read_history()?;
+        let mut v = self.read_history()?;
         let mut rows = vec![];
         let groups: &[&str] = if selection == History::Done {
             &["done"]
@@ -246,10 +246,13 @@ impl Api {
             &["queue", "pending", "done"]
         };
         for &group in groups {
-            if !v[group].is_null() && !v[group].is_array() {
+            let Some(entries) = v.get_mut(group).filter(|g| !g.is_null()) else {
+                continue;
+            };
+            let Value::Array(entries) = entries.take() else {
                 return Err(selection.invalid_group(group));
-            }
-            for item in items(&v, group) {
+            };
+            for item in entries {
                 if item.is_null() {
                     let field = if selection == History::ByKey {
                         "url"
@@ -263,14 +266,10 @@ impl Api {
                 }
                 // Only named properties are used. Primitives and arrays
                 // have none of the fields read by the MeTube client.
-                let mut x = if item.is_object() {
-                    item.clone()
-                } else {
-                    json!({})
-                };
+                let mut x = if item.is_object() { item } else { json!({}) };
                 x["state"] = if group != "done" {
                     "queued"
-                } else if item["status"] == "finished" {
+                } else if x["status"] == "finished" {
                     "finished"
                 } else {
                     "failed"
