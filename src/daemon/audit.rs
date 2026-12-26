@@ -31,6 +31,14 @@ fn write(json: bool, subsystem: &str, fields: &str) {
     }
 }
 
+pub(super) fn reconcile_failed(json: bool, reason: &str) {
+    write(
+        json,
+        "session",
+        &format!("outcome=reconcile_failed reason={reason}"),
+    );
+}
+
 pub(super) fn session(json: bool, service: &str, name: &str, outcome: &'static str) {
     write(
         json,

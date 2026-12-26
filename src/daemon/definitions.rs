@@ -31,6 +31,9 @@ pub(super) fn route(
     }
     let action = match req.method().as_str() {
         "GET" => {
+            if let Err(error) = vault::check_profile_refs(data) {
+                return error_response(error);
+            }
             let def = &data["config"]["mcp"][id];
             if !def.is_object() || !reached(data, key, id) {
                 return error_response(missing(id));

@@ -431,8 +431,7 @@ fn run(
                     &store.data,
                     &cat["services"],
                     a.pos.first().map(String::as_str)
-                )
-                .ok_or_else(|| invalid("Unknown service"))?
+                )?
             );
             Ok(())
         }

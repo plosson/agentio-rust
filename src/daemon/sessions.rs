@@ -516,6 +516,7 @@ enum Submission {
 }
 
 pub struct Sessions {
+    listing_failed: bool,
     closing: Option<Closing>,
     json: bool,
     permits: Arc<()>,
@@ -530,6 +531,7 @@ impl Sessions {
     pub fn new(json: bool) -> Self {
         Self {
             json,
+            listing_failed: false,
             token: crate::keys::random::<32>(),
             permits: Arc::new(()),
             next: None,
@@ -715,10 +717,23 @@ impl Sessions {
             self.finish_edit();
         }
         let Some(d) = data else {
+            self.listing_failed = false;
             self.failed.clear();
             self.stop_all(home, true);
             return;
         };
+        // An unreadable inventory is not a request to stop or replace a
+        // device. Retry on the next poll and log only once per failure.
+        if (d["config"]["profiles"].get(SERVICE).is_some() || !self.active.is_empty())
+            && let Err(error) = vault::check_profile_refs(d)
+        {
+            if !self.listing_failed {
+                audit::reconcile_failed(self.json, error.message());
+                self.listing_failed = true;
+            }
+            return;
+        }
+        self.listing_failed = false;
         let profiles = items(&d["config"]["profiles"], SERVICE);
         let matches = |id: &str, storage: &str, key: &[u8; 32]| {
             let c = &d["credentials"][SERVICE][id];

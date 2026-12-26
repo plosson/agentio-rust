@@ -134,7 +134,8 @@ fn effective_read_only(key: &Value, entry: &Value) -> bool {
 // An authenticated owner sees the stored description, including an explicit
 // empty string. A machine sees scoped rows with effective access and grant
 // availability, and only nonempty descriptions.
-fn profile_rows(data: &Value, order: &Value, machine: Option<&Value>) -> Vec<Value> {
+fn profile_rows(data: &Value, order: &Value, machine: Option<&Value>) -> Result<Vec<Value>> {
+    vault::check_profile_refs(data)?;
     let mut profiles = vec![];
     let services = data["config"]["profiles"]
         .as_object()
@@ -167,14 +168,20 @@ fn profile_rows(data: &Value, order: &Value, machine: Option<&Value>) -> Vec<Val
             profiles.push(item);
         }
     }
-    profiles
+    Ok(profiles)
 }
-fn list(data: &Value, key: &Value, order: &Value) -> Value {
-    let profiles = profile_rows(data, order, Some(key));
+fn list(data: &Value, key: &Value, order: &Value) -> Result<Value> {
+    let profiles = profile_rows(data, order, Some(key))?;
     let services = definitions::visible(data, &profiles);
-    json!({"profiles":profiles,"services":services,"canManageProfiles":manages(key)})
+    Ok(json!({"profiles":profiles,"services":services,"canManageProfiles":manages(key)}))
 }
 fn error_response(Error(code, detail): Error) -> (u16, Value) {
+    // Plain exceptions have no CLI error code on the hub wire.
+    let code = if code == "UNKNOWN_ERROR" {
+        "API_ERROR"
+    } else {
+        code
+    };
     let status = match code {
         "AUTH_FAILED" => 401,
         "AUTH_EXPIRED" | "TOKEN_EXPIRED" => 409,
@@ -353,7 +360,9 @@ impl State {
             return definitions::route(writer, req, id, data, key, self.json, &self.extensions);
         }
         if path == "/v1/profiles" && method == "GET" {
-            return (200, list(data, key, &self.extensions["services"]));
+            return list(data, key, &self.extensions["services"])
+                .map(|body| (200, body))
+                .unwrap_or_else(error_response);
         }
         let profile = match path
             .strip_prefix("/v1/profiles/")

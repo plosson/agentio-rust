@@ -68,7 +68,7 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
         return list(
             svc,
             a,
-            crate::google::items(&store.data["config"]["profiles"], svc),
+            crate::vault::configured_list(&store.data["config"]["profiles"][svc])?,
             Listing::Local(store),
         );
     }

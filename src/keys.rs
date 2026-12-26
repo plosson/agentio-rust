@@ -194,6 +194,7 @@ fn validate_scope(data: &Value, scope: &Value) -> Result<Value> {
         .ok_or_else(|| {
             invalid("allowedProfiles must be \"*\" or a non-empty list of service/name")
         })?;
+    crate::vault::check_profile_refs(data)?;
     let mut unknown = vec![];
     let mut unique = vec![];
     for pair in refs.iter().filter_map(Value::as_str) {

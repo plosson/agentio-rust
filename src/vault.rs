@@ -115,15 +115,47 @@ pub fn service_order<'a>(
     });
     ids
 }
-pub fn profiles(data: &Value, order: &Value, filter: Option<&str>) -> Option<String> {
-    let profiles = data["config"]["profiles"].as_object()?;
+// config-manager's profilesOf treats falsy legacy lists as empty. A
+// truthy non-array prevents enumeration, even when a later filter would
+// have excluded that service. Import and pruning have stricter rules.
+pub(crate) fn configured_list(list: &Value) -> crate::cli::Result<&[Value]> {
+    if !crate::cli::js_truthy(list) {
+        return Ok(&[]);
+    }
+    list.as_array().map(Vec::as_slice).ok_or_else(|| crate::cli::Error(
+        "UNKNOWN_ERROR",
+        "((await loadConfig()).profiles[service] || []).map is not a function. (In '((await loadConfig()).profiles[service] || []).map(normalizeProfile)', '((await loadConfig()).profiles[service] || []).map' is undefined)".into()
+    ))
+}
+
+// listProfileRefs first loads every list, then reads each profile name.
+// Validate before dispatching checks, printing rows or changing key scopes.
+pub(crate) fn check_profile_refs(data: &Value) -> crate::cli::Result<()> {
+    let mut null_entry = false;
+    for list in data["config"]["profiles"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+    {
+        null_entry |= configured_list(list)?.iter().any(Value::is_null);
+    }
+    if null_entry {
+        return Err(crate::cli::js_missing_object(Some(&Value::Null), "p.name"));
+    }
+    Ok(())
+}
+
+pub fn profiles(data: &Value, order: &Value, filter: Option<&str>) -> crate::cli::Result<String> {
+    check_profile_refs(data)?;
+    let unknown = || crate::cli::invalid("Unknown service");
+    let profiles = data["config"]["profiles"].as_object().ok_or_else(unknown)?;
     let ids = service_order(profiles, order);
     let mut lines = vec![];
     for id in ids {
         if filter.is_some_and(|s| s != id) {
             continue;
         }
-        let mut entries = profiles[id].as_array()?.iter().collect::<Vec<_>>();
+        let mut entries = configured_list(&profiles[id])?.iter().collect::<Vec<_>>();
         if entries.is_empty() {
             continue;
         }
@@ -132,16 +164,16 @@ pub fn profiles(data: &Value, order: &Value, filter: Option<&str>) -> Option<Str
             crate::cli::compare_names(name(a).unwrap_or_default(), name(b).unwrap_or_default())
         });
         for e in entries {
-            let mut line = format!("  {}", name(e)?);
+            let mut line = format!("  {}", name(e).ok_or_else(unknown)?);
             line.push_str(crate::profiles::read_only_marker(e));
             line.push_str(&crate::profiles::description_suffix(e));
             lines.push(line);
         }
     }
     if lines.is_empty() {
-        return Some("No profiles configured.\nAdd one with: agentio profile add <service>".into());
+        return Ok("No profiles configured.\nAdd one with: agentio profile add <service>".into());
     }
-    Some(lines.join("\n"))
+    Ok(lines.join("\n"))
 }
 
 fn export_key(s: &str) -> crate::cli::Result<Zeroizing<String>> {

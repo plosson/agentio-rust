@@ -114,6 +114,12 @@ pub fn list(svc: &str, a: &Args, entries: &[Value], source: Listing<'_>) -> Resu
     let mut sorted: Vec<_> = entries
         .iter()
         .map(|e| {
+            if e.is_null() {
+                return Err(Error(
+                    "UNKNOWN_ERROR",
+                    "Cannot destructure property 'name' from null or undefined value".into(),
+                ));
+            }
             name(e)
                 .map(|id| (id, e))
                 .ok_or_else(|| config("Malformed profile"))

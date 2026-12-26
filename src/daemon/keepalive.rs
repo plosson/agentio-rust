@@ -137,6 +137,14 @@ impl Keepalive {
             }
         }
         if self.next.is_some_and(|t| t <= Instant::now()) {
+            if let Err(error) = vault::check_profile_refs(data) {
+                report(
+                    state.json,
+                    &format!("outcome=aborted reason={}", error.message()),
+                );
+                self.next = Some(Instant::now() + self.gap);
+                return false;
+            }
             self.next = None;
             self.pass = Some(Pass::start(data, &state.extensions["services"]));
         }

@@ -593,8 +593,7 @@ impl Hub {
             }
             ["profile", "list"] => println!(
                 "{}",
-                vault::profiles(&data, &cat["services"], a.pos.first().map(String::as_str))
-                    .ok_or_else(|| invalid("Unknown service"))?
+                vault::profiles(&data, &cat["services"], a.pos.first().map(String::as_str))?
             ),
             [svc, "profile", "list"] => crate::profiles::list(
                 svc,

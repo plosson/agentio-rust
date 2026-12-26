@@ -31,6 +31,7 @@ impl Report {
         test: bool,
         only: Option<(&str, &str)>,
     ) -> Result<Self> {
+        vault::check_profile_refs(data)?;
         let profiles = data["config"]["profiles"]
             .as_object()
             .ok_or_else(|| config("Malformed profiles"))?;
