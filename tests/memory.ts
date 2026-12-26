@@ -233,6 +233,8 @@ for(const scenario of ["duplicate","no-node","missing-fact","null-fact"])
   await compare(["entity","Sam",...main,"--json"],scenario,"",["duplicate","no-node"].includes(scenario));
 for(const scenario of ["bom-error","detail"])await compare(["episodes",...main],scenario,"",false);
 await compare([...forget,"--yes"],"spaces");
+await compare([...forget,"-yy"],"single-edge");
+await compare([...forget,"-y-json"],"single-edge");
 for(const scenario of ["bad-name","bad-fact","object-facts","object-around"])await compare(["entity","Sam",...main],scenario,"",false);
 await compare(["search","Sam",...main],"scalar");
 for(const scenario of ["null-row","number-content"])await compare([...forget,"--yes"],scenario,"",false);

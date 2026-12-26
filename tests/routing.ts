@@ -50,6 +50,23 @@ try{
     "gmail list --limt 2","jira search -h","secrets set EXAMPLE -- --help",
     "gtasks done --help","gcal list --help","whatsapp inbox --help"
   ];
+  // Grouped short flags, values that resemble flags, and literal operands.
+  // Run without a configured vault so no deletion can reach a service.
+  for(const cmd of ["memory forget --ref example","slack canvases delete F000001"]){
+    for(const flags of ["-yy","-yh","-hy","-yq","-yyq","-y-yes","-y-help","-y-json","-y-profile demo",
+        "-y-unknown","-y-","-y- --json","-y -h","-- -yh","--profile -yh","--profile=-yh","-y=1","-y-3","-y-3.5"]){
+      cases.push(cmd+" "+flags);
+    }
+  }
+  for(const flags of ["-tTitle","-t=Title","-t-h","-t -h","-th","-t--json","-t -l -g test","-tA -gB -lC",
+      "-tOne -tTwo","-t","-g --","-ltitle --json","-- -tTitle"]){
+    cases.push("pagerio send sample "+flags);
+  }
+  for(const cmd of ["gmail list","memory forget","slack canvases delete","pagerio send","gtasks list","spotify player queue"]){
+    for(const suffix of ["--help --","-- --help","-- -h","-- --profile demo","-- --bad","-- -1","--xyz --help","--profile -- --help"]){
+      cases.push(cmd+" "+suffix);
+    }
+  }
   for(const c of cases)check(c.split(" "));
   groups(createProgram(),[]);
   assert.equal(run(rust,["vault","init","--no-migrate"]).status,0);

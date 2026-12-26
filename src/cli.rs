@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 pub(crate) mod dates;
 pub(crate) mod paths;
@@ -252,6 +253,42 @@ impl Args {
         args.parse_action(cat, cmd, rest, &key_for, &[])
     }
 
+    // Commander consumes boolean prefixes one at a time, then parses the
+    // suffix as a fresh option (-yh becomes -y -h). Only expand at an option
+    // boundary so required values and operands after -- stay literal.
+    fn expand_short_flags<'a>(
+        &mut self,
+        word: &'a str,
+        options: &[Value],
+        key_for: &impl Fn(&str) -> String,
+    ) -> Cow<'a, str> {
+        let Some(mut suffix) = word.strip_prefix('-') else {
+            return Cow::Borrowed(word);
+        };
+        let original = suffix;
+        while suffix.len() > 1 && !suffix.starts_with('-') {
+            let Some(short) = suffix.get(..1) else { break };
+            let Some(option) = options.iter().find(|opt| {
+                opt["short"].as_str().and_then(|s| s.strip_prefix('-')) == Some(short)
+                    && opt["takesValue"].is_null()
+            }) else {
+                break;
+            };
+            let name = option["long"].as_str().unwrap().trim_start_matches('-');
+            self.supplied.push((name.into(), true));
+            self.flags
+                .entry(key_for(name))
+                .or_default()
+                .push("true".into());
+            suffix = &suffix[1..];
+        }
+        if suffix == original {
+            Cow::Borrowed(word)
+        } else {
+            Cow::Owned(format!("-{suffix}"))
+        }
+    }
+
     fn parse_action(
         mut self,
         cat: &Value,
@@ -269,12 +306,14 @@ impl Args {
         let mut help = false;
         while let Some((&word, tail)) = rest.split_first() {
             rest = tail;
+            let token = args.expand_short_flags(word, options, key_for);
+            let word = token.as_ref();
             if word == "--" {
                 if forwarded.is_empty() {
                     args.pos.extend(rest.iter().map(|s| s.to_string()));
                 } else {
-                    forwarded.push(word);
-                    forwarded.extend_from_slice(rest);
+                    forwarded.push(token);
+                    forwarded.extend(rest.iter().copied().map(Cow::Borrowed));
                 }
                 break;
             }
@@ -282,12 +321,12 @@ impl Args {
                 if forwarded.is_empty() {
                     args.pos.push(word.into());
                 } else {
-                    forwarded.push(word);
+                    forwarded.push(token);
                 }
                 continue;
             }
             if matches!(word, "-h" | "--help") {
-                forwarded.push(word);
+                forwarded.push(token);
                 help = true;
                 continue;
             }
@@ -307,14 +346,14 @@ impl Args {
                 .iter()
                 .find(|o| o["long"] == key || o["short"] == key)
             else {
-                forwarded.push(word);
+                forwarded.push(token);
                 continue;
             };
             let name = opt["long"].as_str().unwrap_or(key).trim_start_matches('-');
             let mut values = vec![];
             if opt["takesValue"].is_null() {
                 if inline.is_some() {
-                    forwarded.push(word);
+                    forwarded.push(token);
                     continue;
                 }
                 values.push("true".into());
@@ -396,6 +435,7 @@ impl Args {
             args.supplied.push((name.into(), bare));
             args.flags.entry(key_for(name)).or_default().extend(values);
         }
+        let forwarded: Vec<&str> = forwarded.iter().map(AsRef::as_ref).collect();
         if !args.pos.is_empty()
             && let Some((child, depth)) = routing::nested_action(cat, path, &args.pos, &forwarded)?
         {

@@ -620,6 +620,8 @@ for(const flags of [[],["--json"]]){
   await canvasCase(["share",canvas,"--to","U02,U01","U02","#news","--level","write"]);
   await canvasCase(["unshare",canvas,"--from","bob@example.org","C01"]);
   await canvasCase(["delete",canvas,"--yes"]);
+  await canvasCase(["delete",canvas,"-yy"]);
+  await canvasCase(["delete",canvas,"-y-json"]);
   await canvasCase(["share",canvas,"--to","U02","#news"],"access",false);
   for(const name of ["none","many"])await canvasCase(["get","#news"],name,false);
   for(const args of [["create"],["create","hello","missing"],["create","title","file","--channel","news"],["rename",canvas," "],

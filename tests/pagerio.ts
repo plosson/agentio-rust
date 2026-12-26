@@ -64,6 +64,8 @@ for(const status of [301,302,303,307,308]){
 await compare(["send","\ufeffhello\ufeff",...main,"--title","\ufefftitle\ufeff","--json"],"bom");
 await compare(["send","test",...main],"bad-byte",false);
 await compare(["send","test","--json",...main],"numbers");
+await compare(["send","hello",...main,"-tTitle","-gTeam","-lhttps://example.org","--json"]);
+await compare(["send","hello",...main,"-t","-yh","-g--json"]);
 await compare(["send","\ufeff",...main],"",false);
 for(const json of [[],["--json"]]){
   await compare(["send",...main,...json]);
