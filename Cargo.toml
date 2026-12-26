@@ -27,7 +27,9 @@ unicode-width = "0.2"
 icu_collator = "2"
 tiny_http = "0.12"
 hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 http-body-util = "0.1"
 subtle = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }

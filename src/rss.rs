@@ -1,15 +1,11 @@
-use crate::{
-    cli::*,
-    services::{FETCH_REDIRECT_LIMIT, RedirectFailure, redirect_chain},
-};
+use crate::cli::*;
 use chrono::{DateTime, Utc};
-use std::time::Duration;
+mod transport;
+use transport::Client;
 
 mod entities;
 mod parse;
 use parse::{Article, Feed, Field};
-
-struct Client(ureq::Agent);
 
 fn parse_error(detail: &str) -> Error {
     Error(
@@ -19,135 +15,6 @@ fn parse_error(detail: &str) -> Error {
 }
 
 impl Client {
-    fn new() -> Self {
-        Self(
-            ureq::Agent::config_builder()
-                .max_redirects(0)
-                .http_status_as_error(false)
-                .build()
-                .into(),
-        )
-    }
-
-    fn fetch(&self, url: &str, html: bool) -> Result<String> {
-        let timed_out = || parse_error("Error: Request timed out after 60000ms");
-        let network = || {
-            Error(
-                "NETWORK_ERROR",
-                format!(
-                    "Cannot reach feed: {url}\nSuggestion: Check the URL and your internet connection"
-                ),
-            )
-        };
-        // The XML reader uses rss-parser's five redirects and one 60s budget.
-        // Discovering an HTML alternate link is a separate fetch request.
-        let mut res = redirect_chain(
-            "GET",
-            url,
-            (!html).then_some(Duration::from_secs(60)),
-            if html { FETCH_REDIRECT_LIMIT } else { 5 },
-            |cause| match cause {
-                RedirectFailure::Limit => parse_error("Error: Too many redirects"),
-                RedirectFailure::Timeout => timed_out(),
-                RedirectFailure::Invalid => network(),
-            },
-            |_, target, _, remaining| {
-                let req = self
-                    .0
-                    .get(target)
-                    .config()
-                    // Only the HTML fetch negotiates compression. The XML
-                    // parser uses node:http with no Accept-Encoding header.
-                    .accept_encoding(if html {
-                        ureq::config::AutoHeaderValue::Default
-                    } else {
-                        ureq::config::AutoHeaderValue::None
-                    })
-                    .timeout_global(remaining)
-                    .build();
-                let req = if html {
-                    req.header("User-Agent", "agentio-rss/1.0")
-                        .header("Accept", "*/*")
-                } else {
-                    req.header("User-Agent", "rss-parser")
-                        .header("Accept", "application/rss+xml")
-                };
-                let mut reply = req.call().map_err(|e| match e {
-                    ureq::Error::Timeout(_) => timed_out(),
-                    _ => network(),
-                })?;
-                // rss-parser follows every 3xx with a nonempty Location.
-                if !html && reply.status().is_redirection() {
-                    if reply
-                        .headers()
-                        .get("location")
-                        .is_some_and(|v| !v.is_empty())
-                    {
-                        *reply.status_mut() = ureq::http::StatusCode::FOUND;
-                    } else {
-                        reply.headers_mut().remove("location");
-                    }
-                }
-                Ok(reply)
-            },
-        )?;
-        let status = res.status();
-        if !status.is_success() {
-            return Err(parse_error(&format!(
-                "Error: Status code {}",
-                status.as_u16()
-            )));
-        }
-        let content_type = res
-            .headers()
-            .get("content-type")
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or_default();
-        // rss-parser captures up to the next whitespace, including any
-        // punctuation attached to the encoding name.
-        let encoding = content_type
-            .match_indices(['c', 'e'])
-            .find_map(|(i, _)| {
-                let suffix = &content_type[i..];
-                let after = suffix
-                    .strip_prefix("charset")
-                    .or_else(|| suffix.strip_prefix("encoding"))?;
-                after
-                    .trim_start()
-                    .strip_prefix('=')?
-                    .split_ascii_whitespace()
-                    .next()
-            })
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let bytes = res
-            .body_mut()
-            .with_config()
-            .limit(64 * 1024 * 1024)
-            .read_to_vec()
-            .map_err(|_| parse_error("Error: Unable to read response"))?;
-        Ok(match encoding.as_str() {
-            // Node's setEncoding converts bytes *to* these alphabets.
-            // Neither can produce an XML opening tag.
-            "base64" | "hex" if !html && !bytes.is_empty() => return Err(parse::bad_xml()),
-            "ascii" if !html => bytes.into_iter().map(|b| char::from(b & 0x7f)).collect(),
-            "iso-8859-1" | "latin1" | "binary" if !html => {
-                bytes.into_iter().map(char::from).collect()
-            }
-            "utf16le" | "ucs2" if !html => String::from_utf16_lossy(
-                &bytes
-                    .chunks_exact(2)
-                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                    .collect::<Vec<_>>(),
-            ),
-            _ => String::from_utf8_lossy(&bytes).into_owned(),
-        })
-    }
-
-    fn read(&self, url: &str) -> Result<Feed> {
-        parse::feed(&self.fetch(url, false)?)
-    }
-
     fn discover(&self, input: &str) -> Result<String> {
         let mut base = input.trim_matches(js_space).to_owned();
         if !base.starts_with("http://") && !base.starts_with("https://") {
@@ -159,7 +26,7 @@ impl Client {
         if self.read(&base).is_ok() {
             return Ok(base);
         }
-        if let Ok(html) = self.fetch(&base, true)
+        if let Ok(html) = self.html(&base)
             && let Some(link) = advertised(&html, &base)
             && self.read(&link).is_ok()
         {
@@ -312,7 +179,7 @@ impl Article {
 }
 
 pub fn run(a: &Args, op: &str) -> Result<()> {
-    let client = Client::new();
+    let client = Client::new()?;
     let input = a.arg(0)?;
     let (url, feed) = client.get_info(input)?;
     match op {

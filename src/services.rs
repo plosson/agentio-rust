@@ -145,7 +145,7 @@ pub(crate) enum RedirectFailure {
 
 // Clients with their own retry or timeout diagnostics supply an error mapper.
 // An unbounded timeout is used only for transfers without a deadline.
-pub(crate) fn redirect_chain<E>(
+pub(crate) fn redirect_chain<E, B>(
     mut method: &str,
     raw: &str,
     timeout: Option<Duration>,
@@ -156,8 +156,8 @@ pub(crate) fn redirect_chain<E>(
         &str,
         bool,
         Option<Duration>,
-    ) -> std::result::Result<ureq::http::Response<ureq::Body>, E>,
-) -> std::result::Result<ureq::http::Response<ureq::Body>, E> {
+    ) -> std::result::Result<ureq::http::Response<B>, E>,
+) -> std::result::Result<ureq::http::Response<B>, E> {
     let mut authorized = true;
     let offline = || fail(RedirectFailure::Invalid);
     let mut url = url::Url::parse(raw).map_err(|_| offline())?;
@@ -445,7 +445,7 @@ fn redirect_chain_never_restores_credentials_or_replays_foreign_writes() {
 #[test]
 fn redirect_deadlines_and_hop_limits() {
     let source = "https://api.example.test/start";
-    let expired = redirect_chain(
+    let expired = redirect_chain::<_, ()>(
         "GET",
         source,
         Some(Duration::ZERO),

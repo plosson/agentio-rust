@@ -93,6 +93,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
     case "/unknown":return xml("<rss><channel><title>Wrong version</title></channel></rss>");
     case "/many":return xml(rss(Array.from({length:28},(_,i)=>"<item><title>Item "+i+"</title></item>").join("")));
     case "/changed":return xml(rss("<item><title>Article "+calls.length+"</title></item>","Title "+calls.length));
+    case "/gzipXml":case "/gzipChanged":case "/gzipFallback":
+      if(u.pathname==="/gzipChanged"&&calls.length===1)return xml(rss());
+      return new Response(Bun.gzipSync(Buffer.from(rss())),{headers:{"content-encoding":"gzip","content-type":"application/rss+xml"}});
+    case "/gzipRedirect":return redirect(301,"/gzipXml");
+    case "/gzipFallback/feed":return xml(rss("","Uncompressed fallback"));
+    case "/gzipLabel":return new Response(rss(),{headers:{"content-encoding":"gzip","content-type":"application/rss+xml"}});
     case "/compressedHtml":return new Response(Bun.gzipSync(Buffer.from('<link rel="alternate" type="application/rss+xml" href="/news">')),{headers:{"content-encoding":"gzip"}});
     case "/structuredAuthor":return xml(rss('<item><title>News</title><author><name>Test</name></author></item>'));
     case "/structuredLink":return xml(rss('<item><title>News</title><guid>ok</guid><link href="other"/></item>'));
@@ -135,6 +141,15 @@ async function compare(path:string,op:string,flags:string[]=[],ok=true){
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
   count++;
 }
+for(const path of ["gzipXml","gzipChanged","gzipRedirect"]) {
+  await compare(path,"info",[],false);
+  await compare(path,"articles",[],false);
+}
+for(const path of ["gzipFallback","gzipLabel"]) {
+  await compare(path,"info");
+  await compare(path,"articles");
+}
+await compare("gzipLabel","get",["one"]);
 for(const path of ["xmlObjects","atomObjects","encodedBase64","encodedHex"]) {
   await compare(path,"info",[],false);
   await compare(path,"articles",[],false);
@@ -184,5 +199,24 @@ if(env.TZ!=="Europe/Brussels"){
   await compare("datesRSS","articles",["--since",legacyDates[0]]);
   await compare("news","articles",["--since","2026-03-14T08:30"]);
 }
+// Even with the correct IP in the SAN, an untrusted issuer must prevent
+// both the raw XML reader and discovery fetch from reaching the handler.
+const key=home+"/key.pem",cert=home+"/cert.pem";
+const generated=Bun.spawnSync(["openssl","req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:prime256v1",
+  "-nodes","-days","1","-subj","/CN=localhost","-addext","subjectAltName=IP:127.0.0.1",
+  "-keyout",key,"-out",cert],{env});
+assert.equal(generated.exitCode,0,generated.stderr.toString());
+let reached=0;
+const secure=Bun.serve({hostname:"127.0.0.1",port:0,tls:{key:Bun.file(key),cert:Bun.file(cert)},
+  fetch(){reached++;return new Response(rss());}});
+try {
+  const args=["rss","info",secure.url.origin+"/untrusted"];
+  const expected=await run(bun,args);
+  assert.equal(expected.code,5);
+  assert.match(expected.err,/NOT_FOUND/);
+  assert.deepEqual(await run(rust,args),expected);
+  assert.equal(reached,0);
+  count++;
+} finally {secure.stop(true);}
 server.stop(true);
 console.log("Matched "+count+" RSS CLI cases including discovery requests, RSS, RDF, Atom, date filtering and output");
