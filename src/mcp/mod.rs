@@ -274,14 +274,47 @@ pub fn manage(store: &mut Backend, a: &Args, cat: &Value) -> Result<()> {
     if a.path[1] == "list" {
         let mut rows = vec![];
         for (cmd, def) in defs.as_object().into_iter().flatten() {
-            let mut row = json!({"cmd":cmd,"url":def["url"],"name":def["displayName"]});
-            if let Some(era) = def.get("era") {
-                row["protocol"] =
-                    format!("{} {}", text(era, "kind"), text(era, "protocolVersion")).into()
+            // Inventory reads the stored shape directly. Optional metadata
+            // may be absent, but a missing tool list is not an empty catalog.
+            if def.is_null() {
+                return Err(js_missing_object(Some(def), "entry.url"));
             }
-            row["tools"] = items(&def["catalog"], "tools").len().into();
+            let catalog = def.get("catalog");
+            let catalog = catalog
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| js_missing_object(catalog, "entry.catalog.tools"))?;
+            let tools = catalog.get("tools");
+            let tools = tools
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| js_missing_object(tools, "entry.catalog.tools.length"))?;
+            let mut row = json!({"cmd":cmd});
+            for (key, field) in [("url", "url"), ("displayName", "name")] {
+                if let Some(value) = def.get(key) {
+                    row[field] = value.clone();
+                }
+            }
+            let era = &def["era"];
+            if js_truthy(era) {
+                row["protocol"] = format!(
+                    "{} {}",
+                    js_field(era, "kind"),
+                    js_field(era, "protocolVersion")
+                )
+                .into();
+            }
+            match tools {
+                Value::Array(values) => row["tools"] = values.len().into(),
+                Value::String(value) => row["tools"] = value.encode_utf16().count().into(),
+                _ => {
+                    if let Some(length) = tools.get("length") {
+                        row["tools"] = length.clone();
+                    }
+                }
+            }
             row["profiles"] = items(&store.data()["config"]["profiles"], cmd).len().into();
-            row["fetchedAt"] = def["catalog"]["fetchedAt"].clone();
+            if let Some(fetched) = catalog.get("fetchedAt") {
+                row["fetchedAt"] = fetched.clone();
+            }
             rows.push(row);
         }
         if a.has("json") {
@@ -293,9 +326,9 @@ pub fn manage(store: &mut Backend, a: &Args, cat: &Value) -> Result<()> {
                 println!(
                     "{:<16}{:>4} tools  {} profile(s)  {}",
                     text(&r, "cmd"),
-                    r["tools"].as_u64().unwrap_or_default(),
+                    js_field(&r, "tools"),
                     r["profiles"],
-                    text(&r, "url")
+                    js_field(&r, "url")
                 )
             }
         }
@@ -658,8 +691,9 @@ fn authorize(url: &str, a: &Args, cred: &mut Value, existing: &Value) -> Result<
     }
     Ok(())
 }
-pub fn validate(cmd: &str, _profile: &str, def: &Value, c: &Value) -> Result<String> {
-    parse_definition(cmd, def)?;
+// Registered local commands can predate the current wire schema. Connecting
+// checks the endpoint, while a newly discovered catalog must pass full validation.
+pub fn validate(def: &Value, c: &Value) -> Result<String> {
     let mut client = Transport::connect(text(def, "url"), c, &def["era"])?;
     let (tools, _) = list_tools(&mut client)?;
     Ok(format!("{} tools", tools.len()))
@@ -671,7 +705,6 @@ pub fn renew(
     c: &Value,
     a: &Args,
 ) -> Result<profiles::RenewedProfile> {
-    parse_definition(cmd, def)?;
     let mut next = json!({"v":1,"auth":"none","headers":{}});
     if c["headers"].is_object() {
         next["headers"] = c["headers"].clone();

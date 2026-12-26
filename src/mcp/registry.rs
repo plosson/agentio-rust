@@ -79,7 +79,7 @@ fn definitions(home: &Path, cat: &Value, hub: Option<&Hub>) -> Option<Value> {
     };
     snapshot
         .as_object_mut()?
-        .retain(|id, def| registered(id, def, cat) && parse_definition(id, def).is_ok());
+        .retain(|id, def| registered(id, def, cat));
     Some(snapshot)
 }
 fn commands(id: &str, def: &Value, cat: &Value) -> Result<Vec<help::Command>> {

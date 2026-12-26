@@ -71,6 +71,14 @@ pub(crate) fn js_field(data: &Value, key: &str) -> String {
         .unwrap_or_else(|| "undefined".into())
 }
 
+pub(crate) fn js_missing_object(value: Option<&Value>, expression: &str) -> Error {
+    let kind = if value.is_some() { "null" } else { "undefined" };
+    Error(
+        "UNKNOWN_ERROR",
+        format!("{kind} is not an object (evaluating '{expression}')"),
+    )
+}
+
 // Bun uses localeCompare for human-facing names. Keep protocol keys and
 // identifiers on their existing bytewise ordering.
 pub(crate) fn compare_names(left: &str, right: &str) -> std::cmp::Ordering {

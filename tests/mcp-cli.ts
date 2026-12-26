@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { resolve } from "node:path";
 import { readdirSync, existsSync, mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
-import { decryptVault } from "../../src/vault/crypto";
+import { decryptVault, encryptVault } from "../../src/vault/crypto";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/mcp-cli-"),pass="disposable MCP CLI vault";
 const binary=resolve("./target/release/agentio");
@@ -87,7 +87,8 @@ async function run(args:string[],rust:boolean,input:string){
  const child=Bun.spawn([...(rust?[binary]:["bun",resolve("../src/index.ts")]),...args],{env:envs[Number(rust)],cwd:envs[Number(rust)].AGENTIO_HOME,stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
  const [status,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
  assert(status!==null);
- return {status,out:norm(out),err:norm(err),events};
+ const output=args[0]==="status"?out.replace(envs[Number(rust)].AGENTIO_HOME,"<home>"):out;
+ return {status,out:norm(output),err:norm(err),events};
 }
 async function check(args:string[],mode="",input=""){
  scenario=mode;
@@ -198,6 +199,42 @@ try {
    if(data.config.mcp.demo.catalog.ttlMs!==2000){failures++;console.error("missing ttl",env.AGENTIO_HOME);}
  }
  assert.equal(saved[1],saved[0],"stored MCP catalogs including field order");
+ // A local catalog can predate today's hub write schema. A valid tool
+ // must remain discoverable before refreshing the catalog or signing in.
+ for(const env of envs){
+   const definitions={legacy:{url,displayName:"Stored server",catalog:{tools:[
+     {name:"findRecord",slug:"find-record",access:"read",inputSchema:{type:"object"}},
+     {name:"writeItem",slug:"write-item",access:"write",inputSchema:{type:"object"}}
+   ]}}};
+   const vault={version:1,config:{profiles:{legacy:["one"]},mcp:definitions},
+     credentials:{legacy:{one:{v:1,auth:"none",headers:{"X-Team":"group"}}}}};
+   writeFileSync(env.AGENTIO_HOME+"/vault.enc",await encryptVault(JSON.stringify(vault),pass));
+ }
+ for(const args of [["--help"],["legacy","--help"],["legacy","tools","--json"],["legacy","find-record","--json"],
+    ["profile","add","--help"],["docs","--service","legacy","--format","json"],["skill","--list"],["skill","legacy"],
+    ["mcp","list","--json"],["status","--json"]]){
+   await check(args);
+ }
+ const loadLegacy=async(env:typeof envs[number])=>JSON.parse(await decryptVault(readFileSync(env.AGENTIO_HOME+"/vault.enc","utf8"),pass));
+ for(const env of envs)assert.equal((await loadLegacy(env)).config.mcp.legacy.v,undefined);
+ await check(["profile","reauth","legacy","one"]);
+ await check(["legacy","tools","--json"]);
+ const [original,ported]=await Promise.all(envs.map(loadLegacy));
+ assert.equal(original.config.mcp.legacy.v,1);
+ assert.equal(norm(JSON.stringify(ported.config.mcp)),norm(JSON.stringify(original.config.mcp)));
+ assert.deepEqual(ported.credentials,original.credentials);
+ // Compare absent and explicit null fields, including a broken row
+ // after a valid one. A failed inventory must not print partial output.
+ for(const entry of [null,{}, {catalog:null},{catalog:{}},{catalog:{tools:null}},
+    {catalog:{tools:[]}}, {catalog:{tools:[],fetchedAt:null},displayName:"Demo",url,era:null},
+    {catalog:{tools:[{}]},displayName:"Demo",url,era:{}}]){
+   for(const env of envs){
+     const data={version:1,config:{profiles:{},mcp:{legacy:original.config.mcp.legacy,sample:entry}},credentials:{}};
+     writeFileSync(env.AGENTIO_HOME+"/vault.enc",await encryptVault(JSON.stringify(data),pass));
+   }
+   await check(["mcp","list"]);
+   await check(["mcp","list","--json"]);
+ }
 } finally {server.stop(true);rmSync(home,{recursive:true,force:true});}
 assert.equal(failures,0);
 console.log("Matched "+count+" MCP CLI cases including JSON-RPC requests, headers and session cleanup");

@@ -428,7 +428,7 @@ pub(crate) fn validate_profile(
         return Ok(validation_info(plugin.validate.check(id, c)));
     }
     if crate::mcp::registered(id, mcp, cat) {
-        return Ok(validation(crate::mcp::validate(id, name, mcp, c)));
+        return Ok(validation(crate::mcp::validate(mcp, c)));
     }
     Ok(json!({"valid":false,"error":"plugin is not installed in this agentio build"}))
 }

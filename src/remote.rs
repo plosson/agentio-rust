@@ -38,19 +38,11 @@ pub(crate) fn ordered_reads<T: Sync, R: Send>(
 fn invalid_envelope() -> Error {
     Error("UNKNOWN_ERROR", r#"null is not an object (evaluating '(await hubCall(hub().url, path, { method: "POST", token: required(remoteToken()), headers: usageHeaders() })).credentials')"#.into())
 }
-fn missing_field(value: Option<&Value>, expression: &str) -> Error {
-    let kind = if value.is_some() { "null" } else { "undefined" };
-    Error(
-        "UNKNOWN_ERROR",
-        format!("{kind} is not an object (evaluating '{expression}')"),
-    )
-}
-
 // Bun reads the listing differently for a service lookup, an inventory and
 // the doctor's reachability check. Preserve their public error messages.
 fn profile_rows<'a>(listing: &'a Value, path: &[&str]) -> Result<&'a [Value]> {
     if listing.is_null() {
-        return Err(missing_field(Some(listing), "l.profiles"));
+        return Err(js_missing_object(Some(listing), "l.profiles"));
     }
     let profiles = listing.get("profiles");
     let inventory = matches!(path, ["profile" | "mcp", "list"] | ["status"]);
@@ -63,13 +55,13 @@ fn profile_rows<'a>(listing: &'a Value, path: &[&str]) -> Result<&'a [Value]> {
         } else {
             "(await remoteProfiles()).filter"
         };
-        return Err(missing_field(profiles, expression));
+        return Err(js_missing_object(profiles, expression));
     }
     let rows = listing["profiles"]
         .as_array()
         .ok_or_else(|| config("Invalid profile listing"))?;
     if !doctor && let Some(row) = rows.iter().find(|row| row.is_null()) {
-        return Err(missing_field(
+        return Err(js_missing_object(
             Some(row),
             if inventory {
                 "profile.service"
@@ -167,7 +159,7 @@ impl Hub {
     pub(crate) fn mcp_listing(&self) -> Result<(&[Value], &[Value])> {
         let listing = self.listing()?;
         if listing.is_null() {
-            return Err(missing_field(
+            return Err(js_missing_object(
                 Some(listing),
                 "(await remoteListing()).services",
             ));
@@ -178,7 +170,7 @@ impl Hub {
             _ => return Err(Error("UNKNOWN_ERROR", r#"((await remoteListing()).services ?? []).filter is not a function. (In '((await remoteListing()).services ?? []).filter((s) => s.kind === "mcp" && MCP_CMD_PATTERN.test(s.id))', '((await remoteListing()).services ?? []).filter' is undefined)"#.into())),
         };
         if let Some(row) = services.iter().find(|row| row.is_null()) {
-            return Err(missing_field(Some(row), "s.kind"));
+            return Err(js_missing_object(Some(row), "s.kind"));
         }
         Ok((services, profile_rows(listing, &["mcp", "list"])?))
     }
@@ -192,7 +184,7 @@ impl Hub {
     pub(crate) fn require_management(&self) -> Result<()> {
         let listing = self.listing()?;
         if listing.is_null() {
-            return Err(missing_field(Some(listing), "l.canManageProfiles"));
+            return Err(js_missing_object(Some(listing), "l.canManageProfiles"));
         }
         if listing.get("canManageProfiles").is_none() {
             return Err(config(format!(
@@ -359,7 +351,7 @@ impl Hub {
             {
                 return Err(config("Service changed while signing in, try again"));
             }
-            Ok(current["definition"].clone())
+            crate::mcp::parse_definition(svc, &current["definition"])
         };
         let def = definition.map(load_definition).transpose()?;
         // Never attempt a refresh before renewal. The rejected refresh token
