@@ -175,6 +175,38 @@ async function exercise(cmd:string[]){
     await request("profiles/secrets/one/status");
     await request("profiles/secrets/42/status");
     await request("profiles/secrets/group/status");
+    // A machine's scope uses service/name strings, but the listing must
+    // retain the imported JSON names and must not grant a string alias.
+    mixed.config.profiles.workspace=[{name:17}, {name:"hidden"}];
+    mixed.config.profiles.added=[{name:18}];
+    mixed.config.mcp.added=server([],"Added");
+    const scoped=mixed.config.apiKeys.find(k=>k.name==="manager");
+    writeFileSync(path,await encryptVault(JSON.stringify(mixed),phrase));
+    const refs=["secrets/42","secrets/false","secrets/group","workspace/17","secrets/missing"];
+    const change=await fetch(url+"/ui/api/keys/"+scoped.id,{method:"PATCH",
+      headers:{cookie,"content-type":"application/json"},body:JSON.stringify({allowedProfiles:[...refs,"secrets/42"]})});
+    const result=await change.json();
+    events.push({route:"scope update",status:change.status,refs:result.allowedProfiles});
+    assert.deepEqual(result.allowedProfiles,refs);
+    const visible=await request("/v1/profiles");
+    assert(!visible.profiles.some(p=>p.name==="hidden"||p.service==="added"));
+    assert(visible.profiles.some(p=>p.name===42 && p.hasCredentials));
+    assert.deepEqual(visible.services.map(s=>s.id),["workspace"]);
+    await request("/v1/services/workspace");
+    await request("/v1/services/added");
+    await request("/v1/services/workspace","DELETE");
+    await request("/v1/services/added","DELETE");
+    const alias=await request("/v1/profiles/secrets/42/credentials","POST");
+    assert.equal(alias.code,"PROFILE_NOT_FOUND");
+    await request("profiles/secrets/missing","DELETE");
+    const pruned=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+    assert.deepEqual(pruned.config.apiKeys.find(k=>k.name==="manager").allowedProfiles,refs.slice(0,-1));
+    scoped.allowedProfiles="*";
+    scoped.readOnly=true;
+    writeFileSync(path,await encryptVault(JSON.stringify(mixed),phrase));
+    const all=await request("/v1/profiles");
+    assert(all.profiles.every(p=>p.readOnly===true));
+    await request("/v1/services/added");
     // A colliding definition is summarized for the owner even when it cannot
     // register as a service. Capture failures before replacing the catalog.
     for(const entry of [null,{}, {catalog:{tools:null}}, {catalog:{tools:[null]}},

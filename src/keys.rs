@@ -1,4 +1,4 @@
-use crate::{cli::*, store::Store, vault::name};
+use crate::{cli::*, store::Store, vault};
 use aes_gcm::aead::{OsRng, rand_core::RngCore};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde_json::{Value, json};
@@ -90,16 +90,27 @@ pub(crate) fn rename_profile(config: &mut Value, svc: &str, from: &str, to: &str
     Ok(())
 }
 
-pub(crate) fn prune(config: &mut Value) -> Result<()> {
+fn profile_refs(
+    config: &Value,
+    entries: fn(&Value) -> Result<&[Value]>,
+) -> Result<std::collections::HashSet<String>> {
     let mut known = std::collections::HashSet::new();
     if let Some(profiles) = config["profiles"].as_object() {
         for (svc, list) in profiles {
-            for entry in crate::vault::profile_list(list)? {
-                let id = crate::vault::checked_profile_name(entry)?;
-                known.insert(format!("{svc}/{id}"));
+            for entry in entries(list)? {
+                if entry.is_null() {
+                    return Err(js_missing_object(Some(entry), "entry.name"));
+                }
+                known.insert(format!("{svc}/{}", vault::profile_label(entry)));
             }
         }
     }
+    Ok(known)
+}
+
+pub(crate) fn prune(config: &mut Value) -> Result<()> {
+    // Deletion uses the stricter stored-list rules before pruning scopes.
+    let known = profile_refs(config, vault::profile_list)?;
     for scope in profile_scopes(config, ScopeEdit::Prune)? {
         scope.retain(|v| v.as_str().is_some_and(|s| known.contains(s)));
     }
@@ -207,15 +218,12 @@ fn validate_scope(data: &Value, scope: &Scope) -> Result<Value> {
     let Scope::Profiles(refs) = scope else {
         return Ok(json!("*"));
     };
-    crate::vault::check_profile_refs(data)?;
+    vault::check_profile_refs(data)?;
+    let known = profile_refs(&data["config"], vault::configured_list)?;
     let mut unknown = vec![];
     let mut unique = vec![];
     for pair in refs.iter().map(String::as_str) {
-        if !pair.split_once('/').is_some_and(|(svc, id)| {
-            crate::google::items(&data["config"]["profiles"], svc)
-                .iter()
-                .any(|e| name(e) == Some(id))
-        }) {
+        if !known.contains(pair) {
             unknown.push(pair);
         } else if !unique.contains(&pair) {
             unique.push(pair);

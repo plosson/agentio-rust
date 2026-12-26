@@ -16,8 +16,7 @@ pub(super) fn read(data: &Value, key: &Value, id: &str) -> Result<(u16, Value)> 
     if !def.is_object()
         || !items(&data["config"]["profiles"], id)
             .iter()
-            .filter_map(vault::name)
-            .any(|p| allowed(key, id, p))
+            .any(|p| allowed(key, id, &vault::profile_label(p)))
     {
         return Err(missing(id));
     }
@@ -72,7 +71,7 @@ pub(super) fn write(
     let current = &config["mcp"][id];
     let exists = config["mcp"].get(id).is_some();
     let used = exists && !profiles.is_empty();
-    let reachable = |p: &Value| vault::name(p).is_some_and(|name| allowed(key, id, name));
+    let reachable = |p: &Value| allowed(key, id, &vault::profile_label(p));
     let hidden = used && !profiles.iter().any(reachable);
     if let Some(Definition {
         value: definition,

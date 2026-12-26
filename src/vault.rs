@@ -50,6 +50,16 @@ pub(crate) fn name_value(entry: &Value) -> Option<&Value> {
     }
 }
 
+// Scope references and credential maps use JS string keys. Keep the
+// original typed name for identity comparisons and profile mutations.
+pub(crate) fn profile_label(entry: &Value) -> std::borrow::Cow<'_, str> {
+    match name_value(entry) {
+        Some(Value::String(s)) => s.as_str().into(),
+        Some(value) => crate::cli::js_label(value).into(),
+        None => "undefined".into(),
+    }
+}
+
 pub fn name(entry: &Value) -> Option<&str> {
     name_value(entry).and_then(Value::as_str)
 }

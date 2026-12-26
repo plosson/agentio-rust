@@ -141,12 +141,12 @@ fn profile_rows(data: &Value, order: &Value, machine: Option<&Value>) -> Result<
                 item["name"] = name.clone();
             }
             if let Some(key) = machine {
-                let Some(id) = vault::name(e) else { continue };
-                if !allowed(key, svc, id) {
+                let id = vault::profile_label(e);
+                if !allowed(key, svc, &id) {
                     continue;
                 }
                 item["readOnly"] = effective_read_only(key, e).into();
-                item["hasCredentials"] = vault::has_stored(data, svc, id).into();
+                item["hasCredentials"] = vault::has_stored(data, svc, &id).into();
             } else {
                 item["readOnly"] = e
                     .get("readOnly")
