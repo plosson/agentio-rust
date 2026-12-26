@@ -99,7 +99,33 @@ const my=[
 let count=0;
 try{
   run(true,["vault","init","--no-migrate"]);
+  // The PostgreSQL fixture has no server certificate. A required mode
+  // must fail during setup, before a usable profile can be written.
+  for(const mode of ["ssl=true","tls=1","SSL_MODE=required","ssl-mode=VERIFY_IDENTITY",
+      "sslmode=verify_ca","ssl=true&sslmode=disable"]){
+    const args=["sql","profile","add","--profile","no-tls"];
+    const input="postgres://postgres:fixture@pg:5432/test?"+mode+"\n";
+    const expected=run(false,args,input,2);
+    assert.match(expected.err,/Server does not support SSL/);
+    assert.deepEqual(run(true,args,input,2),expected,mode);
+    count++;
+  }
+  // MySQL supplies a self-signed chain. Verification must reject it.
+  for(const mode of ["ssl_mode=verify_ca","ssl=verify-full","sslmode=verify-identity&tls=true"]){
+    const args=["sql","profile","add","--profile","untrusted"];
+    const input="mysql://demo:fixture@my:3306/test?"+mode+"\n";
+    for(const native of [false,true]){
+      const failure=run(native,args,input,2);
+      assert(!failure.err.includes("fixture"));
+    }
+    count++;
+  }
   for(const [name,url,queries] of [
+    ["pgprefer","postgres://postgres:fixture@pg:5432/test?ssl_mode=preferred",[
+      "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+    ]],
+    ...["ssl=false","tls=TRUE","sslmode=require","ssl-mode=preferred","SSL_MODE=allow"].map((mode,i)=>
+      ["mytls"+i,"mysql://demo:fixture@my:3306/test?"+mode,["SHOW SESSION STATUS LIKE 'Ssl_version'"]] as const),
     ["postgres","postgres://postgres:fixture@pg:5432/test",pg],
     ["settings","postgres://postgres:fixture@pg:5432/test?search_path=team&search_path=public&TimeZone=Asia%2FKathmandu&statement_timeout=3500&extra_float_digits=0&DateStyle=ISO%2C+DMY&application_name=agentio+test&application_name=second&connect_timeout=4&ssl=false",[
       "SELECT current_setting('application_name') AS app, current_setting('TimeZone') AS zone, current_setting('search_path') AS path, current_setting('statement_timeout') AS timeout, current_setting('extra_float_digits') AS precision, current_setting('DateStyle') AS style",
@@ -201,6 +227,10 @@ try{
       for(const sql of queries){
         const args=["sql","query",sql,"--profile",name];
         const expected=run(false,args);
+        if(name.startsWith("mytls")){
+          if(name==="mytls0")assert.match(expected.out,/"Value": ""/);
+          else assert.match(expected.out,/"Value": "TLSv/);
+        }
         assert.deepEqual(run(true,args),expected);
         count++;
       }

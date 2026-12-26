@@ -14,6 +14,7 @@ pub(super) fn connect_options(raw: &str) -> Result<sqlx::postgres::PgConnectOpti
     use sqlx::ConnectOptions;
     let mut url = url::Url::parse(raw)
         .map_err(|_| Error("API_ERROR", "Database connection or decoding failed".into()))?;
+    super::tls::normalize(&mut url)?;
     let mut driver = Vec::new();
     let mut session: Vec<(String, String)> = Vec::new();
     for (key, value) in url.query_pairs() {
@@ -36,14 +37,6 @@ pub(super) fn connect_options(raw: &str) -> Result<sqlx::postgres::PgConnectOpti
             | "ssl-key"
             | "statement-cache-capacity" => {
                 driver.push((lower, value.into_owned()));
-            }
-            "ssl" => {
-                let mode = match value.as_ref() {
-                    "true" | "1" => "require",
-                    "false" | "0" => "disable",
-                    other => other,
-                };
-                driver.push(("sslmode".into(), mode.into()));
             }
             "max"
             | "max_lifetime"

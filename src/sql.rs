@@ -111,6 +111,14 @@ fn readonly_statement_controls() {
 }
 
 fn failure(e: sqlx::Error) -> Error {
+    if let sqlx::Error::Tls(cause) = &e
+        && cause.to_string() == "server does not support TLS"
+    {
+        return Error(
+            "API_ERROR",
+            "Query failed: Server does not support SSL".into(),
+        );
+    }
     let Some(db) = e.as_database_error() else {
         return Error("API_ERROR", "Database connection or decoding failed".into());
     };
@@ -170,6 +178,7 @@ fn sqlite(r: &sqlx::sqlite::SqliteRow, i: usize) -> Result<Value> {
 }
 mod postgres;
 mod server;
+mod tls;
 // Retain the whole writable script. For a read-only profile, also bound the
 // input to one SQLite statement after checking the CLI's read-only policy.
 fn sqlite_script(sql: &str, readonly: bool) -> Result<&str> {
@@ -451,9 +460,11 @@ async fn execute(
             .await
         }
         "mysql" | "mariadb" => {
-            let endpoint = format!("mysql:{address}");
-            let options = endpoint
-                .parse::<sqlx::mysql::MySqlConnectOptions>()
+            use sqlx::ConnectOptions;
+            let mut endpoint = url::Url::parse(&format!("mysql:{address}"))
+                .map_err(|_| Error("API_ERROR", "Database connection or decoding failed".into()))?;
+            tls::normalize(&mut endpoint)?;
+            let options = sqlx::mysql::MySqlConnectOptions::from_url(&endpoint)
                 .map_err(failure)?
                 .pipes_as_concat(false)
                 .no_engine_substitution(false)

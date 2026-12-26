@@ -49,3 +49,19 @@ docker exec "$network-pg" psql -U postgres -d test -v ON_ERROR_STOP=1 \
   -c "CREATE DATABASE localtime_test" \
   -c "ALTER DATABASE localtime_test SET TimeZone TO 'Asia/Kathmandu'"
 docker run --rm --network "$network" "$image_prefix:dev" bun tests/sql-servers.ts
+# Check both verifier modes with the fixture's public CA. Its generated
+# server certificate does not identify the Docker network alias "my".
+docker exec "$network-my" cat /var/lib/mysql/ca.pem | docker run --rm -i --network "$network" "$image_prefix:dev" sh -ec '
+export HOME="$(mktemp -d)" AGENTIO_PASSPHRASE="docker database fixture password"
+export AGENTIO_HOME="$HOME/config"
+cat > "$HOME/ca.pem"
+test -s "$HOME/ca.pem"
+r() { ./target/release/agentio "$@"; }
+r vault init --no-migrate
+url="mysql://demo:fixture@my:3306/test?ssl-ca=$HOME/ca.pem"
+echo "$url&ssl_mode=verify_ca" | r sql profile add --profile trusted >"$HOME/setup"
+r sql query --profile trusted "SHOW SESSION STATUS LIKE \"Ssl_version\"" > "$HOME/output"
+grep -q TLSv "$HOME/output"
+if echo "$url&sslmode=verify-full" | r sql profile add --profile mismatch >"$HOME/setup"; then exit 1; else test "$?" = 2; fi
+echo "Trusted MySQL CA and host mismatch checks passed"
+'

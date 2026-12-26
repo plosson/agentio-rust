@@ -30,6 +30,8 @@ try{
   let checked=0;
   for(const scheme of ["postgres","mysql"]){
     for(const option of [
+      "ssl=BAD","tls=off","sslmode=0","SSL_MODE=true","ssl-mode=unknown",
+      "ssl=invalid&max=0","sslmode=require&sslmode=disable","ssl=true&ssl=false",
       "max=0","max=0.25","max=-1","max=2147483649","max=inf","max=+",
       "max=0x%2B1","max=1&max=2","MAX=0&max=1","max=2&MAX=0",
       "idle_timeout=-1","idle_timeout=bad","IDLE_TIMEOUT=2&IDLE_TIMEOUT=3",
