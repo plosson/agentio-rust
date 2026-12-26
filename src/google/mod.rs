@@ -72,6 +72,20 @@ pub fn text<'a>(v: &'a Value, k: &str) -> &'a str {
 pub fn items<'a>(v: &'a Value, k: &str) -> &'a [Value] {
     v[k].as_array().map(Vec::as_slice).unwrap_or_default()
 }
+fn field_or(data: &Value, key: &str, fallback: &str) -> String {
+    if js_truthy(&data[key]) {
+        js_label(&data[key])
+    } else {
+        fallback.into()
+    }
+}
+
+fn optional_field(data: &Value, key: &str, label: &str) {
+    if js_truthy(&data[key]) {
+        println!("{label}: {}", js_field(data, key));
+    }
+}
+
 pub fn opt(v: &Value, key: &str, label: &str) {
     let s = text(v, key);
     if !s.is_empty() {

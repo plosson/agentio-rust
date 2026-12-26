@@ -109,17 +109,15 @@ fn range(a: &Args, search: bool) -> Result<(Option<String>, Option<String>)> {
     ))
 }
 
-fn dt(v: &Value) -> &str {
-    v["dateTime"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| text(v, "date"))
+fn dt(v: &Value) -> String {
+    if js_truthy(&v["dateTime"]) {
+        js_label(&v["dateTime"])
+    } else {
+        field_or(v, "date", "")
+    }
 }
-fn title(v: &Value) -> &str {
-    v["summary"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("(no title)")
+fn title(v: &Value) -> String {
+    field_or(v, "summary", "(no title)")
 }
 fn print_list(v: &Value, calendars: bool) {
     let rows = items(v, "items");
@@ -144,18 +142,17 @@ fn print_list(v: &Value, calendars: bool) {
             println!(
                 "[{}] {}{}\n    ID: {}\n    Role: {}",
                 i + 1,
-                text(e, "summary"),
-                if e["primary"] == true {
+                field_or(e, "summary", ""),
+                if js_truthy(&e["primary"]) {
                     " [primary]"
                 } else {
                     ""
                 },
-                text(e, "id"),
-                text(e, "accessRole")
+                js_field(e, "id"),
+                field_or(e, "accessRole", "")
             );
-            opt(e, "timeZone", "    Timezone");
-            let desc = text(e, "description");
-            if !desc.is_empty() {
+            optional_field(e, "timeZone", "    Timezone");
+            if let Some(desc) = e["description"].as_str().filter(|s| !s.is_empty()) {
                 println!(
                     "    > {}{}",
                     String::from_utf16_lossy(&desc.encode_utf16().take(80).collect::<Vec<_>>()),
@@ -165,49 +162,54 @@ fn print_list(v: &Value, calendars: bool) {
                         ""
                     }
                 );
+            } else if js_truthy(&e["description"]) {
+                println!("    > {}", js_field(e, "description"));
             }
         } else {
             println!(
                 "[{}] {}\n    {}\n    Start: {}\n    End: {}",
                 i + 1,
-                text(e, "id"),
+                js_field(e, "id"),
                 title(e),
                 dt(&e["start"]),
                 dt(&e["end"])
             );
-            opt(e, "location", "    Location");
+            optional_field(e, "location", "    Location");
             let n = items(e, "attendees").len();
             if n > 0 {
                 println!("    Attendees: {n}");
             }
-            opt(e, "hangoutLink", "    Meet");
+            optional_field(e, "hangoutLink", "    Meet");
         }
         println!();
     }
-    if !calendars && let Some(p) = v["nextPageToken"].as_str().filter(|v| !v.is_empty()) {
-        println!("(more results available, use --page {p})");
+    if !calendars && js_truthy(&v["nextPageToken"]) {
+        println!(
+            "(more results available, use --page {})",
+            js_field(v, "nextPageToken")
+        );
     }
 }
 fn print_event(e: &Value, created: bool) {
     if created {
         println!("Event created");
     }
-    println!("ID: {}\nSummary: {}", text(e, "id"), title(e));
+    println!("ID: {}\nSummary: {}", js_field(e, "id"), title(e));
     if !created && e["eventType"] != "default" {
-        opt(e, "eventType", "Type");
+        optional_field(e, "eventType", "Type");
     }
     println!("Start: {}\nEnd: {}", dt(&e["start"]), dt(&e["end"]));
     if !created {
-        opt(&e["start"], "timeZone", "Timezone");
+        optional_field(&e["start"], "timeZone", "Timezone");
         for (k, label) in [
             ("location", "Location"),
             ("description", "Description"),
             ("colorId", "Color"),
         ] {
-            opt(e, k, label);
+            optional_field(e, k, label);
         }
         if e["visibility"] != "default" {
-            opt(e, "visibility", "Visibility");
+            optional_field(e, "visibility", "Visibility");
         }
         if e["transparency"] == "transparent" {
             println!("Show as: free");
@@ -222,29 +224,23 @@ fn print_event(e: &Value, created: bool) {
                     ("organizer", " [organizer]"),
                     ("self", " [you]"),
                 ] {
-                    if person[field] == true {
+                    if js_truthy(&person[field]) {
                         suffix.push_str(s);
                     }
                 }
                 println!(
                     "  {} - {}{suffix}",
                     js_field(person, "email"),
-                    person["responseStatus"]
-                        .as_str()
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or("unknown")
+                    field_or(person, "responseStatus", "unknown")
                 );
             }
         }
-        let rules = items(e, "recurrence")
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>();
+        let rules = items(e, "recurrence");
         if !rules.is_empty() {
-            println!("Recurrence: {}", rules.join("; "));
+            println!("Recurrence: {}", js_join(rules, "; "));
         }
         let r = &e["reminders"];
-        if r["useDefault"] == true {
+        if js_truthy(&r["useDefault"]) {
             println!("Reminders: (calendar default)");
         } else if !items(r, "overrides").is_empty() {
             println!(
@@ -257,7 +253,7 @@ fn print_event(e: &Value, created: bool) {
             );
         }
     }
-    opt(e, "hangoutLink", "Meet");
+    optional_field(e, "hangoutLink", "Meet");
     if !created {
         for item in items(&e["conferenceData"], "entryPoints") {
             if item["entryPointType"] == "video" {
@@ -265,7 +261,7 @@ fn print_event(e: &Value, created: bool) {
             }
         }
     }
-    opt(e, "htmlLink", "Link");
+    optional_field(e, "htmlLink", "Link");
 }
 mod response;
 
@@ -362,6 +358,7 @@ fn event_body(
     client: &CalendarApi,
     a: &Args,
     calendar: &str,
+    calendar_id: &str,
     path: &str,
     create: bool,
 ) -> Result<Value> {
@@ -408,15 +405,7 @@ fn event_body(
     if tz.is_none() && !all_day && recurring && (!create || timed) {
         tz = Some(match &current["start"]["timeZone"] {
             zone if js_truthy(zone) => zone.clone(),
-            _ => calendar_zone(
-                client,
-                calendar,
-                a.pos
-                    .first()
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("primary"),
-            )?,
+            _ => calendar_zone(client, calendar, calendar_id)?,
         });
     }
     for (input, k) in [(start, "start"), (end, "end")] {
@@ -478,13 +467,19 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
         op: &op,
         event_id: a.pos.get(1).map(String::as_str),
     };
-    let id = if op == "search" {
-        a.get("calendar")
-    } else {
-        a.pos.first().map(String::as_str)
-    }
-    .filter(|s| !s.is_empty())
-    .unwrap_or("primary");
+    // Only events and create use a falsy positional ID as the primary
+    // calendar. Never redirect a required event target to another calendar.
+    let id = match op.as_str() {
+        "search" => a.get("calendar").unwrap_or("primary"),
+        "events" | "create" => a
+            .pos
+            .first()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("primary"),
+        "get" | "update" | "respond" | "delete" => a.arg(0)?,
+        _ => "primary",
+    };
     let calendar = format!("/calendars/{}", enc(id));
     let events = format!("{calendar}/events");
     let path = if let Some(e) = a.pos.get(1) {
@@ -535,7 +530,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 println!("Event deleted\nCalendar: {id}\nEvent ID: {}", a.arg(1)?);
             } else {
                 let create = op == "create";
-                let body = event_body(client, a, &calendar, &path, create)?;
+                let body = event_body(client, a, &calendar, id, &path, create)?;
                 if a.has("with-meet") {
                     params.push(("conferenceDataVersion", "1".into()));
                 }
@@ -570,7 +565,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             }
             let event = client.call("PATCH", &path, json!({"attendees":people}))?;
             println!("Response updated: {status}\nEvent: {}", title(&event));
-            opt(&event, "htmlLink", "Link");
+            optional_field(&event, "htmlLink", "Link");
         }
         "freebusy" => {
             let ids = a

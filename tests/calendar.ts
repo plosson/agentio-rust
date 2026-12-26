@@ -15,6 +15,9 @@ const event={
   conferenceData:{entryPoints:[{entryPointType:"video",uri:"https://fixture.invalid/video"}]},
   htmlLink:"https://fixture.invalid/event",hangoutLink:"https://fixture.invalid/meet"
 };
+const typed={id:42,summary:["Review",1],eventType:7,description:123,location:true,colorId:3,visibility:5,
+  start:{dateTime:123,timeZone:7},end:{date:456},attendees:[{email:7,self:1,optional:"yes",responseStatus:true}],
+  recurrence:["RRULE:FREQ=DAILY",null,123],reminders:{useDefault:1},hangoutLink:123,htmlLink:456};
 const calls:unknown[]=[];
 let setting:unknown={value:"America/New_York"};
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
@@ -26,13 +29,21 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     assert.match(body.conferenceData.createRequest.requestId,/^agentio-[0-9]+$/);
     body.conferenceData.createRequest.requestId="normalized";
   }
-  calls.push({path,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  calls.push({path,encodedPath:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
   if(path.endsWith("/calendarList")){
     const max=u.searchParams.get("maxResults");
+    if(max==="17")return Response.json({items:[{id:42,summary:["Room",1],description:123,primary:1,accessRole:7,timeZone:8}]});
     if(max==="14")return Response.json({items:[event,null]});
     if(max==="15")return Response.json({items:{}});
     if(max==="16")return Response.json(null);
   }
+  if(req.method==="GET" && path.endsWith("/guests"))return Response.json({...event,attendees:[
+    {email:"Guest@example.org",optional:true,comment:"keep",responseStatus:"accepted",additionalGuests:2},
+    {email:"owner@example.org",self:true,comment:"previous",responseStatus:"tentative",displayName:"Owner"},
+    {email:"resource@example.org",resource:true,organizer:true}
+  ]});
+  if(path.endsWith("/typed/events")&&req.method==="GET")return Response.json({items:[typed],nextPageToken:42});
+  if(path.endsWith("/typed")||body?.summary==="Typed")return Response.json(typed);
   if(path.endsWith("/nullzone"))return Response.json(null);
   if(path.endsWith("/typedzone"))return Response.json({timeZone:7});
   if(req.method==="GET" && path.endsWith("/oldseries"))return Response.json({...event,recurrence:"RRULE:FREQ=WEEKLY"});
@@ -165,6 +176,30 @@ async function check(args:string[],options={}){
   count++;
 }
 try {
+  for(const args of [
+    ["calendars","--limit","17"],["events","typed","--from",start,"--to",end],
+    ["create","--summary","Typed","--from",start,"--to",end],
+    ["get","primary","typed"],["update","primary","typed","--summary","New"],["respond","primary","typed","--status","accepted"],
+    ["update","","single","--rrule","RRULE:FREQ=DAILY"],
+  ])await check(args);
+  for(const [calendarId,eventId] of [["","abc"],["primary",""],["",""],["team+work@example.org","raw/a+b?c#d%2F"],["/team/雪","é !*'()~"],["  ","  "]]){
+    for(const args of [
+      ["get",calendarId,eventId],["update",calendarId,eventId,"--summary","Change"],
+      ["update",calendarId,eventId,"--add-attendee","guest@example.org"],
+      ["respond",calendarId,eventId,"--status","accepted"],["delete",calendarId,eventId]
+    ])await check(args);
+  }
+  for(const args of [
+    ["events","","--from",start,"--to",end],
+    ["create","","--summary","New","--from",start,"--to",end],
+    ["search","planning","--calendar","","--from",start,"--to",end],
+    ["update","primary","guests","--add-attendee","guest@example.org","--add-attendee","new@example.org"],
+    ["update","primary","guests","--add-attendee","owner@example.org","--send-updates","none"],
+    ["update","primary","guests","--attendee","only@example.org","--from",start],
+    ["respond","primary","guests","--status","ACCEPTED"],
+    ["respond","primary","guests","--status","declined","--comment","new comment"],
+    ["respond","primary","guests","--status","tentative","--comment",""],
+  ])await check(args);
   for(const args of [
     ...["badattendee","nullattendee","bademail","stringattendee"].map(id=>["update","primary",id,"--add-attendee","guest@example.com"]),
     ...["nullbody","nullattendee","stringattendee","badpoint"].map(id=>["respond","primary",id,"--status","accepted"]),

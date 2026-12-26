@@ -118,12 +118,6 @@ fn list_scripts(a: &Args, drive: &Client) -> Result<()> {
     Ok(())
 }
 
-fn optional_field(data: &Value, key: &str, label: &str) {
-    if js_truthy(&data[key]) {
-        println!("{label}: {}", js_field(data, key));
-    }
-}
-
 fn directory(a: &Args, n: usize) -> Result<std::path::PathBuf> {
     let path = Path::new(a.pos.get(n).map_or(".", String::as_str));
     paths::resolve(path)

@@ -11,13 +11,7 @@ mod script;
 mod sheets;
 mod slides;
 
-fn file_label(file: &Value, key: &str, fallback: &str) -> String {
-    if js_truthy(&file[key]) {
-        js_label(&file[key])
-    } else {
-        fallback.into()
-    }
-}
+use super::field_or as file_label;
 
 fn parse(s: &str) -> Result<Value> {
     parse_input(s, "JSON")
