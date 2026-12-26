@@ -211,6 +211,8 @@ try{
     ["filters","create","--size","12kb","--size-comparison","larger","--apply","urgent","--remove","inbox"],
     ["filters","create","--from","Ada","--forward","b@example.org"],["filters","create","--query","demo","--apply","absent"],
     ["filters","delete","first","last"],["filters","delete","missing","locked","last"],["draft","delete","first","locked","last"],
+    ["draft","--profile","demo","delete","first","last"],
+    ["draft","--subject","ignored","delete","--profile=demo","first","last"],
     ["label","one","--apply","Urgent"],["label","one","--remove","INBOX"],["label","missing","--remove","INBOX"],
     ["label","one","--apply","L1","--remove","inbox"],["label","one","--apply","absent"],["label","one","--apply","absent","--remove","inbox"],
     ["label","one","two","--apply","Urgent","--chunk-size","1"],["label","single","--thread","--apply","Urgent"],

@@ -232,6 +232,11 @@ impl Args {
             path = next;
             args.path.push(part.to_string());
             rest = tail;
+            // An action can itself own subcommands. Its options belong to
+            // this level even when written after the child command name.
+            if let Some(cmd) = cmds.iter().find(|c| c["command"] == path) {
+                return args.parse_action(cat, cmd, rest, &key_for, &[]);
+            }
         }
         if matches!(
             path.as_str(),
@@ -244,20 +249,45 @@ impl Args {
             .iter()
             .find(|c| c["command"] == path)
             .ok_or_else(|| invalid("Unknown command. Run agentio --help"))?;
+        args.parse_action(cat, cmd, rest, &key_for, &[])
+    }
+
+    fn parse_action(
+        mut self,
+        cat: &Value,
+        cmd: &Value,
+        mut rest: &[&str],
+        key_for: &impl Fn(&str) -> String,
+        ancestors: &[&Value],
+    ) -> Result<Self> {
+        let path = cmd["command"].as_str().unwrap();
+        let args = &mut self;
         let options = cmd["options"].as_array().unwrap();
-        let mut unknown = None;
+        // Commander passes operands up to the first unrecognized option
+        // separately from the remaining arguments, which the child parses.
+        let mut forwarded = Vec::new();
         let mut help = false;
         while let Some((&word, tail)) = rest.split_first() {
             rest = tail;
             if word == "--" {
-                args.pos.extend(rest.iter().map(|s| s.to_string()));
+                if forwarded.is_empty() {
+                    args.pos.extend(rest.iter().map(|s| s.to_string()));
+                } else {
+                    forwarded.push(word);
+                    forwarded.extend_from_slice(rest);
+                }
                 break;
             }
             if !looks_like_option(word) {
-                args.pos.push(word.into());
+                if forwarded.is_empty() {
+                    args.pos.push(word.into());
+                } else {
+                    forwarded.push(word);
+                }
                 continue;
             }
             if matches!(word, "-h" | "--help") {
+                forwarded.push(word);
                 help = true;
                 continue;
             }
@@ -277,14 +307,14 @@ impl Args {
                 .iter()
                 .find(|o| o["long"] == key || o["short"] == key)
             else {
-                unknown.get_or_insert(word);
+                forwarded.push(word);
                 continue;
             };
             let name = opt["long"].as_str().unwrap_or(key).trim_start_matches('-');
             let mut values = vec![];
             if opt["takesValue"].is_null() {
                 if inline.is_some() {
-                    unknown.get_or_insert(word);
+                    forwarded.push(word);
                     continue;
                 }
                 values.push("true".into());
@@ -366,6 +396,20 @@ impl Args {
             args.supplied.push((name.into(), bare));
             args.flags.entry(key_for(name)).or_default().extend(values);
         }
+        if !args.pos.is_empty()
+            && let Some((child, depth)) = routing::nested_action(cat, path, &args.pos, &forwarded)?
+        {
+            args.path.extend(args.pos.drain(..depth));
+            // These two handlers use optsWithGlobals(). Other actions
+            // (including declarative plugins) read only their own options.
+            let merged = matches!(path, "agentio gmail draft" | "agentio spotify player queue");
+            args.flags.retain(|name, _| merged && name == "profile");
+            args.supplied
+                .retain(|(name, _)| merged && name == "profile");
+            let mut parents = ancestors.to_vec();
+            parents.extend(options);
+            return self.parse_action(cat, child, &forwarded, key_for, &parents);
+        }
         if help {
             return Err(Error("CLI_HELP", args.path.join(" ")));
         }
@@ -380,10 +424,13 @@ impl Args {
                 )));
             }
         }
-        if let Some(word) = unknown {
-            return Err(unknown_option(word, options));
+        if let Some(word) = forwarded.first() {
+            return Err(unknown_option(
+                word,
+                options.iter().chain(ancestors.iter().copied()),
+            ));
         }
-        let details = cat["syntax"][&path].as_array().unwrap();
+        let details = cat["syntax"][path].as_array().unwrap();
         if args.pos.len() > details.len() && !details.iter().any(|d| d["variadic"] == true) {
             return Err(syntax(format!(
                 "too many arguments for '{}'. Expected {} argument{} but got {}.",
@@ -401,7 +448,7 @@ impl Args {
                 )));
             }
         }
-        Ok(args)
+        Ok(self)
     }
 }
 
@@ -425,9 +472,9 @@ fn syntax(message: String) -> Error {
 }
 
 // Commander suggests the closest commands and long options within three edits, including transpositions.
-fn unknown_option(word: &str, options: &[Value]) -> Error {
+fn unknown_option<'a>(word: &str, options: impl IntoIterator<Item = &'a Value>) -> Error {
     let names = options
-        .iter()
+        .into_iter()
         .filter_map(|o| o["long"].as_str())
         .chain(["--help"]);
     unknown_name("option", word, "--", names)

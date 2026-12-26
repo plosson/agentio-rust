@@ -71,6 +71,20 @@ try{
  for(const flags of [["--style"],["--style","false"],["--ids","x","y","--tag","a"],["--style","--json"],["--style=two"],["--tag","one","--size","3","--tag","two"]])check(["demo","show","foo",...flags],env);
  for(const input of ["bad","  ","{","true","null","[1,2]"])check(["demo","show","foo","--json"],env,input);
  check(["demo","show","foo"],{...base,AGENTIO_PLUGIN_PATHS:"  "+dir+"  "});
+ // A command may have an action, options and children of its own.
+ const tree=save(home+"/tree.ts",`export default {apiVersion:1,id:"tree",displayName:"Tree",description:"Nested commands",
+   commands:["view","view show","view show raw","view group inspect"].map((path,i)=>({
+     path,description:"Show values",examples:["agentio tree "+path],
+     options:[{flags:["--parent <value>","--child <value>","--leaf <value>","--kind <value>"][i],description:"Value"}],
+     run({options}){return {path,options}},format(value){return "text "+JSON.stringify(value)}
+   }))}`);
+ const treeEnv={...base,AGENTIO_PLUGIN_PATHS:tree};
+ for(const tail of ["--parent show","--parent foo show","show --parent ignore --child test","--json show",
+     "show --json","--parent foo show --child raw raw --leaf ok","show raw --child ignore --leaf ok",
+     "group inspect --kind name","--parent foo group inspect --kind name","--parent foo group --help",
+     "--parent foo group nope","--parent foo group","--parent foo show --help","--parent foo show raw --help"]){
+   check(["tree","view",...tail.split(" ")],treeEnv);
+ }
  const both={...base,AGENTIO_PLUGIN_PATHS:file+":"+profile};
  for(const path of ["demo","demo show","account","account nested","account nested edit","account nested list","account info","account profile","account profile add","account profile update","account profile remove","account profile list","account profile rename","profile add","profile rename","profile remove","profile reauth"]){
    check([...path.split(" "),"--help"],both);

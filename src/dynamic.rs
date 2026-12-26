@@ -50,6 +50,7 @@ pub fn profile_group(id: &str, title: &str) -> Command {
         serde_json::json!({"command":format!("agentio {id} profile"),"description":format!("Manage {title} profiles")}),
         rows,
         vec![],
+        false,
     )
 }
 pub fn profile_command(cat: &Value, id: &str, title: &str, action: &str) -> Result<Command> {
@@ -63,9 +64,14 @@ pub fn profile_command(cat: &Value, id: &str, title: &str, action: &str) -> Resu
     metadata["description"] = text(&metadata, "description")
         .replace("Secrets", title)
         .into();
-    Ok(page(metadata, vec![], vec![]))
+    Ok(page(metadata, vec![], vec![], true))
 }
-pub fn page(metadata: Value, mut commands: Rows, examples: Vec<String>) -> Command {
+pub fn page(
+    metadata: Value,
+    mut commands: Rows,
+    examples: Vec<String>,
+    has_action: bool,
+) -> Command {
     let mut options = Rows::new();
     for opt in items(&metadata, "options") {
         let mut desc = text(opt, "description").to_owned();
@@ -81,7 +87,9 @@ pub fn page(metadata: Value, mut commands: Rows, examples: Vec<String>) -> Comma
     let mut out = format!("Usage: {} [options]", text(&metadata, "command"));
     if !commands.is_empty() {
         out.push_str(" [command]");
-        commands.push(("help [command]".into(), "display help for command".into()));
+        if !has_action {
+            commands.push(("help [command]".into(), "display help for command".into()));
+        }
     }
     for arg in items(&metadata, "arguments") {
         out.push(' ');

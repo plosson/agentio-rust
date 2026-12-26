@@ -266,7 +266,7 @@ impl<'a> Node<'a> {
                 .map(str::to_owned)
                 .collect();
         }
-        let page = dynamic::page(metadata, rows, examples);
+        let page = dynamic::page(metadata, rows, examples, self.spec.is_some());
         cat["help"][path] = page.help.into();
         if self.spec.is_some() {
             cat["examples"][&full] = page.examples.into();
@@ -343,6 +343,7 @@ pub(super) fn register(cat: &mut Value, p: &Value, docs: &mut Vec<Value>) -> Res
             "group":"profile","output":"text","arguments":[],"argumentDetails":[],"options":opts}),
             vec![],
             vec![],
+            true,
         );
         cat["help"][&path] = page.help.into();
         cat["syntax"][&full] = json!([]);

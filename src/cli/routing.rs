@@ -77,24 +77,43 @@ pub fn group<'a>(
     children: impl IntoIterator<Item = &'a str>,
     page: impl FnOnce(Option<&str>) -> Result<String>,
 ) -> Result<bool> {
+    match resolve_group(name, rest, default, children)? {
+        Group::Help(child) => print_help(&page(child)?, false),
+        Group::Missing => print_help(&page(None)?, true),
+        Group::Default => Ok(false),
+    }
+}
+
+enum Group<'a> {
+    Help(Option<&'a str>),
+    Missing,
+    Default,
+}
+
+fn resolve_group<'a, 'b>(
+    name: &str,
+    rest: &[&'a str],
+    default: bool,
+    children: impl IntoIterator<Item = &'b str>,
+) -> Result<Group<'a>> {
     if rest.first() == Some(&"help") {
         let Some(&child) = rest.get(1).filter(|s| !looks_like_option(s)) else {
-            return print_help(&page(None)?, false);
+            return Ok(Group::Help(None));
         };
         let child = alias(name, child).unwrap_or(child);
         if children.into_iter().any(|s| s == child) {
-            return print_help(&page(Some(child))?, false);
+            return Ok(Group::Help(Some(child)));
         }
-        return print_help(&page(None)?, true);
+        return Ok(Group::Missing);
     }
     if help_requested(rest) {
-        return print_help(&page(None)?, false);
+        return Ok(Group::Help(None));
     }
     if default {
-        return Ok(false);
+        return Ok(Group::Default);
     }
     let Some(&word) = rest.first() else {
-        return print_help(&page(None)?, true);
+        return Ok(Group::Missing);
     };
     if looks_like_option(word) {
         return Err(unknown_option(word, &[]));
@@ -112,6 +131,55 @@ pub fn group<'a>(
             .chain(aliases.iter().copied())
             .chain(["help"]),
     ))
+}
+
+// An action may have a child group with no action of its own. Descend
+// through those groups using only operands already parsed by the parent.
+pub(super) fn nested_action<'a>(
+    cat: &'a Value,
+    path: &str,
+    operands: &[String],
+    forwarded: &[&str],
+) -> Result<Option<(&'a Value, usize)>> {
+    let commands = cat["docs"]["commands"].as_array().unwrap();
+    let mut name = path.strip_prefix("agentio ").unwrap_or(path).to_owned();
+    let mut depth = 0;
+    for word in operands {
+        if word.contains(' ') {
+            break;
+        }
+        let next = format!("{name} {word}");
+        if !cat["help"][&next].is_string() {
+            break;
+        }
+        depth += 1;
+        name = next;
+        let full = format!("agentio {name}");
+        if let Some(cmd) = commands.iter().find(|c| c["command"] == full) {
+            return Ok(Some((cmd, depth)));
+        }
+    }
+    if depth == 0 {
+        return Ok(None);
+    }
+    let rest = operands[depth..]
+        .iter()
+        .map(String::as_str)
+        .chain(forwarded.iter().copied())
+        .collect::<Vec<_>>();
+    let prefix = format!("{name} ");
+    let children = cat["help"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter_map(|s| s.strip_prefix(&prefix))
+        .filter(|s| !s.contains(' '));
+    Err(match resolve_group(&name, &rest, false, children)? {
+        Group::Help(Some(child)) => Error("CLI_HELP", format!("{name} {child}")),
+        Group::Help(None) => Error("CLI_HELP", name),
+        Group::Missing => Error("CLI_USAGE", name),
+        Group::Default => unreachable!(),
+    })
 }
 
 pub fn route(cat: &Value, raw: &[&str]) -> Result<bool> {

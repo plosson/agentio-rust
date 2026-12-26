@@ -367,6 +367,8 @@ try{
     ["play","spotify:track:song","https://open.spotify.com/intl-fr/episode/pod?si=demo","--position","0:42"],
     ["play","--context","spotify:playlist:list","--offset","3","--device","cafe"],
     ["play","--context","spotify:album:demo","--offset","spotify:track:song"],
+    ["queue","--profile","demo","add","spotify:track:demo","--device","phone1"],
+    ["queue","--json","add","--profile=demo","spotify:episode:demo"],
     ["queue","add","spotify:episode:demo","spotify:track:demo","--device","phone1"],
     ["transfer","Office"],["transfer","other","--play"]
   ];

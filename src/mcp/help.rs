@@ -174,5 +174,10 @@ pub fn command(cmd: &str, def: &Value, cat: &Value, path: &[&str]) -> Result<Com
         }
         metadata["options"].as_array_mut().unwrap().push(opt);
     }
-    Ok(dynamic::page(metadata, commands, examples))
+    Ok(dynamic::page(
+        metadata,
+        commands,
+        examples,
+        !path.is_empty(),
+    ))
 }

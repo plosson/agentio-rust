@@ -497,11 +497,15 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
         if code == "PARTIAL_FAILURE" && message.is_empty() {
             std::process::exit(1)
         }
-        if code == "CLI_HELP" {
-            if let Some(help) = cat["help"][&message].as_str() {
-                print!("{help}");
-                return;
+        if matches!(code, "CLI_HELP" | "CLI_USAGE")
+            && let Some(help) = cat["help"][&message].as_str()
+        {
+            if code == "CLI_USAGE" {
+                eprint!("{help}");
+                std::process::exit(failure);
             }
+            print!("{help}");
+            return;
         }
         if code == "STATUS_FAILED" {
             eprintln!("Error: {message}");
