@@ -198,7 +198,7 @@ fn receive<T>(
     use std::io::BufRead;
     let input = std::io::stdin();
     let mut reading = true;
-    let mut terminal = RedirectPrompt::start("? Redirect URL (or code): ")?;
+    let mut terminal = PendingPrompt::start("? Redirect URL (or code): ")?;
     let mut pasted = zeroize::Zeroizing::new(Vec::new());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     let expected = url::Url::parse(&redirect).map_err(|_| config("Invalid callback address"))?;
@@ -232,12 +232,12 @@ fn receive<T>(
                     let event = editor.feed(&bytes[..n])?;
                     stdin.consume(n);
                     match event {
-                        RedirectEvent::Pending => (),
-                        RedirectEvent::Submitted("") => {
+                        PromptEvent::Pending => (),
+                        PromptEvent::Submitted("") => {
                             return Err(invalid("An authorization code is required"));
                         }
-                        RedirectEvent::Submitted(answer) => return parse(answer, true),
-                        RedirectEvent::Closed => {
+                        PromptEvent::Submitted(answer) => return parse(answer, true),
+                        PromptEvent::Closed => {
                             // Readline closes only the paste side of the race.
                             terminal = None;
                             reading = false;
@@ -330,6 +330,7 @@ pub(crate) fn parse_redirect(
 }
 
 pub(crate) struct Answer {
+    pub bare: bool,
     pub code: String,
     pub state: Option<String>,
     pub issuer: Option<String>,
@@ -347,6 +348,7 @@ pub(crate) fn answer(
             return Err(invalid("An authorization code is required"));
         }
         return Ok(Answer {
+            bare: true,
             code: raw.trim_matches(js_space).to_owned(),
             state: None,
             issuer: None,
@@ -394,6 +396,7 @@ pub(crate) fn answer(
         return Err(Error("AUTH_FAILED", "Invalid OAuth callback".into()));
     }
     Ok(Answer {
+        bare: false,
         code,
         state,
         issuer: param("iss"),

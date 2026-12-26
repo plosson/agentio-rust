@@ -589,7 +589,7 @@ mod choice;
 mod editor;
 pub use choice::{checkbox, select, select_default};
 pub(crate) use editor::{
-    RedirectEvent, RedirectPrompt, confirm_default_no, input_default, prompt_hidden,
+    PendingPrompt, PromptEvent, confirm_default_no, input_default, prompt_hidden,
     validated_password,
 };
 

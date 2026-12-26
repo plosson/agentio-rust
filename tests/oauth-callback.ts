@@ -28,12 +28,12 @@ export default {apiVersion:1,id:"example",displayName:"Example",description:"Cal
        }catch(e){if(e.message!=="provider cancelled")throw e}
      }
    }
-   const answer=await ctx.oauth({serviceName:"Example",expectedState:"expected",
+   const answer=await ctx.oauth({serviceName:"Example",expectedState:process.env.EMPTY_STATE?"":"expected",
     path:"/auth/return",host:"127.0.0.1",port:process.env.FIXED?3000:undefined,
     authorizationUrl(redirect){const url=new URL("https://example.test/authorize");
      url.searchParams.set("redirect_uri",redirect);url.searchParams.set("state","expected");return url.href}
    });
-   return {credentials:answer,suggestedProfileName:"demo",info:JSON.stringify(Object.entries(answer).sort())}
+   return {credentials:answer,suggestedProfileName:"demo",info:JSON.stringify(Object.entries(answer),(_,v)=>v===undefined?"<undefined>":v)}
   },validate(){return {valid:true}}
  },commands:[{path:"info",description:"Show input",examples:["agentio example info"],run(_,ctx){return ctx.credentials}}]
 };
@@ -54,7 +54,7 @@ async function run(cmd:string[],service:string,scenario:string,paste:boolean,ren
   return data.credentials.example.demo;
  }
  const before=renew?await grant():null;
- const proc=Bun.spawn([...cmd,...args],{env:{...env(cmd),RETRY:scenario==="retry"?"1":"",FIXED:scenario==="fixed"?"1":""},
+ const proc=Bun.spawn([...cmd,...args],{env:{...env(cmd),EMPTY_STATE:scenario==="empty-state"?"1":"",RETRY:scenario==="retry"?"1":"",FIXED:scenario==="fixed"?"1":""},
   stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:8000});
  let err="",page=null,redirect="",sent=false;
  try{
@@ -71,13 +71,13 @@ async function run(cmd:string[],service:string,scenario:string,paste:boolean,ren
    err=err.replace(link,"AUTH-URL");
    assert.equal(redirect,external?"http://127.0.0.1:3002/auth/return":"http://localhost:3002/callback");
    const url=new URL(redirect);
-   url.searchParams.set("state",scenario==="state"?"wrong":state);
+   if(!["empty-state","missing-state"].includes(scenario))url.searchParams.set("state",scenario==="state"?"wrong":state);
    if(scenario==="denied"){
     url.searchParams.set("error","access_denied");
     url.searchParams.set("error_description","No consent");
    }else if(scenario!=="missing"){
     url.searchParams.set("code","demo+code");
-    url.searchParams.set("iss","https://example.test");
+    if(scenario!=="empty-state")url.searchParams.set("iss","https://example.test");
    }
    if(paste){
     const value=scenario==="bare"?"demo-code":scenario==="malformed"?"http://[":url.href;
@@ -98,7 +98,7 @@ async function run(cmd:string[],service:string,scenario:string,paste:boolean,ren
   }
   const status=await proc.exited;
   assert.equal(sent,!["fixed","exhausted"].includes(scenario),err);
-  assert.equal(status===0,["success","bare","retry","cr","bom"].includes(scenario),err);
+  assert.equal(status===0,["success","empty-state","bare","retry","cr","bom"].includes(scenario),err);
   const after=renew?await grant():null;
   if(renew){
    if(status!==0)assert.deepEqual(after,before);
@@ -126,6 +126,10 @@ try{
    await check(service,scenario,true);
   }
   await check(service,"malformed",true);
+ }
+ for(const paste of [false,true]){
+  await check("example","empty-state",paste);
+  await check("example","missing-state",paste);
  }
  await check("example","success");await check("example","success",true);
  await check("example","retry",true);await check("example","bare",true);await check("example","fixed");

@@ -204,11 +204,23 @@ async function terminal(cancel:boolean){
    transcript+=new TextDecoder().decode(part);
    if(!sent&&transcript.includes("? Picsi session token: ")){
      sent=true;
-     child.stdin.write(token+(cancel?"\x03":"x\x7f\r"));
+     // Split both a Unicode character and an arrow sequence across reads.
+     const leaf=Buffer.from("🌿");
+     child.stdin.write(token.slice(0,-1));
+     child.stdin.write(leaf.subarray(0,2));
+     await child.stdin.flush();
+     await Bun.sleep(30);
+     child.stdin.write(leaf.subarray(2));
+     child.stdin.write(token.slice(-1)+"\x1b[");
+     await child.stdin.flush();
+     await Bun.sleep(30);
+     child.stdin.write("D\x7f");
+     if(cancel)child.stdin.write(leaf.subarray(0,2));
+     child.stdin.write(cancel?"\x03":"\r");
      child.stdin.flush();
    }
  }
- assert(!transcript.includes(token),"terminal echoed a secret");
+ assert(!transcript.includes(token.slice(0,-1)),"terminal echoed a secret");
  assert(sent);
  assert.equal(await child.exited,cancel?1:0,transcript.slice(-240));
  assert.deepEqual(calls,cancel?[]:[["/user/info","GET"]]);

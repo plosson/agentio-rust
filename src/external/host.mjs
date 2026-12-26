@@ -128,7 +128,9 @@ async function handle(request) {
         await exchange({oauthCancel:true});
         throw error;
       }
-      return exchange({oauthAuthorize:url});
+      const {code,bare,state,iss}=await exchange({oauthAuthorize:url});
+      // JSON cannot transport own properties whose value is undefined.
+      return bare ? {code,redirectUri} : {code,state:state ?? undefined,iss:iss ?? undefined,redirectUri};
     },
     runInTerminal
   };

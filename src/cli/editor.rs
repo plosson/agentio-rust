@@ -226,38 +226,56 @@ impl Line {
     }
 }
 
-/// OAuth accepts a browser callback while the user edits a redirect. Never
+/// Keep polling for a browser callback or window closure while editing. Never
 /// block on the next key, even if a UTF-8 character spans two terminal reads.
-pub(crate) struct RedirectPrompt {
+pub(crate) struct PendingPrompt {
     _restore: super::choice::Restore,
+    hidden_label: Option<String>,
     line: Line,
     partial: Zeroizing<Vec<u8>>,
 }
 
-pub(crate) enum RedirectEvent<'a> {
+pub(crate) enum PromptEvent<'a> {
     Pending,
     Submitted(&'a str),
     Closed,
 }
 
-impl RedirectPrompt {
+impl PendingPrompt {
     pub(crate) fn start(label: &str) -> Result<Option<Self>> {
         if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
             eprint!("{label}");
             return Ok(None);
         }
+        Self::open(label, None).map(Some)
+    }
+
+    pub(super) fn secret(label: &str) -> Result<Self> {
+        Self::open(&format!("? {label}: "), Some(label.to_owned()))
+    }
+
+    fn open(prompt: &str, hidden_label: Option<String>) -> Result<Self> {
         let restore = super::choice::raw_input()?;
-        eprint!("{label}\x1b[s");
-        Ok(Some(Self {
+        eprint!("{prompt}");
+        if hidden_label.is_none() {
+            eprint!("\x1b[s");
+        }
+        Ok(Self {
+            hidden_label,
             _restore: restore,
             line: Line::default(),
             partial: Zeroizing::new(Vec::new()),
-        }))
+        })
     }
 
-    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Result<RedirectEvent<'_>> {
-        if bytes.is_empty() {
-            return Ok(RedirectEvent::Closed);
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Result<PromptEvent<'_>> {
+        // The caller supplies at most one line. An interrupt must still
+        // cancel if it arrives halfway through a multibyte character.
+        if bytes.is_empty()
+            || bytes.contains(&3)
+            || (self.hidden_label.is_some() && bytes.contains(&4))
+        {
+            return Ok(PromptEvent::Closed);
         }
         self.partial.extend_from_slice(bytes);
         let mut input = self.partial.as_slice();
@@ -270,8 +288,9 @@ impl RedirectPrompt {
                     submitted = true;
                     break;
                 }
-                3 => return Ok(RedirectEvent::Closed),
-                4 if self.line.value.is_empty() => return Ok(RedirectEvent::Closed),
+                4 if self.line.value.is_empty() => {
+                    return Ok(PromptEvent::Closed);
+                }
                 _ => {}
             }
             if self.line.sequence.is_empty() && input.len() < key_len(byte) {
@@ -281,32 +300,37 @@ impl RedirectPrompt {
             input = rest;
             self.line.key(byte, &mut input)?;
             if self.line.value.len() > 64 * 1024 {
-                return Err(invalid("Redirect URL too long"));
+                return Err(invalid(match &self.hidden_label {
+                    Some(label) => format!("{label} is too long"),
+                    None => "Redirect URL too long".to_owned(),
+                }));
             }
         }
         let consumed = self.partial.len() - input.len();
         self.partial.drain(..consumed);
-        let mut output = io::stderr().lock();
-        if append {
-            write!(output, "{}", &self.line.value[before..])?;
-        } else {
-            write!(output, "\x1b[u\x1b[J{}", &*self.line.value)?;
-            if self.line.cursor != self.line.value.len() {
-                write!(output, "\x1b[u{}", &self.line.value[..self.line.cursor])?;
+        if self.hidden_label.is_none() {
+            let mut output = io::stderr().lock();
+            if append {
+                write!(output, "{}", &self.line.value[before..])?;
+            } else {
+                write!(output, "\x1b[u\x1b[J{}", &*self.line.value)?;
+                if self.line.cursor != self.line.value.len() {
+                    write!(output, "\x1b[u{}", &self.line.value[..self.line.cursor])?;
+                }
             }
+            output.flush()?;
         }
-        output.flush()?;
         if submitted {
-            Ok(RedirectEvent::Submitted(
+            Ok(PromptEvent::Submitted(
                 self.line.text().trim_matches(js_space),
             ))
         } else {
-            Ok(RedirectEvent::Pending)
+            Ok(PromptEvent::Pending)
         }
     }
 }
 
-impl Drop for RedirectPrompt {
+impl Drop for PendingPrompt {
     fn drop(&mut self) {
         let _ = write!(io::stderr(), "\r\n");
     }

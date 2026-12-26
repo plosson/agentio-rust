@@ -81,8 +81,12 @@ pub(crate) fn pending_secret(label: &str, mut check: impl FnMut() -> Result<()>)
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let stdin = io::stdin();
     let terminal = stdin.is_terminal();
-    let _restore = terminal.then(super::choice::raw_input).transpose()?;
-    eprint!("? {label}: ");
+    let mut prompt = if terminal {
+        Some(PendingPrompt::secret(label)?)
+    } else {
+        eprint!("? {label}: ");
+        None
+    };
     let mut bytes = zeroize::Zeroizing::new(Vec::new());
     let mut input = stdin.lock();
     loop {
@@ -101,30 +105,25 @@ pub(crate) fn pending_secret(label: &str, mut check: impl FnMut() -> Result<()>)
             continue;
         }
         let chunk = input.fill_buf()?;
-        let mut done = chunk.is_empty();
-        let mut used = 0;
-        for &byte in chunk {
-            used += 1;
-            match byte {
-                b'\n' => done = true,
-                b'\r' if terminal => done = true,
-                3 | 4 if terminal => return Err(invalid("Sign-in cancelled")),
-                8 | 127 if terminal => while bytes.pop().is_some_and(|b| b & 0xc0 == 0x80) {},
-                21 if terminal => bytes.clear(),
-                _ => bytes.push(byte),
-            }
-            if done {
-                break;
-            }
-            if bytes.len() > 64 * 1024 {
-                return Err(invalid(format!("{label} is too long")));
+        let end = chunk
+            .iter()
+            .position(|&b| b == b'\n' || (terminal && b == b'\r'));
+        let used = end.map_or(chunk.len(), |i| i + 1);
+        if let Some(editor) = &mut prompt {
+            let event = editor.feed(&chunk[..used])?;
+            input.consume(used);
+            match event {
+                PromptEvent::Closed => return Err(invalid("Sign-in cancelled")),
+                PromptEvent::Submitted(answer) => return Ok(answer.to_owned()),
+                PromptEvent::Pending => continue,
             }
         }
+        bytes.extend_from_slice(&chunk[..end.unwrap_or(chunk.len())]);
         input.consume(used);
-        if done {
-            if terminal {
-                eprint!("\r\n");
-            }
+        if bytes.len() > 64 * 1024 {
+            return Err(invalid(format!("{label} is too long")));
+        }
+        if end.is_some() || used == 0 {
             return std::str::from_utf8(&bytes)
                 .map(|s| s.trim_matches(js_space).to_owned())
                 .map_err(|_| invalid(format!("Invalid {label}")));

@@ -36,7 +36,10 @@ impl Pending {
         let listener = crate::oauth::listen(&service, host, requested)?;
         let port = listener.local_addr()?.port();
         let redirect = format!("http://{host}:{port}{path}");
-        let state = spec["expectedState"].as_str().map(str::to_string);
+        let state = spec["expectedState"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         Ok(Self {
             listener,
             redirect,
@@ -60,14 +63,10 @@ impl Pending {
                     self.state.as_deref(),
                     pasted,
                 )?;
-                let mut answer = json!({"redirectUri":self.redirect,"code":response.code});
-                if let Some(state) = response.state {
-                    answer["state"] = state.into()
-                }
-                if let Some(issuer) = response.issuer {
-                    answer["iss"] = issuer.into()
-                }
-                Ok(answer)
+                Ok(json!({
+                    "code":response.code, "bare":response.bare,
+                    "state":response.state, "iss":response.issuer
+                }))
             },
         )
     }
