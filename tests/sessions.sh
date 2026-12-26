@@ -37,6 +37,11 @@ import assert from 'node:assert/strict';
 // Worker environment is cleared. The script lives in this run's disposable HOME.
 const home=import.meta.dir;
 let fresh=true,phone;
+async function pauseClose(stage){
+  if(!await Bun.file(home+'/pause-'+stage).exists())return;
+  await Bun.write(home+'/'+stage+'.started',process.cwd());
+  while(!await Bun.file(home+'/'+stage+'.release').exists())await Bun.sleep(10);
+}
 for await(const line of createInterface({input:process.stdin})) {
  const {op,key,params,readOnly}=JSON.parse(line);
  if(!op){fresh=!await Bun.file('device.db').exists();await Bun.write('device.db','synthetic');phone=JSON.parse(line).phone;assert.match(key,/^[a-f0-9]{64}$/);assert(!process.env.AGENTIO_PASSPHRASE);continue}
@@ -58,6 +63,7 @@ for await(const line of createInterface({input:process.stdin})) {
  let result;
  switch(op){
  case 'logout':
+   if(!params?.provisional)await pauseClose('logout');
    if(!params?.provisional)await Bun.write(home+'/logged-out',process.cwd());
    else await Bun.write(home+'/provisional-logout',process.cwd());
    result=null;break;
@@ -89,6 +95,7 @@ for await(const line of createInterface({input:process.stdin})) {
  }
  console.log(JSON.stringify({result}));
 }
+await pauseClose('flush');
 await Bun.sleep(60);
 await Bun.write('flushed',String(process.pid));
 STUB

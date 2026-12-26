@@ -671,6 +671,14 @@ impl Store {
         self.lock.take();
     }
 
+    /// Extend a committed edit through device cleanup without sharing
+    /// the passphrase or decrypted snapshot with the cleanup worker.
+    pub(crate) fn take_writer(&mut self) -> Result<fs::File> {
+        self.lock
+            .take()
+            .ok_or_else(|| config("Missing vault writer"))
+    }
+
     fn write(&mut self, new: bool) -> Result<()> {
         if self.lock.is_none() {
             return Err(config("Cannot write an unlocked vault snapshot"));

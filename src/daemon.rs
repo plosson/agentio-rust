@@ -745,6 +745,11 @@ pub fn run(
                 state.refresh.running.push((job, req));
                 continue;
             }
+            if state.sessions.awaiting_edit_reply() {
+                modified = None;
+                state.sessions.reply_to_edit(req, (code, body));
+                continue;
+            }
             if state.sessions.deferred() {
                 state.sessions.submit(req);
                 continue;

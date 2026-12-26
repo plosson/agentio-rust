@@ -267,7 +267,9 @@ impl Edits {
             }
             Err(err) => Err(err),
         };
-        respond(req, reply.unwrap_or_else(error_response));
+        state
+            .sessions
+            .reply_to_edit(req, reply.unwrap_or_else(error_response));
         None
     }
 }

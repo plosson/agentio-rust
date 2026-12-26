@@ -227,6 +227,22 @@ impl Worker {
             .send(json!({"op":op,"params":params,"readOnly":ro}))
             .map_err(|_| down())
     }
+    // Bounded best effort. A command already on the pipe replies before
+    // logout. Commands still in the queue are rejected when the worker drops.
+    fn logout(&self) {
+        if self.start("logout", &Value::Null, false).is_ok() {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            for _ in 0..=usize::from(self.running.is_some() || self.probe.is_some()) {
+                if self
+                    .answers
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
     fn probe(&mut self) -> Result<Receiver<Result<Value>>> {
         if self.running.is_some() || self.probe.is_some() || !self.queue.is_empty() {
             return Err(config("session busy"));
@@ -425,7 +441,17 @@ fn media_response(body: Value) -> Reply {
 }
 mod pairing;
 use pairing::{Outcome, Pending};
+// Retain the writer until the old worker has flushed or logged out. This
+// prevents concurrent edits from reusing a store that is being deleted.
+struct Closing {
+    _writer: fs::File,
+    storage: Option<String>,
+    task: std::thread::JoinHandle<()>,
+    reply: Option<(Request, (u16, Value))>,
+}
+
 pub struct Sessions {
+    closing: Option<Closing>,
     json: bool,
     permits: Arc<()>,
     next: Option<(String, Operation)>,
@@ -442,6 +468,7 @@ impl Sessions {
             token: crate::keys::random::<32>(),
             permits: Arc::new(()),
             next: None,
+            closing: None,
             active: HashMap::new(),
             failed: HashMap::new(),
             pending: HashMap::new(),
@@ -465,48 +492,86 @@ impl Sessions {
         }
         self.failed.remove(id);
         self.outcomes.remove(id);
-        if let Some(pairing) = self.pending.remove(id) {
-            pairing.discard(&store.home);
-        }
+        let pairing = self.pending.remove(id);
         let worker = self.active.remove(id);
-        if to.is_some() {
-            self.stop_profile(id, worker);
-            self.reconcile(&store.home, Some(&store.data));
-            return Ok(());
-        }
         // Never log out or unlink a store still referenced by another
         // profile, including old imports with duplicated credentials.
-        let Some(old) = old.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        else {
-            return Ok(());
-        };
-        if store.data["credentials"][SERVICE]
-            .as_object()
-            .is_none_or(|entries| entries.values().any(|v| v["sessionId"] == old))
-        {
+        let remove = old.filter(|old| {
+            to.is_none()
+                && old.len() == 64
+                && old.bytes().all(|b| b.is_ascii_hexdigit())
+                && store.data["credentials"][SERVICE]
+                    .as_object()
+                    .is_some_and(|entries| !entries.values().any(|v| v["sessionId"] == *old))
+        });
+        if worker.is_none() && pairing.is_none() && remove.is_none() {
             return Ok(());
         }
-        if let Some(worker) = worker
-            && worker.storage == old
-        {
-            // Bounded best effort. Never submit queued user operations after deletion.
-            if worker.start("logout", &Value::Null, false).is_ok() {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                for _ in 0..=usize::from(worker.running.is_some() || worker.probe.is_some()) {
-                    if worker
-                        .answers
-                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                        .is_err()
-                    {
-                        break;
-                    }
+        let storage = worker.as_ref().map(|w| w.storage.clone());
+        let home = store.home.clone();
+        let id = id.to_owned();
+        let json = self.json;
+        let writer = store.take_writer()?;
+        self.closing = Some(Closing {
+            _writer: writer,
+            storage,
+            reply: None,
+            task: std::thread::spawn(move || {
+                if let Some(pairing) = pairing {
+                    pairing.discard(&home);
                 }
-            }
-            Worker::stop([worker], true);
-            audit::session(self.json, SERVICE, id, "stopped logout=true");
-        }
-        discard_directory(store.home.join("sessions").join(SERVICE).join(old));
+                if let Some(worker) = worker {
+                    let logout = remove.as_ref() == Some(&worker.storage);
+                    if logout {
+                        worker.logout();
+                    }
+                    Worker::stop([worker], true);
+                    audit::session(
+                        json,
+                        SERVICE,
+                        &id,
+                        if logout {
+                            "stopped logout=true"
+                        } else {
+                            "stopped"
+                        },
+                    );
+                }
+                if let Some(storage) = remove {
+                    discard_directory(home.join("sessions").join(SERVICE).join(storage));
+                }
+            }),
+        });
         Ok(())
+    }
+
+    pub fn awaiting_edit_reply(&self) -> bool {
+        self.closing.as_ref().is_some_and(|c| c.reply.is_none())
+    }
+
+    pub fn reply_to_edit(&mut self, req: Request, result: (u16, Value)) {
+        if let Some(closing) = self.closing.as_mut().filter(|c| c.reply.is_none()) {
+            closing.reply = Some((req, result));
+        } else {
+            respond(req, result);
+        }
+    }
+
+    fn finish_edit(&mut self) {
+        if let Some(closing) = self.closing.take() {
+            let finished = closing.task.join();
+            drop(closing._writer);
+            if let Some((req, result)) = closing.reply {
+                respond(
+                    req,
+                    if finished.is_ok() {
+                        result
+                    } else {
+                        error_response(down())
+                    },
+                );
+            }
+        }
     }
     fn stop_profile(&self, id: &str, worker: Option<Worker>) {
         if let Some(worker) = worker {
@@ -515,13 +580,15 @@ impl Sessions {
         }
     }
     pub fn shutdown(&mut self, home: &Path) {
+        self.finish_edit();
         self.stop_all(home, false);
     }
     pub fn interval(&self) -> Duration {
-        if self
-            .active
-            .values()
-            .any(|w| w.running.is_some() || w.probe.is_some() || !w.queue.is_empty())
+        if self.closing.is_some()
+            || self
+                .active
+                .values()
+                .any(|w| w.running.is_some() || w.probe.is_some() || !w.queue.is_empty())
         {
             Duration::from_millis(20)
         } else if !self.pending.is_empty() {
@@ -572,6 +639,13 @@ impl Sessions {
         Err(config(format!("session {state}: {detail}")))
     }
     pub fn reconcile(&mut self, home: &Path, data: Option<&Value>) {
+        if self
+            .closing
+            .as_ref()
+            .is_some_and(|c| data.is_none() || c.task.is_finished())
+        {
+            self.finish_edit();
+        }
         let Some(d) = data else {
             self.failed.clear();
             self.stop_all(home, true);
@@ -655,6 +729,13 @@ impl Sessions {
                 continue;
             };
             let c = &d["credentials"][SERVICE][id];
+            // Renames retain the encrypted databases. Only one worker may
+            // open them, including while its predecessor is flushing.
+            if self.closing.as_ref().and_then(|c| c.storage.as_deref())
+                == Some(text(c, "sessionId"))
+            {
+                continue;
+            }
             if c["sessionKey"].is_string()
                 && !self.active.contains_key(id)
                 && !self.failed.contains_key(id)
