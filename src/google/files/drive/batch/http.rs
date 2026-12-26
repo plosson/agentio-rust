@@ -1,10 +1,15 @@
 use super::*;
-use std::fmt::Write;
+use std::{fmt::Write, sync::Arc};
 
 pub(super) struct Call(pub &'static str, pub String, pub Option<Value>);
+// An outer rejection applies to the whole batch. Share its parsed body
+// instead of cloning potentially large error details once per file.
 #[derive(Clone, Debug)]
-pub(super) struct Reply(u16, pub Value);
+pub(super) struct Reply(u16, pub Arc<Value>);
 impl Reply {
+    fn new(status: u16, body: Value) -> Self {
+        Self(status, Arc::new(body))
+    }
     pub fn ok(&self) -> bool {
         (200..300).contains(&self.0)
     }
@@ -49,11 +54,20 @@ fn encode(calls: &[&Call], boundary: &str) -> String {
     write!(out, "--{boundary}--\r\n").unwrap();
     out
 }
-fn reply(status: u16, body: &str) -> Reply {
-    Reply(
-        status,
-        serde_json::from_str(body).unwrap_or_else(|_| body.into()),
-    )
+fn reply(status: u16, body: &str) -> Result<Reply> {
+    let value = match parse_bounded(body.as_bytes()) {
+        Ok(value) => value,
+        // A valid but excessively nested lookup cannot safely be treated
+        // as a text reply with no parents or existing shortcuts.
+        Err(err) if err.to_string().starts_with("recursion limit exceeded") => {
+            return Err(Error(
+                "API_ERROR",
+                "Drive batch response exceeds the JSON nesting limit".into(),
+            ));
+        }
+        Err(_) => body.into(),
+    };
+    Ok(Reply::new(status, value))
 }
 fn response_boundary(content_type: &str) -> Option<&str> {
     let (_, value) = content_type
@@ -67,19 +81,31 @@ fn response_boundary(content_type: &str) -> Option<&str> {
 }
 
 fn response_id(headers: &str) -> Option<usize> {
-    for line in headers.lines() {
-        let Some((key, value)) = line.split_once(':') else {
+    let mut lines = headers.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some((key, mut value)) = line.split_once(':') else {
             continue;
         };
         if !key.eq_ignore_ascii_case("content-id") {
             continue;
         }
-        let value = value
-            .trim_start()
-            .trim_start_matches('<')
-            .to_ascii_lowercase();
-        let digits = value
-            .strip_prefix("response-item-")?
+        // A folded field may put the entire ID on a continuation line.
+        while value.trim_matches(js_space).is_empty() {
+            let Some(next) = lines.next_if(|line| line.starts_with([' ', '\t'])) else {
+                break;
+            };
+            value = next;
+        }
+        let value = value.trim_start_matches(js_space);
+        let value = value.strip_prefix('<').unwrap_or(value);
+        let prefix = "response-item-";
+        if !value
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        {
+            continue;
+        }
+        let digits = value[prefix.len()..]
             .split(|c: char| !c.is_ascii_digit())
             .next()?;
         // Oversized IDs are out of range, not positional replies.
@@ -103,8 +129,8 @@ fn status_code(head: &str) -> Option<u16> {
     code.parse().ok()
 }
 
-fn decode(raw: &str, boundary: &str, count: usize) -> Vec<Reply> {
-    let mut replies = vec![Reply(0, json!("No response for this call in the batch")); count];
+fn decode(raw: &str, boundary: &str, count: usize) -> Result<Vec<Reply>> {
+    let mut replies = vec![Reply::new(0, json!("No response for this call in the batch")); count];
     let input = raw.replace("\r\n", "\n");
     let delimiter = format!("--{boundary}");
     let parts = input
@@ -122,10 +148,10 @@ fn decode(raw: &str, boundary: &str, count: usize) -> Vec<Reply> {
             *slot = reply(
                 status_code(head).unwrap_or_default(),
                 body.trim_matches(js_space),
-            );
+            )?;
         }
     }
-    replies
+    Ok(replies)
 }
 fn send(client: &Client, calls: &[&Call]) -> Result<Vec<Reply>> {
     let base = client.base.strip_suffix("/drive/v3").unwrap_or(client.base);
@@ -174,7 +200,7 @@ fn send(client: &Client, calls: &[&Call]) -> Result<Vec<Reply>> {
         Err(Some(error)) => return Err(error),
         Err(None) => {
             return Ok(vec![
-                Reply(
+                Reply::new(
                     0,
                     json!("Network error: Drive batch request failed")
                 );
@@ -197,21 +223,21 @@ fn send(client: &Client, calls: &[&Call]) -> Result<Vec<Reply>> {
         return Err(Error("AUTH_EXPIRED","Drive batch request was not authorized\nSuggestion: Run: agentio profile reauth gdrive <profile>".into()));
     }
     if !(200..300).contains(&status) {
-        return Ok(vec![reply(status, &raw); calls.len()]);
+        return Ok(vec![reply(status, &raw)?; calls.len()]);
     }
     let Some(boundary) = boundary else {
         return Ok(vec![
-            Reply(
+            Reply::new(
                 0,
                 json!("Batch response had no multipart boundary")
             );
             calls.len()
         ]);
     };
-    Ok(decode(&raw, &boundary, calls.len()))
+    decode(&raw, &boundary, calls.len())
 }
 pub(super) fn all(client: &Client, calls: &[Call], chunk: usize) -> Result<Vec<Reply>> {
-    let mut replies = vec![Reply(0, Value::Null); calls.len()];
+    let mut replies = vec![Reply::new(0, Value::Null); calls.len()];
     for start in (0..calls.len()).step_by(chunk) {
         let mut pending = (start..(start + chunk).min(calls.len())).collect::<Vec<_>>();
         for attempt in 0..=5 {
@@ -234,4 +260,23 @@ pub(super) fn all(client: &Client, calls: &[Call], chunk: usize) -> Result<Vec<R
         }
     }
     Ok(replies)
+}
+
+#[test]
+fn nested_batch_responses_preserve_metadata_or_stop_planning() {
+    let nested = |n| {
+        format!(
+            r#"{{"extra":{}0{},"parents":["old"]}}"#,
+            "[".repeat(n),
+            "]".repeat(n)
+        )
+    };
+    let entry = |body: &str| {
+        format!("--b\nContent-ID: <response-item-0>\n\nHTTP/1.1 200 OK\n\n{body}\n--b--\n")
+    };
+    let accepted = decode(&entry(&nested(511)), "b", 1).unwrap();
+    assert_eq!(accepted[0].1["parents"], json!(["old"]));
+    let error = decode(&entry(&nested(512)), "b", 1).unwrap_err();
+    assert_eq!(error.0, "API_ERROR");
+    assert_eq!(reply(403, "Denied").unwrap().message(), "403: Denied");
 }

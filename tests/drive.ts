@@ -1,3 +1,5 @@
+import {nestedMetadata} from "./nested-json";
+import {strict as assert} from "node:assert";
 import {mkdtempSync,writeFileSync,unlinkSync,existsSync} from "node:fs";
 import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
@@ -35,12 +37,19 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       return {method,path:sub.pathname,query:Object.fromEntries(sub.searchParams),data:data?JSON.parse(data):null};
     });
     calls.push({path,parts,auth:req.headers.get("authorization")});
+    if(calls.length===1 && parts.some(p=>p.path.endsWith("/outerquota"))){
+      return Response.json({extra:nestedMetadata,error:{errors:[{reason:"rateLimitExceeded"}]}},{status:403});
+    }
     const replies=parts.map(({method,path,query,data},i)=>{
       const id=path.split("/").at(-1)!;
       let code=200,body:any;
       const first=calls.filter((r:any)=>r.parts?.some((part:any)=>part.path===path && part.method===method)).length===1;
       if(first && method==="GET" && id==="missingpart")return "";
       if(first && method==="GET" && id==="quota"){code=403;body={error:{errors:[null,{reason:"userRateLimitExceeded"}]}};}
+      else if(first && method==="PATCH" && id==="deepquota"){
+        code=403;body={extra:nestedMetadata,error:{errors:[{reason:"userRateLimitExceeded"}]}};
+      }
+      else if(id==="deepdenied"){code=403;body={extra:nestedMetadata,error:{message:"Access denied"}};}
       else if(first && method==="PATCH" && id==="writebusy"){code=503;body={error:{message:"Busy"}};}
       else if(id==="numbers")body={id,name:9007199254740993,parents:[1e-7,1e21,0.000001,9007199254740993]};
       else if(id==="denied"){code=403;body={error:{message:"Access denied"}};}
@@ -48,6 +57,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       else if(method==="POST" && data.name==="Empty name")body={id:"created",name:""};
       else if(method==="POST")body={id:"created",name:data.name};
       else if(method==="PATCH")body={id,name:"Moved",parents:[query.addParents]};
+      else if(query.q?.includes("'deepshortcut'"))body={extra:nestedMetadata,files:[{id:"old",name:"Present",parents:["root"]}]};
       else if(query.q?.includes("'badfiles'"))body={files:{}};
       else if(query.q?.includes("'badparents'"))body={files:[{id:"bad",parents:"root"}]};
       else if(query.q?.includes("'nullfile'"))body={files:[null]};
@@ -61,11 +71,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       else if(query.q)body={files:query.q.includes("'existing'")?[{id:"old",name:"Present",parents:["root"]}]:[]};
       else if(query.fields.includes("capabilities"))body={id,mimeType:id==="doc"?"text/plain":"application/vnd.google-apps.folder",capabilities:{canAddChildren:id!=="blocked"}};
       else body={id,name:"Sample "+id,parents:[id==="same"?"dest":"old"],trashed:id==="deleted"};
+      if(id==="deepmove")body.extra=nestedMetadata;
       return "--reply\r\nContent-Type: application/http\r\nContent-ID: <response-item-"+i+">\r\n\r\nHTTP/1.1 "+code+" Test\r\nContent-Type: application/json\r\n\r\n"+JSON.stringify(body)+"\r\n";
     });
     const has=(id:string)=>parts.some(p=>p.path.endsWith("/"+id));
     let payload=replies.toReversed().join("")+"--reply--\r\n";
     let contentType="multipart/mixed; boundary=reply";
+    if(has("folded"))payload=payload.replaceAll("Content-ID: ","Content-ID:\r\n\t");
     if(has("upper"))payload=payload.replaceAll("response-item-","RESPONSE-ITEM-");
     if(has("quote")){
       payload=payload.replaceAll("--reply","--quoted;part");
@@ -213,6 +225,17 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  // Reversed parts with folded Content-IDs must still map to the right file.
+  const batchWrites=()=>calls.flatMap((call:any)=>call.parts).filter(p=>p.method!=="GET");
+  await check(["move","folded","same","--to","dest"]);
+  assert.deepEqual(batchWrites().map(p=>p.path),["/drive/v3/files/folded"]);
+  await check(["shortcut","deepshortcut","--parent","root"]);
+  assert.equal(batchWrites().length,0);
+  await check(["move","deepmove","deepdenied","deepquota","--to","dest"]);
+  assert.deepEqual(batchWrites().map(p=>p.path.split("/").at(-1)),["deepmove","deepquota","deepquota"]);
+  await check(["move","outerquota","same","--to","dest"]);
+  assert.equal(calls.length,3);
+  assert.deepEqual(batchWrites().map(p=>p.path),["/drive/v3/files/outerquota"]);
   await checkMedia(check,calls,id=>["download",id]);
   for(const id of ["nobody","notjson","plainreply","several","opaque","revoked"]){
     await check(["permissions",id]);
