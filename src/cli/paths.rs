@@ -6,6 +6,27 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub(crate) fn executable(path: &Path) -> bool {
+    path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+}
+
+/// Bun skips empty PATH components. Resolve explicit relative directories
+/// in the caller's working directory before a child changes directory.
+/// Preserve symlinks, dots and parent components in a script's $0.
+pub(crate) fn on_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .filter_map(|dir| {
+            let file = dir.join(name);
+            if file.is_absolute() {
+                Some(file)
+            } else {
+                Some(std::env::current_dir().ok()?.join(file))
+            }
+        })
+        .find(|file| executable(file))
+}
+
 /// NamedTempFile writes beside the destination. Preserve the directory
 /// requirement of a trailing slash before creating a temporary file.
 pub(crate) fn output_parent(path: &Path) -> io::Result<&Path> {

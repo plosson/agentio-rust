@@ -1,3 +1,4 @@
+import {resolve} from "node:path";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
@@ -7,7 +8,7 @@ const home=mkdtempSync("/tmp/doctor-"),config=home+"/config",path=config+"/vault
 const pass="synthetic diagnostic passphrase";
 const env={...process.env,HOME:home,AGENTIO_HOME:config,NODE_ENV:"test",PATH:home+":"+process.env.PATH,
   AGENTIO_PASSPHRASE:pass,AGENTIO_TOKEN:"",AGENTIO_NO_AUTO_UPDATE:"1"};
-const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
+const rust=[resolve("./target/release/agentio")],reference=[process.execPath,resolve("../src/index.ts")];
 let mode="",failed=0,count=0;
 const calls:string[]=[];
 const hub=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
@@ -21,12 +22,12 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
     service,name:"demo",readOnly:false,hasCredentials:true}))});
 }});
 const token="agio1."+Buffer.from(JSON.stringify({v:1,url:hub.url.origin,kid:"fixture"})).toString("base64url")+".demo";
-async function compare(label:string,extra:Record<string,string>={}){
+async function compare(label:string,extra:Record<string,string>={},cwd=process.cwd()){
   mode=label;
   async function run(cmd:string[]){
     calls.length=0;
     for(const name of ["claude","codex"])rmSync(home+"/"+name+".started",{force:true});
-    const p=Bun.spawn([...cmd,"doctor"],{env:{...env,...extra},stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
+    const p=Bun.spawn([...cmd,"doctor"],{cwd,env:{...env,...extra},stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
     const [code,out,err]=await Promise.all([p.exited,new Response(p.stdout).text(),new Response(p.stderr).text()]);
     assert(![pass,token].some(value=>out.includes(value)||err.includes(value)));
     return {code,out,err,calls:[...calls]};
@@ -99,6 +100,10 @@ exit 3
     }
     await compare(label);
     await compare(label,{AGENTIO_TOKEN:token});
+  }
+  // Empty PATH components must not run tools from the current directory.
+  for(const PATH of ["",":",":/bin","/bin:","/bin::/usr/bin",".:/bin"]){
+    await compare("path "+PATH,{PATH},home);
   }
   // Version probes have no use for vault or hub credentials.
   for(const name of ["claude","codex"]){

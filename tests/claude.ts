@@ -1,16 +1,17 @@
+import {resolve} from "node:path";
 import {nestedJson} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,writeFileSync,readFileSync,rmSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/claude-"),stub=home+"/claude",log=home+"/request";
-const rust=["./target/release/agentio"],bun=["bun","../src/index.ts"];
+const rust=[resolve("./target/release/agentio")],bun=[process.execPath,resolve("../src/index.ts")];
 const api="sk-ant-api-synthetic",oauth="sk-ant-oat-synthetic";
 let count=0;
-function run(client:string[],args:string[],input=""){
-  const env={...process.env,PATH:home+":"+process.env.PATH,HOME:home,AGENTIO_HOME:home+(client===rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic claude vault",NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",
+function run(client:string[],args:string[],input="",search?:string){
+  const env={...process.env,PATH:search??home+":"+process.env.PATH,HOME:home,AGENTIO_HOME:home+(client===rust?"/rust":"/bun"),AGENTIO_PASSPHRASE:"synthetic claude vault",NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",
     HTTPS_PROXY:"http://proxy.invalid:8031",no_proxy:"localhost,127.0.0.1",SSL_CERT_DIR:"/etc/ssl/certs",ANTHROPIC_API_KEY:"ambient",CLAUDE_CODE_OAUTH_TOKEN:"ambient",ANTHROPIC_AUTH_TOKEN:"ambient",ANTHROPIC_BASE_URL:"https://invalid.invalid",CLAUDE_CODE_USE_VERTEX:"1",CLAUDE_CODE_USE_FOUNDRY:"1",CLAUDE_CODE_USE_BEDROCK:"1"};
   rmSync(log,{force:true});
-  const proc=Bun.spawnSync([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",timeout:10000});
+  const proc=Bun.spawnSync([...client,...args],{env,cwd:search===undefined?process.cwd():home,stdin:input?Buffer.from(input):"ignore",timeout:10000});
   const out=proc.stdout.toString(),err=proc.stderr.toString();
   assert(![api,oauth].some(t=>out.includes(t)||err.includes(t)));
   const call=existsSync(log)?JSON.parse(readFileSync(log,"utf8")):null;
@@ -45,6 +46,15 @@ process.stdout.write(out);process.stderr.write(err);process.exitCode=code;
 `,{mode:0o755});
 const reply=(out:any,err="",code=0)=>writeFileSync(home+"/reply",JSON.stringify({out:typeof out==="string"?out:JSON.stringify(out),err,code}));
 const ask=["ask","test","--profile","default"];
+// An empty search component must never select a tool in the caller's directory.
+reply({result:"ok",duration_ms:4});
+for(const search of ["",":/bin","/bin::/usr/bin","/bin:",".:/bin"]){
+  const cmd=["claude",...ask,"--json"];
+  const expected=run(bun,cmd,"",search),actual=run(rust,cmd,"",search);
+  assert.deepEqual(actual,expected);
+  assert.equal(!!actual.call,search===".:/bin");
+  count++;
+}
 for(const flag of ["model","effort","system"])compare([...ask,"--"+flag," "]);
 compare(["ask","\ufeff"]);
 compare(["ask"," "]);

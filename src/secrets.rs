@@ -127,7 +127,6 @@ fn read_value(key: &str) -> Result<String> {
 // Bun resolves a bare name before spawning. In particular a missing
 // interpreter must not cause another program of the same name to run.
 fn executable(cmd: &str, values: &Values) -> Option<std::path::PathBuf> {
-    use rustix::fs::{Access, access};
     if cmd.contains('/') {
         return Some(cmd.into());
     }
@@ -137,10 +136,7 @@ fn executable(cmd: &str, values: &Values) -> Option<std::path::PathBuf> {
         .filter(|s| !s.is_empty())
         .map(std::ffi::OsString::from)
         .or_else(|| std::env::var_os("PATH"))?;
-    std::env::split_paths(&path)
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(cmd))
-        .find(|file| file.is_file() && access(file, Access::EXEC_OK).is_ok())
+    paths::on_path(cmd, &path)
 }
 
 fn run_attached(args: &[String], values: Values) -> Result<()> {

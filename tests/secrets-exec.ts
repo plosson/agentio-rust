@@ -1,3 +1,4 @@
+import {relative} from "node:path";
 import assert from "node:assert/strict";
 import {existsSync,mkdirSync,mkdtempSync,writeFileSync,rmSync,readFileSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
@@ -31,6 +32,12 @@ try{
   for(const [name,text,mode] of [["plain","exit 17\n",0o700],["blocked","#!/bin/sh\nexit 18\n",0o600],
     ["missing-interpreter","#!/tmp/nonexistent-fixture\n",0o700],["ok","#!/bin/sh\ntest -n \"$DEMO\"\n",0o700]] as const){
     writeFileSync(home+"/"+name,text,{mode});
+  }
+  writeFileSync(home+"/location",'#!/bin/sh\nprintf "%s" "$0"\n',{mode:0o700});
+  const rel=relative(process.cwd(),home);
+  for(const PATH of [rel,"./"+rel,":"+rel,rel+"/",rel+"//","/absent::"+rel]){
+    compare(["exec","--","location"],{PATH});
+    compare(["exec","--",rel+"/location"],{PATH});
   }
   const exec=(cmd:string)=>compare(["exec","--",cmd],{PATH:home+":/bin:/usr/bin"});
   for(const cmd of ["",home,home+"/blocked/other",home+"/absent","plain","blocked","missing-interpreter","ok",home+"/plain",home+"/blocked",home+"/missing-interpreter",home+"/ok"])exec(cmd);

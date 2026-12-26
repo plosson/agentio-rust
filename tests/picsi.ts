@@ -1,3 +1,4 @@
+import {relative} from "node:path";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,symlinkSync,truncateSync,readdirSync} from "node:fs";
@@ -132,7 +133,7 @@ await compare(["profile","add","--token","\ufeff"+token+"\ufeff"],"",true,"trimm
 await compare(["profile","remove"],"",true,"trimmed");
 // A disposable stand-in verifies the separate browser profile and its cleanup.
 // It receives neither vault variables nor the token supplied on the CLI's stdin.
-async function browser(){
+async function browser(fromPath=false){
  const script=home+"/browser",record=home+"/browser.args";
  writeFileSync(script,[
    "#!/bin/sh","set -eu","if env | grep -q '^AGENTIO_'; then exit 2; fi",
@@ -140,10 +141,13 @@ async function browser(){
    'mv "$HOME/browser.tmp" "$HOME/browser.args"',
    "exec sleep 12",
  ].join("\n"),{mode:0o700});
+ rmSync(record,{force:true});
+ if(fromPath)symlinkSync(script,home+"/chromium");
+ const browserEnv=fromPath?{AGENTIO_CHROME:"",PATH:relative(process.cwd(),home)+":/bin:/usr/bin"}:{AGENTIO_CHROME:script};
  calls.length=0;
  const args=["picsi","profile","add","--profile","browser"];
  const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","picsi::comparison::fixture","--ignored","--nocapture"],{
-   env:{...env(true),AGENTIO_CHROME:script,PICSI_CASE:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
+   env:{...env(true),...browserEnv,PICSI_CASE:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
  for(let i=0;i<200&&!existsSync(record)&&child.exitCode===null;i++)await Bun.sleep(25);
  assert(existsSync(record));
  const flags=readFileSync(record,"utf8").trim().split("\n");
@@ -161,6 +165,7 @@ async function browser(){
  assert.equal((await run(["picsi","profile","remove","--profile","browser"],true)).status,0);
 }
 await browser();
+await browser(true);
 
 // Exiting the sign-in window must interrupt even a partially typed secret.
 async function closeWindow(){

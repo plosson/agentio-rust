@@ -1,7 +1,6 @@
 use crate::cli::*;
 use std::{
     io::{Read, Write},
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Output, Stdio},
     sync::mpsc,
@@ -26,13 +25,7 @@ impl Tool {
     }
     pub fn path(&self) -> Option<PathBuf> {
         let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path)
-            .map(|p| p.join(self.info().0))
-            .find(|p| {
-                p.metadata()
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            })
-            .and_then(|p| std::path::absolute(p).ok())
+        paths::on_path(self.info().0, &path)
     }
     pub fn command(&self) -> Result<Command> {
         let (name, label, install) = self.info();

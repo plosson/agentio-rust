@@ -5,28 +5,17 @@ use std::process::{Child, Command, Stdio};
 const IMPORT: &str =
     "Use agentio picsi profile add --token to paste an existing Picsi session instead";
 
-fn executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    path.is_file()
-}
-
 fn find_browser() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("AGENTIO_CHROME").filter(|s| !s.is_empty()) {
-        let path = PathBuf::from(path);
-        return executable(&path).then_some(path);
+        let path = std::path::absolute(path).ok()?;
+        return paths::executable(&path).then_some(path);
     }
     for path in [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
         "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     ] {
-        if executable(Path::new(path)) {
+        if paths::executable(Path::new(path)) {
             return Some(path.into());
         }
     }
@@ -38,11 +27,7 @@ fn find_browser() -> Option<PathBuf> {
         "chromium-browser",
         "msedge",
     ] {
-        if let Some(found) = std::env::split_paths(&path)
-            .filter(|p| p.is_absolute())
-            .map(|p| p.join(name))
-            .find(|p| executable(p))
-        {
+        if let Some(found) = paths::on_path(name, &path) {
             return Some(found);
         }
     }

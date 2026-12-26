@@ -88,7 +88,10 @@ pub(crate) fn launch_browser(raw: &str) -> bool {
     } else {
         "xdg-open"
     };
-    let mut cmd = Command::new(opener);
+    let Some(path) = std::env::var_os("PATH").and_then(|path| paths::on_path(opener, &path)) else {
+        return false;
+    };
+    let mut cmd = Command::new(path);
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("AGENTIO_") {
             cmd.env_remove(key);
