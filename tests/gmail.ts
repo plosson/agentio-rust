@@ -1,3 +1,4 @@
+import {nestedMetadata} from "./nested-json";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {statSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,unlinkSync,writeFileSync} from "node:fs";
@@ -426,6 +427,9 @@ try{
   }
   const subject=file("subject.txt","  Hello  \n"),text=file("body.txt","Body\r\n\r\n");
   const image=file("logo.png","test"),attachment=file("report.docx","document".repeat(75));
+  await check(["draft","--spec",file("nested.json",JSON.stringify({
+    to:"test@example.org",subject:"Metadata",body:"Text",extra:nestedMetadata
+  }))]);
   const spec=file("message.json",JSON.stringify({to:" a@example.org ",cc:["two@example.org","three@example.org"],bcc:"bcc@example.org",attachment,subject:"Demo",html:true,body:"-"}));
   const fields=["--to","ada@example.org","--subject","Héllo","--body","Here"];
   for(const args of [

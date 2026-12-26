@@ -1,3 +1,4 @@
+import {nestedMetadata} from "./nested-json";
 import {commands} from "./atlassian-commands";
 import {strict as assert} from "node:assert";
 const {registerConfluenceCommands}=await import("../../src/plugins/confluence/commands");
@@ -31,7 +32,7 @@ const {check,finish,transport}=commands("confluence",registerConfluenceCommands,
       const body:any={storage:{value:html}};
       if(mode!=="fallback"){
         body.view={value:mode==="blank"?"":"<p>Rendered</p> <p>HTML</p>"};
-        body.atlas_doc_format={value:mode==="blank"?"":mode==="invalid"?"not JSON":JSON.stringify(adf)};
+        body.atlas_doc_format={value:mode==="blank"?"":mode==="invalid"?"not JSON":JSON.stringify(mode==="nested"?{...adf,attrs:nestedMetadata}:adf)};
       }
       return Response.json({...page,body});
     case "/pages/77/footer-comments":
@@ -68,6 +69,7 @@ await check(["comments","77"]);
 await check(["comments","77"],"empty");
 await check(["get","77"]);
 await check(["get","77","--format","invalid"]);
+await check(["get","77","--format","atlas_doc_format"],"nested");
 for(const fmt of ["storage","view","atlas_doc_format"]){
   for(const scenario of ["","fallback","blank","absent","invalid"])await check(["get","77","--format",fmt],scenario);
 }

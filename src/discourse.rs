@@ -72,7 +72,7 @@ impl<'a> Client<'a> {
         if !success {
             let raw = body.into_owned();
             let fallback = || format!("Discourse API error: {status}");
-            let mut message = match serde_json::from_str::<Value>(&raw) {
+            let mut message = match parse_bounded(raw.as_bytes()) {
                 Ok(data) if data["errors"].is_array() => js_join(items(&data, "errors"), ", "),
                 Ok(data) if data.is_null() || js_truthy(&data["errors"]) => raw,
                 Err(_) if !raw.is_empty() => raw,
@@ -87,7 +87,7 @@ impl<'a> Client<'a> {
         if body.is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_str(body).map_err(|e| {
+        parse_bounded(body.as_bytes()).map_err(|e| {
             let mut reason = crate::services::json_parse_error(body, &e);
             if !self.key.is_empty() {
                 reason = reason.replace(&self.key, "[redacted]")

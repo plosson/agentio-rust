@@ -140,7 +140,7 @@ fn pull_target(a: &Args) -> Result<std::path::PathBuf> {
 }
 fn clasp_config(path: &Path, expression: &str) -> Result<Value> {
     let raw = workspace::input_file(path)?;
-    let config: Value = serde_json::from_str(&raw)
+    let config: Value = parse_bounded(raw.as_bytes())
         .map_err(|e| Error("UNKNOWN_ERROR", services::json_parse_error(&raw, &e)))?;
     if config.is_null() {
         return Err(js_missing_object(Some(&config), expression));

@@ -1,3 +1,4 @@
+import {nestedMetadata} from "./nested-json";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {statSync,chmodSync,mkdtempSync,writeFileSync,readFileSync,mkdirSync,unlinkSync,symlinkSync,existsSync} from "node:fs";
@@ -168,7 +169,11 @@ try{
   writeFileSync(dir+"/.ignored.gs","private");
   writeFileSync(dir+"/ignored.txt","notes");
   mkdirSync(dir+"/subdir.gs");
+  writeFileSync(clasp,JSON.stringify({scriptId:"work",rootDir:".",extra:nestedMetadata}));
   await check(["push",dir]);
+  await check(["pull","work",dir],{resetFiles(){
+    writeFileSync(clasp,JSON.stringify({scriptId:"work",rootDir:".",extra:nestedMetadata}));
+  }});
   for(const id of ["write-nullbody","write-badfiles","write-nullrow"])await check(["push",dir,"--id",id]);
   writeFileSync(dir+"/Extra.GS",new Uint8Array([0x41,0xff,0x42]));
   writeFileSync(dir+"/Page.Html","html");

@@ -165,7 +165,7 @@ impl Api<'_> {
         if decoded.is_empty() {
             return Ok(json!({}));
         }
-        let mut v = serde_json::from_str::<Value>(&decoded).map_err(|_| {
+        let mut v = parse_bounded(decoded.as_bytes()).map_err(|_| {
             Error(
                 "API_ERROR",
                 format!(

@@ -1,3 +1,4 @@
+import {nestedMetadata} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdirSync,mkdtempSync,writeFileSync,rmSync,readFileSync} from "node:fs";
@@ -15,6 +16,8 @@ async function reply(req:Request){
  const raw=await req.text();
  calls.push([req.method,u.pathname+u.search,req.headers.get("accept"),req.headers.get("content-type"),req.headers.get("idempotency-key"),raw]);
  const ok=(v={})=>Response.json({success:true,...v});
+ if(mode==="nested-reply")return ok({result:{extra:nestedMetadata,secret:"private-webhook"}});
+ if(mode==="nested-error")return Response.json({extra:nestedMetadata,errors:{root:["Bad document"]}},{status:422});
  if(mode==="decimals")return new Response('{"success":true,"amount":42.0,"rate":0.0000001,"zero":-0.0}');
  if(mode==="missing")return ok();
  if(mode==="nulls")return ok({documents:null,document:null,playground:null});
@@ -117,6 +120,21 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
 }
 const setup=["profile","add","--url",base+"///?ignored#anchor","--api-key",key,"--api-secret",secret];
 await compare(setup);
+// Check the raw request, idempotency header and masked replies through the real CLI.
+const deepBody=JSON.stringify({id:"R-42",name:"Acme",extra:nestedMetadata});
+await compare(["labels","create","--body",deepBody,"--json"]);
+await compare(["labels","list","--json"],"nested-reply");
+await compare(["labels","list"],"nested-error",false);
+await compare(["companies","create","--body","-","--name","Override"],"",true,"demo",deepBody);
+await compare(["send","document","--type","invoiceResponse","--body","-","--to","0208:0100"],"",true,"demo",deepBody);
+await compare(["send","invoice","--number","INV-42","--customer","cu_1","--document","-","--line","name=Work,price=10,vat=21","--dry-run"],"",true,"demo",deepBody);
+// Count the outer object toward the shared 512-container limit.
+const withDepth=(depth:number)=>'{"name":"Deep","extra":'+"[".repeat(depth-1)+"0"+"]".repeat(depth-1)+"}";
+await compare(["labels","create","--body","-"],"",true,"demo",withDepth(512));
+const tooDeep=await run(rust,["recommand","labels","create","--body","-","--profile","demo"],withDepth(513));
+assert.notEqual(tooDeep.code,0);
+assert.match(tooDeep.err,/INVALID_PARAMS/);
+assert.deepEqual(tooDeep.calls,[]);
 await compare(["profile","add","--url",base,"--api-secret",secret],"",true,"prompted","  "+key+"  \n");
 await compare(["profile","add","--url",base,"--api-secret",secret],"",false,"empty","  \n");
 await compare(setup,"test",true,"");
@@ -285,6 +303,13 @@ const bomFile=home+"/bom.json";
 writeFileSync(bomFile,'\ufeff{"name":"from file"}');
 await compare(["companies","create","--body",bomFile]);
 await compare([...invoice,"--attach",pdf,"--attach",pdf,"--dry-run"]);
+const withFiles=[...invoice,"--document","-","--attach",pdf];
+const existingFile=JSON.stringify({attachments:[{id:"old",filename:"old.pdf",extra:nestedMetadata}]});
+const firstDelivery=await compare(withFiles,"send-unknown",false,"demo",existingFile);
+const nextDelivery=await compare(withFiles,"",true,"demo",existingFile);
+const delivery=(result:typeof firstDelivery)=>result.calls.find(c=>c[1].endsWith("/send"));
+assert.deepEqual(delivery(firstDelivery),delivery(nextDelivery));
+assert.deepEqual(JSON.parse(delivery(nextDelivery)[5]).document.attachments.map((f:any)=>f.id),["old","attachment-1"]);
 await compare([...invoice,"--document","-"],"",false,"demo",'{"invoiceNumber":{"id":1}}');
 const credit=["send","credit-note","--number","CN-2026-03","--customer","cu_1","--invoice-ref","INV-1@2026-01-01","--invoice-ref","other",
  "--line","name=Refund,unit=C62,quantity=-1,price=10.10,vat=0,category=e,description=Manual,id=A,note=hey"];

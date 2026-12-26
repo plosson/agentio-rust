@@ -128,7 +128,7 @@ fn body(page: &Value, fmt: &str) -> String {
     if raw.is_empty() {
         plain(text(&page["body"]["storage"], "value"))
     } else if fmt == "atlas_doc_format" {
-        serde_json::from_str(raw)
+        parse_bounded(raw.as_bytes())
             .map(|v| adf(&v))
             .unwrap_or_else(|_| raw.into())
     } else {

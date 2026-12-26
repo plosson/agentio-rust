@@ -28,7 +28,7 @@ fn strings(spec: &Value, key: &str) -> Result<Vec<String>> {
 }
 fn load(a: &mut Args, path: &str) -> Result<Value> {
     let raw = read(path, "spec")?;
-    let spec:Value=serde_json::from_str(&raw).map_err(|e|{
+    let spec:Value=parse_bounded(raw.as_bytes()).map_err(|e|{
         let e = services::json_parse_error(&raw, &e);
         invalid(format!("Invalid JSON in spec file: {e}\nSuggestion: Provide a JSON object with fields like {{to, cc, bcc, subject, body, attachments}}"))
     })?;

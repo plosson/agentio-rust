@@ -1,3 +1,4 @@
+import {nestedMetadata} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {setupForum} from "./discourse-setup";
 import {strict as assert} from "node:assert";
@@ -27,6 +28,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   assert.equal(req.headers.get("api-username"),username);
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type")]);
   const path=u.pathname.replace(/^\/forum/,"");
+  if(mode==="deep")return Response.json({category_list:{categories},extra:nestedMetadata});
+  if(mode==="deep-error")return Response.json({errors:["Forum unavailable"],extra:nestedMetadata},{status:403});
   if(path==="/categories.json"){
     if(mode==="sparse")return Response.json({category_list:{categories:[{id:"3",name:"Team",slug:"team",parent_category_id:"1"},{}]}});
     if(mode==="numeric")return new Response('{"category_list":{"categories":[{"id":3.0,"name":"Team","slug":"team"}]}}');
@@ -148,6 +151,7 @@ for(const args of [["categories"],["list"],["get","7"]]){
     await compare(["discourse",...args],scenario);
   }
 }
+for(const scenario of ["deep","deep-error"])await compare(["discourse","categories"],scenario);
 for(const filter of ["team","éQUIPE","Équipe","TEAM","missing",""])await compare(["discourse","list","--category",filter,"--page","2"]);
 for(const value of ["0","-2","3abc"," 02 ","1.5","+4","bad","01","9007199254740993"]){
   await compare(["discourse","list","--page",value]);

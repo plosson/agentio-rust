@@ -16,7 +16,7 @@ pub(super) fn read_input(path: &str, flag: &str) -> Result<String> {
     Ok(services::fetch_text(&std::fs::read(path)?).into_owned())
 }
 fn object(raw: &str, flag: &str) -> Result<Value> {
-    let value: Value = serde_json::from_str(raw).map_err(|e| {
+    let value: Value = parse_bounded(raw.as_bytes()).map_err(|e| {
         invalid(format!(
             "--{flag} is not valid JSON: JSON Parse error: {}",
             json_error(raw, &e)
@@ -70,13 +70,11 @@ fn company(a: &Args, body: &mut Value, op: &str) -> Result<()> {
     }
     Ok(())
 }
-const BODY: &str = "_recommand_input";
 pub(super) fn prepared(a: &Args) -> Result<Value> {
-    serde_json::from_str(
-        a.get(BODY)
-            .ok_or_else(|| config("Missing Recommand input"))?,
-    )
-    .map_err(|_| config("Invalid Recommand input"))
+    match &a.prepared["body"] {
+        body @ (Value::Object(_) | Value::String(_)) => Ok(body.clone()),
+        _ => Err(config("Missing Recommand input")),
+    }
 }
 pub fn prepare(a: &mut Args) -> Result<()> {
     let Some(group) = a.path.get(1).map(String::as_str) else {
@@ -163,9 +161,11 @@ pub fn prepare(a: &mut Args) -> Result<()> {
     if main_company {
         company(a, &mut body, op)?
     }
+    let mut prepared = json!({});
+    prepared["body"] = body;
     if sending && op != "document" {
-        send::prepare_attachments(a)?
+        prepared["attachments"] = Value::Array(send::prepare_attachments(a)?);
     }
-    a.flags.insert(BODY.into(), vec![body.to_string()]);
+    a.prepared = prepared;
     Ok(())
 }

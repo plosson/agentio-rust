@@ -105,7 +105,6 @@ fn line(raw: &str) -> Result<Value> {
     }
     Ok(row)
 }
-const ATTACHMENTS: &str = "_recommand_attachments";
 fn invoice(a: &Args, kind: &str, customer: &Value) -> Result<Value> {
     let mut doc = prepared(a)?;
     let num = a.get("number").unwrap_or_default().trim_matches(js_space);
@@ -219,59 +218,56 @@ fn invoice(a: &Args, kind: &str, customer: &Value) -> Result<Value> {
         }
         doc["invoiceReferences"] = out.into()
     }
-    if let Some(files) = a.flags.get(ATTACHMENTS) {
-        let mut attachments = items(&doc, "attachments").to_vec();
-        for file in files {
-            attachments.push(
-                serde_json::from_str(file).map_err(|_| config("Invalid prepared attachment"))?,
-            );
-        }
-        doc["attachments"] = attachments.into()
+    let files = items(&a.prepared, "attachments");
+    if !files.is_empty() {
+        let mut attachments = match doc["attachments"].take() {
+            Value::Array(existing) => existing,
+            _ => Vec::new(),
+        };
+        attachments.extend_from_slice(files);
+        doc["attachments"] = Value::Array(attachments);
     }
     Ok(doc)
 }
 // Read files before profile lookup. Append them after building invoice fields
 // so the serialized body matches a retry made with the Bun client.
-pub(super) fn prepare_attachments(a: &mut Args) -> Result<()> {
-    if let Some(paths) = a.flags.get("attach") {
-        let mut files = Vec::with_capacity(paths.len());
-        for (i, s) in paths.iter().enumerate() {
-            let path = Path::new(s);
-            if !path.is_file() {
-                return Err(invalid(format!("--attach: no file at {s}")));
-            }
-            let mime = match path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_lowercase()
-                .as_str()
-            {
-                "pdf" => "application/pdf",
-                "png" => "image/png",
-                "jpg" | "jpeg" => "image/jpeg",
-                "csv" => "text/csv",
-                "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                "ods" => "application/vnd.oasis.opendocument.spreadsheet",
-                _ => {
-                    return Err(invalid(format!(
-                        "--attach {s}: Peppol accepts pdf, png, jpg, csv, xlsx and ods attachments"
-                    )));
-                }
-            };
-            files.push(
-                json!({
-                    "id":format!("attachment-{}",i+1),
-                    "filename":path.file_name().unwrap().to_string_lossy(),
-                    "mimeCode":mime,
-                    "embeddedDocument":STANDARD.encode(std::fs::read(path)?)
-                })
-                .to_string(),
-            );
+pub(super) fn prepare_attachments(a: &Args) -> Result<Vec<Value>> {
+    let Some(paths) = a.flags.get("attach") else {
+        return Ok(Vec::new());
+    };
+    let mut files = Vec::with_capacity(paths.len());
+    for (i, s) in paths.iter().enumerate() {
+        let path = Path::new(s);
+        if !path.is_file() {
+            return Err(invalid(format!("--attach: no file at {s}")));
         }
-        a.flags.insert(ATTACHMENTS.into(), files);
+        let mime = match path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_lowercase()
+            .as_str()
+        {
+            "pdf" => "application/pdf",
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "csv" => "text/csv",
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+            _ => {
+                return Err(invalid(format!(
+                    "--attach {s}: Peppol accepts pdf, png, jpg, csv, xlsx and ods attachments"
+                )));
+            }
+        };
+        files.push(json!({
+            "id":format!("attachment-{}",i+1),
+            "filename":path.file_name().unwrap().to_string_lossy(),
+            "mimeCode":mime,
+            "embeddedDocument":STANDARD.encode(std::fs::read(path)?)
+        }));
     }
-    Ok(())
+    Ok(files)
 }
 fn email<'a>(s: &'a str, flag: &str) -> Result<&'a str> {
     let s = s.trim_matches(js_space);
