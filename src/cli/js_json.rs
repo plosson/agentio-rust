@@ -105,3 +105,14 @@ fn compact_and_indented_numbers_and_keys() {
         compact
     );
 }
+
+#[test]
+fn javascript_float_round_trips() {
+    let numbers = "[-3.9976766516930117e-13,1000000000000000.2,-1000000000000000.2,0.000001,1e-7,100000000000000000000,1e+21,5e-324,1.7976931348623157e+308]";
+    let v: Value = serde_json::from_str(numbers).unwrap();
+    assert_eq!(js_json(&v, false), numbers);
+    assert_eq!(decimal_string(-0.0), "0");
+    assert_eq!(decimal_string(f64::NAN), "NaN");
+    assert_eq!(decimal_string(f64::INFINITY), "Infinity");
+    assert_eq!(decimal_string(f64::NEG_INFINITY), "-Infinity");
+}

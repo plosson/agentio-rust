@@ -561,19 +561,43 @@ pub fn decimal_prefix(input: &str) -> String {
 
 /// JavaScript's decimal and exponent thresholds, including negative zero.
 pub(crate) fn decimal_string(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".into();
+    if value.fract() == 0. && value.abs() < 9_007_199_254_740_992. {
+        return (value as i64).to_string();
     }
-    let n = value.abs();
-    let sign = if value < 0. { "-" } else { "" };
-    if !n.is_finite() {
-        format!("{sign}Infinity")
-    } else if n > 0. && n < 1e-6 {
-        format!("{sign}{n:e}")
-    } else if n >= 1e21 {
-        format!("{sign}{n:e}").replace('e', "e+")
+    let Some(number) = serde_json::Number::from_f64(value) else {
+        return if value.is_nan() {
+            "NaN"
+        } else if value.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        }
+        .into();
+    };
+    // serde_json chooses the even digit for equally short round trips, like
+    // JavaScript. JS uses fixed notation over a wider range of exponents.
+    let mut raw = number.to_string();
+    let Some((mantissa, exp)) = raw.split_once('e') else {
+        if raw.ends_with(".0") {
+            raw.truncate(raw.len() - 2);
+        }
+        return raw;
+    };
+    let exponent: i32 = exp.parse().expect("JSON number exponent");
+    if !(-6..21).contains(&exponent) {
+        return format!("{mantissa}e{exponent:+}");
+    }
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    let digits = mantissa.trim_start_matches('-').replace('.', "");
+    if exponent < 0 {
+        return format!("{sign}0.{}{digits}", "0".repeat((-1 - exponent) as usize));
+    }
+    let point = exponent as usize + 1;
+    if point >= digits.len() {
+        format!("{sign}{digits}{}", "0".repeat(point - digits.len()))
     } else {
-        format!("{sign}{n}")
+        let (whole, fraction) = digits.split_at(point);
+        format!("{sign}{whole}.{fraction}")
     }
 }
 
