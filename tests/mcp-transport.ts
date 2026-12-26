@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync} from "node:fs";
 import {HttpMcpTransport,listAllTools,McpAuthRequired} from "../../src/plugins/mcp/transport";
@@ -80,6 +81,19 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(scenario==="object-error")return error(-32602,{details:"not text"});
   return reply({content:[{type:"text",text:"success"}]});
 }});
+// A syntactically valid reply can arrive before the HTTP body is complete.
+const broken=await interruptedProvider(async req=>{
+  const raw=await req.text();
+  const {id,method}=JSON.parse(raw);
+  requests.push([method,raw]);
+  const [stage,format,framing]=scenario.split("/");
+  const complete=stage!==method.replace("/","-");
+  const reply=JSON.stringify({jsonrpc:"2.0",id,result:{value:"done"}});
+  const data=format==="stream"
+    ? new Response('data: {"method":"notifications/progress","params":{"step":1}}\n\ndata: '+reply+'\n\n',{headers:{"content-type":"text/event-stream"}})
+    : new Response(reply,{headers:{"content-type":"application/json"}});
+  return {status:200,data,complete,chunked:!complete&&framing==="chunked"};
+});
 const reset=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket){socket.end()}}});
 const refused=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){return new Response(null)}});
 const closed=refused.url.origin;
@@ -97,7 +111,7 @@ async function reference(test:any){
     }else result=await t.request("tools/call",{name:"example",arguments:{q:"value"}},"example");
     return {result:result??null,version:t.protocolVersion,modern:t.era==="modern"};
   }catch(e){
-    const code=e instanceof McpAuthRequired?(e.status===403?"PERMISSION_DENIED":"AUTH_EXPIRED"):e.code??"UNKNOWN_ERROR";
+    const code=e.code==="ECONNRESET"?"UNKNOWN_ERROR":e instanceof McpAuthRequired?(e.status===403?"PERMISSION_DENIED":"AUTH_EXPIRED"):e.code??"UNKNOWN_ERROR";
     return {code,message:e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")};
   }finally{await t.close()}
 }
@@ -105,7 +119,7 @@ async function check(mode:string,kind="modern",headers={},list=false,path="/mcp"
   // For a cross-origin redirect Rust should emit only the ordinary close
   // request. Compare against the reference's non-redirected trace.
   scenario=mode.startsWith("foreign/")?"success":mode;sessions=pages=0;
-  const origin=mode==="refused"?closed:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
+  const origin=mode.endsWith("/cut")||mode.endsWith("/chunked")?broken.origin:mode==="refused"?closed:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
   const test={url:origin+path,list,era:{kind,protocolVersion:kind==="legacy"?"2025-11-25":"2026-03-01"},
     credentials:{auth:"oauth",accessToken:"fixture-token",headers:{"X-Fixture":"demo",...headers}}};
   const log=console.error;
@@ -135,6 +149,9 @@ async function check(mode:string,kind="modern",headers={},list=false,path="/mcp"
   count++;
 }
 try{
+  for(const stage of ["server-discover","tools-call"])
+    for(const format of ["json","stream"])
+      for(const framing of ["cut","chunked"])await check([stage,format,framing].join("/"));
   for(const kind of ["modern","legacy"]){
     for(const stage of ["tools-call","tools-list",kind==="modern"?"server-discover":"initialize"]){
       for(const action of ["null","no-reply","error","other","done","progress"])
@@ -158,4 +175,4 @@ try{
   for(const mode of ["negotiate-32020","negotiate-32021","negotiate-32022","empty-versions","fallback","fallback-plain"])await check(mode);
   assert.equal(failures,0);
   console.log("Matched",count,"MCP transport cases including headers, redirects, failures, retries and cleanup");
-}finally{foreign.stop(true);server.stop(true);reset.stop(true)}
+}finally{broken.stop();foreign.stop(true);server.stop(true);reset.stop(true)}

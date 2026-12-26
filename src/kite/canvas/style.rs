@@ -113,7 +113,7 @@ pub(super) fn theme(a: &Args) -> Result<Value> {
     }
     let mut t = json!({});
     if let Some(raw) = raw {
-        t = nested_json_for_output(&raw).map_err(|_| invalid("The --from file is not JSON"))?;
+        t = json_for_output(&raw).map_err(|_| invalid("The --from file is not JSON"))?;
         if !t.is_object() {
             return Err(invalid(
                 r##"The --from file is not a theme

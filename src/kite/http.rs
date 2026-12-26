@@ -83,7 +83,7 @@ impl Api<'_> {
         // Kite's answer() falls back to the HTTP status when reading or
         // parsing the envelope fails. Never parse an incomplete prefix.
         let bytes = services::response_bytes_or_empty(res.body_mut(), 32 * 1024 * 1024, "Kite")?;
-        let data = nested_json_for_output(&services::fetch_text(&bytes)).unwrap_or(Value::Null);
+        let data = json_for_output(&services::fetch_text(&bytes)).unwrap_or(Value::Null);
         Ok(Reply {
             status,
             data,

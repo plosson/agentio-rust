@@ -1,3 +1,4 @@
+import {nestedJson} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,writeFileSync,readFileSync,rmSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
@@ -48,6 +49,8 @@ for(const flag of ["model","effort","system"])compare([...ask,"--"+flag," "]);
 compare(["ask","\ufeff"]);
 compare(["ask"," "]);
 for(const json of [[],["--json"]]){
+  reply('{"result":"ok","usage":'+nestedJson+',"duration_ms":7}');
+  compare([...ask,...json],"",true);
   for(const raw of [
     '{"result":"ok","usage":{"z":1.0,"12":9007199254740993,"2":-0,"usd":1e-6},"duration_ms":42.0,"total_cost_usd":1e-7}',
     '{"result":"ok","usage":{"input":1e400,"literal":"1e400"},"duration_ms":-1e400,"total_cost_usd":1e400}',

@@ -1,3 +1,4 @@
+import {nestedJson} from "./nested-json";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
@@ -110,6 +111,7 @@ try{
     for(const path of [file,bytes,bom])await compare([...send,"--json",path]);
     for(const input of ['{"value":1.0,"7":0.000001,"2":9007199254740993,"data":[-0,1e21]}','["hello",null,1e-7]',"true",'"message"'])
       await compare([...send,"--json"],input);
+    await compare([...send,"--json"],'{"text":"card","blocks":['+nestedJson+']}');
     for(const input of ['{"text":"card","blocks":[1e309,-1e999,"1e309"]}',"1e309","-1e309","1e-500"])
       await compare([...send,"--json"],input);
     for(const bad of ['{"n":1e309,}', '{"text": not}', '{"a":[1,]}','{"a":1','{"a" 1}','<html>','{"é":}', '"unclosed','[1 2]','{"a":1,'])

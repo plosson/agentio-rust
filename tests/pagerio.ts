@@ -1,3 +1,4 @@
+import {nestedJson} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,statSync,writeFileSync} from "node:fs";
@@ -17,6 +18,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push([req.method,u.pathname.replaceAll(token,"[token]"),req.headers.get("content-type"),req.headers.get("accept"),req.headers.get("idempotency-key"),raw]);
   if(mode.startsWith("redirect:")&&u.pathname.startsWith("/p/"))return new Response(null,{status:Number(mode.slice(9)),headers:{location:"/delivered"}});
   if(mode==="relay-error")return Response.json({error:{message:"refused "+req.url+" or "+token}},{status:413});
+  if(mode==="deep")return new Response('{"id":"one","view_url":"local","meta":'+nestedJson+'}');
+  if(mode==="deepError")return new Response('{"error":{"message":"No room","meta":'+nestedJson+'}}',{status:413});
   if(mode==="overflow")return new Response('{"id":"one","view_url":"local","meta":[1e400,-1e400]}');
   if(mode==="overflowError")return new Response('{"error":{"message":"No room","limit":1e400}}',{status:413});
   if(mode==="numbers")return new Response('{"id":"one","view_url":"local","delivery":{"b":1.0,"3":0.000001,"2":9007199254740993,"c":1e21,"zero":-0}}');
@@ -64,6 +67,8 @@ for(const key of ["écho","a\tb","a\u0080b","a\u00ffb"]){
 for(const key of ["🚀","一","a\nb","a\rb","a\u0100b","a\u2028b"])
   await compare(["send","test",...main,"--idempotency-key",key],"",false);
 await compare(["send","test",...main,"--idempotency-key","café"],"redirect:307");
+for(const scenario of ["deep","deepError"])
+  await compare(["send","test",...main,"--json"],scenario,scenario==="deep");
 for(const scenario of ["overflow","overflowError"])
   await compare(["send","test",...main,"--json"],scenario,scenario==="overflow");
 const interrupted=await interruptedProvider(async req=>{

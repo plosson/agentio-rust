@@ -208,13 +208,20 @@ impl<'a> Transport<'a> {
             .is_some_and(|s| s.contains("text/event-stream"));
         const LIMIT: u64 = 16 * 1024 * 1024;
         let rpc = if sse && ok {
-            read_event(
-                BufReader::new(response.body_mut().as_reader()),
-                id,
-                LIMIT as usize,
-            )?
+            // Bun reads the complete HTTP body before accepting a result
+            // or printing progress. Spill long streams to disk while keeping
+            // the limit on individual events, not on all heartbeats combined.
+            let stream = crate::attachment::stage_download(response.body_mut().as_reader())?;
+            read_event(BufReader::new(stream), id, LIMIT as usize)?
         } else {
-            crate::services::response_json(response.body_mut(), LIMIT)
+            // Modern HTTP errors may have no readable JSON-RPC envelope.
+            // Successful responses must propagate transfer errors.
+            let bytes = crate::services::response_bytes(response.body_mut(), LIMIT, "MCP");
+            match bytes {
+                Ok(bytes) => json_for_output(&crate::services::fetch_text(&bytes)).ok(),
+                Err(error) if ok => return Err(error),
+                Err(_) => None,
+            }
         };
         if !ok {
             return Ok((status, json!({"error":rpc.unwrap_or_default()["error"]})));
@@ -298,7 +305,7 @@ fn read_event(mut reader: impl BufRead, id: u32, limit: usize) -> Result<Option<
             continue;
         }
         if !data.is_empty()
-            && let Ok(v) = serde_json::from_str::<Value>(&data)
+            && let Ok(v) = json_for_output(&data)
         {
             if v.is_null() {
                 return Err(no_object("null", "message.id"));

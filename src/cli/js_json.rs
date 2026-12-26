@@ -2,53 +2,44 @@ use super::decimal_string;
 use serde_json::Value;
 use std::fmt::Write;
 
+/// API and database JSON can exceed serde_json's default depth of 127. Only retry
+/// the deeper decoder after checking a bound for parsing, rendering and Drop.
+/// RawValue validates the entire document without recursively building it.
+fn parse_bounded(bytes: &[u8]) -> serde_json::Result<Value> {
+    let error = match serde_json::from_slice(bytes) {
+        Err(e) if e.to_string().starts_with("recursion limit exceeded") => e,
+        other => return other,
+    };
+    let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
+    let mut depth = 0usize;
+    let mut string = false;
+    let mut chars = raw.get().bytes();
+    while let Some(c) = chars.next() {
+        match c {
+            b'\\' if string => {
+                chars.next();
+            }
+            b'"' => string = !string,
+            b'[' | b'{' if !string => {
+                depth += 1;
+                if depth > 512 {
+                    return Err(error);
+                }
+            }
+            b']' | b'}' if !string => depth -= 1,
+            _ => {}
+        }
+    }
+    let mut decoder = serde_json::Deserializer::from_str(raw.get());
+    decoder.disable_recursion_limit();
+    decoder.into_iter::<Value>().next().ok_or(error)?
+}
+
 /// For JSON that will be serialized again: JSON.parse accepts overflowing
 /// number literals as infinities, which JSON.stringify then writes as null.
 /// Do not use this for numbers that will participate in calculations.
 pub(crate) fn json_for_output(raw: &str) -> serde_json::Result<Value> {
-    parse_output(raw, |s| serde_json::from_slice(s))
-}
-
-// API and database JSON can exceed serde_json's default depth of 127. Only retry
-// the deeper decoder after checking a bound for parsing, rendering and Drop.
-// RawValue validates the entire document without recursively building it.
-pub(crate) fn nested_json_for_output(text: &str) -> serde_json::Result<Value> {
-    parse_output(text, |bytes| {
-        let error = match serde_json::from_slice(bytes) {
-            Err(e) if e.to_string().starts_with("recursion limit exceeded") => e,
-            other => return other,
-        };
-        let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
-        let mut depth = 0usize;
-        let mut string = false;
-        let mut chars = raw.get().bytes();
-        while let Some(c) = chars.next() {
-            match c {
-                b'\\' if string => {
-                    chars.next();
-                }
-                b'"' => string = !string,
-                b'[' | b'{' if !string => {
-                    depth += 1;
-                    if depth > 512 {
-                        return Err(error);
-                    }
-                }
-                b']' | b'}' if !string => depth -= 1,
-                _ => {}
-            }
-        }
-        let mut decoder = serde_json::Deserializer::from_str(raw.get());
-        decoder.disable_recursion_limit();
-        decoder.into_iter::<Value>().next().ok_or(error)?
-    })
-}
-
-fn parse_output(
-    raw: &str,
-    parse: impl Fn(&[u8]) -> serde_json::Result<Value>,
-) -> serde_json::Result<Value> {
-    let error = match parse(raw.as_bytes()) {
+    let error = match parse_bounded(raw.as_bytes()) {
         Err(e) if e.to_string().starts_with("number out of range") => e,
         result => return result,
     };
@@ -76,7 +67,7 @@ fn parse_output(
     if normalized == raw.as_bytes() {
         return Err(error);
     }
-    parse(&normalized)
+    parse_bounded(&normalized)
 }
 
 /// Enumerable fields copied by JavaScript object spread. Arrays and
@@ -216,4 +207,16 @@ fn overflow_only_changes_complete_unquoted_numbers() {
     ] {
         assert!(json_for_output(invalid).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn nested_output_limits_count_only_containers() {
+    let literal = r#"{"x":"\"[}","n":1e400}"#;
+    let wrap = |n| format!("{}{}{}", "[".repeat(n), literal, "]".repeat(n));
+    let raw = wrap(511);
+    let parsed = json_for_output(&raw).unwrap();
+    assert_eq!(js_json(&parsed, false), raw.replace("1e400", "null"));
+    assert!(json_for_output(&wrap(512)).is_err());
+    assert!(json_for_output(&format!("{raw} true")).is_err());
+    assert!(json_for_output(&raw[1..]).is_err());
 }

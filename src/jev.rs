@@ -124,7 +124,7 @@ fn jev(key: &str, model: Value, state: Value, q: Value) -> Result<Value> {
         .limit(32 * 1024 * 1024)
         .read_to_vec()
         .ok()
-        .and_then(|bytes| nested_json_for_output(&services::fetch_text(&bytes)).ok())
+        .and_then(|bytes| json_for_output(&services::fetch_text(&bytes)).ok())
         .unwrap_or_default();
     if !res.status().is_success() {
         return Err(api_error(res.status().as_u16(), &reply, key));
@@ -256,7 +256,7 @@ pub fn run(ctx: &Context) -> Result<()> {
     let (q, threshold) = question(a, &op)?;
     let raw = a.get("state").unwrap_or_default();
     let state = if raw.starts_with(['{', '[']) {
-        nested_json_for_output(raw).unwrap_or_else(|_| raw.into())
+        json_for_output(raw).unwrap_or_else(|_| raw.into())
     } else {
         raw.into()
     };

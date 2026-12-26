@@ -1,3 +1,4 @@
+import {nestedJson} from "./nested-json";
 import { strict as assert } from "node:assert";
 import { resolve } from "node:path";
 import { readdirSync, existsSync, mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
@@ -162,6 +163,10 @@ try {
  await check(["demo","find-record","--record-id"]);
  await check(["demo","find-record","--json"]);
  const base=["demo","find-record","--record-id","3","--team","dev"];
+ await check([...base,"--data",nestedJson,"--json"]);
+ await check([...base,"--data",nestedJson,"--json"],"sse");
+ await check([...base,"--input-json",nestedJson,"--json"]);
+ await check([...base,"--json"],"",nestedJson);
  const overflow='{"limit":1e309,"scores":[-1e500,"1e309",1e-500]}';
  await check([...base,"--data",overflow,"--json"]);
  await check([...base,"--input-json",overflow,"--json"]);

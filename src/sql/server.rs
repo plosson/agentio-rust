@@ -94,7 +94,7 @@ pub(super) fn buffer(bytes: Vec<u8>) -> Value {
     json!({"type":"Buffer","data":bytes})
 }
 
-pub(super) use crate::cli::nested_json_for_output as json_column;
+pub(super) use crate::cli::json_for_output as json_column;
 
 // Legacy MySQL tables may contain zero or incomplete dates even when
 // the current connection uses strict SQL mode. Bun serializes invalid

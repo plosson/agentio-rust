@@ -1,3 +1,4 @@
+import {nestedJson} from "./nested-json";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {mkdtempSync,readFileSync} from "node:fs";
@@ -133,6 +134,7 @@ try{
     for(const size of ["14","15","16","17"])await check(["list","--limit",size]);
     for(const id of serviceErrorIds)await check(["metadata",id]);
     for(const args of [["batch","nullreply","--requests-json","[{}]"],["copy","nullreply","Copy"],["create","Null data"]])await check(args);
+    await check(["batch","work","--requests-json",'[{"item":'+nestedJson+'}]']);
     await check(["batch","work","--requests-json",'[{"item":{"width":1e309,"height":-1e999,"note":"1e309"}}]']);
     const other=presentation?"spreadsheets":"presentation";
     for(const id of ["file%2Fname?view=sample","opaque:book","file +#?%2F","https://docs.google.com/"+other+"/d/work/edit","https://drive.google.com/drive/folders/work","https://example.invalid/?id=work.extra"]){

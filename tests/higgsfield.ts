@@ -1,3 +1,4 @@
+import {nestedJson} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,readFileSync,readdirSync,rmSync,statSync,writeFileSync,mkdirSync} from "node:fs";
@@ -242,6 +243,8 @@ await compare(["status",tracked,"--follow"],"structured",false);
 await compare(["fetch",tracked,"--json"],"structured",false);
 await compare(["list","--limit","1"]);
 await compare(["list","--limit","1","--json"]);
+await compare([...estimate,"--json-body","-"],"",true,nestedJson);
+await compare([...estimate,"--arg","settings="+nestedJson]);
 await compare([...estimate,"--arg","seed=1e309","--arg","settings=[1e309,-1e999,1e-500]","--json-body","-"],"",true,'{"limit":1e309,"name":"1e309"}');
 await compare([...estimate,"--arg","images=[1e309,]"],"",false);
 await compare([...submit,"--json"],"noState");

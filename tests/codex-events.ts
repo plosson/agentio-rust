@@ -1,3 +1,4 @@
+import {nestedJson} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {existsSync, mkdtempSync, rmSync, writeFileSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
@@ -47,6 +48,8 @@ process.stdout.write(stdout);process.stderr.write(stderr);process.exitCode=code;
   }
   const done=(usage:unknown)=>({type:"turn.completed",usage});
   const error=(message:string)=>({type:"error",message});
+  compare(true,[done({old:1}),'{"type":"turn.completed","usage":'+nestedJson+'}']);
+  compare(false,['{"type":"turn.failed","error":{"message":"429 limit","extra":'+nestedJson+'}}']);
   compare(true,['{"type":"turn.completed","usage":{"z":1.0,"9":-0,"2":9007199254740993,"cost":1e-6}}']);
   compare(true,[done({old:1}),'{"type":"turn.completed","usage":{"count":1e400,"nested":[-1e400,2]}}']);
   compare(true,[done({old:1}),'{"type":"turn.completed","usage":1e400}']);

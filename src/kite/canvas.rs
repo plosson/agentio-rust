@@ -18,7 +18,7 @@ fn parse_canvas(text: &str, file: &str) -> Result<Value> {
             "{file} is not {reason}\nSuggestion: A canvas is JSON Canvas 1.0: {{\"nodes\": [...], \"edges\": [...]}}"
         ))
     };
-    let data: Value = nested_json_for_output(text).map_err(|_| bad("JSON"))?;
+    let data: Value = json_for_output(text).map_err(|_| bad("JSON"))?;
     if !data.is_object()
         || ["nodes", "edges"]
             .iter()
@@ -64,7 +64,7 @@ fn batch(a: &Args) -> Result<Value> {
         }
     };
     let example = r#"[{"op":"move","id":"n1","x":0,"y":0}]"#;
-    let data: Value = nested_json_for_output(&raw).map_err(|_| {
+    let data: Value = json_for_output(&raw).map_err(|_| {
         invalid(format!(
             "{source} is not JSON\nSuggestion: Give a list of operations, like {example}"
         ))

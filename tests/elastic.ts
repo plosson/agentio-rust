@@ -1,3 +1,4 @@
+import {nestedJson} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync} from "node:fs";
@@ -34,6 +35,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="encodedKey")return Response.json({message:"Refused "+encodeURIComponent(key+"-"+target)},{status:403});
   if(mode==="cutKey")return new Response("x".repeat(280)+" ApiKey "+key+"-"+target+" refused",{status:502});
   if(mode==="redirect")return new Response("",{status:302,headers:{location:server.url.origin+"/unwanted"}});
+  if(mode==="deep")return new Response(nestedJson);
   if(mode==="overflow")return new Response(overflow);
   if(mode==="scores")return new Response(page);
   if(mode==="precision")return new Response('{"z":1.0,"20":-0,"3":9007199254740993,"hits":[{"score":1e-7,"small":1e-6}]}');
@@ -99,6 +101,9 @@ for(const scenario of ["interrupted-200","interrupted-201-chunked","interrupted-
   ])await compare([...args,...disconnected],scenario,"",ok);
 }
 interrupted.stop();
+await compare(["index","logs","doc","--body","-"],"deep",nestedJson);
+await compare(["search","logs","--body","-","--size","3","--json"],"deep",nestedJson);
+await compare(["kb","GET","/api/items","--json"],"deep");
 await compare(["search","logs","--body","-","--json"],"overflow",overflow);
 await compare(["index","logs","doc","--body","-"],"overflow",overflow);
 await compare(["es","POST","/logs/_search","--body","-"],"overflow",overflow);
