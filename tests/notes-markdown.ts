@@ -101,4 +101,22 @@ for(const body of [
   "  ~~~rust\n x\n   b\n  ~~~", "  \u0060\u0060\u0060rust\n  let x = true;\n  \u0060\u0060\u0060",
   "> - a\n    - child\n    - next","> a\n>     text", "1. a\n b\n  c\n   d",
 ])cases.add(body);
+// Notes pasted from browsers, issue trackers and documentation.
+for(const suffix of [
+  "a(b(c)d)", "a(b(c)d)e", "a((b))", "a(b)c(d)", "a(b).", "a)b", "a(b", "a(b?x=1",
+  "a)", "a...", "a(b))", "(b)&copy;", "(b)&copy;.", "a&amp;&copy;!", "a&#38;", "a&b;",
+  "a?view=full&x=1", "a?x=1&amp;y=2", "a?x=&copy;!", "a#frag", "a[1]", "a_b_c",
+  "a~b~c", "a%20b", "q=🍎", "a—b", "a+b", "a$5", "a|b", "a'bc", "a,https://b.org",
+]){
+  const url="https://example.org/"+suffix;
+  for(const [left,right] of [["",""],["See (","), now."],["- [ ] ",""],["**","**"],["<",">"]])cases.add(left+url+right);
+}
+for(const body of [
+  "Read <https://example.org/?q=a&amp;b=2> now", "https://example.org&lt;test&gt;",
+  "See <https://example.org/über> and [a](https://a.org/über)", "https://example.org/test(foo(bar))",
+  "https://example.org/a_b_c?x=3&y=4", "https://example.org/?tags[]=one&tags[]=two",
+  "email:user@team.test", "abc.DEF+tag@test.org.", "😄user@example.org", "foo..bar@example.com",
+  "mailto:name@example.org", "https://a.org/foo@example.org", "foo@a.b@c.d", "WWW.EXAMPLE.ORG/path",
+  "[site](https://example.org/é?q=%20)", "www.example.org/?abc=42&token=foo.", "foo@example.com!",
+])cases.add(body);
 console.log(JSON.stringify([...cases].map(body => [body, bodyToHtml(body, "markdown")])));

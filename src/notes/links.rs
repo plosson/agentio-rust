@@ -32,16 +32,18 @@ fn url_len(s: &str) -> Option<usize> {
         return None;
     }
     let mut end = prefix.len();
-    let mut open = 0;
+    // A bare link consumes a parenthesized run through its first close.
+    // Further trailing parentheses belong to the surrounding prose.
+    let mut open = false;
     for (i, c) in host.char_indices() {
         match c {
             '<' => break,
-            '(' => open += 1,
-            ')' if open > 0 => open -= 1,
+            '(' => open = true,
+            ')' if open => open = false,
             ')' | '?' | '!' | '.' | ',' | ':' | ';' | '*' | '_' | '\'' | '"' | '~' => continue,
             _ => {}
         }
-        if open == 0 {
+        if !open {
             end = prefix.len() + i + c.len_utf8();
         }
     }

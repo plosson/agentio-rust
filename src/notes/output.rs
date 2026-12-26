@@ -9,21 +9,73 @@ fn summary(n: &Value) -> Result<()> {
     if n.is_null() {
         return Err(missing("null", "note.name"));
     }
-    println!(
-        "{}\n  ID: {}",
-        n["name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("(untitled)"),
-        js_field(n, "id")
-    );
+    let title = if js_truthy(&n["name"]) {
+        js_label(&n["name"])
+    } else {
+        "(untitled)".into()
+    };
+    println!("{title}\n  ID: {}", js_field(n, "id"));
     for (field, label) in [("folder", "Folder"), ("modified", "Modified")] {
-        if let Some(v) = n[field].as_str().filter(|v| !v.is_empty()) {
-            println!("  {label}: {v}");
+        if js_truthy(&n[field]) {
+            println!("  {label}: {}", js_label(&n[field]));
         }
     }
     Ok(())
 }
+
+fn folder(f: &Value) -> Result<()> {
+    if f.is_null() {
+        return Err(missing("null", "folder.name"));
+    }
+    let account = if js_truthy(&f["account"]) {
+        format!(" ({})", js_label(&f["account"]))
+    } else {
+        String::new()
+    };
+    println!(
+        "{}{account}\n  ID: {}",
+        js_field(f, "name"),
+        js_field(f, "id")
+    );
+    Ok(())
+}
+
+fn collection(rows: &Value, folders: bool) -> Result<()> {
+    let count = collection_length(rows);
+    if count.as_ref().and_then(Value::as_f64) == Some(0.) {
+        println!(
+            "{}",
+            if folders {
+                "No folders"
+            } else {
+                "No notes found"
+            }
+        );
+        return Ok(());
+    }
+    let label = if folders { "Folders" } else { "Notes" };
+    let n = count
+        .as_ref()
+        .map(js_label)
+        .unwrap_or_else(|| "undefined".into());
+    println!("{label} ({n})\n");
+    let emit = |item: &Value| {
+        if folders {
+            return folder(item);
+        }
+        summary(item)?;
+        println!();
+        Ok(())
+    };
+    match rows {
+        Value::Array(items) => items.iter().try_for_each(emit),
+        Value::String(text) => text
+            .chars()
+            .try_for_each(|c| emit(&Value::String(c.to_string()))),
+        _ => Err(js_not_iterable(rows)),
+    }
+}
+
 pub(super) fn print(a: &Args, op: &str, mut out: Value) -> Result<()> {
     if matches!(op, "folders" | "list" | "search") {
         let key = if op == "folders" { "folders" } else { "notes" };
@@ -78,45 +130,8 @@ pub(super) fn print(a: &Args, op: &str, mut out: Value) -> Result<()> {
         return Ok(());
     }
     match op {
-        "folders" => {
-            let folders = out["folders"]
-                .as_array()
-                .ok_or_else(|| config("Missing folders"))?;
-            if folders.is_empty() {
-                println!("No folders");
-            } else {
-                println!("Folders ({})\n", folders.len());
-            }
-            for f in folders {
-                if f.is_null() {
-                    return Err(missing("null", "folder.name"));
-                }
-                println!(
-                    "{}{}\n  ID: {}",
-                    js_field(f, "name"),
-                    f["account"]
-                        .as_str()
-                        .filter(|v| !v.is_empty())
-                        .map(|v| format!(" ({v})"))
-                        .unwrap_or_default(),
-                    js_field(f, "id")
-                );
-            }
-        }
-        "search" | "list" => {
-            let notes = out["notes"]
-                .as_array()
-                .ok_or_else(|| config("Missing notes"))?;
-            if notes.is_empty() {
-                println!("No notes found");
-            } else {
-                println!("Notes ({})\n", notes.len());
-            }
-            for n in notes {
-                summary(n)?;
-                println!();
-            }
-        }
+        "folders" => collection(&out["folders"], true)?,
+        "search" | "list" => collection(&out["notes"], false)?,
         "get" => {
             let field = match a.get("format").unwrap_or("markdown") {
                 "html" => "bodyHtml",
@@ -125,8 +140,8 @@ pub(super) fn print(a: &Args, op: &str, mut out: Value) -> Result<()> {
                 _ => return Err(invalid("Invalid format")),
             };
             summary(&out)?;
-            if let Some(v) = out["created"].as_str().filter(|v| !v.is_empty()) {
-                println!("  Created: {v}");
+            if js_truthy(&out["created"]) {
+                println!("  Created: {}", js_label(&out["created"]));
             }
             println!("---\n{}", js_field(&out, field));
         }

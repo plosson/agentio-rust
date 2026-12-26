@@ -141,8 +141,7 @@ impl<'a> Client<'a> {
         }
         Ok(match &data["version"] {
             Value::Null => "unknown".into(),
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
+            other => js_label(other),
         })
     }
 }

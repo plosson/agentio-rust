@@ -1,9 +1,4 @@
-use crate::{
-    cli::*,
-    google::{items, text},
-    profiles,
-    services::encode_component,
-};
+use crate::{cli::*, google::text, profiles, services::encode_component};
 use serde_json::{Value, json};
 
 mod client;
@@ -11,6 +6,17 @@ mod links;
 mod markdown;
 mod output;
 use client::Client;
+
+// JavaScript reports a string's UTF-16 length but iterates its code points.
+// Missing collections default to [] in the Notes client.
+fn collection_length(rows: &Value) -> Option<Value> {
+    match rows {
+        Value::Null => Some(0.into()),
+        Value::Array(values) => Some(values.len().into()),
+        Value::String(s) => Some(s.encode_utf16().count().into()),
+        _ => rows.get("length").cloned(),
+    }
+}
 
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let base = setup::answer_or_ask(
@@ -35,8 +41,17 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let mut info = format!("Connected to {authority} (apple-notes-api {version})");
     match client.request("GET", "/v1/folders", Value::Null) {
         Ok(data) => {
-            let n = items(&data, "folders").len();
-            info.push_str(&format!(", {n} folder{}", if n == 1 { "" } else { "s" }))
+            let count = collection_length(&data["folders"]);
+            let suffix = if count.as_ref().and_then(Value::as_f64) == Some(1.) {
+                ""
+            } else {
+                "s"
+            };
+            let n = count
+                .as_ref()
+                .map(js_label)
+                .unwrap_or_else(|| "undefined".into());
+            info.push_str(&format!(", {n} folder{suffix}"))
         }
         Err(e) if e.0 == "AUTH_FAILED" => return Err(e),
         Err(e) => {

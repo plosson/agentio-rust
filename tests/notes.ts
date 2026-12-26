@@ -1,3 +1,4 @@
+import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
@@ -19,6 +20,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(!u.search)return new Response(null,{status:307,headers:{location:u.pathname+"?next=1"}});
     return Response.json(req.method==="DELETE"?{id:"removed"}:{note});
   }
+  if(mode==="typed"){
+    const other={id:123,name:42,folder:27,created:1728000000000,modified:1728100000000,bodyMarkdown:"body"};
+    return Response.json({note:other,notes:[other],folders:[{id:1,name:42,account:5}]});
+  }
+  if(mode.startsWith("rows-")){
+    const rows:Record<string,unknown>={"rows-object":{},"rows-empty":{length:0},"rows-text":"A🍏","rows-number":2};
+    return Response.json({notes:rows[mode],folders:rows[mode]});
+  }
+  if(mode==="version" && path==="/health")return Response.json({ok:true,platform:"darwin",version:[3,"beta"]});
+  if(mode==="version")return Response.json({folders:[]});
   if(mode==="null-note")return Response.json({note:null,folders:[null],notes:[null]});
   if(mode==="sparse")return Response.json({note:{},folders:[{}],notes:[{}]});
   if(mode==="decimal")return new Response('{"note":{"id":"a","score":1.0,"properties":{"z":0,"1":-0.0}}}');
@@ -65,6 +76,7 @@ async function compare(args:string[],scenario="",input="",ok=true){
   const expected=await run(bun,cmd,input),actual=await run(rust,cmd,input);
   assert.deepEqual(actual,expected,cmd.join(" ").replaceAll(key,"***")+" "+scenario);
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
+  if(args.includes("interrupted")&&args[0]!=="profile")assert.equal(actual.calls.length,1);
   count++;
 }
 const setup=["profile","add","--url",base+"///?ignored#anchor","--api-key"," "+key+" "];
@@ -76,6 +88,23 @@ for(const mode of ["missing","empty","PermissionDenied","NotesError","Unauthoriz
 for(const flags of [["--api-key"," "],["--url",""],["--url","file:///tmp"]])
   await compare([...setup,"--profile","bad",...flags],"","",false);
 const create=["create","--title"," Project "],update=["update",id];
+await compare([...setup,"--profile","version"],"version");
+for(const cmd of [["get",id],create,[...update,"--title","typed"],["folders"],["list"]]){
+  await compare(cmd,"typed");
+  await compare([...cmd,"--json"],"typed");
+}
+for(const scenario of ["rows-object","rows-empty","rows-text","rows-number"]){
+  for(const cmd of [["folders"],["list"],["search","sample"]]){
+    await compare(cmd,scenario,"",scenario==="rows-empty"||scenario==="rows-text");
+    await compare([...cmd,"--json"],scenario);
+  }
+}
+for(const filename of [".html","dotted.name.TXT","space and 🍏.HtMl","note.noext"]){
+  const file=home+"/"+filename;
+  await Bun.write(file,"See (https://example.org/a(b(c)d)), now.\n<&>\n");
+  await compare([...create,"--file",file]);
+  await compare([...update,"--file",file]);
+}
 await compare([...create,"--folder","Work"]);
 for(const text of [
   "- [x] release\n\n  - [ ] follow up", "- [ ] issue\n\n    details\n- [x] done",
@@ -141,5 +170,27 @@ for (const args of [
 ]) await compare([...args, "--json"]);
 for (const args of [["search", "\ufeff"], [...update, "--title", "\ufeff"], [...update, "--folder", "\ufeff"]])
   await compare([...args, "--json"], "", "", false);
+// A server can close after valid JSON but before completing the transfer.
+// Never acknowledge the change or automatically retry a write.
+let chunked=false,status=200;
+const interrupted=await interruptedProvider(async req=>{
+  const path=new URL(req.url).pathname;
+  assert.equal(req.headers.get("authorization"),path==="/health"?null:"Bearer "+key);
+  calls.push([req.method,path,await req.text()]);
+  if(path==="/health")return {status:200,complete:true,data:{ok:true,version:3,platform:"darwin"}};
+  if(path==="/v1/folders")return {status:200,complete:true,data:{folders:{length:1}}};
+  return {status,chunked,data:status===200?{note,id}:{error:"ValidationError",issues:{formErrors:["incomplete"]}}};
+});
+try{
+  const profile=["--profile","interrupted"];
+  await compare(["profile","add","--url",interrupted.origin,"--api-key",key,...profile]);
+  for(chunked of [true,false]){
+    for(status of [200,401,500]){
+      for(const args of [create,[...update,"--body","content"],["delete",id]]){
+        await compare([...args,...profile,"--json"],"","",false);
+      }
+    }
+  }
+}finally{interrupted.stop()}
 server.stop(true);
 console.log("Matched "+count+" Notes CLI cases including setup, requests, bodies, errors and output");
