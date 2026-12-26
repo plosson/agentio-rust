@@ -1,4 +1,5 @@
 use super::*;
+use crate::cli::inspect::quoted;
 use roxmltree::{Document, Node};
 
 #[derive(Default)]
@@ -531,42 +532,11 @@ fn encoded(node: Node<'_, '_>) -> String {
 const OBJECT: &str = "[Object: null prototype]";
 fn inspect_group(entries: Vec<String>, depth: usize, array: bool) -> String {
     let (open, close) = if array {
-        ("[".into(), "]")
+        ("[", "]")
     } else {
-        (format!("{OBJECT} {{"), "}")
+        ("[Object: null prototype] {", "}")
     };
-    let flat = format!("{open} {} {close}", entries.join(", "));
-    if !flat.contains('\n') && flat.encode_utf16().count() + 2 * depth < 72 {
-        return flat;
-    }
-    let indent = "  ".repeat(depth);
-    format!(
-        "{open}\n{indent}  {}\n{indent}{close}",
-        entries.join(&format!(",\n{indent}  "))
-    )
-}
-
-fn quoted(value: &str) -> String {
-    let quote = if value.contains('\'') && !value.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    let mut out = String::from(quote);
-    for c in value.chars() {
-        match c {
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            _ if c == quote || c == '\\' => {
-                out.push('\\');
-                out.push(c)
-            }
-            _ => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
+    crate::cli::inspect::group(entries, depth, open, close)
 }
 
 fn property(key: &str) -> String {

@@ -55,8 +55,8 @@ fn document(out: &mut Lines, d: &Value, old: bool) {
     ));
     if let Some(file) = d["file"].as_str() {
         out.push(format!("  Written to: {file}"))
-    } else if let Some(content) = d["content"].as_str() {
-        out.extend(["---".into(), content.into()])
+    } else if let Some(content) = d.get("content") {
+        out.extend(["---".into(), inspect::console(content)])
     }
 }
 fn workspace(out: &mut Lines, w: &Value) {
@@ -403,7 +403,7 @@ pub(super) fn render(op: &str, v: &Value) -> Lines {
         op if op.starts_with("share ") => sharing(&mut out, v),
         "canvas image" => out.push(text(v, "file").into()),
         "canvas get" | "canvas versions get" => {
-            if let Some(file) = v["file"].as_str() {
+            if let Some(file) = v["file"].as_str().filter(|_| v.get("nodes").is_none()) {
                 let suffix = if op == "canvas get" {
                     String::new()
                 } else {
@@ -413,7 +413,7 @@ pub(super) fn render(op: &str, v: &Value) -> Lines {
                     "{id}, version {version}{suffix}, written to {file}"
                 ));
             } else {
-                out.push(format!("{v:#}"))
+                out.push(js_json(v, true))
             }
         }
         "canvas outline" => {

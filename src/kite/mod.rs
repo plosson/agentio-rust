@@ -553,16 +553,20 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
                 api.version(&api.id(a.arg(0)?)?, n)?
             };
             let mut d = doc(&v)?;
+            let empty = json!("");
+            let content = v.get("content").filter(|c| !c.is_null()).unwrap_or(&empty);
             if !a.has("out") {
-                d["content"] = json!(text(&v, "content"))
+                d["content"] = content.clone();
             }
             if op != "get" {
                 fields(&mut d, &v, "currentVersion isCurrent:current")
             }
             if let Some(f) = a.get("out") {
-                std::fs::write(f, text(&v, "content"))
-                    .map_err(|_| invalid(format!("Cannot write {f}")))?;
-                d["file"] = json!(paths::resolve(f)?)
+                let path = paths::resolve(f)?;
+                let cannot_write = || invalid(format!("Cannot write {f}"));
+                std::fs::write(&path, content.as_str().ok_or_else(cannot_write)?)
+                    .map_err(|_| cannot_write())?;
+                d["file"] = json!(path)
             }
             Ok(d)
         }
@@ -607,7 +611,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
 pub fn run(ctx: &Context) -> Result<()> {
     let v = execute(ctx, &Api::from(ctx.credentials)?)?;
     if ctx.args.has("json") {
-        println!("{v:#}")
+        println!("{}", js_json(&v, true))
     } else {
         for line in display::render(&ctx.op(), &v) {
             println!("{line}")

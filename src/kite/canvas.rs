@@ -18,7 +18,7 @@ fn parse_canvas(text: &str, file: &str) -> Result<Value> {
             "{file} is not {reason}\nSuggestion: A canvas is JSON Canvas 1.0: {{\"nodes\": [...], \"edges\": [...]}}"
         ))
     };
-    let data: Value = serde_json::from_str(text).map_err(|_| bad("JSON"))?;
+    let data: Value = nested_json_for_output(text).map_err(|_| bad("JSON"))?;
     if !data.is_object()
         || ["nodes", "edges"]
             .iter()
@@ -64,7 +64,7 @@ fn batch(a: &Args) -> Result<Value> {
         }
     };
     let example = r#"[{"op":"move","id":"n1","x":0,"y":0}]"#;
-    let data: Value = serde_json::from_str(&raw).map_err(|_| {
+    let data: Value = nested_json_for_output(&raw).map_err(|_| {
         invalid(format!(
             "{source} is not JSON\nSuggestion: Give a list of operations, like {example}"
         ))
@@ -305,9 +305,16 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 };
                 let mut own = pick(&v["kite"], "theme assets");
                 own.as_object_mut().unwrap().retain(|_, v| v.is_object());
-                v.as_object_mut()
-                    .ok_or_else(|| config("Invalid canvas"))?
-                    .shift_remove("kite");
+                // Kite spreads document fields over the requested id and
+                // header version. Both fields stay out of exported files.
+                let mut meta = json!({"id":id,"version":version});
+                let fields = v.as_object_mut().ok_or_else(|| config("Invalid canvas"))?;
+                for key in ["id", "version"] {
+                    if let Some(value) = fields.shift_remove(key) {
+                        meta[key] = value;
+                    }
+                }
+                fields.shift_remove("kite");
                 if own != json!({}) {
                     v["kite"] = own
                 }
@@ -315,10 +322,12 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 data.as_object_mut()
                     .unwrap()
                     .append(v.as_object_mut().unwrap());
-                (data, json!({"id":id,"version":version}))
+                (data, meta)
             } else {
                 let n = number(a.arg(1)?)?;
                 let v = api.version(&id, n)?;
+                let id = js_field(&v, "id");
+                let n = js_field(&v, "version");
                 if v["type"] != "canvas" {
                     let hint = if op == "restore" {
                         "Only a canvas version can be restored here.".into()
@@ -327,10 +336,16 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                     };
                     return Err(invalid(format!(
                         "Version {n} of {id} is {}, not a canvas\nSuggestion: {hint}",
-                        text(&v, "type")
+                        js_field(&v, "type")
                     )));
                 }
                 if op == "restore" {
+                    // replaceContent validates the ID returned by version history.
+                    let target = match v.get("id") {
+                        Some(Value::String(raw)) => super::id(raw)?,
+                        missing @ (None | Some(Value::Null)) => return Err(js_missing_object(missing, "input.trim")),
+                        _ => return Err(Error("UNKNOWN_ERROR", "input.trim is not a function. (In 'input.trim()', 'input.trim' is undefined)".into())),
+                    };
                     let mut body = json!({"type":"canvas","content":v["content"]});
                     if let Some(version) = base {
                         body["baseVersion"] = version.into();
@@ -338,7 +353,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                         fields(&mut body, &v, "currentVersion:baseVersion");
                     }
                     let version = js_field(&body, "baseVersion");
-                    let restored = api.call("PUT", &path, body).map_err(|err| {
+                    let restored = api.call("PUT", &format!("{DOC}/{target}"), body).map_err(|err| {
                         let message = err.1.to_ascii_lowercase();
                         if message.contains("changed this document") || message.contains("version_conflict") {
                             Error(
@@ -356,23 +371,24 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                     return Ok(d);
                 }
                 let mut old = parse_canvas(text(&v, "content"), &format!("Version {n}"))?;
-                let data = json!({"nodes":old["nodes"].take(),"edges":old["edges"].take()});
+                let mut data = json!({"nodes":[],"edges":[]});
+                for key in ["nodes", "edges"] {
+                    if let Some(value) = old.get_mut(key) {
+                        data[key] = value.take();
+                    }
+                }
                 let meta = pick(
                     &v,
                     "id version title currentVersion isCurrent:current updatedAt:created",
                 );
                 (data, meta)
             };
-            for k in ["nodes", "edges"] {
-                if data[k].is_null() {
-                    data[k] = json!([])
-                }
-            }
             if let Some(f) = a.get("out") {
-                std::fs::write(f, format!("{data:#}\n"))
+                let path = paths::resolve(f)?;
+                std::fs::write(&path, format!("{}\n", js_json(&data, true)))
                     .map_err(|_| invalid(format!("Cannot write {f}")))?;
                 meta = pick(&meta, "id version currentVersion");
-                meta["file"] = json!(paths::resolve(f)?)
+                meta["file"] = json!(path)
             } else {
                 meta.as_object_mut()
                     .unwrap()

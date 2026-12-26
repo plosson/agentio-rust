@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
 pub(crate) mod dates;
+pub(crate) mod inspect;
 pub(crate) mod paths;
 pub mod routing;
 pub(crate) mod setup;
