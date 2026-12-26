@@ -69,7 +69,10 @@ impl Api<'_> {
             .limit(512 * 1024 * 1024)
             .read_to_vec()
             .map(|bytes| crate::services::fetch_text(&bytes).into_owned())
-            .map_err(|_| offline())
+            .map_err(|error| match error {
+                ureq::Error::Io(e) => crate::services::body_disconnect(&e).unwrap_or_else(offline),
+                _ => offline(),
+            })
     }
 
     pub(super) fn download_response(

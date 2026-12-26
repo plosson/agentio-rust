@@ -83,7 +83,8 @@ pub(crate) fn save(path: &Path, source: impl std::io::Read) -> Result<u64> {
 /// Dropbox, Drive and Workspace exports require an existing destination directory.
 pub(crate) fn save_in_existing_dir(path: &Path, mut source: impl std::io::Read) -> Result<u64> {
     let open = |e| file_error(path, "open", e);
-    let write = |e| file_error(path, "write", e);
+    let write =
+        |e| crate::services::body_disconnect(&e).unwrap_or_else(|| file_error(path, "write", e));
     let dir = paths::output_parent(path).map_err(open)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(open)?;
     let n = std::io::copy(&mut source, &mut tmp).map_err(write)?;
@@ -142,7 +143,8 @@ fn failed_stream_preserves_previous_download() {
             Err(io::ErrorKind::UnexpectedEof.into())
         }
     }
-    assert!(save(&target, partial.chain(Interrupted)).is_err());
+    let failure = save(&target, partial.chain(Interrupted)).unwrap_err();
+    assert!(failure.message().starts_with("ECONNRESET:"));
     assert_eq!(std::fs::read(target).unwrap(), b"original");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

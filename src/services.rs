@@ -273,6 +273,25 @@ pub(crate) fn fetch_reason(url: &str, error: ureq::Error) -> Option<String> {
     Some(format!("getaddrinfo {code} {}", endpoint.host_str()?))
 }
 
+const CONNECTION_RESET: &str = ": ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()";
+
+fn interrupted_body(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+/// Bun reports a disconnected body separately from a failed initial fetch.
+pub(crate) fn body_disconnect(error: &std::io::Error) -> Option<Error> {
+    interrupted_body(error).then(|| {
+        Error(
+            "UNKNOWN_ERROR",
+            CONNECTION_RESET.trim_start_matches(": ").into(),
+        )
+    })
+}
+
 /// Static fetch diagnostics shared by provider requests and the vault hub.
 pub(crate) fn transport_detail(error: ureq::Error) -> &'static str {
     // Do not include raw errors which can contain bearer headers or paths.
@@ -280,14 +299,7 @@ pub(crate) fn transport_detail(error: ureq::Error) -> &'static str {
         ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
             ": ECONNREFUSED: Unable to connect. Is the computer able to access the url?"
         }
-        ureq::Error::Io(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
-            ) =>
-        {
-            ": ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()"
-        }
+        ureq::Error::Io(e) if interrupted_body(&e) => CONNECTION_RESET,
         ureq::Error::Timeout(_) => ": The operation timed out.",
         _ => "",
     }

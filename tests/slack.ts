@@ -40,6 +40,15 @@ const cdn=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   if(mode==="cdn-denied")return new Response(null,{status:403});
   return new Response(new Uint8Array([0,8,7,128]));
 }});
+// Deliver headers and part of the promised body before closing the socket.
+const interrupted=Bun.listen({hostname:"127.0.0.1",port:0,socket:{
+  data(socket,data){
+    const html=mode==="cut-canvas";
+    assert.equal(/authorization:/i.test(data.toString()),html);
+    socket.write(`HTTP/1.1 200 OK\r\nContent-Type: ${html?"text/html":"application/octet-stream"}\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial`);
+    setTimeout(()=>socket.end(),80);
+  }
+}});
 const names=["Report.pdf","report.PDF","a,b.csv","Cafe\u0301.pdf","Café.pdf","../sheet:1.txt","gone"];
 
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
@@ -55,6 +64,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(mode==="many-redirects"){
       const hop=Number(method.split("/").pop())||0;
       if(hop<24)return new Response(null,{status:307,headers:{location:String(hop+1)}});
+    }
+    if(mode==="cut"){
+      const origin=native?"https://cdn.example.test":"http://localhost:"+interrupted.port;
+      return new Response(null,{status:302,headers:{location:origin+"/cut"}});
     }
     if(mode.startsWith("cdn")){
       const origin=native?"https://cdn.example.test":cdn.url.origin.replace("127.0.0.1","localhost");
@@ -232,7 +245,9 @@ async function run(args:string[],input:string,rust:boolean,channel?:string){
   if(mode==="blocked")writeFileSync(folder+"/file","original");
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","slack::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/slack-preload.ts","../src/index.ts",...args];
-  const child=Bun.spawn(cmd,{env:{...process.env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:server.url.origin,SLACK_CDN_FIXTURE:cdn.url.origin},
+  const child=Bun.spawn(cmd,{env:{...process.env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:server.url.origin,
+    SLACK_FILES_FIXTURE:mode==="cut-canvas"?"http://127.0.0.1:"+interrupted.port:undefined,
+    SLACK_CDN_FIXTURE:mode==="cut"?"http://127.0.0.1:"+interrupted.port:cdn.url.origin},
     stdin:channel!==undefined?"pipe":input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   async function diagnostics(){
     if(channel===undefined)return new Response(child.stderr).text();
@@ -366,6 +381,9 @@ assert.equal(calls.filter(c=>c[0].startsWith("/storage/")).length,25);
 const range=["--since","2024-01-01","--until","2024-01-02"];
 const single=["download","F000001","--json","--out",folder];
 const attachments=["attachments",...range,"--out",folder,"--json"];
+await compare(["canvases","get","F000002","--json"],"cut-canvas",false);
+await compare(single,"cut",false);
+await compare(attachments,"cut",false);
 for(const date of ["1704012345.875",1704012345.001,"0",0,"invalid",1e30]){
   const mode="date:"+JSON.stringify(date),valid=date!=="invalid"&&date!==1e30;
   for(const args of [["canvases","list"],["channels","list"],["canvases","delete","F000002","--yes"],["channels","set","C01","--topic","new"]]){
@@ -623,5 +641,6 @@ for(const value of ["bad","{","[1,]"])await compare(["send","--json"],"",false,"
 for(const args of [["send","hello","--channel","C01"],["channels","create","test"],["channels","invite","news","U01"],["channels","set","C01","--topic","ok"]])await compare(args,"",false,"reader");
 for(const err of ["not_authed","invalid_auth","token_revoked","token_expired","account_inactive","not_allowed_token_type","missing_scope","unknown","ratelimited","name_taken","channel_not_found","cant_kick_self","canvas_creation_failed","file_deleted","team_tier_cannot_create_channel_canvases"])await compare(["users","list","--json"],"error:"+err,false);
 for(const scenario of ["retry","limit","http"])await compare(["users","get","U01"],scenario,scenario==="retry");
+interrupted.stop(true);
 server.stop(true);
 console.log("Matched",count,"Slack CLI cases including API calls, partial writes and scope failures");

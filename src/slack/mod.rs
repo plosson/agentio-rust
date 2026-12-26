@@ -31,6 +31,10 @@ pub(crate) fn endpoint(url: &str) -> String {
             return format!("{origin}/{tail}");
         }
         if let Some(tail) = url.strip_prefix("https://files.slack.com/") {
+            if let Ok(files) = std::env::var("SLACK_FILES_FIXTURE") {
+                assert!(files.starts_with("http://127.0.0.1:"));
+                return format!("{files}/{tail}");
+            }
             return format!("{origin}/storage/{tail}");
         }
         if let Some(tail) = url.strip_prefix("https://cdn.example.test/") {

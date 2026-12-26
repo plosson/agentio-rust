@@ -310,7 +310,7 @@ Slack message and attachment exports read each selected conversation once. If a 
 
 Slack follows page and reply counts supplied as numbers or text. When search hits a rate limit on a later page, the export keeps earlier matches and warns that replies may be missing. Slack validates conversation history and thread replies before requesting the next page. A malformed message or file list stops collection before downloads start. Slack keeps up to four downloads in flight and reports progress as each finishes. The manifests preserve message order. If a single file lookup or download fails during an export, the other files continue. Check `manifest.json` or `manifest.csv` for the failed entries. A partial failure sets exit status 1.
 
-Slack and Google Chat stage each download and manifest in the destination directory and replace the target atomically after the write succeeds. A failed transfer preserves an existing file.
+Slack and Google Chat stage each download and manifest in the destination directory and replace the target atomically after the write succeeds. A failed transfer preserves an existing file. If the connection closes during a Slack download, the command reports `ECONNRESET`. Attachment exports record the error in both manifests and continue with the remaining files.
 
 Slack and Google Chat webhooks send compact JSON with JavaScript number precision and property ordering. Slack API calls and Slack and Google Chat webhooks follow redirects within one request deadline. A 301, 302 or 303 converts a POST to a GET. A 307 or 308 preserves the POST only within the same origin. Slack rate-limit retries start again at the original API endpoint.
 
