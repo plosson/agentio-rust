@@ -1,11 +1,16 @@
+import {nestedJson} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {ClaudeArtifactsClient} from "../../src/plugins/claude/artifacts-client";
 assert(await Bun.file("/.dockerenv").exists());
 const token="sk-ant-oat-fixture";
+const extra=nestedJson.replace("1e400","42");
 const cases:any[]=[];
 const secret="failure "+token+" sk-ant-api-other and sk=private";
 for(const tool of ["get_artifact","publish_version","edit_version","delete_artifact"]){
   const payloads=[
+    {text:'{"id":1,"extra":'+extra+',"result":{"content":[]}}'},
+    {text:'data: {"id":1,"meta":'+extra+',"result":{"content":[]}}\n\n'},
+    {text:'{"id":1,"extra":'+extra+',"error":{"code":-32603,"message":"failed"}}'},
     ...[400,401,403,404,429,500,502].map(status=>({status,text:secret})),
     {text:'\ufeff{"id":1,"result":{"content":[]}}'},
     {text:'data: \ufeff{"id":1,"result":{"content":[]}}\n\n'},

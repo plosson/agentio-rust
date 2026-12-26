@@ -5,7 +5,7 @@ use std::fmt::Write;
 /// API and database JSON can exceed serde_json's default depth of 127. Only retry
 /// the deeper decoder after checking a bound for parsing, rendering and Drop.
 /// RawValue validates the entire document without recursively building it.
-fn parse_bounded(bytes: &[u8]) -> serde_json::Result<Value> {
+pub(crate) fn parse_bounded(bytes: &[u8]) -> serde_json::Result<Value> {
     let error = match serde_json::from_slice(bytes) {
         Err(e) if e.to_string().starts_with("recursion limit exceeded") => e,
         other => return other,

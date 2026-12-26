@@ -174,7 +174,7 @@ impl Client<'_> {
             })?;
         let mut resources = items(&result, "content")
             .iter()
-            .filter(|x| x["type"] == "resource" && x["resource"].get("uri") == file.get("uri"));
+            .filter(|x| x["type"] == "resource" && same_uri(&x["resource"], file));
         let resource = &resources.next().ok_or_else(|| {
             error("Claude artifacts did not return the complete index.html resource")
         })?["resource"];
@@ -303,12 +303,21 @@ fn same_version(v: &Value, base: &str) -> Result<()> {
     }
     Ok(())
 }
+// Bun compares independently parsed URI values with ===. Objects and arrays
+// cannot share identity, and a missing field is distinct from explicit null.
+fn same_uri(resource: &Value, file: &Value) -> bool {
+    match (resource.get("uri"), file.get("uri")) {
+        (Some(Value::Object(_) | Value::Array(_)), _) => false,
+        (Some(Value::Number(a)), Some(Value::Number(b))) => a.as_f64() == b.as_f64(),
+        (a, b) => a == b,
+    }
+}
 fn summary(v: &Value) -> Result<Value> {
     items(v, "content")
         .iter()
         .filter(|x| x["type"] == "text")
         .find_map(|x| {
-            serde_json::from_str::<Value>(text(x, "text"))
+            crate::cli::parse_bounded(text(x, "text").as_bytes())
                 .ok()
                 .filter(Value::is_object)
         })

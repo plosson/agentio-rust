@@ -64,7 +64,7 @@ fn status_code(msg: &str) -> Option<u16> {
     })
 }
 fn response(text: &str, id: u64) -> Option<Value> {
-    serde_json::from_str::<Value>(text)
+    crate::cli::parse_bounded(text.as_bytes())
         .ok()
         .or_else(|| {
             text.replace("\r\n", "\n").split("\n\n").find_map(|event| {
@@ -76,7 +76,7 @@ fn response(text: &str, id: u64) -> Option<Value> {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                serde_json::from_str::<Value>(&data)
+                crate::cli::parse_bounded(data.as_bytes())
                     .ok()
                     .filter(|v| v["id"].as_f64() == Some(id as f64))
             })

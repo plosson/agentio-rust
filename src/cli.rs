@@ -647,7 +647,9 @@ mod json_error;
 pub use json_error::json_error;
 
 mod js_json;
-pub(crate) use js_json::{index as js_index, js_json, js_object_fields, json_for_output};
+pub(crate) use js_json::{
+    index as js_index, js_json, js_object_fields, json_for_output, parse_bounded,
+};
 mod choice;
 mod editor;
 pub(crate) mod streams;

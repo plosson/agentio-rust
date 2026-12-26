@@ -1,3 +1,4 @@
+import {nestedJson} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {createHash} from "node:crypto";
@@ -10,6 +11,7 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHRA
 for(const args of [["vault","init","--no-migrate"],...["ok","readonly","api"].map(name=>["claude","profile","add","--token",name==="api"?"sk-ant-api-demo":token,"--profile",name,"--model","",...name==="readonly"?["--read-only"]:[]])]){
   assert.equal(Bun.spawnSync(["./target/release/agentio",...args],{env}).exitCode,0);
 }
+const deep=JSON.parse(nestedJson.replace("1e400","7"));
 const calls:any[]=[];
 let mode="",count=0;
 const title="<untrusted-document-X>Report</untrusted-document-X>";
@@ -32,6 +34,9 @@ async function respond(req:Request){
   if(mode==="sparse")return tool({artifacts:[{title:17,rel:"shared",shared_with_you:"\ufeff Alex \ufeff",updated_at:"2025-01-03"},
     {title:"Two",kind:"\ufeffReport,Page",description:"\u0085detail\u0085",updated_at:"Mon, 01 Jan 2024 12:30:00 GMT"}],search_incomplete:"yes"});
   if(mode==="metadata")return tool({slug:"report",title,version:"v1",read:0,url:["a","b"]});
+  if(mode==="deep-tools")return reply({tools:[{name:"example",inputSchema:deep}]});
+  if(mode==="deep-files")return tool({files:[{path:"index.html",details:deep}]});
+  if(mode==="deep-receipt")return tool({slug:"report",nested:deep});
   if(mode==="numbers")return tool({files:[{size:1e-7,"9":42,"2":16}]});
   if(mode==="page-warning")return tool({artifacts:[],...(a.cursor?{search_incomplete:"partial"}:{next_cursor:"more"})});
   if(rpc.method==="tools/list")return reply({tools:[{name:"one",description:"help"}],...rpc.params.cursor?{}:{nextCursor:"next"}});
@@ -42,6 +47,16 @@ async function respond(req:Request){
     case "read_file":{
       if(["array-notice","large","pages","offset","changed","misleading","empty-tag","ambiguous","embedded","bad-word"].includes(mode))return reply({isError:true,content:[{text:"HTTP 403"}]});
       const file={path:"index.html",uri:"test:1",size:mode==="size"?2:Buffer.byteLength(body)};
+      if(mode==="object-uri"||mode==="array-uri"){
+        const uri=mode==="object-uri"?{path:"index.html"}:["index.html"];
+        return tool({version:"v1",files:[{...file,uri}]},{type:"resource",resource:{uri,text:body}});
+      }
+      if(mode==="numeric-uri"){
+        const meta=summary({version:"v1",files:[{...file,uri:1}]});
+        meta.text=meta.text.replace('"uri":1','"uri":1.0');
+        return reply({content:[meta,{type:"resource",resource:{uri:1,text:body}}]});
+      }
+      if(mode==="null-uri")return tool({version:"v1",files:[{...file,uri:null}]},{type:"resource",resource:{text:body}});
       if(mode==="pad-bits")return tool({version:"v1",files:[{...file,size:1}]},{type:"resource",resource:{uri:file.uri,blob:"Zh=="}});
       if(mode==="missing-resource")return tool({version:"v1",files:[{path:"index.html"}]},{type:"resource"});
       if(mode==="missing-uri")return tool({version:"v1",files:[{path:"index.html"}]},{type:"resource",resource:{text:body}});
@@ -110,6 +125,12 @@ async function compare(args:string[],input="",scenario="",profile="ok",ok=true){
 }
 const create=["create","--title"," Report ","--file","-"],update=["update","url","--file","-","--base-version"],edit=["edit","url","--edits","-","--base-version","v1#part"],del=["delete","url","--confirm-title"];
 const edits='[{"old_text":"a","new_text":""}]',fetchArgs=["fetch","url","--output",outPath];
+for(const scenario of ["object-uri","array-uri","null-uri"])await compare(fetchArgs,"",scenario,"ok",false);
+await compare(fetchArgs,"","numeric-uri");
+await compare(["tools","--json"],"","deep-tools");
+await compare(["files","url","--json"],"","deep-files");
+await compare([...create,"--json"],body,"deep-receipt");
+await compare(edit,"["+nestedJson+"]","","ok",false);
 for(const flags of [[],["--json"]]){
   for(const args of [["tools"],["list"],["search","report","--limit","1e1","--shared-only","--all"],["info","url"],["files","url"],["get","url"],fetchArgs,[...del,title]])await compare([...args,...flags]);
   await compare(["get","url",...flags],"","pages");

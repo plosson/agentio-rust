@@ -17,8 +17,8 @@ fn input(path: &str) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| invalid("Artifact input must be valid UTF-8"))
 }
 fn edits(raw: &str) -> Result<Value> {
-    let value: Value =
-        serde_json::from_str(raw).map_err(|_| invalid("The edits input is not valid JSON"))?;
+    let value: Value = crate::cli::json_for_output(raw)
+        .map_err(|_| invalid("The edits input is not valid JSON"))?;
     let edits = value
         .as_array()
         .filter(|v| (1..=64).contains(&v.len()))
