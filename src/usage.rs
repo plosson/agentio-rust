@@ -21,8 +21,13 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
  CREATE INDEX IF NOT EXISTS events_key ON events(key_id);
  CREATE INDEX IF NOT EXISTS events_profile ON events(service,profile);
  CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY,value INTEGER NOT NULL);";
-fn error(_: sqlx::Error) -> Error {
-    config("Cannot access usage.db")
+fn error(err: sqlx::Error) -> Error {
+    // All statements are fixed by the usage store. Surface SQLite's reason
+    // without printing a query, bound arguments or the connection settings.
+    match err.as_database_error() {
+        Some(db) => Error("UNKNOWN_ERROR", db.message().to_owned()),
+        None => config("Cannot access usage.db"),
+    }
 }
 async fn init(path: &Path) -> sqlx::Result<SqliteConnection> {
     if !path.exists() {
@@ -356,15 +361,15 @@ async fn grouped(
         .map_err(error)?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        let mut row = json!({"group":r.try_get::<String,_>(0).map_err(error)?});
+        let mut row = json!({"group":crate::sql::sqlite(&r,0)?});
         if machine_details {
             for (i, key) in ["host", "keyId", "keyName"].iter().enumerate() {
-                row[*key] = r.try_get::<String, _>(i + 4).map_err(error)?.into();
+                row[*key] = crate::sql::sqlite(&r, i + 4)?;
             }
         }
-        for (i, key) in ["count", "failures", "lastSeen"].iter().enumerate() {
-            row[*key] = r.try_get::<i64, _>(i + 1).map_err(error)?.into();
-        }
+        row["count"] = r.try_get::<i64, _>(1).map_err(error)?.into();
+        row["failures"] = r.try_get::<Option<i64>, _>(2).map_err(error)?.into();
+        row["lastSeen"] = crate::sql::sqlite(&r, 3)?;
         out.push(row);
     }
     Ok(out)
@@ -400,34 +405,45 @@ pub fn report(path: &Path, a: &Args) -> Result<()> {
         .ok_or_else(|| invalid(format!("Invalid --since: {since}\nSuggestion: Use a number of days from 1 to 90, such as 30d")))?;
     let rows = query(path, by, days)?;
     if a.has("json") {
-        println!("{}", json!({"v":1,"by":by,"since":since,"rows":rows}))
+        println!(
+            "{}",
+            js_json(&json!({"v":1,"by":by,"since":since,"rows":rows}), false)
+        )
     } else if rows.is_empty() {
         println!("No usage recorded yet")
     } else {
-        println!(
+        // A bad row must fail the whole report before any table is emitted.
+        let mut lines = vec![format!(
             "  USES  FAILED  LAST SEEN (UTC)   {}",
             by.to_ascii_uppercase()
-        );
+        )];
         for r in rows {
             let count = r["count"].as_i64().unwrap();
-            let fails = r["failures"].as_i64().unwrap();
+            let fails = r["failures"].as_i64().unwrap_or_default();
             let percent = (fails as f64 / count as f64 * 100.).round() as i64;
             let rate = if fails > 0 && percent == 0 {
                 "<1%".into()
             } else {
                 format!("{percent}%")
             };
-            let time = chrono::DateTime::from_timestamp_millis(r["lastSeen"].as_i64().unwrap())
-                .ok_or_else(|| config("Invalid usage time"))?;
-            println!(
-                "{count:>6}  {rate:>6}  {}  {}",
-                time.format("%Y-%m-%d %H:%M"),
-                r["group"]
-                    .as_str()
-                    .unwrap()
-                    .replace(['\r', '\n', '\t'], " ")
-            )
+            // SQLite stores the runtime type of MAX(ts), even in an INTEGER
+            // column. Date clips fractional milliseconds only for display.
+            let timestamp = &r["lastSeen"];
+            let ms = match timestamp.as_str() {
+                Some(raw) => dates::date_millis(raw),
+                None => numeric_value(timestamp).map(|n| n as i64),
+            };
+            let iso = ms
+                .and_then(dates::iso_millis)
+                .ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid Date".into()))?;
+            let time = iso[..16].replace('T', " ");
+            let label = r["group"]
+                .as_str()
+                .ok_or_else(|| js_missing_object(r.get("group"), "s.replace"))?
+                .replace(['\r', '\n', '\t'], " ");
+            lines.push(format!("{count:>6}  {rate:>6}  {time}  {label}"));
         }
+        println!("{}", lines.join("\n"));
     }
     Ok(())
 }
@@ -447,15 +463,21 @@ pub fn dashboard(path: &Path) -> Result<Value> {
             "SELECT {UTC_DAY},service,count(*) FROM events
             WHERE ts>=? GROUP BY 1,2 ORDER BY 1 ASC,3 DESC,2 ASC"
         );
-        let days = sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(sql))
+        let days = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(since)
             .fetch_all(&mut *tx)
             .await
             .map_err(error)?;
         let daily = days
             .into_iter()
-            .map(|(day, service, count)| json!({"day":day,"service":service,"count":count}))
-            .collect::<Vec<_>>();
+            .map(|row| {
+                Ok(json!({
+                    "day": crate::sql::sqlite(&row, 0)?,
+                    "service": crate::sql::sqlite(&row, 1)?,
+                    "count": row.try_get::<i64, _>(2).map_err(error)?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let machines = grouped(&mut tx, "machine", since, true).await?;
         let profiles = grouped(&mut tx, "profile", since, false).await?;
         let commands = grouped(&mut tx, "command", since, false).await?;

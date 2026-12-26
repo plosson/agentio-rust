@@ -140,7 +140,7 @@ macro_rules! common{
         else{return Err(Error("API_ERROR",format!("Unsupported database type {}",r.column(i).type_info().name())))}
     }}
 }
-fn sqlite(r: &sqlx::sqlite::SqliteRow, i: usize) -> Result<Value> {
+pub(crate) fn sqlite(r: &sqlx::sqlite::SqliteRow, i: usize) -> Result<Value> {
     let raw = r.try_get_raw(i).map_err(failure)?;
     if raw.is_null() {
         return Ok(Value::Null);

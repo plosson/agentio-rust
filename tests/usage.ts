@@ -137,6 +137,12 @@ try {
     assert.deepEqual(await report(),expected);
   };
   await compareReport();
+  // A fractional timestamp keeps its precision and a date outside
+  // SQLite's calendar produces a null day in the chart.
+  insert.run(now+0.75);
+  insert.run(253402300800000);
+  await compareReport();
+  writer.run("DELETE FROM events WHERE key_id='c' AND ts > ?",[now]);
   let writes=0;
   const timer=setInterval(()=>{insert.run(Date.now());writes++},1);
   try {

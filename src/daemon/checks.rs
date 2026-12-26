@@ -310,9 +310,9 @@ impl UsageReports {
         // Only share a snapshot among requests received before it began.
         if !self.waiting.is_empty() {
             let path = path.to_owned();
-            match std::thread::Builder::new()
-                .spawn(move || crate::usage::dashboard(&path).map(|report| report.to_string()))
-            {
+            match std::thread::Builder::new().spawn(move || {
+                crate::usage::dashboard(&path).map(|report| crate::cli::js_json(&report, false))
+            }) {
                 Ok(worker) => {
                     self.worker = Some(worker);
                     std::mem::swap(&mut self.running, &mut self.waiting);
