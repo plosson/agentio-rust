@@ -289,10 +289,41 @@ impl Requests {
     }
 }
 
+// Keep the service error separate until the request is recorded. HTTP
+// status alone cannot distinguish hub limits from provider limits, or a
+// typed API_ERROR from an unexpected exception.
+pub(super) enum Completion {
+    Reply((u16, Value)),
+    ServiceError(Error),
+}
+
+impl Completion {
+    pub fn response(self) -> ((u16, Value), Option<&'static str>) {
+        match self {
+            Self::Reply(reply) => (reply, None),
+            Self::ServiceError(Error("PLUGIN_THROWN_VALUE", _)) => (
+                error_response(Error("API_ERROR", "Unexpected error".into())),
+                Some("error"),
+            ),
+            Self::ServiceError(Error("UNKNOWN_ERROR", message)) => {
+                (error_response(Error("API_ERROR", message)), Some("error"))
+            }
+            Self::ServiceError(e) => {
+                let code = e.0;
+                (error_response(e), Some(code))
+            }
+        }
+    }
+}
+
 impl State {
-    pub(super) fn refreshed(&mut self, job: Job, req: &Request) -> (u16, Value) {
+    pub(super) fn refreshed(&mut self, job: Job, req: &Request) -> Completion {
+        use Completion::Reply;
         let Some(data) = self.data.as_mut() else {
-            return error_response(Error("VAULT_LOCKED", "Vault is locked on the hub".into()));
+            return Reply(error_response(Error(
+                "VAULT_LOCKED",
+                "Vault is locked on the hub".into(),
+            )));
         };
         let (svc, id) = (job.service.clone(), job.name.clone());
         // A provider can invalidate the original token before we get its
@@ -302,45 +333,39 @@ impl State {
         self.admin.dirty |= matches!(result, Ok(true));
         let ro = match request_access(req, data, &self.sessions.token, &svc, &id) {
             Ok(ro) => ro,
-            Err(e) => return error_response(e),
+            Err(e) => return Reply(error_response(e)),
         };
         let status = req.method().as_str() == "GET";
         let refreshed = match result {
             Ok(v) => v,
             Err(Failure::Service(Error("TOKEN_EXPIRED", _))) if status => {
-                return (200, json!({"status":"needs_reauth","readOnly":ro}));
+                return Reply((200, json!({"status":"needs_reauth","readOnly":ro})));
             }
-            Err(Failure::Service(Error("PLUGIN_THROWN_VALUE", _))) => {
-                return error_response(Error("API_ERROR", "Unexpected error".into()));
+            Err(Failure::Service(error)) => return Completion::ServiceError(error),
+            Err(Failure::Internal(error @ Error("PERMISSION_DENIED" | "AUTH_FAILED", _))) => {
+                return Reply(error_response(error));
             }
-            Err(Failure::Service(Error("UNKNOWN_ERROR", message))) => {
-                return error_response(Error("API_ERROR", message));
-            }
-            Err(
-                Failure::Service(error)
-                | Failure::Internal(error @ Error("PERMISSION_DENIED" | "AUTH_FAILED", _)),
-            ) => return error_response(error),
             Err(Failure::Internal(Error("API_ERROR", _))) => {
-                return (
+                return Reply((
                     409,
                     json!({"code":"API_ERROR","error":"Profile changed during refresh"}),
-                );
+                ));
             }
             Err(_) => {
-                return (
+                return Reply((
                     503,
                     json!({"code":"API_ERROR","error":"Could not complete credential refresh"}),
-                );
+                ));
             }
         };
         if status {
-            return (200, json!({"status":"ok","readOnly":ro}));
+            return Reply((200, json!({"status":"ok","readOnly":ro})));
         }
         let credentials =
             public_credentials(&self.extensions, &svc, &data["credentials"][&svc][&id]);
-        (
+        Reply((
             200,
             json!({"service":svc,"name":id,"readOnly":ro,"refreshed":refreshed,"credentials":credentials}),
-        )
+        ))
     }
 }

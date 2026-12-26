@@ -1,3 +1,4 @@
+import {Database} from "bun:sqlite";
 import {createHash} from "node:crypto";
 import {holdFile,holdWriter} from "./hold-writer";
 import { encryptVault, decryptVault } from "../../src/vault/crypto";
@@ -26,6 +27,7 @@ async function exercise(cmd:string[]){
         async validate(){return {valid:true}},
         refresh:{secretFields:["privateKey","1"],applies(c){
             if(c[0]==="reject")throw Error("Eligibility rejected "+c[1]);
+            if(c.name==="quota")throw new CliError("QUOTA_EXCEEDED","Provider quota exhausted");
             if(c.name==="config")throw new CliError("CONFIG_ERROR","Missing setting");
             if(c.name==="api")throw new CliError("API_ERROR","Provider not responding");
             if(c.name==="gate")throw Error("Eligibility unavailable");
@@ -57,7 +59,7 @@ async function exercise(cmd:string[]){
   `);
   cli(["vault","init","--no-migrate"]);
   const path=readFileSync(home+"/vault.path","utf8").trim();
-  const names=["config","api","gate","provider","plain","malformed","static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","slow5","slow6","slow7","queued","fast","readonly","imported","probe","echo"];
+  const names=["quota","config","api","gate","provider","plain","malformed","static","normal","expired","auth","broken","slow1","slow2","slow3","slow4","slow5","slow6","slow7","queued","fast","readonly","imported","probe","echo"];
   const data={version:1,config:{profiles:{
     spotify:["legacy","array","flag","unicode"],
     rotator:["legacy","array","flag","upgrade","arrayecho","unicode","tail",...names.map(name=>({name,readOnly:name==="imported"?1:name==="readonly"})),"empty"],
@@ -73,7 +75,13 @@ async function exercise(cmd:string[]){
   const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{env});
   const timer=setTimeout(()=>child.kill("SIGKILL"),120000);
   const exit=once(child,"exit"),lines=createInterface({input:child.stdout!});
-  child.stderr!.resume();
+  const audit:string[]=[];
+  function capture(line:string){
+    const match=line.match(/ v1 action=credentials .* profile=(.*)$/);
+    if(match)audit.push(match[1]);
+  }
+  lines.on("line",capture);
+  createInterface({input:child.stderr!}).on("line",capture);
   const events:any[]=[];
   try {
     const {url}=JSON.parse((await once(lines,"line"))[0]);
@@ -89,7 +97,7 @@ async function exercise(cmd:string[]){
       assert(!JSON.stringify(value).includes("PRIVATE"));
       return {route,status:res.status,value};
     }
-    for(const id of ["rotator/config","rotator/api","rotator/gate","rotator/provider","rotator/plain","rotator/malformed","secrets/legacy","secrets/absent","retired/gone","retired/empty","whatsapp/device","secrets/shared","rotator/empty",
+    for(const id of ["rotator/quota","rotator/config","rotator/api","rotator/gate","rotator/provider","rotator/plain","rotator/malformed","secrets/legacy","secrets/absent","retired/gone","retired/empty","whatsapp/device","secrets/shared","rotator/empty",
         "rotator/unknown","rotator/static","rotator/expired","rotator/auth","rotator/broken","rotator/readonly","rotator/imported"]){
       events.push(await request(id,true),await request(id),await request(id,false,"?refresh=false"));
     }
@@ -114,6 +122,20 @@ async function exercise(cmd:string[]){
     for(const q of ["?refresh=%66alse","?refresh=true&refresh=false","?refresh=false&refresh=true",""])
       events.push(await request("rotator/normal",false,q));
     events.push(await request("rotator/probe",true,"?refresh=false"),await request("rotator/probe"));
+    // A provider quota failure is a credential use. A request rejected
+    // by the hub's per-key limit never reaches the credential handler.
+    const capped=cli(["key","create","capped","--url",url,"--all","--requests-per-minute","1"]);
+    assert.equal((await request("secrets/shared",false,"",capped)).status,200);
+    assert.equal((await request("secrets/shared",false,"",capped)).status,429);
+    const db=new Database(home+"/usage.db",{readonly:true});
+    try{
+      const rows=db.query("SELECT service,profile,key_name,outcome,refreshed FROM events ORDER BY rowid").all();
+      assert(rows.some(row=>row.profile==="quota"&&row.outcome==="quota_exceeded"));
+      assert.equal(rows.filter(row=>row.key_name==="capped").length,1);
+      events.push(...rows);
+    }finally{db.close()}
+    assert(audit.includes("rotator/quota outcome=quota_exceeded"));
+    events.push({audit:[...audit]});
     const trace=()=>readFileSync(home+"/events","utf8");
     async function waitFor(line:string){
       for(let i=0;i<200;i++){if(trace().includes(line))return;await Bun.sleep(20)}

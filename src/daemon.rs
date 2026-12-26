@@ -746,9 +746,9 @@ pub fn run(
             modified = None;
             state.admin.dirty = false;
         }
-        let (req, code, body) = if let Some((job, req)) = completed {
-            let (code, body) = state.refreshed(job, &req);
-            (req, code, body)
+        let (req, code, body, service_error) = if let Some((job, req)) = completed {
+            let ((code, body), service_error) = state.refreshed(job, &req).response();
+            (req, code, body, service_error)
         } else {
             let (mut req, writer) = if let Some((req, store)) = ready {
                 if let Some(incoming) = request {
@@ -831,11 +831,11 @@ pub fn run(
             if state.data.is_none() {
                 state.sessions.reconcile(home, None)
             }
-            (req, code, body)
+            (req, code, body, None)
         };
         let mut encoded_grant = None;
         if req.method().as_str() == "POST"
-            && code != 429
+            && (code != 429 || service_error.is_some())
             && let Some(rest) = req
                 .url()
                 .split('?')
@@ -856,8 +856,8 @@ pub fn run(
                 }
                 "ok".to_owned()
             } else {
-                body["code"]
-                    .as_str()
+                service_error
+                    .or_else(|| body["code"].as_str())
                     .unwrap_or("error")
                     .to_ascii_lowercase()
             };
@@ -868,7 +868,7 @@ pub fn run(
                     .map(|h| h.value.as_str())
                     .unwrap_or("")
             };
-            if code == 200 || code == 409 || code == 502 {
+            if code == 200 || code == 409 || service_error.is_some_and(|e| e != "error") {
                 Audit::new(state.json, key, "credentials", &svc, &profile)
                     .log(&outcome, body["refreshed"].as_bool());
             }
