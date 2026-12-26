@@ -1,3 +1,23 @@
+// Keep the familiar formatting syntax throughout the service modules.
+// Console diagnostics and raw progress lines use separate terminal styles.
+macro_rules! println {
+    () => { println!("") };
+    ($($arg:tt)*) => { $crate::cli::streams::stdout(format_args!($($arg)*), $crate::cli::streams::Output::Line) };
+}
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::cli::streams::stdout(format_args!($($arg)*), $crate::cli::streams::Output::Text) };
+}
+macro_rules! eprint {
+    ($($arg:tt)*) => { $crate::cli::streams::raw_stderr(format_args!($($arg)*)) };
+}
+macro_rules! eprintln {
+    () => { eprintln!("") };
+    ($($arg:tt)*) => { $crate::cli::streams::stderr(format_args!($($arg)*), true) };
+}
+macro_rules! raw_stderr_line {
+    ($($arg:tt)*) => { $crate::cli::streams::stderr(format_args!($($arg)*), false) };
+}
+
 mod ask;
 mod atlassian;
 mod attachment;
@@ -129,7 +149,7 @@ fn run(
         }
     }
     if matches!(args, ["--version" | "-V"]) {
-        println!("{}", env!("CARGO_PKG_VERSION"));
+        streams::version();
         return Ok(());
     }
     if args.starts_with(&["plugin", "verify"]) {
@@ -207,7 +227,7 @@ fn run(
             return Err(no_vault());
         }
         update::maybe(&[] as &[&str]);
-        print!("{}", cat["help"][""].as_str().unwrap());
+        streams::help(cat["help"][""].as_str().unwrap());
         return Ok(());
     }
     if args.first() == Some(&"reauth") {
@@ -458,7 +478,10 @@ fn main() {
             env::remove_var("AGENTIO_PASSPHRASE");
         }
     }
-    dispatch_cli(&args, password)
+    dispatch_cli(&args, password);
+    if streams::output_failed() {
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
@@ -502,7 +525,7 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
                 eprint!("{help}");
                 std::process::exit(failure);
             }
-            print!("{help}");
+            streams::help(help);
             return;
         }
         if code == "STATUS_FAILED" {
@@ -510,7 +533,7 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
             std::process::exit(1)
         }
         if code == "CLI_SYNTAX" {
-            eprintln!("error: {message}");
+            raw_stderr_line!("error: {message}");
             std::process::exit(failure)
         }
         let structured = Args::parse(&cat, args).ok().is_some_and(|a| {
@@ -543,8 +566,13 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
         } else if unlabelled {
             eprintln!("Error: {message}");
         } else {
-            let detail = message.strip_suffix("\nSuggestion: ").unwrap_or(&message);
+            let (detail, suggestion) = message
+                .split_once("\nSuggestion: ")
+                .unwrap_or((&message, ""));
             eprintln!("Error [{code}]: {detail}");
+            if !suggestion.is_empty() {
+                eprintln!("Suggestion: {suggestion}");
+            }
         }
         let status = cat["docs"]["errors"][code].as_i64().unwrap_or(1) as i32;
         std::process::exit(if status == 1 { failure } else { status });

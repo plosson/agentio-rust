@@ -480,7 +480,7 @@ pub fn dynamic(store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
     match execute(store, cat, raw, def) {
         Err(Error("CLI_HELP", _)) => {
             let depth = if raw[1] == "profile" { 3 } else { 2 };
-            print!("{}", help::command(cmd, def, cat, &raw[1..depth])?.help);
+            crate::cli::streams::help(&help::command(cmd, def, cat, &raw[1..depth])?.help);
             Ok(())
         }
         result => result,

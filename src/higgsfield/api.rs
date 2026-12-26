@@ -179,7 +179,7 @@ impl Api<'_> {
                         && let Some(delay) = delays.next() =>
                 {
                     let after = f.after.unwrap_or(Duration::from_secs(delay));
-                    eprintln!(
+                    raw_stderr_line!(
                         "{}; retrying in {}s",
                         f.message(),
                         after.as_secs_f64().ceil()
@@ -219,7 +219,7 @@ impl Api<'_> {
                         ));
                     }
                     if wait && state != last {
-                        eprintln!("{id}: {state}");
+                        raw_stderr_line!("{id}: {state}");
                         last = state.into()
                     }
                     if !wait || !matches!(state, "queued" | "in_progress") {
@@ -228,7 +228,7 @@ impl Api<'_> {
                 }
                 Err(f) if wait && failures < 4 && f.retry => {
                     failures += 1;
-                    eprintln!("{}; checking again", f.message())
+                    raw_stderr_line!("{}; checking again", f.message())
                 }
                 Err(f) => return Err(f.error),
             }

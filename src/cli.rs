@@ -629,6 +629,7 @@ pub(crate) use js_json::{
 };
 mod choice;
 mod editor;
+pub(crate) mod streams;
 pub use choice::{checkbox, select, select_default};
 pub(crate) use editor::{
     PendingPrompt, PromptEvent, confirm_default_no, input_default, prompt_hidden,

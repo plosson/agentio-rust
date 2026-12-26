@@ -236,7 +236,7 @@ impl Client {
                         if qr_lines > 0 && std::io::stderr().is_terminal() {
                             eprint!("\x1b[{qr_lines}A\x1b[0J")
                         }
-                        eprintln!(
+                        raw_stderr_line!(
                             "{art}\nWaiting for the scan… (the code refreshes; Ctrl-C to stop)"
                         );
                         qr_lines = art.lines().count() + 1;

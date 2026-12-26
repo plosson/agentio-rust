@@ -315,7 +315,7 @@ fn wait_for(api: &Api, keys: &[ServerKey]) -> Result<Vec<Value>> {
             }
             let bucket = progress_key(&line);
             if progress.get(&key) != Some(&bucket) {
-                eprintln!("{line}");
+                raw_stderr_line!("{line}");
                 progress.insert(key, bucket);
             }
         }

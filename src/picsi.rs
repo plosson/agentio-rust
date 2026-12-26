@@ -214,7 +214,7 @@ impl<'a> Client<'a> {
             if v["code"].as_f64() == Some(0.) {
                 break v["data"].clone();
             }
-            eprintln!("Waiting for a Picsi processing slot…");
+            raw_stderr_line!("Waiting for a Picsi processing slot…");
             std::thread::sleep(self.poll.min(limit.saturating_sub(start.elapsed())))
         };
         if !js_truthy(&ticket) {
@@ -242,7 +242,7 @@ impl<'a> Client<'a> {
             )?
         }
         write!(form, "--{boundary}--\r\n")?;
-        eprintln!("Swapping the selected face…");
+        raw_stderr_line!("Swapping the selected face…");
         let v = self.request(
             "/api/morph/image",
             Some((&format!("multipart/form-data; boundary={boundary}"), &form)),
@@ -262,7 +262,9 @@ impl<'a> Client<'a> {
                     .is_ok_and(|u| u.username().is_empty() && u.password().is_none())
             {
                 let address = crate::oauth::redact(output.to_owned(), [self.token, token]);
-                eprintln!("The swap completed. Recover the image without another swap: {address}");
+                raw_stderr_line!(
+                    "The swap completed. Recover the image without another swap: {address}"
+                );
             }
         })?;
         let mut out = json!({"saved":dest});
@@ -370,7 +372,7 @@ pub fn run(ctx: &Context) -> Result<()> {
             } else {
                 println!("{}", text(&v, "saved"));
                 if let Some(n) = v.get("creditsRemaining") {
-                    eprintln!("Credits remaining: {}", js_json(n, false))
+                    raw_stderr_line!("Credits remaining: {}", js_json(n, false))
                 }
             }
         }

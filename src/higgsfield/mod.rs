@@ -181,7 +181,7 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
         let mut uploads = vec![];
         prepare(&mut data, api, &mut uploads)?;
         for x in uploads {
-            eprintln!("Uploaded {} → {}", text(&x, "path"), text(&x, "url"))
+            raw_stderr_line!("Uploaded {} → {}", text(&x, "path"), text(&x, "url"))
         }
         if op == "estimate" {
             let result = api.estimate(model, &data)?;
@@ -213,7 +213,7 @@ fn execute(ctx: &Context, api: &Api, history: &History) -> Result<()> {
             }
             return Ok(());
         }
-        eprintln!("Submitted {id}, waiting (Ctrl-C leaves it running; fetch it later)");
+        raw_stderr_line!("Submitted {id}, waiting (Ctrl-C leaves it running; fetch it later)");
         id.to_owned()
     } else {
         a.arg(0)?.to_owned()

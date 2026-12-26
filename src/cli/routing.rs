@@ -26,7 +26,7 @@ fn print_help(help: &str, missing: bool) -> Result<bool> {
         eprint!("{help}");
         return Err(Error("PARTIAL_FAILURE", String::new()));
     }
-    print!("{help}");
+    streams::help(help);
     Ok(true)
 }
 
@@ -46,7 +46,7 @@ pub fn root(cat: &Value, raw: &[&str]) -> Result<bool> {
             continue;
         }
         if !literal && (arg == "--version" || arg.starts_with("-V")) {
-            println!("{}", env!("CARGO_PKG_VERSION"));
+            streams::version();
             return Ok(true);
         }
         if !literal && arg.starts_with('-') && arg != "-" {
