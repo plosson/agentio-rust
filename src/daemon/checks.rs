@@ -110,9 +110,6 @@ impl Report {
         path: &Path,
         keepalive: &keepalive::Keepalive,
     ) -> Result<()> {
-        if !state.admin.active(&self.sid) {
-            return Err(Error("AUTH_FAILED", "Unauthorized".into()));
-        }
         let data = state
             .data
             .as_mut()
@@ -332,16 +329,22 @@ impl UsageReports {
 #[derive(Default)]
 pub(super) struct Queue {
     profiles: VecDeque<(Report, Request)>,
+    // A provider can invalidate the original token as soon as it receives
+    // a refresh. Retain only that exchange after logout, never the report.
+    finishing: Vec<refresh::Job>,
     usage: UsageReports,
 }
 impl Queue {
     pub fn active(&self) -> bool {
-        !self.profiles.is_empty() || self.usage.worker.is_some() || !self.usage.waiting.is_empty()
+        !self.profiles.is_empty()
+            || !self.finishing.is_empty()
+            || self.usage.worker.is_some()
+            || !self.usage.waiting.is_empty()
     }
     pub fn submit(&mut self, task: Task, req: Request) {
         // A backlog of usage reads must not displace profile validation.
         let outstanding = match &task {
-            Task::Profiles(_) => self.profiles.len(),
+            Task::Profiles(_) => self.profiles.len() + self.finishing.len(),
             Task::Usage(_) => self.usage.waiting.len() + self.usage.running.len(),
         };
         if outstanding >= 16 {
@@ -357,10 +360,13 @@ impl Queue {
         }
     }
     fn exchanges(&self) -> impl Iterator<Item = &refresh::Job> {
-        self.profiles.iter().filter_map(|(r, _)| match &r.step {
-            Step::Exchange(job, _) => Some(job),
-            _ => None,
-        })
+        self.profiles
+            .iter()
+            .filter_map(|(r, _)| match &r.step {
+                Step::Exchange(job, _) => Some(job),
+                _ => None,
+            })
+            .chain(&self.finishing)
     }
     pub fn busy(&self, svc: &str, id: &str) -> bool {
         self.exchanges().any(|j| j.service == svc && j.name == id)
@@ -378,8 +384,37 @@ impl State {
         keepalive: &keepalive::Keepalive,
     ) {
         self.checks.usage.poll(&self.admin, path);
+        if let (Some(data), Some(password)) = (&mut self.data, self.admin.password()) {
+            let mut dirty = false;
+            for i in (0..self.checks.finishing.len()).rev() {
+                if self.checks.finishing[i].ready(VaultRef { home, path }, password) {
+                    let job = self.checks.finishing.swap_remove(i);
+                    match job.finish(data, |_| Ok(())) {
+                        Ok(changed) => dirty |= changed,
+                        Err(_) => log(self.json, "Dashboard refresh after logout did not commit"),
+                    }
+                }
+            }
+            self.admin.dirty |= dirty;
+        } else {
+            // Locking or switching the vault ends all write authority.
+            self.checks.finishing.clear();
+        }
         for _ in 0..self.checks.profiles.len() {
             let (mut report, req) = self.checks.profiles.pop_front().unwrap();
+            if !self.admin.active(&report.sid) {
+                if self.data.is_some()
+                    && let Step::Exchange(job, _) = report.step
+                    && job.dispatched()
+                {
+                    self.checks.finishing.push(job);
+                }
+                respond(
+                    req,
+                    error_response(Error("AUTH_FAILED", "Unauthorized".into())),
+                );
+                continue;
+            }
             match report.poll(self, home, path, keepalive) {
                 Err(e) => respond(req, error_response(e)),
                 Ok(()) if report.done() => respond(

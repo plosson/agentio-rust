@@ -1,3 +1,4 @@
+import {holdWriter} from "./hold-writer";
 import { encryptVault, decryptVault } from "../../src/vault/crypto";
 import { strict as assert } from "node:assert";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
@@ -70,7 +71,7 @@ async function exercise(cmd:string[]){
           return {valid:true,info:"healthy "+c.count};
         },
         refresh:{secretFields:["privateKey"],applies:c=>c.name!=="static",
-          isStale:(c,now,buffer)=>buffer===300000&&c.count===0&&
+          isStale:(c,now,buffer)=>buffer===300000&&c.count===0&&c.name!=="pauseLate"&&
             (process.env.RACE_OWNER==="1"||c.name.startsWith("pause")||["stale","expired"].includes(c.name)),
           async run(c){
             refreshes++;
@@ -84,7 +85,7 @@ async function exercise(cmd:string[]){
   `);
   cli(["vault","init","--no-migrate"]);
   const path=readFileSync(home+"/vault.path","utf8").trim();
-  const names=["observe","holdFirst","stale","retry","expired","interactive","static","pauseProbe","holdLogout","pauseLock"];
+  const names=["observe","holdFirst","stale","retry","expired","interactive","static","pauseProbe","pauseLogout","pauseAbandon","holdLogout","pauseLock"];
   const data={version:1,config:{profiles:{
     rotator:["legacy","array",...names.map(name=>({name,readOnly:name==="retry"})),{name:"observe",description:"imported duplicate"},"empty"],
     retired:["gone"],whatsapp:["device"],secrets:["shared"]
@@ -161,11 +162,46 @@ async function exercise(cmd:string[]){
     assert.equal(refreshed,false);
     assert.equal(trace().match(/pauseProbe exchange/g)?.length,1);
     assert.equal(await observe(),"3/0/1");
+    // A provider can rotate a credential before its response reaches the
+    // hub. Logout must not lose the replacement or repeat that exchange.
+    const rotating=probe("pauseLogout");
+    await waitFor("pauseLogout exchange");
+    assert.equal((await call("logout",{},2000)).status,204);
+    assert.equal((await call("profiles")).status,401);
+    if(cmd===rust)assert.equal((await rotating).status,401);
+    const queued=fetch(url+"/v1/profiles/rotator/pauseLogout/credentials",{
+      method:"POST",headers:{authorization:"Bearer "+token},signal:AbortSignal.timeout(10000)});
     if(cmd===rust){
+      await holdWriter(home,async()=>{
+        release("pauseLogout");
+        await waitFor("pauseLogout done");
+        await Bun.sleep(150);
+        assert.equal((await fetch(url+"/health",{signal:AbortSignal.timeout(2000)})).status,200);
+        const initial=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+        assert.equal(initial.credentials.rotator.pauseLogout.count,0);
+      });
+    }else{
+      release("pauseLogout");
+      await rotating;
+    }
+    const grant=await queued;
+    assert.equal(grant.status,200);
+    const result=await grant.json();
+    assert.deepEqual(result.credentials,{name:"pauseLogout",count:1},cmd[0]+" "+trace());
+    assert.equal(result.refreshed,false);
+    const disk=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+    assert.equal(disk.credentials.rotator.pauseLogout.count,1);
+    assert.equal(trace().match(/pauseLogout exchange/g)?.length,1);
+    if(cmd===rust)assert(!trace().includes("pauseLogout validate"));
+    await unlock();
+    if(cmd===rust){
+      const detached=probe("pauseAbandon");
+      await waitFor("pauseAbandon exchange");
       const pending=probe("holdLogout");
       await waitFor("holdLogout validate");
       await call("logout",{},2000);
       assert.equal((await pending).status,401);
+      assert.equal((await detached).status,401);
       release("holdLogout");
       await waitFor("holdLogout done");
       await unlock();
@@ -173,14 +209,15 @@ async function exercise(cmd:string[]){
       await waitFor("pauseLock exchange");
       await call("lock",{},2000);
       assert.equal((await locked).status,401);
-      release("pauseLock");
-      await waitFor("pauseLock done");
+      release("pauseLock");release("pauseAbandon");
+      await waitFor("pauseLock done");await waitFor("pauseAbandon done");
       await unlock();
       const data=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
       assert.equal(data.credentials.rotator.pauseLock.count,0);
+      assert.equal(data.credentials.rotator.pauseAbandon.count,0);
       assert.equal((await probe("observe")).value.info,"1/0/0");
     }else{
-      release("holdLogout");release("pauseLock");
+      release("holdLogout");release("pauseLock");release("pauseAbandon");
     }
     writeFileSync(home+"/events","");
     release("track");
@@ -231,6 +268,33 @@ async function exercise(cmd:string[]){
       rmSync(home+"/track");
       assert.equal((await probe("observe")).value.info,"1/0/0");
       console.log("Concurrent large replies, host failure and recovery passed");
+      // A failed validation forces this exchange. After logout the hub
+      // must still compare the grant with the owner's latest replacement.
+      const late=url+"/v1/profiles/rotator/pauseLate";
+      const replace=async(count:number)=>{
+        const response=await fetch(late,{method:"PUT",headers:{authorization:"Bearer "+token,
+          "content-type":"application/json"},body:JSON.stringify({credentials:{name:"pauseLate",count}}),
+          signal:AbortSignal.timeout(3000)});
+        assert.equal(response.status,201);
+        await response.text();
+      };
+      await replace(0);
+      const forced=probe("pauseLate");
+      await waitFor("pauseLate exchange");
+      assert(trace().includes("pauseLate validate 0"));
+      assert.equal((await call("logout",{},2000)).status,204);
+      assert.equal((await forced).status,401);
+      await replace(99);
+      release("pauseLate");
+      await waitFor("pauseLate done");
+      const current=await fetch(late+"/credentials",{method:"POST",headers:{authorization:"Bearer "+token},
+        signal:AbortSignal.timeout(5000)});
+      assert.equal(current.status,200);
+      assert.equal((await current.json()).credentials.count,99);
+      const saved=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+      assert.equal(saved.credentials.rotator.pauseLate.count,99);
+      assert.equal(trace().match(/pauseLate exchange/g)?.length,1);
+      console.log("Dashboard logout retained rotations, respected locks and preserved concurrent replacements");
     }
     return events;
   }finally{

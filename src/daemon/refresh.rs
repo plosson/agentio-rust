@@ -152,6 +152,10 @@ impl Job {
         })?;
         Ok(thread)
     }
+    pub fn dispatched(&self) -> bool {
+        matches!(self.work, Work::Running(_) | Work::Received(..))
+    }
+
     // Keep the per-profile guard and provider result while another
     // process owns the vault. Never repeat a rotating token exchange.
     pub fn ready(&mut self, vault: VaultRef<'_>, password: &str) -> bool {
