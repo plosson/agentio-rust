@@ -315,7 +315,7 @@ fn run(
     }
     if !remote
         && a.path.last().is_some_and(|op| op == "add")
-        && a.path.contains(&"profile".to_string())
+        && a.path.get(1).is_some_and(|s| s == "profile")
         && let Some(d) = a.get("description")
     {
         profiles::description(d)?;
@@ -362,6 +362,9 @@ fn run(
     let command = a.path.iter().map(String::as_str).collect::<Vec<_>>();
     match command.as_slice() {
         ["key", op] => return keys::run(home, &a, op),
+        [_, "profile", "update"] => {
+            profiles::update_options(&a)?;
+        }
         ["profile", op @ ("rename" | "remove")]
             if let Some(session) = plugins::session(a.arg(0)?) =>
         {
@@ -422,13 +425,11 @@ fn run(
             return Ok(());
         }
     }
+    if let ["profile", op] = command.as_slice() {
+        return profiles::run_global(home, &a, cat, op);
+    }
     let mut store = store::Store::open(home, &a)?;
-    let mcp_ids = profiles::local_mcp(&store.data, cat);
-    profiles::check_service(cat, &store.data, &a, &mcp_ids)?;
     match command.as_slice() {
-        ["profile", "add"] if mcp_ids.contains(&a.arg(0)?) => {
-            mcp::add_profile(&mut mcp::Backend::Local(&mut store), &a, a.arg(0)?)
-        }
         ["mcp", _] => mcp::manage(&mut mcp::Backend::Local(&mut store), &a, cat),
         ["vault", "init" | "set" | "passphrase" | "import"] => Ok(()),
         ["vault", "clear"] => {
@@ -444,20 +445,6 @@ fn run(
             println!("Configuration cleared");
             Ok(())
         }
-        ["profile", "list"] => {
-            println!(
-                "{}",
-                vault::profiles(
-                    &store.data,
-                    &cat["services"],
-                    a.pos.first().map(String::as_str)
-                )?
-            );
-            Ok(())
-        }
-        ["profile", "reauth"] => profiles::renew_local(store, &a, cat),
-        ["profile", "add"] => profiles::setup_local(cat, a.arg(0)?, store, &a),
-        ["profile", op] => profiles::run(&mut store, &a, a.arg(0)?, op, true),
         [svc, "profile", "add"] => profiles::setup_local(cat, svc, store, &a),
         [svc, "profile", op] => profiles::run(&mut store, &a, svc, op, false),
         _ => plugins::dispatch(plugins::Backend::Local(store), &a),

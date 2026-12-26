@@ -112,7 +112,7 @@ run_dev bun tests/admin-passwords.ts
 run_dev bun tests/admin-access.ts
 run_dev bun tests/dashboard-check.ts
 run_dev bun tests/device.ts
-run_dev bun tests/key-cli.ts
+run_dev bun tests/vault-validation.ts
 run_dev bun tests/hub-keys.ts
 run_dev bun tests/login-errors.ts
 run_dev bun tests/token-source.ts

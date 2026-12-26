@@ -118,6 +118,73 @@ pub fn missing(svc: &str, id: &str) -> Error {
     )
 }
 
+pub(crate) fn run_global(home: std::path::PathBuf, a: &Args, cat: &Value, op: &str) -> Result<()> {
+    // Listing and removal also allow unregistered services with stored
+    // profiles. Other operations require a registered service. Only dynamic
+    // registrations need the vault to resolve that question.
+    let listed = matches!(op, "list" | "remove");
+    let service = a.pos.first().map(String::as_str).unwrap_or_default();
+    let registered = crate::plugins::find(service).is_some_and(|s| s.addable())
+        || cat["external"][service]["spec"]["profile"].is_object();
+    let check = |data: &Value, ids: &[&str]| -> Result<()> {
+        check_service(cat, data, a, ids)?;
+        if op == "add"
+            && let Some(d) = a.get("description")
+        {
+            description(d)?;
+        }
+        Ok(())
+    };
+    let early = !listed && (registered || crate::plugins::safe_mode());
+    if early {
+        check(&Value::Null, &[])?;
+    }
+    let mut store = match Store::open(home, a) {
+        Ok(store) => store,
+        Err(error) => {
+            if !early && !listed {
+                // A failed discovery leaves only the static registry.
+                check(&Value::Null, &[])?;
+            }
+            return Err(error);
+        }
+    };
+    let ids = local_mcp(&store.data, cat);
+    if !early {
+        check(&store.data, &ids)?;
+    }
+    match op {
+        "list" => {
+            println!(
+                "{}",
+                crate::vault::profiles(
+                    &store.data,
+                    &cat["services"],
+                    a.pos.first().map(String::as_str)
+                )?
+            );
+            Ok(())
+        }
+        "reauth" => renew_local(store, a, cat),
+        "add" if ids.contains(&service) => {
+            crate::mcp::add_profile(&mut crate::mcp::Backend::Local(&mut store), a, service)
+        }
+        "add" => setup_local(cat, service, store, a),
+        _ => run(&mut store, a, service, op, true),
+    }
+}
+
+pub(crate) fn update_options(a: &Args) -> Result<(Option<bool>, Option<&str>)> {
+    let read_only = (a.has("read-only") || a.has("no-read-only")).then(|| a.has("read-only"));
+    let desc = a.get("description").map(description).transpose()?;
+    if read_only.is_none() && desc.is_none() {
+        return Err(invalid(
+            "No update specified\nSuggestion: Use --read-only, --no-read-only or --description",
+        ));
+    }
+    Ok((read_only, desc))
+}
+
 pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -> Result<()> {
     if action == "list" {
         return list(
@@ -133,18 +200,10 @@ pub fn run(store: &mut Store, a: &Args, svc: &str, action: &str, global: bool) -
         a.get("profile")
             .ok_or_else(|| invalid("Missing --profile"))?
     };
-    if action == "update" && !a.has("read-only") && !a.has("no-read-only") && !a.has("description")
-    {
-        return Err(invalid(
-            "No update specified\nSuggestion: Use --read-only, --no-read-only or --description",
-        ));
-    }
     let mut lines = vec![];
     match action {
         "update" => {
-            let read_only =
-                (a.has("read-only") || a.has("no-read-only")).then(|| a.has("read-only"));
-            let desc = a.get("description").map(description).transpose()?;
+            let (read_only, desc) = update_options(a)?;
             let entry = stored_entry_mut(&mut store.data, svc, id)?;
             edit_entry(entry, read_only, desc)?;
             store.save()?;
