@@ -32,7 +32,12 @@ const directoryPages:Record<string,unknown>={
   ],nextSyncToken:42},
 };
 let directoryCase="",breakFull=false;
+let spacesPage:unknown;
+const pageCases:Record<string,unknown>={
+  nullpage:null,stringpage:"ab",numericpage:42,emptyrows:false,
+};
 const malformed={
+  nullpage:null,stringpage:{messages:"ab",nextPageToken:"broken"},
   badpage:{messages:{}},
   nullrow:{messages:[null]},
   badfiles:{messages:[{createTime:stamp,attachment:"invalid"}]},
@@ -207,7 +212,17 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/98")return fail(503);
   if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/97")return Response.json({error:{code:404,message:"Refused"}},{status:403});
   if(path.endsWith("/spaces:findDirectMessage"))return q.get("name")==="users/99"?fail(404):Response.json({name:"spaces/dm"});
+  if(path.endsWith("/spaces") && spacesPage!==undefined){
+    if(q.has("pageToken"))return Response.json({spaces:[room]});
+    return Response.json(spacesPage);
+  }
   if(path.endsWith("/spaces"))return Response.json(q.has("pageToken")?{spaces:[room]}:{spaces:[{name:"spaces/dm",spaceType:"DIRECT_MESSAGE",type:"ROOM"}],nextPageToken:"next"});
+  if(path.endsWith("/tokenpage")||path.endsWith("/samepage")||Object.hasOwn(pageCases,path.split("/").pop()!))return Response.json(room);
+  if(path.endsWith("/members")){
+    const key=path.split("/").at(-2)!;
+    if(key==="tokenpage" && !q.has("pageToken"))return Response.json({nextPageToken:43});
+    if(Object.hasOwn(pageCases,key))return Response.json(pageCases[key]===null?null:{memberships:pageCases[key]});
+  }
   if(path.endsWith("/members"))return Response.json({memberships:[{role:"ROLE_MANAGER",member:{name:"users/2"},state:"JOINED"},{member:{name:"users/1",type:"BOT"},state:"INVITED"},{}]});
   if(path.endsWith("/pipeline"))return Response.json(room);
   if(path.endsWith("/pipeline/messages")){
@@ -223,7 +238,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/partial")||path.endsWith("/team")||path.endsWith("/empty")||path.endsWith("/denied"))return Response.json(room);
   if(path.endsWith("/messages")){
     const space=path.split("/").at(-2)!;
+    if(space==="stringpage" && q.has("pageToken"))return Response.json(null);
     if(Object.hasOwn(malformed,space))return Response.json(malformed[space]);
+    if(space==="tokenpage")return Response.json(q.has("pageToken")?{messages:[second]}:{nextPageToken:42});
+    if(space==="samepage")return Response.json({messages:[second],nextPageToken:q.get("pageSize")==="1"?undefined:"same"});
     if(space==="references")return Response.json({messages:[{...second,attachment:Object.values(references)}]});
     if(space==="many")return Response.json({messages:Array(10).fill(msg),nextPageToken:"more"});
     if(space==="repeat"){
@@ -307,6 +325,15 @@ async function check(args:string[],options:any={},seed:any=null){
   count++;
 }
 try{
+  for(spacesPage of [null,{spaces:{}},{spaces:[null]},{spaces:"ab"},{nextPageToken:42}]){
+    await check(["spaces"]);
+  }
+  spacesPage=undefined;
+  for(const key of [...Object.keys(pageCases),"tokenpage"])await check(["members","--space",key]);
+  for(const key of ["samepage","tokenpage"]){
+    await check(["list","--space",key,"--limit","3"]);
+  }
+  await check(["attachments","--space","tokenpage","--dry-run","--out",mkdtempSync("/tmp/chat-pages-")]);
   // A failed later page must never commit the preceding additions or deletions.
   const stale={fetchedAt:"2020-01-01T00:00:00Z",syncToken:"old",users:{
     "users/1":{displayName:"Cached",email:"cached@example.org"},"users/9":{displayName:"Stale"}

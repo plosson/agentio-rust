@@ -10,6 +10,7 @@ let labelResponse:unknown,filterResponse:unknown;
 let active=0, peak=0, arrived=0;
 const invalidPages:Record<string,unknown>={
   nullbody:null, badmessages:{messages:{}},
+  objectpage:{messages:{id:"hi"}},numberpage:{messages:42},stringpage:{messages:"ab"},
   nullmessage:{messages:[{id:"one",threadId:"first"},null,{id:"two",threadId:"second"}]},
   mixedids:{messages:[{id:7,threadId:8},{id:"two",threadId:"second"},{id:0,threadId:"skip"}]},
 };
@@ -108,6 +109,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const q=u.searchParams.get("q"),page=u.searchParams.get("pageToken");
     if(q && Object.hasOwn(payloads,q))return Response.json({messages:[{id:q,threadId:"first"},{id:"two",threadId:"next"}]});
     if(q && Object.hasOwn(invalidPages,q))return Response.json(invalidPages[q]);
+    if(q==="samepage")return Response.json({messages:[{id:"one",threadId:"first"}],nextPageToken:u.searchParams.get("maxResults")==="1"?undefined:"same"});
     if(q==="paged"||q==="late"||q==="vanished"){
       if(!page)return Response.json({resultSizeEstimate:0,messages:[],nextPageToken:"empty /+?"});
       if(page==="empty /+?")return Response.json({messages:[{id:"bad"},{id:"one",threadId:"first"}],resultSizeEstimate:2,nextPageToken:"last"});
@@ -324,6 +326,7 @@ try{
     await check(["filters","create","--size",size,"--size-comparison","larger","--apply","Urgent"],{invalid:size.length>309});
   }
   for(const args of [
+    ["search","--query","samepage","--limit","3","--ids-only"],
     ["list","--query","paged"],["list","--query","late"],["list","--query","vanished"],
     ["search","--query","\ufeffpaged\ufeff","--limit","\ufeff1","--ids-only"],
     ["search","--query","paged","--limit","100000000000000000000","--ids-only"],

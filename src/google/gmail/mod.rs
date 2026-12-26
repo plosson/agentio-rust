@@ -113,7 +113,7 @@ fn message_rows(data: &Value) -> Result<&[Value]> {
     response::present(data, "response.data.messages")?;
     let rows = &data["messages"];
     if js_truthy(rows) && !rows.is_array() && !rows.is_string() {
-        return Err(Error("API_ERROR", format!("{rows} is not iterable")));
+        return Err(js_not_iterable(rows));
     }
     Ok(items(data, "messages"))
 }
@@ -132,11 +132,16 @@ fn list(client: &Client, a: &Args) -> Result<()> {
     let mut rows = vec![];
     let mut total = Value::Null;
     while rows.len() < limit {
-        let mut params = vec![("maxResults", (limit - rows.len()).min(500).to_string())];
+        let size = (limit - rows.len()).min(500);
+        let mut params = vec![("maxResults", size.to_string())];
         if !query_text.is_empty() {
             params.push(("q", query_text.into()));
         }
         if !page.is_empty() {
+            // A smaller maxResults changes the request even if the cursor is reused.
+            if !seen.insert((page.clone(), size)) {
+                break;
+            }
             params.push(("pageToken", page.clone()));
         }
         let data = fetch(client, &query("/messages", &params), None)?;
@@ -158,9 +163,6 @@ fn list(client: &Client, a: &Args) -> Result<()> {
             break;
         }
         page = js_field(&data, "nextPageToken");
-        if !seen.insert(page.clone()) {
-            break;
-        }
     }
     if limit <= 100 {
         for m in &mut rows {

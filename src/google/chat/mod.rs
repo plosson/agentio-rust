@@ -52,6 +52,10 @@ fn pages(
         let size = (limit - rows.len() as f64).min(maximum as f64);
         params.push(("pageSize", decimal_string(size)));
         if !token.is_empty() {
+            // A smaller pageSize changes the request even if the cursor is reused.
+            if !seen.insert((token.clone(), size as usize)) {
+                return Err(config("Repeated page token"));
+            }
             params.push(("pageToken", token.clone()))
         }
         let (op, hint) = match key {
@@ -65,18 +69,31 @@ fn pages(
         let v = api
             .request_with_service_status("GET", &query(path, &params), Value::Null)
             .map_err(|e| api_error(e, op, hint))?;
-        if matches!(key, "messages" | "memberships") && js_truthy(&v[key]) && !v[key].is_array() {
-            let error =
-                malformed("Spread syntax requires ...iterable[Symbol.iterator] to be a function");
-            return Err(api_error((0, error), op, hint));
+        let failed = |e| api_error((0, e), op, hint);
+        response::present(&v, &format!("response.data.{key}")).map_err(failed)?;
+        match &v[key] {
+            Value::Array(values) => {
+                if key == "spaces" && values.iter().any(Value::is_null) {
+                    return Err(failed(js_missing_object(
+                        Some(&Value::Null),
+                        "space.spaceType",
+                    )));
+                }
+                rows.extend_from_slice(values);
+            }
+            // Both for-of and spread iterate strings by Unicode code point.
+            Value::String(s) => rows.extend(s.chars().map(|c| Value::String(c.to_string()))),
+            value if !js_truthy(value) => {}
+            value if key == "spaces" => return Err(failed(js_not_iterable(value))),
+            _ => {
+                return Err(failed(malformed(
+                    "Spread syntax requires ...iterable[Symbol.iterator] to be a function",
+                )));
+            }
         }
-        rows.extend_from_slice(items(&v, key));
-        token = text(&v, "nextPageToken").to_owned();
+        token = field_or(&v, "nextPageToken", "");
         if token.is_empty() || rows.len() as f64 >= limit {
             break;
-        }
-        if !seen.insert(token.clone()) {
-            return Err(config("Repeated page token"));
         }
     }
     // Chat sends the first request even for negative limits. A provider
@@ -530,6 +547,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
                 let response = api
                     .request_with_service_status("GET", &query(&path, &params), Value::Null)
                     .map_err(|e| api_error(e, "list messages", SPACE_HINT))?;
+                response::present(&response, "response.data.messages").map_err(list_error)?;
                 if js_truthy(&response["messages"]) && !response["messages"].is_array() {
                     return Err(malformed(
                         "page.filter is not a function. (In 'page.filter((m) => m.attachment?.length)', 'page.filter' is undefined)",
@@ -543,14 +561,15 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
                 }
                 directory::resolve(ctx, people, rows, true, &mut users);
                 batch.page(rows, &users)?;
-                let Some(token) = nonempty(&response, "nextPageToken") else {
+                let token = field_or(&response, "nextPageToken", "");
+                if token.is_empty() {
                     break;
-                };
-                if !seen.insert(token.to_owned()) {
+                }
+                if !seen.insert(token.clone()) {
                     return Err(config("Repeated page token"));
                 }
                 params.truncate(len);
-                params.push(("pageToken", token.into()));
+                params.push(("pageToken", token));
             }
             batch.finish(as_json)
         });
