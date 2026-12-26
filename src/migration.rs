@@ -11,10 +11,23 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
     }
     Some(String::from_utf8(output.stdout).ok()?.trim().into())
 }
-fn tokens(raw: &[u8]) -> Option<Value> {
+// Do not treat a valid but overly nested credential store as a failed
+// decryption. That would commit an empty vault and archive the originals.
+fn legacy_json(
+    raw: &[u8],
+    malformed: impl FnOnce(serde_json::Error) -> Result<Value>,
+) -> Result<Value> {
+    match parse_bounded(raw) {
+        Ok(value) => Ok(value),
+        Err(e) if e.to_string().starts_with("recursion limit exceeded") => {
+            Err(invalid("Vault JSON exceeds the nesting limit"))
+        }
+        Err(e) => malformed(e),
+    }
+}
+fn decrypt_tokens(payload: Value) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     let host = hostname();
     let user = output("/usr/bin/id", &["-un"])?;
-    let payload: Value = serde_json::from_slice(raw).ok()?;
     let bytes = |field: &str| -> Option<Vec<u8>> {
         let hex = payload[field].as_str()?;
         if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -32,22 +45,37 @@ fn tokens(raw: &[u8]) -> Option<Value> {
     }
     let mut ciphertext = bytes("data")?;
     ciphertext.extend_from_slice(&tag);
-    let plain = crypto::legacy(&format!("{host}-{user}-agentio-v1"), &iv, &ciphertext)?;
-    serde_json::from_slice::<Value>(&plain)
-        .ok()
-        .filter(Value::is_object)
+    crypto::legacy(&format!("{host}-{user}-agentio-v1"), &iv, &ciphertext)
+}
+fn tokens(raw: &[u8]) -> Result<Option<Value>> {
+    let Some(plain) = decrypt_tokens(legacy_json(raw, |_| Ok(Value::Null))?) else {
+        return Ok(None);
+    };
+    let creds = legacy_json(&plain, |_| Ok(Value::Null))?;
+    Ok(creds.is_object().then_some(creds))
 }
 pub fn read(home: &Path) -> Result<(Value, bool)> {
     eprintln!("Found legacy config — importing it into the new vault.");
-    let cfg = serde_json::from_slice::<Value>(&fs::read(home.join("config.json"))?)
-        .map_err(|e| config(format!("Failed to read legacy config.json: {e}")))?;
+    let failed = |reason: String| {
+        config(format!(
+            "Failed to read legacy config.json: {reason}\nSuggestion: Fix or remove the file, then run setup again"
+        ))
+    };
+    let raw = paths::input_file(home.join("config.json")).map_err(|e| failed(e.1))?;
+    let cfg = legacy_json(raw.as_bytes(), |e| {
+        Err(failed(format!(
+            "JSON Parse error: {}",
+            json_error(&raw, &e)
+        )))
+    })?;
     if !cfg["profiles"].is_object() {
         return Err(config("Invalid legacy profiles"));
     }
-    let creds = match fs::read(home.join("tokens.enc")) {
-        Ok(raw) => tokens(&raw),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
+    let path = home.join("tokens.enc");
+    let creds = if path.try_exists()? {
+        tokens(paths::input_file(path)?.as_bytes())?
+    } else {
+        None
     };
     let recovered = creds.is_some();
     Ok((
