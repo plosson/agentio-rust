@@ -7,7 +7,8 @@ use crate::{
 };
 pub(super) use notifications::{TestPage, page_on_boot};
 use serde_cbor_2::Value as Cbor;
-use storage::{load, load_for, update, wrap};
+pub(super) use storage::Writer;
+use storage::{load, load_for, wrap};
 use webauthn_rs_core::{
     WebauthnCore,
     proto::{
@@ -152,6 +153,7 @@ pub(super) struct Passkeys {
     pending: Entries<(AuthenticationState, Value)>,
     authentication: Entries<AuthenticationState>,
     handoff: Entries<Vec<u8>>,
+    lifetime: std::sync::Arc<()>,
 }
 pub(super) fn core(origin: &str) -> Result<WebauthnCore> {
     let url = url::Url::parse(origin).map_err(|_| invalid("Invalid host"))?;
@@ -297,13 +299,12 @@ impl Passkeys {
         );
         Ok(opts)
     }
-    pub fn unlock(
+    pub fn assertion(
         &mut self,
         vault: VaultRef<'_>,
         origin: &str,
         res: &Value,
-        resident: Option<&str>,
-    ) -> Result<Zeroizing<String>> {
+    ) -> Result<Assertion> {
         // A parseable challenge is single-use, even if client validation
         // or the subsequent WebAuthn verification fails.
         let malformed = || Error("AUTH_FAILED", "Passkey response is malformed".into());
@@ -311,31 +312,23 @@ impl Passkeys {
         let challenge = client["challenge"].as_str().ok_or_else(malformed)?;
         let state = take(&mut self.authentication, challenge, origin)
             .map_err(|_| Error("AUTH_FAILED", "Passkey challenge expired or unknown".into()))?;
-        update(vault, |file| {
-            let item = file["passkeys"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|k| k["id"] == res["id"])
-                .ok_or_else(|| Error("AUTH_FAILED", "Passkey is not registered".into()))?;
-            check_client(res, &client, origin)
-                .and_then(|_| verify(origin, res, &state, item))
-                .map_err(|_| {
-                    Error(
-                        "AUTH_FAILED",
-                        "Passkey sign-in could not be verified".into(),
-                    )
-                })?;
-            let prf = output(res)?;
-            let mut pw = storage::unwrap(item, &prf)?;
-            if let Some(current) = resident
-                && current != pw.as_str()
-            {
-                item["wrapped"] = wrap(current, &prf, text(item, "prfSalt"))?.into();
-                pw = Zeroizing::new(current.into());
-            }
-            item["lastUsedAt"] = now().into();
-            Ok(pw)
+        let file = load_for(vault)?;
+        let mut item = items(&file, "passkeys")
+            .iter()
+            .find(|k| k["id"] == res["id"])
+            .cloned()
+            .ok_or_else(unregistered)?;
+        check_client(res, &client, origin)
+            .and_then(|_| verify(origin, res, &state, &mut item))
+            .map_err(|_| sign_in_failed())?;
+        Ok(Assertion {
+            lifetime: std::sync::Arc::downgrade(&self.lifetime),
+            id: item["id"].take(),
+            public_key: item["publicKey"].take(),
+            salt: item["prfSalt"].take(),
+            counter: counter_value(&item).ok_or_else(sign_in_failed)?,
+            backup: item["backupEligible"].take(),
+            prf: output(res)?,
         })
     }
     pub fn mint(&mut self, challenge: Vec<u8>) -> Value {
@@ -355,6 +348,77 @@ impl Passkeys {
         Ok(())
     }
 }
+fn unregistered() -> Error {
+    Error("AUTH_FAILED", "Passkey is not registered".into())
+}
+fn sign_in_failed() -> Error {
+    Error(
+        "AUTH_FAILED",
+        "Passkey sign-in could not be verified".into(),
+    )
+}
+
+// Only the verified result waits for the writer. Explicit lock and vault
+// switch replace Passkeys, invalidating all outstanding sign-in claims.
+pub(super) struct Assertion {
+    lifetime: std::sync::Weak<()>,
+    id: Value,
+    public_key: Value,
+    salt: Value,
+    counter: u32,
+    backup: Value,
+    prf: Zeroizing<Vec<u8>>,
+}
+impl Assertion {
+    pub fn active(&self) -> bool {
+        self.lifetime.upgrade().is_some()
+    }
+    pub fn commit(self, writer: Writer<'_>, resident: Option<&str>) -> Result<Zeroizing<String>> {
+        writer.update(|file| {
+            let item = file["passkeys"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|k| k["id"] == self.id)
+                .ok_or_else(unregistered)?;
+            let old = counter_value(item).ok_or_else(sign_in_failed)?;
+            if item["publicKey"] != self.public_key
+                || item["prfSalt"] != self.salt
+                || ((old != 0 || self.counter != 0) && self.counter <= old)
+            {
+                return Err(sign_in_failed());
+            }
+            let mut pw = storage::unwrap(item, &self.prf)?;
+            if let Some(current) = resident
+                && current != pw.as_str()
+            {
+                item["wrapped"] = wrap(current, &self.prf, text(item, "prfSalt"))?.into();
+                pw = Zeroizing::new(current.into());
+            }
+            item["counter"] = self.counter.into();
+            item["backupEligible"] = self.backup;
+            item["lastUsedAt"] = now().into();
+            Ok(pw)
+        })
+    }
+}
+
+pub(super) enum Registration {
+    Options(Value),
+    Save(Change),
+}
+pub(super) enum Change {
+    Register {
+        key: Value,
+        prf: Zeroizing<Vec<u8>>,
+    },
+    Notify {
+        profile: Value,
+        origin: Option<String>,
+    },
+    Delete(String),
+}
+
 impl Passkeys {
     pub fn register(
         &mut self,
@@ -363,8 +427,7 @@ impl Passkeys {
         sid: &str,
         step: &str,
         body: &Value,
-        pw: &str,
-    ) -> Result<Value> {
+    ) -> Result<Registration> {
         let rp = core(origin)?;
         let res = &body["response"];
         let expired = |_| {
@@ -373,7 +436,7 @@ impl Passkeys {
                 "Passkey registration expired or unknown".into(),
             )
         };
-        let mut k = match step {
+        let k = match step {
             "options" => {
                 let file = load_for(vault)?;
                 let name = text(body, "name").trim_matches(js_space);
@@ -410,7 +473,7 @@ impl Passkeys {
                     (state, init),
                     300,
                 );
-                return Ok(opts);
+                return Ok(Registration::Options(opts));
             }
             "verify" => {
                 let (state, mut k) = take(&mut self.registration, sid, origin).map_err(expired)?;
@@ -456,7 +519,7 @@ impl Passkeys {
                     let (mut opts, state) = assertion_options(origin, std::slice::from_ref(&k))?;
                     opts["extensions"] = json!({"prf":{"eval":{"first":k["prfSalt"]}}});
                     put(&mut self.pending, sid.into(), origin, (state, k), 300);
-                    return Ok(json!({"options":opts}));
+                    return Ok(Registration::Options(json!({"options":opts})));
                 }
                 k
             }
@@ -470,86 +533,106 @@ impl Passkeys {
             }
             _ => return Err(Error("NOT_FOUND", "Unknown passkey operation".into())),
         };
-        update(vault, |file| {
-            if k["vaultPath"] != file["vaultPath"]
-                || items(&file, "passkeys").iter().any(|v| v["id"] == k["id"])
-            {
-                return Err(invalid("Vault changed or passkey already registered"));
-            }
-            if items(&file, "passkeys").is_empty() {
-                file["userHandle"] = k["userHandle"].clone()
-            } else if k["userHandle"] != file["userHandle"] {
-                return Err(fail());
-            }
-            k.as_object_mut().unwrap().remove("userHandle");
-            k.as_object_mut().unwrap().remove("vaultPath");
-            k["createdAt"] = now().into();
-            k["lastUsedAt"] = Value::Null;
-            k["wrapped"] = wrap(pw, &output(res)?, text(&k, "prfSalt"))?.into();
-            let response = json!({"passkey":public(&k)});
-            file["passkeys"].as_array_mut().unwrap().push(k);
-            Ok(response)
-        })
+        Ok(Registration::Save(Change::Register {
+            key: k,
+            prf: output(res)?,
+        }))
     }
 }
-pub(super) fn manage(
-    vault: VaultRef<'_>,
-    origin: Option<&str>,
+
+impl Change {
+    pub fn apply(self, writer: Writer<'_>, data: &Value, pw: &str) -> Result<(u16, Value)> {
+        match self {
+            Self::Register { key: mut k, prf } => writer.update(|file| {
+                if k["vaultPath"] != file["vaultPath"]
+                    || items(&file, "passkeys").iter().any(|v| v["id"] == k["id"])
+                {
+                    return Err(invalid("Vault changed or passkey already registered"));
+                }
+                if items(&file, "passkeys").is_empty() {
+                    file["userHandle"] = k["userHandle"].clone()
+                } else if k["userHandle"] != file["userHandle"] {
+                    return Err(fail());
+                }
+                k.as_object_mut().unwrap().remove("userHandle");
+                k.as_object_mut().unwrap().remove("vaultPath");
+                k["createdAt"] = now().into();
+                k["lastUsedAt"] = Value::Null;
+                k["wrapped"] = wrap(pw, &prf, text(&k, "prfSalt"))?.into();
+                let response = json!({"passkey":public(&k)});
+                file["passkeys"].as_array_mut().unwrap().push(k);
+                Ok((200, response))
+            }),
+            Self::Notify { profile, origin } => {
+                let notify = notification(data, &profile, origin.as_deref())?;
+                writer.update(|file| {
+                    file["notify"] = notify;
+                    Ok((204, Value::Null))
+                })
+            }
+            Self::Delete(id) => writer.update(|file| {
+                let keys = file["passkeys"].as_array_mut().unwrap();
+                let index = keys
+                    .iter()
+                    .position(|k| k["id"] == id)
+                    .ok_or_else(|| Error("NOT_FOUND", "Passkey not found".into()))?;
+                keys.remove(index);
+                Ok((204, Value::Null))
+            }),
+        }
+    }
+}
+
+pub(super) fn list(vault: VaultRef<'_>) -> Result<(u16, Value)> {
+    let file = load_for(vault)?;
+    let keys = items(&file, "passkeys")
+        .iter()
+        .map(public)
+        .collect::<Vec<_>>();
+    let notify = if file["notify"].is_object() {
+        json!({"profile":file["notify"]["profile"]})
+    } else {
+        Value::Null
+    };
+    Ok((200, json!({"passkeys":keys,"notify":notify})))
+}
+
+fn notification(data: &Value, profile: &Value, origin: Option<&str>) -> Result<Value> {
+    if profile.is_null() {
+        return Ok(Value::Null);
+    }
+    let id = profile
+        .as_str()
+        .ok_or_else(|| invalid("profile must be a string or null"))?;
+    let url = data["credentials"]["pagerio"][id]["url"]
+        .as_str()
+        .ok_or_else(|| Error("NOT_FOUND", "No pagerio profile with that name".into()))?;
+    let url = crate::pagerio::parse_url(url)?.to_string();
+    let origin = origin.ok_or_else(|| invalid("The hub address could not be determined"))?;
+    Ok(json!({"url":url,"profile":id,"hubUrl":origin}))
+}
+
+pub(super) fn settings(
+    origin: Option<String>,
     method: &str,
     op: &str,
     data: &Value,
     body: &Value,
-) -> Result<(u16, Value)> {
-    if method == "GET" && op.is_empty() {
-        let file = load_for(vault)?;
-        let keys = items(&file, "passkeys")
-            .iter()
-            .map(public)
-            .collect::<Vec<_>>();
-        let notify = if file["notify"].is_object() {
-            json!({"profile":file["notify"]["profile"]})
-        } else {
-            Value::Null
-        };
-        return Ok((200, json!({"passkeys":keys,"notify":notify})));
-    }
-    // Resolve the target against the unlocked vault before touching the store.
-    // The edit itself still reloads the file under its writer lock.
+) -> Result<Change> {
     match (method, op) {
         ("PUT", "/notify") => {
-            let notify = match body.get("profile") {
-                Some(Value::Null) => Value::Null,
-                Some(Value::String(id)) => {
-                    let url = data["credentials"]["pagerio"][id]["url"]
-                        .as_str()
-                        .ok_or_else(|| {
-                            Error("NOT_FOUND", "No pagerio profile with that name".into())
-                        })?;
-                    let url = crate::pagerio::parse_url(url)?.to_string();
-                    let origin =
-                        origin.ok_or_else(|| invalid("The hub address could not be determined"))?;
-                    json!({"url":url,"profile":id,"hubUrl":origin})
-                }
-                _ => return Err(invalid("profile must be a string or null")),
-            };
-            update(vault, |file| {
-                file["notify"] = notify;
-                Ok(())
-            })?;
+            let profile = body
+                .get("profile")
+                .ok_or_else(|| invalid("profile must be a string or null"))?;
+            notification(data, profile, origin.as_deref())?;
+            Ok(Change::Notify {
+                profile: profile.clone(),
+                origin,
+            })
         }
-        ("DELETE", path) => {
-            let id = decode_segment(path.strip_prefix('/').ok_or_else(fail)?)?;
-            update(vault, |file| {
-                let keys = file["passkeys"].as_array_mut().unwrap();
-                let index = keys
-                    .iter()
-                    .position(|k| k["id"] == id.as_ref())
-                    .ok_or_else(|| Error("NOT_FOUND", "Passkey not found".into()))?;
-                keys.remove(index);
-                Ok(())
-            })?;
-        }
-        _ => return Err(Error("NOT_FOUND", "Unknown passkey action".into())),
+        ("DELETE", path) => Ok(Change::Delete(
+            decode_segment(path.strip_prefix('/').ok_or_else(fail)?)?.into_owned(),
+        )),
+        _ => Err(Error("NOT_FOUND", "Unknown passkey action".into())),
     }
-    Ok((204, Value::Null))
 }

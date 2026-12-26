@@ -203,6 +203,13 @@ fn respond(req: Request, (code, body): (u16, Value)) {
 fn respond_json(req: Request, code: u16, body: String) {
     let _ = req.respond(json_response(code, body));
 }
+fn respond_with_cookie(req: Request, code: u16, body: String, cookie: Option<String>) {
+    let mut response = json_response(code, body);
+    if let Some(cookie) = cookie {
+        response.add_header(Header::from_bytes("Set-Cookie", cookie).unwrap())
+    }
+    let _ = req.respond(response);
+}
 struct State {
     json: bool,
     extensions: Value,
@@ -499,12 +506,9 @@ pub fn run(
     let mut selected = Path::new(path).to_owned();
     let mut modified = stamp(&selected);
     let data = if let Some(pw) = password.as_deref() {
-        let store = crate::store::Store::open_with(home.to_owned(), &Args::default(), Some(pw))?;
-        if store.path != Path::new(path) {
-            return Err(config("Vault changed during startup"));
-        }
+        let data = Store::read_snapshot(home, &selected, pw)?;
         log(json, "Vault unlocked from AGENTIO_PASSPHRASE");
-        Some(store.snapshot())
+        Some(data)
     } else {
         log(json, "Vault is locked");
         None
@@ -788,11 +792,12 @@ pub fn run(
             modified = None;
             state.admin.dirty = false;
         }
-        let mut response = json_response(code, encoded_grant.unwrap_or_else(|| body.to_string()));
-        if let Some(cookie) = state.admin.cookie.take() {
-            response.add_header(Header::from_bytes("Set-Cookie", cookie).unwrap())
-        }
-        let _ = req.respond(response);
+        respond_with_cookie(
+            req,
+            code,
+            encoded_grant.unwrap_or_else(|| body.to_string()),
+            state.admin.cookie.take(),
+        );
     }
     let signal = if stopping.load(Ordering::Relaxed) == signal_hook::consts::SIGINT as usize {
         "SIGINT"

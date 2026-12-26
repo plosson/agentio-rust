@@ -1,3 +1,4 @@
+import {holdWriter} from "./hold-writer";
 import {strict as assert} from "node:assert";
 import {existsSync,readFileSync,writeFileSync,mkdtempSync,statSync,rmSync,mkdirSync} from "node:fs";
 import {createConnection} from "node:net";
@@ -34,6 +35,22 @@ compare(["start","--host","\ufeff "],{AGENTIO_PASSPHRASE:"wrong"});
 compare(["start","--json"],{AGENTIO_DAEMON_PORT:"http"});
 compare(["start","--json"],{AGENTIO_DAEMON_HOST:"   "});
 compare(["start","--json","--port","0"],{AGENTIO_PASSPHRASE:"wrong"});
+// Starting an unlocked daemon only reads the atomically replaced vault.
+for(const cmd of [reference,rust])await holdWriter(config,async()=>{
+  const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],
+    {env:{...env,AGENTIO_PASSPHRASE:phrase}});
+  const exit=once(child,"exit"),lines=createInterface({input:child.stdout!});
+  const timer=setTimeout(()=>child.kill("SIGKILL"),5000);
+  try{
+    const [line]=await Promise.race([once(lines,"line"),exit.then(()=>{throw Error("Startup blocked or exited")})]);
+    const listening=JSON.parse(line);
+    assert.equal(listening.locked,false);
+    const res=await fetch(listening.url+"/health",{signal:AbortSignal.timeout(1500)});
+    assert.equal((await res.json()).locked,false);
+  }finally{
+    child.kill();await exit;clearTimeout(timer);lines.close();
+  }
+});
 const url="http://127.0.0.1:1";
 for(const rec of ["garbled",{}, {pid:process.pid},{pid:process.pid,url},{pid:2147483647,url},{pid:"abc",url}]){
   writeFileSync(record,typeof rec==="string"?rec:JSON.stringify(rec),{mode:0o600});

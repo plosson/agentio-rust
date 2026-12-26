@@ -189,6 +189,10 @@ impl Admin {
         self.attempts
             .check(req, 5, "Too many attempts, try again in a minute")
     }
+    fn queue_passkey(&mut self, edit: PasskeyEdit) -> Result<(u16, Value)> {
+        self.edit = Some(dashboard::Edit::Passkey(Box::new(edit)));
+        Ok((202, Value::Null))
+    }
     fn signed_in(&mut self, secure: bool) {
         let token = keys::random::<32>();
         self.cookie = Some(session_cookie(&token, secure));
@@ -407,23 +411,14 @@ impl Admin {
                             None
                         };
                         passkeys::core(relying_party()?)?;
-                        let pw = self.passkeys.unlock(
-                            vault,
-                            relying_party()?,
-                            &input["response"],
-                            self.resident.as_deref().map(String::as_str),
-                        )?;
-                        let snapshot = Store::read_snapshot(vault.home,vault.path,&pw)
-                            .map_err(|error| match error {
-                                Error("AUTH_FAILED", _) if self.resident.is_none() => Error("AUTH_FAILED",
-                                    "This passkey was set up before the passphrase changed.\nSuggestion: Unlock with the passphrase once; the passkey refreshes the next time you use it.".into()),
-                                other => other,
-                            })?;
-                        *data = Some(snapshot);
-                        self.resident = Some(pw);
-                        if let Some(challenge) = challenge {
-                            return Ok((200, self.passkeys.mint(challenge)));
-                        }
+                        let assertion =
+                            self.passkeys
+                                .assertion(vault, relying_party()?, &input["response"])?;
+                        return self.queue_passkey(PasskeyEdit::Unlock {
+                            assertion,
+                            challenge,
+                            secure,
+                        });
                     }
                 }
                 self.signed_in(secure);
@@ -448,16 +443,16 @@ impl Admin {
                     self.failures
                         .verify(|| Store::read_snapshot(vault.home, vault.path, password))?;
                 }
-                let pw = self
-                    .resident
-                    .as_ref()
-                    .ok_or_else(|| config("Missing passphrase"))?;
-                return Ok((
-                    200,
-                    self.passkeys
-                        .register(vault, relying_party()?, &sid, step, &input, pw)
-                        .map_err(settings_error)?,
-                ));
+                let registration = self
+                    .passkeys
+                    .register(vault, relying_party()?, &sid, step, &input)
+                    .map_err(settings_error)?;
+                return match registration {
+                    passkeys::Registration::Options(options) => Ok((200, options)),
+                    passkeys::Registration::Save(change) => {
+                        self.queue_passkey(PasskeyEdit::Settings(change))
+                    }
+                };
             }
             if method == "POST" && op == "/notify/test" {
                 if self.deliveries.len() >= 16 {
@@ -466,8 +461,12 @@ impl Admin {
                 self.page = Some(passkeys::TestPage::start(vault, sid).map_err(settings_error)?);
                 return Ok((202, Value::Null));
             }
-            return passkeys::manage(vault, origin.as_deref(), &method, op, current, &input)
-                .map_err(settings_error);
+            if method == "GET" {
+                return passkeys::list(vault).map_err(settings_error);
+            }
+            let change =
+                passkeys::settings(origin, &method, op, current, &input).map_err(settings_error)?;
+            return self.queue_passkey(PasskeyEdit::Settings(change));
         }
         if !auth {
             return Err(Error("AUTH_FAILED", "Unauthorized".into()));
@@ -622,5 +621,61 @@ impl Access {
         };
         store.save()?;
         Ok(reply)
+    }
+}
+
+pub(super) enum PasskeyEdit {
+    Unlock {
+        assertion: passkeys::Assertion,
+        challenge: Option<Vec<u8>>,
+        secure: bool,
+    },
+    Settings(passkeys::Change),
+}
+
+impl PasskeyEdit {
+    pub fn active(&self, admin: &Admin, req: &Request) -> bool {
+        match self {
+            Self::Unlock { assertion, .. } => assertion.active(),
+            Self::Settings(_) => admin.active(session_id(req)),
+        }
+    }
+    pub fn apply(
+        self,
+        vault: VaultRef<'_>,
+        writer: passkeys::Writer<'_>,
+        admin: &mut Admin,
+        data: &mut Option<Value>,
+    ) -> Result<(u16, Value)> {
+        match self {
+            Self::Settings(change) => {
+                let (Some(current), Some(pw)) = (data.as_ref(), admin.password()) else {
+                    return Err(Error("VAULT_LOCKED", "Vault is locked".into()));
+                };
+                change
+                    .apply(writer, current, pw)
+                    .map_err(|e| passkeys::settings_error(vault, e))
+            }
+            Self::Unlock {
+                assertion,
+                challenge,
+                secure,
+            } => {
+                let pw = assertion.commit(writer, admin.password())?;
+                let snapshot=Store::read_snapshot(vault.home,vault.path,&pw)
+                    .map_err(|error|match error{
+                        Error("AUTH_FAILED",_) if admin.resident.is_none()=>Error("AUTH_FAILED",
+                            "This passkey was set up before the passphrase changed.\nSuggestion: Unlock with the passphrase once; the passkey refreshes the next time you use it.".into()),
+                        other=>other,
+                    })?;
+                *data = Some(snapshot);
+                admin.resident = Some(pw);
+                if let Some(challenge) = challenge {
+                    return Ok((200, admin.passkeys.mint(challenge)));
+                }
+                admin.signed_in(secure);
+                Ok((200, json!({"ok":true})))
+            }
+        }
     }
 }

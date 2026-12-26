@@ -1,3 +1,4 @@
+import {holdWriter} from "./hold-writer";
 import { strict as assert } from "node:assert";
 import { mkdtempSync, statSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
@@ -30,8 +31,81 @@ async function daemonTest(test,server=cmd,proxy=false){
    if(r.headers.has('set-cookie'))cookie=r.headers.get('set-cookie')!.split(';')[0];
    return out;
   }
-  await test(api,origin)
+  await test(api,origin,url)
  }finally{clearTimeout(timer);proc.kill();lines.close()}
+}
+if(cmd===rust){
+ const device=new SoftAuthenticator({prfAtCreate:true});
+ const busy=(f:()=>Promise<void>)=>holdWriter(env.AGENTIO_HOME,f);
+ async function responsive(url:string){
+  await Bun.sleep(125);
+  assert.equal((await fetch(url+"/health",{signal:AbortSignal.timeout(1500)})).status,200);
+ }
+ let pending:Promise<any>,second:Promise<any>;
+ const assertion=async(api,origin)=>({response:await device.get(await api("passkeys/unlock/options",{}),origin)});
+ await daemonTest(async(api,origin,url)=>{
+  await api("unlock",{passphrase});
+  const options=await api("passkeys/register/options",{name:"queued",passphrase});
+  const registration={response:await device.create(options,origin)};
+  await busy(async()=>{
+   pending=api("passkeys/register/verify",registration);
+   await responsive(url);
+   await api("passkeys/register/verify",registration,401);
+   assert.deepEqual((await api("passkeys")).passkeys,[]);
+  });
+  assert.equal((await pending!).passkey.id,device.id);
+  await api("lock",{},204);
+  const signed=await assertion(api,origin);
+  await busy(async()=>{
+   pending=api("passkeys/unlock",signed);
+   await responsive(url);
+   await api("passkeys/unlock",signed,401);
+   assert(!(await api("session")).authenticated);
+  });
+  await pending!;
+  assert((await api("session")).authenticated);
+  await busy(async()=>{
+   pending=api("passkeys/"+device.id,undefined,401,"DELETE");
+   second=api("passkeys/notify",{profile:null},401,"PUT");
+   await responsive(url);
+   await api("logout",{},204);
+   await Promise.all([pending,second]);
+  });
+ });
+ await daemonTest(async(api,origin,url)=>{
+  // Two independent challenges can both pass verification before the
+  // writer runs. Only the assertion with the advancing counter may commit.
+  const older=await assertion(api,origin),newer=await assertion(api,origin);
+  await busy(async()=>{
+   pending=api("passkeys/unlock",newer);
+   await responsive(url);
+   second=api("passkeys/unlock",older,401);
+   await responsive(url);
+  });
+  await pending!;
+  assert.equal((await second!).error,"Passkey sign-in could not be verified");
+  const cancelled=await assertion(api,origin);
+  await busy(async()=>{
+   pending=api("passkeys/unlock",cancelled,401);
+   await responsive(url);
+   await api("lock",{},204);
+   await pending;
+  });
+  assert((await api("session")).locked);
+  await api("unlock",{passphrase});
+  const last=await assertion(api,origin);
+  await busy(async()=>{
+   pending=api("passkeys/"+device.id,undefined,204,"DELETE");
+   await responsive(url);
+   second=api("passkeys/unlock",last,401);
+   await responsive(url);
+   assert.equal((await api("passkeys")).passkeys.length,1);
+  });
+  await pending!;
+  assert.equal((await second!).error,"Passkey is not registered");
+  assert.deepEqual((await api("passkeys")).passkeys,[]);
+  console.log("Passkey writes stayed responsive and rechecked sessions and deletion");
+ });
 }
 // The TLS proxy preserves Host casing. A browser signs the canonical origin.
 await daemonTest(async(api,origin)=>{

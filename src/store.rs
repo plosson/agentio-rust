@@ -164,6 +164,15 @@ fn writer_file(home: &Path) -> Result<fs::File> {
     Ok(lock)
 }
 
+pub(crate) fn try_writer_lock(home: &Path) -> Result<Option<fs::File>> {
+    let lock = writer_file(home)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
 pub(crate) fn writer_lock(home: &Path) -> Result<fs::File> {
     let lock = writer_file(home)?;
     lock.lock()?;
@@ -351,19 +360,17 @@ impl Store {
 
     /// The daemon must keep serving other requests while a CLI owns the lock.
     pub(crate) fn try_open(home: &Path, password: &str) -> Result<Option<Self>> {
-        let lock = writer_file(home)?;
-        match lock.try_lock() {
-            Ok(()) => Self::open_locked(
-                home.to_owned(),
-                &Args::default(),
-                Some(password),
-                None,
-                lock,
-            )
-            .map(Some),
-            Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(err)) => Err(err.into()),
-        }
+        let Some(lock) = try_writer_lock(home)? else {
+            return Ok(None);
+        };
+        Self::open_locked(
+            home.to_owned(),
+            &Args::default(),
+            Some(password),
+            None,
+            lock,
+        )
+        .map(Some)
     }
 
     fn open_locked(

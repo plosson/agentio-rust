@@ -68,20 +68,36 @@ pub(super) fn load_for(vault: VaultRef<'_>) -> Result<Value> {
 }
 // Two daemons may share the same home. Read inside the writer lock so a
 // notification edit cannot revive a deleted key or roll back its counter.
-pub(super) fn update<T>(
-    vault: VaultRef<'_>,
-    edit: impl FnOnce(&mut Value) -> Result<T>,
-) -> Result<T> {
-    let _lock = crate::store::writer_lock(vault.home)?;
-    let mut file = load_for(vault)?;
-    let result = edit(&mut file)?;
-    crate::cli::paths::test_writable(&vault.home.join("passkeys.json"), "passkey store")?;
-    let mut bytes =
-        serde_json::to_vec_pretty(&file).map_err(|_| config("Unable to serialize passkeys"))?;
-    bytes.push(b'\n');
-    crate::store::private(&vault.home.join("passkeys.json"), &bytes, false)?;
-    Ok(result)
+pub(in crate::daemon) struct Writer<'a> {
+    vault: VaultRef<'a>,
+    _guard: fs::File,
 }
+impl<'a> Writer<'a> {
+    pub fn try_new(vault: VaultRef<'a>) -> Result<Option<Self>> {
+        Ok(crate::store::try_writer_lock(vault.home)?.map(|_guard| Self { vault, _guard }))
+    }
+    pub(super) fn update<T>(self, edit: impl FnOnce(&mut Value) -> Result<T>) -> Result<T> {
+        let vault = self.vault;
+        let mut file = load_for(vault)?;
+        let result = edit(&mut file)?;
+        crate::cli::paths::test_writable(&vault.home.join("passkeys.json"), "passkey store")?;
+        let mut bytes =
+            serde_json::to_vec_pretty(&file).map_err(|_| config("Unable to serialize passkeys"))?;
+        bytes.push(b'\n');
+        crate::store::private(&vault.home.join("passkeys.json"), &bytes, false)?;
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+fn update<T>(vault: VaultRef<'_>, edit: impl FnOnce(&mut Value) -> Result<T>) -> Result<T> {
+    Writer {
+        vault,
+        _guard: crate::store::writer_lock(vault.home)?,
+    }
+    .update(edit)
+}
+
 fn cipher(prf: &[u8], salt: &str) -> Result<Aes256Gcm> {
     let salt = decode(salt)?;
     if salt.len() != 32 || prf.len() != 32 {

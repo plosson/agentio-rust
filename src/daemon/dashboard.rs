@@ -75,6 +75,7 @@ pub(super) enum Edit {
         change: Change,
     },
     Access(admin::Access),
+    Passkey(Box<admin::PasskeyEdit>),
     Remote,
 }
 
@@ -199,14 +200,28 @@ impl Edits {
                     Error("VAULT_LOCKED", "Vault is locked on the hub".into())
                 }
                 Edit::Remote => continue,
+                Edit::Passkey(edit) if edit.active(&state.admin, req) => continue,
+                Edit::Passkey(_) => Error("AUTH_FAILED", "Unauthorized".into()),
                 _ if state.admin.active(admin::session_id(req)) => continue,
                 _ => Error("AUTH_FAILED", "Unauthorized".into()),
             };
             let (_, req) = self.0.remove(i).unwrap();
             respond(req, error_response(error));
         }
-        let password = state.admin.password()?;
         let (edit, req) = self.0.front()?;
+        // Sign-in must be able to update its counter while the vault is locked.
+        if matches!(edit, Edit::Passkey(_)) {
+            let writer = passkeys::Writer::try_new(vault).transpose()?;
+            let (Edit::Passkey(edit), req) = self.0.pop_front().unwrap() else {
+                unreachable!()
+            };
+            let reply = writer
+                .and_then(|writer| edit.apply(vault, writer, &mut state.admin, &mut state.data));
+            let (code, body) = reply.unwrap_or_else(error_response);
+            respond_with_cookie(req, code, body.to_string(), state.admin.cookie.take());
+            return None;
+        }
+        let password = state.admin.password()?;
         if matches!(edit, Edit::Remote)
             && (keepalive.conflicts(req)
                 || state.refresh.conflicts(req)
@@ -214,15 +229,13 @@ impl Edits {
         {
             return None;
         }
-        let result = vault.try_open(password);
-        if matches!(result, Ok(None)) {
-            return None;
-        }
+        let result = vault.try_open(password).transpose()?;
         let (edit, req) = self.0.pop_front().unwrap();
         let reply = match result {
-            Ok(Some(mut store)) => {
+            Ok(mut store) => {
                 let reply = match edit {
                     Edit::Remote => return Some((req, store)),
+                    Edit::Passkey(_) => unreachable!(),
                     Edit::Profile {
                         service,
                         name,
@@ -236,7 +249,6 @@ impl Edits {
                 reply
             }
             Err(err) => Err(err),
-            _ => Err(Error("VAULT_LOCKED", "Vault changed during request".into())),
         };
         respond(req, reply.unwrap_or_else(error_response));
         None
