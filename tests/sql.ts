@@ -55,6 +55,17 @@ queries.push(
   "SELECT name FROM pragma_module_list ORDER BY name",
   "SELECT geopoly_area('[[0,0],[4,0],[4,3],[0,0]]') AS area",
 );
+// SQLite can change storage class on every row. Duplicate names keep
+// their first position but take the value of the last matching column.
+queries.push(
+  "SELECT x'0022ff' AS '2', zeroblob(4) AS b, x'' AS empty, x'0a' AS 'a\"b'",
+  "SELECT 42 AS a, x'ff' AS b UNION ALL SELECT x'0f', 123 UNION ALL SELECT NULL, x''",
+  "SELECT x'01' AS a, 2 AS b, 'last' AS a, x'03' AS '1', x'04' AS b",
+  "SELECT 1 AS '__proto__', 2 AS 'constructor', 3 AS 'toString', 4 AS '', 5 AS 'a.b'",
+  "SELECT 9223372036854775807 AS max, -9223372036854775808 AS min, 9007199254740993 AS large",
+);
+check(["query","SELECT zeroblob(16384) AS data UNION ALL SELECT x'ff'","--limit","1"]);
+check(["query","SELECT zeroblob(1024) AS data UNION ALL SELECT abs(-9223372036854775808)","--limit","1"]);
 for(const sql of queries) check(["query",sql]);
 for(const sql of [
   "WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<10000) SELECT x FROM seq",
