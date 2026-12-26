@@ -361,6 +361,7 @@ fn run(
     // rename it or log it out and remove its encrypted store.
     let command = a.path.iter().map(String::as_str).collect::<Vec<_>>();
     match command.as_slice() {
+        ["key", op] => return keys::run(home, &a, op),
         ["profile", op @ ("rename" | "remove")]
             if let Some(session) = plugins::session(a.arg(0)?) =>
         {
@@ -459,7 +460,6 @@ fn run(
         ["profile", op] => profiles::run(&mut store, &a, a.arg(0)?, op, true),
         [svc, "profile", "add"] => profiles::setup_local(cat, svc, store, &a),
         [svc, "profile", op] => profiles::run(&mut store, &a, svc, op, false),
-        ["key", op] => keys::run(&mut store, &a, op),
         _ => plugins::dispatch(plugins::Backend::Local(store), &a),
     }
 }

@@ -184,9 +184,13 @@ pub fn hub_url(input: &str) -> Result<String> {
     }
     Ok(parsed.origin().ascii_serialization())
 }
-fn validate_scope(data: &Value, scope: &Value) -> Result<Value> {
+enum Scope<'a> {
+    All,
+    Profiles(&'a [Value]),
+}
+fn parse_scope(scope: &Value) -> Result<Scope<'_>> {
     if scope == "*" {
-        return Ok(scope.clone());
+        return Ok(Scope::All);
     }
     let refs = scope
         .as_array()
@@ -194,6 +198,12 @@ fn validate_scope(data: &Value, scope: &Value) -> Result<Value> {
         .ok_or_else(|| {
             invalid("allowedProfiles must be \"*\" or a non-empty list of service/name")
         })?;
+    Ok(Scope::Profiles(refs))
+}
+fn validate_scope(data: &Value, scope: Scope<'_>) -> Result<Value> {
+    let Scope::Profiles(refs) = scope else {
+        return Ok(json!("*"));
+    };
     crate::vault::check_profile_refs(data)?;
     let mut unknown = vec![];
     let mut unique = vec![];
@@ -272,13 +282,35 @@ fn apply_flags(key: &mut Value, body: &Value, creating: bool) -> Result<()> {
     }
     Ok(())
 }
-/// Replace only a key whose proof was checked under this same vault lock.
-pub fn create(data: &mut Value, body: &Value, replaces: Option<&str>) -> Result<Value> {
+// Parse the parts that do not need a vault before prompting for access
+// or taking the writer lock. Resolve profile references under that lock.
+struct NewKey<'a> {
+    key: Value,
+    url: String,
+    scope: Scope<'a>,
+}
+fn prepare_create(body: &Value) -> Result<NewKey<'_>> {
     let name = validate_name(&body["name"])?;
-    let mut key = json!({"name":name,"readOnly":false,"canManageProfiles":false,"createdAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
+    let mut key = json!({"name":name,"readOnly":false,"canManageProfiles":false});
     apply_flags(&mut key, body, true)?;
     let url = hub_url(body["url"].as_str().unwrap_or_default())?;
-    key["allowedProfiles"] = validate_scope(data, &body["allowedProfiles"])?;
+    let scope = parse_scope(&body["allowedProfiles"])?;
+    Ok(NewKey { key, url, scope })
+}
+/// Replace only a key whose proof was checked under this same vault lock.
+pub fn create(data: &mut Value, body: &Value, replaces: Option<&str>) -> Result<Value> {
+    insert(data, prepare_create(body)?, replaces)
+}
+fn insert(data: &mut Value, new: NewKey<'_>, replaces: Option<&str>) -> Result<Value> {
+    let NewKey {
+        mut key,
+        url,
+        scope,
+    } = new;
+    key["createdAt"] = chrono::Utc::now()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        .into();
+    key["allowedProfiles"] = validate_scope(data, scope)?;
     let keys = records(data)?;
     loop {
         let id = random::<6>();
@@ -303,7 +335,7 @@ pub fn update(data: &mut Value, id: &str, body: &Value) -> Result<Value> {
         key["name"] = validate_name(n)?.into();
     }
     if let Some(scope) = body.get("allowedProfiles") {
-        key["allowedProfiles"] = validate_scope(data, scope)?;
+        key["allowedProfiles"] = validate_scope(data, parse_scope(scope)?)?;
     }
     apply_flags(&mut key, body, false)?;
     let out = view(&key);
@@ -312,10 +344,13 @@ pub fn update(data: &mut Value, id: &str, body: &Value) -> Result<Value> {
 }
 pub fn rotate(data: &mut Value, id: &str, body: &Value) -> Result<Value> {
     let url = hub_url(body["url"].as_str().unwrap_or_default())?;
+    rotate_at(data, id, &url)
+}
+fn rotate_at(data: &mut Value, id: &str, url: &str) -> Result<Value> {
     let i = index(data, id)?;
     let key = &mut records(data)?[i];
     normalize(key);
-    let token = issue(key, &url);
+    let token = issue(key, url);
     Ok(json!({"key":view(key),"token":token}))
 }
 pub fn revoke(data: &mut Value, id: &str) -> Result<()> {
@@ -369,8 +404,10 @@ fn input(a: &Args) -> Result<Value> {
     }
     Ok(body)
 }
-pub fn run(store: &mut Store, a: &Args, op: &str) -> Result<()> {
+pub fn run(home: std::path::PathBuf, a: &Args, op: &str) -> Result<()> {
+    let open = || Store::open(home, a);
     if op == "list" {
+        let store = open()?;
         let keys = crate::google::items(&store.data["config"], "apiKeys");
         if keys.is_empty() {
             println!(
@@ -396,9 +433,7 @@ pub fn run(store: &mut Store, a: &Args, op: &str) -> Result<()> {
     }
     let arg = a.arg(0)?;
     let mut body = input(a)?;
-    if let Some(url) = a.get("url") {
-        body["url"] = url.into();
-    }
+    let mut store;
     let result = match op {
         "create" => {
             if body.get("allowedProfiles").is_none() {
@@ -407,7 +442,10 @@ pub fn run(store: &mut Store, a: &Args, op: &str) -> Result<()> {
                 ));
             }
             body["name"] = arg.into();
-            create(&mut store.data, &body, None)?
+            body["url"] = a.get("url").unwrap_or_default().into();
+            let new = prepare_create(&body)?;
+            store = open()?;
+            insert(&mut store.data, new, None)?
         }
         "update" => {
             if body == json!({}) {
@@ -415,6 +453,7 @@ pub fn run(store: &mut Store, a: &Args, op: &str) -> Result<()> {
                     "Nothing to update\nSuggestion: Pass at least one option; see --help",
                 ));
             }
+            store = open()?;
             let updated = update(&mut store.data, arg, &body)?;
             store.save()?;
             println!(
@@ -424,8 +463,13 @@ pub fn run(store: &mut Store, a: &Args, op: &str) -> Result<()> {
             );
             return Ok(());
         }
-        "rotate" => rotate(&mut store.data, arg, &body)?,
+        "rotate" => {
+            let url = hub_url(a.get("url").unwrap_or_default())?;
+            store = open()?;
+            rotate_at(&mut store.data, arg, &url)?
+        }
         "revoke" => {
+            store = open()?;
             revoke(&mut store.data, arg)?;
             store.save()?;
             println!("Revoked {arg}");
