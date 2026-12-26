@@ -404,7 +404,7 @@ const attachments=["attachments",...range,"--out",folder,"--json"];
 await compare(["canvases","get","F000002","--json"],"cut-canvas",false);
 await compare(single,"cut",false);
 await compare(attachments,"cut",false);
-for(const date of ["1704012345.875",1704012345.001,"0",0,"invalid",1e30]){
+for(const date of ["1704012345.875",1704012345.001,"0",0,8640000000000,-8640000000000,"invalid",1e30]){
   const mode="date:"+JSON.stringify(date),valid=date!=="invalid"&&date!==1e30;
   for(const args of [["canvases","list"],["channels","list"],["canvases","delete","F000002","--yes"],["channels","set","C01","--topic","new"]]){
     await compare([...args,"--json"],mode,valid);
@@ -465,7 +465,7 @@ for(const file of [undefined,null,{}, {id:"F000001",mode:"hidden_by_limit"}, {id
   await compare(attachments,scenario,available);
 }
 for(const patch of [{files:null},{files:[]},{files:[{},null]},{files:{}},{files:[{id:"F000001",title:"report",size:"5"}]},
-    {ts:"253402300800"},{ts:"-62167219201"},{ts:"invalid"},{ts:"1e30"},{ts:" 1704067201 "},{ts:"0"},{ts:"1704067201.999999"}]){
+    {ts:"8640000000000"},{ts:"-8640000000000"},{ts:"253402300800"},{ts:"-62167219201"},{ts:"invalid"},{ts:"1e30"},{ts:" 1704067201 "},{ts:"0"},{ts:"1704067201.999999"}]){
   const scenario="history:"+JSON.stringify(patch);
   const malformed=patch.files!==undefined&&patch.files!==null&&(!Array.isArray(patch.files)||patch.files.includes(null));
   await compare(["messages",...range,"--json"],scenario,!malformed);

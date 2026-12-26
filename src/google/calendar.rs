@@ -1,5 +1,5 @@
 use super::*;
-use chrono::{Days, Local, SecondsFormat};
+use chrono::{Days, Local};
 
 fn reminders(a: &Args) -> Result<Vec<Value>> {
     let mut list = Vec::new();
@@ -78,29 +78,44 @@ fn range(a: &Args, search: bool) -> Result<(Option<String>, Option<String>)> {
         .unwrap_or_else(Local::now);
     #[cfg(not(test))]
     let now = Local::now();
-    let iso = |t: chrono::DateTime<Local>| t.to_utc().to_rfc3339_opts(SecondsFormat::Millis, true);
     let invalid_date = || Error("UNKNOWN_ERROR", "Invalid Date".into());
+    let iso = |t: chrono::DateTime<Local>| {
+        dates::iso_millis(t.timestamp_millis()).ok_or_else(invalid_date)
+    };
     let local = |d| dates::local_datetime(d).ok_or_else(invalid_date);
     if a.has("today") || a.has("tomorrow") {
         let day = now.date_naive() + Days::new(u64::from(a.has("tomorrow") && !a.has("today")));
         let start = local(day.and_time(chrono::NaiveTime::MIN))?;
         let end = local(start.naive_local() + Days::new(1))?;
-        return Ok((Some(iso(start)), Some(iso(end))));
+        return Ok((Some(iso(start)?), Some(iso(end)?)));
     }
     if let Some(n) = a.get("days").filter(|s| !s.is_empty()) {
         let days = decimal_number(n);
         if days.is_nan() || days <= 0. {
             return Ok((None, None));
         }
+        if days > 100_000_000. {
+            return Err(invalid_date());
+        }
+        // Keep ordinary ranges in their actual time zone rules. For far
+        // future dates, retain one full cycle for projected DST rules and
+        // restore skipped cycles only after resolving the local wall time.
+        let days = days as i64;
+        let cycles = (days / dates::CYCLE_DAYS - 1).max(0);
+        let remaining = days - cycles * dates::CYCLE_DAYS;
         let date = now
             .naive_local()
-            .checked_add_days(Days::new(days as u64))
+            .checked_add_days(Days::new(remaining as u64))
             .ok_or_else(invalid_date)?;
-        return Ok((Some(iso(now)), Some(iso(local(date)?))));
+        let end = local(date)?.timestamp_millis() + cycles * dates::CYCLE_MS;
+        return Ok((
+            Some(iso(now)?),
+            Some(dates::iso_millis(end).ok_or_else(invalid_date)?),
+        ));
     }
     let bound = |flag, default| match a.get(flag).filter(|v| !v.is_empty()) {
         Some(value) => Ok(Some(value.to_owned())),
-        None if search => local(default).map(iso).map(Some),
+        None if search => local(default).and_then(iso).map(Some),
         None => Ok(None),
     };
     Ok((

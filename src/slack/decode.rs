@@ -1,7 +1,7 @@
 //! Slack uses null and absent lists for empty results. A malformed list
 //! must stop pagination before the caller acts on a partial result.
 use super::*;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 
 // Only absent and null results prevent property access in the Slack
 // client. Check before dispatching any dependent operation.
@@ -22,30 +22,27 @@ pub(super) fn lowercase(value: &Value, expression: &str) -> Result<String> {
     })
 }
 
-pub(super) fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
+fn millis(value: &Value) -> Option<i64> {
     let ms = provider_number(value) * 1000.;
-    if !ms.is_finite() || ms.abs() > 8.64e15 {
-        return None;
-    }
-    DateTime::from_timestamp_millis(ms as i64)
+    (ms.abs() <= dates::DATE_LIMIT_MS as f64).then_some(ms as i64)
+}
+
+pub(super) fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp_millis(millis(value)?)
 }
 
 pub(super) fn iso(t: DateTime<Utc>) -> String {
-    use chrono::Datelike;
-    if (0..=9999).contains(&t.year()) {
-        t.to_rfc3339_opts(SecondsFormat::Millis, true)
-    } else {
-        format!("{:+07}{}", t.year(), t.format("-%m-%dT%H:%M:%S%.3fZ"))
-    }
+    dates::iso_millis(t.timestamp_millis()).expect("chrono dates fit the JavaScript date range")
 }
-pub(super) fn optional_date(raw: &Value) -> Result<Option<String>> {
-    if !js_truthy(raw) {
-        return Ok(None);
-    }
-    timestamp(raw)
-        .map(iso)
-        .map(Some)
+
+pub(super) fn timestamp_iso(raw: &Value) -> Result<String> {
+    millis(raw)
+        .and_then(dates::iso_millis)
         .ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid Date".into()))
+}
+
+pub(super) fn optional_date(raw: &Value) -> Result<Option<String>> {
+    js_truthy(raw).then(|| timestamp_iso(raw)).transpose()
 }
 
 // Both files.list and search.messages report the total anew on each page.

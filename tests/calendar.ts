@@ -261,6 +261,9 @@ try {
   ])await check(args,{readOnly:true});
   // Pin both clocks, including windows that land in a skipped or repeated hour.
   for(const [zone,instant] of [
+    ["Australia/Lord_Howe","2026-10-02T15:45:00Z"],["Australia/Lord_Howe","2026-04-03T14:45:00Z"],
+    ["America/New_York","2026-11-01T06:30:00Z"],["Europe/Brussels","2026-10-25T01:30:00Z"],
+    ["Asia/Kathmandu","2026-02-28T18:14:59.999Z"],["Pacific/Chatham","2026-09-25T14:30:00Z"],
     ["Europe/Brussels","2026-03-28T01:30:00Z"],["Europe/Brussels","2026-10-24T00:30:00Z"],
     ["Europe/Brussels","2026-02-27T01:30:00Z"],["America/New_York","2026-03-07T07:30:00Z"],
     ["America/Santiago","2026-09-05T16:30:00Z"],["America/Santiago","2026-09-06T16:30:00Z"],
@@ -274,6 +277,15 @@ try {
       ["events","--days","2days","--from",start],["search","holiday"],
       ["search","holiday","--to",end],["search","holiday","--from",start],
     ])await check(args);
+  }
+  process.env.TZ="UTC";
+  process.env.GOOGLE_CALENDAR_NOW="2026-01-01T00:00:00Z";
+  setSystemTime(new Date(process.env.GOOGLE_CALENDAR_NOW));
+  for(const days of ["0","-1","1.5","2weeks","  +003","2900000","3000000","96000000","99000000","99979546","99979547","100000000","9".repeat(400)]){
+    const until=new Date();
+    const n=parseInt(days,10);
+    until.setDate(until.getDate()+n);
+    await check(["events","--days",days],{invalid:n>0&&Number.isNaN(until.getTime())});
   }
   console.log("Matched "+count+" Google Calendar requests and outputs against Bun");
   for(const zone of zones){

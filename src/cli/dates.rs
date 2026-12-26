@@ -1,5 +1,42 @@
 use chrono::{DateTime, Datelike, Days, Timelike, Utc};
 
+// A Gregorian cycle preserves month, day, and weekday. JavaScript dates
+// reach beyond chrono's year range in both directions.
+pub(crate) const CYCLE_DAYS: i64 = 146_097;
+pub(crate) const CYCLE_MS: i64 = CYCLE_DAYS * 86_400_000;
+pub(crate) const DATE_LIMIT_MS: i64 = 100_000_000 * 86_400_000;
+
+pub(crate) fn iso_millis(ms: i64) -> Option<String> {
+    if !(-DATE_LIMIT_MS..=DATE_LIMIT_MS).contains(&ms) {
+        return None;
+    }
+    let cycles = ms.div_euclid(CYCLE_MS);
+    let date = DateTime::<Utc>::from_timestamp_millis(ms.rem_euclid(CYCLE_MS))?;
+    let year = i64::from(date.year()) + cycles * 400;
+    let iso = date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let suffix = &iso[4..];
+    Some(if (0..10000).contains(&year) {
+        format!("{year:04}{suffix}")
+    } else {
+        format!("{year:+07}{suffix}")
+    })
+}
+
+#[test]
+fn javascript_date_limits() {
+    for (ms, expected) in [
+        (-DATE_LIMIT_MS, "-271821-04-20T00:00:00.000Z"),
+        (-1, "1969-12-31T23:59:59.999Z"),
+        (0, "1970-01-01T00:00:00.000Z"),
+        (253402300800000, "+010000-01-01T00:00:00.000Z"),
+        (DATE_LIMIT_MS, "+275760-09-13T00:00:00.000Z"),
+    ] {
+        assert_eq!(iso_millis(ms).as_deref(), Some(expected));
+    }
+    assert!(iso_millis(DATE_LIMIT_MS + 1).is_none());
+    assert!(iso_millis(-DATE_LIMIT_MS - 1).is_none());
+}
+
 pub(crate) fn option(raw: &str, flag: &str) -> super::Result<DateTime<Utc>> {
     date_millis(raw)
         .and_then(DateTime::from_timestamp_millis)

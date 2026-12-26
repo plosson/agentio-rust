@@ -166,9 +166,10 @@ fn visit_files<'a>(
                 continue;
             }
             with += 1;
-            let time = timestamp(m)
-                .map(iso)
-                .ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid Date".into()))?;
+            let time = decode::timestamp_iso(
+                m.get("ts")
+                    .ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid Date".into()))?,
+            )?;
             let sender = ["realName", "userName", "user"]
                 .into_iter()
                 .filter_map(|key| m[key].as_str())
