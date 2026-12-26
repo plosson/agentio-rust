@@ -217,19 +217,20 @@ impl<'a> Client<'a> {
             Ok(response)
         })
     }
-    // Drive and Chat both send a one-shot multipart stream. A 303 can
+    // Drive, Docs and Chat send one-shot upload streams. A 303 can
     // retrieve a receipt, but no redirect may send the file a second time.
     fn upload_stream(
         &self,
+        method: &str,
         url: &str,
-        boundary: &str,
+        content_type: &str,
         stream: &mut impl std::io::Read,
         timeout: Duration,
     ) -> std::result::Result<Value, (u16, Error)> {
         let offline = |err| (0, err);
         let token = self.token().map_err(offline)?;
         let reply = services::follow_redirects(
-            "POST",
+            method,
             url,
             timeout,
             services::FETCH_REDIRECT_LIMIT,
@@ -245,13 +246,14 @@ impl<'a> Client<'a> {
                         "*/*",
                     );
                 }
-                let response = agent
-                    .post(url)
+                let request = match method {
+                    "POST" => agent.post(url),
+                    "PATCH" => agent.patch(url),
+                    _ => return Err(invalid("Unsupported upload method")),
+                };
+                let response = request
                     .header("Authorization", format!("Bearer {token}"))
-                    .header(
-                        "Content-Type",
-                        format!("multipart/related; boundary={boundary}"),
-                    )
+                    .header("Content-Type", content_type)
                     .send(ureq::SendBody::from_reader(&mut *stream))
                     .map_err(|e| {
                         Error(

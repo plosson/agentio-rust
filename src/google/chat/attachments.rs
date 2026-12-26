@@ -521,7 +521,13 @@ fn upload(api: &Client, sid: &str, name: &str) -> Result<Value> {
     let op = format!("upload attachment \"{filename}\"");
     let hint = "Check that the space ID is valid, OAuth scope includes chat.messages.create, and the file is under 200MB";
     let mut data = api
-        .upload_stream(&url, &boundary, &mut body, Duration::from_secs(300))
+        .upload_stream(
+            "POST",
+            &url,
+            &format!("multipart/related; boundary={boundary}"),
+            &mut body,
+            Duration::from_secs(300),
+        )
         .map_err(|e| api_error(e, &op, hint))?;
     response::present(
         &data,

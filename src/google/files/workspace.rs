@@ -58,9 +58,6 @@ pub(super) fn required(value: &Value, label: &str, action: &str) -> Result<()> {
 
 type Reply = Response<ureq::Body>;
 impl Kind {
-    pub(super) fn checked(self, reply: Reply, op: &str, token: &str) -> Result<Reply> {
-        self.check_response(reply, op, token, false)
-    }
     pub(super) fn check_response(
         self,
         reply: Reply,
@@ -97,13 +94,21 @@ impl Kind {
                 return Error("PERMISSION_DENIED", message.into());
             }
         }
+        let code = service_status(status, &error["error"]["code"]);
+        let message = error["error"]["message"]
+            .as_str()
+            .unwrap_or("Google API error");
+        self.operation_error(code, message, op)
+    }
+
+    pub(super) fn operation_error(self, status: u16, message: &str, op: &str) -> Error {
         let denied = if self == Self::Script {
             "Insufficient permissions for this script project".to_string()
         } else {
             format!("Insufficient permissions to access this {}", self.noun())
         };
         let missing = format!("{} not found", self.label());
-        let (code, message) = match service_status(status, &error["error"]["code"]) {
+        let (code, message) = match status {
             401 => ("AUTH_FAILED", "OAuth token expired or invalid"),
             403 => ("PERMISSION_DENIED", denied.as_str()),
             404 => ("NOT_FOUND", missing.as_str()),
@@ -111,12 +116,7 @@ impl Kind {
                 "RATE_LIMITED",
                 "Rate limit exceeded, please try again later",
             ),
-            _ => (
-                "API_ERROR",
-                error["error"]["message"]
-                    .as_str()
-                    .unwrap_or("Google API error"),
-            ),
+            _ => ("API_ERROR", message),
         };
         Error(code, format!("Failed to {op}: {message}"))
     }

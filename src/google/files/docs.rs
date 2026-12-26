@@ -314,29 +314,31 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
     } else {
         format!("/files/{file}")
     };
-    let (upload_type, content_type, body) = if meta.as_object().unwrap().is_empty() {
-        ("media", "text/markdown".into(), content.as_bytes().to_vec())
-    } else {
-        let (ty, bytes) = multipart_body(&meta, "text/markdown", content.as_bytes())?;
-        ("multipart", ty, bytes)
-    };
-    let url = format!("{base}{path}?uploadType={upload_type}&fields=id,name,webViewLink");
-    let agent = services::http_agent(Duration::from_secs(120));
-    let req = if create {
-        agent.post(&url)
-    } else {
-        agent.patch(&url)
-    };
-    let reply = req
-        .header("Authorization", format!("Bearer {}", drive.token()?))
-        .header("Content-Type", content_type)
-        .send(body.as_slice())
-        .map_err(|_| Error("API_ERROR", "Google upload failed".into()))?;
+    let method = if create { "POST" } else { "PATCH" };
     let op = if create { "create" } else { "update" };
-    let reply = Document.checked(reply, &format!("{op} document"), drive.token()?)?;
-    let data =
-        read_sdk_data(reply, 10 * 1024 * 1024).map_err(|_| config("Invalid Google response"))?;
     let action = format!("{op} document");
+    let media_only = !create && title.is_empty();
+    let upload_type = if media_only { "media" } else { "multipart" };
+    let url = format!("{base}{path}?uploadType={upload_type}&fields=id,name,webViewLink");
+    let data = if media_only {
+        drive.upload_stream(
+            method,
+            &url,
+            "text/markdown",
+            &mut content.as_bytes(),
+            Duration::from_secs(120),
+        )
+    } else {
+        multipart_upload(
+            drive,
+            method,
+            &url,
+            &meta,
+            "text/markdown",
+            content.as_bytes(),
+        )
+    }
+    .map_err(|(status, Error(_, msg))| Document.operation_error(status, &msg, &action))?;
     workspace::check_data(&data, &action, "response.data.id")?;
     workspace::required(&data["id"], "ID", &action)?;
     let name = file_label(&data, "name", if create { title } else { "" });

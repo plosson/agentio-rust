@@ -74,6 +74,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({error:{message:"denied",errors:[{reason}]}},{status:403});
   }
   if(path.startsWith("/upload/")){
+    const uploadError=serviceError(body.markdown);
+    if(uploadError)return uploadError;
     if(body.markdown==="Typed")return Response.json({id:42,name:["New","Title"],webViewLink:123});
     if(body.markdown==="Fallback")return Response.json({id:7,name:0});
     if(body.markdown==="Null")return Response.json(null);
@@ -141,7 +143,7 @@ try{
     await check(["get",id,"--output",md]);
     await check(["get",id]);
   }
-  for(const markdown of ["Typed","Fallback","Null"]){
+  for(const markdown of ["Typed","Fallback","Null",...serviceErrorIds]){
     await check(["create","--title","New","--content",markdown]);
     await check(["update","work","--content",markdown,"--force"]);
   }

@@ -1,9 +1,6 @@
 mod drive;
 use super::*;
-use std::{
-    fs,
-    io::{self, Read},
-};
+use std::{fs, io::Read};
 mod docs;
 mod workspace;
 pub use workspace::prepare;
@@ -117,15 +114,28 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()>
         Kind::Spreadsheet => sheets::execute(ctx, api, file),
     }
 }
-fn multipart_body(metadata: &Value, kind: &str, data: &[u8]) -> Result<(String, Vec<u8>)> {
-    use io::Write;
+
+// Drive uploads and Docs Markdown imports use the same multipart wire format.
+// Chain the metadata and terminator around the source without copying it.
+fn multipart_upload(
+    client: &Client,
+    method: &str,
+    url: &str,
+    metadata: &Value,
+    kind: &str,
+    data: impl Read,
+) -> std::result::Result<Value, (u16, Error)> {
     let boundary = format!("agentio-{}", crate::crypto::random_key());
-    let mut body = Vec::new();
-    write!(
-        body,
+    let prefix = format!(
         "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: {kind}\r\n\r\n"
-    )?;
-    body.extend_from_slice(data);
-    write!(body, "\r\n--{boundary}--\r\n")?;
-    Ok((format!("multipart/related; boundary={boundary}"), body))
+    );
+    let suffix = format!("\r\n--{boundary}--\r\n");
+    let mut stream = prefix.as_bytes().chain(data).chain(suffix.as_bytes());
+    client.upload_stream(
+        method,
+        url,
+        &format!("multipart/related; boundary={boundary}"),
+        &mut stream,
+        Duration::from_secs(120),
+    )
 }

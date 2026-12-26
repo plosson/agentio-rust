@@ -21,7 +21,9 @@ function record(req:Request,body=""){
 // Both the success and error replies contain a plausible receipt. The client
 // must wait for the full body before acting on either one.
 const broken=await interruptedProvider(async req=>{
-  if(record(req)==="/v1/spaces/team")return {status:200,data:{name:"spaces/team"},complete:true};
+  const path=record(req);
+  if(path==="/drive/v3/files/doc"&&!mode.startsWith("probe"))return {status:200,data:{id:"doc"},complete:true};
+  if(path==="/v1/spaces/team")return {status:200,data:{name:"spaces/team"},complete:true};
   return {status:mode.startsWith("fail")?403:200,data:receipt,chunked:mode.endsWith("chunked")};
 });
 const other=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
@@ -30,6 +32,7 @@ const other=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 }});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=record(req,await req.text());
+  if(path==="/drive/v3/files/doc")return Response.json({id:"doc"});
   if(path==="/v1/spaces/team")return Response.json({name:"spaces/team"});
   if(path.startsWith("/upload/")){
     if(mode==="cross")return Response.redirect(other.url.origin+"/receipt",303);
@@ -53,11 +56,30 @@ mock.module("@googleapis/chat",()=>({chat:()=>{
   return api;
 }}));
 const {registerGDriveCommands}=await import("../../src/plugins/google/gdrive/commands");
+const {registerGDocsCommands}=await import("../../src/plugins/google/gdocs/commands");
 const {registerGChatCommands}=await import("../../src/plugins/google/gchat/commands");
 let count=0;
 try{
   for(mode of ["301","302","303","307","308","cross","cut","cut-chunked","fail","fail-chunked"]){
     origin=/^(cut|fail)/.test(mode)?broken.origin:server.url.origin;
+    for(const args of [
+      ["create","--title","New"],
+      ["update","doc","--force"],
+      ["update","doc","--force","--title","Revised"]
+    ]){
+      const update=args[0]==="update";
+      await compareGoogle(registerGDocsCommands,["gdocs",...args,"--content","test file body"],origin+"/v1/documents",calls);
+      if(update)assert.deepEqual(calls.shift(),{path:"/drive/v3/files/doc",method:"PATCH",auth:true,file:false});
+      const success=mode==="303"||mode==="cross";
+      assert.equal(calls.length,success?2:1,mode);
+      assert.equal(calls[0].method,update?"PATCH":"POST");
+      assert.equal(calls[0].path,update?"/upload/drive/v3/files/doc":"/upload/drive/v3/files");
+      if(success){
+        assert(calls[0].file);
+        assert.deepEqual(calls[1],{path:"/receipt",method:"GET",auth:mode!=="cross",file:false});
+      }
+      count++;
+    }
     for(const drive of [true,false]){
       const args=drive?["gdrive","put",file,"--public"]:["gchat","send","--space","team","--attachment",file];
       await compareGoogle(drive?registerGDriveCommands:registerGChatCommands,args,origin+(drive?"/drive/v3":"/v1"),calls);
@@ -74,6 +96,13 @@ try{
       count++;
     }
   }
+  // Force bypasses document-loss checks but never the write access probe.
+  origin=broken.origin;
+  for(mode of ["probe","probe-chunked"]){
+    await compareGoogle(registerGDocsCommands,["gdocs","update","doc","--force","--content","replacement"],origin+"/v1/documents",calls);
+    assert.deepEqual(calls,[{path:"/drive/v3/files/doc",method:"PATCH",auth:true,file:false}]);
+    count++;
+  }
   // Bun's directory read error is emitted asynchronously by its stream.
   // Verify Rust fails locally without starting an upload or permission change.
   calls.length=0;
@@ -86,7 +115,7 @@ try{
   assert.equal(await child.exited,0);
   assert.match(result,/Failed to upload file: EISDIR: illegal operation on a directory, read/);
   assert.equal(calls.length,0);
-  console.log("Matched",count,"Drive and Chat upload redirects and interrupted replies");
+  console.log("Matched",count,"Docs, Drive and Chat upload redirects and interrupted replies");
 }finally{
   server.stop(true);other.stop(true);broken.stop();rmSync(home,{recursive:true,force:true});
 }

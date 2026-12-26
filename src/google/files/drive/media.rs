@@ -103,16 +103,9 @@ fn upload(client: &Client, metadata: Value, ty: &str, file: fs::File) -> Result<
     if ty.contains(['\r', '\n']) {
         return Err(invalid("Invalid MIME type"));
     }
-    let boundary = format!("agentio-{}", crate::crypto::random_key());
-    let prefix = format!(
-        "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: {ty}\r\n\r\n"
-    );
-    let suffix = format!("\r\n--{boundary}--\r\n");
-    let mut stream = prefix.as_bytes().chain(file).chain(suffix.as_bytes());
     let base = client.base.replace("/drive/v3", "/upload/drive/v3");
     let url = format!("{base}/files?uploadType=multipart&fields=id,name,mimeType,size,webViewLink");
-    client
-        .upload_stream(&url, &boundary, &mut stream, Duration::from_secs(120))
+    multipart_upload(client, "POST", &url, &metadata, ty, file)
         .map_err(|(status, Error(_, msg))| api_error(status, "upload file", &msg))
 }
 pub(super) fn download(client: &Client, a: &Args, path: &str, v: &Value) -> Result<()> {
