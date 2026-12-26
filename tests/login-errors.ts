@@ -17,6 +17,11 @@ const timing:Record<string,[unknown,number]>={
 const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=new URL(req.url).pathname;
   seen++;
+  if(mode==="rotate"&&path==="/v1/profiles"){
+    assert.equal(req.headers.get("authorization"),"Bearer "+issued);
+    writeFileSync(env.AGENTIO_HOME+"/token",stored);
+    return Response.json({profiles:[]});
+  }
   assert.equal(req.method,"POST");
   assert(!req.headers.has("authorization"));
   const raw=await req.text(),body=JSON.parse(raw);
@@ -49,7 +54,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return new Response(mode==="decimal"?raw.replace('"expiresIn":2','"expiresIn":2.0'):raw,
       {status:201,headers:{"content-type":"application/json"}});
   }
-  if(mode==="replace"){
+  if(mode==="replace"||mode==="rotate"){
     replacements.push(body.replaces);
     return Response.json({code:"PERMISSION_DENIED",error:"Cancelled"},{status:403});
   }
@@ -64,9 +69,9 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 }});
 const origin=hub.url.origin;
 const issued="agio1."+Buffer.from(JSON.stringify({v:1,url:origin,kid:"fixture"})).toString("base64url")+".demo";
-async function run(reference:boolean,args:string[]){
+async function run(reference:boolean,args:string[],override=""){
   const command=reference?["bun","../src/index.ts"]:["./target/release/agentio"];
-  const child=Bun.spawn([...command,"login",...args,"--no-browser","--name","fixture"],{env,stdin:"ignore",stdout:"pipe",stderr:"pipe"});
+  const child=Bun.spawn([...command,"login",...args,"--no-browser","--name","fixture"],{env:{...env,AGENTIO_TOKEN:override},stdin:"ignore",stdout:"pipe",stderr:"pipe"});
   const [status,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   if(mode.startsWith("approved")){
     assert.equal(status,0,err);
@@ -110,10 +115,32 @@ try{
       count++;
     }
   }
-  mode="replace";
   mkdirSync(env.AGENTIO_HOME,{recursive:true});
+  // A concurrent login writes a different key while the CLI discovers hub services.
+  // Never nominate that new key for replacement in the already-running command.
+  mode="rotate";
+  stored=issued.replace(".demo",".new-secret");
+  for(const reference of [true,false]){
+    writeFileSync(env.AGENTIO_HOME+"/token",issued);
+    const result=await run(reference,[origin]);
+    assert(!result.err.includes(stored));
+    assert.deepEqual(replacements.splice(0),[issued]);
+  }
+  count++;
+  mode="replace";
   // Skip discovery so the old hub is never contacted during replacement.
   env.AGENTIO_SAFE_MODE="1";
+  for(const override of ["env-token",issued," \ufeff "]){
+    const expected=await run(true,[origin],override);
+    assert.deepEqual(await run(false,[origin],override),expected);
+    if(override.trim()){
+      assert.match(expected.err,/AGENTIO_TOKEN is set/);
+      assert.deepEqual(replacements.splice(0),[]);
+    }else{
+      assert.deepEqual(replacements.splice(0),[stored,stored]);
+    }
+    count++;
+  }
   for(const [url,same] of [
     [origin+"/agent",true],[origin+"/",true],
     [origin+"/agent?next=https://example.invalid",true],[origin+"/#settings",true],

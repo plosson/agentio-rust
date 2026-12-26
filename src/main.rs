@@ -86,10 +86,6 @@ fn config_dir() -> Option<PathBuf> {
     ))
 }
 
-fn present(key: &str) -> bool {
-    env::var(key).is_ok_and(|s| !s.trim_matches(js_space).is_empty())
-}
-
 fn confirm_wipe(a: &Args, message: &str) -> Result<bool> {
     use std::io::IsTerminal;
     if a.has("force") {
@@ -120,10 +116,9 @@ fn run(
     let plugin_session = external::Session;
     let external = external::register(cat, args)?;
     let home = config_dir();
-    let mut hub = match home.as_deref() {
-        Some(dir) => remote::Hub::from_home(dir),
-        None => Ok(None),
-    };
+    let credential = home.as_deref().and_then(remote::Token::load);
+    let mut hub = credential.as_ref().map(remote::Token::hub).transpose();
+    let credential = credential.filter(|_| matches!(args.first(), Some(&"login" | &"logout")));
     // Load external plugins first so a hub service cannot shadow them.
     // Discovery is best effort, including for help and local-only actions.
     if !plugins::safe_mode()
@@ -207,7 +202,7 @@ fn run(
                 "Removed {}. The key still exists on the hub; revoke it there if it should stop working.",
                 token.display()
             );
-        } else if present("AGENTIO_TOKEN") {
+        } else if matches!(credential, Some(remote::Token::Env(_))) {
             println!(
                 "No stored login. This machine uses AGENTIO_TOKEN; unset it to leave remote mode."
             );
@@ -341,7 +336,7 @@ fn run(
         _ => (),
     }
     if a.path == ["login"] {
-        return login::run(&home, &a, cat);
+        return login::run(&home, &a, cat, credential.as_ref());
     }
     if matches!(a.path.first().map(String::as_str), Some("gmail"))
         && matches!(a.path.get(1).map(String::as_str), Some("archive" | "label"))

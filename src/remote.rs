@@ -92,6 +92,33 @@ pub(crate) struct SdkGrant {
     pub read_only: bool,
     pub json: Box<serde_json::value::RawValue>,
 }
+/// Keep the credential selected before discovery, even when its URL
+/// can't be used as an API base. Login can still compare its origin.
+pub(crate) enum Token {
+    Env(Zeroizing<String>),
+    File(Zeroizing<String>),
+}
+impl Token {
+    pub(crate) fn load(home: &Path) -> Option<Self> {
+        if let Ok(token) = env::var("AGENTIO_TOKEN")
+            && !token.trim_matches(js_space).is_empty()
+        {
+            return Some(Self::Env(Zeroizing::new(token)));
+        }
+        let bytes = Zeroizing::new(fs::read(home.join("token")).ok()?);
+        let token = String::from_utf8_lossy(&bytes);
+        let token = token.trim_matches(js_space);
+        (!token.is_empty()).then(|| Self::File(Zeroizing::new(token.to_owned())))
+    }
+
+    pub(crate) fn hub(&self) -> Result<Hub> {
+        match self {
+            Self::Env(token) => Hub::parse(token, "env"),
+            Self::File(token) => Hub::parse(token, "file"),
+        }
+    }
+}
+
 pub struct Hub {
     pub url: String,
     pub(crate) token: Zeroizing<String>,
@@ -148,22 +175,6 @@ impl Hub {
         ))
     }
 
-    pub fn from_home(home: &Path) -> Result<Option<Self>> {
-        if let Ok(token) = env::var("AGENTIO_TOKEN")
-            && !token.trim_matches(js_space).is_empty()
-        {
-            return Self::parse(&Zeroizing::new(token), "env").map(Some);
-        }
-        Self::stored_token(home)
-            .map(|token| Self::parse(&token, "file"))
-            .transpose()
-    }
-    pub(crate) fn stored_token(home: &Path) -> Option<Zeroizing<String>> {
-        let bytes = Zeroizing::new(fs::read(home.join("token")).ok()?);
-        let token = String::from_utf8_lossy(&bytes);
-        let token = token.trim_matches(js_space);
-        (!token.is_empty()).then(|| Zeroizing::new(token.to_owned()))
-    }
     pub fn parse(token: &str, source: &'static str) -> Result<Self> {
         let token = Zeroizing::new(token.trim_matches(js_space).to_owned());
         let malformed = || {

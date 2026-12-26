@@ -1,4 +1,9 @@
-use crate::{cli::*, keys, remote::Hub, store};
+use crate::{
+    cli::*,
+    keys,
+    remote::{Hub, Token},
+    store,
+};
 use serde_json::{Value, json};
 use std::{path::Path, thread, time::Instant};
 fn scope_error(message: impl std::fmt::Display) -> Error {
@@ -53,8 +58,8 @@ fn hub_origin(input: &str) -> Result<String> {
         keys::hub_url(&format!("https://{input}"))
     }
 }
-pub fn run(home: &Path, a: &Args, cat: &Value) -> Result<()> {
-    if crate::present("AGENTIO_TOKEN") {
+pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Token>) -> Result<()> {
+    if matches!(current, Some(Token::Env(_))) {
         return Err(config(
             "AGENTIO_TOKEN is set, so a stored login would be ignored\nSuggestion: Unset AGENTIO_TOKEN first, or keep using it",
         ));
@@ -72,8 +77,8 @@ pub fn run(home: &Path, a: &Args, cat: &Value) -> Result<()> {
     }
     // Replacement only compares origins. The stored URL never supplies
     // a request path, so a query or fragment cannot hide the device route.
-    if let Some(token) = Hub::stored_token(home)
-        && let Some(current) = keys::decode_token(&token)
+    if let Some(Token::File(token)) = current
+        && let Some(current) = keys::decode_token(token)
         && hub_origin(&current.url).is_ok_and(|origin| origin == url)
     {
         body["replaces"] = token.as_str().into()

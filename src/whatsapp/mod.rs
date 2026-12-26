@@ -58,9 +58,6 @@ struct Client {
     remote: bool,
 }
 impl Client {
-    fn new(home: &Path) -> Result<Self> {
-        Self::target(home, Hub::from_home(home)?)
-    }
     fn target(home: &Path, hub: Option<Hub>) -> Result<Self> {
         if let Some(h) = hub {
             return Ok(Self {
@@ -282,7 +279,9 @@ fn expired(a: &Args) -> Result<()> {
     ))
 }
 pub fn edit_profile(home: &Path, id: &str, to: Option<&str>) -> Result<()> {
-    let client = Client::new(home)?;
+    // Remote edits were already dispatched by Hub::run. A concurrent
+    // login must not redirect this local edit to a different vault.
+    let client = Client::target(home, None)?;
     let path = format!("/v1/profiles/whatsapp/{}", enc(id));
     let failure = |e: Error| {
         if e.0 == "PROFILE_NOT_FOUND" {
