@@ -51,7 +51,7 @@ try{
   const keys="/ui/api/keys",authorize="/ui/api/authorize";
   const listKeys=async()=> (await (await send(keys)).json()).keys;
   const manager=await (await send(keys,"POST",{name:"remote",url,allowedProfiles:"*",
-    canManageProfiles:true,requestsPerMinute:5})).json();
+    canManageProfiles:true,requestsPerMinute:8})).json();
   const management=keys+"/"+manager.key.id;
   const remote=(path:string,method="GET",body?:unknown,token=manager.token)=>fetch(url+"/v1/"+path,{
     method,headers:{authorization:"Bearer "+token,"content-type":"application/json"},
@@ -69,6 +69,17 @@ try{
   assert.equal((await first!).status,200);
   assert((await listKeys())[0].lastUsedAt);
   await busy(async()=>{
+    // A recently used key needs no last-used write. Invalid requests must
+    // finish while this lock is still held, and consume one request each.
+    for(const [route,method,body] of [
+      ["secrets/temp","PUT",{credentials:{}}],
+      ["secrets/demo","PATCH",{name:4}],
+      ["whatsapp/temp","PUT",{credentials:{paired:true}}],
+    ] as const){
+      const reply=await remote("profiles/"+route,method,body);
+      assert.equal(reply.status,400);
+      assert.equal((await reply.json()).code,"INVALID_PARAMS");
+    }
     first=remote("profiles/secrets/temp","PUT",{credentials:{values:{}}});
     await responsive();
     assert.equal((await remote("profiles")).status,200);
@@ -87,7 +98,7 @@ try{
   });
   assert.equal((await first!).status,200);
   assert.equal((await second!).status,403);
-  // Exactly five API calls, including the denied delete.
+  // Exactly eight API calls, including the denied delete.
   assert.equal((await remote("profiles")).status,429);
   assert.equal((await send("/ui/api/profiles/secrets/temp","DELETE")).status,204);
   assert.equal((await send(management,"DELETE")).status,204);

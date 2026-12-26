@@ -274,9 +274,15 @@ impl State {
         let Some(data) = self.data.as_ref() else {
             return error_response(Error("VAULT_LOCKED", "Vault is locked on the hub".into()));
         };
-        let mutation = (path.starts_with("/v1/profiles/")
-            && matches!(method, "PUT" | "PATCH" | "DELETE"))
+        let profile = path
+            .strip_prefix("/v1/profiles/")
+            .map(profile_path)
+            .transpose();
+        let profile_write = matches!(&profile, Ok(Some(target)) if target.action.is_none())
+            && matches!(method, "PUT" | "PATCH" | "DELETE");
+        let mutation = profile_write
             || (path.starts_with("/v1/services/") && matches!(method, "PUT" | "DELETE"));
+        let mut prepared = None;
         let now = chrono::Utc::now();
         let due = |key: &Value| !std::ptr::eq(key, &*LOCAL_OWNER) && touch_due(key, now);
         let cached = request_key(req, data, &self.sessions.token);
@@ -304,7 +310,21 @@ impl State {
                     json!({"code":"RATE_LIMITED","error":format!("More than {limit} requests a minute for this key, try again in a minute")}),
                 );
             }
-            if due(key) || (mutation && manages(key)) {
+            let touch = due(key);
+            // Once lastUsedAt is current, malformed writes need neither
+            // the vault lock nor an audit record. Never resolve a profile
+            // or its permissions here: both can change while queued.
+            if profile_write
+                && manages(key)
+                && !touch
+                && let Ok(Some(target)) = &profile
+            {
+                prepared = Some(match ProfileWrite::parse(req, target) {
+                    Ok(edit) => edit,
+                    Err(e) => return error_response(e),
+                });
+            }
+            if touch || (mutation && manages(key)) {
                 if !waiting && let Some(password) = self.admin.password() {
                     match vault.try_open(password) {
                         Ok(Some(store)) => writer = Some(store),
@@ -359,35 +379,29 @@ impl State {
                 .map(|body| (200, body))
                 .unwrap_or_else(error_response);
         }
-        let profile = match path
-            .strip_prefix("/v1/profiles/")
-            .map(profile_path)
-            .transpose()
-        {
+        let profile = match profile {
             Ok(p) => p,
             Err(e) => return error_response(e),
         };
-        if let Some(ProfilePath {
-            service: svc,
-            name: id,
-            action: None,
-        }) = &profile
-            && matches!(method, "PUT" | "PATCH" | "DELETE")
+        if let Some(target) = &profile
+            && profile_write
         {
             if !manages(key) {
                 return error_response(cannot_manage());
             }
-            let action = match method {
-                "PUT" => "save",
-                "PATCH" => "rename",
-                _ => "delete",
+            let edit = match prepared {
+                Some(edit) => edit,
+                None => match ProfileWrite::parse(req, target) {
+                    Ok(edit) => edit,
+                    Err(e) => return error_response(e),
+                },
             };
-            let result = write_profile(writer, req, svc, id, key, &mut self.sessions);
-            Audit::new(self.json, key, action, svc, id).finish(&result);
-            return match result {
-                Ok(result) => result,
-                Err(e) => error_response(e),
-            };
+            let svc = &target.service;
+            let id = &target.name;
+            let audit = Audit::new(self.json, key, edit.action(), svc, id);
+            let result = write_profile(writer, edit, svc, id, key, &mut self.sessions);
+            audit.finish(&result);
+            return result.unwrap_or_else(error_response);
         }
         if let Some(ProfilePath {
             service: svc,
@@ -937,47 +951,77 @@ fn is_service_id(id: &str) -> bool {
     crate::plugins::identifier(id) && id != "constructor"
 }
 
+enum ProfileWrite {
+    Save {
+        credentials: Value,
+        read_only: Option<bool>,
+        replace_only: bool,
+    },
+    Rename(String),
+    Delete,
+}
+impl ProfileWrite {
+    fn action(&self) -> &'static str {
+        match self {
+            Self::Save { .. } => "save",
+            Self::Rename(_) => "rename",
+            Self::Delete => "delete",
+        }
+    }
+
+    fn parse(req: &Request, target: &ProfilePath<'_>) -> Result<Self> {
+        let svc = &target.service;
+        let id = &target.name;
+        let edit = match req.method().as_str() {
+            "PUT" => {
+                if crate::plugins::session(svc).is_some() {
+                    return Err(invalid(format!(
+                        "{svc} profiles are added by pairing\nSuggestion: Run: agentio {svc} profile add --profile {id}"
+                    )));
+                }
+                let mut body = parse_object(req.body(), false)?;
+                let flag = |k: &str| body.get(k).map(|v| crate::keys::flag(k, v)).transpose();
+                let read_only = flag("readOnly")?;
+                let replace_only = flag("replaceOnly")?.unwrap_or(false);
+                if body["credentials"].as_object().is_none_or(|m| m.is_empty()) {
+                    return Err(invalid("credentials must be a non-empty object"));
+                }
+                Self::Save {
+                    credentials: body["credentials"].take(),
+                    read_only,
+                    replace_only,
+                }
+            }
+            "PATCH" => {
+                let mut body = parse_object(req.body(), false)?;
+                let Value::String(name) = body["name"].take() else {
+                    return Err(invalid("name must be a string"));
+                };
+                Self::Rename(name)
+            }
+            "DELETE" => Self::Delete,
+            _ => return Err(invalid("Unknown profile method")),
+        };
+        Ok(edit)
+    }
+}
+
 fn write_profile(
     writer: Option<Store>,
-    req: &mut Request,
+    edit: ProfileWrite,
     svc: &str,
     id: &str,
     key: &Value,
     sessions: &mut sessions::Sessions,
 ) -> Result<(u16, Value)> {
-    let method = req.method().as_str().to_owned();
-    if crate::plugins::session(svc).is_some() && method == "PUT" {
-        return Err(invalid(format!(
-            "{svc} profiles are added by pairing\nSuggestion: Run: agentio {svc} profile add --profile {id}"
-        )));
-    }
-    let mut body = if method == "DELETE" {
-        Value::Null
-    } else {
-        parse_object(req.body(), false)?
-    };
-    let id = id.to_owned();
-    let svc = svc.to_owned();
     let mut store = writer.ok_or_else(cannot_manage)?;
-    if method == "PUT" {
-        for k in ["readOnly", "replaceOnly"] {
-            if let Some(v) = body.get(k) {
-                crate::keys::flag(k, v)?;
-            }
-        }
-        if body["credentials"].as_object().is_none_or(|m| m.is_empty()) {
-            return Err(invalid("credentials must be a non-empty object"));
-        }
-    } else if method == "PATCH" && !body["name"].is_string() {
-        return Err(invalid("name must be a string"));
-    }
     let kid = key["id"].clone();
-    let profiles = &store.data["config"]["profiles"][&svc];
-    let index = crate::profiles::stored_index(profiles, &id)?;
-    if index.is_none() && method != "PUT" {
-        return Err(crate::profiles::missing(&svc, &id));
+    let profiles = &store.data["config"]["profiles"][svc];
+    let index = crate::profiles::stored_index(profiles, id)?;
+    if index.is_none() && !matches!(edit, ProfileWrite::Save { .. }) {
+        return Err(crate::profiles::missing(svc, id));
     }
-    if index.is_some() && !allowed(key, &svc, &id) {
+    if index.is_some() && !allowed(key, svc, id) {
         return Err(Error(
             "PERMISSION_DENIED",
             format!(
@@ -985,46 +1029,31 @@ fn write_profile(
             ),
         ));
     }
-    if crate::plugins::session(&svc).is_some() {
-        let to = if method == "PATCH" {
-            Some(
-                body["name"]
-                    .as_str()
-                    .ok_or_else(|| invalid("name must be a string"))?,
-            )
-        } else {
-            None
-        };
-        sessions.edit_profile(&mut store, &id, to)?;
-        return Ok(match to {
-            Some(name) => (200, json!({"service":svc,"name":name})),
-            None => (204, Value::Null),
-        });
-    }
-    let response = match method.as_str() {
-        "DELETE" => {
-            crate::profiles::commit_edit(&mut store, &svc, &id, None)?;
-            (204, Value::Null)
-        }
-        "PATCH" => {
-            let to = body["name"]
-                .as_str()
-                .ok_or_else(|| invalid("name must be a string"))?;
-            crate::profiles::commit_edit(&mut store, &svc, &id, Some(to))?;
-            (200, json!({"service":svc,"name":to}))
-        }
-        "PUT" => {
-            if index.is_none() && body["replaceOnly"] == true {
-                return Err(crate::profiles::gone(&svc, &id));
+    let response = match edit {
+        ProfileWrite::Rename(_) | ProfileWrite::Delete => {
+            let to = match &edit {
+                ProfileWrite::Rename(name) => Some(name.as_str()),
+                _ => None,
+            };
+            if crate::plugins::session(svc).is_some() {
+                sessions.edit_profile(&mut store, id, to)?;
+            } else {
+                crate::profiles::commit_edit(&mut store, svc, id, to)?;
             }
-            let ro = crate::profiles::put(
-                &mut store.data,
-                &svc,
-                &id,
-                body["credentials"].take(),
-                body["readOnly"].as_bool(),
-                None,
-            )?;
+            match to {
+                Some(name) => (200, json!({"service":svc,"name":name})),
+                None => (204, Value::Null),
+            }
+        }
+        ProfileWrite::Save {
+            credentials,
+            read_only,
+            replace_only,
+        } => {
+            if index.is_none() && replace_only {
+                return Err(crate::profiles::gone(svc, id));
+            }
+            let ro = crate::profiles::put(&mut store.data, svc, id, credentials, read_only, None)?;
             for k in store.data["config"]
                 .get_mut("apiKeys")
                 .and_then(Value::as_array_mut)
@@ -1043,7 +1072,6 @@ fn write_profile(
             store.save()?;
             (201, json!({"service":svc,"name":id,"readOnly":ro}))
         }
-        _ => return Err(invalid("Unknown profile method")),
     };
     Ok(response)
 }

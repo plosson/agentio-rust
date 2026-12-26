@@ -79,7 +79,8 @@ async function exercise(cmd:string[]){
   const child=spawn(cmd[0],[...cmd.slice(1),"daemon","start","--json","--host","127.0.0.1","--port","0"],{env});
   const timer=setTimeout(()=>child.kill("SIGKILL"),120000);
   const exit=once(child,"exit"),lines=createInterface({input:child.stdout!});
-  child.stderr!.resume();
+  let audit="";
+  child.stderr!.on("data",part=>audit+=part.toString());
   const events:any[]=[];
   try {
     const {url}=JSON.parse((await once(lines,"line"))[0]);
@@ -234,6 +235,20 @@ async function exercise(cmd:string[]){
     await request(api+"uninstalled/new","PUT",{credentials:{sample:true}});
     await request(api+"uninstalled/new","PATCH",{name:"changed"});
     await request(api+"uninstalled/changed","DELETE");
+    // A remote sign-in reads the old credentials before prompting. The
+    // owner can edit, rename or delete that profile while it is waiting.
+    const renewal=api+"secrets/renewal",replacement={replaceOnly:true,credentials:{values:{A:"updated"}}};
+    await request(renewal,"PUT",{credentials:{values:{A:"original"}}});
+    await request(renewal+"/credentials?refresh=false","POST");
+    await request("profiles/secrets/renewal","PATCH",{readOnly:true,description:"edited while signing in"});
+    assert.equal((await request(renewal,"PUT",replacement)).readOnly,true);
+    await request("profiles/secrets/renewal","PATCH",{name:"moved"});
+    assert.equal((await request(renewal,"PUT",replacement)).code,"PROFILE_NOT_FOUND");
+    const moved=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+    assert.equal(moved.credentials.secrets.moved.values.A,"updated");
+    assert.equal(moved.config.profiles.secrets.find(p=>p.name==="moved").description,"edited while signing in");
+    await request("profiles/secrets/moved","DELETE");
+    assert.equal((await request(api+"secrets/moved","PUT",replacement)).code,"PROFILE_NOT_FOUND");
     const one="profiles/secrets/one";
     // Send raw bytes to exercise Request.json() rather than the test client's encoder.
     const bom=Buffer.from("\ufeff");
@@ -279,6 +294,13 @@ async function exercise(cmd:string[]){
     events.push({route:"vault",profiles:saved.config.profiles,
       keys:saved.config.apiKeys.map((k:any)=>k.allowedProfiles),
       credentials:Object.keys(saved.credentials.secrets).sort()});
+    // Compare writes that reached the store, including refused edits.
+    // Malformed bodies fail before the audited operation begins.
+    assert.doesNotMatch(audit,/PRIVATE|agio1[.]/);
+    const writes=audit.split("\n").filter(line=>line.match(/ v1 action=(save|rename|delete) /))
+      .map(line=>line.replace(/^.* v1 /,"").replace(/ key=\S+ /," key=ID "));
+    assert(writes.some(line=>line.includes("profile=secrets/renewal outcome=profile_not_found")));
+    events.push({route:"profile audit",writes});
     return events;
   }finally{
     child.kill();await exit;clearTimeout(timer);rmSync(home,{recursive:true,force:true});
