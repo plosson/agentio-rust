@@ -292,7 +292,9 @@ fn details(id: &str, c: &Value, brand: &str) -> Value {
         .unwrap_or_default();
     let mut out = json!({});
     let account = description.account.trim_matches(crate::cli::js_space);
-    if !account.is_empty() && account.encode_utf16().count() <= 200 {
+    if !account.is_empty()
+        && account.encode_utf16().count() <= crate::plugins::Description::MAX_ACCOUNT
+    {
         out["account"] = account.into()
     }
     if let Some(url) = link(&description.url) {

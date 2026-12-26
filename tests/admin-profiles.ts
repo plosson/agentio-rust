@@ -1,5 +1,6 @@
 import { encryptVault, decryptVault } from "../../src/vault/crypto";
-import { PAGE_SCRIPT, MODEL_SCRIPT } from "../../src/daemon/ui/assets";
+import {version} from "../../package.json";
+import { INDEX_HTML, PAGE_SCRIPT, MODEL_SCRIPT } from "../../src/daemon/ui/assets";
 import { Database } from "bun:sqlite";
 import { strict as assert } from "node:assert";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
@@ -110,6 +111,17 @@ async function exercise(cmd:string[]){
       const screens=PAGE_SCRIPT.slice(PAGE_SCRIPT.indexOf(MODEL_SCRIPT));
       assert(script.includes(screens), "admin browser bundle differs from Bun");
       const metadata=JSON.parse(script.match(/const PLUGIN_METADATA = (.*);/u)![1]);
+      // Compare the entire page including markup, styles and icon. The
+      // distribution installer and spelling of isIpHost differ by build.
+      const nonce=html.match(/<script nonce="([^"]+)">/)![1];
+      assert(response.headers.get("content-security-policy")?.includes("script-src 'nonce-"+nonce+"'"));
+      const normalize=(text:string)=>text
+        .replace(/const INSTALL_COMMAND = .*?;\n/,"")
+        .replace(/const isIpHost = [\s\S]*?const MCP_CMD_PATTERN = /,"const MCP_CMD_PATTERN = ");
+      const template=html.replaceAll(nonce,"__CSP_NONCE__")
+        .replaceAll("?v="+encodeURIComponent(version), "?v=__VERSION__")
+        .replace(/const PLUGIN_METADATA = .*;/,"const PLUGIN_METADATA = __PLUGIN_METADATA__;");
+      assert(normalize(template)===normalize(INDEX_HTML),"served admin page differs from Bun");
       assert(!html.includes("PRIVATE"));
       assert(!html.includes("https://example.test/mcp"));
       assert(!html.includes("</script><b>"));
@@ -147,10 +159,19 @@ async function exercise(cmd:string[]){
     delete mixed.config.profiles.sql; // Keep database creation isolated to the checks below.
     mixed.config.profiles.secrets.push({}, {name:null}, {name:42}, {name:false,readOnly:true}, {name:["group"]});
     mixed.credentials.secrets["42"]={values:{A:"PRIVATE"}};
+    mixed.config.profiles.elastic=["array","string","long","custom"];
+    mixed.credentials.elastic={
+      array:[{apiKey:"PRIVATE"},null],string:"🌿a",long:"x".repeat(256),
+      custom:{cloud:{apiKey:"PRIVATE"},"10":{},"2":{}}
+    };
     writeFileSync(path,await encryptVault(JSON.stringify(mixed),phrase));
     await request("profiles");
-    await request("status?test=false");
-    await request("status?test=true");
+    const preview=await request("status?test=false");
+    assert.deepEqual(preview.services.elastic.map(row=>row.account),
+      ["0 · 1","0 · 1 · 2",undefined,"2 · 10 · cloud"]);
+    const checked=await request("status?test=true");
+    assert.deepEqual(checked.services.elastic.map(row=>row.account),
+      preview.services.elastic.map(row=>row.account));
     await request("profiles/secrets/one/status");
     await request("profiles/secrets/42/status");
     await request("profiles/secrets/group/status");

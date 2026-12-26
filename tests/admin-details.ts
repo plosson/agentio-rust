@@ -19,7 +19,10 @@ for(const plugin of SERVICE_PLUGINS){
     case "picsi":cases.push({email:"",name:"fallback"},{email:123,name:"ignored"},credentials);break;
     case "recommand":cases.push({environment:"sandbox",teamName:17},credentials);break;
     case "secrets":cases.push({values:{PRIVATE:"PRIVATE"}},{values:{a:"a",b:"b",c:123}});break;
-    case "elastic":cases.push({kibana:{url:"https://kibana.test"},custom:{value:"PRIVATE"}},{elasticsearch:{url:"https://example.test"},kibana:{url:"https://site.test"},cloud:{apiKey:"PRIVATE"}});break;
+    case "elastic":cases.push(
+      ["PRIVATE",null],"🌿a","x".repeat(42),"x".repeat(43),Array(200).fill("PRIVATE"),
+      {'' :{}, '03':{},'2':{},'10':{},cloud:{}},
+      {kibana:{url:"https://kibana.test"},custom:{value:"PRIVATE"}},{elasticsearch:{url:"https://example.test"},kibana:{url:"https://site.test"},cloud:{apiKey:"PRIVATE"}});break;
     case "pagerio":cases.push({url:"https://example.test/PRIVATE"});break;
     case "notes":cases.push({baseUrl:"\ufeffhttps://example.test/trim\ufeff"},{baseUrl:"javascript:PRIVATE"},{baseUrl:"https://user:PRIVATE@example.test"},{baseUrl:"https://example.test/"+ "x".repeat(401)},credentials);break;
     case "claude":case "chatgpt":cases.push({kind:"apiKey",apiKey:"PRIVATE"},credentials);break;

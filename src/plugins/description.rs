@@ -1,7 +1,7 @@
 //! Optional native profile hooks. Only these two public fields may reach
 //! the dashboard. The host checks lengths and links after running a hook.
 use crate::{
-    cli::{js_field, js_label, js_truthy},
+    cli::{js_field, js_index, js_label, js_truthy},
     google::text,
 };
 use serde_json::Value;
@@ -13,6 +13,8 @@ pub(crate) struct Description {
 }
 
 impl Description {
+    pub const MAX_ACCOUNT: usize = 200;
+
     pub fn account(account: impl Into<String>) -> Self {
         Self {
             account: account.into(),
@@ -93,13 +95,24 @@ pub fn higgsfield(c: &Value) -> Description {
 }
 
 pub fn elastic(c: &Value) -> Description {
-    let account = c
-        .as_object()
-        .into_iter()
-        .flat_map(|m| m.keys())
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join(" · ");
+    // Object.keys also enumerates imported arrays and strings. Only
+    // generate indices up to the dashboard limit, never copy their values.
+    let indexed = |count: usize| {
+        (0..count.min(Description::MAX_ACCOUNT + 1))
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let account = match c {
+        Value::Array(values) => indexed(values.len()),
+        Value::String(s) => indexed(s.encode_utf16().take(Description::MAX_ACCOUNT + 1).count()),
+        Value::Object(fields) if fields.len() <= Description::MAX_ACCOUNT => {
+            let mut keys = fields.keys().map(String::as_str).collect::<Vec<_>>();
+            keys.sort_by_key(|key| js_index(key));
+            keys.join(" · ")
+        }
+        _ => String::new(),
+    };
     let service = if c["elasticsearch"]["url"].is_null() {
         "kibana"
     } else {

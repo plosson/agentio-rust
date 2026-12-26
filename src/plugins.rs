@@ -5,7 +5,7 @@ pub(crate) mod github_vault;
 use crate::google::text;
 use crate::profiles::Detail;
 use crate::{cli::*, elastic, memory, notes, profiles, remote::Hub, secrets, store::Store, vault};
-use description::Description;
+pub(crate) use description::Description;
 use serde_json::Value;
 use std::path::Path;
 
