@@ -45,6 +45,19 @@ const directoryPages:Record<string,unknown>={
 };
 let directoryCase="",breakFull=false;
 let spacesPage:unknown;
+const peopleCases:Record<string,unknown>={
+  richprofile:{names:[{displayName:42}],emailAddresses:[{value:["a","b"]}],phoneNumbers:[{value:123},{value:"456"},{value:0}],photos:[{url:true}],locations:[{value:12}],organizations:[{title:5,department:["A","B"],name:"Acme"},{}]},
+  badphones:{names:[{displayName:"bad"}],phoneNumbers:{}},
+  badorgs:{organizations:[null]},badlocation:{locations:"No"},
+  nullphone:{phoneNumbers:[null]},nullarea:{locations:[null]},
+  emptyperson:{names:[],phoneNumbers:[{value:"123"}],organizations:[]},
+};
+const memberCases:Record<string,unknown[]>={
+  baduser:[{member:{name:"users/2"}},{member:{name:42}}],
+  mixeduser:[{member:{name:42}},null],
+  typedmembers:[{member:{name:"other",displayName:3},state:42},{member:{name:"users/richprofile",type:"BOT"},state:["A","B"]}],
+  badprofile:[{member:{name:"users/badphones",displayName:"fallback"}}],
+};
 const pageCases:Record<string,unknown>={
   nullpage:null,stringpage:"ab",numericpage:42,emptyrows:false,
 };
@@ -213,6 +226,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       pending--;
       return id==="32"?fail(404):Response.json(person(id,"User"+id));
     }
+    if(Object.hasOwn(peopleCases,id))return Response.json(peopleCases[id]);
     if(id==="typedperson")return Response.json({names:[{displayName:42}],emailAddresses:[{value:null}]});
     if(id==="broken")return new Response("bad json");
     if(id==="email")return Response.json({emailAddresses:[{value:"user@example.org"}]});
@@ -231,9 +245,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.endsWith("/spaces"))return Response.json(q.has("pageToken")?{spaces:[room]}:{spaces:[{name:"spaces/dm",spaceType:"DIRECT_MESSAGE",type:"ROOM"}],nextPageToken:"next"});
   if(Object.hasOwn(messageCases,path.split("/").pop()!) && !path.includes("/messages/"))return Response.json(room);
+  if(Object.hasOwn(memberCases,path.split("/").pop()!))return Response.json(room);
+  if(path.endsWith("/typedspace"))return Response.json({name:123});
   if(path.endsWith("/tokenpage")||path.endsWith("/samepage")||Object.hasOwn(pageCases,path.split("/").pop()!))return Response.json(room);
   if(path.endsWith("/members")){
     const key=path.split("/").at(-2)!;
+    if(Object.hasOwn(memberCases,key))return Response.json({memberships:memberCases[key]});
     if(key==="tokenpage" && !q.has("pageToken"))return Response.json({nextPageToken:43});
     if(Object.hasOwn(pageCases,key))return Response.json(pageCases[key]===null?null:{memberships:pageCases[key]});
   }
@@ -342,6 +359,32 @@ async function check(args:string[],options:any={},seed:any=null){
   count++;
 }
 try{
+  for(const key of Object.keys(peopleCases))await check(["user",key]);
+  for(const key of Object.keys(memberCases))await check(["members","--space",key]);
+  await check(["list","--space","typedspace"]);
+  for(const space of [
+    {name:"team",displayName:"Project Team"},
+    {name:"spaces/team",displayName:42,spaceDetails:{description:12}},
+    {name:42,displayName:"Project Team"},
+    {name:"spaces/team",displayName:"Project Team",spaceDetails:{description:["Project","Team"]}},
+    {name:"spaces/team",displayName:"Project Team",spaceType:"GROUP_CHAT"},
+  ]){
+    spacesPage={spaces:[space]};
+    await check(["spaces"]);
+    await check(["spaces","--filter","project"]);
+    await check(["list","--space","Project Team"]);
+    await check(["send","--space","Project Team","hello"]);
+  }
+  // The first display-name match wins, even with conflicting later entries.
+  spacesPage={spaces:[
+    {name:"spaces/team",displayName:"Équipe Produit"},
+    {name:"spaces/other",displayName:"équipe produit"},
+    {name:"spaces/invalid",displayName:42},
+  ]};
+  await check(["send","--space"," ÉQUIPE PRODUIT ","--thread","spaces/team/threads/abc","hello"]);
+  await check(["members","--space","équipe produit"]);
+  await check(["get","spaces/team/messages/m1","--space","Équipe Produit"]);
+  spacesPage=undefined;
   for(const key of ["missingbody","falsebody"])await check(["get",key,"--space","team"]);
   for(const key of Object.keys(messageCases)){
     for(const args of [["get",key,"--space","team"],["list","--space",key]]){

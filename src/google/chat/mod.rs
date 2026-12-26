@@ -120,14 +120,27 @@ fn space(api: &Client, raw: &str) -> Result<String> {
     if !matches!(name, "." | "..")
         && api
             .request("GET", &format!("/spaces/{}", enc(name)), Value::Null)
-            .is_ok_and(|v| !text(&v, "name").is_empty())
+            .is_ok_and(|v| js_truthy(&v["name"]))
     {
         return Ok(name.to_owned());
     }
     let (list, _) = pages(api, "/spaces", "spaces", vec![], f64::INFINITY, 100)?;
-    list.iter().find(|v|directory::display(v).to_lowercase()==name.to_lowercase())
-        .and_then(|v|text(v,"name").strip_prefix("spaces/")).map(String::from)
-        .ok_or_else(||Error("NOT_FOUND",format!("Space not found: \"{name}\"\nSuggestion: Use \"agentio gchat spaces\" to list available spaces")))
+    let target = name.to_lowercase();
+    for row in list {
+        if directory::lower_display(&row)? == target {
+            let id = directory::space_id(&row, "match.name.replace")?;
+            if !matches!(id.as_str(), "" | "." | "..") {
+                return Ok(id);
+            }
+            break;
+        }
+    }
+    Err(Error(
+        "NOT_FOUND",
+        format!(
+            "Space not found: \"{name}\"\nSuggestion: Use \"agentio gchat spaces\" to list available spaces"
+        ),
+    ))
 }
 fn child(space: &str, collection: &str, raw: &str) -> Result<String> {
     let (label, title) = if collection == "messages" {

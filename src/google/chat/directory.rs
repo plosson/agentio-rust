@@ -263,6 +263,15 @@ fn person(
         // A transport failure or undecodable success is not a directory miss.
         _ => return None,
     };
+    // People maps these optional arrays before consulting the directory.
+    // A malformed list fails the profile lookup even if it includes a name.
+    if let Some(v) = &result {
+        for key in ["phoneNumbers", "organizations", "locations"] {
+            if !v[key].is_null() && v[key].as_array()?.iter().any(Value::is_null) {
+                return None;
+            }
+        }
+    }
     if result.as_ref().is_none_or(|v| user(v).is_none())
         && let Some(data) = fallback.get_or_init(|| directory(ctx, api, false).ok())
         && data["users"][&name].is_object()
@@ -279,13 +288,14 @@ fn person(
 fn organization(o: &Value) -> String {
     ["title", "department", "name"]
         .iter()
-        .filter_map(|k| nonempty(o, k))
+        .filter(|&&k| js_truthy(&o[k]))
+        .map(|k| js_field(o, k))
         .collect::<Vec<_>>()
         .join(" · ")
 }
 fn print_person(p: &Value) {
     for (key, label) in [("name", "ID"), ("displayName", "Name"), ("email", "Email")] {
-        opt(p, key, label);
+        optional_field(p, key, label);
     }
     for (k, label) in [("phoneNumbers", "Phone"), ("locations", "Location")] {
         if k == "locations" && !items(p, "organizations").is_empty() {
@@ -299,13 +309,14 @@ fn print_person(p: &Value) {
         }
         let values = items(p, k)
             .iter()
-            .filter_map(|x| nonempty(x, "value"))
+            .filter(|x| js_truthy(&x["value"]))
+            .map(|x| js_field(x, "value"))
             .collect::<Vec<_>>();
         if !values.is_empty() {
             println!("{label}: {}", values.join(", "));
         }
     }
-    opt(p, "photoUrl", "Photo");
+    optional_field(p, "photoUrl", "Photo");
 }
 fn members(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
     let sid = space(api, ctx.args.get("space").unwrap_or_default())?;
@@ -321,11 +332,19 @@ fn members(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
         let error = malformed("null is not an object (evaluating 'm.member')");
         return Err(api_error((0, error), "list members", SPACE_HINT));
     }
-    let names = rows
-        .iter()
-        .filter_map(|row| nonempty(&row["member"], "name"))
-        .filter(|name| name.starts_with("users/"))
-        .collect::<Vec<_>>();
+    let mut names = Vec::new();
+    for row in &rows {
+        let name = &row["member"]["name"];
+        if js_truthy(name) {
+            let name = name.as_str().ok_or_else(|| {
+                let err = response::invalid_method("n.startsWith", r#""users/""#);
+                api_error((0, err), "list members", SPACE_HINT)
+            })?;
+            if name.starts_with("users/") {
+                names.push(name);
+            }
+        }
+    }
     let fallback = OnceLock::new();
     let profiles = lookup_people(&names, |name| person(ctx, people, name, &fallback));
     if rows.is_empty() {
@@ -338,14 +357,14 @@ fn members(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
         let name = text(member, "name");
         let profile = profiles.get(name);
         let label = if name.is_empty() {
-            "(unknown)"
+            "(unknown)".to_owned()
         } else {
-            nonempty(profile.unwrap_or(member), "displayName").unwrap_or(name)
+            field_or(profile.unwrap_or(member), "displayName", name)
         };
         let p = profile.unwrap_or(&Value::Null);
         print!("[{}] {label}", i + 1);
-        if let Some(email) = nonempty(p, "email") {
-            print!(" <{email}>");
+        if js_truthy(&p["email"]) {
+            print!(" <{}>", js_field(p, "email"));
         }
         if r["role"] == "ROLE_MANAGER" {
             print!(" [MANAGER]");
@@ -353,8 +372,8 @@ fn members(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
         if member["type"] == "BOT" {
             print!(" [BOT]");
         }
-        let state = nonempty(r, "state").unwrap_or("MEMBERSHIP_STATE_UNSPECIFIED");
-        if state != "JOINED" {
+        if r["state"] != "JOINED" {
+            let state = field_or(r, "state", "MEMBERSHIP_STATE_UNSPECIFIED");
             print!(" [{state}]");
         }
         println!();
@@ -368,8 +387,23 @@ fn members(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn display(r: &Value) -> &str {
-    nonempty(r, "displayName").unwrap_or("Unnamed")
+pub(super) fn lower_display(r: &Value) -> Result<String> {
+    if !js_truthy(&r["displayName"]) {
+        return Ok("unnamed".into());
+    }
+    r["displayName"]
+        .as_str()
+        .map(str::to_lowercase)
+        .ok_or_else(|| malformed(&response::invalid_method("s.displayName.toLowerCase", "").1))
+}
+pub(super) fn space_id(r: &Value, method: &str) -> Result<String> {
+    if !js_truthy(&r["name"]) {
+        return Ok(String::new());
+    }
+    r["name"]
+        .as_str()
+        .map(|name| name.replacen("spaces/", "", 1))
+        .ok_or_else(|| malformed(&response::invalid_method(method, r#""spaces/", """#).1))
 }
 fn direct(ctx: &Context, api: &Client, people: &Client, input: &str) -> Result<Value> {
     let mut dir = directory(ctx, people, false);
@@ -456,11 +490,22 @@ pub(super) fn run(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
             let rows = if let Some(input) = a.get("with").filter(|s| !s.is_empty()) {
                 vec![direct(ctx, api, people, input)?]
             } else {
-                let (mut rows, _) = pages(api, "/spaces", "spaces", vec![], f64::INFINITY, 100)?;
-                if let Some(filter) = a.get("filter") {
-                    rows.retain(|v| display(v).to_lowercase().contains(&filter.to_lowercase()));
+                let (rows, _) = pages(api, "/spaces", "spaces", vec![], f64::INFINITY, 100)?;
+                if let Some(filter) = a
+                    .get("filter")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_lowercase)
+                {
+                    let mut matches = Vec::new();
+                    for row in rows {
+                        if lower_display(&row)?.contains(&filter) {
+                            matches.push(row);
+                        }
+                    }
+                    matches
+                } else {
+                    rows
                 }
-                rows
             };
             if rows.is_empty() {
                 println!("No spaces found");
@@ -475,13 +520,15 @@ pub(super) fn run(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
                 } else {
                     "ROOM"
                 };
-                let desc = nonempty(&r["spaceDetails"], "description")
-                    .map(|s| format!("  - {s}"))
-                    .unwrap_or_default();
+                let desc = if js_truthy(&r["spaceDetails"]["description"]) {
+                    format!("  - {}", js_field(&r["spaceDetails"], "description"))
+                } else {
+                    String::new()
+                };
                 println!(
                     "[{kind}] {}  {}{desc}",
-                    text(&r, "name").trim_start_matches("spaces/"),
-                    display(&r)
+                    space_id(&r, "space.name.replace")?,
+                    field_or(&r, "displayName", "Unnamed")
                 );
             }
         }
