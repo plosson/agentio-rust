@@ -84,7 +84,7 @@ COPY tests tests
 
 # Browser integration tests run offline with disposable daemon and browser profiles.
 FROM debian:trixie-slim AS ui-browser
-RUN apt-get update && apt-get install -y --no-install-recommends chromium chromium-driver python3-selenium && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends chromium chromium-driver python3-selenium poppler-utils && rm -rf /var/lib/apt/lists/*
 
 FROM build AS browser-tests
 RUN cargo test --release --locked --offline --no-run --message-format=json > /tmp/artifacts && \

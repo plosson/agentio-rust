@@ -1,4 +1,6 @@
 use super::*;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -41,26 +43,61 @@ fn page(m: &Value, body: &str) -> String {
 }
 
 pub(super) fn export(m: &Value, body: &str, output: &str) -> Result<()> {
-    let binary=[
+    let binary = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
         "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
         "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-        "/usr/bin/google-chrome","/usr/bin/google-chrome-stable","/usr/bin/chromium",
-        "/usr/bin/chromium-browser","/snap/bin/chromium","/usr/bin/microsoft-edge","/usr/bin/brave-browser",
-    ].into_iter().find(|p|Path::new(p).is_file()).ok_or_else(||Error("NOT_FOUND","Chrome/Chromium not found\nSuggestion: Install Google Chrome, Chromium, or Microsoft Edge".into()))?;
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/snap/bin/chromium",
+        "/usr/bin/microsoft-edge",
+        "/usr/bin/brave-browser",
+    ]
+    .into_iter()
+    .find(|p| paths::executable(Path::new(p)))
+    .ok_or_else(|| {
+        Error(
+            "NOT_FOUND",
+            "Chrome/Chromium not found\nSuggestion: Install Google Chrome, Chromium, or Microsoft Edge".into(),
+        )
+    })?;
     let tmp = paths::private_tempdir("agentio-gmail-")?;
     let html = tmp.path().join("message.html");
-    let pdf = tmp.path().join("message.pdf");
+    // Chrome can exit successfully without finishing its output. Stage on
+    // the destination filesystem so even a large PDF can be renamed in place.
+    let dest = std::path::absolute(output)?;
+    let parent = paths::output_parent(&dest)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let staging = paths::private_tempdir_in(parent, ".agentio-pdf-")?;
+    let pdf = staging.path().join("message.pdf");
     fs::write(&html, page(m, body))?;
     let mut cmd = std::process::Command::new(binary);
-    cmd.args(["--headless=new", "--disable-gpu", "--no-pdf-header-footer"])
-        .arg(format!(
-            "--user-data-dir={}",
-            tmp.path().join("profile").display()
-        ))
-        .arg(format!("--print-to-pdf={}", pdf.display()))
-        .arg(&html);
+    for key in std::env::vars_os().map(|(key, _)| key) {
+        if key.to_string_lossy().starts_with("AGENTIO_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.args([
+        "--headless=new",
+        "--disable-gpu",
+        "--no-pdf-header-footer",
+        "--no-first-run",
+        "--disable-background-networking",
+        "--disable-extensions",
+        "--disable-sync",
+    ])
+    .arg(format!(
+        "--user-data-dir={}",
+        tmp.path().join("profile").display()
+    ))
+    .arg(format!("--print-to-pdf={}", pdf.display()))
+    .arg(&html);
     // Only the test executable runs Chromium as root in an isolated container.
     #[cfg(test)]
     if Path::new("/.dockerenv").exists() {
@@ -74,13 +111,31 @@ pub(super) fn export(m: &Value, body: &str, output: &str) -> Result<()> {
             format!("Chrome failed: {}", String::from_utf8_lossy(&out.stderr)),
         ));
     }
-    let bytes =
-        fs::read(pdf).map_err(|_| Error("API_ERROR", "Chrome did not produce a PDF".into()))?;
-    if !bytes.starts_with(b"%PDF-") {
+    publish_pdf(&pdf, &dest)?;
+    println!("Exported to {output}");
+    Ok(())
+}
+
+fn publish_pdf(pdf: &Path, dest: &Path) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pdf)
+        .map_err(|_| Error("API_ERROR", "Chrome did not produce a PDF".into()))?;
+    let mut header = [0; 5];
+    let mut tail = [0; 32];
+    if file.metadata()?.len() < tail.len() as u64 {
         return Err(Error("API_ERROR", "Chrome produced an invalid PDF".into()));
     }
-    crate::store::private(&std::path::absolute(output)?, &bytes, false)?;
-    println!("Exported to {output}");
+    file.read_exact(&mut header)?;
+    file.seek(SeekFrom::End(-(tail.len() as i64)))?;
+    file.read_exact(&mut tail)?;
+    if &header != b"%PDF-" || !tail.trim_ascii_end().ends_with(b"%%EOF") {
+        return Err(Error("API_ERROR", "Chrome produced an invalid PDF".into()));
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.sync_all()?;
+    fs::rename(pdf, dest)?;
     Ok(())
 }
 
@@ -90,12 +145,112 @@ pub(super) fn export(m: &Value, body: &str, output: &str) -> Result<()> {
 fn print_gmail_pdf() {
     assert!(Path::new("/.dockerenv").exists());
     let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("Saved mail/Résumé.pdf");
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/gmail/v1/users/me", server.server_addr());
+    let body = r#"<!doctype html><html><BODY class="message"><p>Invoice 1842</p><script>document.write("Unwanted script")</script></BODY></html>"#;
+    let message = json!({
+        "id":"demo","threadId":"thread",
+        "payload":{
+            "mimeType":"multipart/alternative",
+            "headers":[
+                {"name":"From","value":"Ada <ada@example.org>"},
+                {"name":"To","value":"sam@example.org, kim@example.org"},
+                {"name":"Date","value":"1 Jun 2026"},
+                {"name":"Subject","value":"Orders & Billing"}
+            ],
+            "parts":[
+                {"mimeType":"text/plain","body":{"data":URL64.encode("Plain fallback")}},
+                {"mimeType":"text/html","body":{"data":URL64.encode(body)}}
+            ]
+        }
+    });
+    let provider = std::thread::spawn(move || {
+        let request = server
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.method(), &tiny_http::Method::Get);
+        assert_eq!(
+            request.url(),
+            "/gmail/v1/users/me/messages/demo?format=full"
+        );
+        assert!(
+            request
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("Authorization")
+                    && h.value.as_str() == "Bearer synthetic-google-token")
+        );
+        request
+            .respond(
+                tiny_http::Response::from_string(message.to_string()).with_header(
+                    "Content-Type: application/json"
+                        .parse::<tiny_http::Header>()
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+    });
+    let mut args = Args::parse(
+        &crate::catalog::load(),
+        &[
+            "gmail",
+            "export",
+            "demo",
+            "--output",
+            dest.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    crate::plugins::prepare(&mut args).unwrap();
+    let context = Context {
+        remote: false,
+        service: "gmail",
+        profile: "demo",
+        read_only: true,
+        args: &args,
+        credentials: &json!({"access_token":"synthetic-google-token"}),
+    };
+    execute(&context, &Client::new(&context, &base)).unwrap();
+    provider.join().unwrap();
+    let extracted = std::process::Command::new("pdftotext")
+        .arg(&dest)
+        .arg("-")
+        .output()
+        .unwrap();
+    assert!(extracted.status.success());
+    let text = String::from_utf8(extracted.stdout).unwrap();
+    // PDF text extraction infers spacing from glyph positions.
+    let text = text.split_whitespace().collect::<String>();
+    for field in [
+        "Orders & Billing",
+        "Ada <ada@example.org>",
+        "sam@example.org, kim@example.org",
+        "1 Jun 2026",
+        "Invoice 1842",
+    ] {
+        assert!(text.contains(&field.replace(' ', "")), "{text}");
+    }
+    assert!(text.find("Orders&Billing") < text.find("Invoice1842"));
+    assert!(!text.contains("Plainfallback") && !text.contains("Unwantedscript"));
+    assert_eq!(dest.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn incomplete_pdf_preserves_previous_export() {
+    let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("out.pdf");
-    let m = json!({"payload":{"headers":[{"name":"From","value":"Ada <ada@example.org>"},{"name":"Subject","value":"A & B"}]}});
-    let body = "<!doctype html><html><BODY class='message'><p>Hello</p></BODY></html>";
-    let html = page(&m, body);
-    assert!(html.contains("Ada &lt;ada@example.org&gt;"));
-    assert!(html.find("A &amp; B").unwrap() < html.find("<p>Hello").unwrap());
-    export(&m, body, dest.to_str().unwrap()).unwrap();
-    assert!(fs::read(dest).unwrap().starts_with(b"%PDF-"));
+    let pdf = dir.path().join("partial.pdf");
+    fs::write(&dest, "previous").unwrap();
+    for contents in [
+        "",
+        "%PDF-1.4\ntruncated file without a trailer",
+        "not a PDF even with an end marker\n%%EOF",
+    ] {
+        fs::write(&pdf, contents).unwrap();
+        assert!(publish_pdf(&pdf, &dest).is_err());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "previous");
+    }
 }
