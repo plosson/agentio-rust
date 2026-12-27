@@ -4,10 +4,68 @@ use aes_gcm::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use scrypt::{Params, scrypt};
+use std::cell::RefCell;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 const PREFIX: &str = "agentio-vault:2:";
 const COST: [u8; 3] = [17, 8, 1];
+
+// Only the hub's owner thread keeps a key. Browser password checks run on
+// separate threads and always authenticate the vault independently.
+struct ProvenKey {
+    password: Zeroizing<String>,
+    salt: [u8; 32],
+    key: Zeroizing<[u8; 32]>,
+}
+
+thread_local! {
+    static HUB_KEY: RefCell<Option<ProvenKey>> = const { RefCell::new(None) };
+    static HUB_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn clear_hub_key() {
+    HUB_KEY.with_borrow_mut(|slot| *slot = None);
+}
+
+pub(crate) fn with_hub_cache<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            clear_hub_key();
+            HUB_ACTIVE.set(false);
+        }
+    }
+    assert!(!HUB_ACTIVE.replace(true));
+    let _reset = Reset;
+    run()
+}
+
+// Only cache the current v2 parameters. Opening an older vault must never
+// let its derivation carry over to a new write with different parameters.
+fn cached(password: &str, salt: Option<&[u8]>) -> Option<([u8; 32], Zeroizing<[u8; 32]>)> {
+    HUB_KEY.with_borrow(|slot| {
+        let saved = slot.as_ref()?;
+        if salt.is_some_and(|s| s != saved.salt)
+            || !bool::from(saved.password.as_bytes().ct_eq(password.as_bytes()))
+        {
+            return None;
+        }
+        Some((saved.salt, saved.key.clone()))
+    })
+}
+
+fn remember(password: &str, salt: &[u8], key: &Zeroizing<[u8; 32]>) {
+    if HUB_ACTIVE.get() {
+        HUB_KEY.with_borrow_mut(|slot| {
+            *slot = Some(ProvenKey {
+                password: Zeroizing::new(password.to_owned()),
+                salt: salt.try_into().unwrap(),
+                key: key.clone(),
+            });
+        });
+    }
+}
 
 fn derive(password: &str, salt: &[u8], log_n: u8) -> Zeroizing<[u8; 32]> {
     let mut key = Zeroizing::new([0; 32]);
@@ -44,23 +102,43 @@ pub fn open(encoded: &str, password: &str) -> Result<Zeroizing<Vec<u8>>, OpenErr
     if msg.len() <= 16 {
         return Err(Malformed);
     }
-    let key = derive(password, salt, log_n);
+    let hit = if header == COST {
+        cached(password, Some(salt))
+    } else {
+        None
+    };
+    let reuse = hit.is_some();
+    let key = hit
+        .map(|(_, key)| key)
+        .unwrap_or_else(|| derive(password, salt, log_n));
     let payload = Payload { msg, aad: header };
     let plain = if v2.is_some() {
         Aes256Gcm::new((&*key).into()).decrypt(iv.into(), payload)
     } else {
         AesGcm::<aes_gcm::aes::Aes256, U16>::new((&*key).into()).decrypt(iv.into(), payload)
     };
-    plain
-        .map(Zeroizing::new)
-        .map_err(|_| OpenError::Authentication)
+    let plain = Zeroizing::new(plain.map_err(|_| OpenError::Authentication)?);
+    if header != COST {
+        // An external writer may replace the file at the same path.
+        clear_hub_key();
+    } else if !reuse {
+        remember(password, salt, &key);
+    }
+    Ok(plain)
 }
 
 pub fn encrypt(msg: &[u8], password: &str) -> String {
     let mut bytes = vec![0; 47];
     bytes[..3].copy_from_slice(&COST);
-    OsRng.fill_bytes(&mut bytes[3..]);
-    let key = derive(password, &bytes[3..35], COST[0]);
+    let (salt, key) = cached(password, None).unwrap_or_else(|| {
+        let mut salt = [0; 32];
+        OsRng.fill_bytes(&mut salt);
+        let key = derive(password, &salt, COST[0]);
+        remember(password, &salt, &key);
+        (salt, key)
+    });
+    bytes[3..35].copy_from_slice(&salt);
+    OsRng.fill_bytes(&mut bytes[35..]);
     let sealed = Aes256Gcm::new((&*key).into())
         .encrypt((&bytes[35..]).into(), Payload { msg, aad: &COST })
         .unwrap();
@@ -78,6 +156,46 @@ pub fn random_key() -> String {
 mod tests {
     use super::*;
     #[test]
+    fn hub_key_is_scoped_to_the_owner_and_authenticated_vault() {
+        let first = encrypt(b"original", "fixture");
+        let raw = STANDARD
+            .decode(first.strip_prefix(PREFIX).unwrap())
+            .unwrap();
+        let salt = &raw[3..35];
+        assert!(cached("fixture", None).is_none());
+        with_hub_cache(|| {
+            assert!(decrypt(&first, "wrong").is_none());
+            assert!(cached("wrong", None).is_none());
+            assert_eq!(decrypt(&first, "fixture").unwrap().as_slice(), b"original");
+            assert!(cached("fixture", Some(salt)).is_some());
+            assert!(cached("fixture", Some(&[0; 32])).is_none());
+            assert!(cached("different", None).is_none());
+            std::thread::spawn(|| assert!(cached("fixture", None).is_none()))
+                .join()
+                .unwrap();
+            let mut damaged = raw.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            assert!(decrypt(&format!("{PREFIX}{}", STANDARD.encode(damaged)), "fixture").is_none());
+            assert!(cached("fixture", Some(salt)).is_some());
+            let next = encrypt(b"edited", "fixture");
+            let bytes = STANDARD.decode(next.strip_prefix(PREFIX).unwrap()).unwrap();
+            assert_eq!(&bytes[..35], &raw[..35]);
+            assert_ne!(&bytes[35..47], &raw[35..47]);
+            clear_hub_key();
+            assert!(cached("fixture", None).is_none());
+            assert_eq!(decrypt(&next, "fixture").unwrap().as_slice(), b"edited");
+            let changed = encrypt(b"rotated", "new fixture");
+            assert!(cached("fixture", None).is_none());
+            assert!(cached("new fixture", None).is_some());
+            assert_eq!(
+                decrypt(&changed, "new fixture").unwrap().as_slice(),
+                b"rotated"
+            );
+        });
+        assert!(cached("new fixture", None).is_none());
+    }
+
+    #[test]
     fn legacy_reader() {
         let salt = [1; 32];
         let iv = [2; 16];
@@ -85,7 +203,11 @@ mod tests {
         let cipher = AesGcm::<aes_gcm::aes::Aes256, U16>::new((&*key).into());
         let sealed = cipher.encrypt((&iv).into(), b"payload".as_slice()).unwrap();
         let blob = STANDARD.encode([salt.as_slice(), iv.as_slice(), &sealed].concat());
-        assert_eq!(decrypt(&blob, "fixture").unwrap().as_slice(), b"payload");
+        with_hub_cache(|| {
+            remember("fixture", &[2; 32], &key);
+            assert_eq!(decrypt(&blob, "fixture").unwrap().as_slice(), b"payload");
+            assert!(cached("fixture", None).is_none());
+        });
     }
     #[test]
     fn reject_invalid_cost_and_short_payload() {

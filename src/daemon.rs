@@ -549,10 +549,6 @@ pub fn run(
     cat: &Value,
     password: Option<zeroize::Zeroizing<String>>,
 ) -> Result<()> {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
     let json = a.has("json");
     if a.path[1] == "status" {
         client::status(home, json);
@@ -564,6 +560,21 @@ pub fn run(
             "No vault configured\nSuggestion: Run: agentio vault init".into(),
         )
     })?;
+    crate::crypto::with_hub_cache(|| serve(home, path, a, cat, password))
+}
+
+fn serve(
+    home: &Path,
+    path: &str,
+    a: &Args,
+    cat: &Value,
+    password: Option<zeroize::Zeroizing<String>>,
+) -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let json = a.has("json");
     let (host, port) = address::resolve(a)?;
     let stopping = Arc::new(AtomicUsize::new(0));
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
