@@ -81,6 +81,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   if(mode==="error-object")return Response.json({errors:"not allowed"},{status:403});
   if(mode==="mixed")return Response.json({errors:["a,b",null,42,["nested",false],{}]},{status:400});
   if(mode==="html")return new Response("<html>");
+  if(mode==="204"||mode==="205")return new Response(null,{status:Number(mode)});
   if(mode==="blank-ok")return new Response("");
   if(mode==="plain")return new Response("Forum error",{status:500});
   if(mode==="blank")return new Response("",{status:404});
@@ -179,7 +180,7 @@ assert.equal(large.requests.length,2);
 assert.equal(large.out.match(/\[Post #/g)?.length,300);
 for(const args of [["discourse","profile","list"],["profile","list","discourse"],["status","--json"]])await compare(args);
 for(const args of [["categories"],["list"],["get","7"]]){
-  for(const scenario of ["","empty","categories-denied","401","403","404","429","500","plain","unknown","blank"]){
+  for(const scenario of ["","empty","categories-denied","204","205","401","403","404","429","500","plain","unknown","blank"]){
     await compare(["discourse",...args],scenario);
   }
 }

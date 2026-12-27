@@ -90,6 +90,11 @@ impl<'a> Client<'a> {
             return Err(Error(crate::services::http_code(status), message));
         }
         let body = body.as_ref();
+        // Bun's Response.json() rejects a null body on these statuses,
+        // while a zero-length 200 response decodes to JSON null.
+        if matches!(status, 204 | 205) {
+            return Err(network("Unexpected end of JSON input"));
+        }
         if body.is_empty() {
             return Ok(Value::Null);
         }

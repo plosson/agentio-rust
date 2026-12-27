@@ -1,3 +1,4 @@
+import {withDashboard} from "./with-dashboard";
 import catalog from "../catalog.json";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,rmSync} from "node:fs";
@@ -41,20 +42,8 @@ for(const flags of [["status","--json"],["status","--no-test","--json"],["status
 }
 console.log("Matched status with missing and blank credentials for all "+catalog.services.length+" profile services");
 
-async function dashboard(cmd:string[]){
-  const child=Bun.spawn([...cmd,"daemon","start","--json","--host","127.0.0.1","--port","0"],{
-    env:{...process.env,AGENTIO_KEEPALIVE_HOURS:"0"},stdout:"pipe",stderr:"pipe",timeout:60000});
-  try{
-    let line="";
-    for await(const part of child.stdout){
-      line+=new TextDecoder().decode(part);
-      if(line.includes("\n"))break;
-    }
-    const base=JSON.parse(line.split("\n")[0]).url+"/ui/api/";
-    const login=await fetch(base+"unlock",{method:"POST",headers:{"content-type":"application/json"},
-      body:JSON.stringify({passphrase:process.env.AGENTIO_PASSPHRASE})});
-    assert(login.ok,await login.text());
-    const cookie=login.headers.get("set-cookie")!.split(";")[0];
+function dashboard(cmd:string[]){
+  return withDashboard(cmd,async(base,cookie)=>{
     const reports=[];
     for(const route of ["services","status?test=false","status"]){
       const res=await fetch(base+route,{headers:{cookie},signal:AbortSignal.timeout(30000)});
@@ -71,10 +60,7 @@ async function dashboard(cmd:string[]){
       reports.push(value);
     }
     return reports;
-  }finally{
-    child.kill();
-    await child.exited;
-  }
+  });
 }
 const dashboardExpected=await dashboard(reference);
 assert.deepEqual(await dashboard(rust),dashboardExpected);

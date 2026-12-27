@@ -1,3 +1,4 @@
+import {withDashboard} from "./with-dashboard";
 import {metadataResponse} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,rmSync} from "node:fs";
@@ -29,6 +30,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(service==="kite" && mode.startsWith("email-"))
     return Response.json({email:JSON.parse(mode.slice(6))});
   if(mode==="nullVersion"&&service==="metube")return Response.json(null);
+  if(mode==="unavailable")return new Response("<html>Unavailable</html>",{status:503});
+  if(mode==="limited")return Response.json({message:"Slow down"},{status:429});
+  if(mode==="empty")return new Response(null,{status:204});
   if(mode==="denied")return Response.json({message:"denied",errors:["denied"]},{status:401});
   if(mode==="redirect"&&!u.search&&service!=="recommand")return new Response(null,{status:307,headers:{location:path+"?moved=1"}});
   const data={elastic:{ok:true},discourse:{category_list:{categories:[]}},kite:{email:"demo@example.invalid"},memory:{status:"healthy"},
@@ -44,6 +48,23 @@ async function run(cmd:string[],args:string[]){
   assert(!(out+err).includes(secret));
   assert.equal(code,0,err);
   return {code,out,err,requests:requests.slice()};
+}
+function dashboard(cmd:string[]){
+  return withDashboard(cmd,async(base,cookie)=>{
+    const reports=[];
+    for(mode of ["skip","ok","denied"]){
+      requests.length=0;
+      const res=await fetch(base+(mode==="skip"?"status?test=false":"status"),
+        {headers:{cookie},signal:AbortSignal.timeout(30000)});
+      const value=await res.json();
+      assert.equal(res.status,200,JSON.stringify(value));
+      assert(!JSON.stringify(value).includes(secret));
+      assert.equal(requests.length===0,mode==="skip");
+      for(const id of services)assert.equal(value.services[id].length,id==="elastic"?12:7);
+      reports.push({mode,value,requests:requests.slice()});
+    }
+    return reports;
+  });
 }
 try{
   await updateVault(v=>{
@@ -63,8 +84,11 @@ try{
       v.credentials[id]=grants;
     }
   });
+  const reports=await dashboard(reference);
+  assert.deepEqual(await dashboard(rust),reports);
+  console.log("Matched dashboard accounts, checks and provider requests across",services.length,"services");
   let checked=0;
-  for(mode of ["skip","ok","denied","redirect","bom","metadata","nullVersion",'email-""',"email-null","email-42"]){
+  for(mode of ["skip","ok","denied","unavailable","limited","empty","redirect","bom","metadata","nullVersion",'email-""',"email-null","email-42"]){
     const args=["status","--json",...mode==="skip"?["--no-test"]:[]];
     const expected=await run(reference,args),actual=await run(rust,args);
     const rows=JSON.parse(expected.out).services;
