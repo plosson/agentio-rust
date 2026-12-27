@@ -199,7 +199,8 @@ try{
     assert(!calls.some((r:any)=>r.path.startsWith("/upload/")));
   }
   for(const id of Object.keys(editorBatches))await check(["batch",id,"--requests-json","[{}]"]);
-  for(const size of ["14","15","16","17"])await check(["list","--limit",size]);
+  for(const size of ["14","15","16","17","18"])await check(["list","--limit",size]);
+  for(const id of ["extrabatch","deepreplies"])await check(["batch",id,"--requests-json","[{}]"]);
   for(const id of serviceErrorIds)await check(["tabs",id]);
   for(const task of ["access","document","comments"]){
     await check(["update","race-"+task,"--content","New"],{resetFiles:()=>verifyFailure(task)});

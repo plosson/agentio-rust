@@ -1,5 +1,42 @@
 use super::*;
+use crate::services::fields::{Fields, Shape::*};
 use workspace::Kind::Presentation;
+
+const ELEMENTS: Fields = &[(
+    "shape",
+    Object(&[
+        ("placeholder", Object(&[("type", Keep)])),
+        (
+            "text",
+            Object(&[(
+                "textElements",
+                Rows(&[("textRun", Object(&[("content", Keep)]))]),
+            )]),
+        ),
+    ]),
+)];
+const DECK: Fields = &[
+    ("presentationId", Keep),
+    ("title", Keep),
+    (
+        "pageSize",
+        Object(&[
+            ("height", Object(&[("magnitude", Keep)])),
+            ("width", Object(&[("magnitude", Keep)])),
+        ]),
+    ),
+    (
+        "slides",
+        Rows(&[
+            ("objectId", Keep),
+            ("pageElements", Rows(ELEMENTS)),
+            (
+                "slideProperties",
+                Object(&[("notesPage", Object(&[("pageElements", Rows(ELEMENTS))]))]),
+            ),
+        ]),
+    ),
+];
 fn read_id(raw: &str) -> String {
     use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
     // Do not let URL normalization move the read outside /presentations/.
@@ -142,7 +179,11 @@ fn read_slides(data: &Value, index: Option<&str>) -> Result<Vec<String>> {
             }
         }
         let notes = placeholder(&slide["slideProperties"]["notesPage"], true)?;
-        let mut rendered = format!("\n--- Slide {} ({}) ---\n", i + 1, text(slide, "objectId"));
+        let mut rendered = format!(
+            "\n--- Slide {} ({}) ---\n",
+            i + 1,
+            file_label(slide, "objectId", "")
+        );
         if lines.is_empty() {
             rendered.push_str("(no text content)")
         } else {
@@ -160,12 +201,13 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
     if ctx.op() == "create" {
         ctx.writable("create presentation")?;
         let title = a.arg(0)?;
-        let v = Presentation.request(
+        let v = Presentation.request_fields(
             api,
             "POST",
             "",
             json!({"title":title}),
             "create presentation",
+            SdkFields::Object(&["presentationId", "title"]),
         )?;
         workspace::check_data(&v, "create presentation", "response.data.presentationId")?;
         workspace::required(
@@ -188,7 +230,14 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
     // The Slides SDK uses {+presentationId} for reads, but a single
     // escaped path segment for batch writes, copies and exports.
     let path = format!("/{}", read_id(file));
-    let v = Presentation.request(api, "GET", &path, Value::Null, action)?;
+    let v = Presentation.request_fields(
+        api,
+        "GET",
+        &path,
+        Value::Null,
+        action,
+        SdkFields::Editor(DECK),
+    )?;
     let failed = |Error(code, msg)| {
         if code == "INVALID_PARAMS" {
             Error(code, msg)
@@ -197,39 +246,28 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
         }
     };
     let slides = items(&v, "slides");
-    let id = text(&v, "presentationId");
     if ctx.op() == "metadata" {
         let titles = titles(&v).map_err(failed)?;
         workspace::required(&v["presentationId"], "presentation ID", action)?;
+        let id = js_label(&v["presentationId"]);
         println!(
             "ID: {id}\nTitle: {}\nURL: https://docs.google.com/presentation/d/{id}\nSlides: {}",
-            v["title"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Untitled"),
+            file_label(&v, "title", "Untitled"),
             slides.len()
         );
-        let dim = |k: &str| {
-            v["pageSize"][k]["magnitude"].as_f64().map(|n| {
-                let inches = n / 914400.;
-                // JS toFixed rounds exact halfway cases away from zero. At two
-                // decimal places these are precisely the odd eighths of an inch.
-                if (inches * 4.).fract().abs() == 0.5 {
-                    (inches * 100.).round() / 100.
-                } else {
-                    inches
-                }
-            })
+        let dim = |key: &str| {
+            let magnitude = &v["pageSize"][key]["magnitude"];
+            (!magnitude.is_null()).then(|| fixed_two(provider_number(magnitude) / 914400.))
         };
         if let (Some(w), Some(h)) = (dim("width"), dim("height")) {
-            println!("Dimensions: {w:.2}\" × {h:.2}\"")
+            println!("Dimensions: {w}\" × {h}\"")
         }
         if !slides.is_empty() {
             println!("\nSlide index:")
         }
         for (i, (slide, title)) in slides.iter().zip(titles).enumerate() {
             let sep = if title.is_empty() { "" } else { " — " };
-            println!("  [{i}] {}{sep}{title}", text(slide, "objectId"));
+            println!("  [{i}] {}{sep}{title}", file_label(slide, "objectId", ""));
         }
     } else {
         let pages = read_slides(&v, a.get("slide")).map_err(failed)?;

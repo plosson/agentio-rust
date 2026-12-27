@@ -1,4 +1,5 @@
 import {interruptedProvider} from "./interrupted-provider";
+import {metadataResponse} from "./nested-json";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {mkdtempSync,existsSync,readFileSync,writeFileSync,unlinkSync,statSync} from "node:fs";
@@ -56,11 +57,14 @@ export const editorBatches:Record<string,unknown>={
 };
 export function editorBatchReply(path:string){
   const id=path.split("/").at(-1)?.split(":batchUpdate")[0];
+  if(path.endsWith("/extrabatch:batchUpdate"))return metadataResponse({replies:[{created:"item"},{}],extra:"@extra@"});
+  if(path.endsWith("/deepreplies:batchUpdate"))return metadataResponse({replies:[{}, {extra:"@extra@"},null]});
   if(id && path.endsWith(":batchUpdate") && Object.hasOwn(editorBatches,id))return Response.json({replies:editorBatches[id]});
 }
 
 export function editorListReply(size:string|null){
   switch(size){
+    case "18":return metadataResponse({files:[{id:"id",name:"Team",owners:[{emailAddress:"owner@example.org",photo:"@extra@"}],modifiedTime:"now"},{id:"two",extra:"@extra@"}]});
     case "14":return Response.json(null);
     case "15":return Response.json({files:[{id:"valid"},null]});
     case "16":return Response.json({files:[{id:42,name:["Report","2026"],owners:[{displayName:true}],modifiedTime:123,webViewLink:456},{id:false,name:0,owners:[{emailAddress:7}]}]});

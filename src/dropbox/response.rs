@@ -1,15 +1,8 @@
 //! Recover receipts from the original response. A write may already have
 //! committed, so decoding must never issue a second request.
 use crate::cli::parse_bounded;
-use serde_json::{Result, Value, value::RawValue};
-
-type Fields = &'static [(&'static str, Shape)];
-enum Shape {
-    Keep,
-    Object(Fields),
-    Rows(Fields),
-}
-use Shape::*;
+use crate::services::fields::{Fields, Shape::*};
+use serde_json::{Result, Value};
 
 const PATH: Fields = &[("path_display", Keep), ("path_lower", Keep)];
 const ENTRY: Fields = &[
@@ -31,35 +24,6 @@ const ACCOUNT: Fields = &[
     ("name", Object(&[("display_name", Keep)])),
     ("account_type", Object(&[(".tag", Keep)])),
 ];
-
-impl Shape {
-    fn read(&self, raw: &str) -> Result<Value> {
-        match self {
-            Object(fields) if raw.starts_with('{') => {
-                // RawValue validates skipped values too. Resolve duplicate
-                // names before decoding so the last occurrence wins.
-                let map: std::collections::HashMap<String, &RawValue> = serde_json::from_str(raw)?;
-                let mut out = serde_json::json!({});
-                for (key, shape) in *fields {
-                    if let Some(value) = map.get(*key) {
-                        out[*key] = shape.read(value.get())?;
-                    }
-                }
-                Ok(out)
-            }
-            Rows(fields) if raw.starts_with('[') => {
-                let rows: Vec<&RawValue> = serde_json::from_str(raw)?;
-                rows.into_iter()
-                    .map(|row| Object(fields).read(row.get()))
-                    .collect::<Result<Vec<_>>>()
-                    .map(Value::Array)
-            }
-            // Preserve explicit nulls, non-object rows and wrong types for
-            // the same validation and diagnostics as an ordinary response.
-            _ => parse_bounded(raw.as_bytes()),
-        }
-    }
-}
 
 fn recover(raw: &str, fields: Fields, original: serde_json::Error) -> Result<Value> {
     let text = raw.trim_start_matches([' ', '\n', '\r', '\t']);

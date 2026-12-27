@@ -1,4 +1,4 @@
-import {nestedJson} from "./nested-json";
+import {metadataResponse,nestedJson} from "./nested-json";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {mkdtempSync,readFileSync} from "node:fs";
@@ -22,6 +22,7 @@ const book={spreadsheetId:"work",properties:{title:"Report",locale:"en",timeZone
   {properties:{}}
 ]};
 const updates={updatedRange:"First!A1:B2",updatedCells:4,updatedRows:2,updatedColumns:2};
+const deep=JSON.parse("[".repeat(540)+"0"+"]".repeat(540));
 const dir=mkdtempSync("/tmp/editors-");
 const brokenMedia=await mediaFailure(calls);
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
@@ -31,6 +32,29 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push({path,encodedPath:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),raw,auth:req.headers.get("authorization")});
   const batchReply=editorBatchReply(path);
   if(batchReply)return batchReply;
+  const extra="@extra@";
+  if(path.endsWith("/unreadable"))return Response.json({sheets:[{properties:{title:"Second",sheetId:deep}}]});
+  if(path.endsWith("/typeddeck"))return Response.json({presentationId:42,title:["Review","Q1"],
+    pageSize:{width:{magnitude:"9144000"},height:{magnitude:[1028700]}},
+    slides:[{objectId:73},{objectId:false},{objectId:["a","b"]}]});
+  if(path.endsWith("/oddsize"))return Response.json({...deck,pageSize:{width:{magnitude:"unknown"},height:{magnitude:1e28}}});
+  if(path.endsWith("/deepcells"))return Response.json({range:"A1",values:[[true,0]],formatting:deep});
+  if(path.endsWith("/complex/copy"))return metadataResponse({id:"copy",name:"Server",webViewLink:"https://fixture.invalid/copy",extra});
+  if(raw.includes('"Complex title"'))return metadataResponse({presentationId:"slides",title:"Returned",spreadsheetId:"book",properties:{title:"Returned",extra},spreadsheetUrl:"https://fixture.invalid/new",extra});
+  if(path.endsWith("/presentations/complex")){
+    const element=(type:string,content:string)=>({shape:{placeholder:{type},text:{textElements:[{textRun:{content,style:extra}}]}}});
+    return metadataResponse({...deck,slides:[{objectId:"s",pageElements:[element("TITLE","Heading"),element("BODY","Text")],
+      slideProperties:{notesPage:{pageElements:[element("BODY","Notes")]}}}]});
+  }
+  if(path.endsWith("/spreadsheets/complex"))return metadataResponse({...book,sheets:[
+    book.sheets[0],{properties:{title:"Second",sheetId:73,gridProperties:{rowCount:50,columnCount:3,extra},extra},extra}
+  ]});
+  if(path.includes("/complex/values/")){
+    if(path.endsWith(":clear"))return metadataResponse({clearedRange:"Second!B2:C3",extra});
+    if(path.endsWith(":append"))return metadataResponse({updates:{...updates,extra}});
+    if(req.method==="PUT")return metadataResponse({...updates,extra});
+    return metadataResponse({range:"Second!B2:C3",values:[["Name","Total"],["North",22]],extra});
+  }
   const failure=serviceError(path);
   if(failure)return failure;
   if(path.includes("/recover/") && calls.length===1)return Response.json({error:{message:"Busy"}},{status:503});
@@ -116,7 +140,7 @@ mock.module("@googleapis/sheets",()=>({sheets:()=>books}));
 const {registerGSlidesCommands}=await import("../../src/plugins/google/gslides/commands");
 const {registerGSheetsCommands}=await import("../../src/plugins/google/gsheets/commands");
 try{
-  for(const service of ["gslides","gsheets"]){
+  for(const service of ["gsheets","gslides"]){
     let count=0;
     const presentation=service==="gslides";
     const base=url+(presentation?"/v1/presentations":"/v4/spreadsheets");
@@ -125,13 +149,38 @@ try{
       await compareGoogle(register,[service,...args],base,calls,options);
       count++;
     }
+    if(presentation){
+      await check(["metadata","typeddeck"]);
+      await check(["get","typeddeck"]);
+      await check(["metadata","oddsize"]);
+    }else{
+      await check(["get","work","deepcells"]);
+      // A sheet ID outside the decoder's range must not become tab zero.
+      for(const args of [["format","unreadable","Second!A1","--bold"],["resize","unreadable","Second!A:B","--auto"]]){
+        calls.length=0;
+        const child=Bun.spawn([process.env.RUST_TEST_BIN!,"--exact","google::comparison::fixture","--ignored","--nocapture"],{
+          env:{...process.env,GOOGLE_CASE:JSON.stringify([service,...args]),GOOGLE_FIXTURE:base},
+          stdout:"pipe",stderr:"pipe",stdin:"ignore"
+        });
+        const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+        assert.equal(code,0,err);
+        assert.match(out,/API_ERROR: Failed to .*Could not decode the Google editor response/);
+        assert.deepEqual(calls.splice(0).map((c:any)=>c.method),["GET"]);
+      }
+    }
     await checkMedia(check,calls,id=>["export",id]);
+    if(!presentation)await check(["get","complex","A1"]);
     for(const args of [["create","Typed title"],["create","Fallback title"],["copy","typed","Copy"],["copy","fallback","Copy"]])await check(args);
     if(!presentation){
       for(const args of [["metadata","typedbook"],["get","typedbook","A1"],["clear","typedbook","A1"],["update","typedbook","A1","1"],["append","typedbook","A1","1"]])await check(args);
     }
     for(const id of Object.keys(editorBatches))await check(["batch",id,"--requests-json","[{}]"]);
-    for(const size of ["14","15","16","17"])await check(["list","--limit",size]);
+    for(const size of ["14","15","16","17","18"])await check(["list","--limit",size]);
+    for(const id of ["extrabatch","deepreplies"])await check(["batch",id,"--requests-json","[{}]"]);
+    for(const args of [["create","Complex title"],["copy","complex","Copy"],["metadata","complex"]])await check(args);
+    if(presentation)await check(["get","complex"]);
+    else for(const args of [["update","complex","A1","1"],["append","complex","A1","1"],
+      ["clear","complex","A1"],["resize","complex","Second!A:B","--auto"],["format","complex","Second!B2","--bold"]])await check(args);
     for(const id of serviceErrorIds)await check(["metadata",id]);
     for(const args of [["batch","nullreply","--requests-json","[{}]"],["copy","nullreply","Copy"],["create","Null data"]])await check(args);
     await check(["batch","work","--requests-json",'[{"item":'+nestedJson+'}]']);

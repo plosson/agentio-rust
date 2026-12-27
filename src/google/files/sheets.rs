@@ -1,6 +1,40 @@
 use super::*;
+use crate::services::fields::{Fields, Shape::*};
 mod format;
 use workspace::Kind::Spreadsheet;
+
+const TABS: Fields = &[(
+    "sheets",
+    Rows(&[("properties", Object(&[("sheetId", Keep), ("title", Keep)]))]),
+)];
+const BOOK: Fields = &[
+    ("spreadsheetId", Keep),
+    ("spreadsheetUrl", Keep),
+    (
+        "properties",
+        Object(&[("title", Keep), ("locale", Keep), ("timeZone", Keep)]),
+    ),
+    (
+        "sheets",
+        Rows(&[(
+            "properties",
+            Object(&[
+                ("sheetId", Keep),
+                ("title", Keep),
+                (
+                    "gridProperties",
+                    Object(&[("rowCount", Keep), ("columnCount", Keep)]),
+                ),
+            ]),
+        )]),
+    ),
+];
+const UPDATED: Fields = &[
+    ("updatedCells", Keep),
+    ("updatedRange", Keep),
+    ("updatedRows", Keep),
+    ("updatedColumns", Keep),
+];
 
 pub(super) fn validate(a: &Args) -> Result<()> {
     if matches!(a.path.get(1).map(String::as_str), Some("update" | "append")) {
@@ -44,7 +78,18 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
                     .collect(),
             );
         }
-        let v = Spreadsheet.request(api, "POST", "", body, "create spreadsheet")?;
+        let v = Spreadsheet.request_fields(
+            api,
+            "POST",
+            "",
+            body,
+            "create spreadsheet",
+            SdkFields::Editor(&[
+                ("spreadsheetId", Keep),
+                ("spreadsheetUrl", Keep),
+                ("properties", Object(&[("title", Keep)])),
+            ]),
+        )?;
         workspace::check_data(&v, "create spreadsheet", "response.data.spreadsheetId")?;
         workspace::required(&v["spreadsheetId"], "spreadsheet ID", "create spreadsheet")?;
         Spreadsheet.created(
@@ -55,7 +100,14 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
         return Ok(());
     }
     if op == "metadata" {
-        let v = Spreadsheet.request(api, "GET", path, Value::Null, "get metadata")?;
+        let v = Spreadsheet.request_fields(
+            api,
+            "GET",
+            path,
+            Value::Null,
+            "get metadata",
+            SdkFields::Editor(BOOK),
+        )?;
         let failed = |Error(_, msg)| Error("API_ERROR", format!("Failed to get metadata: {msg}"));
         response::present(&v, "response.data.properties").map_err(failed)?;
         workspace::required(&v["properties"], "spreadsheet properties", "get metadata")?;
@@ -116,12 +168,13 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
                     params.push((param, v.into()))
                 }
             }
-            let v = Spreadsheet.request(
+            let v = Spreadsheet.request_fields(
                 api,
                 "GET",
                 &query(&values, &params),
                 Value::Null,
                 "get values",
+                SdkFields::Object(&["range", "values"]),
             )?;
             workspace::check_data(&v, "get values", "response.data.range")?;
             let rows = items(&v, "values");
@@ -146,12 +199,13 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
             }
         }
         "clear" => {
-            let v = Spreadsheet.request(
+            let v = Spreadsheet.request_fields(
                 api,
                 "POST",
                 &format!("{values}:clear"),
                 Value::Null,
                 "clear values",
+                SdkFields::Object(&["clearedRange"]),
             )?;
             workspace::check_data(
                 &v,
@@ -195,12 +249,17 @@ pub(super) fn execute(ctx: &Context, api: &Client, file: &str) -> Result<()> {
             } else {
                 ("PUT", values, "Updated")
             };
-            let v = Spreadsheet.request(
+            let v = Spreadsheet.request_fields(
                 api,
                 method,
                 &query(&url, &params),
                 json!({"values":rows}),
                 &format!("{op} values"),
+                SdkFields::Editor(if append {
+                    &[("updates", Object(UPDATED))]
+                } else {
+                    UPDATED
+                }),
             )?;
             let res = if append {
                 workspace::check_data(

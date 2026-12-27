@@ -87,6 +87,7 @@ pub(super) enum SdkFields<'a> {
     Items(&'a [&'a str]),
     Calendar(calendar::View<'a>),
     Gmail(gmail::View),
+    Editor(services::fields::Fields),
     Inspection(fn(&str) -> Option<Value>),
     Rows {
         key: &'a str,
@@ -107,6 +108,7 @@ impl SdkFields<'_> {
             }
             Self::Calendar(_) => "Could not decode the Calendar response",
             Self::Gmail(_) => "Could not decode the Gmail response",
+            Self::Editor(_) => "Could not decode the Google editor response",
             Self::Inspection(_)
             | Self::Rows {
                 key: "comments", ..
@@ -180,6 +182,17 @@ impl SdkFields<'_> {
         if let Self::Inspection(decode) = self {
             return decode(text).map(Some).ok_or_else(|| self.decode_error());
         }
+        if let Self::Editor(fields) = self {
+            // Gaxios returns malformed JSON as text. For a valid object,
+            // never substitute empty cells or a zero count for a decode error.
+            let Ok(raw) = serde_json::from_str::<&RawValue>(text) else {
+                return Ok(None);
+            };
+            return services::fields::Shape::Object(fields)
+                .read(raw.get())
+                .map(Some)
+                .map_err(|_| self.decode_error());
+        }
         let Ok(object) = serde_json::from_str::<RawObject<'_>>(text) else {
             // Preserve the SDK fallback for malformed JSON, but never silently
             // discard valid object keys that cannot be represented in Rust.
@@ -189,7 +202,7 @@ impl SdkFields<'_> {
             return Ok(None);
         };
         let (key, columns, fields) = match self {
-            Self::All | Self::Inspection(_) => return Ok(None),
+            Self::All | Self::Inspection(_) | Self::Editor(_) => return Ok(None),
             Self::ErrorEnvelope => return self.error_envelope(&object).map(Some),
             Self::Object(keys) => return self.select(&object, keys).map(Some),
             Self::Items(columns) => ("items", columns, &["nextPageToken"][..]),

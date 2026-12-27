@@ -1,5 +1,6 @@
 //! Operations shared by the Google Workspace editors and Drive.
 use super::*;
+use crate::services::fields::Shape::*;
 use ureq::http::Response;
 
 pub(super) use crate::cli::paths::input_file;
@@ -254,7 +255,26 @@ impl Kind {
             ],
         );
         let action = format!("list {kind}s");
-        let data = self.request(drive, "GET", &path, Value::Null, &action)?;
+        let data = self.request_fields(
+            drive,
+            "GET",
+            &path,
+            Value::Null,
+            &action,
+            SdkFields::Editor(&[(
+                "files",
+                Rows(&[
+                    ("id", Keep),
+                    ("name", Keep),
+                    ("webViewLink", Keep),
+                    ("modifiedTime", Keep),
+                    (
+                        "owners",
+                        Rows(&[("displayName", Keep), ("emailAddress", Keep)]),
+                    ),
+                ]),
+            )]),
+        )?;
         let docs = self.list_rows(&data, &action)?;
         if docs.is_empty() {
             println!("No {kind}s found");
@@ -301,12 +321,13 @@ impl Kind {
         if let Some(parent) = a.get("parent").filter(|s| !s.is_empty()) {
             fields["parents"] = json!([parent]);
         }
-        let res = self.request(
+        let res = self.request_fields(
             drive,
             "POST",
             &format!("/files/{}/copy?fields=id,name,webViewLink", enc(file)),
             fields,
             &format!("copy {}", self.noun()),
+            SdkFields::Object(&["id", "name", "webViewLink"]),
         )?;
         let action = format!("copy {}", self.noun());
         check_data(&res, &action, "response.data.id")?;
@@ -325,12 +346,17 @@ impl Kind {
         if requests.as_array().is_none_or(Vec::is_empty) {
             return Err(invalid("requests must be a non-empty array"));
         }
-        let mut data = self.request(
+        let mut data = self.request_fields(
             api,
             "POST",
             &format!("/{}:batchUpdate", enc(file)),
             json!({"requests":requests}),
             "execute batch update",
+            if self == Self::Document {
+                SdkFields::Editor(&[("replies", Output)])
+            } else {
+                SdkFields::Editor(&[("replies", Length)])
+            },
         )?;
         let expression = match self {
             Self::Document => "response.data.replies",

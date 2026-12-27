@@ -1,3 +1,4 @@
+pub(crate) mod fields;
 use crate::cli::*;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;

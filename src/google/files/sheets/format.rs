@@ -217,7 +217,14 @@ pub(super) fn apply(ctx: &Context, api: &Client, path: &str, range: &str) -> Res
             "Resize range must reference columns or rows (e.g. Sheet1!A:C or Sheet1!1:10)",
         ));
     }
-    let meta = Spreadsheet.request(api, "GET", path, Value::Null, action)?;
+    let meta = Spreadsheet.request_fields(
+        api,
+        "GET",
+        path,
+        Value::Null,
+        action,
+        SdkFields::Editor(TABS),
+    )?;
     let failed = |Error(_, msg)| Error("API_ERROR", format!("Failed to {action}: {msg}"));
     response::present(
         &meta,
