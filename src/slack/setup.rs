@@ -29,13 +29,23 @@ Slack User Token Setup
     }
     let auth = Api::new(BASE, Auth::User(&token)).call("auth.test", json!({}))?;
     let slug = text(&auth, "team")
-        .to_ascii_lowercase()
+        .to_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("-");
+    let mut credentials = json!({"type":"token","token":token});
+    for (source, key) in [
+        ("team_id", "teamId"),
+        ("team", "teamName"),
+        ("user", "userName"),
+    ] {
+        if let Some(value) = auth.get(source) {
+            credentials[key] = value.clone();
+        }
+    }
     Ok((
-        json!({"type":"token","token":token,"teamId":auth["team_id"],"teamName":auth["team"],"userName":auth["user"]}),
+        credentials,
         if slug.is_empty() {
             "workspace".into()
         } else {
@@ -85,8 +95,8 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let info = if token {
         format!(
             "Signed in as {} in {}. Test with: agentio slack users list",
-            text(&credentials, "userName"),
-            text(&credentials, "teamName")
+            js_field(&credentials, "userName"),
+            js_field(&credentials, "teamName")
         )
     } else {
         "Test with: agentio slack send \"Hello from agentio\"".into()

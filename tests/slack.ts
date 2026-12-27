@@ -743,6 +743,8 @@ assert.deepEqual(mixed.map(e=>e.status),["saved","saved","failed","saved","faile
 assert.match(mixed[4].error,/files:read scope for files.info/);
 cdn.stop(true);
 for(const secret of ["bad","xoxb-fake","xoxp-","xoxp-abc_invalid",token])await setup("token",secret);
+await setup("token",token,replyFor("auth.test",{team:"İstanbul Kitchen",user:"alice",team_id:"T02"}));
+await setup("token",token,replyFor("auth.test",{team:"東京"}));
 await setup("token",token,"error:invalid_auth");
 await setup("webhook","https://invalid.example/path");
 await setup("webhook",webhookUrl,"bad");
