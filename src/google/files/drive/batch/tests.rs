@@ -56,6 +56,7 @@ fn exercise(
         &Client {
             base: &base,
             token: Some("fixture".into()),
+            renewal: None,
         },
         &a,
         links,
@@ -160,6 +161,7 @@ fn redirected_batches_keep_credentials_and_writes_on_the_original_origin() {
             let client = Client {
                 base: &base,
                 token: Some("fixture".into()),
+                renewal: None,
             };
             http::all(
                 &client,

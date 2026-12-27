@@ -179,11 +179,8 @@ impl Kind {
         op: &str,
         fields: SdkFields<'_>,
     ) -> Result<Value> {
-        let token = client
-            .token()
-            .map_err(|Error(code, msg)| Error(code, format!("Failed to {op}: {msg}")))?;
         let reply = client
-            .send(method, path, token, payload, fields)
+            .send(method, path, payload, fields)
             .map_err(|Error(_, msg)| Error("API_ERROR", format!("Failed to {op}: {msg}")))?;
         if !reply.status().is_success() {
             return Err(self.api_error(reply.status().as_u16(), reply.body(), op));

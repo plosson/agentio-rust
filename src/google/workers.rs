@@ -23,6 +23,7 @@ impl Cancellation {
 impl Client<'_> {
     pub(super) fn spawn_worker(&self, work: impl FnOnce(&Client) + Send + 'static) -> Result<()> {
         let base = self.base.to_owned();
+        let renewal = self.renewal.clone();
         let token = self
             .token
             .as_deref()
@@ -30,6 +31,7 @@ impl Client<'_> {
         std::thread::Builder::new().spawn(move || {
             work(&Client {
                 base: &base,
+                renewal,
                 token: token.as_ref().map(|s| Cow::Borrowed(s.as_str())),
             });
         })?;
@@ -92,6 +94,7 @@ fn failure_wakes_backoff_and_stops_queued_work() {
     let client = Client {
         base: "",
         token: None,
+        renewal: None,
     };
     let jobs = (0..12).map(|i| i.to_string()).collect::<Vec<_>>();
     let ready = std::sync::Barrier::new(8);

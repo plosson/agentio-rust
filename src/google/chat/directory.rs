@@ -30,7 +30,7 @@ fn fetch_json(
         }
         let bytes = services::response_bytes(reply.body_mut(), 1024 * 1024, "Google")
             .map_err(|e| (0, e))?;
-        let detail = crate::oauth::redact(api_text(&bytes).into_owned(), api.token.as_deref());
+        let detail = crate::oauth::redact(api_text(&bytes).into_owned(), api.token().ok());
         return Err((
             status,
             Error(services::http_code(status), format!("{status} {detail}")),

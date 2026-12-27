@@ -148,9 +148,38 @@ fn service_status(http: u16, code: &Value) -> u16 {
     }
 }
 
+// The SDK shares temporary access across requests and workers of one client.
+// Only the profile lifecycle persists refreshed credentials.
+struct Renewal {
+    refresh: zeroize::Zeroizing<String>,
+    before_request: bool,
+    on_denial: bool,
+    access: std::sync::OnceLock<Result<zeroize::Zeroizing<String>>>,
+}
+
+impl Renewal {
+    fn token(&self) -> Result<&str> {
+        let result = self.access.get_or_init(|| {
+            if self.refresh.is_empty() {
+                return Err(config("No refresh token is set."));
+            }
+            let grant = exchange(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", self.refresh.as_str()),
+            ])?;
+            Ok(zeroize::Zeroizing::new(js_label(&grant["access_token"])))
+        });
+        result
+            .as_ref()
+            .map(|s| s.as_str())
+            .map_err(|Error(code, msg)| Error(code, msg.clone()))
+    }
+}
+
 pub struct Client<'a> {
     base: &'a str,
     token: Option<Cow<'a, str>>,
+    renewal: Option<std::sync::Arc<Renewal>>,
 }
 impl<'a> Client<'a> {
     pub fn new(ctx: &'a Context, base: &'a str) -> Self {
@@ -164,11 +193,42 @@ impl<'a> Client<'a> {
             Value::String(s) => Cow::Borrowed(s.as_str()),
             value => Cow::Owned(js_label(value)),
         });
-        Self { base, token }
+        let camel = access_field(service) == "accessToken";
+        let expiry = if camel { "expiryDate" } else { "expiry_date" };
+        let secret = &credentials[if camel {
+            "refreshToken"
+        } else {
+            "refresh_token"
+        }];
+        let dated = js_truthy(&credentials[expiry]);
+        let expiring =
+            dated && crate::lifecycle::Refresh::Local.due(credentials.get(expiry), false);
+        let renewal = (expiring || (js_truthy(secret) && (!dated || token.is_none()))).then(|| {
+            std::sync::Arc::new(Renewal {
+                refresh: zeroize::Zeroizing::new(if js_truthy(secret) {
+                    js_label(secret)
+                } else {
+                    String::new()
+                }),
+                before_request: expiring || token.is_none(),
+                on_denial: !dated && token.is_some(),
+                access: std::sync::OnceLock::new(),
+            })
+        });
+        Self {
+            base,
+            token,
+            renewal,
+        }
     }
     // Like the SDK, report an absent grant at the first authenticated request.
     // This lets argument checks and operation-specific diagnostics run first.
     fn token(&self) -> Result<&str> {
+        if let Some(renewal) = &self.renewal
+            && (renewal.before_request || renewal.access.get().is_some())
+        {
+            return renewal.token();
+        }
         self.token.as_deref().ok_or_else(|| {
             Error(
                 "API_ERROR",
@@ -180,46 +240,72 @@ impl<'a> Client<'a> {
         self.request_with_status(method, path, payload)
             .map_err(|(_, err)| err)
     }
+    // Only replay repeatable requests, once, on an undated grant. Upload
+    // streams never enter this path, even if the server responds with 401.
+    fn authorized<T>(
+        &self,
+        send: impl Fn(&str) -> Result<ureq::http::Response<T>>,
+    ) -> Result<ureq::http::Response<T>> {
+        if let Some(renewal) = &self.renewal
+            && renewal.on_denial
+            && renewal.access.get().is_none()
+            && let Some(original) = self.token.as_deref()
+        {
+            let response = send(original)?;
+            if matches!(response.status().as_u16(), 401 | 403) {
+                return send(renewal.token()?);
+            }
+            return Ok(response);
+        }
+        send(self.token()?)
+    }
     fn send(
         &self,
         method: &str,
         path: &str,
-        token: &str,
         payload: impl services::JsonBody,
         fields: SdkFields<'_>,
     ) -> Result<ureq::http::Response<Value>> {
         let url = format!("{}{path}", self.base);
-        sdk_request(method, || {
-            let reply = services::request_following_redirects(
-                method,
-                &url,
-                Some(token),
-                &payload,
-                "*/*",
-                Duration::from_secs(60),
-                services::FETCH_REDIRECT_LIMIT,
-            )?;
-            // Gaxios finishes reading the response before deciding whether
-            // this attempt failed at the transport or HTTP layer. In particular
-            // a truncated 403 must not be reported as a permission denial.
-            let status = reply.status();
-            let limit = if !status.is_success() {
-                1024 * 1024
-            } else if matches!(fields, SdkFields::Gmail(view) if view.includes_content()) {
-                // Allow a 50 MiB incoming message plus base64 and JSON overhead.
-                80 * 1024 * 1024
-            } else {
-                32 * 1024 * 1024
-            };
-            let data = match read_sdk_fields(reply, limit, fields) {
-                Ok(data) if status.is_success() => data,
-                Ok(data) => api_error_data(status.as_u16(), data, token),
-                Err(e) if e.0 == "NETWORK_ERROR" || status.is_success() => return Err(e),
-                Err(_) => Value::Null,
-            };
-            let mut response = ureq::http::Response::new(data);
-            *response.status_mut() = status;
-            Ok(response)
+        #[cfg(test)]
+        let url = if self.base.starts_with("https://") {
+            oauth_endpoint(self.base) + path
+        } else {
+            url
+        };
+        self.authorized(|token| {
+            sdk_request(method, || {
+                let reply = services::request_following_redirects(
+                    method,
+                    &url,
+                    Some(token),
+                    &payload,
+                    "*/*",
+                    Duration::from_secs(60),
+                    services::FETCH_REDIRECT_LIMIT,
+                )?;
+                // Gaxios finishes reading the response before deciding whether
+                // this attempt failed at the transport or HTTP layer. In particular
+                // a truncated 403 must not be reported as a permission denial.
+                let status = reply.status();
+                let limit = if !status.is_success() {
+                    1024 * 1024
+                } else if matches!(fields, SdkFields::Gmail(view) if view.includes_content()) {
+                    // Allow a 50 MiB incoming message plus base64 and JSON overhead.
+                    80 * 1024 * 1024
+                } else {
+                    32 * 1024 * 1024
+                };
+                let data = match read_sdk_fields(reply, limit, fields) {
+                    Ok(data) if status.is_success() => data,
+                    Ok(data) => api_error_data(status.as_u16(), data, token),
+                    Err(e) if e.0 == "NETWORK_ERROR" || status.is_success() => return Err(e),
+                    Err(_) => Value::Null,
+                };
+                let mut response = ureq::http::Response::new(data);
+                *response.status_mut() = status;
+                Ok(response)
+            })
         })
     }
     // Drive, Docs and Chat send one-shot upload streams. A 303 can
@@ -306,30 +392,31 @@ impl<'a> Client<'a> {
     // can never truncate a previous export. Large responses spill to disk.
     fn media(&self, url: &str, operation: &str) -> Result<ureq::http::Response<ureq::Body>> {
         use std::io::Seek;
-        let token = self.token()?;
-        sdk_request("GET", || {
-            let response = services::request_following_redirects(
-                "GET",
-                url,
-                Some(token),
-                &Value::Null,
-                "*/*",
-                Duration::from_secs(120),
-                20,
-            )?;
-            let (parts, mut body) = response.into_parts();
-            let mut staged = tempfile::spooled_tempfile(1024 * 1024);
-            std::io::copy(&mut body.as_reader(), &mut staged).map_err(|e| {
-                match services::body_disconnect(&e) {
-                    Some(Error(_, reason)) => Error("NETWORK_ERROR", reason),
-                    None => e.into(),
-                }
-            })?;
-            staged.rewind()?;
-            Ok(ureq::http::Response::from_parts(
-                parts,
-                ureq::Body::builder().reader(staged),
-            ))
+        self.authorized(|token| {
+            sdk_request("GET", || {
+                let response = services::request_following_redirects(
+                    "GET",
+                    url,
+                    Some(token),
+                    &Value::Null,
+                    "*/*",
+                    Duration::from_secs(120),
+                    20,
+                )?;
+                let (parts, mut body) = response.into_parts();
+                let mut staged = tempfile::spooled_tempfile(1024 * 1024);
+                std::io::copy(&mut body.as_reader(), &mut staged).map_err(|e| {
+                    match services::body_disconnect(&e) {
+                        Some(Error(_, reason)) => Error("NETWORK_ERROR", reason),
+                        None => e.into(),
+                    }
+                })?;
+                staged.rewind()?;
+                Ok(ureq::http::Response::from_parts(
+                    parts,
+                    ureq::Body::builder().reader(staged),
+                ))
+            })
         })
         .map_err(|Error(_, reason)| Error("API_ERROR", format!("Failed to {operation}: {reason}")))
     }
@@ -377,9 +464,8 @@ impl<'a> Client<'a> {
         payload: impl services::JsonBody,
         fields: SdkFields<'_>,
     ) -> std::result::Result<Value, (u16, Value, Error)> {
-        let token = self.token().map_err(|e| (0, Value::Null, e))?;
         let response = self
-            .send(method, path, token, payload, fields)
+            .send(method, path, payload, fields)
             .map_err(|e| (0, Value::Null, e))?;
         let status = response.status();
         if !status.is_success() {
@@ -942,43 +1028,8 @@ fn setup_choice(label: &str, choices: [(&str, &str); 2]) -> Result<String> {
     }))
 }
 
-// A Google SDK client can renew a grant for its own validation request.
-// Keep this separate from the profile lifecycle, which owns vault writes.
-// This also applies to the Chat access check before setup saves its grant.
 fn probe_access(id: &str, credentials: &Value, base: &str, path: &str) -> Result<Value> {
-    use crate::lifecycle::Refresh;
-    let access = access_field(id);
-    let camel = access == "accessToken";
-    let expiry = if camel { "expiryDate" } else { "expiry_date" };
-    let secret = if camel {
-        "refreshToken"
-    } else {
-        "refresh_token"
-    };
-    let renew = |c: &Value| refresh(c, Refresh::Forced, camel);
-    let probe = |grant: &Value| {
-        Client::from_credentials(id, grant, base).request_with_status("GET", path, Value::Null)
-    };
-    let refreshed;
-    let expiring =
-        js_truthy(&credentials[expiry]) && Refresh::Local.due(credentials.get(expiry), false);
-    let grant = if expiring || (!js_truthy(&credentials[access]) && js_truthy(&credentials[secret]))
-    {
-        refreshed = renew(credentials)?.ok_or_else(|| config("No refresh token is set."))?;
-        &refreshed
-    } else {
-        credentials
-    };
-    match probe(grant) {
-        Ok(value) => Ok(value),
-        Err((401 | 403, error)) if !js_truthy(&grant[expiry]) => {
-            let Some(retry) = renew(grant)? else {
-                return Err(error);
-            };
-            probe(&retry).map_err(|(_, e)| e)
-        }
-        Err((_, error)) => Err(error),
-    }
+    Client::from_credentials(id, credentials, base).request("GET", path, Value::Null)
 }
 
 fn check_chat_access(credentials: &Value) -> Result<()> {
@@ -1707,6 +1758,12 @@ mod comparison {
             json!({"retry":crate::status::retry(&result),"result":result})
         );
     }
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_google_commands_auth() {
+        compare("tests/google-commands-auth.ts")
+    }
+
     #[test]
     #[ignore = "Docker with the Bun reference"]
     fn compare_bun_google_dashboard() {
