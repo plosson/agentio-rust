@@ -598,6 +598,8 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             "collaborative":a.has("collaborative")
         });
         let v = playlist_write(api, &mut doc, "POST", "/me/playlists", &body)?;
+        check_interpolation(&v["name"])?;
+        check_interpolation(&v["uri"])?;
         println!(
             "Created {}  {}",
             doc.display(&js_field(&v, "name")),
@@ -706,6 +708,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             }
             let entries = format!("{}/items", playlist_path(&doc, &pl)?);
             let v = playlist_write(api, &mut doc, "PUT", &entries, &body)?;
+            check_interpolation(&v["snapshot_id"])?;
             println!(
                 "Reordered. snapshot_id={}",
                 doc.display(&js_field(&v, "snapshot_id"))
@@ -794,10 +797,14 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                     snapshot = Some(Value::from(""));
                 }
             }
-            let snapshot = snapshot
-                .as_ref()
-                .map(js_label)
-                .unwrap_or_else(|| "undefined".into());
+            // Intermediate snapshots travel as JSON. Only the final receipt
+            // needs to support JavaScript string interpolation.
+            let snapshot = if let Some(value) = snapshot {
+                check_interpolation(&value)?;
+                js_label(&value)
+            } else {
+                "undefined".into()
+            };
             let snapshot = doc.display(&snapshot);
             println!(
                 "{} {} {}(s). snapshot_id={snapshot}",

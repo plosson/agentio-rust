@@ -375,7 +375,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   try{await program.parseAsync(args,{from:"user"})}
   catch(e){
     const badJson=(malformedJson.includes(scenario)||scenario==="batch:malformed") && e instanceof SyntaxError;
-    const badShape=(scenario==="transfer-name" || scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError;
+    const badShape=(scenario.startsWith("write:") || scenario==="transfer-name" || scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError;
     if(!e.code && !badJson && !badShape && !(scenario==="utf16:id" && e instanceof URIError))throw e;
     diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
   }
@@ -1026,7 +1026,10 @@ try{
     for(const args of [["pause"],["next"],["previous"],["play"],["seek","123"],["queue","add",song],["transfer","Café"],["play","--device","Café"]])
       await check(["player",...args],"device-id:"+JSON.stringify(id));
   }
-  for(const payload of [{},{snapshot_id:null},{snapshot_id:37},{snapshot_id:"rev"},{snapshot_id:false},{snapshot_id:["a","b"]},{name:null,uri:42},null]){
+  // An object with a shadowed toString can be passed back as JSON in the
+  // next batch, but the CLI cannot interpolate it into a success message.
+  for(const payload of [{name:unprintable},{uri:[unprintable]},{snapshot_id:unprintable},
+      {snapshot_id:["rev",unprintable]},{},{snapshot_id:null},{snapshot_id:37},{snapshot_id:"rev"},{snapshot_id:false},{snapshot_id:["a","b"]},{name:null,uri:42},null]){
     for(const args of [
       ["create","Mix"],["add",list,song],["remove",list,...batch,"--snapshot","s1"],
       ["reorder",list,"--from","1","--to","2"],["replace",list,song,"--yes"],
