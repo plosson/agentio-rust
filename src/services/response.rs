@@ -32,7 +32,8 @@ pub(crate) fn read_object(
     source: &str,
     fields: &[&str],
 ) -> Result<Bytes> {
-    read_selected(body, limit, source, Pick::Named(fields))
+    let reader = body.with_config().limit(limit * 4).reader();
+    read_selected(reader, limit, source, Pick::Named(fields))
 }
 
 /// Apply the same nested selection as Shape::read before enforcing the
@@ -44,18 +45,29 @@ pub(crate) fn read_fields(
     source: &str,
     fields: Selection,
 ) -> Result<Bytes> {
-    read_selected(body, limit, source, Pick::Object(fields))
+    let reader = body.with_config().limit(limit * 4).reader();
+    read_fields_from(reader, limit, source, fields)
+}
+
+/// Allow a provider to inspect bytes that projection will discard.
+/// The reader must enforce the decoded wire limit before projection.
+pub(crate) fn read_fields_from(
+    reader: impl Read,
+    limit: u64,
+    source: &str,
+    fields: Selection,
+) -> Result<Bytes> {
+    read_selected(reader, limit, source, Pick::Object(fields))
 }
 
 fn read_selected(
-    body: &mut ureq::Body,
+    mut reader: impl Read,
     limit: u64,
     source: &str,
     fields: Pick<'_>,
 ) -> Result<Bytes> {
     // Bound the decoded wire data as well as the projected object. A single
     // selected string or field name can allocate before its length is known.
-    let mut reader = body.with_config().limit(limit * 4).reader();
     let mut prefix = Bytes::default();
     reader
         .by_ref()

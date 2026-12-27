@@ -8,36 +8,61 @@ pub(super) fn invalid_response(raw: &str, err: &serde_json::Error, token: &str) 
     Error("UNKNOWN_ERROR", message)
 }
 
-// A 429 may include a large diagnostic, but only the literal marker matters.
-// Consume the complete response before deciding whether to replay a write.
-pub(super) fn check_quota(mut body: impl std::io::Read) -> Result<()> {
-    const MARKER: &[u8] = b"QUOTA_EXCEEDED";
-    let mut buffer = [0; 16384];
-    let mut matched = 0;
-    loop {
-        let n = body
-            .read(&mut buffer)
-            .map_err(|e| services::response_read_error(e.into(), "Spotify"))?;
-        if n == 0 {
-            break;
-        }
-        if matched == MARKER.len() {
-            continue;
-        }
-        for &byte in &buffer[..n] {
-            let byte = byte.to_ascii_uppercase();
-            // Q occurs only at the start, so no other prefix can overlap.
-            if byte == MARKER[matched] {
-                matched += 1;
-                if matched == MARKER.len() {
-                    break;
-                }
-            } else {
-                matched = usize::from(byte == MARKER[0]);
-            }
+// Bun checks the entire response text, even when the code is outside
+// error.reason. Match across reads before unneeded metadata is discarded.
+struct DiagnosticReader<R> {
+    inner: R,
+    marker: &'static [u8],
+    matched: usize,
+}
+
+impl<R> DiagnosticReader<R> {
+    fn new(inner: R, status: u16) -> Self {
+        let marker: &[u8] = match status {
+            403 => b"PREMIUM_REQUIRED",
+            404 => b"NO_ACTIVE_DEVICE",
+            429 => b"QUOTA_EXCEEDED",
+            _ => b"",
+        };
+        Self {
+            inner,
+            marker,
+            matched: 0,
         }
     }
-    if matched == MARKER.len() {
+
+    fn found(&self) -> bool {
+        !self.marker.is_empty() && self.matched == self.marker.len()
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for DiagnosticReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if self.matched < self.marker.len() {
+            for byte in &buf[..n] {
+                let byte = byte.to_ascii_uppercase();
+                if byte == self.marker[self.matched] {
+                    self.matched += 1;
+                    if self.found() {
+                        break;
+                    }
+                } else {
+                    // In all three markers the first letter occurs only once.
+                    self.matched = usize::from(byte == self.marker[0]);
+                }
+            }
+        }
+        Ok(n)
+    }
+}
+
+// Consume the complete response before deciding whether to replay a write.
+pub(super) fn check_quota(body: impl std::io::Read) -> Result<()> {
+    let mut reader = DiagnosticReader::new(body, 429);
+    std::io::copy(&mut reader, &mut std::io::sink())
+        .map_err(|e| services::response_read_error(e.into(), "Spotify"))?;
+    if reader.found() {
         return Err(Error(
             "QUOTA_EXCEEDED",
             "Spotify API quota exceeded for this app\nSuggestion: Wait for the quota window to reset, or reduce request volume".into(),
@@ -65,21 +90,36 @@ fn quota_across_reads_requires_a_complete_response() {
 }
 
 // Use the same error envelope for oversized and deeply nested replies.
-pub(super) const DIAGNOSTIC: Shape = Shape::Object(&[
+const DIAGNOSTIC: services::fields::Fields = &[
     (
         "error",
         Shape::Object(&[("message", Shape::Display), ("reason", Shape::Display)]),
     ),
     ("error_description", Shape::Display),
-]);
+];
 
 // The API sometimes sends an array or a numeric status in place of
 // error.message. Follow the fallback order and string conversion in Bun.
-pub(super) fn api(status: u16, method: &str, path: &str, body: &str) -> Error {
+pub(super) fn api(
+    status: u16,
+    method: &str,
+    path: &str,
+    body: &mut ureq::Body,
+    limit: u64,
+) -> Error {
+    let mut reader = DiagnosticReader::new(body.with_config().limit(limit * 4).reader(), status);
+    let bytes = match response::read_fields_from(&mut reader, limit, "Spotify", DIAGNOSTIC) {
+        Ok(bytes) => bytes,
+        Err(error) => return error,
+    };
+    let body = services::fetch_text(&bytes);
+    let body = body.as_ref();
     // Diagnostics use String(value), including signed infinities. Fall back
     // to the provider's error fields if unrelated metadata is too deep.
     let raw = JsonDocument::for_display(body)
-        .or_else(|_| DIAGNOSTIC.read(body.trim_start_matches([' ', '\t', '\r', '\n'])))
+        .or_else(|_| {
+            Shape::Object(DIAGNOSTIC).read(body.trim_start_matches([' ', '\t', '\r', '\n']))
+        })
         .unwrap_or_default();
     let reason = [
         raw.pointer("/error/message"),
@@ -91,7 +131,6 @@ pub(super) fn api(status: u16, method: &str, path: &str, body: &str) -> Error {
     .find(|v| js_truthy(v))
     .map(js_label)
     .unwrap_or_else(|| body.to_owned());
-    let lower = body.to_ascii_lowercase();
     // Decode escaped reason codes before deciding whether to suggest a
     // Premium upgrade or query the current list of playback devices.
     let provider_code = raw
@@ -110,20 +149,16 @@ pub(super) fn api(status: u16, method: &str, path: &str, body: &str) -> Error {
         .iter()
         .any(|s| reason.to_ascii_lowercase().contains(s));
     match status {
-        403 if lower.contains("premium_required") || provider_code.contains("premium_required") => {
-            suggestion(
-                "PREMIUM_REQUIRED",
-                "Playback control requires Spotify Premium",
-                "Upgrade the account to Premium, or use read-only commands",
-            )
-        }
-        404 if lower.contains("no_active_device") || provider_code.contains("no_active_device") => {
-            suggestion(
-                "NO_ACTIVE_DEVICE",
-                "No active Spotify device",
-                "Open Spotify on a device, or pass --device",
-            )
-        }
+        403 if reader.found() || provider_code.contains("premium_required") => suggestion(
+            "PREMIUM_REQUIRED",
+            "Playback control requires Spotify Premium",
+            "Upgrade the account to Premium, or use read-only commands",
+        ),
+        404 if reader.found() || provider_code.contains("no_active_device") => suggestion(
+            "NO_ACTIVE_DEVICE",
+            "No active Spotify device",
+            "Open Spotify on a device, or pass --device",
+        ),
         403 if playlist_items => suggestion(
             "PERMISSION_DENIED",
             "Spotify only returns items for playlists you own or collaborate on.",

@@ -220,6 +220,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({devices:mode==="none"?[]:devices});
   }
   if(mode==="escaped-premium")return new Response(String.raw`{"error":{"reason":"PREMIUM\u005fREQUIRED"}}`,{status:403});
+  if(mode==="oversized-premium-detail"||mode==="oversized-device-detail"){
+    // A gateway can put the reason in a secondary diagnostic. Split it
+    // across the retained prefix and the rest of the response.
+    const premium=mode==="oversized-premium-detail";
+    const prefix='{"error":{"message":"Playback refused"},"details":"';
+    const reason=premium?"Premium_Required":"No_Active_Device";
+    return new Response(prefix+"x".repeat(32*1024*1024-prefix.length-4)+reason+'"}',
+      {status:premium?403:404,headers:{"Content-Type":"application/json"}});
+  }
   if(mode==="oversized-premium")return Response.json({error:{metadata:"x".repeat(32*1024*1024),reason:"PREMIUM_REQUIRED"}},{status:403});
   if(mode==="oversized-device")return Response.json({metadata:"x".repeat(32*1024*1024),error:{reason:"NO_ACTIVE_DEVICE"}},{status:404});
   if(mode==="oversized-denial")return Response.json({error:{metadata:"x".repeat(32*1024*1024)},error_description:"User not registered"},{status:403});
@@ -427,6 +436,11 @@ async function check(argv:string[],scenario="",input="",ro=false){
     }
     if(scenario==="large-quota")assert.equal(requests.length,1);
     if(scenario.startsWith("oversized-"))assert.equal(requests.filter(r=>r.method!=="GET").length,1);
+    if(scenario==="oversized-device-detail"||scenario==="oversized-premium-detail"){
+      const inactive=scenario==="oversized-device-detail";
+      assert.deepEqual(requests.map(r=>r.path),["/me/player/devices","/me/player/pause",...inactive?["/me/player/devices"]:[]]);
+      assert(diagnostics.startsWith(inactive?"NO_ACTIVE_DEVICE:":"PREMIUM_REQUIRED:"));
+    }
     if(scenario==="large-throttle"){
       assert.equal(requests.length,2);
       assert.deepEqual(requests[0],requests[1]);
@@ -870,7 +884,7 @@ try{
   }
   for(const scenario of ["large-quota","large-throttle"])
     await check(["library","save",song],scenario);
-  for(const scenario of ["oversized-premium","oversized-device","oversized-denial"])
+  for(const scenario of ["oversized-premium","oversized-device","oversized-denial","oversized-premium-detail","oversized-device-detail"])
     await check(["player","pause"],scenario);
   for(const scenario of ["move-cross","move-loop","move-retry","move-failed","large-quota","large-error","invalid-utf8"])
     await check(["account","--json"],scenario);

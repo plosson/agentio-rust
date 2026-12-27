@@ -501,7 +501,8 @@ fn compare_bun() {
             f["status"].as_u64().unwrap() as u16,
             "GET",
             text(f, "path"),
-            text(f, "raw"),
+            &mut ureq::Body::builder().data(text(f, "raw").as_bytes().to_vec()),
+            32 * 1024 * 1024,
         );
         assert_eq!(err.0, text(f, "code"));
         assert_eq!(err.1, text(f, "message"));

@@ -235,13 +235,16 @@ impl Api<'_> {
                 attempts += 1;
                 continue;
             }
-            let shape = if (200..300).contains(&status) {
-                selection.as_ref()
-            } else {
-                Some(&errors::DIAGNOSTIC)
-            };
             const LIMIT: u64 = 32 * 1024 * 1024;
-            let bytes = match shape {
+            if !(200..300).contains(&status) {
+                let mut err = errors::api(status, original, path, response.body_mut(), LIMIT);
+                // Providers may JSON-escape a token in the diagnostic.
+                if !self.token.is_empty() {
+                    err.1 = err.1.replace(self.token.as_ref(), "[token]");
+                }
+                return Err(err);
+            }
+            let bytes = match selection.as_ref() {
                 Some(services::fields::Shape::Object(fields)) => {
                     response::read_fields(response.body_mut(), LIMIT, "Spotify", fields)?
                 }
@@ -251,14 +254,6 @@ impl Api<'_> {
                 _ => services::response_bytes(response.body_mut(), LIMIT, "Spotify")?,
             };
             let raw = services::fetch_text(&bytes);
-            if !(200..300).contains(&status) {
-                let mut err = errors::api(status, original, path, &raw);
-                // Providers may JSON-escape a token in the diagnostic.
-                if !self.token.is_empty() {
-                    err.1 = err.1.replace(self.token.as_ref(), "[token]");
-                }
-                return Err(err);
-            }
             let json_response = response
                 .headers()
                 .get("Content-Type")
