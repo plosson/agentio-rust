@@ -1772,6 +1772,15 @@ mod comparison {
 
     #[test]
     #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_google_hub_renewal() {
+        let _callback = crate::oauth::CALLBACK_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        compare("tests/google-hub-renewal.ts")
+    }
+
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
     fn compare_bun_validation() {
         let _callback = crate::oauth::CALLBACK_TEST
             .lock()
