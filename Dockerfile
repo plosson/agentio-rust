@@ -103,6 +103,9 @@ COPY --from=reference /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=reference /work /work
 COPY tests/dashboard-start.py tests/dashboard_renewal.py /work/
 COPY tests/gmail-pdf.ts tests/google.ts tests/interrupted-provider.ts tests/nested-json.ts /work/rust/tests/
+COPY tests/gmail-profiles.ts tests/google-profiles.ts tests/with-dashboard.ts tests/google-dashboard-preload.ts tests/google-oauth-preload.ts /work/rust/tests/
+COPY catalog.json /work/rust/
+COPY --from=build /work/rust/target/release/agentio /work/rust/target/release/agentio
 CMD ["python3", "/work/dashboard-start.py"]
 
 FROM debian:trixie-slim AS runtime

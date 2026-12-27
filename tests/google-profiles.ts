@@ -14,7 +14,7 @@ type Suite={
 };
 export async function compareGoogleProfiles(suite:Suite){
   const {home,services,reads,writes,missing,calls,origin}=suite;
-  const names=catalog.docs.commands.filter(c=>c.group==="service"&&services.includes(c.command.split(" ")[1])).map(c=>c.command);
+  const names=catalog.docs.commands.filter(c=>c.group==="service"&&services.includes(c.command.split(" ")[1])).map(c=>c.command).sort((a,b)=>b.length-a.length);
   assert.deepEqual([...reads,...writes].map(args=>names.find(n=>("agentio "+args.join(" ")+" ").startsWith(n+" "))).sort(),names.sort());
   const phrase="temporary Google fixture";
   const profiles=Object.fromEntries(services.map(service=>[service,[{name:"reader",readOnly:true},{name:"writer",readOnly:false}]]));
@@ -22,7 +22,7 @@ export async function compareGoogleProfiles(suite:Suite){
   const credentials=Object.fromEntries(services.map(service=>[service,Object.fromEntries(profiles[service].map(({name})=>[name,{
     ...(service==="gchat"?{type:"oauth",scope:"https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/chat.messages"}:{}),
     ...(service==="gdrive"?{accessLevel:name==="limited"?"readonly":"full"}:{}),
-    email:name+"@example.org",...(["gtasks","gcal"].includes(service)?
+    email:name+"@example.org",...(["gtasks","gcal","gmail"].includes(service)?
       {access_token:"fixture-"+service+"-"+name,expiry_date:Date.now()+3600000}:
       {accessToken:"fixture-"+service+"-"+name,expiryDate:Date.now()+3600000})
   }]))]));
@@ -72,8 +72,12 @@ export async function compareGoogleProfiles(suite:Suite){
             for(const r of requests)assert.equal(r.auth,"Bearer fixture-"+step[0]+"-"+profile);
             if(expect==="missing")assert.match(err,/not found/i);
             if(writes.includes(step)){
-              const last=requests.at(-1);
-              assert.notEqual(last.method,"GET");
+              if(step.slice(0,3).join(" ")==="gmail filters create"){
+                // Resolve both labels, create the filter, then look up names for display.
+                assert.deepEqual(requests.map(r=>r.method),["GET","GET","POST","GET"]);
+                assert.equal(requests[2].path,"/gmail/v1/users/me/settings/filters");
+                assert.equal(requests[3].path,"/gmail/v1/users/me/labels");
+              }else assert.notEqual(requests.at(-1).method,"GET",args.join(" "));
             }
             if(expect==="partial"){
               assert.equal(code,5);
@@ -84,6 +88,11 @@ export async function compareGoogleProfiles(suite:Suite){
             if(expect==="ok"||expect==="partial")suite.verify?.(step,requests,input);
           }
           const snapshot=expect==="ok"?suite.snapshot?.(step,out,profile):undefined;
+          if(step[0]==="gmail"&&["archive","label"].includes(step[1])){
+            return {code,out,err:err.replace(/ok in [0-9]+ms/g,"ok in <time>"),requests,snapshot};
+          }
+          // Gmail reads label names and filter definitions concurrently.
+          if(step[0]==="gmail"&&step[1]==="filters"&&["list","get"].includes(step[2]))requests.sort((a,b)=>a.path.localeCompare(b.path));
           if(step[0]==="gchat"&&step[1]==="directory"){
             return {code,out:out.replace(/Fetched at: .+Z/,"Fetched at: <time>"),err,requests,snapshot};
           }

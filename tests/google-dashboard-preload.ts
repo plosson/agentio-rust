@@ -21,3 +21,13 @@ globalThis.fetch=((input,...args)=>{
   }
   return originalFetch(input,...args);
 }) as typeof fetch;
+
+// Gmail PDF exports run in an offline Docker container as root.
+if(process.argv.includes("gmail")&&process.argv.includes("export")){
+  const spawn=Bun.spawnSync;
+  Bun.spawnSync=((args:string[],...rest:any[])=>{
+    if(Array.isArray(args)&&args[0]==="/usr/bin/chromium")
+      return spawn([args[0],"--no-sandbox","--user-data-dir="+process.env.HOME+"/chrome",...args.slice(1)]);
+    return spawn(args,...rest);
+  }) as typeof spawn;
+}
