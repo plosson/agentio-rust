@@ -26,17 +26,20 @@ fn query(path: &str, pairs: &[(&str, String)]) -> String {
 }
 struct Api<'a> {
     base: &'a str,
-    token: &'a str,
+    // Only device sign-in is anonymous. A stored empty token is still a bearer request.
+    token: Option<std::borrow::Cow<'a, str>>,
 }
 impl<'a> Api<'a> {
     fn from(c: &'a Value) -> Result<Self> {
         let base = services::profile_base(c, "kite")?;
         crate::keys::origin(base)?;
-        let token = text(c, "token");
-        if token.is_empty() {
-            return Err(config("Missing Kite token"));
-        }
-        Ok(Self { base, token })
+        Ok(Self {
+            base,
+            token: Some(js_field_ref(c, "token")),
+        })
+    }
+    fn token(&self) -> &str {
+        self.token.as_deref().unwrap_or_default()
     }
     fn call(&self, m: &str, p: &str, b: Value) -> Result<Value> {
         Ok(self.checked(m, p, b)?.data)
@@ -59,10 +62,9 @@ impl<'a> Api<'a> {
 pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
     let base = services::profile_base(c, "kite")?;
     crate::keys::origin(base).map_err(|_| Error("UNKNOWN_ERROR", "Invalid URL".into()))?;
-    let token = js_field(c, "token");
     let me = Api {
         base,
-        token: &token,
+        token: Some(js_field_ref(c, "token")),
     }
     .get("/api/auth/me")
     .map_err(|e| {
@@ -111,7 +113,7 @@ fn signin(a: &Args, url: &str) -> Result<Value> {
     let origin = url::Url::parse(base)
         .map_err(|_| invalid("Invalid Kite URL"))?
         .origin();
-    let api = Api { base, token: "" };
+    let api = Api { base, token: None };
     let host = crate::cli::hostname();
     let label = format!("agentio on {host}")
         .chars()
@@ -438,11 +440,11 @@ fn organize(api: &Api) -> Result<Value> {
     for path in [DOC, WS] {
         let tx = tx.clone();
         let base = api.base.to_owned();
-        let token = zeroize::Zeroizing::new(api.token.to_owned());
+        let token = zeroize::Zeroizing::new(api.token().to_owned());
         std::thread::Builder::new().spawn(move || {
             let api = Api {
                 base: &base,
-                token: &token,
+                token: Some(token.as_str().into()),
             };
             let result = if path == DOC {
                 api.get(DOC).map(Part::Listing)
@@ -744,7 +746,7 @@ mod tests {
         let catalog = crate::catalog::load();
         let api = Api {
             base: &base,
-            token: "synthetic",
+            token: Some("synthetic".into()),
         };
         let run = |s: &str, ro: bool| {
             let mut a = Args::parse(&catalog, &s.split_whitespace().collect::<Vec<_>>())?;

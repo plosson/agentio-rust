@@ -3,7 +3,7 @@ use std::time::Duration;
 
 pub(super) struct Client<'a> {
     pub base: &'a str,
-    token: &'a str,
+    token: std::borrow::Cow<'a, str>,
     same_origin: bool,
 }
 fn detail(data: &Value, raw: &str) -> Option<String> {
@@ -47,21 +47,9 @@ fn detail(data: &Value, raw: &str) -> Option<String> {
 }
 impl<'a> Client<'a> {
     pub fn new(c: &'a Value) -> Result<Self> {
-        let base = crate::services::profile_base(c, "memory")?;
-        let token = c["token"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| config("Missing token"))?;
-        Ok(Self {
-            base,
-            token,
-            same_origin: false,
-        })
-    }
-    pub fn probe(c: &'a Value, token: &'a str) -> Result<Self> {
         Ok(Self {
             base: crate::services::profile_base(c, "memory")?,
-            token,
+            token: js_field_ref(c, "token"),
             same_origin: false,
         })
     }
@@ -80,7 +68,7 @@ impl<'a> Client<'a> {
             return js_missing_object(Some(&Value::Null), "item.loc");
         }
         let message = detail(data, raw).filter(|s| !s.is_empty()).map(|s| {
-            let redacted = crate::oauth::redact_with(s, [self.token], "[token]");
+            let redacted = crate::oauth::redact_with(s, [self.token.as_ref()], "[token]");
             if data.is_null() {
                 snippet(&redacted, 300)
             } else {
@@ -119,7 +107,7 @@ impl<'a> Client<'a> {
                         &crate::services::http_agent(remaining),
                         verb,
                         target,
-                        authorized.then_some(self.token),
+                        authorized.then_some(self.token.as_ref()),
                         &payload,
                         "application/json",
                     )

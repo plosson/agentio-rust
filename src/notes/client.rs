@@ -2,30 +2,18 @@ use super::*;
 
 pub(super) struct Client<'a> {
     pub base: &'a str,
-    key: &'a str,
+    key: std::borrow::Cow<'a, str>,
 }
 
 impl<'a> Client<'a> {
     pub fn new(c: &'a Value) -> Result<Self> {
-        let base = crate::services::profile_base(c, "notes")?;
-        let key = text(c, "apiKey");
-        if base.is_empty() {
-            return Err(config("Missing Notes URL"));
-        }
-        if key.is_empty() {
-            return Err(config("Missing Notes API key"));
-        }
-        Ok(Self { base, key })
-    }
-
-    pub fn probe(c: &'a Value, key: &'a str) -> Result<Self> {
         Ok(Self {
             base: crate::services::profile_base(c, "notes")?,
-            key,
+            key: js_field_ref(c, "apiKey"),
         })
     }
     fn clean(&self, message: &str) -> String {
-        crate::oauth::redact_with(message.to_owned(), [self.key], "[api key]")
+        crate::oauth::redact_with(message.to_owned(), [self.key.as_ref()], "[api key]")
     }
     fn validation_error(&self, data: &Value) -> Error {
         // Match the form-level spread and Object.entries field order. Clean
@@ -113,7 +101,7 @@ impl<'a> Client<'a> {
         fields: Fields,
     ) -> Result<Value> {
         let base = self.base;
-        let key = (path != "/health").then_some(self.key);
+        let key = (path != "/health").then_some(self.key.as_ref());
         let mut res=crate::services::request_following_redirects(method,&format!("{base}{path}"),key,&payload,"application/json",std::time::Duration::from_secs(60),crate::services::FETCH_REDIRECT_LIMIT)
             .map_err(|_|Error("NETWORK_ERROR",format!("Cannot reach the Notes server at {base}\nSuggestion: Check the URL, your network or Tailscale, and that the server is running on the Mac")))?;
         let status = res.status();

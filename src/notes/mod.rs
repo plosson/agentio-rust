@@ -74,8 +74,7 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     ))
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let key = js_field(c, "apiKey");
-    let client = Client::probe(c, &key)?;
+    let client = Client::new(c)?;
     client.request("GET", "/v1/folders", Value::Null, &[])?;
     Ok(client.base.into())
 }

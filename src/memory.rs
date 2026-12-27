@@ -210,8 +210,7 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
     ))
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let token = js_field(c, "token");
-    let api = Client::probe(c, &token)?;
+    let api = Client::new(c)?;
     api.health()?;
     Ok(api.base.into())
 }

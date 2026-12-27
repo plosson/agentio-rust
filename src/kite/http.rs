@@ -66,7 +66,7 @@ impl Api<'_> {
         services::request_following_redirects(
             method,
             &format!("{}{path}", self.base),
-            (!self.token.is_empty()).then_some(self.token),
+            self.token.as_deref(),
             &body,
             accept,
             Duration::from_secs(30),
@@ -176,7 +176,7 @@ impl Api<'_> {
                 .get("baseVersion")
                 .filter(|v| v.is_number())
                 .or(base.as_ref())
-                .map(|v| clean(&js_label(v), self.token))
+                .map(|v| clean(&js_label(v), self.token()))
                 .unwrap_or_else(|| "undefined".into());
             let now = d
                 .get("currentVersion")
@@ -206,7 +206,7 @@ impl Api<'_> {
         let e = &r.data["error"];
         let code = text(e, "code");
         let d = &e["details"];
-        let detail = clean(text(e, "message").trim_matches(js_space), self.token);
+        let detail = clean(text(e, "message").trim_matches(js_space), self.token());
         let message = |s: &str| {
             if detail.is_empty() || detail == s {
                 s.to_owned()
@@ -224,7 +224,7 @@ impl Api<'_> {
             if d[k].is_null() {
                 "?".to_owned()
             } else {
-                clean(&js_label(&d[k]), self.token)
+                clean(&js_label(&d[k]), self.token())
             }
         };
         match (r.status, code) {
@@ -245,7 +245,7 @@ impl Api<'_> {
             (410, _) | (_, "gone") => {
                 let when = d["expiredAt"]
                     .as_str()
-                    .map(|s| format!(" on {}", clean(s, self.token)))
+                    .map(|s| format!(" on {}", clean(s, self.token())))
                     .unwrap_or_default();
                 Error(
                     "NOT_FOUND",
@@ -286,7 +286,7 @@ impl Api<'_> {
             (429, _) | (_, "rate_limited") => {
                 let hint = match header("retry-after") {
                     "" => "Retry later".into(),
-                    s => format!("Retry after {} seconds", clean(s, self.token)),
+                    s => format!("Retry after {} seconds", clean(s, self.token())),
                 };
                 Error(
                     "RATE_LIMITED",
@@ -306,7 +306,7 @@ impl Api<'_> {
                 if !id.is_empty() {
                     msg.push_str(&format!(
                         "\nSuggestion: Request id: {}",
-                        clean(id, self.token)
+                        clean(id, self.token())
                     ))
                 }
                 Error("API_ERROR", msg)
@@ -319,7 +319,7 @@ impl Api<'_> {
 fn errors_redact_tokens() {
     let api = Api {
         base: "https://example.test",
-        token: "fixture-secret",
+        token: Some("fixture-secret".into()),
     };
     let res = Reply {
         status: 403,
