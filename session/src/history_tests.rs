@@ -334,7 +334,9 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(error.0, case["errorCode"]);
         assert_eq!(error.1, case["error"]);
     }
-    let db = session()?;
+    let path = FixtureDb::new("recorded-history");
+    let open = || Archive::open_file(path.path(), &"ab".repeat(32));
+    let mut db = Arc::new(Mutex::new(open()?));
     let mut checks = 0;
     let socket = FakeSocket::default();
     let state = open_connection();
@@ -342,6 +344,12 @@ async fn compare_bun_history() -> Result<(), Failure> {
     for step in recording["steps"].as_array().unwrap() {
         let payload = &step["payload"];
         let event = s(step, "event");
+        if event == "reopen" {
+            drop(db);
+            socket.sent.borrow_mut().clear();
+            db = Arc::new(Mutex::new(open()?));
+            continue;
+        }
         if !event.is_empty() {
             let mut archive = db.lock().unwrap();
             match event {
@@ -388,6 +396,25 @@ async fn compare_bun_history() -> Result<(), Failure> {
                             s(&recording, "me"),
                         )?;
                     }
+                    continue;
+                }
+                "contact-action" => {
+                    use whatsapp_rust::protobuf::Message as _;
+                    use whatsapp_rust::wacore::types::events::ContactUpdate;
+                    let bytes = STANDARD.decode(s(payload, "bytes"))?;
+                    let action =
+                        wa::sync_action_value::ContactAction::decode(&mut bytes.as_slice())?;
+                    let update = ContactUpdate::builder()
+                        .jid(s(payload, "id").parse()?)
+                        .timestamp(whatsapp_rust::Timestamp::UNIX_EPOCH)
+                        .action(Box::new(action))
+                        .from_full_sync(false)
+                        .build();
+                    store_event(
+                        &mut archive,
+                        &Event::ContactUpdate(update),
+                        s(&recording, "me"),
+                    )?;
                     continue;
                 }
                 "contacts.upsert" => {
@@ -540,7 +567,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 116);
+    assert_eq!(checks, 130);
     Ok(())
 }
 

@@ -9,8 +9,8 @@ const me="33600000000@s.whatsapp.net",alice="33611111111@s.whatsapp.net",group="
 const store=memoryStore();
 await store.set(CREDS_KEY,{me:{id:me},noiseKey:"n",registered:true});
 const api=new FakeBaileys();
-const session=await WhatsAppSession.start(api,fakeHost(store));
-const socket=api.last;
+let session=await WhatsAppSession.start(api,fakeHost(store));
+let socket=api.last;
 socket.open();
 await tick();
 const steps:any[]=[];
@@ -369,6 +369,48 @@ for(const [i,event] of ["messaging-history.set","messages.upsert","messaging-his
   assert.equal(step.expected.chat.lastMessageAt,latest.at);
   step.arrivalTime=true;
 }
+// Feed actual contact sync actions through Baileys. The index address
+// identifies the phone even when an older number is still in the payload.
+const linkedChat="9971@lid",primary="33690000001@s.whatsapp.net",previous="33690000002@s.whatsapp.net";
+async function syncContact(id:string,fields:Parameters<typeof proto.SyncActionValue.ContactAction.encode>[0]){
+  const codec=proto.SyncActionValue.ContactAction;
+  const bytes=codec.encode(fields).finish();
+  steps.push({event:"contact-action",payload:{id,bytes:Buffer.from(bytes).toString("base64")}});
+  processSyncAction({index:["contact",id],syncAction:{value:{contactAction:codec.decode(bytes)}}} as any,
+    {emit:socket.emit.bind(socket)} as any,{id:me});
+  await tick();
+}
+await emit("messages.upsert",{type:"notify",messages:[msg(8000,"before edit",linkedChat)]});
+await syncContact(primary,{username:"Sync Handle",lidJid:linkedChat,pnJid:previous});
+await check("contacts",{query:"Sync"});
+await resolve("Sync Handle");
+await check("read",{chat:primary,receipts:false});
+await check("read",{chat:previous,receipts:false});
+await emit("messages.upsert",{type:"append",messages:[
+  {...msg(8000,"",linkedChat),message:{editedMessage:{message:{conversation:"after edit"}}}},
+  {...msg(8000,"",linkedChat),message:{protocolMessage:{type:0}}},
+]});
+await check("read",{chat:linkedChat,receipts:false});
+assert.equal(steps.at(-1).expected.messages[0].text,"after edit");
+await syncContact(primary,{fullName:"",firstName:"Sync First",username:"Unused"});
+await check("contacts",{query:"Sync"});
+await syncContact(primary,{fullName:"  ",firstName:"Wrong Name"});
+await check("read",{chat:primary,receipts:false});
+await syncContact("9972@lid",{pnJid:previous,firstName:"",username:"Sync Second"});
+await check("contacts",{query:"Sync"});
+await session.stop();
+steps.push({event:"reopen"});
+session=await WhatsAppSession.start(api,fakeHost(store));
+socket=api.last;
+socket.open();
+await tick();
+await check("contacts",{query:"Sync"});
+await resolve("Sync Second");
+await send("sync SECOND","after restart");
+assert.deepEqual(steps.at(-1).sent,[{jid:previous,text:"after restart"}]);
+await check("read",{chat:previous,receipts:false});
+await check("read",{chat:linkedChat});
+await check("read",{chat:primary,receipts:false});
 await session.stop();
 const connections=[];
 for(const code of [0,401,403,440]){

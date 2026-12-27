@@ -362,14 +362,23 @@ fn store_event(db: &mut Archive, event: &Event, own: &str) -> Result<(), Failure
         Event::ContactUpdate(update) => {
             let jid = update.jid.to_non_ad_string();
             let a = &update.action;
-            let id = db.link_contact(&jid, a.lid_jid.as_deref(), a.pn_jid.as_deref())?;
-            if let Some(n) = a
-                .full_name
-                .as_ref()
-                .filter(|n| !n.trim_matches(js_space).is_empty())
-                .or(a.first_name.as_ref())
+            // Baileys takes the phone number from the sync index when
+            // present. An older pnJid in the payload must not redirect
+            // the contact or its hidden chat to a different number.
+            let phone = if jid.ends_with("@s.whatsapp.net") {
+                Some(jid.as_str())
+            } else {
+                a.pn_jid.as_deref()
+            };
+            let id = db.link_contact(&jid, a.lid_jid.as_deref(), phone)?;
+            // Pick the first nonempty value before applying the archive's
+            // whitespace check, just as processContactAction does.
+            if let Some(name) = [&a.full_name, &a.first_name, &a.username]
+                .into_iter()
+                .filter_map(|field| field.as_deref())
+                .find(|name| !name.is_empty())
             {
-                db.name(&id, n, "contact")?;
+                db.name(&id, name, "contact")?;
             }
         }
         Event::ContactRemoved(update) => db.remove_contact(&update.jid.to_non_ad_string())?,
