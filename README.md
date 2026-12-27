@@ -2,6 +2,8 @@
 
 This is an in-progress port of Agentio 3.61.1 at `cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56`. The [original TypeScript tree](https://github.com/plosson/agentio/tree/cfa5d7a2d0f7fcd5901ac64ae6d8ef93bedefd56) is the reference implementation. The Rust executable has its own parser, vault, daemon, client, plugin registry and service implementations.
 
+The [Docker coverage report](docs/service-coverage.md) lists the successful test paths for all 405 built-in service commands across 33 services. It distinguishes CLI runs from provider fixtures and browser tests. See [known differences and verification limits](#known-differences-and-verification-limits) before using live accounts.
+
 ## Source installation
 
 On macOS or Linux, install a current Rust toolchain, a C compiler, pkg-config and the OpenSSL development files. The following command installs both executables in Cargo’s binary directory. Use an isolated Cargo installation root if you already have another Agentio installation.
@@ -11,6 +13,8 @@ cargo install --locked --git https://github.com/plosson/agentio-rust.git agentio
 ```
 
 The daemon looks for `agentio-session` beside `agentio`. The two packages have independent lockfiles so the CLI can link SQLite while the session worker links SQLCipher.
+
+To upgrade a source installation, repeat the Cargo command with the same installation root. Source builds skip automatic updates. Until the first GitHub release is published, `agentio update` reports `No releases found` and leaves both binaries in place.
 
 ## Docker
 

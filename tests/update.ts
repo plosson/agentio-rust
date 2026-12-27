@@ -286,6 +286,31 @@ try{
       count++;
     }
   }
+  // A new repository has no latest tag. Explicit installs must stop
+  // before confirmation or download. A background check still records
+  // its attempt so the next command does not immediately retry.
+  mode="api404";
+  for(const args of [["update"],["update","--force","--yes"]]){
+    reset();
+    const expected=await run(args,true);
+    const actual=await run(args);
+    assert.deepEqual(actual,expected);
+    assert.notEqual(actual.code,0);
+    assert.match(actual.err,/No releases found/);
+    assert.deepEqual(requests.map(r=>r.method),["HEAD","GET"]);
+    assert.equal(read(exe),"old cli");
+    assert.equal(read(worker),"old session");
+    assert(!existsSync(lock)&&!existsSync(state));
+    count++;
+  }
+  const noRelease=await policy(true,"due");
+  assert.deepEqual(await policy(false,"due"),noRelease);
+  assert.match(noRelease.err,/automatic update skipped: No releases found/);
+  assert.equal(noRelease.saved,"updated");
+  assert.equal(noRelease.lock,null);
+  assert.equal((await run([])).err,"");
+  assert.equal(requests.length,0);
+  count++;
   mode="api";
   for(tag of [major+"."+(minor+1),newer+"-rc.1","v"+current+".4"]){
     const args=[...check,"--json"];
