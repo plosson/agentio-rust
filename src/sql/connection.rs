@@ -23,6 +23,8 @@ pub(super) fn driver_url(raw: &str) -> Cow<'_, str> {
 pub(super) struct Settings {
     pub timeout_ms: u64,
     pub port: Option<u16>,
+    pub host: Option<String>,
+    pub username: Option<String>,
     pub overrides: Vec<(String, String)>,
     pub database: Option<String>,
 }
@@ -72,14 +74,14 @@ pub(super) fn settings(url: &Url) -> Result<Settings> {
     };
     // Bun chooses a nonempty adapter-specific database name before
     // decoding either the URL path or PostgreSQL's dbname parameter.
-    let database = match url.scheme() {
-        "postgres" | "postgresql" => std::env::var("PGDATABASE").ok(),
-        "mysql" | "mysql2" => std::env::var("MYSQL_DATABASE").ok(),
-        "mariadb" => std::env::var("MARIADB_DATABASE").ok(),
-        _ => None,
-    }
-    .filter(|value| !value.is_empty())
-    .or_else(|| {
+    let prefix = match url.scheme() {
+        "postgres" | "postgresql" => "PG",
+        "mariadb" => "MARIADB_",
+        _ => "MYSQL_",
+    };
+    let env = |name: &str| std::env::var(name).ok().filter(|s| !s.is_empty());
+    let field = |key: &str| env(&format!("{prefix}{key}"));
+    let database = field("DATABASE").or_else(|| {
         // MySQL defaults to the mysql schema. MariaDB starts without one.
         (matches!(url.scheme(), "mysql" | "mysql2") && matches!(url.path(), "" | "/"))
             .then(|| "mysql".into())
@@ -130,10 +132,29 @@ pub(super) fn settings(url: &Url) -> Result<Settings> {
             ));
         }
     }
+    // Host, port and user only fall back to the environment if the
+    // profile omitted them. PostgreSQL query options win over both.
+    let host = if postgres && option("host").is_some() {
+        option("host").map(str::to_owned)
+    } else if url.host_str().is_none() {
+        Some(field("HOST").unwrap_or_else(|| "localhost".into()))
+    } else {
+        None
+    };
+    let username = if url.username().is_empty() && !(postgres && option("user").is_some()) {
+        Some(
+            field("USER")
+                .or_else(|| env("USER"))
+                .unwrap_or_else(|| if postgres { "postgres" } else { "root" }.into()),
+        )
+    } else {
+        None
+    };
     let port = option("port")
         .filter(|_| postgres)
         .map(js_string_number)
-        .or_else(|| url.port().map(f64::from));
+        .or_else(|| url.port().map(f64::from))
+        .or_else(|| field("PORT").as_deref().map(js_string_number));
     if let Some(n) = port
         && (!(1.0..=65535.).contains(&n) || n.fract() != 0.)
     {
@@ -190,6 +211,8 @@ pub(super) fn settings(url: &Url) -> Result<Settings> {
         ));
     }
     Ok(Settings {
+        host,
+        username,
         database,
         overrides,
         timeout_ms: (seconds * 1000.) as u64,

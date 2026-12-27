@@ -435,6 +435,15 @@ async fn execute(url: &str, query: &str, readonly: bool, limit: usize) -> Result
                 .charset("utf8mb4")
                 .collation("utf8mb4_general_ci")
                 .timezone(Some("+00:00".into()));
+            if let Some(host) = settings.host {
+                options = options.host(&host);
+            }
+            if let Some(port) = settings.port {
+                options = options.port(port);
+            }
+            if let Some(username) = settings.username {
+                options = options.username(&username);
+            }
             if let Some(database) = settings.database {
                 options = options.database(&database);
             }
@@ -520,17 +529,16 @@ fn connection_detail(raw: &str, error: Error) -> String {
         "Database connection or decoding failed"
             if matches!(adapter(url.scheme()), "postgres" | "mysql") =>
         {
-            let port = settings(&url).ok().and_then(|s| s.port).unwrap_or(
-                if adapter(url.scheme()) == "mysql" {
-                    3306
-                } else {
-                    5432
-                },
+            let options = settings(&url).ok();
+            let port = options.as_ref().and_then(|s| s.port).unwrap_or(
+                if adapter(url.scheme()) == "mysql" { 3306 } else { 5432 },
             );
-            format!(
-                "Failed to connect to {}:{port}",
-                url.host_str().unwrap_or("localhost")
-            )
+            let host = options
+                .as_ref()
+                .and_then(|s| s.host.as_deref())
+                .or_else(|| url.host_str())
+                .unwrap_or("localhost");
+            format!("Failed to connect to {host}:{port}")
         }
         msg => msg
             .strip_prefix("Query failed: ")

@@ -20,19 +20,18 @@ pub(super) fn connect_options(raw: &str) -> Result<(sqlx::postgres::PgConnectOpt
     if let Some(database) = settings.database {
         settings.overrides.push(("dbname".into(), database));
     }
-    // SQLx otherwise looks up the operating-system account even when
-    // Bun would use postgres (for example in a minimal container).
-    if url.username().is_empty() && !settings.overrides.iter().any(|(key, _)| key == "user") {
-        let user = ["PGUSER", "USER"]
-            .into_iter()
-            .filter_map(|name| std::env::var(name).ok())
-            .find(|value| !value.is_empty())
-            .unwrap_or_else(|| "postgres".into());
+    if let Some(user) = settings.username {
         settings.overrides.push(("user".into(), user));
     }
+    if let Some(host) = settings.host
+        && !settings.overrides.iter().any(|(key, _)| key == "host")
+    {
+        settings.overrides.push(("host".into(), host));
+    }
+    // A URL without an authority cannot carry a port. Use the driver's
+    // parsed options for both host-less URLs and normal authorities.
     if let Some(port) = settings.port {
-        url.set_port(Some(port))
-            .map_err(|_| invalid("Invalid PostgreSQL port"))?;
+        settings.overrides.push(("port".into(), port.to_string()));
     }
     // SQLx decodes the authority before applying its query fields. Drop
     // superseded values, including malformed escapes in ignored fields.
