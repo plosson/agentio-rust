@@ -1,3 +1,4 @@
+import {nestedJson} from "./nested-json";
 import {deflateSync} from "node:zlib";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
@@ -23,10 +24,11 @@ const cliBytes=()=>mode==="unlaunchable"?"#!/no/such/interpreter\n":
 const workerBytes=()=>mode==="worker-failed"?"#!/bin/sh\nexit 1\n":
   mode==="worker-timeout"?"#!/bin/sh\nexec /bin/sleep 30\n":probe("worker");
 const requests:{path:string,method:string,auth:string|null}[]=[];
+const nativeBins=new Map<string,Buffer>();
 function releaseAssets(){
   return ["agentio","agentio-session"].map(bin=>{
     const name=bin+"-"+platform;
-    const data=bin==="agentio"?cliBytes():workerBytes();
+    const data=nativeBins.get(name)??(bin==="agentio"?cliBytes():workerBytes());
     const digest=createHash("sha256").update(data).digest("hex");
     return {name,digest:"sha256:"+digest,browser_download_url:"https://github.com/"+repo+"/releases/download/"+tag+"/"+name};
   });
@@ -76,12 +78,21 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(mode==="apiBom")return new Response("\ufeff"+JSON.stringify({tag_name:tag,assets:releaseAssets()}));
     if(mode==="apiDeep")return Response.json({tag_name:tag,assets:releaseAssets(),extra:JSON.parse("[".repeat(200)+"0"+"]".repeat(200))});
     const assets=releaseAssets();
+    if(mode==="apiExtra"||mode==="apiInvalidExtra"||mode==="native"){
+      const body=JSON.stringify({tag_name:tag,assets:assets.map(a=>({...a,uploader:"@extra@"})),author:"@extra@"})
+        .replaceAll('"@extra@"',nestedJson);
+      return new Response(mode==="apiInvalidExtra"?body.slice(0,-1)+",}":body);
+    }
     if(mode==="missing")assets.pop();
     if(mode==="apiEmpty")assets.length=0;
     if(mode==="encodedTag")for(const a of assets)a.browser_download_url=a.browser_download_url.replace("+","%2B");
     if(mode==="wrongUrl")assets[1].browser_download_url="https://example.invalid/session";
     if(mode==="noDigest")assets[1].digest="";
     return Response.json({tag_name:mode==="changed"?"v1.0.0":tag,assets});
+  }
+  if(mode==="native"){
+    const file=nativeBins.get(path.split("/").at(-1)!);
+    return file?new Response(file):new Response("",{status:404});
   }
   if(mode==="cdn"){
     if(hop<12)return new Response(null,{status:302,headers:{location:"?hop="+(hop+1)}});
@@ -222,7 +233,7 @@ try{
   const echo=await run([...check,"--json"]);
   assert.equal(JSON.parse(echo.out).message,"Invalid JSON response");
   assert.doesNotMatch(echo.out+echo.err,/synthetic/);
-  for(mode of ["apiBom","apiDeep","apiHtml","apiMalformed","apiNoContent","apiEmptyBody","apiNull","apiMissingTag","apiNullTag","apiNumberTag"]){
+  for(mode of ["apiBom","apiDeep","apiExtra","apiHtml","apiMalformed","apiNoContent","apiEmptyBody","apiNull","apiMissingTag","apiNullTag","apiNumberTag"]){
     for(const args of [check,[...check,"--json"]]){
       const expected=await run(args,true);
       assert.deepEqual(await run(args),expected,mode);
@@ -439,6 +450,40 @@ try{
   assert.deepEqual(concurrent.map(r=>r.code).sort(),[0,23]);
   assert.equal(requests.filter(r=>r.method==="HEAD").length,1);
   assert.equal(requests.filter(r=>r.path.includes("/download/")).length,2);
+  // Check that malformed skipped fields still prevent both downloads.
+  reset();
+  mode="apiInvalidExtra";
+  const malformed=await run(["update","-y"]);
+  assert.notEqual(malformed.code,0);
+  assert.equal(requests.length,2);
+  assert.equal(read(exe),"old cli");
+  assert.equal(read(worker),"old session");
+
+  // Install real Linux executables under a disposable home. The fixtures
+  // above use scripts so they can emulate a future version or failed start.
+  mode="native";
+  tag="v"+current;
+  for(const name of ["agentio","agentio-session"]){
+    nativeBins.set(name+"-"+platform,readFileSync("./target/release/"+name));
+  }
+  const installed=await run(["update","--force","--yes"]);
+  assert.equal(installed.code,0,installed.err);
+  assert.deepEqual(requests.map(r=>r.method),["HEAD","GET","GET","GET"]);
+  const env={...process.env,HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_NO_AUTO_UPDATE:"1",
+    AGENTIO_PASSPHRASE:"disposable update test",AGENTIO_TOKEN:"",NODE_ENV:"test"};
+  for(const name of ["agentio","agentio-session"]){
+    const path=home+"/"+name;
+    assert(readFileSync(path).equals(nativeBins.get(name+"-"+platform)!));
+    const version=Bun.spawnSync([path,"--version"],{env,stdin:"ignore"});
+    assert.equal(version.exitCode,0,version.stderr.toString());
+    assert.equal(version.stdout.toString().trim(),current);
+  }
+  const init=Bun.spawnSync([exe,"vault","init","--no-migrate"],{env,stdin:"ignore"});
+  assert.equal(init.exitCode,0,init.stderr.toString());
+  const input=[{key:"1".repeat(64),offline:true},{op:"contacts"}].map(v=>JSON.stringify(v)).join("\n")+"\n";
+  const session=Bun.spawnSync([worker],{env,cwd:home,stdin:Buffer.from(input),timeout:15000});
+  assert.equal(session.exitCode,0,session.stderr.toString());
+  assert.match(session.stdout.toString(),/"result":\[\]/);
   console.log(count+" Bun update comparisons and paired binary installation, recovery and relaunch passed");
 }finally{
   broken.stop();

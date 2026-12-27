@@ -128,14 +128,26 @@ fn metadata(path: &str, timeout: Duration) -> Result<Value> {
             return Ok(Value::Null);
         }
         let raw = services::fetch_text(&bytes);
-        return parse_bounded(raw.as_bytes()).map_err(|err| {
-            let message = if token.as_deref().is_some_and(|t| raw.contains(t)) {
-                "Invalid JSON response".into()
-            } else {
-                services::json_parse_error(&raw, &err)
-            };
-            Error("UNKNOWN_ERROR", message)
-        });
+        // Release notes and uploader metadata are unrelated to the update.
+        // Validate the entire document but decode only the fields used for
+        // version checks and verification of the two executable assets.
+        use services::fields::Shape::{Keep, Object, Rows};
+        const ASSETS: services::fields::Shape = Rows(&[
+            ("name", Keep),
+            ("browser_download_url", Keep),
+            ("digest", Keep),
+        ]);
+        let release = Object(&[("tag_name", Keep), ("assets", ASSETS)]);
+        return release
+            .read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
+            .map_err(|err| {
+                let message = if token.as_deref().is_some_and(|t| raw.contains(t)) {
+                    "Invalid JSON response".into()
+                } else {
+                    services::json_parse_error(&raw, &err)
+                };
+                Error("UNKNOWN_ERROR", message)
+            });
     }
     if res.status() == 404 {
         return Err(Error("NOT_FOUND", "No releases found".into()));
