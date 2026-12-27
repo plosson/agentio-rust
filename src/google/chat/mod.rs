@@ -2,6 +2,7 @@ use super::*;
 use std::{fs, path::Path};
 mod attachments;
 mod directory;
+mod fields;
 const SPACE_HINT: &str = "Check that the space ID is valid and OAuth token is not expired";
 // Chat's directory, direct-message lookup and attachment downloads use
 // fetch directly. They do not inherit Gaxios retries or JSON service codes.
@@ -35,39 +36,69 @@ fn api_error((status, Error(_, msg)): (u16, Error), op: &str, hint: &str) -> Err
         format!("Failed to {op}: {message}\nSuggestion: {hint}"),
     )
 }
+enum Page {
+    Spaces,
+    Members,
+    Messages { json: bool, limit: f64 },
+}
+
 fn pages(
     api: &Client,
     path: &str,
-    key: &str,
+    page: Page,
     mut params: Vec<(&str, String)>,
-    limit: f64,
-    maximum: usize,
 ) -> Result<(Vec<Value>, bool)> {
+    let (key, fields, limit, maximum, op, hint) = match page {
+        Page::Spaces => (
+            "spaces",
+            fields::SPACES,
+            f64::INFINITY,
+            100.,
+            "list spaces",
+            "Check that OAuth token is valid and has Chat scope",
+        ),
+        Page::Members => (
+            "memberships",
+            fields::MEMBERS,
+            f64::INFINITY,
+            100.,
+            "list members",
+            SPACE_HINT,
+        ),
+        Page::Messages { json, limit } => (
+            "messages",
+            fields::messages(json),
+            limit,
+            1000.,
+            "list messages",
+            SPACE_HINT,
+        ),
+    };
     let mut rows = vec![];
     let mut token = String::new();
     let mut progress = services::PageProgress::default();
     let len = params.len();
     loop {
         params.truncate(len);
-        let size = (limit - rows.len() as f64).min(maximum as f64);
+        let size = (limit - rows.len() as f64).min(maximum);
         params.push(("pageSize", decimal_string(size)));
         if !token.is_empty() {
             params.push(("pageToken", token.clone()))
         }
-        let (op, hint) = match key {
-            "spaces" => (
-                "list spaces",
-                "Check that OAuth token is valid and has Chat scope",
-            ),
-            "memberships" => ("list members", SPACE_HINT),
-            _ => ("list messages", SPACE_HINT),
-        };
-        let v = api
-            .request_with_service_status("GET", &query(path, &params), Value::Null)
+        let mut v = api
+            .request_with_service_status(
+                "GET",
+                &query(path, &params),
+                Value::Null,
+                SdkFields::Chat(fields),
+            )
             .map_err(|e| api_error(e, op, hint))?;
         let failed = |e| api_error((0, e), op, hint);
         response::present(&v, &format!("response.data.{key}")).map_err(failed)?;
-        match &v[key] {
+        let batch = v.get_mut(key).map(Value::take).unwrap_or_default();
+        token = field_or(&v, "nextPageToken", "");
+        let repeated = !token.is_empty() && !progress.advances(&params, &token, &batch);
+        match batch {
             Value::Array(values) => {
                 if key == "spaces" && values.iter().any(Value::is_null) {
                     return Err(failed(js_missing_object(
@@ -75,23 +106,22 @@ fn pages(
                         "space.spaceType",
                     )));
                 }
-                rows.extend_from_slice(values);
+                rows.extend(values);
             }
             // Both for-of and spread iterate strings by Unicode code point.
             Value::String(s) => rows.extend(s.chars().map(|c| Value::String(c.to_string()))),
-            value if !js_truthy(value) => {}
-            value if key == "spaces" => return Err(failed(js_not_iterable(value))),
+            value if !js_truthy(&value) => {}
+            value if key == "spaces" => return Err(failed(js_not_iterable(&value))),
             _ => {
                 return Err(failed(malformed(
                     "Spread syntax requires ...iterable[Symbol.iterator] to be a function",
                 )));
             }
         }
-        token = field_or(&v, "nextPageToken", "");
         if token.is_empty() || rows.len() as f64 >= limit {
             break;
         }
-        if !progress.advances(&params, &token, &v[key]) {
+        if repeated {
             return Err(config("Repeated page token"));
         }
     }
@@ -118,12 +148,12 @@ fn space(api: &Client, raw: &str) -> Result<String> {
     };
     if !matches!(name, "." | "..")
         && api
-            .request("GET", &format!("/spaces/{}", enc(name)), Value::Null)
+            .get_fields(&format!("/spaces/{}", enc(name)), &["name"])
             .is_ok_and(|v| js_truthy(&v["name"]))
     {
         return Ok(name.to_owned());
     }
-    let (list, _) = pages(api, "/spaces", "spaces", vec![], f64::INFINITY, 100)?;
+    let (list, _) = pages(api, "/spaces", Page::Spaces, vec![])?;
     let target = name.to_lowercase();
     for row in list {
         if directory::lower_display(&row)? == target {
@@ -244,7 +274,7 @@ fn send(ctx: &Context, api: Option<&Client>) -> Result<()> {
         }
         let failed = |e| api_error(e, "send message", SPACE_HINT);
         let result = api
-            .request_with_service_status("POST", &path, body)
+            .request_with_service_status("POST", &path, body, SdkFields::Object(&["name"]))
             .map_err(failed)?;
         // The SDK uses optional chaining on name, not on the response itself.
         // Webhooks instead tolerate any body on a successful HTTP status.
@@ -533,7 +563,9 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
     }
     let as_json = a.get("format") == Some("json");
     let raw = a.get("space").unwrap_or_default();
-    if raw.trim().is_empty() || (op == "get" && a.arg(0)?.trim().is_empty()) {
+    if raw.trim_matches(js_space).is_empty()
+        || (op == "get" && a.arg(0)?.trim_matches(js_space).is_empty())
+    {
         return Err(invalid(match op.as_str() {
             "list" => {
                 "spaceId is required for listing messages\nSuggestion: Specify with --space or configure default in profile"
@@ -563,6 +595,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
                     path.split('/').map(enc).collect::<Vec<_>>().join("/")
                 ),
                 Value::Null,
+                SdkFields::Chat(fields::message_fields(as_json)),
             )
             .map_err(get_error)?;
         if !js_truthy(&msg) {
@@ -614,7 +647,12 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
             let len = params.len();
             loop {
                 let response = api
-                    .request_with_service_status("GET", &query(&path, &params), Value::Null)
+                    .request_with_service_status(
+                        "GET",
+                        &query(&path, &params),
+                        Value::Null,
+                        SdkFields::Chat(fields::EXPORT_PAGE),
+                    )
                     .map_err(|e| api_error(e, "list messages", SPACE_HINT))?;
                 response::present(&response, "response.data.messages").map_err(list_error)?;
                 if js_truthy(&response["messages"]) && !response["messages"].is_array() {
@@ -651,7 +689,15 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
     } else {
         requested
     };
-    let (mut rows, truncated) = pages(api, &path, "messages", params, limit, 1000)?;
+    let (mut rows, truncated) = pages(
+        api,
+        &path,
+        Page::Messages {
+            json: as_json,
+            limit,
+        },
+        params,
+    )?;
     if rows.iter().any(Value::is_null) {
         return Err(list_error(malformed(
             "null is not an object (evaluating 'm.sender')",

@@ -115,7 +115,12 @@ impl<'a> Downloads<'a> {
                 &format!("/files/{id}?fields=mimeType,name&supportsAllDrives=true"),
                 true,
             )?;
-            let info = read_api_json(meta.body_mut(), 1024 * 1024, self.drive.token()?)?;
+            let info = read_api_json(
+                meta.body_mut(),
+                1024 * 1024,
+                self.drive.token()?,
+                &[("mimeType", services::fields::Shape::Keep)],
+            )?;
             if info.is_null() {
                 return Err(error(
                     "null is not an object (evaluating '(await meta.json()).mimeType')",
@@ -166,14 +171,19 @@ pub(super) fn one(ctx: &Context, api: &Client, drive: &Client) -> Result<()> {
         raw.split('/').collect::<Vec<_>>().as_slice(),
         ["spaces", _, "messages", _, "attachments", _, ..]
     ) {
-        api.request_with_service_status("GET", &format!("/{}", path(raw)?), Value::Null)
-            .map_err(|e| {
-                api_error(
-                    e,
-                    "get attachment",
-                    "Use the attachment name from `agentio gchat get --format json`",
-                )
-            })?
+        api.request_with_service_status(
+            "GET",
+            &format!("/{}", path(raw)?),
+            Value::Null,
+            SdkFields::Chat(fields::ATTACHMENT),
+        )
+        .map_err(|e| {
+            api_error(
+                e,
+                "get attachment",
+                "Use the attachment name from `agentio gchat get --format json`",
+            )
+        })?
     } else {
         json!({"attachmentDataRef":{"resourceName":raw}})
     };

@@ -1,4 +1,4 @@
-import {nestedMetadata} from "./nested-json";
+import {metadataResponse,nestedMetadata} from "./nested-json";
 import {messageDates,invalidMessageDates} from "./message-dates";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
@@ -19,6 +19,10 @@ const msg={name:"spaces/team/messages/m1",createTime:stamp,lastUpdateTime:stamp,
     {name:"spaces/team/messages/m1/attachments/one",contentName:"Plan",contentType:"application/pdf",source:"DRIVE_FILE",driveDataRef:{driveFileId:"doc",ignored:true}},
     {name:"spaces/team/messages/m1/attachments/two",attachmentDataRef:{resourceName:"media/file",attachmentUploadToken:"private"},downloadUri:"fixture",thumbnailUri:"thumb"}
   ],cardsV2:[{cardId:"one"},{cardId:"two"}],annotations:[{type:"USER_MENTION"}],attachedGifs:[{uri:"gif"}]};
+const richAttachment={...msg.attachment[1],extra:"@extra@",attachmentDataRef:{resourceName:"media/file",extra:"@extra@"}};
+const richMessage={...msg,thread:{...msg.thread,extra:"@extra@"},sender:{...msg.sender,extra:"@extra@"},
+  attachment:[richAttachment,{...msg.attachment[0],driveDataRef:{driveFileId:"doc",extra:"@extra@"}}],
+  annotations:[{type:"USER_MENTION",index:"@extra@"}],cardsV2:[{cardId:"sample",details:"@extra@"}],extra:"@extra@"};
 const sendResponses:Record<string,unknown>={
   deepresult:{name:"spaces/team/messages/sent",extra:nestedMetadata},
   nullresult:null,missingname:{},emptyname:{name:""},nullname:{name:null},
@@ -162,6 +166,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.includes("/attachments/")){
     const id=path.split("/").pop()!;
+    if(id==="rich")return metadataResponse(richAttachment);
     if(Object.hasOwn(references,id))return Response.json(references[id]);
     if(driveCases.includes(id))return Response.json({contentName:id,driveDataRef:{driveFileId:id}});
     if(path.endsWith("/one"))return Response.json(msg.attachment[0]);
@@ -202,6 +207,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/object-error"))return Response.json({error:{message:["not","found"]}},{status:404});
   if(path.includes("/media/"))return path.endsWith("/bad")?fail(404):new Response(Uint8Array.from([0,3,7,9]));
   if(path.endsWith("/people:listDirectoryPeople")){
+    if(directoryCase==="rich")return metadataResponse(q.has("pageToken")?
+      {people:[person("3","Bob")],nextSyncToken:"stored",extra:"@extra@"}:
+      {people:[{...person("1","Ada"),names:[{displayName:"Ada",extra:"@extra@"}],extra:"@extra@"}],nextPageToken:"next"});
     if(directoryCase==="advancing"){
       const i=calls.filter((r:any)=>r.path===path).length;
       return Response.json({people:[person(String(i),"User "+i)],...(i<3?{nextPageToken:"same"}:{nextSyncToken:"final"})});
@@ -243,6 +251,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.includes("/people/")){
     const id=path.split("/").pop()!;
+    if(id==="rich")return metadataResponse({...person("rich","Rich"),extra:"@extra@",
+      organizations:[{name:"Company",department:"Team",extra:"@extra@"}],photos:[{url:"photo",extra:"@extra@"}]});
     if(id==="91")return interrupt("denied");
     if(["31","32","33"].includes(id)){
       peak=Math.max(peak,++pending);
@@ -268,6 +278,20 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/95")return Response.json("bad");
   if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/98")return fail(503);
   if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/97")return Response.json({error:{code:404,message:"Refused"}},{status:403});
+  if(path.endsWith("/spaces:findDirectMessage")&&q.get("name")==="users/777")return metadataResponse({name:"spaces/rich",displayName:"Rich",extra:"@extra@"});
+  if(path.endsWith("/rich/messages/cards"))return Response.json({...second,cardsV2:Array.from({length:50},(_,i)=>({
+    cardId:String(i),card:{sections:[{widgets:Array(100).fill({textParagraph:{text:"field value"}})}]}
+  }))});
+  if(path.endsWith("/spaces/rich"))return metadataResponse({...room,extra:"@extra@"});
+  if(path.endsWith("/rich/members"))return metadataResponse({memberships:[{
+    member:{name:"users/rich",type:"BOT",extra:"@extra@"},role:"ROLE_MANAGER",state:"JOINED",extra:"@extra@"}]});
+  if(path.endsWith("/rich/messages/rich"))return metadataResponse(richMessage);
+  if(path.endsWith("/rich/messages")){
+    if(req.method==="POST")return metadataResponse({name:"spaces/rich/messages/saved",extra:"@extra@"});
+    return metadataResponse(q.has("pageToken")?{messages:[second],extra:"@extra@"}:{messages:[richMessage],nextPageToken:"more"});
+  }
+  if(path.endsWith("/spaces")&&spacesPage==="rich")return metadataResponse({spaces:[
+    {...room,name:"spaces/rich",spaceDetails:{description:"Details",extra:"@extra@"},extra:"@extra@"}]});
   if(path.endsWith("/spaces:findDirectMessage"))return q.get("name")==="users/99"?fail(404):Response.json({name:"spaces/dm"});
   if(path.endsWith("/advancing"))return Response.json(room);
   if(path.includes("/advancing/")||path.endsWith("/spaces")&&spacesPage==="advancing"){
@@ -399,6 +423,26 @@ async function check(args:string[],options:any={},seed:any=null){
   count++;
 }
 try{
+  spacesPage="rich";
+  await check(["spaces"]);
+  await check(["send","--space","Engineering","hello"]);
+  spacesPage=undefined;
+  await check(["list","--space","\ufeff"],{invalid:true});
+  await check(["get","\ufeff","--space","team"],{invalid:true});
+  directoryCase="rich";
+  await check(["get","cards","--space","rich"]);
+  await check(["directory","refresh"]);
+  await check(["spaces","--with","777"]);
+  await check(["user","rich"]);
+  await check(["members","--space","rich"]);
+  for(const format of ["text","json"]){
+    await check(["get","rich","--space","rich","--format",format]);
+    await check(["list","--space","rich","--format",format]);
+    await check(["list","--space","rich","--format",format,"--limit","1"]);
+    await check(["attachments","--space","rich","--dry-run","--format",format,"--out",mkdtempSync("/tmp/rich-")]);
+  }
+  directoryCase="";
+  await check(["download","spaces/team/messages/m1/attachments/rich","--out",mkdtempSync("/tmp/rich-")+"/out"]);
   const target=mkdtempSync("/tmp/chat-existing-")+"/out";
   writeFileSync(target,"previous",{mode:0o640});
   const original=statSync(target);

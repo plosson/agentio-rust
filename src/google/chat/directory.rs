@@ -15,6 +15,7 @@ fn fetch_json(
     api: &Client,
     route: &str,
     failure: FailureBody,
+    fields: services::fields::Fields,
 ) -> std::result::Result<Value, (u16, Error)> {
     let mut reply = fetch(api, route).map_err(|e| (0, e))?;
     let status = reply.status().as_u16();
@@ -39,6 +40,7 @@ fn fetch_json(
         reply.body_mut(),
         32 * 1024 * 1024,
         api.token().map_err(|e| (0, e))?,
+        fields,
     )
     .map_err(|e| (status, e))
 }
@@ -139,6 +141,7 @@ fn sync(people: &Client, previous: &Value) -> Result<Value> {
             people,
             &query("/people:listDirectoryPeople", &params),
             failure,
+            fields::DIRECTORY,
         )
         .map_err(|(status, e)| {
             if status >= 300 {
@@ -266,6 +269,7 @@ pub(super) fn resolve(
             people,
             &format!("/people/{}?personFields=names,emailAddresses", enc(id)),
             FailureBody::Skip,
+            fields::PERSON,
         )
         .ok()?;
         if !js_truthy(&p["names"][0]["displayName"]) {
@@ -287,7 +291,7 @@ fn person(
     let name = format!("users/{id}");
     let fields = "names,emailAddresses,phoneNumbers,organizations,photos,locations";
     let url = format!("/people/{}?personFields={fields}", enc(id));
-    let result = match fetch_json(api, &url, FailureBody::Skip) {
+    let result = match fetch_json(api, &url, FailureBody::Skip, fields::PERSON) {
         Ok(v) if !v.is_null() => Some(v),
         Err((status, _)) if status >= 300 => None,
         // A transport failure or undecodable success is not a directory miss.
@@ -353,10 +357,8 @@ fn members(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
     let (rows, _) = pages(
         api,
         &format!("/spaces/{}/members", enc(&sid)),
-        "memberships",
+        Page::Members,
         vec![],
-        f64::INFINITY,
-        100,
     )?;
     if rows.iter().any(Value::is_null) {
         let error = malformed("null is not an object (evaluating 'm.member')");
@@ -475,7 +477,7 @@ fn direct(ctx: &Context, api: &Client, people: &Client, input: &str) -> Result<V
         )));
     };
     let route = query("/spaces:findDirectMessage", &[("name", name.clone())]);
-    let room = fetch_json(api, &route, FailureBody::DirectMessage).map_err(|(status, e)| match status {
+    let room = fetch_json(api, &route, FailureBody::DirectMessage, fields::DM).map_err(|(status, e)| match status {
         404 => Error("NOT_FOUND",format!("No direct message space exists with {input}\nSuggestion: Open the chat once in Google Chat to create the DM space")),
         300.. => Error(e.0,format!("findDirectMessage failed: {}\nSuggestion: Check that the OAuth scope includes chat.spaces.readonly",e.1)),
         _ => e,
@@ -520,7 +522,7 @@ pub(super) fn run(ctx: &Context, api: &Client, people: &Client) -> Result<()> {
             let rows = if let Some(input) = a.get("with").filter(|s| !s.is_empty()) {
                 vec![direct(ctx, api, people, input)?]
             } else {
-                let (rows, _) = pages(api, "/spaces", "spaces", vec![], f64::INFINITY, 100)?;
+                let (rows, _) = pages(api, "/spaces", Page::Spaces, vec![])?;
                 if let Some(filter) = a
                     .get("filter")
                     .filter(|s| !s.is_empty())

@@ -91,6 +91,7 @@ pub(super) enum SdkFields<'a> {
     Gmail(gmail::View),
     Editor(services::fields::Fields),
     Drive(services::fields::Fields),
+    Chat(services::fields::Fields),
     Inspection(fn(&str) -> Option<Value>),
     Rows {
         key: &'a str,
@@ -113,6 +114,7 @@ impl SdkFields<'_> {
             Self::Gmail(_) => "Could not decode the Gmail response",
             Self::Editor(_) => "Could not decode the Google editor response",
             Self::Drive(_) => "Could not decode the Drive response",
+            Self::Chat(_) => "Could not decode the Chat response",
             Self::Inspection(_)
             | Self::Rows {
                 key: "comments", ..
@@ -186,7 +188,7 @@ impl SdkFields<'_> {
         if let Self::Inspection(decode) = self {
             return decode(text).map(Some).ok_or_else(|| self.decode_error());
         }
-        if let Self::Editor(fields) | Self::Drive(fields) = self {
+        if let Self::Editor(fields) | Self::Drive(fields) | Self::Chat(fields) = self {
             // Gaxios returns malformed JSON as text. For a valid object,
             // never substitute empty cells or a zero count for a decode error.
             let Ok(raw) = serde_json::from_str::<&RawValue>(text) else {
@@ -210,7 +212,8 @@ impl SdkFields<'_> {
             | Self::JsonSource
             | Self::Inspection(_)
             | Self::Editor(_)
-            | Self::Drive(_) => {
+            | Self::Drive(_)
+            | Self::Chat(_) => {
                 return Ok(None);
             }
             Self::ErrorEnvelope => return self.error_envelope(&object).map(Some),

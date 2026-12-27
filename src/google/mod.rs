@@ -348,8 +348,9 @@ impl<'a> Client<'a> {
         method: &str,
         path: &str,
         payload: Value,
+        fields: SdkFields<'_>,
     ) -> std::result::Result<Value, (u16, Error)> {
-        self.request_with_codes(method, path, payload)
+        self.request_decoded(method, path, payload, fields)
             .map_err(|(http, code, error)| (service_status(http, &code), error))
     }
 
@@ -510,6 +511,13 @@ fn sdk_payload_with_fields(
                 },
             );
         }
+        // Chat can return thousands of cards even for plain text and
+        // attachment listings. Project those pages before building a tree.
+        if let SdkFields::Chat(selected) = fields
+            && let Ok(value) = read_fields(&text, selected)
+        {
+            return Ok(SdkPayload::Data(value));
+        }
         if let Ok(value) = parse_bounded(text.as_bytes()) {
             return Ok(SdkPayload::Data(value));
         }
@@ -542,15 +550,26 @@ fn sdk_content_type_and_transfer_limits() {
     assert!(decode("text/plain", data, 3).is_err());
 }
 
-fn read_api_json(body: &mut ureq::Body, limit: u64, token: &str) -> Result<Value> {
+fn read_fields(raw: &str, fields: services::fields::Fields) -> serde_json::Result<Value> {
+    services::fields::Shape::Object(fields).read(raw.trim_start_matches([' ', '\n', '\r', '\t']))
+}
+
+fn read_api_json(
+    body: &mut ureq::Body,
+    limit: u64,
+    token: &str,
+    fields: services::fields::Fields,
+) -> Result<Value> {
     let bytes = services::response_bytes(body, limit, "Google")?;
     let raw = api_text(&bytes);
-    parse_bounded(raw.as_bytes()).map_err(|e| {
-        Error(
-            "UNKNOWN_ERROR",
-            crate::oauth::redact(services::json_parse_error(&raw, &e), [token]),
-        )
-    })
+    read_fields(&raw, fields)
+        .or_else(|_| parse_bounded(raw.as_bytes()))
+        .map_err(|e| {
+            Error(
+                "UNKNOWN_ERROR",
+                crate::oauth::redact(services::json_parse_error(&raw, &e), [token]),
+            )
+        })
 }
 fn safe_message(message: &str, token: &str) -> bool {
     crate::oauth::redact(message.to_owned(), [token]) == message
