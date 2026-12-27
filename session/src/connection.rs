@@ -23,7 +23,7 @@ enum Phase {
     Open,
     Unlinked(&'static str),
     Replaced,
-    Closed(&'static str),
+    Closed(String),
     CodeRefused(Option<&'static str>),
     Expired,
     Stopped,
@@ -100,7 +100,7 @@ impl Connection {
         self.phase = match cause {
             Some(
                 Terminal::Conflict(ConflictKind::DeviceRemoved)
-                | Terminal::StreamErrorCode(401)
+                | Terminal::StreamErrorCode(401 | 516)
                 | Terminal::ConnectFailure(Reason::LoggedOut | Reason::UnknownLogout),
             ) => Self::logged_out(),
             Some(
@@ -109,14 +109,29 @@ impl Connection {
             Some(
                 Terminal::ConnectFailure(Reason::AccountLocked) | Terminal::StreamErrorCode(403),
             ) => Self::forbidden(),
-            Some(Terminal::StreamErrorCode(408))
+            Some(Terminal::ConnectFailure(reason)) if self.link.is_some() => {
+                Self::pairing_failure(reason.code())
+            }
+            Some(Terminal::StreamErrorCode(code))
                 if self.link.is_some() || matches!(self.phase, Phase::Pairing(_)) =>
             {
-                Phase::Expired
+                Self::pairing_failure(i32::from(code))
             }
             _ => Phase::Stopped,
         };
         matches!(self.phase, Phase::Unlinked(_))
+    }
+
+    // Keep only the numeric cause. The original stanza can contain private
+    // account details. An unclassified stop may still get a late cause.
+    fn pairing_failure(code: i32) -> Phase {
+        match code {
+            408 => Phase::Expired,
+            440 => Phase::Replaced,
+            515 => Phase::Stopped,
+            100..=599 => Phase::Closed(format!("the connection closed ({code})")),
+            _ => Phase::Stopped,
+        }
     }
 
     fn logged_out() -> Phase {
@@ -124,7 +139,7 @@ impl Connection {
     }
 
     fn forbidden() -> Phase {
-        Phase::Closed("WhatsApp refused the connection (403); the number may be banned")
+        Phase::Closed("WhatsApp refused the connection (403); the number may be banned".into())
     }
 
     // The SDK handles socket retries, including the restart after a successful scan.
@@ -136,16 +151,16 @@ impl Connection {
         let reason = match event {
             Event::LoggedOut(e) => Some(e.reason),
             Event::ConnectFailure(e) => Some(e.reason),
+            Event::ClientOutdated(_) => Some(Reason::ClientOutdated),
+            Event::TemporaryBan(_) => Some(Reason::TempBanned),
             _ => None,
         };
         match reason {
-            Some(Reason::AccountLocked) => self.phase = Self::forbidden(),
-            Some(Reason::LoggedOut | Reason::UnknownLogout) => {
-                self.phase = Self::logged_out();
-                return true;
+            Some(r) if self.link.is_some() || r.is_logged_out() => {
+                return self.close(Some(Terminal::ConnectFailure(r)));
             }
             Some(r) if r.should_reconnect() => self.disconnected(),
-            Some(_) => self.phase = Phase::Closed("WhatsApp refused the connection"),
+            Some(_) => self.phase = Phase::Closed("WhatsApp refused the connection".into()),
             None => match event {
                 Event::StreamReplaced(_) => self.phase = Phase::Replaced,
                 Event::PairingQrCode(qr) if self.link == Some(Link::Qr) => {
@@ -174,15 +189,18 @@ impl Connection {
                     self.phase = Phase::Connecting;
                 }
                 Event::PairError(_) if self.link.is_some() => {
-                    self.phase = Phase::Closed("WhatsApp pairing failed")
+                    self.phase = Phase::Closed("WhatsApp pairing failed".into())
                 }
                 // Stream errors can arrive while the SDK is still retrying,
                 // without ever reaching the run-completion callback.
                 Event::StreamError(error) => match error.code.parse::<u16>() {
-                    Ok(code @ (401 | 403 | 409 | 440)) => {
+                    // The SDK handles the normal post-scan restart itself.
+                    Ok(515) => {}
+                    Ok(code @ 100..=599)
+                        if self.link.is_some() || matches!(code, 401 | 403 | 409 | 440 | 516) =>
+                    {
                         return self.close(Some(Terminal::StreamErrorCode(code)));
                     }
-                    Ok(408) if self.link.is_some() => self.phase = Phase::Expired,
                     _ => {}
                 },
                 Event::Disconnected(_) => self.disconnected(),
@@ -192,13 +210,13 @@ impl Connection {
         false
     }
 
-    fn snapshot(&self, live: bool) -> (&'static str, Option<&'static str>) {
+    fn snapshot(&self, live: bool) -> (&'static str, Option<&str>) {
         match self.phase {
             Phase::Open if live => ("connected", None),
             Phase::Connecting | Phase::Open => ("connecting", None),
             Phase::Pairing(_) => ("pairing", None),
             Phase::Unlinked(detail) => ("needs_pairing", Some(detail)),
-            Phase::Closed(detail) => ("closed", Some(detail)),
+            Phase::Closed(ref detail) => ("closed", Some(detail)),
             Phase::Replaced => (
                 "replaced",
                 Some("the account was opened by another client with the same link"),
@@ -282,6 +300,7 @@ fn completion_clears_challenges_and_preserves_terminal_causes() {
             true,
         ),
         (Terminal::StreamErrorCode(401), "needs_pairing", true),
+        (Terminal::StreamErrorCode(516), "needs_pairing", true),
         (
             Terminal::Conflict(ConflictKind::Replaced),
             "replaced",
@@ -338,6 +357,11 @@ fn phone_link_survives_qr_rotation_until_open() {
             .build(),
     );
     c.event(&code);
+    c.event(&Event::StreamError(
+        whatsapp_rust::wacore::types::events::StreamError::builder()
+            .code("515".into())
+            .build(),
+    ));
     let exhausted = Event::PairingQrCodesExhausted(
         PairingQrCodesExhausted::builder()
             .disconnected(false)
@@ -429,4 +453,50 @@ fn transport_loss_invalidates_pending_links_and_allows_late_timeout() {
     c.event(&lost);
     assert_eq!(c.status(false)["state"], "replaced");
     assert!(c.require_open(true).is_err());
+}
+
+#[test]
+fn pairing_rejections_survive_worker_completion_in_either_order() {
+    use whatsapp_rust::wacore::types::events::{ClientOutdated, TempBanReason, TemporaryBan};
+
+    let ban = Event::TemporaryBan(Box::new(
+        TemporaryBan::builder()
+            .code(TempBanReason::from(101))
+            .expire(std::time::Duration::from_secs(60))
+            .message("private diagnostic".into())
+            .url("https://example.test/private".into())
+            .build(),
+    ));
+    let outdated = Event::ClientOutdated(ClientOutdated::builder().build());
+    for (event, reason) in [(ban, Reason::TempBanned), (outdated, Reason::ClientOutdated)] {
+        let completion = RunCompletionReason::AutoReconnectDisabled {
+            connection: None,
+            connect_error: None,
+            protocol_error: Some(Terminal::ConnectFailure(reason)),
+        };
+        for link in [Link::Qr, Link::Phone] {
+            for event_first in [true, false] {
+                let mut c = Connection::pairing(link);
+                c.challenge(json!({"state":"pairing","qr":"private"}));
+                if event_first {
+                    assert!(!c.event(&event));
+                    assert_eq!(c.status(false)["state"], "closed");
+                }
+                assert!(!c.finished(Some(&completion)));
+                let before = c.status(false);
+                assert!(!c.event(&event));
+                assert_eq!(before, c.status(false));
+                c.event(&Event::Disconnected(
+                    whatsapp_rust::wacore::types::events::Disconnected::builder()
+                        .reason(whatsapp_rust::wacore::net::DisconnectReason::StreamEnded)
+                        .build(),
+                ));
+                c.connected(None);
+                assert_eq!(
+                    c.status(true),
+                    json!({"state":"closed","detail":format!("the connection closed ({})", reason.code())})
+                );
+            }
+        }
+    }
 }

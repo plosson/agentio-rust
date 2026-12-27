@@ -136,34 +136,56 @@ fn check_pairing_closes(recording: &Value) {
     use whatsapp_rust::wacore::net::DisconnectReason;
     use whatsapp_rust::wacore::types::events::{Disconnected, StreamError};
     let cases = recording["pairingCloses"].as_array().unwrap();
-    assert_eq!(cases.len(), 10);
+    assert_eq!(cases.len(), 26);
     for case in cases {
         let (link, key) = match s(case, "flow") {
             "qr" => (Link::Qr, "qr"),
             "phone" => (Link::Phone, "code"),
             _ => panic!("unknown pairing method"),
         };
-        let mut state = Connection::pairing(link);
-        state.challenge(json!({"state":"pairing", (key):"pending"}));
-        if let Some(code) = case["code"].as_u64() {
-            state.event(&Event::StreamError(
-                StreamError::builder().code(code.to_string()).build(),
-            ));
-        }
-        state.event(&Event::Disconnected(
+        let code = case["code"].as_u64().map(|n| n as u16);
+        let lost = Event::Disconnected(
             Disconnected::builder()
                 .reason(DisconnectReason::StreamEnded)
                 .build(),
-        ));
-        let status = state.status(false);
-        // Translate worker status as the daemon does for pairing polls.
-        let actual = match s(&status, "state") {
-            "needs_pairing" | "closed" | "replaced" => {
-                json!({"state":"error","message":status["detail"]})
+        );
+        let stream = code.map(|n| {
+            Event::StreamError(StreamError::builder().code(n.to_string()).build())
+        });
+        let mut causes = vec![stream];
+        if let Some(n) = code {
+            use whatsapp_rust::wacore::types::events::{ConnectFailure, ConnectFailureReason};
+            causes.push(Some(Event::ConnectFailure(
+                ConnectFailure::builder()
+                    .reason(ConnectFailureReason::from(i32::from(n)))
+                    .message("private server detail".into())
+                    .build(),
+            )));
+        }
+        for cause in causes {
+            for lost_first in [false, true] {
+                let mut state = Connection::pairing(link);
+                state.challenge(json!({"state":"pairing", (key):"pending"}));
+                if lost_first {
+                    state.event(&lost);
+                }
+                if let Some(event) = &cause {
+                    state.event(event);
+                }
+                state.event(&lost);
+                state.finished(None);
+                state.connected(None);
+                let status = state.status(false);
+                // Translate worker status as the daemon does for pairing polls.
+                let actual = match s(&status, "state") {
+                    "needs_pairing" | "closed" | "replaced" => {
+                        json!({"state":"error","message":status["detail"]})
+                    }
+                    _ => status,
+                };
+                assert_eq!(actual, case["status"], "{case}, lost_first={lost_first}");
             }
-            _ => status,
-        };
-        assert_eq!(actual, case["status"], "{case}");
+        }
     }
 }
 

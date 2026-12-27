@@ -498,6 +498,8 @@ async fn run() -> Result<std::process::ExitCode, Failure> {
                 EventKind::StreamReplaced,
                 EventKind::StreamError,
                 EventKind::ConnectFailure,
+                EventKind::ClientOutdated,
+                EventKind::TemporaryBan,
                 EventKind::PairingQrCode,
                 EventKind::PairingCode,
                 EventKind::PairingCodeError,

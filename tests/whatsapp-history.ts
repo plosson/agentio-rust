@@ -390,7 +390,7 @@ for(const flow of ["qr","phone","bad-request","rate-overlimit","forbidden","feat
 }
 const pairingCloses=[];
 for(const flow of ["qr","phone"]){
-  for(const code of [undefined,401,403,408,440]){
+  for(const code of [undefined,400,401,402,403,405,408,428,429,440,500,502,503]){
     const pair=await plugin.pair("demo",flow==="qr"?{}:{phone:"33600000000"},fakeHost());
     fake.last.emit("connection.update",{qr:"pending"});
     await tick();
