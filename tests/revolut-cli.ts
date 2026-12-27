@@ -1,3 +1,4 @@
+import {withDashboard} from "./with-dashboard";
 import {metadataResponse} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
@@ -129,7 +130,7 @@ for(const rust of [false,true]){
  const init=Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:env(rust)});
  assert.equal(init.exitCode,0,init.stderr.toString());
 }
-async function run(args:string[],input:string,rust:boolean){
+async function run(args:string[],input:string,rust:boolean,remote:Record<string,string>={}){
  calls.length=0;
  rmSync(dir,{force:true,recursive:true});
  if(args[1]==="receipt" && mode.startsWith("cut:")){
@@ -144,10 +145,11 @@ async function run(args:string[],input:string,rust:boolean){
  }
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","revolut::comparison::fixture","--ignored","--nocapture"]:
  ["bun","--preload","./tests/revolut-preload.ts","../src/index.ts",...args];
- const child=Bun.spawn(cmd,{env:{...env(rust),REVOLUT_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
+ const child=Bun.spawn(cmd,{env:{...env(rust),...remote,REVOLUT_CASE:JSON.stringify(args)},stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
  const [status,text,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
  const out=rust?text.split("BEGIN OUTPUT\n")[1]:text;
  assert(out!==undefined&&![token,refresh,code,"BEGIN PRIVATE KEY"].some(s=>out.includes(s)||err.includes(s)),err);
+ if(remote.AGENTIO_TOKEN)assert(!(out+err).includes(remote.AGENTIO_TOKEN));
  const names=existsSync(dir)?readdirSync(dir).sort():[];
  return {status,out,err,calls:calls.slice(),
    modes:names.map(p=>statSync(dir+"/"+p).mode&0o777),
@@ -359,7 +361,8 @@ await compare(company,"write-null",false);
 await compare([...add,"--first-name","Alice","--last-name","Example","--account-no","123","--sort-code","12","--routing-number","45","--phone","123","--email","a@example.org"]);
 await compare(company,"",false,"reader");
 for(const args of [add,[...add,"--first-name","Alice"],[...add,"--company-name","Example"]])await compare(args,"",false,"absent");
-for(const args of [["counterparties","delete","cp"],["drafts","delete","draft"],["links","cancel","link"]]){
+const removals=[["counterparties","delete","cp"],["drafts","delete","draft"],["links","cancel","link"]];
+for(const args of removals){
  await compare(args,"record-metadata",true,"demo","y\n");
  for(const answer of ["y","n"])await compare(args,"",true,"demo",answer+"\n");
  await compare([...args,"--force"]);
@@ -371,5 +374,58 @@ await compare(["profile","rename","--to","other"],"",true,"prod");
 await compare(["profile","remove"],"",true,"other");
 assert.equal(failures,0);
 assert.deepEqual(commands.filter(c=>!covered.has(c)),[]);
+// Use the two vaults created above, each served by its own implementation.
+mode="";
+let remoteCount=0;
+for(const native of [false,true]){
+ const daemon=native?["./target/release/agentio"]:["bun","../src/index.ts"];
+ const owner=env(native);
+ await withDashboard(daemon,async(base)=>{
+   const url=new URL(base).origin;
+   function grant(label:string,...flags:string[]){
+     const key=Bun.spawnSync([...daemon,"key","create",label,"--url",url,"--profiles","revolut/demo,revolut/reader",
+       "--requests-per-minute","unlimited",...flags],{env:owner,stdin:"ignore",timeout:12000});
+     assert.equal(key.exitCode,0,key.stderr.toString());
+     return key.stdout.toString().trim();
+   }
+   const full=grant("full"),restricted=grant("restricted","--read-only");
+   const matched=new Set<string>();
+   async function check(step:string[],profile:string,action:"read"|"write"|"deny"|"hidden",key=full){
+     const args=["revolut",...step,"--profile",profile];
+     const client=home+"/remote";
+     const remote={AGENTIO_TOKEN:key,HOME:client,AGENTIO_HOME:client,AGENTIO_PASSPHRASE:"",REVOLUT_HUB_FIXTURE:url};
+     const label=[daemon[0],...args,action].join(" ");
+     const reference=await run(args,"",false,remote);
+     const actual=await run(args,"",true,remote);
+     assert.deepEqual(actual,reference,label);
+     assert.equal(actual.status===0,action==="read"||action==="write",label+" "+actual.err);
+     const mutations=actual.calls.filter(c=>c[0]!=="GET");
+     assert.equal(mutations.length,action==="write"?1:0,label);
+     if(action==="hidden")assert.equal(actual.calls.length,0,label);
+     if(action==="deny")assert.match(actual.out+actual.err,/read.only/i);
+     if(actual.status===0){
+       assert(actual.calls.length>0&&actual.calls.every(c=>c[1].startsWith("/sandbox/api/1.0/")),label);
+       if(step[0]==="pay")assert(mutations[0][1].endsWith(step.includes("cp")?"/payment-drafts":"/transfer"));
+       if(step[0]==="receipt"||step.includes("--receipts"))assert.equal(actual.saved.length,2,label);
+       matched.add(commands.find(c=>("agentio "+args.join(" ")+" ").startsWith(c+" "))!);
+     }
+     remoteCount++;
+   }
+   for(const step of [...reads,receipt,["expenses","--format","csv","--receipts",dir]]){
+     await check(step,"reader","read");
+     await check(step,"demo","read",restricted);
+   }
+   for(const step of [[...owned,"--force"],external,company,...removals.map(row=>[...row,"--force"])]){
+     await check(step,"demo","write");
+     await check(step,"reader","deny");
+     await check(step,"demo","deny",restricted);
+   }
+   await check(["accounts"],"expanded","hidden");
+   assert.deepEqual(commands.filter(c=>!c.includes(" profile ")&&!matched.has(c)),[]);
+   assert(!existsSync(home+"/remote/vault.path"));
+ },owner);
+}
+console.log("Matched",remoteCount,"Revolut comparisons across both clients and hubs");
 broken.stop();foreign.stop(true);server.stop(true);
+rmSync(home,{recursive:true,force:true});
 console.log("Matched",count,"Revolut cases across",covered.size,"commands");
