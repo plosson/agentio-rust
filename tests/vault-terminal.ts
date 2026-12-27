@@ -94,6 +94,8 @@ async function run(binary:string){
   // confirming the passphrase in the next question.
   await tty("passphrase",[[create,"short-secret\x15"+phrase+"\r"],[confirm,"\x19"+phrase+"\r"]]);
   assert.equal((await read(old,phrase)).version,1);
+  await tty("set "+old,[["Vault passphrase",phrase+"x\x1f\r"]]);
+  await tty("set "+old,[["Vault passphrase",phrase+"\x15\x1f\r"]]);
   const beforeCancel=readFileSync(old);
   await tty("passphrase",[[create,next+"\r"],[confirm,"\x03"]],false);
   assert(beforeCancel.equals(readFileSync(old)),"Cancelled confirmation changed the vault");

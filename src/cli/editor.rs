@@ -1,5 +1,6 @@
 //! Single-line terminal input for native commands and SDK questions.
 //! Keep visible, masked and completely hidden feedback separate.
+mod history;
 use super::*;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use unicode_normalization::UnicodeNormalization;
@@ -23,6 +24,7 @@ pub(super) enum Key {
 
 #[derive(Default)]
 pub(super) struct Line {
+    history: history::History,
     sequence: Vec<u8>,
     value: Zeroizing<String>,
     cursor: usize,
@@ -38,6 +40,7 @@ impl Line {
         &self.value
     }
     pub(super) fn clear(&mut self) {
+        self.history = history::History::default();
         self.value.clear();
         self.cursor = 0;
         self.pasted = false;
@@ -91,9 +94,15 @@ impl Line {
             self.cursor += c.len_utf8();
         }
     }
+    fn erase(&mut self, range: std::ops::Range<usize>) {
+        self.history
+            .record(&self.value, self.cursor, range.clone(), 0);
+        self.cursor = range.start;
+        self.value.drain(range);
+    }
     fn delete(&mut self) {
-        if self.cursor < self.value.len() {
-            self.value.remove(self.cursor);
+        if let Some(c) = self.value[self.cursor..].chars().next() {
+            self.erase(self.cursor..self.cursor + c.len_utf8());
         }
     }
     // Readline groups ASCII word characters separately from punctuation
@@ -119,15 +128,26 @@ impl Line {
     }
     fn erase_previous(&mut self) {
         let start = self.previous_word();
-        self.value.drain(start..self.cursor);
-        self.cursor = start;
+        if start != self.cursor {
+            self.erase(start..self.cursor);
+        }
     }
     fn erase_next(&mut self) {
-        let end = self.next_word();
-        self.value.drain(self.cursor..end);
+        // Unlike word navigation, forward deletion starting on punctuation
+        // consumes all non-word characters, including intervening spaces.
+        let right = &self.value[self.cursor..];
+        let end = if right.starts_with(|c| !js_space(c) && !Self::word(c)) {
+            self.value.len() - right.trim_start_matches(|c| !Self::word(c)).len()
+        } else {
+            self.next_word()
+        };
+        if end != self.cursor {
+            self.erase(self.cursor..end);
+        }
     }
     fn cut(&mut self, range: std::ops::Range<usize>) {
         if range.is_empty() {
+            self.erase(range);
             return;
         }
         let text = &self.value[range.clone()];
@@ -136,8 +156,7 @@ impl Line {
             self.cuts.truncate(32);
         }
         self.current = 0;
-        self.cursor = range.start;
-        self.value.drain(range);
+        self.erase(range);
     }
     fn paste(&mut self, cycle: bool) {
         if self.cuts.is_empty() || (cycle && !self.pasted) {
@@ -145,11 +164,18 @@ impl Line {
         }
         if cycle {
             let start = self.cursor - self.cuts[self.current].len();
+            self.history.replace_paste();
             self.value.drain(start..self.cursor);
             self.cursor = start;
             self.current = (self.current + 1) % self.cuts.len();
         }
         let text = &self.cuts[self.current];
+        self.history.record(
+            &self.value,
+            self.cursor,
+            self.cursor..self.cursor,
+            text.len(),
+        );
         self.value.insert_str(self.cursor, text);
         self.cursor += text.len();
         self.pasted = true;
@@ -214,14 +240,21 @@ impl Line {
             2 => self.left(),
             6 => self.right(),
             8 | 127 if self.cursor > 0 => {
-                self.left();
-                self.delete();
+                let start = self.value[..self.cursor]
+                    .char_indices()
+                    .next_back()
+                    .unwrap()
+                    .0;
+                self.erase(start..self.cursor);
             }
             4 => self.delete(),
             11 => self.cut(self.cursor..self.value.len()),
             21 => self.cut(0..self.cursor),
             23 => self.erase_previous(),
             25 => self.paste(false),
+            30 | 31 => self
+                .history
+                .restore(&mut self.value, &mut self.cursor, byte == 30),
             b'\t' | 32..=126 | 194..=244 => {
                 let len = key_len(byte);
                 let mut bytes = Zeroizing::new([0u8; 4]);
@@ -229,6 +262,8 @@ impl Line {
                 input.read_exact(&mut bytes[1..len])?;
                 let s = std::str::from_utf8(&bytes[..len])
                     .map_err(|_| invalid("Invalid UTF-8 input"))?;
+                self.history
+                    .record(&self.value, self.cursor, self.cursor..self.cursor, len);
                 self.value.insert_str(self.cursor, s);
                 self.cursor += len;
             }
@@ -694,12 +729,13 @@ fn edit_line(
                 } else {
                     "Yes"
                 };
-                line.value.clear();
+                line.clear();
                 line.value.push_str(next);
                 line.cursor = line.value.len();
                 line.pasted = false;
             }
             b'\t' if !escaped && line.value.is_empty() && default.is_some() => {
+                line.clear();
                 line.value.push_str(default.take().unwrap());
                 line.cursor = line.value.len();
             }
@@ -714,7 +750,7 @@ fn edit_line(
         }
         if visible {
             if !escaped
-                && first != b'\t'
+                && !matches!(first, b'\t' | 30 | 31)
                 && at_end
                 && line.value.len() > before
                 && !(has_default && before == 0)

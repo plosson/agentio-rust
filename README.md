@@ -151,6 +151,8 @@ ChatGPT, Claude, Dropbox, Falco, GitHub, Google, Jira, Confluence, Revolut, Spot
 
 At the interactive OAuth redirect prompt, you can edit a pasted URL or code with the arrow keys before pressing Enter. A browser callback can finish sign-in while you type. Submitting a complete answer first cancels the browser wait. Closing a pipe without sending an answer leaves the browser callback active. Ctrl+C or Ctrl+D on an empty line closes manual entry and leaves the browser callback active until the sign-in timeout.
 
+Press `Ctrl+_` to undo or `Ctrl+^` to redo an edit in a text field, password prompt or menu search. Each question keeps up to 2,048 edits. Undo restores the cursor position and keeps hidden values hidden. History clears when you move to the next question.
+
 During interactive setup, wait for each question before typing or pasting the next answer. Text and password prompts discard extra lines received together with Enter, so a pasted second line cannot confirm the next question in the same read. Tabs inside an answer are preserved.
 
 When piping a secret into a setup prompt, supply later answers with flags where available. For example, use `claude profile add --method paste --model sonnet` when piping a Claude token. The password editor discards extra lines in the same input chunk. If the pipe ends at the next text prompt, Rust exits successfully without saving the profile. To accept a default interactively, send a blank line after the prompt appears.

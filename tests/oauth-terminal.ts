@@ -25,6 +25,8 @@ export default {apiVersion:1,id:"example",displayName:"Example",description:"Ter
 };
 `);
 const cases=[
+  ["undo","codeX\x1f\r","code"],
+  ["redo","code\x1f\x1e\r","code"],
   ["mid","ac\x1b[Db\r","abc"],
   ["delete","demoXcode\x01\x06\x06\x06\x06\x1b[3~\r","democode"],
   ["unicode","dé🌍\x1b[D-\r","dé-🌍"],
