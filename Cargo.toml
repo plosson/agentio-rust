@@ -23,6 +23,7 @@ sqlx-sqlite = { version = "0.9.1", default-features = false, features = ["offlin
 sqlx-mysql = { version = "0.9.1", default-features = false, features = ["offline"] }
 url = "2"
 unicode-normalization = "0.1"
+unicode-segmentation = "1"
 unicode-width = "0.2"
 icu_collator = "2"
 indexmap = { version = "2", features = ["serde"] }

@@ -3,6 +3,8 @@ use super::*;
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 use std::io::{self, BufRead, IsTerminal};
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub(super) struct Restore(Termios);
 pub(super) fn raw_input() -> Result<Restore> {
@@ -70,16 +72,12 @@ fn choose(
         "type to search or enter a number"
     };
     eprint!("? {} (↑/↓, {hint}, Enter to select)\r\n", clean(label));
+    let mut menu = Menu::default();
     let mut previous = None;
     let mut changed = true;
     loop {
         if changed || previous != Some(index) {
-            render(
-                &names,
-                index,
-                multiple.then_some(&checked),
-                previous.is_some(),
-            );
+            menu.render(&names, index, multiple.then_some(&checked));
             previous = Some(index);
             changed = false;
         }
@@ -209,39 +207,129 @@ fn choice_number(prefix: &str) -> Option<f64> {
     value.parse().ok()
 }
 
-/// Keep the current selection and its neighbors visible, even in a long list.
-fn render(names: &[String], index: usize, checked: Option<&[bool]>, redraw: bool) {
-    let tty = io::stderr().is_terminal();
-    let visible = names.len().min(7);
-    let start = index.saturating_sub(visible / 2).min(names.len() - visible);
-    let mut frame = String::new();
-    if redraw {
-        if tty {
-            frame.push_str(&format!("\r\x1b[{visible}A"));
-        } else {
-            frame.push_str("\r\n");
+// Inquirer paginates terminal rows. Store slices into the original labels so
+// paging never changes the indices used by search, shortcuts or vault export.
+#[derive(Default)]
+struct Menu<'a> {
+    columns: usize,
+    starts: Vec<usize>,
+    rows: Vec<(usize, &'a str)>,
+    previous_rows: usize,
+}
+
+impl<'a> Menu<'a> {
+    fn layout(&mut self, names: &'a [String], columns: usize, multiple: bool) {
+        self.columns = columns;
+        self.starts.clear();
+        self.rows.clear();
+        for (index, name) in names.iter().enumerate() {
+            self.starts.push(self.rows.len());
+            let mut used = if multiple { 3 } else { 2 };
+            let mut start = 0;
+            let mut offset = 0;
+            for word in name.split_inclusive(' ') {
+                // Start a fresh line when the word would otherwise need
+                // an extra row. Split only at whole graphemes, including emoji.
+                let width = word.trim_end_matches(' ').width();
+                if width > 0 && (used + width).div_ceil(columns) > width.div_ceil(columns) {
+                    self.rows.push((index, name[start..offset].trim_end()));
+                    start = offset;
+                    used = 0;
+                }
+                for cluster in word.graphemes(true) {
+                    let cells = cluster.width();
+                    if used + cells > columns {
+                        self.rows.push((index, name[start..offset].trim_end()));
+                        start = offset;
+                        used = 0;
+                    }
+                    used += cells;
+                    offset += cluster.len();
+                }
+            }
+            self.rows.push((index, name[start..].trim_end()));
         }
+        self.starts.push(self.rows.len());
     }
-    let clear = if tty { "\x1b[2K" } else { "" };
-    for i in start..start + visible {
-        let focus = if i == index { "❯" } else { " " };
-        let marker = match checked {
-            None => "",
-            Some(c) if c[i] => "[x] ",
-            Some(_) => "[ ] ",
+
+    fn page(&self, index: usize, checked: Option<&[bool]>, height: usize) -> Vec<String> {
+        let first = self.starts[index];
+        let last = self.starts[index + 1];
+        // Center the first row when possible, shifting the window down to
+        // fit the rest of the highlighted choice before showing neighbors.
+        let top = first
+            .saturating_sub(height / 2)
+            .max(last.saturating_sub(height).min(first))
+            .min(self.rows.len().saturating_sub(height));
+        let mut lines = Vec::new();
+        for (offset, &(i, text)) in self.rows.iter().enumerate().skip(top).take(height) {
+            if offset == self.starts[i] {
+                let focus = if i == index { "❯" } else { " " };
+                let mark = match checked {
+                    None => "",
+                    Some(items) if items[i] => "◉",
+                    Some(_) => "◯",
+                };
+                lines.push(format!("{focus}{mark} {text}"));
+            } else {
+                lines.push(text.to_owned());
+            }
+        }
+        lines
+    }
+
+    fn render(&mut self, names: &'a [String], index: usize, checked: Option<&[bool]>) {
+        use std::fmt::Write;
+        let size = rustix::termios::tcgetwinsize(io::stderr()).ok();
+        let columns = size.as_ref().map_or(0, |s| usize::from(s.ws_col));
+        let columns = if columns == 0 { 80 } else { columns.max(3) };
+        let height = match size.as_ref().map_or(0, |s| usize::from(s.ws_row)) {
+            0 => 7,
+            rows => rows.saturating_sub(2).clamp(1, 7),
         };
-        frame.push_str(&format!(
-            "{clear}{focus} {marker}{}. {}\r\n",
-            i + 1,
-            names[i]
-        ));
+        if columns != self.columns {
+            self.layout(names, columns, checked.is_some());
+        }
+        let lines = self.page(index, checked, height);
+        let mut frame = String::new();
+        if self.previous_rows > 0 {
+            if size.is_some() {
+                write!(frame, "\r\x1b[{}A\x1b[0J", self.previous_rows).unwrap();
+            } else {
+                frame.push_str("\r\n");
+            }
+        }
+        self.previous_rows = lines.len();
+        for line in lines {
+            write!(frame, "{line}\r\n").unwrap();
+        }
+        let mut footer = format!("  {}/{}", index + 1, names.len());
+        if let Some(items) = checked {
+            write!(
+                footer,
+                " ({} selected)",
+                items.iter().filter(|v| **v).count()
+            )
+            .unwrap();
+        }
+        // The ASCII status line must never add another wrapped row.
+        footer.truncate(columns);
+        frame.push_str(&footer);
+        eprint!("{frame}");
     }
-    frame.push_str(&format!("{clear}  {}/{}", index + 1, names.len()));
-    if let Some(checked) = checked {
-        frame.push_str(&format!(
-            " ({} selected)",
-            checked.iter().filter(|v| **v).count()
-        ));
-    }
-    eprint!("{frame}");
+}
+
+#[test]
+fn menu_rows_keep_graphemes_and_focus_on_resize() {
+    let names = ["first".into(), "ab👩‍💻e\u{301}界xy".into(), "last".into()];
+    let mut menu = Menu::default();
+    menu.layout(&names, 7, false);
+    assert_eq!(menu.page(1, None, 2), ["❯ ab👩‍💻e\u{301}", "界xy"]);
+    menu.layout(&names, 20, false);
+    assert_eq!(menu.page(1, None, 2), ["  first", "❯ ab👩‍💻e\u{301}界xy"]);
+    let tall = ["x".repeat(26), "end".into()];
+    let checked = [true, false];
+    menu.layout(&tall, 8, true);
+    assert_eq!(menu.page(0, Some(&checked), 2), ["❯◉ xxxxx", "xxxxxxxx"]);
+    assert_eq!(menu.page(1, Some(&checked), 2), ["xxxxx", "❯◯ end"]);
 }
