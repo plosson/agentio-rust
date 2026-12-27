@@ -3,7 +3,7 @@ pub(crate) mod response;
 use crate::cli::*;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
-use std::{fs, io::Read, time::Duration};
+use std::time::Duration;
 
 /// A continuation token may be reused while a provider advances its results.
 /// Include the request parameters so a smaller page or the first use of a
@@ -125,14 +125,6 @@ pub fn encode_component(r: &str) -> String {
         .remove(b')')
         .remove(b'*');
     utf8_percent_encode(r, ESC).to_string()
-}
-pub fn input(file: &str) -> Result<String> {
-    if file != "-" {
-        return Ok(fs::read_to_string(file)?);
-    }
-    let mut s = String::new();
-    std::io::stdin().read_to_string(&mut s)?;
-    Ok(s)
 }
 mod encoding;
 

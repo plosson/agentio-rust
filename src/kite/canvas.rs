@@ -2,7 +2,13 @@ use super::*;
 use std::path::Path;
 mod style;
 fn read_text(file: &str) -> Result<String> {
-    services::input(file).map_err(|_| invalid(format!("Cannot read {file}")))
+    let failed = || invalid(format!("Cannot read {file}"));
+    if file == "-" {
+        // Bun uses Response.text() for stdin and readFile('utf8') for files.
+        let bytes = stdin_bytes().map_err(|_| failed())?;
+        return Ok(services::fetch_text(&bytes).into_owned());
+    }
+    paths::input_file(Path::new(file)).map_err(|_| failed())
 }
 pub(super) fn content(a: &Args) -> Result<Value> {
     let Some(file) = a.pos.first() else {

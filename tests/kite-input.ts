@@ -96,7 +96,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 }});
 const token="agio1."+Buffer.from(JSON.stringify({v:1,url:server.url.origin,kid:"fixture"})).toString("base64url")+".demo";
 const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_TOKEN:token,NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1"};
-async function run(binary:string[],command:string,input:string){
+async function run(binary:string[],command:string,input:string|Buffer){
  calls=[];
  const existing=home+"/existing.png",alias=home+"/alias.png";
  if(scenario==="large"){
@@ -142,7 +142,7 @@ async function run(binary:string[],command:string,input:string){
  return {status,out,err,calls,saved};
 }
 let count=0,failures=0;
-async function check(command:string,input="",kind="invalid"){
+async function check(command:string,input:string|Buffer="",kind="invalid"){
  const b=await run(["bun","../src/index.ts"],command,input),r=await run(["./target/release/agentio"],command,input);
  count++;
  try{
@@ -166,6 +166,20 @@ async function check(command:string,input="",kind="invalid"){
  }catch(e){failures++;console.error(command,JSON.stringify(b).slice(0,600),JSON.stringify(r).slice(0,600))}
 }
 try{
+ // A fetch stream consumes one UTF-8 BOM. The same bytes in a file
+ // retain it. Compare the submitted text as well as validation errors.
+ const source=home+"/input.canvas",board='{"nodes":[],"edges":[]}';
+ const damaged=Buffer.concat([Buffer.from('{"nodes":[],"title":"café '),Buffer.from([255]),Buffer.from('"}')]);
+ await check("canvas create - --description hi","\ufeff"+board,"success");
+ await check("canvas create - --description hi","\ufeff\ufeff"+board);
+ await check("canvas create - --description hi",damaged,"success");
+ writeFileSync(source,damaged);
+ await check("canvas create "+source+" --description hi","","success");
+ writeFileSync(source,"\ufeff"+board);
+ await check("canvas create "+source+" --description hi");
+ await check("canvas ops art_a - --dry-run",'\ufeff{"baseVersion":3,"ops":[{"op":"delete","id":"n"}]}',"success");
+ await check("canvas theme art_a --from -",'\ufeff{"grid":"dots"}',"success");
+ await check("canvas update art_a n --icon-svg -","\ufeff<svg></svg>","success");
  scenario="large";
  await check("canvas image art_a --out "+home+"/existing.png","","success");
  scenario="compressed";

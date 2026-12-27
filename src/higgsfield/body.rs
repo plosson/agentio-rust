@@ -13,7 +13,7 @@ fn expand(file: &str) -> Result<PathBuf> {
 pub(super) fn body(a: &Args) -> Result<Value> {
     let mut data = if let Some(source) = a.get("json-body") {
         let raw = if source == "-" {
-            crate::services::input("-")?
+            String::from_utf8_lossy(&stdin_bytes()?).into_owned()
         } else {
             let path = expand(source)?;
             let bytes = std::fs::read(&path).map_err(|e| match e.kind() {

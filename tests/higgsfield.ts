@@ -101,7 +101,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 const env=(side:string)=>({...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic hf comparison fixture",NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1"});
 for(const side of ["rust","bun"])assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:env(side)}).exitCode,0);
 const normalize=(s:string)=>s.replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g,"<timestamp>");
-async function run(args:string[],input:string,rust:boolean){
+async function run(args:string[],input:string|Buffer,rust:boolean){
   id="job-"+count;ticket=poll=submission=0;ids.length=0;calls.length=0;
   rmSync(dest,{recursive:true,force:true});mkdirSync(dest);
   if(mode==="exists")writeFileSync(dest+"/job-2.png","original");
@@ -121,7 +121,7 @@ async function run(args:string[],input:string,rust:boolean){
   return {code,out:normalize(out),err,calls:calls.slice(),saved:readdirSync(dest).sort().map(p=>[p,readFileSync(dest+"/"+p,"utf8"),statSync(dest+"/"+p).mode&0o777]),
     records:existsSync(cache)?JSON.parse(normalize(readFileSync(cache,"utf8"))):[]};
 }
-async function compare(args:string[],scenario="",ok=true,input="",profile="demo"){
+async function compare(args:string[],scenario="",ok=true,input:string|Buffer="",profile="demo"){
   mode=scenario;
   const cmd=["higgsfield",...args,"--profile",profile];
   const expected=await run(cmd,input,false),actual=await run(cmd,input,true);
@@ -145,6 +145,13 @@ const estimate=["estimate","demo/model"],submit=["run","demo/model","--no-wait"]
 await compare(["list","--json"]);
 for(const arg of ["bad","=v","[]=v","a=[bad"])await compare([...estimate,"--arg",arg,"--json"],"",false);
 for(const input of ["[1]","bad"])await compare([...estimate,"--json-body","-"],"",false,input);
+const damaged=Buffer.concat([Buffer.from('{"text":"café '),Buffer.from([255]),Buffer.from('"}')]);
+for(const input of [damaged,'\ufeff{"text":"ok"}']){
+  writeFileSync(home+"/body.json",input);
+  const valid=Buffer.isBuffer(input);
+  await compare([...estimate,"--json-body","-","--json"],"",valid,input);
+  await compare([...estimate,"--json-body","~/body.json","--json"],"",valid);
+}
 for(const path of ["absent.json","~/absent.json","."])await compare([...estimate,"--json-body",path,"--json"],"",false);
 writeFileSync(home+"/body.json",'{"count":3,"flag":false}');
 await compare([...estimate,"--json-body","~/body.json","--arg","flag=true"]);

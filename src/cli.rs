@@ -15,16 +15,23 @@ pub(crate) fn child_exit_code(status: std::process::ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or_default())
 }
 
+// An explicit "-" file argument can read from a terminal too. Leave
+// decoding to the command since fetch streams and files treat BOMs differently.
+pub(crate) fn stdin_bytes() -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::io::stdin().lock().read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 // Match readStdinRaw and readStdin. An empty pipe is different from a
 // whitespace-only replacement, even when both yield no non-space characters.
 pub(crate) fn read_stdin_raw() -> Result<Option<String>> {
-    use std::io::{IsTerminal, Read};
-    let mut input = std::io::stdin().lock();
-    if input.is_terminal() {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
         return Ok(None);
     }
-    let mut bytes = vec![];
-    input.read_to_end(&mut bytes)?;
+    let bytes = stdin_bytes()?;
     Ok((!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned()))
 }
 

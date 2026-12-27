@@ -1,14 +1,12 @@
 use super::*;
 use std::io::IsTerminal;
-use std::io::Read;
 
 fn input(path: &str) -> Result<String> {
     let bytes = if path == "-" {
         if std::io::stdin().is_terminal() {
             return Err(invalid("Pipe input on stdin when using - as the input file"));
         }
-        let mut buf = Vec::new();
-        std::io::stdin().read_to_end(&mut buf).map(|_| buf)
+        stdin_bytes()
     } else {
         std::fs::read(path)
     }.map_err(|_| invalid(
