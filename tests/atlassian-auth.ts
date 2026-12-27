@@ -1,3 +1,4 @@
+import catalog from "../catalog.json";
 import {metadataResponse} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
@@ -23,8 +24,9 @@ const sites=[{name:"Team",url:"https://team.example.org",id:"a"},{name:"Second",
 const calls:any[]=[];
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
-  const grant=req.method==="POST"?await req.json():null;
+  const grant=["POST","PUT"].includes(req.method)?await req.json():null;
   calls.push([req.method,u.pathname+u.search,req.headers.get("authorization"),grant,req.headers.get("accept"),req.headers.get("content-type")]);
+  if(mode==="commands")return provider(u,req.method);
   if(mode.startsWith("move")&&!u.pathname.startsWith("/moved/"))return new Response(null,{status:307,headers:{location:"/moved"+u.pathname+u.search}});
   if(mode==="bom-error")return new Response("\ufeffdenied",{status:403});
   if(mode.startsWith("no-body:")&&(!grant||!mode.endsWith(":sites")))return new Response(null,{status:Number(mode.split(":")[1])});
@@ -331,14 +333,60 @@ broken.stop();
 server.stop(true);
 console.log("Matched "+count+" Jira and Confluence setup, validation and token refresh cases");
 
+function provider(url:URL,method:string){
+  const user={accountId:"acct:1",displayName:"Éloïse",active:true};
+  const issue={id:"100",key:"TEAM-1",fields:{summary:"Release",status:{name:"Open",statusCategory:{key:"new"}},
+    project:{key:"TEAM"},issuetype:{name:"Task"},assignee:user}};
+  const space={id:"42",key:"TEAM",name:"Team",type:"global"};
+  const page={id:"77",spaceId:"42",title:"Release",status:"current",version:{number:method==="PUT"?7:6},
+    body:{storage:{value:"<p>Notes</p>"}},_links:{webui:"/spaces/TEAM/pages/77"}};
+  const path=url.pathname.replace(/^\/ex\/jira\/a\/rest\/api\/3|^\/ex\/confluence\/a\/wiki\/api\/v2/,"");
+  switch(path){
+    case "/project/search":return Response.json({values:[space],isLast:true});
+    case "/search/jql":return Response.json({issues:[issue],isLast:true});
+    case "/user":return Response.json(user);
+    case "/user/search":return Response.json([user]);
+    case "/issue/TEAM-1":return Response.json(issue);
+    case "/issue/TEAM-1/changelog":return Response.json({values:[],isLast:true});
+    case "/issue/TEAM-1/comment":return Response.json(method==="POST"?{id:"9"}:{comments:[],total:0});
+    case "/issue/TEAM-1/transitions":return method==="POST"?new Response(null,{status:204}):
+      Response.json({transitions:[{id:"12",name:"Close",to:{id:"3",name:"Done",statusCategory:{key:"done",name:"Done"}}}]});
+    case "/spaces":return Response.json({results:[space]});
+    case "/spaces/42":return Response.json(space);
+    case "/spaces/42/pages":return Response.json({results:[page]});
+    case "/pages":
+    case "/pages/77":return Response.json(page);
+    case "/pages/77/footer-comments":return Response.json({results:[page]});
+    case "/footer-comments":return Response.json({id:"9"});
+    case "/ex/confluence/a/wiki/rest/api/search":return Response.json({results:[{content:{...page,type:"page",space}}]});
+    default:return new Response("Unexpected fixture path "+path,{status:404});
+  }
+}
+
 // Exercise the stored grant through the next client command, including after
 // a rejected sign-in. Only the OAuth and Atlassian API endpoints are mocked.
 async function compareHubs(){
+  const operations=[
+    ["jira","projects"],["jira","search","--limit","1","--json"],
+    ["jira","users","get","acct:1"],["jira","users","search","Éloïse"],
+    ["jira","get","TEAM-1","--comments","--changelog","--json"],
+    ["jira","transitions","TEAM-1"],["jira","transition","TEAM-1","12"],
+    ["jira","comment","TEAM-1","First\nsecond"],
+    ["confluence","spaces"],["confluence","pages","--space","TEAM"],
+    ["confluence","get","77"],["confluence","comments","77"],
+    ["confluence","search","--text","release & notes"],
+    ["confluence","create","--space","TEAM","--title","Release","--content","<Notes>"],
+    ["confluence","update","77","--content","Updated"],["confluence","comment","77","Looks good"]
+  ];
+  const names=catalog.docs.commands.filter(c=>c.group==="service"&&/^agentio (jira|confluence) /.test(c.command))
+    .map(c=>c.command);
+  assert.deepEqual(operations.map(args=>names.find(n=>("agentio "+args.join(" ")+" ").startsWith(n+" "))).sort(),names.sort());
   const bun=["bun","../src/index.ts"],rust=["./target/release/agentio"];
   const services=["jira","confluence"];
-  const profiles=Object.fromEntries(services.map(id=>[id,[{name:"demo",readOnly:true,description:"Owner settings"}]]));
+  const profiles=Object.fromEntries(services.map(id=>[id,[{name:"demo",readOnly:true,description:"Owner settings"},{name:"writer",readOnly:false}]]));
   const credentials=Object.fromEntries(services.map(id=>[id,{demo:{cloudId:"a",siteUrl:sites[0].url,
-    accessToken:"old-access",refreshToken:"old-refresh",expiryDate:1,other:"keep"}}]));
+    accessToken:"old-access",refreshToken:"old-refresh",expiryDate:1,other:"keep"},
+    writer:{cloudId:"a",siteUrl:sites[0].url,accessToken:"write-access",expiryDate:Date.now()+3600000}}]));
   const seed=await encryptVault(JSON.stringify({version:1,config:{profiles},credentials}),phrase);
   async function exercise(daemon:string[],native:boolean){
     const dir=mkdtempSync(home+"/hub-"),file=dir+"/vault.enc";
@@ -348,7 +396,7 @@ async function compareHubs(){
     return withDashboard(daemon,async(base,cookie)=>{
       const url=new URL(base).origin;
       const key=Bun.spawnSync([...daemon,"key","create","fixture","--url",url,"--can-manage-profiles",
-        "--profiles","jira/demo,confluence/demo","--requests-per-minute","unlimited"],{env:owner,stdin:"ignore",timeout:12000});
+        "--profiles","jira/demo,confluence/demo,jira/writer,confluence/writer","--requests-per-minute","unlimited"],{env:owner,stdin:"ignore",timeout:12000});
       assert.equal(key.exitCode,0,key.stderr.toString());
       const token=key.stdout.toString().trim();
       const results=[];
@@ -363,7 +411,7 @@ async function compareHubs(){
         const [code,stdout,stderr]=await Promise.all([child.exited,tty?chooseSite(child,1):new Response(child.stdout).text(),
           new Response(child.stderr).text()]);
         const transcript=stdout+stderr;
-        assert(![token,"old-refresh","new-refresh","old-access","new-access","demo-secret"].some(v=>transcript.includes(v)));
+        assert(![token,"write-access","old-refresh","new-refresh","old-access","new-access","demo-secret"].some(v=>transcript.includes(v)));
         const auth=transcript.match(/https:\/\/auth\.atlassian\.com\/authorize\?\S+/)?.[0];
         if(args[0]==="profile")assert(auth,transcript.slice(-240));
         if(tty)assert(transcript.includes("Stored on the vault hub at "+url));
@@ -402,10 +450,28 @@ async function compareHubs(){
           results.push({id,scenario,renewed,list});
         }
       }
+      mode="commands";
+      for(const args of operations){
+        const result=await invoke([...args,"--profile","writer"]);
+        assert.equal(result.code,0,args.join(" ")+" "+result.err+result.out);
+        assert(result.requests.length>0,args.join(" "));
+        for(const request of result.requests){
+          assert(request[1].startsWith("/ex/"+args[0]+"/a/"));
+          assert.equal(request[2],"Bearer write-access");
+        }
+        results.push({args,result});
+        if(["transition","comment","create","update"].includes(args[1])){
+          assert(result.requests.some(r=>r[0]==="POST"||r[0]==="PUT"));
+          const denied=await invoke([...args,"--profile","demo"]);
+          assert.notEqual(denied.code,0);
+          assert.deepEqual(denied.requests,[]);
+          results.push({args,denied});
+        }
+      }
       const response=await fetch(base+"status?test=false",{headers:{cookie}});
       assert.equal(response.status,200);
       const status=await response.json();
-      for(const id of services)assert.deepEqual(status.services[id].map((p:any)=>p.profile),["demo"]);
+      for(const id of services)assert.deepEqual(status.services[id].map((p:any)=>p.profile).sort(),["demo","writer"]);
       assert(!existsSync(dir+"/client/vault.path"));
       return results;
     },owner);
@@ -416,5 +482,5 @@ async function compareHubs(){
     const actual=await exercise(daemon,native);
     for(const [index,result] of actual.entries())assert.deepEqual(result,expected[index]);
   }
-  console.log("40 Atlassian hub renewals and 40 subsequent project and space listings matched across both clients and hubs");
+  console.log("40 Atlassian hub renewals and 40 subsequent listings, 64 successful service commands and 20 read-only refusals matched across both clients and hubs");
 }

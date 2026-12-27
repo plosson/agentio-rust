@@ -235,6 +235,18 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
                 );
                 return Ok(());
             }
+            // Bun maps the entire response before printing the first row.
+            if matches!(op.as_str(), "pages" | "comments") {
+                let (id, version) = if op == "pages" {
+                    ("p.id", "p.version.number")
+                } else {
+                    ("c.id", "c.version.number")
+                };
+                for row in rows {
+                    required(Some(row), id)?;
+                    required(row.get("version"), version)?;
+                }
+            }
             println!("{label} ({})\n", rows.len());
             for r in rows {
                 match op.as_str() {
@@ -258,22 +270,22 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
                     "pages" => {
                         println!(
                             "{} | {}\n    Space: {} | Status: {} | v{}",
-                            text(r, "id"),
-                            text(r, "title"),
-                            text(r, "spaceId"),
-                            text(r, "status"),
-                            r["version"]["number"]
+                            js_field(r, "id"),
+                            js_field(r, "title"),
+                            js_field(r, "spaceId"),
+                            js_field(r, "status"),
+                            js_field(&r["version"], "number")
                         );
                         opt(r, "parentId", "    Parent");
-                        opt(r, "createdAt", "    Created");
+                        println!("    Created: {}", js_field(r, "createdAt"));
                         link(text(&r["_links"], "webui"), "    ")
                     }
                     "comments" => {
                         println!(
                             "[{}] v{} {}",
-                            text(r, "id"),
-                            r["version"]["number"],
-                            text(r, "createdAt")
+                            js_field(r, "id"),
+                            js_field(&r["version"], "number"),
+                            js_field(r, "createdAt")
                         );
                         opt(r, "authorId", "    Author");
                         preview(&plain(text(&r["body"]["storage"], "value")), 200)
@@ -315,7 +327,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
             );
             opt(&r, "parentId", "Parent");
             opt(&r, "authorId", "Author");
-            opt(&r, "createdAt", "Created");
+            println!("Created: {}", js_field(&r, "createdAt"));
             link(text(&r["_links"], "webui"), "");
             let body = body(&r, fmt);
             if !body.is_empty() {

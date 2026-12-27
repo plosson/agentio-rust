@@ -112,6 +112,14 @@ for(const status of [400,401,403,404,429,500,503]){
 await transport(["spaces"],[...update,"--content","updated"]);
 await check([...comment,"reply"],"move-307");
 await check(["search","--space",'a"b',"--text",'a"b + ~ *']);
+for(const data of [{version:{}},{id:42,title:null,spaceId:7,status:false,createdAt:null,version:{number:"7"}}]){
+  await check(["get","77"],"raw:"+JSON.stringify(data));
+}
+for(const args of [["pages"],["comments","77"]]){
+  for(const row of [null,{}, {version:null},{version:{}},{id:42,title:null,spaceId:7,status:false,createdAt:null,version:{number:"7"}}]){
+    await check(args,"raw:"+JSON.stringify({results:[page,row]}));
+  }
+}
 // A broken current page must not be overwritten.
 for(const data of [null,{}, {version:null}, {...page,body:{storage:{value:{}}}}, {...page,body:{storage:{value:42}}}]){
   for(const args of [["get","77"],[...update,"--content","replacement"]]){
