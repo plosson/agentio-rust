@@ -204,7 +204,7 @@ calls.length=0;
 const term=Bun.spawn(["script","-qec","./target/release/agentio elastic profile add --profile terminal","/dev/null"],{
   env:{...process.env,HOME:home,AGENTIO_HOME:home+"/rust",AGENTIO_PASSPHRASE:"synthetic elastic passphrase",
     AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
-const answers=[["Enter to select","3\r"],["? Kibana URL: ",base+"/kb\n"],["? Kibana API key: ",key+"-kb\n"]];
+const answers=[["⏎ select","3\r"],["? Kibana URL: ",base+"/kb\n"],["? Kibana API key: ",key+"-kb\n"]];
 let transcript="";
 for await(const data of term.stdout){
   transcript+=new TextDecoder().decode(data);

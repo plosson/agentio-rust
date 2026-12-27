@@ -183,7 +183,7 @@ try{
     const term=Bun.spawn(["script","-qec",process.env.RUST_TEST_BIN+" --exact webhook::fixture --ignored --nocapture","/dev/null"],{
       env:{...process.env,WEBHOOK_FIXTURE:server.url.origin,WEBHOOK_ARGS:JSON.stringify([service,"profile","add","--profile",name])},
       stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
-    const answers=[["Enter to select",service==="slack"?"1\r":"2\r"],["? Webhook URL: ",urls[service]+"\n"]];
+    const answers=[["⏎ select",service==="slack"?"1\r":"2\r"],["? Webhook URL: ",urls[service]+"\n"]];
     if(service==="slack")answers.push(["? Channel name: ","reports\n"]);
     let transcript="";
     for await(const part of term.stdout){

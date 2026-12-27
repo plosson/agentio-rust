@@ -19,12 +19,19 @@ async function exercise(binary:string){
      const wanted=["What would you like","box0","box8","box9","box0"][step];
      if(!wanted||!stripped.includes(wanted))continue;
      // A read may end halfway through a UTF-8 glyph or terminal repaint.
-     if(step>0&&!stripped.includes("⏎ submit")&&!stripped.includes(" selected)"))continue;
+     if(!stripped.includes(step>0?"⏎ submit":"⏎ select"))continue;
+     const screen=stripped.replaceAll("\r","");
+     if(step===0){
+       assert.equal(screen,"? What would you like to export?\n❯ All profiles (10)\n  Select specific profiles\n\n↑↓ navigate • ⏎ select");
+     }
      if(step>0){
        const rows=stripped.replaceAll("\r","").split("\n").filter(line=>line.includes("notes:")||line.startsWith("界"));
        assert.equal(rows.length,7,binary+" page "+step);
        assert.equal(rows.filter(row=>row.startsWith("❯")).length,1);
-       frames.push(rows);
+       const title="? Select profiles to export:";
+       const page=screen.slice(screen.lastIndexOf(title));
+       assert(page.endsWith("\n\n↑↓ navigate • space select • a\nall • i invert • ⏎ submit"),page);
+       frames.push(page.split("\n"));
      }
      await Bun.sleep(100);
      text="";

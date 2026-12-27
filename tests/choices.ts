@@ -28,6 +28,10 @@ async function choose(binary:string,args:string,steps:Step[],success=true,interr
    const code=await p.exited;
    assert.equal(i,steps.length,binary+" missing "+steps[i]?.[0]+" "+transcript.slice(-250));
    assert.equal(code,success?0:1,binary+" "+transcript.slice(-400));
+   if(binary===rust){
+     const hidden=transcript.lastIndexOf("\x1b[?25l");
+     assert(hidden>=0&&transcript.lastIndexOf("\x1b[?25h")>hidden,"menu left the terminal cursor hidden");
+   }
    if(interrupt)assert.match(transcript,/User force closed the prompt with SIGINT/);
    else if(!success)assert.match(transcript,/At least one option must be selected/);
    return transcript;

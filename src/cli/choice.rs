@@ -1,7 +1,7 @@
 use super::editor::{Key, Line};
 use super::*;
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
-use std::io::{self, BufRead, IsTerminal};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -66,20 +66,15 @@ fn choose(
         .iter()
         .map(|name| name.to_lowercase())
         .collect::<Vec<_>>();
-    let hint = if multiple {
-        "Space or number to toggle, a for all, i to invert"
-    } else {
-        "type to search or enter a number"
-    };
     let label = clean(label);
-    let heading = format!("? {label} (↑/↓, {hint}, Enter to select)");
-    print!("{heading}\r\n");
+    let heading = format!("? {label}");
     let mut menu = Menu::default();
+    let cursor = Cursor::hide();
     let mut previous = None;
     let mut changed = true;
     loop {
         if changed || previous != Some(index) {
-            menu.render(&names, index, multiple.then_some(&checked));
+            menu.render(&heading, &names, index, multiple.then_some(&checked));
             previous = Some(index);
             changed = false;
         }
@@ -103,6 +98,7 @@ fn choose(
         }
         match byte {
             3 => {
+                drop(cursor);
                 drop(restore);
                 println!();
                 return Err(Error(
@@ -113,6 +109,7 @@ fn choose(
             4 if search.text().is_empty() => {
                 // Ctrl+D closes an empty readline prompt without committing
                 // the highlighted option. With text it acts as Delete.
+                drop(cursor);
                 drop(restore);
                 println!();
                 std::process::exit(0);
@@ -132,7 +129,8 @@ fn choose(
                     .map(|&i| names[i].as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
-                menu.finish(&heading, &label, &answer);
+                menu.finish(&label, &answer);
+                drop(cursor);
                 drop(restore);
                 if selected.is_empty() {
                     return Err(invalid("At least one option must be selected"));
@@ -218,6 +216,54 @@ fn choice_number(prefix: &str) -> Option<f64> {
     value.parse().ok()
 }
 
+// Keep the cursor out of the list and restore it on errors and cancellation.
+struct Cursor(bool);
+impl Cursor {
+    fn hide() -> Self {
+        let tty = io::stdout().is_terminal();
+        if tty {
+            print!("\x1b[?25l");
+        }
+        Self(tty)
+    }
+}
+impl Drop for Cursor {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = io::stdout().write_all(b"\x1b[?25h");
+            let _ = io::stdout().flush();
+        }
+    }
+}
+
+fn wrap(name: &str, columns: usize, mut used: usize) -> Vec<&str> {
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut offset = 0;
+    for word in name.split_inclusive(' ') {
+        // Start a fresh line when the word would otherwise need
+        // an extra row. Split only at whole graphemes, including emoji.
+        let width = word.trim_end_matches(' ').width();
+        if width > 0 && (used + width).div_ceil(columns) > width.div_ceil(columns) {
+            rows.push(name[start..offset].trim_end());
+            start = offset;
+            used = 0;
+        }
+        for cluster in word.graphemes(true) {
+            let cells = cluster.width();
+            if used + cells > columns {
+                rows.push(name[start..offset].trim_end());
+                start = offset;
+                used = 0;
+            }
+            used += cells;
+            offset += cluster.len();
+        }
+    }
+    rows.push(name[start..].trim_end());
+    rows
+}
+
 // Inquirer paginates terminal rows. Store slices into the original labels so
 // paging never changes the indices used by search, shortcuts or vault export.
 #[derive(Default)]
@@ -235,30 +281,12 @@ impl<'a> Menu<'a> {
         self.rows.clear();
         for (index, name) in names.iter().enumerate() {
             self.starts.push(self.rows.len());
-            let mut used = if multiple { 3 } else { 2 };
-            let mut start = 0;
-            let mut offset = 0;
-            for word in name.split_inclusive(' ') {
-                // Start a fresh line when the word would otherwise need
-                // an extra row. Split only at whole graphemes, including emoji.
-                let width = word.trim_end_matches(' ').width();
-                if width > 0 && (used + width).div_ceil(columns) > width.div_ceil(columns) {
-                    self.rows.push((index, name[start..offset].trim_end()));
-                    start = offset;
-                    used = 0;
-                }
-                for cluster in word.graphemes(true) {
-                    let cells = cluster.width();
-                    if used + cells > columns {
-                        self.rows.push((index, name[start..offset].trim_end()));
-                        start = offset;
-                        used = 0;
-                    }
-                    used += cells;
-                    offset += cluster.len();
-                }
-            }
-            self.rows.push((index, name[start..].trim_end()));
+            let prefix = if multiple { 3 } else { 2 };
+            self.rows.extend(
+                wrap(name, columns, prefix)
+                    .into_iter()
+                    .map(|line| (index, line)),
+            );
         }
         self.starts.push(self.rows.len());
     }
@@ -291,63 +319,58 @@ impl<'a> Menu<'a> {
 
     // The cursor is on the footer. Replace the whole picker, including
     // the wrapped heading, with the submitted labels in selection order.
-    fn finish(&self, heading: &str, label: &str, answer: &str) {
-        if io::stdout().is_terminal() {
-            let mut rows = self.previous_rows + 1;
-            let mut used = 0;
-            for cluster in heading.graphemes(true) {
-                let cells = cluster.width();
-                if used + cells > self.columns {
-                    rows += 1;
-                    used = 0;
-                }
-                used += cells;
+    fn clear(&self) {
+        if self.previous_rows > 0 {
+            if io::stdout().is_terminal() {
+                print!("\r\x1b[{}A\x1b[0J", self.previous_rows);
+            } else {
+                print!("\r\n");
             }
-            print!("\r\x1b[{rows}A\x1b[0J");
-        } else {
-            print!("\r\n");
         }
+    }
+
+    fn finish(&self, label: &str, answer: &str) {
+        self.clear();
         let space = if answer.is_empty() { "" } else { " " };
+        // Preserve spaces in the submitted labels when the terminal wraps.
         print!("✔ {label}{space}{answer}\r\n");
     }
 
-    fn render(&mut self, names: &'a [String], index: usize, checked: Option<&[bool]>) {
+    fn render(
+        &mut self,
+        heading: &str,
+        names: &'a [String],
+        index: usize,
+        checked: Option<&[bool]>,
+    ) {
         use std::fmt::Write;
         let size = rustix::termios::tcgetwinsize(io::stdout()).ok();
         let columns = size.as_ref().map_or(0, |s| usize::from(s.ws_col));
         let columns = if columns == 0 { 80 } else { columns.max(3) };
+        let shortcuts = if checked.is_some() {
+            "↑↓ navigate • space select • a all • i invert • ⏎ submit"
+        } else {
+            "↑↓ navigate • ⏎ select"
+        };
+        let title = wrap(heading, columns, 0);
+        let help = wrap(shortcuts, columns, 0);
         let height = match size.as_ref().map_or(0, |s| usize::from(s.ws_row)) {
             0 => 7,
-            rows => rows.saturating_sub(2).clamp(1, 7),
+            rows => rows.saturating_sub(title.len() + help.len() + 1).clamp(1, 7),
         };
         if columns != self.columns {
             self.layout(names, columns, checked.is_some());
         }
         let lines = self.page(index, checked, height);
-        let mut frame = String::new();
-        if self.previous_rows > 0 {
-            if size.is_some() {
-                write!(frame, "\r\x1b[{}A\x1b[0J", self.previous_rows).unwrap();
-            } else {
-                frame.push_str("\r\n");
-            }
-        }
-        self.previous_rows = lines.len();
+        self.clear();
+        self.previous_rows = title.len() + lines.len() + help.len();
+        let mut frame = title.join("\r\n");
+        frame.push_str("\r\n");
         for line in lines {
             write!(frame, "{line}\r\n").unwrap();
         }
-        let mut footer = format!("  {}/{}", index + 1, names.len());
-        if let Some(items) = checked {
-            write!(
-                footer,
-                " ({} selected)",
-                items.iter().filter(|v| **v).count()
-            )
-            .unwrap();
-        }
-        // The ASCII status line must never add another wrapped row.
-        footer.truncate(columns);
-        frame.push_str(&footer);
+        frame.push_str("\r\n");
+        frame.push_str(&help.join("\r\n"));
         print!("{frame}");
     }
 }
