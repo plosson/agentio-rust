@@ -4,6 +4,7 @@ import {metadataResponse,nestedJson} from "./nested-json";
 import {encryptVault} from "../../src/vault/crypto";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/status-sessions-"),phrase="temporary session passphrase";
+const unprintable={toString:null};
 const sessions={
   "desk + café":{state:"open",account:"+12345678"},
   offline:{state:"closed",detail:""},
@@ -12,12 +13,15 @@ const sessions={
   sparse:{},denied:{},expired:{},empty:null,malformed:null,
   numeric:{state:"open",account:42,readOnly:1},
   unusual:{state:null,detail:["lost","connection"]},
+  badState:{state:unprintable},
+  badDetail:{state:"closed",detail:["lost",unprintable]},
+  ignoredDetail:{state:"open",account:"Ready",detail:unprintable},
   extended:{state:"open",account:"Example",extra:"@extra@"},
   last:{state:"open",account:""},
 };
 const profiles=Object.keys(sessions).map(name=>({name,readOnly:name==="offline"}));
 const calls:string[]=[];
-let change=false,local=false,count=0,failed=0;
+let change=false,local=false,badAccount=false,count=0,failed=0;
 function token(url:string){
   return "agio1."+Buffer.from(JSON.stringify({v:1,url,kid:"fixture"})).toString("base64url")+".demo";
 }
@@ -41,6 +45,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   if(name==="empty")return new Response(null,{status:204});
   if(name==="malformed")return new Response("not JSON");
   if(name==="extended")return metadataResponse(sessions[name]);
+  if(name==="last"&&badAccount)return Response.json({state:"open",account:[unprintable]});
   return Response.json(sessions[name]);
 }});
 const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
@@ -59,7 +64,7 @@ async function check(args:string[]){
   const expected=await run(reference,args),actual=await run(rust,args);
   assert(!expected.calls.includes("wrong hub"));
   if(args[0]==="status"){
-    assert.equal(expected.code,0,expected.err);
+    assert.equal(expected.code,badAccount&&!args.includes("--json")?1:0,expected.err);
     assert.equal(expected.calls.filter(path=>path.includes("/sessions/")).length,args.includes("--no-test")?0:profiles.length);
   }
   try{assert.deepEqual(actual,expected)}
@@ -74,8 +79,15 @@ try{
   writeFileSync(home+"/daemon.json",JSON.stringify({url:hub.url.origin,pid:process.pid,token:"local-demo"}));
   for(local of [true,false]){
     for(const flags of [[],["--json"],["--no-test"],["--no-test","--json"]])await check(["status",...flags]);
-    for(const name of ["desk + café","offline","sparse","numeric","unusual","empty","malformed","extended"])
+    for(const name of ["desk + café","offline","sparse","numeric","unusual","empty","malformed","extended","badState","badDetail","ignoredDetail"])
       await check(["whatsapp","status","--profile",name]);
+    // An open session passes account data through to JSON. Only printing
+    // the account as text requires converting it to a string.
+    badAccount=true;
+    await check(["status"]);
+    await check(["status","--json"]);
+    await check(["whatsapp","status","--profile","last"]);
+    badAccount=false;
   }
   // The local daemon record may carry metadata added by a newer version.
   // Both the aggregate check and a direct session call must still find it.

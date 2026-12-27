@@ -11,12 +11,13 @@ pub(crate) fn read_only_marker(entry: &Value) -> &'static str {
     }
 }
 
-pub(crate) fn description_suffix(entry: &Value) -> String {
+pub(crate) fn description_suffix(entry: &Value) -> Result<String> {
     let desc = &entry["description"];
     if js_truthy(desc) {
-        format!(" — {}", js_label(desc))
+        check_interpolation(desc)?;
+        Ok(format!(" — {}", js_label(desc)))
     } else {
-        String::new()
+        Ok(String::new())
     }
 }
 

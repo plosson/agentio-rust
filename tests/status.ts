@@ -39,6 +39,11 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(mode.startsWith("listing-"))return failure(mode.slice(8),401);
     if(mode==="object")return Response.json({profiles:{legacy:[]}});
     if(mode==="string")return Response.json({profiles:"legacy"});
+    if(mode==="bad-description")return Response.json({profiles:[
+      {service:"secrets",name:"first",hasCredentials:false},
+      {service:"secrets",name:"second",hasCredentials:false,description:[{toString:null}]},
+      {service:"secrets",name:"last",hasCredentials:true}
+    ]});
     if(mode==="imported")return Response.json({profiles:[
       {service:"secrets",name:"shared",hasCredentials:false,description:"first"},
       {service:"secrets",name:"shared",hasCredentials:true,description:"second",readOnly:true},
@@ -66,12 +71,12 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   return failure("NOT_FOUND",404);
 }});
 const token="agio1."+Buffer.from(JSON.stringify({v:1,url:hub.url.origin,kid:"fixture"})).toString("base64url")+".demo";
-async function compare(flags:string[],overrides:Record<string,string>){
+async function compare(flags:string[],overrides:Record<string,string>,command=["status"]){
   async function run(cmd:string[]){
     calls.length=0;
     const clientEnv={...env,...overrides};
     if(mode==="mcp")clientEnv.AGENTIO_HOME=home+(cmd===rust?"/rust":"/bun");
-    const c=Bun.spawn([...cmd,"status",...flags],{env:clientEnv,stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
+    const c=Bun.spawn([...cmd,...command,...flags],{env:clientEnv,stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:10000});
     const [status,out,err]=await Promise.all([c.exited,new Response(c.stdout).text(),new Response(c.stderr).text()]);
     assert(!out.includes("private-fixture")&&!err.includes("private-fixture"));
     return {status,out,err,calls:[...calls]};
@@ -79,7 +84,7 @@ async function compare(flags:string[],overrides:Record<string,string>){
   const expected=await run(reference),actual=await run(rust);
   count++;
   try{assert.deepEqual(actual,expected)}
-  catch(e){failed++;console.error(mode,flags.join(" "),e.message.slice(0,1050))}
+  catch(e){failed++;console.error(mode,[...command,...flags].join(" "),e.message.slice(0,1050))}
 }
 try{
   assert.equal(Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env}).exitCode,0);
@@ -109,7 +114,7 @@ try{
     mode="local metadata";await compare(flags,{});
     mode="locked";await compare(flags,{AGENTIO_PASSPHRASE:"wrong"});
     mode="bad-token";await compare(flags,{AGENTIO_TOKEN:"bad"});
-    for(mode of ["","imported","service-order","object","string","legacy","listing-AUTH_FAILED","listing-VAULT_LOCKED","listing-RATE_LIMITED",
+    for(mode of ["","imported","bad-description","service-order","object","string","legacy","listing-AUTH_FAILED","listing-VAULT_LOCKED","listing-RATE_LIMITED",
       ...(!flags.includes("--no-test")?["no-store","PERMISSION_DENIED","TOKEN_EXPIRED","AUTH_EXPIRED","AUTH_FAILED","RATE_LIMITED","VAULT_LOCKED","NOT_FOUND"]:[])]){
       await compare(flags,{AGENTIO_TOKEN:token});
     }
@@ -151,6 +156,20 @@ try{
   mode="unreachable";
   hub.stop(true);
   for(const flags of [[],["--json"]])await compare(flags,{AGENTIO_TOKEN:token});
+  // Remote listings discard non-text descriptions. An imported local
+  // vault keeps them intact until a command needs to print the label.
+  mode="local description";
+  const imported=Bun.spawnSync(["bun","-e",`
+    import {updateVault} from "../src/vault/vault";
+    await updateVault(v=>{
+      v.config.profiles={secrets:["a",{name:"b",description:[{toString:null}]},"c"]};
+    });
+  `],{env});
+  assert.equal(imported.exitCode,0,imported.stderr.toString());
+  for(const command of [["status"],["profile","list"],["secrets","profile","list"]]){
+    await compare([],{},command);
+    if(command[0]!=="secrets")await compare(["--json"],{},command);
+  }
   assert.equal(failed,0);
   console.log(count+" status comparisons matched Bun output, requests and exit codes");
 }finally{hub.stop(true);rmSync(home,{recursive:true,force:true})}

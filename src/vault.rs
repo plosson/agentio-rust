@@ -298,7 +298,7 @@ pub fn profiles(data: &Value, order: &Value, filter: Option<&str>) -> crate::cli
         for (label, e) in crate::profiles::sorted_profiles(entries)? {
             let mut line = format!("  {label}");
             line.push_str(crate::profiles::read_only_marker(e));
-            line.push_str(&crate::profiles::description_suffix(e));
+            line.push_str(&crate::profiles::description_suffix(e)?);
             lines.push(line);
         }
     }

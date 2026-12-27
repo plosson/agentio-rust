@@ -157,7 +157,7 @@ pub fn list(svc: &str, a: &Args, entries: &[Value], source: Listing<'_>) -> Resu
     };
     for ((id, e), result) in sorted.iter().zip(results) {
         let ro = read_only_marker(e);
-        let desc = description_suffix(e);
+        let desc = description_suffix(e)?;
         let extra = match result {
             Ok(info) => info,
             Err(error) => {

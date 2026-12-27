@@ -518,7 +518,7 @@ pub fn run(home: &Path, a: &Args, hub: Option<Hub>) -> Result<()> {
                 return Err(js_missing_object(Some(&v), "status.readOnly"));
             }
             println!(
-                "Profile: {id}{}\nDaemon: {} ({})\nSession: {}",
+                "Profile: {id}{}\nDaemon: {} ({})",
                 if js_truthy(&v["readOnly"]) {
                     " [read-only]"
                 } else {
@@ -526,10 +526,12 @@ pub fn run(home: &Path, a: &Args, hub: Option<Hub>) -> Result<()> {
                 },
                 client.base,
                 if client.remote { "hub" } else { "this machine" },
-                js_field(&v, "state")
             );
+            check_interpolation(&v["state"])?;
+            println!("Session: {}", js_field(&v, "state"));
             for (k, label) in [("account", "Account"), ("detail", "Detail")] {
                 if js_truthy(&v[k]) {
+                    check_interpolation(&v[k])?;
                     println!("{label}: {}", js_label(&v[k]))
                 }
             }

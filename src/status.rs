@@ -102,6 +102,13 @@ pub(crate) fn session_validation(result: Result<Value>) -> Value {
         }
         return row;
     }
+    // A closed session formats its diagnostic during the check. A bad
+    // diagnostic fails just this row, including in the dashboard.
+    for key in ["state", "detail"] {
+        if let Err(err) = check_interpolation(&session[key]) {
+            return failure(err);
+        }
+    }
     let mut error = format!("session {}", js_field(&session, "state"));
     if js_truthy(&session["detail"]) {
         error.push_str(": ");
@@ -265,7 +272,7 @@ fn collect(
             }
             drop(progress);
             if let Some(output) = &output {
-                output.print(id, &row);
+                output.print(id, &row)?;
             }
             report["services"]
                 .as_object_mut()
@@ -377,7 +384,7 @@ impl TextOutput {
         }
         Ok(output)
     }
-    fn print(&self, id: &str, row: &Value) {
+    fn print(&self, id: &str, row: &Value) -> Result<()> {
         let label = format!(
             "{}{}",
             js_field(row, "profile"),
@@ -387,20 +394,21 @@ impl TextOutput {
                 ""
             }
         );
-        let detail = |key: &str| {
+        let detail = |key: &str| -> Result<String> {
             if js_truthy(&row[key]) {
-                js_label(&row[key])
+                check_interpolation(&row[key])?;
+                Ok(js_label(&row[key]))
             } else {
-                String::new()
+                Ok(String::new())
             }
         };
         let (mark, info) = match row["status"].as_str() {
-            Some("ok") => ("ok", detail("info")),
-            Some("invalid") => ("ERR", detail("error")),
+            Some("ok") => ("ok", detail("info")?),
+            Some("invalid") => ("ERR", detail("error")?),
             Some("no-creds") => ("ERR", "no credentials".to_owned()),
             _ => ("-", String::new()),
         };
-        let desc = crate::profiles::description_suffix(row);
+        let desc = crate::profiles::description_suffix(row)?;
         let sw = self.service_width.saturating_sub(id.encode_utf16().count()) + 2;
         let pw = self
             .profile_width
@@ -411,6 +419,7 @@ impl TextOutput {
             format!("{id}{:sw$}{label}{:pw$}{mark:3}  {info}{desc}", "", "")
                 .trim_end_matches(js_space)
         );
+        Ok(())
     }
 }
 
