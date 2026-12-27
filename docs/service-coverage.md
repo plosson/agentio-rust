@@ -46,6 +46,10 @@ For this audit a disposable Docker build recorded canonical command names on suc
 
 This measures whether each command completed at least once with test data. It does not establish that every option, provider response, live grant or device works. The [dispatch tests](../tests/dispatch.ts) separately compare all commands with an empty vault and denied hub access. Profile management and global commands are outside the 405-command count.
 
+## Live RSS verification
+
+The [public feed test](../tests/rss-live.sh) passed in Docker at Rust revision `909de8e` against Bun revision `cfa5d7a`. Both CLIs discovered the release feed from the GitHub releases page, listed the newest article and retrieved the full v3.61.1 release notes by link. All three commands produced identical stdout and stderr. This covers public HTTPS access without credentials. The [offline RSS tests](../tests/rss.ts) also check which URLs were requested when a page advertises multiple feeds.
+
 ## Profile management
 
 The catalog lists five profile commands for each of 33 services. RSS runs without profiles.

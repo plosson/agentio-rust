@@ -164,6 +164,18 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
     case "/atomObjects":return xml('<feed><title type="xhtml"><div>Heading</div></title><entry><title type="html">Heading</title><published type="date">2022-10-10</published><updated>2025-01-02</updated></entry></feed>');
     case "/encodedHex":case "/encodedBase64":return new Response(rss(),{headers:{"content-type":"text/xml; charset="+u.pathname.slice(8)}});
     case "/negotiated":return req.headers.has("accept-encoding")?xml(rss("","Compressed variant")):xml(rss("","Original"));
+    // GitHub release pages advertise two valid feeds. The first is the
+    // release feed, even when a later link leads to a different feed.
+    case "/releases":return new Response(
+      '<link rel="alternate" type="application/atom+xml" title="Release Notes" href="'+u.origin+'/releases.atom">'+
+      '<link rel="alternate" type="application/atom+xml" title="Tags" href="'+u.origin+'/tags.atom">');
+    case "/releases.atom":return xml('<feed xmlns="http://www.w3.org/2005/Atom" xml:lang="en-US">'+
+      '<title>Release notes</title><link rel="alternate" href="'+u.origin+'/releases"/>'+
+      '<link rel="self" href="'+u.origin+'/releases.atom"/><updated>2026-12-27T14:42:11Z</updated>'+
+      '<entry><id>tag:github.com,2008:Repository/123/v1</id><updated>2026-12-27T14:53:21Z</updated>'+
+      '<link rel="alternate" type="text/html" href="'+u.origin+'/releases/tag/v1"/><title>Version 1</title>'+
+      '<content type="html">&lt;p&gt;First release&lt;/p&gt;</content></entry></feed>');
+    case "/tags.atom":return xml(atom);
     case "/relative":return new Response('<LINK TYPE="application/atom+xml" HREF="/atom" REL="ALTERNATE">');
     case "/sub":return new Response("<link rel='alternate' type='application/rss+xml'><link rel='alternate' href='my-feed' type='application/rss+xml'>");
     case "/absolute":return new Response('<link type="application/feed+json" rel="alternate" href="'+u.origin+'/news">');
@@ -189,6 +201,12 @@ async function compare(path:string,op:string,flags:string[]=[],ok=true){
   assert.deepEqual(actual,expected,args.join(" "));
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
   count++;
+  return actual.calls;
+}
+for(const [op,flags] of [["info",[]],["articles",["--limit","1"]],["get",[server.url.origin+"/releases/tag/v1"]]] as const){
+  const calls=await compare("releases",op,[...flags]);
+  assert.equal(calls.at(-1)?.[0],"/releases.atom");
+  assert(!calls.some(([path])=>path==="/tags.atom"));
 }
 for(const path of ["labels","literalLabels","attributeLabels","commentLabels","publisherDeclaration"]){
   await compare(path,"info");
