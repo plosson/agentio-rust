@@ -5,6 +5,25 @@ assert(existsSync("/.dockerenv"));
 // Exercise strict ISO, locale, mail, asctime and legacy inputs against the
 // runtime used by the reference CLI. Invalid dates serialize as null.
 const inputs = [
+  // Real imported values can be produced by Date or Intl in the sender's locale.
+  ...["2024-01-01T04:30:00Z","2024-07-14T16:30:00Z","2026-03-29T01:15:00Z",
+    "2026-10-25T01:15:00Z","2026-11-01T06:30:00Z"].flatMap(iso=>{
+      const date=new Date(iso);
+      return [date.toString(),date.toUTCString(),date.toDateString(),date.toLocaleString("en-US"),
+        ...["short","medium","long","full"].map(dateStyle=>date.toLocaleDateString("en-US",{dateStyle}))];
+    }),
+  // Gaps, overlaps and a skipped calendar day in different TZ settings.
+  ...["2026-03-08","2026-11-01","2026-03-29","2026-10-25","2026-04-05","2026-10-04","2011-12-30"]
+    .flatMap(day=>["","T00:00","T01:30","T02:15","T03:30"," 02:15","T02:15Z"].map(t=>day+t)),
+  ...["Mon, 01 Jan 2024","1 Jan 2024","Jan 1, 2024","01/01/2024","2024-01-01"].flatMap(day=>
+    [" (UTC) 10:30"," 10:30 (local) GMT"," 10:30 GMT (UTC) (office)"," 10:30 (UTC)",
+      " 10:30 (office (local))"," 10:30(office)"," 10:30 GMT(UTC)"," 10:30 (unclosed",
+      " 10:30 PM (office) +0100"," 10:30:00 +0100 (CET)"].map(t=>day+t)),
+  "2024-01-01 10:30:00+02:00(office)","2024-01-01 10:30:00.5(office)","Jan(month)1 2024",
+  "2024-01-01T10:30:00Z(UTC)","2024-01-01T10:30:00(office)","(date) 2024-01-01",
+  "2024 (year) Jan 1","Jan (month) 1 2024","Mon (day), 01 Jan 2024 10:30 GMT",
+  "Sun, 31 Mar 2024 01:59:59 (CET) +0100","10:30 (UTC) 01 Jan 2024",
+
   ...["2026-03-01","Mar 1, 2026","Sunday, 01-Mar-26"].flatMap(date =>
     ["AM","pm","PM GMT","am-0500","pm+05:30","UTC","GMT+2","EDT","PST","unknown","PMZ"]
       .flatMap(zone => [date+" 10:30:15.5"+zone,date+" 10:30:15"+zone])),

@@ -73,12 +73,41 @@ pub(crate) fn date_millis(raw: &str) -> Option<i64> {
     absolute_time(raw).or_else(|| legacy_time(raw))
 }
 
+// Legacy dates allow parenthesized comments between tokens. A comment
+// can contain another comment or run to the end of the input. It never
+// supplies a time zone, even when it contains a zone abbreviation.
+fn without_comments(input: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if !input.contains('(') {
+        return Some(input.into());
+    }
+    let mut result = String::with_capacity(input.len());
+    let mut depth = 0usize;
+    for c in input.chars() {
+        match c {
+            '(' => {
+                if depth == 0 {
+                    // Whole minutes and seconds need a delimiter before
+                    // the comment. A zone offset such as +02:00 does not.
+                    let token = result.rsplit(super::js_space).next()?;
+                    if token.contains(':')
+                        && token.bytes().all(|b| b.is_ascii_digit() || b == b':')
+                    {
+                        return None;
+                    }
+                    result.push(' ');
+                }
+                depth += 1;
+            }
+            ')' if depth > 0 => depth -= 1,
+            _ if depth == 0 => result.push(c),
+            _ => (),
+        }
+    }
+    Some(result.into())
+}
+
 fn legacy_time(raw: &str) -> Option<i64> {
-    let input = raw.trim_matches(super::js_space);
-    let input = input
-        .strip_suffix(')')
-        .and_then(|s| s.split_once(" ("))
-        .map_or(input, |(date, _)| date);
+    let input = without_comments(raw.trim_matches(super::js_space))?;
     // Locale timestamps can use a narrow no-break space before AM/PM.
     let mut normalized = String::new();
     for field in input.split(super::js_space).filter(|s| !s.is_empty()) {
@@ -118,7 +147,7 @@ fn legacy_time(raw: &str) -> Option<i64> {
             .is_ok()
     {
         // JavaScript trusts the calendar fields even if the weekday differs.
-        input = rest;
+        input = rest.strip_prefix(", ").unwrap_or(rest);
     }
     // A legacy clock may come first, with its own meridiem and zone.
     // Normalize the order once so both forms share validation and DST rules.
@@ -589,8 +618,13 @@ fn compare_bun_calendar_inputs() {
     );
     let cases: Vec<(String, Option<i64>)> = serde_json::from_slice(&output.stdout).unwrap();
     assert!(!cases.is_empty());
-    for (raw, expected) in &cases {
-        assert_eq!(date_millis(raw), *expected, "{raw:?}");
-    }
+    let differences: Vec<_> = cases
+        .iter()
+        .filter_map(|(raw, expected)| {
+            let actual = date_millis(raw);
+            (actual != *expected).then_some((raw, actual, expected))
+        })
+        .collect();
+    assert!(differences.is_empty(), "Rust vs Bun: {differences:?}");
     println!("Matched {} calendar inputs against Bun", cases.len());
 }

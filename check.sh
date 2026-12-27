@@ -30,7 +30,11 @@ docker run --rm --network none "$image_prefix:session" sh -ec 'cargo test --rele
 drop_test_image session
 run_dev sh -ec 'cargo test --release --offline --locked; cargo test --release --offline --locked compare_bun -- --ignored; bun tests/kite-cli.ts; sh tests/browser.sh; sh tests/parity.sh'
 run_dev bun tests/spotify-cli.ts
-docker run --network none --rm -e TZ=Europe/Brussels "$image_prefix:dev" cargo test --release --offline --locked -- --ignored compare_bun_spotify_commands compare_bun_chat slack::compare_bun_slack
+# Start a fresh process for each zone so Bun and Rust both load TZ at startup.
+run_dev sh -ec 'for zone in Europe/Brussels America/New_York Australia/Lord_Howe Pacific/Apia Asia/Kathmandu; do
+  TZ="$zone" cargo test --release --offline --locked -- --ignored compare_bun_calendar_inputs
+done
+TZ=Europe/Brussels cargo test --release --offline --locked -- --ignored compare_bun_spotify_commands compare_bun_chat slack::compare_bun_slack'
 run_dev bun tests/atlassian-cli.ts
 run_dev bun tests/discourse.ts
 run_dev env TZ=Europe/Brussels bun tests/memory.ts
