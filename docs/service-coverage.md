@@ -13,7 +13,7 @@ For this audit a disposable Docker build recorded canonical command names on suc
 | confluence | 8 | 0 | 8 | [confluence.ts](../tests/confluence.ts) |
 | discourse | 3 | 3 | 0 | [discourse.ts](../tests/discourse.ts) |
 | dropbox | 11 | 0 | 11 | [dropbox.ts](../tests/dropbox.ts) |
-| elastic | 12 | 12 | 0 | [elastic.ts](../tests/elastic.ts) |
+| elastic | 12 | 12 | 0 | [elastic.ts](../tests/elastic.ts), [Elasticsearch server](../tests/elastic-server.sh) |
 | falco | 16 | 0 | 16 | [falco-cli.ts](../tests/falco-cli.ts), [falco-peppol.ts](../tests/falco-peppol.ts) |
 | gcal | 9 | 0 | 9 | [calendar.ts](../tests/calendar.ts) |
 | gchat | 9 | 0 | 9 | [chat.ts](../tests/chat.ts) |
