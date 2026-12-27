@@ -6,6 +6,7 @@ const phrase="terminal selection fixture",rust="./target/release/agentio";
 const labels=["Red","Blue","Green","Black","Brown","Gray","Amber","Pink","Gold","Émeraude","Burgundy","Café","青空","🌿Leaf","Blackberry"];
 // A pipe separates keystrokes by more than Inquirer's 700 ms search timeout.
 const cases=[
+  "\x1b2","bl\x1b2","1\x1b[B\x1b3","gr\x1b[B\x1b9","12\x1b[D\x1b3",
   "blac\x1f\x1f","gra\x1f\x1e","blu\x1fack","br\x1f","1\x1f2",
   "lue\x1b[7$b","blue\x1bOdgr","grx\x01\x1b[3^bl","bl\x1b[15$a","bue\x01\x1b[cl",
   "bl\x1b[b","bl\x1bOb","bl\x1b[a","bl\x1bOa","bl\x1b[bgr","b\x1bObbr",

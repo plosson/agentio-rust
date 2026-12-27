@@ -57,13 +57,19 @@ try{
      const result=await choose(binary,"reauth",[["Select profiles to re-authenticate:",keys+"\r"]],!!expected.length);
      assert.deepEqual([...result.matchAll(/Skipping notes \/ (\w+)/g)].map(m=>m[1]),expected);
      if(!expected.length)assert(!result.includes("Done."));
+     const completed=result.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g,"").replace(/[\r\n]/g,"");
+     assert(completed.includes("✔ Select profiles to re-authenticate:"+
+       expected.map((name,i)=>(i?", ":" ")+"notes / "+name+" (no credentials)").join("")),completed.slice(-300));
    }
    const path=home+"/export"+index;
    const args="vault export --file "+path+" --key "+key;
    const select:Step=["What would you like to export?","sel\r"];
    await choose(binary,args,[select,["Select profiles to export:","\r"]],false);
    assert(!existsSync(path));
-   await choose(binary,args,[select,["Select profiles to export:","31\r"]]);
+   const exported=await choose(binary,args,[select,["Select profiles to export:","31\r"]]);
+   const summary=exported.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g,"");
+   assert(summary.includes("✔ What would you like to export? Select specific profiles"),summary.slice(-350));
+   assert(summary.includes("✔ Select profiles to export: notes: first, notes: third"),summary.slice(-350));
    const snapshot=JSON.parse(await decryptVault(readFileSync(path,"utf8"),key));
    assert.deepEqual(snapshot.config.profiles.notes.map(p=>p.name),["first","third"]);
    // Edit the actual database path using rxvt word navigation and deletion.
@@ -72,6 +78,7 @@ try{
    const edited=await choose(binary,"sql profile add --interactive --profile test"+index,
      [["Database type","sQl\r"],["Database file path",editPath+"\x02\x0c\x06\r"]]);
    assert.match(edited,/\x1b\[1;1H\x1b\[0J[^\n]*Database file path/,"Ctrl+L must clear and redraw the question");
+   assert(edited.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g,"").includes("✔ Database type SQLite"));
    assert(existsSync(db));
    const query=Bun.spawnSync([rust,"sql","query","SELECT 42 AS n","--profile","test"+index],{env:process.env});
    assert.equal(query.exitCode,0);
@@ -86,7 +93,7 @@ try{
  for(const [index,binary] of [bun,rust].entries()){
    const out=home+"/numbered"+index;
    await choose(binary,"vault export --file "+out+" --key "+key,[
-     ["What would you like to export?","\x1b[b\r"],["Select profiles to export:","14\r"]]);
+     ["What would you like to export?","\x1b[b\x1b2\r"],["Select profiles to export:","14\r"]]);
    const selected=JSON.parse(await decryptVault(readFileSync(out,"utf8"),key));
    assert.deepEqual(selected.config.profiles,{"2":["two"],"02":["leading"]},binary);
    assert.deepEqual(selected.credentials,{"2":{two:{value:"two"}}},binary);

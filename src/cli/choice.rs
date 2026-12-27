@@ -71,7 +71,9 @@ fn choose(
     } else {
         "type to search or enter a number"
     };
-    eprint!("? {} (↑/↓, {hint}, Enter to select)\r\n", clean(label));
+    let label = clean(label);
+    let heading = format!("? {label} (↑/↓, {hint}, Enter to select)");
+    eprint!("{heading}\r\n");
     let mut menu = Menu::default();
     let mut previous = None;
     let mut changed = true;
@@ -125,13 +127,16 @@ fn choose(
                 } else {
                     vec![index]
                 };
+                let answer = selected
+                    .iter()
+                    .map(|&i| names[i].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                menu.finish(&heading, &label, &answer);
+                drop(restore);
                 if selected.is_empty() {
-                    drop(restore);
-                    eprintln!();
                     return Err(invalid("At least one option must be selected"));
                 }
-                drop(restore);
-                eprintln!();
                 return Ok(selected);
             }
             _ => {}
@@ -176,7 +181,7 @@ fn choose(
             Key::Plain(8 | 127) | Key::Meta(8 | 127) if !multiple => search.clear(),
             _ if !multiple => {
                 let prefix = search.text().to_lowercase();
-                if matches!(key, Key::Plain(b'0'..=b'9'))
+                if matches!(key, Key::Plain(b'0'..=b'9') | Key::Meta(b'0'..=b'9'))
                     && let Some(n) = choice_number(&prefix)
                 {
                     if n.fract() == 0. && n >= 1. && n <= choices.len() as f64 {
@@ -196,6 +201,11 @@ fn choose(
 // Inquirer uses Number(line) on digit keys. The search is already lowercase.
 fn choice_number(prefix: &str) -> Option<f64> {
     let value = prefix.trim_matches(js_space);
+    // A Meta digit has a number key name but inserts no text. Inquirer
+    // treats Number("") as zero and leaves the highlighted choice alone.
+    if value.is_empty() {
+        return Some(0.);
+    }
     for (marker, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
         if let Some(digits) = value.strip_prefix(marker) {
             if digits.starts_with('+') {
@@ -276,6 +286,28 @@ impl<'a> Menu<'a> {
             }
         }
         lines
+    }
+
+    // The cursor is on the footer. Replace the whole picker, including
+    // the wrapped heading, with the submitted labels in selection order.
+    fn finish(&self, heading: &str, label: &str, answer: &str) {
+        if io::stderr().is_terminal() {
+            let mut rows = self.previous_rows + 1;
+            let mut used = 0;
+            for cluster in heading.graphemes(true) {
+                let cells = cluster.width();
+                if used + cells > self.columns {
+                    rows += 1;
+                    used = 0;
+                }
+                used += cells;
+            }
+            eprint!("\r\x1b[{rows}A\x1b[0J");
+        } else {
+            eprint!("\r\n");
+        }
+        let space = if answer.is_empty() { "" } else { " " };
+        eprint!("✔ {label}{space}{answer}\r\n");
     }
 
     fn render(&mut self, names: &'a [String], index: usize, checked: Option<&[bool]>) {
