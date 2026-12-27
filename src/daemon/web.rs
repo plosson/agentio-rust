@@ -217,18 +217,20 @@ fn rpc(req: &mut Request, origin: &str, extensions: &Value) -> Reply {
     if req.method().as_str() != "POST" {
         return empty_response(405).with_header(Header::from_bytes("Allow", "POST").unwrap());
     }
-    let failure = |status: u16, id: &Value, code: i32, message: &str| {
-        json_reply(
-            status,
-            json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}),
-        )
-    };
-    let bytes = req.body();
+    let error = |id: &Value, code: i32, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
     if req.mcp_too_large() {
-        return failure(413, &Value::Null, -32600, "Request too large");
+        return json_reply(413, error(&Value::Null, -32600, "Request too large"));
     }
-    let Ok(v) = rpc_message(&crate::services::fetch_text(bytes)) else {
-        return failure(400, &Value::Null, -32700, "Parse error");
+    let text = crate::services::fetch_text(req.body());
+    let Ok(document) = JsonDocument::project(&text, rpc_message) else {
+        return json_reply(400, error(&Value::Null, -32700, "Parse error"));
+    };
+    let v = &document.value;
+    let failure = |status, id: &Value, code, message: &str| {
+        json_response(
+            status,
+            document.render_part(&error(id, code, message), false),
+        )
     };
     if v.is_array() {
         return failure(400, &Value::Null, -32600, "Batches are not supported");
@@ -306,7 +308,14 @@ Services (`agentio skill <service>` describes each):
         }
         _ => return failure(200, id, -32601, &format!("Method not found: {method}")),
     };
-    json_reply(200, json!({"jsonrpc":"2.0","id":id,"result":result}))
+    // Only the ID comes from the client. Serialize server metadata separately
+    // so literal NULs there cannot be interpreted as client escape markers.
+    let id = document.render_part(id, false);
+    let result = js_json(&result, false);
+    json_response(
+        200,
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#),
+    )
 }
 pub(super) fn route(req: &mut Request, extensions: &Value) -> Option<Reply> {
     let path = req.url().split('?').next()?;

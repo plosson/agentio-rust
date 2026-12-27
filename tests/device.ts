@@ -22,7 +22,7 @@ const timeout=setTimeout(()=>{daemon.kill();process.exit(1)},90000);
 try{
  const {url,locked}=JSON.parse((await once(lines,'line'))[0]);
  assert(locked);
- await checkPublicHub(url);
+ const metadata=await checkPublicHub(url);
  let cookie='';
  async function call(path:string,body?:object,status=200,headers:Record<string,string>={},method=body?'POST':'GET'){
    const r=await fetch(url+path,{method,body:body?JSON.stringify(body):undefined,headers:{cookie,'content-type':'application/json',...headers}});
@@ -36,6 +36,7 @@ try{
  assert(cookie);
  assert(!(await call('/health')).locked);
  const services=(await call('/ui/api/services')).services;
+ assert.deepEqual(services,metadata);
  assert.equal(services.secrets.addable,true);
  assert.equal(services.whatsapp.session,true);
  const report=await call('/ui/api/status?test=false');

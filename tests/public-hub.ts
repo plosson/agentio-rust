@@ -1,11 +1,18 @@
 import {nestedMetadata} from "./nested-json";
 import assert from "node:assert/strict";
 import {handleMcp} from "../../src/daemon/mcp";
+import {handleUiRequest} from "../../src/daemon/routes-ui";
 
 export async function checkPublicHub(url:string) {
   const root=await fetch(url,{redirect:"manual"});
   assert.equal(root.status,302);
   assert.equal(root.headers.get("location"),"/ui");
+  const referencePage=await handleUiRequest(new Request(url+"/ui/"),"127.0.0.1",{version:"3.61.1"});
+  assert(referencePage?.ok);
+  const referenceHtml=await referencePage.text();
+  const catalog=/^const PLUGIN_METADATA = (.*);$/m;
+  const metadata=JSON.parse(referenceHtml.match(catalog)![1]);
+  const referenceNonce=referencePage.headers.get("content-security-policy")!.match(/script-src 'nonce-([^']+)'/)![1];
   const nonce=async()=>{
     const page=await fetch(url+"/ui/");
     assert.equal(page.headers.get("cache-control"),"no-store");
@@ -18,6 +25,18 @@ export async function checkPublicHub(url:string) {
     assert(html.includes('<style nonce="'+value+'">'));
     assert(!html.includes("__PLUGIN_METADATA__"));
     assert(!html.includes("docker fixture password"));
+    assert.deepEqual(JSON.parse(html.match(catalog)![1]),metadata);
+    for(const [key,header] of referencePage.headers){
+      if(key!=="content-length")assert.equal(page.headers.get(key),header.replaceAll(referenceNonce,value),key);
+    }
+    // Compare the screens, model and styles independently of the Rust
+    // installation command and the spelling of the IP helper.
+    const normalize=(page:string)=>page.replace(/const INSTALL_COMMAND = [^\n]+\nconst isIpHost = [\s\S]*?\nconst MCP_CMD_PATTERN = /,"const MCP_CMD_PATTERN = ");
+    assert(html.includes('const INSTALL_COMMAND = "cargo install --locked --git https://github.com/plosson/agentio-rust.git agentio agentio-session";'));
+    const expected=referenceHtml.replaceAll(referenceNonce,value).replace(catalog,"");
+    const lines=normalize(html.replace(catalog,"")).split("\n"),reference=normalize(expected).split("\n");
+    for(let i=0;i<reference.length;i++)assert.equal(lines[i],reference[i],"admin page line "+(i+1));
+    assert.equal(lines.length,reference.length);
     return value;
   };
   assert.notEqual(await nonce(),await nonce());
@@ -37,6 +56,13 @@ export async function checkPublicHub(url:string) {
   const deep="[".repeat(1500)+"1e400"+"]".repeat(1500);
   const envelope=(fields:string)=>'{"jsonrpc":"2.0","method":"ping",'+fields+'}';
   const bodies=["{","[]","null","{}",'{"jsonrpc":"2.0","result":{}}',
+    rpc("ping",{},"call\ud800"),rpc("ping",{},"\0d800\udFFF\\ud800🌱"),
+    rpc("ping",{"\ud800":1}),rpc("initialize",{protocolVersion:"\udfff"}),
+    rpc("tools/call",{name:"a\ud800b"},"\udfff"),rpc("bad\ud800",{},"\0!"),
+    rpc("ping",[],"err\ud800"),rpc("tools/list",{},"\udc00"),
+    envelope('"id":"\\ud800","ignored":'+deep),envelope('"id":1,"\\udfff":false'),
+    envelope('"id":"\\ud800","bad":1e}'),envelope('"id":"\\ud800","id":"last"'),
+    '{"jsonrpc":"2.0","result":"\\ud800"}','{"jsonrpc":"2.0","method":"\\udfff"}',
     envelope('"id":1,"params":{"extra":1e400}'),envelope('"id":1e400'),
     envelope('"id":2,"params":{"extra":'+deep+'}'),envelope('"id":'+deep),
     envelope('"id":3,"params":'+deep),envelope('"id":4,"ignored":'+deep.slice(1)),
@@ -77,4 +103,5 @@ export async function checkPublicHub(url:string) {
   assert.equal(get.headers.get("allow"),"POST");
   assert.equal((await fetch(endpoint,{method:"POST",headers:{origin:"https://other.invalid"},body:rpc("tools/list")})).status,403);
   console.log("Public UI, per-request nonce, icons, install guide and "+bodies.length+" MCP body comparisons passed");
+  return metadata;
 }

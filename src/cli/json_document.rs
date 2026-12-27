@@ -17,6 +17,19 @@ impl From<Value> for Document {
 }
 
 impl Document {
+    /// Decode selected fields without materializing the rest of the tree.
+    /// Encode the source before selection so even escaped object keys work.
+    pub fn project(
+        raw: &str,
+        select: impl FnOnce(&str) -> serde_json::Result<Value>,
+    ) -> serde_json::Result<Self> {
+        let safe = encode(raw, false);
+        Ok(Self {
+            value: select(safe.as_deref().unwrap_or(raw))?,
+            encoded: safe.is_some(),
+        })
+    }
+
     pub fn parse(raw: &str, as_text: bool) -> serde_json::Result<Self> {
         match json_for_output(raw) {
             Ok(value) => Ok(value.into()),
@@ -128,7 +141,12 @@ impl Document {
     }
 
     pub fn render(&self, pretty: bool) -> String {
-        let json = js_json(&self.value, pretty);
+        self.render_part(&self.value, pretty)
+    }
+
+    /// Restore escapes only in fields originating from this document.
+    pub fn render_part(&self, value: &Value, pretty: bool) -> String {
+        let json = js_json(value, pretty);
         if !self.encoded {
             return json;
         }
