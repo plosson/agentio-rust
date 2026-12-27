@@ -74,12 +74,14 @@ fn fetch(
 struct Api<'a> {
     base: &'a str,
     token: Cow<'a, str>,
+    json_errors: bool,
 }
 impl Api<'_> {
     fn new(c: &Value) -> Api<'_> {
         Api {
             base: BASE,
             token: js_field_ref(c, "accessToken"),
+            json_errors: false,
         }
     }
     // Keep the provider's UTF-16 identity until we know whether a field will
@@ -237,7 +239,17 @@ impl Api<'_> {
             }
             const LIMIT: u64 = 32 * 1024 * 1024;
             if !(200..300).contains(&status) {
-                let mut err = errors::api(status, original, path, response.body_mut(), LIMIT);
+                let mut err = errors::api(
+                    status,
+                    original,
+                    path,
+                    response.body_mut(),
+                    LIMIT,
+                    self.json_errors.then_some(self.token.as_ref()),
+                );
+                if err.0 == errors::PLAYLIST_EVENT {
+                    return Err(err);
+                }
                 // Providers may JSON-escape a token in the diagnostic.
                 if !self.token.is_empty() {
                     err.1 = err.1.replace(self.token.as_ref(), "[token]");
@@ -480,7 +492,19 @@ fn display_name(v: &Value) -> Option<&Value> {
         .or_else(|| v.get("id"))
 }
 pub fn run(ctx: &Context) -> Result<()> {
-    execute(ctx, &Api::new(ctx.credentials))
+    let api = Api {
+        json_errors: ctx.args.has("json"),
+        ..Api::new(ctx.credentials)
+    };
+    // A playlist lookup can fail and then fall back to a name search.
+    // Only report a provider error if it reaches the command boundary.
+    match execute(ctx, &api) {
+        Err(Error(errors::PLAYLIST_EVENT, event)) => {
+            println!("{event}");
+            Err(Error("REPORTED_ERROR", "PERMISSION_DENIED".into()))
+        }
+        result => result,
+    }
 }
 fn execute(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
@@ -620,6 +644,7 @@ fn catalog_and_batches() {
     let api = Api {
         base: &base,
         token: "sample".into(),
+        json_errors: false,
     };
     let mut argv = vec![
         "spotify",

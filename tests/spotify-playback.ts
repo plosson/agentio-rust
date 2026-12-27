@@ -18,6 +18,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const u=new URL(req.url);
   const body=await req.text();
   calls.push({method:req.method,path:u.pathname+u.search,auth:req.headers.get("authorization"),body});
+  if(mode.startsWith("denied:")&&u.pathname==="/me")return Response.json({id:"owner"});
+  if(mode.startsWith("denied:"))return new Response(mode.slice(7),{status:403});
   if(mode==="imported"){
     const bearer=req.headers.get("authorization");
     if(bearer!=="Bearer 123456"&&bearer!=="Bearer legacy-token"){
@@ -93,6 +95,15 @@ try{
     const playback=expected.calls.filter(c=>c.path!=="/token");
     const sent=playback.filter(c=>c.method!=="GET");
     assert.equal(sent.length,writes);
+    if(mode.startsWith("denied:")){
+      assert.notEqual(expected.status,0);
+      const paths=command[1]==="list"?["/me","/me/playlists?limit=50&offset=0"]:
+        ["/playlists/mix",command[1]==="get"?"/playlists/mix":"/playlists/mix/items?limit=100&offset=0"];
+      assert.deepEqual(playback.map(c=>c.path),paths);
+      if(command.includes("--json"))assert.equal(JSON.parse(expected.out).code,"PERMISSION_DENIED");
+      count++;
+      return;
+    }
     if(command[0]==="playlist"){
       assert.equal(expected.status,0);
       assert.equal(playback[0].path,"/playlists/mix");
@@ -130,6 +141,17 @@ try{
     count++;
   }
   const mix = "spotify:playlist:mix";
+  // The provider can supply a reason code without a human-readable message.
+  for(const reason of [{reason:"ACCESS_DENIED",status:403},{message:["private",42]},
+      {message:"Private playlist"},{message:403},{message:"Private\udfff"},null]){
+    for(const flags of [[],["--json"]]){
+      await check(["playlist","list","--profile","demo",...flags],0,"denied:"+JSON.stringify({error:reason}));
+    }
+  }
+  // The metadata lookup can fall back to the URI. Report only the final error.
+  for(const op of ["get","items"]){
+    await check(["playlist",op,mix,"--profile","demo","--json"],0,'denied:{"error":{"reason":"ACCESS_DENIED"}}');
+  }
   for(const action of [["replace",mix,song],["delete",mix]]){
     for(const [input,writes] of [["",0],["no\nyes\n",0],["yes",0],["y\n",1],[" YES \r\n",1]] as const){
       await check(["playlist",...action,"--profile","demo"],writes,"",input);

@@ -98,6 +98,50 @@ const DIAGNOSTIC: services::fields::Fields = &[
     ("error_description", Shape::Display),
 ];
 
+pub(super) const PLAYLIST_EVENT: &str = "SPOTIFY_PLAYLIST_EVENT";
+const PLAYLIST_MESSAGE: &str =
+    "Spotify only allows reading or changing playlists you own or collaborate on.";
+
+// The upstream CLI puts the provider value itself in the JSON suggestion.
+// Redact before serializing so a token containing quotes cannot break JSON.
+fn playlist_event(body: &str, field: Option<&str>, fallback: &str, token: &str) -> Error {
+    let mut event = Error::event("PERMISSION_DENIED", PLAYLIST_MESSAGE);
+    let doc = field
+        .and_then(|path| {
+            JsonDocument::project(body, |safe| {
+                let fields = Shape::Object(&[
+                    ("error", Shape::Output),
+                    ("error_description", Shape::Output),
+                ]);
+                let raw = fields.read(safe.trim_start_matches([' ', '\t', '\r', '\n']))?;
+                Ok(raw.pointer(path).cloned().unwrap_or_default())
+            })
+            .ok()
+        })
+        .unwrap_or_else(|| Value::from(fallback).into());
+    let redact = !token.is_empty() && {
+        let quoted = js_json(&Value::from(token), false);
+        doc.render(false).contains(&quoted[1..quoted.len() - 1])
+    };
+    let event = doc.map(|value| {
+        event["suggestion"] = if redact { "[token]".into() } else { value };
+        event
+    });
+    Error(PLAYLIST_EVENT, event.render(false))
+}
+
+#[test]
+fn playlist_json_redacts_reflected_tokens() {
+    let err = playlist_event(
+        r#"{"error":{"details":["quote\u0022secret"]}}"#,
+        Some("/error"),
+        "",
+        "quote\"secret",
+    );
+    let event: Value = serde_json::from_str(&err.1).unwrap();
+    assert_eq!(event["suggestion"], "[token]");
+}
+
 // The API sometimes sends an array or a numeric status in place of
 // error.message. Follow the fallback order and string conversion in Bun.
 pub(super) fn api(
@@ -106,6 +150,7 @@ pub(super) fn api(
     path: &str,
     body: &mut ureq::Body,
     limit: u64,
+    json_token: Option<&str>,
 ) -> Error {
     let mut reader = DiagnosticReader::new(body.with_config().limit(limit * 4).reader(), status);
     let bytes = match response::read_fields_from(&mut reader, limit, "Spotify", DIAGNOSTIC) {
@@ -121,16 +166,13 @@ pub(super) fn api(
             Shape::Object(DIAGNOSTIC).read(body.trim_start_matches([' ', '\t', '\r', '\n']))
         })
         .unwrap_or_default();
-    let reason = [
-        raw.pointer("/error/message"),
-        raw.get("error_description"),
-        raw.get("error"),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|v| js_truthy(v))
-    .map(js_label)
-    .unwrap_or_else(|| body.to_owned());
+    let reason_field = ["/error/message", "/error_description", "/error"]
+        .into_iter()
+        .find(|path| raw.pointer(path).is_some_and(js_truthy));
+    let reason = reason_field
+        .and_then(|path| raw.pointer(path))
+        .map(js_label)
+        .unwrap_or_else(|| body.to_owned());
     // Decode escaped reason codes before deciding whether to suggest a
     // Premium upgrade or query the current list of playback devices.
     let provider_code = raw
@@ -169,11 +211,10 @@ pub(super) fn api(
             "This Spotify user is not allowlisted for the app",
             "Add their email under User Management in the Spotify Developer Dashboard (max 5 users)",
         ),
-        403 if path.to_ascii_lowercase().contains("playlist") => suggestion(
-            "PERMISSION_DENIED",
-            "Spotify only allows reading or changing playlists you own or collaborate on.",
-            &reason,
-        ),
+        403 if path.to_ascii_lowercase().contains("playlist") => match json_token {
+            Some(token) => playlist_event(body, reason_field, &reason, token),
+            None => suggestion("PERMISSION_DENIED", PLAYLIST_MESSAGE, &reason),
+        },
         _ => {
             let code = crate::services::http_code(status);
             Error(
@@ -261,6 +302,7 @@ fn retry_quota_and_player_errors() {
     let client = Api {
         base: &base,
         token: "fake-access-token".into(),
+        json_errors: false,
     };
     assert_eq!(client.get("/me").unwrap()["id"], "demo");
     assert_eq!(client.get("/limited").unwrap_err().0, "RATE_LIMITED");

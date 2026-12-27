@@ -944,6 +944,7 @@ fn library_matching() {
         &Api {
             base: &base,
             token: "fixture".into(),
+            json_errors: false,
         },
         &args,
     )

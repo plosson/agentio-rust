@@ -503,6 +503,7 @@ fn compare_bun() {
             text(f, "path"),
             &mut ureq::Body::builder().data(text(f, "raw").as_bytes().to_vec()),
             32 * 1024 * 1024,
+            None,
         );
         assert_eq!(err.0, text(f, "code"));
         assert_eq!(err.1, text(f, "message"));
