@@ -675,6 +675,12 @@ try{
     await check(["library","search","Test","--type","tracks","--in-playlists",...flags],"nested");
     await check(["account",...flags]);
     for(const k of Object.keys(catalog))await check(["get",catalog[k].uri,...flags]);
+    // Bare IDs with plural resource names return the original provider item.
+    for(const [kind,item] of Object.entries(catalog)){
+      await check(["get"," 0123456789abcd ","--type",kind+"s",...flags],"payload:"+JSON.stringify(item));
+    }
+    await check(["get",song,"--type","tracks",...flags]);
+    await check(["get","short","--type","tracks",...flags]);
     for(const k of ["tracks","albums","shows","episodes","artists","playlists","audiobooks"])await check(["library","list","--type",k,...flags]);
     for(const args of [
       ["search","Song name","--type","track,album,playlist,artist,episode,show,audiobook","--market","BE"],

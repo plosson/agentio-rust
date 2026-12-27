@@ -282,6 +282,10 @@ fn valid_type(t: &str) -> bool {
         "track" | "album" | "artist" | "playlist" | "show" | "episode" | "audiobook" | "chapter"
     )
 }
+fn bare_id(s: &str) -> bool {
+    (14..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 fn reference(raw: &str, allowed: &[&str]) -> Result<(String, String)> {
     let s = raw.trim_matches(js_space);
     if s.is_empty() {
@@ -329,10 +333,7 @@ fn reference(raw: &str, allowed: &[&str]) -> Result<(String, String)> {
                 "Bare Spotify ID requires a known type: {s}\nSuggestion: Pass a URI (spotify:track:…) or an open.spotify.com URL, or use a command that implies the type"
             )));
         }
-        if !(14..=128).contains(&s.len())
-            || !s.bytes().all(|b| b.is_ascii_alphanumeric())
-            || !valid_type(allowed[0])
-        {
+        if !bare_id(s) || !valid_type(allowed[0]) {
             return Err(invalid(format!("Malformed Spotify ID: {s}")));
         }
         (allowed[0].to_owned(), s.to_owned(), "ID")
@@ -501,8 +502,24 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
             Ok(())
         }
         "get" => {
+            let input = a.arg(0)?.trim_matches(js_space);
+            // Bun accepts plural catalog resources for bare IDs and returns
+            // the unmodified item. URI and URL types still match exactly.
+            if let Some(resource) = a.get("type")
+                && resource.strip_suffix('s').is_some_and(valid_type)
+                && bare_id(input)
+            {
+                let path = format!("/{resource}/{input}");
+                let doc = api.projected_as("GET", &path, None, None)?;
+                if a.has("json") || !a.has("uris-only") {
+                    println!("{}", doc.render_part(&doc.value, true));
+                } else if js_truthy(&doc.value["uri"]) {
+                    println!("{}", doc.display(&js_field(&doc.value, "uri")));
+                }
+                return Ok(());
+            }
             let (k, id) = reference(
-                a.arg(0)?,
+                input,
                 &a.get("type")
                     .filter(|s| !s.is_empty())
                     .into_iter()

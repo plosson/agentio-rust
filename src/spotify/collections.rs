@@ -285,7 +285,7 @@ fn playlist_id(api: &Api, doc: &mut JsonDocument, input: &str) -> Result<Value> 
             .any(|prefix| value.starts_with(prefix))
     };
     let name = input.trim_matches(js_space);
-    let bare = (14..=128).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric());
+    let bare = bare_id(name);
     let stub =
         |kind: &str, id: &str| json!({"id":id,"name":id,"uri":format!("spotify:{kind}:{id}")});
     if structured(input) || bare {
