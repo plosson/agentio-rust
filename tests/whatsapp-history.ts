@@ -223,6 +223,16 @@ await check("contacts",{query:"Current name"});
 await check("contacts",{query:"Previous name"});
 await check("read",{chat:prior,receipts:false});
 await check("conversations",{limit:100});
+// Replaying IDs in a later batch must preserve ordering across timestamp ties.
+const bulk="33670000009@s.whatsapp.net";
+const batch=Array.from({length:220},(_,i)=>({...msg(2000+i,"batch "+i,bulk),messageTimestamp:4000+Math.floor(i/5)}));
+await emit("messaging-history.set",{chats:[{id:bulk,unreadCount:230,name:"Batch"}],messages:batch});
+await check("read",{chat:bulk,last:500,receipts:false});
+await emit("messaging-history.set",{chats:[{id:bulk}],messages:[
+  {...batch[200],message:{conversation:"replacement"}},{...batch[219],message:{conversation:"latest"}}
+]});
+await check("read",{chat:bulk,last:100,receipts:false});
+await check("conversations",{limit:1});
 await session.stop();
 const connections=[];
 for(const code of [0,401,403,440]){

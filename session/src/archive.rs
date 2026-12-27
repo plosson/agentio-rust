@@ -74,8 +74,8 @@ pub struct ReadSnapshot {
     epoch: i64,
 }
 
-pub struct Archive {
-    db: SqliteConnection,
+pub struct Archive<C = SqliteConnection> {
+    db: C,
 }
 impl Archive {
     pub fn unlink(&mut self) -> Result<(), Failure> {
@@ -135,6 +135,18 @@ impl Archive {
         })?;
         Ok(Self { db })
     }
+
+    // Use the same archive operations on a borrowed transaction connection.
+    // Existing inner transactions become savepoints, never separate commits.
+    pub fn transaction<T>(
+        &mut self,
+        f: impl FnOnce(&mut Archive<&mut SqliteConnection>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        self.db.transaction(|db| f(&mut Archive { db }))
+    }
+}
+
+impl<C: std::borrow::BorrowMut<SqliteConnection>> Archive<C> {
     pub fn canonical(&mut self, raw: &str) -> Result<String, Failure> {
         let id = identity::normalize(raw).unwrap_or_else(|| raw.to_owned());
         if !id.ends_with("@lid") {
@@ -142,7 +154,7 @@ impl Archive {
         }
         Ok(sql_query("SELECT pn AS data FROM aliases WHERE lid=?")
             .bind::<Text, _>(&id)
-            .get_result::<Row>(&mut self.db)
+            .get_result::<Row>(self.db.borrow_mut())
             .optional()?
             .map(|r| r.data)
             .unwrap_or(id))
@@ -178,7 +190,7 @@ impl Archive {
         {
             return Ok(());
         }
-        self.db.transaction::<_,Failure,_>(|db|{
+        self.db.borrow_mut().transaction::<_,Failure,_>(|db|{
             sql_query("INSERT OR REPLACE INTO aliases VALUES (?,?)").bind::<Text,_>(&lid).bind::<Text,_>(&pn).execute(db)?;
             sql_query("INSERT INTO labels SELECT ?,source,name FROM labels WHERE jid=?
                 ON CONFLICT(jid,source) DO UPDATE SET name=excluded.name WHERE excluded.source IN ('contact','self')").bind::<Text,_>(&pn).bind::<Text,_>(&lid).execute(db)?;
@@ -212,14 +224,14 @@ impl Archive {
             .bind::<Text, _>(id)
             .bind::<Text, _>(source)
             .bind::<Text, _>(name)
-            .execute(&mut self.db)?;
+            .execute(self.db.borrow_mut())?;
         Ok(())
     }
     pub fn remove_contact(&mut self, jid: &str) -> Result<(), Failure> {
         let id = self.canonical(jid)?;
         sql_query("DELETE FROM labels WHERE jid=? AND source='contact'")
             .bind::<Text, _>(id)
-            .execute(&mut self.db)?;
+            .execute(self.db.borrow_mut())?;
         Ok(())
     }
     pub fn add(
@@ -274,7 +286,7 @@ impl Archive {
         info["at"] = json!(at);
         let outgoing = live && info["fromMe"] == true;
         let incoming = live && !outgoing;
-        self.db.transaction::<_,Failure,_>(|db|{
+        self.db.borrow_mut().transaction::<_,Failure,_>(|db|{
             sql_query("INSERT OR REPLACE INTO messages(chat,id,at,unread,data,raw) VALUES (?,?,?,0,?,?)")
                 .bind::<Text,_>(&chat).bind::<Text,_>(s(&info,"id"))
                 .bind::<BigInt,_>(at).bind::<Text,_>(info.to_string()).bind::<Binary,_>(raw).execute(db)?;
@@ -291,6 +303,65 @@ impl Archive {
             Ok(())
         })
     }
+    // History can include an unread count and timestamp without a message body.
+    // A missing count leaves the previous value alone, including on group sync.
+    pub fn sync_chat(
+        &mut self,
+        raw: &str,
+        name: Option<&str>,
+        unread: Option<u32>,
+        at: Option<u64>,
+    ) -> Result<(), Failure> {
+        // The phone reports chat state by source ID. A linked ID may have
+        // its own title and unread count even after messages resolve to a PN.
+        let Some(chat) = identity::normalize(raw) else {
+            return Ok(());
+        };
+        let at = at.and_then(|n| i64::try_from(n).ok()).filter(|n| *n > 0);
+        // A missing chat starts with unread=0. An empty update must not
+        // create a conversation, but an explicit zero still clears an
+        // existing one and supersedes any pending receipt snapshot.
+        if name.is_none() && at.is_none() && unread.unwrap_or_default() == 0 {
+            if unread.is_some() {
+                sql_query("UPDATE chats SET unread=0,epoch=epoch+1 WHERE chat=?")
+                    .bind::<Text, _>(&chat)
+                    .execute(self.db.borrow_mut())?;
+            }
+            return Ok(());
+        }
+        self.db.borrow_mut().transaction::<_, Failure, _>(|db| {
+            if let Some(name) = name {
+                // A chat title is distinct from a saved or self-reported
+                // contact name. Even an explicit empty title overrides the
+                // self-reported name, but it never becomes a contact.
+                sql_query("INSERT OR REPLACE INTO labels VALUES (?,'chat',?)")
+                    .bind::<Text, _>(&chat)
+                    .bind::<Text, _>(name)
+                    .execute(db)?;
+                if chat.ends_with("@g.us") && !name.trim_matches(js_space).is_empty() {
+                    sql_query("INSERT OR REPLACE INTO labels VALUES (?,'group',?)")
+                        .bind::<Text, _>(&chat)
+                        .bind::<Text, _>(name)
+                        .execute(db)?;
+                }
+            }
+            sql_query(
+                "INSERT INTO chats(chat,unread,at) VALUES (?1,coalesce(?2,0),?3)
+                ON CONFLICT(chat) DO UPDATE SET
+                    unread=coalesce(?2,chats.unread),
+                    epoch=chats.epoch+(?2 IS NOT NULL),
+                    at=CASE WHEN ?3>coalesce(chats.at,0) THEN ?3 ELSE chats.at END",
+            )
+            .bind::<Text, _>(chat)
+            .bind::<Nullable<BigInt>, _>(unread.map(i64::from))
+            .bind::<Nullable<BigInt>, _>(at)
+            .execute(db)?;
+            Ok(())
+        })
+    }
+}
+
+impl Archive {
     pub fn contacts(&mut self) -> Result<Vec<Value>, Failure> {
         let mut rows = vec![];
         for row in sql_query("SELECT json_object('jid',jid,'name',name,'source',source) AS data FROM labels WHERE source!='chat' ORDER BY name COLLATE agentio_name,jid COLLATE agentio_name,CASE source WHEN 'contact' THEN 1 WHEN 'self' THEN 2 ELSE 3 END").load::<Row>(&mut self.db)?{
@@ -325,62 +396,6 @@ impl Archive {
             if !row.data.is_empty() { d["name"]=json!(row.data); }
         }
         Ok(d)
-    }
-    // History can include an unread count and timestamp without a message body.
-    // A missing count leaves the previous value alone, including on group sync.
-    pub fn sync_chat(
-        &mut self,
-        raw: &str,
-        name: Option<&str>,
-        unread: Option<u32>,
-        at: Option<u64>,
-    ) -> Result<(), Failure> {
-        // The phone reports chat state by source ID. A linked ID may have
-        // its own title and unread count even after messages resolve to a PN.
-        let Some(chat) = identity::normalize(raw) else {
-            return Ok(());
-        };
-        let at = at.and_then(|n| i64::try_from(n).ok()).filter(|n| *n > 0);
-        // A missing chat starts with unread=0. An empty update must not
-        // create a conversation, but an explicit zero still clears an
-        // existing one and supersedes any pending receipt snapshot.
-        if name.is_none() && at.is_none() && unread.unwrap_or_default() == 0 {
-            if unread.is_some() {
-                sql_query("UPDATE chats SET unread=0,epoch=epoch+1 WHERE chat=?")
-                    .bind::<Text, _>(&chat)
-                    .execute(&mut self.db)?;
-            }
-            return Ok(());
-        }
-        self.db.transaction::<_, Failure, _>(|db| {
-            if let Some(name) = name {
-                // A chat title is distinct from a saved or self-reported
-                // contact name. Even an explicit empty title overrides the
-                // self-reported name, but it never becomes a contact.
-                sql_query("INSERT OR REPLACE INTO labels VALUES (?,'chat',?)")
-                    .bind::<Text, _>(&chat)
-                    .bind::<Text, _>(name)
-                    .execute(db)?;
-                if chat.ends_with("@g.us") && !name.trim_matches(js_space).is_empty() {
-                    sql_query("INSERT OR REPLACE INTO labels VALUES (?,'group',?)")
-                        .bind::<Text, _>(&chat)
-                        .bind::<Text, _>(name)
-                        .execute(db)?;
-                }
-            }
-            sql_query(
-                "INSERT INTO chats(chat,unread,at) VALUES (?1,coalesce(?2,0),?3)
-                ON CONFLICT(chat) DO UPDATE SET
-                    unread=coalesce(?2,chats.unread),
-                    epoch=chats.epoch+(?2 IS NOT NULL),
-                    at=CASE WHEN ?3>coalesce(chats.at,0) THEN ?3 ELSE chats.at END",
-            )
-            .bind::<Text, _>(chat)
-            .bind::<Nullable<BigInt>, _>(unread.map(i64::from))
-            .bind::<Nullable<BigInt>, _>(at)
-            .execute(db)?;
-            Ok(())
-        })
     }
     pub fn read_summary(&mut self, chat: &str) -> Result<Value, Failure> {
         let mut item = self.summary(chat)?;
@@ -647,5 +662,79 @@ fn legacy_unread_survives_retention() -> Result<(), Failure> {
     drop(archive);
     let mut archive = Archive::open_file(file, &key)?;
     assert_eq!(archive.read_summary(chat)?["unread"], 0);
+    Ok(())
+}
+
+#[cfg(test)]
+fn imported_chat(count: usize) -> wa::HistorySync {
+    use whatsapp_rust::protobuf::MessageField;
+    let mut batch = wa::HistorySync::default();
+    let mut c = wa::Conversation::default();
+    c.id = "32400111222@s.whatsapp.net".into();
+    c.name = Some("Imported".into());
+    c.unread_count = Some(42);
+    for n in 1..=count {
+        let mut key = wa::MessageKey::default();
+        key.remote_jid = Some(c.id.clone());
+        key.id = Some(n.to_string());
+        key.from_me = Some(false);
+        let mut web = wa::WebMessageInfo::default();
+        web.message_timestamp = Some(n as u64);
+        web.key = MessageField::some(key);
+        web.message = MessageField::some(wa::Message::text(format!("body {n}")));
+        web.push_name = Some("Sender".into());
+        c.messages.push(Default::default());
+        c.messages.last_mut().unwrap().message = MessageField::some(web);
+    }
+    batch.conversations.push(c);
+    batch
+}
+
+#[test]
+fn interrupted_history_import() -> Result<(), Failure> {
+    let file = history_tests::FixtureDb::new("interrupted-history");
+    let key = "ef".repeat(32);
+    let mut archive = Archive::open_file(file.path(), &key)?;
+    let mut batch = imported_chat(3);
+    let chat = &batch.conversations[0].id;
+    let lid = "772@lid";
+    let mut mapping = wa::PhoneNumberToLIDMapping::default();
+    mapping.lid_jid = Some(lid.into());
+    mapping.pn_jid = Some(chat.clone());
+    batch.phone_number_to_lid_mappings.push(mapping);
+    archive.sync_chat(chat, Some("Before"), Some(5), Some(1))?;
+    let before = archive.read_summary(chat)?;
+    sql_query("CREATE TEMP TRIGGER fail_import BEFORE INSERT ON messages WHEN NEW.id='3' BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(&mut archive.db)?;
+    assert!(history(&mut archive, &batch, "me").is_err());
+    drop(archive);
+    let mut archive = Archive::open_file(file.path(), &key)?;
+    assert_eq!(archive.read_summary(chat)?, before);
+    assert_eq!(archive.canonical(lid)?, lid);
+    assert!(archive.contacts()?.is_empty());
+    assert!(archive.messages(chat, 100)?.0.is_empty());
+    history(&mut archive, &batch, "me")?;
+    assert_eq!(archive.canonical(lid)?, *chat);
+    assert_eq!(archive.read_summary(chat)?["unread"], 42);
+    assert_eq!(archive.messages(chat, 100)?.0.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn large_history_import() -> Result<(), Failure> {
+    let file = history_tests::FixtureDb::new("large-history");
+    let key = "ef".repeat(32);
+    let mut archive = Archive::open_file(file.path(), &key)?;
+    let batch = imported_chat(2000);
+    let chat = &batch.conversations[0].id;
+    let start = std::time::Instant::now();
+    history(&mut archive, &batch, "me")?;
+    eprintln!("2000 history messages: {:?}", start.elapsed());
+    drop(archive);
+    let mut archive = Archive::open_file(file.path(), &key)?;
+    let rows = archive.messages(chat, 500)?.0;
+    assert_eq!(rows.len(), 100);
+    assert_eq!(rows[0]["id"], "1901");
+    assert_eq!(rows[99]["id"], "2000");
+    assert_eq!(archive.read_summary(chat)?["lastMessage"], "body 2000");
     Ok(())
 }

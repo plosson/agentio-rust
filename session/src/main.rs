@@ -57,6 +57,16 @@ async fn download(client: &Client, msg: &wa::Message) -> Result<File, Failure> {
 type Db = Arc<Mutex<Archive>>;
 type State = Arc<Mutex<connection::Connection>>;
 fn history(db: &mut Archive, h: &wa::HistorySync, own: &str) -> Result<(), Failure> {
+    // A history event is one snapshot. Do not publish phone unread counts
+    // or contact mappings without the messages they describe.
+    db.transaction(|db| import_history(db, h, own))
+}
+
+fn import_history(
+    db: &mut Archive<&mut diesel::SqliteConnection>,
+    h: &wa::HistorySync,
+    own: &str,
+) -> Result<(), Failure> {
     for mapping in &h.phone_number_to_lid_mappings {
         if let (Some(lid), Some(pn)) = (&mapping.lid_jid, &mapping.pn_jid) {
             db.associate(lid, pn)?;
