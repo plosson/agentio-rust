@@ -108,6 +108,11 @@ async function drive(binary:string,full:boolean){
       if(!stage&&transcript.includes("Access")){
         stage=1;
         await Bun.sleep(70);
+        if(full){
+          child.stdin.write("\x1b");
+          await child.stdin.flush();
+          await Bun.sleep(750);
+        }
         child.stdin.write(full?"2\r":"\r");
         await child.stdin.flush();
       }
@@ -117,7 +122,12 @@ async function drive(binary:string,full:boolean){
         const scope=full?"drive":"drive.readonly";
         assert.equal(auth.searchParams.get("scope"),"https://www.googleapis.com/auth/"+scope+" https://www.googleapis.com/auth/userinfo.email");
         await Bun.sleep(70);
-        child.stdin.write("http://localhost/?error=access_denid\x1b[De\r");
+        if(full){
+          child.stdin.write("http://localhost/?error=access_deni\x1b");
+          await child.stdin.flush();
+          await Bun.sleep(750);
+          child.stdin.write("ed\r");
+        }else child.stdin.write("http://localhost/?error=access_denid\x1b[De\r");
         await child.stdin.flush();
       }
     }

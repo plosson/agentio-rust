@@ -11,7 +11,7 @@ async function exercise(binary:string){
     assert.equal(child.exitCode,0,child.stderr.toString());
     return child.stdout.toString();
   }
-  async function enter(keys:string,code:number){
+  async function enter(keys:string,code:number,prefix="",delay=0){
     const previous=readFileSync(home+"/vault.enc");
     const command=[
       'before=$(stty -g)',binary+" secrets set SAMPLE",'code=$?',
@@ -26,6 +26,11 @@ async function exercise(binary:string){
         if(!sent&&output.includes("Value for SAMPLE: ")){
           sent=true;
           await Bun.sleep(100);
+          if(prefix){
+            child.stdin.write(prefix);
+            await child.stdin.flush();
+            await Bun.sleep(delay);
+          }
           child.stdin.write(keys);
           await child.stdin.flush();
         }
@@ -55,6 +60,15 @@ async function exercise(binary:string){
     ]){
       await enter(keys,0);
       results.push(run("secrets","get","SAMPLE"));
+    }
+    // A standalone Escape expires, but a split cursor movement stays pending.
+    for(const [prefix,delay,keys,value] of [
+      ["fixture-\x1b",100,"xy\r","fixture-y"],
+      ["fixture-\x1b",750,"xy\r","fixture-xy"],
+      ["fixture-y\x1b[",750,"Dx\r","fixture-xy"],
+    ] as const){
+      await enter(keys,0,prefix,delay);
+      assert.equal(run("secrets","get","SAMPLE"),value,binary);
     }
     await enter("\r",1);
     await enter("\x04",1);

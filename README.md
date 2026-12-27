@@ -180,6 +180,8 @@ In a visible setup question or OAuth redirect prompt, press `Ctrl+L` to clear th
 
 Press `Ctrl+_` to undo or `Ctrl+^` to redo an edit in a text field, password prompt or menu search. Each question keeps up to 2,048 edits. Undo restores the cursor position and keeps hidden values hidden. History clears when you move to the next question.
 
+For an Alt shortcut, you can press `Esc` and then the shortcut key within half a second. After that pause, the next character is ordinary input, including in hidden prompts.
+
 During interactive setup, wait for each question before typing or pasting the next answer. Text, password and OAuth redirect prompts discard extra lines received together with Enter, so a pasted second line cannot confirm the next question in the same read. Tabs inside an answer are preserved.
 
 When piping a secret into a setup prompt, supply later answers with flags where available. For example, use `claude profile add --method paste --model sonnet` when piping a Claude token. The password editor discards extra lines in the same input chunk. If the pipe ends at the next text prompt, Rust exits successfully without saving the profile. To accept a default interactively, send a blank line after the prompt appears.

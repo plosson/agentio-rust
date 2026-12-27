@@ -141,6 +141,7 @@ fn choose(
             }
             _ => {}
         }
+        search.expire_escape();
         let Some(key) = search.key(byte, &mut input)? else {
             continue;
         };

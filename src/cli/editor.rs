@@ -3,6 +3,7 @@
 mod history;
 use super::*;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
@@ -26,6 +27,7 @@ pub(super) enum Key {
 pub(super) struct Line {
     history: history::History,
     sequence: Vec<u8>,
+    escape_started: Option<Instant>,
     value: Zeroizing<String>,
     cursor: usize,
     // Readline's kill ring belongs to just this question. Never carry a
@@ -46,10 +48,23 @@ impl Line {
         self.pasted = false;
     }
 
+    // Readline waits 500 ms for a Meta key after a standalone Escape.
+    // Once CSI or SS3 has started, keep waiting for the whole sequence.
+    pub(super) fn expire_escape(&mut self) {
+        if self.sequence == [27]
+            && self
+                .escape_started
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(500))
+        {
+            self.sequence.clear();
+        }
+    }
+
     // Decode an entire key before interpreting a shortcut. Numeric CSI
     // parameters and UTF-8 continuation bytes are never separate choices.
     pub(super) fn key(&mut self, byte: u8, input: &mut impl Read) -> Result<Option<Key>> {
         if byte == 27 {
+            self.escape_started = Some(Instant::now());
             self.sequence.clear();
             self.sequence.push(byte);
             return Ok(None);
@@ -326,6 +341,7 @@ impl PendingPrompt {
         {
             return Ok(PromptEvent::Closed);
         }
+        self.line.expire_escape();
         self.partial.extend_from_slice(bytes);
         let mut input = self.partial.as_slice();
         let before = self.line.value.len();
@@ -751,6 +767,7 @@ fn edit_line<W: Write + IsTerminal>(
             input.consume(1);
         }
         // An incomplete escape sequence must never swallow Enter or Ctrl+C.
+        line.expire_escape();
         let escaped = !line.sequence.is_empty();
         let before = line.value.len();
         let at_end = line.cursor == before;
