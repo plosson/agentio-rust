@@ -139,6 +139,10 @@ const edited=await encryptVault(JSON.stringify({version:1,config:{profiles:{spot
   credentials:{spotify:{demo:original}}}),phrase);
 const setup=["spotify","profile","add","--no-browser"];
 const renew=["profile","reauth","spotify","demo","--no-browser"];
+const browserAdd=["spotify","profile","add"];
+const browserRenew=["profile","reauth","spotify","demo"];
+const opened=home+"/opened";
+writeFileSync(home+"/xdg-open",'#!/bin/sh\nprintf "%s" "$1" > "$HOME/opened"\n',{mode:0o700});
 const check=["status","--json"];
 const account=["spotify","account","--json"];
 let accountSeed="";
@@ -146,21 +150,23 @@ async function run(rust:boolean,args:string[],input:string){
   calls=[];
   written=null;
   const remote=scenario.startsWith("remote-");
+  const browser=args===browserAdd||args===browserRenew;
+  rmSync(opened,{force:true});
   const before=scenario==="imported-mode"?importedMode:scenario==="imported-ids"?importedIds:
     accountSeed?accountSeed:scenario==="rotate"?seeded:args===check?unexpired:
-    scenario==="legacy"?imported:args===account||args===renew?seeded:empty;
+    scenario==="legacy"?imported:args===account||args===renew||args===browserRenew?seeded:empty;
   writeFileSync(vault,before);
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","spotify::auth::tests::cli","--ignored","--nocapture"]:
     ["bun","--preload","./tests/spotify-auth-preload.ts","../src/index.ts",...args];
   const start=Date.now();
   const endpoint=scenario.startsWith("cut:")?broken.origin:scenario==="refused"?refusedOrigin:scenario==="reset"?"http://127.0.0.1:"+reset.port:provider.url.origin;
-  const child=Bun.spawn(cmd,{env:{...env,SPOTIFY_AUTH_FIXTURE:endpoint,AGENTIO_TOKEN:remote?token:"",SPOTIFY_ARGS:JSON.stringify(args)},stdout:"pipe",stderr:"pipe",
-    stdin:scenario==="callback"||args===setup?"pipe":input?Buffer.from(input):"ignore",timeout:14000});
+  const child=Bun.spawn(cmd,{env:{...env,PATH:home+":"+env.PATH,SPOTIFY_AUTH_FIXTURE:endpoint,AGENTIO_TOKEN:remote?token:"",SPOTIFY_ARGS:JSON.stringify(args)},stdout:"pipe",stderr:"pipe",
+    stdin:browser||scenario==="callback"||args===setup?"pipe":input?Buffer.from(input):"ignore",timeout:14000});
   let err="",answered=false,identified=false;
   const stderr=(async()=>{
     for await(const part of child.stderr){
       err+=new TextDecoder().decode(part);
-      if(args===setup&&!identified&&err.includes("? Client ID: ")){
+      if((args===setup||args===browserAdd)&&!identified&&err.includes("? Client ID: ")){
         identified=true;
         child.stdin.write(client+"\n");child.stdin.flush();
       }
@@ -168,19 +174,43 @@ async function run(rust:boolean,args:string[],input:string){
         answered=true;
         child.stdin.write(code+"\n");child.stdin.end();
       }
-      if(scenario==="callback"&&!answered&&err.includes("Redirect URL (or code)")){
+      if((browser||scenario==="callback")&&!answered&&err.includes("Redirect URL (or code)")){
         answered=true;
-        const params=new URL(err.match(/https:\/\/accounts\.spotify\.com\/authorize\?\S+/)![0]).searchParams;
+        const address=err.match(/https:\/\/accounts\.spotify\.com\/authorize\?\S+/)![0];
+        if(browser){
+          for(let i=0;i<200&&(!existsSync(opened)||!readFileSync(opened,"utf8"));i++)await Bun.sleep(5);
+          assert.equal(readFileSync(opened,"utf8"),address);
+        }
+        const params=new URL(address).searchParams;
         const url=new URL(params.get("redirect_uri")!);
         assert.equal(url.href,"http://127.0.0.1:3010/callback");
         url.searchParams.set("state",params.get("state")!);
-        url.searchParams.set("code",code);
-        assert.equal((await fetch(url)).status,200);
+        if(scenario==="browser-denied"){
+          url.searchParams.set("error","access_denied");
+          url.searchParams.set("error_description","User declined");
+        }else if(scenario!=="browser-empty")url.searchParams.set("code",code);
+        if(scenario==="browser-eof"){
+          // A pipe closed mid-line must not win the race with a real callback.
+          child.stdin.write("unfinished");
+          await child.stdin.end();
+          await Bun.sleep(100);
+          assert.deepEqual(calls,[],"partial input triggered an exchange");
+        }
+        const page=await fetch(url);
+        assert.equal(page.status,scenario==="browser-empty"?400:200);
+        assert.match(page.headers.get("content-type")!,/^text\/html/);
+        const title=scenario==="browser-denied"?"Authorization Failed":
+          scenario==="browser-empty"?"Missing Authorization Code":"Authorization Successful!";
+        assert((await page.text()).includes("<h1>"+title+"</h1>"));
       }
     }
   })();
   const [status,stdout]=await Promise.all([child.exited,new Response(child.stdout).text(),stderr]);
   assert(status!==143&&status!==137,"timeout");
+  if(browser){
+    assert(answered,err);
+    assert.deepEqual(calls.map(c=>c.path),["browser-ok","browser-eof"].includes(scenario)?["/token","/me"]:[]);
+  }else assert(!existsSync(opened));
   const out=rust?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
   assert(out!==undefined);
   assert(![access,refresh,"old-refresh","old-access",code].some(v=>(out+err).includes(v)));
@@ -260,6 +290,12 @@ async function compare(args:string[],mode:string,ok:boolean,input=code+"\n"){
   count++;
 }
 try{
+  for(const args of [browserAdd,browserRenew]){
+    await compare(args,"browser-eof",true);
+    for(const mode of ["browser-ok","browser-denied","browser-empty"]){
+      await compare(args,mode,mode==="browser-ok");
+    }
+  }
   for(const readOnly of ["true","false",1]){
     importedMode=await seed({...original,readOnly});
     await compare(renew,"imported-mode",true);

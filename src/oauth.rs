@@ -411,8 +411,10 @@ impl RedirectInput {
             if self.pasted.len() > 64 * 1024 {
                 return Err(invalid("Redirect URL too long"));
             }
+            // EOF closes the paste prompt without submitting a partial line.
+            // The browser callback remains active until it answers or times out.
             self.reading = n != 0;
-            if end.is_none() && (self.reading || self.pasted.is_empty()) {
+            if end.is_none() {
                 return Ok(None);
             }
         }
