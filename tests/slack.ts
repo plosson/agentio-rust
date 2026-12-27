@@ -226,6 +226,20 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(method==="conversations.list")return page("channels",[channel]);
     if(method==="conversations.info")return ok({channel});
   }
+  if(mode==="mixed-conversations"||mode==="mixed-file-scope"){
+    if(method==="users.conversations")return page("channels",[
+      {id:"D00",is_im:1,user:"USLACKBOT"},{id:"D01",is_im:1,user:"U02"},
+      {id:"G02",name:"secret",is_private:1},{id:"G03",name:"group",is_mpim:1,is_private:1}
+    ]);
+    if(method==="conversations.list")return ok({channels:[{id:"C99",name:"public"}]});
+    if(method==="conversations.history"){
+      const files=p.channel==="D01"?root.files:[{id:"F000003",name:"external.txt",mode:"external"}];
+      return ok({messages:[{...root,files,reply_count:p.channel==="C99"?1:0}]});
+    }
+    const needed=({"conversations.replies":"channels:history","search.messages":"search:read",
+      "files.info":mode==="mixed-file-scope"?"files:read":undefined})[method];
+    if(needed)return Response.json({ok:false,error:"missing_scope",needed});
+  }
   if(mode==="direct-history"){
     if(method==="users.conversations")return ok({channels:[{id:"D01",is_im:true,user:"U02"}]});
     if(method==="conversations.history")return ok({messages:[{...root,reply_count:0}]});
@@ -603,6 +617,22 @@ for(const date of ["1704012345.875",1704012345.001,"0",0,8640000000000,-86400000
   }
 }
 for(const flags of [[],["--raw"]])await compare(["messages",...range,"--json",...flags],"direct-history");
+// A missing search scope or an unreadable thread outside the workspace
+// member's channels must leave direct message attachments available.
+await compare(["messages",...range,"--json","--include-public"],"mixed-conversations");
+for(const scenario of ["mixed-conversations","mixed-file-scope"]){
+  const allowed=scenario==="mixed-conversations";
+  await compare([...attachments,"--include-public"],scenario,allowed);
+  assert.deepEqual(calls.filter(c=>c[0]==="conversations.history").map(c=>c[3].channel),["D01","G02","G03","C99"]);
+  const manifest=JSON.parse(readFileSync(folder+"/manifest.json","utf8"));
+  assert.deepEqual(manifest.map(r=>r.status),[allowed?"saved":"failed","skipped","skipped","skipped"]);
+  assert.equal(manifest[0].conversation,"Team");
+  if(allowed)assert.equal(readFileSync(manifest[0].savedPath,"hex"),"000204ff01");
+  else{
+    assert.match(manifest[0].error,/files:read scope for files.info/);
+    assert(!existsSync(manifest[0].savedPath));
+  }
+}
 await compare(["messages",...range,"--json"],"json-thread");
 assert.equal(calls.filter(c=>c[0]==="conversations.replies"&&c[3].limit==="1").length,1);
 await compare([...attachments,"--dry-run"],"busy-thread");

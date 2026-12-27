@@ -327,11 +327,11 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
         json!({"types":types.join(","),"exclude_archived":true}),
     )? {
         let id = text(&c, "id");
-        let kind = if c["is_im"] == true {
+        let kind = if js_truthy(&c["is_im"]) {
             "dm"
-        } else if c["is_mpim"] == true {
+        } else if js_truthy(&c["is_mpim"]) {
             "group"
-        } else if c["is_private"] == true {
+        } else if js_truthy(&c["is_private"]) {
             "private"
         } else {
             "channel"
