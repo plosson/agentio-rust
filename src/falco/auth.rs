@@ -241,12 +241,12 @@ fn signin() -> Result<(Value, String)> {
         [org] => org,
         orgs if orgs.iter().any(Value::is_null) => return Err(missing_field("null", "org.id")),
         orgs => setup::select_by_id("Organization", orgs, |o| {
-            let name = text(o, "name");
-            let vat = text(o, "vatNumber");
-            if vat.is_empty() {
-                name.into()
+            if js_truthy(&o["vatNumber"]) {
+                format!("{} — {}", js_field(o, "name"), js_field(o, "vatNumber"))
+            } else if o["name"].is_null() {
+                js_field(o, "id")
             } else {
-                format!("{name} — {vat}")
+                js_field(o, "name")
             }
         })?,
     };

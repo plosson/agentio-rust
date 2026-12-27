@@ -11,6 +11,18 @@ assert.equal(init.exitCode,0,init.stderr.toString());
 const {updateVault,clearVaultCache,loadVault}=await import("../../src/vault/vault");
 let mode="",calls:any[]=[],count=0,failures=0;
 const original={userEmail:"user@example.test",userId:"u1",organizationId:"org",organizationName:"Old name",accessToken:"old-access",refreshToken:"old-refresh",expiryDate:1,refreshExpiryDate:4102444800000};
+// The default is the first row unless a choice has an absent ID.
+// Selecting malformed provider data must leave the vault untouched.
+const pick=new Map<string,[unknown,string,string]>([
+  ["choose-branch",["org","\x1b[B","org"]],
+  ["choose-default-number",[42,"","other"]],
+  ["choose-default-null",[null,"","other"]],
+  ["choose-default-missing",[undefined,"",""]],
+  ["choose-number",[42,"2",""]],
+  ["choose-null",[null,"2",""]],
+  ["choose-object",[{},"2",""]],
+  ["choose-vat",["org","2","org"]],
+]);
 const tokens={access_token:"new-access",refresh_token:"new-refresh",expires_in:3600,refresh_token_expires_in:7200};
 const lifetimes:Record<string,[string|number,string|number]>={
   strings:["3800","7000"],fractional:[30.125,120.0625],zero:[0,100],negative:[-60,120]
@@ -62,10 +74,10 @@ const server=await falcoProvider(()=>mode,async req=>{
    return json(tokens);
  }
  if(path==="/user/me"){
-   if(mode==="choose-branch"){
-     const branch={name:"Branch",vatNumber:"BE123",extra:"@extra@"};
+   if(pick.has(mode)){
+     const branch={name:"Branch",vatNumber:mode==="choose-vat"?123456:"BE123",extra:"@extra@"};
      return metadataResponse({email:original.userEmail,firstName:"Demo",lastName:"User",id:"u1",
-       organizations:[{...branch,id:"other"},{...branch,id:"org"}]});
+       organizations:[{...branch,id:"other"},{...branch,id:pick.get(mode)![0]}]});
    }
    if(mode.startsWith("account-")){
      const extra=mode==="account-wide"?"x".repeat(32*1024*1024):
@@ -116,10 +128,10 @@ async function run(args:string[],rust:boolean){
    ["? Email: ",mode==="invalid"?"bad":mode==="bom"?"user@exa\ufeffmple.test":"user@example.test"],
    ["? Password","fixture-secret"],["? Two-factor code: ","478291"],
  ]);
- const tty=mode==="choose-branch";
+ const tty=pick.has(mode);
  if(tty){
    answers.delete("? Two-factor code: ");
-   answers.set("BE123","\x1b[B");
+   answers.set(mode==="choose-vat"?"123456":"BE123",pick.get(mode)![1]);
  }
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
  ["bun","--preload","./tests/falco-preload.ts","../src/index.ts",...args];
@@ -156,10 +168,19 @@ async function run(args:string[],rust:boolean){
    }
  }
  if(tty){
-   assert.equal(status,0);
+   const expected=pick.get(mode)![2];
    assert.equal(answers.size,0);
-   assert(stdout.includes("Organization: Branch (org)"));
-   assert.equal(credentials.branch.organizationId,"org");
+   assert.equal(status,expected?0:1,mode);
+   if(expected){
+     assert(stdout.includes("Organization: Branch ("+expected+")"));
+     assert.equal(credentials.branch.organizationId,expected);
+   }else{
+     assert.deepEqual(credentials,{demo:original});
+     assert.deepEqual(v.config.profiles.falco,[{name:"demo"}]);
+     const failure=stdout.match(/Error: [^\r\n]+/)?.[0];
+     assert(failure?.includes("answer.trim"),mode);
+     return {status,stdout:failure,err:stderr,calls,credentials,profiles:v.config.profiles.falco};
+   }
    // Cursor controls differ between the two terminal renderers.
    return {status,stdout:"",err:stderr,calls,credentials,profiles:v.config.profiles.falco};
  }
@@ -181,7 +202,7 @@ for(const args of [setup,renew]){
   for(const s of ["account-overflow","account-deep","account-split","account-wide","wide-grant","wide-two"])
     await check(args,s,true);
 }
-await check(setup,"choose-branch",true);
+for(const [scenario,[,,id]] of pick)await check(setup,scenario,!!id);
 await check(renew,"account-revoked",false);
 await check(refresh,"wide-grant",true);
 for(const args of [setup,renew,refresh]){

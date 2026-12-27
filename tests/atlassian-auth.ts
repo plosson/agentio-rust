@@ -45,6 +45,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(u.pathname.endsWith("/accessible-resources")){
     if(mode==="switch")return Response.json([sites[1]]);
+    if(mode==="numeric-site")return Response.json([sites[0],{...sites[1],id:42}]);
     if(mode==="extra-sites")return metadataResponse([{...sites[0],metadata:"@extra@"}]);
     if(mode==="international")return Response.json([{id:"c",url:"https://Bücher.example.org:8443/wiki"}]);
     if(mode==="slow")await Bun.sleep(850);
@@ -291,16 +292,27 @@ try{
     // Run both real CLI prompts and read the chosen site back from disk.
     writeFileSync(vault,empty);
     const interactive=[];
-    for(const index of [1,0]){
-      mode="tty";
+    // A malformed second site must not become the default when renewing.
+    // Selecting it explicitly fails before replacing the stored grant.
+    for(const [scenario,index] of [["tty",1],["numeric-site",1],["numeric-site",0],["tty",0]] as const){
+      mode=scenario;
       calls.length=0;
-      const args=index===1?[service,"profile","add","--profile","demo","--read-only"]:
+      const previous=readFileSync(vault,"utf8");
+      const args=scenario==="tty"&&index===1?[service,"profile","add","--profile","demo","--read-only"]:
         ["profile","reauth",service,"demo","--no-browser"];
       const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","atlassian::comparison::signin_cli","--ignored","--nocapture"]:
         ["bun","--preload","./tests/atlassian-signin-preload.ts","../src/index.ts",...args];
       const child=Bun.spawn(["script","-qec",cmd.join(" "),"/dev/null"],{
         env:{...env,ATL_ARGS:JSON.stringify(args),TERM:"xterm"},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
       const transcript=await chooseSite(child,index);
+      if(scenario==="numeric-site"&&index===1){
+        assert.equal(await child.exited,1,transcript.slice(-350));
+        const error=transcript.match(/Error: [^\r\n]+/)?.[0];
+        assert(error?.includes("answer.trim"));
+        assert.equal(readFileSync(vault,"utf8"),previous);
+        interactive.push({error,requests:calls.splice(0)});
+        continue;
+      }
       assert.equal(await child.exited,0,transcript.slice(-350));
       interactive.push({saved:await stored(sites[index]),requests:calls.splice(0)});
     }
@@ -309,7 +321,7 @@ try{
   for(const service of ["jira","confluence"]){
     const expected=await workflow(service,false);
     assert.deepEqual(await workflow(service,true),expected);
-    count+=7;
+    count+=9;
   }
   // Subprocesses use the preload above. The parent now talks to a real hub.
   globalThis.fetch=originalFetch;

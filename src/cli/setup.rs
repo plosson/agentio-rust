@@ -153,7 +153,13 @@ pub(crate) fn select_by_id<'a>(
 ) -> Result<&'a Value> {
     let choices = entries
         .iter()
-        .map(|v| serde_json::json!({"label":display(v),"value":v["id"]}))
+        .map(|v| {
+            let mut choice = serde_json::json!({"label":display(v)});
+            if let Some(id) = v.get("id") {
+                choice["value"] = id.clone();
+            }
+            choice
+        })
         .collect::<Vec<_>>();
     let id = ask(&serde_json::json!({"label":label,"kind":"choice","choices":choices}))?;
     entries
@@ -188,16 +194,29 @@ impl Questions {
                 {
                     value.into()
                 } else {
+                    // Inquirer compares the original values. A numeric or null
+                    // provider ID cannot match an absent default.
                     let initial = choices
                         .iter()
-                        .position(|v| v["value"].as_str() == default)
+                        .position(|v| v.get("value") == spec.get("default"))
                         .unwrap_or_default();
                     let labels = choices
                         .iter()
                         .map(|v| text(v, "label").into())
                         .collect::<Vec<_>>();
                     let index = select_default(label, &labels, initial)?;
-                    text(&choices[index], "value").to_string()
+                    match choices[index].get("value") {
+                        Some(Value::String(value)) => value.clone(),
+                        missing @ (None | Some(Value::Null)) => {
+                            return Err(js_missing_object(missing, "answer.trim"));
+                        }
+                        Some(_) => {
+                            return Err(Error(
+                                "UNKNOWN_ERROR",
+                                "answer.trim is not a function. (In 'answer.trim()', 'answer.trim' is undefined)".into(),
+                            ));
+                        }
+                    }
                 }
             }
             "secret" => self.password(label)?,
@@ -246,7 +265,10 @@ fn check_answer(spec: &Value, value: &str) -> Result<String> {
         "choice" if !choices.iter().any(|c| c["value"] == value) => {
             let allowed = choices
                 .iter()
-                .map(|c| text(c, "value"))
+                .map(|c| match c.get("value") {
+                    None | Some(Value::Null) => String::new(),
+                    Some(value) => js_label(value),
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(invalid(format!("{label} must be one of: {allowed}")));
