@@ -38,6 +38,7 @@ const cases=[
   ["paste","demo\x01\x0bcode\x19\r","codedemo"],
   ["redirect","URL\x1b[Db\r","abc"],
   ["split","a🌿c\x1b[Db\r","a🌿bc"],
+  ["split-meta","a\x1b🌿c\x1b[Db\r","abc"],
   ["immediate","unused text","returned"],
   ["browser","unused text","returned"],
   ["interrupt","\x03","returned"],
@@ -65,7 +66,7 @@ async function run(binary:string,[name,keys,expected]:readonly [string,string,st
         const auth=new URL(transcript.match(/https:\/\/example\.test\/authorize\?[^\s\x1b]+/)![0]);
         const redirect=auth.searchParams.get("redirect_uri")!+"?state=expected&code=";
         await Bun.sleep(70);
-        if(name==="split"){
+        if(name==="split"||name==="split-meta"){
           const data=Buffer.from(keys);
           // Break both the UTF-8 character and the cursor sequence across reads.
           for(const part of [data.subarray(0,3),data.subarray(3,8),data.subarray(8)]){

@@ -64,6 +64,8 @@ async function exercise(binary:string){
     // A standalone Escape expires, but a split cursor movement stays pending.
     for(const [prefix,delay,keys,value] of [
       ["fixture-\x1b",100,"xy\r","fixture-y"],
+      ["fixture-\x1b",100,"é中\r","fixture-中"],
+      ["fixture-x\x1b",100,"🌿\x7fok\r","fixture-ok"],
       ["fixture-\x1b",750,"xy\r","fixture-xy"],
       ["fixture-y\x1b[",750,"Dx\r","fixture-xy"],
       ["fixture-\x1b[[",750,"Axy\r","fixture-xy"],
@@ -78,6 +80,10 @@ async function exercise(binary:string){
     // interrupt still belongs to readline and must leave the vault untouched.
     const partial=Buffer.concat([Buffer.from("fixture-"),Buffer.from([0xf0,0x9f])]);
     await enter("\x03",130,partial,100);
+    const meta=Buffer.concat([Buffer.from("fixture-\x1b"),Buffer.from([0xf0,0x9f])]);
+    await enter("\x03",130,meta,100);
+    await enter(Buffer.from([0x8c,0xbf,120,13]),0,meta,100);
+    assert.equal(run("secrets","get","SAMPLE"),"fixture-x");
     await enter(Buffer.from([0x8c,0xbf,13]),0,partial,100);
     assert.equal(run("secrets","get","SAMPLE"),"fixture-🌿");
     await enter("\x7fok\r",0,partial,100);

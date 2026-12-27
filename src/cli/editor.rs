@@ -81,6 +81,12 @@ impl Line {
                 return Ok(None);
             }
             self.sequence.clear();
+            // Readline receives one decoded character for an Alt shortcut.
+            // An unbound shortcut must not insert its continuation bytes.
+            if !byte.is_ascii() {
+                let mut bytes = Zeroizing::new([0u8; 4]);
+                input_character(byte, input, &mut bytes)?;
+            }
             self.meta(byte);
             return Ok(Some(Key::Meta(byte)));
         }
@@ -383,7 +389,7 @@ impl PendingPrompt {
                 }
                 _ => {}
             }
-            if self.line.sequence.is_empty()
+            if self.line.sequence.len() <= 1
                 && input.len() < key_len(byte)
                 && std::str::from_utf8(input).is_err_and(|e| e.error_len().is_none())
             {
@@ -478,6 +484,13 @@ fn malformed_character_leaves_the_following_key_available() {
         let mut line = Line::default();
         line.key(bytes[0], &mut input).unwrap();
         assert_eq!(line.text(), expected);
+        assert_eq!(input.fill_buf().unwrap(), &bytes[bytes.len() - 1..]);
+
+        let mut input = io::BufReader::with_capacity(1, &bytes[1..]);
+        let mut line = Line::default();
+        line.key(27, &mut input).unwrap();
+        line.key(bytes[0], &mut input).unwrap();
+        assert_eq!(line.text(), "");
         assert_eq!(input.fill_buf().unwrap(), &bytes[bytes.len() - 1..]);
     }
 }
