@@ -85,6 +85,29 @@ fn legacy_time(raw: &str) -> Option<i64> {
         if !normalized.is_empty() {
             normalized.push(' ');
         }
+        // Bun treats the end of fractional seconds as a token boundary
+        // in legacy clocks (10:30:15.5PM or 10:30:15.5GMT+2). Whole
+        // seconds still need a space before a word, and ISO stays strict.
+        if let Some((clock, tail)) = field.split_once('.')
+            && clock.split_once(':').is_some_and(|(h, _)| decimal(h, 2).is_some())
+        {
+            let suffix = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+            if suffix.len() < tail.len() && suffix.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                normalized.push_str(&field[..field.len() - suffix.len()]);
+                normalized.push(' ');
+                if let Some((marker, offset)) = suffix.split_at_checked(2)
+                    && (marker.eq_ignore_ascii_case("am") || marker.eq_ignore_ascii_case("pm"))
+                    && offset.starts_with(['+', '-'])
+                {
+                    normalized.push_str(marker);
+                    normalized.push(' ');
+                    normalized.push_str(offset);
+                } else {
+                    normalized.push_str(suffix);
+                }
+                continue;
+            }
+        }
         normalized.push_str(field);
     }
     let mut input = normalized.as_str();

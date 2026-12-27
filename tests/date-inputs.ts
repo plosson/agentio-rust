@@ -5,6 +5,9 @@ assert(existsSync("/.dockerenv"));
 // Exercise strict ISO, locale, mail, asctime and legacy inputs against the
 // runtime used by the reference CLI. Invalid dates serialize as null.
 const inputs = [
+  ...["2026-03-01","Mar 1, 2026","Sunday, 01-Mar-26"].flatMap(date =>
+    ["AM","pm","PM GMT","am-0500","pm+05:30","UTC","GMT+2","EDT","PST","unknown","PMZ"]
+      .flatMap(zone => [date+" 10:30:15.5"+zone,date+" 10:30:15"+zone])),
   ...["0","1","12","13","31","32","49","50","99","100","2026"].flatMap(n =>
     [n,n+"/2",n+"/2/3","2/"+n,"Jan "+n,"Jan "+n+" 3",n+" Jan 3"]),
   "2026 03","2026,03,04","2026, 03, 04","1,2,3,4","1/2 12:30","2026/03 12:30",
