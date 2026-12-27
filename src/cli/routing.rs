@@ -25,7 +25,7 @@ pub fn canonicalize(cat: &Value, args: &mut [&str]) {
     let Some(mut i) = args.iter().position(|s| *s == "--") else {
         return;
     };
-    if i == 0 || i + 1 == args.len() || args[..i].iter().any(|s| s.contains(' ')) {
+    if i + 1 == args.len() || args[..i].iter().any(|s| s.contains(' ')) {
         return;
     }
     let mut path = args[..i].join(" ");
@@ -42,7 +42,9 @@ pub fn canonicalize(cat: &Value, args: &mut [&str]) {
             break;
         }
         let child = alias(&path, word).unwrap_or(word);
-        path.push(' ');
+        if !path.is_empty() {
+            path.push(' ');
+        }
         path.push_str(child);
         if !cat["help"][&path].is_string() {
             break;
@@ -70,9 +72,17 @@ fn print_help(help: &str, missing: bool) -> Result<bool> {
 }
 
 pub(crate) fn help_requested(rest: &[&str]) -> bool {
-    rest.iter()
-        .take_while(|s| **s != "--")
-        .any(|s| matches!(*s, "--help" | "-h"))
+    group_help(rest, |s| s.starts_with('-') && s.len() > 1)
+}
+
+// Commander keeps everything after the first unknown option together,
+// including any later separator. Only a separator encountered while still
+// reading operands makes a subsequent help flag literal.
+fn group_help(rest: &[&str], option: impl Fn(&str) -> bool) -> bool {
+    let Some(i) = rest.iter().position(|s| option(s)) else {
+        return false;
+    };
+    rest[i] != "--" && rest[i..].iter().any(|s| matches!(*s, "--help" | "-h"))
 }
 
 pub fn root(cat: &Value, raw: &[&str]) -> Result<bool> {
@@ -139,7 +149,12 @@ fn resolve_group<'a, 'b>(
     let rest = if literal { &rest[1..] } else { rest };
     let option = |s: &str| !literal && s.starts_with('-') && s.len() > 1;
     if rest.first() == Some(&"help") {
-        let Some(&child) = rest.get(1).filter(|s| !option(s)) else {
+        let child = if !literal && rest.get(1) == Some(&"--") {
+            rest.get(2)
+        } else {
+            rest.get(1).filter(|s| !option(s))
+        };
+        let Some(&child) = child.filter(|s| !s.is_empty()) else {
             return Ok(Group::Help(None));
         };
         let child = alias(name, child).unwrap_or(child);
@@ -232,7 +247,7 @@ pub fn route(cat: &Value, raw: &[&str]) -> Result<bool> {
         return root(cat, raw);
     }
     if matches!(first, "setup" | "config") {
-        return if help_requested(rest) {
+        return if group_help(rest, looks_like_option) {
             display(cat, first, false)
         } else {
             Ok(false)

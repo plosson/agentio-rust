@@ -302,9 +302,9 @@ fn run(
         }
         return status::run(home, &a, cat, hub);
     }
-    if configured {
-        plugins::prepare(&mut a)?;
-    }
+    // Commands named update bypass the initial vault check in Bun. Their
+    // ordinary input validation still runs before opening a local profile.
+    plugins::prepare(&mut a)?;
     if a.path == ["update"] {
         return update::run(&a);
     }
@@ -452,7 +452,10 @@ fn main() {
     // The Bun script launcher consumes one leading separator before Commander.
     let args = args.strip_prefix(&["--"]).unwrap_or(&args);
     let mut password = None;
-    if args.starts_with(&["daemon", "start"]) || args.starts_with(&["daemon", "--", "start"]) {
+    if args.starts_with(&["daemon", "start"])
+        || args.starts_with(&["daemon", "--", "start"])
+        || args.starts_with(&["--", "daemon", "start"])
+    {
         password = env::var("AGENTIO_PASSPHRASE")
             .ok()
             .filter(|s| !s.is_empty())

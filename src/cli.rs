@@ -318,7 +318,12 @@ impl Args {
         // Commander passes operands up to the first unrecognized option
         // separately from the remaining arguments, which the child parses.
         let mut forwarded = Vec::new();
-        let mut help = false;
+        let has_children = cat["docs"]["commands"].as_array().unwrap().iter().any(|c| {
+            c["command"]
+                .as_str()
+                .and_then(|s| s.strip_prefix(path))
+                .is_some_and(|s| s.starts_with(' '))
+        });
         while let Some((&word, tail)) = rest.split_first() {
             rest = tail;
             let token = args.expand_short_flags(word, options, key_for);
@@ -332,17 +337,14 @@ impl Args {
                 }
                 break;
             }
-            if !looks_like_option(word) {
+            if !looks_like_option(word)
+                && !(has_children && word.starts_with('-') && word.len() > 1)
+            {
                 if forwarded.is_empty() {
                     args.pos.push(word.into());
                 } else {
                     forwarded.push(token);
                 }
-                continue;
-            }
-            if matches!(word, "-h" | "--help") {
-                forwarded.push(token);
-                help = true;
                 continue;
             }
             let (key, inline) = if word.starts_with("--") {
@@ -465,7 +467,7 @@ impl Args {
             parents.extend(options);
             return self.parse_action(cat, child, &forwarded, key_for, &parents);
         }
-        if help {
+        if forwarded.iter().any(|s| matches!(*s, "-h" | "--help")) {
             return Err(Error("CLI_HELP", args.path.join(" ")));
         }
         for opt in options {

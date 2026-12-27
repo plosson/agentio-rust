@@ -1,6 +1,7 @@
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,rmSync} from "node:fs";
 import {createProgram} from "../../src/cli";
+import catalog from "../catalog.json";
 import type {Command} from "commander";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/routes-");
@@ -86,6 +87,31 @@ try{
     }
   }
   for(const c of cases)check(c.split(" "));
+  // Commander keeps a separator in the unknown-option tail. It only
+  // makes help literal when reached before any unrecognized flag.
+  for(const path of ["","gmail","gmail filters","gmail list","gtasks lists","gmail draft",
+      "spotify player queue","status","setup","config","docs","reauth","skill","jev yesno"]){
+    for(const tail of ["--oops -- --help","--oops -- -h","-- --help","-1 -- --help"])
+      check((path+" "+tail).trim().split(" "));
+  }
+  for(const path of ["gmail","gmail filters","gtasks lists","kite versions","whatsapp","gcal","slack canvases"]){
+    for(const tail of ["help -- list","help -- --help","-- help --help"])check((path+" "+tail).split(" "));
+  }
+  for(const tail of ["gmail list","gmail list --help","gcal list --help","whatsapp inbox --help","status --json",
+      "gmail filters list --help","--help","--version","help gmail"])check(["--","--",...tail.split(" ")]);
+  // The vault pre-action exempts commands named update. Their own input
+  // checks precede profile access even on an unconfigured installation.
+  for(const cmd of catalog.docs.commands.filter(c=>c.command.endsWith(" update"))){
+    const args=cmd.command.split(" ").slice(1);
+    for(const arg of catalog.syntax[cmd.command])if(arg.required)args.push("example");
+    for(const opt of cmd.options)if(opt.required){
+      args.push(opt.long);
+      if(opt.takesValue==="required")args.push("example");
+    }
+    if(cmd.command.includes(" profile "))args.push("--read-only");
+    check(args);
+    if(cmd.options.some(opt=>opt.long==="--json"))check([...args,"--json"]);
+  }
   groups(createProgram(),[]);
   assert.equal(run(rust,["vault","init","--no-migrate"]).status,0);
   for(const args of [[],["--help"],["help"],["unknown"],["unknown","--help"],["reauth","--all","--all"],

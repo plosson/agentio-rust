@@ -457,7 +457,7 @@ impl Store {
             vault::validate_import(value, !create && a.has("merge"))?;
         }
         if !create && previous.is_none() {
-            if action.starts_with("vault ") {
+            if action.starts_with("vault ") || action.ends_with(" update") {
                 return Err(Error("VAULT_NOT_CONFIGURED","agentio is not configured yet\nSuggestion: Run `agentio vault init` to create one, or `agentio vault set <path>` to use an existing vault.".into()));
             }
             return Err(Error(
