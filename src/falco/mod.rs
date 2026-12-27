@@ -236,12 +236,18 @@ impl<'a> Api<'a> {
         })
     }
     fn organization(&self) -> Result<Value> {
-        let org = self.billing(
-            "GET",
-            &format!("organizations/{}/detail", enc(self.org)),
-            Value::Null,
-            "reading the billing organization",
-        )?;
+        self.organization_as(Shape::Keep)
+    }
+    fn organization_as(&self, shape: Shape) -> Result<Value> {
+        let org = self
+            .billing_as(
+                "GET",
+                &format!("organizations/{}/detail", enc(self.org)),
+                Value::Null,
+                "reading the billing organization",
+                shape,
+            )?
+            .value;
         if org.is_null() {
             return Err(Error(
                 "NOT_FOUND",

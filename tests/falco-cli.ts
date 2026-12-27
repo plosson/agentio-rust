@@ -41,10 +41,14 @@ const server=await falcoProvider(()=>mode,async req=>{
    const [,task,shape]=mode.split(":");
    const endpoint=p==="billing-documents"?"create":p==="billing-documents/send"?"send":
      p.startsWith("billing-documents/new-")?"number":method==="DELETE"?"delete":
-     p.startsWith("customers/update/")?"update":"";
+     p.startsWith("customers/update/")?"update":
+     p.endsWith("/details")&&!sent?"draft":p==="organizations/org/detail"?"org":
+     p.startsWith("customers/customer/")?"recipient":"";
    if(endpoint===task){
      if(task==="send")sent=true;
      const fields=task==="create"?{Id:"doc"}:task==="number"?{NextNumber:123}:
+       task==="draft"?{Id:"doc",Status:"Draft",Type:"Invoice",CreationDate:"2026-03-01",ReceiverEmailAddress:customer.EmailAddress,PaymentStatus:"Open"}:
+       task==="org"?org:task==="recipient"?customer:
        task==="send"?{HasEmailError:true,HasPeppolError:false}:{};
      const extra=shape==="large"?'"'+"x".repeat(32*1024*1024)+'"':
        shape==="deep"?"[".repeat(620)+"1"+"]".repeat(620):
@@ -114,7 +118,7 @@ async function check(args:string[],scenario="",ok=true,profile="demo",input=""){
      const task=scenario.split(":")[1];
      const writes=actual.calls.filter(([method,path])=>method==="DELETE"||method==="PUT"||
        (method==="POST"&&/\/billing-documents(\/send)?$/.test(path)));
-     assert.equal(writes.length,task==="number"&&scenario.endsWith("truncated")?0:1);
+     assert.equal(writes.length,["number","draft","org","recipient"].includes(task)&&scenario.endsWith("truncated")?0:1);
    }
    if(scenario.startsWith("limit:")){
      const posts=actual.calls.filter(c=>c[1].endsWith("/billing-documents/send"));
@@ -139,6 +143,34 @@ const c="customers",i="invoices",j="--json",draft=[i,"create","--date","2026-01-
 // A copied document must use the same VAT basis for the source unit
 // price, computed totals and serialized flag.
 const billing=(document={},org={},customer?:object)=>"billing:"+JSON.stringify({document,org,customer});
+// Sending needs the current draft, delivery settings and optionally the
+// customer's Peppol registration. A broken lookup must stop before writing.
+for(const [task,args] of [["draft",del],["draft",[...send,"--email",j]],
+  ["org",[...send,"--email",j]],["recipient",[...send,"--peppol",j]]] as const){
+  for(const shape of ["deep","large","overflow","split","truncated"])
+    await check([...args],"receipt:"+task+":"+shape,shape!=="truncated");
+}
+for(const receiver of [["a@example.test","b@example.test"],false,0,42,null,""]){
+  const scenario=billing({ReceiverEmailAddress:receiver});
+  await check([...send,"--dry-run",j],scenario);
+  await check([...send,"--email","--dry-run"],scenario,!!receiver);
+  await check([...send,"--email",j],scenario,!!receiver);
+  await check([...send,"--email","--to","override@example.test",j],scenario);
+}
+for(const language of [1,["nl"],false,null,""]){
+  const template={content1:"First",contentNL:"Dutch",contentFALSE:"Disabled",contentFR:"French",content:"Empty"};
+  await check([...send,"--email",j],billing({Language:language},{invoiceEmail:template,email:["sender@example.test"]}));
+  await check([...send,"--email",j],billing({Type:"CreditNote"},{defaultLanguageCode:language,creditNoteEmail:template}));
+}
+for(const Status of [null,1,false]){
+  for(const args of [send,del])await check([...args,j],billing({Status}),false);
+}
+await check([...send,j],billing({Type:null}),false);
+await check([...send,"--peppol",j],billing({CustomerId:123},{},{Id:123,IsPeppolRecipient:true}));
+for(const CustomerId of [123,0,null]){
+  await check([...send,"--peppol",j],billing({CustomerId}),!!CustomerId);
+  await check([...send,"--peppol",j],billing({CustomerId,ReceiverPeppolIdentifier:123}));
+}
 for(const fields of [
   {FinalAmount:1e-7,CustomerName:null},
   {FinalAmount:0,CustomerName:null,ReceiverCompanyName:null,CurrencyCode:null},

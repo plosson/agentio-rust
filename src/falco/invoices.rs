@@ -57,12 +57,18 @@ fn reference(kind: &str, number: f64) -> Result<(u64, String)> {
     Ok((n, format!("+++{}/{}/{}+++", &s[..3], &s[3..7], &s[7..])))
 }
 fn get(api: &Api, id: &str) -> Result<Value> {
-    let v = api.billing(
-        "GET",
-        &format!("{DOC}/{}/details", segment(id)?),
-        Value::Null,
-        &format!("reading billing document {id}"),
-    )?;
+    get_as(api, id, Shape::Keep)
+}
+fn get_as(api: &Api, id: &str, shape: Shape) -> Result<Value> {
+    let v = api
+        .billing_as(
+            "GET",
+            &format!("{DOC}/{}/details", segment(id)?),
+            Value::Null,
+            &format!("reading billing document {id}"),
+            shape,
+        )?
+        .value;
     if v["Id"] != id {
         return Err(Error(
             "NOT_FOUND",
@@ -78,7 +84,7 @@ fn kind(v: &Value) -> Result<&'static str> {
         _ => Err(invalid(format!(
             "Document {} is a {}; only invoices and credit notes are handled",
             text(v, "Id"),
-            text(v, "Type")
+            js_field(v, "Type")
         ))),
     }
 }
@@ -335,7 +341,29 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         return create(api, a);
     }
     let id = a.arg(0)?;
-    let d = get(api, id)?;
+    // A draft can carry all invoice rows and attachments. Only retrieve
+    // the fields needed for the action, keeping the final read complete.
+    let shape = match op {
+        "invoices delete" => Shape::Object(&[("Id", Shape::Keep), ("Status", Shape::Keep)]),
+        "invoices send" => Shape::Object(&[
+            ("Id", Shape::Keep),
+            ("Status", Shape::Keep),
+            ("Type", Shape::Keep),
+            ("CreationDate", Shape::Keep),
+            ("ReceiverEmailAddress", Shape::Keep),
+            ("ReceiverPeppolIdentifier", Shape::Keep),
+            ("CustomerId", Shape::Keep),
+            ("CustomerName", Shape::Keep),
+            ("ReceiverCompanyName", Shape::Keep),
+            ("FinalAmount", Shape::Keep),
+            ("CurrencyCode", Shape::Keep),
+            ("Language", Shape::Keep),
+            ("AdditionalEmails", Shape::Keep),
+            ("PaymentStatus", Shape::Keep),
+        ]),
+        _ => Shape::Keep,
+    };
+    let d = get_as(api, id, shape)?;
     if op == "invoices get" {
         return Ok(d);
     }
@@ -344,7 +372,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         if d["Status"] != "Draft" {
             return Err(invalid(format!(
                 "Document {id} is {}, not a draft; only drafts can be deleted",
-                text(&d, "Status")
+                js_field(&d, "Status")
             )));
         }
         api.billing_as(
@@ -363,7 +391,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     if d["Status"] != "Draft" {
         return Err(invalid(format!(
             "Document {id} is {}, not a draft; it was already sent",
-            text(&d, "Status")
+            js_field(&d, "Status")
         )));
     }
     // A malformed creation date must never select today's number series.
@@ -409,24 +437,38 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         ));
     };
     let (n, reference) = reference(kind, number)?;
-    let receiver = a.get("to").unwrap_or(text(&d, "ReceiverEmailAddress"));
-    if a.has("email") && receiver.is_empty() {
+    let receiver = a
+        .get("to")
+        .map(Value::from)
+        .or_else(|| {
+            d.get("ReceiverEmailAddress")
+                .filter(|v| !v.is_null())
+                .cloned()
+        })
+        .unwrap_or_else(|| json!(""));
+    if a.has("email") && !js_truthy(&receiver) {
         return Err(invalid(
             "The customer has no email address\nSuggestion: Pass --to, or set one with: agentio falco customers update",
         ));
     }
-    if a.has("peppol")
-        && text(&d, "ReceiverPeppolIdentifier").is_empty()
-        && (text(&d, "CustomerId").is_empty()
-            || !js_truthy(&customers::get(api, text(&d, "CustomerId"))?["IsPeppolRecipient"]))
-    {
-        return Err(invalid(
-            "The customer is not registered as a Peppol recipient\nSuggestion: Set one with: agentio falco customers update <id> --peppol-id <id>",
-        ));
+    if a.has("peppol") && !js_truthy(&d["ReceiverPeppolIdentifier"]) {
+        let registered = js_truthy(&d["CustomerId"])
+            && js_truthy(
+                &customers::get_as(
+                    api,
+                    &js_label(&d["CustomerId"]),
+                    Shape::Object(&[("Id", Shape::Keep), ("IsPeppolRecipient", Shape::Keep)]),
+                )?["IsPeppolRecipient"],
+            );
+        if !registered {
+            return Err(invalid(
+                "The customer is not registered as a Peppol recipient\nSuggestion: Set one with: agentio falco customers update <id> --peppol-id <id>",
+            ));
+        }
     }
     let mut channels = vec![];
     if a.has("email") {
-        channels.push(format!("email to {receiver}"))
+        channels.push(format!("email to {}", js_label(&receiver)))
     }
     if a.has("peppol") {
         channels.push("Peppol".to_string())
@@ -464,20 +506,30 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             json!({"dryRun":true,"id":id,"number":n,"reference":reference,"email":a.has("email"),"peppol":a.has("peppol"),"receiver":receiver}),
         );
     }
-    let org = api.organization()?;
-    let lang = d["Language"]
-        .as_str()
-        .or(org["defaultLanguageCode"].as_str())
-        .unwrap_or("fr");
+    let org = api.organization_as(Shape::Object(&[
+        ("email", Shape::Keep),
+        ("defaultLanguageCode", Shape::Keep),
+        ("invoiceEmail", Shape::Keep),
+        ("creditNoteEmail", Shape::Keep),
+    ]))?;
+    let sender = org
+        .get("email")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!(""));
     let msg = a.get("message").unwrap_or_else(|| {
-        text(
-            &org[if kind == "invoice" {
-                "invoiceEmail"
-            } else {
-                "creditNoteEmail"
-            }],
-            &format!("content{}", lang.to_uppercase()),
-        )
+        let lang = d
+            .get("Language")
+            .filter(|v| !v.is_null())
+            .or_else(|| org.get("defaultLanguageCode").filter(|v| !v.is_null()))
+            .map(js_label)
+            .unwrap_or_else(|| "fr".into());
+        let template = if kind == "invoice" {
+            "invoiceEmail"
+        } else {
+            "creditNoteEmail"
+        };
+        text(&org[template], &format!("content{}", lang.to_uppercase()))
     });
     let cc = a
         .get("cc")
@@ -488,7 +540,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 .map(js_label)
         })
         .unwrap_or_default();
-    let mut b = json!({"OrganizationId":api.org,"BillingDocumentId":id,"DocumentNumber":n,"Communication":reference,"SendByEmail":a.has("email"),"SendByPeppol":a.has("peppol"),"ReceiverEmail":receiver,"SenderEmail":text(&org,"email"),"AdditionalEmails":cc,"EmailContent":msg,"UsePeppolTestServer":false});
+    let mut b = json!({"OrganizationId":api.org,"BillingDocumentId":id,"DocumentNumber":n,"Communication":reference,"SendByEmail":a.has("email"),"SendByPeppol":a.has("peppol"),"ReceiverEmail":receiver,"SenderEmail":sender,"AdditionalEmails":cc,"EmailContent":msg,"UsePeppolTestServer":false});
     if let Some(x) = d.get("PaymentStatus") {
         b["PaymentStatus"] = x.clone()
     }

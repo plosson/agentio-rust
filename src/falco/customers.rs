@@ -60,13 +60,19 @@ fn lookup(api: &Api, s: &str) -> Result<Value> {
     Ok(v)
 }
 pub(super) fn get(api: &Api, id: &str) -> Result<Value> {
-    let v = api.billing(
-        "GET",
-        &format!("customers/customer/{}", segment(id)?),
-        Value::Null,
-        &format!("reading customer {id}"),
-    )?;
-    if v["Id"] != id {
+    get_as(api, id, Shape::Keep)
+}
+pub(super) fn get_as(api: &Api, id: &str, shape: Shape) -> Result<Value> {
+    let v = api
+        .billing_as(
+            "GET",
+            &format!("customers/customer/{}", segment(id)?),
+            Value::Null,
+            &format!("reading customer {id}"),
+            shape,
+        )?
+        .value;
+    if v["Id"] != id && !(v["Id"].is_number() && js_label(&v["Id"]) == id) {
         return Err(Error("NOT_FOUND", format!("No customer with ID {id}")));
     }
     Ok(v)
