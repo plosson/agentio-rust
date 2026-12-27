@@ -1760,6 +1760,12 @@ mod comparison {
     }
     #[test]
     #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_google_organizer() {
+        compare("tests/google-organizer.ts")
+    }
+
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
     fn compare_bun_google_commands_auth() {
         compare("tests/google-commands-auth.ts")
     }
