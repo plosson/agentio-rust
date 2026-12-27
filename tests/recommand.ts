@@ -1,3 +1,4 @@
+import {withDashboard} from "./with-dashboard";
 import {nestedMetadata} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
@@ -94,14 +95,16 @@ async function savedFile(){
  for await(const chunk of Bun.file(outPath).stream())hash.update(chunk);
  return hash.digest("hex");
 }
-async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun"){
+async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun",token=""){
  calls.length=0;
  rmSync(outPath,{force:true});
  if(mode.startsWith("cut:")&&args.includes(outPath)){
    mkdirSync(home+"/download",{recursive:true});
    writeFileSync(outPath,"previous");
  }
- const env={...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic recommand passphrase",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
+ const dir=home+"/"+side;
+ const env={...process.env,HOME:token?dir:home,AGENTIO_HOME:dir,AGENTIO_TOKEN:token,
+   AGENTIO_PASSPHRASE:token?"":"synthetic recommand passphrase",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
  const child=Bun.spawn([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
  const [code,bytes,err]=await Promise.all([child.exited,new Response(child.stdout).arrayBuffer(),new Response(child.stderr).text()]);
  const out=Buffer.from(bytes);
@@ -111,6 +114,8 @@ async function run(client:string[],args:string[],input="",side=client===rust?"ru
 for(const side of ["rust","bun"])assert.equal((await run(rust,["vault","init","--no-migrate"],"",side)).code,0);
 const commands:string[]=require("../catalog.json").docs.commands.map(c=>c.command).filter(c=>c.startsWith("agentio recommand "));
 const covered=new Set<string>();
+type Result = Awaited<ReturnType<typeof run>>;
+const hubCases=new Map<string,{cmd:string[],input:string,scenario:string,expected:Result}>();
 async function compare(args:string[],scenario="",ok=true,profile="demo",input=""){
  mode=scenario;
  const cmd=["recommand",...args,...profile?["--profile",profile]:[]];
@@ -124,6 +129,12 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
    const name=commands.find(c=>("agentio "+cmd.join(" ")+" ").startsWith(c+" "));
    assert(name);
    covered.add(name);
+   // Keep one successful provider call per command for the hub suite. Avoid
+   // partial responses, oversized archives and previews of delivery commands.
+   if(profile==="demo" && args[0]!=="profile" && !args.includes("--dry-run") &&
+      (!scenario || scenario==="test") && !hubCases.has(name)){
+     hubCases.set(name,{cmd,input,scenario,expected});
+   }
  }
  count++;
  return actual;
@@ -420,8 +431,66 @@ await compare(["profile","update","--description","Billing"],"",true,"multi");
 await compare(["profile","rename","--to","other"],"",true,"multi");
 await compare(["profile","remove"],"",true,"other");
 await compare(["profile","list"],"",true,"");
-rmSync(home,{recursive:true,force:true});
 assert.equal(failures,0);
 assert.deepEqual(commands.filter(c=>!covered.has(c)),[]);
-broken.stop();server.stop(true);
+broken.stop();
 console.log("Matched",count,"Recommand CLI cases across",covered.size,"commands including delivery errors, document bodies and downloads");
+
+async function exerciseHub(daemon:string[],client:string[]){
+ const dir=mkdtempSync(home+"/hub-");
+ const env={...process.env,HOME:dir,AGENTIO_HOME:dir,AGENTIO_TOKEN:"",
+   AGENTIO_PASSPHRASE:"temporary Recommand hub passphrase",NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1"};
+ function local(...args:string[]){
+   const child=Bun.spawnSync([...daemon,...args],{env,stdin:"ignore",timeout:12000});
+   assert.equal(child.exitCode,0,child.stderr.toString());
+   return child.stdout.toString().trim();
+ }
+ local("vault","init","--no-migrate");
+ return withDashboard(daemon,async(base,cookie)=>{
+   const url=new URL(base).origin;
+   const grant=(name:string,...flags:string[])=>local("key","create",name,"--url",url,
+     "--requests-per-minute","unlimited",...flags);
+   const manager=grant("manager","--all","--can-manage-profiles");
+   const side="client-"+dir.split("/").at(-1);
+   mode="";
+   const added=await run(client,["recommand",...setup,"--profile","demo"],"",side,manager);
+   assert.equal(added.code,0,added.err);
+   assert(added.err.includes("Stored on the vault hub at "+url));
+   added.err=added.err.replace(url,"HUB");
+   const status=await fetch(base+"profiles/recommand/demo/status",{headers:{cookie}});
+   assert.equal(status.status,200);
+   const report=await status.json();
+   assert.equal(report.status,"ok",JSON.stringify(report));
+   const reader=grant("reader","--profiles","recommand/demo","--read-only");
+   const results=new Map<string,Result>();
+   for(const [name,{cmd,input,scenario,expected}] of hubCases){
+     mode=scenario;
+     const writable=await run(client,cmd,input,side,manager);
+     assert.deepEqual(writable,expected,name+" with manager key");
+     const read=await run(client,cmd,input,side,reader);
+     // Peppol directory queries use POST but do not modify provider data.
+     if(cmd[1]!=="peppol" && expected.calls.some(([method])=>method!=="GET")){
+       assert.notEqual(read.code,0,name);
+       assert.match(read.err+read.out,/PERMISSION_DENIED/,name);
+       assert.deepEqual(read.calls,[],name);
+     }else assert.deepEqual(read,expected,name+" with reader key");
+     results.set(name,read);
+   }
+   assert(!existsSync(home+"/"+side+"/vault.path"));
+   console.log(client[0],"client against",daemon[0],"hub passed",results.size*2,"Recommand commands");
+   return {added,report,results};
+ },env);
+}
+try{
+ assert.deepEqual(commands.filter(name=>!name.startsWith("agentio recommand profile ") && !hubCases.has(name)),[]);
+ const reference=await exerciseHub(bun,bun);
+ for(const [daemon,client] of [[rust,bun],[bun,rust],[rust,rust]]){
+   const actual=await exerciseHub(daemon,client);
+   assert.deepEqual(actual.added,reference.added);
+   assert.deepEqual(actual.report,reference.report);
+   for(const [name,result] of actual.results)assert.deepEqual(result,reference.results.get(name),name);
+ }
+}finally{
+ server.stop(true);
+ rmSync(home,{recursive:true,force:true});
+}
