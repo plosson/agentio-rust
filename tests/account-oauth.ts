@@ -1,3 +1,4 @@
+import {withDashboard} from "./with-dashboard";
 import {metadataResponse,nestedMetadata} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from "node:fs";
@@ -71,16 +72,12 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
   NODE_ENV:"test",ACCOUNT_FIXTURE:provider.url.origin};
 assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);
 const vault=readFileSync(home+"/vault.path","utf8").trim();
-async function run(native:boolean,seed:string,renew:boolean){
-  writeFileSync(vault,seed);
-  const hub=mode.startsWith("hub-");
-  written=null;
+async function invoke(native:boolean,args:string[],client:NodeJS.ProcessEnv){
   calls.length=0;challenge=state="";
-  const args=renew?["profile","reauth",service,"demo","--no-browser"]:["status","--json"];
   const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","oauth::account_cli","--ignored","--nocapture"]:
     ["bun","--preload","./tests/account-oauth-preload.ts","../src/index.ts",...args];
   const start=Date.now();
-  const child=Bun.spawn(cmd,{env:{...env,AGENTIO_TOKEN:hub?token:"",ACCOUNT_ARGS:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
+  const child=Bun.spawn(cmd,{env:{...client,ACCOUNT_ARGS:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:12000});
   let err="",stdout="";
   function answer(){
       const address=err.match(/https:\/\/(?:auth.openai.com|claude.com)\/\S+/)?.[0];
@@ -112,6 +109,15 @@ async function run(native:boolean,seed:string,renew:boolean){
   const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
   assert(out!==undefined);
   for(const secret of [token,code,encodeURIComponent(code),old,refresh,"sk-ant-oat-fixture"])assert(!(out+err).includes(secret));
+  if(client.AGENTIO_TOKEN)assert(!(out+err).includes(client.AGENTIO_TOKEN));
+  return {out,err,status,start};
+}
+async function run(native:boolean,seed:string,renew:boolean){
+  writeFileSync(vault,seed);
+  const hub=mode.startsWith("hub-");
+  written=null;
+  const args=renew?["profile","reauth",service,"demo","--no-browser"]:["status","--json"];
+  const {out,err,status,start}=await invoke(native,args,{...env,AGENTIO_TOKEN:hub?token:""});
   const after=readFileSync(vault,"utf8");
   const data=JSON.parse(await decryptVault(after,phrase));
   if(hub){
@@ -120,7 +126,7 @@ async function run(native:boolean,seed:string,renew:boolean){
   }
   const grant=hub?written:data.credentials[service].demo;
   if(after!==seed||written){
-    assert.equal(grant.model,mode==="hub-legacy"?undefined:"model");
+    assert.deepEqual(grant.model,mode==="hub-legacy"?undefined:original.model||undefined);
     assert.equal(grant.refreshToken,mode==="omit"?old:refresh);
     if(service==="claude"){
       assert(grant.expiresAt>=start+3600000&&grant.expiresAt<=Date.now()+3600000);
@@ -135,6 +141,19 @@ try{
       ...service==="chatgpt"?{kind:"chatgpt",accessToken:"old-access",accountId:"old-id"}:{kind:"account",token:"sk-ant-oat-old"}};
     const seed=await encryptVault(JSON.stringify({version:1,config:{profiles:{[service]:[{name:"demo",readOnly:true,description:"keep"}]}},
       credentials:{[service]:{demo:original}}}),phrase);
+    // Imported vaults can hold JSON values outside the current model type.
+    // Renewal copies truthy settings without converting them to strings.
+    for(const model of [42,["legacy"],{name:"custom"},false,0,""]){
+      original.model=model;
+      const imported=await encryptVault(JSON.stringify({version:1,config:{profiles:{[service]:["demo"]}},
+        credentials:{[service]:{demo:original}}}),phrase);
+      mode="ok";
+      const expected=await run(false,imported,true);
+      assert.equal(expected.status,0,expected.err);
+      assert.deepEqual(await run(true,imported,true),expected);
+      count++;
+    }
+    original.model="model";
     // A provider can reflect the encoded form. Rust also redacts the verifier.
     mode="echo-form";
     const failure=await run(true,seed,true);
@@ -152,5 +171,76 @@ try{
       }
     }
   }
+  await compareHubs();
   console.log("Matched",count,"ChatGPT and Claude status refresh and reauthentication cases");
 }finally{provider.stop(true);rmSync(home,{recursive:true,force:true})}
+
+async function compareHubs(){
+  const bun=["bun","../src/index.ts"],rust=["./target/release/agentio"];
+  const services=["claude","chatgpt"];
+  const profiles=Object.fromEntries(services.map(id=>[id,[{name:"demo",readOnly:true,description:"Owner settings"}]]));
+  const credentials=Object.fromEntries(services.map(id=>[id,{demo:{
+    model:["legacy"],refreshToken:old,expiresAt:1,email:"previous@example.invalid",
+    ...(id==="chatgpt"?{kind:"chatgpt",accessToken:"old-access",accountId:"previous"}:{kind:"account",token:"sk-ant-oat-old"})
+  }}]));
+  const seed=await encryptVault(JSON.stringify({version:1,config:{profiles},credentials}),phrase);
+  async function exercise(daemon:string[],native:boolean){
+    const dir=mkdtempSync(home+"/hub-"),file=dir+"/vault.enc";
+    const owner={...env,HOME:dir,AGENTIO_HOME:dir,AGENTIO_TOKEN:""};
+    writeFileSync(file,seed,{mode:0o600});
+    writeFileSync(dir+"/vault.path",file);
+    return withDashboard(daemon,async(base,cookie)=>{
+      const url=new URL(base).origin;
+      const key=Bun.spawnSync([...daemon,"key","create","fixture","--url",url,"--can-manage-profiles",
+        "--profiles","chatgpt/demo,claude/demo","--requests-per-minute","unlimited"],{env:owner,stdin:"ignore",timeout:12000});
+      assert.equal(key.exitCode,0,key.stderr.toString());
+      const client={...owner,HOME:dir+"/client",AGENTIO_HOME:dir+"/client",AGENTIO_PASSPHRASE:"",
+        AGENTIO_TOKEN:key.stdout.toString().trim(),ACCOUNT_HUB_FIXTURE:url};
+      const results=[];
+      for(service of services){
+        // A failed exchange must leave the expired grant intact for retry.
+        for(mode of ["400","omit","ok"]){
+          const {out,err,status,start}=await invoke(native,["profile","reauth",service,"demo","--no-browser"],client);
+          assert.equal(status===0,mode==="ok",service+" "+mode+" "+err);
+          assert.equal(calls.length,1);
+          assert.equal(calls[0].fields.grant_type,"authorization_code");
+          const data=JSON.parse(await decryptVault(readFileSync(file,"utf8"),phrase));
+          assert.deepEqual(data.config.profiles[service],profiles[service]);
+          const grant=data.credentials[service].demo;
+          if(mode!=="ok")assert.deepEqual(grant,credentials[service].demo);
+          else{
+            assert(err.includes("Stored on the vault hub at "+url));
+            assert.equal(grant.refreshToken,refresh);
+            assert.deepEqual(grant.model,["legacy"]);
+            assert.equal(grant.email,account.email);
+            const response=await fetch(url+"/v1/profiles/"+service+"/demo/credentials?refresh=false",
+              {method:"POST",headers:{authorization:"Bearer "+client.AGENTIO_TOKEN}});
+            assert.equal(response.status,200);
+            const row=await response.json();
+            const {refreshToken,...visible}=grant;
+            assert.equal(row.readOnly,true);
+            assert.deepEqual(row.credentials,visible);
+            if(service==="claude"){
+              assert(grant.expiresAt>=start+3600000&&grant.expiresAt<=Date.now()+3600000);
+              delete grant.expiresAt;
+            }
+          }
+          results.push({service,mode,status,out,err:err.replaceAll(url,"HUB"),grant,request:calls[0]});
+        }
+      }
+      const response=await fetch(base+"status?test=false",{headers:{cookie}});
+      assert.equal(response.status,200);
+      const status=await response.json();
+      for(const id of services)assert.deepEqual(status.services[id].map((p:any)=>p.profile),["demo"]);
+      assert(!existsSync(client.AGENTIO_HOME+"/vault.path"));
+      return results;
+    },owner);
+  }
+  const expected=await exercise(bun,false);
+  for(const daemon of [bun,rust])for(const native of [false,true]){
+    if(daemon===bun&&!native)continue;
+    const actual=await exercise(daemon,native);
+    for(const [index,result] of actual.entries())assert.deepEqual(result,expected[index]);
+  }
+  console.log("24 Claude and ChatGPT renewals matched across both clients and hubs");
+}

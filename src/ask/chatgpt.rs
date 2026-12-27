@@ -189,7 +189,7 @@ fn authorize_params(challenge: String) -> Vec<(&'static str, String)> {
         ("originator", "codex_cli_rs".into()),
     ]
 }
-fn sign_in(manual: bool, model: Option<&str>) -> Result<Value> {
+fn sign_in(manual: bool, model: Option<Value>) -> Result<Value> {
     let (verifier, challenge) = crate::oauth::pkce();
     let (code, redirect) = crate::oauth::authorize(
         "ChatGPT",
@@ -208,7 +208,7 @@ fn sign_in(manual: bool, model: Option<&str>) -> Result<Value> {
     )?;
     let mut c = credentials(&tokens, &Value::Null)?;
     if let Some(model) = model {
-        c["model"] = model.into()
+        c["model"] = model
     }
     Ok(c)
 }
@@ -234,7 +234,7 @@ pub(crate) fn renew(a: &Args, id: &str, existing: &Value) -> Result<Value> {
     eprintln!("\nSigning in to ChatGPT again for chatgpt / {id}...");
     sign_in(
         a.has("no-browser"),
-        existing["model"].as_str().filter(|s| !s.is_empty()),
+        existing.get("model").filter(|v| js_truthy(v)).cloned(),
     )
 }
 pub(crate) fn setup(a: &Args) -> Result<profiles::SetupResult> {
@@ -263,7 +263,7 @@ pub(crate) fn setup(a: &Args) -> Result<profiles::SetupResult> {
         }
         (c, String::from("OpenAI API key saved"))
     } else {
-        let c = sign_in(a.has("no-browser"), model.as_deref())?;
+        let c = sign_in(a.has("no-browser"), model.map(Value::from))?;
         let who = c["email"]
             .as_str()
             .map(|s| format!(" as {s}"))

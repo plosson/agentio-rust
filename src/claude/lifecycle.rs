@@ -26,7 +26,7 @@ pub fn renew(a: &Args, id: &str, c: &Value) -> Result<Value> {
     }
     eprintln!("\nSigning in to Claude again for claude / {id}...");
     let mut next = json!({});
-    if !text(c, "model").is_empty() {
+    if js_truthy(&c["model"]) {
         next["model"] = c["model"].clone();
     }
     sign_in(next, a.has("no-browser"))
