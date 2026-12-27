@@ -22,14 +22,18 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const path=parts.join("/");
   const accepted=req.headers.get("authorization")===("Bearer "+String(values[name])).trim();
   calls.push({service,name,path:path+u.search,method:req.method,body:await req.text(),accepted});
-  if(!accepted||denied)return Response.json({message:"Rejected"},{status:401});
-  if(path==="api/auth/me")return Response.json({email:"reader@example.test"});
-  if(path==="api/workspaces")return Response.json({workspaces:[{id:"ws",name:"Team",count:1}]});
-  if(path==="healthcheck")return Response.json({status:"healthy"});
-  if(path==="search")return Response.json({facts:[]});
-  if(path==="v1/folders")return Response.json({folders:[{id:"f",name:"Team"}]});
-  if(path==="v1/notes"&&req.method==="GET")return Response.json({notes:[note],total:1});
-  if(path==="v1/notes"||path==="v1/notes/p1")return Response.json(req.method==="DELETE"?{id:"p1"}:{note});
+  const reply=(body:object,status=200)=>name==="array"
+    ?new Response(Bun.gzipSync(Buffer.from(JSON.stringify(body))),{
+      status,headers:{"content-encoding":"gzip","content-type":"application/json"}})
+    :Response.json(body,{status});
+  if(!accepted||denied)return reply({message:"Rejected"},401);
+  if(path==="api/auth/me")return reply({email:"reader@example.test"});
+  if(path==="api/workspaces")return reply({workspaces:[{id:"ws",name:"Team",count:1}]});
+  if(path==="healthcheck")return reply({status:"healthy"});
+  if(path==="search")return reply({facts:[]});
+  if(path==="v1/folders")return reply({folders:[{id:"f",name:"Team"}]});
+  if(path==="v1/notes"&&req.method==="GET")return reply({notes:[note],total:1});
+  if(path==="v1/notes"||path==="v1/notes/p1")return reply(req.method==="DELETE"?{id:"p1"}:{note});
   return new Response(null,{status:404});
 }});
 const profiles:Record<string,unknown>={},credentials:Record<string,unknown>={};

@@ -6,6 +6,8 @@ import {strict as assert} from "node:assert";
 import {statSync,existsSync,mkdtempSync,writeFileSync,rmSync,readFileSync,readdirSync,mkdirSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/slack-"),token="xoxp-synthetic-slack",webhookUrl="https://hooks.slack.com/services/fixture/secret";
+const importedToken=token+"-éÿ";
+let expectedToken=token;
 Object.assign(process.env,{HOME:home,AGENTIO_HOME:home+"/config",AGENTIO_PASSPHRASE:"synthetic slack fixture password",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"});
 const init=Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env:{...process.env}});
 assert.equal(init.exitCode,0,init.stderr.toString());
@@ -73,7 +75,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return new Response("returned");
   }
   if(method.startsWith("/storage/")){
-    assert.equal(req.headers.get("authorization"),"Bearer "+token);
+    assert.equal(req.headers.get("authorization"),"Bearer "+expectedToken);
     calls.push([method,req.method]);
     if(mode.startsWith("binary:")) return encoded(req,Buffer.from([0,8,7,128,255]),"application/octet-stream");
     if(mode.startsWith("canvas:")) return encoded(req,Buffer.from("<div class=quip-canvas-content><p>Compressed 🌿</p></div>"),"text/html");
@@ -106,7 +108,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   const raw=await req.text(),p=hook?JSON.parse(raw):Object.fromEntries(new URLSearchParams(raw));
   calls.push([method,req.method,req.headers.get("content-type"),p,...(method==="chat.postMessage"?[raw]:[])]);
-  assert.equal(req.headers.get("authorization"),hook?null:"Bearer "+token);
+  assert.equal(req.headers.get("authorization"),hook?null:"Bearer "+expectedToken);
   if(hook)return new Response(mode?"invalid_payload":"ok",{status:mode?400:200});
   const ok=(data={})=>{
     if(mode.startsWith("unused-file:")){
@@ -417,6 +419,26 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
   catch(e){console.error(cmd,scenario,expected,actual);throw e}
   count++;
 }
+// Imported credentials may contain bytes that Fetch accepts but new setup rejects.
+await updateVault(v=>{
+  v.config.profiles.slack.push({name:"imported"});
+  v.credentials.slack.imported={...v.credentials.slack.demo,token:importedToken};
+});
+expectedToken=importedToken;
+for(const scenario of ["","api-move:307","api-move:303:retry","api-cross","error:invalid_auth","scope:users.list"]){
+  await compare(["users","list","--json"],scenario,!scenario.startsWith("error:")&&!scenario.startsWith("scope:"),"imported");
+}
+const importedFile=["download","F000001","--json","--out",folder];
+for(const scenario of ["signin","403","cdn-return","redirect"]){
+  await compare(importedFile,scenario,scenario==="cdn-return"||scenario==="redirect","imported");
+}
+for(const codec of ["deflate","raw","br","gzip","zstd"]){
+  await compare(importedFile,"binary:"+codec,true,"imported");
+  assert.deepEqual(readFileSync(folder+"/report.bin"),Buffer.from([0,8,7,128,255]));
+  await compare(["canvases","get","F000002","--json"],"canvas:"+codec,true,"imported");
+  await compare(["users","list","--json"],"compressed:"+codec,true,"imported");
+}
+expectedToken=token;
 const exportRange=["--since","2024-01-01","--until","2024-01-02","--channel","C01"];
 // Mention collection precedes the directory read even for raw output.
 // Do not fetch a file after receiving malformed message text.

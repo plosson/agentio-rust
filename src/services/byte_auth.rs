@@ -21,7 +21,7 @@ pub(crate) fn send(
 ) -> Result<Response<ureq::Body>, ureq::Error> {
     let deadline = Instant::now() + budget.unwrap_or(Duration::from_secs(60));
     let request = request
-        .header("Accept-Encoding", "identity")
+        .header("Accept-Encoding", super::encoding::ACCEPT)
         .body(Full::new(Bytes::copy_from_slice(
             body.unwrap_or_default().as_bytes(),
         )))?;
@@ -53,10 +53,8 @@ pub(crate) fn send(
         deadline,
         chunk: Bytes::new(),
     };
-    Ok(Response::from_parts(
-        parts,
-        ureq::Body::builder().reader(stream),
-    ))
+    let response = Response::from_parts(parts, ureq::Body::builder().reader(stream));
+    super::encoding::decode_body(response, true)
 }
 
 // Pull frames on demand. A redirect can be discarded without buffering its

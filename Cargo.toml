@@ -41,6 +41,7 @@ chrono = "0.4"
 jiff = { version = "0.2.46", default-features = false, features = ["std"] }
 jiff-tzdb = "0.1.10"
 ureq = {version="3", features=["json", "brotli"]}
+brotli-decompressor = "5"
 flate2 = "1"
 zstd = { version = "0.13", default-features = false }
 roxmltree = "0.21"

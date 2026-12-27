@@ -90,6 +90,48 @@ impl<'a> Api<'a> {
         }
     }
 
+    // POSTs carry form data. A redirect can switch to a GET and strip
+    // authorization, so resolve both per hop for files and Web API calls.
+    fn request(
+        &self,
+        target: &str,
+        token: Option<&str>,
+        form: Option<&str>,
+        timeout: Duration,
+    ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        const FORM: &str = "application/x-www-form-urlencoded";
+        let url = endpoint(target);
+        let auth = token.map(|t| format!("Bearer {t}"));
+        if let Some(value) = auth.as_deref().filter(|s| !s.is_ascii()) {
+            let bytes = crate::services::fetch_header(value)
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            let mut request = hyper::Request::builder()
+                .uri(url)
+                .header("Authorization", bytes.as_ref());
+            if form.is_some() {
+                request = request.method("POST").header("Content-Type", FORM);
+            }
+            return crate::services::byte_auth::send(request, form, Some(timeout));
+        }
+        if let Some(body) = form {
+            let mut request = self.agent.post(url).header("Content-Type", FORM);
+            if let Some(auth) = auth {
+                request = request.header("Authorization", auth);
+            }
+            request
+                .config()
+                .timeout_global(Some(timeout))
+                .build()
+                .send(body.as_bytes())
+        } else {
+            let mut request = self.agent.get(url);
+            if let Some(auth) = auth {
+                request = request.header("Authorization", auth);
+            }
+            request.config().timeout_global(Some(timeout)).build().call()
+        }
+    }
+
     fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.call_selected(method, params, decode::read_fields(method))
     }
@@ -134,27 +176,12 @@ impl<'a> Api<'a> {
                 Duration::from_secs(30),
                 crate::services::FETCH_REDIRECT_LIMIT,
                 |verb, target, authorized, remaining| {
-                    if verb == "GET" {
-                        let mut request = self.agent.get(endpoint(target));
-                        if authorized {
-                            request = request.header("Authorization", format!("Bearer {token}"));
-                        }
-                        request
-                            .config()
-                            .timeout_global(Some(remaining))
-                            .build()
-                            .call()
-                    } else {
-                        // The redirect policy permits replay only within the original origin.
-                        self.agent
-                            .post(endpoint(target))
-                            .header("Authorization", format!("Bearer {token}"))
-                            .header("Content-Type", "application/x-www-form-urlencoded")
-                            .config()
-                            .timeout_global(Some(remaining))
-                            .build()
-                            .send(body.as_bytes())
-                    }
+                    self.request(
+                        target,
+                        authorized.then_some(token),
+                        (verb == "POST").then_some(body.as_str()),
+                        remaining,
+                    )
                     .map_err(|_| offline())
                 },
             )

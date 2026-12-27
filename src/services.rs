@@ -152,7 +152,7 @@ mod encoding;
 pub(crate) fn http_agent(timeout: impl Into<Option<Duration>>) -> ureq::Agent {
     ureq::Agent::config_builder()
         .middleware(encoding::decode)
-        .accept_encoding("gzip, deflate, br, zstd")
+        .accept_encoding(encoding::ACCEPT)
         .max_redirects(0)
         .timeout_global(timeout.into())
         .http_status_as_error(false)

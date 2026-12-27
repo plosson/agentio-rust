@@ -27,6 +27,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(!accepted)return Response.json({errors:["Rejected"]},{status:401});
   if(parts[0]==="moved")return Response.redirect(server.url.origin+"/unexpected",307);
   if(parts[0]==="unavailable")return Response.json({message:"Try again"},{status:503});
+  if(parts[0]==="compressed")return new Response(Bun.zstdCompressSync(Buffer.from('{"hits":["one","two"]}')),
+    {headers:{"content-encoding":"zstd","content-type":"application/json"}});
   if(parts[0]==="stream"){
     return new Response(new ReadableStream({async start(controller){
       controller.enqueue(Buffer.from('{"hits":["'));
@@ -86,10 +88,10 @@ try{
     assert.deepEqual(await run(rust,args),want,args.join(" "));
   }
   console.log("Matched",entries.length*2,"status rows and local commands for Discourse and Elastic");
-  for(const path of ["/moved","/unavailable","/stream"]){
+  for(const path of ["/moved","/unavailable","/stream","/compressed"]){
     const args=["elastic","kb","GET",path,"--json","--profile","accent"];
     const want=await run(bun,args);
-    assert.equal(want.code===0,path==="/stream");
+    assert.equal(want.code===0,path==="/stream"||path==="/compressed");
     assert.equal(want.calls.length,1);
     assert(want.calls[0].accepted);
     assert.deepEqual(await run(rust,args),want,path);

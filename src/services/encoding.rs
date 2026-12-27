@@ -8,19 +8,29 @@ use ureq::{
     middleware::MiddlewareNext,
 };
 
+pub(super) const ACCEPT: &str = "gzip, deflate, br, zstd";
+
 pub(super) fn decode(
     req: Request<SendBody>,
     next: MiddlewareNext,
 ) -> Result<Response<Body>, ureq::Error> {
-    let response = next.handle(req)?;
-    // ureq already handles gzip and Brotli.
+    decode_body(next.handle(req)?, false)
+}
+
+// ureq already handles gzip and Brotli. Hyper supplies raw HTTP bodies.
+pub(super) fn decode_body(
+    response: Response<Body>,
+    raw: bool,
+) -> Result<Response<Body>, ureq::Error> {
     let Some(encoding) = response.headers().get(header::CONTENT_ENCODING) else {
         return Ok(response);
     };
-    let zstd = encoding.as_bytes().eq_ignore_ascii_case(b"zstd");
-    if !zstd && !encoding.as_bytes().eq_ignore_ascii_case(b"deflate") {
-        return Ok(response);
-    }
+    let codec = encoding.as_bytes().to_ascii_lowercase();
+    match codec.as_slice() {
+        b"zstd" | b"deflate" => (),
+        b"gzip" | b"br" if raw => (),
+        _ => return Ok(response),
+    };
     let (mut parts, body) = response.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.remove(header::CONTENT_ENCODING);
@@ -32,10 +42,11 @@ pub(super) fn decode(
         builder = builder.charset(charset);
     }
     let reader = body.into_reader();
-    let decoded = if zstd {
-        builder.reader(zstd::stream::read::Decoder::new(reader)?)
-    } else {
-        builder.reader(Deflate::new(reader))
+    let decoded = match codec.as_slice() {
+        b"zstd" => builder.reader(zstd::stream::read::Decoder::new(reader)?),
+        b"gzip" => builder.reader(flate2::read::MultiGzDecoder::new(reader)),
+        b"br" => builder.reader(brotli_decompressor::Decompressor::new(reader, 16 * 1024)),
+        _ => builder.reader(Deflate::new(reader)),
     };
     Ok(Response::from_parts(parts, decoded))
 }

@@ -32,10 +32,7 @@ impl Api<'_> {
             Error("NETWORK_ERROR","Cannot download the canvas from files.slack.com\nSuggestion: Check your network connection".into())
         };
         let mut r = self
-            .agent
-            .get(endpoint(url.as_str()))
-            .header("Authorization", format!("Bearer {}", self.token()?))
-            .call()
+            .request(url.as_str(), Some(self.token()?), None, Duration::from_secs(30))
             .map_err(|_| offline())?;
         match r.status().as_u16() {
             200..=299 => (),
@@ -109,15 +106,7 @@ impl Api<'_> {
                 if !Url::parse(target).is_ok_and(|u| trusted(&u)) {
                     return Err(offline());
                 }
-                let mut request = self.agent.get(endpoint(target));
-                if authorized {
-                    request = request.header("Authorization", format!("Bearer {token}"));
-                }
-                request
-                    .config()
-                    .timeout_global(Some(remaining))
-                    .build()
-                    .call()
+                self.request(target, authorized.then_some(token), None, remaining)
                     .map_err(|_| offline())
             },
         )

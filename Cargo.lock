@@ -94,6 +94,7 @@ version = "3.61.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
+ "brotli-decompressor",
  "chrono",
  "crypto_box",
  "flate2",
