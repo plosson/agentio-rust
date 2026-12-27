@@ -85,6 +85,7 @@ run_dev bun tests/plugin-refresh.ts
 run_dev bun tests/plugin-errors.ts
 run_dev bun tests/status.ts
 run_dev bun tests/status-changes.ts
+run_dev bun tests/imported-refresh.ts
 run_dev bun tests/offline-status.ts
 run_dev bun tests/profile-probes.ts
 run_dev bun tests/daemon-health.ts

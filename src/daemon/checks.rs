@@ -144,6 +144,7 @@ impl Report {
             })?;
             Ok(Step::Validate(worker, forced))
         };
+        let selected = self.report["services"][svc][*index].get("profile");
         let result = match std::mem::replace(&mut self.step, Step::Start) {
             Step::Start => {
                 if keepalive.busy(svc, id)
@@ -166,7 +167,7 @@ impl Report {
                             refresh::Job::start_with(
                                 home,
                                 svc.clone(),
-                                id.clone(),
+                                selected.cloned(),
                                 Refresh::Local,
                                 state.admin.runtime.clone(),
                             )?,
@@ -190,7 +191,7 @@ impl Report {
             },
             Step::Exchange(mut job, previous) => {
                 if let Some((_, old, def)) = &previous {
-                    crate::lifecycle::ensure_current(data, svc, id, old, def)?;
+                    crate::lifecycle::ensure_selected(data, svc, id, selected, old, def)?;
                 }
                 job.advance(data, cat, json);
                 let password = state
@@ -241,7 +242,7 @@ impl Report {
                         refresh::Job::start_with(
                             home,
                             svc.clone(),
-                            id.clone(),
+                            selected.cloned(),
                             Refresh::Forced,
                             state.admin.runtime.clone(),
                         )?,

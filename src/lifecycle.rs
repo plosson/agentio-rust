@@ -141,11 +141,24 @@ pub fn ensure_current(
     old: &Value,
     definition: &Value,
 ) -> Result<()> {
+    ensure_selected(data, svc, name, Some(&Value::from(name)), old, definition)
+}
+
+// The credential map uses JS property keys, while an imported profile's
+// identity is its original JSON name. Check both across an unlocked exchange.
+pub(crate) fn ensure_selected(
+    data: &Value,
+    svc: &str,
+    name: &str,
+    selected: Option<&Value>,
+    old: &Value,
+    definition: &Value,
+) -> Result<()> {
     if data["credentials"][svc][name] != *old
         || data["config"]["mcp"][svc] != *definition
         || !crate::google::items(&data["config"]["profiles"], svc)
             .iter()
-            .any(|e| crate::vault::name(e) == Some(name))
+            .any(|e| crate::vault::name_value(e) == selected)
     {
         return Err(Error("API_ERROR", "Profile changed during refresh".into()));
     }
@@ -182,6 +195,17 @@ pub fn update(
     cat: &Value,
     policy: Refresh,
 ) -> Result<bool> {
+    update_selected(store, service, name, Some(&Value::from(name)), cat, policy)
+}
+
+pub(crate) fn update_selected(
+    store: &mut crate::store::Store,
+    service: &str,
+    name: &str,
+    selected: Option<&Value>,
+    cat: &Value,
+    policy: Refresh,
+) -> Result<bool> {
     use std::fs::TryLockError;
     if !supported(service, &store.data, cat) {
         return Ok(false);
@@ -195,7 +219,7 @@ pub fn update(
             let prior = store.data["credentials"][service][name].clone();
             store.outside_lock(|| Ok(lock.lock()?))?;
             let current = &store.data["credentials"][service][name];
-            ensure_current(&store.data, service, name, current, &definition)?;
+            ensure_selected(&store.data, service, name, selected, current, &definition)?;
             if !crate::vault::credential_present(current) {
                 return Err(plugins::no_credentials(service, name));
             }
@@ -210,7 +234,7 @@ pub fn update(
         return Err(plugins::no_credentials(service, name));
     }
     let next = store.outside_lock(|| exchange(service, name, &old, &definition, cat, policy))?;
-    ensure_current(&store.data, service, name, &old, &definition)?;
+    ensure_selected(&store.data, service, name, selected, &old, &definition)?;
     let Some(next) = next else { return Ok(false) };
     store.data["credentials"][service][name] = next;
     store.save()?;

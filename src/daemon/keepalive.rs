@@ -23,7 +23,10 @@ fn hours(raw: &str, json: bool) -> f64 {
     if clamped != value {
         super::log(
             json,
-            &format!("AGENTIO_KEEPALIVE_HOURS={value} is outside 1-336, using {clamped}"),
+            &format!(
+                "AGENTIO_KEEPALIVE_HOURS={} is outside 1-336, using {clamped}",
+                crate::cli::decimal_string(value)
+            ),
         )
     }
     clamped
@@ -40,7 +43,7 @@ fn report(json: bool, message: &str) {
 
 #[derive(Default)]
 struct Pass {
-    queue: VecDeque<(String, String)>,
+    queue: VecDeque<(String, Option<Value>)>,
     refreshed: usize,
     fresh: usize,
     skipped: usize,
@@ -53,14 +56,11 @@ impl Pass {
         let mut pass = Self::default();
         if let Some(profiles) = data["config"]["profiles"].as_object() {
             for svc in vault::service_order(profiles, order) {
-                for name in profiles[svc]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(vault::name)
-                {
-                    if vault::has_stored(data, svc, name) {
-                        pass.queue.push_back((svc.clone(), name.to_owned()));
+                for entry in profiles[svc].as_array().into_iter().flatten() {
+                    let name = vault::profile_label(entry);
+                    if vault::has_stored(data, svc, &name) {
+                        pass.queue
+                            .push_back((svc.clone(), vault::name_value(entry).cloned()));
                     } else {
                         pass.skipped += 1;
                     }
@@ -176,7 +176,8 @@ impl Keepalive {
                 Err(e) => pass.failure(state.json, &profile, e.into_error().0),
             }
         }
-        while let Some((svc, id)) = pass.queue.pop_front() {
+        while let Some((svc, selected)) = pass.queue.pop_front() {
+            let id = vault::name_label(selected.as_ref());
             if !vault::has_stored(data, &svc, &id) {
                 pass.failure(state.json, &format!("{svc}/{id}"), "AUTH_FAILED");
                 continue;
@@ -191,14 +192,14 @@ impl Keepalive {
                 || state.checks.busy(&svc, &id)
                 || request.is_some_and(|r| Job::conflicts(&svc, &id, r))
             {
-                pass.queue.push_front((svc, id));
+                pass.queue.push_front((svc, selected));
                 return changed;
             }
             let profile = format!("{svc}/{id}");
             match Job::start_with(
                 home,
                 svc,
-                id,
+                selected,
                 crate::lifecycle::Refresh::Hub,
                 state.admin.runtime.clone(),
             ) {

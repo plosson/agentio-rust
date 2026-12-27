@@ -120,8 +120,15 @@ pub(crate) fn validation_info(result: Result<Option<Value>>) -> Value {
         Err(err) => failure(err),
     }
 }
-fn check_profile(id: &str, name: &str, a: &Args, cat: &Value, source: Source<'_>) -> Result<Value> {
-    use crate::lifecycle::{Refresh, ensure_current, update};
+fn check_profile(
+    id: &str,
+    name: &str,
+    selected: Option<&Value>,
+    a: &Args,
+    cat: &Value,
+    source: Source<'_>,
+) -> Result<Value> {
+    use crate::lifecycle::{Refresh, ensure_selected, update_selected};
     let plugin = crate::plugins::lookup(id);
     let external = cat["external"][id]["spec"]["profile"].is_object();
     let mcp = if plugin.is_none()
@@ -160,8 +167,8 @@ fn check_profile(id: &str, name: &str, a: &Args, cat: &Value, source: Source<'_>
     }
     let refresh = |policy, credentials: &mut Value| -> Result<bool> {
         let mut current = snapshot.reopen()?;
-        ensure_current(&current.data, id, name, credentials, definition)?;
-        if !update(&mut current, id, name, cat, policy)? {
+        ensure_selected(&current.data, id, name, selected, credentials, definition)?;
+        if !update_selected(&mut current, id, name, selected, cat, policy)? {
             return Ok(false);
         }
         *credentials = current.data["credentials"][id][name].clone();
@@ -252,7 +259,7 @@ fn collect(
                     };
                     session_validation((session.health)(home, name, hub))
                 } else {
-                    checked(check_profile(id, name, a, cat, source))?
+                    checked(check_profile(id, name, row.get("profile"), a, cat, source))?
                 };
                 apply(&mut row, &result);
             }

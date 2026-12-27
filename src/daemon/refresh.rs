@@ -7,6 +7,7 @@ use std::thread::JoinHandle;
 pub(super) struct Job {
     pub service: String,
     pub name: String,
+    selected: Option<Value>,
     work: Work,
     runtime: crate::external::Runtime,
 }
@@ -103,19 +104,21 @@ impl Job {
         name: String,
         runtime: crate::external::Runtime,
     ) -> Result<Self> {
-        Self::start_with(home, service, name, Refresh::Hub, runtime)
+        Self::start_with(home, service, Some(name.into()), Refresh::Hub, runtime)
     }
     pub fn start_with(
         home: &Path,
         service: String,
-        name: String,
+        selected: Option<Value>,
         policy: Refresh,
         runtime: crate::external::Runtime,
     ) -> Result<Self> {
+        let name = vault::name_label(selected.as_ref()).into_owned();
         let lock = crate::lifecycle::profile_lock(home, &service, &name)?;
         Ok(Self {
             service,
             name,
+            selected,
             runtime,
             work: Self::acquire(lock, policy),
         })
@@ -168,6 +171,14 @@ impl Job {
         // The registry can change while a job waits for another process.
         // Never fall back to handing out a grant for a removed plugin.
         if !vault::credential_present(&old) || !Self::supported(&service, data, extensions) {
+            return Err(Error("API_ERROR", "Profile changed during refresh".into()));
+        }
+        // A waiter may now see a different imported name with the same
+        // credential key. Never exchange that profile's token.
+        if !crate::google::items(&data["config"]["profiles"], &service)
+            .iter()
+            .any(|entry| vault::name_value(entry) == self.selected.as_ref())
+        {
             return Err(Error("API_ERROR", "Profile changed during refresh".into()));
         }
         let (svc, id) = (service, name);
@@ -252,7 +263,14 @@ impl Job {
             return Ok(false);
         };
         let mut store = writer.ok_or_else(|| config("Missing refresh writer"))?;
-        crate::lifecycle::ensure_current(&store.data, svc, name, &old, &definition)?;
+        crate::lifecycle::ensure_selected(
+            &store.data,
+            svc,
+            name,
+            self.selected.as_ref(),
+            &old,
+            &definition,
+        )?;
         store.data["credentials"][svc][name] = next;
         store.save()?;
         *data = store.data;
