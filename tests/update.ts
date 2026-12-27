@@ -100,6 +100,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.endsWith("/agentio-"+platform))return new Response(cliBytes());
   if(path.endsWith("/agentio-session-"+platform)){
+    // Simulate an independent package manager that does not take the
+    // updater's directory lock while the second asset is in flight.
+    if(mode==="replace-cli"){
+      rmSync(exe);
+      writeFileSync(exe,"other cli",{mode:0o750});
+    }
+    if(mode==="edit-worker")writeFileSync(worker,"other session");
+    if(mode==="delete-worker")rmSync(worker);
+    if(mode==="add-worker")writeFileSync(worker,"new session",{mode:0o700});
     if(mode==="gone")return new Response("",{status:404});
     return new Response(mode==="corrupt"?"corrupt":workerBytes());
   }
@@ -228,6 +237,23 @@ try{
   });
   await terminal("yes\r",async()=>{writeFileSync(worker,"changed worker")});
   await terminal("yes\r",async()=>{rmSync(worker)});
+  for(mode of ["replace-cli","edit-worker","delete-worker","add-worker"]){
+    for(const automatic of [false,true]){
+      reset();
+      if(mode==="add-worker")rmSync(worker);
+      const result=await run(automatic?[]:["update","--yes"]);
+      assert.equal(result.code,automatic?0:5,mode+" "+result.err);
+      assert.match(result.err,/Installation changed while checking for updates/);
+      assert(!result.err.includes("Installing update"));
+      assert.equal(requests.filter(r=>r.path.includes("/download/")).length,2);
+      assert.equal(read(exe),mode==="replace-cli"?"other cli":"old cli");
+      if(mode==="delete-worker")assert(!existsSync(worker));
+      else assert.equal(read(worker),mode==="edit-worker"?"other session":mode==="add-worker"?"new session":"old session");
+      assert(!existsSync(lock));
+      assert(!readdirSync(home).some(name=>name.startsWith(".agentio-update-")));
+    }
+  }
+  mode="";
   reset();
   let count=0;
   const check=["update","--check"];

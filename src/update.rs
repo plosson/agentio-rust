@@ -217,7 +217,8 @@ fn replace(exe: &Path, cli: TempPath, worker: TempPath) -> Result<()> {
     }
     Ok(())
 }
-fn install(exe: &Path, release: &Value) -> Result<()> {
+fn install(installation: &Installation, release: &Value) -> Result<()> {
+    let exe = &installation.exe;
     let staging = paths::private_tempdir_in(exe.parent().unwrap(), ".agentio-update-")?;
     let dir = staging.path();
     let download = |bin: &str| {
@@ -232,6 +233,9 @@ fn install(exe: &Path, release: &Value) -> Result<()> {
     let expected = tag.strip_prefix('v').unwrap_or(tag);
     check_binary(dir, &cli, "agentio", expected)?;
     check_binary(dir, &worker, "agentio-session", expected)?;
+    // The lock only coordinates agentio updaters. A separate installer
+    // may have changed either path during the downloads or startup probes.
+    installation.ensure_unchanged()?;
     eprintln!("Installing update...");
     replace(exe, cli, worker)
 }
@@ -283,11 +287,16 @@ impl Installation {
         Ok(Self { exe, cli, worker })
     }
 
-    fn lock(&self) -> Result<fs::File> {
-        let guard = lock(self.exe.parent().unwrap())?;
+    fn ensure_unchanged(&self) -> Result<()> {
         if &Self::capture()? != self {
             return Err(Self::changed());
         }
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<fs::File> {
+        let guard = lock(self.exe.parent().unwrap())?;
+        self.ensure_unchanged()?;
         Ok(guard)
     }
 }
@@ -340,7 +349,7 @@ pub fn run(a: &Args) -> Result<()> {
     }
     let installation = installation?;
     let _lock = installation.lock()?;
-    if let Err(e) = install(&installation.exe, &assets) {
+    if let Err(e) = install(&installation, &assets) {
         eprintln!(
             "\nAutomatic update failed. You can update manually:\n\n  https://github.com/plosson/agentio-rust/releases\n"
         );
@@ -452,7 +461,7 @@ fn automatic(home: &Path) -> Result<()> {
     let Ok(_guard) = installation.lock() else {
         return Ok(());
     };
-    let exe = installation.exe;
+    let exe = &installation.exe;
     let dir = exe.parent().unwrap();
     let now = chrono::Utc::now().timestamp_millis();
     let file = home.join("update-check.json");
@@ -488,19 +497,19 @@ fn automatic(home: &Path) -> Result<()> {
     }
     let assets = release.assets()?;
     let worker = exe.with_file_name("agentio-session");
-    let previous_cli = Previous::capture(&exe)?;
+    let previous_cli = Previous::capture(exe)?;
     let previous_worker = Previous::capture(&worker)?;
     eprintln!("Updating agentio {CURRENT} -> {tag}...");
-    install(&exe, &assets)?;
+    install(&installation, &assets)?;
     drop(check_lock);
     eprintln!("Updated agentio to {tag}");
-    let launch = std::process::Command::new(&exe)
+    let launch = std::process::Command::new(exe)
         .env("AGENTIO_AUTO_UPDATED", "1")
         .args(env::args_os().skip(1))
         .exec();
     // exec only returns on failure. Restore both paths under the installation
     // lock before continuing the requested command in the original process.
-    let cli_result = previous_cli.restore(&exe);
+    let cli_result = previous_cli.restore(exe);
     let worker_result = previous_worker.restore(&worker);
     if let Err(e) = cli_result.and(worker_result) {
         return Err(api(format!(
