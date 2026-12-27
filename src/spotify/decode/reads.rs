@@ -136,6 +136,11 @@ pub(super) fn selection(path: &str, query: &str) -> Option<Shape> {
             let group = parts.next()?;
             let _id = parts.next()?;
             match (group, parts.next()) {
+                ("playlists", Some("images")) => Rows(&[
+                    ("width", Display),
+                    ("height", Display),
+                    ("url", Display),
+                ]),
                 ("playlists", Some("items")) => page!(ENTRY),
                 ("artists", Some("albums")) => page!(ALBUM),
                 ("albums", Some("tracks")) => page!(TRACK),

@@ -49,6 +49,17 @@ pub(crate) fn read_fields(
     read_fields_from(reader, limit, source, fields)
 }
 
+/// Project top-level arrays with the same wire and retained-data limits as objects.
+pub(crate) fn read_rows(
+    body: &mut ureq::Body,
+    limit: u64,
+    source: &str,
+    fields: Selection,
+) -> Result<Bytes> {
+    let reader = body.with_config().limit(limit * 4).reader();
+    read_selected(reader, limit, source, Pick::Rows(fields))
+}
+
 /// Allow a provider to inspect bytes that projection will discard.
 /// The reader must enforce the decoded wire limit before projection.
 pub(crate) fn read_fields_from(
@@ -242,7 +253,11 @@ impl<'de> Visitor<'de> for Fields<'_> {
 
 fn project(input: impl Read, pick: Pick<'_>, limit: usize) -> serde_json::Result<Bytes> {
     let mut decoder = serde_json::Deserializer::from_reader(input);
-    let data = (&mut decoder).deserialize_map(Fields { pick, limit })?;
+    let visitor = Fields { pick, limit };
+    let data = match pick {
+        Pick::Rows(_) => (&mut decoder).deserialize_seq(visitor)?,
+        _ => (&mut decoder).deserialize_map(visitor)?,
+    };
     decoder.end()?;
     Ok(data)
 }
@@ -300,4 +315,28 @@ fn nested_projection_keeps_rows_and_checks_the_complete_envelope() {
     assert_eq!(*read(&wrong).unwrap(), br#"{"files":{"unexpected":1}}"#);
     let repeated = format!(r#"{{"files":[{}]}}"#, vec![r#"{"id":1}"#; 20].join(","));
     assert!(read(&repeated).is_err());
+}
+
+#[test]
+fn oversized_arrays_validate_all_rows_and_trailing_data() {
+    let extract = |raw: &str| {
+        let mut body = ureq::Body::builder().data(raw.as_bytes().to_vec());
+        read_rows(&mut body, 48, "Spotify", &[("url", Shape::Display)])
+    };
+    let row = r#"{"extra":"abcdefghijklmnopqrstuvwxyz","url":"cover"}"#;
+    let valid = format!("[{row},null,{row}]");
+    assert_eq!(
+        *extract(&valid).unwrap(),
+        br#"[{"url":"cover"},null,{"url":"cover"}]"#
+    );
+    for raw in [
+        format!("[{row},"),
+        format!("[{row},{{\"ignored\":[}}]"),
+        format!("{valid}[]"),
+        format!("[{row},{row},{row}]"),
+        format!("[{{\"url\":\"{}\"}}]", "x".repeat(200)),
+        row.to_owned(),
+    ] {
+        assert!(extract(&raw).is_err());
+    }
 }

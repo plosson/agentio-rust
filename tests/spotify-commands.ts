@@ -237,6 +237,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     calls.at(-1).accept=req.headers.get("accept");
     if(req.method==="PUT")return new Response(null,{status:202});
     if(mode.startsWith("compressed/"))return Response.json([{url:images.url.origin+"/"+mode}]);
+    if(mode==="cover-large"||mode==="cover-deep"){
+      const extra=mode==="cover-large"?'"'+"x".repeat(32*1024*1024)+'"':"[".repeat(600)+"0"+"]".repeat(600);
+      const url=JSON.stringify(images.url.origin+"/cover");
+      return new Response('[{"extra":'+extra+',"url":'+url+',"width":64,"height":48},{"url":"smaller","width":1e400}]',
+        {headers:{"Content-Type":"application/json"}});
+    }
     if(mode.startsWith("art:"))return Response.json(JSON.parse(mode.slice(4)));
     if(mode==="cover-cut")return Response.json([{url:broken.origin+"/art"}]);
     if(mode==="cover-reset")return Response.json([{url:"http://127.0.0.1:"+reset.port+"/art"}]);
@@ -378,7 +384,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   const program=new Command();
   const output=argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
   const previous=Buffer.from("old, longer cover bytes");
-  const preserve=["cover-cut","cover-reset","cover-loop","cover-refused","no-cover"].includes(scenario);
+  const preserve=(!!output&&scenario.startsWith("art:"))||["cover-cut","cover-reset","cover-loop","cover-refused","no-cover"].includes(scenario);
   const seed=()=>{if(output && (scenario==="redirect"||scenario.startsWith("compressed/")||preserve))writeFileSync(output,previous)};
   seed();
   registerSpotifyCommands(program);
@@ -434,6 +440,10 @@ async function check(argv:string[],scenario="",input="",ro=false){
       assert.equal(requests.at(-1).auth,"Bearer fixture-bearer");
     }
     if(scenario==="move-cross")assert.equal(requests.at(-1).auth,null);
+    if(scenario==="cover-deep"||scenario==="cover-large"){
+      assert.equal(requests.filter(r=>r.path.endsWith("/images")).length,1);
+      if(!output)assert.equal(actual,"64x48  "+images.url.origin+"/cover\nInfinityx?  smaller\n");
+    }
     if(scenario==="cover-cross")assert.equal(requests.at(-1).path,"/art-raw");
     if(scenario==="move-loop")assert.equal(requests.length,127);
     if(scenario==="move-retry")assert.equal(requests.length,4);
@@ -481,7 +491,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
       assert.deepEqual(existsSync(output)?readFileSync(output):undefined,downloaded);
       const expectedBytes=preserve?previous:
         scenario.startsWith("compressed/")?(scenario.endsWith("/empty")?Buffer.alloc(0):coverBytes):
-        scenario==="expired"?Buffer.from("Expired"):["cover","redirect","cover-cross","cover-chain"].includes(scenario)?coverBytes:undefined;
+        scenario==="expired"?Buffer.from("Expired"):["cover","cover-deep","cover-large","redirect","cover-cross","cover-chain"].includes(scenario)?coverBytes:undefined;
       assert.deepEqual(downloaded,expectedBytes);
       assert(requests.filter(r=>!r.path.startsWith("/playlists/")).every(r=>r.auth===null));
       if(downloaded)rmSync(output);
@@ -939,6 +949,19 @@ try{
   writeFileSync(cover,Buffer.from([1,2,3]));
   for(const art of [{},{items:[]},42,false,"art",[null],[{url:"first",width:20},null],[{}, {width:0,height:false,url:null}]])
     await check(["playlist","cover",list],"art:"+JSON.stringify(art));
+  for(const key of ["width","height","url"]){
+    for(const bad of [unprintable,[unprintable]]){
+      const art=[{url:"first",width:20},{url:"second",[key]:bad},{url:"last"}];
+      await check(["playlist","cover",list],"art:"+JSON.stringify(art));
+    }
+  }
+  for(const art of [[null],[{}],[{url:false}],[{url:""},{url:"later"}]]){
+    await check(["playlist","cover",list,"--output",dir+"/download.jpg"],"art:"+JSON.stringify(art),"",true);
+  }
+  for(const scenario of ["cover-deep","cover-large"]){
+    await check(["playlist","cover",list],scenario);
+    await check(["playlist","cover",list,"--output",dir+"/download.jpg"],scenario,"",true);
+  }
   for(const mode of ["cover","redirect","cover-cross","cover-chain","expired","no-cover","cover-refused","cover-reset","cover-cut","cover-loop"])await check(["playlist","cover",list,"--output",dir+"/download.jpg"],mode,"",true);
   await check(["playlist","cover",list,"--output",dir+"/absent/cover.jpg"],"missing-parent");
   for(const codec of Object.keys(codecs)){

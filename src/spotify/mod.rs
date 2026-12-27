@@ -273,10 +273,13 @@ impl Api<'_> {
                 return Err(err);
             }
             let bytes = match selection.as_ref() {
-                Some(services::fields::Shape::Object(fields)) => {
+                Some(Shape::Object(fields)) => {
                     response::read_fields(response.body_mut(), LIMIT, "Spotify", fields)?
                 }
-                Some(services::fields::Shape::Acknowledgement) => {
+                Some(Shape::Rows(fields)) => {
+                    response::read_rows(response.body_mut(), LIMIT, "Spotify", fields)?
+                }
+                Some(Shape::Acknowledgement) => {
                     response::read_object(response.body_mut(), LIMIT, "Spotify", &[])?
                 }
                 _ => services::response_bytes(response.body_mut(), LIMIT, "Spotify")?,

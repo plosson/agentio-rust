@@ -87,6 +87,11 @@ pub(super) fn run(ctx: &Context, api: &Api, source: &JsonDocument, playlist: &Va
     };
     for img in rows {
         decode::required(Some(img), "img.width")?;
+        // Template interpolation can fail on a single row after earlier
+        // covers have already been printed.
+        for key in ["width", "height", "url"] {
+            check_interpolation(&img[key])?;
+        }
         let dimension = |k: &str| {
             if img[k].is_null() {
                 "?".to_owned()
