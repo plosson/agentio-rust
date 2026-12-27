@@ -96,6 +96,13 @@ COPY --from=build /work/rust/target/release/agentio /usr/local/bin/agentio
 COPY tests/dashboard.py /work/dashboard.py
 CMD ["python3", "/work/dashboard.py"]
 
+# Run the pinned CLI and daemon against their Rust counterparts in Chromium.
+FROM ui-test AS ui-handoff
+COPY --from=reference /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=reference /work /work
+COPY tests/dashboard-start.py /work/dashboard-start.py
+CMD ["python3", "/work/dashboard-start.py"]
+
 FROM debian:trixie-slim AS runtime
 COPY --from=session /work/session/target/release/agentio-session /usr/local/bin/agentio-session
 COPY --from=build /work/rust/target/release/agentio /usr/local/bin/agentio

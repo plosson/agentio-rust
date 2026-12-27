@@ -100,6 +100,8 @@ The same suite runs 40 remote renewal attempts across both CLIs and both vault d
 
 ### Dashboard status
 
+[First-run dashboard checks](../tests/dashboard-start.py) open an empty vault in Chromium and compare all 33 setup dialogs and their copy buttons with the Bun command catalog. The Rust CLI adds Secrets and SQLite profiles to a Bun hub, then the suite repeats with the implementations reversed. The browser checks both profiles together, shows the repair command when the SQLite file is missing and retests after restoration. After an owner edits the description, the other daemon opens the same encrypted vault. Both CLIs verify the description, read-only flag, stored secret and SQLite query result.
+
 [Local dashboard checks](../tests/local-dashboard.ts) compare 20 ChatGPT, Claude, Secrets and SQLite profiles in a single encrypted vault. Both daemons run a report without validation, a full check, individual checks and another full report. The test compares the status rows, requests to a loopback OAuth provider and decrypted results. It checks that fresh grants stay unchanged, successful renewals persist and rejected renewals leave the original grant intact. The [Claude CLI comparison](../tests/claude.ts) also checks which credential variable reaches the simulated CLI for imported profiles.
 
 [WhatsApp session checks](../tests/session-api.ts) compare aggregate dashboard status and a single profile with missing session state. [Worker queue checks](../tests/session-queue.ts) exercise the Rust dashboard during an active session command.
