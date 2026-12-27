@@ -975,6 +975,64 @@ fn is_service_id(id: &str) -> bool {
     crate::plugins::identifier(id) && id != "constructor"
 }
 
+// Dashboard and remote profile writes share the same JSON envelope. Validate
+// every value, but only materialize the fields used by the requested change.
+// In particular, a rename takes precedence over description and flag edits.
+struct ProfileBody<'a>(HashMap<String, &'a serde_json::value::RawValue>);
+
+impl<'a> ProfileBody<'a> {
+    fn parse(text: &'a str) -> Result<Self> {
+        let invalid_json = |_| invalid("Body must be JSON");
+        if !text
+            .trim_start_matches([' ', '\t', '\r', '\n'])
+            .starts_with('{')
+        {
+            serde_json::from_str::<&serde_json::value::RawValue>(text).map_err(invalid_json)?;
+            return Err(invalid("Body must be a JSON object"));
+        }
+        // Keep the last occurrence, including an explicit null.
+        serde_json::from_str(text).map(Self).map_err(invalid_json)
+    }
+
+    fn string(&self, key: &str) -> Result<Option<String>> {
+        self.0
+            .get(key)
+            .map(|value| {
+                if !value.get().starts_with('"') {
+                    return Err(invalid(format!("{key} must be a string")));
+                }
+                serde_json::from_str(value.get()).map_err(|_| invalid("Body must be JSON"))
+            })
+            .transpose()
+    }
+
+    fn flag(&self, key: &str) -> Result<Option<bool>> {
+        self.0
+            .get(key)
+            .map(|value| match value.get() {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                _ => Err(invalid(format!("{key} must be true or false"))),
+            })
+            .transpose()
+    }
+
+    fn credentials(&self) -> Result<Value> {
+        if let Some(raw) = self.0.get("credentials")
+            && raw.get().starts_with('{')
+        {
+            // Credentials go into the vault in full. Never project or
+            // substitute their contents if the document cannot be stored.
+            let value =
+                parse_bounded(raw.get().as_bytes()).map_err(|_| invalid("Body must be JSON"))?;
+            if value.as_object().is_some_and(|fields| !fields.is_empty()) {
+                return Ok(value);
+            }
+        }
+        Err(invalid("credentials must be a non-empty object"))
+    }
+}
+
 enum ProfileWrite {
     Save {
         credentials: Value,
@@ -1003,24 +1061,21 @@ impl ProfileWrite {
                         "{svc} profiles are added by pairing\nSuggestion: Run: agentio {svc} profile add --profile {id}"
                     )));
                 }
-                let mut body = parse_object(req.body(), false)?;
-                let flag = |k: &str| body.get(k).map(|v| crate::keys::flag(k, v)).transpose();
-                let read_only = flag("readOnly")?;
-                let replace_only = flag("replaceOnly")?.unwrap_or(false);
-                if body["credentials"].as_object().is_none_or(|m| m.is_empty()) {
-                    return Err(invalid("credentials must be a non-empty object"));
-                }
+                let text = crate::services::fetch_text(req.body());
+                let body = ProfileBody::parse(&text)?;
+                let read_only = body.flag("readOnly")?;
+                let replace_only = body.flag("replaceOnly")?.unwrap_or(false);
                 Self::Save {
-                    credentials: body["credentials"].take(),
+                    credentials: body.credentials()?,
                     read_only,
                     replace_only,
                 }
             }
             "PATCH" => {
-                let mut body = parse_object(req.body(), false)?;
-                let Value::String(name) = body["name"].take() else {
-                    return Err(invalid("name must be a string"));
-                };
+                let text = crate::services::fetch_text(req.body());
+                let name = ProfileBody::parse(&text)?
+                    .string("name")?
+                    .ok_or_else(|| invalid("name must be a string"))?;
                 Self::Rename(name)
             }
             "DELETE" => Self::Delete,

@@ -303,6 +303,29 @@ async function exercise(cmd:string[]){
     await request("profiles/secrets/moved","DELETE");
     assert.equal((await request(api+"secrets/moved","PUT",replacement)).code,"PROFILE_NOT_FOUND");
     const one="profiles/secrets/one";
+    // A profile write can include metadata from another client. Validate
+    // the whole document, then read the fields used for this operation.
+    const deep="[".repeat(540)+"0"+"]".repeat(540);
+    for(const extra of [deep,"1e400",'"\\udfff"']){
+      await request(one,"PATCH",Buffer.from('{"description":" first ","extra":'+extra+'}'));
+      await request(one,"PATCH",Buffer.from('{"description":'+extra+',"description":"second","readOnly":true}'));
+      await request(one,"PATCH",Buffer.from('{"name":"one","description":'+extra+'}'));
+      await request(one,"PATCH",Buffer.from('{"readOnly":'+extra+'}'));
+      if(!extra.startsWith('"')){
+        await request(one,"PATCH",Buffer.from('{"name":'+extra+'}'));
+        await request(one,"PATCH",Buffer.from('{"description":'+extra+'}'));
+      }
+      await request(api+"secrets/flag","PATCH",Buffer.from('{"name":"flag","extra":'+extra+'}'));
+      await request(api+"secrets/flag","PUT",Buffer.from('{"extra":'+extra+',"replaceOnly":true,"credentials":{"values":{"LABEL":"saved"}}}'));
+      await request(api+"secrets/flag","PUT",Buffer.from('{"readOnly":'+extra+',"credentials":{"values":{}}}'));
+    }
+    await request(one,"PATCH",Buffer.from('{"description":"ignored","extra":'+deep+',}'));
+    await request(one,"PATCH",Buffer.from('{"description":"ignored"} true'));
+    await request(one,"PATCH",Buffer.from(deep));
+    await request(api+"secrets/flag","PUT",Buffer.from('{"credentials":{"values":{}},"extra":[0,]}'));
+    const afterEdit=JSON.parse(await decryptVault(readFileSync(path,"utf8"),phrase));
+    assert.equal(afterEdit.credentials.secrets.flag.values.LABEL,"saved");
+    assert.equal(afterEdit.config.profiles.secrets.find(p=>p.name==="one").description,"second");
     // Send raw bytes to exercise Request.json() rather than the test client's encoder.
     const bom=Buffer.from("\ufeff");
     const patch=Buffer.from(JSON.stringify({description:"with BOM"}));
@@ -321,11 +344,11 @@ async function exercise(cmd:string[]){
       await request(one,"PATCH",body);
     await request("profiles/secrets/absent","PATCH",{name:"/"});
     await request("profiles/secrets/two","PATCH",{readOnly:true});
-    await request(one,"PATCH",{name:"new name",readOnly:23});
+    await request(one,"PATCH",Buffer.from('{"name":"new name","readOnly":23,"description":'+deep+'}'));
     await request("profiles");
     await request("profiles/secrets/new%20name/status");
     assert.deepEqual(history(),["new name","two"]);
-    await request(api+"secrets/new%20name","PATCH",{name:"via-hub"});
+    await request(api+"secrets/new%20name","PATCH",Buffer.from('{"name":"via-hub","extra":'+deep+'}'));
     assert.deepEqual(history(),["two","via-hub"]);
     await request(api+"secrets/via-hub","PATCH",{name:"new name"});
     for(const name of ["secrets/stray","secrets/two","secrets/two","uninstalled/retired"])

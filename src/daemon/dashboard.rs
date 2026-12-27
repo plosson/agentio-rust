@@ -106,27 +106,22 @@ pub(super) enum Change {
 }
 
 impl Change {
-    pub fn patch(body: Value) -> Result<Self> {
-        if let Some(to) = body.get("name") {
-            let to = to
-                .as_str()
-                .ok_or_else(|| invalid("name must be a string"))?;
-            crate::profiles::validate(to)?;
-            return Ok(Self::Rename(to.into()));
+    pub fn patch(bytes: &[u8]) -> Result<Self> {
+        let text = crate::services::fetch_text(bytes);
+        let body = ProfileBody::parse(&text)?;
+        if let Some(to) = body.string("name")? {
+            crate::profiles::validate(&to)?;
+            return Ok(Self::Rename(to));
         }
-        let description = body
-            .get("description")
-            .map(|v| {
-                v.as_str()
-                    .ok_or_else(|| invalid("description must be a string"))
-            })
+        let description = body.string("description")?;
+        let read_only = body.flag("readOnly")?;
+        if description.is_none() && read_only.is_none() {
+            return Err(invalid("readOnly must be true or false"));
+        }
+        let description = description
+            .as_deref()
+            .map(crate::profiles::description)
             .transpose()?;
-        let read_only = if description.is_none() || body.get("readOnly").is_some() {
-            Some(crate::keys::flag("readOnly", &body["readOnly"])?)
-        } else {
-            None
-        };
-        let description = description.map(crate::profiles::description).transpose()?;
         Ok(Self::Update {
             read_only,
             description: description.map(str::to_owned),

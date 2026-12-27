@@ -554,7 +554,7 @@ impl Admin {
                 return self.check(sid, current, cat, true, Some((&svc, &id)));
             }
             let change = match (method.as_str(), action) {
-                ("PATCH", None) => dashboard::Change::patch(read(req)?)?,
+                ("PATCH", None) => dashboard::Change::patch(req.body())?,
                 ("DELETE", None) => dashboard::Change::Delete,
                 _ => return Err(Error("NOT_FOUND", "Not found".into())),
             };
