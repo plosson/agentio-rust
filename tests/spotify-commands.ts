@@ -109,6 +109,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const metadata="[".repeat(620)+"1"+"]".repeat(620);
     return new Response('{"metadata":'+metadata+',"total":101,"items":'+JSON.stringify(items)+'}',{headers:{"content-type":"application/json"}});
   }
+  if(path==="/me" && mode.startsWith("identity:")){
+    const field=mode.slice(9);
+    const large="x".repeat(32*1024*1024);
+    const data={id:"owner",display_name:"Demo",uri:"spotify:user:owner",external_urls:{spotify:"https://site.test/user"}};
+    return Response.json({...data,[field]:field==="external_urls"?{spotify:large}:large});
+  }
   if(mode==="large-details"){
     const details=path==="/me"?{id:"owner",display_name:"Demo",uri:"spotify:user:owner",external_urls:{spotify:"https://open.spotify.com/user/owner"}}:{devices};
     return Response.json({extra:"x".repeat(32*1024*1024),...details});
@@ -445,6 +451,8 @@ async function checkValidation(){
     ["-270000-01-02",""],["+270000-01-02",""],["+275760-09-13T00:00:00.000Z",""],["+275760-09-13T00:00:00.000Z","forbidden"],
     ["2020-01-01",""],["2020-02-01T04:30:12",""],["2020-02-01T04:30:12+0230",""],
     ...malformedJson.map(mode=>[now,mode]),
+    [now,"identity:uri"],[warn,"identity:external_urls"],
+    [now,'json:{"id":1e400}'],[warn,'json:{"id":"owner","display_name":[1e400,-1e400]}'],
     [now,"refused"],[now,"reset"],[now,"json:"],[now,"json:{"],[now,"json:bad"],[now,"json:<html>"],["invalid",""],["invalid","forbidden"],["",""]]){
     mode=scenario;
     const expected=await new SpotifyClient({...credentials(),authorizedAt}).validate();
@@ -461,6 +469,11 @@ async function checkValidation(){
   }
 }
 try{
+  // Ownership checks need only the account ID, even when /me also returns links.
+  for(const field of ["uri","external_urls","display_name"]){
+    await check(["playlist","list","--owned","--json"],"identity:"+field);
+    await check(["library","search","song","--type","tracks","--in-playlists","--json"],"identity:"+field);
+  }
   // Check playlist identity, export formatting and the exact request
   // bodies sent back to the provider when a snapshot spans batches.
   {

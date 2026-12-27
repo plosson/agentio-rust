@@ -2,11 +2,14 @@
 use super::*;
 // Only these two fields are stored or used to label a status check.
 // Keep unrelated URI and link data out of the credential decoder.
-fn identity(api: &Api) -> Result<Value> {
-    use services::fields::Shape::{Keep, Object};
-    let user = api.send("GET", "/me", None, |_, raw| {
-        decode::response(Some(Object(&[("id", Keep), ("display_name", Keep)])), raw)
-    })?;
+fn identity(api: &Api, fields: services::fields::Fields) -> Result<Value> {
+    let user = api.send_as(
+        "GET",
+        "/me",
+        None,
+        Some(Shape::Object(fields)),
+        decode::response,
+    )?;
     Api::nonempty("GET", "/me", user)
 }
 
@@ -232,7 +235,10 @@ fn signin(client: &str, ro: bool, manual: bool, setup: bool) -> Result<Value> {
         }
         eprintln!("Validating access...")
     }
-    let user = identity(&Api::new(&c))?;
+    let user = identity(
+        &Api::new(&c),
+        &[("id", Shape::Keep), ("display_name", Shape::Keep)],
+    )?;
     if let Some(id) = user.get("id") {
         c["userId"] = id.clone()
     }
@@ -358,7 +364,12 @@ pub(super) fn validate_with(api: &Api, c: &Value) -> Result<String> {
             ),
         ));
     }
-    let v = identity(api)?;
+    // Status renders these fields as text. It never saves the display
+    // conversion into credentials or uses it to compare account IDs.
+    let v = identity(
+        api,
+        &[("id", Shape::Display), ("display_name", Shape::Display)],
+    )?;
     let expires = end?;
     let label = expires.iso()?;
     let mut name = display_name(&v)

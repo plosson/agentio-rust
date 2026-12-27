@@ -542,7 +542,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
     if matches!(op, "list" | "find") {
         let me = if op == "list" {
             paging(a)?;
-            doc.take_projected(api.document("/me")?)
+            doc.take_projected(api.owner()?)
         } else {
             eprintln!("Fetching playlists…");
             Value::Null
@@ -860,7 +860,7 @@ fn library_search(api: &Api, a: &Args) -> Result<JsonDocument> {
             }
         }
         if nested {
-            let me = doc.take_projected(api.document("/me")?);
+            let me = doc.take_projected(api.owner()?);
             for p in items(&v, "items")
                 .iter()
                 .filter(|p| js_truthy(&p["collaborative"]) || owned_by(p, &me))

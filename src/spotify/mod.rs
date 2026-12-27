@@ -7,7 +7,7 @@ mod decode;
 mod errors;
 mod output;
 mod player;
-use crate::services::response;
+use crate::services::{fields::Shape, response};
 fn fold(s: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
     s.nfd()
@@ -88,7 +88,28 @@ impl Api<'_> {
     }
 
     fn projected(&self, method: &str, path: &str, body: Option<&str>) -> Result<JsonDocument> {
-        let doc = self.send(method, path, body, |shape, raw| {
+        self.projected_as(method, path, body, decode::selection(method, path))
+    }
+
+    fn owner(&self) -> Result<JsonDocument> {
+        // Keep the ID in the lossless JSON representation for comparison
+        // with playlist owners, even if a name or link is unusable.
+        self.projected_as(
+            "GET",
+            "/me",
+            None,
+            Some(Shape::Object(&[("id", Shape::Keep)])),
+        )
+    }
+
+    fn projected_as(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        shape: Option<Shape>,
+    ) -> Result<JsonDocument> {
+        let doc = self.send_as(method, path, body, shape, |shape, raw| {
             JsonDocument::project(raw, |safe| decode::response(shape, safe))
         })?;
         if doc.value.is_null() && !(method == "GET" && path == "/me/player") {
@@ -128,6 +149,16 @@ impl Api<'_> {
         path: &str,
         body: Option<&str>,
         decode: impl FnOnce(Option<services::fields::Shape>, &str) -> serde_json::Result<T>,
+    ) -> Result<T> {
+        self.send_as(method, path, body, decode::selection(method, path), decode)
+    }
+    fn send_as<T: From<Value>>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        selection: Option<Shape>,
+        decode: impl FnOnce(Option<Shape>, &str) -> serde_json::Result<T>,
     ) -> Result<T> {
         let url = format!("{}{path}", self.base);
         #[cfg(test)]
@@ -187,12 +218,12 @@ impl Api<'_> {
             // The 429 body distinguishes an exhausted quota from a temporary
             // throttle. If it is incomplete, do not replay a possible write.
             let shape = if (200..300).contains(&status) {
-                decode::selection(method, path)
+                selection.as_ref()
             } else {
                 None
             };
             const LIMIT: u64 = 32 * 1024 * 1024;
-            let bytes = match &shape {
+            let bytes = match shape {
                 Some(services::fields::Shape::Object(fields)) => {
                     response::read_fields(response.body_mut(), LIMIT, "Spotify", fields)?
                 }
@@ -232,7 +263,7 @@ impl Api<'_> {
             }
             // A provider can include an overflowing number in metadata
             // alongside a usable result, even in a text/plain response.
-            return match decode(shape, &raw) {
+            return match decode(selection, &raw) {
                 Ok(value) => Ok(value),
                 Err(_) if !json_response => Ok(Value::String(raw.into_owned()).into()),
                 Err(err) => Err(errors::invalid_response(&raw, &err, self.token)),

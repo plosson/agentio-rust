@@ -94,6 +94,12 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(scenario.endsWith("missing-identity"))return Response.json({});
   if(scenario==="null-id")return Response.json({id:null});
   if(scenario==="number-id")return Response.json({id:42});
+  if(scenario.startsWith("identity:")){
+    const large="x".repeat(32*1024*1024);
+    const data={id:"owner",display_name:"Demo",uri:large};
+    if(scenario==="identity:truncated")return new Response(JSON.stringify(data).slice(0,-1),{headers:{"content-type":"application/json"}});
+    return Response.json(scenario==="identity:uri"?data:{id:"owner",display_name:"Demo",external_urls:{spotify:large}});
+  }
   if(scenario==="split-link")return Response.json({id:"owner",display_name:"Demo",uri:"spotify:user:\ud800",external_urls:{spotify:"https://site.test/\udfff"}});
   if(scenario==="only-name")return Response.json({display_name:"New account"});
   if(scenario==="numeric-name")return Response.json({id:"owner",display_name:42});
@@ -259,6 +265,18 @@ try{
   }
   await compare(renew,"imported-ids",true);
   await compare(account,"imported-ids",true,"");
+  // Oversized malformed replies have a size diagnostic in Rust. Both
+  // clients must reject the identity without saving or retrying the grant.
+  scenario="identity:truncated";
+  for(const rust of [false,true]){
+    const rejected=await run(rust,renew,code+"\n");
+    assert.notEqual(rejected.status,0);
+    assert.deepEqual(rejected.calls.map(c=>c.path),["/token","/me"]);
+  }
+  for(const mode of ["identity:uri","identity:link"]){
+    await compare([...setup,"--client-id",client,"--read-only"],mode,true);
+    await compare(renew,mode,true);
+  }
   for(const mode of ["split-link","large-grant","nested-limit","overflow","nested-success","nested-invalid"]){
     await compare([...setup,"--client-id",client,"--read-only"],mode,mode!=="nested-invalid");
     await compare(renew,mode,mode!=="nested-invalid");
