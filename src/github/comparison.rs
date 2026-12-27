@@ -51,6 +51,22 @@ fn compare_bun_github() {
 }
 
 #[test]
+#[ignore = "Docker with both vault daemons and loopback OAuth providers"]
+fn compare_bun_hub_signin() {
+    let _callback = crate::oauth::CALLBACK_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(
+        std::process::Command::new("bun")
+            .arg("tests/hub-signin.ts")
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    )
+}
+
+#[test]
 #[ignore = "GitHub sign-in subprocess"]
 fn signin_cli() {
     let args: Vec<String> = serde_json::from_str(&std::env::var("GH_ARGS").unwrap()).unwrap();
