@@ -1,3 +1,5 @@
+import QRCode from "qrcode-terminal/vendor/QRCode";
+import levels from "qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel";
 import {nestedJson} from "./nested-json";
 import {createHash} from "node:crypto";
 import assert from "node:assert/strict";
@@ -18,6 +20,7 @@ const messages=[
  {id:"doc",sender:"123@lid",at:11,text:"document",media:{type:"document",fileName:"report.pdf"}},
 ];
 const failuresByCode={AUTH_FAILED:401,VAULT_LOCKED:503,PROFILE_NOT_FOUND:404,NOT_FOUND:404,PERMISSION_DENIED:403,INVALID_PARAMS:400,API_ERROR:500,TOKEN_EXPIRED:401,NETWORK_ERROR:502,RATE_LIMITED:429};
+const rotation=["synthetic-pairing-payload","2@"+("aBc1234+/=".repeat(22))];
 let mode="",calls:any[]=[],key="",polls=0;
 // Deliver only part of the promised media body.
 const interrupted=Bun.listen({hostname:"127.0.0.1",port:0,socket:{
@@ -68,7 +71,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode.startsWith("outcome:"))return json(JSON.parse(mode.slice(8)));
   if(mode==="error")return json({state:"error",message:"rejected"});
   if(mode==="code"&&polls++===0)return json({state:"pairing",code:"ABCD1234"});
-  if(mode==="qr"&&polls++===0)return json({state:"pairing",qr:"synthetic-pairing-payload"});
+  if(mode.startsWith("rotate")&&polls++<3)return json({state:"pairing",qr:rotation[polls===3?1:0]});
   return json({state:"paired",account:"+12345678"});
  case "send":return json({to:body.to,id:"m1",toName:"Alice",timestamp:1700000000});
  case "contacts":return json(mode==="empty"?[]:[{jid:"123@lid",name:"Élise",source:"contact"},{jid:"42@g.us",name:"Team",source:"group"}]);
@@ -114,7 +117,10 @@ async function run(args:string[],rust:boolean,hub:boolean,input:string){
  if(mode==="cached")for(const f of ["1970-01-01_00-00-10_img.jpg","report.pdf"])writeFileSync(out+"/"+f,"original");
  writeFileSync(config+"/daemon.json",JSON.stringify({url:mode==="interrupted"?"http://127.0.0.1:"+interrupted.port:url,pid:mode==="stale"?2147483647:process.pid,token:mode==="missing-token"?"":local}));
  const env={...process.env,AGENTIO_TOKEN:hub?remote:""};
- const child=Bun.spawn([...(rust?[binary]:["bun","../src/index.ts"]),...args],{env,stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
+ const argv=[...(rust?[binary]:["bun","../src/index.ts"]),...args];
+ // Pairing clears its previous drawing only on a terminal. All arguments here are fixed.
+ const command=mode==="rotate"?["script","-qec",argv.join(" "),"/dev/null"]:argv;
+ const child=Bun.spawn(command,{env,stdin:input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
  const [status,stdout,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
  assert(!stdout.includes(key)&&!err.includes(key));
  const files={};
@@ -139,6 +145,51 @@ async function check(args:string[],scenario="",ok=true,hub=false,profile="demo",
  count++;
 }
 const read=["read","Team"],pair=["profile","add"],send=["send","Alice","Hi"],download=["download","Team","doc","--out",out],batch=[...read,"--download-media",out];
+// Both QR encoders may choose any of the eight standard mask patterns.
+// Compare every module, including the border, before comparing the transcript.
+function transcript(output:string){
+ let index=0;
+ const normalized=output.replaceAll("\r","").replace(/(?:[█▀▄ ]+\n){10,}/g,art=>{
+  const code=new QRCode(-1,levels.L);
+  code.addData(rotation[index++]);
+  code.make();
+  const width=code.getModuleCount();
+  const lines=art.trimEnd().split("\n");
+  assert.equal(lines.length,1+Math.ceil(width/2));
+  assert.equal(lines[0],"▄".repeat(width+2));
+  const modules=lines.slice(1).flatMap(line=>{
+   assert.equal(line.length,width+2);
+   assert(line.startsWith("█")&&line.endsWith("█"));
+   const cells=[...line.slice(1,-1)];
+   return [cells.map(c=>" ▄".includes(c)),cells.map(c=>" ▀".includes(c))];
+  });
+  assert(modules.pop()!.every(dark=>!dark));
+  for(let mask=0;mask<8;mask++){
+   code.makeImpl(false,mask);
+   if(modules.every((row,y)=>row.every((dark,x)=>dark===code.isDark(y,x))))return "<QR>\n";
+  }
+  assert.fail("QR modules do not encode the supplied pairing payload");
+ });
+ assert.equal(index,rotation.length);
+ assert(rotation.every(payload=>!output.includes(payload)));
+ assert.equal(normalized.match(/Waiting for the scan/g)?.length,2);
+ assert.equal(/\x1b\[\d+A\x1b\[0J/.test(normalized),mode==="rotate");
+ return normalized;
+}
+const pairing=["whatsapp",...pair,"--profile","demo"];
+for(const scenario of ["rotate","rotate-pipe"]){
+ mode=scenario;
+ const reference=await run(pairing,false,false,"");
+ const native=await run(pairing,true,false,"");
+ for(const result of [reference,native]){
+  assert.equal(result.status,0,result.err);
+  if(mode==="rotate")result.stdout=transcript(result.stdout as string);
+  else result.err=transcript(result.err);
+ }
+ assert.deepEqual(native,reference);
+ count++;
+}
+await check([...pair,"--json"],"rotate-json");
 // Check terminal output and request counts even when a session worker
 // returns sparse records, string counters, or a partial acknowledgement.
 for(const hub of [false,true]){
@@ -207,18 +258,11 @@ for(const hub of [false,true]){
  await check([...pair,"--read-only"],"",true,hub,"");
  await check([...pair,"--phone","+1 (234) 567-890","--json"],"",true,hub,"");
 }
-mode="qr";
-const qr=await run(["whatsapp",...pair,"--profile","demo"],true,false,"");
-assert.equal(qr.status,0);
-assert.match(qr.err,/Waiting for the scan/);
-assert.match(qr.err,/[█▄▀]/);
-assert(!qr.err.includes("synthetic-pairing-payload"));
 for(const s of ["stale","missing-token"])await check(["status"],s,false);
 await check(["chats","--limit","\ufeff3\ufeff"]);
 await check([...pair,"--phone","\ufeff+12\ufeff345678","--json"],"code");
 for(const value of ["\ufeff","+12\u0085345678","","abc","invalid@domain","123@lid","0","+","123","00334455"])await check([...pair,"--phone",value,"--json"],"",false);
 await check([...pair,"--phone","+12345678","--json"],"code");
-await check([...pair,"--json"],"qr");
 await check([...pair,"--json"],"saving",true,true);
 await check([...pair,"--phone","+12345678","--read-only"],"code");
 await check(["download","Team","doc","--out",out+"/nested/"]);

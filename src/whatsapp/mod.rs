@@ -11,6 +11,60 @@ use std::{io::IsTerminal, path::Path, time::Duration};
 use zeroize::Zeroizing;
 mod output;
 pub use output::filename;
+
+// qrcode-terminal uses a single byte segment at level L. Keeping the same
+// segment avoids changing the dimensions when a code contains long digit runs.
+fn pairing_qr(payload: &str) -> Result<String> {
+    use qrcode::{Color, EcLevel, QrCode, Version, bits::Bits, types::Mode};
+
+    let invalid = || Error("API_ERROR", "Invalid pairing QR code".into());
+    let mut bits = (1..=40)
+        .map(|n| Bits::new(Version::Normal(n)))
+        .find(|bits| {
+            let version = bits.version();
+            let header = version.mode_bits_count() + Mode::Byte.length_bits_count(version);
+            bits.max_len(EcLevel::L)
+                .is_ok_and(|capacity| payload.len() <= (capacity - header) / 8)
+        })
+        .ok_or_else(invalid)?;
+    bits.push_byte_data(payload.as_bytes())
+        .map_err(|_| invalid())?;
+    bits.push_terminator(EcLevel::L).map_err(|_| invalid())?;
+    let code = QrCode::with_bits(bits, EcLevel::L).map_err(|_| invalid())?;
+    let width = code.width();
+    // Two modules per character, with the terminal foreground representing
+    // white. The last row is odd, so its lower half completes the border.
+    let mut art = "▄".repeat(width + 2);
+    art.push('\n');
+    for y in (0..width).step_by(2) {
+        art.push('█');
+        for x in 0..width {
+            let top = code[(x, y)] == Color::Light;
+            let bottom = y + 1 == width || code[(x, y + 1)] == Color::Light;
+            art.push(match (top, bottom) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+        art.push_str("█\n");
+    }
+    Ok(art)
+}
+
+#[test]
+fn pairing_qr_byte_capacity() {
+    // At level L, versions 1 and 9 fit 17 and 230 bytes respectively.
+    // The byte-count field grows by eight bits starting at version 10.
+    for (length, width) in [(17, 21usize), (18, 25), (230, 53), (231, 57), (271, 57), (272, 61)] {
+        let art = pairing_qr(&"1".repeat(length)).unwrap();
+        assert_eq!(art.lines().count(), 1 + width.div_ceil(2));
+        assert!(art.lines().all(|line| line.chars().count() == width + 2));
+    }
+    assert!(pairing_qr(&"x".repeat(2954)).is_err());
+}
+
 pub fn phone(v: &str) -> Result<String> {
     let raw = v.trim_matches(js_space);
     if raw.is_empty() {
@@ -292,19 +346,15 @@ impl Client {
                     if a.has("json") {
                         streams::progress(&json!({"v":1,"event":k,(k):val}))?
                     } else if k == "qr" {
-                        let qr =
-                            qrcode::QrCode::with_error_correction_level(raw, qrcode::EcLevel::L)
-                                .map_err(|_| {
-                                    Error("API_ERROR", "Invalid pairing QR code".into())
-                                })?;
-                        let art = qr.render::<qrcode::render::unicode::Dense1x2>().build();
+                        let art = pairing_qr(raw)?;
                         if qr_lines > 0 && std::io::stderr().is_terminal() {
                             eprint!("\x1b[{qr_lines}A\x1b[0J")
                         }
                         raw_stderr_line!(
                             "{art}\nWaiting for the scan… (the code refreshes; Ctrl-C to stop)"
                         );
-                        qr_lines = art.lines().count() + 1;
+                        // The drawing ends with a newline before the blank line and prompt.
+                        qr_lines = art.lines().count() + 2;
                     } else {
                         eprintln!("Enter this code on the phone: {val}")
                     }
