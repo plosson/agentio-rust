@@ -17,6 +17,9 @@ pub(super) fn connect_options(raw: &str) -> Result<(sqlx::postgres::PgConnectOpt
         .map_err(|_| Error("API_ERROR", "Database connection or decoding failed".into()))?;
     super::tls::normalize(&mut url)?;
     let mut settings = super::settings(&url)?;
+    if let Some(database) = settings.database {
+        settings.overrides.push(("dbname".into(), database));
+    }
     // SQLx otherwise looks up the operating-system account even when
     // Bun would use postgres (for example in a minimal container).
     if url.username().is_empty() && !settings.overrides.iter().any(|(key, _)| key == "user") {

@@ -118,7 +118,15 @@ fn failure(e: sqlx::Error) -> Error {
         return Error("API_ERROR", "Database connection or decoding failed".into());
     };
     let msg = db.message();
-    if msg.contains("authentication") || msg.contains("password") || msg.contains("Access denied") {
+    // ER_DBACCESS_DENIED_ERROR reports a schema permission failure after
+    // authentication. Keep the usual redaction for login failures.
+    let denied_database = db
+        .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+        .is_some_and(|error| error.number() == 1044);
+    if msg.contains("authentication")
+        || msg.contains("password")
+        || (msg.contains("Access denied") && !denied_database)
+    {
         // Preserve SQLite's local column diagnostics. Server drivers can
         // include connection secrets in authentication errors.
         if db.try_downcast_ref::<sqlx::sqlite::SqliteError>().is_some() {
@@ -411,11 +419,14 @@ async fn execute(url: &str, query: &str, readonly: bool, limit: usize) -> Result
         }
         "mysql" => {
             use sqlx::ConnectOptions;
-            let mut endpoint = url::Url::parse(&format!("mysql:{address}"))
+            let mut endpoint = url::Url::parse(url)
                 .map_err(|_| Error("API_ERROR", "Database connection or decoding failed".into()))?;
             tls::normalize(&mut endpoint)?;
-            let timeout = settings(&endpoint)?.timeout_ms;
-            let options = sqlx::mysql::MySqlConnectOptions::from_url(&endpoint)
+            let settings = settings(&endpoint)?;
+            if settings.database.is_some() {
+                endpoint.set_path("/");
+            }
+            let mut options = sqlx::mysql::MySqlConnectOptions::from_url(&endpoint)
                 .map_err(failure)?
                 .pipes_as_concat(false)
                 .no_engine_substitution(false)
@@ -424,7 +435,10 @@ async fn execute(url: &str, query: &str, readonly: bool, limit: usize) -> Result
                 .charset("utf8mb4")
                 .collation("utf8mb4_general_ci")
                 .timezone(Some("+00:00".into()));
-            let mut db = connect(timeout, MySqlConnection::connect_with(&options)).await?;
+            if let Some(database) = settings.database {
+                options = options.database(&database);
+            }
+            let mut db = connect(settings.timeout_ms, MySqlConnection::connect_with(&options)).await?;
             // SQLx also negotiates IGNORE_SPACE in the handshake. Restore
             // server SQL semantics before accepting any user statements.
             sqlx::raw_sql("SET SESSION sql_mode = DEFAULT")

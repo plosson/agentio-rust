@@ -24,6 +24,7 @@ pub(super) struct Settings {
     pub timeout_ms: u64,
     pub port: Option<u16>,
     pub overrides: Vec<(String, String)>,
+    pub database: Option<String>,
 }
 
 // decodeURIComponent rejects incomplete escapes as well as invalid UTF-8.
@@ -69,6 +70,20 @@ pub(super) fn settings(url: &Url) -> Result<Settings> {
             .find(|k| k.eq_ignore_ascii_case(key) && !fields[*k].is_empty())
             .map(|k| fields[k].as_str())
     };
+    // Bun chooses a nonempty adapter-specific database name before
+    // decoding either the URL path or PostgreSQL's dbname parameter.
+    let database = match url.scheme() {
+        "postgres" | "postgresql" => std::env::var("PGDATABASE").ok(),
+        "mysql" | "mysql2" => std::env::var("MYSQL_DATABASE").ok(),
+        "mariadb" => std::env::var("MARIADB_DATABASE").ok(),
+        _ => None,
+    }
+    .filter(|value| !value.is_empty())
+    .or_else(|| {
+        // MySQL defaults to the mysql schema. MariaDB starts without one.
+        (matches!(url.scheme(), "mysql" | "mysql2") && matches!(url.path(), "" | "/"))
+            .then(|| "mysql".into())
+    });
     // Only PostgreSQL recognizes query-string overrides for these fields.
     // URLSearchParams has already decoded them, including literal percent signs.
     let mut overrides = Vec::new();
@@ -79,6 +94,9 @@ pub(super) fn settings(url: &Url) -> Result<Settings> {
         ("database", "dbname", url.path()),
         ("hostname", "host", ""),
     ] {
+        if key == "dbname" && database.is_some() {
+            continue;
+        }
         let value = match option(key).filter(|_| postgres) {
             Some(v) => {
                 overrides.push((key.to_owned(), v.to_owned()));
@@ -172,6 +190,7 @@ pub(super) fn settings(url: &Url) -> Result<Settings> {
         ));
     }
     Ok(Settings {
+        database,
         overrides,
         timeout_ms: (seconds * 1000.) as u64,
         port: port.map(|p| p as u16),
