@@ -54,8 +54,23 @@ The catalog lists five profile commands for each of 33 services. RSS runs withou
 | --- | --- |
 | 33 lists | [Profile listings](../tests/profile-list.ts) compares output from both CLIs against a local vault and a simulated hub. |
 | 33 updates, 33 renames and 33 removals | [Profile edits](../tests/builtin-profile-edits.ts) starts both CLIs with identical encrypted fixtures. It checks the stored metadata, credentials and key scopes after each operation across all services. Each implementation uses its own daemon for WhatsApp edits. |
-| 33 additions | Setup varies by provider. Tests include [Google OAuth](../tests/google-setup.ts), [Slack](../tests/slack.ts) and [simulated WhatsApp pairing](../tests/sessions.sh). This audit does not count all additions as verified. |
+| 33 additions | All 33 services saved a profile and credentials in an encrypted test vault. See [setup fixtures](#profile-setup-fixtures). |
 
 [Global profile tests](../tests/profiles.ts) cover shared commands and restricted remote access. [Status tests](../tests/builtin-status.ts) compare service capabilities, incomplete credentials and denied renewal requests.
+
+### Profile setup fixtures
+
+A separate Docker audit at Rust revision `e1b2547` checked the first successful local setup for each service. The disposable build reopened the encrypted file after the CLI saved a profile, or after the daemon committed a WhatsApp pairing. It decrypted the file, located the requested name and compared the stored service profile list and credential object with the values in memory. All 33 service IDs matched the catalog. Only the audit build contained these extra checks.
+
+The suites below run with local test accounts, temporary vaults and simulated providers. They establish one working setup path per service. Live authorization, phone pairing and alternate sign-in methods need separate verification.
+
+| Setup path | Test suites |
+| --- | --- |
+| Google Calendar, Chat, Docs, Drive, Gmail, Apps Script, Sheets, Slides and Tasks | [Google setup and renewal](../tests/google-renewal.ts) |
+| Dropbox, GitHub, Jira, Confluence and Spotify | [Dropbox](../tests/dropbox-signin.ts), [GitHub](../tests/github-signin.ts), [Atlassian](../tests/atlassian-auth.ts), [Spotify](../tests/spotify-auth.ts) |
+| ChatGPT and Claude | [Prompted account setup](../tests/ask-setup.ts) |
+| Discourse, Elastic, Kite, Memory, MeTube, Notes, Pagerio and Recommand | [Discourse](../tests/discourse.ts), [Elastic](../tests/elastic.ts), [Kite](../tests/kite-cli.ts), [Memory](../tests/memory.ts), [MeTube](../tests/metube.ts), [Notes](../tests/notes.ts), [Pagerio](../tests/pagerio.ts), [Recommand](../tests/recommand.ts) |
+| Falco, Higgsfield, Jev, Picsi, Revolut and Slack | [Falco](../tests/falco-auth.ts), [Higgsfield](../tests/higgsfield.ts), [Jev](../tests/jev.ts), [Picsi](../tests/picsi.ts), [Revolut](../tests/revolut-cli.ts), [Slack](../tests/slack.ts) |
+| Secrets, SQL and WhatsApp | [Secrets profiles](../tests/profiles.ts), [SQL setup](../tests/sql-setup.ts), [Simulated WhatsApp pairing](../tests/sessions.sh) |
 
 [Atlassian sign-in](../tests/atlassian-auth.ts) runs Jira and Confluence profile setup with simulated OAuth responses and a disposable encrypted vault. Each CLI invocation starts a new process. The comparison checks that denied reauthentication leaves the vault unchanged, then switches sites under the same read-only profile. It verifies the site and authorization header used by `jira projects` and `confluence spaces` before and after the switch.
