@@ -21,7 +21,10 @@ async function run(binary:string){
   }
   async function tty(args:string,steps:Step[],success=true,columns=0){
     const size=columns?"stty cols "+columns+" rows 20; ":"";
-    const child=Bun.spawn(["script","-qec",size+binary+" vault "+args,"/dev/null"],{
+    // Keep diagnostics separate. Every prompt must remain visible on
+    // the terminal when the user sends stderr to a log file.
+    const log=home+"/diagnostics";
+    const child=Bun.spawn(["script","-qec",size+binary+" vault "+args+" 2>"+log,"/dev/null"],{
       env,stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:14000});
     let transcript="",cursor=0,index=0;
     try{
@@ -37,10 +40,11 @@ async function run(binary:string){
         }
       }
       const code=await child.exited;
-      for(const secret of [phrase,phrase.slice(0,12),next,"short-secret"])assert(!transcript.includes(secret),"Passphrase was echoed");
+      const diagnostics=readFileSync(log,"utf8");
+      for(const secret of [phrase,phrase.slice(0,12),next,"short-secret"])assert(!(transcript+diagnostics).includes(secret),"Passphrase was echoed");
       assert.equal(index,steps.length,binary+" "+args.split(" ")[0]+" waiting for "+steps[index]?.[0]);
       assert.equal(code===0,success,binary+" "+args.split(" ")[0]+" exit "+code);
-      return transcript;
+      return {transcript,diagnostics};
     }finally{child.kill()}
   }
   const create="Create a passphrase",confirm="Confirm passphrase";
@@ -73,7 +77,7 @@ async function run(binary:string){
     [create,phrase+"\r"],[confirm,phrase+"\r"]]);
   assert.equal(pointer(),home+"/explicit.enc");
   await tty("reset --force",[]);
-  const transcript=await tty("init --no-migrate",[
+  const {transcript}=await tty("init --no-migrate",[
     [location,"relative\r"],["Path must be absolute","\x15"+home+"/custom.enc\r"],
     [create,"short-secret\r"],["Passphrase must be at least","\x15"+phrase+"\r"],
     [confirm,phrase+"\r"]]);
@@ -83,7 +87,7 @@ async function run(binary:string){
   const old=pointer();
   // Return from the second mask row to correct the first character, then
   // submit with the cursor at the start. The next output belongs below it.
-  const wrapped=await tty("set "+old,[["Vault passphrase",phrase.slice(1)+"\x01f\x05\x01\r"]],true,32);
+  const {transcript:wrapped}=await tty("set "+old,[["Vault passphrase",phrase.slice(1)+"\x01f\x05\x01\r"]],true,32);
   assert.match(wrapped,/\x1b\[\d+A/,"wrapped mask never moved up");
   assert.match(wrapped,/\x1b\[\d+B/,"wrapped mask never moved down");
   // Shrink a long mask back to the first row and type across the margin again.
@@ -109,7 +113,7 @@ async function run(binary:string){
   assert(beforeCancel.equals(readFileSync(old)),"Cancelled confirmation changed the vault");
   assert.equal(pointer(),old);
   const mismatch=await tty("passphrase",[[create,next+"\r"],[confirm,phrase+"\r"]],false);
-  assert(mismatch.includes("Passphrases do not match"));
+  assert(mismatch.diagnostics.includes("Passphrases do not match"));
   assert.equal((await read(old,phrase)).version,1);
   await tty("passphrase",[[create,"xxxxxxxxxxxxxxxxxx\r"],
     ["Passphrase must be at least","\x15"+next+"\r"],[confirm,next+"\r"]]);
@@ -127,7 +131,7 @@ async function run(binary:string){
   const aborted=await tty("export --file "+home+"/aborted --key "+key,[
     ["What would you like to export?","\r\x03"]
   ],false);
-  assert.match(aborted,/User force closed the prompt with SIGINT/);
+  assert.match(aborted.diagnostics,/User force closed the prompt with SIGINT/);
   assert(!existsSync(home+"/aborted"));
   await tty("export --file "+home+"/export --key "+key,[
     // A second line pasted at the menu must not choose profiles.

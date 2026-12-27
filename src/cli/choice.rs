@@ -73,7 +73,7 @@ fn choose(
     };
     let label = clean(label);
     let heading = format!("? {label} (↑/↓, {hint}, Enter to select)");
-    eprint!("{heading}\r\n");
+    print!("{heading}\r\n");
     let mut menu = Menu::default();
     let mut previous = None;
     let mut changed = true;
@@ -104,7 +104,7 @@ fn choose(
         match byte {
             3 => {
                 drop(restore);
-                eprintln!();
+                println!();
                 return Err(Error(
                     "UNKNOWN_ERROR",
                     "User force closed the prompt with SIGINT".into(),
@@ -114,7 +114,7 @@ fn choose(
                 // Ctrl+D closes an empty readline prompt without committing
                 // the highlighted option. With text it acts as Delete.
                 drop(restore);
-                eprintln!();
+                println!();
                 std::process::exit(0);
             }
             b'\r' | b'\n' => {
@@ -291,7 +291,7 @@ impl<'a> Menu<'a> {
     // The cursor is on the footer. Replace the whole picker, including
     // the wrapped heading, with the submitted labels in selection order.
     fn finish(&self, heading: &str, label: &str, answer: &str) {
-        if io::stderr().is_terminal() {
+        if io::stdout().is_terminal() {
             let mut rows = self.previous_rows + 1;
             let mut used = 0;
             for cluster in heading.graphemes(true) {
@@ -302,17 +302,17 @@ impl<'a> Menu<'a> {
                 }
                 used += cells;
             }
-            eprint!("\r\x1b[{rows}A\x1b[0J");
+            print!("\r\x1b[{rows}A\x1b[0J");
         } else {
-            eprint!("\r\n");
+            print!("\r\n");
         }
         let space = if answer.is_empty() { "" } else { " " };
-        eprint!("✔ {label}{space}{answer}\r\n");
+        print!("✔ {label}{space}{answer}\r\n");
     }
 
     fn render(&mut self, names: &'a [String], index: usize, checked: Option<&[bool]>) {
         use std::fmt::Write;
-        let size = rustix::termios::tcgetwinsize(io::stderr()).ok();
+        let size = rustix::termios::tcgetwinsize(io::stdout()).ok();
         let columns = size.as_ref().map_or(0, |s| usize::from(s.ws_col));
         let columns = if columns == 0 { 80 } else { columns.max(3) };
         let height = match size.as_ref().map_or(0, |s| usize::from(s.ws_row)) {
@@ -347,7 +347,7 @@ impl<'a> Menu<'a> {
         // The ASCII status line must never add another wrapped row.
         footer.truncate(columns);
         frame.push_str(&footer);
-        eprint!("{frame}");
+        print!("{frame}");
     }
 }
 

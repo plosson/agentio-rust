@@ -588,7 +588,8 @@ fn validated(
     default: Option<&str>,
     validate: impl Fn(&str) -> Result<()>,
 ) -> Result<String> {
-    edit_line(label, feedback, default, validate)?.ok_or_else(|| {
+    // Inquirer renders widgets on stdout, even when stderr is redirected.
+    edit_line(io::stdout().lock(), label, feedback, default, validate)?.ok_or_else(|| {
         Error(
             "UNKNOWN_ERROR",
             "User force closed the prompt with SIGINT".into(),
@@ -607,7 +608,7 @@ pub(super) fn visible(label: &str) -> Result<String> {
 fn prompt(label: &str, feedback: Feedback) -> Result<String> {
     // Exit only after the terminal and the input buffer have been restored
     // and cleared by the editor's drop guards.
-    match edit_line(label, feedback, None, |_| Ok(()))? {
+    match edit_line(io::stderr().lock(), label, feedback, None, |_| Ok(()))? {
         Some(answer) => Ok(answer),
         None => std::process::exit(130),
     }
@@ -628,7 +629,7 @@ struct MaskLayout {
 
 impl MaskLayout {
     fn new(label: &str) -> Self {
-        let columns = rustix::termios::tcgetwinsize(io::stderr())
+        let columns = rustix::termios::tcgetwinsize(io::stdout())
             .map(|size| usize::from(size.ws_col))
             .unwrap_or_default();
         Self {
@@ -672,14 +673,14 @@ impl MaskLayout {
     }
 }
 
-fn edit_line(
+fn edit_line<W: Write + IsTerminal>(
+    mut output: W,
     label: &str,
     feedback: Feedback,
     mut default: Option<&str>,
     validate: impl Fn(&str) -> Result<()>,
 ) -> Result<Option<String>> {
     let mut input = io::stdin().lock();
-    let mut output = io::stderr().lock();
     let terminal = input.is_terminal();
     let _restore = terminal.then(super::choice::raw_input).transpose()?;
     let mut line = Line::default();
@@ -687,27 +688,26 @@ fn edit_line(
     let visible = matches!(feedback, Feedback::Visible | Feedback::Confirm);
     let tty = terminal && output.is_terminal();
     let mask = (tty && feedback == Feedback::Masked).then(|| MaskLayout::new(label));
-    let draw =
-        |out: &mut io::StderrLock<'_>, line: &Line, default: Option<&str>| -> io::Result<()> {
-            write!(out, "{label}")?;
-            if tty && visible {
-                write!(out, "\x1b[s")?;
-                if line.value.is_empty()
-                    && let Some(s) = default
-                {
-                    write!(out, "[{s}]\x1b[u")?;
-                } else {
-                    write!(out, "{}", &*line.value)?;
-                }
-            } else if let Some(s) = default {
-                write!(out, "[{s}] ")?;
-            } else if let Some(layout) = &mask {
-                let width = line.value.encode_utf16().count();
-                write!(out, "{}", "*".repeat(width))?;
-                layout.finish_row(out, width)?;
+    let draw = |out: &mut W, line: &Line, default: Option<&str>| -> io::Result<()> {
+        write!(out, "{label}")?;
+        if tty && visible {
+            write!(out, "\x1b[s")?;
+            if line.value.is_empty()
+                && let Some(s) = default
+            {
+                write!(out, "[{s}]\x1b[u")?;
+            } else {
+                write!(out, "{}", &*line.value)?;
             }
-            Ok(())
-        };
+        } else if let Some(s) = default {
+            write!(out, "[{s}] ")?;
+        } else if let Some(layout) = &mask {
+            let width = line.value.encode_utf16().count();
+            write!(out, "{}", "*".repeat(width))?;
+            layout.finish_row(out, width)?;
+        }
+        Ok(())
+    };
     let mut piped = if feedback == Feedback::PipedMask {
         Some(MaskedPrompt::start(label)?)
     } else {
