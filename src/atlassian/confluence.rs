@@ -241,11 +241,11 @@ pub(super) fn execute(ctx: &Context, api: &Client, legacy: &Client) -> Result<()
                     "spaces" => {
                         println!(
                             "{} - {}\n    ID: {}\n    Type: {} | Status: {}",
-                            text(r, "key"),
-                            text(r, "name"),
-                            text(r, "id"),
-                            text(r, "type"),
-                            text(r, "status")
+                            js_field(r, "key"),
+                            js_field(r, "name"),
+                            js_field(r, "id"),
+                            js_field(r, "type"),
+                            js_field(r, "status")
                         );
                         if let Some(d) = r
                             .pointer("/description/plain/value")

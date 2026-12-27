@@ -345,14 +345,14 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
             for p in rows {
                 println!(
                     "{} - {}{}\n    Type: {}\n",
-                    text(p, "key"),
-                    text(p, "name"),
-                    if p["isPrivate"] == true {
+                    js_field(p, "key"),
+                    js_field(p, "name"),
+                    if js_truthy(&p["isPrivate"]) {
                         " [private]"
                     } else {
                         ""
                     },
-                    text(p, "projectTypeKey")
+                    js_field(p, "projectTypeKey")
                 )
             }
             return Ok(());

@@ -131,7 +131,14 @@ fn initial_at(
         &Value::Null,
     )?;
     let data = response(res, "get accessible resources", &[access], |raw| {
-        parse_bounded(raw.as_bytes())
+        use services::fields::Shape::{Keep, Rows};
+        // Only these three fields participate in site selection. Validate the
+        // full response even when unrelated metadata exceeds decoder limits.
+        parse_bounded(raw.as_bytes()).or_else(|error| {
+            Rows(&[("id", Keep), ("url", Keep), ("name", Keep)])
+                .read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
+                .map_err(|_| error)
+        })
     })?;
     if data.is_null() {
         return Err(js_missing_object(Some(&data), "sites.length"));
@@ -171,6 +178,14 @@ fn initial_at(
     Ok(credentials)
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
+    #[cfg(test)]
+    if let Some(base) = fixture_base() {
+        return setup_at(
+            a,
+            &format!("{base}/oauth/token"),
+            &format!("{base}/oauth/token/accessible-resources"),
+        );
+    }
     setup_at(a, TOKEN, SITES)
 }
 pub(super) fn setup_at(a: &Args, token: &str, sites: &str) -> Result<profiles::SetupResult> {

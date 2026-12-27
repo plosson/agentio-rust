@@ -68,6 +68,9 @@ fn fixture() {
 #[test]
 #[ignore = "Docker with pinned Bun reference"]
 fn compare_bun_atlassian_auth() {
+    let _callback = crate::oauth::CALLBACK_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let status = std::process::Command::new("bun")
         .arg("tests/atlassian-auth.ts")
         .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
@@ -123,4 +126,13 @@ fn compare_bun_confluence() {
         .status()
         .unwrap();
     assert!(status.success())
+}
+
+#[test]
+#[ignore = "Subprocess for the Atlassian sign-in comparison"]
+fn signin_cli() {
+    let args: Vec<String> = serde_json::from_str(&std::env::var("ATL_ARGS").unwrap()).unwrap();
+    println!("BEGIN OUTPUT");
+    crate::cli_main(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    std::process::exit(0)
 }

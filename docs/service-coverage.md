@@ -57,3 +57,5 @@ The catalog lists five profile commands for each of 33 services. RSS runs withou
 | 33 additions | Setup varies by provider. Tests include [Google OAuth](../tests/google-setup.ts), [Slack](../tests/slack.ts) and [simulated WhatsApp pairing](../tests/sessions.sh). This audit does not count all additions as verified. |
 
 [Global profile tests](../tests/profiles.ts) cover shared commands and restricted remote access. [Status tests](../tests/builtin-status.ts) compare service capabilities, incomplete credentials and denied renewal requests.
+
+[Atlassian sign-in](../tests/atlassian-auth.ts) runs Jira and Confluence profile setup with simulated OAuth responses and a disposable encrypted vault. Each CLI invocation starts a new process. The comparison checks that denied reauthentication leaves the vault unchanged, then switches sites under the same read-only profile. It verifies the site and authorization header used by `jira projects` and `confluence spaces` before and after the switch.

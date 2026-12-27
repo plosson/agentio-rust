@@ -17,7 +17,17 @@ pub use auth::{refresh, renew, setup};
 #[cfg(test)]
 mod comparison;
 
+#[cfg(test)]
+fn fixture_base() -> Option<String> {
+    let port = std::env::var("ATL_PORT").ok()?.parse::<u16>().unwrap();
+    Some(format!("http://127.0.0.1:{port}"))
+}
+
 pub fn run(ctx: &Context) -> Result<()> {
+    #[cfg(test)]
+    if let Some(base) = fixture_base() {
+        return run_at(ctx, &base);
+    }
     run_at(ctx, "https://api.atlassian.com")
 }
 fn run_at(ctx: &Context, base: &str) -> Result<()> {
