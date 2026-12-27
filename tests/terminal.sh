@@ -10,8 +10,8 @@ r secrets set TOKEN keep --profile first
 r secrets profile add --profile second
 r secrets set TOKEN omit --profile second
 script -qec './target/release/agentio status' /dev/null > "$HOME/progress"
-grep -q 'checking secrets first (1/2)' "$HOME/progress"
-grep -q 'checking secrets second (2/2)' "$HOME/progress"
+grep -q '⠋ checking secrets first (1/2)' "$HOME/progress"
+grep -q '⠋ checking secrets second (2/2)' "$HOME/progress"
 for mode in --no-test --json; do
   script -qec "./target/release/agentio status $mode" /dev/null > "$HOME/quiet"
   if grep -q 'checking secrets' "$HOME/quiet"; then exit 1; fi

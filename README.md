@@ -126,6 +126,8 @@ An explicit profile lookup stops at the first matching name. A null entry before
 
 In `status --json`, a provider can omit `info` or return an empty label. The report preserves that distinction. For example, a Drive profile with an empty email returns `"info": ""`, while a profile with no email field omits `info`. Use `status` on each row to determine whether the check succeeded.
 
+Interactive `status` uses one timer thread for the whole report. Each check starts with a fresh progress indicator and clears it before printing the row. When an imported profile name is an object with a numeric `length`, Rust limits that field’s contribution to the column width to 4,096 characters. Ordinary string names use their full UTF-16 length.
+
 The Docker suite compares local and hub status reports for GitHub, Slack, Dropbox, Spotify, Revolut, Jira, Confluence, Falco, Jev, Picsi and Higgsfield. It checks JSON and terminal output, provider requests and the offline `--no-test` path. Jira can fall back to project search when the token lacks permission to read the current user. Spotify skips the account request after the six-month authorization expires. A new Spotify sign-in replaces both identity fields, even when the account response omits one.
 
 The profile host checks the suggested name only when no explicit name is supplied. Like Bun, it treats an empty or missing suggestion as a collision when the service has exactly one profile. For example, an omitted name can become `undefined-2` or `undefined-readonly`. With zero or multiple profiles, an omitted name fails validation.

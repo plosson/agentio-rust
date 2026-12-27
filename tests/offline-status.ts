@@ -154,7 +154,8 @@ console.log("Matched "+all.length*4+" incomplete and malformed profiles in one s
 // Imported entries can predate validation. A broken name must not hide
 // later rows in JSON. Text output measures all names before any checks.
 let comparisons=0;
-for(const entry of [{},{name:null},{name:42},{name:false,readOnly:true},{name:["group"]},false]){
+for(const entry of [{},{name:null},{name:42},{name:false,readOnly:true},{name:["group"]},false,
+  {name:{length:"17.5"}},{name:{length:null}},{name:{length:"unknown"}}]){
   await updateVault(v=>{
     v.config.profiles={secrets:["first",entry,"last"]};
     v.credentials={secrets:{last:{values:{}},42:{values:{A:"dummy-value"}}}};

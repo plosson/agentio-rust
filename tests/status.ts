@@ -54,9 +54,10 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       {service:"orphan",name:"missing",hasCredentials:true,readOnly:false}
     ]});
   }
+  if(mode==="slow" && path.endsWith("/credentials"))await Bun.sleep(300);
   if(path==="/v1/profiles/secrets/last/credentials" && mode){
     if(mode==="no-store")return Response.json({code:"NOT_FOUND",error:"No credentials stored for secrets/last"},{status:404});
-    return failure(mode,403);
+    return failure(mode==="slow"?"AUTH_FAILED":mode,403);
   }
   if(path.endsWith("/credentials"))return Response.json({credentials:{values:{demo:"private-fixture"}},refreshed:false});
   return failure("NOT_FOUND",404);
@@ -109,6 +110,22 @@ try{
       await compare(flags,{AGENTIO_TOKEN:token});
     }
   }
+  // Exercise several frames, then a fatal credential error. Both paths
+  // must clear the progress line before writing the result to the terminal.
+  mode="slow";
+  async function terminal(cmd:string[]){
+    const child=Bun.spawn(["script","-qec",cmd.join(" ")+" status","/dev/null"],{
+      env:{...env,AGENTIO_TOKEN:token},stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:10000
+    });
+    const [status,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+    for(const name of ["ok","last"])assert(out.includes("⠙ checking secrets "+name+" "),out);
+    assert(!out.includes("private-fixture"));
+    // Elapsed time can change the number of frames. Keep the first one
+    // and the line clear for each row in the comparison.
+    return {status,out:out.replace(/(\r\x1b\[K  ⠋ checking [^\r\n]+)(?:\r\x1b\[K  . checking [^\r\n]+)*/gu,"$1"),err};
+  }
+  assert.deepEqual(await terminal(rust),await terminal(reference));
+  count++;
   mode="mcp";
   await compare(["--json"],{AGENTIO_TOKEN:token});
   assert.equal(calls.filter(s=>s==="GET /v1/services/demo").length,1);

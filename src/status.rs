@@ -212,10 +212,11 @@ fn collect(
             let name = js_field(&row, "profile");
             let name = name.as_str();
             index += 1;
-            let progress = output
-                .as_ref()
-                .filter(|o| o.progress)
-                .map(|o| Spinner::start(format!("{id} {name} ({index}/{})", o.total)));
+            let progress = output.as_ref().and_then(|o| {
+                o.spinner
+                    .as_ref()
+                    .map(|spinner| spinner.start(format!("{id} {name} ({index}/{})", o.total)))
+            });
             // The profile list and its labels stay fixed for this report.
             // Checks use the latest credentials from the same vault, and
             // never hold its writer lock while calling a provider.
@@ -271,32 +272,43 @@ fn collect(
     }
     Ok(report)
 }
-// Dropping the guard also clears the progress line on early validation errors.
-struct Spinner(mpsc::Sender<()>, Option<thread::JoinHandle<()>>);
+// Reuse one timer for the entire terminal report. The initial frame is
+// synchronous so it appears even when validation returns immediately.
+struct Spinner(mpsc::SyncSender<Option<String>>);
 impl Spinner {
-    fn start(label: String) -> Self {
-        let (stop, receiver) = mpsc::channel();
-        let worker = thread::spawn(move || {
-            for frame in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".chars().cycle() {
-                eprint!("\r\x1b[K  {frame} checking {label}");
-                if !matches!(
-                    receiver.recv_timeout(Duration::from_millis(80)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    break;
+    fn new() -> Self {
+        let (sender, receiver) = mpsc::sync_channel::<Option<String>>(0);
+        // If a timer thread is unavailable, the static progress line still works.
+        let _ = thread::Builder::new()
+            .name("status-progress".into())
+            .spawn(move || {
+                while let Ok(Some(label)) = receiver.recv() {
+                    for frame in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".chars().cycle().skip(1) {
+                        match receiver.recv_timeout(Duration::from_millis(80)) {
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                eprint!("\r\x1b[K  {frame} checking {label}")
+                            }
+                            _ => break,
+                        }
+                    }
                 }
-            }
-            eprint!("\r\x1b[K");
-        });
-        Self(stop, Some(worker))
+            });
+        Self(sender)
+    }
+    fn start(&self, label: String) -> Progress<'_> {
+        eprint!("\r\x1b[K  ⠋ checking {label}");
+        let _ = self.0.send(Some(label));
+        Progress(&self.0)
     }
 }
-impl Drop for Spinner {
+
+struct Progress<'a>(&'a mpsc::SyncSender<Option<String>>);
+impl Drop for Progress<'_> {
     fn drop(&mut self) {
-        let _ = self.0.send(());
-        if let Some(worker) = self.1.take() {
-            let _ = worker.join();
-        }
+        // A zero-capacity channel waits for the timer to finish writing
+        // before clearing the line, including on early validation errors.
+        let _ = self.0.send(None);
+        eprint!("\r\x1b[K");
     }
 }
 
@@ -304,7 +316,7 @@ struct TextOutput {
     service_width: usize,
     profile_width: usize,
     total: usize,
-    progress: bool,
+    spinner: Option<Spinner>,
 }
 impl TextOutput {
     fn new(profiles: &serde_json::Map<String, Value>, test: bool) -> Result<Self> {
@@ -312,7 +324,7 @@ impl TextOutput {
             service_width: 0,
             profile_width: 0,
             total: 0,
-            progress: test && std::io::stderr().is_terminal(),
+            spinner: None,
         };
         let mut unpadded = false;
         for (service, entries) in profiles {
@@ -323,6 +335,17 @@ impl TextOutput {
                     Some(Value::Array(items)) => items.len(),
                     None | Some(Value::Null) => {
                         return Err(js_missing_object(name, "r.profile.length"));
+                    }
+                    // Imported object names can have an explicit length.
+                    // Bound synthetic padding independently of real names.
+                    Some(Value::Object(obj)) if obj.contains_key("length") => {
+                        match numeric_value(&obj["length"]) {
+                            Some(n) if n.is_finite() => (n as usize).min(4096),
+                            _ => {
+                                unpadded = true;
+                                0
+                            }
+                        }
                     }
                     // Math.max with an undefined length produces NaN.
                     // String.padEnd treats that as zero for the whole table.
@@ -338,6 +361,9 @@ impl TextOutput {
         }
         if unpadded {
             output.profile_width = 0;
+        }
+        if output.total > 0 && test && std::io::stderr().is_terminal() {
+            output.spinner = Some(Spinner::new());
         }
         if output.total == 0 {
             println!("No profiles configured.\nRun: agentio <service> profile add");
