@@ -32,7 +32,7 @@ export async function checkPublicHub(url:string) {
     // Compare the screens, model and styles independently of the Rust
     // installation command and the spelling of the IP helper.
     const normalize=(page:string)=>page.replace(/const INSTALL_COMMAND = [^\n]+\nconst isIpHost = [\s\S]*?\nconst MCP_CMD_PATTERN = /,"const MCP_CMD_PATTERN = ");
-    assert(html.includes('const INSTALL_COMMAND = "cargo install --locked --git https://github.com/plosson/agentio-rust.git agentio agentio-session";'));
+    assert(html.includes('const INSTALL_COMMAND = "curl -fsSL https://raw.githubusercontent.com/plosson/agentio-rust/main/scripts/install.sh | sh";'));
     const expected=referenceHtml.replaceAll(referenceNonce,value).replace(catalog,"");
     const lines=normalize(html.replace(catalog,"")).split("\n"),reference=normalize(expected).split("\n");
     for(let i=0;i<reference.length;i++)assert.equal(lines[i],reference[i],"admin page line "+(i+1));
@@ -47,7 +47,7 @@ export async function checkPublicHub(url:string) {
   }
   const guide=await (await fetch(url+"/install.md")).text();
   assert(guide.includes("agentio login "+url));
-  assert(guide.includes("cargo install --locked --git https://github.com/plosson/agentio-rust.git agentio agentio-session"));
+  assert(guide.includes("curl -fsSL https://raw.githubusercontent.com/plosson/agentio-rust/main/scripts/install.sh | sh"));
   assert(!guide.includes("docker fixture password"));
   const forwarded=await (await fetch(url+"/install.md",{headers:{"X-Forwarded-Proto":"https"}})).text();
   assert(forwarded.includes("agentio login https://"));

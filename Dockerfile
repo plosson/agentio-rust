@@ -80,6 +80,7 @@ COPY --from=upstream /tests/plugins/slack/fixtures/canvas.html /work/tests/plugi
 COPY --from=build-base /work/rust/catalog.json ./
 COPY --from=build-base /work/rust/src src
 COPY --from=build /work/rust/target/release/agentio target/release/agentio
+COPY scripts/install.sh scripts/install.sh
 COPY tests tests
 
 # Browser integration tests run offline with disposable daemon and browser profiles.

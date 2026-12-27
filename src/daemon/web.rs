@@ -4,7 +4,7 @@ use super::*;
 use admin::header;
 pub(super) const MCP_LIMIT: usize = 65536;
 
-const INSTALL: &str = "cargo install --locked --git https://github.com/plosson/agentio-rust.git agentio agentio-session";
+const INSTALL: &str = "curl -fsSL https://raw.githubusercontent.com/plosson/agentio-rust/main/scripts/install.sh | sh";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SVG: &str = include_str!("ui/icon.svg");
 
@@ -136,9 +136,13 @@ The vault at {origin} keeps the account credentials. Its owner decides which pro
 
 ## 1. Install the Rust CLI
 
-If `agentio --version` already works, skip this step. On macOS or Linux, install Rust, Cargo, pkg-config and the OpenSSL development files. Then install the CLI and its session worker together
+Skip installation if `agentio --version` already works.
+
+On Linux x64 and ARM64, the installer verifies and installs both release binaries in `~/.local/bin`. They require glibc and OpenSSL 3. On macOS, the installer builds both programs using Cargo. Install Rust, a C compiler, pkg-config and OpenSSL development files first on macOS.
 
     {INSTALL}
+
+If needed, add the installation directory to your PATH before connecting. On Linux, run `export PATH="$HOME/.local/bin:$PATH"`.
 
 ## 2. Connect to the vault
 

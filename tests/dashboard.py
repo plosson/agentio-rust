@@ -129,7 +129,7 @@ try:
     assert hub["url"] + "/install.md" in visible(".connect-panel .prompt").text
     click('[data-action="connect-tab"][data-tab="hand"]')
     panel = visible(".connect-panel").text
-    assert "plosson/agentio-rust.git" in panel and "agentio login " + hub["url"] in panel
+    assert "plosson/agentio-rust/main/scripts/install.sh" in panel and "agentio login " + hub["url"] in panel
     click('[data-action="connect-tab"][data-tab="mcp"]')
     assert hub["url"] + "/mcp" in visible(".connect-panel").text
     click('[data-tab="profiles"]')

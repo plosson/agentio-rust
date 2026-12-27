@@ -4,7 +4,18 @@ This is an in-progress port of Agentio 3.61.1 at `cfa5d7a2d0f7fcd5901ac64ae6d8ef
 
 The [Docker coverage report](docs/service-coverage.md) lists the successful test paths for all 405 built-in service commands across 33 services. It distinguishes CLI runs from provider fixtures and browser tests. See [known differences and verification limits](#known-differences-and-verification-limits) before using live accounts.
 
-## Linux downloads
+## Install on Linux
+
+On Linux x64 and ARM64 with glibc and OpenSSL 3, the [installer](scripts/install.sh) downloads the CLI and the WhatsApp session worker from the latest public GitHub release. It checks both SHA-256 digests and verifies that the two versions match before installing either program. The checksums come from the same release as the binaries.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/plosson/agentio-rust/main/scripts/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+The installer requires curl, awk and GNU coreutils. It leaves existing files and symlinks alone. To choose another destination, set `AGENTIO_INSTALL_DIR` to an absolute path in the environment of `sh`. For an existing release installation, use `agentio update`. On macOS, the script uses [Cargo](#source-installation) and its installation directory.
+
+### Manual Linux downloads
 
 Download the archive and matching checksum file from [GitHub Releases](https://github.com/plosson/agentio-rust/releases/latest). Choose `x64` for x86-64 or `arm64` for AArch64. The binaries are tested on Debian 13 with glibc and OpenSSL 3.
 
@@ -234,7 +245,7 @@ A passkey challenge is single-use even while the sign-in is waiting. The hub che
 
 While one browser approves a login, other browsers cannot approve or deny the same request. The CLI continues to see `pending` until the hub saves the new key. The hub checks the old key again before replacing it, so a rotation during the wait preserves the rotated key. If the approval fails or is cancelled, the request becomes available again until it expires. Switching vaults clears all login requests.
 
-The public `/install.md` guide and `/mcp` discovery endpoint work while the vault is locked. The endpoint exposes a single read-only `install_agentio` tool. It returns instructions for installing the Rust CLI and its session worker with Cargo and connecting to this hub. It does not install software or grant access. A user still needs to approve the machine. Stored MCP definitions and profile credentials are excluded from public discovery. The hub validates the full JSON-RPC request within its 65,536-byte limit and reads only the fields used for dispatch. Replies preserve isolated UTF-16 escapes in string IDs and in unknown method and tool names.
+The public `/install.md` guide and `/mcp` discovery endpoint work while the vault is locked. The endpoint exposes a single read-only `install_agentio` tool. It returns instructions for installing the Rust CLI and its session worker and connecting to this hub. It does not install software or grant access. A user still needs to approve the machine. Stored MCP definitions and profile credentials are excluded from public discovery. The hub validates the full JSON-RPC request within its 65,536-byte limit and reads only the fields used for dispatch. Replies preserve isolated UTF-16 escapes in string IDs and in unknown method and tool names.
 
 The hub accepts MCP requests up to 65,536 bytes. It checks the entire JSON document for syntax errors and skips unused client metadata and tool arguments, even when deeply nested. Use string request IDs when exact digits matter. Numeric IDs follow Bun’s JavaScript number precision.
 
@@ -548,7 +559,7 @@ GitHub and Google sign-in reserve the first available loopback port from 3000 th
 
 ### Known differences and verification limits
 
-- The Rust dashboard and its connection guide show the Cargo installation command. Picsi requires manual token entry. Some interactive flows require explicit flags.
+- The dashboard and connection guide point to the Rust installer. Picsi requires manual token entry. Some interactive flows require explicit flags.
 - The dashboard hides the entire Higgsfield key if an imported value lacks the separator between the public ID and the secret. Bun displays the first eight characters in this case.
 - Dashboard, status and reauthentication coverage is partial. The Docker suite uses a local hub and simulated accounts. Live provider checks, account reauthentication and WhatsApp phone pairing remain unverified.
 - Slack live downloads and workspace-specific scope errors remain unverified.

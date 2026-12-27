@@ -22,6 +22,7 @@ build_test_image source-install-test
 docker run --network none --rm "$image_prefix:source-install-test"
 drop_test_image source-install-test
 build_test_image dev
+run_dev sh tests/install.sh
 run_dev bun tests/whatsapp-history.ts |
   docker run --rm -i --network none "$image_prefix:session" sh -ec 'cat >/tmp/history.json; cargo test --release --offline --locked compare_bun_history -- --ignored'
 docker run --rm --network none "$image_prefix:session" sh -ec 'cargo test --release --offline --locked pending_logout_fixture -- --ignored >&2; cat /tmp/pending.db' |
