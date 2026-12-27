@@ -1,3 +1,4 @@
+mod structure;
 use super::*;
 use std::collections::HashSet;
 use workspace::Kind::Document;
@@ -48,27 +49,14 @@ const BAD_TABS: &str = r#"tabs.flatMap is not a function. (In 'tabs.flatMap((tab
       ...this.flattenTabs(tab.childTabs ?? [], depth + 1)
     ])', 'tabs.flatMap' is undefined)"#;
 
-fn flatten<'a>(
-    tabs: &'a Value,
-    depth: usize,
-    out: &mut Vec<(usize, &'a Value)>,
-    find: Option<&str>,
-) -> Result<bool> {
+fn tab_count(tabs: &Value) -> Result<usize> {
     if tabs.is_null() {
-        return Ok(false);
+        return Ok(0);
     }
-    let Some(rows) = tabs.as_array() else {
-        let msg = if find.is_some() {
-            if tabs.is_object() {
-                "{} is not iterable".into()
-            } else {
-                format!("{tabs} is not iterable")
-            }
-        } else {
-            BAD_TABS.into()
-        };
-        return Err(Error("UNKNOWN_ERROR", msg));
-    };
+    let rows = tabs
+        .as_array()
+        .ok_or_else(|| Error("UNKNOWN_ERROR", BAD_TABS.into()))?;
+    let mut count = rows.len();
     for tab in rows {
         if tab.is_null() {
             return Err(Error(
@@ -76,25 +64,9 @@ fn flatten<'a>(
                 "null is not an object (evaluating 'tab.tabProperties')".into(),
             ));
         }
-        out.push((depth, tab));
-        if find.is_some_and(|id| tab["tabProperties"]["tabId"] == id)
-            || flatten(&tab["childTabs"], depth + 1, out, find)?
-        {
-            return Ok(true);
-        }
+        count += tab_count(&tab["childTabs"])?;
     }
-    Ok(false)
-}
-fn tabs<'a>(doc: &'a Value, find: Option<&str>) -> Result<Vec<(usize, &'a Value)>> {
-    if doc.is_null() {
-        return Err(Error(
-            "UNKNOWN_ERROR",
-            "null is not an object (evaluating 'document.tabs')".into(),
-        ));
-    }
-    let mut result = vec![];
-    flatten(&doc["tabs"], 0, &mut result, find)?;
-    Ok(result)
+    Ok(count)
 }
 fn suggestions<'a>(v: &'a Value, ids: &mut HashSet<&'a str>) {
     match v {
@@ -325,10 +297,13 @@ fn check_replace(api: &Client, drive: &Client, file: &str, force: bool) -> Resul
         return probe(drive, file);
     }
     let (doc, comments) = inspect(api, drive, file)?;
-    let tabs = tabs(&doc, None)?;
+    if doc.is_null() {
+        return Err(js_missing_object(Some(&doc), "document.tabs"));
+    }
+    let tabs = tab_count(&doc["tabs"])?;
     let mut losses = vec![];
-    if tabs.len() > 1 {
-        losses.push(format!("{} tabs (all but one are deleted)", tabs.len()));
+    if tabs > 1 {
+        losses.push(format!("{tabs} tabs (all but one are deleted)"));
     }
     let mut ids = HashSet::new();
     suggestions(&doc, &mut ids);
@@ -556,58 +531,23 @@ pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client, file: &str) -
             } else {
                 "get document structure"
             };
-            let doc = Document.request(
+            let source = Document.request_fields(
                 api,
                 "GET",
                 &format!("/{file}?includeTabsContent={include}"),
                 Value::Null,
                 action,
+                SdkFields::JsonSource,
             )?;
+            let source = source
+                .as_str()
+                .ok_or_else(|| config("Expected document JSON"))?;
             if op == "tabs" {
-                let tabs = tabs(&doc, None).map_err(|Error(_, msg)| {
+                structure::list(source).map_err(|Error(_, msg)| {
                     Error("API_ERROR", format!("Failed to {action}: {msg}"))
                 })?;
-                if tabs.is_empty() {
-                    println!("No tabs found (document has a single untitled tab)");
-                } else {
-                    println!("Tabs ({})\n", tabs.len());
-                }
-                for (depth, tab) in tabs {
-                    let p = &tab["tabProperties"];
-                    println!(
-                        "{}{}\t{}",
-                        "  ".repeat(depth),
-                        text(p, "tabId"),
-                        text(p, "title")
-                    );
-                }
-            } else if let Some(t) = tab_id {
-                let tabs = tabs(&doc, Some(t))?;
-                let tab = tabs
-                    .iter()
-                    .find(|(_, v)| v["tabProperties"]["tabId"] == t)
-                    .ok_or_else(|| {
-                        let hint = if tabs.is_empty() {
-                            "Run: agentio gdocs tabs <doc-id-or-url>".into()
-                        } else {
-                            let names = tabs
-                                .iter()
-                                .map(|(_, v)| {
-                                    let p = &v["tabProperties"];
-                                    format!("{} ({})", text(p, "tabId"), text(p, "title"))
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            format!("Available tabs: {names}")
-                        };
-                        Error(
-                            "NOT_FOUND",
-                            format!("Tab not found: {t}\nSuggestion: {hint}"),
-                        )
-                    })?;
-                println!("{}", js_json(&tab.1["documentTab"], true));
             } else {
-                println!("{}", js_json(&doc, true));
+                println!("{}", structure::get(source, tab_id)?);
             }
         }
         _ => return Err(invalid("Unknown Docs command")),

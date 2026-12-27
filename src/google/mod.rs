@@ -439,6 +439,7 @@ fn read_sdk_fields(
             Err(fields.decode_error())
         }
         SdkPayload::Data(v) => Ok(v),
+        SdkPayload::Blob(..) if matches!(fields, SdkFields::JsonSource) => Ok(json!("{}")),
         SdkPayload::Blob(..) => Ok(json!({})),
     }
 }
@@ -457,8 +458,16 @@ fn sdk_payload_with_fields(
     limit: u64,
     fields: SdkFields<'_>,
 ) -> Result<SdkPayload> {
+    let source = matches!(fields, SdkFields::JsonSource);
+    let string = |s: String| {
+        SdkPayload::Data(Value::String(if source {
+            serde_json::to_string(&s).unwrap()
+        } else {
+            s
+        }))
+    };
     if reply.status() == 204 {
-        return Ok(SdkPayload::Data(Value::String(String::new())));
+        return Ok(string(String::new()));
     }
     let content_type = reply
         .headers()
@@ -489,6 +498,17 @@ fn sdk_payload_with_fields(
     }
     let text = api_text(&bytes);
     if is_json {
+        if source {
+            // Validate without constructing a recursive tree. Gaxios returns
+            // malformed JSON as a string, just like a text/plain response.
+            return Ok(
+                if serde_json::from_str::<&serde_json::value::RawValue>(&text).is_ok() {
+                    SdkPayload::Data(Value::String(text.into_owned()))
+                } else {
+                    string(text.into_owned())
+                },
+            );
+        }
         if let Ok(value) = parse_bounded(text.as_bytes()) {
             return Ok(SdkPayload::Data(value));
         }
@@ -498,7 +518,7 @@ fn sdk_payload_with_fields(
             return Ok(SdkPayload::Data(data));
         }
     }
-    Ok(SdkPayload::Data(Value::String(text.into_owned())))
+    Ok(string(text.into_owned()))
 }
 
 #[test]

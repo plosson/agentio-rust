@@ -135,6 +135,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/wide"))return json('{"size":1e400,"tabs":'+JSON.stringify(complex.tabs)+'}');
   if(path.endsWith("/deepbody"))return json('{"tabs":[{"documentTab":{"content":'+deep+'},"childTabs":[{}]}]}');
   if(path.endsWith("/deepdoc"))return json('{"tabs":'+JSON.stringify(complex.tabs)+',"headers":'+deep+'}');
+  if(path.endsWith("/deepselected"))return json('{"tabs":[{"tabProperties":{"tabId":"selected"},"documentTab":{"content":'+deep+',"10":false,"2":1e400,"note":"🌿"}}]}');
+  if(path.endsWith("/typedtabs"))return Response.json({tabs:[
+    {tabProperties:{tabId:12,title:["One","Two"]},childTabs:[{tabProperties:{tabId:false,title:0}}]},
+    {tabProperties:{tabId:"missing",title:null}},{tabProperties:{tabId:"empty"},documentTab:null}
+  ]});
+  if(path.endsWith("/quoted"))return Response.json(JSON.stringify(complex));
+  if(path.endsWith("/tree"))return json('{"tabs":['+'{"childTabs":['.repeat(300)+JSON.stringify(tab)+']}'.repeat(300)+']}');
+  if(path.endsWith("/stringtabs"))return Response.json({tabs:"not an array"});
+  if(path.endsWith("/plaintext"))return new Response(JSON.stringify(complex),{headers:{"content-type":"text/plain"}});
   if(path.endsWith("/deepclean"))return json('{"tabs":[],"headers":'+deep.replace("suggestedInsertionIds","content")+'}');
   if(path.endsWith("/cutdoc"))return json('{"tabs":[');
   if(path.endsWith("/textdoc"))return new Response("not a document");
@@ -159,6 +168,15 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const id of ["deepdoc","wide","deepbody","typedtabs","quoted","cutdoc","textdoc","plaintext","stringtabs","tree"]){
+    await check(["tabs",id]);
+    await check(["structure",id,"--all-tabs"]);
+    await check(["structure",id,"--tab","unknown"]);
+  }
+  for(const [id,key] of [["deepdoc","child"],["wide","child"],["deepselected","selected"],
+      ["typedtabs","missing"],["typedtabs","empty"],["typedtabs","12"],["tree","main"]]){
+    await check(["structure",id,"--tab",key]);
+  }
   for(const id of ["wide","deepcomments","widepage","rowmeta","deepdoc","deepbody","deepclean"]){
     await check(["update",id,"--content","New"]);
     assert.equal(calls.some((r:any)=>r.path.startsWith("/upload/")),id==="deepclean");

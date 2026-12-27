@@ -307,6 +307,8 @@ Gmail label and archive operations accept IDs from arguments or stdin. Use `--dr
 
 Docs, Sheets and Slides recognize their own editor URLs. Sheets and Slides also accept Drive links with an `id` parameter. A null batch response produces an error even if the server already applied the write.
 
+Use `gdocs tabs <id>` to list nested tabs and `gdocs structure <id> --tab <tab-id>` to print the first matching tab’s content. An absent tab body prints `undefined` and an explicit null prints `null`. Use `--all-tabs` for the whole document. The reader can skip deeply nested metadata and format structures beyond the usual 512-level JSON limit. Tab traversal and the deep JSON formatter each allow 256 MiB of cumulative scanning and indentation work.
+
 If unrelated metadata exceeds the JSON reader’s limits, the editors can still read file listings, copy receipts and batch results from the original response. Docs prints the replies while Sheets and Slides report their count. Sheets also recovers cell values, tab details and write receipts. Formatting and resizing stop before a write if Rust cannot decode the sheet ID. Slides preserves titles, text and speaker notes when formatting metadata is too deeply nested.
 
 The Docker suite compares Google Sheets and Slides requests, terminal output and exported file bytes with the Bun client. Fixtures include numeric cell values, quoted sheet names, range formatting, resizing, slide titles, speaker notes and read-only profiles. Sheets uses JavaScript number precision for cell values and A1 range calculations. Use strings with `--input RAW` to preserve long identifiers in updates and appends.

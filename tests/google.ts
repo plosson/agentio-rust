@@ -111,7 +111,8 @@ export async function compareGoogle(
   let expectedCode=0;
   if(["gmail","gdrive"].includes(argv[0]))process.exit=((code:number)=>{expectedCode=code;throw stopped;}) as typeof exit;
   console.error=(s="")=>{expectedErr+=s+"\n"};
-  console.log=(s="")=>{
+  console.log=(...values:any[])=>{
+    const s=values.length?values[0]:"";
     const rendered=argv[0]==="gdocs" && argv[1]==="get" && typeof s!=="string"
       ? Bun.inspect(s,{depth:2}) : s;
     expected+=rendered+"\n";

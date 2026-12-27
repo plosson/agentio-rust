@@ -82,6 +82,8 @@ pub(super) fn preview(value: &Value, limit: usize, expression: &str) -> Result<S
 #[derive(Clone, Copy)]
 pub(super) enum SdkFields<'a> {
     All,
+    /// Keep a successful response as JSON source for non-recursive readers.
+    JsonSource,
     ErrorEnvelope,
     Object(&'a [&'a str]),
     Items(&'a [&'a str]),
@@ -202,7 +204,9 @@ impl SdkFields<'_> {
             return Ok(None);
         };
         let (key, columns, fields) = match self {
-            Self::All | Self::Inspection(_) | Self::Editor(_) => return Ok(None),
+            Self::All | Self::JsonSource | Self::Inspection(_) | Self::Editor(_) => {
+                return Ok(None);
+            }
             Self::ErrorEnvelope => return self.error_envelope(&object).map(Some),
             Self::Object(keys) => return self.select(&object, keys).map(Some),
             Self::Items(columns) => ("items", columns, &["nextPageToken"][..]),
