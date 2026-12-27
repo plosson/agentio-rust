@@ -91,6 +91,15 @@ impl<'a> Api<'a> {
     }
 
     fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_selected(method, params, decode::read_fields(method))
+    }
+
+    fn call_selected(
+        &self,
+        method: &str,
+        params: Value,
+        selection: Option<crate::services::fields::Fields>,
+    ) -> Result<Value> {
         let token = self.token()?;
         let mut form = url::form_urlencoded::Serializer::new(String::new());
         let mut fields: Vec<_> = params
@@ -171,7 +180,8 @@ impl<'a> Api<'a> {
                     format!("Slack answered {method} with HTTP {status}, not JSON"),
                 )
             };
-            let data = decode::response(r.body_mut(), method, status).ok_or_else(not_json)?;
+            let data =
+                decode::response(r.body_mut(), method, status, selection).ok_or_else(not_json)?;
             if data["ok"] == true {
                 return Ok(data);
             }

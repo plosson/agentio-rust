@@ -89,8 +89,12 @@ fn resolve(api: &Api, key: &str) -> Result<String> {
         ))),
     }
 }
-fn info(api: &Api, id: &str) -> Result<Value> {
-    let mut res = api.call("files.info", json!({"file":id}))?;
+fn info(api: &Api, id: &str, with_body: bool) -> Result<Value> {
+    let mut res = api.call_selected(
+        "files.info",
+        json!({"file":id}),
+        Some(decode::canvas_info(with_body)),
+    )?;
     if res["file"]["filetype"] != "quip" {
         return Err(Error("NOT_FOUND", format!("{id} is a file, not a canvas")));
     }
@@ -171,7 +175,7 @@ fn list(api: &Api, a: &Args) -> Result<()> {
     if let Some(key) = a.get("channel").filter(|s| !s.is_empty()) {
         let (channel, ids) = channel_ids(api, key)?;
         for id in ids {
-            let raw = info(api, &id)?;
+            let raw = info(api, &id, false)?;
             let mut row = canvas(&raw)?;
             if owner.is_null() || row["owner"] == owner {
                 row["channelId"] = channel["id"].clone();
@@ -387,7 +391,7 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
     let mut original = None;
     let verb = match op {
         "get" => {
-            let raw = info(api, &id)?;
+            let raw = info(api, &id, true)?;
             let mut v = canvas(&raw)?;
             let url = text(&raw, "url_private_download");
             let html = api.canvas_html(url)?;
@@ -442,7 +446,7 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
         }
         "share" | "unshare" => access(api, &id, a, op == "share")?,
         "delete" => {
-            let target = canvas(&info(api, &id)?)?;
+            let target = canvas(&info(api, &id, false)?)?;
             if !a.has("yes") {
                 let name = if js_truthy(&target["title"]) {
                     js_field(&target, "title")
@@ -464,7 +468,7 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
     };
     let v = match original {
         Some(v) => v,
-        None => canvas(&info(api, &id)?)?,
+        None => canvas(&info(api, &id, false)?)?,
     };
     if a.has("json") {
         println!("{:#}", json!({"canvas":v}))

@@ -1,12 +1,15 @@
 //! Slack uses null and absent lists for empty results. A malformed list
 //! must stop pagination before the caller acts on a partial result.
 use super::*;
+use crate::services::fields::{
+    Fields,
+    Shape::{Keep, Object, Rows},
+};
 use chrono::{DateTime, Utc};
 
 // Keep error details on every write. Slack often echoes the entire posted
 // message or channel, even when the caller only consumes a timestamp or ID.
 fn receipt(method: &str) -> Option<crate::services::fields::Fields> {
-    use crate::services::fields::Shape::{Keep, Object};
     Some(match method {
         "chat.postMessage" => &[
             ("ok", Keep),
@@ -61,28 +64,54 @@ fn receipt(method: &str) -> Option<crate::services::fields::Fields> {
     })
 }
 
-// Read responses can include message blocks, user custom fields and sharing
-// details. Select only on decoder failure, preserving the normal fast path.
-// Include every pagination field so recovery cannot silently end an export.
-fn read_fields(method: &str) -> Option<crate::services::fields::Fields> {
-    use crate::services::fields::{
-        Fields,
-        Shape::{Keep, Object, Rows},
+// Slack uses files.info for both downloadable attachments and canvases.
+// Keep canvas-only metadata out of attachments and fetch the download
+// URL only for commands that need the canvas body.
+macro_rules! canvas_fields {
+    ($($extra:expr),*) => {
+        &[
+            ("id", Keep),
+            ("name", Keep),
+            ("title", Keep),
+            ("filetype", Keep),
+            ("permalink", Keep),
+            ("user", Keep),
+            ("created", Keep),
+            ("updated", Keep),
+            ("linked_channel_id", Keep),
+            $($extra),*
+        ]
     };
+}
+
+macro_rules! fields {
+    ($($entry:expr),+ $(,)?) => {
+        &[("ok", Keep), ("error", Keep), ("needed", Keep), $($entry),+]
+    };
+}
+
+pub(super) fn canvas_info(with_body: bool) -> Fields {
+    const DETAILS: Fields = canvas_fields!();
+    const CONTENT: Fields = canvas_fields!(("url_private_download", Keep));
+    if with_body {
+        fields!(("file", Object(CONTENT)))
+    } else {
+        fields!(("file", Object(DETAILS)))
+    }
+}
+
+// Read responses can include message blocks, user custom fields and sharing
+// details. Include every pagination field so recovery cannot silently end an export.
+pub(super) fn read_fields(method: &str) -> Option<Fields> {
     const FILE: Fields = &[
         ("id", Keep),
         ("name", Keep),
         ("title", Keep),
-        ("filetype", Keep),
         ("mode", Keep),
         ("size", Keep),
         ("mimetype", Keep),
         ("url_private_download", Keep),
         ("permalink", Keep),
-        ("user", Keep),
-        ("created", Keep),
-        ("updated", Keep),
-        ("linked_channel_id", Keep),
     ];
     const MESSAGE: Fields = &[
         ("ts", Keep),
@@ -138,11 +167,6 @@ fn read_fields(method: &str) -> Option<crate::services::fields::Fields> {
     ];
     const CURSOR: Fields = &[("next_cursor", Keep)];
     const PAGING: Fields = &[("pages", Keep)];
-    macro_rules! fields {
-        ($($entry:expr),+ $(,)?) => {
-            &[("ok", Keep), ("error", Keep), ("needed", Keep), $($entry),+]
-        };
-    }
     Some(match method {
         "auth.test" => fields!(
             ("user", Keep),
@@ -152,7 +176,10 @@ fn read_fields(method: &str) -> Option<crate::services::fields::Fields> {
             ("team_id", Keep)
         ),
         "files.info" => fields!(("file", Object(FILE))),
-        "files.list" => fields!(("files", Rows(FILE)), ("paging", Object(PAGING))),
+        "files.list" => fields!(
+            ("files", Rows(canvas_fields!())),
+            ("paging", Object(PAGING))
+        ),
         "users.info" | "users.lookupByEmail" => fields!(("user", Object(USER))),
         "users.list" => fields!(
             ("members", Rows(USER)),
@@ -192,14 +219,18 @@ fn read_fields(method: &str) -> Option<crate::services::fields::Fields> {
     })
 }
 
-pub(super) fn response(body: &mut ureq::Body, method: &str, status: u16) -> Option<Value> {
+pub(super) fn response(
+    body: &mut ureq::Body,
+    method: &str,
+    status: u16,
+    fields: Option<Fields>,
+) -> Option<Value> {
     const LIMIT: u64 = 32 * 1024 * 1024;
     if !matches!(status, 204 | 205 | 304)
         && let Some(fields) = receipt(method)
     {
         return crate::services::response::receipt(body, LIMIT, "Slack", fields);
     }
-    let fields = read_fields(method);
     let bytes = match fields {
         Some(fields) => crate::services::response::read_fields(body, LIMIT, "Slack", fields),
         None => crate::services::response_bytes(body, LIMIT, "Slack"),
@@ -222,7 +253,8 @@ pub(super) fn response(body: &mut ureq::Body, method: &str, status: u16) -> Opti
 fn history_recovery_validates_every_page_before_use() {
     let decode = |raw: &str| {
         let mut body = ureq::Body::builder().data(raw.as_bytes().to_vec());
-        response(&mut body, "conversations.history", 200)
+        let method = "conversations.history";
+        response(&mut body, method, 200, read_fields(method))
     };
     let page = r#"{"ok":true,"messages":[{"ts":"7","blocks":[1e400],
         "files":[{"id":"F000001","extra":"\udfff"}]}],

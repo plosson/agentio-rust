@@ -99,7 +99,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       return new Response(new Uint8Array([index,0,255]),{status:index===2?403:200});
     }
     if(mode==="redirect"&&method!=="/storage/final")return new Response(null,{status:302,headers:{location:"final"}});
-    if(mode==="html"||mode==="html-file")return new Response("<html><body><div class=quip-canvas-content><p>Hi <strong>there</strong></p></div></body></html>",{headers:{"content-type":"text/html"}});
+    if(mode==="html"||mode==="html-file"||mode==="unused-file:files.info:size:deep")return new Response("<html><body><div class=quip-canvas-content><p>Hi <strong>there</strong></p></div></body></html>",{headers:{"content-type":"text/html"}});
     if(mode==="signin")return new Response("<html>sign in</html>",{headers:{"content-type":"text/html"}});
     if(Number(mode))return new Response("denied",{status:Number(mode)});
     return new Response(new Uint8Array([0,2,4,255,1]),{headers:{"content-type":"application/octet-stream"}});
@@ -109,6 +109,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   assert.equal(req.headers.get("authorization"),hook?null:"Bearer "+token);
   if(hook)return new Response(mode?"invalid_payload":"ok",{status:mode?400:200});
   const ok=(data={})=>{
+    if(mode.startsWith("unused-file:")){
+      const [,target,key,kind]=mode.split(":");
+      if(method===target){
+        const copy=structuredClone(data) as any;
+        const file=copy.file??copy.files?.[0]??copy.messages?.[0]?.files?.[0];
+        file[key]="@unused@";
+        const value=kind==="large"?'"'+"x".repeat(32*1024*1024)+'"':"[".repeat(620)+"1"+"]".repeat(620);
+        return new Response(JSON.stringify({ok:true,...copy}).replace('"@unused@"',value),{headers:{"content-type":"application/json"}});
+      }
+    }
     if(mode==="large-nested:"+method){
       const large="x".repeat(32*1024*1024);
       const copy=structuredClone(data) as any;
@@ -395,6 +405,15 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
 }
 const exportRange=["--since","2024-01-01","--until","2024-01-02","--channel","C01"];
 const fileArgs=["download","F000001","--json","--out",folder];
+for(const kind of ["large","deep"]){
+  await compare(fileArgs,"unused-file:files.info:user:"+kind);
+  assert.deepEqual(readFileSync(folder+"/report.bin"),Buffer.from([0,2,4,255,1]));
+  await compare(["canvases","list","--json"],"unused-file:files.list:url_private_download:"+kind);
+}
+await compare(["canvases","get","F000002","--json"],"unused-file:files.info:size:deep");
+await compare(["canvases","list","--channel","C01","--json"],"unused-file:files.info:url_private_download:deep");
+await compare(["attachments",...exportRange,"--out",folder,"--json"],"unused-file:conversations.history:created:deep");
+await compare(["messages",...exportRange,"--json"],"unused-file:conversations.history:linked_channel_id:deep");
 await compare(fileArgs,"large-nested:files.info");
 assert.deepEqual(readFileSync(folder+"/report.bin"),Buffer.from([0,2,4,255,1]));
 await compare(["attachments",...exportRange,"--out",folder,"--json"],"large-nested:conversations.history");
