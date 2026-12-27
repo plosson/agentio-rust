@@ -370,6 +370,18 @@ const broken=await interruptedProvider(async req=>{
   return {status,data:status===200?{id:"owner",snapshot_id:"changed"}:{error:{message:"incomplete"}},chunked:mode.endsWith(":chunked")};
 });
 const origin=()=>mode.startsWith("cut:")?broken.origin:mode==="refused"?refusedOrigin:mode==="reset"?"http://127.0.0.1:"+reset.port:server.url.origin;
+if(process.argv.includes("--profiles")){
+  const {compareSpotifyProfiles}=await import("./spotify-profiles");
+  try{
+    await compareSpotifyProfiles(server.url.origin,calls);
+  }finally{
+    broken.stop();
+    images.stop(true);
+    reset.stop(true);
+    server.stop(true);
+  }
+  process.exit(0);
+}
 const originalFetch=globalThis.fetch;
 globalThis.fetch=((input,init)=>{
   const u=new URL(String(input));

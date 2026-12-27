@@ -739,6 +739,16 @@ mod comparison {
     }
     #[test]
     #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_spotify_profiles() {
+        let status = std::process::Command::new("bun")
+            .args(["tests/spotify-commands.ts", "--profiles"])
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
     fn compare_bun_spotify_commands() {
         let status = std::process::Command::new("bun")
             .arg("tests/spotify-commands.ts")

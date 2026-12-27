@@ -563,6 +563,7 @@ GitHub and Google sign-in reserve the first available loopback port from 3000 th
 - The dashboard hides the entire Higgsfield key if an imported value lacks the separator between the public ID and the secret. Bun displays the first eight characters in this case.
 - Dashboard, status and reauthentication coverage is partial. The Docker suite uses a local hub and simulated accounts. Live provider checks, account reauthentication and WhatsApp phone pairing remain unverified.
 - Slack live downloads and workspace-specific scope errors remain unverified.
+- The Rust Spotify client blocks writes when the hub key is read-only, even if the Spotify profile grants write access. The pinned Bun client checks the Spotify credential’s read-only flag.
 - Spotify live account authorization and device behavior remain unverified. Some validation and error paths differ from Bun.
 
 Keep production credentials and vaults out of this development environment.
