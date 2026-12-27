@@ -80,11 +80,11 @@ pub fn run(ctx: &Context) -> Result<()> {
         "gslides" => "https://slides.googleapis.com/v1/presentations",
         _ => "https://script.googleapis.com/v1/projects",
     };
-    execute(
-        ctx,
-        &Client::new(ctx, base),
-        &Client::new(ctx, "https://www.googleapis.com/drive/v3"),
-    )
+    let drive = "https://www.googleapis.com/drive/v3";
+    // Media downloads and multipart uploads construct absolute Drive URLs.
+    #[cfg(test)]
+    let drive = &oauth_endpoint(drive);
+    execute(ctx, &Client::new(ctx, base), &Client::new(ctx, drive))
 }
 pub(super) fn execute(ctx: &Context, api: &Client, drive: &Client) -> Result<()> {
     let a = ctx.args;

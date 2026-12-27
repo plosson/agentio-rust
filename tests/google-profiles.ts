@@ -1,0 +1,95 @@
+import assert from "node:assert/strict";
+import {existsSync,mkdtempSync,writeFileSync} from "node:fs";
+import {encryptVault} from "../../src/vault/crypto";
+import {withDashboard} from "./with-dashboard";
+import catalog from "../catalog.json";
+
+assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
+type Suite={
+  home:string,services:string[],reads:string[][],writes:string[][],missing:string[][],
+  calls:any[],origin:string,input?:(step:string[])=>Buffer|undefined,
+  before?:(step:string[])=>void,verify?:(step:string[],requests:any[],input?:Buffer)=>void
+};
+export async function compareGoogleProfiles(suite:Suite){
+  const {home,services,reads,writes,missing,calls,origin}=suite;
+  const names=catalog.docs.commands.filter(c=>c.group==="service"&&services.includes(c.command.split(" ")[1])).map(c=>c.command);
+  assert.deepEqual([...reads,...writes].map(args=>names.find(n=>("agentio "+args.join(" ")+" ").startsWith(n+" "))).sort(),names.sort());
+  const phrase="temporary Google fixture";
+  const profiles=Object.fromEntries(services.map(service=>[service,[{name:"reader",readOnly:true},{name:"writer",readOnly:false}]]));
+  const credentials=Object.fromEntries(services.map(service=>[service,Object.fromEntries(["reader","writer"].map(name=>[name,{
+    email:name+"@example.org",...(["gtasks","gcal"].includes(service)?
+      {access_token:"fixture-"+service+"-"+name,expiry_date:Date.now()+3600000}:
+      {accessToken:"fixture-"+service+"-"+name,expiryDate:Date.now()+3600000})
+  }]))]));
+  const seed=await encryptVault(JSON.stringify({version:1,config:{profiles},credentials}),phrase);
+  async function exercise(daemon:string[]|null){
+    const dir=mkdtempSync(home+"/vault-"),vault=dir+"/vault.enc";
+    writeFileSync(vault,seed,{mode:0o600});
+    writeFileSync(dir+"/vault.path",vault);
+    const owner={...process.env,HOME:dir,AGENTIO_HOME:dir,AGENTIO_PASSPHRASE:phrase,AGENTIO_TOKEN:"",
+      AGENTIO_GOOGLE_CLIENT_ID:"fixture",AGENTIO_GOOGLE_CLIENT_SECRET:"test-secret",GOOGLE_FIXTURE:origin,
+      NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1",TZ:"UTC"};
+    async function run(base=""){
+      let token="",restricted="";
+      const url=base?new URL(base).origin:"";
+      if(daemon){
+        const scope=services.flatMap(id=>profiles[id].map(p=>id+"/"+p.name)).join(",");
+        const grant=(name:string,...flags:string[])=>{
+          const key=Bun.spawnSync([...daemon,"key","create",name,"--url",url,"--profiles",scope,
+            "--requests-per-minute","unlimited",...flags],{env:owner,stdin:"ignore",timeout:12000});
+          assert.equal(key.exitCode,0,key.stderr.toString());
+          const value=key.stdout.toString().trim();
+          assert(value);
+          return value;
+        };
+        token=grant("fixture");
+        restricted=grant("restricted","--read-only");
+      }
+      const env=daemon?{...owner,HOME:dir+"/client",AGENTIO_HOME:dir+"/client",AGENTIO_TOKEN:token,AGENTIO_PASSPHRASE:""}:owner;
+      async function check(step:string[],profile:string,expect:"ok"|"denied"|"missing",key=token){
+        const args=[...step,"--profile",profile];
+        const input=suite.input?.(step);
+        async function invoke(native:boolean){
+          suite.before?.(step);
+          const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","google::comparison::renewal_cli","--ignored","--nocapture"]:
+            ["bun","--preload","./tests/google-dashboard-preload.ts","../src/index.ts",...args];
+          const child=Bun.spawn(cmd,{env:{...env,AGENTIO_TOKEN:key,GOOGLE_ARGS:JSON.stringify(args)},stdin:input??"ignore",stdout:"pipe",stderr:"pipe",timeout:15000});
+          const [code,stdout,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+          const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+          assert(!/fixture-g[a-z]+-|test-secret/.test(stdout+err)&&!(key&&(stdout+err).includes(key)));
+          assert.equal(code===0,expect==="ok",cmd[0]+" "+args.join(" ")+" "+out+err);
+          const requests=calls.splice(0);
+          if(expect==="denied"){
+            assert.match(err,/read-only/);
+            assert.deepEqual(requests,[]);
+          }else{
+            assert(requests.length>0);
+            for(const r of requests)assert.equal(r.auth,"Bearer fixture-"+step[0]+"-"+profile);
+            if(expect==="missing")assert.match(err,/not found/i);
+            if(writes.includes(step)){
+              const last=requests.at(-1);
+              assert.notEqual(last.method,"GET");
+            }
+            if(expect==="ok")suite.verify?.(step,requests,input);
+          }
+          return {code,out,err,requests};
+        }
+        const reference=await invoke(false);
+        assert.deepEqual(await invoke(true),reference);
+      }
+      for(const step of reads)await check(step,"reader","ok");
+      for(const step of writes){
+        await check(step,"reader","denied");
+        await check(step,"writer","ok");
+      }
+      if(restricted){
+        for(const step of reads)await check(step,"writer","ok",restricted);
+        for(const step of writes)await check(step,"writer","denied",restricted);
+      }
+      for(const step of missing)await check(step,"reader","missing");
+      assert(!existsSync(dir+"/client/vault.path"));
+    }
+    return daemon?withDashboard(daemon,run,owner):run();
+  }
+  for(const daemon of [null,["bun","../src/index.ts"],["./target/release/agentio"]])await exercise(daemon);
+}
