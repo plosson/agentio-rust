@@ -33,7 +33,22 @@ const cases=[
   "get spotify:artist:demo --type album","get https://open.spotify.com/track/id --type artist",
   "search demo --offset 999","search demo --limit 0","history --after invalid",
   "top artists --range invalid","player volume 101","player repeat invalid",
-  "player shuffle invalid","player seek 3:000"
+  "player shuffle invalid","player seek 3:000",
+  "get abc --json","get https://open.spotify.com/intl-be/track --json","get http://[ --json",
+  "get spotify:track:abc --type episode --json","library contains - --json","library save -","library remove -",
+  "library list --type invalid --limit bad --json","library list --offset bad","library list --type INVALID --offset= --json",
+  "playlist list --offset bad","playlist find hi --limit bad","playlist reorder abc","playlist reorder abc --from 1",
+  "playlist update","playlist add abc","playlist replace abc","playlist remove abc",
+  "album tracks short --limit bad","artist albums spotify:track:hi --offset bad",
+  "show episodes short --json","audiobook chapters abc --json","top artists --range invalid --limit bad",
+  "history --after bad --before nope --json","history --limit bad --after bad",
+  // An invalid upper bound keeps accepted dates offline and exposes which input failed first.
+  ...["2026-02-29T25:00Z","2026-13-01","2026-02-30","2026-W01","2hours","2hr","1.5h",
+      "2026-01-01T10:00:00+02","yesterday","0","1700000000000","1y","1mo"]
+    .map(value=>"history --after "+value+" --before bad --json"),
+  "player queue add","player queue add -","player queue add bad","player queue add spotify:artist:x",
+  "search hi --offset abc --json","search hi --limit bad --offset bad","search hi --offset 1000 --limit 1 --json",
+  "search hi --limt 1","search --market BE","search hi --type= --limit=0"
 ];
 const denied=["library save spotify:track:test","library remove spotify:album:test",
   "playlist create demo","playlist add demo spotify:track:id","playlist dedupe demo --dry-run",
@@ -43,19 +58,37 @@ const denied=["library save spotify:track:test","library remove spotify:album:te
   "player pause","player volume 20","player transfer demo","player play","player next",
   "player previous","player shuffle on","player repeat track","player seek 1:00",
   "player queue add spotify:track:test"];
+// Keep profile placement and end-of-options markers intact for Commander comparisons.
+const explicit:[string,number][]=[
+  ["player volume -- -1",1],["player seek -- -1",1],["search hi --limit",1],
+  ["search hi --profile missing",3],["player queue --profile missing add bad",3],
+  ["player queue add bad --profile missing",3],["player queue --profile demo add bad",1],
+  ["player queue --profile viewer add bad --profile demo",1],
+  ["player queue --profile demo add bad --profile viewer",2],
+  ["player queue add bad --profile viewer --profile demo",1],
+  ["player queue add --device phone --profile viewer bad",2],
+  ["player queue add --device phone --profile demo bad",1],
+  ["player queue --json add bad --profile viewer",2],["player queue add bad --json --profile viewer",2],
+  ["player queue --profile demo add bad --device phone --json",1],
+  ["player queue --profile demo add bad --bad",1],["player queue add --profile demo -- -1",1]
+];
+const checks:[string,number][]=[
+  ...cases.map((c):[string,number]=>[c+" --profile demo",1]),
+  ...denied.map((c):[string,number]=>[c+" --profile viewer",2]),
+  ...explicit
+];
 let failed=0;
-for(const c of [...cases,...denied]) {
-  const viewer=denied.includes(c);
-  const args=["spotify",...c.split(" "),"--profile",viewer?"viewer":"demo"];
+for(const [c,status] of checks) {
+  const args=["spotify",...c.split(" ")];
   const expected=run(bun,args);
   const actual=run(rust,args);
   try{
-    assert.equal(expected[0],viewer?2:1);
+    assert.equal(expected[0],status);
     assert.deepEqual(actual,expected);
   }catch(e){console.error(c,expected,actual); failed++}
 }
 assert.equal(failed,0);
-console.log("Matched "+(cases.length+denied.length)+" Spotify validation and read-only failures with Bun");
+console.log("Matched "+checks.length+" Spotify validation and read-only failures with Bun");
 
 await saveProfile("spotify","expired",{
   clientId:"test", accessToken:"synthetic", refreshToken:"synthetic-refresh",
