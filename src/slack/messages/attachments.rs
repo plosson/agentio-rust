@@ -74,6 +74,7 @@ fn save(api: &Api, f: &Value, path: &Download) -> Result<(u64, Value)> {
     };
     let name = js_field(&full, "name");
     if !js_truthy(&full["urlPrivateDownload"]) {
+        check_interpolation(&full["mode"])?;
         let mode = full
             .get("mode")
             .filter(|m| js_truthy(m))
@@ -84,6 +85,7 @@ fn save(api: &Api, f: &Value, path: &Download) -> Result<(u64, Value)> {
             format!("Slack offers no download for {name}{mode}"),
         ));
     }
+    check_interpolation(&full["urlPrivateDownload"])?;
     let url = js_field(&full, "urlPrivateDownload");
     let response = api.download_response(&url, &name)?;
     let bytes = store_response(&full, path, response)?;
@@ -125,6 +127,9 @@ pub(super) fn download(api: &Api, a: &Args) -> Result<()> {
     } else {
         println!("Saved: {}\nBytes: {n}", path.display());
         if js_truthy(&f["mimetype"]) {
+            // The download is complete even if the MIME type cannot be
+            // displayed. JSON output preserves the original field instead.
+            check_interpolation(&f["mimetype"])?;
             println!("Type: {}", js_label(&f["mimetype"]));
         }
     }

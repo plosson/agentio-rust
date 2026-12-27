@@ -495,6 +495,19 @@ fn fixture() {
 
 #[test]
 #[ignore = "requires the pinned Bun reference in Docker"]
+fn compare_bun_workspace_hubs() {
+    assert!(
+        std::process::Command::new("bun")
+            .args(["tests/slack.ts", "--hubs"])
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    )
+}
+
+#[test]
+#[ignore = "requires the pinned Bun reference in Docker"]
 fn compare_bun_slack() {
     assert!(
         std::process::Command::new("bun")

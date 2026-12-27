@@ -344,10 +344,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
 }});
 const folder=home+"/downloads";
-async function run(args:string[],input:string,rust:boolean,channel?:string){
+async function run(args:string[],input:string,rust:boolean,channel?:string,env=process.env){
   native=rust;peak=0;
   calls.length=0;
-  rmSync(home+"/config/cache/slack",{force:true,recursive:true});
+  rmSync(env.AGENTIO_HOME+"/cache/slack",{force:true,recursive:true});
   if(mode.startsWith("cache-")){
     const hours=["cache-fresh","cache-local"].includes(mode)?0.5:mode==="cache-expired"?25:2;
     const fetched=new Date(Date.now()-hours*3600000);
@@ -373,7 +373,7 @@ async function run(args:string[],input:string,rust:boolean,channel?:string){
   })():undefined;
   const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","slack::fixture","--ignored","--nocapture"]:
     ["bun","--preload","./tests/slack-preload.ts","../src/index.ts",...args];
-  const child=Bun.spawn(cmd,{env:{...process.env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:mode.startsWith("cut-api")?apiCut.origin:server.url.origin,
+  const child=Bun.spawn(cmd,{env:{...env,SLACK_CASE:JSON.stringify(args),SLACK_FIXTURE:mode.startsWith("cut-api")?apiCut.origin:server.url.origin,
     SLACK_FILES_FIXTURE:mode==="cut-canvas"?"http://127.0.0.1:"+interrupted.port:undefined,
     SLACK_CDN_FIXTURE:mode==="cut"?"http://127.0.0.1:"+interrupted.port:cdn.url.origin},
     stdin:channel!==undefined?"pipe":input?new Blob([input]):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
@@ -425,6 +425,22 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
   try{assert.deepEqual(actual,expected);assert.equal(expected.code===0,ok)}
   catch(e){console.error(cmd,scenario,expected,actual);throw e}
   count++;
+}
+if(process.argv.includes("--hubs")){
+  const {compareSlackHubs}=await import("./slack-hubs");
+  try{
+    await compareSlackHubs(home,folder,async(args,scenario,input,native,env)=>{
+      mode=scenario;
+      return run(args,input,native,undefined,env);
+    });
+  }finally{
+    apiCut.stop();
+    interrupted.stop(true);
+    cdn.stop(true);
+    server.stop(true);
+    rmSync(home,{recursive:true,force:true});
+  }
+  process.exit(0);
 }
 // Only diagnostic fields matter on rejection. A missing scope must stop
 // the command even when Slack echoes data too deep for a normal receipt.
