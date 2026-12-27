@@ -68,6 +68,11 @@ const excerpts=[
   "Link <a\n href='url'>read</a> &amp; more",
   "<p>First</p>\n\n<!-- split -->Second",
 ];
+// Text and quoted values can contain arbitrary colon-separated labels.
+// Only XML names should influence recovery of undeclared publisher prefixes.
+const labels=Array.from({length:300},(_,i)=>"section"+i+": value").join(" ");
+const publisher='<rss version="2.0"><channel><title>Publisher</title><item><title>Post</title>'+
+  '<dc:creator>Author</dc:creator><description>Summary</description></item></channel></rss>';
 const brokenLink="<feed><title>Invalid link</title><link>https://site.test</link></feed>";
 const calls:string[][]=[];
 let count=0;
@@ -125,6 +130,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
     case "/rdf":return xml(rdf);
     case "/atom":return xml(atom);
     case "/empty":return xml('<rss version="2.0"><channel/></rss>');
+    case "/labels":return xml(publisher.replace("Summary",labels));
+    case "/literalLabels":return xml(publisher.replace("Summary","<![CDATA[ "+labels+" ]]>"));
+    case "/attributeLabels":return xml(publisher.replace("<item>",'<item media:caption="> '+labels+'">'));
+    case "/commentLabels":return xml(publisher.replace("<item>","<!-- "+labels+" --><?note "+labels+"?><item>"));
+    case "/publisherDeclaration":return xml('<?xml\n version="1.0"?>'+publisher);
+    case "/declaredError":return xml(calls.length===1?publisher:'<?xml\n version="1.0"?>'+publisher.replace("Summary","Broken &unknown;"));
+    case "/truncatedPublisher":return xml(calls.length===1?publisher:publisher.split("<description>")[0]);
+    case "/publisherError":return xml(calls.length===1?publisher:publisher.replace("Summary","Broken &unknown;"));
     case "/unbound":return xml('<rss version="2.0"><channel>'+items+'</channel></rss>');
     case "/unknown":return xml("<rss><channel><title>Wrong version</title></channel></rss>");
     case "/many":return xml(rss(Array.from({length:28},(_,i)=>"<item><title>Item "+i+"</title></item>").join("")));
@@ -177,6 +190,12 @@ async function compare(path:string,op:string,flags:string[]=[],ok=true){
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
   count++;
 }
+for(const path of ["labels","literalLabels","attributeLabels","commentLabels","publisherDeclaration"]){
+  await compare(path,"info");
+  await compare(path,"articles");
+  await compare(path,"get",["Post"]);
+}
+for(const path of ["publisherError","declaredError","truncatedPublisher"])await compare(path,"info",[],false);
 for(const path of ["lines","split","linesAtom"]){
   await compare(path,"info");
   await compare(path,"articles");

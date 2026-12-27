@@ -1,5 +1,9 @@
 use super::*;
-use std::{borrow::Cow, collections::HashMap, sync::LazyLock};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashMap},
+    sync::LazyLock,
+};
 
 // The reference SAX reader accepts the HTML 4 named characters plus apos.
 // entities.txt stores the names and decimal code points from sax.ENTITIES.
@@ -10,16 +14,25 @@ static NAMES: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
         .collect()
 });
 
+pub(super) const PREFIX_LIMIT: usize = 256;
+
+pub(super) struct Normalized<'a> {
+    pub xml: Cow<'a, str>,
+    pub prefixes: BTreeSet<&'a str>,
+}
+
 // Rewrite only fixed character references. Never expand publisher-defined
 // entities, resolve an external DTD, or interpret the contents of CDATA.
-pub(super) fn normalize(source: &str) -> Result<Cow<'_, str>> {
+pub(super) fn normalize(source: &str) -> Result<Normalized<'_>> {
+    let mut prefixes = BTreeSet::new();
     let mut output = String::new();
     let mut copied = 0;
     let mut cursor = 0;
     let mut in_tag = false;
     let mut quote = None;
     let mut depth = 0usize;
-    while let Some(next) = source[cursor..].find(['&', '<', '>', '"', '\'', '\r', '\n', '\t']) {
+    while let Some(next) = source[cursor..].find([':', '&', '<', '>', '"', '\'', '\r', '\n', '\t'])
+    {
         let start = cursor + next;
         let token = &source[start..];
         cursor = start + 1;
@@ -28,6 +41,25 @@ pub(super) fn normalize(source: &str) -> Result<Cow<'_, str>> {
         // Leave tag separators and whitespace outside the root untouched.
         let byte = token.as_bytes()[0];
         match byte {
+            b':' => {
+                // Capture qualified names while we know the XML context.
+                // Colons in article prose, CDATA and attribute values are data.
+                if in_tag && quote.is_none() && prefixes.len() <= PREFIX_LIMIT {
+                    let name = source[..start]
+                        .rsplit(|c: char| c.is_whitespace() || matches!(c, '<' | '/' | ':'))
+                        .next()
+                        .unwrap();
+                    if !matches!(name, "xml" | "xmlns")
+                        && name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                        && name
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || "._-".contains(c))
+                    {
+                        prefixes.insert(name);
+                    }
+                }
+                continue;
+            }
             b'\r' | b'\n' | b'\t' => {
                 if quote.is_some() || (!in_tag && depth > 0 && byte == b'\r') {
                     output.push_str(&source[copied..start]);
@@ -105,6 +137,22 @@ pub(super) fn normalize(source: &str) -> Result<Cow<'_, str>> {
             };
             let Some(offset) = token.find(end) else { break };
             cursor = start + offset + end.len();
+            // xml2js consumes the declaration as a processing instruction.
+            // Mask it before either parse, including multiline declarations,
+            // preserving source coordinates for later XML errors.
+            if start == 0
+                && token
+                    .strip_prefix("<?xml")
+                    .is_some_and(|s| s.starts_with(char::is_whitespace))
+            {
+                output.extend(
+                    source[..cursor]
+                        .chars()
+                        .map(|c| if c == '\n' { c } else { ' ' }),
+                );
+                copied = cursor;
+                continue;
+            }
             // SAX preserves literal line endings. XML readers normalize
             // CR and CRLF, so quote a CR-bearing CDATA section as text
             // without interpreting any of its original entity references.
@@ -124,18 +172,20 @@ pub(super) fn normalize(source: &str) -> Result<Cow<'_, str>> {
             }
         }
     }
-    if copied == 0 {
-        return Ok(Cow::Borrowed(source));
-    }
-    output.push_str(&source[copied..]);
-    Ok(Cow::Owned(output))
+    let xml = if copied == 0 {
+        Cow::Borrowed(source)
+    } else {
+        output.push_str(&source[copied..]);
+        Cow::Owned(output)
+    };
+    Ok(Normalized { xml, prefixes })
 }
 
 #[test]
 fn literal_sections_and_dtd() {
     let source = r#"<?observe &copy;?><rss><!-- &copy; --><![CDATA[&copy;]]>&copy;</rss>"#;
     assert_eq!(
-        normalize(source).unwrap(),
+        normalize(source).unwrap().xml,
         r#"<?observe &copy;?><rss><!-- &copy; --><![CDATA[&copy;]]>&#169;</rss>"#
     );
     assert!(
@@ -156,6 +206,22 @@ fn literal_line_endings() {
     assert_eq!(item.content, "\r\nC <br> &copy;\rD&E");
     let input = "<x a='a > b\tc\r\nd' b=\"two's\"/>\r\n";
     let normalized = normalize(input).unwrap();
-    let doc = roxmltree::Document::parse(&normalized).unwrap();
+    let doc = roxmltree::Document::parse(&normalized.xml).unwrap();
     assert_eq!(doc.root_element().attribute("a"), Some("a > b\tc\r\nd"));
+}
+
+#[test]
+fn publisher_names() {
+    let source = r#"<?xml
+version="1.0"?><rss xmlns:media="urn:media">
+<!-- ignored:name --><?note ignored:name?>
+<dc:title media:caption="example: word" xml:lang="en">text: value</dc:title>
+<content:encoded><![CDATA[<fake:tag/>]]></content:encoded></rss>"#;
+    let normalized = normalize(source).unwrap();
+    assert_eq!(
+        normalized.prefixes,
+        BTreeSet::from(["content", "dc", "media"])
+    );
+    assert_eq!(normalized.xml.find("<rss"), source.find("<rss"));
+    assert_eq!(normalized.xml.lines().count(), source.lines().count());
 }

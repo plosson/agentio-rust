@@ -457,10 +457,10 @@ pub(super) fn bad_xml() -> Error {
 
 // xml2js reports zero-based lines and counts UTF-16 units through the
 // offending character. roxmltree points to the start of the token instead.
-fn diagnostic(source: &str, error: roxmltree::Error) -> Error {
+fn diagnostic(source: &str, error: roxmltree::Error, extra_lines: u32) -> Error {
     use roxmltree::Error::*;
     let pos = error.pos();
-    if matches!(error, UnclosedRootNode) {
+    let unclosed = || {
         let line = source.matches('\n').count();
         let col = source
             .rsplit('\n')
@@ -468,11 +468,14 @@ fn diagnostic(source: &str, error: roxmltree::Error) -> Error {
             .unwrap_or("")
             .encode_utf16()
             .count();
-        return parse_error(&format!(
+        parse_error(&format!(
             "Error: Unclosed root tag\nLine: {line}\nColumn: {col}\nChar: "
-        ));
+        ))
+    };
+    if matches!(error, UnclosedRootNode) {
+        return unclosed();
     }
-    let line = pos.row.saturating_sub(1) as usize;
+    let line = pos.row.saturating_sub(1 + extra_lines) as usize;
     let row = source.split('\n').nth(line).unwrap_or_default();
     let before = row
         .chars()
@@ -481,6 +484,13 @@ fn diagnostic(source: &str, error: roxmltree::Error) -> Error {
         .sum::<usize>();
     let token = &row[before..];
     let (message, end) = match error {
+        // A truncated feed reaches the synthetic closing tag before its own
+        // root closes. Report the original end of input, never the wrapper.
+        UnexpectedCloseTag(_, ref name, _)
+            if extra_lines > 0 && name == "wrapper" && token.is_empty() =>
+        {
+            return unclosed();
+        }
         UnexpectedCloseTag(..) => ("Unexpected close tag", '>'),
         UnknownEntityReference(..) => ("Invalid character entity", ';'),
         MalformedEntityReference(..) => {
@@ -508,39 +518,22 @@ fn diagnostic(source: &str, error: roxmltree::Error) -> Error {
     ))
 }
 
-fn extensions(source: &str) -> Result<Feed> {
+fn extensions(source: &str, prefixes: std::collections::BTreeSet<&str>) -> Result<Feed> {
     // xml2js handles qualified names as literal strings. Add inert bindings
-    // for undeclared publisher prefixes on a wrapper, including attributes.
-    // Scan once instead of reparsing the entire feed for each missing prefix.
-    let mut raw = source.trim_start();
-    if raw.starts_with("<?xml ") {
-        raw = raw.split_once("?>").ok_or_else(bad_xml)?.1;
-    }
-    let mut prefixes = std::collections::BTreeSet::new();
-    for token in raw.split(|c: char| c == '<' || c.is_ascii_whitespace()) {
-        let Some((name, _)) = token.split_once(':') else {
-            continue;
-        };
-        if !matches!(name, "xml" | "xmlns")
-            && name.starts_with(|c: char| c.is_alphabetic() || c == '_')
-            && name
-                .chars()
-                .all(|c| c.is_alphanumeric() || "._-".contains(c))
-        {
-            prefixes.insert(name);
-            if prefixes.len() > 256 {
-                return Err(bad_xml());
-            }
-        }
+    // on a wrapper only when the publisher omitted namespace declarations.
+    if prefixes.len() > entities::PREFIX_LIMIT {
+        return Err(bad_xml());
     }
     let mut wrapped = String::from("<wrapper");
     for name in prefixes {
         wrapped.push_str(&format!(" xmlns:{name}='urn:agentio:rss:{name}'"));
     }
-    wrapped.push('>');
-    wrapped.push_str(raw);
+    // Put the wrapper on its own line so XML diagnostics still refer to
+    // the publisher's original columns.
+    wrapped.push_str(">\n");
+    wrapped.push_str(source);
     wrapped.push_str("</wrapper>");
-    let doc = Document::parse(&wrapped).map_err(|_| bad_xml())?;
+    let doc = Document::parse(&wrapped).map_err(|e| diagnostic(source, e, 1))?;
     parse_root(
         doc.root_element()
             .first_element_child()
@@ -554,11 +547,11 @@ pub(super) fn feed(xml: &str) -> Result<Feed> {
         return Err(parse_error("Error: Unable to parse XML."));
     }
     let normalized = entities::normalize(source)?;
-    let source = normalized.as_ref();
+    let source = normalized.xml.as_ref();
     match Document::parse(source) {
         Ok(doc) => parse_root(doc.root_element()),
-        Err(roxmltree::Error::UnknownNamespace(..)) => extensions(source),
-        Err(error) => Err(diagnostic(source, error)),
+        Err(roxmltree::Error::UnknownNamespace(..)) => extensions(source, normalized.prefixes),
+        Err(error) => Err(diagnostic(source, error, 0)),
     }
 }
 
