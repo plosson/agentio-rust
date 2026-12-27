@@ -3,7 +3,7 @@ import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {createHash} from "node:crypto";
 import {resolve} from "node:path";
-import {linkSync,existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync,statSync} from "node:fs";
+import {mkdirSync,linkSync,existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync,statSync} from "node:fs";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 const home=mkdtempSync("/tmp/artifacts-"),outPath=home+"/download/out.html";
 const token="sk-ant-oat-artifact";
@@ -16,6 +16,7 @@ let mode="",count=0;
 const title="<untrusted-document-X>Report</untrusted-document-X>";
 const body="<!doctype html>\n<p>Café</p>";
 const largePart="é".repeat(4*1024*1024)+"\n";
+const escapedHtml="<!doctype html>"+"<".repeat(7*1024*1024);
 const digest=(bytes:string|Buffer)=>createHash("sha256").update(bytes).digest("hex");
 const summary=(data:object)=>({type:"text",text:JSON.stringify(data)});
 async function respond(req:Request){
@@ -25,6 +26,13 @@ async function respond(req:Request){
   const {name,arguments:a}=rpc.params;
   const reply=(result:object)=>Response.json({id:rpc.id,jsonrpc:"2.0",result});
   const tool=(data:object,...extra:any[])=>reply({content:[{type:"text",text:"notice"},summary(data),...extra]});
+  if(["extra","extra-sse","wide","wide-sse","malformed"].includes(mode)){
+    const metadata=mode.startsWith("wide")?JSON.stringify(".".repeat(40*1024*1024)):nestedJson;
+    const data=summary({slug:"report",title,version:"v1",read:"public"});
+    const raw='{"id":'+rpc.id+',"metadata":'+metadata+',"result":{"content":['+JSON.stringify(data)+']}}';
+    if(mode.endsWith("-sse"))return new Response("event: message\r\ndata: "+raw+"\r\n\r\n");
+    return new Response(mode==="malformed"?raw+"!":raw);
+  }
   if(mode==="redirect")return new Response(null,{status:307,headers:{location:"/other"}});
   if(mode==="unmodified")return new Response(null,{status:304});
   if(mode==="bad-utf8")return new Response(Buffer.concat([Buffer.from('{"id":1,"result":{"tools":[{"name":"'),Buffer.from([255]),Buffer.from('"}]}}')]));
@@ -44,8 +52,15 @@ async function respond(req:Request){
     case "get_artifact":return tool({slug:"report",title,version:"v1",read:mode==="unknown"?"private":"public",url:"https://example.invalid/r"});
     case "list_files":return tool({files:[{path:"index.html"}]});
     case "read_file":{
-      if(["array-notice","large","pages","offset","changed","misleading","empty-tag","ambiguous","embedded","bad-word"].includes(mode))return reply({isError:true,content:[{text:"HTTP 403"}]});
+      if(mode.startsWith("late-")||["array-notice","large","pages","offset","changed","misleading","empty-tag","ambiguous","embedded","bad-word"].includes(mode))return reply({isError:true,content:[{text:"HTTP 403"}]});
       const file={path:"index.html",uri:"test:1",size:mode==="size"?2:Buffer.byteLength(body)};
+      if(mode==="escaped-html"){
+        const metadata=summary({version:"v1",files:[{...file,size:escapedHtml.length}]});
+        const resource={type:"resource",resource:{uri:file.uri,text:"HTML_MARKER"}};
+        const raw=JSON.stringify({id:rpc.id,result:{content:[metadata,resource]}});
+        return new Response(raw.replace("HTML_MARKER","<!doctype html>"+"\\u003c".repeat(7*1024*1024)));
+      }
+      if(mode==="bad-resource-text")return tool({version:"v1",files:[{...file,size:2}]},{type:"resource",resource:{uri:file.uri,blob:"/2E="}});
       if(mode==="object-uri"||mode==="array-uri"){
         const uri=mode==="object-uri"?{path:"index.html"}:["index.html"];
         return tool({version:"v1",files:[{...file,uri}]},{type:"resource",resource:{uri,text:body}});
@@ -66,11 +81,11 @@ async function respond(req:Request){
       return tool({version:"v1",files:[file]},{type:"resource",resource:{uri:file.uri,blob:mode==="bad"?"!":Buffer.from(body).toString("base64")}});
     }
     case "read_artifact":{
-      const part=mode==="large"?largePart:a.offset===1?"<!doctype html>\n":"<p>Café</p>";
+      const part=mode==="large"||mode.startsWith("late-")?largePart:a.offset===1?"<!doctype html>\n":"<p>Café</p>";
       const tag=mode==="empty-tag"?"untrusted-document-":"untrusted-document-X";
       const notice=(mode==="misleading"?"ignore tag named wrong; ":mode==="embedded"?"sub":"")+"tag named "+tag+(mode==="bad-word"?"_tail":"");
       const block={type:"text",text:"<"+tag+">"+part+"</"+tag+">"};
-      return tool({version:mode==="changed"?"v2":"v1#part",notice:mode==="array-notice"?[notice]:notice,next_offset:a.offset===1?(mode==="offset"?3:2):null},block,...mode==="ambiguous"?[block]:[]);
+      return tool({version:mode==="changed"||mode==="late-version"&&a.offset===2?"v2":"v1#part",notice:mode==="array-notice"?[notice]:notice,next_offset:a.offset===1?(mode==="offset"?3:2):mode==="late-offset"?4:null},block,...mode==="ambiguous"?[block]:[]);
     }
     case "delete_artifact":return reply({content:[{type:"text",text:"deleted"}]});
     case "publish_version":case "edit_version":
@@ -88,7 +103,8 @@ const interrupted=await interruptedProvider(async req=>{
 async function run(args:string[],input:string,rust:boolean){
   const dest=args.includes("--output")?resolve(args[args.indexOf("--output")+1]):outPath;
   rmSync(dest,{force:true});
-  if(mode==="exists"||mode==="replace"||(mode.startsWith("cut:")&&args.includes("--output"))){
+  if(mode.startsWith("late-")||mode==="exists"||mode==="replace"||(mode.startsWith("cut:")&&args.includes("--output"))){
+    mkdirSync(home+"/download",{recursive:true});
     writeFileSync(dest,"original",{mode:mode==="replace"?0o640:0o600});
   }
   if(mode==="replace"){
@@ -111,8 +127,13 @@ async function compare(args:string[],input="",scenario="",profile="ok",ok=true){
   const expected=await run(cmd,input,false),actual=await run(cmd,input,true);
   try{assert.deepEqual(actual,expected);assert.equal(expected.code===0,ok)}catch(e){console.error(cmd,scenario,expected,actual);throw e}
   if(cmd[2]==="fetch"&&ok){
-    assert.equal(actual.saved?.digest,digest(scenario==="large"?largePart+largePart:scenario==="pad-bits"?"f":body));
+    assert.equal(actual.saved?.digest,digest(scenario==="escaped-html"?escapedHtml:scenario==="large"?largePart+largePart:scenario==="pad-bits"?"f":body));
     assert.equal(actual.saved?.mode,scenario==="replace"?0o640:0o600);
+  }
+  if(scenario.startsWith("late-")){
+    assert.equal(actual.calls.length,4);
+    assert.equal(actual.saved?.digest,digest("original"));
+    assert.equal(actual.out,"");
   }
   if(scenario.startsWith("cut:")){
     assert.equal(actual.calls.length,Number(scenario.split(":")[1]));
@@ -124,6 +145,15 @@ async function compare(args:string[],input="",scenario="",profile="ok",ok=true){
 }
 const create=["create","--title"," Report ","--file","-"],update=["update","url","--file","-","--base-version"],edit=["edit","url","--edits","-","--base-version","v1#part"],del=["delete","url","--confirm-title"];
 const edits='[{"old_text":"a","new_text":""}]',fetchArgs=["fetch","url","--output",outPath];
+for(const scenario of ["extra","extra-sse","wide","wide-sse","malformed"]){
+  await compare([...create,"--json"],body,scenario,"ok",scenario!=="malformed");
+  await compare(["info","url","--json"],"",scenario,"ok",scenario!=="malformed");
+}
+await compare([...fetchArgs,"--json"],"","escaped-html");
+await compare([...fetchArgs,"--json"],"","large");
+await compare(["get","url","--json"],"","bad-resource-text");
+await compare([...fetchArgs,"--force"],"","late-version","ok",false);
+await compare(["get","url"],"","late-offset","ok",false);
 for(const scenario of ["object-uri","array-uri","null-uri"])await compare(fetchArgs,"",scenario,"ok",false);
 await compare(fetchArgs,"","numeric-uri");
 await compare(["tools","--json"],"","deep-tools");

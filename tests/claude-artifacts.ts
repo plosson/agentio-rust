@@ -8,6 +8,11 @@ const cases:any[]=[];
 const secret="failure "+token+" sk-ant-api-other and sk=private";
 for(const tool of ["get_artifact","publish_version","edit_version","delete_artifact"]){
   const payloads=[
+    {text:'{"id":1,"extra":'+nestedJson+',"result":{"content":[]}}'},
+    {text:'data: {"id":1,"extra":'+nestedJson+',"result":{"content":[]}}\n\n'},
+    {text:'{"id":1,"extra":'+nestedJson+',"error":{"code":-32603,"message":"failed"}}'},
+    {text:'{"id":1,"error":{"extra":'+nestedJson+',"message":"failed"}}'},
+    {text:'{"id":1,"extra":'+nestedJson+',"result":{"content":[]}}!'},
     {text:'{"id":1,"extra":'+extra+',"result":{"content":[]}}'},
     {text:'data: {"id":1,"meta":'+extra+',"result":{"content":[]}}\n\n'},
     {text:'{"id":1,"extra":'+extra+',"error":{"code":-32603,"message":"failed"}}'},

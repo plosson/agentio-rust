@@ -63,25 +63,50 @@ fn status_code(msg: &str) -> Option<u16> {
         code.parse().ok()
     })
 }
+// Validate the full envelope, including ignored fields, without converting
+// provider metadata into numbers or strings. Only these result fields are
+// consumed by tools/list and tools/call.
+fn envelope(raw: &str) -> serde_json::Result<Value> {
+    use crate::services::fields::Shape::{Keep, Object};
+    Object(&[
+        ("id", Keep),
+        ("error", Object(&[("code", Keep), ("message", Keep)])),
+        (
+            "result",
+            Object(&[
+                ("content", Keep),
+                ("isError", Keep),
+                ("tools", Keep),
+                ("nextCursor", Keep),
+            ]),
+        ),
+    ])
+    .read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
+}
+
 fn response(text: &str, id: u64) -> Option<Value> {
-    crate::cli::parse_bounded(text.as_bytes())
-        .ok()
-        .or_else(|| {
-            text.replace("\r\n", "\n").split("\n\n").find_map(|event| {
-                let data = event
-                    .lines()
-                    .filter_map(|line| {
-                        line.strip_prefix("data:")
-                            .map(|s| s.trim_start_matches(js_space))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                crate::cli::parse_bounded(data.as_bytes())
-                    .ok()
-                    .filter(|v| v["id"].as_f64() == Some(id as f64))
-            })
-        })
-        .filter(|v| v["id"].as_f64() == Some(id as f64))
+    let matches = |v: &Value| v["id"].as_f64() == Some(id as f64);
+    if let Ok(value) = envelope(text) {
+        return matches(&value).then_some(value);
+    }
+    // Borrow single-line events, including large HTML resources. Join only
+    // events that actually use multiple data fields.
+    let mut data = Vec::new();
+    for line in text.lines().chain(std::iter::once("")) {
+        if let Some(field) = line.strip_prefix("data:") {
+            data.push(field.trim_start_matches(js_space));
+        } else if line.is_empty() && !data.is_empty() {
+            let event = match data.as_slice() {
+                [field] => envelope(field),
+                _ => envelope(&data.join("\n")),
+            };
+            if let Some(value) = event.ok().filter(matches) {
+                return Some(value);
+            }
+            data.clear();
+        }
+    }
+    None
 }
 impl Client<'_> {
     fn clean(&self, message: &str) -> String {
@@ -129,10 +154,13 @@ impl Client<'_> {
         if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             return Err(network());
         }
+        // A 16 MiB document can expand sixfold through JSON escaping.
+        // Leave space for the RPC envelope and service metadata as well.
+        let limit = if r.status().is_success() { 128 } else { 40 };
         let raw = r
             .body_mut()
             .with_config()
-            .limit(40 * 1024 * 1024)
+            .limit(limit * 1024 * 1024)
             .read_to_vec()
             .map_err(|_| network())?;
         let raw = crate::services::fetch_text(&raw);

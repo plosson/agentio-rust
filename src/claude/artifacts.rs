@@ -16,7 +16,7 @@ const RESOURCE_BASE64: GeneralPurpose = GeneralPurpose::new(
     PAD.with_decode_allow_trailing_bits(true),
 );
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 fn error(s: &str) -> Error {
     Error("API_ERROR", s.into())
 }
@@ -114,12 +114,11 @@ impl Client<'_> {
         out[key] = rows.into();
         Ok(out)
     }
-    fn read(&mut self, info: &Value) -> Result<Vec<u8>> {
+    fn read(&mut self, info: &Value, dest: &mut impl Write) -> Result<()> {
         let slug = &info["slug"];
         let result = match self.call("read_file", json!({"slug":slug,"paths":["index.html"]})) {
             Ok(v) => v,
             Err(Error("FILE_TOOL_FAILED", _)) => {
-                let mut buf = Vec::new();
                 let mut offset = 1;
                 loop {
                     let result =
@@ -142,13 +141,9 @@ impl Client<'_> {
                             "The artifact document envelope is incomplete or ambiguous",
                         ));
                     };
-                    // The publish limit applies to input HTML only. Do not
-                    // expose any bytes until all page revisions agree.
-                    buf.try_reserve(part.len())
-                        .map_err(|_| error("Artifact is too large to download"))?;
-                    buf.extend_from_slice(part.as_bytes());
+                    dest.write_all(part.as_bytes())?;
                     if meta["next_offset"].is_null() {
-                        return Ok(buf);
+                        return Ok(());
                     }
                     let next = offset + part.matches('\n').count();
                     if next <= offset
@@ -205,7 +200,8 @@ impl Client<'_> {
                 "The downloaded artifact size does not match the server; no partial file was saved",
             ));
         }
-        Ok(data)
+        dest.write_all(&data)?;
+        Ok(())
     }
     fn write(&mut self, a: &Args, op: &str) -> Result<Value> {
         let mut args = json!({});
@@ -326,20 +322,31 @@ fn summary(v: &Value) -> Result<Value> {
 // The whole document has passed revision, pagination and size checks
 // before we open the destination. Like writeFile, --force truncates the
 // existing file so its permissions and hard links remain intact.
-fn save(path: &std::path::Path, data: &[u8], force: bool) -> Result<()> {
+fn save(path: &std::path::Path, mut data: impl Read, force: bool) -> Result<(u64, String)> {
     use std::os::unix::fs::OpenOptionsExt;
-    let write = || -> std::io::Result<()> {
+    let mut write = || -> std::io::Result<(u64, String)> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .create_new(!force)
             .truncate(force)
             .mode(0o600)
-            .open(path)?
-            .write_all(data)
+            .open(path)?;
+        let mut hash = Sha256::new();
+        let mut bytes = 0;
+        let mut buf = [0; 32768];
+        loop {
+            let n = data.read(&mut buf)?;
+            if n == 0 {
+                return Ok((bytes, format!("{:x}", hash.finalize())));
+            }
+            file.write_all(&buf[..n])?;
+            hash.update(&buf[..n]);
+            bytes += n as u64;
+        }
     };
     write().map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -381,23 +388,31 @@ fn execute(ctx: &Context, client: &mut Client) -> Result<()> {
         "get" | "fetch" | "info" => {
             let mut info = client.info(a.arg(0)?)?;
             if op != "info" {
-                let data = client.read(&info)?;
-
-                if op == "get" {
-                    if !a.has("json") {
-                        std::io::stdout().write_all(&data)?;
+                if op == "get" && a.has("json") {
+                    let mut data = Vec::new();
+                    client.read(&info, &mut data)?;
+                    let bytes = data.len();
+                    info["html"] = String::from_utf8(data)
+                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+                        .into();
+                    info["bytes"] = bytes.into();
+                } else {
+                    // A late revision or offset mismatch must not leak a prefix
+                    // to stdout or truncate a --force destination.
+                    let mut data = tempfile::spooled_tempfile(1024 * 1024);
+                    client.read(&info, &mut data)?;
+                    data.rewind()?;
+                    if op == "get" {
+                        std::io::copy(&mut data, &mut std::io::stdout().lock())?;
                         return Ok(());
                     }
-                    info["html"] = String::from_utf8_lossy(&data).as_ref().into();
-                    info["bytes"] = data.len().into();
-                } else {
                     let path = paths::resolve(
                         a.get("output").ok_or_else(|| invalid("Missing --output"))?,
                     )?;
-                    save(&path, &data, a.has("force"))?;
+                    let (bytes, hash) = save(&path, data, a.has("force"))?;
                     info["path"] = json!(path);
-                    info["bytes"] = data.len().into();
-                    info["sha256"] = format!("{:x}", Sha256::digest(&data)).into()
+                    info["bytes"] = bytes.into();
+                    info["sha256"] = hash.into();
                 }
             }
             info
@@ -568,7 +583,9 @@ fn guarded_writes_and_complete_files() {
         assert_eq!(result.is_ok(), i == 2, "{result:?}")
     }
     let info = client.info("example").unwrap();
-    assert_eq!(client.read(&info).unwrap(), b"hello");
+    let mut data = Vec::new();
+    client.read(&info, &mut data).unwrap();
+    assert_eq!(data, b"hello");
     worker.join().unwrap();
 }
 
