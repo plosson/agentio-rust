@@ -11,8 +11,9 @@ use zeroize::Zeroizing;
 const PREFIX: &str = "agentio-vault:2:";
 const COST: [u8; 3] = [17, 8, 1];
 
-// Only the hub's owner thread keeps a key. Browser password checks run on
-// separate threads and always authenticate the vault independently.
+// One command on the dispatch thread owns the cache. For a daemon this
+// lasts until lock or shutdown. Workers, including browser password checks,
+// authenticate independently and never inherit the command's key.
 struct ProvenKey {
     password: Zeroizing<String>,
     salt: [u8; 32],
@@ -20,23 +21,23 @@ struct ProvenKey {
 }
 
 thread_local! {
-    static HUB_KEY: RefCell<Option<ProvenKey>> = const { RefCell::new(None) };
-    static HUB_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static VAULT_KEY: RefCell<Option<ProvenKey>> = const { RefCell::new(None) };
+    static CACHE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(crate) fn clear_hub_key() {
-    HUB_KEY.with_borrow_mut(|slot| *slot = None);
+pub(crate) fn clear_vault_key() {
+    VAULT_KEY.with_borrow_mut(|slot| *slot = None);
 }
 
-pub(crate) fn with_hub_cache<T>(run: impl FnOnce() -> T) -> T {
+pub(crate) fn with_vault_cache<T>(run: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            clear_hub_key();
-            HUB_ACTIVE.set(false);
+            clear_vault_key();
+            CACHE_ACTIVE.set(false);
         }
     }
-    assert!(!HUB_ACTIVE.replace(true));
+    assert!(!CACHE_ACTIVE.replace(true));
     let _reset = Reset;
     run()
 }
@@ -44,7 +45,7 @@ pub(crate) fn with_hub_cache<T>(run: impl FnOnce() -> T) -> T {
 // Only cache the current v2 parameters. Opening an older vault must never
 // let its derivation carry over to a new write with different parameters.
 fn cached(password: &str, salt: Option<&[u8]>) -> Option<([u8; 32], Zeroizing<[u8; 32]>)> {
-    HUB_KEY.with_borrow(|slot| {
+    VAULT_KEY.with_borrow(|slot| {
         let saved = slot.as_ref()?;
         if salt.is_some_and(|s| s != saved.salt)
             || !bool::from(saved.password.as_bytes().ct_eq(password.as_bytes()))
@@ -56,8 +57,8 @@ fn cached(password: &str, salt: Option<&[u8]>) -> Option<([u8; 32], Zeroizing<[u
 }
 
 fn remember(password: &str, salt: &[u8], key: &Zeroizing<[u8; 32]>) {
-    if HUB_ACTIVE.get() {
-        HUB_KEY.with_borrow_mut(|slot| {
+    if CACHE_ACTIVE.get() {
+        VAULT_KEY.with_borrow_mut(|slot| {
             *slot = Some(ProvenKey {
                 password: Zeroizing::new(password.to_owned()),
                 salt: salt.try_into().unwrap(),
@@ -120,7 +121,7 @@ pub fn open(encoded: &str, password: &str) -> Result<Zeroizing<Vec<u8>>, OpenErr
     let plain = Zeroizing::new(plain.map_err(|_| OpenError::Authentication)?);
     if header != COST {
         // An external writer may replace the file at the same path.
-        clear_hub_key();
+        clear_vault_key();
     } else if !reuse {
         remember(password, salt, &key);
     }
@@ -156,14 +157,14 @@ pub fn random_key() -> String {
 mod tests {
     use super::*;
     #[test]
-    fn hub_key_is_scoped_to_the_owner_and_authenticated_vault() {
+    fn vault_key_is_scoped_to_the_owner_and_authenticated_vault() {
         let first = encrypt(b"original", "fixture");
         let raw = STANDARD
             .decode(first.strip_prefix(PREFIX).unwrap())
             .unwrap();
         let salt = &raw[3..35];
         assert!(cached("fixture", None).is_none());
-        with_hub_cache(|| {
+        with_vault_cache(|| {
             assert!(decrypt(&first, "wrong").is_none());
             assert!(cached("wrong", None).is_none());
             assert_eq!(decrypt(&first, "fixture").unwrap().as_slice(), b"original");
@@ -181,7 +182,7 @@ mod tests {
             let bytes = STANDARD.decode(next.strip_prefix(PREFIX).unwrap()).unwrap();
             assert_eq!(&bytes[..35], &raw[..35]);
             assert_ne!(&bytes[35..47], &raw[35..47]);
-            clear_hub_key();
+            clear_vault_key();
             assert!(cached("fixture", None).is_none());
             assert_eq!(decrypt(&next, "fixture").unwrap().as_slice(), b"edited");
             let changed = encrypt(b"rotated", "new fixture");
@@ -203,7 +204,7 @@ mod tests {
         let cipher = AesGcm::<aes_gcm::aes::Aes256, U16>::new((&*key).into());
         let sealed = cipher.encrypt((&iv).into(), b"payload".as_slice()).unwrap();
         let blob = STANDARD.encode([salt.as_slice(), iv.as_slice(), &sealed].concat());
-        with_hub_cache(|| {
+        with_vault_cache(|| {
             remember("fixture", &[2; 32], &key);
             assert_eq!(decrypt(&blob, "fixture").unwrap().as_slice(), b"payload");
             assert!(cached("fixture", None).is_none());

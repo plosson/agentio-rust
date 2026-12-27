@@ -258,7 +258,7 @@ impl Admin {
         self.sessions.insert(token, Instant::now());
     }
     pub fn lock(&mut self) {
-        crate::crypto::clear_hub_key();
+        crate::crypto::clear_vault_key();
         self.passwords.cancel();
         // A vault file change while already locked must not discard the
         // startup registry. Retire a host whenever it could have seen grants.

@@ -480,7 +480,8 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
     } else {
         1
     };
-    if let Err(error) = run(&mut cat, args, daemon_password) {
+    let result = crypto::with_vault_cache(|| run(&mut cat, args, daemon_password));
+    if let Err(error) = result {
         // Shared pre-action errors occur before the Jev action's exit override.
         let failure = if error.0 == Error::PRE_ACTION_IO {
             1

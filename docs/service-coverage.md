@@ -62,6 +62,8 @@ The catalog lists five profile commands for each of 33 services. RSS runs withou
 | 33 services in the owner dashboard | [Dashboard edits](../tests/dashboard-builtins.ts) compare status labels and links for imported accounts, update descriptions and read-only flags, then rename and remove each profile. The test decrypts each batch to check credentials and key scopes, and checks nonce uniqueness across all 99 writes. |
 | 33 additions | All 33 services saved a profile and credentials in an encrypted test vault. See [setup fixtures](#profile-setup-fixtures). |
 
+[Local vault writes](../tests/vault-writes.ts) alternate Bun and Rust writers on the same vault. The test compares decrypted snapshots with a Bun-only run after initialization, profile setup, a secret update, rename, backup merge, passphrase rotation and a subsequent edit. It checks the stored parameters and nonce on each write.
+
 [Global profile tests](../tests/profiles.ts) cover shared commands and restricted remote access. [Status tests](../tests/builtin-status.ts) compare service capabilities, incomplete credentials and denied renewal requests.
 
 ### Profile setup fixtures

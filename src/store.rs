@@ -636,6 +636,9 @@ impl Store {
             }
         }
         if create || importing {
+            // A transfer can open both the backup and the destination in one
+            // invocation. Start a fresh salt for the imported vault.
+            crypto::clear_vault_key();
             store.write(create)?;
         }
         if create {

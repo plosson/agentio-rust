@@ -580,6 +580,9 @@ fn export_path_and_profile_count() {
 
 fn encrypted_export(data: &Value, key: &str) -> String {
     let plain = Zeroizing::new(crate::cli::js_json(data, false));
+    // Keep a portable backup independent even if its key happens to match
+    // the local passphrase.
+    crypto::clear_vault_key();
     crypto::encrypt(plain.as_bytes(), key)
 }
 
