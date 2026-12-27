@@ -185,6 +185,15 @@ await check("contacts",{query:"Self name"});
 await emit("chats.update",[{id:named,name:"New title"},{id:sparse,lastMessageRecvTimestamp:1410}]);
 await check("conversations",{limit:100});
 await check("read",{chat:sparse});
+// The enclosing sync conversation can differ from the message address.
+await emit("messaging-history.set",{chats:[{id:sparse}],messages:[
+  {key:{remoteJid:sparse,id:"name-only"},pushName:"Morgan"},
+  {...msg(1210,"routed",named),container:sparse},
+  {...msg(1211,"ignored","status@broadcast"),container:sparse}
+]});
+await check("contacts",{query:"Morgan"});
+await check("read",{chat:sparse,receipts:false});
+await check("read",{chat:named,receipts:false});
 const hiddenContact="920@lid",contactPn="33670000005@s.whatsapp.net";
 await emit("messages.upsert",{type:"notify",messages:[msg(1220,"link me",hiddenContact)]});
 await emit("contacts.upsert",[

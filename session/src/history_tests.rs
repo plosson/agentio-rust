@@ -327,13 +327,15 @@ async fn compare_bun_history() -> Result<(), Failure> {
                     k.id = key["id"].as_str().map(String::from);
                     let mut web = wa::WebMessageInfo::default();
                     web.key = MessageField::some(k);
-                    web.message = MessageField::some(fixture_message(&msg["message"]));
+                    if !msg["message"].is_null() {
+                        web.message = MessageField::some(fixture_message(&msg["message"]));
+                    }
                     web.message_timestamp = msg["messageTimestamp"].as_u64();
                     web.push_name = msg["pushName"].as_str().map(String::from);
                     let c = sync
                         .conversations
                         .iter_mut()
-                        .find(|c| c.id == chat)
+                        .find(|c| c.id == msg["container"].as_str().unwrap_or(chat))
                         .unwrap();
                     c.messages.push(Default::default());
                     c.messages.last_mut().unwrap().message = MessageField::some(web);
@@ -420,7 +422,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 71);
+    assert_eq!(checks, 74);
     Ok(())
 }
 

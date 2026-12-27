@@ -94,24 +94,30 @@ fn import_history(
                 .or(chat.last_msg_timestamp),
         )?;
     }
+    // A name can arrive without a displayable message. An empty payload
+    // lets the archive update the sender without adding a message row.
+    let empty = wa::Message::default();
     for chat in &h.conversations {
-        if identity::normalize(&chat.id).is_none() {
-            continue;
-        }
         for item in &chat.messages {
             let Some(w) = item.message.as_option() else {
                 continue;
             };
-            let (Some(k), Some(msg)) = (w.key.as_option(), w.message.as_option()) else {
+            let Some(k) = w.key.as_option() else {
                 continue;
             };
+            let remote = k.remote_jid.as_deref().unwrap_or(&chat.id);
             let me = k.from_me.unwrap_or_default();
             let sender = if me {
                 own
             } else {
-                k.participant.as_deref().unwrap_or(&chat.id)
+                k.participant.as_deref().unwrap_or(remote)
             };
-            db.add(&chat.id,json!({"id":k.id,"at":w.message_timestamp,"fromMe":me,"sender":sender,"senderName":w.push_name}),msg,false)?;
+            db.add(
+                remote,
+                json!({"id":k.id,"at":w.message_timestamp,"fromMe":me,"sender":sender,"senderName":w.push_name}),
+                w.message.as_option().unwrap_or(&empty),
+                false,
+            )?;
         }
     }
     Ok(())
