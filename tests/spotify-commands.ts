@@ -220,6 +220,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({devices:mode==="none"?[]:devices});
   }
   if(mode==="escaped-premium")return new Response(String.raw`{"error":{"reason":"PREMIUM\u005fREQUIRED"}}`,{status:403});
+  if(mode==="oversized-premium")return Response.json({error:{metadata:"x".repeat(32*1024*1024),reason:"PREMIUM_REQUIRED"}},{status:403});
+  if(mode==="oversized-device")return Response.json({metadata:"x".repeat(32*1024*1024),error:{reason:"NO_ACTIVE_DEVICE"}},{status:404});
+  if(mode==="oversized-denial")return Response.json({error:{metadata:"x".repeat(32*1024*1024)},error_description:"User not registered"},{status:403});
   if(mode==="escaped-device")return new Response(String.raw`{"error":"NO_ACTIVE\u005fDEVICE"}`,{status:404});
   if(mode==="bom-error")return new Response('\ufeff{"error":{"message":"Denied"}}',{status:400});
   if(mode==="numeric")return Response.json({error:{message:45}},{status:400});
@@ -423,6 +426,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
       assert.deepEqual(requests[2],requests[1]);
     }
     if(scenario==="large-quota")assert.equal(requests.length,1);
+    if(scenario.startsWith("oversized-"))assert.equal(requests.filter(r=>r.method!=="GET").length,1);
     if(scenario==="large-throttle"){
       assert.equal(requests.length,2);
       assert.deepEqual(requests[0],requests[1]);
@@ -853,6 +857,8 @@ try{
   }
   for(const scenario of ["large-quota","large-throttle"])
     await check(["library","save",song],scenario);
+  for(const scenario of ["oversized-premium","oversized-device","oversized-denial"])
+    await check(["player","pause"],scenario);
   for(const scenario of ["move-cross","move-loop","move-retry","move-failed","large-quota","large-error","invalid-utf8"])
     await check(["account","--json"],scenario);
   rmSync(dir,{recursive:true,force:true});

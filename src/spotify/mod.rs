@@ -237,7 +237,7 @@ impl Api<'_> {
             let shape = if (200..300).contains(&status) {
                 selection.as_ref()
             } else {
-                None
+                Some(&errors::DIAGNOSTIC)
             };
             const LIMIT: u64 = 32 * 1024 * 1024;
             let bytes = match shape {
