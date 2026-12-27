@@ -214,9 +214,23 @@ fn list(client: &Client, a: &Args) -> Result<()> {
     }
     Ok(())
 }
+fn attachment_response(
+    client: &Client,
+    path: &str,
+    id: &str,
+    fields: SdkFields<'_>,
+) -> Result<Value> {
+    client
+        .request_decoded("GET", path, Value::Null, fields)
+        .map_err(|(_, _, e)| mail_error(e, Some(id), "Gmail API error"))
+}
+
 fn download(client: &Client, a: &Args, parts: &[&Value]) -> Result<()> {
     let id = a.arg(0)?;
     let wanted = a.get("name").filter(|s| !s.is_empty());
+    use std::io::{Read, Seek, Write};
+    // Keep one private spool for the batch, independent of the number of files.
+    let mut batch = tempfile::spooled_tempfile(1024 * 1024);
     let mut selected = Vec::new();
     let mut any = false;
     // Finish fetching the whole batch before creating output files.
@@ -226,7 +240,7 @@ fn download(client: &Client, a: &Args, parts: &[&Value]) -> Result<()> {
             enc(id),
             enc(&js_label(&p["body"]["attachmentId"]))
         );
-        let data = fetch(client, &path, Some(id))?;
+        let data = attachment_response(client, &path, id, SdkFields::GmailAttachment)?;
         response::present(&data, "response.data.data").map_err(mime::api_error)?;
         if !js_truthy(&data["data"]) {
             continue;
@@ -235,7 +249,8 @@ fn download(client: &Client, a: &Args, parts: &[&Value]) -> Result<()> {
         any = true;
         let file = &p["filename"];
         if wanted.is_none_or(|name| file == name) {
-            selected.push((file, bytes));
+            batch.write_all(&bytes)?;
+            selected.push((file, bytes.len() as u64));
         }
     }
     if !any {
@@ -257,18 +272,19 @@ fn download(client: &Client, a: &Args, parts: &[&Value]) -> Result<()> {
     // Resolve every sender-supplied filename before writing the first file.
     let planned = selected
         .into_iter()
-        .map(|(name, bytes)| {
+        .map(|(name, size)| {
             let file = crate::attachment::filename(name)?;
             let dest = dir.join(unique(&safe(file, false), &mut used));
-            Ok((file, bytes, dest))
+            Ok((file, size, dest))
         })
         .collect::<Result<Vec<_>>>()?;
-    for (file, bytes, dest) in planned {
-        crate::attachment::save(&dest, bytes.as_slice())?;
+    batch.rewind()?;
+    for (file, size, dest) in planned {
+        crate::attachment::save(&dest, (&mut batch).take(size))?;
         println!(
             "Downloaded: {file}\n  Path: {}\n  Size: {}",
             dest.display(),
-            format_bytes(bytes.len() as f64)
+            format_bytes(size as f64)
         );
         if multiple {
             println!();
@@ -283,15 +299,17 @@ fn get(client: &Client, a: &Args, op: &str) -> Result<()> {
         a.get("format").unwrap_or("text")
     };
     let raw = format == "raw";
-    let m = fetch(
-        client,
-        &format!(
-            "/messages/{}?format={}",
-            enc(a.arg(0)?),
-            if raw { "raw" } else { "full" }
-        ),
-        Some(a.arg(0)?),
-    )?;
+    let id = a.arg(0)?;
+    let path = format!(
+        "/messages/{}?format={}",
+        enc(id),
+        if raw { "raw" } else { "full" }
+    );
+    let m = if op == "attachment" {
+        attachment_response(client, &path, id, SdkFields::GmailMessage)?
+    } else {
+        fetch(client, &path, Some(id))?
+    };
     if op == "attachment" {
         response::present(&m, "message.data.payload").map_err(mime::api_error)?;
     } else {

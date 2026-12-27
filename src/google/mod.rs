@@ -203,10 +203,13 @@ impl<'a> Client<'a> {
             // this attempt failed at the transport or HTTP layer. In particular
             // a truncated 403 must not be reported as a permission denial.
             let status = reply.status();
-            let limit = if status.is_success() {
-                32 * 1024 * 1024
-            } else {
+            let limit = if !status.is_success() {
                 1024 * 1024
+            } else if matches!(fields, SdkFields::GmailMessage | SdkFields::GmailAttachment) {
+                // Allow a 50 MiB incoming message plus base64 and JSON overhead.
+                80 * 1024 * 1024
+            } else {
+                32 * 1024 * 1024
             };
             // Error envelopes always need the full SDK decoder, even when
             // the successful lookup only reads a subset of the fields.

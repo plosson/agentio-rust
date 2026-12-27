@@ -1,4 +1,4 @@
-import {nestedMetadata} from "./nested-json";
+import {nestedJson,nestedMetadata} from "./nested-json";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {statSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,unlinkSync,writeFileSync} from "node:fs";
@@ -122,6 +122,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({resultSizeEstimate:15,messages:[{id:"ignored"},{id:"one",threadId:"first",snippet:"omit"}],nextPageToken:"next"});
   }
   if(path.includes("/attachments/")){
+    if(path.endsWith("/large-body"))return new Response('{"data":"'+"YWFh".repeat(8*1024*1024)+'"}',{headers:{"content-type":"application/json"}});
+    if(path.endsWith("/overflow-meta"))return new Response('{"extra":1e400,"data":"b2s"}',{headers:{"content-type":"application/json"}});
     if(path.endsWith("/null-response"))return Response.json(null);
     if(path.endsWith("/invalid-data"))return Response.json({data:42});
     if(path.endsWith("/array-data"))return Response.json({data:[0,255,1,128]});
@@ -200,6 +202,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/batchModify"))return body.ids.includes("bad")?Response.json({error:{message:"Rejected"}},{status:400}):new Response(null,{status:204});
   if(req.method==="POST")return Response.json({});
   const id=path.split("/").pop();
+  if(id==="large")return Response.json({payload:{parts:[first,file("large.bin","large-body"),file("last.txt","last")]}});
+  if(id==="overflowBody")return Response.json({payload:file("ok.txt","overflow-meta")});
+  if(id==="nestedPart")return new Response('{"payload":{"parts":[{"filename":"first.txt","headers":'+nestedJson+',"body":{"attachmentId":"first","size":1e400}}]}}',{headers:{"content-type":"application/json"}});
+  if(id==="overflowMessage")return new Response('{"extra":1e400,"payload":'+JSON.stringify(first)+'}',{headers:{"content-type":"application/json"}});
   if(id==="mixedLabels"||id==="invalidLabels")return Response.json({id,threadId:"first",snippet:42,labelIds:id==="mixedLabels"?[1,null,true,"test"]:"INBOX"});
   if(id && Object.hasOwn(payloads,id))return Response.json({id,threadId:"first",payload:payloads[id]});
   if(id==="encoded")return Response.json({id,threadId:"first",raw:"S GVs\r\nbG8=",
@@ -224,6 +230,23 @@ async function check(args:string[],options:Parameters<typeof compareGoogle>[4]={
   count++;
 }
 try{
+  for(const id of ["large","overflowBody","overflowMessage","nestedPart"]){
+    const dir=mkdtempSync("/tmp/gmail-batch-");
+    function verifyFiles(){
+      const expected:Record<string,Buffer>=id==="overflowBody"?{"ok.txt":Buffer.from("ok")}:{"first.txt":Buffer.from([0,255,1,116])};
+      if(id==="large"){
+        expected["large.bin"]=Buffer.alloc(24*1024*1024,97);
+        expected["last.txt"]=Buffer.from([0,255,1,116]);
+      }
+      assert.deepEqual(readdirSync(dir).sort(),Object.keys(expected).sort(),id);
+      for(const [name,data] of Object.entries(expected)){
+        assert.ok(readFileSync(dir+"/"+name).equals(data),name);
+        unlinkSync(dir+"/"+name);
+      }
+    }
+    await check(["attachment",id,"--output",dir],{resetFiles:verifyFiles});
+    verifyFiles();
+  }
   await check(["label",...Array.from({length:10},(_,i)=>"parallel"+i),"--thread","--apply","urgent"],{
     resetFiles(){
       assert.equal(peak,8,"Bun expansion concurrency");
