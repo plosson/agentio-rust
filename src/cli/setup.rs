@@ -30,10 +30,19 @@ impl Questions {
     }
 
     pub(crate) fn visible(&mut self, label: &str) -> Result<String> {
-        if io::stdin().is_terminal() && io::stderr().is_terminal() {
-            return Ok(super::editor::visible(label)?
-                .trim_matches(js_space)
-                .to_owned());
+        // Readline enables editing based on the output terminal, even
+        // when a script supplies the keystrokes over a pipe.
+        if io::stderr().is_terminal() {
+            let first_eof = !std::mem::take(&mut self.check_eof);
+            return match super::editor::visible(label) {
+                Ok(answer) => Ok(answer.trim_matches(js_space).to_owned()),
+                Err(Error("PROMPT_CLOSED", _)) if first_eof && !io::stdin().is_terminal() => {
+                    eprintln!();
+                    self.check_eof = true;
+                    Ok(String::new())
+                }
+                Err(error) => Err(error),
+            };
         }
         eprint!("{label}");
         let mut input = io::stdin().lock();

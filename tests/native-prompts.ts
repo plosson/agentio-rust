@@ -57,13 +57,41 @@ async function interrupted(service:string,first:string,password:string,last:stri
   assert(err.endsWith("? "+last+": "),service+" did not stop at "+last);
   assert(before.equals(vault()),service+" modified the vault");
 }
+// Only stderr is needed for readline to interpret control keys. Use a
+// disposable invalid environment so this never reaches a provider.
+function terminalPipe(){
+  const before=vault();
+  for(const [keys,code,message] of [
+    ["badX\x7f\n",1,'Unknown environment "bad"'],
+    ["bd\x1b[Da\n",1,'Unknown environment "bad"'],
+    ["bad\x15wrong\n",1,'Unknown environment "wrong"'],
+    ["bad\x03\n",130,""],
+    ["\x04",1,"Client ID is required"],
+    ["unfinished",0,""],
+  ] as const){
+    for(const cmd of [reference,rust]){
+      const command='printf %s "$KEYS" | '+cmd.join(" ")+' revolut profile add';
+      const child=Bun.spawnSync(["script","-qec",command,"/dev/null"],{
+        env:{...env,KEYS:keys},stdin:"ignore",timeout:12000});
+      const out=child.stdout.toString();
+      assert(out.includes("? Environment"),out);
+      assert.equal(child.exitCode,code,out);
+      if(message)assert(out.includes(message),out);
+      else assert(!out.includes("Error ["),out);
+      assert.equal(out.includes("? Client ID:"),keys==="unfinished" || keys==="\x04",out);
+      assert(before.equals(vault()),"Revolut prompt changed the vault");
+    }
+  }
+}
+
 try{
   assert.equal(Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env}).exitCode,0);
+  terminalPipe();
   compareModel("claude",secret+"\n");
   compareModel("claude",secret+"\nsonnet\n");
   compareModel("claude",secret+"\n\x03",true);
   compareModel("jev",secret+"\n");
   await interrupted("discourse","Forum URL","API key","Username");
   await interrupted("memory","Graphiti server URL","Bearer token","Default group");
-  console.log("4 Bun comparisons and 2 staged interruptions preserved the vault");
+  console.log("10 Bun comparisons and 2 staged interruptions preserved the vault");
 }finally{rmSync(home,{recursive:true,force:true})}

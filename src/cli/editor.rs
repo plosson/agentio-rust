@@ -691,6 +691,8 @@ fn edit_line<W: Write + IsTerminal>(
             Feedback::Confirm | Feedback::Masked | Feedback::PipedMask
         );
     let visible = matches!(feedback, Feedback::Visible | Feedback::Confirm);
+    // Interpret piped readline keys without printing the input back.
+    let piped_question = !terminal && feedback == Feedback::Visible && !has_default;
     let tty = terminal && output.is_terminal();
     let mask = (tty && feedback == Feedback::Masked).then(|| MaskLayout::new(label));
     let draw = |out: &mut W, line: &Line, default: Option<&str>| -> io::Result<()> {
@@ -737,7 +739,7 @@ fn edit_line<W: Write + IsTerminal>(
         // same chunk still cancels it, even after an affirmative Enter.
         // Plain readline questions close synchronously on the first line.
         let interrupted = inquirer && matches!(first, b'\n' | b'\r') && rest.contains(&3);
-        if (terminal || piped.is_some()) && matches!(first, b'\n' | b'\r') {
+        if (terminal || piped_question || piped.is_some()) && matches!(first, b'\n' | b'\r') {
             // Each readline interface owns its input chunk. A multiline
             // paste must not answer the next question or confirmation.
             let len = chunk.len();
@@ -759,7 +761,7 @@ fn edit_line<W: Write + IsTerminal>(
         }
         match first {
             b'\n' | b'\r' => {
-                if terminal {
+                if terminal || piped_question {
                     write!(output, "\r\n")?;
                 }
                 if interrupted {
@@ -792,13 +794,13 @@ fn edit_line<W: Write + IsTerminal>(
                     write!(io::stdout(), "\n\x1b[?25h")?;
                     io::stdout().flush()?;
                 }
-                if terminal {
+                if terminal || piped_question {
                     write!(output, "\r\n")?;
                 }
                 return Ok(None);
             }
             4 if line.value.is_empty() => {
-                if terminal {
+                if terminal || piped_question {
                     write!(output, "\r\n")?;
                 }
                 if matches!(feedback, Feedback::Visible | Feedback::Hidden) && !has_default {
