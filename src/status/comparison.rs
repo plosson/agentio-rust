@@ -9,6 +9,19 @@ fn probe_cli() {
 
 #[test]
 #[ignore = "Docker with pinned Bun reference"]
+fn compare_bun_local_dashboard() {
+    assert!(
+        std::process::Command::new("bun")
+            .arg("tests/local-dashboard.ts")
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    )
+}
+
+#[test]
+#[ignore = "Docker with pinned Bun reference"]
 fn compare_bun_account_status() {
     assert!(
         std::process::Command::new("bun")

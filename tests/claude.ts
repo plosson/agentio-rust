@@ -1,5 +1,6 @@
 import {resolve} from "node:path";
 import {nestedJson} from "./nested-json";
+import {decryptVault,encryptVault} from "../../src/vault/crypto";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,writeFileSync,readFileSync,rmSync} from "node:fs";
 assert(existsSync("/.dockerenv"));
@@ -95,4 +96,20 @@ for(const json of [[],["--json"]]){
     reply(out,err,code);compare([...ask,...json]);
   }
 }
+reply({result:"ok",duration_ms:4});
+// Imported profile kinds are property keys in both the validation label
+// and the Claude CLI environment lookup. Exercise both supported variables.
+for(const dir of ["rust","bun"]){
+  const file=readFileSync(home+"/"+dir+"/vault.path","utf8").trim();
+  const phrase="synthetic claude vault";
+  const data=JSON.parse(await decryptVault(readFileSync(file,"utf8"),phrase));
+  for(const [kind,token] of [["apiKey",api],["oauth",oauth],["account",oauth]]){
+    const name="imported-"+kind;
+    data.config.profiles.claude.push({name});
+    data.credentials.claude[name]={kind:[kind],token};
+  }
+  writeFileSync(file,await encryptVault(JSON.stringify(data),phrase));
+}
+for(const kind of ["apiKey","oauth","account"])
+  compare(["ask","test","--profile","imported-"+kind,"--json"],"",true);
 console.log("Matched",count,"Claude CLI cases including profile setup, prompt execution, usage and errors");

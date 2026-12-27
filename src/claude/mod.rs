@@ -34,7 +34,9 @@ pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
     };
     kind(token)?;
     Ok(Some(
-        match text(c, "kind") {
+        // Bun indexes the label and environment maps with the stored
+        // kind. Imported one-element arrays resolve to the same JS key.
+        match js_field_ref(c, "kind").as_ref() {
             "account" => "account sign-in",
             "oauth" => "subscription token",
             "apiKey" => "API key",
@@ -137,7 +139,7 @@ pub fn run(ctx: &Context) -> Result<()> {
     let dir = paths::private_tempdir("agentio-claude-")?;
     let mut cmd = Tool::Claude.prompt_command(dir.path())?;
     cmd.current_dir(dir.path()).env(
-        if c["kind"] == "apiKey" {
+        if js_field_ref(c, "kind") == "apiKey" {
             "ANTHROPIC_API_KEY"
         } else {
             "CLAUDE_CODE_OAUTH_TOKEN"

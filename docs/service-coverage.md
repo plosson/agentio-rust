@@ -84,6 +84,10 @@ The suites below run with local test accounts, temporary vaults and simulated pr
 
 ### Dashboard status
 
+[Local dashboard checks](../tests/local-dashboard.ts) compare 20 ChatGPT, Claude, Secrets and SQLite profiles in a single encrypted vault. Both daemons run a report without validation, a full check, individual checks and another full report. The test compares the status rows, requests to a loopback OAuth provider and decrypted results. It checks that fresh grants stay unchanged, successful renewals persist and rejected renewals leave the original grant intact. The [Claude CLI comparison](../tests/claude.ts) also checks which credential variable reaches the simulated CLI for imported profiles.
+
+[WhatsApp session checks](../tests/session-api.ts) compare aggregate dashboard status and a single profile with missing session state. [Worker queue checks](../tests/session-queue.ts) exercise the Rust dashboard during an active session command.
+
 [Google status and renewal](../tests/google-dashboard.ts) compares both the CLI and the dashboard for all nine Google services. The local provider accepts replacement access tokens and rejects the original ones. The comparison covers missing access tokens, missing expiry dates, fresh and stale grants and revoked authorization. It checks request order, status rows and the decrypted vault after each report, including whether a temporary Google SDK renewal changed the saved grant.
 
 [Account status](../tests/account-status.ts) compares both daemons against the same local providers for GitHub, Slack, Dropbox, Spotify, Revolut, Jira, Confluence, Falco, Jev, Picsi and Higgsfield. It checks aggregate reports with and without provider validation and individual reports for successful and denied requests. It compares the provider requests as well as the returned rows. The test explicitly checks one difference for malformed Higgsfield credentials. Rust omits the account label when there is no separator between the public ID and secret.
