@@ -204,11 +204,8 @@ impl Hub {
     pub(crate) fn listing(&self) -> Result<&Value> {
         self.listing
             .get_or_init(|| {
-                let mut res = self
-                    .http()
-                    .fetch("GET", "/v1/profiles", None, None, HUB_TIMEOUT)?;
-                hub_fields(
-                    res.body_mut(),
+                self.get_fields(
+                    "/v1/profiles",
                     Object(&[
                         (
                             "profiles",
@@ -285,6 +282,10 @@ impl Hub {
             .http()
             .fetch(method, path, Some(&body), None, HUB_TIMEOUT)?;
         hub_json(res.body_mut())
+    }
+    pub(crate) fn get_fields(&self, path: &str, shape: Shape) -> Result<Value> {
+        let mut res = self.http().fetch("GET", path, None, None, HUB_TIMEOUT)?;
+        hub_fields(res.body_mut(), shape)
     }
     fn http(&self) -> HubHttp<'_> {
         HubHttp {
@@ -888,7 +889,7 @@ pub(crate) fn hub_json(body: &mut ureq::Body) -> Result<Value> {
 
 // Newer hubs may include metadata outside the local JSON value range.
 // Validate the whole reply before using any field. Never coerce grant data.
-fn hub_fields(body: &mut ureq::Body, shape: Shape) -> Result<Value> {
+pub(crate) fn hub_fields(body: &mut ureq::Body, shape: Shape) -> Result<Value> {
     let bytes = hub_bytes(body)?;
     let raw = fetch_text(&bytes);
     Ok(shape

@@ -1,3 +1,4 @@
+import {nestedJson} from "./nested-json";
 import {createHash} from "node:crypto";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,writeFileSync,mkdirSync,rmSync,readdirSync,statSync} from "node:fs";
@@ -46,6 +47,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(mode==="plain")return new Response("outage",{status:503});
  if(path.startsWith("/v1/profiles/"))return json({ok:true});
  const op=path.split("/").at(-1);
+ if(mode.startsWith("reply:"))return new Response(mode.slice(6));
+ if(mode==="metadata"){
+  const row={...chat,extra:"@extra@"};
+  const data=op==="read"?{chat:row,messages:messages.map(m=>({...m,extra:"@extra@"})),receiptsSent:1}:
+    op==="send"?{id:"sent",to:"123",timestamp:1700000000,extra:"@extra@"}:
+    op==="contacts"?[{jid:"42",name:"Team",source:"group",extra:"@extra@"}]:
+    op==="conversations"?[row]:{state:"open",account:"Example",extra:"@extra@"};
+  return new Response(JSON.stringify(data).replaceAll('"@extra@"',nestedJson));
+ }
  switch(op){
  case "pair":
   if(method!=="GET")return json({ok:true});
@@ -73,6 +83,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if((mode==="partial"||mode==="duplicate-error")&&body.id==="img")return json({code:"NOT_FOUND",error:"File expired",suggestion:"try later"},{status:404});
   const headers=new Headers();
   const names={quoted:'attachment; filename="paper.pdf" ignored',malformed:"attachment; filename*=UTF-8''%ZZ; filename*=UTF-8''lost; filename=found.pdf",
+    split:"attachment; filename*=UTF-8''"+encodeURIComponent("a".repeat(199)+"😀end"),
     long:"attachment; filename*=UTF-8''"+encodeURIComponent("文".repeat(90)),encoded:"attachment; filename=default.pdf; filename*=utf-8''%2Fetc%2Fcaf%C3%A9.pdf",bad:"attachment; filename*=UTF-8''bad%AF; filename=plain.pdf",broken:"attachment; filename*=UTF-8''bad%XY; filename=other.pdf",escape:'attachment; filename="../../..\\secret.txt"'};
   if(mode!=="bare"){
     headers.set("Content-Disposition",names[mode]??('attachment; filename="'+(body.id==="img"?"1970-01-01_00-00-10_img.jpg":"report.pdf")+'"'));
@@ -128,6 +139,37 @@ async function check(args:string[],scenario="",ok=true,hub=false,profile="demo",
  count++;
 }
 const read=["read","Team"],pair=["profile","add"],send=["send","Alice","Hi"],download=["download","Team","doc","--out",out],batch=[...read,"--download-media",out];
+// Check terminal output and request counts even when a session worker
+// returns sparse records, string counters, or a partial acknowledgement.
+for(const hub of [false,true]){
+ const reply=(args:string[],data:unknown,ok=true)=>check(args,"reply:"+JSON.stringify(data),ok,hub);
+ for(const args of [["status"],["contacts"],["conversations"],read,batch,send])await check(args,"metadata",true,hub);
+ await reply(["contacts"],[{}, {name:null,phone:0,jid:"42",source:true},{name:["A","B"],jid:12,source:"group"}]);
+ await reply(["contacts"],[{name:"first",jid:"42"},null],false);
+ await reply(["contacts"],{},false);
+ for(const value of ["A😀",{length:0},""]){
+  await reply(["contacts"],value);
+  await reply(read,{chat,messages:value},value!=="A😀");
+ }
+ await reply(["conversations"],{},false);
+ await reply(batch,{chat,messages:[null]},false);
+ await reply(batch,{chat,messages:[{...messages[1],at:"bad"}]},false);
+ await check(download,"split",true,hub);
+ await reply(["conversations"],[{}, {...chat,name:42,isGroup:1,phone:0,unread:"2",lastMessage:null,lastMessageAt:"1700000000.1"}]);
+ await reply(["conversations"],[chat,null],false);
+ await reply(["conversations"],[{...chat,lastMessageAt:"bad"}],false);
+ await reply(send,{});
+ await reply(send,{id:0,to:123,toName:["A","B"],timestamp:"1.45"});
+ await reply(send,{id:"sent",to:"42",timestamp:8640000000001},false);
+ await reply(read,{chat:{},messages:[{}, {sender:123,senderName:0,text:null,at:"0",id:12,fromMe:1}],receiptsSent:"2"});
+ await reply(read,{chat,messages:[0,1.25,1024,1280,1536,1048576,"2048",null].map((size,i)=>({id:i,at:i,text:"file",sender:"A",media:{type:"document",fileName:42,size}}))});
+ await reply(read,{chat,messages:[-8640000000000,253402300800,8640000000000].map(at=>({...messages[0],at}))});
+ await reply(read,{chat,messages:[messages[0],null]},false);
+ await reply(read,{chat,messages:[{...messages[0],at:"bad"}]},false);
+ for(const args of [read,batch]){
+  for(const data of [{},{chat:null,messages:[]},{chat},{chat,messages:null},{chat,messages:{}}])await reply(args,data,false);
+ }
+}
 for(const path of ["interrupted.png","report.pdf","new/nested/report.pdf"])
  await check([...download.slice(0,-1),out+"/"+path],"interrupted",false);
 await check(batch,"interrupted",false);

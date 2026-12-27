@@ -1,5 +1,6 @@
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
+import {metadataResponse} from "./nested-json";
 import {encryptVault} from "../../src/vault/crypto";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/status-sessions-"),phrase="temporary session passphrase";
@@ -11,6 +12,7 @@ const sessions={
   sparse:{},denied:{},expired:{},empty:null,malformed:null,
   numeric:{state:"open",account:42,readOnly:1},
   unusual:{state:null,detail:["lost","connection"]},
+  extended:{state:"open",account:"Example",extra:"@extra@"},
   last:{state:"open",account:""},
 };
 const profiles=Object.keys(sessions).map(name=>({name,readOnly:name==="offline"}));
@@ -38,6 +40,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   if(name==="expired")return Response.json({code:"TOKEN_EXPIRED",error:"Expired"},{status:409});
   if(name==="empty")return new Response(null,{status:204});
   if(name==="malformed")return new Response("not JSON");
+  if(name==="extended")return metadataResponse(sessions[name]);
   return Response.json(sessions[name]);
 }});
 const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
@@ -71,7 +74,7 @@ try{
   writeFileSync(home+"/daemon.json",JSON.stringify({url:hub.url.origin,pid:process.pid,token:"local-demo"}));
   for(local of [true,false]){
     for(const flags of [[],["--json"],["--no-test"],["--no-test","--json"]])await check(["status",...flags]);
-    for(const name of ["desk + café","offline","sparse","numeric","unusual","empty","malformed"])
+    for(const name of ["desk + café","offline","sparse","numeric","unusual","empty","malformed","extended"])
       await check(["whatsapp","status","--profile",name]);
   }
   change=true;

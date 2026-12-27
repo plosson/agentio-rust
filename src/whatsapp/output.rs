@@ -20,31 +20,38 @@ fn clean(s: &str) -> String {
     if cleaned.is_empty() {
         return "file".into();
     }
-    let mut left = 200;
-    cleaned
-        .chars()
-        .take_while(|c| {
-            left -= c.len_utf16() as i32;
-            left >= 0
-        })
-        .collect()
+    String::from_utf16_lossy(&cleaned.encode_utf16().take(200).collect::<Vec<_>>())
 }
-fn timestamp(t: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::from_timestamp_millis((t.as_f64()? * 1000.) as i64)
+fn timestamp(t: &Value) -> Result<String> {
+    let ms = provider_number(t) * 1000.;
+    if ms.abs() <= dates::DATE_LIMIT_MS as f64
+        && let Some(iso) = dates::iso_millis(ms as i64)
+    {
+        return Ok(iso);
+    }
+    Err(Error("UNKNOWN_ERROR", "Invalid Date".into()))
 }
 
-fn when(t: &Value) -> String {
-    timestamp(t)
-        .filter(|_| t.as_f64() != Some(0.))
-        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
-        .unwrap_or_else(|| "unknown".into())
+fn when(t: &Value) -> Result<String> {
+    if !js_truthy(t) {
+        return Ok("unknown".into());
+    }
+    Ok(timestamp(t)?.replace(".000Z", "Z"))
 }
 
 pub fn filename(v: &Value) -> String {
+    media_name(v, &stamp(v).unwrap_or_else(|_| "unknown".into()))
+}
+
+fn stamp(v: &Value) -> Result<String> {
+    let at = v
+        .get("at")
+        .ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid Date".into()))?;
+    Ok(timestamp(at)?[..19].replace('T', "_").replace(':', "-"))
+}
+
+fn media_name(v: &Value, stamp: &str) -> String {
     let m = &v["media"];
-    let stamp = timestamp(&v["at"])
-        .map(|d| d.format("%Y-%m-%d_%H-%M-%S").to_string())
-        .unwrap_or_else(|| "unknown".into());
     let mime = text(m, "mimetype")
         .split(';')
         .next()
@@ -85,22 +92,22 @@ pub fn filename(v: &Value) -> String {
     }
     format!("{stamp}_{}.{ext}", clean(text(v, "id")))
 }
-fn size(bytes: u64) -> String {
-    let mut n = bytes as f64;
+fn size(bytes: &Value) -> String {
+    let mut n = provider_number(bytes);
+    if n.is_nan() || n < 1024. {
+        return format!("{} B", js_label(bytes));
+    }
     let mut i = 0;
     while n >= 1024. && i < 3 {
         n /= 1024.;
         i += 1
     }
-    if i == 0 {
-        format!("{bytes} B")
+    let value = if n >= 1e21 {
+        decimal_string(n)
     } else {
-        format!(
-            "{:.1} {}",
-            (n * 10.).round() / 10.,
-            ["B", "KB", "MB", "GB"][i]
-        )
-    }
+        format!("{:.1}", (n * 10.).round() / 10.)
+    };
+    format!("{value} {}", ["B", "KB", "MB", "GB"][i])
 }
 // RFC 5987 takes precedence even when a plain fallback is listed first.
 fn suggested(header: &str) -> Option<String> {
@@ -148,7 +155,7 @@ pub(super) fn download(c: &Client, p: &str, chat: &str, id: &str, out: Option<&s
         println!(
             "Saved: {}\nType: {mime}\nSize: {}",
             path.display(),
-            size(bytes)
+            size(&bytes.into())
         )
     }
     Ok(())
@@ -231,12 +238,15 @@ fn save_chat_media<'a>(
     let mut outcomes = HashMap::new();
     let root = absolute(dir)?;
     for x in msgs {
+        if x.is_null() {
+            return Err(js_missing_object(Some(x), "message.media"));
+        }
         if !x["media"].is_object() {
             continue;
         }
         let id = text(x, "id");
         if !text(&x["media"], "mimetype").is_empty() {
-            let expected = root.join(filename(x));
+            let expected = root.join(media_name(x, &stamp(x)?));
             if expected.exists() {
                 outcomes.insert(id, Ok(MediaOutcome::Existing(expected)));
                 continue;
@@ -248,18 +258,51 @@ fn save_chat_media<'a>(
     Ok(outcomes)
 }
 
+fn handle(v: &Value, fallback: &str) -> String {
+    if v["phone"].is_null() {
+        js_field(v, fallback)
+    } else {
+        js_label(&v["phone"])
+    }
+}
+fn named(name: &Value, id: String) -> String {
+    if js_truthy(name) {
+        format!("{} ({id})", js_label(name))
+    } else {
+        id
+    }
+}
 fn who(v: &Value) -> String {
-    let handle = v["phone"].as_str().unwrap_or(text(v, "id"));
-    let mut name = v["name"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(|n| format!("{n} ({handle})"))
-        .unwrap_or(handle.into());
-    if v["isGroup"] == true {
+    let mut name = named(&v["name"], handle(v, "id"));
+    if js_truthy(&v["isGroup"]) {
         name.push_str(" [group]")
     }
     name
 }
+
+fn empty(value: &Value) -> bool {
+    match value {
+        Value::Array(rows) => rows.is_empty(),
+        Value::String(s) => s.is_empty(),
+        _ => value["length"].as_f64() == Some(0.),
+    }
+}
+
+fn length(value: &Value) -> String {
+    match value {
+        Value::Array(rows) => rows.len().to_string(),
+        Value::String(s) => s.encode_utf16().count().to_string(),
+        _ => js_field(value, "length"),
+    }
+}
+
+fn rows(value: &Value) -> Result<&[Value]> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| js_not_iterable(value))
+}
+
 pub(super) fn render(c: &Client, p: &str, op: &str, a: &Args, v: &Value) -> Result<()> {
     if op == "send" {
         println!("Message sent");
@@ -274,105 +317,144 @@ pub(super) fn render(c: &Client, p: &str, op: &str, a: &Args, v: &Value) -> Resu
         };
         return Err(js_missing_object(Some(v), field));
     }
-    let list = v.as_array().map(Vec::as_slice).unwrap_or_default();
     match op {
         "contacts" => {
-            if list.is_empty() {
+            if empty(v) {
                 if let Some(q) = a.pos.first().filter(|s| !s.is_empty()) {
                     println!("No known name matches \"{q}\"")
                 } else {
                     println!("No names known yet")
                 }
-            } else {
-                println!("Known names ({})\n", list.len());
-                for x in list {
-                    println!(
-                        "{}  {}  {}",
-                        text(x, "name"),
-                        x["phone"].as_str().unwrap_or(text(x, "jid")),
-                        text(x, "source")
-                    )
+                return Ok(());
+            }
+            println!("Known names ({})\n", length(v));
+            if let Some(s) = v.as_str() {
+                // A JS string iterates by code point, even though its length
+                // counts UTF-16 units. Each element lacks contact fields.
+                for _ in s.chars() {
+                    println!("undefined  undefined  undefined");
                 }
+                return Ok(());
+            }
+            for x in rows(v)? {
+                if x.is_null() {
+                    return Err(js_missing_object(Some(x), "contact.name"));
+                }
+                println!(
+                    "{}  {}  {}",
+                    js_field(x, "name"),
+                    handle(x, "jid"),
+                    js_field(x, "source")
+                );
             }
         }
         "conversations" => {
-            if list.is_empty() {
-                println!("No conversations found")
-            } else {
-                println!("Conversations ({})\n", list.len())
+            if empty(v) {
+                println!("No conversations found");
+                return Ok(());
             }
-            for (i, x) in list.iter().enumerate() {
-                let n = x["unread"].as_u64().unwrap_or_default();
+            println!("Conversations ({})\n", length(v));
+            let chats = v.as_array().ok_or_else(|| Error("UNKNOWN_ERROR", r#"chats.forEach is not a function. (In 'chats.forEach((chat, i) => {
+    console.log(`[${i + 1}] ${who(chat)}${chat.isGroup ? " [group]" : ""}${chat.unread ? ` - ${chat.unread} unread` : ""}`);
+    console.log(`    ID: ${chat.id}`);
+    if (chat.lastMessage !== void 0)
+      console.log(`    > ${chat.lastMessage}`);
+    console.log(`    Date: ${when(chat.lastMessageAt)}`);
+    console.log("");
+  })', 'chats.forEach' is undefined)"#.into()))?;
+            for (i, x) in chats.iter().enumerate() {
+                if x.is_null() {
+                    return Err(js_missing_object(Some(x), "item.phone"));
+                }
+                let unread = if js_truthy(&x["unread"]) {
+                    format!(" - {} unread", js_label(&x["unread"]))
+                } else {
+                    String::new()
+                };
                 println!(
-                    "[{}] {}{}\n    ID: {}",
+                    "[{}] {}{unread}\n    ID: {}",
                     i + 1,
                     who(x),
-                    if n == 0 {
-                        String::new()
-                    } else {
-                        format!(" - {n} unread")
-                    },
-                    text(x, "id")
+                    js_field(x, "id")
                 );
-                if let Some(msg) = x["lastMessage"].as_str() {
-                    println!("    > {msg}")
+                if let Some(msg) = x.get("lastMessage") {
+                    println!("    > {}", js_label(msg))
                 }
-                println!("    Date: {}\n", when(&x["lastMessageAt"]))
+                println!("    Date: {}\n", when(&x["lastMessageAt"])?)
             }
         }
         "send" => {
-            let to = text(v, "to");
-            println!(
-                "ID: {}\nTo: {}\nDate: {}",
-                text(v, "id"),
-                v["toName"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|n| format!("{n} ({to})"))
-                    .unwrap_or(to.into()),
-                when(&v["timestamp"])
-            )
+            println!("ID: {}", js_field(v, "id"));
+            println!("To: {}", named(&v["toName"], js_field(v, "to")));
+            println!("Date: {}", when(&v["timestamp"])?);
         }
         "read" => {
-            let chat = text(&v["chat"], "id");
-            let msgs = items(v, "messages");
-            let outcomes = if let Some(dir) = a.get("download-media") {
-                save_chat_media(c, p, chat, msgs, dir)?
+            // With downloads, the client visits all media before it prints
+            // the chat. Without them, the chat precedes message validation.
+            let dir = a.get("download-media");
+            let chat = v.get("chat").filter(|c| !c.is_null()).ok_or_else(|| {
+                js_missing_object(
+                    v.get("chat"),
+                    if dir.is_some() {
+                        "result.chat.id"
+                    } else {
+                        "item.phone"
+                    },
+                )
+            })?;
+            let messages = |expression| {
+                v.get("messages")
+                    .filter(|m| !m.is_null())
+                    .ok_or_else(|| js_missing_object(v.get("messages"), expression))
+            };
+            let outcomes = if let Some(dir) = dir {
+                let list = messages("message of messages")?;
+                let media = if list.is_string() {
+                    &[][..]
+                } else {
+                    rows(list)?
+                };
+                save_chat_media(c, p, text(chat, "id"), media, dir)?
             } else {
                 HashMap::new()
             };
-            println!("Chat: {}\nID: {chat}", who(&v["chat"]));
-            if msgs.is_empty() {
+            println!("Chat: {}\nID: {}", who(chat), js_field(chat, "id"));
+            let msgs = messages("result.messages.length")?;
+            if empty(msgs) {
                 println!("\nNo messages stored for this chat");
                 return Ok(());
             }
-            println!("Messages ({}), oldest first\n", msgs.len());
+            println!("Messages ({}), oldest first\n", length(msgs));
+            // A string element inherits String.at, which is not a timestamp.
+            if msgs.is_string() {
+                return Err(Error("UNKNOWN_ERROR", "Invalid Date".into()));
+            }
             let failed = outcomes.values().filter(|r| r.is_err()).count();
             let total = outcomes.len();
-            for x in msgs {
+            for x in rows(msgs)? {
+                if x.is_null() {
+                    return Err(js_missing_object(Some(x), "message.fromMe"));
+                }
                 let id = text(x, "id");
-                let sender = text(x, "sender");
-                let from = if x["fromMe"] == true {
+                let from = if js_truthy(&x["fromMe"]) {
                     "me".into()
                 } else {
-                    x["senderName"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map(|n| format!("{n} ({sender})"))
-                        .unwrap_or(sender.into())
+                    named(&x["senderName"], js_field(x, "sender"))
                 };
                 println!(
-                    "[{}] {from}: {}\n    ID: {id}",
-                    when(&x["at"]),
-                    text(x, "text")
+                    "[{}] {from}: {}\n    ID: {}",
+                    when(&x["at"])?,
+                    js_field(x, "text"),
+                    js_field(x, "id")
                 );
                 let m = &x["media"];
-                if m.is_object() {
+                if js_truthy(m) {
                     let mut parts = ["type", "fileName", "mimetype"]
                         .iter()
-                        .filter_map(|k| m[k].as_str().filter(|s| !s.is_empty()).map(String::from))
+                        .filter(|k| js_truthy(&m[**k]))
+                        .map(|k| js_label(&m[*k]))
                         .collect::<Vec<_>>();
-                    if let Some(n) = m["size"].as_u64() {
+                    if let Some(n) = m.get("size") {
                         parts.push(size(n))
                     }
                     println!("    Media: {}", parts.join(", "));
@@ -382,14 +464,17 @@ pub(super) fn render(c: &Client, p: &str, op: &str, a: &Args, v: &Value) -> Resu
                         println!("    Saved: {} (already there)", path.display())
                     }
                     Some(Ok(MediaOutcome::Saved { path, bytes, .. })) => {
-                        println!("    Saved: {} ({})", path.display(), size(*bytes))
+                        println!("    Saved: {} ({})", path.display(), size(&(*bytes).into()))
                     }
                     Some(Err(e)) => println!("    Not saved: {}", e.message()),
                     None => {}
                 }
             }
-            if v["receiptsSent"].as_u64().unwrap_or_default() > 0 {
-                eprintln!("\nMarked {} message(s) as read", v["receiptsSent"])
+            if provider_number(&v["receiptsSent"]) > 0. {
+                eprintln!(
+                    "\nMarked {} message(s) as read",
+                    js_label(&v["receiptsSent"])
+                )
             }
             if failed != 0 {
                 return Err(Error(

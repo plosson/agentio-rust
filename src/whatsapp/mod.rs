@@ -3,7 +3,7 @@ use crate::{
     google::{items, text},
     profiles,
     remote::Hub,
-    services::encode_component as enc,
+    services::{encode_component as enc, fields::Shape},
     vault,
 };
 use serde_json::{Value, json};
@@ -52,6 +52,74 @@ pub fn phone(v: &str) -> Result<String> {
     }
     Ok(format!("+{s}"))
 }
+// A newer session worker can include additional message and account data.
+// Decode only the fields needed for display and subsequent media requests.
+fn reply_shape(op: &str) -> Shape {
+    use Shape::{Keep, Object, Rows};
+    const CHAT: crate::services::fields::Fields = &[
+        ("name", Keep),
+        ("phone", Keep),
+        ("id", Keep),
+        ("isGroup", Keep),
+        ("unread", Keep),
+        ("lastMessage", Keep),
+        ("lastMessageAt", Keep),
+    ];
+    match op {
+        "status" => Object(&[
+            ("readOnly", Keep),
+            ("state", Keep),
+            ("account", Keep),
+            ("detail", Keep),
+        ]),
+        "pair" => Object(&[
+            ("state", Keep),
+            ("account", Keep),
+            ("message", Keep),
+            ("code", Keep),
+            ("qr", Keep),
+        ]),
+        "send" => Object(&[
+            ("id", Keep),
+            ("to", Keep),
+            ("toName", Keep),
+            ("timestamp", Keep),
+        ]),
+        "contacts" => Rows(&[
+            ("name", Keep),
+            ("jid", Keep),
+            ("phone", Keep),
+            ("source", Keep),
+        ]),
+        "conversations" => Rows(CHAT),
+        "read" => Object(&[
+            ("chat", Object(CHAT)),
+            ("receiptsSent", Keep),
+            (
+                "messages",
+                Rows(&[
+                    ("id", Keep),
+                    ("at", Keep),
+                    ("fromMe", Keep),
+                    ("sender", Keep),
+                    ("senderName", Keep),
+                    ("text", Keep),
+                    (
+                        "media",
+                        Object(&[
+                            ("type", Keep),
+                            ("fileName", Keep),
+                            ("mimetype", Keep),
+                            ("size", Keep),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]),
+        _ => Keep,
+    }
+}
+
 struct Client {
     base: String,
     token: Zeroizing<String>,
@@ -117,11 +185,11 @@ impl Client {
         .map_err(|e| self.error(e))
     }
     fn status(&self, path: &str) -> Result<Value> {
-        self.call("GET", path, Value::Null)
+        self.call("GET", path, Value::Null, reply_shape("status"))
     }
-    fn call(&self, method: &str, path: &str, b: Value) -> Result<Value> {
+    fn call(&self, method: &str, path: &str, b: Value, shape: Shape) -> Result<Value> {
         let mut response = self.request(method, path, b)?;
-        crate::remote::hub_json(response.body_mut())
+        crate::remote::hub_fields(response.body_mut(), shape)
     }
     fn pair(&self, a: &Args, number: Option<String>, id: &str) -> Result<()> {
         let p = format!("/v1/sessions/whatsapp/{}/pair", enc(id));
@@ -146,7 +214,7 @@ impl Client {
             }
         }
         let _guard = Guard(registration);
-        self.call("POST", &p, b)?;
+        self.call("POST", &p, b, Shape::Acknowledgement)?;
         if !a.has("json") {
             if number.is_some() {
                 eprintln!(
@@ -165,10 +233,10 @@ impl Client {
         // longer than the scan window to acquire the vault writer.
         loop {
             if interrupted.load(Ordering::Relaxed) {
-                let _ = self.call("DELETE", &p, Value::Null);
+                let _ = self.call("DELETE", &p, Value::Null, Shape::Acknowledgement);
                 std::process::exit(130)
             }
-            let v = self.call("GET", &p, Value::Null)?;
+            let v = self.call("GET", &p, Value::Null, reply_shape("pair"))?;
             if v.is_null() {
                 return Err(js_missing_object(Some(&v), "state.state"));
             }
@@ -292,11 +360,13 @@ pub fn edit_profile(home: &Path, id: &str, to: Option<&str>) -> Result<()> {
     };
     if let Some(to) = to {
         client
-            .call("PATCH", &path, json!({"name":to}))
+            .call("PATCH", &path, json!({"name":to}), Shape::Acknowledgement)
             .map_err(failure)?;
         println!("Renamed profile \"{id}\" to \"{to}\"");
     } else {
-        client.call("DELETE", &path, Value::Null).map_err(failure)?;
+        client
+            .call("DELETE", &path, Value::Null, Shape::Acknowledgement)
+            .map_err(failure)?;
         println!("Removed profile \"{id}\"");
     }
     Ok(())
@@ -434,7 +504,7 @@ pub fn run(home: &Path, a: &Args, hub: Option<Hub>) -> Result<()> {
         }
         _ => return Err(invalid("Unsupported WhatsApp operation")),
     };
-    let v = client.call("POST", &format!("{p}/{op}"), b)?;
+    let v = client.call("POST", &format!("{p}/{op}"), b, reply_shape(op))?;
     output::render(&client, &p, op, a, &v)
 }
 pub fn health(home: &Path, id: &str, hub: Option<&Hub>) -> Result<Value> {
@@ -442,7 +512,7 @@ pub fn health(home: &Path, id: &str, hub: Option<&Hub>) -> Result<Value> {
     // Stay on the target selected for this report, even if a concurrent
     // login or logout changes the token file after profile discovery.
     match hub {
-        Some(hub) => hub.request("GET", &path, Value::Null),
+        Some(hub) => hub.get_fields(&path, reply_shape("status")),
         None => Client::target(home, None)?.status(&path),
     }
 }
