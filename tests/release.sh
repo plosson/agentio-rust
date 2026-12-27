@@ -78,9 +78,18 @@ grep -q '"event":"listening"' events
 ./agentio whatsapp profile add --profile demo --json >pairing 2>pair-error &
 pair=$!
 found=false
+is_worker() {
+  exe=$(readlink "/proc/$1/exe") || return 1
+  if [ "$exe" = '/mnt/rv/[rosetta]' ]; then
+    # Rosetta exposes the translator as exe. Check the mapped guest binary.
+    grep -Fq " $bundle/agentio-session" "/proc/$1/maps"
+  else
+    [ "$exe" = "$bundle/agentio-session" ]
+  fi
+}
 for i in $(seq 1 200); do
   for pid in $(cat /proc/"$daemon"/task/*/children 2>/dev/null); do
-    if [ "$(readlink "/proc/$pid/exe")" = "$bundle/agentio-session" ] &&
+    if is_worker "$pid" &&
        [ -s "/proc/$pid/cwd/device.db" ] && [ -s "/proc/$pid/cwd/messages.db" ]; then
       found=true
       break 2
