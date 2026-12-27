@@ -41,6 +41,7 @@ dependencies = [
 name = "agentio-session"
 version = "3.61.1"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "diesel",
  "icu_collator",

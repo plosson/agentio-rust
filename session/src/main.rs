@@ -7,6 +7,7 @@ mod history_tests;
 mod identity;
 mod media;
 mod outgoing;
+mod version;
 use archive::{Archive, Failure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use identity::RecipientError;
@@ -470,8 +471,9 @@ async fn run() -> Result<std::process::ExitCode, Failure> {
     }));
     let (online, offline) = (state.clone(), state.clone());
     let (live, hist) = (db.clone(), db.clone());
+    let admission = Arc::new(version::Admission::new(state.clone()));
     let mut builder = companion(Bot::builder().with_backend(store), pairing)
-        .with_connect_admission(connection::Admission(state.clone()))
+        .with_connect_admission_arc(admission.clone())
         .on_connected(move |client| {
             let state = online.clone();
             let db = live.clone();
@@ -567,6 +569,7 @@ async fn run() -> Result<std::process::ExitCode, Failure> {
     }
     let bot = builder.build().await?;
     let client = bot.client();
+    admission.attach(&client);
     if !pairing && let Some(jid) = client.pn() {
         state.lock().unwrap().resume(format!("+{}", jid.user));
     }

@@ -15,3 +15,6 @@ libsqlite3-sys = { version = "0.40", features = ["bundled-sqlcipher"] }
 diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
 unicode-normalization = "0.1"
 icu_collator = "2"
+
+[dev-dependencies]
+async-trait = "0.1"
