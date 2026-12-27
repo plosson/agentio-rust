@@ -33,6 +33,18 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     mode==="400"?{}:{error:{message:"  rejected "+key+"  "}},{status:Number(mode)});
   const type=payload?.questions.answer.type??"noul";
   const answer=type==="noul"?{type,noul:0.125}:type==="choice"?{type,choice:"a",confidence:0.875}:{type,score:1,confidence:0.125};
+  if(mode==="units")return Response.json({
+    answers:{answer:{...answer,...(type==="choice"?{choice:"a\ud800"}:{}),other:{"\udfff":"\0d800"}}},
+    model:"custom\udc00",usage:["\ud800","📊","\\ud800"]
+  });
+  if(mode==="units-error")return Response.json({detail:[{msg:"bad \udfff "+key},{msg:"\0d800"}]},{status:422});
+  if(mode==="deep-error")return new Response('{"detail":[{"msg":"refused '+key+'","input":'+nested(620)+'}]}',{status:422});
+  if(mode.startsWith("extra-")){
+    const meta=mode==="extra-large"?'"'+"x".repeat(32*1024*1024)+'"':nested(620);
+    const where=mode==="extra-answer"?'{"answer":'+JSON.stringify(answer).slice(0,-1)+',"debug":'+meta+'}}':
+      '{"answer":'+JSON.stringify(answer)+'}';
+    return new Response('{"answers":'+where+',"debug":'+meta+'}'+(mode==="extra-bad"?"x":""));
+  }
   if(mode==="overflow")return new Response('{"answers":{"answer":'+JSON.stringify({...answer,extra:"1e400"})+'},"usage":{"cost":1e400}}');
   if(mode==="nested")return new Response('{"answers":{"answer":'+JSON.stringify(answer)+'},"usage":'+nested(200)+'}');
   if(mode==="overflow-error")return new Response('{"error":"refused '+key+'","extra":1e400}',{status:422});
@@ -62,6 +74,8 @@ async function compare(args:string[],scenario="",input="",status?:number){
   try{assert.deepEqual(actual,expected)}catch(e){console.error("FAILED",args.join(" ").replaceAll(key,"[key]"),scenario,e.message.slice(0,550));failures++}
   if(status!==undefined)assert.equal(expected.code,status,JSON.stringify(expected));
   assert(expected.calls.every(c=>c[1]));
+  if(scenario.startsWith("extra-")||scenario.startsWith("units")||scenario==="deep-error")
+    assert.equal(actual.calls.length,1,"Jev must not repeat a question");
   if(scenario.startsWith("redirect"))assert.equal(expected.calls.length,2);
   if(scenario.startsWith("cut-")){
     assert.equal(actual.calls.length,1,"interrupted Jev request was repeated");
@@ -83,12 +97,15 @@ await compare(setup,"401");
 await compare([...setup,"--read-only"],"","",0);
 const choice=["choice","Q","--option","a=one","--option","b=two","--state","text"];
 const score=["score","Q","--level","low","--level","high","--state","text"];
-for(const input of ['{"a":[1e400,-1e400,"1e400"]}',nested(200),nested(511),nested(130)+" false"]){
+for(const input of ['{"a":[1e400,-1e400,"1e400"]}',nested(200),nested(511),nested(130)+" false",
+  '{"\\ud800":["\\u0000d800","\\udfff","\\\\ud800",1e400]}','["\\udc01","\\ud83d\\udcca"]','["\\ud800",]']){
   await compare(["yesno","Q","--json"],"",input,1);
   await compare(["yesno","Q","--state",input],"","",1);
 }
+await compare([...yes,"--json"],"extra-large","",1);
 for(const command of [yes,choice,score]){
-  for(const scenario of ["overflow","nested","overflow-error","nonfinite"]){
+  await compare(command,"extra-answer");
+  for(const scenario of ["overflow","nested","overflow-error","nonfinite","units","units-error","deep-error","extra-deep","extra-bad"]){
     for(const flags of [[],["--json"]])await compare([...command,...flags],scenario);
   }
 }

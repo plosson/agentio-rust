@@ -27,8 +27,9 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
     jev(
         &js_field(c, "apiKey"),
         c["model"].clone(),
-        json!("Hello there"),
+        json!("Hello there").into(),
         json!({"type":"noul","instructions":"Is this a greeting?"}),
+        false,
     )?;
     Ok(String::new())
 }
@@ -60,14 +61,73 @@ fn api_error(status: u16, data: &Value, key: &str) -> Error {
         _=>Error("API_ERROR",match detail{Some(msg)=>format!("Jev error ({status}): {msg}"),None=>format!("Jev answered {status}")})
     }
 }
-fn jev(key: &str, model: Value, state: Value, q: Value) -> Result<Value> {
+// Plain answers only use the fields of the requested question. JSON output
+// also includes every answer extension, the effective model and usage.
+fn response(
+    body: &mut ureq::Body,
+    success: bool,
+    kind: &str,
+    structured: bool,
+) -> Option<JsonDocument> {
+    use services::fields::{
+        Fields,
+        Shape::{Object, Output, Rows},
+    };
+    let (keys, fields): (&[&str], Fields) = if !success {
+        (
+            &["error", "message", "detail"],
+            &[
+                ("error", Object(&[("message", Output)])),
+                ("message", Output),
+                ("detail", Rows(&[("msg", Output)])),
+            ],
+        )
+    } else if structured {
+        (
+            &["answers", "model", "usage"],
+            &[
+                ("answers", Object(&[("answer", Output)])),
+                ("model", Output),
+                ("usage", Output),
+            ],
+        )
+    } else {
+        macro_rules! fields {
+            ($($name:literal),+) => {
+                &[("answers", Object(&[("answer", Object(&[("type", Output), $(($name, Output)),+]))]))]
+            };
+        }
+        let fields: Fields = match kind {
+            "choice" => fields!("choice", "confidence"),
+            "score" => fields!("score", "confidence"),
+            _ => fields!("noul"),
+        };
+        (&["answers"], fields)
+    };
+    let bytes = services::response::read(body, 32 * 1024 * 1024, "Jev", keys).ok()?;
+    JsonDocument::project(&services::fetch_text(&bytes), |raw| {
+        Object(fields).read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
+    })
+    .ok()
+}
+
+fn jev(
+    key: &str,
+    model: Value,
+    state: JsonDocument,
+    q: Value,
+    structured: bool,
+) -> Result<JsonDocument> {
     let model = if model.is_null() {
         Value::from("jev-latest")
     } else {
         model
     };
-    let mut payload = json!({"model":model,"state":null,"questions":{"answer":q}});
-    payload["state"] = state;
+    let payload = state.map(|value| {
+        let mut payload = json!({"model":model,"state":null,"questions":{"answer":q}});
+        payload["state"] = value;
+        payload
+    });
     let url = "https://api.typesafe.ai/v1/systemone";
     #[cfg(test)]
     let fixture = std::env::var("JEV_FIXTURE").ok();
@@ -76,7 +136,7 @@ fn jev(key: &str, model: Value, state: Value, q: Value) -> Result<Value> {
         .as_deref()
         .filter(|s| s.starts_with("http://127.0.0.1:"))
         .unwrap_or(url);
-    let body = js_json(&payload, false);
+    let body = payload.render(false);
     let timeout = Duration::from_secs(60);
     let agent = services::http_agent(timeout);
     let mut res = services::follow_redirects(
@@ -115,21 +175,20 @@ fn jev(key: &str, model: Value, state: Value, q: Value) -> Result<Value> {
             "Cannot reach Jev at api.typesafe.ai\nSuggestion: Check your network and retry".into(),
         )
     })?;
-    // JSON.stringify prints overflowing numbers as null. This still fails
-    // the numeric type checks below for required answer fields, while
-    // keeping valid answers usable if optional metadata overflows.
-    let mut reply = res
-        .body_mut()
-        .with_config()
-        .limit(32 * 1024 * 1024)
-        .read_to_vec()
-        .ok()
-        .and_then(|bytes| json_for_output(&services::fetch_text(&bytes)).ok())
-        .unwrap_or_default();
-    if !res.status().is_success() {
-        return Err(api_error(res.status().as_u16(), &reply, key));
+    let status = res.status();
+    let kind = q["type"].as_str().unwrap_or_default();
+    let mut reply = response(res.body_mut(), status.is_success(), kind, structured)
+        .unwrap_or_else(|| Value::Null.into());
+    if !status.is_success() {
+        let error = api_error(status.as_u16(), &reply.value, key);
+        return Err(if structured {
+            reply.report(error)
+        } else {
+            Error(error.0, reply.display(&error.1))
+        });
     }
     let mut answer = reply
+        .value
         .get_mut("answers")
         .and_then(|v| v.get_mut("answer"))
         .map(Value::take)
@@ -147,9 +206,18 @@ fn jev(key: &str, model: Value, state: Value, q: Value) -> Result<Value> {
             "Jev answered without a usable answer".into(),
         ));
     }
-    answer["model"] = reply["model"].as_str().map(Value::from).unwrap_or(model);
-    answer["usage"] = reply.get_mut("usage").map(Value::take).unwrap_or_default();
-    Ok(answer)
+    if structured {
+        answer["model"] = reply.value["model"]
+            .as_str()
+            .map(Value::from)
+            .unwrap_or(model);
+        answer["usage"] = reply
+            .value
+            .get_mut("usage")
+            .map(Value::take)
+            .unwrap_or_default();
+    }
+    Ok(reply.map(|_| answer))
 }
 fn question(a: &Args, op: &str) -> Result<(Value, f64)> {
     let question = a.arg(0)?.trim_matches(js_space);
@@ -256,9 +324,9 @@ pub fn run(ctx: &Context) -> Result<()> {
     let (q, threshold) = question(a, &op)?;
     let raw = a.get("state").unwrap_or_default();
     let state = if raw.starts_with(['{', '[']) {
-        json_for_output(raw).unwrap_or_else(|_| raw.into())
+        JsonDocument::parse(raw, false).unwrap_or_else(|_| Value::from(raw).into())
     } else {
-        raw.into()
+        Value::from(raw).into()
     };
     let model = optional(a, "model")?
         .map(Value::from)
@@ -267,14 +335,18 @@ pub fn run(ctx: &Context) -> Result<()> {
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| config("Missing API key"))?;
-    let v = jev(key, model, state, q)?;
+    let answer = jev(key, model, state, q, a.has("json"))?;
+    let v = &answer.value;
     let n = v["noul"].as_f64().unwrap_or_default();
     if a.has("json") {
-        println!("{}", js_json(&v, false))
+        println!("{}", answer.render(false))
     } else {
         let confidence = fixed_two(v["confidence"].as_f64().unwrap_or_default());
         match op.as_str() {
-            "choice" => println!("{} {confidence}", v["choice"].as_str().unwrap()),
+            "choice" => println!(
+                "{} {confidence}",
+                answer.display(v["choice"].as_str().unwrap())
+            ),
             "score" => println!(
                 "{} (confidence {confidence})",
                 decimal_string(v["score"].as_f64().unwrap())
