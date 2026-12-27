@@ -1,3 +1,4 @@
+import {nestedJson} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,rmSync,mkdirSync,writeFileSync,readFileSync} from "node:fs";
 
@@ -13,6 +14,7 @@ const hub=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push(route);
   const raw=await req.text();
   if(route===target){
+    if(typeof reply==="string")return new Response(reply,{status:code});
     if(reply!==undefined)return Response.json(reply,{status:code});
     const body=raw?JSON.parse(raw):{};
     const value=body.replaces??body.deviceCode??body.credentials?.values.KEY??req.headers.get("authorization");
@@ -44,6 +46,64 @@ async function run(args:string[],reference=false,url=base){
 }
 try{
   let count=0;
+  // Unknown fields may be newer than the client. Never retry a request to
+  // recover the known fields, or accept a prefix followed by invalid JSON.
+  async function compareReply(args:string[],ok:boolean){
+    const expected=await run(args,true);
+    assert.equal(expected.status===0,ok);
+    assert.equal(expected.calls.filter(call=>call===target).length,1);
+    assert.deepEqual(await run(args),expected);
+    count++;
+  }
+  const credentials="POST /v1/profiles/secrets/demo/credentials";
+  const list=["secrets","list","--json"];
+  const row='"service":"secrets","name":"demo","readOnly":false,"hasCredentials":true';
+  const grant='"credentials":{"values":{"sample":"synthetic"}},"readOnly":false';
+  const detail='"code":"PERMISSION_DENIED","error":"Restricted","suggestion":"Request access"';
+  for(const extra of [nestedJson, '"\\ud800"', "[".repeat(540)+"0"+"]".repeat(540)]){
+    code=200;
+    target="GET /v1/profiles";
+    reply='{"extra":'+extra+',"profiles":[{'+row+'}],"canManageProfiles":true}';
+    await compareReply(["profile","list"],true);
+    reply='{"profiles":[{"extra":'+extra+','+row+'}],"services":[{"kind":"future","extra":'+extra+'}]}';
+    await compareReply(list,true);
+    reply='{"profiles":[{'+row+'}],"canManageProfiles":false,"extra":'+extra+'}';
+    await compareReply(["profile","remove","secrets","demo"],false);
+    assert.deepEqual(calls,[target]);
+    target=credentials;
+    reply='{"extra":'+extra+','+grant+'}';
+    await compareReply(list,true);
+    code=503;
+    reply='{"extra":'+extra+','+detail+'}';
+    await compareReply(list,false);
+    await compareReply(["secrets","list"],false);
+  }
+  target=credentials;
+  code=503;
+  const wide='"'+"x".repeat(11*1024*1024)+'"';
+  for(const extra of [nestedJson,wide]){
+    reply='\ufeff{"code":"AUTH_FAILED","extra":'+extra+','+detail+'}';
+    await compareReply(list,false);
+    reply+="!";
+    await compareReply(list,false);
+  }
+  // Error fields recovered from an oversized reply still pass through
+  // local redaction before anything reaches the terminal.
+  reply=JSON.stringify({error:token(base),suggestion:encodeURIComponent(token(base)),extra:JSON.parse(wide)});
+  const redacted=await run(list);
+  assert.equal(redacted.status,5);
+  assert.equal((redacted.out+redacted.err).split("[redacted]").length-1,2);
+  assert(!redacted.out.includes("private-fixture")&&!redacted.err.includes("private-fixture"));
+  code=200;
+  reply='{'+grant+',"extra":[}';
+  await compareReply(list,false);
+  reply='{'+grant+'}{}';
+  await compareReply(list,false);
+  code=503;
+  reply='{"error":1e400,"suggestion":"Try again"}';
+  await compareReply(list,false);
+  reply='{"error":"missing \\ud800","suggestion":"Try again"}';
+  await compareReply(["secrets","list"],false);
   target="POST /v1/profiles/secrets/demo/credentials";
   for(const detail of [false,0,42,["busy",null,"retry"],{message:"failed"},null,""]){
     for(code of [401,503]){
@@ -96,5 +156,5 @@ try{
   assert(!result.err.includes(secret));
   assert.match(result.err,/\[redacted\]/);
   assert.match(result.err,/Review permissions/);
-  console.log(count+" hub error comparisons, 8 single-request redaction checks and large secret import passed");
+  console.log(count+" hub response comparisons, 9 redaction checks and large secret import passed");
 }finally{hub.stop(true);rmSync(home,{recursive:true,force:true})}

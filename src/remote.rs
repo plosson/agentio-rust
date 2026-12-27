@@ -1,3 +1,4 @@
+use crate::services::fields::Shape::{self, Display, Keep, Object, Rows};
 use crate::services::{self, encode_component, fetch_text};
 use crate::{cli::*, keys, plugins, vault};
 use serde_json::{Value, json};
@@ -202,7 +203,31 @@ impl Hub {
     // validation and dispatch all see the same listing or the same failure.
     pub(crate) fn listing(&self) -> Result<&Value> {
         self.listing
-            .get_or_init(|| self.request("GET", "/v1/profiles", Value::Null))
+            .get_or_init(|| {
+                let mut res = self
+                    .http()
+                    .fetch("GET", "/v1/profiles", None, None, HUB_TIMEOUT)?;
+                hub_fields(
+                    res.body_mut(),
+                    Object(&[
+                        (
+                            "profiles",
+                            Rows(&[
+                                ("service", Keep),
+                                ("name", Keep),
+                                ("description", Keep),
+                                ("readOnly", Keep),
+                                ("hasCredentials", Keep),
+                            ]),
+                        ),
+                        (
+                            "services",
+                            Rows(&[("id", Keep), ("kind", Keep), ("hash", Keep)]),
+                        ),
+                        ("canManageProfiles", Keep),
+                    ]),
+                )
+            })
             .as_ref()
             .map_err(|e| Error(e.0, e.1.clone()))
     }
@@ -279,7 +304,10 @@ impl Hub {
     }
     fn request_credentials(&self, path: &str, a: &Args) -> Result<Value> {
         let mut res = self.credential_response(path, a)?;
-        let answer = hub_json(res.body_mut())?;
+        let answer = hub_fields(
+            res.body_mut(),
+            Object(&[("credentials", Keep), ("readOnly", Keep)]),
+        )?;
         // A null or unparseable response is a protocol failure. Only an
         // envelope can report that no grant is stored. Preserve the CLI
         // diagnostic emitted by Bun when accessing the missing envelope.
@@ -830,8 +858,17 @@ fn hub_bytes(body: &mut ureq::Body) -> Result<Zeroizing<Vec<u8>>> {
 // hubCall maps complete empty or malformed JSON to null. A failed transfer
 // is an error before JSON parsing, including for profile writes.
 pub(crate) fn hub_json(body: &mut ureq::Body) -> Result<Value> {
+    hub_fields(body, Keep)
+}
+
+// Newer hubs may include metadata outside the local JSON value range.
+// Validate the whole reply before using any field. Never coerce grant data.
+fn hub_fields(body: &mut ureq::Body, shape: Shape) -> Result<Value> {
     let bytes = hub_bytes(body)?;
-    Ok(parse_bounded(fetch_text(&bytes).as_bytes()).unwrap_or(Value::Null))
+    let raw = fetch_text(&bytes);
+    Ok(shape
+        .read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
+        .unwrap_or(Value::Null))
 }
 
 /// A proxy or hub may quote a rejected request in either error field. Scrub
@@ -893,15 +930,15 @@ fn check_response(
 ) -> Result<()> {
     if !res.status().is_success() {
         let status = res.status().as_u16();
-        // The HTTP status still identifies the failure even if its optional
-        // details were interrupted. Keep the smaller default error-body limit.
-        let answer = res
-            .body_mut()
-            .read_to_vec()
-            .ok()
-            .map(Zeroizing::new)
-            .and_then(|bytes| parse_bounded(fetch_text(&bytes).as_bytes()).ok())
-            .unwrap_or_default();
+        // A truncated or malformed diagnostic falls back to HTTP status.
+        // Discard unrelated metadata without repeating the failed request.
+        let answer = services::response::receipt(
+            res.body_mut(),
+            10 * 1024 * 1024,
+            "vault hub",
+            &[("code", Keep), ("error", Display), ("suggestion", Display)],
+        )
+        .unwrap_or_default();
         const CODES: &[&str] = &[
             "AUTH_FAILED",
             "AUTH_EXPIRED",
