@@ -360,6 +360,43 @@ for(const code of [0,401,403,440]){
   }
   await session.stop();
 }
+// Capture the retry timer synchronously so the real session's complete
+// backoff sequence can run without waiting several minutes.
+const retries=[];
+{
+  const store=memoryStore(), api=new FakeBaileys();
+  await store.set(CREDS_KEY,{me:{id:me},noiseKey:"n",registered:true});
+  const session=await WhatsAppSession.start(api,fakeHost(store));
+  api.last.open();
+  for(const [index,code] of [500,428,undefined,503,408,429,502,500,undefined].entries()){
+    const reset=index===8;
+    if(reset)api.last.open();
+    const timer=globalThis.setTimeout;
+    let resume:()=>void,delay:number;
+    try{
+      globalThis.setTimeout=((fn:()=>void,ms:number)=>{
+        resume=fn;delay=ms;
+        return {unref(){}};
+      }) as typeof setTimeout;
+      api.last.close(code);
+    }finally{
+      globalThis.setTimeout=timer;
+    }
+    const status=session.status();
+    const params={to:"unlisted",text:"hello"};
+    try{
+      await session.handle({operation:"send",params,readOnly:false});
+      assert.fail("send was accepted before reconnect");
+    }catch(e:any){
+      assert(e.suggestion);
+      retries.push({code,reset,delay:delay!,status,params,error:e.message+"\nSuggestion: "+e.suggestion,errorCode:e.code});
+    }
+    const previous=api.last;
+    resume!();
+    assert.notEqual(api.last,previous);
+  }
+  await session.stop();
+}
 // Exercise the real plugin adapter with a fake socket. Decode the same
 // registration properties Baileys would send without opening a connection.
 const {mock}=await import("bun:test");
@@ -404,4 +441,4 @@ for(const flow of ["qr","phone"]){
 const blank=new Uint8Array(32);
 const node=generateRegistrationNode({registrationId:1,signedPreKey:{keyId:1,keyPair:{public:blank},signature:blank},signedIdentityKey:{public:blank}} as any,config);
 const companion={online:config.markOnlineOnConnect,deviceProps:Buffer.from(node.devicePairingData!.deviceProps!).toString("base64")};
-console.log(JSON.stringify({me,steps,connections,pairing,pairingCloses,companion}));
+console.log(JSON.stringify({me,steps,connections,retries,pairing,pairingCloses,companion}));

@@ -471,6 +471,7 @@ async fn run() -> Result<std::process::ExitCode, Failure> {
     let (online, offline) = (state.clone(), state.clone());
     let (live, hist) = (db.clone(), db.clone());
     let mut builder = companion(Bot::builder().with_backend(store), pairing)
+        .with_connect_admission(connection::Admission(state.clone()))
         .on_connected(move |client| {
             let state = online.clone();
             let db = live.clone();

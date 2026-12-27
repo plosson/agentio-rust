@@ -1,4 +1,5 @@
 use super::*;
+use std::time::{Duration, Instant};
 use whatsapp_rust::wacore::types::events::ConnectFailureReason as Reason;
 use whatsapp_rust::{ConflictKind, ProtocolTerminalReason as Terminal, RunCompletionReason};
 
@@ -7,6 +8,7 @@ pub struct Connection {
     phase: Phase,
     account: Option<String>,
     link: Option<Link>,
+    stream_code: Option<u16>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -19,6 +21,7 @@ pub enum Link {
 enum Phase {
     #[default]
     Connecting,
+    Reconnecting(Retry),
     Pairing(Value),
     Open,
     Unlinked(&'static str),
@@ -27,6 +30,33 @@ enum Phase {
     CodeRefused(Option<&'static str>),
     Expired,
     Stopped,
+}
+
+struct Retry {
+    seconds: u64,
+    until: Option<Instant>,
+    detail: String,
+}
+
+impl Retry {
+    fn detail(seconds: u64, code: Option<u16>) -> String {
+        let cause = code.map_or_else(|| "no code".into(), |n| n.to_string());
+        format!("reconnecting in {seconds}s after close ({cause})")
+    }
+}
+
+// Let the SDK supervise its socket and keep any longer server penalties.
+// Admission waits only for the remainder of the session's retry interval.
+pub(super) struct Admission(pub State);
+
+impl whatsapp_rust::ConnectAdmission for Admission {
+    fn delay(&self) -> Duration {
+        self.0.lock().unwrap().retry_delay(Instant::now())
+    }
+
+    fn recheck(&self) -> Duration {
+        self.delay()
+    }
 }
 
 impl Connection {
@@ -66,19 +96,49 @@ impl Connection {
         if !self.terminal() && !matches!(self.phase, Phase::Stopped) {
             self.link = None;
             self.phase = Phase::Open;
+            self.stream_code = None;
             self.account = account;
         }
     }
 
+    pub(super) fn retry_delay(&mut self, now: Instant) -> Duration {
+        if let Phase::Reconnecting(retry) = &mut self.phase
+            && let Some(until) = retry.until
+        {
+            if until > now {
+                return until - now;
+            }
+            retry.until = None;
+        }
+        Duration::ZERO
+    }
+
     fn disconnected(&mut self) {
-        // The SDK emits Disconnected only for unexpected transport loss.
-        // A pending challenge belongs to the lost socket. PairSuccess clears
-        // link before the normal post-scan restart.
+        // PairSuccess clears link before the normal post-scan restart.
         if self.link.is_some() {
             self.phase = Phase::Stopped;
-        } else if matches!(self.phase, Phase::Open) {
-            self.phase = Phase::Connecting;
+            return;
         }
+        let code = self.stream_code.take();
+        let seconds = match &mut self.phase {
+            Phase::Open => 1,
+            Phase::Connecting if self.account.is_some() => 1,
+            // A connection failure and its transport close are one attempt.
+            // Keep a late numeric cause without restarting the timer.
+            Phase::Reconnecting(retry) if retry.until.is_some() => {
+                if code.is_some() {
+                    retry.detail = Retry::detail(retry.seconds, code);
+                }
+                return;
+            }
+            Phase::Reconnecting(retry) => (retry.seconds * 2).min(60),
+            _ => return,
+        };
+        self.phase = Phase::Reconnecting(Retry {
+            seconds,
+            until: Some(Instant::now() + Duration::from_secs(seconds)),
+            detail: Retry::detail(seconds, code),
+        });
     }
 
     // The run loop and its callbacks can finish in either order. A generic
@@ -159,7 +219,10 @@ impl Connection {
             Some(r) if self.link.is_some() || r.is_logged_out() => {
                 return self.close(Some(Terminal::ConnectFailure(r)));
             }
-            Some(r) if r.should_reconnect() => self.disconnected(),
+            Some(r) if r.should_reconnect() => {
+                self.stream_code = u16::try_from(r.code()).ok();
+                self.disconnected();
+            }
             Some(_) => self.phase = Phase::Closed("WhatsApp refused the connection".into()),
             None => match event {
                 Event::StreamReplaced(_) => self.phase = Phase::Replaced,
@@ -195,11 +258,19 @@ impl Connection {
                 // without ever reaching the run-completion callback.
                 Event::StreamError(error) => match error.code.parse::<u16>() {
                     // The SDK handles the normal post-scan restart itself.
-                    Ok(515) => {}
+                    Ok(515) => self.stream_code = None,
                     Ok(code @ 100..=599)
                         if self.link.is_some() || matches!(code, 401 | 403 | 409 | 440 | 516) =>
                     {
                         return self.close(Some(Terminal::StreamErrorCode(code)));
+                    }
+                    Ok(code @ 100..=599) => {
+                        self.stream_code = Some(code);
+                        // Some stream errors are advisory until the socket
+                        // actually closes. A late event can fill in its cause.
+                        if matches!(&self.phase, Phase::Reconnecting(r) if r.until.is_some()) {
+                            self.disconnected();
+                        }
                     }
                     _ => {}
                 },
@@ -214,6 +285,7 @@ impl Connection {
         match self.phase {
             Phase::Open if live => ("connected", None),
             Phase::Connecting | Phase::Open => ("connecting", None),
+            Phase::Reconnecting(ref retry) => ("connecting", Some(&retry.detail)),
             Phase::Pairing(_) => ("pairing", None),
             Phase::Unlinked(detail) => ("needs_pairing", Some(detail)),
             Phase::Closed(ref detail) => ("closed", Some(detail)),
@@ -409,7 +481,9 @@ fn resumed_device_keeps_account_during_reconnect() {
     assert_eq!(c.status(false), waiting);
     c.connected(Some("+33600000000".into()));
     c.disconnected();
-    assert_eq!(c.status(false), waiting);
+    let mut retry = waiting;
+    retry["detail"] = json!("reconnecting in 1s after close (no code)");
+    assert_eq!(c.status(false), retry);
 }
 
 #[test]
@@ -499,4 +573,38 @@ fn pairing_rejections_survive_worker_completion_in_either_order() {
             }
         }
     }
+}
+
+#[test]
+fn retry_admission_merges_late_causes_and_releases_after_recovery() {
+    use whatsapp_rust::ConnectAdmission;
+    use whatsapp_rust::wacore::types::events::StreamError;
+
+    let state = Arc::new(Mutex::new(Connection::default()));
+    let admission = Admission(state.clone());
+    assert!(admission.delay().is_zero());
+    {
+        let mut c = state.lock().unwrap();
+        c.connected(Some("+123".into()));
+        c.disconnected();
+        let Phase::Reconnecting(retry) = &c.phase else {
+            panic!("expected retry");
+        };
+        let deadline = retry.until.unwrap();
+        c.event(&Event::StreamError(
+            StreamError::builder().code("428".into()).build(),
+        ));
+        assert_eq!(c.status(false)["detail"], "reconnecting in 1s after close (428)");
+        assert_eq!(c.retry_delay(deadline - Duration::from_millis(10)), Duration::from_millis(10));
+        assert!(c.retry_delay(deadline).is_zero());
+        c.disconnected();
+        assert_eq!(c.status(false)["detail"], "reconnecting in 2s after close (no code)");
+    }
+    assert!(admission.delay() <= Duration::from_secs(2));
+    state.lock().unwrap().connected(Some("+123".into()));
+    assert!(admission.recheck().is_zero());
+    assert_eq!(
+        state.lock().unwrap().status(true),
+        json!({"state":"connected","account":"+123"})
+    );
 }

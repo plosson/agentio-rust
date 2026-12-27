@@ -241,6 +241,63 @@ fn check_pairing(recording: &Value) {
     }
 }
 
+async fn check_reconnects(recording: &Value) -> Result<(), Failure> {
+    use whatsapp_rust::wacore::net::DisconnectReason;
+    use whatsapp_rust::wacore::types::events::{ConnectFailure, Disconnected, StreamError};
+    let db = session()?;
+    let socket = FakeSocket::default();
+    let state = open_connection();
+    let retries = recording["retries"].as_array().unwrap();
+    assert_eq!(retries.len(), 9);
+    for case in retries {
+        {
+            let mut c = state.lock().unwrap();
+            if case["reset"] == true {
+                c.connected(phone(s(recording, "me")));
+                assert!(c.require_open(true).is_ok());
+            }
+            let start = std::time::Instant::now();
+            match case["code"].as_i64() {
+                Some(code @ (500 | 503)) => {
+                    c.event(&Event::ConnectFailure(
+                        ConnectFailure::builder()
+                            .reason((code as i32).into())
+                            .build(),
+                    ));
+                }
+                Some(code) => {
+                    c.event(&Event::StreamError(
+                        StreamError::builder().code(code.to_string()).build(),
+                    ));
+                }
+                None => {}
+            }
+            c.event(&Event::Disconnected(
+                Disconnected::builder()
+                    .reason(DisconnectReason::StreamEnded)
+                    .build(),
+            ));
+            assert_eq!(c.status(false), case["status"]);
+            let wait = std::time::Duration::from_millis(case["delay"].as_u64().unwrap());
+            assert!(c.retry_delay(start) >= wait);
+            assert!(c.retry_delay(std::time::Instant::now() + wait).is_zero());
+        }
+        let failure = outgoing::send(&db, &state, &case["params"], false, &socket)
+            .await
+            .unwrap_err();
+        let err = failure.downcast_ref::<RecipientError>().unwrap();
+        assert_eq!(err.0, case["errorCode"]);
+        assert_eq!(err.1, case["error"]);
+        assert!(socket.sent.borrow().is_empty());
+    }
+    state.lock().unwrap().connected(phone(s(recording, "me")));
+    let params = json!({"to":"+33670000999","text":"after recovery"});
+    outgoing::send(&db, &state, &params, false, &socket).await?;
+    assert_eq!(socket.sent.borrow().len(), 1);
+    assert_eq!(socket.sent.borrow()[0]["text"], "after recovery");
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "check.sh supplies a recording from the upstream fake socket"]
 async fn compare_bun_history() -> Result<(), Failure> {
@@ -249,6 +306,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
     check_companion(&recording).await?;
     check_pairing(&recording);
     check_pairing_closes(&recording);
+    check_reconnects(&recording).await?;
     let cases = recording["connections"].as_array().unwrap();
     assert_eq!(cases.len(), 4);
     for case in cases {
