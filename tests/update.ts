@@ -146,7 +146,10 @@ async function run(args:string[],reference=false,input="",origin=root,tty=false,
   return {code,out:reference?out:out.replaceAll("\r\n","\n").split("BEGIN OUTPUT\n")[1],err};
 }
 const lock=home+"/update.lock";
-async function terminal(keys:string,code:number,install:boolean){
+async function terminal(keys:string,outcome:number|(()=>Promise<void>),install=false){
+  const change=typeof outcome==="function"?outcome:undefined;
+  let expected:string[]=[];
+  const files=()=>[read(exe),existsSync(worker)?read(worker):""];
   reset();
   requests.length=0;
   const env={...process.env,HOME:home,AGENTIO_HOME:home,UPDATE_FIXTURE:root,UPDATE_TEST_EXE:exe,
@@ -161,12 +164,24 @@ async function terminal(keys:string,code:number,install:boolean){
       output+=Buffer.from(part).toString();
       if(!sent && output.includes("[y/N]")){
         sent=true;
+        if(change){
+          await change();
+          expected=files();
+          requests.length=0;
+        }
         child.stdin.write(keys);
         await child.stdin.flush();
       }
     }
     assert(sent,output);
-    assert.equal(await child.exited,code,output);
+    if(change){
+      assert.notEqual(await child.exited,0,output);
+      assert.match(output,/Installation changed/);
+      assert.deepEqual(files(),expected);
+      assert.equal(requests.length,0);
+      return;
+    }
+    assert.equal(await child.exited,outcome,output);
     assert.equal(read(exe),install?cliBytes():"old cli",output);
     assert.equal(read(worker),install?workerBytes():"old session",output);
     assert.equal(requests.filter(r=>r.path.includes("/download/")).length,install?2:0);
@@ -202,6 +217,17 @@ async function policy(reference:boolean,condition:string){
   return {err:result.err,methods:requests.map(r=>r.method),lock:existsSync(lock)?read(lock):null,saved:requests.length?"updated":saved===states[condition]?"same":saved};
 }
 try{
+  reset();
+  await terminal("yes\r",async()=>{
+    tag="v"+major+"."+(minor+2)+".0";
+    try{
+      const latest=await run(["update","-y"],false,"",root,false,true);
+      assert.equal(latest.code,0,latest.err);
+      assert.deepEqual([read(exe),read(worker)],[cliBytes(),workerBytes()]);
+    }finally{tag=newer}
+  });
+  await terminal("yes\r",async()=>{writeFileSync(worker,"changed worker")});
+  await terminal("yes\r",async()=>{rmSync(worker)});
   reset();
   let count=0;
   const check=["update","--check"];

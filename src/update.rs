@@ -241,6 +241,57 @@ fn lock(dir: &Path) -> Result<fs::File> {
         .map_err(|_| api("Another update is in progress"))?;
     Ok(f)
 }
+// Do not hold the directory lock across a network check or an interactive
+// prompt. Remember both directory entries and validate them under the lock.
+#[derive(PartialEq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+    size: u64,
+}
+impl FileIdentity {
+    fn read(path: &Path) -> Result<Option<Self>> {
+        match fs::symlink_metadata(path) {
+            Ok(m) => Ok(Some(Self {
+                device: m.dev(),
+                inode: m.ino(),
+                changed: (m.ctime(), m.ctime_nsec()),
+                size: m.len(),
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct Installation {
+    exe: std::path::PathBuf,
+    cli: FileIdentity,
+    worker: Option<FileIdentity>,
+}
+impl Installation {
+    fn changed() -> Error {
+        api("Installation changed while checking for updates. Run agentio update again")
+    }
+
+    fn capture() -> Result<Self> {
+        let exe = executable()?;
+        let cli = FileIdentity::read(&exe)?.ok_or_else(Self::changed)?;
+        let worker = FileIdentity::read(&exe.with_file_name("agentio-session"))?;
+        Ok(Self { exe, cli, worker })
+    }
+
+    fn lock(&self) -> Result<fs::File> {
+        let guard = lock(self.exe.parent().unwrap())?;
+        if &Self::capture()? != self {
+            return Err(Self::changed());
+        }
+        Ok(guard)
+    }
+}
+
 pub fn run(a: &Args) -> Result<()> {
     if a.has("json") && !a.has("check") {
         return Err(invalid(
@@ -253,6 +304,7 @@ pub fn run(a: &Args) -> Result<()> {
             platform()?
         )
     }
+    let installation = (!a.has("check")).then(Installation::capture);
     let release = Release::latest(30)?;
     let tag = release.version();
     let current = version(CURRENT);
@@ -275,9 +327,9 @@ pub fn run(a: &Args) -> Result<()> {
         }
     }
     println!("New version available: {tag}");
-    if a.has("check") {
+    let Some(installation) = installation else {
         return Ok(());
-    }
+    };
     let assets = release.assets()?;
     if !a.has("yes") {
         let answer = setup::question(&format!("Update from {CURRENT} to {tag}? [y/N] "), false)?;
@@ -286,9 +338,9 @@ pub fn run(a: &Args) -> Result<()> {
             return Ok(());
         }
     }
-    let exe = executable()?;
-    let _lock = lock(exe.parent().unwrap())?;
-    if let Err(e) = install(&exe, &assets) {
+    let installation = installation?;
+    let _lock = installation.lock()?;
+    if let Err(e) = install(&installation.exe, &assets) {
         eprintln!(
             "\nAutomatic update failed. You can update manually:\n\n  https://github.com/plosson/agentio-rust/releases\n"
         );
@@ -396,9 +448,12 @@ impl Previous {
 }
 
 fn automatic(home: &Path) -> Result<()> {
-    let exe = executable()?;
+    let installation = Installation::capture()?;
+    let Ok(_guard) = installation.lock() else {
+        return Ok(());
+    };
+    let exe = installation.exe;
     let dir = exe.parent().unwrap();
-    let Ok(_guard) = lock(dir) else { return Ok(()) };
     let now = chrono::Utc::now().timestamp_millis();
     let file = home.join("update-check.json");
     if let Ok(data) = fs::read(&file)
