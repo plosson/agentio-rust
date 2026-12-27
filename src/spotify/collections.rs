@@ -266,12 +266,13 @@ fn playlist_id(api: &Api, input: &str) -> Result<Value> {
     };
     let name = input.trim_matches(js_space);
     let bare = (14..=128).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric());
-    let stub = |id: &str| json!({"id":id,"name":id,"uri":format!("spotify:playlist:{id}")});
+    let stub =
+        |kind: &str, id: &str| json!({"id":id,"name":id,"uri":format!("spotify:{kind}:{id}")});
     if structured(input) || bare {
-        let (_, id) = reference(input, &["playlist"])?;
+        let (kind, id) = reference(input, &["playlist"])?;
         match api.get(&format!("/playlists/{}", path_id(&id)?)) {
             Ok(v) => return decode::catalog(Some(&v), "playlist"),
-            Err(_) if structured(input) => return Ok(stub(&id)),
+            Err(_) if structured(input) => return Ok(stub(&kind, &id)),
             Err(_) => (),
         }
     }
@@ -284,7 +285,7 @@ fn playlist_id(api: &Api, input: &str) -> Result<Value> {
         return Ok(rows
             .into_iter()
             .find(|row| row["id"] == id)
-            .unwrap_or_else(|| json!({"id":id,"name":id,"uri":format!("spotify:{kind}:{id}")})));
+            .unwrap_or_else(|| stub(&kind, &id)));
     }
     let matches = matching_names(&rows, name)?;
     match matches.len() {

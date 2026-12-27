@@ -188,12 +188,13 @@ impl Api<'_> {
             if raw.is_empty() {
                 return Ok(Value::Null);
             }
-            if !json_response {
-                return Ok(parse_bounded(raw.as_bytes())
-                    .unwrap_or_else(|_| Value::String(raw.into_owned())));
-            }
-            return parse_bounded(raw.as_bytes())
-                .map_err(|err| errors::invalid_response(&raw, &err, self.token));
+            // A provider can include an overflowing number in metadata
+            // alongside a usable result, even in a text/plain response.
+            return match json_for_output(&raw) {
+                Ok(value) => Ok(value),
+                Err(_) if !json_response => Ok(Value::String(raw.into_owned())),
+                Err(err) => Err(errors::invalid_response(&raw, &err, self.token)),
+            };
         }
     }
 }

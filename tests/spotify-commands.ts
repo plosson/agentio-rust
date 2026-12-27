@@ -111,12 +111,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path==="/me"||req.method!=="GET")return new Response(null,{
       status:Number(mode.slice(5))||307,headers:{location:"/v1/moved?from=api"}});
   }
-  if(mode.startsWith("deep-")){
-    const extra="[".repeat(511)+"null"+"]".repeat(511);
-    const failed=mode==="deep-error";
+  if(mode==="playlist-fallback"){
+    if(path.endsWith("/items"))return Response.json({items:[{track}]});
+    return fail(404,"Unavailable");
+  }
+  if(mode.startsWith("deep-") || mode.startsWith("overflow-meta-")){
+    const extra="[".repeat(511)+(mode.startsWith("deep-")?"null":"1e400")+"]".repeat(511);
+    const failed=mode.endsWith("-error");
     const body=failed?'{"error":{"message":"Rejected after parsing"}':'{"id":"owner","display_name":"Demo"';
     return new Response(body+',"extra":'+extra+'}',{status:failed?403:200,
-      headers:{"content-type":mode==="deep-text"?"text/plain":"application/json"}});
+      headers:{"content-type":mode.endsWith("-text")?"text/plain":"application/json"}});
   }
   if(mode==="large-error")return Response.json({extra:"x".repeat(70000),error:{message:"Failure after metadata"}},{status:400});
   if(mode==="large-quota")return fail(429,"x".repeat(70000)+"QUOTA_EXCEEDED");
@@ -374,7 +378,9 @@ async function checkValidation(){
 try{
   for(const action of [["pause"],["play","spotify:track:song"],["queue","add","spotify:episode:pod"]])
     await check(["player",...action],"overflow-retry");
-  for(const mode of ["deep-error","deep-json","deep-text"]){
+  for(const ref of ["spotify:playlist:mix","spotify:local:mix","https://open.spotify.com/playlist/mix"])
+    await check(["playlist","export",ref],"playlist-fallback");
+  for(const mode of ["deep-error","deep-json","deep-text","overflow-meta-error","overflow-meta-json","overflow-meta-text"]){
     for(const flags of [[],["--json"]])await check(["account",...flags],mode);
   }
   for(const mode of ["cut:200","cut:403","cut:429","cut:503","cut:200:chunked","cut:429:chunked"]){
@@ -649,7 +655,8 @@ try{
   for(const time of [
     "03/14/2020, 9:17:12 AM","January 2, 2020, 10:34 AM","01-Jan-2020","Jan-02-2020","02-January-2020",
     "2020/01/01 04:30:00+0100","1/2/2020 04:30:12Z","2020-01-02 10:34:12+01","2020-01-02 10:34:12-05",
-    "2020-01-02 10:34:12+24","2020-01-02 10:34:12+01:60","01.02.2020","2020.01.02",
+    "2020-01-02 10:34:12+24","2020-01-02 10:34:12+01:60","2020-01-02 10:34:12+530",
+    "2020-01-02 10:34:12 GMT-330","2020-01-02 10:34:12+0160","01.02.2020","2020.01.02",
     "03/14/26","January 2, 2020 10:34:12 GMT","2020-01-02 01:34:12 GMT+05:30",
     "Thu Jan 02 2020 10:00:00 GMT+0100 (Central European Standard Time)","20-01-02","2020-01-01 01:59:60",
     "2026-03-29T02:00","2026-03-29T03:00","2026-10-25T02:00","2026-10-25T03:00","2026-10-25T03:00:00.999",

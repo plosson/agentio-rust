@@ -98,7 +98,7 @@ fn legacy_time(raw: &str) -> Option<i64> {
         input = rest;
         trailing_year = Some(year);
     }
-    let (input, offset) = legacy_zone(input);
+    let (input, zone) = legacy_zone(input);
     let (input, pm) = match input.rsplit_once(' ') {
         Some((rest, marker)) if marker.eq_ignore_ascii_case("am") => (rest, Some(false)),
         Some((rest, marker)) if marker.eq_ignore_ascii_case("pm") => (rest, Some(true)),
@@ -140,8 +140,8 @@ fn legacy_time(raw: &str) -> Option<i64> {
         hour = 0;
     }
     let dt = date.and_hms_milli_opt(hour, minute, second, millis)?;
-    Some(if let Some(offset) = offset {
-        dt.and_utc().timestamp_millis() - offset
+    Some(if let Some(zone) = zone {
+        dt.and_utc().timestamp_millis() - legacy_offset(zone, named)?
     } else {
         local_datetime(dt)?.timestamp_millis()
     })
@@ -200,7 +200,7 @@ fn legacy_calendar<'a>(
 
 // Legacy JS dates accept the North American abbreviations as fixed
 // offsets, regardless of daylight saving rules on the local machine.
-fn legacy_zone(input: &str) -> (&str, Option<i64>) {
+fn legacy_zone(input: &str) -> (&str, Option<&str>) {
     let Some((date, suffix)) = input.rsplit_once(' ') else {
         return (input, None);
     };
@@ -214,7 +214,23 @@ fn legacy_zone(input: &str) -> (&str, Option<i64>) {
     } else {
         (date, suffix)
     };
-    let zone = suffix.to_ascii_uppercase();
+    if suffix.starts_with(['+', '-'])
+        || suffix
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && !suffix.eq_ignore_ascii_case("am")
+            && !suffix.eq_ignore_ascii_case("pm")
+            && suffix.parse::<chrono::Month>().is_err()
+    {
+        (date, Some(suffix))
+    } else {
+        (input, None)
+    }
+}
+
+fn legacy_offset(zone: &str, named: bool) -> Option<i64> {
+    let zone = zone.to_ascii_uppercase();
     let hours = match zone.as_str() {
         "GMT" | "UTC" | "UT" | "Z" => 0,
         "EDT" => -4,
@@ -227,28 +243,46 @@ fn legacy_zone(input: &str) -> (&str, Option<i64>) {
                 .strip_prefix("GMT")
                 .or_else(|| zone.strip_prefix("UTC"))
                 .unwrap_or(&zone);
-            if raw.starts_with(['+', '-'])
-                && let Some((hours, minutes)) = raw[1..].split_once(':')
-                && let (Some(h), Some(m)) = (decimal(hours, 2), decimal(minutes, 2))
-            {
-                let minutes = h * 60 + if m < 60 { m } else { 0 };
-                let sign = if raw.starts_with('-') { -1 } else { 1 };
-                return (date, Some(sign * i64::from(minutes) * 60_000));
-            }
-            if raw.starts_with(['+', '-'])
-                && raw.len() <= 3
-                && raw[1..].bytes().all(|b| b.is_ascii_digit())
-                && let Ok(hours) = raw.parse::<i64>()
-            {
-                return (date, Some(hours * 3_600_000));
-            }
-            return match raw.parse::<chrono::FixedOffset>() {
-                Ok(offset) => (date, Some(i64::from(offset.local_minus_utc()) * 1000)),
-                Err(_) => (input, None),
-            };
+            return numeric_offset(raw, named);
         }
     };
-    (date, Some(hours * 3_600_000))
+    Some(hours * 3_600_000)
+}
+
+// Bun treats compact offsets as H, HH, HMM or HHMM. Only the
+// colon-separated spelling checks the minute component against 60.
+fn numeric_offset(raw: &str, named: bool) -> Option<i64> {
+    let sign = match raw.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let digits = &raw[1..];
+    let minutes = if let Some((hours, minutes)) = digits.split_once(':') {
+        let field = |s: &str| {
+            if s.is_empty() {
+                Some(0)
+            } else {
+                decimal(s, usize::MAX)
+            }
+        };
+        let h = field(hours)?;
+        let m = match field(minutes)? {
+            m @ 0..=59 => m,
+            // Named months use the same fallback as out-of-range seconds.
+            _ if named => 0,
+            _ => return None,
+        };
+        i64::from(h) * 60 + i64::from(m)
+    } else {
+        let n = i64::from(decimal(digits, 4)?);
+        if digits.len() <= 2 {
+            n * 60
+        } else {
+            n / 100 * 60 + n % 100
+        }
+    };
+    Some(sign * minutes * 60_000)
 }
 
 // Date-only ISO values use UTC. Local date-times use the host time zone,
