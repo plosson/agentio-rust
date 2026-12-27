@@ -102,6 +102,7 @@ FROM ui-test AS ui-handoff
 COPY --from=reference /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=reference /work /work
 COPY tests/dashboard-start.py tests/dashboard_renewal.py /work/
+COPY tests/gmail-pdf.ts tests/google.ts tests/interrupted-provider.ts tests/nested-json.ts /work/rust/tests/
 CMD ["python3", "/work/dashboard-start.py"]
 
 FROM debian:trixie-slim AS runtime

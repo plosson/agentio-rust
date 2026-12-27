@@ -148,6 +148,7 @@ build_test_image ui-test
 docker run --network none --rm "$image_prefix:ui-test"
 docker run --network none --rm "$image_prefix:ui-test" /work/browser-tests --ignored --exact google::gmail::pdf::print_gmail_pdf
 build_test_image ui-handoff
+docker run --network none --rm -e RUST_TEST_BIN=/work/browser-tests "$image_prefix:ui-handoff" bun /work/rust/tests/gmail-pdf.ts
 docker run --network none --rm "$image_prefix:ui-handoff"
 drop_test_image ui-handoff
 drop_test_image ui-test

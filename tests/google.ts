@@ -83,7 +83,8 @@ export function redirect(url:string,resources:any[]){
 
 export async function compareGoogle(
   register:(program:Command)=>void, argv:string[], base:string, calls:unknown[],
-  options:{accessLevel?:string,scope?:string,webhook?:boolean,readOnly?:boolean, stdin?:string|Uint8Array, invalid?:boolean, resetFiles?:()=>void}={}
+  options:{accessLevel?:string,scope?:string,webhook?:boolean,readOnly?:boolean, stdin?:string|Uint8Array, invalid?:boolean, resetFiles?:()=>void,
+    renderedOutput?:{path:string,read:()=>string}}={}
 ){
   const program=new Command();
   register(program);
@@ -94,7 +95,7 @@ export async function compareGoogle(
   const input=Buffer.from(options.stdin??"");
   stdin=input.toString("utf8");
   calls.length=0;
-  const output=argv[1]!=="attachment" && argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
+  const output=options.renderedOutput?.path??(argv[1]!=="attachment" && argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined);
   const snapshot=()=>output && existsSync(output) && statSync(output).isFile()?readFileSync(output):undefined;
   const original=snapshot();
   let expected="", expectedErr="";
@@ -137,6 +138,7 @@ export async function compareGoogle(
   // UTF-16 preview ends midway through a supplementary character.
   expected=Buffer.from(expected).toString("utf8");
   const bytes=snapshot();
+  const rendered=options.renderedOutput?.read();
   // Both implementations must start with the same destination, including
   // a previous successful export when the next request fails.
   if(output && original)writeFileSync(output,original);
@@ -150,7 +152,8 @@ export async function compareGoogle(
   });
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   assert.equal(code,expectedCode,argv.join(" ")+err);
-  if(output)assert.deepEqual(snapshot(),bytes,argv.join(" "));
+  if(options.renderedOutput)assert.equal(options.renderedOutput.read(),rendered,argv.join(" "));
+  else if(output)assert.deepEqual(snapshot(),bytes,argv.join(" "));
   const actual=out.split("BEGIN OUTPUT\n")[1]?.split("END OUTPUT")[0];
   // Bun starts three independent inspections concurrently before a Docs upload.
   // Compare that group as a set, while keeping any media write in its original position.

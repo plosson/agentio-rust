@@ -30,7 +30,8 @@ fn page(m: &Value, body: &str) -> String {
     // Install policy before parsing any untrusted markup from the message.
     let prefix = r#"<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">"#;
     let lower = body.to_ascii_lowercase();
-    if lower.trim_start().starts_with("<!doctype") || lower.trim_start().starts_with("<html") {
+    let start = lower.trim_start_matches(js_space);
+    if start.starts_with("<!doctype") || start.starts_with("<html") {
         if let Some(i) = lower.find("<body")
             && let Some(n) = lower[i..].find('>')
         {
@@ -43,6 +44,14 @@ fn page(m: &Value, body: &str) -> String {
 }
 
 pub(super) fn export(m: &Value, body: &str, output: &str) -> Result<()> {
+    // The reference escapes these headers before looking for Chromium.
+    // The address list has already been checked by validate_message.
+    for key in ["subject", "from", "date"] {
+        if header_value(m, key).is_some_and(|v| !v.is_string()) {
+            let Error(_, message) = response::invalid_method("text.replace", r#"/&/g, "&amp;""#);
+            return Err(Error("UNKNOWN_ERROR", message));
+        }
+    }
     let binary = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -68,7 +77,17 @@ pub(super) fn export(m: &Value, body: &str, output: &str) -> Result<()> {
     let html = tmp.path().join("message.html");
     // Chrome can exit successfully without finishing its output. Stage on
     // the destination filesystem so even a large PDF can be renamed in place.
-    let dest = std::path::absolute(output)?;
+    // Bun joins relative paths to cwd before the browser opens the file.
+    // Resolve '..' lexically so a preceding symlink cannot redirect a PDF.
+    let dest = if Path::new(output).is_absolute() {
+        Path::new(output).to_owned()
+    } else {
+        let mut path = paths::resolve(output)?;
+        if output.ends_with('/') {
+            path.push("");
+        }
+        path
+    };
     let parent = paths::output_parent(&dest)?;
     fs::DirBuilder::new()
         .recursive(true)

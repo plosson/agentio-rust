@@ -485,6 +485,13 @@ try{
   for(const id of Object.keys(payloads)){
     await check(["get",id]);
     await check(["list","--query",id]);
+    await check(["export",id]);
+  }
+  for(const name of ["From","Date"]){
+    const id="badExport"+name;
+    payloads[id]={headers:[{name,value:42}]};
+    await check(["export",id]);
+    delete payloads[id];
   }
   for(const args of [...Object.keys(payloads).map(id=>[id]),["invalidData","--name","first.txt"],["invalidName","--name","first.txt"],["one"],["encoded"],["one","--name","../Résumé.pdf"],["one","--name","unknown"],["empty"],["blank"],["fail"],["missing"]]){
     const dir=mkdtempSync("/tmp/mail-");
