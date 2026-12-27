@@ -55,6 +55,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push({path,raw,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(req.headers.get("content-type")==="image/jpeg"?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
   if(path==="/art-raw")return new Response(coverBytes);
   const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
+  if(mode==="large-details"){
+    const details=path==="/me"?{id:"owner",display_name:"Demo",uri:"spotify:user:owner",external_urls:{spotify:"https://open.spotify.com/user/owner"}}:{devices};
+    return Response.json({extra:"x".repeat(32*1024*1024),...details});
+  }
   if(mode.startsWith("device-id:") && path==="/me/player/devices")
     return Response.json({devices:[{...devices[0],id:JSON.parse(mode.slice(10))}]});
   if(mode==="numeric-uris"){
@@ -355,7 +359,7 @@ const malformedJson=[
 async function checkValidation(){
   const {SpotifyClient}=await import("../../src/plugins/spotify/client");
   const now=new Date().toISOString(),warn=new Date(Date.now()-175*86400000).toISOString();
-  for(const [authorizedAt,scenario] of [[now,""],[now,"payload:{}"],[now,'payload:{"id":42}'],[warn,"sparse"],[warn,"blank-name"],[now,"forbidden"],
+  for(const [authorizedAt,scenario] of [[now,""],[now,"large-details"],[now,"payload:{}"],[now,'payload:{"id":42}'],[warn,"sparse"],[warn,"blank-name"],[now,"forbidden"],
     ["03/14/2020, 9:17:12 AM",""],["01-Jan-2020",""],["2020/01/01 04:30:00+0100",""],
     ["-270000-01-02",""],["+270000-01-02",""],["+275760-09-13T00:00:00.000Z",""],["+275760-09-13T00:00:00.000Z","forbidden"],
     ["2020-01-01",""],["2020-02-01T04:30:12",""],["2020-02-01T04:30:12+0230",""],
@@ -410,6 +414,8 @@ try{
     await check(["player","seek",large+":09"]);
     await check(["playlist","reorder","spotify:playlist:mix","--from",large,"--to","1"]);
   }
+  await check(["account","--json"],"large-details");
+  await check(["player","devices","--json"],"large-details");
   await checkValidation();
   for(const mode of malformedJson){
     await check(["account","--json"],mode);

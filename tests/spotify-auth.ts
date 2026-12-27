@@ -48,6 +48,8 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     calls.push({path,method:req.method,fields,accept:req.headers.get("accept"),challenge:verifier?createHash("sha256").update(verifier).digest("base64url"):undefined});
     if(verifier)assert.match(verifier,/^[\w-]{86}$/);
     if(scenario==="malformed-token")return new Response(JSON.stringify({access_token:access,refresh_token:refresh}).slice(0,-1));
+    if(scenario==="large-truncated")return new Response(JSON.stringify({access_token:access,refresh_token:refresh,extra:"x".repeat(1024*1024)}).slice(0,-1));
+    if(scenario==="large-grant")return Response.json({extra:"x".repeat(1024*1024),access_token:access,refresh_token:refresh,expires_in:3600});
     if(scenario==="overflow")return new Response('{"metadata":1e400,'+JSON.stringify({access_token:access,refresh_token:refresh,expires_in:3600}).slice(1));
     if(scenario==="deep-scope")return new Response(JSON.stringify({access_token:access,refresh_token:refresh}).slice(0,-1)+',"scope":'+"[".repeat(540)+"0"+"]".repeat(540)+"}");
     if(scenario.startsWith("nested-")){
@@ -259,13 +261,17 @@ try{
   }
   await compare(renew,"imported-ids",true);
   await compare(account,"imported-ids",true,"");
-  for(const mode of ["nested-limit","overflow","nested-success","nested-invalid"]){
+  for(const mode of ["large-grant","nested-limit","overflow","nested-success","nested-invalid"]){
     await compare([...setup,"--client-id",client,"--read-only"],mode,mode!=="nested-invalid");
     await compare(renew,mode,mode!=="nested-invalid");
     await compare(account,mode,mode!=="nested-invalid","");
   }
   // Unreadable grant fields and truncated JSON still fail. The runner verifies
   // that a failed exchange neither prints either token nor changes the vault.
+  scenario="large-truncated";
+  const truncated=await run(true,renew,code+"\n");
+  assert.notEqual(truncated.status,0);
+  assert.deepEqual(truncated.calls.map(c=>c.path),["/token"]);
   for(const mode of ["deep-scope","malformed-token"]){
     scenario=mode;
     const failure=await run(true,renew,code+"\n");

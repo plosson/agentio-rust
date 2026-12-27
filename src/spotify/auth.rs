@@ -27,19 +27,17 @@ fn tokens(endpoint: &str, existing: Option<&Value>, fields: &[(&str, &str)]) -> 
         },
     )?;
     let status = res.status();
-    let raw = services::response_bytes(res.body_mut(), 1024 * 1024, "Spotify token")?;
+    let keys = &[
+        "access_token",
+        "refresh_token",
+        "expires_in",
+        "scope",
+        "error",
+        "error_description",
+    ];
+    let raw = response::read(res.body_mut(), 1024 * 1024, "Spotify token", keys)?;
     let raw = services::fetch_text(&raw);
-    let parsed = crate::oauth::parse_grant(
-        &raw,
-        &[
-            "access_token",
-            "refresh_token",
-            "expires_in",
-            "scope",
-            "error",
-            "error_description",
-        ],
-    );
+    let parsed = crate::oauth::parse_grant(&raw, keys);
     // If a structured response is malformed or too deep, we cannot
     // reliably extract newly issued tokens to redact from diagnostics.
     // Keep ordinary plain-text provider errors, but never echo that body.

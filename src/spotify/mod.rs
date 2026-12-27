@@ -7,6 +7,7 @@ mod decode;
 mod errors;
 mod output;
 mod player;
+mod response;
 use output::render;
 fn fold(s: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -158,7 +159,12 @@ impl Api<'_> {
             }
             // The 429 body distinguishes an exhausted quota from a temporary
             // throttle. If it is incomplete, do not replay a possible write.
-            let bytes = services::response_bytes(response.body_mut(), 32 * 1024 * 1024, "Spotify")?;
+            let fields: &[&str] = match (status, path) {
+                (200..300, "/me") => &["id", "display_name", "uri", "external_urls"],
+                (200..300, "/me/player/devices") => &["devices"],
+                _ => &[],
+            };
+            let bytes = response::read(response.body_mut(), 32 * 1024 * 1024, "Spotify", fields)?;
             let raw = services::fetch_text(&bytes);
             if !(200..300).contains(&status) {
                 let mut err = errors::api(status, original, path, &raw);
