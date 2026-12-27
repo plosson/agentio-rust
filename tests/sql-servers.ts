@@ -177,6 +177,12 @@ try{
     ["mysqloptions","mysql://demo:fixture@my:3306/test?charset=utf8mb4&collation=utf8mb4_bin&timezone=%2B02%3A00",[
       "SELECT @@session.time_zone as zone, @@session.character_set_connection AS encoding, @@session.collation_connection AS coll, 'A' = 'a' AS same",
     ]],
+    ["mysql2","mysql2://demo:fixture@my/test?sslmode=require",[
+      "SELECT DATABASE() AS db, CURRENT_USER() AS account",
+      "SHOW SESSION STATUS LIKE 'Ssl_version'",
+      ...my.slice(-2)
+    ]],
+    ["uppermysql2","MYSQL2://demo:fixture@my:3306/test",my.slice(-2)],
     ["mariadb","mariadb://demo:fixture@my:3306/test",my.slice(-2)],
     ["upper","MYSQL://demo:fixture@my:3306/test",my.slice(-2)],
     ["upperpg","POSTGRESQL://postgres:fixture@pg:5432/test",pg.slice(-2)]

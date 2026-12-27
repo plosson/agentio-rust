@@ -7,6 +7,7 @@ assert(existsSync("/.dockerenv"));
 const bun = ["bun", "../src/index.ts"], rust = ["./target/release/agentio"];
 const databases = {
   postgres: "postgres://postgres:fixture@pg:5432/test",
+  mysql2: "mysql2://demo:fixture@my/test?sslmode=require",
   mysql: "mysql://demo:fixture@my:3306/test?sslmode=require"
 };
 

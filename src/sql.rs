@@ -363,6 +363,17 @@ async fn connect<T>(
         .map_err(failure)
 }
 
+// Bun accepts mysql2 as an alias for its MySQL adapter. Keep the saved
+// URL intact and use the same adapter for setup, status and queries.
+fn adapter(scheme: &str) -> &str {
+    match scheme {
+        "mysql2" | "mariadb" => "mysql",
+        "postgresql" => "postgres",
+        "file" => "sqlite",
+        other => other,
+    }
+}
+
 async fn execute(url: &str, query: &str, readonly: bool, limit: usize) -> Result<(Rows, usize)> {
     let (scheme, address) = if url == ":memory:" {
         ("sqlite", url)
@@ -370,24 +381,19 @@ async fn execute(url: &str, query: &str, readonly: bool, limit: usize) -> Result
         url.split_once(':').unwrap_or_default()
     };
     let scheme = scheme.to_ascii_lowercase();
+    let adapter = adapter(&scheme);
     if readonly {
-        single(
-            query,
-            matches!(
-                scheme.as_str(),
-                "postgres" | "postgresql" | "mysql" | "mariadb"
-            ),
-        )?;
+        single(query, matches!(adapter, "postgres" | "mysql"))?;
     }
-    match scheme.as_str() {
-        "sqlite" | "file" => {
+    match adapter {
+        "sqlite" => {
             let opts = sqlite_options(address, readonly)?;
             let mut db = SqliteConnection::connect_with(&opts)
                 .await
                 .map_err(failure)?;
             sqlite_query(&mut db, query, readonly, limit).await
         }
-        "postgres" | "postgresql" => {
+        "postgres" => {
             let (options, timeout) = postgres::connect_options(url)?;
             let mut db = connect(timeout, PgConnection::connect_with(&options)).await?;
             server::execute::<sqlx::Postgres>(
@@ -401,7 +407,7 @@ async fn execute(url: &str, query: &str, readonly: bool, limit: usize) -> Result
             .await
             .map(|(rows, count)| (Rows::Server(rows), count))
         }
-        "mysql" | "mariadb" => {
+        "mysql" => {
             use sqlx::ConnectOptions;
             let mut endpoint = url::Url::parse(&format!("mysql:{address}"))
                 .map_err(|_| Error("API_ERROR", "Database connection or decoding failed".into()))?;
@@ -433,6 +439,19 @@ async fn execute(url: &str, query: &str, readonly: bool, limit: usize) -> Result
             )
             .await
             .map(|(rows, count)| (Rows::Server(rows), count))
+        }
+        // Report only a parsed protocol, never the rest of the supplied URL.
+        // Bun treats HTTP and FTP URLs as host specifications.
+        _ if address.starts_with("//")
+            && !matches!(adapter, "http" | "https" | "ftp")
+            && url::Url::parse(url).is_ok() =>
+        {
+            Err(Error(
+                "UNKNOWN_ERROR",
+                format!(
+                    r#"Unsupported protocol: {scheme}. Supported adapters: "postgres", "sqlite", "mysql", "mariadb""#
+                ),
+            ))
         }
         _ => Err(invalid("Expected a PostgreSQL, MySQL or SQLite URL")),
     }
@@ -482,13 +501,10 @@ fn connection_detail(raw: &str, error: Error) -> String {
     };
     let mut detail = match error.1.as_str() {
         "Database connection or decoding failed"
-            if matches!(
-                url.scheme(),
-                "postgres" | "postgresql" | "mysql" | "mariadb"
-            ) =>
+            if matches!(adapter(url.scheme()), "postgres" | "mysql") =>
         {
             let port = settings(&url).ok().and_then(|s| s.port).unwrap_or(
-                if matches!(url.scheme(), "mysql" | "mariadb") {
+                if adapter(url.scheme()) == "mysql" {
                     3306
                 } else {
                     5432
@@ -649,7 +665,7 @@ pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
     }
     probe(raw).map_err(|error| {
         if error.0 == "INVALID_PARAMS" {
-            // Bun treats an unrecognized scheme as a PostgreSQL host. Only
+            // Bun treats some inputs as a PostgreSQL host. Only
             // report a parsed host, never the supplied connection string.
             if let Ok(url) = url::Url::parse(raw)
                 && let Some(host) = url.host_str()

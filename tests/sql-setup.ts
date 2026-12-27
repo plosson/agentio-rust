@@ -35,6 +35,9 @@ try{
     "demo:fake%40secret@127.0.0.1:1/db?password=x%00x",
     "demo:fake%40secret@127.0.0.1:1/db?dbname=a%00b",
   ].flatMap(authority=>["postgres","mysql"].map(s=>s+"://"+authority));
+  for(const scheme of ["MSSQL","pg","postgresql+psycopg","sqlite3","mysql+mysqlconnector"]){
+    invalid.push(scheme+"://demo:fake%40secret@127.0.0.1:1/db");
+  }
   // Imported connections can be used without going through setup.
   Object.assign(process.env,environment(reference));
   const {updateVault}=await import("../../src/vault/vault");
@@ -59,7 +62,7 @@ try{
   const cases=["","   ",":memory:","sqlite::memory:","sqlite://:memory:",
     "sqlite://"+root+"/absent/fail.db","not-a-url",
     "postgres://demo:fake%40secret@127.0.0.1:bad/db",
-    ...["postgres","postgresql","mysql"].map(s=>s+"://demo:fake%40secret@127.0.0.1:1/db"),
+    ...["postgres","postgresql","mysql","mysql2","MYSQL2"].map(s=>s+"://demo:fake%40secret@127.0.0.1:1/db"),
     "sqlite://"+root+"/demo.db","file://"+root+"/demo.db"];
   // Use a closed loopback port. Invalid settings must win over the
   // connection error, and valid settings must reach the driver.
