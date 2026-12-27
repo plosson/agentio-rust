@@ -1,3 +1,4 @@
+import {metadataResponse,nestedJson} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {encryptVault,decryptVault} from "../../src/vault/crypto";
@@ -28,6 +29,22 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const body=await req.text();
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),body]);
   const error=(status:number)=>Response.json({detail:"error "+token},{status});
+  if(mode==="metadata"){
+    if(path==="/messages"||req.method==="DELETE")return metadataResponse({receipt:"@extra@"},202);
+    if(path==="/healthcheck")return metadataResponse({status:"healthy",extra:"@extra@"});
+    if(path.startsWith("/episodes/"))return metadataResponse(rows.map(row=>({...row,embedding:"@extra@"})));
+    if(path.startsWith("/entity-edge/")){
+      const fact=facts.find(f=>path.endsWith("/"+f.uuid));
+      return fact?metadataResponse({...fact,extra:"@extra@"}):metadataResponse({detail:"gone",extra:"@extra@"},404);
+    }
+    if(path==="/search"||path==="/get-memory")
+      return metadataResponse({extra:"@extra@",facts:facts.map(f=>({...f,extra:"@extra@"}))});
+  }
+  if(mode==="metadata-error")return metadataResponse({detail:[{loc:["body","messages",0],msg:"missing",extra:"@extra@"}],extra:"@extra@"},422);
+  if(mode==="metadata-broken"&&path.endsWith("/shared"))return new Response(`{"uuid":"shared","episodes":[],"extra":${nestedJson}}{}`);
+  if(mode==="metadata-null"&&path.endsWith("/shared"))return metadataResponse({extra:"@extra@",detail:[null]},404);
+  if(mode.startsWith("ack-"))return new Response(({ "ack-number":"1e400","ack-null":" null ","ack-broken":`{"extra":${nestedJson}}[]`,
+    "ack-deep":"[".repeat(800)+"0"+"]".repeat(800) } as Record<string,string>)[mode],{status:202});
   if(mode==="imported"&&path.startsWith("/episodes/")){
     const group_id=decodeURIComponent(path.slice("/episodes/".length));
     return Response.json([{...ep,group_id,entity_edges:"only"},{...ep,group_id,uuid:"e-2",entity_edges:["only","shared"]}]);
@@ -156,10 +173,23 @@ async function compare(args:string[],scenario="",input="",ok=true){
   }
   if(scenario==="null-detail")assert(!actual.calls.some(c=>c[0]==="DELETE"));
   if(scenario==="imported"&&args.includes("reader"))assert(actual.calls.every(c=>c[1].startsWith("/v1/")));
+  if(scenario.startsWith("ack-")||scenario==="metadata"&&args[0]==="add")
+    assert.equal(actual.calls.filter(c=>c[1]==="/graph/messages").length,1);
+  if(["metadata-null","metadata-broken"].includes(scenario))assert(!actual.calls.some(c=>c[0]==="DELETE"));
   count++;
 }
 const setup=["profile","add"];
 await compare([...setup,"main","--url",base+"/","--token-stdin","--group"," work "],"",token+"\n");
+for(const scenario of ["metadata","ack-number","ack-null","ack-broken","ack-deep"])
+  await compare(["add","--profile","main","--ref","new","--text","meeting","--json"],scenario,"",!["ack-null","ack-broken"].includes(scenario));
+await compare([...setup,"metadata","--url",base,"--group","work"],"metadata");
+for(const flags of [[],["--json"]]){
+  for(const args of [["episodes"],["search","Sam"],["entity","Sam"],["forget","--ref","doc 1","--yes"]])
+    await compare([...args,"--profile","main",...flags],"metadata");
+  await compare(["episodes","--profile","main",...flags],"metadata-error","",false);
+  for(const scenario of ["metadata-broken","metadata-null"])
+    await compare(["forget","--ref","doc 1","--yes","--profile","main",...flags],scenario,"",false);
+}
 await compare(["episodes","--profile","main"],"slow-retry");
 mode="cut-token";
 const cut=await run(rust,["memory","episodes","--profile","main","--json"]);

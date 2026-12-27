@@ -31,7 +31,8 @@ fn malformed_list(path: &str) -> Error {
 // episodes on facts that were not extracted from a stored document.
 impl Client<'_> {
     fn facts(&self, path: &str, body: Value) -> Result<Vec<Value>> {
-        let mut response = self.call("POST", path, body)?;
+        // Search output spreads the full fact, including provider extensions.
+        let mut response = self.call("POST", path, body, Object(&[("facts", Output)]))?;
         let rows = match response
             .get_mut("facts")
             .map(Value::take)
@@ -180,7 +181,9 @@ impl Client<'_> {
         let mut known = HashMap::new();
         if rows.iter().any(|f| !items(f, "episodes").is_empty()) {
             for group in groups {
-                for e in self.episodes(group, scan)? {
+                for e in
+                    self.episodes(group, scan, &[("uuid", Keep), ("source_description", Keep)])?
+                {
                     if e.is_null() {
                         return Err(Error(
                             "UNKNOWN_ERROR",

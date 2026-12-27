@@ -1,4 +1,10 @@
-use crate::services::encode_component as encode;
+use crate::services::{
+    encode_component as encode,
+    fields::{
+        Fields,
+        Shape::{self, Acknowledgement, Keep, Object, Output, Rows},
+    },
+};
 use crate::{
     cli::*,
     google::{items, text},
@@ -68,6 +74,16 @@ fn episode_content(e: &Value) -> Result<&str> {
         .unwrap_or(raw);
     Ok(text)
 }
+const EPISODE_FIELDS: Fields = &[
+    ("uuid", Keep),
+    ("name", Keep),
+    ("group_id", Keep),
+    ("content", Keep),
+    ("source_description", Keep),
+    ("created_at", Keep),
+    ("valid_at", Keep),
+];
+
 fn episode(e: &Value) -> Result<Value> {
     let text = episode_content(e)?;
     let src = source(e);
@@ -171,7 +187,7 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
         &uri[url::Position::BeforeHost..url::Position::AfterPort]
     );
     if let Some(g) = creds["defaultGroup"].as_str() {
-        match api.episodes(g, 1) {
+        match api.episodes(g, 1, &[]) {
             Ok(eps) => info.push_str(&format!(
                 ", default group {g}{}",
                 if eps.is_empty() {
@@ -275,7 +291,12 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
             if let Some(t) = a.get("time") {
                 msg["timestamp"] = t.into();
             }
-            client.call("POST", "/messages", json!({"group_id":g,"messages":[msg]}))?;
+            client.call(
+                "POST",
+                "/messages",
+                json!({"group_id":g,"messages":[msg]}),
+                Acknowledgement,
+            )?;
             json!({"uuid":uuid,"name":name,"group":g,"ref":r,"url":url,"source_description":desc,"queued":true})
         }
         "forget" => {
@@ -288,7 +309,11 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
         }
         "episodes" => {
             let eps = client
-                .episodes(g, if r.is_some() { scan.max(limit) } else { limit })?
+                .episodes(
+                    g,
+                    if r.is_some() { scan.max(limit) } else { limit },
+                    EPISODE_FIELDS,
+                )?
                 .iter()
                 .map(episode)
                 .collect::<Result<Vec<_>>>()?

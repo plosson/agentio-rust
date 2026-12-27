@@ -6,6 +6,8 @@ use serde_json::{Result, Value, value::RawValue};
 pub(crate) type Fields = &'static [(&'static str, Shape)];
 pub(crate) enum Shape {
     Keep,
+    /// Only a complete, non-null JSON response is required.
+    Acknowledgement,
     /// The caller serializes the whole value back to JSON.
     Output,
     /// The caller only reads the length of a collection.
@@ -18,6 +20,14 @@ use Shape::*;
 impl Shape {
     pub(crate) fn read(&self, raw: &str) -> Result<Value> {
         match self {
+            Acknowledgement => {
+                let value: &RawValue = serde_json::from_str(raw)?;
+                Ok(if value.get() == "null" {
+                    Value::Null
+                } else {
+                    Value::Bool(true)
+                })
+            }
             Output => crate::cli::json_for_output(raw),
             Length if raw.starts_with('[') => {
                 let rows: Vec<serde::de::IgnoredAny> = serde_json::from_str(raw)?;

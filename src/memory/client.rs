@@ -99,7 +99,7 @@ impl<'a> Client<'a> {
             }
         }
     }
-    pub fn call(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
+    pub fn call(&self, method: &str, path: &str, payload: Value, reply: Shape) -> Result<Value> {
         let url = format!("{}{path}", self.base);
         let mut attempt = 0;
         loop {
@@ -158,10 +158,16 @@ impl<'a> Client<'a> {
                 "Graphiti",
             )?;
             let raw = crate::services::fetch_text(&bytes);
-            let data = serde_json::from_str::<Value>(&raw).unwrap_or_default();
+            let json = raw.trim_start_matches([' ', '\t', '\r', '\n']);
             if !status.is_success() {
+                // A validation item may contain the entire rejected input.
+                // Keep null rows for the same failure before deletion planning.
+                let data = Object(&[("detail", Rows(&[("loc", Keep), ("msg", Keep)]))])
+                    .read(json)
+                    .unwrap_or_default();
                 return Err(self.error(status.as_u16(), &data, &raw));
             }
+            let data = reply.read(json).unwrap_or_default();
             if data.is_null() {
                 return Err(Error(
                     "API_ERROR",
@@ -175,7 +181,14 @@ impl<'a> Client<'a> {
         }
     }
     pub fn health(&self) -> Result<()> {
-        if self.call("GET", "/healthcheck", Value::Null)?["status"] != "healthy" {
+        if self.call(
+            "GET",
+            "/healthcheck",
+            Value::Null,
+            Object(&[("status", Keep)]),
+        )?["status"]
+            != "healthy"
+        {
             return Err(config(format!(
                 "{} does not look like a Graphiti server\nSuggestion: Check the URL: GET /healthcheck should answer {{\"status\":\"healthy\"}}",
                 self.base
@@ -183,13 +196,13 @@ impl<'a> Client<'a> {
         }
         Ok(())
     }
-    pub fn episodes(&self, g: &str, n: usize) -> Result<Vec<Value>> {
+    pub fn episodes(&self, g: &str, n: usize, fields: Fields) -> Result<Vec<Value>> {
         // Keep the entire server-side group name in one path segment.
         if matches!(g, "." | "..") {
             return Err(config("Invalid Memory default group"));
         }
         let path = format!("/episodes/{}?last_n={n}", encode(g));
-        match self.call("GET", &path, Value::Null)? {
+        match self.call("GET", &path, Value::Null, Rows(fields))? {
             Value::Array(rows) => Ok(rows),
             _ => Err(Error(
                 "API_ERROR",

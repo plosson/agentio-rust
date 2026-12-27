@@ -28,7 +28,14 @@ impl Client<'_> {
         };
         let mut edges = Vec::new();
         let mut seen = HashSet::new();
-        for row in self.episodes(g, scan)? {
+        let fields: Fields = &[
+            ("uuid", Keep),
+            ("group_id", Keep),
+            ("content", Keep),
+            ("source_description", Keep),
+            ("entity_edges", Keep),
+        ];
+        for row in self.episodes(g, scan, fields)? {
             if row.is_null() {
                 return Err(Error(
                     "UNKNOWN_ERROR",
@@ -71,7 +78,12 @@ impl Client<'_> {
         }
         let forgotten: HashSet<_> = plan.episodes.iter().map(String::as_str).collect();
         for edge in edges {
-            let fact = match self.call("GET", &path("fact", &edge)?, Value::Null) {
+            let fact = match self.call(
+                "GET",
+                &path("fact", &edge)?,
+                Value::Null,
+                Object(&[("uuid", Keep), ("episodes", Keep)]),
+            ) {
                 Err(Error("NOT_FOUND", _)) => continue,
                 result => result?,
             };
@@ -125,7 +137,7 @@ impl Client<'_> {
             ("episode", plan.episodes, &mut episodes),
         ] {
             for id in ids {
-                match self.call("DELETE", &path(kind, &id)?, Value::Null) {
+                match self.call("DELETE", &path(kind, &id)?, Value::Null, Acknowledgement) {
                     Ok(_) | Err(Error("NOT_FOUND", _)) => done.push(id),
                     Err(e) if e.0 == "AUTH_FAILED" => return Err(e),
                     Err(e) => failed.push(json!({"uuid":id,"kind":kind,"error":e.message()})),
