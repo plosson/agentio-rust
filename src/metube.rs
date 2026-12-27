@@ -1,9 +1,4 @@
-use crate::{
-    cli::*,
-    google::text,
-    plugins::Context,
-    profiles,
-};
+use crate::{cli::*, google::text, plugins::Context, profiles};
 
 use serde_json::{Value, json};
 use std::{
@@ -12,7 +7,9 @@ use std::{
     time::Duration,
 };
 mod client;
+mod lookup;
 use client::{Api, History};
+use lookup::Lookup;
 fn field(v: &Value, key: &str) -> String {
     v[key]
         .as_f64()
@@ -89,25 +86,6 @@ fn failure_reason(data: &Value, key: &str) -> String {
     }
 }
 
-fn resolve(rows: &[Value], key: &ServerKey) -> Result<Value> {
-    if let Some(x) = rows.iter().find(|r| r.get("url") == key.as_ref()) {
-        return Ok(x.clone());
-    }
-    let mut matches = rows.iter().filter(|x| x.get("id") == key.as_ref());
-    let key = key_label(key);
-    let x = matches.next().ok_or_else(|| {
-        Error(
-            "NOT_FOUND",
-            format!("No download {key} on the server\nSuggestion: agentio metube list"),
-        )
-    })?;
-    if matches.next().is_some() {
-        return Err(invalid(format!(
-            "Several downloads have the id {key}\nSuggestion: Use its key instead (agentio metube list)"
-        )));
-    }
-    Ok(x.clone())
-}
 fn size(mut n: f64) -> String {
     for unit in ["B", "KB", "MB", "GB", "TB"] {
         if n < 1024. || unit == "TB" {
@@ -280,12 +258,13 @@ fn progress_key(line: &str) -> String {
 fn wait_for(api: &Api, keys: &[ServerKey]) -> Result<Vec<Value>> {
     let mut progress = HashMap::new();
     loop {
-        let history = api.history(History::ByKey)?;
+        let history = api.history(History::Lookup)?;
+        let index = Lookup::new(&history);
         // After resolving a short ID, follow the server key only. An unrelated
         // download may have the old key as its short ID.
         let mut rows = Vec::with_capacity(keys.len());
         for key in keys {
-            let Some(row) = history.iter().find(|row| row.get("url") == key.as_ref()) else {
+            let Some(row) = index.by_key(key)? else {
                 let key = key_label(key);
                 return Err(Error(
                     "NOT_FOUND",
@@ -371,7 +350,7 @@ pub fn run(ctx: &Context) -> Result<()> {
         let history = api.history(match op.as_str() {
             "list" => History::List,
             "clear" => History::Done,
-            _ => History::ByKey,
+            _ => History::Lookup,
         })?;
         if matches!(op.as_str(), "list" | "clear") {
             let all = !(a.has("done") || a.has("failed") || a.has("queue"));
@@ -386,9 +365,10 @@ pub fn run(ctx: &Context) -> Result<()> {
                 })
                 .collect()
         } else {
+            let index = Lookup::new(&history);
             let rows = keys
                 .iter()
-                .map(|k| resolve(&history, k))
+                .map(|k| index.resolve(k))
                 .collect::<Result<Vec<_>>>()?;
             if op == "status" && a.has("follow") && rows[0]["state"] == "queued" {
                 wait_for(&api, &[rows[0].get("url").cloned()])?

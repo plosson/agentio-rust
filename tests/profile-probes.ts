@@ -1,3 +1,4 @@
+import {metadataResponse} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,rmSync} from "node:fs";
 import {networkInterfaces} from "node:os";
@@ -33,6 +34,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const data={elastic:{ok:true},discourse:{category_list:{categories:[]}},kite:{email:"demo@example.invalid"},memory:{status:"healthy"},
     metube:{version:"2","yt-dlp":"test"},notes:{folders:[]},recommand:{success:true,playground:{name:"Sample"}}}[service];
   if(!data)return new Response(null,{status:404});
+  if(mode==="metadata"&&["metube","memory"].includes(service))return metadataResponse({...data,extra:"@extra@"});
   return new Response((mode==="bom"?"\ufeff":"")+JSON.stringify(data),{headers:{"content-type":"application/json"}});
 }});
 async function run(cmd:string[],args:string[]){
@@ -62,7 +64,7 @@ try{
     }
   });
   let checked=0;
-  for(mode of ["skip","ok","denied","redirect","bom","nullVersion",'email-""',"email-null","email-42"]){
+  for(mode of ["skip","ok","denied","redirect","bom","metadata","nullVersion",'email-""',"email-null","email-42"]){
     const args=["status","--json",...mode==="skip"?["--no-test"]:[]];
     const expected=await run(reference,args),actual=await run(rust,args);
     const rows=JSON.parse(expected.out).services;

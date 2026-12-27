@@ -1,12 +1,41 @@
 use super::*;
+use crate::services::fields::{
+    Fields,
+    Shape::{Keep, Object, Rows},
+};
+
 use crate::services::{
     FETCH_REDIRECT_LIMIT, RedirectFailure, fetch_text, redirect_chain, response_bytes,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 
+// MeTube can include the complete extractor metadata with each download.
+// Keep only fields consumed by queue tracking, file transfers and views.
+const DOWNLOAD: Fields = &[
+    ("id", Keep),
+    ("url", Keep),
+    ("timestamp", Keep),
+    ("title", Keep),
+    ("status", Keep),
+    ("download_type", Keep),
+    ("format", Keep),
+    ("quality", Keep),
+    ("folder", Keep),
+    ("filename", Keep),
+    ("size", Keep),
+    ("percent", Keep),
+    ("speed", Keep),
+    ("eta", Keep),
+    ("error", Keep),
+    ("msg", Keep),
+];
+const STAMP: Fields = &[("url", Keep), ("timestamp", Keep)];
+const RECEIPT: Fields = &[("status", Keep), ("msg", Keep)];
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum History {
-    ByKey,
+    Lookup,
+    Stamps,
     List,
     Done,
 }
@@ -190,9 +219,13 @@ impl Api {
     // A public version endpoint does not prove that the profile can use
     // MeTube. Setup must also read history before storing credentials.
     pub fn version(&self, check_history: bool) -> Result<Value> {
-        let version = self.json("version", Value::Null)?;
+        let version = self.json(
+            "version",
+            Value::Null,
+            &[("version", Keep), ("yt-dlp", Keep)],
+        )?;
         if check_history {
-            self.read_history()?;
+            self.read_history(&[])?;
         }
         if version.is_null() {
             return Err(Error(
@@ -203,8 +236,8 @@ impl Api {
         Ok(version)
     }
 
-    fn read_history(&self) -> Result<Value> {
-        let history = self.json("history", Value::Null)?;
+    fn read_history(&self, fields: Fields) -> Result<Value> {
+        let history = self.json("history", Value::Null, fields)?;
         if history.is_null() {
             return Err(Error(
                 "UNKNOWN_ERROR",
@@ -214,10 +247,11 @@ impl Api {
         Ok(history)
     }
 
-    fn json(&self, path: &str, data: Value) -> Result<Value> {
+    fn json(&self, path: &str, data: Value, fields: Fields) -> Result<Value> {
         let mut body = self.send(path, &data, None)?;
         let bytes = response_bytes(&mut body, 128 * 1024 * 1024, "MeTube")?;
-        let v: Value = parse_bounded(fetch_text(&bytes).as_bytes()).map_err(|_| {
+        let raw = fetch_text(&bytes);
+        let v = Object(fields).read(raw.trim_start_matches([' ', '\r', '\n', '\t'])).map_err(|_| {
             Error("API_ERROR", format!("MeTube at {} answered /{path} with something that is not JSON\nSuggestion: Check the profile URL points at MeTube", self.host))
         })?;
         if !data.is_null() && v.is_null() {
@@ -238,23 +272,38 @@ impl Api {
         Ok(v)
     }
     pub fn history(&self, selection: History) -> Result<Vec<Value>> {
-        let mut v = self.read_history()?;
-        let mut rows = vec![];
-        let groups: &[&str] = if selection == History::Done {
-            &["done"]
-        } else {
-            &["queue", "pending", "done"]
+        let fields: Fields = match selection {
+            History::Done => &[("done", Rows(DOWNLOAD))],
+            History::Stamps => &[
+                ("queue", Rows(STAMP)),
+                ("pending", Rows(STAMP)),
+                ("done", Rows(STAMP)),
+            ],
+            _ => &[
+                ("queue", Rows(DOWNLOAD)),
+                ("pending", Rows(DOWNLOAD)),
+                ("done", Rows(DOWNLOAD)),
+            ],
         };
-        for &group in groups {
-            let Some(entries) = v.get_mut(group).filter(|g| !g.is_null()) else {
+        let mut v = self.read_history(fields)?;
+        let mut rows = vec![];
+        // entries() maps all selected collections before inspecting any row.
+        for &(group, _) in fields {
+            if !v[group].is_null() && !v[group].is_array() {
+                return Err(selection.invalid_group(group));
+            }
+        }
+        for &(group, _) in fields {
+            let Some(entries) = v.get_mut(group).and_then(Value::as_array_mut) else {
                 continue;
             };
-            let Value::Array(entries) = entries.take() else {
-                return Err(selection.invalid_group(group));
-            };
-            for item in entries {
+            for item in std::mem::take(entries) {
                 if item.is_null() {
-                    let field = if selection == History::ByKey {
+                    if selection == History::Lookup {
+                        rows.push(Value::Null);
+                        continue;
+                    }
+                    let field = if selection == History::Stamps {
                         "url"
                     } else {
                         "id"
@@ -267,6 +316,13 @@ impl Api {
                 // Only named properties are used. Primitives and arrays
                 // have none of the fields read by the MeTube client.
                 let mut x = if item.is_object() { item } else { json!({}) };
+                // JSON.parse has one numeric type, so the same key can
+                // arrive as 123, 123.0 or 1.23e2 in successive snapshots.
+                for field in ["url", "id"] {
+                    if let Some(n) = x[field].as_f64() {
+                        x[field] = n.into();
+                    }
+                }
                 x["state"] = if group != "done" {
                     "queued"
                 } else if x["status"] == "finished" {
@@ -291,6 +347,7 @@ impl Api {
                 self.json(
                     "delete",
                     json!({"ids":ids,"where":group,"delete_files":true}),
+                    RECEIPT,
                 )?;
             }
         }
@@ -352,6 +409,7 @@ impl Api {
     }
     pub fn queue(&self, a: &Args) -> Result<Vec<ServerKey>> {
         let mut keys = vec![];
+        let mut previous = HashSet::new();
         let audio = a.has("audio");
         let mut request = json!({"download_type":if audio{"audio"}else{"video"},"format":a.get("format").unwrap_or(if audio{"mp3"}else{"any"}),"quality":a.get("quality").unwrap_or("best"),"auto_start":true});
         if let Some(folder) = a.get("folder") {
@@ -366,26 +424,27 @@ impl Api {
         let stamp = |x: &Value| (field(x, "url"), field(x, "timestamp"));
         for url in &a.pos {
             let before = self
-                .history(History::ByKey)?
+                .history(History::Stamps)?
                 .iter()
                 .map(stamp)
                 .collect::<HashSet<_>>();
             request["url"] = url.as_str().into();
-            self.json("add", request.clone())?;
+            self.json("add", request.clone(), RECEIPT)?;
             // A playlist may contain multiple entries for the same key.
             // Suppress only keys returned by previous links in this command.
             let prior = keys.len();
             let mut found = false;
-            for x in self.history(History::ByKey)? {
+            for x in self.history(History::Stamps)? {
                 if before.contains(&stamp(&x)) {
                     continue;
                 }
                 found = true;
                 let key = x.get("url").cloned();
-                if !keys[..prior].contains(&key) {
+                if !super::lookup::comparable(key.as_ref()) || !previous.contains(&key) {
                     keys.push(key)
                 }
             }
+            previous.extend(keys[prior..].iter().cloned());
             if !found {
                 return Err(Error(
                     "API_ERROR",

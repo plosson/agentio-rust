@@ -1,4 +1,4 @@
-import {nestedMetadata} from "./nested-json";
+import {metadataResponse,nestedMetadata} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,mkdirSync,readFileSync,readdirSync,rmSync,statSync,writeFileSync} from "node:fs";
@@ -17,6 +17,11 @@ const calls:any[]=[];
 const bytes=Buffer.from([0,5,0,9,255,1,3]);
 function rows(){
   history++;
+  if(mode==="laterNull")return {queue:[queued],done:[video,null,audio]};
+  if(mode==="badGroups")return {queue:[null],done:{}};
+  if(mode==="keyPriority")return {queue:[{...queued,id:"key-v"}],done:[video,{...audio,url:"key-v"}]};
+  if(mode==="floatKey")return {done:added};
+  if(mode==="followNull")return history===1?{queue:[queued]}:{done:[{...video,url:queued.url},null]};
   if(mode==="nestedHistory")return {done:[{...video,extra:nestedMetadata},...added]};
   if(mode==="untitled")return {queue:[{...queued,title:null,id:17}],done:[{...video,title:undefined,filename:null}]};
   if(mode==="badFilename")return {done:[{...video,filename:17}]};
@@ -83,6 +88,25 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="long")return new Response("x".repeat(500),{status:500});
   if(mode==="denied"&&path==="history")return new Response("missing",{status:401});
   if(Number(mode))return new Response(" "+mode+": test reason ",{status:Number(mode)});
+  if(mode==="unusedFields"&&path==="history"&&history<2){
+    history++;
+    return metadataResponse({queue:[{...queued,title:"@extra@"}],done:[video,...added]});
+  }
+  if(mode==="extra"){
+    if(path==="version")return metadataResponse({version:"2","yt-dlp":"fixture",extra:"@extra@"});
+    if(path==="history")return metadataResponse({done:[{...video,extra:"@extra@"},...added],extra:"@extra@"});
+    if(path==="add")added.push({...video,url:body.url});
+    if(path==="add"||path==="delete")return metadataResponse({status:"ok",extra:"@extra@"});
+  }
+  if(mode==="extraError"&&path==="delete")return metadataResponse({status:"error",msg:"busy",extra:"@extra@"});
+  if(mode==="floatKey"&&path==="history"){
+    const raw=JSON.stringify(rows());
+    return new Response(history>2?raw.replace('"url":123','"url":123.0'):raw);
+  }
+  if(mode==="floatKey"&&path==="add"){
+    added.push({...video,url:123});
+    return Response.json({status:"ok"});
+  }
   if(path==="version"&&mode==="nullVersion")return Response.json(null);
   if(path==="version"&&mode==="versionNumbers")return new Response('{"version":2.0,"yt-dlp":20251201.0}');
   if(path==="version")return Response.json({version:"2","yt-dlp":"fixture"});
@@ -150,6 +174,21 @@ async function compare(args:string[],scenario="",input="",ok=true){
 const setup=["profile","add","--url",base+"///?ignored#anchor"];
 const user=["--username"," user ","--password"," "+key+" "];
 await compare([...setup,...user]);
+for(const args of [["status","key-v"],["fetch","key-v"],["delete","key-q","key-v"]])
+  await compare(args,"laterNull");
+for(const args of [["list"],["status","v"],["status","key-a"],["fetch","key-v","key-a"],["delete","key-v","key-a"],["get","fixture:1"]])
+  await compare(args,"laterNull","",false);
+for(const args of [["status","key-q"],["list"],["get","fixture:1"]])await compare(args,"badGroups","",false);
+await compare(["status","q","--follow","--json"],"followNull");
+await compare(["fetch","key-v","key-v","--keep","--json"],"keyPriority");
+for(const flags of [[],["--no-wait"]])await compare(["get","fixture:1","--json",...flags],"floatKey");
+await compare([...setup,...user,"--profile","extra"],"extra");
+await compare([...setup,...user,"--profile","light"],"unusedFields");
+await compare(["clear","--done"],"unusedFields");
+await compare(["get","fixture:1","--no-wait"],"unusedFields");
+for(const args of [["get","fixture:1"],["list","--json"],["fetch","v"],["delete","v"],["clear","--done"]])
+  await compare(args,"extra");
+await compare(["delete","v","--json"],"extraError","",false);
 const remote=["--profile","interrupted"];
 const connect=["profile","add","--url",interrupted.origin,...user,...remote];
 for(const phase of ["version","history"])await compare(connect,"cut-"+phase+"-200","",false);
