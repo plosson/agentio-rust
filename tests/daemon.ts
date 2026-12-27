@@ -1,4 +1,4 @@
-import {holdWriter} from "./hold-writer";
+import {holdFile,holdWriter} from "./hold-writer";
 import {strict as assert} from "node:assert";
 import {existsSync,readFileSync,writeFileSync,mkdtempSync,statSync,rmSync,mkdirSync} from "node:fs";
 import {createConnection} from "node:net";
@@ -313,5 +313,64 @@ async function restart(cmd:string[]){
   }finally{for(const child of children)child.kill("SIGKILL")}
 }
 for(const cmd of [reference,rust])await restart(cmd);
+// Supervisors can keep the config directory locked for the whole run.
+// Publication and cleanup must still work during a rolling restart.
+for(const cmd of [reference,rust])await holdFile(config,()=>restart(cmd));
+const lock=config+"/rust-daemon.lock";
+assert.equal(statSync(lock).mode&0o777,0o600);
+// A stalled discovery writer must not keep the server from listening,
+// block a shutdown, or let a cancelled start replace the previous record.
+async function busyDiscovery(when:"start"|"stop"|"cancel"){
+  const previous=JSON.stringify({pid:process.pid,url,token:"previous-owner"});
+  writeFileSync(record,previous,{mode:0o600});
+  const child=spawn(rust[0],["daemon","start","--json","--host","127.0.0.1","--port","0"],{env});
+  const closed=once(child,"close");
+  const timer=setTimeout(()=>child.kill("SIGKILL"),4000);
+  let log="",out="",sent=false;
+  child.stderr!.on("data",chunk=>{
+    log+=chunk;
+    if(when==="cancel"&&!sent&&log.includes("Admin UI at")){
+      sent=true;
+      child.kill("SIGINT");
+    }
+  });
+  child.stdout!.on("data",chunk=>out+=chunk);
+  const stop=async()=>{
+    child.kill("SIGTERM");
+    assert.equal((await closed)[0],0,log);
+  };
+  try{
+    if(when==="cancel"){
+      assert.equal((await closed)[0],0,log);
+      assert(sent);
+      assert.deepEqual(JSON.parse(out),{v:1,event:"stopped"});
+    }else{
+      const lines=createInterface({input:child.stdout!});
+      const [line]=await Promise.race([once(lines,"line"),closed.then(()=>{throw Error("No listening event")})]);
+      const ready=JSON.parse(line);
+      assert.equal(ready.event,"listening");
+      assert((await fetch(ready.url+"/health",{signal:AbortSignal.timeout(1500)})).ok);
+      if(when==="stop"){
+        assert.equal(JSON.parse(readFileSync(record,"utf8")).pid,child.pid);
+        await holdFile(lock,stop);
+        // A dead process' record can safely be reclaimed on the next start.
+        assert.equal(JSON.parse(cli(rust,["daemon","status","--json"]).out).running,false);
+      }else{
+        assert(log.includes("Could not record the daemon address: Daemon record is busy"),log);
+        await stop();
+      }
+      assert.equal(JSON.parse(out.trim().split("\n").at(-1)!).event,"stopped");
+    }
+    if(when!=="stop")assert.equal(readFileSync(record,"utf8"),previous);
+    assert(!log.includes("previous-owner")&&!out.includes("previous-owner"));
+  }finally{
+    clearTimeout(timer);
+    if(child.exitCode===null)child.kill("SIGKILL");
+    rmSync(record,{force:true});
+  }
+}
+await holdFile(lock,()=>busyDiscovery("start"));
+await holdFile(lock,()=>busyDiscovery("cancel"));
+await busyDiscovery("stop");
 rmSync(home,{recursive:true,force:true});
-console.log("Matched "+checks+" daemon CLI cases and 8 lifecycle scenarios, overlapping starts and crash recovery");
+console.log("Matched "+checks+" daemon CLI cases and 8 lifecycle scenarios, overlapping starts, crash recovery and discovery lock contention");

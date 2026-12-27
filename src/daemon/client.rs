@@ -29,20 +29,60 @@ pub(crate) fn running(home: &Path) -> Option<Value> {
     .then_some(record)
 }
 
-/// A successful publication owns cleanup on all exit paths. Serialize
-/// the ownership check and unlink with other local daemon publications.
-/// Never take the vault writer lock just to update discovery.
+// The daemon record is replaced atomically, so its inode cannot serve as
+// the lock. Keep a stable private lock independent of both the vault writer
+// and supervisors that hold a lock on the config directory itself.
+fn discovery_lock(home: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = home.join("rust-daemon.lock");
+    paths::test_writable(&path, "daemon lock")?;
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(flags.bits() as i32)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(config("Invalid daemon lock file"));
+    }
+    // Discovery is best effort. A stalled publisher must not prevent
+    // serving requests or completing shutdown.
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+            Err(fs::TryLockError::WouldBlock) => {
+                if start.elapsed() >= Duration::from_millis(500) {
+                    return Err(config("Daemon record is busy"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+/// A successful publication owns cleanup on all exit paths.
 pub(super) struct Registration<'a>(&'a Path);
 
 impl<'a> Registration<'a> {
-    pub fn publish(home: &'a Path, url: &str, token: &str) -> Result<Self> {
+    pub fn publish(
+        home: &'a Path,
+        url: &str,
+        token: &str,
+        cancelled: impl FnOnce() -> bool,
+    ) -> Result<Option<Self>> {
         let path = home.join("daemon.json");
         paths::test_writable(&path, "daemon record")?;
+        let _lock = discovery_lock(home)?;
+        if cancelled() {
+            return Ok(None);
+        }
         let info = json!({"url":url,"pid":std::process::id(),"token":token});
-        let directory = fs::File::open(home)?;
-        directory.lock()?;
         crate::store::private(&path, format!("{info}\n").as_bytes(), false)?;
-        Ok(Self(home))
+        Ok(Some(Self(home)))
     }
 }
 
@@ -50,8 +90,7 @@ impl Drop for Registration<'_> {
     fn drop(&mut self) {
         let path = self.0.join("daemon.json");
         if paths::test_writable(&path, "daemon record").is_ok()
-            && let Ok(directory) = fs::File::open(self.0)
-            && directory.lock().is_ok()
+            && let Ok(_lock) = discovery_lock(self.0)
             && read_record(self.0).is_some_and(|(pid, _)| pid as u32 == std::process::id())
         {
             let _ = fs::remove_file(path);

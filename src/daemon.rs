@@ -617,8 +617,10 @@ pub fn run(
     if signal != 0 {
         return shutdown(json, signal, || drop(server));
     }
-    let registration = match client::Registration::publish(home, &url, &state.sessions.token) {
-        Ok(record) => Some(record),
+    let token = &state.sessions.token;
+    let cancelled = || stopping.load(Ordering::Relaxed) != 0;
+    let registration = match client::Registration::publish(home, &url, token, cancelled) {
+        Ok(record) => record,
         Err(Error(_, message)) => {
             eprintln!("Could not record the daemon address: {message}");
             None
