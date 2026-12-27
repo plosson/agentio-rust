@@ -443,16 +443,6 @@ pub(super) fn document(a: &Args, doc: &JsonDocument, kind: &str, value: &Value) 
     })
 }
 
-pub(super) fn render(a: &Args, kind: &str, v: &Value) -> Result<()> {
-    if a.has("json") {
-        println!("{}", js_json(v, true));
-        return Ok(());
-    }
-    lines(kind, v, offset(a, v), a.has("uris-only"), |line| {
-        println!("{line}")
-    })
-}
-
 fn offset(a: &Args, v: &Value) -> f64 {
     if a.path.get(1).is_some_and(|s| s == "search") || text(v, "title") == "Followed artists" {
         0.

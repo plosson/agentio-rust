@@ -55,6 +55,17 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push({path,raw,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(req.headers.get("content-type")==="image/jpeg"?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
   if(path==="/art-raw")return new Response(coverBytes);
   const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
+  if(mode==="split-playlist"||mode==="split-receipt"){
+    const meta={...playlist,name:"Mix\ud800",uri:"spotify:playlist:mix\udfff",owner:{id:"owner",display_name:"Demo\0d800"}};
+    if(req.method!=="GET")return Response.json({...meta,snapshot_id:"rev\ud800\0dfff"});
+    if(path==="/me/playlists")return Response.json({items:[{...meta,name:"Mix"},meta]});
+    if(path.endsWith("/images"))return Response.json([{width:512,height:512,url:"https://site.test/art\ud800"}]);
+    if(path.endsWith("/items")){
+      const uris=["a\ud800","a�","a\0d800","a\ud800","a\0d800"].map(id=>"spotify:track:"+id);
+      return Response.json({items:uris.map(uri=>({track:{...track,uri,name:'Title"\ud800',artists:[{name:"A\udfff"}],album:{name:"🌿\0!"}}}))});
+    }
+    return Response.json(mode==="split-playlist"?meta:playlist);
+  }
   if(mode.startsWith("utf16:")){
     const device={...devices[0],name:mode==="utf16:id"?"Blue":"Desk\udfff",type:"TV\0d800",id:mode==="utf16:id"?"blue\ud800":"desk"};
     const song={...track,name:"Split\ud800",artists:[{...track.artists[0],name:"Ada\udfff"}],uri:"spotify:track:💬"};
@@ -352,6 +363,13 @@ async function check(argv:string[],scenario="",input="",ro=false){
       else if(argv[1]!=="devices")assert.equal(requests.at(-1).query.device_id,"blue�");
     }
     if(scenario.startsWith("payload:") || scenario==="late-invalid")assert(requests.every(r=>r.method==="GET"), "Unexpected write after malformed response");
+    if(scenario==="split-playlist" && argv[1]==="dedupe" && !argv.includes("--dry-run")){
+      assert.deepEqual(requests.at(-1).body.tracks,[{uri:"spotify:track:a\ud800"},{uri:"spotify:track:a\0d800"}]);
+    }
+    if(scenario==="split-receipt" && argv[1]==="remove"){
+      assert.equal(requests.filter(r=>r.method==="DELETE").length,2);
+      assert.equal(requests.at(-1).body.snapshot_id,"rev\ud800\0dfff");
+    }
     if(scenario==="playlist-pages"){
       assert.deepEqual(requests.map(r=>r.query.offset),[undefined,"0","100",undefined]);
       assert.equal(requests[3].method,"DELETE");
@@ -443,6 +461,27 @@ async function checkValidation(){
   }
 }
 try{
+  // Check playlist identity, export formatting and the exact request
+  // bodies sent back to the provider when a snapshot spans batches.
+  {
+    const mix="spotify:playlist:mix",song="spotify:track:song";
+    for(const flags of [[],["--json"],["--uris-only"]]){
+      for(const op of ["get","items"])for(const ref of [mix,"Mix"])
+        await check(["playlist",op,ref,...flags],"split-playlist");
+    }
+    for(const fmt of ["json","csv","m3u"])await check(["playlist","export",mix,"--format",fmt],"split-playlist");
+    for(const args of [["dedupe",mix],["dedupe",mix,"--dry-run"],["add",mix,"spotify:track:a�",song,"--skip-duplicates"],
+        ["cover",mix],["update",mix,"--name","New"],["delete",mix,"--yes"]])
+      await check(["playlist",...args],"split-playlist");
+    for(const args of [["delete",mix],["replace",mix,song]])await check(["playlist",...args],"split-playlist","no\n");
+    const songs=Array.from({length:101},(_,i)=>"spotify:track:t"+i);
+    // Piped URIs may contain real NULs before a later receipt introduces
+    // isolated UTF-16 units. The second batch must retain the original URI.
+    await check(["playlist","remove",mix,"-"],"split-receipt",[...songs,"spotify:track:a\0d800"].join("\n"));
+    await check(["playlist","add",mix,"-","--skip-duplicates"],"split-playlist","spotify:track:a\0d800\nspotify:track:b\0d800");
+    for(const args of [["create","Mix"],["reorder",mix,"--from","1","--to","2"],["add",mix,...songs],
+        ["replace",mix,...songs,"--yes"],["remove",mix,...songs]])await check(["playlist",...args],"split-receipt");
+  }
   // Keep isolated code units distinct from replacement characters,
   // escaped text and literal NULs across provider pages.
   for(const flags of [[],["--json"],["--uris-only"]]){

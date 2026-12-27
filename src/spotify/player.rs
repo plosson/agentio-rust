@@ -138,7 +138,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         let doc = api.document("/me/player")?;
         let v = &doc.value;
         if !js_truthy(v) {
-            return render(a, "status", &json!({"playing":false}));
+            return output::document(a, &doc, "status", &json!({"playing":false}));
         }
         let repeat = if v["repeat_state"].is_null() {
             Value::from("off")

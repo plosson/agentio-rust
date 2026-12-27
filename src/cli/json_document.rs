@@ -62,6 +62,17 @@ impl Document {
         page.value
     }
 
+    /// Stdin can contain NULs even before any response requires escaping.
+    /// Reserve them now so a later page cannot change an earlier input.
+    pub fn input_string(&mut self, value: String) -> Value {
+        if value.contains('\0') {
+            self.encoded = true;
+            Value::String(value.replace('\0', "\0!"))
+        } else {
+            Value::String(value)
+        }
+    }
+
     /// Keep stored fields distinct from markers in a provider response.
     pub fn literal(&self, value: &Value) -> Value {
         if !self.encoded {

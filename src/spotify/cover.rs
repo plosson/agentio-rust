@@ -77,15 +77,16 @@ pub(super) fn run(ctx: &Context, api: &Api, path: &str, uri: &str) -> Result<()>
         println!("Cover updated for {uri}");
         return Ok(());
     }
-    let images = api.get(&route)?;
+    let doc = api.document(&route)?;
+    let images = &doc.value;
     if let Some(file) = a.get("output").filter(|s| !s.is_empty()) {
-        return download(text(&images[0], "url"), file);
+        return download(&doc.display(text(&images[0], "url")), file);
     }
-    let rows = match &images {
+    let rows = match images {
         Value::Array(rows) => rows,
         // JavaScript iterates strings by code point. Each character lacks all three fields.
         Value::String(s) => {
-            for _ in s.chars() {
+            for _ in doc.display(s).chars() {
                 println!("?x?  undefined");
             }
             return Ok(());
@@ -110,9 +111,9 @@ pub(super) fn run(ctx: &Context, api: &Api, path: &str, uri: &str) -> Result<()>
         };
         println!(
             "{}x{}  {}",
-            dimension("width"),
-            dimension("height"),
-            js_field(img, "url")
+            doc.display(&dimension("width")),
+            doc.display(&dimension("height")),
+            doc.display(&js_field(img, "url"))
         );
     }
     Ok(())

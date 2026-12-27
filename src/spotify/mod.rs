@@ -8,7 +8,6 @@ mod errors;
 mod output;
 mod player;
 use crate::services::response;
-use output::render;
 fn fold(s: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
     s.nfd()
@@ -85,23 +84,24 @@ impl Api<'_> {
     // Keep the provider's UTF-16 identity until we know whether a field will
     // be compared, printed, included in a query or sent back in JSON.
     fn document(&self, path: &str) -> Result<JsonDocument> {
-        let doc = self.send("GET", path, None, |shape, raw| {
+        self.projected("GET", path, None)
+    }
+
+    fn projected(&self, method: &str, path: &str, body: Option<&str>) -> Result<JsonDocument> {
+        let doc = self.send(method, path, body, |shape, raw| {
             JsonDocument::project(raw, |safe| decode::response(shape, safe))
         })?;
-        if doc.value.is_null() && path != "/me/player" {
+        if doc.value.is_null() && !(method == "GET" && path == "/me/player") {
             return Err(Error(
                 "API_ERROR",
-                format!("Spotify returned an empty response for GET {path}"),
+                format!("Spotify returned an empty response for {method} {path}"),
             ));
         }
         Ok(doc)
     }
 
     fn get(&self, path: &str) -> Result<Value> {
-        self.required("GET", path, Value::Null)
-    }
-    fn required(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
-        Self::nonempty(method, path, self.call(method, path, payload)?)
+        Self::nonempty("GET", path, self.call("GET", path, Value::Null)?)
     }
     fn nonempty(method: &str, path: &str, data: Value) -> Result<Value> {
         if data.is_null() {

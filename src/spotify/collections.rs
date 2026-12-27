@@ -14,9 +14,7 @@ fn pages(
     path: &str,
     k: &str,
     all: bool,
-    // Only collect encoded strings for rendering. Callers preparing a
-    // write must never send internal markers back to Spotify.
-    mut doc: Option<&mut JsonDocument>,
+    doc: &mut JsonDocument,
 ) -> Result<(Vec<Value>, Value)> {
     let max = if k == "entry" { 100 } else { 50 };
     let range = if path.starts_with("/me/top/") {
@@ -69,10 +67,7 @@ fn pages(
             params.insert(0, ("time_range", range.clone()))
         }
         let url = query(path, &params);
-        let response = match doc.as_deref_mut() {
-            Some(doc) => doc.take_projected(api.document(&url)?),
-            None => api.get(&url)?,
-        };
+        let response = doc.take_projected(api.document(&url)?);
         let v = if following {
             &response["artists"]
         } else {
@@ -163,10 +158,7 @@ fn pages(
                 break;
             }
             let raw = js_label(cursor);
-            after = Some(match doc.as_deref() {
-                Some(doc) => doc.display(&raw),
-                None => raw,
-            })
+            after = Some(doc.display(&raw))
         } else if entries.len() < n || (js_truthy(&total) && offset >= provider_number(&total)) {
             break;
         }
@@ -202,14 +194,7 @@ pub(super) fn catalog(api: &Api, a: &Args) -> Result<()> {
         (format!("/{group}s/{}/{child}", path_id(&id)?), title.into())
     };
     let mut doc = JsonDocument::from(Value::Null);
-    let (rows, total) = pages(
-        api,
-        a,
-        &path,
-        child.trim_end_matches('s'),
-        false,
-        Some(&mut doc),
-    )?;
+    let (rows, total) = pages(api, a, &path, child.trim_end_matches('s'), false, &mut doc)?;
     output::document(
         a,
         &doc,
@@ -288,7 +273,12 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
     }
     Ok(())
 }
-fn playlist_id(api: &Api, input: &str) -> Result<Value> {
+fn playlist_metadata(api: &Api, doc: &mut JsonDocument, path: &str) -> Result<Value> {
+    let value = doc.take_projected(api.document(path)?);
+    decode::catalog(Some(&value), "playlist")
+}
+
+fn playlist_id(api: &Api, doc: &mut JsonDocument, input: &str) -> Result<Value> {
     let structured = |value: &str| {
         ["spotify:", "http://", "https://"]
             .iter()
@@ -300,8 +290,8 @@ fn playlist_id(api: &Api, input: &str) -> Result<Value> {
         |kind: &str, id: &str| json!({"id":id,"name":id,"uri":format!("spotify:{kind}:{id}")});
     if structured(input) || bare {
         let (kind, id) = reference(input, &["playlist"])?;
-        match api.get(&format!("/playlists/{}", path_id(&id)?)) {
-            Ok(v) => return decode::catalog(Some(&v), "playlist"),
+        match playlist_metadata(api, doc, &format!("/playlists/{}", path_id(&id)?)) {
+            Ok(v) => return Ok(v),
             Err(_) if structured(input) => return Ok(stub(&kind, &id)),
             Err(_) => (),
         }
@@ -312,7 +302,7 @@ fn playlist_id(api: &Api, input: &str) -> Result<Value> {
         "/me/playlists",
         "playlist",
         true,
-        None,
+        doc,
     )?;
     // Bun retries structured identifiers after trimming during the name
     // lookup. A malformed reference can still be an actual playlist name.
@@ -336,6 +326,7 @@ fn playlist_id(api: &Api, input: &str) -> Result<Value> {
                 .map(|p| format!("  {}  {}", js_field(p, "name"), js_field(p, "uri")))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let list = doc.display(&list);
             Err(invalid(format!(
                 "Several playlists match \"{name}\":\n{list}\nSuggestion: Pass the playlist URI or ID to disambiguate"
             )))
@@ -397,7 +388,7 @@ fn library_page(api: &Api, a: &Args, k: &str, all: bool, doc: &mut JsonDocument)
     } else {
         format!("/me/{k}")
     };
-    let (rows, total) = pages(api, a, &path, k.trim_end_matches('s'), all, Some(doc))?;
+    let (rows, total) = pages(api, a, &path, k.trim_end_matches('s'), all, doc)?;
     let v = if title.is_empty() {
         json!({"total":total,"items":rows})
     } else {
@@ -465,10 +456,13 @@ fn csv_name<'a>(value: &'a Value, expression: &str) -> Result<&'a str> {
     )))
 }
 
-fn export(pl: &Value, rows: &[Value], fmt: &str) -> Result<()> {
+fn export(doc: &JsonDocument, pl: &Value, rows: &[Value], fmt: &str) -> Result<()> {
     match fmt {
         "json" => {
-            println!("{}", js_json(&json!({"playlist":pl,"items":rows}), true));
+            println!(
+                "{}",
+                doc.render_part(&json!({"playlist":pl,"items":rows}), true)
+            );
             return Ok(());
         }
         "csv" => println!("uri,name,artists,album,duration_ms"),
@@ -496,15 +490,21 @@ fn export(pl: &Value, rows: &[Value], fmt: &str) -> Result<()> {
                 ""
             };
             println!(
-                "\"{uri}\",\"{}\",\"{}\",\"{}\",{ms}",
-                name.replace('"', "\"\""),
-                artists.replace('"', "\"\""),
-                album.replace('"', "\"\"")
+                "{}",
+                doc.display(&format!(
+                    "\"{uri}\",\"{}\",\"{}\",\"{}\",{ms}",
+                    name.replace('"', "\"\""),
+                    artists.replace('"', "\"\""),
+                    album.replace('"', "\"\"")
+                ))
             )
         } else {
             println!(
-                "#EXTINF:{},{artists} - {name}\n{uri}",
-                m3u_seconds(&t["durationMs"])
+                "{}",
+                doc.display(&format!(
+                    "#EXTINF:{},{artists} - {name}\n{uri}",
+                    m3u_seconds(&t["durationMs"])
+                ))
             )
         }
     }
@@ -521,11 +521,25 @@ fn owned_by(playlist: &Value, me: &Value) -> bool {
     }
 }
 
+// A receipt can contain an opaque snapshot for the next removal batch.
+// Serialize each body once, restoring provider strings before sending it.
+fn playlist_write(
+    api: &Api,
+    doc: &mut JsonDocument,
+    method: &str,
+    path: &str,
+    body: &Value,
+) -> Result<Value> {
+    let bytes = doc.render_part(body, false);
+    let response = api.projected(method, path, Some(&bytes))?;
+    Ok(doc.take_projected(response))
+}
+
 pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
     let op = a.path[2].as_str();
+    let mut doc = JsonDocument::from(Value::Null);
     if matches!(op, "list" | "find") {
-        let mut doc = JsonDocument::from(Value::Null);
         let me = if op == "list" {
             paging(a)?;
             doc.take_projected(api.document("/me")?)
@@ -533,14 +547,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             eprintln!("Fetching playlists…");
             Value::Null
         };
-        let (mut rows, total) = pages(
-            api,
-            a,
-            "/me/playlists",
-            "playlist",
-            op == "find",
-            Some(&mut doc),
-        )?;
+        let (mut rows, total) = pages(api, a, "/me/playlists", "playlist", op == "find", &mut doc)?;
         if op == "find" {
             let needle = fold(a.arg(0)?);
             let mut found = Vec::new();
@@ -572,24 +579,36 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         writable(ctx)?
     }
     if op == "create" {
-        let v=api.required("POST","/me/playlists",json!({"name":a.arg(0)?,"description":a.get("description").unwrap_or(""),"public":a.has("public")&&!a.has("collaborative"),"collaborative":a.has("collaborative")}))?;
-        println!("Created {}  {}", js_field(&v, "name"), js_field(&v, "uri"));
+        let body = json!({
+            "name":a.arg(0)?,
+            "description":a.get("description").unwrap_or(""),
+            "public":a.has("public")&&!a.has("collaborative"),
+            "collaborative":a.has("collaborative")
+        });
+        let v = playlist_write(api, &mut doc, "POST", "/me/playlists", &body)?;
+        println!(
+            "Created {}  {}",
+            doc.display(&js_field(&v, "name")),
+            doc.display(&js_field(&v, "uri"))
+        );
         return Ok(());
     }
-    let pl = playlist_id(api, a.arg(0)?)?;
-    let uri = js_field(&pl, "uri");
-    let path = format!("/playlists/{}", path_id(&js_field(&pl, "id"))?);
+    let pl = playlist_id(api, &mut doc, a.arg(0)?)?;
+    let uri = doc.display(&js_field(&pl, "uri"));
+    let id = js_field(&pl, "id");
+    let id = path_id(&id).map_err(|Error(code, msg)| Error(code, doc.display(&msg)))?;
+    let path = format!("/playlists/{id}");
     let entries = format!("{path}/items");
     let mut list = if matches!(op, "add" | "replace" | "remove") {
         uris(&a.pos[1..], &["track", "episode"])?
             .into_iter()
-            .map(Value::String)
+            .map(|s| doc.input_string(s))
             .collect::<Vec<_>>()
     } else {
         vec![]
     };
     if matches!(op, "replace" | "delete") && !a.has("yes") {
-        let name = js_field(&pl, "name");
+        let name = doc.display(&js_field(&pl, "name"));
         let question = if op == "replace" {
             format!(
                 "Replace all items in \"{name}\" with {} URI(s)?",
@@ -604,26 +623,24 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         }
     }
     match op {
-        "get" => render(
-            a,
-            "playlist",
-            &decode::catalog(Some(&api.get(&path)?), "playlist")?,
-        )?,
+        "get" => {
+            let full = playlist_metadata(api, &mut doc, &path)?;
+            output::document(a, &doc, "playlist", &full)?
+        }
         "items" | "export" => {
-            let (rows, total) = pages(api, a, &entries, "entry", op == "export", None)?;
+            let (rows, total) = pages(api, a, &entries, "entry", op == "export", &mut doc)?;
             if op == "export" {
                 return export(
+                    &doc,
                     &pl,
                     &rows,
                     &a.get("format").unwrap_or("json").to_lowercase(),
                 );
             }
-            let pl = api
-                .get(&path)
-                .and_then(|p| decode::catalog(Some(&p), "playlist"))
-                .unwrap_or(pl);
-            render(
+            let pl = playlist_metadata(api, &mut doc, &path).unwrap_or(pl);
+            output::document(
                 a,
+                &doc,
                 "entry",
                 &json!({"playlist":pl,"total":total,"items":rows}),
             )?
@@ -640,7 +657,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                     body[on] = (!a.has(off)).into()
                 }
             }
-            api.required("PUT", &path, body)?;
+            playlist_write(api, &mut doc, "PUT", &path, &body)?;
             println!("Updated {uri}")
         }
         "delete" => {
@@ -666,12 +683,15 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             if let Some(s) = a.get("snapshot").filter(|s| !s.is_empty()) {
                 body["snapshot_id"] = s.into()
             }
-            let v = api.required("PUT", &entries, body)?;
-            println!("Reordered. snapshot_id={}", js_field(&v, "snapshot_id"))
+            let v = playlist_write(api, &mut doc, "PUT", &entries, &body)?;
+            println!(
+                "Reordered. snapshot_id={}",
+                doc.display(&js_field(&v, "snapshot_id"))
+            )
         }
         "add" | "replace" | "remove" | "dedupe" => {
             if op == "dedupe" || a.has("skip-duplicates") {
-                let (rows, _) = pages(api, a, &entries, "entry", true, None)?;
+                let (rows, _) = pages(api, a, &entries, "entry", true, &mut doc)?;
                 let mut seen = HashSet::new();
                 let mut numbers = HashSet::new();
                 // JavaScript Set compares primitives by type and value. Each
@@ -699,7 +719,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                     eprintln!("Found {} duplicate(s)", list.len());
                     if a.has("dry-run") {
                         for u in list {
-                            println!("{}", js_label(&u))
+                            println!("{}", doc.display(&js_label(&u)))
                         }
                         return Ok(());
                     }
@@ -739,7 +759,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                         b,
                     )
                 };
-                let response = api.required(method, &entries, body)?;
+                let response = playlist_write(api, &mut doc, method, &entries, &body)?;
                 snapshot = response.get("snapshot_id").cloned();
                 // Only the initial replacement PUT defaults a nullish snapshot
                 // to an empty string. Subsequent batches are ordinary additions.
@@ -751,6 +771,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
                 .as_ref()
                 .map(js_label)
                 .unwrap_or_else(|| "undefined".into());
+            let snapshot = doc.display(&snapshot);
             println!(
                 "{} {} {}(s). snapshot_id={snapshot}",
                 match op {
@@ -850,7 +871,7 @@ fn library_search(api: &Api, a: &Args) -> Result<JsonDocument> {
                     continue;
                 };
                 let path = format!("/playlists/{id}/items");
-                let Ok((rows, _)) = pages(api, a, &path, "entry", true, Some(&mut doc)) else {
+                let Ok((rows, _)) = pages(api, a, &path, "entry", true, &mut doc) else {
                     continue;
                 };
                 for row in rows {
