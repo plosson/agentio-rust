@@ -7,7 +7,10 @@ const credentials:any={
   channelName:"Workspace",type:"token",kind:"account",userId:"user",key:"example-key:PRIVATE",
   baseUrl:"https://site.test",siteUrl:"https://site.test",url:"https://example.test",token:"PRIVATE"
 };
-const rows=[];
+// An imported object with an own toString field has no usable string
+// conversion. If a description hook throws, Bun falls back to the brand.
+const malformed={toString:"PRIVATE"};
+export const rows=[];
 for(const plugin of SERVICE_PLUGINS){
   const cases:any[]=[null,{}, {token:"PRIVATE",apiKey:"PRIVATE"}];
   switch(plugin.id){
@@ -31,6 +34,16 @@ for(const plugin of SERVICE_PLUGINS){
     case "gmail":cases.push({email:"🌿".repeat(100)},{email:"🌿".repeat(101)},{email:"\ufeff alice \ufeff"},{email:"\u0085alice\u0085"},{email:"x".repeat(201)},credentials);break;
     default:cases.push(credentials);
   }
+  switch(plugin.id){
+    case "github":cases.push({username:malformed},{username:[["demo",malformed]]},{username:{name:"ignored"}});break;
+    case "chatgpt":case "claude":
+      cases.push({kind:"account",email:"Example",model:[malformed]},
+        {kind:"apiKey",email:malformed,model:"demo"},{kind:"account",email:{valueOf:42},model:"demo"});break;
+    case "slack":cases.push({type:"token",userName:malformed,teamName:"Team"},
+      {type:"token",userName:"Example",teamName:["Team",malformed]});break;
+    case "recommand":cases.push({environment:"sandbox",teamName:malformed});break;
+    case "falco":cases.push({userEmail:malformed,organizationName:"Team"},{userEmail:"Example",organizationName:malformed});break;
+  }
   for(const c of cases)rows.push({service:plugin.id,credentials:c,hasDescription:typeof plugin.profile?.describe==="function",expected:profileDetails(plugin,c)});
 }
-console.log(JSON.stringify(rows));
+if(import.meta.main)console.log(JSON.stringify(rows));

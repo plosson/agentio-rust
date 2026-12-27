@@ -66,6 +66,35 @@ const dashboardExpected=await dashboard(reference);
 assert.deepEqual(await dashboard(rust),dashboardExpected);
 console.log("Dashboard service capabilities, aggregate and individual status reports matched Bun");
 
+// Populate the dashboard from the same credentials as the hook comparisons.
+// The preview must not contact a provider or include raw grant fields.
+const {rows}=await import("./admin-details");
+const examples=rows.filter(row=>catalog.services.includes(row.service));
+await updateVault(v=>{
+  v.config.profiles={};
+  v.credentials={};
+  for(const [index,{service,credentials}] of examples.entries()){
+    const name="preview-"+index;
+    (v.config.profiles[service]??=[]).push({name,readOnly:true,description:"Preview"});
+    if(credentials!==null)(v.credentials[service]??={})[name]=credentials;
+  }
+});
+async function preview(cmd:string[]){
+  return withDashboard(cmd,async(base,cookie)=>{
+    const res=await fetch(base+"status?test=false",{headers:{cookie},signal:AbortSignal.timeout(15000)});
+    assert.equal(res.status,200);
+    const text=await res.text();
+    assert(!text.includes("PRIVATE"),"Dashboard exposed a private fixture field");
+    return JSON.parse(text).services;
+  });
+}
+const expectedPreview=await preview(reference),actualPreview=await preview(rust);
+for(const id of catalog.services){
+  assert.equal(expectedPreview[id].length,examples.filter(row=>row.service===id).length,id);
+  assert.deepEqual(actualPreview[id],expectedPreview[id],id);
+}
+console.log("Matched "+examples.length+" dashboard profile previews across "+catalog.services.length+" services");
+
 // A manager can request renewal, but the hub can still reject the grant
 // read. No provider sign-in or profile write should follow that rejection.
 const requests:string[]=[];

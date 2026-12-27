@@ -37,7 +37,21 @@ impl Description {
     }
 }
 
+// Bun drops a description if the hook throws. JSON objects can shadow
+// Object.prototype.toString with a non-callable value. Array conversion
+// recursively stringifies each element, but ordinary objects stay opaque.
+fn can_interpolate(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().all(can_interpolate),
+        Value::Object(fields) => !fields.contains_key("toString"),
+        _ => true,
+    }
+}
+
 fn joined(left: &Value, right: &Value, sep: &str) -> Description {
+    if !can_interpolate(left) || !can_interpolate(right) {
+        return Description::default();
+    }
     Description::account(
         [left, right]
             .into_iter()
@@ -71,7 +85,7 @@ pub fn claude(c: &Value) -> Description {
 pub fn github(c: &Value) -> Description {
     let name = text(c, "username");
     let mut result = Description::account(name);
-    if js_truthy(&c["username"]) {
+    if js_truthy(&c["username"]) && can_interpolate(&c["username"]) {
         result.url = format!(
             "https://github.com/{}",
             crate::services::encode_component(&js_label(&c["username"]))
@@ -131,6 +145,9 @@ pub fn slack(c: &Value) -> Description {
 
 pub fn falco(c: &Value) -> Description {
     if js_truthy(&c["organizationName"]) {
+        if !can_interpolate(&c["userEmail"]) || !can_interpolate(&c["organizationName"]) {
+            return Description::default();
+        }
         Description::account(format!(
             "{} · {}",
             js_field(c, "userEmail"),
