@@ -1920,6 +1920,12 @@ mod comparison {
     }
     #[test]
     #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_drive_profiles() {
+        compare("tests/drive-profiles.ts")
+    }
+
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
     fn compare_bun_drive() {
         compare("tests/drive.ts")
     }

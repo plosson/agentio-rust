@@ -1,3 +1,4 @@
+import {batchParts,driveBody} from "./drive-wire";
 import {nestedMetadata,metadataResponse} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {mkdtempSync,readFileSync,writeFileSync,unlinkSync,existsSync} from "node:fs";
@@ -35,13 +36,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return new Response(forwarded.payload,{headers:{"Content-Type":forwarded.contentType}});
   }
   if(path==="/batch/drive/v3"){
-    const boundary=type.split("boundary=")[1];
-    const parts=raw.split("--"+boundary).slice(1,-1).map(part=>{
-      const [,method,route]=part.match(/(GET|PATCH|POST) (\S+) HTTP\/1.1/)!;
-      const sub=new URL(route,u);
-      const data=part.split("\r\n\r\n")[2]?.trim();
-      return {method,path:sub.pathname,query:Object.fromEntries(sub.searchParams),data:data?JSON.parse(data):null};
-    });
+    const parts=batchParts(raw,type,u);
     calls.push({path,parts,auth:req.headers.get("authorization")});
     if(calls.length===1 && parts.some(p=>p.path.endsWith("/outerquota"))){
       return Response.json({extra:nestedMetadata,error:{errors:[{reason:"rateLimitExceeded"}]}},{status:403});
@@ -99,16 +94,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     }
     return new Response(payload,{headers:{"Content-Type":contentType}});
   }
-  let body:any;
-  if(type.startsWith("multipart/related")){
-    const boundary=type.split("boundary=")[1];
-    const split=bytes.indexOf("--"+boundary,2);
-    const metadata=bytes.subarray(bytes.indexOf("\r\n\r\n")+4,split-2).toString();
-    const headers=bytes.indexOf("\r\n\r\n",split);
-    const mime=/content-type: ([^\r]+)/i.exec(bytes.subarray(split,headers).toString())?.[1];
-    const data=bytes.subarray(headers+4,bytes.lastIndexOf("\r\n--"+boundary)).toString("base64");
-    body={meta:JSON.parse(metadata),data,mime};
-  }else body=raw?JSON.parse(raw):null;
+  const body=driveBody(bytes,type);
   calls.push({path,encodedPath:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
   if(path.endsWith("/broad/permissions") && req.method==="GET")
     return Response.json({permissions:[{...permissions[1],permissionDetails:[{extra:"x".repeat(32*1024*1024)}]}]});

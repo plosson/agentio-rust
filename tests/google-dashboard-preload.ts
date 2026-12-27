@@ -10,3 +10,8 @@ OAuth2Client.prototype.request=function(options,...args){
   if(!url.hostname.endsWith(".googleapis.com"))throw Error("Unexpected Google probe");
   return request.call(this,{...options,url:new URL(url.pathname+url.search,endpoint)},...args);
 };
+
+// Drive sends multipart batches directly through fetch outside the SDK.
+const originalFetch=globalThis.fetch;
+globalThis.fetch=((input,...args)=>String(input)==="https://www.googleapis.com/batch/drive/v3"
+  ?originalFetch(endpoint.origin+"/batch/drive/v3",...args):originalFetch(input,...args)) as typeof fetch;

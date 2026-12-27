@@ -7,6 +7,7 @@ import catalog from "../catalog.json";
 assert(existsSync("/.dockerenv")&&process.env.RUST_TEST_BIN);
 type Suite={
   home:string,services:string[],reads:string[][],writes:string[][],missing:string[][],
+  previews?:string[][],limitedWrites?:string[][],partial?:string[][],
   calls:any[],origin:string,input?:(step:string[])=>Buffer|undefined,
   before?:(step:string[])=>void,verify?:(step:string[],requests:any[],input?:Buffer)=>void
 };
@@ -16,7 +17,9 @@ export async function compareGoogleProfiles(suite:Suite){
   assert.deepEqual([...reads,...writes].map(args=>names.find(n=>("agentio "+args.join(" ")+" ").startsWith(n+" "))).sort(),names.sort());
   const phrase="temporary Google fixture";
   const profiles=Object.fromEntries(services.map(service=>[service,[{name:"reader",readOnly:true},{name:"writer",readOnly:false}]]));
-  const credentials=Object.fromEntries(services.map(service=>[service,Object.fromEntries(["reader","writer"].map(name=>[name,{
+  if(suite.limitedWrites)profiles.gdrive.push({name:"limited",readOnly:false});
+  const credentials=Object.fromEntries(services.map(service=>[service,Object.fromEntries(profiles[service].map(({name})=>[name,{
+    ...(service==="gdrive"?{accessLevel:name==="limited"?"readonly":"full"}:{}),
     email:name+"@example.org",...(["gtasks","gcal"].includes(service)?
       {access_token:"fixture-"+service+"-"+name,expiry_date:Date.now()+3600000}:
       {accessToken:"fixture-"+service+"-"+name,expiryDate:Date.now()+3600000})
@@ -46,7 +49,7 @@ export async function compareGoogleProfiles(suite:Suite){
         restricted=grant("restricted","--read-only");
       }
       const env=daemon?{...owner,HOME:dir+"/client",AGENTIO_HOME:dir+"/client",AGENTIO_TOKEN:token,AGENTIO_PASSPHRASE:""}:owner;
-      async function check(step:string[],profile:string,expect:"ok"|"denied"|"missing",key=token){
+      async function check(step:string[],profile:string,expect:"ok"|"denied"|"missing"|"partial",key=token){
         const args=[...step,"--profile",profile];
         const input=suite.input?.(step);
         async function invoke(native:boolean){
@@ -70,22 +73,31 @@ export async function compareGoogleProfiles(suite:Suite){
               const last=requests.at(-1);
               assert.notEqual(last.method,"GET");
             }
-            if(expect==="ok")suite.verify?.(step,requests,input);
+            if(expect==="partial"){
+              assert.equal(code,5);
+              const rows=out.trim().split("\n").map(line=>JSON.parse(line));
+              assert.equal(rows.at(-1).summary.error,1);
+              assert.equal(rows.at(-1).summary.ok,2);
+            }
+            if(expect==="ok"||expect==="partial")suite.verify?.(step,requests,input);
           }
           return {code,out,err,requests};
         }
         const reference=await invoke(false);
         assert.deepEqual(await invoke(true),reference);
       }
-      for(const step of reads)await check(step,"reader","ok");
+      const readable=[...reads,...(suite.previews??[])];
+      for(const step of readable)await check(step,"reader","ok");
+      for(const step of suite.limitedWrites??[])await check(step,"limited","denied");
       for(const step of writes){
         await check(step,"reader","denied");
         await check(step,"writer","ok");
       }
       if(restricted){
-        for(const step of reads)await check(step,"writer","ok",restricted);
+        for(const step of readable)await check(step,"writer","ok",restricted);
         for(const step of writes)await check(step,"writer","denied",restricted);
       }
+      for(const step of suite.partial??[])await check(step,"writer","partial");
       for(const step of missing)await check(step,"reader","missing");
       assert(!existsSync(dir+"/client/vault.path"));
     }
