@@ -1,8 +1,15 @@
 //! Discovery for status, doctor and local session clients.
 use super::*;
+use crate::services::{
+    self,
+    fields::Shape::{Display, Keep, Object, Output},
+};
 
 fn read_record(home: &Path) -> Option<(i32, Value)> {
-    let record: Value = parse_bounded(&fs::read(home.join("daemon.json")).ok()?).ok()?;
+    let raw = fs::read_to_string(home.join("daemon.json")).ok()?;
+    let record = Object(&[("url", Keep), ("pid", Keep), ("token", Keep)])
+        .read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
+        .ok()?;
     record["url"].as_str()?;
     // JSON numbers such as 123.0 are integer PIDs in the Bun client.
     let pid = record["pid"].as_f64()?;
@@ -52,47 +59,64 @@ impl Drop for Registration<'_> {
     }
 }
 
-fn health(home: &Path) -> (String, Option<Value>) {
+fn health(home: &Path, json: bool) -> (String, Option<JsonDocument>) {
     let record = running(home).unwrap_or_default();
     let url = record["url"].as_str().unwrap_or("http://127.0.0.1:7890");
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_millis(1500)))
-        // This public probe sends no daemon token. Keep one timeout for
-        // the complete Fetch redirect chain, including the response body.
-        .max_redirects(126) // Bun stops after 127 requests, counting the first GET.
-        .build()
-        .into();
-    let health = agent
-        .get(format!("{url}/health"))
-        .call()
+    // This public probe sends no daemon token, including on redirects.
+    let health = services::request_following_redirects(
+        "GET",
+        &format!("{url}/health"),
+        None,
+        &Value::Null,
+        "*/*",
+        Duration::from_millis(1500),
+        services::FETCH_REDIRECT_LIMIT,
+    )
+    .ok()
+    .filter(|r| r.status().is_success())
+    .and_then(|mut r| r.body_mut().read_to_vec().ok())
+    .and_then(|bytes| {
+        let raw = services::fetch_text(&bytes);
+        JsonDocument::project(&raw, |safe| {
+            let raw = safe.trim_start_matches([' ', '\t', '\r', '\n']);
+            // Older daemons can return a scalar. Its truthiness determines
+            // reachability, even when it has no status fields.
+            if !raw.starts_with('{') {
+                return Display.read(raw);
+            }
+            if json {
+                Object(&[("locked", Output), ("uptime", Output)]).read(raw)
+            } else {
+                Object(&[("locked", Display)]).read(raw)
+            }
+        })
         .ok()
-        .filter(|r| r.status().is_success())
-        .and_then(|mut r| r.body_mut().read_to_vec().ok())
-        .and_then(|bytes| parse_bounded(crate::services::fetch_text(&bytes).as_bytes()).ok())
-        .filter(js_truthy);
+    })
+    .filter(|doc| js_truthy(&doc.value));
     (url.to_owned(), health)
 }
 
 pub(crate) fn diagnostic(home: &Path) -> &'static str {
-    match health(home).1 {
+    match health(home, false).1 {
         None => "! Daemon             — not running\n    fix: agentio daemon start",
-        Some(v) if js_truthy(&v["locked"]) => "! Daemon             — running, vault locked",
+        Some(v) if js_truthy(&v.value["locked"]) => "! Daemon             — running, vault locked",
         Some(_) => "✓ Daemon             — running",
     }
 }
 
 pub(crate) fn status(home: &Path, json: bool) {
     if json {
-        let (url, health) = health(home);
-        let mut out = json!({"v":1,"event":"daemon","running":health.is_some(),"url":url});
-        if let Some(v) = health {
-            for field in ["locked", "uptime"] {
-                if let Some(value) = v.get(field) {
-                    out[field] = value.clone();
-                }
+        let (url, health) = health(home, true);
+        let running = health.is_some();
+        let doc = health.unwrap_or_else(|| Value::Null.into());
+        let url = doc.literal(&url.into());
+        let mut out = json!({"v":1,"event":"daemon","running":running,"url":url});
+        for field in ["locked", "uptime"] {
+            if let Some(value) = doc.value.get(field) {
+                out[field] = value.clone();
             }
         }
-        println!("{}", js_json(&out, false));
+        println!("{}", doc.render_part(&out, false));
     } else {
         println!("{}", diagnostic(home));
     }

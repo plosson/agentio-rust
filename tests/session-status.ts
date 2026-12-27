@@ -1,6 +1,6 @@
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
-import {metadataResponse} from "./nested-json";
+import {metadataResponse,nestedJson} from "./nested-json";
 import {encryptVault} from "../../src/vault/crypto";
 assert(existsSync("/.dockerenv"));
 const home=mkdtempSync("/tmp/status-sessions-"),phrase="temporary session passphrase";
@@ -77,6 +77,13 @@ try{
     for(const name of ["desk + café","offline","sparse","numeric","unusual","empty","malformed","extended"])
       await check(["whatsapp","status","--profile",name]);
   }
+  // The local daemon record may carry metadata added by a newer version.
+  // Both the aggregate check and a direct session call must still find it.
+  local=true;
+  const record=JSON.stringify({url:hub.url.origin,pid:process.pid,token:"local-demo",extra:"@extra@"});
+  writeFileSync(home+"/daemon.json",record.replace('"@extra@"',nestedJson));
+  await check(["status","--json"]);
+  await check(["whatsapp","status","--profile","desk + café"]);
   change=true;
   for(local of [true,false])await check(["status","--json"]);
   assert.equal(failed,0);

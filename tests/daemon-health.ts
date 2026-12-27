@@ -1,4 +1,5 @@
-import {nestedMetadata} from "./nested-json";
+import {brotliCompressSync,deflateSync,deflateRawSync,gzipSync} from "node:zlib";
+import {nestedMetadata,nestedJson} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
 
@@ -9,11 +10,24 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home,NODE_ENV:"test",AGENTIO_TO
 const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
 const calls:string[]=[],failures:string[]=[];
 let count=0;
+const codecs={gzip:gzipSync,br:brotliCompressSync,raw:deflateRawSync,deflate:deflateSync,zstd:Bun.zstdCompressSync};
 function probe(port:number){
   return Bun.serve({hostname:"127.0.0.1",port,async fetch(req){
     const path=new URL(req.url).pathname;
     calls.push(req.method+" "+path+(req.headers.has("authorization")?" authenticated":""));
+    const codec=path.split("/")[1];
+    if(Object.hasOwn(codecs,codec)){
+      calls.push("encoding "+req.headers.get("accept-encoding"));
+      const encode=codecs[codec as keyof typeof codecs];
+      return new Response(encode(Buffer.from('{"locked":true,"uptime":52}')),{
+        headers:{"content-encoding":codec==="raw"?"deflate":codec,"content-type":"application/json"}});
+    }
     switch(path){
+      case "/forward/health":return new Response(null,{status:302,headers:{location:"/zstd/health"}});
+      case "/metadata/health":return new Response(' {"locked":true,"uptime":72,"extra":'+nestedJson+'}');
+      case "/invalid-metadata/health":return new Response('{"locked":true,"uptime":72,"extra":'+nestedJson+',}');
+      case "/extended/health":return new Response('{"locked":false,"uptime":1e400,"locked":true}');
+      case "/escaped/health":return new Response('{"locked":true,"uptime":"\\ud800"}');
       case "/redirect/health":return new Response(null,{status:307,headers:{location:"/locked/health"}});
       case "/loop/health":return new Response(null,{status:302,headers:{location:"/loop/health"}});
       case "/deep/health":return Response.json({locked:true,uptime:123,extra:nestedMetadata});
@@ -59,12 +73,14 @@ try{
   const args=[["daemon","status","--json"],["daemon","status"],["doctor"]];
   const record={pid:process.pid,url:custom.url.origin,token:"PRIVATE"};
   for(const [label,raw] of Object.entries({
+    extended:JSON.stringify(record).slice(0,-1)+',"extra":'+nestedJson+'}',
+    invalid:JSON.stringify(record).slice(0,-1)+',"extra":'+nestedJson+',}',
     deep:JSON.stringify({...record,extra:nestedMetadata}),absent:undefined,broken:"{",missing:JSON.stringify({url:record.url}),
     dead:JSON.stringify({...record,pid:2147483647}),
     fractional:JSON.stringify({...record,pid:process.pid+.5}),
     decimal:JSON.stringify(record).replace('"pid":'+process.pid,'"pid":'+process.pid+'.0')
   }))await compare(label,raw,args.slice(0,1));
-  for(const label of ["deep","decimal","large","fraction","locked","redirect","unavailable","empty","broken","bom","legacy","missing","false","zero","blank","null","slow"]){
+  for(const label of ["forward",...Object.keys(codecs),"metadata","invalid-metadata","extended","escaped","deep","decimal","large","fraction","locked","redirect","unavailable","empty","broken","bom","legacy","missing","false","zero","blank","null","slow"]){
     await compare(label,JSON.stringify({...record,url:record.url+"/"+label}),label==="slow"?args.slice(0,1):args);
   }
   await compare("loop",JSON.stringify({...record,url:record.url+"/loop"}),args.slice(0,1));
