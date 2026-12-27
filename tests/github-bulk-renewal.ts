@@ -41,17 +41,30 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_TOKEN:"",AGENTIO_P
   AGENTIO_GITHUB_CLIENT_SECRET:"demo-secret",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
 const bun=["bun","--preload","./tests/github-signin-preload.ts","../src/index.ts"];
 const rust=[process.env.RUST_TEST_BIN!,"--exact","github::comparison::signin_cli","--ignored","--nocapture"];
-async function run(native:boolean,args:string[]){
+async function run(native:boolean,args:string[],keys?:string){
   calls.length=0;
   redirects.clear();
   writeFileSync(vault,seed,{mode:0o600});
-  const child=Bun.spawn(native?rust:[...bun,...args],{env:{...env,GH_ARGS:JSON.stringify(args)},
+  const cmd=native?rust:[...bun,...args];
+  const terminal=["script","-qec",[
+    "before=$(stty -g)",cmd.join(" "),"code=$?",
+    '[ "$(stty -g)" = "$before" ] || exit 99','exit "$code"',
+  ].join("; "),"/dev/null"];
+  const child=Bun.spawn(keys?terminal:cmd,{env:{...env,TERM:"xterm",GH_ARGS:JSON.stringify(args)},
     stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:20000});
-  let err="",start=0;
+  let err="",start=0,selected=false;
   const prompts=async()=>{
-    for await(const part of child.stderr.pipeThrough(new TextDecoderStream())){
+    for await(const part of (keys?child.stdout:child.stderr).pipeThrough(new TextDecoderStream())){
       err+=part;
-      const pending=err.slice(start);
+      const pending=err.slice(start).replace(/\x1b\[[0-9;?]*[a-zA-Z]/g,"");
+      if(keys&&!selected&&pending.includes("Select profiles to re-authenticate:")){
+        assert(!pending.includes("Re-authenticating github"));
+        selected=true;
+        await Bun.sleep(100);
+        child.stdin.write(keys);
+        await child.stdin.flush();
+        continue;
+      }
       if(!pending.includes("? Redirect URL (or code): "))continue;
       start=err.length;
       const name=pending.match(/Re-authenticating github \/ (\w+)\.\.\./)![1];
@@ -65,7 +78,7 @@ async function run(native:boolean,args:string[]){
       if(name==="declined"||name==="healthy")url.searchParams.set("error","access_denied");
       else url.searchParams.set("code","answer-"+name);
       if(name==="missing"){
-        child.stdin.write(url.searchParams.get("code")+"\n");
+        child.stdin.write(url.searchParams.get("code")+(keys?"\r":"\n"));
         await child.stdin.flush();
       }else{
         const page=await fetch(url,{signal:AbortSignal.timeout(3000)});
@@ -76,17 +89,39 @@ async function run(native:boolean,args:string[]){
       }
     }
   };
-  const [status,stdout]=await Promise.all([child.exited,new Response(child.stdout).text(),prompts()])
+  const [status,stdout]=await Promise.all([child.exited,new Response(keys?child.stderr:child.stdout).text(),prompts()])
     .finally(()=>{if(child.exitCode===null)child.kill()});
-  const out=native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
-  assert.equal(status,0,err);
+  const out=keys?stdout:native?stdout.split("BEGIN OUTPUT\n")[1]:stdout;
+  const cancelled=keys==="\x03"||keys==="a\r";
+  assert.equal(status,cancelled?1:0,err);
+  if(keys){
+    assert(selected);
+    if(cancelled){
+      assert.equal(readFileSync(vault,"utf8"),seed);
+      assert(!err.includes("Done."));
+      assert(err.includes(keys==="\x03"?"User force closed the prompt with SIGINT":"At least one option must be selected"));
+    }else{
+      assert(err.includes("Done."));
+      assert(err.includes("Failed to reauth github / broken"));
+      assert(!err.includes("Skipping notes / manual"));
+    }
+    // A browser callback closes the paste question without Enter. A
+    // manually submitted code moves the completion message to a new line.
+    const plain=err.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g,"");
+    if(!cancelled){
+      assert.match(plain,/Redirect URL \(or code\): +Done \(new-expired\)/);
+      assert.match(plain,/[\r\n] +Done \(new-missing\)/);
+    }
+    err=plain.split(/[\r\n]+/).map(line=>line.trim())
+      .filter(line=>/^(Failed to reauth|Re-authenticating|Done|\? Redirect URL)/.test(line)).join("\n");
+  }
   err=err.replace(/https:\/\/github\.com\/login\/oauth\/authorize\?\S+/g,"<authorize>");
   const data=JSON.parse(await decryptVault(readFileSync(vault,"utf8"),phrase));
   assert.deepEqual(data.config.profiles,profiles);
   return {prompts:[...redirects.keys()],calls:calls.slice(),out,err,grants:data.credentials.github};
 }
-async function dashboard(native:boolean){
-  writeFileSync(vault,seed,{mode:0o600});
+async function dashboard(native:boolean,snapshot=seed){
+  writeFileSync(vault,snapshot,{mode:0o600});
   calls.length=0;
   const daemon=native?[rust[0],"--exact","status::comparison::probe_cli","--ignored","--nocapture"]:bun;
   return withDashboard(daemon,async(base,cookie)=>{
@@ -96,7 +131,7 @@ async function dashboard(native:boolean){
       assert.equal(response.status,200);
       reports.push(await response.json());
     }
-    assert.equal(readFileSync(vault,"utf8"),seed);
+    assert.equal(readFileSync(vault,"utf8"),snapshot);
     return {reports,calls:calls.slice()};
   },env);
 }
@@ -113,9 +148,38 @@ try{
     for(const name of ["expired","missing"])assert.equal(expected.grants[name].accessToken,"new-"+name);
     assert.deepEqual(await run(true,args),expected);
   }
+  // The checked set must drive the actual hooks in profile order even
+  // when the user selected them in reverse order. A failed exchange must
+  // not stop the next browser callback or the final pasted response.
+  for(const keys of ["a432\r","a\r","\x03"]){
+    const expected=await run(false,["reauth"],keys);
+    const fromBun=readFileSync(vault,"utf8");
+    const chosen=keys==="a432\r";
+    assert.deepEqual(expected.prompts,chosen?["broken","expired","missing"]:[]);
+    assert.deepEqual(expected.calls,[
+      "check old-healthy","check old-declined","check old-broken","check old-expired",
+      ...(chosen?["exchange broken","exchange expired","check new-expired","exchange missing","check new-missing"]:[])
+    ]);
+    if(chosen){
+      for(const name of ["healthy","declined","broken"])assert.deepEqual(expected.grants[name],original[name]);
+      for(const name of ["expired","missing"])assert.equal(expected.grants[name].accessToken,"new-"+name);
+    }
+    assert.deepEqual(await run(true,["reauth"],keys),expected);
+    if(chosen){
+      // Each daemon reads the vault written by the opposite CLI.
+      const fromRust=readFileSync(vault,"utf8");
+      const checked=await dashboard(false,fromRust);
+      assert.deepEqual(checked.calls,["check old-healthy","check old-declined","check old-broken",
+        "check new-expired","check new-missing","check old-healthy"]);
+      assert.deepEqual(checked.reports[0].services.github.map(row=>[row.profile,row.status]),[
+        ["healthy","ok"],["declined","invalid"],["broken","invalid"],["expired","ok"],["missing","ok"]
+      ]);
+      assert.deepEqual(await dashboard(true,fromBun),checked);
+    }
+  }
   const expected=await dashboard(false);
   assert.equal(expected.reports[1].status,"ok");
   assert.equal(expected.reports[1].info,"healthy");
   assert.deepEqual(await dashboard(true),expected);
-  console.log("GitHub bulk renewal matched for failed, skipped and successful sign-ins with and without --all");
+  console.log("GitHub bulk renewal matched for pipes, --all, terminal selection, cancellation and cross-CLI dashboard checks");
 }finally{provider.stop(true);rmSync(home,{recursive:true,force:true})}

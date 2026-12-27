@@ -421,6 +421,11 @@ impl PendingPrompt {
                     write!(output, "\x1b[u{}", &self.line.value[..self.line.cursor])?;
                 }
             }
+            // Readline advances the terminal on Enter. If a browser
+            // callback wins, closing the unused question emits no newline.
+            if submitted {
+                write!(output, "\r\n")?;
+            }
             output.flush()?;
         }
         if submitted {
@@ -435,7 +440,9 @@ impl PendingPrompt {
 
 impl Drop for PendingPrompt {
     fn drop(&mut self) {
-        let _ = write!(io::stderr(), "\r\n");
+        if self.hidden_label.is_some() {
+            let _ = write!(io::stderr(), "\r\n");
+        }
     }
 }
 
