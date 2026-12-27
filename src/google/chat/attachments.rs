@@ -1,9 +1,6 @@
 use super::*;
-use crate::attachment::{Download, filename, safe, unique};
-use std::{
-    collections::HashSet,
-    sync::{Arc, Mutex, mpsc},
-};
+use crate::attachment::{AttachmentNames, Download, filename, safe};
+use std::sync::{Arc, Mutex, mpsc};
 const REAUTH: &str =
     "Drive attachments need the drive.readonly scope: run `agentio profile reauth gchat <profile>`";
 type Reply = ureq::http::Response<ureq::Body>;
@@ -242,7 +239,7 @@ struct Transfer {
 pub(super) struct Files<'a> {
     downloads: Downloads<'a>,
     dir: &'a Path,
-    used: Mutex<HashSet<String>>,
+    used: Mutex<AttachmentNames>,
     dry: bool,
 }
 pub(super) struct Export<'a> {
@@ -315,8 +312,8 @@ impl<'a> Files<'a> {
         let (mut response, ext) = self.downloads.open(f)?;
         if !ext.is_empty() && !base.to_lowercase().ends_with(&format!(".{ext}")) {
             let mut used = self.used.lock().unwrap();
-            used.remove(&base.to_lowercase());
-            let name = unique(&format!("{base}.{ext}"), &mut used);
+            used.release(base);
+            let name = used.reserve(&format!("{base}.{ext}"));
             entry["savedPath"] = json!(crate::cli::paths::normalized(self.dir.join(name)));
         }
         let bytes = Download::Named(text(entry, "savedPath").into())
@@ -367,10 +364,8 @@ impl Export<'_> {
                 } else {
                     attachment_tail(f)?.unwrap_or("attachment")
                 };
-                let base = unique(
-                    &crate::attachment::message_filename(time, who, name),
-                    &mut self.files.used.lock().unwrap(),
-                );
+                let filename = crate::attachment::message_filename(time, who, name);
+                let base = self.files.used.lock().unwrap().reserve(&filename);
                 let mut entry = json!({"messageName":m["name"],"createTime":time,"sender":who});
                 if let Some(email) = nonempty(&m["sender"], "email") {
                     entry["senderEmail"] = email.into();

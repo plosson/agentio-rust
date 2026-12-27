@@ -12,7 +12,9 @@ const parent='1704067201.100000',old='1704060000.000100';
 const reply={user:'U02',ts:'1704067202.000001',thread_ts:parent,text:'Hi <@U01|old>\n<#C01> <!here>'};
 const original={user:'U01',ts:parent,text:'<https://a.com|link> &amp; <!subteam^S123|@ops> &lt;ok&gt;',reply_count:2,
   files:[{id:'F000001',mode:'hosted',name:'../File, one.txt',size:10,mimetype:'text/plain'},
-    {id:'F000002',name:'../file, one.TXT',mode:'tombstone'},{id:'F000003',mode:'external',title:'elsewhere'}]};
+    {id:'F000002',name:'../file, one.TXT',mode:'tombstone'},{id:'F000003',mode:'external',title:'elsewhere'},
+    {id:'F000005',name:'../file, one (3).txt'},{id:'F000006',name:'../FILE, ONE.txt'},
+    {id:'F000007',name:'a "quoted"\nfile.pdf',size:1e-7}]};
 const calls:any[]=[];
 globalThis.fetch=async (url,options)=>{
   const method=String(url).split('/').pop();
@@ -52,4 +54,4 @@ for(const raw of [false,true]){
   cases.push({raw,calls:calls.splice(0),result,output:lines.join('\n')});
 }
 const manifest=await exportSlackAttachments(client,cases[0].result,{dryRun:true,outDir:root});
-console.log(JSON.stringify({cases,entries:manifest.entries,csv:await Bun.file(manifest.manifestCsv).text()}));
+console.log(JSON.stringify({cases,json:await Bun.file(manifest.manifestJson).text(),csv:await Bun.file(manifest.manifestCsv).text()}));

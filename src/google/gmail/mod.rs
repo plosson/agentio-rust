@@ -1,10 +1,9 @@
 use super::*;
-use crate::attachment::{safe, unique};
+use crate::attachment::{AttachmentNames, safe};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as URL64},
 };
-use std::collections::HashSet;
 use std::{fs, path::Path};
 mod batch;
 mod compose;
@@ -258,13 +257,13 @@ fn download(client: &Client, a: &Args, parts: &[&Value]) -> Result<()> {
     if multiple {
         println!("Downloading {} attachment(s)...\n", selected.len());
     }
-    let mut used = HashSet::new();
+    let mut used = AttachmentNames::default();
     // Resolve every sender-supplied filename before writing the first file.
     let planned = selected
         .into_iter()
         .map(|(name, size)| {
             let file = crate::attachment::filename(name)?;
-            let dest = dir.join(unique(&safe(file, false), &mut used));
+            let dest = dir.join(used.reserve(&safe(file, false)));
             Ok((file, size, dest))
         })
         .collect::<Result<Vec<_>>>()?;

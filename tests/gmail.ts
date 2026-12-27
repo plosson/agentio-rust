@@ -53,6 +53,8 @@ const encodings=["/w","_x"," / w = =","ab-+","YQ==!","YQ!","abcde","Y Q\r\n","!?
 // Invalid parts after a valid file must not cause a partial download.
 const first=file("first.txt","first");
 const payloads:Record<string,unknown>={
+  collisions:{parts:["File.txt","file (2).TXT","file.txt","FILE.TXT","file (2).txt","file (3).txt"]
+    .map((name,i)=>file(name,"collision-"+i))},
   typedHeaders:{headers:[{name:"Subject",value:123},{name:"From",value:["A","B"]},{name:"Date",value:true},{name:"To",value:"\ufeffa@example.org, b@example.org"}]},
   mixedLabels:{},invalidLabels:{},
   nestedNull:{parts:[first,{parts:[null]}]},

@@ -1,7 +1,7 @@
 //! Naming and output rules for downloaded files.
 use crate::cli::{Error, Result, js_json, js_label, js_space, paths};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
@@ -74,17 +74,59 @@ pub(crate) fn message_filename(time: &str, sender: &str, filename: &str) -> Stri
     format!("{date}_{}_{}", safe(sender, true), safe(filename, false))
 }
 
-pub(crate) fn unique(base: &str, used: &mut HashSet<String>) -> String {
-    let mut name = base.to_owned();
-    let mut n = 2;
-    while !used.insert(name.to_lowercase()) {
-        name = match base.rsplit_once('.') {
-            Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
-            _ => format!("{base} ({n})"),
-        };
-        n += 1;
+/// Names are reserved in message order, even during concurrent downloads.
+/// Keep the next suffix per collision pattern so a batch of identical names
+/// does not have to probe every preceding name again.
+#[derive(Default)]
+pub(crate) struct AttachmentNames {
+    used: HashSet<String>,
+    next: HashMap<String, usize>,
+}
+
+fn parts(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
     }
-    name
+}
+
+impl AttachmentNames {
+    pub fn reserve(&mut self, base: &str) -> String {
+        if self.used.insert(base.to_lowercase()) {
+            return base.to_owned();
+        }
+        let (stem, ext) = parts(base);
+        // Lowercase the whole candidate. A suffix can change contextual
+        // Unicode casing, for instance a Greek sigma before the extension.
+        let key = format!("{stem} (2){ext}").to_lowercase();
+        let next = self.next.entry(key).or_insert(2);
+        loop {
+            let name = format!("{stem} ({next}){ext}");
+            *next += 1;
+            if self.used.insert(name.to_lowercase()) {
+                return name;
+            }
+        }
+    }
+
+    /// Drive may supply the export extension after a provisional name
+    /// was reserved. Reopen any gap, including an explicit "file (2).txt".
+    pub fn release(&mut self, name: &str) -> bool {
+        let lower = name.to_lowercase();
+        if !self.used.remove(&lower) {
+            return false;
+        }
+        let (stem, ext) = parts(&lower);
+        if let Some((base, suffix)) = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" ("))
+            && let Ok(n) = suffix.parse::<usize>()
+            && n >= 2
+            && n.to_string() == suffix
+            && let Some(next) = self.next.get_mut(&format!("{base} (2){ext}"))
+        {
+            *next = (*next).min(n);
+        }
+        true
+    }
 }
 
 pub(crate) use paths::file_error;
@@ -156,13 +198,20 @@ pub(crate) fn write_staged(path: &Path, mut source: impl std::io::Read) -> Resul
 /// Callers using Bun.write go through save() to create any missing parents.
 /// Stage privately so file creation honors the umask without exposing partial data.
 pub(crate) fn save_in_existing_dir(path: &Path, mut source: impl std::io::Read) -> Result<u64> {
+    save_with(path, |dest| std::io::copy(&mut source, dest))
+}
+
+fn save_with<T>(
+    path: &Path,
+    emit: impl FnOnce(&mut std::fs::File) -> std::io::Result<T>,
+) -> Result<T> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let open = |e| file_error(path, "open", e);
     let write =
         |e| crate::services::body_disconnect(&e).unwrap_or_else(|| file_error(path, "write", e));
     let dir = paths::output_parent(path).map_err(open)?;
     let (_staging, mut tmp) = stage_media(dir).map_err(open)?;
-    let n = std::io::copy(&mut source, &mut tmp).map_err(write)?;
+    let n = emit(tmp.as_file_mut()).map_err(write)?;
     tmp.as_file().sync_all().map_err(write)?;
     let tmp = match tmp.persist_noclobber(path) {
         Ok(_) => return Ok(n),
@@ -201,23 +250,44 @@ pub(crate) fn manifests(
     columns: &[&str],
     entries: Vec<Value>,
 ) -> Result<(PathBuf, PathBuf)> {
-    let mut body = format!("{}\n", columns.join(","));
-    for entry in &entries {
-        body.push_str(
-            &columns
-                .iter()
-                .map(|k| csv(&entry[*k]))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-        body.push('\n');
-    }
+    use std::io::{BufWriter, Write};
     let jsonfile = paths::normalized(dir.join("manifest.json"));
     let csvfile = paths::normalized(dir.join("manifest.csv"));
-    let mut json = js_json(&Value::Array(entries), true).into_bytes();
-    json.push(b'\n');
-    save(&jsonfile, json.as_slice())?;
-    save(&csvfile, body.as_bytes())?;
+    // Retain manifest order, including failed transfers. Only materialize
+    // one encoded row at a time and publish each completed file privately.
+    ensure_parent(&jsonfile)?;
+    save_with(&jsonfile, |file| {
+        let mut out = BufWriter::new(file);
+        out.write_all(b"[")?;
+        for (i, entry) in entries.iter().enumerate() {
+            if i != 0 {
+                out.write_all(b",")?;
+            }
+            for line in js_json(entry, true).lines() {
+                write!(out, "\n  {line}")?;
+            }
+        }
+        if !entries.is_empty() {
+            out.write_all(b"\n")?;
+        }
+        out.write_all(b"]\n")?;
+        out.flush()
+    })?;
+    ensure_parent(&csvfile)?;
+    save_with(&csvfile, |file| {
+        let mut out = BufWriter::new(file);
+        writeln!(out, "{}", columns.join(","))?;
+        for entry in entries {
+            for (i, key) in columns.iter().enumerate() {
+                if i != 0 {
+                    out.write_all(b",")?;
+                }
+                out.write_all(csv(&entry[*key]).as_bytes())?;
+            }
+            out.write_all(b"\n")?;
+        }
+        out.flush()
+    })?;
     Ok((jsonfile, csvfile))
 }
 
@@ -313,4 +383,55 @@ fn downloaded_names_do_not_follow_local_links() {
     fs::hard_link(&file, &link).unwrap();
     Download::Explicit(link).write(&b"new"[..]).unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"new");
+}
+
+#[test]
+#[ignore = "uses the pinned Bun source in Docker"]
+fn compare_bun_attachment_names() {
+    let output = std::process::Command::new("bun")
+        .arg("tests/attachment-names.ts")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events: Vec<(Option<String>, String)> = serde_json::from_slice(&output.stdout).unwrap();
+    let mut used = AttachmentNames::default();
+    for (i, (base, name)) in events.into_iter().enumerate() {
+        match base {
+            Some(base) => assert_eq!(used.reserve(&base), name, "event {i}"),
+            None => assert!(used.release(&name)),
+        }
+    }
+}
+
+#[test]
+fn repeated_attachment_names() {
+    let mut used = AttachmentNames::default();
+    let start = std::time::Instant::now();
+    for i in 1..=10000 {
+        let name = used.reserve("2026-03-04_Team_report.pdf");
+        if i > 1 {
+            assert_eq!(name, format!("2026-03-04_Team_report ({i}).pdf"));
+        }
+    }
+    eprintln!("10,000 repeated attachment names: {:?}", start.elapsed());
+}
+
+#[test]
+fn empty_manifests_and_failed_writes() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let (json, csv) = manifests(dir.path(), &["name", "size"], Vec::new()).unwrap();
+    assert_eq!(std::fs::read_to_string(&json).unwrap(), "[]\n");
+    assert_eq!(std::fs::read_to_string(csv).unwrap(), "name,size\n");
+    let result: Result<()> = save_with(&json, |file| {
+        file.write_all(b"[")?;
+        Err(std::io::Error::other("interrupted manifest"))
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_to_string(json).unwrap(), "[]\n");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::attachment::{Download, filename, mkdir, safe, unique};
+use crate::attachment::{AttachmentNames, Download, filename, mkdir, safe};
 use std::path::{Path, PathBuf};
 
 pub(super) fn file(f: &Value) -> Value {
@@ -157,7 +157,7 @@ fn visit_files<'a>(
     mut visit: impl FnMut(&'a Value, PathBuf, Value),
 ) -> Result<(usize, usize)> {
     let (mut scan, mut with) = (0, 0);
-    let mut used = HashSet::new();
+    let mut used = AttachmentNames::default();
     for c in items(data, "conversations") {
         for m in items(c, "messages")
             .iter()
@@ -181,7 +181,7 @@ fn visit_files<'a>(
             for f in files {
                 let base =
                     crate::attachment::message_filename(&time, sender, filename(&f["name"])?);
-                let name = unique(&base, &mut used);
+                let name = used.reserve(&base);
                 let path = absolute.join(name);
                 let mut e = json!({"conversationId":c["id"],"conversation":c["name"],"messageTs":m["ts"],"time":time});
                 for k in ["user", "userName", "realName", "permalink"] {

@@ -79,10 +79,7 @@ fn compare_bun() {
             }
             assert!(!attachments::export(&api, &args, &result).unwrap());
             let read = |name| std::fs::read_to_string(dir.path().join(name)).unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&read("manifest.json")).unwrap(),
-                expected["entries"]
-            );
+            assert_eq!(read("manifest.json"), expected["json"]);
             assert_eq!(read("manifest.csv"), expected["csv"]);
         }
     }
