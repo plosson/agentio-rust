@@ -18,6 +18,21 @@ fn validate_label(label: &Value) -> Result<()> {
     require_field(&label["name"], "label name")
 }
 
+fn save_label(
+    client: &Client,
+    method: &str,
+    path: &str,
+    body: Value,
+    operation: &str,
+) -> Result<Value> {
+    let failed = |e| mail_error(e, None, operation);
+    let label = client
+        .request_decoded(method, path, body, SdkFields::Object(&["id", "name"]))
+        .map_err(|(_, _, e)| failed(e))?;
+    validate_label(&label).map_err(failed)?;
+    Ok(label)
+}
+
 fn name_text(row: &Value) -> Cow<'_, str> {
     row["name"]
         .as_str()
@@ -26,8 +41,8 @@ fn name_text(row: &Value) -> Cow<'_, str> {
 }
 
 fn all_labels(client: &Client) -> Result<Vec<Value>> {
-    let data = fetch(client, "/labels", None)?;
     let failed = |e| mail_error(e, None, "Gmail API error");
+    let data = View::Labels.get(client, "/labels").map_err(failed)?;
     let mut all = response::rows(
         &data,
         "labels",
@@ -356,12 +371,8 @@ fn delete_many(client: &Client, a: &Args, draft: bool) -> Result<()> {
 fn read_filters(client: &Client, id: Option<&str>) -> Result<Value> {
     let failed = |e| mail_error(e, None, "Gmail API error");
     if let Some(id) = id {
-        let filter = client
-            .request(
-                "GET",
-                &format!("/settings/filters/{}", enc(id)),
-                Value::Null,
-            )
+        let filter = View::Filter
+            .get(client, &format!("/settings/filters/{}", enc(id)))
             .map_err(|e| {
                 if e.0 == "NOT_FOUND" {
                     Error("NOT_FOUND", format!("Filter not found: {id}"))
@@ -372,7 +383,9 @@ fn read_filters(client: &Client, id: Option<&str>) -> Result<Value> {
         validate_filter(&filter).map_err(failed)?;
         return Ok(filter);
     }
-    let data = fetch(client, "/settings/filters", None)?;
+    let data = View::Filters
+        .get(client, "/settings/filters")
+        .map_err(failed)?;
     response::rows(
         &data,
         "filter",
@@ -389,9 +402,13 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
         "archive" | "label" => return batch::run(Some(client), a, op),
         "filters delete" | "draft delete" => return delete_many(client, a, op == "draft delete"),
         "labels create" => {
-            let l=client.request("POST","/labels",json!({"name":a.arg(0)?,"messageListVisibility":"show","labelListVisibility":"labelShow"}))
-                .map_err(|e|mail_error(e,None,"Failed to create label"))?;
-            validate_label(&l).map_err(|e| mail_error(e, None, "Failed to create label"))?;
+            let l = save_label(
+                client,
+                "POST",
+                "/labels",
+                json!({"name":a.arg(0)?,"messageListVisibility":"show","labelListVisibility":"labelShow"}),
+                "Failed to create label",
+            )?;
             println!(
                 "Created label: {}\nID: {}",
                 js_field(&l, "name"),
@@ -403,12 +420,13 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
             let criteria = criteria(a)?;
             let action = actions(client, a)?;
             let created = client
-                .request(
+                .request_decoded(
                     "POST",
                     "/settings/filters",
                     json!({"criteria":criteria,"action":action}),
+                    SdkFields::Gmail(View::Filter),
                 )
-                .map_err(|e| mail_error(e, None, "Failed to create filter"))?;
+                .map_err(|(_, _, e)| mail_error(e, None, "Failed to create filter"))?;
             validate_filter(&created)
                 .map_err(|e| mail_error(e, None, "Failed to create filter"))?;
             (created, all_labels(client)?)
@@ -467,10 +485,13 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                     .map_err(|e| mail_error(e, None, "Failed to delete label"))?;
                 println!("Deleted label: {name} ({id})");
             } else {
-                let l = client
-                    .request("PATCH", &path, json!({"name":a.arg(1)?}))
-                    .map_err(|e| mail_error(e, None, "Failed to rename label"))?;
-                validate_label(&l).map_err(|e| mail_error(e, None, "Failed to rename label"))?;
+                let l = save_label(
+                    client,
+                    "PATCH",
+                    &path,
+                    json!({"name":a.arg(1)?}),
+                    "Failed to rename label",
+                )?;
                 println!(
                     "Renamed label: {} -> {}\nID: {}",
                     a.arg(0)?,

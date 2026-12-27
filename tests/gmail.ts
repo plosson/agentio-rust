@@ -44,7 +44,7 @@ async function pairReads(){
 const encoded=(s:string)=>Buffer.from(s).toString("base64url");
 // Simulate provider metadata outside serde_json's number range at any depth.
 let extraProfile=false;
-const withMetadata=(data:unknown)=>new Response(JSON.stringify(data).replaceAll('"@extra@"',nestedJson),{headers:{"content-type":"application/json"}});
+const withMetadata=(data:unknown,status=200)=>new Response(JSON.stringify(data).replaceAll('"@extra@"',nestedJson),{status,headers:{"content-type":"application/json"}});
 const headers=Object.entries({From:"Ada",To:"one@example.org,two@example.org",Cc:"Bob,   Pat",Subject:"First",Date:"Today"}).map(([name,value])=>({name,value}));
 headers.push({name:"SUBJECT",value:"Revised"},{name:"subject",value:""});
 const part=(mimeType:string,data:string)=>({mimeType,body:{data:encoded(data)}});
@@ -100,6 +100,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(slow)await holdRead();
     return Response.json({error:{message:slow?"Delayed failure":"First failure"}},{status:403});
   }
+  if(path.endsWith("/gone-filter"))return withMetadata({error:{code:404,message:"Rule gone",details:"@extra@"}},400);
+  if(path.endsWith("/denied-filter"))return withMetadata({error:{message:"Filter is managed",details:"@extra@"}},403);
   if(path.includes("/missing")||path.includes("/locked")||u.searchParams.get("q")==="bad")
     return Response.json({error:{message:"Fixture failure"}},{status:path.includes("/missing")?404:403});
   if(path.endsWith("/noid"))return Response.json({threadId:"first"});
@@ -191,19 +193,21 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(path.endsWith("/threads/eee"))return Response.json({});
   if(req.method==="DELETE")return new Response(null,{status:204});
-  if(path.endsWith("/labels") && req.method==="GET" && labelResponse!==undefined)return Response.json(labelResponse);
+  if(path.endsWith("/labels") && req.method==="GET" && labelResponse!==undefined)return withMetadata(labelResponse);
   if(path.endsWith("/labels") && req.method==="GET")return Response.json({labels:[
     {id:"L1",name:"Urgent",type:"user"},{id:"INBOX",name:"INBOX",type:"system"},{id:"L2",name:"Projects"},
     {id:"L3",name:"Équipe",type:"user"},{id:"L4",name:"École",type:"user"},{id:"L5",name:"école",type:"user"}
   ]});
+  if(path.includes("/labels") && body?.name==="Metadata")return withMetadata({id:"L1",...body,extra:"@extra@"});
   if(path.includes("/labels"))return Response.json({id:"L1",...body});
   if(path.includes("/settings/filters")){
-    if(filterResponse!==undefined)return Response.json(filterResponse);
+    if(filterResponse!==undefined)return withMetadata(filterResponse);
     const f={id:"rule",criteria:{from:"ada",to:"bob",subject:"hi",query:"has:star",negatedQuery:"spam",hasAttachment:true,excludeChats:true,sizeComparison:"smaller",size:0},action:{addLabelIds:["L1","unknown"],removeLabelIds:["INBOX"],forward:"a@example.org"}};
     return Response.json(body?{id:"new",...body}:path.endsWith("/filters")?{filter:[f,{id:"x"}]}:f);
   }
   if(path.includes("/threads/"))return Response.json({messages:path.endsWith("/single")?[{id:"one"},{}]:[{id:"one"},{id:"two"}]});
   if(path.endsWith("/batchModify") && calls.length===1){
+    if(body.ids.includes("meta-retry"))return withMetadata({error:{message:"Busy",code:429,details:"@extra@"}},400);
     for(const [id,code] of Object.entries({grpc:5,zero:0,unusual:600,astext:"403"})){
       if(body.ids.includes(id))return Response.json({error:{code,message:"Temporary failure"}},{status:503});
     }
@@ -253,6 +257,27 @@ async function check(args:string[],options:Parameters<typeof compareGoogle>[4]={
   count++;
 }
 try{
+  labelResponse={labels:[
+    {id:"INBOX",type:"system",name:"INBOX"},{id:"L1",type:"user",name:"Urgent",color:"@extra@"}
+  ]};
+  for(const args of [
+    ["labels","list"],["labels","rename","urgent","Metadata"],["labels","delete","urgent"],
+    ["labels","delete","inbox"],["label","one","two","--apply","urgent","--remove","inbox"]
+  ])await check(args);
+  const rule={id:"rule",criteria:{query:"is:starred",size:0,sizeComparison:"smaller",extra:"@extra@"},
+    action:{addLabelIds:["L1","unknown"],removeLabelIds:["INBOX"],forward:"a@example.org",extra:"@extra@"}};
+  filterResponse={filter:[rule,{id:"second"}]};
+  await check(["filters","list"]);
+  filterResponse=rule;
+  await check(["filters","get","rule"]);
+  await check(["filters","create","--query","is:starred","--apply","urgent","--remove","inbox"]);
+  labelResponse={labels:[{id:"L1",name:"Urgent",extra:"@extra@"},{name:"No ID"}]};
+  await check(["label","one","--apply","urgent"]);
+  labelResponse=filterResponse=undefined;
+  await check(["labels","create","Metadata"]);
+  await check(["filters","get","gone-filter"]);
+  await check(["filters","delete","gone-filter","denied-filter","last"]);
+  await check(["archive","meta-retry","two","--max-retries","1"]);
   await check(["draft","metadata","--to","ada@example.org","--subject","Update","--body","Here"]);
   for(const op of ["send","draft"])await check([op,"--reply-to","abcd01","--body","Reply"]);
   await check(["label","abcd01","--thread","--apply","urgent"]);

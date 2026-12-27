@@ -3,7 +3,6 @@
 // list shapes, header order and duplicates for the normal Gmail validators.
 use super::*;
 use response::RawObject;
-use serde_json::value::RawValue;
 
 #[derive(Clone, Copy)]
 pub(in crate::google) enum View {
@@ -18,6 +17,9 @@ pub(in crate::google) enum View {
     Reply,
     ThreadLabels,
     ThreadIds,
+    Labels,
+    Filters,
+    Filter,
 }
 
 impl View {
@@ -42,33 +44,6 @@ impl View {
         SdkFields::Gmail(self).select(object, keys)
     }
 
-    fn object(
-        self,
-        raw: &RawValue,
-        project: impl FnOnce(&RawObject<'_>) -> Result<Value>,
-    ) -> Result<Value> {
-        if !raw.get().starts_with('{') {
-            return parse_bounded(raw.get().as_bytes()).map_err(|_| self.invalid());
-        }
-        let fields = serde_json::from_str(raw.get()).map_err(|_| self.invalid())?;
-        project(&fields)
-    }
-
-    fn rows(
-        self,
-        raw: &RawValue,
-        project: impl Fn(&RawObject<'_>) -> Result<Value>,
-    ) -> Result<Value> {
-        if !raw.get().starts_with('[') {
-            return parse_bounded(raw.get().as_bytes()).map_err(|_| self.invalid());
-        }
-        let rows: Vec<&RawValue> = serde_json::from_str(raw.get()).map_err(|_| self.invalid())?;
-        rows.into_iter()
-            .map(|row| self.object(row, &project))
-            .collect::<Result<Vec<_>>>()
-            .map(Value::Array)
-    }
-
     fn part(self, part: &RawObject<'_>, depth: usize) -> Result<Value> {
         // Each MIME level adds a parts array and an object.
         if depth >= 256 {
@@ -83,13 +58,14 @@ impl View {
             && !matches!(self, Self::Attachments)
             && let Some(headers) = part.get("headers")
         {
-            result["headers"] = self.rows(headers, |h| self.select(h, &["name", "value"]))?;
+            result["headers"] =
+                SdkFields::Gmail(self).rows(headers, |h| self.select(h, &["name", "value"]))?;
         }
         if !matches!(self, Self::Full | Self::Raw | Self::Attachments) {
             return Ok(result);
         }
         if let Some(raw) = part.get("body").filter(|v| v.get().starts_with('{')) {
-            result["body"] = self.object(raw, |body| {
+            result["body"] = SdkFields::Gmail(self).object(raw, |body| {
                 let mut selected = self.select(body, &["attachmentId"])?;
                 if !matches!(self, Self::Attachments)
                     && js_truthy(&selected["attachmentId"])
@@ -112,7 +88,8 @@ impl View {
             })?;
         }
         if let Some(parts) = part.get("parts") {
-            result["parts"] = self.rows(parts, |child| self.part(child, depth + 1))?;
+            result["parts"] =
+                SdkFields::Gmail(self).rows(parts, |child| self.part(child, depth + 1))?;
         }
         Ok(result)
     }
@@ -128,13 +105,40 @@ impl View {
             Self::Metadata => &["id", "threadId", "labelIds", "snippet"],
             Self::Raw => &["id", "threadId", "labelIds", "raw"],
             Self::Full => &["id", "threadId", "labelIds"],
-            Self::Attachment => unreachable!(),
+            Self::Attachment | Self::Labels | Self::Filter | Self::Filters => unreachable!(),
         };
         let mut message = self.select(object, keys)?;
         if let Some(payload) = object.get("payload") {
-            message["payload"] = self.object(payload, |part| self.part(part, 0))?;
+            message["payload"] =
+                SdkFields::Gmail(self).object(payload, |part| self.part(part, 0))?;
         }
         Ok(message)
+    }
+
+    fn filter(self, object: &RawObject<'_>) -> Result<Value> {
+        let mut result = self.select(object, &["id"])?;
+        for (name, keys) in [
+            (
+                "criteria",
+                &[
+                    "from",
+                    "to",
+                    "subject",
+                    "query",
+                    "negatedQuery",
+                    "hasAttachment",
+                    "excludeChats",
+                    "size",
+                    "sizeComparison",
+                ][..],
+            ),
+            ("action", &["addLabelIds", "removeLabelIds", "forward"][..]),
+        ] {
+            if let Some(raw) = object.get(name) {
+                result[name] = SdkFields::Gmail(self).object(raw, |row| self.select(row, keys))?;
+            }
+        }
+        Ok(result)
     }
 
     pub(in crate::google) fn recover(self, object: &RawObject<'_>) -> Result<Value> {
@@ -145,7 +149,7 @@ impl View {
                     result = self.select(object, &["resultSizeEstimate", "nextPageToken"])?;
                 }
                 if let Some(rows) = object.get("messages") {
-                    result["messages"] = self.rows(rows, |m| self.message(m))?;
+                    result["messages"] = SdkFields::Gmail(self).rows(rows, |m| self.message(m))?;
                 }
             }
             Self::Draft | Self::DraftReceipt => {
@@ -153,9 +157,23 @@ impl View {
                     result = self.select(object, &["id"])?;
                 }
                 if let Some(message) = object.get("message") {
-                    result["message"] = self.object(message, |m| self.message(m))?;
+                    result["message"] =
+                        SdkFields::Gmail(self).object(message, |m| self.message(m))?;
                 }
             }
+            Self::Labels => {
+                if let Some(labels) = object.get("labels") {
+                    result["labels"] = SdkFields::Gmail(self)
+                        .rows(labels, |row| self.select(row, &["id", "name", "type"]))?;
+                }
+            }
+            Self::Filters => {
+                if let Some(filters) = object.get("filter") {
+                    result["filter"] =
+                        SdkFields::Gmail(self).rows(filters, |row| self.filter(row))?;
+                }
+            }
+            Self::Filter => return self.filter(object),
             Self::Attachment => return self.select(object, &["data"]),
             _ => return self.message(object),
         }

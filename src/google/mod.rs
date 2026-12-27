@@ -211,13 +211,6 @@ impl<'a> Client<'a> {
             } else {
                 32 * 1024 * 1024
             };
-            // Error envelopes always need the full SDK decoder, even when
-            // the successful lookup only reads a subset of the fields.
-            let fields = if status.is_success() {
-                fields
-            } else {
-                SdkFields::All
-            };
             let data = match read_sdk_fields(reply, limit, fields) {
                 Ok(data) if status.is_success() => data,
                 Ok(data) => api_error_data(status.as_u16(), data, token),
@@ -432,6 +425,12 @@ fn read_sdk_fields(
     limit: u64,
     fields: SdkFields<'_>,
 ) -> Result<Value> {
+    // Error responses use the SDK error schema regardless of the operation.
+    let fields = if reply.status().is_success() {
+        fields
+    } else {
+        SdkFields::ErrorEnvelope
+    };
     match sdk_payload_with_fields(reply, limit, fields)? {
         // Only a decoded object can establish that a replacement is safe.
         // Leave JSON null to the service's existing missing-object checks.
@@ -543,6 +542,8 @@ fn transfer_errors_hide_reflected_credentials() {
         "Access denied for a%2Bb%2Fc",
         r#"{"error":{"errors":[{"message":"a%2Bb%2Fc"}]}}"#,
         r#"{"error":"a+b/c"}"#,
+        r#"{"error":{"details":1e400,"message":"denied a\u002bb/c"}}"#,
+        r#"{"error":{"errors":[{"meta":1e400,"message":"a%2Bb%2Fc"}]}}"#,
         r#"{"error":{"message":"denied a\u002bb\/c"}}"#,
     ] {
         let reply = ureq::http::Response::builder()

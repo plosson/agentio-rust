@@ -1,6 +1,7 @@
 // Bun exposes the failing property or callback in SDK response errors.
 // Keep these as provider failures so the caller adds its operation context.
 use super::*;
+use serde_json::value::RawValue;
 
 pub(super) fn present(row: &Value, expression: &str) -> Result<()> {
     if row.is_null() {
@@ -81,6 +82,7 @@ pub(super) fn preview(value: &Value, limit: usize, expression: &str) -> Result<S
 #[derive(Clone, Copy)]
 pub(super) enum SdkFields<'a> {
     All,
+    ErrorEnvelope,
     Object(&'a [&'a str]),
     Gmail(gmail::View),
     Inspection(fn(&str) -> Option<Value>),
@@ -91,7 +93,7 @@ pub(super) enum SdkFields<'a> {
     },
 }
 
-pub(super) type RawObject<'a> = std::collections::HashMap<String, &'a serde_json::value::RawValue>;
+pub(super) type RawObject<'a> = std::collections::HashMap<String, &'a RawValue>;
 
 impl SdkFields<'_> {
     pub(super) fn decode_error(self) -> Error {
@@ -117,8 +119,53 @@ impl SdkFields<'_> {
         Ok(data)
     }
 
+    pub(super) fn object(
+        self,
+        raw: &RawValue,
+        project: impl FnOnce(&RawObject<'_>) -> Result<Value>,
+    ) -> Result<Value> {
+        if !raw.get().starts_with('{') {
+            return parse_bounded(raw.get().as_bytes()).map_err(|_| self.decode_error());
+        }
+        let fields = serde_json::from_str(raw.get()).map_err(|_| self.decode_error())?;
+        project(&fields)
+    }
+
+    pub(super) fn rows(
+        self,
+        raw: &RawValue,
+        project: impl Fn(&RawObject<'_>) -> Result<Value>,
+    ) -> Result<Value> {
+        if !raw.get().starts_with('[') {
+            return parse_bounded(raw.get().as_bytes()).map_err(|_| self.decode_error());
+        }
+        let rows: Vec<&RawValue> =
+            serde_json::from_str(raw.get()).map_err(|_| self.decode_error())?;
+        rows.into_iter()
+            .map(|row| self.object(row, &project))
+            .collect::<Result<Vec<_>>>()
+            .map(Value::Array)
+    }
+
+    // Keep service codes, messages and permission reasons even when the
+    // provider includes unrelated diagnostic data beyond the decoder's range.
+    fn error_envelope(self, object: &RawObject<'_>) -> Result<Value> {
+        let mut data = json!({});
+        if let Some(raw) = object.get("error") {
+            data["error"] = self.object(raw, |error| {
+                let mut selected = self.select(error, &["code", "message"])?;
+                if let Some(details) = error.get("errors") {
+                    selected["errors"] = self.rows(details, |detail| {
+                        self.select(detail, &["message", "reason"])
+                    })?;
+                }
+                Ok(selected)
+            })?;
+        }
+        Ok(data)
+    }
+
     pub(super) fn recover(self, text: &str) -> Result<Option<Value>> {
-        use serde_json::value::RawValue;
         if matches!(self, Self::All) || !text.trim_start().starts_with('{') {
             return Ok(None);
         }
@@ -135,6 +182,7 @@ impl SdkFields<'_> {
         };
         let (key, columns, fields) = match self {
             Self::All | Self::Inspection(_) => return Ok(None),
+            Self::ErrorEnvelope => return self.error_envelope(&object).map(Some),
             Self::Object(keys) => return self.select(&object, keys).map(Some),
             Self::Gmail(view) => return view.recover(&object).map(Some),
             Self::Rows {
@@ -147,28 +195,7 @@ impl SdkFields<'_> {
         let Some(raw) = object.get(key) else {
             return Ok(Some(data));
         };
-        if !raw.get().starts_with('[') {
-            // Preserve each service's own null and malformed-list handling.
-            data[key] = parse_bounded(raw.get().as_bytes()).map_err(|_| self.decode_error())?;
-            return Ok(Some(data));
-        }
-        // RawValue validates each complete row without materializing unused
-        // metadata. Retain duplicates and reject the entire snapshot if even
-        // one of the selected fields cannot be decoded.
-        let rows =
-            serde_json::from_str::<Vec<&RawValue>>(raw.get()).map_err(|_| self.decode_error())?;
-        let mut projected = Vec::with_capacity(rows.len());
-        for row in rows {
-            let item = if row.get().starts_with('{') {
-                let item = serde_json::from_str::<RawObject<'_>>(row.get())
-                    .map_err(|_| self.decode_error())?;
-                self.select(&item, columns)?
-            } else {
-                parse_bounded(row.get().as_bytes()).map_err(|_| self.decode_error())?
-            };
-            projected.push(item);
-        }
-        data[key] = Value::Array(projected);
+        data[key] = self.rows(raw, |row| self.select(row, columns))?;
         Ok(Some(data))
     }
 }

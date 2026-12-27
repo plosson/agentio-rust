@@ -1,3 +1,4 @@
+import {nestedJson} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {mock} from "bun:test";
 import {mkdtempSync} from "node:fs";
@@ -69,6 +70,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.endsWith("/parallel-denied/comments"))return Response.json({error:{message:"Cannot inspect comments"}},{status:403});
   }
   if(path.endsWith("/missing"))return Response.json({error:{message:"not found"}},{status:404});
+  if(path.endsWith("/nested-denial"))return new Response(
+    '{"error":{"message":"denied","errors":[{"reason":"insufficientFilePermissions","extra":'+nestedJson+'}]}}',
+    {status:403,headers:{"content-type":"application/json"}});
   if(path.endsWith("/old")||path.endsWith("/viewer")){
     const reason=path.endsWith("/old")?"appNotAuthorizedToFile":"insufficientFilePermissions";
     return Response.json({error:{message:"denied",errors:[{reason}]}},{status:403});
@@ -248,7 +252,7 @@ try{
     ["update","https://docs.google.com/document/d/work/edit?tab=t.0","--content",sample],
     ["update","work","--content","","--force"],
     ["update","work","--content","☕","--title",""],
-    ...["viewer","old","missing","limited"].map(id=>["update",id,"--content","New","--force"]),
+    ...["viewer","old","nested-denial","missing","limited"].map(id=>["update",id,"--content","New","--force"]),
   ])await check(args);
   for(const args of [
     ["update","work","--content","\ufeff "],

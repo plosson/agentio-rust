@@ -103,12 +103,6 @@ fn message_ids(message: &Value) -> Result<()> {
     require_field(&message["threadId"], "thread ID")
 }
 
-fn fetch(client: &Client, path: &str, id: Option<&str>) -> Result<Value> {
-    client
-        .request("GET", path, Value::Null)
-        .map_err(|e| mail_error(e, id, "Gmail API error"))
-}
-
 // Both thread expansion and search iterate the SDK response. Validate each
 // entry as it is consumed, since a search may stop partway through a page.
 fn message_rows(data: &Value) -> Result<&[Value]> {
