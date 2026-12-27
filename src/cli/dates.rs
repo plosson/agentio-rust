@@ -61,6 +61,15 @@ pub(crate) fn option(raw: &str, flag: &str) -> super::Result<i64> {
 /// Imported timestamps and provider results may use legacy calendar dates
 /// or the string emitted by JavaScript Date.toString().
 pub(crate) fn date_millis(raw: &str) -> Option<i64> {
+    // A space-separated clock or trailing Z on a calendar date triggers
+    // Bun's legacy month/day and two-digit year rules, even for 00xx.
+    let trimmed = raw.trim_matches(super::js_space);
+    if trimmed.starts_with("00")
+        && !trimmed.contains(['T', 't'])
+        && (trimmed.contains(' ') || trimmed.ends_with(['Z', 'z']) || trimmed != raw)
+    {
+        return legacy_time(raw);
+    }
     absolute_time(raw).or_else(|| legacy_time(raw))
 }
 
@@ -87,6 +96,32 @@ fn legacy_time(raw: &str) -> Option<i64> {
     {
         // JavaScript trusts the calendar fields even if the weekday differs.
         input = rest;
+    }
+    // A legacy clock may come first, with its own meridiem and zone.
+    // Normalize the order once so both forms share validation and DST rules.
+    let reordered;
+    if let Some((clock, mut rest)) = input.split_once(' ')
+        && clock
+            .split_once(':')
+            .is_some_and(|(h, _)| decimal(h, 2).is_some())
+    {
+        if let Some((marker, tail)) = rest.split_once(' ')
+            && (marker.eq_ignore_ascii_case("am") || marker.eq_ignore_ascii_case("pm"))
+        {
+            rest = tail;
+        }
+        if let Some((zone, tail)) = rest.split_once(' ')
+            && legacy_offset(zone, false).is_some()
+        {
+            rest = tail;
+        }
+        let prefix = input.strip_suffix(rest)?.trim_end();
+        let (calendar, zone) = legacy_zone(rest);
+        reordered = match zone {
+            Some(zone) => format!("{calendar} {prefix} {zone}"),
+            None => format!("{calendar} {prefix}"),
+        };
+        input = &reordered;
     }
     // Unix asctime and similar formats put the year after the time zone.
     let mut trailing_year = None;
@@ -230,6 +265,12 @@ fn legacy_calendar<'a>(
 // Legacy JS dates accept the North American abbreviations as fixed
 // offsets, regardless of daylight saving rules on the local machine.
 fn legacy_zone(input: &str) -> (&str, Option<&str>) {
+    // A UTC suffix can be attached directly to a numeric calendar field.
+    if let Some(date) = input.strip_suffix(['Z', 'z'])
+        && date.as_bytes().last().is_some_and(u8::is_ascii_digit)
+    {
+        return (date, Some("Z"));
+    }
     let Some((date, suffix)) = input.rsplit_once(' ') else {
         return (input, None);
     };
