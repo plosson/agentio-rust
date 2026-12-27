@@ -124,6 +124,7 @@ run_dev bun tests/device.ts
 run_dev bun tests/vault-validation.ts
 run_dev bun tests/hub-keys.ts
 run_dev bun tests/login-errors.ts
+run_dev bun tests/device-replies.ts
 run_dev bun tests/token-source.ts
 run_dev bun tests/sdk-grant.ts
 run_dev bun tests/remote-client.ts

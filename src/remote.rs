@@ -821,7 +821,32 @@ pub fn device_request(base: &str, suffix: &str, body: Value) -> Result<Value> {
         token: None,
     }
     .fetch("POST", &path, Some(&body), None, HUB_TIMEOUT)?;
-    hub_json(res.body_mut())
+    let fields = if suffix.is_empty() {
+        Object(&[
+            ("userCode", Keep),
+            ("deviceCode", Keep),
+            ("expiresIn", Keep),
+            ("interval", Keep),
+            ("scopes", Keep),
+        ])
+    } else {
+        Object(&[
+            ("status", Keep),
+            ("token", Keep),
+            (
+                "key",
+                Object(&[
+                    ("id", Keep),
+                    ("name", Keep),
+                    ("allowedProfiles", Keep),
+                    ("readOnly", Keep),
+                    ("canManageProfiles", Keep),
+                    ("requestsPerMinute", Keep),
+                ]),
+            ),
+        ])
+    };
+    hub_fields(res.body_mut(), fields)
 }
 // Keep credential JSON intact for the SDK, including individual escaped
 // UTF-16 units. Like JavaScript property access, only null or invalid JSON

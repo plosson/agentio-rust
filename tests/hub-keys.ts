@@ -112,8 +112,11 @@ async function exercise(cmd:string[]){
   const next=await call(path+"/rotate",{url});
   record(next.key);
   assert.notEqual(next.token,first.token);
-  await call("/v1/profiles",undefined,"GET",401,first.token);
-  for(const token of variants)await call("/v1/profiles",undefined,"GET",401,token);
+  // The hub returns 401 for the first five rejected requests per minute
+  // and 429 thereafter. The newly issued key must still work immediately.
+  for(const [index,token] of [first.token,...variants].entries()){
+    await call("/v1/profiles",undefined,"GET",index<5?401:429,token);
+  }
   await call("/v1/profiles",undefined,"GET",200,next.token);
   const stale=await call(code);
   assert.equal(stale.name,"workstation");

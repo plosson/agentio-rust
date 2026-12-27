@@ -8,7 +8,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-fn directory(path: &Path) -> Result<()> {
+fn directory(path: &Path) -> std::io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -28,9 +28,7 @@ pub fn private(path: &Path, bytes: &[u8], new: bool) -> Result<()> {
 /// their parent directories must already exist.
 pub(crate) fn private_in_existing_dir(path: &Path, bytes: &[u8], new: bool) -> std::io::Result<()> {
     let dir = paths::output_parent(path)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
+    let file = stage_private(tempfile::NamedTempFile::new_in(dir)?, bytes)?;
     if new {
         file.persist_noclobber(path)
     } else {
@@ -39,6 +37,35 @@ pub(crate) fn private_in_existing_dir(path: &Path, bytes: &[u8], new: bool) -> s
     .map_err(|e| e.error)?;
     Ok(())
 }
+
+fn stage_private(
+    mut file: tempfile::NamedTempFile,
+    bytes: &[u8],
+) -> std::io::Result<tempfile::NamedTempFile> {
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
+// A login writes beside the old token and replaces it only after sync.
+// Keep both paths on rename failures, never the token itself.
+pub(crate) fn save_login(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = paths::output_parent(path)?;
+    directory(dir).map_err(|e| paths::file_error(dir, "mkdir", e))?;
+    let file = tempfile::Builder::new()
+        .prefix("token.tmp-")
+        .rand_bytes(12)
+        .tempfile_in(dir)
+        .map_err(|e| paths::file_error(path, "open", e))?;
+    let file = stage_private(file, bytes).map_err(|e| paths::file_error(path, "write", e))?;
+    file.persist(path).map_err(|e| {
+        let mut err = paths::file_error(e.file.path(), "rename", e.error);
+        err.1.push_str(&format!(" -> '{}'", path.display()));
+        err
+    })?;
+    Ok(())
+}
+
 fn validate_password(pw: &str) -> Result<()> {
     // Validate the trimmed character count, but keep the exact typed or
     // explicitly supplied passphrase for encryption and confirmation.

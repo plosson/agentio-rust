@@ -532,7 +532,17 @@ pub(crate) fn decode_token(token: &str) -> Option<TokenParts<'_>> {
     } else {
         B64
     };
-    let meta = parse_bounded(&engine.decode(encoded).ok()?).ok()?;
+    // The hub may add metadata without changing the token version.
+    // Keep the original value types for the three required fields.
+    use crate::services::fields::Shape::{Keep, Object};
+    let raw = engine.decode(encoded).ok()?;
+    let meta = Object(&[("v", Keep), ("url", Keep), ("kid", Keep)])
+        .read(
+            std::str::from_utf8(&raw)
+                .ok()?
+                .trim_start_matches([' ', '\t', '\r', '\n']),
+        )
+        .ok()?;
     if meta["v"].as_f64() != Some(1.) {
         return None;
     }

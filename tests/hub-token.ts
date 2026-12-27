@@ -1,4 +1,4 @@
-import {nestedMetadata} from "./nested-json";
+import {nestedJson,nestedMetadata} from "./nested-json";
 
 // Keep the hub-issued secret and key ID intact. Only the JSON encoding
 // and optional metadata differ between these equivalent tokens.
@@ -15,5 +15,7 @@ export function tokenVariants(token:string){
     encode(raw.replace('"v":1','"v":1e0')),
     encode(raw+" ".repeat((4-Buffer.byteLength(raw)%3)%3),true),
     encode(JSON.stringify({...meta,extra:nestedMetadata})),
+    ...[nestedJson,'"\\ud800"', "[".repeat(540)+"0"+"]".repeat(540)].map(extra=>
+      encode(raw.slice(0,-1)+',"extra":'+extra+'}')),
   ];
 }

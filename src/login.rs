@@ -162,7 +162,7 @@ pub fn run(home: &Path, a: &Args, cat: &Value, current: Option<&Token>) -> Resul
                 }
                 let path = home.join("token");
                 crate::cli::paths::test_writable(&path, "token")?;
-                store::private(&path, format!("{token}\n").as_bytes(), false)?;
+                store::save_login(&path, format!("{token}\n").as_bytes())?;
                 if a.has("json") {
                     let mut view = json!({});
                     for k in [
