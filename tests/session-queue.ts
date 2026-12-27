@@ -52,7 +52,22 @@ await started('restrict');
 const queued=post('demo/send',{to:'demo',text:'queued'});
 await Bun.sleep(100);
 try{
+  // Neither health endpoint may wait behind the media request. The
+  // worker reports a reconnect while the operation remains in flight.
+  const health=async(dashboard:boolean)=>{
+    const res=await fetch(url+(dashboard?'/ui/api/profiles/whatsapp/demo/status':'/v1/sessions/whatsapp/demo'),{
+      headers:dashboard?{cookie}:{authorization:'Bearer '+token},signal:AbortSignal.timeout(1500)
+    });
+    assert.equal(res.status,200);
+    return res.json();
+  };
+  assert.deepEqual(await health(false),{state:'connecting',detail:'reconnecting',readOnly:false});
+  assert.equal((await health(true)).error,'session connecting: reconnecting');
+  await Bun.write(HOME+'/connected','ok');
+  await started('resumed');
   await setReadOnly(true);
+  assert.deepEqual(await health(false),{state:'open',account:'+12345678',readOnly:true});
+  assert.equal((await health(true)).info,'+12345678');
 }finally{
   await Bun.write(HOME+'/restrict.release','ok');
 }

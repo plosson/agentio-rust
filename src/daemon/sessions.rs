@@ -85,8 +85,10 @@ struct Worker {
     child: Child,
     input: Option<Sender<Value>>,
     answers: Receiver<Result<WorkerReply>>,
+    latest: Arc<std::sync::Mutex<Option<Value>>>,
     running: Option<(Job, Instant)>,
-    probe: Option<(Sender<Result<Value>>, Instant)>,
+    probe: Option<Instant>,
+    waiters: Vec<Sender<Result<Value>>>,
     queue: VecDeque<Job>,
     storage: String,
 }
@@ -172,7 +174,7 @@ impl Worker {
             .spawn()
             .map_err(|_| StartFailure::Unavailable)?;
         let output = child.stdout.take().unwrap();
-        let init = json!({"binaryMedia":true,"key":secret,"phone":phone,"pairing":matches!(startup,Startup::Pair(_)),"offline":cfg!(test)});
+        let init = json!({"binaryMedia":true,"statusFrames":true,"key":secret,"phone":phone,"pairing":matches!(startup,Startup::Pair(_)),"offline":cfg!(test)});
         let resumed = match startup {
             Startup::Resume { id, json } => Some((id.to_owned(), json)),
             Startup::Pair(_) => None,
@@ -180,6 +182,8 @@ impl Worker {
         let mut stdin = child.stdin.take().unwrap();
         let (input, commands) = channel::<Value>();
         let (tx, answers) = channel();
+        let latest = Arc::new(std::sync::Mutex::new(None));
+        let updates = latest.clone();
         // One request per JSON line, with no request IDs. Only this thread
         // owns the pipes. The daemon retains the child so lock can stop it.
         std::thread::spawn(move || {
@@ -194,7 +198,7 @@ impl Worker {
                 if writeln!(stdin, "{probe}").is_err() {
                     return;
                 }
-                let Ok(reply) = read_reply(&mut replies, false) else {
+                let Ok(reply) = read_reply(&mut replies, false, &updates) else {
                     return;
                 };
                 if reply.is_ok() {
@@ -205,7 +209,7 @@ impl Worker {
                 if writeln!(stdin, "{cmd}").is_err() {
                     break;
                 }
-                let Ok(reply) = read_reply(&mut replies, cmd["op"] == "media") else {
+                let Ok(reply) = read_reply(&mut replies, cmd["op"] == "media", &updates) else {
                     break;
                 };
                 if tx.send(reply).is_err() {
@@ -218,9 +222,11 @@ impl Worker {
             key: fingerprint(c),
             child,
             answers,
+            latest,
             storage: storage.into(),
             running: None,
             probe: None,
+            waiters: Vec::new(),
             queue: VecDeque::new(),
         })
     }
@@ -247,23 +253,46 @@ impl Worker {
             }
         }
     }
+    // Idle requests always query the worker. Only use the live side frames
+    // while another operation actually owns the request/reply channel.
+    fn busy_status(&self, ro: bool) -> Option<Value> {
+        self.running.as_ref()?;
+        self.latest.lock().unwrap().as_ref().map(|v| status(v, ro))
+    }
+
     fn probe(&mut self) -> Result<Receiver<Result<Value>>> {
-        if self.running.is_some() || self.probe.is_some() || !self.queue.is_empty() {
+        let (tx, rx) = channel();
+        if let Some(snapshot) = self.busy_status(false) {
+            let _ = tx.send(Ok(snapshot));
+            return Ok(rx);
+        }
+        if self.waiters.len() >= 32 {
             return Err(config("session busy"));
         }
-        let (tx, rx) = channel();
-        self.start("status", &Value::Null, true)?;
-        self.probe = Some((tx, Instant::now() + Duration::from_secs(2)));
+        if self.running.is_none() && self.probe.is_none() {
+            self.start("status", &Value::Null, true)?;
+            self.probe = Some(Instant::now() + Duration::from_secs(2));
+        }
+        self.waiters.push(tx);
         Ok(rx)
     }
 
+    fn finish_probes(&mut self, result: Result<Value>) {
+        for tx in self.waiters.drain(..) {
+            let _ = tx.send(match &result {
+                Ok(v) => Ok(v.clone()),
+                Err(e) => Err(Error(e.0, e.1.clone())),
+            });
+        }
+    }
+
     fn poll(&mut self, id: &str, data: &Value, token: &str) {
-        if let Some((tx, deadline)) = self.probe.take() {
+        if let Some(deadline) = self.probe.take() {
             let result = match self.answers.try_recv() {
                 Ok(reply) => reply.map(|(v, _)| status(&v, false)),
                 Err(reason) if Instant::now() < deadline => {
                     let deadline = reply_deadline(reason, deadline);
-                    self.probe = Some((tx, deadline));
+                    self.probe = Some(deadline);
                     return;
                 }
                 Err(_) => {
@@ -271,14 +300,34 @@ impl Worker {
                     Err(down())
                 }
             };
-            let _ = tx.send(result);
+            self.finish_probes(result);
         }
-        while self
-            .queue
-            .front()
-            .is_some_and(|job| Instant::now() >= job.command.deadline)
-        {
-            self.queue.pop_front().unwrap().finish(Err(down()));
+        // Requests can arrive before the first status frame. Serve them as
+        // soon as it arrives, without consuming the running command's reply.
+        let snapshot =
+            if !self.waiters.is_empty() || self.queue.iter().any(|j| j.command.op == "status") {
+                self.busy_status(false)
+            } else {
+                None
+            };
+        if let Some(value) = &snapshot {
+            self.finish_probes(Ok(value.clone()));
+        }
+        // Media has a longer deadline, so later jobs may expire first.
+        for index in (0..self.queue.len()).rev() {
+            if Instant::now() >= self.queue[index].command.deadline {
+                self.queue.remove(index).unwrap().finish(Err(down()));
+            } else if self.queue[index].command.op == "status"
+                && let Some(value) = &snapshot
+            {
+                let job = self.queue.remove(index).unwrap();
+                let result = if job.authorized(id, data, token) {
+                    Ok((value.clone(), None))
+                } else {
+                    Err(denied())
+                };
+                job.finish(result);
+            }
         }
         if let Some((job, deadline)) = self.running.take() {
             let result = match self.answers.try_recv() {
@@ -300,6 +349,16 @@ impl Worker {
                 Err(denied())
             };
             job.finish(result);
+            self.latest.lock().unwrap().take();
+        }
+        // An older worker can finish without ever emitting side frames.
+        if !self.waiters.is_empty() {
+            if let Err(e) = self.start("status", &Value::Null, true) {
+                self.finish_probes(Err(e));
+            } else {
+                self.probe = Some(Instant::now() + Duration::from_secs(2));
+                return;
+            }
         }
         while let Some(job) = self.queue.pop_front() {
             if !job.authorized(id, data, token) {
@@ -330,13 +389,26 @@ fn reply_deadline(reason: TryRecvError, deadline: Instant) -> Instant {
 // A successful media frame may append exactly mediaLength raw bytes to
 // its JSON line. Keep one buffered reader across both parts and subsequent
 // commands. On any framing error close the pipe instead of reusing it.
-fn read_reply(reader: &mut impl BufRead, media: bool) -> io::Result<Result<WorkerReply>> {
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    if !line.ends_with('\n') {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    let mut v: Value = serde_json::from_str(&line)?;
+fn read_reply(
+    reader: &mut impl BufRead,
+    media: bool,
+    latest: &std::sync::Mutex<Option<Value>>,
+) -> io::Result<Result<WorkerReply>> {
+    let mut v = loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        if !line.ends_with('\n') {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let mut frame: Value = serde_json::from_str(&line)?;
+        let Some(snapshot) = frame.get("sessionStatus") else {
+            break frame;
+        };
+        if !snapshot["state"].is_string() || frame.as_object().unwrap().len() != 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        *latest.lock().unwrap() = Some(frame["sessionStatus"].take());
+    };
     let file = if let Some(length) = v.get("mediaLength") {
         let length = length
             .as_u64()
@@ -367,25 +439,26 @@ fn read_reply(reader: &mut impl BufRead, media: bool) -> io::Result<Result<Worke
 
 #[test]
 fn binary_worker_replies() {
+    let latest = std::sync::Mutex::new(None);
     let header = b"{\"result\":{},\"mediaLength\":4}\n";
     let next = b"{\"result\":true}\n";
     let bytes = b"\0\n\xff}";
     let data = [header.as_slice(), bytes, next].concat();
     for capacity in [1, 3, 1024] {
         let mut reader = BufReader::with_capacity(capacity, data.as_slice());
-        let (_, file) = read_reply(&mut reader, true).unwrap().unwrap();
+        let (_, file) = read_reply(&mut reader, true, &latest).unwrap().unwrap();
         let (mut file, len) = file.unwrap();
         assert_eq!(len, 4);
         let mut body = Vec::new();
         file.read_to_end(&mut body).unwrap();
         assert_eq!(body, bytes);
-        let (result, file) = read_reply(&mut reader, false).unwrap().unwrap();
+        let (result, file) = read_reply(&mut reader, false, &latest).unwrap().unwrap();
         assert!(file.is_none());
         assert_eq!(result, true);
     }
-    assert!(read_reply(&mut data.as_slice(), false).is_err());
+    assert!(read_reply(&mut data.as_slice(), false, &latest).is_err());
     for end in 0..header.len() + bytes.len() {
-        assert!(read_reply(&mut &data[..end], true).is_err());
+        assert!(read_reply(&mut &data[..end], true, &latest).is_err());
     }
 }
 
@@ -773,9 +846,7 @@ impl Sessions {
                 // same result as a later request, subject to current grants.
                 audit::session(self.json, SERVICE, id, failure.reason.outcome());
                 let (state, detail) = failure.reason.status();
-                if let Some((tx, _)) = w.probe.take() {
-                    let _ = tx.send(Err(config(format!("session {state}: {detail}"))));
-                }
+                w.finish_probes(Err(config(format!("session {state}: {detail}"))));
                 for job in w
                     .running
                     .take()
@@ -947,6 +1018,11 @@ impl Sessions {
                 event.log(e.0, None)
             }
             return Err(e);
+        }
+        if action.is_none()
+            && let Some(snapshot) = worker.busy_status(ro)
+        {
+            return Ok((200, snapshot));
         }
         if worker.queue.len() >= 16 || Arc::strong_count(&self.permits) > 32 {
             if let Some(event) = audit {

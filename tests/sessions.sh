@@ -25,6 +25,16 @@ worker="$PWD/target/release/agentio-session"
   mv saved.db device.db
   { init 1; echo '{"op":"conversations","params":{}}'; } | timeout 15 "$worker" >out
   grep -q '"result":\[\]' out
+  ! grep -q sessionStatus out
+  # The worker emits notifications only after the supervisor opts in.
+  { printf '{"key":"%064d","offline":true,"statusFrames":true}\n' 1
+    echo '{"op":"contacts"}'
+    echo '{"op":"status"}'
+  } | timeout 15 "$worker" >out
+  test "$(wc -l <out)" = 3
+  sed -n '1p' out | grep -q '"sessionStatus":{.*"state":"needs_pairing"'
+  sed -n '2p' out | grep -q '"result":\[\]'
+  sed -n '3p' out | grep -q '"result":{.*"state":"needs_pairing"'
 )
 echo 'Encrypted session storage checks passed'
 timeout 20 bun tests/whatsapp-identity.ts
@@ -44,7 +54,7 @@ async function pauseClose(stage){
 }
 for await(const line of createInterface({input:process.stdin})) {
  const {op,key,params,readOnly}=JSON.parse(line);
- if(!op){assert.equal(JSON.parse(line).binaryMedia,true);fresh=!await Bun.file('device.db').exists();await Bun.write('device.db','synthetic');phone=JSON.parse(line).phone;assert.match(key,/^[a-f0-9]{64}$/);assert(!process.env.AGENTIO_PASSPHRASE);continue}
+ if(!op){assert.equal(JSON.parse(line).binaryMedia,true);assert.equal(JSON.parse(line).statusFrames,true);fresh=!await Bun.file('device.db').exists();await Bun.write('device.db','synthetic');phone=JSON.parse(line).phone;assert.match(key,/^[a-f0-9]{64}$/);assert(!process.env.AGENTIO_PASSPHRASE);continue}
  if(op==="read" && params.chat==="unknown"){
    console.log(JSON.stringify({code:"NOT_FOUND",error:"No known WhatsApp name"}));continue;
  }
@@ -89,6 +99,7 @@ for await(const line of createInterface({input:process.stdin})) {
      const large=params.id==='large';
      const length=large?100*1024*1024+1:0;
      const output=Bun.stdout.writer();
+     output.write(JSON.stringify({sessionStatus:{state:'connected',account:'+12345678'}})+"\n");
      output.write(JSON.stringify({result:{id:params.id,at:12,media:{type:"document",mimetype:"application/octet-stream"}},mediaLength:length})+"\n");
      if(large){
        const chunk=Buffer.alloc(1024*1024,10);
@@ -100,7 +111,15 @@ for await(const line of createInterface({input:process.stdin})) {
    }
    if(params.id==='bad'){result={bytes:'!!!'};break}
    if(['hold','lock','restrict'].includes(params.id)){
+     if(params.id==='restrict'){
+       console.log(JSON.stringify({sessionStatus:{state:'connecting',detail:'reconnecting'}}));
+     }
      await Bun.write(home+'/'+params.id,'started');
+     if(params.id==='restrict'){
+       while(!await Bun.file(home+'/connected').exists())await Bun.sleep(10);
+       console.log(JSON.stringify({sessionStatus:{state:'connected',account:'+12345678'}}));
+       await Bun.write(home+'/resumed','ok');
+     }
      while(!await Bun.file(home+'/'+params.id+'.release').exists())await Bun.sleep(20);
    }
    result={id:'one',at:10,media:{type:'image',mimetype:'image/png'},bytes:'Zml4dHVyZQ=='};break;

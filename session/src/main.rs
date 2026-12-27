@@ -495,12 +495,26 @@ async fn run() -> Result<(), Failure> {
     while let Some(line) = input.next_line().await? {
         let request: Value = serde_json::from_str(&line)?;
         let mut file = None;
-        let result = match tokio::time::timeout(
+        let operation = tokio::time::timeout(
             std::time::Duration::from_secs(if request["op"] == "media" { 250 } else { 45 }),
             handle(&client, &db, &state, &request, &mut file),
-        )
-        .await
-        {
+        );
+        let report =
+            init_frame["statusFrames"] == true && !matches!(s(&request, "op"), "status" | "logout");
+        let outcome = if report {
+            with_status(
+                operation,
+                || {
+                    let live = client.is_logged_in() && client.is_socket_connected();
+                    state.lock().unwrap().status(live)
+                },
+                std::io::stdout(),
+            )
+            .await?
+        } else {
+            operation.await
+        };
+        let result = match outcome {
             Ok(Ok(v)) => json!({"result":v}),
             Ok(Err(e)) if e.is::<RecipientError>() => {
                 let err = e.downcast_ref::<RecipientError>().unwrap();
@@ -525,6 +539,29 @@ async fn run() -> Result<(), Failure> {
     }
     Ok(())
 }
+// The daemon can answer status requests while an operation waits for the
+// phone. Only the request loop writes frames, never during a binary reply.
+async fn with_status<T>(
+    operation: impl Future<Output = T>,
+    snapshot: impl Fn() -> Value,
+    mut output: impl Write,
+) -> std::io::Result<T> {
+    tokio::pin!(operation);
+    let mut previous = Value::Null;
+    loop {
+        let current = snapshot();
+        if previous != current {
+            writeln!(output, "{}", json!({"sessionStatus":current}))?;
+            output.flush()?;
+            previous = current;
+        }
+        tokio::select! {
+            result = &mut operation => return Ok(result),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+    }
+}
+
 // The SDK returns a rewound file only after checking the integrity of the
 // complete download. Never send provisional plaintext from a retry.
 fn send_reply(
