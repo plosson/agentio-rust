@@ -344,10 +344,11 @@ pub(super) fn collect(api: &Api, a: &Args) -> Result<Value> {
             .into_iter()
             .find(|s| !s.is_empty())
             .unwrap_or(id);
-        let mut row = json!({"id":id,"name":name,"type":kind,"isMember":true});
+        let mut row = json!({"id":id,"name":name,"type":kind});
         if !text(&c, "user").is_empty() {
             row["user"] = c["user"].clone()
         }
+        row["isMember"] = true.into();
         rows.push(row)
     }
     if a.has("include-public") {

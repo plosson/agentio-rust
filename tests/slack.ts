@@ -216,10 +216,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(method==="conversations.list")return page("channels",[channel]);
     if(method==="conversations.info")return ok({channel});
   }
-  if(mode==="busy-thread"){
+  if(mode==="direct-history"){
+    if(method==="users.conversations")return ok({channels:[{id:"D01",is_im:true,user:"U02"}]});
+    if(method==="conversations.history")return ok({messages:[{...root,reply_count:0}]});
+    if(method==="search.messages")return ok({messages:{matches:[]}});
+  }
+  if(mode==="busy-thread"||mode==="json-thread"){
     const old="1704000000.000001";
     if(method==="conversations.replies" && p.ts===old)
-      return ok({messages:[{ts:old,user:"U02",text:"Older parent",files:[{id:"F000099",name:"older.txt",permalink:"x".repeat(256*1024)}]}]});
+      return ok({messages:[{ts:old,user:"U02",text:"Older parent",files:[{id:"F000099",name:"older.txt",permalink:"x".repeat(mode==="json-thread"?2048:256*1024)}]}]});
     if(method==="search.messages"){
       const matches=Array.from({length:100},(_,i)=>({
         ts:(1704067300+(Number(p.page)-1)*100+i)+".000001",channel:{id:"C01"},user:"U01",text:"Reply",
@@ -578,6 +583,9 @@ for(const date of ["1704012345.875",1704012345.001,"0",0,8640000000000,-86400000
     if(!valid)assert.equal(calls.length,1,"bad timestamps must stop before another page or mutation");
   }
 }
+for(const flags of [[],["--raw"]])await compare(["messages",...range,"--json",...flags],"direct-history");
+await compare(["messages",...range,"--json"],"json-thread");
+assert.equal(calls.filter(c=>c[0]==="conversations.replies"&&c[3].limit==="1").length,1);
 await compare([...attachments,"--dry-run"],"busy-thread");
 assert.equal(calls.filter(c=>c[0]==="search.messages").length,10);
 assert.equal(calls.filter(c=>c[0]==="conversations.replies"&&c[3].limit==="1").length,1);

@@ -57,7 +57,7 @@ fn compare_bun() {
         });
         let result = history::collect(&api, &args);
         worker.join().unwrap();
-        let mut result = result.unwrap();
+        let result = result.unwrap();
         let replies: Vec<_> = items(&result["conversations"][0], "messages")
             .iter()
             .filter(|m| m["parent"].is_object())
@@ -92,8 +92,10 @@ fn compare_bun() {
             assert_eq!(read("manifest.json"), expected["json"]);
             assert_eq!(read("manifest.csv"), expected["csv"]);
         }
-        expand_parents(&mut result);
-        assert_eq!(result, case["result"]);
+        assert_eq!(
+            MessageJson(&result).to_string(),
+            js_json(&case["result"], true)
+        );
     }
     let scope = format!("{:x}", Sha256::digest(format!("{team}:U01")));
     let dir = crate::config_dir()
@@ -104,4 +106,31 @@ fn compare_bun() {
     assert!(!cache.contains("private@example.invalid"));
     assert!(cache.contains("First Name"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn streamed_parents_are_scoped_to_thread_and_conversation() {
+    let mut report = json!({"since":"start","until":"end","conversations":[]});
+    assert_eq!(MessageJson(&report).to_string(), js_json(&report, true));
+    for id in ["C01", "C02"] {
+        let messages = json!([
+            {"ts":"10","text":"root","replies":[{"text":"nested"}]},
+            {"ts":"11","parent":{"ts":"1","text":id,"files":[{"name":"letter\n💬","size":1e-7}]}},
+            {"ts":"12","parent":{"ts":"1"}},
+            {"ts":"13","parent":{"ts":"2","text":"next"}},
+            {"ts":"14","parent":{"ts":"2"}},
+            {"ts":"15","parent":{"ts":"3"}}
+        ]);
+        report["conversations"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":id,"messages":messages}));
+    }
+    let mut expected = report.clone();
+    for row in expected["conversations"].as_array_mut().unwrap() {
+        let messages = &mut row["messages"];
+        messages[2]["parent"] = messages[1]["parent"].clone();
+        messages[4]["parent"] = messages[3]["parent"].clone();
+    }
+    assert_eq!(MessageJson(&report).to_string(), js_json(&expected, true));
 }

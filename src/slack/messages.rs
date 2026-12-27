@@ -28,7 +28,7 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
     if ctx.op() == "download" {
         return attachments::download(api, a);
     }
-    let mut data = history::collect(api, a).map_err(|Error(code, msg)| {
+    let data = history::collect(api, a).map_err(|Error(code, msg)| {
         Error(
             match code {
                 "SLACK_GONE" => "NOT_FOUND",
@@ -45,8 +45,7 @@ pub(super) fn run(ctx: &Context, api: &Api) -> Result<()> {
         return Ok(());
     }
     if a.has("json") {
-        expand_parents(&mut data);
-        println!("{}", js_json(&data, true));
+        println!("{}", MessageJson(&data));
         return Ok(());
     }
     println!("{}", render(&data));
@@ -60,14 +59,58 @@ fn older_threads(messages: &mut [Value]) -> impl Iterator<Item = &mut [Value]> {
         .filter(|group| group[0]["parent"].is_object())
 }
 
-fn expand_parents(data: &mut Value) {
-    for row in data["conversations"].as_array_mut().unwrap() {
-        for group in older_threads(row["messages"].as_array_mut().unwrap()) {
-            let (first, rest) = group.split_first_mut().unwrap();
-            for reply in rest {
-                reply["parent"] = first["parent"].clone();
+// Stream the three object levels assembled by history::collect. Their
+// field names and order are fixed by the CLI. Provider values (including
+// nested replies and attachments) still use the regular JS serializer.
+struct MessageJson<'a>(&'a Value);
+
+impl std::fmt::Display for MessageJson<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn object(
+            out: &mut std::fmt::Formatter<'_>,
+            row: &Value,
+            depth: usize,
+            parent: Option<&str>,
+        ) -> std::fmt::Result {
+            out.write_str("{")?;
+            for (i, (key, value)) in row.as_object().unwrap().iter().enumerate() {
+                if i != 0 {
+                    out.write_str(",")?;
+                }
+                write!(out, "\n{:width$}\"{key}\": ", "", width = 2 * depth + 2)?;
+                if key == "parent"
+                    && let Some(encoded) = parent
+                {
+                    out.write_str(encoded)?;
+                } else if matches!(key.as_str(), "conversations" | "messages") {
+                    let rows = value.as_array().unwrap();
+                    out.write_str("[")?;
+                    // Cache only the current thread. Equal timestamps in
+                    // different conversations can name different parents.
+                    let mut cached = None;
+                    for (n, item) in rows.iter().enumerate() {
+                        if n != 0 {
+                            out.write_str(",")?;
+                        }
+                        write!(out, "\n{:width$}", "", width = 2 * depth + 4)?;
+                        if item["parent"].is_object()
+                            && (n == 0 || item["parent"]["ts"] != rows[n - 1]["parent"]["ts"])
+                        {
+                            cached = Some(js_json_at(&item["parent"], depth + 3));
+                        }
+                        object(out, item, depth + 2, cached.as_deref())?;
+                    }
+                    if !rows.is_empty() {
+                        write!(out, "\n{:width$}", "", width = 2 * depth + 2)?;
+                    }
+                    out.write_str("]")?;
+                } else {
+                    out.write_str(&js_json_at(value, depth + 1))?;
+                }
             }
+            write!(out, "\n{:width$}}}", "", width = 2 * depth)
         }
+        object(out, self.0, 0, None)
     }
 }
 

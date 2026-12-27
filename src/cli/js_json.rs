@@ -181,17 +181,22 @@ pub(crate) fn index(key: &str) -> u32 {
 /// Serialize a JSON value with the reference CLI's object order and Number
 /// precision. SQL prints indented results, while API payloads use compact JSON.
 pub(crate) fn js_json(value: &Value, pretty: bool) -> String {
-    serialize::<false>(value, pretty)
+    serialize::<false>(value, pretty, 0)
+}
+
+/// Format one field within a streamed pretty-printed JSON document.
+pub(crate) fn js_json_at(value: &Value, depth: usize) -> String {
+    serialize::<false>(value, true, depth)
 }
 
 /// Use the same key ordering and equivalent number spellings for vault
 /// comparisons and writes. Exact integer IDs must survive unrelated edits,
 /// including IDs outside the range of consecutive JavaScript integers.
 pub(crate) fn vault_json(value: &Value) -> zeroize::Zeroizing<String> {
-    zeroize::Zeroizing::new(serialize::<true>(value, false))
+    zeroize::Zeroizing::new(serialize::<true>(value, false, 0))
 }
 
-fn serialize<const EXACT_INTEGERS: bool>(value: &Value, pretty: bool) -> String {
+fn serialize<const EXACT_INTEGERS: bool>(value: &Value, pretty: bool, depth: usize) -> String {
     fn render<const EXACT_INTEGERS: bool>(
         value: &Value,
         out: &mut String,
@@ -245,7 +250,7 @@ fn serialize<const EXACT_INTEGERS: bool>(value: &Value, pretty: bool) -> String 
         out.push(close);
     }
     let mut out = String::new();
-    render::<EXACT_INTEGERS>(value, &mut out, pretty, 0);
+    render::<EXACT_INTEGERS>(value, &mut out, pretty, depth);
     out
 }
 

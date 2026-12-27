@@ -712,8 +712,8 @@ mod json_document;
 pub(crate) use json_document::Document as JsonDocument;
 mod js_json;
 pub(crate) use js_json::{
-    JsKey, index as js_index, js_json, js_object_fields, json_depth_ok, json_for_output,
-    parse_bounded, vault_json,
+    JsKey, index as js_index, js_json, js_json_at, js_object_fields, json_depth_ok,
+    json_for_output, parse_bounded, vault_json,
 };
 mod choice;
 mod editor;
