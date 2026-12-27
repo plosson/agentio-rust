@@ -1,3 +1,4 @@
+import {metadataResponse} from "./nested-json";
 import {mock} from "bun:test";
 import {tasks} from "@googleapis/tasks";
 import {redirect,compareGoogle} from "./google";
@@ -18,6 +19,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     accept:req.headers.get("accept"),contentType:req.headers.get("content-type"),auth:req.headers.get("authorization")});
   const forward=path.match(/\/via(301|302|303|307|308)(?:\/|$)/);
   if(forward)return new Response(null,{status:Number(forward[1]),headers:{location:"/tasks/v1/lists/work/tasks/abc"}});
+  if(path.includes("/metadata/tasks")){
+    const row={...task,...body,links:"@extra@"};
+    if(req.method==="GET" && path.endsWith("/tasks"))return metadataResponse({items:[row,{id:"blank"}],nextPageToken:"more"});
+    return metadataResponse(row);
+  }
+  if(path.endsWith("/badmeta/tasks"))return metadataResponse({items:[task,{extra:"@extra@"}]});
+  if(path.endsWith("/@me/lists")){
+    if(body?.title==="Metadata")return metadataResponse({id:"created",title:body.title,extra:"@extra@"});
+    if(u.searchParams.get("maxResults")==="17")return metadataResponse({items:[{id:"work",title:"Work",updated:date,extra:"@extra@"}],nextPageToken:"more"});
+  }
   const variants:Record<string,unknown>={
     arraynotes:{items:[{id:"a",notes:["x".repeat(65),"end"]},{id:"b",notes:Array.from({length:61},(_,i)=>i)}]},
     objectnotes:{items:[{id:"a",notes:{length:65}},{id:"b"}]},
@@ -70,6 +81,11 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const args of [
+    ["list","metadata"],["list","badmeta"],["lists","--limit","17"],["lists","create","Metadata"],
+    ["get","metadata","abc"],["add","metadata","--title","New"],["update","metadata","abc","--notes","","--due",""],
+    ["move","metadata","abc","--previous","other"],["done","metadata","abc"],["undo","metadata","abc"],
+  ])await check(args);
   for(const args of [["list","arraynotes"],["list","objectnotes"]])await check(args);
   for(const [list,id] of [["@default","abc"],["","abc"],["work",""],["work /?#%","task+雪/1"],["a%2Fb","a!*'()~"],["x:y"," x "]]){
     for(const args of [

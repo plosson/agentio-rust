@@ -84,6 +84,8 @@ pub(super) enum SdkFields<'a> {
     All,
     ErrorEnvelope,
     Object(&'a [&'a str]),
+    Items(&'a [&'a str]),
+    Calendar(calendar::View<'a>),
     Gmail(gmail::View),
     Inspection(fn(&str) -> Option<Value>),
     Rows {
@@ -93,11 +95,17 @@ pub(super) enum SdkFields<'a> {
     },
 }
 
-pub(super) type RawObject<'a> = std::collections::HashMap<String, &'a RawValue>;
+// Preserve provider order for maps with user-visible keys, such as free/busy calendars.
+pub(super) type RawObject<'a> = indexmap::IndexMap<String, &'a RawValue>;
 
 impl SdkFields<'_> {
     pub(super) fn decode_error(self) -> Error {
         let message = match self {
+            Self::Items(_) => "Could not decode the Google response items",
+            Self::Calendar(calendar::View::Edit(_)) => {
+                "Could not decode the Google response needed for this edit"
+            }
+            Self::Calendar(_) => "Could not decode the Calendar response",
             Self::Gmail(_) => "Could not decode the Gmail response",
             Self::Inspection(_)
             | Self::Rows {
@@ -184,6 +192,8 @@ impl SdkFields<'_> {
             Self::All | Self::Inspection(_) => return Ok(None),
             Self::ErrorEnvelope => return self.error_envelope(&object).map(Some),
             Self::Object(keys) => return self.select(&object, keys).map(Some),
+            Self::Items(columns) => ("items", columns, &["nextPageToken"][..]),
+            Self::Calendar(view) => return view.recover(&object).map(Some),
             Self::Gmail(view) => return view.recover(&object).map(Some),
             Self::Rows {
                 key,

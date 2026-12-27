@@ -1,3 +1,4 @@
+import {metadataResponse} from "./nested-json";
 import {mock,setSystemTime} from "bun:test";
 import {strict as assert} from "node:assert";
 import {redirect,compareGoogle} from "./google";
@@ -32,12 +33,21 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push({path,encodedPath:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
   if(path.endsWith("/calendarList")){
     const max=u.searchParams.get("maxResults");
+    if(max==="20")return metadataResponse({items:[{id:"owner",summary:"Work",timeZone:"UTC",extra:"@extra@"}]});
     if(max==="18")return Response.json({items:[{id:"a",description:["a".repeat(90),"end"]},{id:"b",description:Array.from({length:81},(_,i)=>i)}]});
     if(max==="19")return Response.json({items:[{id:"a",description:{length:"81"}},{id:"b"}]});
     if(max==="17")return Response.json({items:[{id:42,summary:["Room",1],description:123,primary:1,accessRole:7,timeZone:8}]});
     if(max==="14")return Response.json({items:[event,null]});
     if(max==="15")return Response.json({items:{}});
     if(max==="16")return Response.json(null);
+  }
+  if(path.endsWith("/metadata/events")||path.endsWith("/rich")||body?.summary==="Metadata"){
+    const rich={...event,start:{...event.start,extra:"@extra@"},
+      attendees:event.attendees.map(a=>({...a,extra:"@extra@"})),
+      reminders:{overrides:[{method:"popup",minutes:10,extra:"@extra@"}]},
+      conferenceData:{entryPoints:[{entryPointType:"video",uri:"https://fixture.invalid/video",extra:"@extra@"}]}};
+    if(req.method==="GET" && path.endsWith("/events"))return metadataResponse({items:[rich],nextPageToken:"after"});
+    return metadataResponse(rich);
   }
   if(req.method==="GET" && path.endsWith("/widezone")){
     return new Response('{"timeZone":"America/Chicago","metadata":1e400}',{headers:{"Content-Type":"application/json"}});
@@ -63,6 +73,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/badrules"))return Response.json({...event,recurrence:"RRULE:FREQ=DAILY"});
   if(path.endsWith("/freeBusy")){
     const id=body.items[0].id;
+    if(id==="metadata")return metadataResponse({calendars:{work:{busy:[{start,end,extra:"@extra@"}]},
+      "22":{},"3":{},home:{errors:[{reason:"notFound",extra:"@extra@"}]},away:{busy:[{start,end}]}}});
+    if(id==="badmeta")return metadataResponse({calendars:{work:{busy:[{start,extra:"@extra@"}]}}});
     if(id==="arraycal")return Response.json({calendars:[{busy:[{start,end}]},{errors:[{reason:42}]}]});
     if(id==="orderedcal")return new Response('{"calendars":{"work":{},"22":{},"3":{"errors":[{"reason":true}]}}}',{headers:{"Content-Type":"application/json"}});
     if(id==="badcal")return Response.json({calendars:[{busy:[{end}]}]});
@@ -199,6 +212,17 @@ async function check(args:string[],options={}){
   count++;
 }
 try {
+  for(const args of [
+    ["freebusy","metadata","--from",start,"--to",end],["freebusy","badmeta","--from",start,"--to",end],
+    ["calendars","--limit","20"],["events","metadata","--from",start,"--to",end],
+    ["search","planning","--calendar","metadata","--from",start,"--to",end],
+    ["get","primary","rich"],["get","primary","hugeguest"],["get","primary","extended"],
+    ["create","--summary","Metadata","--from",start,"--to",end],["update","primary","abc","--summary","Metadata"]
+  ])await check(args);
+  await check(["update","primary","rich","--from",start]);
+  assert.deepEqual((calls.at(-1) as any).body,{start:event.start,end:{dateTime:end,timeZone:"Europe/Brussels"}});
+  await check(["update","primary","rich","--timezone","UTC"]);
+  assert.deepEqual((calls.at(-1) as any).body,{start:{dateTime:start,timeZone:"UTC"},end:{dateTime:end,timeZone:"UTC"}});
   await check(["create","widezone","--summary","Series","--from",start,"--to",end,"--rrule","RRULE:FREQ=WEEKLY"]);
   assert.equal((calls.at(-1) as any).body.start.timeZone,"America/Chicago");
   for(const id of ["overflow","extended"]){

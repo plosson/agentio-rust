@@ -25,6 +25,7 @@ url = "2"
 unicode-normalization = "0.1"
 unicode-width = "0.2"
 icu_collator = "2"
+indexmap = { version = "2", features = ["serde"] }
 tiny_http = "0.12"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }

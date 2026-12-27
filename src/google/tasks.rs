@@ -191,9 +191,31 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             params.push((key, v.to_string()));
         }
     }
+    // Only recover fields used by this command. For instance, a completed
+    // task's notes must not hide a successful status change.
+    let fields = match op {
+        "lists list" => SdkFields::Items(&["id", "title", "updated"]),
+        "list" => SdkFields::Items(&["id", "title", "status", "due", "notes"]),
+        "lists create" => SdkFields::Object(&["id", "title"]),
+        "move" => SdkFields::Object(&["id", "title", "parent"]),
+        "done" | "undo" => SdkFields::Object(&["id", "title", "status"]),
+        "add" => SdkFields::Object(&["id", "title", "status", "due", "webViewLink"]),
+        "get" | "update" => SdkFields::Object(&[
+            "id",
+            "title",
+            "status",
+            "due",
+            "completed",
+            "updated",
+            "parent",
+            "webViewLink",
+            "notes",
+        ]),
+        _ => SdkFields::All,
+    };
     let data = client
-        .request(method, &query(&path, &params), body)
-        .map_err(|e| api_error(op, a, e))?;
+        .request_decoded(method, &query(&path, &params), body, fields)
+        .map_err(|(_, _, e)| api_error(op, a, e))?;
     validate_response(op, &data).map_err(|e| api_error(op, a, e))?;
     let id = js_field(&data, "id");
     let title = field_or(&data, "title", "");

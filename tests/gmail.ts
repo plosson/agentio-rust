@@ -1,4 +1,4 @@
-import {nestedJson,nestedMetadata} from "./nested-json";
+import {metadataResponse as withMetadata,nestedJson,nestedMetadata} from "./nested-json";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {statSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,unlinkSync,writeFileSync} from "node:fs";
@@ -44,7 +44,6 @@ async function pairReads(){
 const encoded=(s:string)=>Buffer.from(s).toString("base64url");
 // Simulate provider metadata outside serde_json's number range at any depth.
 let extraProfile=false;
-const withMetadata=(data:unknown,status=200)=>new Response(JSON.stringify(data).replaceAll('"@extra@"',nestedJson),{status,headers:{"content-type":"application/json"}});
 const headers=Object.entries({From:"Ada",To:"one@example.org,two@example.org",Cc:"Bob,   Pat",Subject:"First",Date:"Today"}).map(([name,value])=>({name,value}));
 headers.push({name:"SUBJECT",value:"Revised"},{name:"subject",value:""});
 const part=(mimeType:string,data:string)=>({mimeType,body:{data:encoded(data)}});

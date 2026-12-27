@@ -277,6 +277,8 @@ fn print_event(e: &Value, created: bool) -> Result<()> {
     optional_field(e, "htmlLink", "Link");
     Ok(())
 }
+mod decode;
+pub(super) use decode::View;
 mod response;
 
 fn write_error(operation: &str, error: Error) -> Error {
@@ -295,10 +297,37 @@ struct CalendarApi<'a> {
 }
 impl CalendarApi<'_> {
     fn call(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
-        self.checked(method, self.client.request(method, path, payload))
+        let fields = match self.op {
+            "calendars" => SdkFields::Items(&[
+                "id",
+                "summary",
+                "primary",
+                "accessRole",
+                "timeZone",
+                "description",
+            ]),
+            "events" | "search" => SdkFields::Calendar(View::Events),
+            "get" | "create" | "update" | "respond" => SdkFields::Calendar(View::Event),
+            "freebusy" => SdkFields::Calendar(View::FreeBusy),
+            _ => SdkFields::All,
+        };
+        let reply = self
+            .client
+            .request_decoded(method, path, payload, fields)
+            .map_err(|(_, _, e)| e);
+        self.checked(method, reply)
     }
     fn edit_source(&self, path: &str, fields: &[&str]) -> Result<Value> {
-        self.checked("GET", self.client.get_fields(path, fields))
+        let reply = self
+            .client
+            .request_decoded(
+                "GET",
+                path,
+                Value::Null,
+                SdkFields::Calendar(View::Edit(fields)),
+            )
+            .map_err(|(_, _, e)| e);
+        self.checked("GET", reply)
     }
     fn checked(&self, method: &str, reply: Result<Value>) -> Result<Value> {
         reply

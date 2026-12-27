@@ -103,6 +103,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "icu_collator",
+ "indexmap 2.15.0",
  "jiff 0.2.46",
  "jiff-tzdb 0.1.10",
  "libsqlite3-sys",
