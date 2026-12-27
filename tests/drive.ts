@@ -110,6 +110,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     body={meta:JSON.parse(metadata),data,mime};
   }else body=raw?JSON.parse(raw):null;
   calls.push({path,encodedPath:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  if(path.endsWith("/broad/permissions") && req.method==="GET")
+    return Response.json({permissions:[{...permissions[1],permissionDetails:[{extra:"x".repeat(32*1024*1024)}]}]});
+  if(path.endsWith("/broad/copy"))return Response.json({...entry,extra:"x".repeat(32*1024*1024)});
+  if(u.searchParams.get("q")?.includes("BROAD_FILES")){
+    if(u.searchParams.has("pageToken"))return Response.json({files:[{...entry,id:"second"}]});
+    return Response.json({files:[{...entry,owners:[{displayName:"Ada",extra:"x".repeat(32*1024*1024)}]}],nextPageToken:"continue +/"});
+  }
   if(path.endsWith("/meta/permissions"))return metadataResponse(req.method==="GET"?
     {permissions:permissions.map(p=>({...p,extra:"@extra@"})),extra:"@extra@"}:{...permissions[1],extra:"@extra@"});
   const rich={...entry,extra:"@extra@",owners:[{emailAddress:"team@example.org",photo:"@extra@"}],
@@ -148,6 +155,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/partial/permissions"))return Response.json({id:0});
   if(path.endsWith("/nullshare/permissions"))return Response.json(null);
   if(path.startsWith("/upload/")){
+    if(body.meta.name==="broad-upload")return Response.json({id:"created",name:"Uploaded",extra:"x".repeat(10*1024*1024)});
     if(body.meta.name==="plainupload")return new Response(JSON.stringify(entry),{headers:{"content-type":"text/plain"}});
     if(body.meta.name==="typed")return Response.json({id:42,name:["one","two"],mimeType:true,webViewLink:123});
     if(body.meta.name==="nullupload")return Response.json(null);
@@ -218,6 +226,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.endsWith("/refused"))return Response.json({error:{message:"Denied"}},{status:403});
     return new Response(new Uint8Array([0,1,2,255,0,13,10]));
   }
+  if(path.endsWith("/broad"))return Response.json({...entry,mimeType:"application/vnd.google-apps.document",
+    owners:[{displayName:"Ada",extra:"x".repeat(32*1024*1024)}]});
+  if(path.endsWith("/split-name"))return Response.json({...entry,name:"Budget\ud800",description:"Extra\udfff"});
   if(path.endsWith("/bigsize"))return Response.json({...entry,size:"100000000000000000000",parents:[1e-6,1e-7]});
   for(const [id,fields] of Object.entries(unusual)){
     if(path.endsWith("/"+id))return Response.json({...entry,id,...fields});
@@ -249,6 +260,19 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  const largeDir=mkdtempSync("/tmp/drive-large-"),target=largeDir+"/existing";
+  writeFileSync(target,"previous output");
+  await check(["download","broad","--output",target,"--export","pdf"]);
+  assert.deepEqual(readFileSync(target),Buffer.from([0,1,2,255,0,13,10]));
+  assert.equal(calls.length,2);
+  await check(["put",target,"--name","broad-upload","--public"]);
+  assert.deepEqual(calls.map((r:any)=>r.path),["/upload/drive/v3/files","/drive/v3/files/created/permissions"]);
+  await check(["list","--query","BROAD_FILES","--json"]);
+  assert.deepEqual(calls.map((r:any)=>r.query.pageToken),[undefined,"continue +/"]);
+  await check(["copy","broad"]);
+  await check(["unshare","broad","--anyone"]);
+  assert.equal(calls.length,2);
+  await check(["download","split-name","--output",target]);
   for(const args of [
     ["get","meta"],["get","meta","--json"],["copy","meta"],["rename","meta","Revised"],
     ["move","meta","dest"],["mkdir","newmeta"],["permissions","meta"],["share","meta","--anyone"],["unshare","meta","--anyone"],

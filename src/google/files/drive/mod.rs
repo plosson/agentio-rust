@@ -168,7 +168,13 @@ fn api_error(status: u16, op: &str, msg: &str) -> Error {
     };
     Error(code, format!("Failed to {op}: {msg}"))
 }
-// Recovery for valid replies with out-of-range numbers or deep metadata.
+// Downloads display the name and validate owner rows without printing them.
+const DOWNLOAD: Fields = &[
+    ("id", Keep),
+    ("name", Display),
+    ("mimeType", Keep),
+    ("owners", Rows(&[])),
+];
 // Keep exactly what normalize and the file/permission validators read.
 const FILE: Fields = &[
     ("id", Keep),
@@ -265,8 +271,9 @@ fn file_request(
     method: &str,
     path: &str,
     payload: Value,
+    fields: Fields,
 ) -> Result<Value> {
-    let file = request(client, op, method, path, payload, SdkFields::Drive(FILE))?;
+    let file = request(client, op, method, path, payload, SdkFields::Drive(fields))?;
     validate_file(&file, op)?;
     Ok(file)
 }
@@ -453,6 +460,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             "POST",
             &format!("/files?fields={WRITE_FIELDS}&supportsAllDrives=true"),
             body,
+            FILE,
         )?;
         print_change("Created folder", &v);
         print_link(&v);
@@ -463,17 +471,18 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
     }
     let file = id(a.arg(0)?)?;
     let path = format!("/files/{}", enc(file));
-    let metadata = || {
+    let metadata = |fields| {
         file_request(
             client,
             "get file",
             "GET",
             &format!("{path}?fields={FIELDS}&supportsAllDrives=true"),
             Value::Null,
+            fields,
         )
     };
     match op.as_str() {
-        "get" => show(&metadata()?, a.has("json"))?,
+        "get" => show(&metadata(FILE)?, a.has("json"))?,
         "rename" | "trash" => {
             let (body, label) = if op == "rename" {
                 (json!({"name":a.arg(1)?}), "Renamed")
@@ -486,6 +495,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                 "PATCH",
                 &format!("{path}?fields={WRITE_FIELDS}&supportsAllDrives=true"),
                 body,
+                FILE,
             )?;
             print_change(label, &v);
         }
@@ -517,7 +527,12 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             print_parent(&v);
             print_link(&v);
         }
-        "download" => media::download(client, a, &path, &normalize(&metadata()?, None, false))?,
+        "download" => media::download(
+            client,
+            a,
+            &path,
+            &normalize(&metadata(DOWNLOAD)?, None, false),
+        )?,
         "permissions" => {
             let rows = permissions(client, file)?;
             if rows.is_empty() {

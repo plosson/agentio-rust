@@ -195,6 +195,7 @@ fn move_file(client: &Client, row: &Row) -> Result<Value> {
         "PATCH",
         &query(&path, &params),
         Value::Null,
+        FILE,
     )
 }
 fn csv(line: &str) -> Vec<String> {

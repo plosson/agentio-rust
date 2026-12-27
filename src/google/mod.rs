@@ -479,18 +479,29 @@ fn sdk_payload_with_fields(
     let is_json = content_type
         .as_ref()
         .is_some_and(|ty| ty.contains("application/json"));
-    let bytes = reply
-        .body_mut()
-        .with_config()
-        .limit(limit)
-        .read_to_vec()
-        .map_err(|e| {
-            let detail = services::transport_detail(e);
-            match detail.strip_prefix(": ") {
-                Some(reason) => Error("NETWORK_ERROR", reason.into()),
-                None => Error("API_ERROR", "Invalid JSON response".into()),
-            }
-        })?;
+    let body = reply.body_mut();
+    let bytes = match fields {
+        SdkFields::Chat(selected)
+        | SdkFields::Tasks(selected)
+        | SdkFields::Drive(selected)
+        | SdkFields::Editor(selected)
+            if is_json =>
+        {
+            services::response::read_fields(body, limit, "Google", selected)
+        }
+        SdkFields::Object(keys) if is_json => {
+            services::response::read_object(body, limit, "Google", keys)
+        }
+        _ => services::response_bytes(body, limit, "Google"),
+    }
+    .map_err(|Error(code, message)| {
+        // Only recognized transport failures carry a retryable SDK diagnostic.
+        if code == "UNKNOWN_ERROR" {
+            Error("NETWORK_ERROR", message)
+        } else {
+            Error("API_ERROR", "Invalid JSON response".into())
+        }
+    })?;
     // Other media types become a Blob in Gaxios, with no API fields.
     if let Some(ty) = content_type
         && !is_json
@@ -511,8 +522,9 @@ fn sdk_payload_with_fields(
                 },
             );
         }
-        // Skip unused card widgets and task links before building a tree.
-        if let SdkFields::Chat(selected) | SdkFields::Tasks(selected) = fields
+        // Skip unused card widgets, task links and Drive metadata before building a tree.
+        if let SdkFields::Chat(selected) | SdkFields::Tasks(selected) | SdkFields::Drive(selected) =
+            fields
             && let Ok(value) = read_fields(&text, selected)
         {
             return Ok(SdkPayload::Data(value));
@@ -547,6 +559,26 @@ fn sdk_content_type_and_transfer_limits() {
     assert_eq!(decode("application/json", "{", 32).unwrap(), "{");
     assert!(decode("application/json", data, 3).is_err());
     assert!(decode("text/plain", data, 3).is_err());
+}
+
+#[test]
+fn oversized_receipts_require_a_complete_successful_json_object() {
+    let receipt = |status: u16, ty: &str, data: &'static str| {
+        let reply = ureq::http::Response::builder()
+            .status(status)
+            .header("Content-Type", ty)
+            .body(ureq::Body::builder().data(data))
+            .unwrap();
+        read_sdk_fields(reply, 20, SdkFields::Object(&["id"]))
+    };
+    let data = r#"{"id":"abc","extra":"unneeded metadata"}"#;
+    let json = "application/json";
+    assert_eq!(receipt(200, json, data).unwrap(), json!({"id":"abc"}));
+    assert!(receipt(400, json, data).is_err());
+    assert!(receipt(200, "text/plain", data).is_err());
+    assert!(receipt(200, json, r#"{"id":"abc","extra":"unneeded metadata"}{}"#).is_err());
+    assert!(receipt(200, json, r#"{"id":"abc","extra":[0,]}"#).is_err());
+    assert!(receipt(200, json, r#"{"id":"exceeds the retained limit"}"#).is_err());
 }
 
 fn read_fields(raw: &str, fields: services::fields::Fields) -> serde_json::Result<Value> {
