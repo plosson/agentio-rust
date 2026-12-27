@@ -519,6 +519,16 @@ fn list(api: &Api, a: &Args, search: bool) -> Result<()> {
     Ok(())
 }
 pub fn run(ctx: &Context) -> Result<()> {
+    #[cfg(test)]
+    if let Ok(base) = std::env::var("DROPBOX_FIXTURE") {
+        assert!(base.starts_with("http://127.0.0.1:"));
+        let mut api = Api::new(ctx.credentials)?;
+        let content = format!("{base}/content/2");
+        let rpc = format!("{base}/2");
+        api.content = &content;
+        api.rpc = &rpc;
+        return execute(ctx, &api);
+    }
     execute(ctx, &Api::new(ctx.credentials)?)
 }
 fn execute(ctx: &Context, api: &Api) -> Result<()> {

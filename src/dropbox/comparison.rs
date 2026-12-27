@@ -82,3 +82,16 @@ fn compare_bun_dropbox_signin() {
             .success()
     )
 }
+
+#[test]
+#[ignore = "Docker with pinned Bun reference"]
+fn compare_bun_dropbox_transfers() {
+    assert!(
+        std::process::Command::new("bun")
+            .arg("tests/dropbox-transfers.ts")
+            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    )
+}
