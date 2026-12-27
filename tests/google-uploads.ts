@@ -3,6 +3,7 @@ import {mkdtempSync,rmSync,writeFileSync} from "node:fs";
 import {mock} from "bun:test";
 import {drive} from "@googleapis/drive";
 import {chat} from "@googleapis/chat";
+import {metadataResponse} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {redirect,compareGoogle} from "./google";
 
@@ -35,6 +36,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path==="/drive/v3/files/doc")return Response.json({id:"doc"});
   if(path==="/v1/spaces/team")return Response.json({name:"spaces/team"});
   if(path.startsWith("/upload/")){
+    if(mode==="metadata")return metadataResponse({...receipt,name:"Budget",mimeType:"text/plain",webViewLink:"https://example.org/doc",extra:"@extra@"});
+    if(mode==="missing")return metadataResponse({extra:"@extra@"});
     if(mode==="cross")return Response.redirect(other.url.origin+"/receipt",303);
     return Response.redirect(server.url.origin+"/receipt",Number(mode));
   }
@@ -95,6 +98,21 @@ try{
       }
       count++;
     }
+  }
+  // Only a complete receipt containing the operation's required fields
+  // may trigger a permission change or a Chat message.
+  origin=server.url.origin;
+  for(mode of ["metadata","missing"]){
+    for(const args of [["create","--title","New"],["update","doc","--force"],["update","doc","--force","--title","Changed"]]){
+      await compareGoogle(registerGDocsCommands,["gdocs",...args,"--content","test file body"],origin+"/v1/documents",calls);
+      assert.equal(calls.length,args[0]==="update"?2:1);
+      count++;
+    }
+    await compareGoogle(registerGDriveCommands,["gdrive","put",file,"--public"],origin+"/drive/v3",calls);
+    assert.equal(calls.some(c=>c.path.endsWith("/permissions")),mode==="metadata");
+    await compareGoogle(registerGChatCommands,["gchat","send","--space","team","--attachment",file],origin+"/v1",calls);
+    assert.equal(calls.some(c=>c.path.endsWith("/messages")),mode==="metadata");
+    count+=2;
   }
   // Force bypasses document-loss checks but never the write access probe.
   origin=broken.origin;

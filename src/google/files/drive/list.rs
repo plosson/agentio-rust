@@ -289,6 +289,7 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                     "GET",
                     &query("/files", &params),
                     Value::Null,
+                    SdkFields::Drive(&[("files", Rows(FILE)), ("nextPageToken", Keep)]),
                 )?;
                 // Flat listing maps the whole page before slicing. The recursive
                 // walker inspects each entry only as it reaches that path.

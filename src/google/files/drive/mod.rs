@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::fields::{Fields, Shape::*};
 mod batch;
 mod list;
 mod media;
@@ -167,10 +168,52 @@ fn api_error(status: u16, op: &str, msg: &str) -> Error {
     };
     Error(code, format!("Failed to {op}: {msg}"))
 }
-fn request(client: &Client, op: &str, method: &str, path: &str, payload: Value) -> Result<Value> {
+// Recovery for valid replies with out-of-range numbers or deep metadata.
+// Keep exactly what normalize and the file/permission validators read.
+const FILE: Fields = &[
+    ("id", Keep),
+    ("name", Keep),
+    ("mimeType", Keep),
+    ("size", Keep),
+    ("md5Checksum", Keep),
+    ("modifiedTime", Keep),
+    ("createdTime", Keep),
+    ("parents", Keep),
+    ("starred", Keep),
+    ("shared", Keep),
+    ("trashed", Keep),
+    ("webViewLink", Keep),
+    ("description", Keep),
+    (
+        "owners",
+        Rows(&[("displayName", Keep), ("emailAddress", Keep)]),
+    ),
+    (
+        "shortcutDetails",
+        Object(&[("targetId", Keep), ("targetMimeType", Keep)]),
+    ),
+];
+const PERMISSION: Fields = &[
+    ("id", Keep),
+    ("type", Keep),
+    ("role", Keep),
+    ("emailAddress", Keep),
+    ("domain", Keep),
+    ("displayName", Keep),
+    ("allowFileDiscovery", Keep),
+];
+
+fn request(
+    client: &Client,
+    op: &str,
+    method: &str,
+    path: &str,
+    payload: Value,
+    fields: SdkFields<'_>,
+) -> Result<Value> {
     client
-        .request_with_service_status(method, path, payload)
-        .map_err(|(status, Error(_, msg))| api_error(status, op, &msg))
+        .request_decoded(method, path, payload, fields)
+        .map_err(|(http, code, Error(_, msg))| api_error(service_status(http, &code), op, &msg))
 }
 fn validate_file(file: &Value, op: &str) -> Result<()> {
     let failed = |Error(_, msg)| api_error(0, op, &msg);
@@ -223,7 +266,7 @@ fn file_request(
     path: &str,
     payload: Value,
 ) -> Result<Value> {
-    let file = request(client, op, method, path, payload)?;
+    let file = request(client, op, method, path, payload, SdkFields::Drive(FILE))?;
     validate_file(&file, op)?;
     Ok(file)
 }
@@ -237,6 +280,7 @@ fn permissions(client: &Client, file: &str) -> Result<Vec<Value>> {
             enc(file)
         ),
         Value::Null,
+        SdkFields::Drive(&[("permissions", Rows(PERMISSION))]),
     )?;
     let failed = |Error(_, msg)| api_error(0, "list permissions", &msg);
     let rows = response::rows(
@@ -340,6 +384,7 @@ fn share(client: &Client, raw: &str, a: &Args) -> Result<()> {
         "POST",
         &query(&format!("/files/{}/permissions", enc(file)), &params),
         body,
+        SdkFields::Object(&["id", "type", "role", "emailAddress", "domain"]),
     )?;
     workspace::check_data(&result, "share file", "response.data.id")?;
     workspace::required(&result["id"], "ID", "share file")?;
@@ -460,6 +505,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                     "{path}/copy?fields=id,name,mimeType,parents,webViewLink&supportsAllDrives=true"
                 ),
                 body,
+                SdkFields::Object(&["id", "name", "mimeType", "parents", "webViewLink"]),
             )?;
             workspace::required(&v["id"], "ID", "copy file")?;
             println!(
@@ -537,6 +583,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
                     enc(&permission)
                 ),
                 Value::Null,
+                SdkFields::All,
             )?;
             println!("Permission {permission} removed")
         }

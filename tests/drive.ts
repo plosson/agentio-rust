@@ -1,4 +1,4 @@
-import {nestedMetadata} from "./nested-json";
+import {nestedMetadata,metadataResponse} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {mkdtempSync,readFileSync,writeFileSync,unlinkSync,existsSync} from "node:fs";
 import {interruptedProvider} from "./interrupted-provider";
@@ -110,6 +110,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     body={meta:JSON.parse(metadata),data,mime};
   }else body=raw?JSON.parse(raw):null;
   calls.push({path,encodedPath:u.pathname,method:req.method,query:Object.fromEntries(u.searchParams),body,auth:req.headers.get("authorization")});
+  if(path.endsWith("/meta/permissions"))return metadataResponse(req.method==="GET"?
+    {permissions:permissions.map(p=>({...p,extra:"@extra@"})),extra:"@extra@"}:{...permissions[1],extra:"@extra@"});
+  const rich={...entry,extra:"@extra@",owners:[{emailAddress:"team@example.org",photo:"@extra@"}],
+    shortcutDetails:{targetId:"dest",targetMimeType:"image/jpeg",extra:"@extra@"}};
+  if((path.endsWith("/meta")&&u.searchParams.get("alt")!=="media")||path.endsWith("/meta/copy")||body?.name==="newmeta")
+    return metadataResponse({...rich,...body});
+  if(u.searchParams.get("q")?.includes("RICH_FILES"))return metadataResponse(u.searchParams.has("pageToken")?
+    {files:[{...rich,id:"second"}]}:{files:[rich],nextPageToken:"continue +/",extra:"@extra@"});
   const failure=serviceError(body?.meta?.name??path);
   if(failure)return failure;
   for(const [id,status] of [["missing",404],["locked",403],["expired",401],["limited",429],["failed",500]] as const){
@@ -241,6 +249,11 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const args of [
+    ["get","meta"],["get","meta","--json"],["copy","meta"],["rename","meta","Revised"],
+    ["move","meta","dest"],["mkdir","newmeta"],["permissions","meta"],["share","meta","--anyone"],["unshare","meta","--anyone"],
+    ["list","--query","RICH_FILES","--json"],["list","--query","RICH_FILES","--fields","target,parents,link"],
+  ])await check(args);
   for(const flags of [[],["--recursive","--max-depth","1"]]){
     await check(["list","--query","ADVANCING","--limit","1005","--json",...flags]);
   }
@@ -467,7 +480,7 @@ try{
   for(const path of [dir,dir+"/absent/document",csv+"/document",dir+"/"+"文".repeat(90)]){
     await check(["download","doc","--output",path]);
   }
-  for(const id of ["relocated","signed","prefixed","zero"]){
+  for(const id of ["relocated","signed","prefixed","zero","meta"]){
     if(existsSync(out))unlinkSync(out);
     await check(["download",id,"--output",out]);
     if(id==="signed" && calls.at(-1)?.auth!==false)throw Error("Drive token followed cross-origin redirect");

@@ -105,8 +105,16 @@ fn upload(client: &Client, metadata: Value, ty: &str, file: fs::File) -> Result<
     }
     let base = client.base.replace("/drive/v3", "/upload/drive/v3");
     let url = format!("{base}/files?uploadType=multipart&fields=id,name,mimeType,size,webViewLink");
-    multipart_upload(client, "POST", &url, &metadata, ty, file)
-        .map_err(|(status, Error(_, msg))| api_error(status, "upload file", &msg))
+    multipart_upload(
+        client,
+        "POST",
+        &url,
+        &metadata,
+        ty,
+        file,
+        &["id", "name", "mimeType", "webViewLink"],
+    )
+    .map_err(|(status, Error(_, msg))| api_error(status, "upload file", &msg))
 }
 pub(super) fn download(client: &Client, a: &Args, path: &str, v: &Value) -> Result<()> {
     // Missing or empty types have already received Drive's binary fallback.

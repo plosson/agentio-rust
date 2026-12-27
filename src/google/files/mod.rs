@@ -124,6 +124,7 @@ fn multipart_upload(
     metadata: &Value,
     kind: &str,
     data: impl Read,
+    receipt: &[&str],
 ) -> std::result::Result<Value, (u16, Error)> {
     let boundary = format!("agentio-{}", crate::crypto::random_key());
     let prefix = format!(
@@ -137,5 +138,6 @@ fn multipart_upload(
         &format!("multipart/related; boundary={boundary}"),
         &mut stream,
         Duration::from_secs(120),
+        receipt,
     )
 }

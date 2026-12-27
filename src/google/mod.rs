@@ -231,6 +231,7 @@ impl<'a> Client<'a> {
         content_type: &str,
         stream: &mut impl std::io::Read,
         timeout: Duration,
+        receipt: &[&str],
     ) -> std::result::Result<Value, (u16, Error)> {
         let offline = |err| (0, err);
         let token = self.token().map_err(offline)?;
@@ -288,7 +289,7 @@ impl<'a> Client<'a> {
         } else {
             1024 * 1024
         };
-        let data = read_sdk_data(reply, limit).map_err(offline)?;
+        let data = read_sdk_fields(reply, limit, SdkFields::Object(receipt)).map_err(offline)?;
         if status.is_success() {
             return Ok(data);
         }

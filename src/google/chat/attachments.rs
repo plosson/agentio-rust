@@ -522,6 +522,7 @@ fn upload(api: &Client, sid: &str, name: &str) -> Result<Value> {
             &format!("multipart/related; boundary={boundary}"),
             &mut body,
             Duration::from_secs(300),
+            &["attachmentDataRef"],
         )
         .map_err(|e| api_error(e, &op, hint))?;
     response::present(

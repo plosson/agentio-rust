@@ -369,6 +369,7 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
     let media_only = !create && title.is_empty();
     let upload_type = if media_only { "media" } else { "multipart" };
     let url = format!("{base}{path}?uploadType={upload_type}&fields=id,name,webViewLink");
+    let receipt = &["id", "name", "webViewLink"];
     let data = if media_only {
         drive.upload_stream(
             method,
@@ -376,6 +377,7 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
             "text/markdown",
             &mut content.as_bytes(),
             Duration::from_secs(120),
+            receipt,
         )
     } else {
         multipart_upload(
@@ -385,6 +387,7 @@ fn write_doc(a: &Args, api: &Client, drive: &Client, file: &str) -> Result<()> {
             &meta,
             "text/markdown",
             content.as_bytes(),
+            receipt,
         )
     }
     .map_err(|(status, Error(_, msg))| Document.operation_error(status, &msg, &action))?;

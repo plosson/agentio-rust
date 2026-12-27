@@ -163,6 +163,7 @@ fn move_file(client: &Client, row: &Row) -> Result<Value> {
         "GET",
         &format!("{path}?fields=parents&supportsAllDrives=true"),
         Value::Null,
+        SdkFields::Object(&["parents"]),
     )?;
     let mut params = vec![
         ("addParents", row.parent.clone()),
