@@ -154,42 +154,62 @@ fn decimal(s: &str, width: usize) -> Option<u32> {
     s.parse().ok()
 }
 
-// Split fields before parsing so "Jan 2024" cannot be read as day 20,
-// year 24. A month without a day starts at local midnight on the first.
+fn legacy_month(field: &str) -> Option<u32> {
+    if !field.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    // JavaScriptCore recognizes the first three letters, including "Sept".
+    field
+        .get(..3)?
+        .parse::<chrono::Month>()
+        .ok()
+        .map(|m| m.number_from_month())
+}
+
 fn legacy_calendar<'a>(
     calendar: &'a str,
     year: Option<&'a str>,
 ) -> Option<(chrono::NaiveDate, bool)> {
-    let parts: Vec<_> = calendar
-        .split([' ', '/', '-', '.'])
-        .map(|s| s.strip_suffix(',').unwrap_or(s))
+    if calendar.contains("--") || calendar == "-000000" {
+        return None;
+    }
+    // A negative zero year fails ISO parsing. Bun retries the remaining
+    // fields as an unsigned month and day.
+    let calendar = calendar.strip_prefix("-000000-").unwrap_or(calendar);
+    let mut month = None;
+    let mut numbers = Vec::with_capacity(3);
+    for field in calendar
+        .split([' ', '/', '-', '.', ','])
+        .filter(|s| !s.is_empty())
         .chain(year)
-        .take(4)
-        .collect();
-    let month = |s: &str| {
-        s.parse::<chrono::Month>()
-            .ok()
-            .map(|m| m.number_from_month())
-    };
-    let (year, month, day, named) = match parts.as_slice() {
-        [m, y] if y.len() == 4 => (*y, month(m)?, "1", true),
-        [y, m] if y.len() == 4 => (*y, month(m)?, "1", true),
-        [m, d, y] if month(m).is_some() => (*y, month(m)?, *d, true),
-        [y, m, d] if y.len() == 4 => (
-            *y,
-            month(m).or_else(|| decimal(m, 2))?,
-            *d,
-            month(m).is_some(),
-        ),
-        [d, m, y] if month(m).is_some() => (*y, month(m)?, *d, true),
-        [m, d, y] => (*y, decimal(m, 2)?, *d, false),
-        _ => return None,
-    };
-    let mut year = decimal(year, 4)? as i32;
+    {
+        if let Some(m) = legacy_month(field) {
+            if month.replace(m).is_some() {
+                return None;
+            }
+        } else {
+            if numbers.len() == 3 {
+                return None;
+            }
+            numbers.push(decimal(field, 6)?);
+        }
+    }
+    // Legacy dates default to 2001. A leading number outside the day
+    // range is a year, otherwise numeric dates use month/day order.
+    let mut fields = numbers.into_iter().peekable();
+    let first_is_year = !(1..=31).contains(fields.peek()?);
+    let named = month.is_some();
+    let year = if first_is_year { fields.next() } else { None };
+    let month = month.or_else(|| fields.next()).unwrap_or(1);
+    let day = fields.next().unwrap_or(1);
+    let year = year.or_else(|| fields.next()).unwrap_or(2001);
+    if fields.next().is_some() {
+        return None;
+    }
+    let mut year = year as i32;
     if year < 100 {
         year += if year < 50 { 2000 } else { 1900 };
     }
-    let day = decimal(day, 2)?;
     if !(1..=31).contains(&day) {
         return None;
     }
@@ -221,7 +241,7 @@ fn legacy_zone(input: &str) -> (&str, Option<&str>) {
             .is_some_and(u8::is_ascii_alphabetic)
             && !suffix.eq_ignore_ascii_case("am")
             && !suffix.eq_ignore_ascii_case("pm")
-            && suffix.parse::<chrono::Month>().is_err()
+            && legacy_month(suffix.trim_end_matches('.')).is_none()
     {
         (date, Some(suffix))
     } else {

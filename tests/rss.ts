@@ -34,7 +34,7 @@ const atom='<feed xmlns="http://www.w3.org/2005/Atom"><title type="text">Atom</t
   '<entry><title>XHTML</title><content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>hello<br/>world</p><p>again &amp; again</p></div></content></entry></feed>';
 const rdf='<rdf:RDF xmlns:rdf="urn:rdf"><channel><title>RDF</title></channel><item rdf:about="site"><title>One</title><link>link</link><dc:date>2025-01-01</dc:date></item></rdf:RDF>';
 const extendedDates=["+010000-01-02T03:04:05.000Z","-000001-01-01T00:00:00Z","+275760-09-13T00:00:00Z","-271821-04-20T00:00:00Z"];
-const legacyDates=["Mon, 14 Mar 2026 10:30:00 +0200","Fri, 13 Mar 2026 08:15:00 GMT","2026-03-16t02:03:04.123456z","03/14/2026 10:00 AM","March 14, 2026 9:15 PM","2026/03/15 02:05:00","Mar 15 2026 12:30 PST","Sun Mar 15 2026 10:30:00 GMT+0200 (Local)"];
+const legacyDates=["Mon, 14 Mar 2026 10:30:00 +0200","Fri, 13 Mar 2026 08:15:00 GMT","2026-03-16t02:03:04.123456z","03/14/2026 10:00 AM","March 14, 2026 9:15 PM","2026/03/15 02:05:00","Mar 15 2026 12:30 PST","Sun Mar 15 2026 10:30:00 GMT+0200 (Local)","Thu, 4 Sept 2025 12:34:56 +0100","2026/03"];
 const legacyAtom='<feed><title>History</title>'+legacyDates.map((date,i)=>'<entry><title>Entry '+i+'</title><published>'+date+'</published></entry>').join("")+'</feed>';
 const richAtom='<feed xmlns="http://www.w3.org/2005/Atom"><title>Layout</title>'+
   '<entry><title>Rich</title><content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml" class="article">'+

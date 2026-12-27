@@ -43,7 +43,10 @@ try{
     db.exec("BEGIN IMMEDIATE");
     try{compare("locked",["secrets","list"])}finally{db.exec("ROLLBACK")}
     const insert=db.prepare("INSERT INTO events VALUES(?, 'notes','fixture','notes list','workstation','key','fixture','ok',NULL,'1.2.3')");
-    for(const ts of [Date.now()+0.75,253402300800000,8640000000000000,8640000000000001,"2027-01-03T02:10:29+02:00","January 3, 2027 02:10:29 GMT","invalid"]){
+    for(const ts of [Date.now()+0.75,253402300800000,8640000000000000,8640000000000001,
+      Infinity,new Uint8Array([1,2,3]),new Uint8Array([0,0,0,0]),
+      "2026,03,04","2026/03","1/2","Thu, 4 Sept 2025 12:34:56 +0100",
+      "2027-01-03T02:10:29+02:00","January 3, 2027 02:10:29 GMT","invalid"]){
       db.exec("DELETE FROM events");
       insert.run(Date.now()-1000);
       insert.run(ts);

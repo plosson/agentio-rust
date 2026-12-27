@@ -459,9 +459,21 @@ pub fn report(path: &Path, a: &Args) -> Result<()> {
             // SQLite stores the runtime type of MAX(ts), even in an INTEGER
             // column. Date clips fractional milliseconds only for display.
             let timestamp = &r["lastSeen"];
-            let ms = match timestamp.as_str() {
-                Some(raw) => dates::date_millis(raw),
-                None => numeric_value(timestamp).map(|n| n as i64),
+            let ms = match timestamp {
+                Value::String(raw) => dates::date_millis(raw),
+                Value::Number(n) => n.as_f64().map(|n| n as i64),
+                // SQLite blobs reach Date as Uint8Array, whose string
+                // representation joins the decimal bytes with commas.
+                Value::Object(bytes) if bytes.len() <= 3 => {
+                    let raw = bytes
+                        .values()
+                        .map(Value::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    dates::date_millis(&raw)
+                }
+                // A nonfinite REAL becomes null in JSON, never epoch zero.
+                _ => None,
             };
             let iso = ms
                 .and_then(dates::iso_millis)
