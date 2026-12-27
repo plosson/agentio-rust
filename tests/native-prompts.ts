@@ -64,6 +64,8 @@ function terminalPipe(){
   for(const [keys,code,message] of [
     ["badX\x7f\n",1,'Unknown environment "bad"'],
     ["bd\x1b[Da\n",1,'Unknown environment "bad"'],
+    ["bd\x1b[2;2da\n",1,'Unknown environment "bad"'],
+    ["a\x1b[2;1Hb\x1b[2;1Fd\n",1,'Unknown environment "bad"'],
     ["bad\x15wrong\n",1,'Unknown environment "wrong"'],
     ["bad\x03\n",130,""],
     ["\x04",1,"Client ID is required"],
@@ -93,5 +95,5 @@ try{
   compareModel("jev",secret+"\n");
   await interrupted("discourse","Forum URL","API key","Username");
   await interrupted("memory","Graphiti server URL","Bearer token","Default group");
-  console.log("10 Bun comparisons and 2 staged interruptions preserved the vault");
+  console.log("12 Bun comparisons and 2 staged interruptions preserved the vault");
 }finally{rmSync(home,{recursive:true,force:true})}

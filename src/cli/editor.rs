@@ -228,12 +228,15 @@ impl Line {
             | [b'0'..=b'9', k @ (b'A' | b'B' | b'a' | b'b')] => (*k, 0),
             [b'0'..=b'9', b';', b'0'..=b'9', k @ (b'A' | b'B' | b'a' | b'b')]
                 if prefix == b'[' => (*k, 0),
-            [b'1', b';', m @ b'1'..=b'9', k @ (b'C' | b'D' | b'H' | b'F')]
-            | [m @ b'1'..=b'9', k @ (b'C' | b'D' | b'H' | b'F')] => (*k, *m - b'1'),
+            // CSI accepts any single digit before the modifier. Readline
+            // ignores this parameter, even when it isn't the usual 1.
+            [b'0'..=b'9', b';', m @ b'1'..=b'9', k @ (b'C' | b'D' | b'H' | b'F' | b'c' | b'd')]
+                if prefix == b'[' => (*k, *m - b'1'),
+            [m @ b'1'..=b'9', k @ (b'C' | b'D' | b'H' | b'F' | b'c' | b'd')] => (*k, *m - b'1'),
+            // Modifier zero sets all three modifier bits in readline.
+            b"3;0~" => (b'~', 7),
             [b'3', b';', m @ b'1'..=b'9', b'~'] => (b'~', *m - b'1'),
-            // The same lowercase suffix means Ctrl in SS3 (ESC O)
-            // and Shift in CSI (ESC [). Readline moves by word only for Ctrl.
-            [c @ (b'c' | b'd')] if prefix == b'O' => (c.to_ascii_uppercase(), 4),
+            [c @ (b'c' | b'd')] => (*c, 0),
             [b'1' | b'7', b';', m @ (b'1' | b'2'), b'~'] => (b'H', *m - b'1'),
             [b'4' | b'8', b';', m @ (b'1' | b'2'), b'~'] => (b'F', *m - b'1'),
             b"7$" => (b'H', 1),
@@ -243,17 +246,26 @@ impl Line {
             b"3~" => (b'~', 0),
             b"H" | b"1~" | b"7~" => (b'H', 0),
             b"F" | b"4~" | b"8~" => (b'F', 0),
-            b"C" | b"c" => (b'C', 0),
-            b"D" | b"d" => (b'D', 0),
+            b"C" => (b'C', 0),
+            b"D" => (b'D', 0),
             _ => return Key::Sequence,
+        };
+        // rxvt lowercase arrows add Shift in CSI and Ctrl in SS3.
+        // Keep explicit modifiers so Ctrl+Shift does not move by word.
+        let (key, modifier) = if matches!(key, b'c' | b'd') {
+            let implied = if prefix == b'O' { 4 } else { 1 };
+            (key.to_ascii_uppercase(), modifier | implied)
+        } else {
+            (key, modifier)
         };
         match (key, modifier) {
             (b'A' | b'a', _) => return Key::Up,
             (b'B' | b'b', _) => return Key::Down,
             (b'C', 0 | 1) => self.right(),
             (b'D', 0 | 1) => self.left(),
-            (b'C', 4 | 6) => self.cursor = self.next_word(),
-            (b'D', 4 | 6) => self.cursor = self.previous_word(),
+            // Both Alt and Meta can accompany Ctrl in a word movement.
+            (b'C', 4 | 6 | 12) => self.cursor = self.next_word(),
+            (b'D', 4 | 6 | 12) => self.cursor = self.previous_word(),
             (b'H', 0 | 1) => self.cursor = 0,
             (b'F', 0 | 1) => self.cursor = self.value.len(),
             (b'~', 0 | 1) => self.delete(),

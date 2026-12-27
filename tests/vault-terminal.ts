@@ -105,6 +105,8 @@ async function run(binary:string){
   assert.equal((await read(old,phrase)).version,1);
   await tty("set "+old,[["Vault passphrase","four synthetic words for old\x17tests\r"]]);
   await tty("set "+old,[["Vault passphrase","four synthetic for tests\x1bb\x1bbwords \r"]]);
+  // Both modified Ctrl+Left encodings must move by a whole word under the mask.
+  await tty("set "+old,[["Vault passphrase","four synthetic for tests\x1b[2;5D\x1bO5dwords \r"]]);
   await tty("set "+old,[["Vault passphrase","tests\x15four synthetic words for \x19\r"]]);
   // Cut text is local to one question. Ctrl+Y must have no effect when
   // confirming the passphrase in the next question.
