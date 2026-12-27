@@ -16,6 +16,21 @@ mod math;
 mod output;
 mod payments;
 mod ubl;
+// Account verification, setup and renewal use the same membership
+// records. Keep their order and nulls for the picker and Array.find.
+const ACCOUNT_FIELDS: services::fields::Fields = {
+    use services::fields::Shape::{Keep, Rows};
+    &[
+        ("id", Keep),
+        ("email", Keep),
+        ("firstName", Keep),
+        ("lastName", Keep),
+        (
+            "organizations",
+            Rows(&[("id", Keep), ("name", Keep), ("vatNumber", Keep)]),
+        ),
+    ]
+};
 const API: &str = "https://api.my-falco.be";
 const BILL: &str = "https://horusapi-billing.azurewebsites.net/api.billing";
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -141,7 +156,13 @@ impl<'a> Api<'a> {
         let status = res.status().as_u16();
         let billing = base == self.bill;
         let import = p == "peppol/transfer-falco";
-        let bytes = services::response_bytes(res.body_mut(), 32 * 1024 * 1024, "Falco");
+        let account = p == "user/me" && res.status().is_success();
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        let bytes = if account {
+            services::response::read_fields(res.body_mut(), LIMIT, "Falco", ACCOUNT_FIELDS)
+        } else {
+            services::response_bytes(res.body_mut(), LIMIT, "Falco")
+        };
         // The import endpoint treats unreadable responses as empty. Only
         // a complete reply can establish that a document was already imported.
         let body = if import {
@@ -171,7 +192,13 @@ impl<'a> Api<'a> {
         if body.is_empty() || (billing && body.trim_matches(js_space).is_empty()) {
             return Ok(Value::Null);
         }
-        parse_bounded(body.as_bytes()).map_err(|_| {
+        let parsed = if account {
+            services::fields::Shape::Object(ACCOUNT_FIELDS)
+                .read(body.trim_start_matches([' ', '\t', '\n', '\r']))
+        } else {
+            parse_bounded(body.as_bytes())
+        };
+        parsed.map_err(|_| {
             Error(
                 "API_ERROR",
                 format!("Falco returned malformed JSON while {what}: {}", detail()),

@@ -29,6 +29,12 @@ const server=await falcoProvider(()=>mode,async req=>{
  }
  const json=Response.json,fail=(error:string)=>json({error},{status:401});
  if(path==="/login"||path==="/oauth2/token"){
+   if(mode==="wide-grant"||mode==="wide-two"||mode==="wide-invalid"){
+     const extra="x".repeat(4*1024*1024);
+     if(mode==="wide-two"&&!body.twoFaCode)return json({extra,error:"two_factor_required"},{status:401});
+     if(mode==="wide-invalid")return new Response(JSON.stringify({...tokens,extra}).slice(0,-1));
+     return json({extra,...tokens});
+   }
    if(mode==="extra-token-data")return metadataResponse({...tokens,metadata:"@extra@"});
    if(mode==="deep-two"&&!body.twoFaCode)return json({metadata,error:"two_factor_required"},{status:401});
    if(mode==="deep-two"||mode==="deep-grant")return json({metadata,...tokens});
@@ -56,6 +62,21 @@ const server=await falcoProvider(()=>mode,async req=>{
    return json(tokens);
  }
  if(path==="/user/me"){
+   if(mode==="choose-branch"){
+     const branch={name:"Branch",vatNumber:"BE123",extra:"@extra@"};
+     return metadataResponse({email:original.userEmail,firstName:"Demo",lastName:"User",id:"u1",
+       organizations:[{...branch,id:"other"},{...branch,id:"org"}]});
+   }
+   if(mode.startsWith("account-")){
+     const extra=mode==="account-wide"?"x".repeat(32*1024*1024):
+       mode==="account-split"?"\ud800":mode==="account-deep"?JSON.parse("[".repeat(620)+"0"+"]".repeat(620)):"@extra@";
+     const organization={id:"org",extra,name:"Bruxelles",vatNumber:"BE123"};
+     const profile={id:"u1",email:original.userEmail,firstName:"Demo",lastName:"User",
+       organizations:mode==="account-revoked"?[{...organization,id:"other"}]:[organization]};
+     if(mode.startsWith("account-truncated")&&calls.filter(c=>c[0]===path).length===(mode==="account-truncated-renew"?2:1))
+       return new Response(JSON.stringify(profile).slice(0,-1));
+     return metadataResponse(profile);
+   }
    if(mode==="null-choice")return json({organizations:[{id:"org",name:"Branch"},null]});
    if(mode==="deep-user")return json({metadata,email:original.userEmail,organizations:[{id:"org",name:"Branch"}]});
    if(mode==="missing-account")return json(null);
@@ -95,10 +116,15 @@ async function run(args:string[],rust:boolean){
    ["? Email: ",mode==="invalid"?"bad":mode==="bom"?"user@exa\ufeffmple.test":"user@example.test"],
    ["? Password","fixture-secret"],["? Two-factor code: ","478291"],
  ]);
+ const tty=mode==="choose-branch";
+ if(tty){
+   answers.delete("? Two-factor code: ");
+   answers.set("BE123","\x1b[B");
+ }
  const cmd=rust?[process.env.RUST_TEST_BIN!,"--exact","falco::comparison::fixture","--ignored","--nocapture"]:
  ["bun","--preload","./tests/falco-preload.ts","../src/index.ts",...args];
  const start=Date.now();
- const child=Bun.spawn(cmd,{env:{...process.env,FALCO_FIXTURE:mode==="offline"?refused:server.origin,FALCO_CASE:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
+ const child=Bun.spawn(tty?["script","-qec",cmd.join(" "),"/dev/null"]:cmd,{env:{...process.env,FALCO_FIXTURE:mode==="offline"?refused:server.origin,FALCO_CASE:JSON.stringify(args)},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
  // The line reader and masked editor own stdin in turn. Answer each only
  // once it has actually displayed the prompt, just as a user would.
  async function capture(stream:ReadableStream<Uint8Array>){
@@ -108,14 +134,14 @@ async function run(args:string[],rust:boolean){
      for(const [prompt,answer] of answers){
        if(!transcript.includes(prompt))continue;
        answers.delete(prompt);
-       child.stdin.write(answer+"\n");
+       child.stdin.write(answer+(tty?"\r":"\n"));
        await child.stdin.flush();
      }
    }
    return transcript;
  }
  const [status,text,stderr]=await Promise.all([child.exited,capture(child.stdout),capture(child.stderr)]);
- const stdout=rust?text.split("BEGIN OUTPUT\n")[1]:text;
+ const stdout=tty?text:rust?text.split("BEGIN OUTPUT\n")[1]:text;
  assert(stdout!==undefined&&![tokens.access_token,tokens.refresh_token,original.accessToken,original.refreshToken,"fixture-secret","478291"].some(s=>stdout.includes(s)||stderr.includes(s)));
  clearVaultCache();
  const v=await loadVault(),credentials=v.credentials.falco;
@@ -128,6 +154,14 @@ async function run(args:string[],rust:boolean){
      c.expiryDate=access;
      c.refreshExpiryDate=refresh;
    }
+ }
+ if(tty){
+   assert.equal(status,0);
+   assert.equal(answers.size,0);
+   assert(stdout.includes("Organization: Branch (org)"));
+   assert.equal(credentials.branch.organizationId,"org");
+   // Cursor controls differ between the two terminal renderers.
+   return {status,stdout:"",err:stderr,calls,credentials,profiles:v.config.profiles.falco};
  }
  return {status,stdout,err:stderr,calls,credentials,profiles:v.config.profiles.falco};
 }
@@ -142,6 +176,24 @@ async function check(args:string[],scenario:string,ok:boolean){
   if(ok&&args===renew)assert(actual.calls.at(-1)[0].endsWith("/revoke-refresh-token"));
  }catch(e){failures++;console.error(args.join(" "),mode,(e as Error).message.slice(0,950))}
  count++;
+}
+for(const args of [setup,renew]){
+  for(const s of ["account-overflow","account-deep","account-split","account-wide","wide-grant","wide-two"])
+    await check(args,s,true);
+}
+await check(setup,"choose-branch",true);
+await check(renew,"account-revoked",false);
+await check(refresh,"wide-grant",true);
+for(const args of [setup,renew,refresh]){
+  for(mode of args===refresh?["wide-invalid"]:["wide-invalid",args===renew?"account-truncated-renew":"account-truncated"]){
+    const rejected=await run(args,true);
+    assert.notEqual(rejected.status,0);
+    assert.deepEqual(rejected.credentials,{demo:original});
+    assert.deepEqual(rejected.profiles,[{name:"demo"}]);
+    assert.deepEqual(rejected.calls.map(c=>c[0]),mode==="wide-invalid"
+      ?[args===refresh?"/oauth2/token":"/login"]
+      :args===renew?["/login","/user/me","/user/me"]:["/login","/user/me"]);
+  }
 }
 for(const args of [setup,renew]){
   for(const s of ["extra-token-data","deep-two","deep-grant","deep-user","deep-failure","null-error"])

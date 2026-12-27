@@ -60,8 +60,23 @@ fn post(path: &str, content_type: &str, body: String) -> Result<ureq::http::Resp
     )
     .map_err(|e| Error("NETWORK_ERROR", format!("Could not reach Falco: {}", e.1)))
 }
+// A login or refresh can issue a new grant before we receive the body.
+// Read the response once, including a possible second-factor challenge.
+const GRANT_FIELDS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "expires_in",
+    "refresh_token_expires_in",
+    "error",
+    "id_token",
+];
 fn response_text(res: &mut ureq::http::Response<ureq::Body>) -> Result<String> {
-    let bytes = services::response_bytes(res.body_mut(), 4 * 1024 * 1024, "Falco authentication")?;
+    let bytes = services::response::read(
+        res.body_mut(),
+        4 * 1024 * 1024,
+        "Falco authentication",
+        GRANT_FIELDS,
+    )?;
     Ok(services::fetch_text(&bytes).into_owned())
 }
 // Redact the complete response before taking Falco's 200-code-unit preview.
@@ -72,16 +87,7 @@ fn auth_detail(raw: &str, private: &[&str]) -> String {
     ))
 }
 fn parse_grant(raw: &str) -> serde_json::Result<Value> {
-    crate::oauth::parse_grant(
-        raw,
-        &[
-            "access_token",
-            "refresh_token",
-            "expires_in",
-            "refresh_token_expires_in",
-            "error",
-        ],
-    )
+    crate::oauth::parse_grant(raw, GRANT_FIELDS)
 }
 fn credentials(mut c: Value, v: &Value) -> Result<Value> {
     let missing = [
