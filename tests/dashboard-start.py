@@ -13,6 +13,7 @@ from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
+from dashboard_renewal import exercise_renewal
 
 assert Path("/.dockerenv").exists()
 assert not Path("/proc/net/route").read_text().splitlines()[1:]
@@ -83,7 +84,15 @@ def exercise(server, client, home):
             click(cards + f'[data-service="{service}"]')
             command("#add-dialog .command", service)
             if service != "secrets":
+                # The same dialog is reused. Its close event is queued for
+                # the next frame and must finish before the next open.
+                browser.execute_script("""
+                    window.dialogClosed = new Promise(resolve =>
+                        document.getElementById('add-dialog').addEventListener(
+                            'close', () => resolve(true), {once: true}));
+                """)
                 click('#add-dialog button[value="close"]')
+                assert browser.execute_script("return window.dialogClosed")
         run("secrets", "profile", "add")
         run("secrets", "set", "EXAMPLE", "synthetic-first-value")
         click('#add-dialog button[value="check"]')
@@ -143,6 +152,7 @@ def exercise(server, client, home):
             assert run("secrets", "get", "EXAMPLE", binary=binary) == "synthetic-first-value"
             assert "reports" in run("sql", "query", "SELECT name FROM sqlite_master", "--profile", name, binary=binary)
         print(server[0], "dashboard and", client[0], "CLI matched 33 setup commands, discovery, repair and daemon handoff")
+        exercise_renewal(browser, wait, env, client, server, click, contains, visible)
     finally:
         if browser:
             browser.quit()
