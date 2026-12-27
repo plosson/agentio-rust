@@ -160,10 +160,20 @@ impl Endpoint {
         } else {
             "application/json"
         };
+        let offline = || {
+            Error(
+                "NETWORK_ERROR",
+                format!(
+                    "Cannot reach {label} at {origin}\nSuggestion: Check the profile URL and your network"
+                ),
+            )
+        };
+        let auth = format!("ApiKey {key}");
+        let auth = crate::services::fetch_header(&auth).ok_or_else(offline)?;
         macro_rules! headers {
             ($req:expr) => {{
                 let req = $req
-                    .header("Authorization", format!("ApiKey {key}"))
+                    .header_raw("Authorization", &auth)
                     .header("Accept", "application/json");
                 if matches!(self, Self::Kibana) {
                     req.header("kbn-xsrf", "true")
@@ -182,31 +192,41 @@ impl Endpoint {
                 }
             }};
         }
-        // Bun's fetch rejects a non-empty GET or HEAD body before sending a request.
+        // A non-empty GET or HEAD body fails before sending a request.
         if matches!(method, "GET" | "HEAD") && body.is_some_and(|s| !s.is_empty()) {
-            return Err(Error(
-                "NETWORK_ERROR",
-                format!(
-                    "Cannot reach {label} at {origin}\nSuggestion: Check the profile URL and your network"
-                ),
-            ));
+            return Err(offline());
         }
-        let mut res = match method {
-            "GET" if body.is_none() => headers!(agent.get(url)).call(),
-            "GET" => headers!(agent.get(url))
-                .header("Content-Type", content)
-                .call(),
-            "HEAD" if body.is_some() => headers!(agent.head(url))
-                .header("Content-Type", content)
-                .call(),
-            "HEAD" => headers!(agent.head(url)).call(),
-            "DELETE" => with_body!(agent.delete(url).force_send_body()),
-            "POST" => with_body!(agent.post(url)),
-            "PUT" => with_body!(agent.put(url)),
-            "PATCH" => with_body!(agent.patch(url)),
-            _ => return Err(invalid("Invalid HTTP method")),
-        }
-        .map_err(|e| {
+        let response = if !auth.is_ascii() {
+            let mut req = hyper::Request::builder()
+                .method(method)
+                .uri(url)
+                .header("Authorization", auth.as_ref())
+                .header("Accept", "application/json");
+            if matches!(self, Self::Kibana) {
+                req = req.header("kbn-xsrf", "true");
+            }
+            if body.is_some() {
+                req = req.header("Content-Type", content);
+            }
+            crate::services::byte_auth::send(req, body, agent.config().timeouts().global)
+        } else {
+            match method {
+                "GET" if body.is_none() => headers!(agent.get(url)).call(),
+                "GET" => headers!(agent.get(url))
+                    .header("Content-Type", content)
+                    .call(),
+                "HEAD" if body.is_some() => headers!(agent.head(url))
+                    .header("Content-Type", content)
+                    .call(),
+                "HEAD" => headers!(agent.head(url)).call(),
+                "DELETE" => with_body!(agent.delete(url).force_send_body()),
+                "POST" => with_body!(agent.post(url)),
+                "PUT" => with_body!(agent.put(url)),
+                "PATCH" => with_body!(agent.patch(url)),
+                _ => return Err(invalid("Invalid HTTP method")),
+            }
+        };
+        let mut res = response.map_err(|e| {
             let msg = if matches!(e, ureq::Error::Timeout(_)) {
                 format!("{label} at {origin} did not answer within 60 seconds")
             } else {

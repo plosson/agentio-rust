@@ -36,6 +36,10 @@ impl<'a> Client<'a> {
         };
         let url = format!("{}{path}", self.base);
         url::Url::parse(&url).map_err(|_| network("fetch() URL is invalid"))?;
+        let key = crate::services::fetch_header(&self.key)
+            .ok_or_else(|| network("Header 'Api-Key' has invalid value"))?;
+        let username = crate::services::fetch_header(&self.username)
+            .ok_or_else(|| network("Header 'Api-Username' has invalid value"))?;
         let mut res = crate::services::follow_redirects(
             "GET",
             &url,
@@ -48,8 +52,8 @@ impl<'a> Client<'a> {
                     .header("Content-Type", "application/json");
                 if authorized {
                     req = req
-                        .header("Api-Key", &self.key)
-                        .header("Api-Username", &self.username);
+                        .header_raw("Api-Key", &key)
+                        .header_raw("Api-Username", &username);
                 }
                 req.config()
                     .timeout_global(Some(remaining))

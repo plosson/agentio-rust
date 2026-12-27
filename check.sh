@@ -35,6 +35,7 @@ run_dev bun tests/discourse.ts
 run_dev env TZ=Europe/Brussels bun tests/memory.ts
 run_dev bun tests/notes.ts
 run_dev bun tests/elastic.ts
+run_dev bun tests/forum-elastic-hub.ts
 run_dev bun tests/recommand.ts
 run_dev bun tests/metube.ts
 run_dev bun tests/metube-profiles.ts

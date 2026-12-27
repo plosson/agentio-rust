@@ -146,17 +146,9 @@ fn deliver(
             ),
         )
     };
-    // Fetch converts each header character to one byte. Re-encoding
-    // the key in UTF-8 would give the same page a different identity.
     let key = key
-        .map(|value| {
-            value
-                .chars()
-                .map(u8::try_from)
-                .collect::<std::result::Result<Vec<_>, _>>()
-        })
-        .transpose()
-        .map_err(|_| offline())?;
+        .map(|value| services::fetch_header(value).ok_or_else(offline))
+        .transpose()?;
     let mut res = services::follow_redirects(
         "POST",
         url.as_str(),

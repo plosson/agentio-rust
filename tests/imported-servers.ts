@@ -9,7 +9,7 @@ const env={...process.env,HOME:home,AGENTIO_HOME:home,AGENTIO_PASSPHRASE:phrase,
   AGENTIO_TOKEN:"",AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
 const rust=["./target/release/agentio"],bun=["bun","../src/index.ts"];
 const secret="synthetic-local-value";
-const values:Record<string,unknown>={plain:secret,array:[secret],number:37029,object:{legacy:true},
+const values:Record<string,unknown>={plain:secret,array:[secret+"-éÿ"],number:37029,object:{legacy:true},
   blank:"",disabled:false,nil:null,missing:undefined};
 const probes:Record<string,string[]>={notes:["folders"],memory:["search","project"],kite:["workspaces","list"]};
 const services=Object.keys(probes);

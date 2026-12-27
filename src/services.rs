@@ -1,9 +1,28 @@
+pub(crate) mod byte_auth;
 pub(crate) mod fields;
 pub(crate) mod response;
 use crate::cli::*;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 use std::time::Duration;
+
+/// Fetch turns a header value into a ByteString. UTF-8 would turn one
+/// accented character into two bytes and change the account or key.
+pub(crate) fn fetch_header(value: &str) -> Option<std::borrow::Cow<'_, [u8]>> {
+    let value = value.trim_matches([' ', '\t', '\r', '\n']);
+    if value.bytes().any(|b| (b < 32 && b != b'\t') || b == 127) {
+        return None;
+    }
+    if value.is_ascii() {
+        return Some(value.as_bytes().into());
+    }
+    value
+        .chars()
+        .map(u8::try_from)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .ok()
+        .map(Into::into)
+}
 
 /// A continuation token may be reused while a provider advances its results.
 /// Include the request parameters so a smaller page or the first use of a
@@ -307,6 +326,35 @@ pub(crate) fn request_with(
     } else {
         None
     };
+    if let Some(token) = token.filter(|s| !s.is_ascii()) {
+        if !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+            return Err(invalid("Unsupported HTTP method"));
+        }
+        let header = format!("Bearer {token}");
+        let bytes = fetch_header(&header).ok_or_else(|| {
+            Error(
+                "NETWORK_ERROR",
+                "Header 'Authorization' has invalid value".into(),
+            )
+        })?;
+        let data = payload
+            .as_deref()
+            .or_else(|| (method == "PUT").then_some("null"));
+        let mut req = hyper::Request::builder()
+            .method(method)
+            .uri(url)
+            .header("Authorization", bytes.as_ref())
+            .header("Accept", accept);
+        if data.is_some() {
+            req = req.header("Content-Type", "application/json");
+        }
+        return byte_auth::send(req, data, agent.config().timeouts().global).map_err(|e| {
+            Error(
+                "NETWORK_ERROR",
+                fetch_reason(url, e).unwrap_or_else(|| "Service request failed".into()),
+            )
+        });
+    }
     match (method, payload.as_deref()) {
         ("GET", _) => auth!(agent.get(url)).call(),
         ("PUT", data) => auth!(agent.put(url))
