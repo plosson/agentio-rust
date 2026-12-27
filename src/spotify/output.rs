@@ -433,12 +433,12 @@ fn lines(
     }
     Ok(())
 }
-pub(super) fn player(a: &Args, doc: &JsonDocument, kind: &str, value: &Value) -> Result<()> {
+pub(super) fn document(a: &Args, doc: &JsonDocument, kind: &str, value: &Value) -> Result<()> {
     if a.has("json") {
         println!("{}", doc.render_part(value, true));
         return Ok(());
     }
-    lines(kind, value, 0., a.has("uris-only"), |line| {
+    lines(kind, value, offset(a, value), a.has("uris-only"), |line| {
         println!("{}", doc.display(&line))
     })
 }
@@ -448,17 +448,19 @@ pub(super) fn render(a: &Args, kind: &str, v: &Value) -> Result<()> {
         println!("{}", js_json(v, true));
         return Ok(());
     }
-    let offset =
-        if a.path.get(1).is_some_and(|s| s == "search") || text(v, "title") == "Followed artists" {
-            0.
-        } else {
-            a.get("offset")
-                .and_then(|s| page_number(s, "--offset", true).ok())
-                .unwrap_or(0.)
-        };
-    lines(kind, v, offset, a.has("uris-only"), |line| {
+    lines(kind, v, offset(a, v), a.has("uris-only"), |line| {
         println!("{line}")
     })
+}
+
+fn offset(a: &Args, v: &Value) -> f64 {
+    if a.path.get(1).is_some_and(|s| s == "search") || text(v, "title") == "Followed artists" {
+        0.
+    } else {
+        a.get("offset")
+            .and_then(|s| page_number(s, "--offset", true).ok())
+            .unwrap_or(0.)
+    }
 }
 
 #[test]

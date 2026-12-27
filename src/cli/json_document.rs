@@ -55,6 +55,31 @@ impl Document {
         }
     }
 
+    /// Collect fields from multiple projected pages. Every projected page
+    /// escapes literal NULs, even those without isolated UTF-16 units.
+    pub fn take_projected(&mut self, page: Self) -> Value {
+        self.encoded |= page.encoded;
+        page.value
+    }
+
+    /// Keep stored fields distinct from markers in a provider response.
+    pub fn literal(&self, value: &Value) -> Value {
+        if !self.encoded {
+            return value.clone();
+        }
+        match value {
+            Value::String(s) => s.replace('\0', "\0!").into(),
+            Value::Array(items) => Value::Array(items.iter().map(|v| self.literal(v)).collect()),
+            Value::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(k, v)| (k.replace('\0', "\0!"), self.literal(v)))
+                    .collect(),
+            ),
+            _ => value.clone(),
+        }
+    }
+
     /// Keep the string encoding when embedding the input in a request.
     pub fn map(mut self, build: impl FnOnce(Value) -> Value) -> Self {
         self.value = build(self.value);
@@ -83,6 +108,19 @@ impl Document {
     /// The flag distinguishes a substituted unit from a literal U+FFFD.
     /// JavaScript's encodeURIComponent rejects the former.
     pub fn display_with_loss(&self, text: &str) -> (String, bool) {
+        self.decode_units(text, char::REPLACEMENT_CHARACTER)
+    }
+
+    /// A command-line query cannot contain NUL. Use it as a boundary so
+    /// neither U+FFFD nor the hex digits of an isolated unit can match.
+    pub fn for_matching(&self, text: String) -> String {
+        if !self.encoded {
+            return text;
+        }
+        self.decode_units(&text, '\0').0
+    }
+
+    fn decode_units(&self, text: &str, replacement: char) -> (String, bool) {
         let mut lossy = false;
         if !self.encoded {
             return (text.to_owned(), false);
@@ -95,7 +133,7 @@ impl Document {
                 out.push_str(tail);
             } else if matches!(hex_unit(part), Some(0xd800..=0xdfff)) {
                 lossy = true;
-                out.push(char::REPLACEMENT_CHARACTER);
+                out.push(replacement);
                 out.push_str(&part[4..]);
             } else {
                 out.push('\0');

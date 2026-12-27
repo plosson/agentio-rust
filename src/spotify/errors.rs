@@ -106,7 +106,7 @@ pub(super) fn enrich(api: &Api, err: Error) -> Error {
     if err.0 != "NO_ACTIVE_DEVICE" {
         return err;
     }
-    let Ok(data) = player::read(api, "/me/player/devices") else {
+    let Ok(data) = api.document("/me/player/devices") else {
         return err;
     };
     let Ok(devices) = decode::devices(&data.value) else {

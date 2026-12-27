@@ -58,6 +58,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode.startsWith("utf16:")){
     const device={...devices[0],name:mode==="utf16:id"?"Blue":"Desk\udfff",type:"TV\0d800",id:mode==="utf16:id"?"blue\ud800":"desk"};
     const song={...track,name:"Split\ud800",artists:[{...track.artists[0],name:"Ada\udfff"}],uri:"spotify:track:💬"};
+    if(mode==="utf16:catalog"){
+      if(path==="/me")return Response.json({id:"owner\udfff"});
+      if(path==="/me/tracks")return Response.json({items:[{track:song},{track:{...track,name:"Split�"}}]});
+      if(path==="/me/playlists")return Response.json({items:[{...playlist,name:"Mix\ud800",owner:{id:"owner\udfff"}},{...playlist,name:"Mix�",owner:{id:"owner�"}}]});
+      if(path==="/playlists/mix/items")return Response.json({items:[{track:song}]});
+    }
     if(path==="/me/player/devices")return Response.json({devices:[device,devices[1],{...devices[2],name:"Desk�"}]});
     if(req.method!=="GET")return mode==="utf16:inactive"?fail(404,"NO_ACTIVE_DEVICE"):new Response(null,{status:204});
     if(path==="/me/player")return Response.json({device,is_playing:true,item:song,context});
@@ -142,6 +148,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path==="/playlists/mix")return Response.json(playlist);
     if(u.searchParams.get("offset")==="0")return Response.json({items:Array(100).fill({track}),total:101});
     return Response.json({items:[null]});
+  }
+  if(mode==="split-pages"){
+    const first=!Number(u.searchParams.get("offset"));
+    const items=Array.from({length:first?10:1},()=>({...track,name:first?"A\0d800":"B\ud800"}));
+    return Response.json({tracks:{items}});
   }
   if(mode.startsWith("payload:"))return Response.json(JSON.parse(mode.slice(8)));
   if(mode.startsWith("move-")){
@@ -411,7 +422,7 @@ const malformedJson=[
 async function checkValidation(){
   const {SpotifyClient}=await import("../../src/plugins/spotify/client");
   const now=new Date().toISOString(),warn=new Date(Date.now()-175*86400000).toISOString();
-  for(const [authorizedAt,scenario] of [[now,""],[now,"large-details"],[now,"extra:deep"],[now,"extra:split"],[now,"extra:failure:deep"],[now,"payload:{}"],[now,'payload:{"id":42}'],[warn,"sparse"],[warn,"blank-name"],[now,"forbidden"],
+  for(const [authorizedAt,scenario] of [[now,""],[now,'payload:{"id":"owner","uri":"\\ud800"}'],[now,"large-details"],[now,"extra:deep"],[now,"extra:split"],[now,"extra:failure:deep"],[now,"payload:{}"],[now,'payload:{"id":42}'],[warn,"sparse"],[warn,"blank-name"],[now,"forbidden"],
     ["03/14/2020, 9:17:12 AM",""],["01-Jan-2020",""],["2020/01/01 04:30:00+0100",""],
     ["-270000-01-02",""],["+270000-01-02",""],["+275760-09-13T00:00:00.000Z",""],["+275760-09-13T00:00:00.000Z","forbidden"],
     ["2020-01-01",""],["2020-02-01T04:30:12",""],["2020-02-01T04:30:12+0230",""],
@@ -432,6 +443,27 @@ async function checkValidation(){
   }
 }
 try{
+  // Keep isolated code units distinct from replacement characters,
+  // escaped text and literal NULs across provider pages.
+  for(const flags of [[],["--json"],["--uris-only"]]){
+    const split=(args:string[],row:unknown)=>check([...args,...flags],"payload:"+JSON.stringify(row));
+    await split(["account"],{id:"owner\udfff",display_name:"Test\ud800",uri:"spotify:user:a\0d800",external_urls:{spotify:"https://site.test/💬"}});
+    await split(["account"],{id:"fallback\ud800",display_name:""});
+    for(const entry of Object.values(catalog) as any[]){
+      const row={...entry,name:"Name\ud800",uri:entry.uri+"\udfff",id:"raw\0!\0d800",description:"\\ud800 🌼"};
+      await split(["get",entry.uri],row);
+      await split(["search","name","--type",entry.type],{[entry.type+"s"]:{items:[row]}});
+    }
+    for(const cmd of [["playlist","list","--owned"],["playlist","find","Mix"],["playlist","find","d800"],["playlist","find","�"],
+      ["library","search","Split","--type","tracks","--in-playlists"],["library","search","�","--type","tracks"],["library","search","d800","--type","tracks"]])
+      await check([...cmd,...flags],"utf16:catalog");
+    await check(["search","two pages","--limit","11",...flags],"split-pages");
+    const song={...track,name:"Title\ud800",artists:[{name:"Artist\udfff"}],uri:"spotify:track:abc\ud800"};
+    await split(["top","tracks","--offset","3"],{items:[song]});
+    await split(["album","tracks",track.album.uri],{items:[song]});
+    await split(["library","list"],{items:[{track:song}]});
+    await split(["library","list","--type","artists"],{artists:{items:[{...catalog.artist,name:"Name\ud800"}]}});
+  }
   for(const flags of [[],["--json"],["--uris-only"]]){
     for(const cmd of [["player","devices"],["player","status"],["player","queue"],["history"]])
       await check([...cmd,...flags],"utf16:read");

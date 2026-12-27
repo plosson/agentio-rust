@@ -8,7 +8,16 @@ fn paging(a: &Args) -> Result<(Option<usize>, f64)> {
     Ok((limit.map(|n| n as usize), offset))
 }
 const ALL_ITEMS_CAP: usize = 10_000;
-fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Value>, Value)> {
+fn pages(
+    api: &Api,
+    a: &Args,
+    path: &str,
+    k: &str,
+    all: bool,
+    // Only collect encoded strings for rendering. Callers preparing a
+    // write must never send internal markers back to Spotify.
+    mut doc: Option<&mut JsonDocument>,
+) -> Result<(Vec<Value>, Value)> {
     let max = if k == "entry" { 100 } else { 50 };
     let range = if path.starts_with("/me/top/") {
         let raw = a.get("range").unwrap_or("medium");
@@ -59,7 +68,11 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
         if let Some(range) = &range {
             params.insert(0, ("time_range", range.clone()))
         }
-        let response = api.get(&query(path, &params))?;
+        let url = query(path, &params);
+        let response = match doc.as_deref_mut() {
+            Some(doc) => doc.take_projected(api.document(&url)?),
+            None => api.get(&url)?,
+        };
         let v = if following {
             &response["artists"]
         } else {
@@ -149,7 +162,11 @@ fn page(api: &Api, a: &Args, path: &str, k: &str, all: bool) -> Result<(Vec<Valu
                 capped = true;
                 break;
             }
-            after = Some(js_label(cursor))
+            let raw = js_label(cursor);
+            after = Some(match doc.as_deref() {
+                Some(doc) => doc.display(&raw),
+                None => raw,
+            })
         } else if entries.len() < n || (js_truthy(&total) && offset >= provider_number(&total)) {
             break;
         }
@@ -184,9 +201,18 @@ pub(super) fn catalog(api: &Api, a: &Args) -> Result<()> {
         };
         (format!("/{group}s/{}/{child}", path_id(&id)?), title.into())
     };
-    let (rows, total) = page(api, a, &path, child.trim_end_matches('s'), false)?;
-    render(
+    let mut doc = JsonDocument::from(Value::Null);
+    let (rows, total) = pages(
+        api,
         a,
+        &path,
+        child.trim_end_matches('s'),
+        false,
+        Some(&mut doc),
+    )?;
+    output::document(
+        a,
+        &doc,
         child.trim_end_matches('s'),
         &json!({"title":title,"total":total,"items":rows}),
     )
@@ -207,6 +233,7 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
             "Spotify search offset + limit cannot exceed 1000\nSuggestion: Use a smaller --offset or --limit",
         ));
     }
+    let mut doc = JsonDocument::from(Value::Null);
     let mut collected = std::collections::HashMap::<&str, Vec<Value>>::new();
     while left > 0 {
         let n = left.min(10);
@@ -219,7 +246,7 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
         if let Some(m) = a.get("market").filter(|s| !s.is_empty()) {
             params.push(("market", m.into()))
         }
-        let v = api.get(&query("/search", &params))?;
+        let v = doc.take_projected(api.document(&query("/search", &params))?);
         let mut got = 0;
         for &k in &types {
             let rows = decode::Array::Search.read(&v[format!("{k}s")]["items"])?;
@@ -244,7 +271,10 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
         .map(|k| json!({"type":k,"items":collected[k]}))
         .collect::<Vec<_>>();
     if a.has("json") {
-        println!("{}", js_json(&json!({"query":q,"results":groups}), true))
+        println!(
+            "{}",
+            doc.render_part(&json!({"query":q,"results":groups}), true)
+        )
     } else {
         for mut g in groups {
             let k = text(&g, "type").to_owned();
@@ -253,7 +283,7 @@ pub(super) fn search(api: &Api, a: &Args) -> Result<()> {
             }
             g["title"] = format!("{}{}s", k[..1].to_uppercase(), &k[1..]).into();
             g["total"] = items(&g, "items").len().into();
-            render(a, &k, &g)?
+            output::document(a, &doc, &k, &g)?
         }
     }
     Ok(())
@@ -276,7 +306,14 @@ fn playlist_id(api: &Api, input: &str) -> Result<Value> {
             Err(_) => (),
         }
     }
-    let (rows, _) = page(api, &Args::default(), "/me/playlists", "playlist", true)?;
+    let (rows, _) = pages(
+        api,
+        &Args::default(),
+        "/me/playlists",
+        "playlist",
+        true,
+        None,
+    )?;
     // Bun retries structured identifiers after trimming during the name
     // lookup. A malformed reference can still be an actual playlist name.
     if (bare || structured(name))
@@ -344,7 +381,7 @@ fn library_change(api: &Api, op: &str, uris: &[String]) -> Result<()> {
     }
     Ok(())
 }
-fn library_page(api: &Api, a: &Args, k: &str, all: bool) -> Result<Value> {
+fn library_page(api: &Api, a: &Args, k: &str, all: bool, doc: &mut JsonDocument) -> Result<Value> {
     let title = match k {
         "tracks" => "",
         "artists" => "Followed artists",
@@ -360,7 +397,7 @@ fn library_page(api: &Api, a: &Args, k: &str, all: bool) -> Result<Value> {
     } else {
         format!("/me/{k}")
     };
-    let (rows, total) = page(api, a, &path, k.trim_end_matches('s'), all)?;
+    let (rows, total) = pages(api, a, &path, k.trim_end_matches('s'), all, Some(doc))?;
     let v = if title.is_empty() {
         json!({"total":total,"items":rows})
     } else {
@@ -380,9 +417,14 @@ pub(super) fn library(ctx: &Context, api: &Api) -> Result<()> {
             } else {
                 kind.trim_end_matches('s')
             };
-            render(a, view, &library_page(api, a, kind, false)?)?
+            let mut doc = JsonDocument::from(Value::Null);
+            let result = library_page(api, a, kind, false, &mut doc)?;
+            output::document(a, &doc, view, &result)?
         }
-        "search" => render(a, "hits", &library_search(api, a)?)?,
+        "search" => {
+            let doc = library_search(api, a)?;
+            output::document(a, &doc, "hits", &doc.value)?
+        }
         "save" | "remove" | "contains" => {
             if op != "contains" {
                 writable(ctx)?
@@ -483,19 +525,27 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
     let op = a.path[2].as_str();
     if matches!(op, "list" | "find") {
+        let mut doc = JsonDocument::from(Value::Null);
         let me = if op == "list" {
             paging(a)?;
-            api.get("/me")?
+            doc.take_projected(api.document("/me")?)
         } else {
             eprintln!("Fetching playlists…");
             Value::Null
         };
-        let (mut rows, total) = page(api, a, "/me/playlists", "playlist", op == "find")?;
+        let (mut rows, total) = pages(
+            api,
+            a,
+            "/me/playlists",
+            "playlist",
+            op == "find",
+            Some(&mut doc),
+        )?;
         if op == "find" {
             let needle = fold(a.arg(0)?);
             let mut found = Vec::new();
             for p in rows {
-                if playlist_matches(&p, &needle)? {
+                if playlist_matches(&doc, &p, &needle)? {
                     found.push(p)
                 }
             }
@@ -511,8 +561,9 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         } else {
             format!("Playlists matching \"{}\"", a.arg(0)?)
         };
-        return render(
+        return output::document(
             a,
+            &doc,
             "playlist",
             &json!({"title":title,"total":if op=="list"{total}else{rows.len().into()},"items":rows}),
         );
@@ -559,7 +610,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
             &decode::catalog(Some(&api.get(&path)?), "playlist")?,
         )?,
         "items" | "export" => {
-            let (rows, total) = page(api, a, &entries, "entry", op == "export")?;
+            let (rows, total) = pages(api, a, &entries, "entry", op == "export", None)?;
             if op == "export" {
                 return export(
                     &pl,
@@ -620,7 +671,7 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         }
         "add" | "replace" | "remove" | "dedupe" => {
             if op == "dedupe" || a.has("skip-duplicates") {
-                let (rows, _) = page(api, a, &entries, "entry", true)?;
+                let (rows, _) = pages(api, a, &entries, "entry", true, None)?;
                 let mut seen = HashSet::new();
                 let mut numbers = HashSet::new();
                 // JavaScript Set compares primitives by type and value. Each
@@ -716,15 +767,19 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
     Ok(())
 }
 
-fn playlist_matches(row: &Value, needle: &str) -> Result<bool> {
-    Ok(folded_name(row)?.contains(needle)
-        || (js_truthy(&row["description"]) && fold_field(&row["description"])?.contains(needle)))
+fn playlist_matches(doc: &JsonDocument, row: &Value, needle: &str) -> Result<bool> {
+    Ok(doc.for_matching(folded_name(row)?).contains(needle)
+        || (js_truthy(&row["description"])
+            && doc
+                .for_matching(fold_field(&row["description"])?)
+                .contains(needle)))
 }
 
-fn library_search(api: &Api, a: &Args) -> Result<Value> {
+fn library_search(api: &Api, a: &Args) -> Result<JsonDocument> {
+    let mut doc = JsonDocument::from(Value::Null);
     let needle = fold(a.arg(0)?);
     let mut hits = vec![];
-    let mut collect = |x: &Value, k: &str, pl: Option<&Value>| -> Result<()> {
+    let mut collect = |doc: &JsonDocument, x: &Value, k: &str, pl: Option<&Value>| -> Result<()> {
         let name = js_field(x, "name");
         let (matches, label) = if matches!(k, "track" | "album") {
             let mut blob = format!("{name} {}", output::names(x, "artists", " "));
@@ -733,13 +788,13 @@ fn library_search(api: &Api, a: &Args) -> Result<Value> {
                 blob += &output::optional_label(&x["album"]["name"])
             }
             (
-                fold(&blob).contains(&needle),
+                doc.for_matching(fold(&blob)).contains(&needle),
                 format!("{name} — {}", output::names(x, "artists", ", ")),
             )
         } else if k == "playlist" {
-            (playlist_matches(x, &needle)?, name)
+            (playlist_matches(doc, x, &needle)?, name)
         } else {
-            (folded_name(x)?.contains(&needle), name)
+            (doc.for_matching(folded_name(x)?).contains(&needle), name)
         };
         if matches {
             let mut h = json!({"kind":k});
@@ -772,10 +827,11 @@ fn library_search(api: &Api, a: &Args) -> Result<Value> {
             continue;
         }
         eprintln!("Fetching {title}…");
-        let v = library_page(api, a, k, true)?;
+        let v = library_page(api, a, k, true, &mut doc)?;
         if types.contains(k) {
             for row in items(&v, "items") {
                 collect(
+                    &doc,
                     row.get("item").unwrap_or(row),
                     k.trim_end_matches('s'),
                     None,
@@ -783,29 +839,30 @@ fn library_search(api: &Api, a: &Args) -> Result<Value> {
             }
         }
         if nested {
-            let me = api.get("/me")?;
+            let me = doc.take_projected(api.document("/me")?);
             for p in items(&v, "items")
                 .iter()
                 .filter(|p| js_truthy(&p["collaborative"]) || owned_by(p, &me))
             {
-                eprintln!("Searching playlist {}…", js_field(p, "name"));
+                eprintln!("Searching playlist {}…", doc.display(&js_field(p, "name")));
                 let id = js_field(p, "id");
                 let Ok(id) = path_id(&id) else {
                     continue;
                 };
                 let path = format!("/playlists/{id}/items");
-                let Ok((rows, _)) = page(api, a, &path, "entry", true) else {
+                let Ok((rows, _)) = pages(api, a, &path, "entry", true, Some(&mut doc)) else {
                     continue;
                 };
                 for row in rows {
                     if row["track"].is_object() {
-                        collect(&row["track"], "track", Some(p))?
+                        collect(&doc, &row["track"], "track", Some(p))?
                     }
                 }
             }
         }
     }
-    Ok(json!({"query":a.arg(0)?,"hits":hits}))
+    doc.value = json!({"query":a.arg(0)?,"hits":hits});
+    Ok(doc)
 }
 
 #[test]
@@ -865,7 +922,7 @@ fn library_matching() {
     )
     .unwrap();
     assert_eq!(
-        result,
+        result.value,
         json!({"query":"ETE","hits":[
             {"kind":"track","uri":"spotify:track:demo","label":"Example — A, B"},
             {"kind":"playlist","uri":"spotify:playlist:b","label":"Owned"},

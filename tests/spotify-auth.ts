@@ -94,6 +94,7 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(scenario.endsWith("missing-identity"))return Response.json({});
   if(scenario==="null-id")return Response.json({id:null});
   if(scenario==="number-id")return Response.json({id:42});
+  if(scenario==="split-link")return Response.json({id:"owner",display_name:"Demo",uri:"spotify:user:\ud800",external_urls:{spotify:"https://site.test/\udfff"}});
   if(scenario==="only-name")return Response.json({display_name:"New account"});
   if(scenario==="numeric-name")return Response.json({id:"owner",display_name:42});
   return Response.json({id:"owner",display_name:scenario==="no-scope"?null:"Demo"});
@@ -258,7 +259,7 @@ try{
   }
   await compare(renew,"imported-ids",true);
   await compare(account,"imported-ids",true,"");
-  for(const mode of ["large-grant","nested-limit","overflow","nested-success","nested-invalid"]){
+  for(const mode of ["split-link","large-grant","nested-limit","overflow","nested-success","nested-invalid"]){
     await compare([...setup,"--client-id",client,"--read-only"],mode,mode!=="nested-invalid");
     await compare(renew,mode,mode!=="nested-invalid");
     await compare(account,mode,mode!=="nested-invalid","");
@@ -275,11 +276,12 @@ try{
     assert.notEqual(failure.status,0);
     assert.match(failure.err,/Invalid JSON response/);
   }
-  for(const scopes of [undefined,null,"read write",{},["read",null,false,123,["a","b"],{}]]){
+  for(const scopes of [undefined,null,"read write",{},["read",null,false,123,["a","b"],{}],["a\0d800","b\0!",{"\0dfff":"\0d800"}]]){
     accountSeed=await seed({...legacy,accessToken:access,expiryDate:Date.now()+86400000,scopes});
-    await compare(["spotify","account"],"stored-scopes",Array.isArray(scopes),"");
-    await compare(account,"stored-scopes",true,"");
-    await compare(["spotify","account","--uris-only"],"stored-scopes",true,"");
+    const mode=Array.isArray(scopes)&&scopes[0]==="a\0d800"?"split-link":"stored-scopes";
+    await compare(["spotify","account"],mode,Array.isArray(scopes),"");
+    await compare(account,mode,true,"");
+    await compare(["spotify","account","--uris-only"],mode,true,"");
   }
   accountSeed="";
   const add=[...setup,"--client-id",client,"--read-only"];

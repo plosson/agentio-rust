@@ -1,5 +1,15 @@
 //! Spotify PKCE setup, reauthentication and refresh-token rotation.
 use super::*;
+// Only these two fields are stored or used to label a status check.
+// Keep unrelated URI and link data out of the credential decoder.
+fn identity(api: &Api) -> Result<Value> {
+    use services::fields::Shape::{Keep, Object};
+    let user = api.send("GET", "/me", None, |_, raw| {
+        decode::response(Some(Object(&[("id", Keep), ("display_name", Keep)])), raw)
+    })?;
+    Api::nonempty("GET", "/me", user)
+}
+
 const READ: &str = "user-read-private user-library-read user-follow-read playlist-read-private playlist-read-collaborative user-top-read user-read-recently-played user-read-playback-state user-read-currently-playing user-read-playback-position";
 const WRITE: &str = "user-library-modify user-follow-modify playlist-modify-public playlist-modify-private ugc-image-upload user-modify-playback-state";
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
@@ -222,7 +232,7 @@ fn signin(client: &str, ro: bool, manual: bool, setup: bool) -> Result<Value> {
         }
         eprintln!("Validating access...")
     }
-    let user = Api::new(&c).get("/me")?;
+    let user = identity(&Api::new(&c))?;
     if let Some(id) = user.get("id") {
         c["userId"] = id.clone()
     }
@@ -348,7 +358,7 @@ pub(super) fn validate_with(api: &Api, c: &Value) -> Result<String> {
             ),
         ));
     }
-    let v = api.get("/me")?;
+    let v = identity(api)?;
     let expires = end?;
     let label = expires.iso()?;
     let mut name = display_name(&v)

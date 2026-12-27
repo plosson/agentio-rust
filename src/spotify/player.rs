@@ -1,20 +1,5 @@
 use super::*;
 
-// Keep the provider's UTF-16 identity until we know whether a field will
-// be compared, printed, included in a query or sent back in JSON.
-pub(super) fn read(api: &Api, path: &str) -> Result<JsonDocument> {
-    let doc = api.send("GET", path, None, |shape, raw| {
-        JsonDocument::project(raw, |safe| decode::response(shape, safe))
-    })?;
-    if doc.value.is_null() && path != "/me/player" {
-        return Err(Error(
-            "API_ERROR",
-            format!("Spotify returned an empty response for GET {path}"),
-        ));
-    }
-    Ok(doc)
-}
-
 fn time(input: &str) -> Result<String> {
     let raw = input.trim_matches(js_space);
     let bad = || {
@@ -56,7 +41,7 @@ pub(super) fn history(api: &Api, a: &Args) -> Result<()> {
             params.push((k, time(s)?))
         }
     }
-    let doc = read(api, &query("/me/player/recently-played", &params))?;
+    let doc = api.document(&query("/me/player/recently-played", &params))?;
     let v = &doc.value;
     let rows = decode::Array::History
         .read(&v["items"])?
@@ -74,7 +59,7 @@ pub(super) fn history(api: &Api, a: &Args) -> Result<()> {
             Ok(row)
         })
         .collect::<Result<Vec<_>>>()?;
-    output::player(a, &doc, "history", &json!({"items":rows}))
+    output::document(a, &doc, "history", &json!({"items":rows}))
 }
 fn device(v: &Value) -> Value {
     let mut result = json!({"id":v["id"]});
@@ -150,7 +135,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
     let op = ctx.op();
     if op == "player status" {
-        let doc = read(api, "/me/player")?;
+        let doc = api.document("/me/player")?;
         let v = &doc.value;
         if !js_truthy(v) {
             return render(a, "status", &json!({"playing":false}));
@@ -181,10 +166,10 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         if let Some(t) = v.get("currently_playing_type") {
             out["currentlyPlayingType"] = t.clone()
         }
-        return output::player(a, &doc, "status", &out);
+        return output::document(a, &doc, "status", &out);
     }
     if op == "player queue" {
-        let doc = read(api, "/me/player/queue")?;
+        let doc = api.document("/me/player/queue")?;
         let v = &doc.value;
         let current = playable(&v["currently_playing"])?;
         let mut rows = vec![];
@@ -194,7 +179,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 rows.push(item);
             }
         }
-        return output::player(
+        return output::document(
             a,
             &doc,
             "queue",
@@ -203,9 +188,9 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
     }
 
     if op == "player devices" {
-        let devices = read(api, "/me/player/devices")?;
+        let devices = api.document("/me/player/devices")?;
         let rows = decode::devices(&devices.value)?;
-        return output::player(
+        return output::document(
             a,
             &devices,
             "devices",
@@ -262,7 +247,7 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         "play" => (),
         _ => return Err(invalid("Invalid Spotify player command")),
     }
-    let devices = read(api, "/me/player/devices")?;
+    let devices = api.document("/me/player/devices")?;
     let rows = decode::devices(&devices.value)?;
     let transfer = op == "player transfer";
     let target = resolve(

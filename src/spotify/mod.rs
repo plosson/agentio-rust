@@ -82,11 +82,28 @@ impl Api<'_> {
             token: text(c, "accessToken"),
         }
     }
+    // Keep the provider's UTF-16 identity until we know whether a field will
+    // be compared, printed, included in a query or sent back in JSON.
+    fn document(&self, path: &str) -> Result<JsonDocument> {
+        let doc = self.send("GET", path, None, |shape, raw| {
+            JsonDocument::project(raw, |safe| decode::response(shape, safe))
+        })?;
+        if doc.value.is_null() && path != "/me/player" {
+            return Err(Error(
+                "API_ERROR",
+                format!("Spotify returned an empty response for GET {path}"),
+            ));
+        }
+        Ok(doc)
+    }
+
     fn get(&self, path: &str) -> Result<Value> {
         self.required("GET", path, Value::Null)
     }
     fn required(&self, method: &str, path: &str, payload: Value) -> Result<Value> {
-        let data = self.call(method, path, payload)?;
+        Self::nonempty(method, path, self.call(method, path, payload)?)
+    }
+    fn nonempty(method: &str, path: &str, data: Value) -> Result<Value> {
         if data.is_null() {
             return Err(Error(
                 "API_ERROR",
@@ -417,13 +434,14 @@ pub fn run(ctx: &Context) -> Result<()> {
 fn execute(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
     let c = ctx.credentials;
-    let (kind, result) = match a.path[1].as_str() {
+    match a.path[1].as_str() {
         "account" => {
-            let v = api.get("/me")?;
+            let doc = api.document("/me")?;
+            let v = &doc.value;
             let mut out = json!({});
             for (key, value) in [
                 ("id", v.get("id")),
-                ("displayName", display_name(&v)),
+                ("displayName", display_name(v)),
                 ("uri", v.get("uri")),
                 ("url", v.pointer("/external_urls/spotify")),
             ] {
@@ -433,7 +451,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
             }
             for key in ["scopes", "readOnly", "authorizedAt"] {
                 if let Some(value) = c.get(key) {
-                    out[key] = value.clone()
+                    out[key] = doc.literal(value)
                 }
             }
             out["signInExpiresAt"] = expiry(c)?.iso()?.into();
@@ -441,9 +459,10 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 if a.has("uris-only") {
                     return Ok(());
                 }
-                return output::account(&out, |line| println!("{line}"));
+                return output::account(&out, |line| println!("{}", doc.display(&line)));
             }
-            ("account".to_owned(), out)
+            println!("{}", doc.render_part(&out, true));
+            Ok(())
         }
         "get" => {
             let (k, id) = reference(
@@ -459,17 +478,17 @@ fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 ));
             }
             let id = path_id(&id)?;
-            let result = detail(api.get(&format!("/{k}s/{id}"))?, &k)?;
-            (k, result)
+            let mut doc = api.document(&format!("/{k}s/{id}"))?;
+            let result = detail(doc.value.take(), &k)?;
+            output::document(a, &doc, &k, &result)
         }
-        "search" => return collections::search(api, a),
-        "player" => return player::execute(ctx, api),
-        "playlist" => return collections::playlist(ctx, api),
-        "library" => return collections::library(ctx, api),
-        "history" => return player::history(api, a),
-        _ => return collections::catalog(api, a),
-    };
-    render(a, &kind, &result)
+        "search" => collections::search(api, a),
+        "player" => player::execute(ctx, api),
+        "playlist" => collections::playlist(ctx, api),
+        "library" => collections::library(ctx, api),
+        "history" => player::history(api, a),
+        _ => collections::catalog(api, a),
+    }
 }
 #[test]
 fn identifiers_in_paths_and_request_data() {
