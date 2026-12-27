@@ -10,6 +10,7 @@ run_dev() {
 
 build_test_image session
 docker run --network none --rm "$image_prefix:session" cargo test --release --offline --locked
+docker run --network none --rm "$image_prefix:session" cargo test --release --offline --locked worker_restart -- --ignored
 build_test_image release-test
 docker run --network none --rm "$image_prefix:release-test"
 docker run --network none --rm "$image_prefix:release-test" sh /work/desktop-oauth.sh plain

@@ -320,7 +320,11 @@ async fn main() -> Result<std::process::ExitCode, Failure> {
 async fn reset_if_unlinked(database: &SqliteDatabase, db: &Db) -> Result<(), Failure> {
     let pending = db.lock().unwrap().unlinked()?;
     if pending {
-        database.reset_device(1).await?;
+        // The archive can survive without the device database. An absent
+        // device is already unlinked. Let the SDK provision it on startup.
+        if database.device_exists(1).await? {
+            database.reset_device(1).await?;
+        }
         db.lock().unwrap().reset_complete()?;
     }
     Ok(())

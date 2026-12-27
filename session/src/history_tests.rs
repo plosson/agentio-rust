@@ -649,3 +649,99 @@ async fn send_disconnect_and_missing_ack() -> Result<(), Failure> {
     assert_eq!(db.lock().unwrap().conversations(false, 10)?, json!([]));
     Ok(())
 }
+
+// Exercise the actual worker protocol and separate process lifetimes. No
+// network connection is made, including when a saved phone number is present.
+#[tokio::test]
+#[ignore = "Docker with the release worker"]
+async fn worker_restart() -> Result<(), Failure> {
+    use std::process::{Command, Stdio};
+    let home = tempfile::tempdir()?;
+    let key = "ef".repeat(32);
+    let device = home.path().join("device.db");
+    let archive = home.path().join("messages.db");
+    let chat = "33611111111@s.whatsapp.net";
+    let open = || Archive::open_file(archive.to_str().unwrap(), &key);
+    open()?.add(
+        chat,
+        json!({"id":"saved","at":10,"fromMe":false,"sender":chat}),
+        &wa::Message::text("cached"),
+        true,
+    )?;
+    {
+        let config = SqliteDatabaseConfig::default()
+            .with_connection_init(|c| archive::init(c, &"ef".repeat(32)));
+        let db = SqliteDatabase::open(device.to_str().unwrap(), config).await?;
+        let bot = companion(Bot::builder().with_backend(db.store(1)), false)
+            .build()
+            .await?;
+        let client = bot.client();
+        let manager = client.persistence_manager();
+        let pn: Jid = "33600000000:7@s.whatsapp.net".parse()?;
+        manager.modify_device(|d| d.pn = Some(pn)).await;
+        manager.flush().await?;
+        assert!(client.shutdown().await.is_clean());
+    }
+    let worker = std::fs::canonicalize("target/release/agentio-session")?;
+    let restart = |expected: Value| -> Result<(), Failure> {
+        let mut child = Command::new("timeout")
+            .arg("15")
+            .arg(&worker)
+            .current_dir(home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        for frame in [
+            json!({"key":key,"offline":true}),
+            json!({"op":"status"}),
+            json!({"op":"read","params":{"chat":chat},"readOnly":false}),
+            json!({"op":"send","params":{"to":chat,"text":"offline"},"readOnly":false}),
+        ] {
+            writeln!(input, "{frame}")?;
+        }
+        drop(input);
+        let output = child.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "worker startup for {expected}: {output:?}"
+        );
+        let frames = std::str::from_utf8(&output.stdout)?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["result"], expected);
+        let read = &frames[1]["result"];
+        assert_eq!(read["messages"][0]["id"], "saved");
+        assert_eq!(read["chat"]["unread"], 1);
+        assert_eq!(read["receiptsSent"], 0);
+        let code = if expected["state"] == "connecting" {
+            "API_ERROR"
+        } else {
+            "AUTH_EXPIRED"
+        };
+        assert_eq!(frames[2]["code"], code);
+        Ok(())
+    };
+    let linked = json!({"state":"connecting","account":"+33600000000"});
+    restart(linked.clone())?;
+    restart(linked)?;
+    let missing = json!({"state":"needs_pairing","detail":"no linked account in the store"});
+    open()?.unlink()?;
+    restart(missing.clone())?;
+    assert!(!open()?.unlinked()?);
+    restart(missing.clone())?;
+    // A surviving archive may carry the reset marker without a device file.
+    open()?.unlink()?;
+    for file in ["device.db", "device.db-wal", "device.db-shm"] {
+        let path = home.path().join(file);
+        if path.try_exists()? {
+            std::fs::remove_file(path)?;
+        }
+    }
+    restart(missing)?;
+    assert!(!open()?.unlinked()?);
+    Ok(())
+}
