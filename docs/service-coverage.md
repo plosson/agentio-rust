@@ -118,6 +118,8 @@ The [Atlassian suite](../tests/atlassian-auth.ts) also runs all eight Jira and e
 
 [Kite hub renewal](../tests/kite-hub.ts) runs both clients against both daemons with a simulated Kite server. It verifies that a refusal leaves the profile unchanged and approval replaces the account under the same name. The test moves a document by workspace ID, by name and back to the inbox. Each move is checked through a separate `kite organize` command. Read-only profiles can list workspaces and documents, and their move attempts stop before contacting Kite.
 
+[Kite commands](../tests/kite-profiles.ts) compares all 39 commands against a simulated Kite provider through both vault daemons. It checks JSON output, provider requests, exported bytes, canvas edit versions and write denials for both read-only keys and read-only profiles. The provider returns fixed examples and does not persist edits.
+
 [Discourse and Elastic hub checks](../tests/forum-elastic-hub.ts) compare 14 imported profiles and 144 operations across the Bun and Rust clients and hubs. They check Latin-1 credentials, invalid headers, redirects, provider errors and streamed responses. Read-only keys allow search and ES|QL over POST and block writes before they reach the provider.
 
 [Imported Notes, Memory and Kite profiles](../tests/imported-servers.ts) compare 48 status rows and 39 local commands with a simulated provider that can accept or reject the same credentials. Both clients connect to both hubs for 72 operations using scoped keys. The checks cover all seven Notes commands, Memory search and Kite workspace listing. The read-only key blocks note creation, updates and deletion before a request reaches the provider.
