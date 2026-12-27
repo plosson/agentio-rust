@@ -14,8 +14,8 @@ const additional:Record<string,string[]>={
   dropbox:["accountMetadata","denialMetadata"],
   spotify:["expired","legacy","numericYear","warning","badDate","emptyIdentity","missingIdentity"],
   slack:["missingScope","revoked","inactive","unusedAccountFields","revokedWithMetadata"],
-  jira:["fallback","siteOnly"],
-  revolut:["none","mixed"],
+  jira:["fallback","siteOnly","identityMetadata","emailMetadata","unusedEmail","brokenIdentity"],
+  revolut:["none","mixed","currencyMetadata","brokenAccount"],
   falco:["noOrg","otherOrg","nullOrg","noOrgs","badOrgs","nullOrgs","noEmail"],
   picsi:["bom","large","small","micro","noAccount","expiredSession","paddedSession","invalidSession"],
   jev:["bom","customModel","modelNumber","noAnswer","largeUsage","invalidAnswer"],
@@ -83,6 +83,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(name==="emptyIdentity")return Response.json({display_name:"",id:""});
   if(name==="missingIdentity"||name==="siteOnly")return Response.json({});
   if(name==="fallback"&&path.endsWith("/myself"))return new Response(null,{status:403});
+  if(name==="identityMetadata")return metadataResponse({displayName:"Alice",avatarUrls:"@extra@"});
+  if(name==="emailMetadata")return metadataResponse({displayName:"",emailAddress:"me@example.org",groups:"@extra@"});
+  if(name==="unusedEmail")return metadataResponse({displayName:"Bob",emailAddress:"@extra@"});
+  if(name==="currencyMetadata")return metadataResponse([{currency:"USD",balance:"@extra@"},{currency:"EUR",extra:"@extra@"}]);
+  if(name==="brokenIdentity")return new Response('{"displayName":"Alice","groups":[1,]}');
+  if(name==="brokenAccount")return new Response('[{"currency":"USD","extra":[1,]}]');
   if(name==="none")return Response.json([]);
   if(name==="mixed")return Response.json([{}, {currency:null}, {},{currency:""},{currency:"USD"},{currency:["USD"]},{currency:10},{currency:"10"}]);
   if(name==="empty")return new Response(null,{status:204});
@@ -149,11 +155,14 @@ function dashboard(cmd:string[]){
     for(const id of services){
       const rows=tested.value.services[id];
       assert.equal(rows.length,cases(id).length,id);
-      for(const name of ["normal","denied","importedToken","missingScope","revoked","inactive","unusedAccountFields","revokedWithMetadata"].filter(n=>cases(id).includes(n))){
+      for(const name of cases(id)){
         const result=await report("profiles/"+id+"/"+name+"/status");
         assert.equal(result.value.profile,name);
         assert.equal(result.value.status,rows.find(row=>row.profile===name).status,id);
-        assert(result.calls.length>0,id+" "+name);
+        // Some profiles fail local validation before sending a request.
+        if(!["expired","legacy","numericYear","invalidSession","nullToken","absentToken"].includes(name)){
+          assert(result.calls.length>0,id+" "+name);
+        }
         individual.push(result);
       }
     }
@@ -209,6 +218,7 @@ try{
     assert(!Object.hasOwn(row(actual),"account"));
     delete row(expected).account;
   }
+  assert.equal(actual.individual.length,profiles.length);
   for(const key of ["skipped","tested","individual"] as const)assert.deepEqual(actual[key],expected[key],key);
   console.log(2*profiles.length+expected.individual.length+" dashboard rows and provider requests checked against Bun, including malformed key redaction");
 }finally{server.stop(true);rmSync(home,{recursive:true,force:true})}

@@ -132,7 +132,14 @@ impl<'a> Api<'a> {
     // A 204 resolves to undefined in Bun. Preserve the distinction from a
     // JSON null until the caller consumes or discards the response.
     fn call(&self, m: &str, p: &str, b: Value) -> Result<Option<Value>> {
-        let mut res = self.request(m, p, &b, false)?;
+        let res = self.request(m, p, &b, false)?;
+        self.decode(res, |raw| parse_bounded(raw.as_bytes()))
+    }
+    fn decode(
+        &self,
+        mut res: ureq::http::Response<ureq::Body>,
+        parse: impl FnOnce(&str) -> serde_json::Result<Value>,
+    ) -> Result<Option<Value>> {
         if res.status() == 204 {
             return Ok(None);
         }
@@ -141,7 +148,7 @@ impl<'a> Api<'a> {
         let value: Value = if raw.is_empty() {
             Value::Null
         } else {
-            crate::cli::parse_bounded(raw.as_bytes()).map_err(|err| {
+            parse(&raw).map_err(|err| {
                 if !self.token.is_empty() && raw.contains(self.token) {
                     return malformed();
                 }
@@ -259,11 +266,18 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
         )
     })?;
     let token = js_field(c, "accessToken");
-    let v = Api {
+    let api = Api {
         base,
         token: &token,
-    }
-    .get("/accounts")?;
+    };
+    let res = api.request("GET", "/accounts", &Value::Null, false)?;
+    let v = api.decode(res, |raw| {
+        use services::fields::Shape::{Keep, Rows};
+        // The regular parser gives more precise diagnostics for malformed JSON.
+        Rows(&[("currency", Keep)])
+            .read(raw.trim_start_matches([' ', '\r', '\n', '\t']))
+            .or_else(|_| parse_bounded(raw.as_bytes()))
+    })?;
     let list = list_rows("accounts", v.as_ref())?;
     // Set deduplicates primitive values before sorting by UTF-16. Objects
     // have distinct identities and undefined sorts after all defined values.

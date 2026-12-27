@@ -65,16 +65,6 @@ pub(super) fn request(
     )
 }
 
-pub(super) fn decode(
-    response: ureq::http::Response<ureq::Body>,
-    limit: u64,
-    private: &[&str],
-) -> Result<Value> {
-    decode_with(response, limit, private, |raw| {
-        crate::cli::parse_bounded(raw.as_bytes())
-    })
-}
-
 pub(super) fn decode_with(
     mut response: ureq::http::Response<ureq::Body>,
     limit: u64,

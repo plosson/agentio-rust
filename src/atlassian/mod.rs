@@ -247,7 +247,22 @@ fn validate_at(base: &str, id: &str, c: &Value) -> Result<Option<Value>> {
     let response = if id == "jira" {
         let me = get("/rest/api/3/myself")?;
         if me.status().is_success() {
-            let v = client::decode(me, 4 * 1024 * 1024, &[&token])?;
+            let v = client::decode_with(me, 4 * 1024 * 1024, &[&token], |raw| {
+                use services::fields::Shape::{Keep, Object};
+                // Jira uses the email only when the display name is falsy.
+                // Validate the entire reply without decoding unused metadata.
+                let input = raw.trim_start_matches([' ', '\r', '\n', '\t']);
+                Object(&[("displayName", Keep)])
+                    .read(input)
+                    .and_then(|user| {
+                        if user.is_object() && !js_truthy(&user["displayName"]) {
+                            Object(&[("emailAddress", Keep)]).read(input)
+                        } else {
+                            Ok(user)
+                        }
+                    })
+                    .or_else(|_| parse_bounded(raw.as_bytes()))
+            })?;
             if v.is_null() {
                 return Err(Error(
                     "UNKNOWN_ERROR",
