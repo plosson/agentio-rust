@@ -4,12 +4,10 @@ fn page(target: &Value, title: &str, message: &str) -> Result<()> {
     if target.is_null() {
         return Err(Error("NOT_FOUND", "No restart notification is set".into()));
     }
-    crate::pagerio::send(
+    crate::pagerio::notify(
         text(target, "url"),
         json!({"title":title,"message":message,"url":format!("{}/ui",text(target,"hubUrl"))}),
-        None,
-    )?;
-    Ok(())
+    )
 }
 
 // The hub can page its owner while the vault is locked. The copy of the

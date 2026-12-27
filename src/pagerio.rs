@@ -96,10 +96,43 @@ fn stored_url(raw: &str) -> Result<url::Url> {
         .ok_or_else(|| Error("UNKNOWN_ERROR", "Invalid URL".into()))
 }
 
-pub(crate) fn send(raw: &str, input: Value, key: Option<&str>) -> Result<Value> {
-    deliver(&stored_url(raw)?, Some(input), key)
+pub(crate) fn notify(raw: &str, input: Value) -> Result<()> {
+    deliver(&stored_url(raw)?, Some(input), None, false).map(drop)
 }
-fn deliver(url: &url::Url, input: Option<Value>, key: Option<&str>) -> Result<Value> {
+
+// A page may already have reached the device. Read once and validate the
+// entire reply, even when only the ID and view URL are needed.
+fn receipt(body: &mut ureq::Body, success: bool, structured: bool) -> Option<JsonDocument> {
+    use services::fields::Shape::{Keep, Object};
+    const LIMIT: u64 = 10 * 1024 * 1024;
+    if success && structured {
+        let bytes = services::response_bytes(body, LIMIT * 4, "Pocket Pager").ok()?;
+        return JsonDocument::parse(&services::fetch_text(&bytes), false).ok();
+    }
+    let (keys, shape): (&[&str], _) = if success {
+        (
+            &["id", "view_url"],
+            Object(&[("id", Keep), ("view_url", Keep)]),
+        )
+    } else {
+        (
+            &["error"],
+            Object(&[("error", Object(&[("message", Keep)]))]),
+        )
+    };
+    let bytes = services::response::read(body, LIMIT, "Pocket Pager", keys).ok()?;
+    JsonDocument::project(&services::fetch_text(&bytes), |raw| {
+        shape.read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
+    })
+    .ok()
+}
+
+fn deliver(
+    url: &url::Url,
+    input: Option<Value>,
+    key: Option<&str>,
+    structured: bool,
+) -> Result<JsonDocument> {
     // A known pager rejects malformed JSON after checking the token. Never send
     // a valid page during profile setup or a status check.
     let check = input.is_none();
@@ -154,22 +187,19 @@ fn deliver(url: &url::Url, input: Option<Value>, key: Option<&str>) -> Result<Va
     .map_err(|_| offline())?;
     let status = res.status();
     if check && status.as_u16() == 400 {
-        return Ok(Value::Null);
+        return Ok(Value::Null.into());
     }
-    // Only string fields determine success or the server error. Preserve
-    // those fields when a number in optional delivery metadata overflows.
-    let data = res
-        .body_mut()
-        .with_config()
-        .limit(10 * 1024 * 1024)
-        .read_to_vec()
-        .ok()
-        .and_then(|bytes| json_for_output(&services::fetch_text(&bytes)).ok())
-        .unwrap_or_default();
-    if check || !status.is_success() {
-        return Err(failure(status.as_u16(), &data, url));
+    let success = !check && status.is_success();
+    let data = receipt(res.body_mut(), success, structured).unwrap_or_else(|| Value::Null.into());
+    if !success {
+        let error = failure(status.as_u16(), &data.value, url);
+        return Err(if structured {
+            data.report(error)
+        } else {
+            Error(error.0, data.display(&error.1))
+        });
     }
-    if !data["id"].is_string() || !data["view_url"].is_string() {
+    if !data.value["id"].is_string() || !data.value["view_url"].is_string() {
         return Err(Error(
             "API_ERROR",
             "Pocket Pager accepted the page but its answer could not be read".into(),
@@ -180,7 +210,7 @@ fn deliver(url: &url::Url, input: Option<Value>, key: Option<&str>) -> Result<Va
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let raw = setup::answer_or_ask(&json!({"label":"Pager URL","kind":"secret"}), a.get("url"))?;
     let url = parse_url(&raw)?;
-    deliver(&url, None, None)?;
+    deliver(&url, None, None, false)?;
     Ok(profiles::SetupResult::new(
         "default",
         json!({"url":url.as_str()}),
@@ -223,24 +253,25 @@ pub fn run(ctx: &Context) -> Result<()> {
             body[k] = s.trim_matches(js_space).into()
         }
     }
-    let v = send(
-        crate::google::text(ctx.credentials, "url"),
-        body,
+    let v = deliver(
+        &stored_url(crate::google::text(ctx.credentials, "url"))?,
+        Some(body),
         a.get("idempotency-key").map(|s| s.trim_matches(js_space)),
+        a.has("json"),
     )?;
     if a.has("json") {
-        println!("{}", js_json(&v, true))
+        println!("{}", v.render(true))
     } else {
         println!(
             "Page sent\n  ID: {}\n  View: {}",
-            crate::google::text(&v, "id"),
-            crate::google::text(&v, "view_url")
+            v.display(crate::google::text(&v.value, "id")),
+            v.display(crate::google::text(&v.value, "view_url"))
         )
     }
     Ok(())
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
     let url = stored_url(crate::google::text(c, "url"))?;
-    deliver(&url, None, None)?;
+    deliver(&url, None, None, false)?;
     Ok(host(&url).into())
 }

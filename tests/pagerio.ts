@@ -18,6 +18,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push([req.method,u.pathname.replaceAll(token,"[token]"),req.headers.get("content-type"),req.headers.get("accept"),req.headers.get("idempotency-key"),raw]);
   if(mode.startsWith("redirect:")&&u.pathname.startsWith("/p/"))return new Response(null,{status:Number(mode.slice(9)),headers:{location:"/delivered"}});
   if(mode==="relay-error")return Response.json({error:{message:"refused "+req.url+" or "+token}},{status:413});
+  if(mode==="units")return Response.json({id:"one\ud800",view_url:"local\udc00",delivery:{"\udfff":"\0d800",emoji:"📟"}});
+  if(mode==="unitsError")return Response.json({error:{message:"refused \ud800 "+token}},{status:413});
+  if(mode.startsWith("receipt-")){
+    const meta=mode.includes("large")?'"'+"x".repeat(10*1024*1024)+'"':"[".repeat(620)+"0"+"]".repeat(620);
+    const error=mode.endsWith("error");
+    const tail=error?'"error":{"message":"No room"}':'"id":"one","view_url":"local"';
+    return new Response('{"metadata":'+meta+','+tail+'}'+(mode.endsWith("bad")?"x":""),{status:error?429:200});
+  }
   if(mode==="deep")return new Response('{"id":"one","view_url":"local","meta":'+nestedJson+'}');
   if(mode==="deepError")return new Response('{"error":{"message":"No room","meta":'+nestedJson+'}}',{status:413});
   if(mode==="overflow")return new Response('{"id":"one","view_url":"local","meta":[1e400,-1e400]}');
@@ -50,6 +58,7 @@ async function compare(args:string[],scenario="",ok=true,input=""){
   const expected=await run(bun,cmd,"bun",input),actual=await run(rust,cmd,"rust",input);
   assert.deepEqual(actual,expected,cmd.join(" ").replaceAll(token,"***")+" "+scenario);
   assert.equal(expected.code===0,ok,JSON.stringify(expected));
+  if(scenario.startsWith("receipt-")||scenario.startsWith("units"))assert.equal(actual.calls.length,1);
   if(scenario.startsWith("length-")||scenario.startsWith("chunked-")){
     assert.equal(actual.calls.length,1,"a single probe or delivery must not be replayed");
     assert(!actual.out.includes("partial")&&!actual.err.includes("partial"));
@@ -61,6 +70,15 @@ for(const arg of ["--title","--link","--details","--group","--idempotency-key"])
 await compare(["send"," "],"",false);
 const setup=["profile","add","--url"],main=["--profile","phone"];
 await compare([...setup," "+base+" ",...main]);
+for(const flags of [[],["--json"]]){
+  await compare(["send","test",...main,...flags],"units");
+  await compare(["send","test",...main,...flags],"unitsError",false);
+  for(const size of ["large","deep"]){
+    if(!flags.length||size==="large")await compare(["send","test",...main,...flags],"receipt-"+size);
+    await compare(["send","test",...main,...flags],"receipt-"+size+"-error",false);
+    await compare(["send","test",...main,...flags],"receipt-"+size+"-bad",false);
+  }
+}
 for(const key of ["écho","a\tb","a\u0080b","a\u00ffb"]){
   await compare(["send","test",...main,"--idempotency-key",key]);
 }
@@ -205,6 +223,10 @@ const saved=await Bun.file(file).json();
 mode="";
 await boot("unlocked");
 await boot("sent");
+for(mode of ["units","receipt-deep","receipt-large"])await boot("sent");
+mode="receipt-deep-bad";
+await boot("failed reason=pager code=API_ERROR");
+mode="";
 expectedPath="/legacy/pages/[token]";
 writeFileSync(file,JSON.stringify({...saved,notify:{...saved.notify,url:relay}}));
 await boot("sent",async api=>{
