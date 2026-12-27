@@ -1,6 +1,6 @@
 import {nestedMetadata} from "./nested-json";
 import {strict as assert} from "node:assert";
-import {mkdtempSync,writeFileSync,unlinkSync,existsSync} from "node:fs";
+import {mkdtempSync,readFileSync,writeFileSync,unlinkSync,existsSync} from "node:fs";
 import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
 import {drive} from "@googleapis/drive";
@@ -9,6 +9,12 @@ import {checkMedia,mediaFailure,redirect,compareGoogle,serviceError,serviceError
 const api=drive({version:"v3"});
 const calls:unknown[]=[];
 const entry={id:"doc",name:"Budget",mimeType:"text/plain",size:"2048",parents:["folder"],owners:[{emailAddress:"owner@example.org"}],starred:true,modifiedTime:"2025",webViewLink:"https://example.org/doc",description:"A note"};
+const unusual={
+  badmime:{mimeType:42}, arraymime:{mimeType:["application/pdf"]}, emptymime:{mimeType:false},
+  typedname:{name:["Report",7]}, numericname:{name:123}, baretype:{mimeType:"image"},
+  typeddate:{modifiedTime:42}, arraydate:{modifiedTime:["Jan",2]}, unicodeDate:{modifiedTime:"2025年04月02日 12:00"},
+  typedparents:{parents:"folder"}, arrayfields:{md5Checksum:["one","two"],webViewLink:["first","second"]},
+};
 const permissions=[{id:"abc",type:"user",role:"owner",emailAddress:"owner@example.org",displayName:"Owner"},{id:"open",type:"anyone",role:"reader",allowFileDiscovery:true},{id:"org",type:"domain",role:"writer",domain:"example.org"}];
 const storage=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   calls.push({path:new URL(req.url).pathname,auth:req.headers.has("authorization")});
@@ -154,6 +160,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const child={id:"child",name:"Shared",mimeType:folder};
     const alias={id:"shortcut",name:"Link",mimeType:"application/vnd.google-apps.shortcut",shortcutDetails:{targetId:"other",targetMimeType:folder}};
     const token=u.searchParams.get("pageToken");
+    for(const [id,fields] of Object.entries(unusual)){
+      if(q.includes("EDGE_"+id))return Response.json({files:[entry,{...entry,id,...fields}]});
+    }
     if(q.includes("'branch' in parents")){
       if(token)return Response.json({files:[{...alias,shortcutDetails:{targetId:"branch",targetMimeType:folder}}]});
       return Response.json({files:[{...child,id:"folder/d/raw",name:"Parent"},alias],nextPageToken:"continue"});
@@ -198,6 +207,9 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return new Response(new Uint8Array([0,1,2,255,0,13,10]));
   }
   if(path.endsWith("/bigsize"))return Response.json({...entry,size:"100000000000000000000",parents:[1e-6,1e-7]});
+  for(const [id,fields] of Object.entries(unusual)){
+    if(path.endsWith("/"+id))return Response.json({...entry,id,...fields});
+  }
   if(path.endsWith("/badsize"))return Response.json({...entry,size:"unknown"});
   if(path.endsWith("/negsize"))return Response.json({...entry,size:"-1"});
   if(path.includes("/typedfile"))return Response.json({id:42,name:7,mimeType:true,parents:[false],webViewLink:123});
@@ -383,6 +395,21 @@ try{
   for(const args of [["list","--max-depth","2"],["list","--recursive","--max-depth","0"],["list","--fields","x,y"],
     ["list","--limit","0"],["search","--query","test","--limit","1.5"]])await check(args,{invalid:true});
   const dir=mkdtempSync("/tmp/drive-"),out=dir+"/download";
+  for(const id of ["typedfile","badmime","arraymime"]){
+    for(const flags of [[],["--export","pdf"]]){
+      writeFileSync(out,"existing");
+      await check(["download",id,"--output",out,...flags]);
+      assert.equal(calls.length,1,"Invalid MIME metadata must stop before fetching media");
+      assert.equal(readFileSync(out,"utf8"),"existing");
+    }
+  }
+  for(const id of Object.keys(unusual)){
+    if(!["badmime","arraymime"].includes(id))await check(["download",id,"--output",out]);
+    await check(["get",id]);
+    await check(["list","--query","EDGE_"+id,"--json"]);
+    await check(["list","--query","EDGE_"+id,"--fields","md5,bytes,modified,mime,parents,link"]);
+  }
+  await check(["list","--query","FILE_SIZES","--fields","bytes"]);
   for(const id of ["nullbody","ownerlist","nullowner"]){
     await check(["get",id]);
     writeFileSync(out,"existing");

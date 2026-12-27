@@ -109,7 +109,13 @@ fn upload(client: &Client, metadata: Value, ty: &str, file: fs::File) -> Result<
         .map_err(|(status, Error(_, msg))| api_error(status, "upload file", &msg))
 }
 pub(super) fn download(client: &Client, a: &Args, path: &str, v: &Value) -> Result<()> {
-    let ty = text(v, "mimeType");
+    // Missing or empty types have already received Drive's binary fallback.
+    // A malformed type must not select a media request and overwrite output.
+    let ty = v["mimeType"].as_str().ok_or_else(|| api_error(
+        0,
+        "download file",
+        r#"file.mimeType.startsWith is not a function. (In 'file.mimeType.startsWith("application/vnd.google-apps.")', 'file.mimeType.startsWith' is undefined)"#,
+    ))?;
     let export = a.get("export").filter(|s| !s.is_empty());
     let (route, ty) = if let Some(kind) = ty.strip_prefix("application/vnd.google-apps.") {
         let (label, formats) = match kind {
@@ -155,7 +161,7 @@ pub(super) fn download(client: &Client, a: &Args, path: &str, v: &Value) -> Resu
     let n = save_download(body.as_reader(), out).map_err(fail)?;
     println!(
         "Downloaded: {}\n  Path: {out}\n  Size: {}\n  Type: {ty}",
-        text(v, "name"),
+        js_field(v, "name"),
         bytes(n)
     );
     Ok(())

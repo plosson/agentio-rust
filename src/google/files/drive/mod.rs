@@ -38,14 +38,18 @@ fn value_or(v: &Value, fallback: impl Into<Value>) -> Value {
     }
 }
 
-fn normalize(v: &Value, location: Option<(&str, usize)>) -> Value {
+fn normalize(v: &Value, location: Option<(&str, usize)>, json_output: bool) -> Value {
     let field = |key: &str| value_or(&v[key], Value::Null);
     // Drive normally sends decimal strings. The SDK uses parseInt, then
     // serializes non-finite sizes as null and integral values without ".0".
-    let size = v.get("size").filter(|n| js_truthy(n)).and_then(|n| {
-        decimal_prefix(&js_label(n))
-            .parse::<serde_json::Number>()
-            .ok()
+    let size = v.get("size").filter(|n| js_truthy(n)).map(|n| {
+        let n = decimal_number(&js_label(n));
+        if !json_output && !n.is_finite() {
+            // --fields bytes distinguishes a malformed size from a missing one.
+            Value::String(decimal_string(n))
+        } else {
+            Value::from(n)
+        }
     });
     let mut f = json!({
         "id":v["id"],
@@ -83,11 +87,11 @@ fn normalize(v: &Value, location: Option<(&str, usize)>) -> Value {
     }
     f
 }
-fn show(raw: &Value, json: bool) {
-    let f = normalize(raw, None);
+fn show(raw: &Value, json: bool) -> Result<()> {
+    let f = normalize(raw, None, json);
     if json {
         println!("{}", js_json(&f, true));
-        return;
+        return Ok(());
     }
     println!(
         "ID: {}\nName: {}\nType: {}",
@@ -117,6 +121,11 @@ fn show(raw: &Value, json: bool) {
         println!("Description: {}", js_field(&f, "description"));
     }
     for (k, label) in [("owners", "Owners"), ("parents", "Parents")] {
+        if !f[k].is_array()
+            && (f[k].as_str().is_some_and(|s| !s.is_empty()) || js_truthy(&f[k]["length"]))
+        {
+            return Err(Error("UNKNOWN_ERROR",r#"file.parents.join is not a function. (In 'file.parents.join(", ")', 'file.parents.join' is undefined)"#.into()));
+        }
         let names = items(&f, k);
         if !names.is_empty() {
             println!("{label}: {}", js_join(names, ", "))
@@ -139,6 +148,7 @@ fn show(raw: &Value, json: bool) {
             println!("{label}: {}", js_field(raw, k));
         }
     }
+    Ok(())
 }
 const WRITE_FIELDS: &str = "id,name,mimeType,size,createdTime,modifiedTime,owners,parents,webViewLink,webContentLink,starred,trashed,shared,description";
 
@@ -418,7 +428,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
         )
     };
     match op.as_str() {
-        "get" => show(&metadata()?, a.has("json")),
+        "get" => show(&metadata()?, a.has("json"))?,
         "rename" | "trash" => {
             let (body, label) = if op == "rename" {
                 (json!({"name":a.arg(1)?}), "Renamed")
@@ -461,7 +471,7 @@ pub(super) fn execute(ctx: &Context, client: &Client) -> Result<()> {
             print_parent(&v);
             print_link(&v);
         }
-        "download" => media::download(client, a, &path, &normalize(&metadata()?, None))?,
+        "download" => media::download(client, a, &path, &normalize(&metadata()?, None, false))?,
         "permissions" => {
             let rows = permissions(client, file)?;
             if rows.is_empty() {

@@ -1,7 +1,8 @@
 use super::*;
 use std::collections::{HashSet, VecDeque};
-fn short(m: &str) -> &str {
-    match m {
+fn short(value: &Value) -> Result<&'static str> {
+    // The exact MIME lookup uses a string key before testing prefixes.
+    Ok(match js_label(value).as_str() {
         FOLDER => "folder",
         "application/vnd.google-apps.document" => "gdoc",
         "application/vnd.google-apps.spreadsheet" => "gsheet",
@@ -11,10 +12,25 @@ fn short(m: &str) -> &str {
         "image/jpeg" => "jpg",
         "text/plain" => "txt",
         "application/zip" => "zip",
-        _ => match m.split('/').next().unwrap_or("") {
-            ty @ ("audio" | "image" | "video" | "text") => ty,
-            _ => "file",
-        },
+        _ => {
+            let mime = value.as_str().ok_or_else(|| Error("UNKNOWN_ERROR",
+                r#"mimeType.startsWith is not a function. (In 'mimeType.startsWith("image/")', 'mimeType.startsWith' is undefined)"#.into()))?;
+            match mime.split_once('/').map(|(kind, _)| kind) {
+                Some("audio") => "audio",
+                Some("video") => "video",
+                Some("image") => "image",
+                Some("text") => "text",
+                _ => "file",
+            }
+        }
+    })
+}
+fn modified(value: &Value) -> Result<String> {
+    match value {
+        Value::Null => Ok("          ".into()),
+        Value::String(s) => Ok(String::from_utf16_lossy(&s.encode_utf16().take(10).collect::<Vec<_>>())),
+        Value::Array(values) => Ok(js_join(&values[..values.len().min(10)], ",")),
+        _ => Err(Error("UNKNOWN_ERROR", "file.modifiedTime.slice is not a function. (In 'file.modifiedTime.slice(0, 10)', 'file.modifiedTime.slice' is undefined)".into())),
     }
 }
 fn field(f: &Value, k: &str) -> Result<String> {
@@ -29,7 +45,9 @@ fn field(f: &Value, k: &str) -> Result<String> {
         "target" => &f["shortcutDetails"]["targetId"],
         _ => return Err(invalid(format!("Unknown --fields: {k}"))),
     };
-    if let Some(items) = value.as_array() {
+    if matches!(k, "owners" | "parents") {
+        let items = value.as_array().ok_or_else(|| Error("UNKNOWN_ERROR",
+            r#"file.parents?.join is not a function. (In 'file.parents?.join(";")', 'file.parents?.join' is undefined)"#.into()))?;
         let joined = js_join(items, ";");
         return Ok(if joined.is_empty() {
             "-".into()
@@ -50,18 +68,13 @@ fn print_list(rows: &[Value], title: &str, extra: &[String]) -> Result<()> {
     }
     println!("{title} ({})\n", rows.len());
     for f in rows {
-        let kind = short(text(f, "mimeType"));
+        let kind = short(&f["mimeType"])?;
         let size = f["size"]
             .as_f64()
             .filter(|n| *n != 0.0)
             .map(format_bytes)
             .unwrap_or_else(|| "-".into());
-        let date = text(f, "modifiedTime");
-        let date = if date.is_empty() {
-            "          "
-        } else {
-            date.get(..10).unwrap_or(date)
-        };
+        let date = modified(&f["modifiedTime"])?;
         let flags = format!(
             "{}{}",
             if js_truthy(&f["starred"]) { "*" } else { "" },
@@ -73,13 +86,13 @@ fn print_list(rows: &[Value], title: &str, extra: &[String]) -> Result<()> {
             .unwrap_or_else(|| js_field(f, "name"));
         println!(
             "{kind:<7} {size:>8}  {date}  {flags:<2} {label}{}",
-            if kind == "folder" { "/" } else { "" }
+            if f["mimeType"] == FOLDER { "/" } else { "" }
         );
-        print!("  {}", js_field(f, "id"));
+        let mut detail = format!("  {}", js_field(f, "id"));
         for k in extra {
-            print!("  {k}={}", field(f, k)?)
+            detail.push_str(&format!("  {k}={}", field(f, k)?));
         }
-        println!()
+        println!("{detail}")
     }
     Ok(())
 }
@@ -307,7 +320,11 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                         .map(|n| decimal_number(n) as isize)
                         .filter(|n| *n < 0)
                         .map_or(0, |n| files.len().saturating_sub(n.unsigned_abs()));
-                    rows.extend(files[..end].iter().map(|v| normalize(v, None)));
+                    rows.extend(
+                        files[..end]
+                            .iter()
+                            .map(|v| normalize(v, None, a.has("json"))),
+                    );
                     break 'walk;
                 }
                 for raw in files {
@@ -324,7 +341,7 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                         &raw["id"]
                     };
                     let path = format!("{prefix}{}", js_label(component));
-                    let f = normalize(raw, recursive.then_some((&path, level)));
+                    let f = normalize(raw, recursive.then_some((&path, level)), a.has("json"));
                     if !folders_only {
                         if recursive {
                             require_id(raw)?;

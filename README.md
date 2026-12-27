@@ -273,6 +273,8 @@ Google SDK reads, PUT requests and deletes retry HTTP 408, 429 and 5xx responses
 
 Drive, Docs, Sheets, Slides, Apps Script and Chat use the SDK’s service code to classify errors when Google supplies one. Drive preserves a nonblank provider message. Chat uses direct HTTP requests for People, directory sync, direct message lookups and attachment downloads. Those requests use HTTP status and skip SDK retries.
 
+Before downloading, `gdrive download` checks the file metadata to choose between a binary download and a Workspace export. A missing or empty MIME type defaults to `application/octet-stream`. If Drive returns an invalid type such as an array, the CLI stops before requesting file content and leaves the destination unchanged.
+
 Drive downloads and Docs, Sheets and Slides exports retry interrupted transfers up to twice. Each attempt starts at the original URL. Rust keeps up to 1 MiB of each response in memory during the transfer and stages larger responses in a temporary file. The CLI opens the requested output file only after the transfer completes, preserving existing permissions and hard links. Docs decodes Markdown according to the response content type before saving it.
 
 Drive, Docs and Google Chat send each upload stream once. Docs uses a multipart upload when creating or renaming a document and sends only the Markdown when replacing content without a title change. After a 303 redirect, the client fetches the receipt with a GET and drops authorization if the origin changes. It rejects 301, 302, 307 and 308 redirects on the upload itself. An interrupted reply stops the command before Drive grants public access or Chat posts a message. The upload may already have reached Google, so check the destination before retrying.
