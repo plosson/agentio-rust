@@ -124,6 +124,15 @@ try{
     count++;
   }
   for(const [name,url,queries] of [
+    ["pgfields","postgres://ignored:unused@pg:1/other?USER=postgres&user=ignored&password=fixture&dbname=test&PORT=5432.0&port=1",[
+      "SELECT current_user AS name, current_database() AS db, inet_server_port() AS port",
+    ]],
+    ["pgencoded","postgres://%FF:unused@pg:1/%FE?user=postgres&password=fixture&dbname=test&port=0x1538",[
+      "SELECT current_user AS name, current_database() AS db, inet_server_port() AS port",
+    ]],
+    ["myfields","mysql://demo:fixture@my:3306/test?user=ignored&password=unused&dbname=other&port=1",[
+      "SELECT current_user() AS name, database() AS db, @@port AS port",
+    ]],
     ["pgprefer","postgres://postgres:fixture@pg:5432/test?ssl_mode=preferred",[
       "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
     ]],

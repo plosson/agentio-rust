@@ -9,8 +9,7 @@ function environment(cmd:string[]){
   return {...process.env,HOME:home,AGENTIO_HOME:home+"/config",
     AGENTIO_PASSPHRASE:"isolated SQL setup passphrase",NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1"};
 }
-function run(cmd:string[],args:string[],input?:string){
-  const env=environment(cmd);
+function run(cmd:string[],args:string[],input?:string,env=environment(cmd)){
   const result=Bun.spawnSync([...cmd,...args],{env,stdin:input===undefined?"ignore":Buffer.from(input+"\n"),timeout:10000});
   let out=result.stdout.toString(),err=result.stderr.toString();
   for(const secret of ["fake@secret","fake%40secret","postgres://demo","mysql://demo"]){
@@ -20,6 +19,43 @@ function run(cmd:string[],args:string[],input?:string){
 }
 try{
   for(const cmd of [rust,reference])assert.equal(run(cmd,["vault","init","--no-migrate"]).status,0);
+  const invalid=[
+    "us%:fake%40secret@127.0.0.1:1/db",
+    "us%2:fake%40secret@127.0.0.1:1/db",
+    "us%xx:fake%40secret@127.0.0.1:1/db",
+    "us%FE:fake%40secret@127.0.0.1:1/db",
+    "demo:fake%40secret%FF@127.0.0.1:1/db",
+    "demo:fake%40secret@127.0.0.1:1/db%ED%A0%80",
+    "demo:fake%40secret@127.0.0.1:1/db?application_name=test%00name",
+    "us%00er:fake%40secret@127.0.0.1:1/db",
+    "demo:fake%40secret%00@127.0.0.1:1/db",
+    "demo:fake%40secret@127.0.0.1:1/db%00",
+    "demo:fake%40secret@127.0.0.1:0/db",
+    "demo:fake%40secret@127.0.0.1:1/db?user=u%00x",
+    "demo:fake%40secret@127.0.0.1:1/db?password=x%00x",
+    "demo:fake%40secret@127.0.0.1:1/db?dbname=a%00b",
+  ].flatMap(authority=>["postgres","mysql"].map(s=>s+"://"+authority));
+  // Imported connections can be used without going through setup.
+  Object.assign(process.env,environment(reference));
+  const {updateVault}=await import("../../src/vault/vault");
+  await updateVault(v=>{
+    v.config.profiles.sql=invalid.map((_,i)=>({name:"bad"+i}));
+    v.credentials.sql=Object.fromEntries(invalid.map((url,i)=>["bad"+i,{url}]));
+  });
+  const compareSaved=(args:string[])=>{
+    const expected=run(reference,args);
+    assert.deepEqual(run(rust,args,undefined,environment(reference)),expected,args.join(" "));
+  };
+  compareSaved(["status","--json"]);
+  for(const i of invalid.keys())compareSaved(["sql","query","SELECT 1","--profile","bad"+i]);
+  await updateVault(v=>{delete v.config.profiles.sql;delete v.credentials.sql});
+  for(const url of invalid){
+    const args=["sql","profile","add","--profile","invalid"];
+    const expected=run(reference,args,url);
+    assert.equal(expected.status,2);
+    assert.deepEqual(run(rust,args,url),expected);
+  }
+  console.log("Matched SQL URI validation for setup, imported queries and status");
   const cases=["","   ",":memory:","sqlite::memory:","sqlite://:memory:",
     "sqlite://"+root+"/absent/fail.db","not-a-url",
     "postgres://demo:fake%40secret@127.0.0.1:bad/db",
@@ -30,6 +66,8 @@ try{
   let checked=0;
   for(const scheme of ["postgres","mysql"]){
     for(const option of [
+      "port=0","port=1.5","port=bad","port=65536","port=1&port=1","port=0x2",
+      "port=&PORT=2","PORT=2&port=1","port=bad&max=0","port=0&sslmode=bad",
       "ssl=BAD","tls=off","sslmode=0","SSL_MODE=true","ssl-mode=unknown",
       "ssl=invalid&max=0","sslmode=require&sslmode=disable","ssl=true&ssl=false",
       ...(scheme==="postgres"?[

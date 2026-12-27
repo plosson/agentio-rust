@@ -10,22 +10,36 @@ use sqlx::{Column, Row, TypeInfo, ValueRef, postgres::PgRow};
 
 // Bun consumes connection and pool options locally. Other URL fields are
 // PostgreSQL startup settings, including extension-defined dotted names.
-pub(super) fn connect_options(raw: &str) -> Result<sqlx::postgres::PgConnectOptions> {
+pub(super) fn connect_options(raw: &str) -> Result<(sqlx::postgres::PgConnectOptions, u64)> {
     use sqlx::ConnectOptions;
     let mut url = url::Url::parse(raw)
         .map_err(|_| Error("API_ERROR", "Database connection or decoding failed".into()))?;
     super::tls::normalize(&mut url)?;
-    let mut driver = Vec::new();
+    let settings = super::settings(&url)?;
+    if let Some(port) = settings.port {
+        url.set_port(Some(port))
+            .map_err(|_| invalid("Invalid PostgreSQL port"))?;
+    }
+    // SQLx decodes the authority before applying its query fields. Drop
+    // superseded values, including malformed escapes in ignored fields.
+    let mut driver = settings.overrides;
+    for (key, _) in &driver {
+        match key.as_str() {
+            "user" => {
+                let _ = url.set_username("");
+            }
+            "password" => {
+                let _ = url.set_password(None);
+            }
+            "dbname" => url.set_path("/"),
+            _ => {}
+        }
+    }
     let mut session: Vec<(String, String)> = Vec::new();
     for (key, value) in url.query_pairs() {
         let lower = key.to_ascii_lowercase();
         match lower.as_str() {
-            "host"
-            | "hostaddr"
-            | "port"
-            | "user"
-            | "password"
-            | "dbname"
+            "hostaddr"
             | "sslmode"
             | "ssl-mode"
             | "sslrootcert"
@@ -38,7 +52,12 @@ pub(super) fn connect_options(raw: &str) -> Result<sqlx::postgres::PgConnectOpti
             | "statement-cache-capacity" => {
                 driver.push((lower, value.into_owned()));
             }
-            "max"
+            "port"
+            | "host"
+            | "user"
+            | "password"
+            | "dbname"
+            | "max"
             | "max_lifetime"
             | "idle_timeout"
             | "connect_timeout"
@@ -72,10 +91,13 @@ pub(super) fn connect_options(raw: &str) -> Result<sqlx::postgres::PgConnectOpti
     }
     url.set_query(None);
     url.query_pairs_mut().extend_pairs(driver);
-    Ok(sqlx::postgres::PgConnectOptions::from_url(&url)
-        .map_err(failure)?
-        .extra_float_digits(None)
-        .startup_parameters(session))
+    Ok((
+        sqlx::postgres::PgConnectOptions::from_url(&url)
+            .map_err(failure)?
+            .extra_float_digits(None)
+            .startup_parameters(session),
+        settings.timeout_ms,
+    ))
 }
 
 pub(super) fn row(r: &PgRow) -> Result<Value> {
@@ -288,7 +310,7 @@ fn postgres_connection_fields() {
         ("sslmode=verify-ca", PgSslMode::VerifyCa),
         ("ssl=false", PgSslMode::Disable),
     ] {
-        let options =
+        let (options, _) =
             connect_options(&format!("postgres://demo@pg/test?{flag}&search_path=team")).unwrap();
         assert_eq!(
             std::mem::discriminant(&options.get_ssl_mode()),

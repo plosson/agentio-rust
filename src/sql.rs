@@ -314,67 +314,15 @@ fn sqlite_options(raw: &str, profile_readonly: bool) -> Result<sqlx::sqlite::Sql
         .create_if_missing(create && !readonly))
 }
 
-// A CLI query owns a single connection for its whole lifetime. Pool limits
-// cannot evict this active connection, but Bun validates them at construction.
-fn connection_timeout(raw: &str) -> Result<u64> {
-    let url = url::Url::parse(raw)
-        .map_err(|_| Error("API_ERROR", "Database connection or decoding failed".into()))?;
-    // The URL parser groups repeated spellings before the driver does a
-    // case-insensitive lookup. A repeated key becomes a comma-separated
-    // value, which is never a number.
-    let mut fields = std::collections::HashMap::new();
-    let mut order = Vec::new();
-    for (key, value) in url.query_pairs() {
-        use std::collections::hash_map::Entry;
-        match fields.entry(key.clone()) {
-            Entry::Vacant(slot) => {
-                order.push(key);
-                slot.insert(Some(value));
-            }
-            Entry::Occupied(mut slot) => {
-                slot.insert(None);
-            }
-        }
-    }
-    let mut seconds = 0.;
-    for (key, name) in [
-        ("idle_timeout", "idle_timeout"),
-        ("connect_timeout", "connection_timeout"),
-        ("max_lifetime", "max_lifetime"),
-        ("max", "max"),
-    ] {
-        let Some(field) = order
-            .iter()
-            .find(|k| k.eq_ignore_ascii_case(key) && fields[*k].as_deref() != Some(""))
-        else {
-            continue;
-        };
-        let n = fields[field].as_deref().map_or(f64::NAN, js_string_number);
-        let (min, range) = if key == "max" {
-            (1., "between 1 and 2^31")
-        } else {
-            (0., "less than 2^31")
-        };
-        // The driver accepts the endpoint and fractions despite its wording.
-        if !(min..=2147483648.).contains(&n) {
-            return Err(Error(
-                "API_ERROR",
-                format!(
-                    "The property 'options.{name}' must be a non-negative integer {range}. Received {}",
-                    decimal_string(n)
-                ),
-            ));
-        }
-        if key == "connect_timeout" {
-            seconds = n;
-        }
-    }
-    Ok((seconds * 1000.) as u64)
-}
+mod connection;
+use connection::settings;
 
 #[test]
 fn server_connection_settings() {
-    let timeout = |query: &str| connection_timeout(&format!("postgres://localhost/test?{query}"));
+    let timeout = |query: &str| {
+        settings(&url::Url::parse(&format!("postgres://localhost/test?{query}")).unwrap())
+            .map(|s| s.timeout_ms)
+    };
     assert_eq!(timeout("max=2147483648&idle_timeout=2147483648&max_lifetime=2147483648&connect_timeout=2147483648").unwrap(), 2_147_483_648_000);
     assert_eq!(
         timeout("connect_timeout=0.25&CONNECT_TIMEOUT=bad").unwrap(),
@@ -395,10 +343,9 @@ fn server_connection_settings() {
 
 // Bound connection establishment only. Query deadlines are server settings.
 async fn connect<T>(
-    url: &str,
+    ms: u64,
     opening: impl std::future::Future<Output = std::result::Result<T, sqlx::Error>>,
 ) -> Result<T> {
-    let ms = connection_timeout(url)?;
     if ms == 0 {
         return opening.await.map_err(failure);
     }
@@ -440,8 +387,8 @@ async fn execute(url: &str, query: &str, readonly: bool, limit: usize) -> Result
             sqlite_query(&mut db, query, readonly, limit).await
         }
         "postgres" | "postgresql" => {
-            let options = postgres::connect_options(url)?;
-            let mut db = connect(url, PgConnection::connect_with(&options)).await?;
+            let (options, timeout) = postgres::connect_options(url)?;
+            let mut db = connect(timeout, PgConnection::connect_with(&options)).await?;
             server::execute::<sqlx::Postgres>(
                 &mut db,
                 "BEGIN READ ONLY",
@@ -458,6 +405,7 @@ async fn execute(url: &str, query: &str, readonly: bool, limit: usize) -> Result
             let mut endpoint = url::Url::parse(&format!("mysql:{address}"))
                 .map_err(|_| Error("API_ERROR", "Database connection or decoding failed".into()))?;
             tls::normalize(&mut endpoint)?;
+            let timeout = settings(&endpoint)?.timeout_ms;
             let options = sqlx::mysql::MySqlConnectOptions::from_url(&endpoint)
                 .map_err(failure)?
                 .pipes_as_concat(false)
@@ -467,7 +415,7 @@ async fn execute(url: &str, query: &str, readonly: bool, limit: usize) -> Result
                 .charset("utf8mb4")
                 .collation("utf8mb4_general_ci")
                 .timezone(Some("+00:00".into()));
-            let mut db = connect(url, MySqlConnection::connect_with(&options)).await?;
+            let mut db = connect(timeout, MySqlConnection::connect_with(&options)).await?;
             // SQLx also negotiates IGNORE_SPACE in the handshake. Restore
             // server SQL semantics before accepting any user statements.
             sqlx::raw_sql("SET SESSION sql_mode = DEFAULT")
@@ -538,19 +486,23 @@ fn connection_detail(raw: &str, error: Error) -> String {
                 "postgres" | "postgresql" | "mysql" | "mariadb"
             ) =>
         {
-            let port = url
-                .port()
-                .unwrap_or(if matches!(url.scheme(), "mysql" | "mariadb") {
+            let port = settings(&url).ok().and_then(|s| s.port).unwrap_or(
+                if matches!(url.scheme(), "mysql" | "mariadb") {
                     3306
                 } else {
                     5432
-                });
+                },
+            );
             format!(
                 "Failed to connect to {}:{port}",
                 url.host_str().unwrap_or("localhost")
             )
         }
-        msg => msg.strip_prefix("Query failed: ").unwrap_or(msg).to_owned(),
+        msg => msg
+            .strip_prefix("Query failed: ")
+            .or_else(|| msg.strip_prefix("Database authentication failed: "))
+            .unwrap_or(msg)
+            .to_owned(),
     };
     detail = detail.replace(raw, "[connection url]");
     if let Some(password) = url.password().filter(|v| !v.is_empty()) {
@@ -591,9 +543,7 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
     let display = url::Url::parse(&url)
         .ok()
         .and_then(|uri| {
-            let user = percent_encoding::percent_decode_str(uri.username())
-                .decode_utf8()
-                .ok()?;
+            let user = connection::decode(uri.username())?;
             let host = uri.host_str().unwrap_or("localhost");
             let db = uri.path().strip_prefix('/').unwrap_or(uri.path());
             Some(format!(

@@ -137,7 +137,7 @@ pub(super) fn normalize(url: &mut Url) -> Result<()> {
     }
     if files.iter().any(Option::is_some) {
         // Constructor errors take precedence over file access.
-        super::connection_timeout(url.as_str())?;
+        super::settings(url)?;
         for file in &mut files {
             if file.as_deref() == Some("") {
                 *file = None;
