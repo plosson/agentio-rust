@@ -212,8 +212,8 @@ pub(crate) fn update_selected(
     }
     let definition = store.data["config"]["mcp"][service].clone();
     let lock = profile_lock(&store.home, service, name)?;
-    match lock.try_lock() {
-        Ok(()) => (),
+    let replaced = match lock.try_lock() {
+        Ok(()) => false,
         Err(TryLockError::Error(e)) => return Err(e.into()),
         Err(TryLockError::WouldBlock) => {
             let prior = store.data["credentials"][service][name].clone();
@@ -223,19 +223,27 @@ pub(crate) fn update_selected(
             if !crate::vault::credential_present(current) {
                 return Err(plugins::no_credentials(service, name));
             }
-            if *current != prior {
-                // A concurrent refresh already replaced the rejected token.
-                return Ok(true);
-            }
+            *current != prior
         }
-    }
+    };
+    // A replacement may itself be near expiry. Check its lifetime under
+    // the same lock, but never force a refresh for a different grant.
+    let policy = if replaced && policy == Refresh::Forced {
+        Refresh::Local
+    } else {
+        policy
+    };
     let old = store.data["credentials"][service][name].clone();
     if !crate::vault::credential_present(&old) {
         return Err(plugins::no_credentials(service, name));
     }
     let next = store.outside_lock(|| exchange(service, name, &old, &definition, cat, policy))?;
     ensure_selected(&store.data, service, name, selected, &old, &definition)?;
-    let Some(next) = next else { return Ok(false) };
+    // Status must validate the latest credentials even when another
+    // caller completed the only exchange needed.
+    let Some(next) = next else {
+        return Ok(replaced);
+    };
     store.data["credentials"][service][name] = next;
     store.save()?;
     Ok(true)

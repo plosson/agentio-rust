@@ -1,14 +1,14 @@
 import {strict as assert} from "node:assert";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {existsSync,mkdtempSync,readFileSync,readdirSync,readlinkSync,rmSync,writeFileSync} from "node:fs";
 import {createInterface} from "node:readline";
 import {decryptVault,encryptVault} from "../../src/vault/crypto";
 assert(existsSync("/.dockerenv"));
 
 const pass="disposable imported profile fixture";
 const rust=["./target/release/agentio"],reference=["bun","../src/index.ts"];
-const rotations:string[]=[];
+const rotations:string[]=[],validated=new Set<string>();
 let duringRefresh=async()=>{};
 const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(new URL(req.url).pathname==="/token"){
@@ -17,8 +17,9 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const id=form.get("refresh_token")!;
     rotations.push(id);
     await duringRefresh();
-    return Response.json({access_token:"new-"+id,refresh_token:"next-"+id,expires_in:3600,token_type:"Bearer"});
+    return Response.json({access_token:"new-"+id,refresh_token:"next-"+id,expires_in:id==="short"?120:3600,token_type:"Bearer"});
   }
+  validated.add(req.headers.get("authorization")??"");
   const {id,method}=await req.json();
   const result=method==="server/discover"?{serverInfo:{name:"Sample"}}:{tools:[]};
   return Response.json({jsonrpc:"2.0",id,result});
@@ -39,7 +40,11 @@ async function exercise(cmd:string[],mode:string){
     catalog:{fetchedAt:"now",fromProfile:"42",hash:"fixture",tools:[]}}};
   data.config.profiles={sample:[{name:42,readOnly:true}]};
   data.credentials={sample:{"42":grant("numeric")}};
-  if(mode==="queued"){
+  const overlap=mode==="short"||mode==="fresh";
+  if(overlap){
+    data.config.profiles.sample=["one"];
+    data.credentials.sample={one:grant(mode)};
+  }else if(mode==="queued"){
     data.config.profiles.sample.push({name:false});
     data.credentials.sample.false=grant("boolean");
   }else if(mode!=="race"){
@@ -48,6 +53,7 @@ async function exercise(cmd:string[],mode:string){
   }
   await save(data);
   rotations.length=0;
+  validated.clear();
   duringRefresh=async()=>{
     if(mode==="race"||mode==="queued"){
       const changed=await read();
@@ -57,7 +63,38 @@ async function exercise(cmd:string[],mode:string){
   };
   try{
     let output;
-    if(mode==="cli"){
+    if(overlap){
+      // A serialized reader must apply the same expiry test as a new
+      // invocation. Hold the first exchange until the second CLI is waiting.
+      const start=()=>Bun.spawn([...cmd,"status","--json"],{env,stdout:"pipe",stderr:"pipe",timeout:15000});
+      const result=async(proc:ReturnType<typeof start>)=>{
+        const [code,out,err]=await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()]);
+        assert.equal(code,0,err);
+        return JSON.parse(out).services;
+      };
+      if(cmd===rust){
+        let release!:()=>void;
+        const gate=new Promise<void>(resolve=>release=resolve);
+        duringRefresh=()=>gate;
+        const first=start();
+        let second:ReturnType<typeof start>;
+        try{
+          for(let n=0;n<200&&!rotations.length;n++)await Bun.sleep(20);
+          assert.deepEqual(rotations,[mode]);
+          second=start();
+          const dir="/proc/"+second.pid+"/fd";
+          const waiting=()=>readdirSync(dir).some(fd=>{
+            try{return readlinkSync(dir+"/"+fd).startsWith(home+"/refresh-locks/")}catch{return false}
+          });
+          for(let n=0;n<200&&!waiting();n++)await Bun.sleep(20);
+          assert(waiting(),"second CLI did not reach the refresh lock");
+        }finally{release()}
+        output=await Promise.all([result(first),result(second)]);
+      }else{
+        output=[await result(start()),await result(start())];
+      }
+      output={reports:output,validated:[...validated].sort()};
+    }else if(mode==="cli"){
       const proc=Bun.spawn([...cmd,"status","--json"],{env,stdout:"pipe",stderr:"pipe",timeout:15000});
       const [code,out,err]=await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()]);
       assert.equal(code,0,err);
@@ -90,6 +127,13 @@ async function exercise(cmd:string[],mode:string){
   }finally{rmSync(home,{recursive:true,force:true})}
 }
 try{
+  for(const mode of ["short","fresh"]){
+    const expected=await exercise(reference,mode);
+    assert.deepEqual(expected.rotations,mode==="short"?["short","next-short"]:["fresh"]);
+    assert(expected.output.validated.includes("Bearer new-"+expected.rotations.at(-1)));
+    assert.deepEqual(await exercise(rust,mode),expected);
+  }
+  console.log("Overlapping refreshes matched sequential Bun reads for short-lived and fresh replacements.");
   for(const mode of ["keepalive","cli","dashboard"]){
     const expected=await exercise(reference,mode);
     assert.deepEqual(expected.rotations,["numeric","boolean","null","absent"]);
