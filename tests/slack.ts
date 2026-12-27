@@ -418,6 +418,32 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
   count++;
 }
 const exportRange=["--since","2024-01-01","--until","2024-01-02","--channel","C01"];
+// Mention collection precedes the directory read even for raw output.
+// Do not fetch a file after receiving malformed message text.
+for(const text of [42,{},[],false,null]){
+  const mode="history:"+JSON.stringify({text});
+  for(const args of [["messages",...exportRange,"--json"],["messages",...exportRange,"--raw","--json"],
+    ["attachments",...exportRange,"--out",folder,"--json"]]){
+    await compare(args,mode,text===null);
+    if(text!==null){
+      assert.equal(calls.at(-1)[0],"auth.test");
+      assert.deepEqual(readdirSync(folder),[]);
+    }
+  }
+}
+// Match directory fields in the rendered transcript and JSON. Only
+// attachment exports require a name that can be normalized as a filename.
+for(const row of [{name:""},{name:null},{name:32},{name:"user",real_name:42},
+    {name:"user",profile:{display_name:42}},{name:"user",real_name:"Alice",profile:{display_name:42}}]){
+  const scenario="reply:"+JSON.stringify(["users.list",{members:[{id:"U01",...row}]}]);
+  for(const flags of [[],["--json"]])await compare(["messages",...exportRange,...flags],scenario);
+  const valid=typeof (row.real_name||row.profile?.display_name||row.name||"U01")==="string";
+  await compare(["attachments",...exportRange,"--out",folder,"--json"],scenario,valid);
+  if(!valid){
+    assert.equal(calls.at(-1)[0],"users.list");
+    assert.deepEqual(readdirSync(folder),[]);
+  }
+}
 const fileArgs=["download","F000001","--json","--out",folder];
 for(const kind of ["large","deep"]){
   await compare(fileArgs,"unused-file:files.info:user:"+kind);

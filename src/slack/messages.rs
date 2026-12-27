@@ -197,7 +197,7 @@ fn render(data: &Value) -> String {
         };
         lines.push(format!(
             "\n{prefix}{}  ({})",
-            text(c, "name"),
+            js_field_ref(c, "name"),
             plural(count(c), "message")
         ));
         let mut thread = "";
@@ -209,7 +209,9 @@ fn render(data: &Value) -> String {
                     lines.push(format!(
                         "{}  thread by {}: {}",
                         when(p),
-                        p["userName"].as_str().unwrap_or("unknown"),
+                        p.get("userName")
+                            .map(js_label)
+                            .unwrap_or_else(|| "unknown".into()),
                         preview(p)
                     ));
                 }
@@ -218,7 +220,7 @@ fn render(data: &Value) -> String {
                 lines.push(format!(
                     "{}  {}: {}",
                     when(m),
-                    text(m, "userName"),
+                    js_field_ref(m, "userName"),
                     body(m, 13)
                 ));
                 items(m, "replies")
@@ -227,7 +229,7 @@ fn render(data: &Value) -> String {
                 lines.push(format!(
                     "  ↳ {}  {}: {}",
                     when(r),
-                    text(r, "userName"),
+                    js_field_ref(r, "userName"),
                     body(r, 17)
                 ))
             }

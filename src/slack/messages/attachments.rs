@@ -175,8 +175,10 @@ fn visit_files<'a>(
             )?;
             let sender = ["realName", "userName", "user"]
                 .into_iter()
-                .filter_map(|key| m[key].as_str())
-                .find(|s| !s.is_empty())
+                .map(|key| &m[key])
+                .find(|v| js_truthy(v))
+                .map(filename)
+                .transpose()?
                 .unwrap_or("unknown");
             for f in files {
                 let base =

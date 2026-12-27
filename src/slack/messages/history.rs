@@ -19,7 +19,10 @@ fn message(m: &Value, source: &str) -> Result<Value> {
     {
         out["botName"] = bot.into()
     }
-    out["text"] = text(m, "text").into();
+    out["text"] = match &m["text"] {
+        Value::Null => "".into(),
+        value => value.clone(),
+    };
     if source == "search" {
         if let Some(ts) = thread_from_link(text(m, "permalink")) {
             out["threadTs"] = ts.into()

@@ -1,11 +1,18 @@
 use super::*;
 use crate::plugin_cache;
 
-fn referenced(m: &Value, ids: &mut HashSet<String>) {
+fn referenced(m: &Value, ids: &mut HashSet<String>) -> Result<()> {
     if let Some(id) = m["user"].as_str() {
         ids.insert(id.into());
     }
-    let mut tail = text(m, "text");
+    let mut tail = match &m["text"] {
+        Value::Null => "",
+        Value::String(s) => s.as_str(),
+        _ => return Err(Error(
+            "UNKNOWN_ERROR",
+            r#"(text ?? "").matchAll is not a function. (In '(text ?? "").matchAll(MENTION)', '(text ?? "").matchAll' is undefined)"#.into(),
+        )),
+    };
     while let Some((_, rest)) = tail.split_once("<@") {
         tail = rest;
         let id_len = rest
@@ -23,15 +30,29 @@ fn referenced(m: &Value, ids: &mut HashSet<String>) {
         tail = after;
     }
     if m["parent"].is_object() {
-        referenced(&m["parent"], ids)
+        referenced(&m["parent"], ids)?;
     }
     for reply in items(m, "replies") {
-        referenced(reply, ids)
+        referenced(reply, ids)?;
     }
+    Ok(())
 }
 
 fn directory(api: &Api, auth: &Value, rows: &[Value]) -> Result<Value> {
-    let scope = format!("{}:{}", text(auth, "team_id"), text(auth, "user_id"));
+    // Bun collects mentions before checking the cache, even in raw mode.
+    // Invalid message text stops the export before any file requests.
+    let mut ids = HashSet::new();
+    for row in rows {
+        referenced(row, &mut ids)?;
+        for m in items(row, "messages") {
+            referenced(m, &mut ids)?;
+        }
+    }
+    let scope = format!(
+        "{}:{}",
+        js_field(auth, "team_id"),
+        js_field(auth, "user_id")
+    );
     let home = crate::config_dir().ok_or_else(|| config("Cannot locate Slack directory cache"))?;
     let path = plugin_cache::path(&home, "slack", &scope, "directory")?;
     let now = Utc::now();
@@ -42,13 +63,6 @@ fn directory(api: &Api, auth: &Value, rows: &[Value]) -> Result<Value> {
     {
         let age = now.signed_duration_since(then);
         if age < chrono::Duration::days(1) {
-            let mut ids = HashSet::new();
-            for row in rows {
-                referenced(row, &mut ids);
-                for m in items(row, "messages") {
-                    referenced(m, &mut ids)
-                }
-            }
             if age < chrono::Duration::hours(1)
                 || ids.iter().all(|id| users.get(id).is_some_and(js_truthy))
             {
@@ -58,24 +72,29 @@ fn directory(api: &Api, auth: &Value, rows: &[Value]) -> Result<Value> {
     }
     let mut users = json!({});
     for u in api.users()? {
-        let mut entry = json!({"name":u["name"]});
-        for k in ["realName", "displayName"] {
-            if let Some(v) = u[k].as_str().filter(|s| !s.is_empty()) {
-                entry[k] = v.into()
+        let mut entry = json!({});
+        for k in ["name", "realName", "displayName"] {
+            if let Some(v) = u.get(k) {
+                entry[k] = v.clone();
             }
         }
-        users[text(&u, "id")] = entry;
+        users[js_field(&u, "id")] = entry;
     }
     plugin_cache::write(&path, &json!({"fetchedAt":iso(Utc::now()),"users":users}))?;
     Ok(users)
 }
 
-fn name<'a>(users: &'a Value, id: &'a str) -> &'a str {
-    ["displayName", "realName", "name"]
+// Slack falls back to the ID only when the directory has no name.
+// An empty username still appears as an empty string in the export.
+fn name(users: &Value, id: &str) -> Value {
+    let entry = &users[id];
+    ["displayName", "realName"]
         .into_iter()
-        .map(|k| text(&users[id], k))
-        .find(|s| !s.is_empty())
-        .unwrap_or(id)
+        .map(|k| &entry[k])
+        .find(|v| js_truthy(v))
+        .or_else(|| entry.get("name").filter(|v| !v.is_null()))
+        .cloned()
+        .unwrap_or_else(|| id.into())
 }
 fn bare(url: &str) -> &str {
     let s = url
@@ -110,7 +129,7 @@ fn markup(raw: &str, users: &Value, channels: &Value) -> String {
         let (target, label) = tag.split_once('|').unwrap_or((tag, ""));
         if let Some(id) = target.strip_prefix('@') {
             out.push('@');
-            out.push_str(name(users, id));
+            out.push_str(&js_label(&name(users, id)));
         } else if let Some(id) = target.strip_prefix('#') {
             out.push('#');
             out.push_str(if label.is_empty() {
@@ -156,9 +175,9 @@ impl Names<'_> {
     fn fix(&self, m: &mut Value, id: &str, parent: bool) {
         if let Some(user) = m["user"].as_str() {
             let entry = &self.users[user];
-            m["userName"] = name(&self.users, user).into();
+            m["userName"] = name(&self.users, user);
             for k in ["realName", "displayName"] {
-                if let Some(v) = entry.get(k) {
+                if let Some(v) = entry.get(k).filter(|v| js_truthy(v)) {
                     m[k] = v.clone()
                 }
             }
@@ -211,7 +230,7 @@ pub(super) fn enrich(api: &Api, rows: &mut [Value], raw: bool) -> Result<()> {
         if row["type"] == "dm"
             && let Some(user) = row["user"].as_str()
         {
-            row["name"] = name(&names.users, user).into()
+            row["name"] = name(&names.users, user)
         }
         let id = text(row, "id").to_owned();
         let messages = row["messages"].as_array_mut().unwrap();
