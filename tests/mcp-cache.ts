@@ -43,6 +43,12 @@ try{
  assert.match(first.out,/Example 1/);
  const warm=await check("custom","tools","--json");
  assert(!warm.calls.includes("GET /v1/services/custom"));
+ for(const args of [["profile","help","add"],["profile","reauth","custom","-h"],
+    ["--","--","custom","tools"],["custom","--","tools"],["custom","profile","--","list"],["custom","--","profile","list"]]){
+   const result=await check(...args);
+   assert.equal(result.status,0,result.err);
+   assert(!result.calls.includes("GET /v1/services/custom"));
+ }
  current=entry(2);
  down=true;
  const stale=await check("custom","--help");

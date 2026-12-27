@@ -450,8 +450,7 @@ fn diff(old: &[Value], next: &[Value]) -> Value {
     }
     d
 }
-pub fn dynamic(store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
-    let cmd = raw[0];
+pub fn dynamic(store: Backend, cat: &Value, cmd: &str, raw: &[&str]) -> Result<()> {
     let definition = store.data()["config"]["mcp"][cmd].clone();
     let def = &definition;
     if !registered(cmd, def, cat) {
@@ -462,13 +461,21 @@ pub fn dynamic(store: Backend, cat: &Value, raw: &[&str]) -> Result<()> {
         .iter()
         .map(|t| text(t, "slug"))
         .chain(["call", "tools", "refresh", "profile"]);
+    let actions = ["list", "add", "remove", "rename", "update"];
+    let mut args = raw.to_vec();
+    routing::forward_literals(&mut args, |parents, child| match parents {
+        [] => child == cmd,
+        [_] => ops.clone().any(|op| op == child),
+        [_, "profile"] => actions.contains(&child),
+        _ => false,
+    });
+    let raw = args.as_slice();
     if !raw.get(1).is_some_and(|op| ops.clone().any(|s| s == *op)) {
         return routing::group(cmd, &raw[1..], false, ops, |child| {
             Ok(help::command(cmd, def, cat, child.as_slice())?.help)
         })
         .map(|_| ());
     }
-    let actions = ["list", "add", "remove", "rename", "update"];
     if raw[1] == "profile" && !raw.get(2).is_some_and(|op| actions.contains(op)) {
         return routing::group("profile", &raw[2..], false, actions, |child| {
             let mut path = vec!["profile"];

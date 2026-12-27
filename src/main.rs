@@ -134,12 +134,13 @@ fn run(
             && args
                 .first()
                 .is_some_and(|cmd| cat["help"].get(*cmd).is_none());
-        if root_help
-            || matches!(
-                args,
-                [] | ["--help" | "-h"] | ["docs" | "skill", ..] | ["profile", _, "--help" | "-h"]
-            )
-        {
+        // Profile help embeds the service list, including when requested
+        // through "profile help add" or after the action's operands.
+        let profile_help = matches!(
+            args,
+            ["profile", "help", ..] | ["profile", "--", "help", ..]
+        ) || (args.first() == Some(&"profile") && routing::help_requested(args));
+        if root_help || profile_help || matches!(args, [] | ["--"] | ["docs" | "skill", ..]) {
             mcp::register(cat, dir, remote.as_ref());
         }
     }
@@ -152,7 +153,10 @@ fn run(
         update::maybe(&parsed.path);
         return external::verify(&parsed.pos);
     }
-    if let Some(&cmd) = args.first()
+    // A group-level separator can still precede a stored command. Keep
+    // the original arguments for root diagnostics if discovery fails.
+    let operands = args.strip_prefix(&["--"]).unwrap_or(args);
+    if let Some(&cmd) = operands.first()
         && !cmd.starts_with('-')
         && cmd != "help"
         && !crate::plugins::safe_mode()
@@ -163,7 +167,7 @@ fn run(
             // The plugin loader leaves the command unregistered when
             // discovery fails. Explicit hub operations still surface errors.
             return match mcp::Backend::remote(hub, home, Some(cmd), cat) {
-                Ok(backend) => mcp::dynamic(backend, cat, args),
+                Ok(backend) => mcp::dynamic(backend, cat, cmd, args),
                 Err(_) => routing::root(cat, args).map(|_| ()),
             };
         }
@@ -172,7 +176,7 @@ fn run(
         if home.join("vault.path").exists()
             && let Ok(mut store) = store::Store::open(home.clone(), &Args::default())
         {
-            return mcp::dynamic(mcp::Backend::Local(&mut store), cat, args);
+            return mcp::dynamic(mcp::Backend::Local(&mut store), cat, cmd, args);
         }
     }
     if routing::route(cat, args)? {

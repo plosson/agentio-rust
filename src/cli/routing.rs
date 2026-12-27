@@ -22,31 +22,42 @@ pub fn canonicalize(cat: &Value, args: &mut [&str]) {
     if let Some(name) = alias(service, op) {
         *op = name;
     }
-    let Some(mut i) = args.iter().position(|s| *s == "--") else {
-        return;
-    };
-    if i + 1 == args.len() || args[..i].iter().any(|s| s.contains(' ')) {
-        return;
-    }
-    let mut path = args[..i].join(" ");
-    while let Some(&word) = args.get(i + 1) {
+    forward_literals(args, |parents, child| {
+        let path = parents.join(" ");
         let full = format!("agentio {path}");
-        if word.contains(' ')
-            || !cat["help"][&path].is_string()
+        if !cat["help"][&path].is_string()
             || cat["docs"]["commands"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|c| c["command"] == full)
         {
-            break;
+            return false;
         }
-        let child = alias(&path, word).unwrap_or(word);
-        if !path.is_empty() {
-            path.push(' ');
-        }
-        path.push_str(child);
-        if !cat["help"][&path].is_string() {
+        let next = if path.is_empty() {
+            child.into()
+        } else {
+            format!("{path} {child}")
+        };
+        cat["help"][next].is_string()
+    });
+}
+
+// Stored MCP groups become known only after local or hub discovery.
+pub(crate) fn forward_literals(args: &mut [&str], is_child: impl Fn(&[&str], &str) -> bool) {
+    let Some(mut i) = args.iter().position(|s| *s == "--") else {
+        return;
+    };
+    if args[..i].iter().any(|s| s.contains(' ')) {
+        return;
+    }
+    while let Some(&word) = args.get(i + 1) {
+        let child = if i == 1 {
+            alias(args[0], word).unwrap_or(word)
+        } else {
+            word
+        };
+        if word.contains(' ') || !is_child(&args[..i], child) {
             break;
         }
         args[i] = child;

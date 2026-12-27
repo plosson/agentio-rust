@@ -137,7 +137,25 @@ try {
     ["--help","call"],["--json"],["unknown","--help"],["profile","bad"],["profile","--bad"]])await check(["demo",...args]);
  for(const args of [[],["--help"],["skill","--list"],["skill","demo"],["skill","archive"],["docs","--service","demo,archive"],["docs","--service","demo","--format","json"],["docs"],["docs","--format","json"]])await check(args);
  for(const args of [["skill"],["skill","unknown"],["skill","--bad"],["skill","demo","extra"],["skill","demo","--list"],["docs","--format","bad"],["docs","--format"],["docs","--bad"],["docs","foo"],["docs","--service","missing"],["skill","--list","--all"]])await check(args);
- for(const action of ["add","rename","remove","reauth"])await check(["profile",action,"--help"]);
+ // Implicit help and flags after operands must see the discovered services.
+ for(const action of ["add","rename","remove","reauth"]){
+   await check(["profile",action,"--help"]);
+   await check(["profile","help",action]);
+   await check(["profile","help","--",action]);
+   await check(["profile","--","help",action]);
+   await check(["profile",action,"demo","-h"]);
+   await check(["profile",action,"--help","demo"]);
+ }
+ // The launcher consumes one leading separator. The next one belongs
+ // to the root command and must reach the selected MCP action.
+ for(const args of [[],["demo","tools"],["demo","profile","list"],["demo","tools","--json"],
+    ["unknown","--help"]])await check(["--","--",...args]);
+ // Group separators forward literal operands to the selected MCP action.
+ for(const args of [["--","tools"],["--","tools","--json"],["--","profile","list"],
+   ["profile","--","list"],["profile","--","list","--help"],["--","profile","list","--json"],
+   ["--","profile","help","list"],["--","help","tools"],["--","unknown"],["--","--help"],
+   ["--","find-record","--help"],["--","call","findRecord"],["--","call","--help"],
+   ["--","call","--","findRecord"],["--","write-item"]])await check(["demo",...args]);
  await check(["skill","--all"]);
  const dirs=envs.map(env=>env.AGENTIO_HOME+"/claude/skills/");
  const names=readdirSync(dirs[0]).sort();
