@@ -238,6 +238,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="list-error")return Response.json({error:["Denied",null,"Unavailable"]},{status:403});
   if(mode==="fallback")return Response.json({error:{message:0},error_description:"Denied"},{status:403});
   if(mode.startsWith("json:") && path==="/playlists/pagefixture")return Response.json({...playlist,id:"pagefixture"});
+  if(mode==="reset-json")return new Response(null,{status:205,headers:{"content-type":"application/json"}});
   if(mode.startsWith("json:"))return new Response(mode.slice(5),{headers:{"content-type":"application/json"}});
   if(mode==="bad-query")return fail(400,"bad request");
   if(mode==="allowlist")return Response.json({error:{message:"User not registered"}},{status:403});
@@ -427,7 +428,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
       assert.equal(requests.filter(r=>r.path!=="/v1/me/player/devices"&&!r.path.startsWith("/playlists/")).length,1);
     }
     if(malformedJson.includes(scenario)){
-      assert.match(diagnostics,/^UNKNOWN_ERROR: JSON Parse error:/);
+      assert.match(diagnostics,scenario==="reset-json"?/^UNKNOWN_ERROR: Unexpected end of JSON input/:/^UNKNOWN_ERROR: JSON Parse error:/);
       assert.deepEqual(requests.map(r=>r.method),argv[0]==="player"?["GET","PUT"]:["GET"]);
     }
     if(scenario==="overflow-retry"){
@@ -465,9 +466,10 @@ async function check(argv:string[],scenario="",input="",ro=false){
 // Exercise response.json() failures through both account validation and
 // commands. The provider may mark a truncated body as a successful response.
 const malformedJson=[
+  "\ufeff", " ", "\n",
   String.raw`{"id":"\u12G4"}`,String.raw`{"id":"\u123`,String.raw`{"id":"\u12💬"}`,
   '{"id":1.}', '{"id":1e+}', '{"id":01}', '[1e', '{}<!--', '\u00a0<html>', '502 Bad Gateway'
-].map(raw=>"json:"+raw);
+].map(raw=>"json:"+raw).concat("reset-json");
 async function checkValidation(){
   const {SpotifyClient}=await import("../../src/plugins/spotify/client");
   const now=new Date().toISOString(),warn=new Date(Date.now()-175*86400000).toISOString();

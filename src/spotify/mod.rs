@@ -259,7 +259,12 @@ impl Api<'_> {
                 .get("Content-Type")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|s| s.contains("application/json"));
-            if raw.is_empty() {
+            if status == 205 && json_response {
+                return Err(Error("UNKNOWN_ERROR", "Unexpected end of JSON input".into()));
+            }
+            // Bun's response.json() returns null for zero bytes. A BOM alone
+            // still enters the JSON parser, even on write acknowledgements.
+            if bytes.is_empty() || (!json_response && raw.is_empty()) {
                 return Ok(Value::Null.into());
             }
             // A provider can include an overflowing number in metadata

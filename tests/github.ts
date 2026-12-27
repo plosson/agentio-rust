@@ -77,6 +77,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(kind==="write"&&["PUT","DELETE"].includes(req.method))return reply({ok:true},req.method==="PUT"?201:200);
     if(kind==="error"&&calls.length===failAt)return reply({message:"Fixture denied"},status);
   }
+  if(calls.length===failAt && scenario==="bom-only")return new Response("\ufeff");
+  if(calls.length===failAt && scenario==="reset-content")return new Response(null,{status:205});
   if(scenario==="loop")return new Response(null,{status:307,headers:{location:"/again"}});
   if(scenario==="foreign" && calls.length===failAt){
     return new Response(null,{status,headers:{location:foreign.url.origin+"/untrusted"}});
@@ -138,8 +140,9 @@ async function check(op:string,mode="",at=0,http=0,repo="owner/repo"){
     }else await program.parseAsync(["github",op,repo],{from:"user"});
   }catch(e){
     const oauthLoop=op==="signin"&&scenario==="loop";
-    if(!e.code&&!oauthLoop)throw e;
-    diagnostics+=(oauthLoop?"UNKNOWN_ERROR":e.code)+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
+    const oauthParse=op==="signin"&&at===1&&e instanceof SyntaxError;
+    if(!e.code&&!oauthLoop&&!oauthParse)throw e;
+    diagnostics+=(oauthLoop||oauthParse?"UNKNOWN_ERROR":e.code)+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
   }
   finally{console.log=log;console.error=error}
   const reference=calls.splice(0);
@@ -175,6 +178,11 @@ for(const size of ["deep","large"]){
   }
 }
 console.log("10 malformed GitHub responses rejected without further calls");
+for(const mode of ["bom-only","reset-content"]){
+  for(const [op,at] of [["signin",1],["signin",2],["install",1],["install",2],["uninstall",1]] as const){
+    await check(op,mode,at);
+  }
+}
 for(const mode of ["","email","description","error","missing"])await check("signin",mode);
 for(const op of ["install","uninstall"]){
   for(const mode of ["","reader","hub"])await check(op,mode);

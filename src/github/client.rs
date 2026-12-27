@@ -89,13 +89,14 @@ fn response(
     .map_err(|error| error.1)?;
     // Bun fetch parses a zero-byte body as null. A status that forbids a
     // body has no JSON reader and instead reports an empty-input error.
-    if raw.is_empty() && !matches!(res.status().as_u16(), 204 | 205 | 304) {
-        return Ok(Value::Null);
-    }
-    let raw = fetch_text(&raw);
-    if raw.is_empty() {
+    if matches!(res.status().as_u16(), 204 | 205 | 304) {
         return Err("Unexpected end of JSON input".into());
     }
+    if raw.is_empty() {
+        return Ok(Value::Null);
+    }
+    // A nonempty body still goes through JSON.parse after BOM removal.
+    let raw = fetch_text(&raw);
     decode(&raw).map_err(|err| {
         // A parse error may quote the first identifier of a malformed body.
         if private.iter().any(|v| !v.is_empty() && raw.contains(v)) {
