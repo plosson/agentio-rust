@@ -14,7 +14,14 @@ struct Keychain<'a> {
     program: &'a Path,
     account: String,
 }
-impl Keychain<'_> {
+impl<'a> Keychain<'a> {
+    fn new(home: &Path, program: &'a Path) -> Self {
+        Self {
+            program,
+            account: format!("vault@{}", home.display()),
+        }
+    }
+
     fn get(&self) -> Result<Option<String>> {
         let out = Command::new(self.program)
             .args([
@@ -83,10 +90,8 @@ impl Keychain<'_> {
     }
 }
 fn keychain(home: &Path) -> Option<Keychain<'static>> {
-    (cfg!(target_os = "macos") && env::var("NODE_ENV").as_deref() != Ok("test")).then(|| Keychain {
-        program: Path::new("/usr/bin/security"),
-        account: format!("vault@{}", home.display()),
-    })
+    (cfg!(target_os = "macos") && env::var("NODE_ENV").as_deref() != Ok("test"))
+        .then(|| Keychain::new(home, Path::new("/usr/bin/security")))
 }
 fn memory() -> Option<PathBuf> {
     Some(
@@ -107,16 +112,19 @@ fn memory_data(file: &Path) -> Result<Value> {
     }
 }
 fn read(file: &Path, key: Option<Keychain>) -> Option<String> {
-    let stored = key.as_ref().map(Keychain::get);
-    if let Some(Ok(Some(value))) = stored {
-        return Some(value);
-    }
+    // An empty item doesn't unlock a vault. Only an explicitly missing
+    // item (exit 44) permits migration of the fallback file.
+    let missing = match key.as_ref().map(Keychain::get) {
+        Some(Ok(Some(value))) if !value.is_empty() => return Some(value),
+        Some(Ok(None)) => true,
+        _ => false,
+    };
     let mut pw = fs::read_to_string(file).ok()?;
     if pw.ends_with('\n') {
         pw.pop();
     }
     if !pw.is_empty()
-        && matches!(stored, Some(Ok(None)))
+        && missing
         && let Some(key) = key
         && key.set(&pw).is_ok()
     {
@@ -151,11 +159,13 @@ pub fn save(home: &Path, value: Option<&str>) -> Result<()> {
         }
         return private(&file, &Zeroizing::new(data.to_string()).as_bytes(), false);
     }
-    let file = home.join("vault.passphrase");
-    let key = keychain(home);
+    save_local(&home.join("vault.passphrase"), keychain(home), value)
+}
+
+fn save_local(file: &Path, key: Option<Keychain>, value: Option<&str>) -> Result<()> {
     if let Some(v) = value {
         if !key.is_some_and(|k| k.set(v).is_ok()) {
-            return private(&file, v.as_bytes(), false);
+            return private(file, v.as_bytes(), false);
         }
     } else if let Some(k) = key {
         k.delete()
@@ -170,6 +180,70 @@ pub fn save(home: &Path, value: Option<&str>) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    #[ignore = "Docker with the Bun reference and simulated macOS security tool"]
+    fn compare_bun_keychain() {
+        assert!(Path::new("/.dockerenv").exists());
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let home = dir.path().join(r#"dev "vault" \ café"#);
+        fs::create_dir(&home).unwrap();
+        let file = home.join("vault.passphrase");
+        let program = dir.path().join("security");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" >> "$0.argv"
+case "$1" in
+  -i) cat > "$0.input"; exit "$(cat "$0.writeStatus")";;
+  *) cat "$0.item"; exit "$(cat "$0.status")";;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let reference = Command::new("bun")
+            .arg("tests/keychain.ts")
+            .env("AGENTIO_HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            reference.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reference.stderr)
+        );
+        let rows = String::from_utf8(reference.stdout).unwrap();
+        assert_eq!(rows.lines().count(), 10);
+        for line in rows.lines() {
+            let case: Value = serde_json::from_str(line).unwrap();
+            for name in ["status", "writeStatus"] {
+                fs::write(program.with_extension(name), case[name].to_string()).unwrap();
+            }
+            fs::write(
+                program.with_extension("item"),
+                case["item"].as_str().unwrap(),
+            )
+            .unwrap();
+            for name in ["argv", "input"] {
+                fs::write(program.with_extension(name), "").unwrap();
+            }
+            private(&file, b"fallback phrase\n", false).unwrap();
+            let key = Some(Keychain::new(&home, &program));
+            match case["action"].as_str().unwrap() {
+                "get" => assert_eq!(json!(read(&file, key)), case["result"]),
+                "set" => save_local(&file, key, case["phrase"].as_str()).unwrap(),
+                "delete" => save_local(&file, key, None).unwrap(),
+                _ => unreachable!(),
+            }
+            for name in ["argv", "input"] {
+                let recorded = fs::read_to_string(program.with_extension(name)).unwrap();
+                assert_eq!(recorded, case[name]);
+            }
+            assert_eq!(json!(fs::read_to_string(&file).ok()), case["file"]);
+        }
+    }
+
     #[test]
     fn fallback_and_migration() {
         let dir = tempfile::tempdir().unwrap();
