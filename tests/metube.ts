@@ -1,3 +1,5 @@
+import {withDashboard} from "./with-dashboard";
+import {encryptVault} from "../../src/vault/crypto";
 import {metadataResponse,nestedMetadata} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {strict as assert} from "node:assert";
@@ -147,15 +149,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   return new Response("",{status:404});
 }});
 const base=server.url.origin+"/media";
-async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun"){
+async function run(client:string[],args:string[],input="",side=client===rust?"rust":"bun",token=""){
   calls.length=0;added=[];history=0;
   rmSync(dir,{recursive:true,force:true});
   mkdirSync(dir);
   writeFileSync(dir+"/one !'()*.mp4","existing");
-  const env={...process.env,HOME:home,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic metube passphrase",
+  const env={...process.env,HOME:home,AGENTIO_TOKEN:token,AGENTIO_HOME:home+"/"+side,AGENTIO_PASSPHRASE:"synthetic metube passphrase",
     AGENTIO_NO_AUTO_UPDATE:"1",NODE_ENV:"test"};
   const child=Bun.spawn([...client,...args],{env,stdin:input?Buffer.from(input):"ignore",stdout:"pipe",stderr:"pipe",timeout:12000});
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  if(token)assert(!(out+err).includes(token));
   for(const secret of [key,auth])assert(!out.includes(secret)&&!err.includes(secret),"credential exposed");
   assert.equal(readFileSync(dir+"/one !'()*.mp4","utf8"),"existing");
   const files=readdirSync(dir).sort().map(f=>[f,readFileSync(dir+"/"+f).toString("hex"),statSync(dir+"/"+f).mode&0o777]);
@@ -291,6 +294,61 @@ const partial=await run(rust,["metube","fetch","v",...main]);
 assert.notEqual(partial.code,0);
 assert(!partial.calls.some(c=>c[1]==="/media/delete"));
 assert.equal(partial.files.length,1,"incomplete transfer left a file");
+// Exercise the real credential handoff, including a scoped read-only key.
+// Imported arrays interpolate to the same Basic credentials as local setup.
+mode="";
+const operations=[
+  ["list"],["status","v"],["fetch","v","--keep"],["fetch","v"],
+  ["get","fixture:1","--no-wait"],["delete","q","a"],["clear","--failed"]
+].map(args=>["metube",...args,"--json",...main]);
+const expected=[];
+for(const cmd of operations){
+  const result=await run(bun,cmd);
+  assert.equal(result.code,0,result.err);
+  assert(result.calls.length>0&&result.calls.every(c=>c[2]==="basic"));
+  expected.push(result);
+}
+let checked=0;
+for(const daemon of [bun,rust]){
+  const root=mkdtempSync(home+"/hub-"),phrase="temporary MeTube hub passphrase";
+  const env={...process.env,HOME:root,AGENTIO_HOME:root,AGENTIO_TOKEN:"",
+    AGENTIO_PASSPHRASE:phrase,NODE_ENV:"test",AGENTIO_NO_AUTO_UPDATE:"1"};
+  function local(...args:string[]){
+    const child=Bun.spawnSync([...daemon,...args],{env,stdin:"ignore",timeout:12000});
+    assert.equal(child.exitCode,0,child.stderr.toString());
+    return child.stdout.toString().trim();
+  }
+  local("vault","init","--no-migrate");
+  const file=readFileSync(root+"/vault.path","utf8").trim();
+  const seed={version:1,config:{profiles:{metube:[{name:"main"}]}},
+    credentials:{metube:{main:{url:base,username:["user"],password:[key]}}}};
+  writeFileSync(file,await encryptVault(JSON.stringify(seed),phrase));
+  await withDashboard(daemon,async ui=>{
+    const grant=(name:string,...flags:string[])=>local("key","create",name,"--url",new URL(ui).origin,
+      "--profiles","metube/main","--requests-per-minute","unlimited",...flags);
+    const writer=grant("writer"),reader=grant("reader","--read-only");
+    for(const [i,cmd] of operations.entries()){
+      const blocked=expected[i].calls.some(c=>c[0]!=="GET");
+      const readResults=[];
+      for(const client of [bun,rust]){
+        const side="remote-"+client[0].split("/").at(-1);
+        assert.deepEqual(await run(client,cmd,"",side,writer),expected[i],cmd.join(" "));
+        const read=await run(client,cmd,"",side,reader);
+        if(blocked){
+          assert.notEqual(read.code,0);
+          assert.match(read.out+read.err,/PERMISSION_DENIED/);
+          assert.deepEqual(read.calls,[]);
+          assert.equal(read.files.length,1);
+        }else assert.deepEqual(read,expected[i]);
+        assert(!existsSync(home+"/"+side+"/vault.path"));
+        readResults.push(read);
+        checked+=2;
+      }
+      assert.deepEqual(readResults[1],readResults[0]);
+    }
+  },env);
+}
+console.log("Matched",checked,"MeTube operations with scoped keys across both clients and hubs");
 broken.stop(true);
 cdn.stop(true);
 server.stop(true);

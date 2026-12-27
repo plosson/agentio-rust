@@ -37,6 +37,7 @@ run_dev bun tests/notes.ts
 run_dev bun tests/elastic.ts
 run_dev bun tests/recommand.ts
 run_dev bun tests/metube.ts
+run_dev bun tests/metube-profiles.ts
 run_dev bun tests/pagerio.ts
 run_dev bun tests/notifications.ts
 run_dev bun tests/rss.ts

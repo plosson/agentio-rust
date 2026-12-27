@@ -73,18 +73,21 @@ pub(super) struct Api {
 }
 impl Api {
     pub fn new(c: &Value) -> Result<Self> {
-        let url = url::Url::parse(text(c, "url"))
+        // Setup normalizes new URLs. Imported profiles use the saved prefix
+        // verbatim when appending each endpoint, including trailing slashes.
+        let base = js_field(c, "url");
+        let url = url::Url::parse(&base)
             .map_err(|_| Error("UNKNOWN_ERROR", "Invalid URL".into()))?;
         let host = url[url::Position::BeforeHost..url::Position::AfterPort].to_owned();
-        let auth = c["username"]
-            .as_str()
-            .zip(c["password"].as_str())
-            .map(|(user, password)| {
-                format!("Basic {}", STANDARD.encode(format!("{user}:{password}")))
-            });
+        // Only absent fields disable Basic auth. Bun interpolates both
+        // values when present, including null and numeric imports.
+        let auth = c.get("username").zip(c.get("password")).map(|(user, pass)| {
+            let pair = format!("{}:{}", js_label(user), js_label(pass));
+            format!("Basic {}", STANDARD.encode(pair))
+        });
         let agent = crate::services::http_agent(None);
         Ok(Self {
-            url: url.as_str().trim_end_matches('/').to_owned(),
+            url: base,
             host,
             auth,
             agent,

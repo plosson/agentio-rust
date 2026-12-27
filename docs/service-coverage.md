@@ -100,6 +100,8 @@ The same suite runs 40 remote renewal attempts across both CLIs and both vault d
 
 [Recommand hub checks](../tests/recommand.ts) replay all 64 service commands with a management key and a scoped read-only key across all four Rust and Bun client and daemon combinations. Each run creates a remote profile and checks its dashboard status. The suite compares provider requests, idempotency keys, CLI output and downloads with the local Bun results. It checks that denied writes make no provider requests and that read-only Peppol lookups still work over POST. All deliveries go to a simulated provider inside Docker.
 
+[MeTube hub checks](../tests/metube.ts) run all six commands across both clients and hubs using an imported profile. The 56 comparisons cover scoped keys with and without write permission. A read-only key can fetch a file with `--keep`. Fetching without that flag would delete the server copy, so both clients reject the command before contacting MeTube.
+
 [SQL hub checks](../tests/sql-hub.ts) run both clients against both daemons with PostgreSQL and MySQL in [the Docker database suite](../tests/servers.sh). They compare remote setup, dashboard connection status, query output, errors and exit codes. They verify stored rows after denied writes, toggle read-only access through the dashboard, and check that scoped access follows a rename and ends on removal.
 
 ### Dashboard status
@@ -113,5 +115,7 @@ The same suite runs 40 remote renewal attempts across both CLIs and both vault d
 [Google status and renewal](../tests/google-dashboard.ts) compares both the CLI and the dashboard for all nine Google services. The local provider accepts replacement access tokens and rejects the original ones. The comparison covers missing access tokens, missing expiry dates, fresh and stale grants and revoked authorization. It checks request order, status rows and the decrypted vault after each report, including whether a temporary Google SDK renewal changed the saved grant.
 
 [Account status](../tests/account-status.ts) compares both daemons against the same local providers for GitHub, Slack, Dropbox, Spotify, Revolut, Jira, Confluence, Falco, Jev, Picsi and Higgsfield. It checks aggregate reports with and without provider validation and individual reports for successful and denied requests. It compares the provider requests as well as the returned rows. The test explicitly checks one difference for malformed Higgsfield credentials. Rust omits the account label when there is no separator between the public ID and secret.
+
+[Imported MeTube profiles](../tests/metube-profiles.ts) compare individual and aggregate dashboard checks, CLI status and history requests for 11 saved profiles. The local server checks the request path and Basic authentication header. The test verifies that reads leave the encrypted vault unchanged.
 
 [Offline status](../tests/offline-status.ts) compares dashboard reports for unreachable providers, SQL connection diagnostics, older account formats and incomplete profiles. [Profile probes](../tests/profile-probes.ts) cover eight more services with local providers. [Built-in status](../tests/builtin-status.ts) compares capabilities and missing or blank credentials across all 33 services. These tests exercise the daemon HTTP API using disposable vaults and do not authenticate with live accounts.
