@@ -1,23 +1,7 @@
 //! Cover metadata and uploads use the Spotify API. Image downloads go to
 //! the URL supplied by the catalog, without API headers or credentials.
 use super::*;
-use std::io::{ErrorKind, Read};
-
-fn file_error(file: &str, err: std::io::Error) -> Error {
-    let detail = match err.kind() {
-        ErrorKind::NotFound => "ENOENT: no such file or directory",
-        ErrorKind::PermissionDenied => "EACCES: permission denied",
-        ErrorKind::NotADirectory => "ENOTDIR: not a directory",
-        ErrorKind::IsADirectory => {
-            return Error(
-                "UNKNOWN_ERROR",
-                "EISDIR: illegal operation on a directory, read".into(),
-            );
-        }
-        _ => return Error("UNKNOWN_ERROR", err.to_string()),
-    };
-    Error("UNKNOWN_ERROR", format!("{detail}, open '{file}'"))
-}
+use std::io::Read;
 
 fn download(url: &str, file: &str) -> Result<()> {
     if url.is_empty() {
@@ -69,7 +53,7 @@ pub(super) fn run(ctx: &Context, api: &Api, path: &str, uri: &str) -> Result<()>
         let mut bytes = vec![];
         std::fs::File::open(file)
             .and_then(|f| f.take(MAX + 1).read_to_end(&mut bytes))
-            .map_err(|e| file_error(file, e))?;
+            .map_err(|e| paths::read_error(file.as_ref(), e))?;
         if bytes.len() as u64 > MAX {
             return Err(invalid("Cover JPEG must be at most 256 KB"));
         }

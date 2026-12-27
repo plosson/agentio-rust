@@ -54,7 +54,7 @@ pub(crate) fn send(
         chunk: Bytes::new(),
     };
     let response = Response::from_parts(parts, ureq::Body::builder().reader(stream));
-    super::encoding::decode_body(response, true)
+    super::encoding::decode_body(response)
 }
 
 // Pull frames on demand. A redirect can be discarded without buffering its

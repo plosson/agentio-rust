@@ -1,4 +1,5 @@
 import {interruptedProvider,refusedOrigin} from "./interrupted-provider";
+import {brotliCompressSync,deflateSync,gzipSync} from "node:zlib";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
 import {existsSync,writeFileSync,mkdtempSync,readFileSync,rmSync} from "node:fs";
@@ -21,9 +22,17 @@ const {registerSpotifyCommands}=await import("../../src/plugins/spotify/commands
 
 const calls:any[]=[];
 const coverBytes=Buffer.from([255,216,0,254,128,255,217]);
+const codecs={gzip:gzipSync,br:brotliCompressSync,deflate:deflateSync,zstd:Bun.zstdCompressSync};
 const images=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   const u=new URL(req.url);
   calls.push({path:u.pathname,query:u.search,method:req.method,auth:req.headers.get("authorization")});
+  if(u.pathname.startsWith("/compressed/")){
+    const [, ,codec,variant]=u.pathname.split("/");
+    const encode=codecs[codec as keyof typeof codecs];
+    const data=variant==="empty"?Buffer.alloc(0):variant==="joined"?
+      Buffer.concat([encode(coverBytes.subarray(0,3)),encode(coverBytes.subarray(3))]):encode(coverBytes);
+    return new Response(data,{headers:{"Content-Type":"image/jpeg","Content-Encoding":variant==="upper"?codec.toUpperCase():codec}});
+  }
   if(u.pathname==="/anonymous")return Response.json({id:"owner",display_name:"Anonymous"});
   if(u.pathname==="/cover-loop")return new Response(null,{status:302,headers:{location:"/cover-loop"}});
   if(u.pathname==="/cover-cross")return new Response(null,{status:302,headers:{location:server.url.origin+"/v1/art-raw"}});
@@ -206,6 +215,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     calls.at(-1).mime=req.headers.get("content-type");
     calls.at(-1).accept=req.headers.get("accept");
     if(req.method==="PUT")return new Response(null,{status:202});
+    if(mode.startsWith("compressed/"))return Response.json([{url:images.url.origin+"/"+mode}]);
     if(mode.startsWith("art:"))return Response.json(JSON.parse(mode.slice(4)));
     if(mode==="cover-cut")return Response.json([{url:broken.origin+"/art"}]);
     if(mode==="cover-reset")return Response.json([{url:"http://127.0.0.1:"+reset.port+"/art"}]);
@@ -348,7 +358,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   const output=argv.includes("--output")?argv[argv.indexOf("--output")+1]:undefined;
   const previous=Buffer.from("old, longer cover bytes");
   const preserve=["cover-cut","cover-reset","cover-loop","cover-refused","no-cover"].includes(scenario);
-  const seed=()=>{if(output && (scenario==="redirect"||preserve))writeFileSync(output,previous)};
+  const seed=()=>{if(output && (scenario==="redirect"||scenario.startsWith("compressed/")||preserve))writeFileSync(output,previous)};
   seed();
   registerSpotifyCommands(program);
   const log=console.log,error=console.error,write=process.stdout.write;
@@ -449,6 +459,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
     if(output){
       assert.deepEqual(existsSync(output)?readFileSync(output):undefined,downloaded);
       const expectedBytes=preserve?previous:
+        scenario.startsWith("compressed/")?(scenario.endsWith("/empty")?Buffer.alloc(0):coverBytes):
         scenario==="expired"?Buffer.from("Expired"):["cover","redirect","cover-cross","cover-chain"].includes(scenario)?coverBytes:undefined;
       assert.deepEqual(downloaded,expectedBytes);
       assert(requests.filter(r=>!r.path.startsWith("/playlists/")).every(r=>r.auth===null));
@@ -848,7 +859,13 @@ try{
     await check(["playlist","cover",list],"art:"+JSON.stringify(art));
   for(const mode of ["cover","redirect","cover-cross","cover-chain","expired","no-cover","cover-refused","cover-reset","cover-cut","cover-loop"])await check(["playlist","cover",list,"--output",dir+"/download.jpg"],mode,"",true);
   await check(["playlist","cover",list,"--output",dir+"/absent/cover.jpg"],"missing-parent");
-  await check(["playlist","cover",list,"--set",dir+"/missing.jpg"]);
+  for(const codec of Object.keys(codecs)){
+    for(const variant of ["normal","upper","empty",...["gzip","zstd"].includes(codec)?["joined"]:[]]){
+      await check(["playlist","cover",list,"--output",dir+"/download.jpg"],"compressed/"+codec+"/"+variant,"",true);
+    }
+  }
+  for(const file of [dir+"/missing.jpg",cover+"/not-a-directory.jpg",dir+"/"+"x".repeat(256)])
+    await check(["playlist","cover",list,"--set",file]);
   await check(["playlist","cover",list,"--set",dir]);
   await check(["playlist","cover",list,"--set",""]);
   await check(["playlist","cover",list,"--output",""]);

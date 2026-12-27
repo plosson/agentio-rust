@@ -1,7 +1,7 @@
 //! HTTP deflate is normally zlib-wrapped. Some servers send raw DEFLATE.
 //! Decode lazily so status and redirect handling never read an unwanted body.
 use flate2::{Decompress, FlushDecompress, Status};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use ureq::{
     Body, SendBody,
     http::{Request, Response, header},
@@ -14,23 +14,19 @@ pub(super) fn decode(
     req: Request<SendBody>,
     next: MiddlewareNext,
 ) -> Result<Response<Body>, ureq::Error> {
-    decode_body(next.handle(req)?, false)
+    decode_body(next.handle(req)?)
 }
 
-// ureq already handles gzip and Brotli. Hyper supplies raw HTTP bodies.
-pub(super) fn decode_body(
-    response: Response<Body>,
-    raw: bool,
-) -> Result<Response<Body>, ureq::Error> {
+// Keep ureq's automatic decompression disabled. Both transports must accept
+// case-insensitive coding names and empty responses with a coding header.
+pub(super) fn decode_body(response: Response<Body>) -> Result<Response<Body>, ureq::Error> {
     let Some(encoding) = response.headers().get(header::CONTENT_ENCODING) else {
         return Ok(response);
     };
     let codec = encoding.as_bytes().to_ascii_lowercase();
-    match codec.as_slice() {
-        b"zstd" | b"deflate" => (),
-        b"gzip" | b"br" if raw => (),
-        _ => return Ok(response),
-    };
+    if !matches!(codec.as_slice(), b"gzip" | b"br" | b"zstd" | b"deflate") {
+        return Ok(response);
+    }
     let (mut parts, body) = response.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.remove(header::CONTENT_ENCODING);
@@ -41,14 +37,39 @@ pub(super) fn decode_body(
     if let Some(charset) = body.charset() {
         builder = builder.charset(charset);
     }
-    let reader = body.into_reader();
-    let decoded = match codec.as_slice() {
-        b"zstd" => builder.reader(zstd::stream::read::Decoder::new(reader)?),
-        b"gzip" => builder.reader(flate2::read::MultiGzDecoder::new(reader)),
-        b"br" => builder.reader(brotli_decompressor::Decompressor::new(reader, 16 * 1024)),
-        _ => builder.reader(Deflate::new(reader)),
-    };
+    let decoded = builder.reader(Decoded {
+        wire: Some((codec, body.into_reader())),
+        stream: Box::new(io::empty()),
+    });
     Ok(Response::from_parts(parts, decoded))
+}
+
+struct Decoded {
+    wire: Option<(Vec<u8>, ureq::BodyReader<'static>)>,
+    stream: Box<dyn Read + Send + Sync>,
+}
+
+impl Read for Decoded {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        // Delay even the first byte until the caller requests the body.
+        // An empty wire body has no compression frame to validate.
+        if let Some((codec, wire)) = self.wire.take() {
+            let mut reader = BufReader::new(wire);
+            if reader.fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+            self.stream = match codec.as_slice() {
+                b"zstd" => Box::new(zstd::stream::read::Decoder::with_buffer(reader)?),
+                b"gzip" => Box::new(flate2::bufread::MultiGzDecoder::new(reader)),
+                b"br" => Box::new(brotli_decompressor::Decompressor::new(reader, 16 * 1024)),
+                _ => Box::new(Deflate::new(reader)),
+            };
+        }
+        self.stream.read(out)
+    }
 }
 
 struct Deflate<R> {
