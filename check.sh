@@ -52,6 +52,7 @@ run_dev sh tests/streams.sh
 run_dev bun tests/event-pipes.ts
 run_dev bun tests/errors.ts
 run_dev bun tests/routing.ts
+run_dev bun tests/catalog-cli.ts
 run_dev bun tests/nested-options.ts
 run_dev bun tests/dispatch.ts
 run_dev bun tests/dispatch.ts --hub

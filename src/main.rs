@@ -253,29 +253,7 @@ fn run(
         if !configured {
             return Err(unavailable());
         }
-        if options.has("list") {
-            println!("{}", catalog::skill(cat, "--list").unwrap());
-        } else if options.has("all") {
-            for id in catalog::skill(cat, "--list").unwrap().lines() {
-                let file = format!("claude/skills/agentio-{id}/SKILL.md");
-                fs::create_dir_all(Path::new(&file).parent().unwrap())?;
-                fs::write(&file, catalog::skill(cat, id).unwrap())?;
-                eprintln!("wrote {file}");
-            }
-        } else {
-            let id = options
-                .pos
-                .first()
-                .ok_or_else(|| invalid("specify a service, --all, or --list"))?;
-            println!(
-                "{}",
-                catalog::skill(cat, id).ok_or_else(|| Error(
-                    "NOT_FOUND",
-                    format!("no commands found for service \"{id}\"")
-                ))?
-            );
-        }
-        return Ok(());
+        return catalog::skills(cat, &options);
     }
     if let [cmd @ ("setup" | "config"), ..] = args {
         if configured {

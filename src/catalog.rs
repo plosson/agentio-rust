@@ -1,6 +1,6 @@
-use crate::cli::{Args, Result, invalid};
+use crate::cli::{Args, Error, Result, invalid, js_space, paths};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{collections::BTreeMap, fs, path::Path};
 
 pub fn load() -> Value {
     serde_json::from_str(include_str!("../catalog.json")).unwrap()
@@ -81,9 +81,11 @@ pub fn parse_hidden(cat: &Value, raw: &[&str]) -> Result<Args> {
 
 pub fn docs(catalog: &mut Value, args: &Args) -> Option<String> {
     let format = args.get("format").unwrap_or("markdown");
-    let filter = args
-        .get("service")
-        .map(|v| v.split(',').map(str::trim).collect::<Vec<_>>());
+    let filter = args.get("service").map(|v| {
+        v.split(',')
+            .map(|s| s.trim_matches(js_space))
+            .collect::<Vec<_>>()
+    });
     let docs = &mut catalog["docs"];
     let version = docs["version"].as_str()?.to_owned();
     let commands = docs["commands"].as_array_mut()?;
@@ -112,18 +114,46 @@ pub fn docs(catalog: &mut Value, args: &Args) -> Option<String> {
     }
 }
 
-pub fn skill(cat: &Value, id: &str) -> Option<String> {
-    let cmds = cat["docs"]["commands"]
-        .as_array()?
-        .iter()
-        .filter(|c| !c["command"].as_str().unwrap().contains(" profile "));
-    let ids = cmds.clone().map(service).collect::<BTreeSet<_>>();
-    if id == "--list" {
-        return Some(ids.into_iter().collect::<Vec<_>>().join("\n"));
+// Group once for bulk generation. Service names are sorted, but each
+// service retains its registration order, including discovered MCP tools.
+pub fn skills(cat: &Value, args: &Args) -> Result<()> {
+    let mut groups = BTreeMap::<&str, Vec<&Value>>::new();
+    for cmd in cat["docs"]["commands"].as_array().unwrap() {
+        if !cmd["command"].as_str().unwrap().contains(" profile ") {
+            groups.entry(service(cmd)).or_default().push(cmd);
+        }
     }
-    if !ids.contains(id) {
-        return None;
+    if args.has("list") {
+        for id in groups.keys() {
+            println!("{id}");
+        }
+    } else if args.has("all") {
+        for (id, commands) in groups {
+            let dir = Path::new("claude/skills").join(format!("agentio-{id}"));
+            let file = dir.join("SKILL.md");
+            fs::create_dir_all(&dir).map_err(|e| paths::file_error(&dir, "mkdir", e))?;
+            fs::write(&file, skill(cat, id, &commands))
+                .map_err(|e| paths::file_error(&file, "open", e))?;
+            eprintln!("wrote {}", file.display());
+        }
+    } else {
+        let id = args
+            .pos
+            .first()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid("specify a service, --all, or --list"))?;
+        let commands = groups.get(id.as_str()).ok_or_else(|| {
+            Error(
+                "NOT_FOUND",
+                format!("no commands found for service \"{id}\""),
+            )
+        })?;
+        println!("{}", skill(cat, id, commands));
     }
+    Ok(())
+}
+
+fn skill(cat: &Value, id: &str, commands: &[&Value]) -> String {
     let plugin = &cat["plugins"][id];
     let default = format!("Use when interacting with {id} via the agentio CLI.");
     let desc=plugin["description"].as_str().unwrap_or(match id {
@@ -131,17 +161,17 @@ pub fn skill(cat: &Value, id: &str) -> Option<String> {
         "key"=>"Use to manage the API keys that let remote agents read credentials from this vault hub - create, list, update, rotate, revoke.",
         _=>&default,
     });
-    let mut title = id.to_owned();
-    title[..1].make_ascii_uppercase();
+    let mut chars = id.chars();
+    let title = format!("{}{}", chars.next().unwrap().to_uppercase(), chars.as_str());
     let title = plugin["title"].as_str().unwrap_or(&title);
     let mut out = format!(
         "---\nname: agentio-{id}\ndescription: {desc}\n---\n\n# {title} via agentio\n\nAuto-generated from `agentio skill {id}`. Do not edit by hand.\n"
     );
-    for cmd in cmds.filter(|c| service(c) == id) {
+    for &cmd in commands {
         out.push_str(&format!("\n{}\n", render(cmd, true)));
-        if let Some(ex) = cat["examples"][cmd["command"].as_str()?].as_str() {
-            out.push_str(&format!("\n```\n{}\n```\n", ex.trim()));
+        if let Some(ex) = cat["examples"][cmd["command"].as_str().unwrap()].as_str() {
+            out.push_str(&format!("\n```\n{}\n```\n", ex.trim_matches(js_space)));
         }
     }
-    Some(out)
+    out
 }
