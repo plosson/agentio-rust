@@ -35,6 +35,24 @@ const server=await falcoProvider(()=>mode,async req=>{
  if(mode==="bad")return new Response("not JSON");
  if(mode==="empty")return new Response(null,{status:204});
  const json=Response.json;
+ if(mode.startsWith("number:")&&p.startsWith("billing-documents/new-"))
+   return new Response('{"NextNumber":'+mode.slice(7)+'}');
+ if(mode.startsWith("receipt:")){
+   const [,task,shape]=mode.split(":");
+   const endpoint=p==="billing-documents"?"create":p==="billing-documents/send"?"send":
+     p.startsWith("billing-documents/new-")?"number":method==="DELETE"?"delete":
+     p.startsWith("customers/update/")?"update":"";
+   if(endpoint===task){
+     if(task==="send")sent=true;
+     const fields=task==="create"?{Id:"doc"}:task==="number"?{NextNumber:123}:
+       task==="send"?{HasEmailError:true,HasPeppolError:false}:{};
+     const extra=shape==="large"?'"'+"x".repeat(32*1024*1024)+'"':
+       shape==="deep"?"[".repeat(620)+"1"+"]".repeat(620):
+       shape==="split"?String.raw`"text\ud800"`:"1e400";
+     const raw=JSON.stringify({...fields,metadata:null}).replace('"metadata":null','"metadata":'+extra);
+     return new Response(shape==="truncated"?raw.slice(0,-1):raw);
+   }
+ }
  const overrides=mode.startsWith("billing:")?JSON.parse(mode.slice(8)):{};
  if(overrides.org&&p==="organizations/org/detail")return json({...org,...overrides.org});
  if(overrides.customer&&p.startsWith("customers/customer/"))return json({Id:customer.Id,...overrides.customer});
@@ -87,6 +105,17 @@ async function check(args:string[],scenario="",ok=true,profile="demo",input=""){
    if(scenario.startsWith("created:")&&!ok){
      assert.equal(actual.calls.length,1,"invalid creation dates must stop before number lookup or send");
    }
+   if(scenario.startsWith("number:")){
+     const writes=actual.calls.filter(c=>c[1].endsWith("/billing-documents/send"));
+     assert.equal(writes.length,ok&&!args.includes("--dry-run")?1:0);
+     if(writes.length)assert.equal(writes[0][2].DocumentNumber,Number(scenario.slice(7))||0);
+   }
+   if(scenario.startsWith("receipt:")){
+     const task=scenario.split(":")[1];
+     const writes=actual.calls.filter(([method,path])=>method==="DELETE"||method==="PUT"||
+       (method==="POST"&&/\/billing-documents(\/send)?$/.test(path)));
+     assert.equal(writes.length,task==="number"&&scenario.endsWith("truncated")?0:1);
+   }
    if(scenario.startsWith("limit:")){
      const posts=actual.calls.filter(c=>c[1].endsWith("/billing-documents/send"));
      assert.equal(posts.length,ok?1:0);
@@ -110,6 +139,25 @@ const c="customers",i="invoices",j="--json",draft=[i,"create","--date","2026-01-
 // A copied document must use the same VAT basis for the source unit
 // price, computed totals and serialized flag.
 const billing=(document={},org={},customer?:object)=>"billing:"+JSON.stringify({document,org,customer});
+for(const fields of [
+  {FinalAmount:1e-7,CustomerName:null},
+  {FinalAmount:0,CustomerName:null,ReceiverCompanyName:null,CurrencyCode:null},
+  {CustomerName:42,CurrencyCode:978},
+  {CustomerName:"",ReceiverCompanyName:"Fallback",CurrencyCode:""},
+])await check([...send,"--dry-run"],billing(fields));
+// Billing accepts whole numbers regardless of their JSON spelling.
+for(const value of ["123.0","1.23e2","-0","999999999.0","-1.0","0.25","1e-7","1e25","1000000000.0"]){
+  const valid=Number.isInteger(Number(value))&&Number(value)>=0&&Number(value)<1e9;
+  for(const flags of [["--dry-run"],[j]])await check([...send,"--email",...flags],"number:"+value,valid);
+}
+// A receipt can contain unused data. Require a complete response before
+// following up and compare every write and read with the reference.
+for(const [task,args] of [["create",create],["number",[...send,"--email",j]],["send",[...send,"--email"]],
+  ["delete",del],["update",[c,"update","id","--name","New"]]] as const){
+  for(const shape of ["deep","large","overflow","split","truncated"])
+    await check([...args],"receipt:"+task+":"+shape,task!=="send"&&shape!=="truncated");
+}
+for(const shape of ["overflow","split"])await check([...send,"--email",j],"receipt:send:"+shape);
 const copy=[...draft,"--from","doc","--dry-run",j];
 for(const value of [true,false,1,0,"true",null]){
   await check(copy,billing({IsVatIncluded:value}));

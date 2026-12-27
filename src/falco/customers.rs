@@ -192,11 +192,12 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     b["UpdatePeppolIdentifier"] = json!(true);
     if op == "customers update" {
         let id = a.arg(0)?;
-        api.billing(
+        api.billing_as(
             "PUT",
             &format!("customers/update/{}", segment(id)?),
             b,
             &format!("updating customer {id}"),
+            Shape::Acknowledgement,
         )?;
         return get(api, id);
     }

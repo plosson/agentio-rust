@@ -5,6 +5,7 @@ use crate::{
     profiles, services,
 };
 use serde_json::{Value, json};
+use services::fields::Shape;
 mod auth;
 pub use auth::{refresh, renew, setup};
 #[cfg(test)]
@@ -97,16 +98,28 @@ impl<'a> Api<'a> {
         }
     }
     fn me(&self) -> Result<Value> {
-        self.request(
+        self.request_as(
             self.base,
             "GET",
             "user/me",
             Value::Null,
             "reading the account",
+            Shape::Object(ACCOUNT_FIELDS),
         )
+        .map(|doc| doc.value)
     }
     fn billing(&self, m: &str, p: &str, b: Value, what: &str) -> Result<Value> {
         self.request(self.bill, m, p, b, what)
+    }
+    fn billing_as(
+        &self,
+        m: &str,
+        p: &str,
+        b: Value,
+        what: &str,
+        shape: Shape,
+    ) -> Result<JsonDocument> {
+        self.request_as(self.bill, m, p, b, what, shape)
     }
     fn send(
         &self,
@@ -148,20 +161,37 @@ impl<'a> Api<'a> {
         Err(self.failure(res.status().as_u16(), &services::fetch_text(&bytes), what))
     }
     fn request(&self, base: &str, m: &str, p: &str, b: Value, what: &str) -> Result<Value> {
+        self.request_as(base, m, p, b, what, Shape::Keep)
+            .map(|doc| doc.value)
+    }
+    fn request_as(
+        &self,
+        base: &str,
+        m: &str,
+        p: &str,
+        b: Value,
+        what: &str,
+        shape: Shape,
+    ) -> Result<JsonDocument> {
         let mut res = self.send(m, &format!("{base}/{p}"), &b, "application/json", what)?;
         if m == "PUT" && base == self.base {
             self.check_status(&mut res, what)?;
-            return Ok(Value::Null);
+            return Ok(Value::Null.into());
         }
         let status = res.status().as_u16();
         let billing = base == self.bill;
         let import = p == "peppol/transfer-falco";
-        let account = p == "user/me" && res.status().is_success();
         const LIMIT: u64 = 32 * 1024 * 1024;
-        let bytes = if account {
-            services::response::read_fields(res.body_mut(), LIMIT, "Falco", ACCOUNT_FIELDS)
-        } else {
-            services::response_bytes(res.body_mut(), LIMIT, "Falco")
+        // Only project successful responses. Keep the original error body
+        // for the provider's error handling and validation messages.
+        let bytes = match &shape {
+            Shape::Object(fields) if res.status().is_success() => {
+                services::response::read_fields(res.body_mut(), LIMIT, "Falco", fields)
+            }
+            Shape::Acknowledgement if res.status().is_success() => {
+                services::response::read_object(res.body_mut(), LIMIT, "Falco", &[])
+            }
+            _ => services::response_bytes(res.body_mut(), LIMIT, "Falco"),
         };
         // The import endpoint treats unreadable responses as empty. Only
         // a complete reply can establish that a document was already imported.
@@ -174,7 +204,7 @@ impl<'a> Api<'a> {
         let detail = || detail(&body, &[self.token]);
         if status == 400 && p == "customers/check-vat-number" && body.contains("No result provided")
         {
-            return Ok(Value::Null);
+            return Ok(Value::Null.into());
         }
         if import && status == 400 && body.to_ascii_lowercase().contains("already_imported") {
             let id = text(&b, "PeppolDocumentId");
@@ -190,13 +220,13 @@ impl<'a> Api<'a> {
             ));
         }
         if body.is_empty() || (billing && body.trim_matches(js_space).is_empty()) {
-            return Ok(Value::Null);
+            return Ok(Value::Null.into());
         }
-        let parsed = if account {
-            services::fields::Shape::Object(ACCOUNT_FIELDS)
+        let parsed = match shape {
+            Shape::Output => JsonDocument::parse(&body, false),
+            _ => shape
                 .read(body.trim_start_matches([' ', '\t', '\n', '\r']))
-        } else {
-            parse_bounded(body.as_bytes())
+                .map(JsonDocument::from),
         };
         parsed.map_err(|_| {
             Error(

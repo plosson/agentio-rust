@@ -34,12 +34,16 @@ fn due(date: NaiveDate, s: &str) -> Option<NaiveDate> {
         Some(d)
     }
 }
-fn reference(kind: &str, n: u64) -> Result<String> {
-    if n > 999999999 {
+fn reference(kind: &str, number: f64) -> Result<(u64, String)> {
+    // Bun checks the numeric value, so 123, 123.0 and 1.23e2 are
+    // equivalent. Validate before casting to avoid truncation or saturation.
+    if number.fract() != 0.0 || !(0.0..=999_999_999.0).contains(&number) {
         return Err(invalid(format!(
-            "Document number {n} does not fit a structured reference"
+            "Document number {} does not fit a structured reference",
+            decimal_string(number)
         )));
     }
+    let n = number as u64;
     let digits = if kind == "invoice" {
         1000000000
     } else {
@@ -50,7 +54,7 @@ fn reference(kind: &str, n: u64) -> Result<String> {
         r => r,
     };
     let s = format!("{digits}{check:02}");
-    Ok(format!("+++{}/{}/{}+++", &s[..3], &s[3..7], &s[7..]))
+    Ok((n, format!("+++{}/{}/{}+++", &s[..3], &s[3..7], &s[7..])))
 }
 fn get(api: &Api, id: &str) -> Result<Value> {
     let v = api.billing(
@@ -308,7 +312,16 @@ fn create(api: &Api, a: &Args) -> Result<Value> {
     if a.has("dry-run") {
         return Ok(json!({"dryRun":true,"payload":b}));
     }
-    let created = api.billing("POST", DOC, b, "creating a billing document")?;
+    // Only the ID is needed to fetch the authoritative draft.
+    let created = api
+        .billing_as(
+            "POST",
+            DOC,
+            b,
+            "creating a billing document",
+            Shape::Object(&[("Id", Shape::Keep)]),
+        )?
+        .value;
     if text(&created, "Id").is_empty() {
         return Err(Error(
             "API_ERROR",
@@ -334,11 +347,12 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
                 text(&d, "Status")
             )));
         }
-        api.billing(
+        api.billing_as(
             "DELETE",
             &format!("{DOC}/{}", segment(id)?),
             Value::Null,
             &format!("deleting billing document {id}"),
+            Shape::Acknowledgement,
         )?;
         return Ok(json!({"deleted":id}));
     }
@@ -365,17 +379,20 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         }
         _ => return Err(Error("UNKNOWN_ERROR", "document.CreationDate.slice is not a function. (In 'document.CreationDate.slice(0, 10)', 'document.CreationDate.slice' is undefined)".into())),
     };
-    let info = api.billing(
-        "GET",
-        &format!(
-            "{DOC}/new-{kind}-info/{}?year={}&month={}",
-            enc(api.org),
-            date.year(),
-            date.month()
-        ),
-        Value::Null,
-        &format!("reading the next {kind} number"),
-    )?;
+    let info = api
+        .billing_as(
+            "GET",
+            &format!(
+                "{DOC}/new-{kind}-info/{}?year={}&month={}",
+                enc(api.org),
+                date.year(),
+                date.month()
+            ),
+            Value::Null,
+            &format!("reading the next {kind} number"),
+            Shape::Object(&[("NextNumber", Shape::Keep), ("NoNumberLeft", Shape::Keep)]),
+        )?
+        .value;
     if js_truthy(&info["NoNumberLeft"]) {
         return Err(Error(
             "API_ERROR",
@@ -385,19 +402,13 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             ),
         ));
     }
-    let number = &info["NextNumber"];
-    if !number.is_number() {
+    let Some(number) = info["NextNumber"].as_f64() else {
         return Err(Error(
             "API_ERROR",
             format!("Falco did not return the next {kind} number"),
         ));
-    }
-    let n = number.as_u64().ok_or_else(|| {
-        invalid(format!(
-            "Document number {number} does not fit a structured reference"
-        ))
-    })?;
-    let reference = reference(kind, n)?;
+    };
+    let (n, reference) = reference(kind, number)?;
     let receiver = a.get("to").unwrap_or(text(&d, "ReceiverEmailAddress"));
     if a.has("email") && receiver.is_empty() {
         return Err(invalid(
@@ -425,17 +436,18 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     } else {
         format!(" by {}", channels.join(" and "))
     };
-    let total = d["FinalAmount"]
-        .as_str()
-        .map(String::from)
-        .unwrap_or_else(|| d["FinalAmount"].to_string());
-    let summary = format!(
-        "{kind} {n} ({reference}) for {}, {total} {}",
-        d["CustomerName"]
-            .as_str()
-            .unwrap_or(text(&d, "ReceiverCompanyName")),
-        d["CurrencyCode"].as_str().unwrap_or("EUR")
-    );
+    let customer = if d["CustomerName"].is_null() {
+        js_field(&d, "ReceiverCompanyName")
+    } else {
+        js_label(&d["CustomerName"])
+    };
+    let total = js_field(&d, "FinalAmount");
+    let currency = d
+        .get("CurrencyCode")
+        .filter(|v| !v.is_null())
+        .map(js_label)
+        .unwrap_or_else(|| "EUR".into());
+    let summary = format!("{kind} {n} ({reference}) for {customer}, {total} {currency}");
     if a.has("dry-run") && !a.has("json") {
         println!(
             "Would send {summary}{}.",
@@ -480,14 +492,25 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
     if let Some(x) = d.get("PaymentStatus") {
         b["PaymentStatus"] = x.clone()
     }
-    let result = api.billing(
+    // JSON output includes the full receipt. Text output only uses
+    // delivery flags, even when the response contains the whole document.
+    let receipt = if a.has("json") {
+        Shape::Output
+    } else {
+        Shape::Object(&[
+            ("HasError", Shape::Keep),
+            ("HasEmailError", Shape::Keep),
+            ("HasPeppolError", Shape::Keep),
+        ])
+    };
+    let mut result = api.billing_as(
         "POST",
         &format!("{DOC}/send"),
         b,
         &format!("sending billing document {id}"),
+        receipt,
     )?;
-    let result = if result.is_null() { json!({}) } else { result };
-    let mut sent = get(api, id)?;
+    let sent = get(api, id)?;
     if !a.has("json") {
         eprintln!("Sent {summary}{by}.");
         output::print(a, op, &sent);
@@ -497,7 +520,7 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
             ("HasPeppolError", "the Peppol delivery failed"),
         ]
         .into_iter()
-        .filter(|(k, _)| js_truthy(&result[k]))
+        .filter(|(k, _)| js_truthy(&result.value[k]))
         .map(|(_, msg)| msg)
         .collect::<Vec<_>>();
         if !problems.is_empty() {
@@ -511,8 +534,14 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         }
         return Ok(Value::Null);
     }
-    sent["sendResult"] = result;
-    Ok(sent)
+    let mut out = result.literal(&sent);
+    out["sendResult"] = if result.value.is_null() {
+        json!({})
+    } else {
+        result.value.take()
+    };
+    println!("{}", result.render_part(&out, false));
+    Ok(Value::Null)
 }
 
 #[test]
@@ -589,7 +618,7 @@ fn bun_draft_parity() {
         };
         let v = super::execute(&ctx, &api).unwrap();
         assert_eq!(
-            reference(text(case, "kind"), 123456).unwrap(),
+            reference(text(case, "kind"), 123456.0).unwrap().1,
             case["reference"]
         );
         for (k, x) in case["payload"].as_object().unwrap() {
