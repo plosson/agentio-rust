@@ -76,9 +76,15 @@ pub(crate) fn file_error(path: &Path, op: &str, err: std::io::Error) -> Error {
         InvalidFilename => "ENAMETOOLONG: name too long",
         NotFound => "ENOENT: no such file or directory",
         PermissionDenied => "EACCES: permission denied",
+        StorageFull => "ENOSPC: no space left on device",
+        ReadOnlyFilesystem => "EROFS: read-only file system",
+        _ if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+            "ELOOP: too many symbolic links encountered"
+        }
         _ => return Error("UNKNOWN_ERROR", err.to_string()),
     };
-    let detail = if path.as_os_str().is_empty() {
+    // Bun reports descriptor operations without the path passed to open.
+    let detail = if path.as_os_str().is_empty() || matches!(op, "read" | "write") {
         format!("{reason}, {op}")
     } else {
         format!("{reason}, {op} '{}'", path.display())

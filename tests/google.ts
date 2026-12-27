@@ -2,7 +2,8 @@ import {interruptedProvider} from "./interrupted-provider";
 import {metadataResponse} from "./nested-json";
 import {mock} from "bun:test";
 import {strict as assert} from "node:assert";
-import {mkdtempSync,existsSync,readFileSync,writeFileSync,unlinkSync,statSync} from "node:fs";
+import {relative} from "node:path";
+import {mkdirSync,symlinkSync,rmSync,mkdtempSync,existsSync,readFileSync,writeFileSync,unlinkSync,statSync} from "node:fs";
 import {Command} from "commander";
 
 if(!await Bun.file("/.dockerenv").exists()) throw Error("Docker only");
@@ -201,6 +202,26 @@ export async function mediaFailure(calls:unknown[]){
     return {status:200,data:new Response(complete?"a".repeat(1024*1024+1):"partial",{headers:{"content-type":"text/markdown"}}),complete,chunked:path==="/chunked"};
   });
   return {stop:provider.stop,redirect:(id:string)=>Response.redirect(provider.origin+"/"+id,302)};
+}
+
+export async function checkDestinations(check:(args:string[])=>Promise<void>,args:string[]){
+  const dir=mkdtempSync("/tmp/google-output-");
+  const save=(path:string)=>check([...args,"--output",path]);
+  try {
+    mkdirSync(dir+"/real/sub",{recursive:true});
+    symlinkSync("real/sub",dir+"/link");
+    symlinkSync("loop",dir+"/loop");
+    // Preserve the literal .. component until the filesystem follows the link.
+    const base=relative(process.cwd(),dir);
+    await save(base+"/link/../out");
+    assert(statSync(dir+"/real/out").size>0);
+    await save(base+"/missing/../out");
+    assert(!existsSync(dir+"/out"));
+    await save(base+"/loop");
+    await save("/dev/full");
+  } finally {
+    rmSync(dir,{recursive:true,force:true});
+  }
 }
 
 export async function checkMedia(check:(args:string[])=>Promise<void>,calls:unknown[],args:(id:string)=>string[]){

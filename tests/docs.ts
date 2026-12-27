@@ -4,7 +4,7 @@ import {mock} from "bun:test";
 import {mkdtempSync} from "node:fs";
 import {drive} from "@googleapis/drive";
 import {docs} from "@googleapis/docs";
-import {checkMedia,mediaFailure,redirect,compareGoogle,serviceError,serviceErrorIds,editorListReply,editorBatchReply,editorBatches} from "./google";
+import {checkDestinations,checkMedia,mediaFailure,redirect,compareGoogle,serviceError,serviceErrorIds,editorListReply,editorBatchReply,editorBatches} from "./google";
 
 const driveApi=drive({version:"v3"}),docsApi=docs({version:"v1"});
 const calls:unknown[]=[];
@@ -201,6 +201,7 @@ try{
     assert(!calls.some((r:any)=>r.path.startsWith("/upload/")));
     await check(["update",id,"--content","New","--force"]);
   }
+  await checkDestinations(check,["get","work"]);
   for(const format of ["markdown","docx"])await checkMedia(check,calls,id=>["get",id,"--format",format]);
   const md=mkdtempSync("/tmp/markdown-")+"/report.md";
   for(const id of ["string-md","binary-md","object-md","large-md"]) {

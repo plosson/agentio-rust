@@ -4,7 +4,7 @@ import {mkdtempSync,readFileSync,writeFileSync,unlinkSync,existsSync} from "node
 import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
 import {drive} from "@googleapis/drive";
-import {checkMedia,mediaFailure,redirect,compareGoogle,serviceError,serviceErrorIds} from "./google";
+import {checkDestinations,checkMedia,mediaFailure,redirect,compareGoogle,serviceError,serviceErrorIds} from "./google";
 
 const api=drive({version:"v3"});
 const calls:unknown[]=[];
@@ -292,6 +292,7 @@ try{
   await check(["move","outerquota","same","--to","dest"]);
   assert.equal(calls.length,3);
   assert.deepEqual(batchWrites().map(p=>p.path),["/drive/v3/files/outerquota"]);
+  await checkDestinations(check,["download","doc"]);
   await checkMedia(check,calls,id=>["download",id]);
   for(const id of ["nobody","notjson","plainreply","several","opaque","revoked"]){
     await check(["permissions",id]);

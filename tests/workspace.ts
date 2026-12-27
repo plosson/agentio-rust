@@ -5,7 +5,7 @@ import {mkdtempSync,readFileSync} from "node:fs";
 import {drive} from "@googleapis/drive";
 import {slides} from "@googleapis/slides";
 import {sheets} from "@googleapis/sheets";
-import {checkMedia,mediaFailure,redirect,compareGoogle,serviceError,serviceErrorIds,editorListReply,editorBatchReply,editorBatches} from "./google";
+import {checkDestinations,checkMedia,mediaFailure,redirect,compareGoogle,serviceError,serviceErrorIds,editorListReply,editorBatchReply,editorBatches} from "./google";
 
 const driveApi=drive({version:"v3"}), decks=slides({version:"v1"}), books=sheets({version:"v4"});
 const calls:unknown[]=[];
@@ -184,6 +184,7 @@ try{
         assert.deepEqual(calls.splice(0).map((c:any)=>c.method),["GET"]);
       }
     }
+    await checkDestinations(check,["export","work"]);
     await checkMedia(check,calls,id=>["export",id]);
     if(!presentation)await check(["get","complex","A1"]);
     for(const args of [["create","Typed title"],["create","Fallback title"],["copy","typed","Copy"],["copy","fallback","Copy"]])await check(args);
