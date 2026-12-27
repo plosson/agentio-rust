@@ -1,3 +1,7 @@
+use crate::services::fields::{
+    Fields,
+    Shape::{self, Keep, Object, Rows},
+};
 use crate::{
     cli::*,
     google::{enc, items, text},
@@ -23,7 +27,7 @@ impl<'a> Client<'a> {
             username: js_field(c, "username"),
         })
     }
-    fn get(&self, path: &str) -> Result<Value> {
+    fn get(&self, path: &str, collection: Collection) -> Result<Value> {
         let network = |reason: &str| {
             Error(
                 "NETWORK_ERROR",
@@ -72,7 +76,9 @@ impl<'a> Client<'a> {
         if !success {
             let raw = body.into_owned();
             let fallback = || format!("Discourse API error: {status}");
-            let mut message = match parse_bounded(raw.as_bytes()) {
+            let mut message = match Object(&[("errors", Keep)])
+                .read(raw.trim_start_matches([' ', '\t', '\n', '\r']))
+            {
                 Ok(data) if data["errors"].is_array() => js_join(items(&data, "errors"), ", "),
                 Ok(data) if data.is_null() || js_truthy(&data["errors"]) => raw,
                 Err(_) if !raw.is_empty() => raw,
@@ -87,16 +93,19 @@ impl<'a> Client<'a> {
         if body.is_empty() {
             return Ok(Value::Null);
         }
-        parse_bounded(body.as_bytes()).map_err(|e| {
-            let mut reason = crate::services::json_parse_error(body, &e);
-            if !self.key.is_empty() {
-                reason = reason.replace(&self.key, "[redacted]")
-            }
-            network(&reason)
-        })
+        collection
+            .shape()
+            .read(body.trim_start_matches([' ', '\t', '\n', '\r']))
+            .map_err(|e| {
+                let mut reason = crate::services::json_parse_error(body, &e);
+                if !self.key.is_empty() {
+                    reason = reason.replace(&self.key, "[redacted]")
+                }
+                network(&reason)
+            })
     }
     fn categories(&self) -> Result<Vec<Value>> {
-        let mut data = self.get("/categories.json")?;
+        let mut data = self.get("/categories.json", Collection::Categories)?;
         Collection::Categories.rows(&data)?;
         let Value::Array(categories) = data["category_list"]["categories"].take() else {
             unreachable!("validated category array")
@@ -127,6 +136,54 @@ enum Collection {
     Posts,
 }
 impl Collection {
+    // Ignore unrelated plugin data and the server's full stream of post IDs.
+    // The reference renders the supplied posts in order, without fetching
+    // missing numbers. Poster rows are validated even though not printed.
+    fn shape(self) -> Shape {
+        const CATEGORY: Fields = &[
+            ("id", Keep),
+            ("name", Keep),
+            ("slug", Keep),
+            ("description", Keep),
+            ("parent_category_id", Keep),
+            ("topic_count", Keep),
+            ("post_count", Keep),
+        ];
+        const POST: Fields = &[
+            ("username", Keep),
+            ("display_username", Keep),
+            ("post_number", Keep),
+            ("created_at", Keep),
+            ("like_count", Keep),
+            ("reply_count", Keep),
+            ("cooked", Keep),
+        ];
+        const TOPIC: Fields = &[
+            ("id", Keep),
+            ("title", Keep),
+            ("slug", Keep),
+            ("category_id", Keep),
+            ("posts_count", Keep),
+            ("reply_count", Keep),
+            ("views", Keep),
+            ("like_count", Keep),
+            ("created_at", Keep),
+            ("last_posted_at", Keep),
+            ("pinned", Keep),
+            ("closed", Keep),
+            ("archived", Keep),
+            ("posters", Rows(&[])),
+            ("post_stream", Object(&[("posts", Rows(POST))])),
+        ];
+        match self {
+            Self::Categories => {
+                Object(&[("category_list", Object(&[("categories", Rows(CATEGORY))]))])
+            }
+            Self::Topics => Object(&[("topic_list", Object(&[("topics", Rows(TOPIC))]))]),
+            Self::Posts => Object(TOPIC),
+        }
+    }
+
     fn rows(self, data: &Value) -> Result<&[Value]> {
         let (root, parent, key, callback) = match self {
             Self::Categories => (
@@ -237,14 +294,10 @@ fn field(row: &Value, key: &str) -> String {
 
 // Preserve the distinction between string and numeric IDs in the forum's
 // category map. Missing IDs and explicit nulls are also distinct keys.
-type Names<'a> = HashMap<Option<String>, &'a Value>;
-fn category_key(id: Option<&Value>) -> Option<String> {
-    // Normalize JSON numbers such as 3.0 and 3 to the same JS Number.
-    id.map(|id| js_json(id, false))
-}
+type Names<'a> = HashMap<JsKey<'a>, &'a Value>;
 fn names(rows: &[Value]) -> Names<'_> {
     rows.iter()
-        .map(|row| (category_key(row.get("id")), &row["name"]))
+        .map(|row| (JsKey(row.get("id")), &row["name"]))
         .collect()
 }
 
@@ -292,7 +345,7 @@ fn topic(t: &Value, categories: &Names<'_>, index: Option<usize>) -> Result<()> 
         ""
     };
     if let Some(name) = categories
-        .get(&category_key(t.get("category_id")))
+        .get(&JsKey(t.get("category_id")))
         .filter(|n| js_truthy(n))
     {
         println!("{pad}Category: {}", js_label(name))
@@ -305,7 +358,7 @@ fn topic(t: &Value, categories: &Names<'_>, index: Option<usize>) -> Result<()> 
         value("like_count"),
         value("created_at")
     );
-    if index.is_none() || t.get("last_posted_at") != t.get("created_at") {
+    if index.is_none() || JsKey(t.get("last_posted_at")) != JsKey(t.get("created_at")) {
         println!("{pad}Last Post: {}", value("last_posted_at"))
     }
     if index.is_some() {
@@ -399,7 +452,7 @@ pub fn run(ctx: &Context) -> Result<()> {
             if page != "NaN" && page != "0" && !page.starts_with('-') {
                 path.push_str(&format!("?page={page}"));
             }
-            let data = client.get(&path)?;
+            let data = client.get(&path, Collection::Topics)?;
             if categories.is_empty() {
                 categories = client.categories()?
             }
@@ -416,7 +469,7 @@ pub fn run(ctx: &Context) -> Result<()> {
         }
         "get" => {
             let id = topic_id(a)?;
-            let data = client.get(&format!("/t/{id}.json"))?;
+            let data = client.get(&format!("/t/{id}.json"), Collection::Posts)?;
             let categories = client.categories()?;
             Collection::Posts.rows(&data)?;
             topic(&data, &names(&categories), None)?

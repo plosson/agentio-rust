@@ -2,6 +2,50 @@ use super::decimal_string;
 use serde_json::Value;
 use std::fmt::Write;
 
+/// JavaScript Map and Set keys from parsed provider data. JSON has only
+/// finite numbers here. Numeric spellings share one JS Number, absent
+/// properties are undefined, and containers compare by reference.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JsKey<'a>(pub Option<&'a Value>);
+
+impl PartialEq for JsKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.0, other.0) {
+            (Some(Value::Number(a)), Some(Value::Number(b))) => a.as_f64() == b.as_f64(),
+            (Some(a @ (Value::Array(_) | Value::Object(_))), Some(b)) => std::ptr::eq(a, b),
+            _ => self.0 == other.0,
+        }
+    }
+}
+
+impl Eq for JsKey<'_> {}
+
+impl std::hash::Hash for JsKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.map(std::mem::discriminant).hash(state);
+        match self.0 {
+            Some(Value::Number(n)) => {
+                let x = n.as_f64().unwrap();
+                (if x == 0.0 { 0 } else { x.to_bits() }).hash(state);
+            }
+            Some(v @ (Value::Array(_) | Value::Object(_))) => std::ptr::hash(v, state),
+            v => v.hash(state),
+        }
+    }
+}
+
+#[test]
+fn javascript_map_keys() {
+    let v: Vec<Value> =
+        serde_json::from_str(r#"[1,1.0,1e0,"1",0,-0.0,false,null,[],[],{},{}]"#).unwrap();
+    let mut keys = std::collections::HashSet::new();
+    for (i, value) in v.iter().enumerate() {
+        assert_eq!(keys.insert(JsKey(Some(value))), !matches!(i, 1 | 2 | 5));
+        assert!(keys.contains(&JsKey(Some(value))));
+    }
+    assert!(keys.insert(JsKey(None)));
+}
+
 /// API and database JSON can exceed serde_json's default depth of 127. Only retry
 /// the deeper decoder after checking a bound for parsing, rendering and Drop.
 /// RawValue validates the entire document without recursively building it.

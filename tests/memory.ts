@@ -29,6 +29,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const body=await req.text();
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type"),body]);
   const error=(status:number)=>Response.json({detail:"error "+token},{status});
+  if(mode==="typedIds"){
+    if(path.startsWith("/episodes/"))return Response.json([{...ep,uuid:7},{...ep,uuid:[7],source_description:"ref:array"}]);
+    const candidates=[
+      {...f,uuid:1,source_node_uuid:"other",target_node_uuid:3,episodes:["@episode@",[7],"7"]},
+      {...f,uuid:2,source_node_uuid:"@node@",target_node_uuid:4,episodes:[]},
+    ];
+    const around=[{...f,uuid:"@fact@",fact:"Nearby",source_node_uuid:"@node@",episodes:[7]}];
+    return new Response(JSON.stringify({facts:path==="/search"?candidates:around})
+      .replaceAll('"@episode@"','7.0').replaceAll('"@node@"','3.0').replaceAll('"@fact@"','1.0'));
+  }
   if(mode==="metadata"){
     if(path==="/messages"||req.method==="DELETE")return metadataResponse({receipt:"@extra@"},202);
     if(path==="/healthcheck")return metadataResponse({status:"healthy",extra:"@extra@"});
@@ -180,6 +190,7 @@ async function compare(args:string[],scenario="",input="",ok=true){
 }
 const setup=["profile","add"];
 await compare([...setup,"main","--url",base+"/","--token-stdin","--group"," work "],"",token+"\n");
+for(const op of ["search","entity"])await compare([op,"Sam","--profile","main","--json"],"typedIds");
 for(const scenario of ["metadata","ack-number","ack-null","ack-broken","ack-deep"])
   await compare(["add","--profile","main","--ref","new","--text","meeting","--json"],scenario,"",!["ack-null","ack-broken"].includes(scenario));
 await compare([...setup,"metadata","--url",base,"--group","work"],"metadata");

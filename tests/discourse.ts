@@ -1,4 +1,4 @@
-import {nestedMetadata} from "./nested-json";
+import {metadataResponse,nestedMetadata} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {setupForum} from "./discourse-setup";
 import {strict as assert} from "node:assert";
@@ -28,6 +28,29 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   assert.equal(req.headers.get("api-username"),username);
   calls.push([req.method,u.pathname+u.search,req.headers.get("content-type")]);
   const path=u.pathname.replace(/^\/forum/,"");
+  if(mode==="identity"){
+    if(path==="/categories.json")return Response.json({category_list:{categories:[
+      {...category,id:{id:3},name:"Object"}, {...category,id:[3],name:"Array"},
+      {...category,id:3,name:"Number"},{...category,id:"3",name:"String"},{name:"Missing"},{id:null,name:"Null"}
+    ]}});
+    if(path.endsWith("latest.json"))return new Response(JSON.stringify({topic_list:{topics:[
+      {...topic,category_id:{id:3},created_at:1,last_posted_at:"@number@"},
+      {...topic,category_id:[3],created_at:[1],last_posted_at:[1]},
+      {...topic,category_id:"3",created_at:0,last_posted_at:"@zero@"},
+      {...topic,category_id:3,created_at:42,last_posted_at:"42"},
+      {...topic,category_id:null},{...topic,category_id:undefined}
+    ]}}).replace('"@number@"','1.0').replace('"@zero@"','-0.0'));
+  }
+  if(mode==="metadata-error")return metadataResponse({errors:["Forum unavailable"],extra:"@extra@"},403);
+  if(mode==="metadata"){
+    if(path==="/categories.json")return metadataResponse({category_list:{categories:[{...category,extra:"@extra@"}],extra:"@extra@"}});
+    if(path.endsWith("latest.json"))return metadataResponse({topic_list:{topics:[{...topic,extra:"@extra@",posters:[{user_id:4,extra:"@extra@"}]}]}});
+    return metadataResponse({...topic,post_stream:{posts:posts.map(p=>({...p,extra:"@extra@"})),extra:"@extra@"}});
+  }
+  if(mode==="long-topic"&&path.startsWith("/t/")){
+    const many=Array.from({length:300},(_,i)=>({...posts[i%2],post_number:500-i*2,cooked:" <p>text "+i+"\n <b>next</b>\ufeff end</p>"}));
+    return Response.json({...topic,posts_count:500,post_stream:{posts:many,stream:[1,3,7]}});
+  }
   if(mode==="deep")return Response.json({category_list:{categories},extra:nestedMetadata});
   if(mode==="deep-error")return Response.json({errors:["Forum unavailable"],extra:nestedMetadata},{status:403});
   if(path==="/categories.json"){
@@ -145,6 +168,15 @@ async function compare(args:string[],scenario=""){
   count++;
   return actual;
 }
+await compare(["discourse","list","--page","2"],"identity");
+for(const scenario of ["metadata","metadata-error"]){
+  for(const args of [["categories"],["list"],["list","--category","team","--page","3"],["get","7"]])
+    await compare(["discourse",...args],scenario);
+  await compare(["status","--json"],scenario);
+}
+const large=await compare(["discourse","get","7"],"long-topic");
+assert.equal(large.requests.length,2);
+assert.equal(large.out.match(/\[Post #/g)?.length,300);
 for(const args of [["discourse","profile","list"],["profile","list","discourse"],["status","--json"]])await compare(args);
 for(const args of [["categories"],["list"],["get","7"]]){
   for(const scenario of ["","empty","categories-denied","401","403","404","429","500","plain","unknown","blank"]){

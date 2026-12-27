@@ -94,20 +94,19 @@ fn mentions(fact: &Value, needle: &str) -> Result<bool> {
 
 // The first node encountered wins a tie. Missing properties in a sparse
 // response are distinct from explicit nulls, as with JavaScript Map keys.
-fn center(candidates: &[Value]) -> Option<Value> {
+fn center(candidates: &[Value]) -> Option<&Value> {
     let mut counts = HashMap::new();
     for row in candidates {
         for key in ["source_node_uuid", "target_node_uuid"] {
-            *counts.entry(row.get(key)).or_insert(0usize) += 1;
+            *counts.entry(JsKey(row.get(key))).or_insert(0usize) += 1;
         }
     }
     candidates
         .iter()
         .flat_map(|row| [row.get("source_node_uuid"), row.get("target_node_uuid")])
         .rev()
-        .max_by_key(|id| counts[id])
+        .max_by_key(|id| counts[&JsKey(*id)])
         .flatten()
-        .cloned()
 }
 
 impl Client<'_> {
@@ -130,28 +129,29 @@ impl Client<'_> {
         }
         let node = center(&candidates);
         let mut request = json!({"group_id":group,"max_facts":limit});
-        if let Some(id) = &node {
+        if let Some(id) = node {
             request["center_node_uuid"] = id.clone();
         }
         request["messages"] = json!([{"content":query,"role_type":"user","role":null}]);
         let around = self.facts("/get-memory", request)?;
         let mut seen = HashSet::new();
         let mut selected = Vec::new();
-        for fact in around.into_iter().chain(candidates) {
-            let id = fact.get("uuid").cloned();
+        for fact in around.iter().chain(&candidates) {
+            let id = JsKey(fact.get("uuid"));
             if seen.contains(&id) {
                 continue;
             }
-            if fact.get("source_node_uuid") == node.as_ref()
-                || fact.get("target_node_uuid") == node.as_ref()
-                || mentions(&fact, &needle)?
+            if JsKey(fact.get("source_node_uuid")) == JsKey(node)
+                || JsKey(fact.get("target_node_uuid")) == JsKey(node)
+                || mentions(fact, &needle)?
             {
                 seen.insert(id);
-                selected.push(fact);
+                if selected.len() < limit {
+                    selected.push(fact.clone());
+                }
             }
         }
-        selected.truncate(limit);
-        Ok((node, selected))
+        Ok((node.cloned(), selected))
     }
 
     pub(super) fn lookup(
@@ -178,7 +178,7 @@ impl Client<'_> {
         } else {
             (json!({}), rows)
         };
-        let mut known = HashMap::new();
+        let mut sources = Vec::new();
         if rows.iter().any(|f| !items(f, "episodes").is_empty()) {
             for group in groups {
                 for e in
@@ -191,16 +191,20 @@ impl Client<'_> {
                         ));
                     }
                     if let Some(id) = e.get("uuid") {
-                        known.insert(id.clone(), source(&e));
+                        sources.push((id.clone(), source(&e)));
                     }
                 }
             }
         }
+        let known: HashMap<_, _> = sources
+            .iter()
+            .map(|(id, info)| (JsKey(Some(id)), info))
+            .collect();
         for f in &mut rows {
             f["sources"] = items(f, "episodes")
                 .iter()
                 .map(|e| {
-                    let s = known.get(e).unwrap_or(&Value::Null);
+                    let s = known.get(&JsKey(Some(e))).copied().unwrap_or(&Value::Null);
                     json!({"episode":e,"ref":s["ref"],"url":s["url"]})
                 })
                 .collect();
