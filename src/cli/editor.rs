@@ -20,7 +20,9 @@ enum Feedback {
 pub(super) enum Key {
     Plain(u8),
     Meta(u8),
-    Sequence(u8),
+    Up,
+    Down,
+    Sequence,
 }
 
 #[derive(Default)]
@@ -83,15 +85,20 @@ impl Line {
             return Ok(Some(Key::Meta(byte)));
         }
         self.sequence.push(byte);
+        // Linux console F1–F5 use ESC [[ A through ESC [[ E. The
+        // second '[' is a prefix, so its suffix must never become input.
+        if self.sequence == b"\x1b[[" {
+            return Ok(None);
+        }
         // rxvt terminates shifted editing keys with '$'. Waiting for a
         // standard CSI final byte would consume the next typed character.
         let shifted = matches!(self.sequence.as_slice(), [27, b'[', digits @ .., b'$'] if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit));
         if shifted || (0x40..=0x7e).contains(&byte) {
             let mut sequence = std::mem::take(&mut self.sequence);
-            self.escape(sequence[1], &sequence[2..]);
+            let event = self.escape(sequence[1], &sequence[2..]);
             sequence.clear();
             self.sequence = sequence;
-            return Ok(Some(Key::Sequence(byte)));
+            return Ok(Some(event));
         }
         if self.sequence.len() >= 16 {
             self.sequence.clear();
@@ -210,11 +217,17 @@ impl Line {
             _ => (),
         }
     }
-    fn escape(&mut self, prefix: u8, key: &[u8]) {
+    fn escape(&mut self, prefix: u8, key: &[u8]) -> Key {
         self.pasted = false;
         // Xterm encodes Shift, Alt, Ctrl and Meta as a bit mask plus one.
         // Readline also accepts short forms such as ESC [ 5 D.
         let (key, modifier) = match key {
+            // Function keys can also end in A or B. Only recognized
+            // CSI and SS3 arrow sequences should move the menu cursor.
+            [k @ (b'A' | b'B' | b'a' | b'b')]
+            | [b'0'..=b'9', k @ (b'A' | b'B' | b'a' | b'b')] => (*k, 0),
+            [b'0'..=b'9', b';', b'0'..=b'9', k @ (b'A' | b'B' | b'a' | b'b')]
+                if prefix == b'[' => (*k, 0),
             [b'1', b';', m @ b'1'..=b'9', k @ (b'C' | b'D' | b'H' | b'F')]
             | [m @ b'1'..=b'9', k @ (b'C' | b'D' | b'H' | b'F')] => (*k, *m - b'1'),
             [b'3', b';', m @ b'1'..=b'9', b'~'] => (b'~', *m - b'1'),
@@ -232,9 +245,11 @@ impl Line {
             b"F" | b"4~" | b"8~" => (b'F', 0),
             b"C" | b"c" => (b'C', 0),
             b"D" | b"d" => (b'D', 0),
-            _ => return,
+            _ => return Key::Sequence,
         };
         match (key, modifier) {
+            (b'A' | b'a', _) => return Key::Up,
+            (b'B' | b'b', _) => return Key::Down,
             (b'C', 0 | 1) => self.right(),
             (b'D', 0 | 1) => self.left(),
             (b'C', 4 | 6) => self.cursor = self.next_word(),
@@ -246,6 +261,7 @@ impl Line {
             (b'~', _) => self.erase_next(),
             _ => (),
         }
+        Key::Sequence
     }
     fn edit(&mut self, byte: u8, input: &mut impl Read) -> Result<()> {
         self.pasted = false;

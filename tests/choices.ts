@@ -52,6 +52,10 @@ try{
      ["2\x04",["first","third"]],[" \x04",["second","third"]],["\x013",["third"]],
      ["\x1b ",["second","third"]],["2\x1b ",names],
      ["\x1b[b ",["first","third"]],["\x1bOb ",["first","third"]],
+     // Linux console F1/F2 are not "toggle all" or a down arrow.
+     ["\x1b[[A ",["second","third"]],["\x1b[[B ",["second","third"]],
+     ["2\x1b[[A ",names],["\x1b[10B ",["second","third"]],
+     ["\x1b[2;5B ",["first","third"]],["\x1bO5B ",["first","third"]],
      ["3\x1b[a ",["first"]],["3\x1bOa ",["first"]],
      ["\x1b2",["first","third"]],["\x1ba2",["second"]],["\x1bi3",["third"]]] as const){
      const result=await choose(binary,"reauth",[["Select profiles to re-authenticate:",keys+"\r"]],!!expected.length);
@@ -66,7 +70,7 @@ try{
    const select:Step=["What would you like to export?","sel\r"];
    await choose(binary,args,[select,["Select profiles to export:","\r"]],false);
    assert(!existsSync(path));
-   const exported=await choose(binary,args,[select,["Select profiles to export:","31\r"]]);
+   const exported=await choose(binary,args,[select,["Select profiles to export:","31\x1b[[A\r"]]);
    const summary=exported.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g,"");
    assert(summary.includes("✔ What would you like to export? Select specific profiles"),summary.slice(-350));
    assert(summary.includes("✔ Select profiles to export: notes: first, notes: third"),summary.slice(-350));
@@ -76,7 +80,7 @@ try{
    const db=home+"/db"+index+".v2sqlite.ok";
    const editPath=home+"/db"+index+".sqlite\x1bOdv2\x1bOc.bad\x1bOd\x1b[3^\x7f\x1b[7$\x1b[8$.ok";
    const edited=await choose(binary,"sql profile add --interactive --profile test"+index,
-     [["Database type","sQl\r"],["Database file path",editPath+"\x02\x0c\x06\r"]]);
+     [["Database type","s\x1b[[BQl\r"],["Database file path",editPath+"\x02\x0c\x06\x1b[[A\x1b[[B\x1b[[C\x1b[[D\x1b[[E\r"]]);
    assert.match(edited,/\x1b\[1;1H\x1b\[0J[^\n]*Database file path/,"Ctrl+L must clear and redraw the question");
    assert(edited.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g,"").includes("✔ Database type SQLite"));
    assert(existsSync(db));

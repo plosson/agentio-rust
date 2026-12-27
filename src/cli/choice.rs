@@ -148,11 +148,11 @@ fn choose(
         last_key = Instant::now();
         match key {
             // rxvt uses lowercase CSI and SS3 suffixes for modified arrows.
-            Key::Sequence(direction @ (b'A' | b'B' | b'a' | b'b')) => {
+            Key::Up | Key::Down => {
                 if !multiple {
                     search.clear();
                 }
-                index = if direction.eq_ignore_ascii_case(&b'A') {
+                index = if matches!(key, Key::Up) {
                     index.saturating_sub(1)
                 } else {
                     (index + 1).min(choices.len() - 1)

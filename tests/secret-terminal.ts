@@ -66,6 +66,7 @@ async function exercise(binary:string){
       ["fixture-\x1b",100,"xy\r","fixture-y"],
       ["fixture-\x1b",750,"xy\r","fixture-xy"],
       ["fixture-y\x1b[",750,"Dx\r","fixture-xy"],
+      ["fixture-\x1b[[",750,"Axy\r","fixture-xy"],
     ] as const){
       await enter(keys,0,prefix,delay);
       assert.equal(run("secrets","get","SAMPLE"),value,binary);
