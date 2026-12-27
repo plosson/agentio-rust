@@ -65,6 +65,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(mode==="foreign-write"&&req.method==="POST")return other();
  if(mode==="bom")return new Response("\ufeff"+JSON.stringify(accounts));
  if(mode==="decimal")return new Response('[{"id":"a","balance":1.0,"currency":"EUR","state":"active"},{"id":"b","balance":0.0000001,"currency":"USD","state":"active"}]');
+ if(mode==="bad-metadata")return new Response('[{"id":"a","currency":"EUR"},{"id":"b","currency":"EUR","extra":[1,]}]');
  if(mode==="broken")return new Response("<html>outage</html>");
  if(mode==="blank")return new Response("");
  if(mode==="bad-text")return new Response(new Uint8Array([239,187,191,65,255,66]),{status:403});
@@ -77,7 +78,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  if(mode==="echo-token")return new Response(token,{status:403});
  if(Number(mode))return new Response("denied",{status:Number(mode)});
  if(mode==="write-error"&&req.method!=="GET")return new Response("rejected",{status:422});
- if(req.method==="DELETE"||path.endsWith("/cancel"))return new Response(null,{status:204});
+ if(req.method==="DELETE"||path.endsWith("/cancel")){
+   if(mode==="record-metadata")return metadataResponse({extra:"@extra@"});
+   return new Response(null,{status:204});
+ }
  const rows=(...values:any[])=>mode==="empty"?[]:values;
  if(path.startsWith("/expenses/exp/receipts/")){
    if(mode==="signed")return other();
@@ -90,20 +94,26 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
    }});
  }
  const exp={...expense,receipt_ids:mode==="typed-ids"?[101,"101",null,false]:mode==="space-id"?["scanned bill"]:rows("pdf","image")};
+ // Put unused provider metadata on both envelopes and nested records.
+ const reply=(data:unknown)=>{
+   if(mode!=="record-metadata")return Response.json(data);
+   const expanded=JSON.stringify(data,(_,v)=>v && typeof v==="object"&&!Array.isArray(v)?{...v,extra:"@extra@"}:v);
+   return metadataResponse(JSON.parse(expanded));
+ };
  switch(path){
-   case "/accounts":return Response.json(rows(...accounts));
-   case "/transactions":return Response.json(rows(transaction));
-   case "/transaction/tx":case "/transaction/t%2Fx":return Response.json(transaction);
-   case "/expenses":return Response.json(mode==="bare"?[exp]:{expenses:rows(exp)});
-   case "/expenses/exp":return Response.json(exp);
-   case "/counterparties":return Response.json(rows(cp));
-   case "/counterparty":case "/counterparty/cp":return Response.json(cp);
+   case "/accounts":return reply(rows(...accounts));
+   case "/transactions":return reply(rows(transaction));
+   case "/transaction/tx":case "/transaction/t%2Fx":return reply(transaction);
+   case "/expenses":return reply(mode==="bare"?[exp]:{expenses:rows(exp)});
+   case "/expenses/exp":return reply(exp);
+   case "/counterparties":return reply(rows(cp));
+   case "/counterparty":case "/counterparty/cp":return reply(cp);
    case "/counterparty/missing":return new Response("unknown",{status:404});
-   case "/payment-drafts":return Response.json(req.method==="POST"?{id:"draft"}:{payment_orders:rows({...draft,id:"draft",payments_count:2})});
-   case "/payment-drafts/draft":return Response.json(draft);
-   case "/payout-links":return Response.json(rows(link));
-   case "/payout-links/link":return Response.json(link);
-   case "/transfer":return Response.json({id:"t",state:"pending",created_at:"now",completed_at:"later"});
+   case "/payment-drafts":return reply(req.method==="POST"?{id:"draft"}:{payment_orders:rows({...draft,id:"draft",payments_count:2})});
+   case "/payment-drafts/draft":return reply(draft);
+   case "/payout-links":return reply(rows(link));
+   case "/payout-links/link":return reply(link);
+   case "/transfer":return reply({id:"t",state:"pending",created_at:"now",completed_at:"later"});
    default:throw Error(path);
  }
 }});
@@ -184,6 +194,7 @@ for(const [query,ok] of [["code=&code=synthetic%2Bcode",false],["error=&error=de
  await compare(setup,"",ok,"callback","https://example.test/?"+query+"\n");
 await compare(setup,"",false,"incomplete",code);
 await compare(setup,"",true,"cr",code+"\rignored\n");
+await compare(setup,"record-metadata",true,"expanded-record",code+"\n");
 await compare(setup,"",true,"demo","https://example.test/?code=synthetic%2Bcode\n");
 await compare([...setup,"--read-only"],"",true,"reader",code+"\n");
 await compare([...setup,"--environment","prod"],"",true,"prod",code+"\n");
@@ -276,6 +287,7 @@ for(const rust of [false,true]){
 const reads=[["accounts"],["transactions"],["transaction","tx"],["expenses"],["expense","exp"],["counterparties","list"],["counterparties","get","cp"],
  ["drafts","list"],["drafts","get","draft"],["links","list"],["links","get","link"]];
 for(const args of reads){
+ await compare([...args,"--format","json"],"record-metadata");
  await compare(args);
  await compare([...args,"--format","json"]);
  if(args.length===1||args[1]==="list")await compare(args,"empty");
@@ -315,6 +327,11 @@ assert.equal(refused.calls.filter(c=>c[0]==="POST").length,1);
 await compare([...owned,"--force","--currency","\ufeffeur\ufeff","--request-id","\ufeffid\ufeff"]);
 await compare([...external,"--charge-bearer","\ufeffshared\ufeff"]);
 await compare([...owned,"--force"]);
+await compare([...owned,"--force"],"bad-metadata",false);
+await compare(owned,"record-metadata",true,"demo","no\n");
+await compare([...owned,"--force","--format","json"],"record-metadata");
+await compare([...external,"--format","json"],"record-metadata");
+await compare(["receipt","exp","--output",dir],"record-metadata");
 await compare([...owned,"--force","--format","json","--reference","internal"]);
 await compare([...pay,"--to","b","--force"],"uuid");
 for(const answer of ["no\n","Y\n","yes\n","yes","no\ryes\n","yes\rno\n"])await compare(owned,"",true,"demo",answer);
@@ -337,11 +354,13 @@ for(const args of [[...owned,"--force"],external]){
 const add=["counterparties","add","--bank-country","BE","--currency","EUR"];
 const company=[...add,"--company-name","Example","--iban","synthetic","--bic","demo"];
 await compare(company);
+await compare(company,"record-metadata");
 await compare(company,"write-null",false);
 await compare([...add,"--first-name","Alice","--last-name","Example","--account-no","123","--sort-code","12","--routing-number","45","--phone","123","--email","a@example.org"]);
 await compare(company,"",false,"reader");
 for(const args of [add,[...add,"--first-name","Alice"],[...add,"--company-name","Example"]])await compare(args,"",false,"absent");
 for(const args of [["counterparties","delete","cp"],["drafts","delete","draft"],["links","cancel","link"]]){
+ await compare(args,"record-metadata",true,"demo","y\n");
  for(const answer of ["y","n"])await compare(args,"",true,"demo",answer+"\n");
  await compare([...args,"--force"]);
  await compare([...args,"--force"],"",false,"reader");

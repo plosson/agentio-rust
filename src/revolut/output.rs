@@ -499,7 +499,7 @@ fn receipt_names_and_errors() {
     let err = download(&api, "exp", "r", path, false, &mut used).unwrap_err();
     assert_eq!(err.0, "PERMISSION_DENIED");
     assert!(err.1.contains("read access to expenses"));
-    let err = api.get("/accounts").unwrap_err();
+    let err = api.call("accounts", "GET", "/accounts", Value::Null).unwrap_err();
     assert_eq!(err.0, "AUTH_FAILED");
     assert!(err.1.contains("re-authorise"));
     worker.join().unwrap()

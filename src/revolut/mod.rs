@@ -13,6 +13,7 @@ pub use auth::{refresh, setup, signin};
 mod comparison;
 mod display;
 mod output;
+mod records;
 mod writes;
 fn base(c: &Value) -> Result<&'static str> {
     #[cfg(test)]
@@ -123,7 +124,7 @@ impl<'a> Api<'a> {
             _ => "raw.id",
         };
         let method = if body.is_null() { "GET" } else { "POST" };
-        match self.call(method, path, body)? {
+        match self.call(op, method, path, body)? {
             None => Err(missing("undefined", field)),
             Some(Value::Null) => Err(missing("null", field)),
             Some(value) => Ok(value),
@@ -131,9 +132,9 @@ impl<'a> Api<'a> {
     }
     // A 204 resolves to undefined in Bun. Preserve the distinction from a
     // JSON null until the caller consumes or discards the response.
-    fn call(&self, m: &str, p: &str, b: Value) -> Result<Option<Value>> {
-        let res = self.request(m, p, &b, false)?;
-        self.decode(res, |raw| parse_bounded(raw.as_bytes()))
+    fn call(&self, op: &str, method: &str, path: &str, body: Value) -> Result<Option<Value>> {
+        let res = self.request(method, path, &body, false)?;
+        self.decode(res, |raw| records::decode(op, raw))
     }
     fn decode(
         &self,
@@ -157,8 +158,10 @@ impl<'a> Api<'a> {
         };
         Ok(Some(value))
     }
-    fn get(&self, p: &str) -> Result<Option<Value>> {
-        self.call("GET", p, Value::Null)
+    fn discard(&self, method: &str, path: &str) -> Result<()> {
+        let res = self.request(method, path, &Value::Null, false)?;
+        self.decode(res, |raw| services::fields::Shape::Acknowledgement.read(raw))?;
+        Ok(())
     }
 }
 fn missing(value: &str, field: &str) -> Error {
@@ -425,7 +428,7 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
             | "drafts list"
             | "links list"
     ) {
-        let raw = api.get(&path)?;
+        let raw = api.call(op, "GET", &path, Value::Null)?;
         let list = list_rows(op, raw.as_ref())?;
         Ok(list.iter().map(|v| output::map(op, v)).collect())
     } else {

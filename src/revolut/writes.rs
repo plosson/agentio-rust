@@ -87,7 +87,7 @@ fn pay(api: &Api, a: &Args) -> Result<Value> {
     let currency = required(a, "currency")?
         .trim_matches(js_space)
         .to_uppercase();
-    let raw = api.get("/accounts")?;
+    let raw = api.call("accounts", "GET", "/accounts", Value::Null)?;
     let accounts = list_rows("accounts", raw.as_ref())?;
     let source = accounts
         .iter()
@@ -256,10 +256,10 @@ pub(super) fn execute(api: &Api, a: &Args, op: &str) -> Result<Value> {
         }
     }
     if op == "links cancel" {
-        api.call("POST", &format!("{path}/cancel"), Value::Null)?;
+        api.discard("POST", &format!("{path}/cancel"))?;
         println!("Cancelled payout link: {id}")
     } else {
-        api.call("DELETE", &path, Value::Null)?;
+        api.discard("DELETE", &path)?;
         println!(
             "Deleted {}: {id}",
             if op == "drafts delete" {
