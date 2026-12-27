@@ -21,6 +21,17 @@ pub(crate) fn read(
     if fields.is_empty() {
         return services::response_bytes(body, limit, source);
     }
+    read_object(body, limit, source, fields)
+}
+
+/// For oversized objects, an empty selection validates an acknowledgement
+/// without retaining any fields. Small bodies still reach the normal parser.
+pub(crate) fn read_object(
+    body: &mut ureq::Body,
+    limit: u64,
+    source: &str,
+    fields: &[&str],
+) -> Result<Bytes> {
     // Bound the decoded wire data as well as the projected object. A single
     // selected string or field name can allocate before its length is known.
     let mut reader = body.with_config().limit(limit * 4).reader();

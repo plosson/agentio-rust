@@ -2,6 +2,60 @@
 // means empty), invalid arrays, and missing required catalog objects.
 use super::*;
 
+/// A receipt or a device list can carry unrelated fields beyond the normal
+/// decoder's depth or string limits. Validate the entire JSON before using
+/// any result, especially a snapshot needed by the next playlist batch.
+pub(super) fn selection(method: &str, path: &str) -> Option<services::fields::Shape> {
+    use services::fields::Shape::*;
+    let path = path.split('?').next().unwrap_or(path);
+    Some(match (method, path) {
+        ("GET", "/me") => Object(&[
+            ("id", Keep),
+            ("display_name", Keep),
+            ("uri", Keep),
+            ("external_urls", Object(&[("spotify", Keep)])),
+        ]),
+        ("GET", "/me/player/devices") => Object(&[(
+            "devices",
+            Rows(&[
+                ("id", Keep),
+                ("name", Keep),
+                ("type", Keep),
+                ("is_active", Keep),
+                ("is_restricted", Keep),
+                ("volume_percent", Keep),
+            ]),
+        )]),
+        ("POST", "/me/playlists") => Object(&[("name", Keep), ("uri", Keep)]),
+        ("POST" | "PUT" | "DELETE", path)
+            if path.starts_with("/playlists/") && path.ends_with("/items") =>
+        {
+            Object(&[("snapshot_id", Keep)])
+        }
+        ("PUT" | "POST" | "DELETE", path)
+            if path == "/me/library" || path.starts_with("/me/player") =>
+        {
+            Acknowledgement
+        }
+        ("PUT" | "COVER", path) if path.starts_with("/playlists/") => Acknowledgement,
+        _ => return None,
+    })
+}
+
+pub(super) fn response(
+    shape: Option<services::fields::Shape>,
+    raw: &str,
+) -> serde_json::Result<Value> {
+    json_for_output(raw).or_else(|error| {
+        let Some(shape) = shape else {
+            return Err(error);
+        };
+        shape
+            .read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
+            .map_err(|_| error)
+    })
+}
+
 pub(super) fn required<'a>(value: Option<&'a Value>, expression: &str) -> Result<&'a Value> {
     let kind = match value {
         Some(Value::Null) => "null",

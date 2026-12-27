@@ -11,7 +11,21 @@ pub(super) fn invalid_response(raw: &str, err: &serde_json::Error, token: &str) 
 // The API sometimes sends an array or a numeric status in place of
 // error.message. Follow the fallback order and string conversion in Bun.
 pub(super) fn api(status: u16, method: &str, path: &str, body: &str) -> Error {
-    let raw = json_for_output(body).unwrap_or_default();
+    use services::fields::Shape::*;
+    // Diagnostics use String(value), including signed infinities. Fall back
+    // to the provider's error fields if unrelated metadata is too deep.
+    let raw = JsonDocument::for_display(body)
+        .or_else(|_| {
+            Object(&[
+                (
+                    "error",
+                    Object(&[("message", Display), ("reason", Display)]),
+                ),
+                ("error_description", Display),
+            ])
+            .read(body.trim_start_matches([' ', '\t', '\r', '\n']))
+        })
+        .unwrap_or_default();
     let reason = [
         raw.pointer("/error/message"),
         raw.get("error_description"),

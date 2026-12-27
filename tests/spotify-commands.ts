@@ -55,6 +55,17 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push({path,raw,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(req.headers.get("content-type")==="image/jpeg"?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
   if(path==="/art-raw")return new Response(coverBytes);
   const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
+  if(mode.startsWith("extra:")){
+    const extra=mode.endsWith("split")?'"\\ud800"':"[".repeat(620)+"1"+"]".repeat(620);
+    const meta='"extra":'+extra;
+    if(req.method!=="GET"&&mode==="extra:large")return Response.json({extra:"x".repeat(32*1024*1024),name:"Demo",uri:"spotify:playlist:mix"});
+    if(req.method!=="GET")return new Response('{"name":"Demo","uri":"spotify:playlist:mix","snapshot_id":"changed",'+meta+'}',{headers:{"content-type":"application/json"}});
+    if(mode.startsWith("extra:failure"))return new Response('{"error":{"message":"Unavailable",'+meta+'},'+meta+'}',{status:400});
+    if(path==="/me/player/devices")return new Response('{"devices":[{"id":"desk","name":"Desk","type":"Speaker","is_active":true,'+meta+'}],'+meta+'}',{headers:{"content-type":"application/json"}});
+    if(path==="/me")return new Response('{"id":"owner","display_name":"Demo","external_urls":{"spotify":"https://example.test",'+meta+'},'+meta+'}',{headers:{"content-type":mode.includes("text")?"text/plain":"application/json"}});
+  }
+  if(mode==="message-number")return new Response('{"error":{"message":[1e400,-1e999,"refresh"]}}',{status:400});
+  if(mode==="message-split")return new Response('{"error":{"message":"First\\udfff last"}}',{status:400});
   if(mode==="large-details"){
     const details=path==="/me"?{id:"owner",display_name:"Demo",uri:"spotify:user:owner",external_urls:{spotify:"https://open.spotify.com/user/owner"}}:{devices};
     return Response.json({extra:"x".repeat(32*1024*1024),...details});
@@ -78,6 +89,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({id:"mix",name:"Mix",...metadata});
   }
   if(mode.startsWith("batch:") && req.method!=="GET" && calls.length===3){
+    if(mode==="batch:deep"||mode==="batch:malformed"){
+      const extra="[".repeat(620)+"1"+"]".repeat(620);
+      return new Response('{"snapshot_id":"stale","extra":'+extra+',"snapshot_id":"changed"}'+(mode==="batch:malformed"?"!":""),{headers:{"content-type":"application/json"}});
+    }
+    if(mode==="batch:large")return Response.json({extra:"x".repeat(32*1024*1024),snapshot_id:"changed"});
     if(mode==="batch:empty")return new Response(null,{status:204});
     if(mode==="batch:failed")return fail(409,"snapshot changed");
     return Response.json({snapshot_id:"changed"});
@@ -271,7 +287,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   process.stdout.write=((s)=>{expected+=s;return true}) as typeof write;
   try{await program.parseAsync(args,{from:"user"})}
   catch(e){
-    const badJson=malformedJson.includes(scenario) && e instanceof SyntaxError;
+    const badJson=(malformedJson.includes(scenario)||scenario==="batch:malformed") && e instanceof SyntaxError;
     const badShape=(scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError;
     if(!e.code && !badJson && !badShape)throw e;
     diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
@@ -302,7 +318,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
     if(scenario==="move-loop")assert.equal(requests.length,127);
     if(scenario==="move-retry")assert.equal(requests.length,4);
     if(scenario.startsWith("batch:")){
-      assert.equal(requests.length,scenario==="batch:success"?4:3);
+      assert.equal(requests.length,["batch:success","batch:deep","batch:large"].includes(scenario)?4:3);
       if(argv[1]==="remove"){
         assert.equal(requests[2].body.snapshot_id,"snapshot2");
         if(requests.length===4)assert.equal(requests[3].body.snapshot_id,"changed");
@@ -339,7 +355,8 @@ async function check(argv:string[],scenario="",input="",ro=false){
       assert(requests.filter(r=>!r.path.startsWith("/playlists/")).every(r=>r.auth===null));
       if(downloaded)rmSync(output);
     }
-    assert.equal(err,diagnostics);
+    // A lone surrogate becomes U+FFFD when Bun writes the diagnostic to stderr.
+    assert.equal(err,scenario==="message-split"?Buffer.from(diagnostics).toString():diagnostics);
     assert.equal(actual,expected);
   }catch(e){
     failures++;
@@ -356,7 +373,7 @@ const malformedJson=[
 async function checkValidation(){
   const {SpotifyClient}=await import("../../src/plugins/spotify/client");
   const now=new Date().toISOString(),warn=new Date(Date.now()-175*86400000).toISOString();
-  for(const [authorizedAt,scenario] of [[now,""],[now,"large-details"],[now,"payload:{}"],[now,'payload:{"id":42}'],[warn,"sparse"],[warn,"blank-name"],[now,"forbidden"],
+  for(const [authorizedAt,scenario] of [[now,""],[now,"large-details"],[now,"extra:deep"],[now,"extra:split"],[now,"extra:failure:deep"],[now,"payload:{}"],[now,'payload:{"id":42}'],[warn,"sparse"],[warn,"blank-name"],[now,"forbidden"],
     ["03/14/2020, 9:17:12 AM",""],["01-Jan-2020",""],["2020/01/01 04:30:00+0100",""],
     ["-270000-01-02",""],["+270000-01-02",""],["+275760-09-13T00:00:00.000Z",""],["+275760-09-13T00:00:00.000Z","forbidden"],
     ["2020-01-01",""],["2020-02-01T04:30:12",""],["2020-02-01T04:30:12+0230",""],
@@ -377,6 +394,20 @@ async function checkValidation(){
   }
 }
 try{
+  for(const suffix of ["deep","split"]){
+    for(const flags of [[],["--json"]]){
+      await check(["account",...flags],"extra:"+suffix);
+      await check(["account",...flags],"extra:text:"+suffix);
+      await check(["player","devices",...flags],"extra:"+suffix);
+    }
+    for(const args of [["player","pause","--device","Desk"],["library","save","spotify:track:song"],
+      ["playlist","create","Demo"],["playlist","add","spotify:playlist:mix","spotify:track:song"],
+      ["playlist","update","spotify:playlist:mix","--name","Demo"]])await check(args,"extra:"+suffix);
+    await check(["account"],"extra:failure:"+suffix);
+  }
+  for(const args of [["playlist","create","Demo"],["library","save","spotify:track:song"],["player","pause"]])
+    await check(args,"extra:large");
+  for(const mode of ["message-number","message-split"])await check(["account"],mode);
   for(const action of [["pause"],["play","spotify:track:song"],["queue","add","spotify:episode:pod"]])
     await check(["player",...action],"overflow-retry");
   for(const ref of ["spotify:playlist:mix","spotify:local:mix","https://open.spotify.com/playlist/mix"])
@@ -699,7 +730,7 @@ try{
     }
   }
   const batch=Array.from({length:105},(_,i)=>"spotify:track:t"+i);
-  for(const scenario of ["batch:empty","batch:failed","batch:success"]){
+  for(const scenario of ["batch:empty","batch:failed","batch:success","batch:deep","batch:malformed","batch:large"]){
     for(const op of ["add","remove","replace"])
       await check(["playlist",op,list,...batch,...batch,...(op==="replace"?["--yes"]:[])],scenario);
   }

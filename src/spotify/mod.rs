@@ -159,12 +159,22 @@ impl Api<'_> {
             }
             // The 429 body distinguishes an exhausted quota from a temporary
             // throttle. If it is incomplete, do not replay a possible write.
-            let fields: &[&str] = match (status, path) {
-                (200..300, "/me") => &["id", "display_name", "uri", "external_urls"],
-                (200..300, "/me/player/devices") => &["devices"],
-                _ => &[],
+            let shape = if (200..300).contains(&status) {
+                decode::selection(method, path)
+            } else {
+                None
             };
-            let bytes = response::read(response.body_mut(), 32 * 1024 * 1024, "Spotify", fields)?;
+            const LIMIT: u64 = 32 * 1024 * 1024;
+            let bytes = match &shape {
+                Some(services::fields::Shape::Object(fields)) => {
+                    let names: Vec<_> = fields.iter().map(|(key, _)| *key).collect();
+                    response::read_object(response.body_mut(), LIMIT, "Spotify", &names)?
+                }
+                Some(services::fields::Shape::Acknowledgement) => {
+                    response::read_object(response.body_mut(), LIMIT, "Spotify", &[])?
+                }
+                _ => services::response_bytes(response.body_mut(), LIMIT, "Spotify")?,
+            };
             let raw = services::fetch_text(&bytes);
             if !(200..300).contains(&status) {
                 let mut err = errors::api(status, original, path, &raw);
@@ -196,7 +206,7 @@ impl Api<'_> {
             }
             // A provider can include an overflowing number in metadata
             // alongside a usable result, even in a text/plain response.
-            return match json_for_output(&raw) {
+            return match decode::response(shape, &raw) {
                 Ok(value) => Ok(value),
                 Err(_) if !json_response => Ok(Value::String(raw.into_owned())),
                 Err(err) => Err(errors::invalid_response(&raw, &err, self.token)),
