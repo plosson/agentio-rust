@@ -1,4 +1,4 @@
-import {nestedMetadata} from "./nested-json";
+import {nestedMetadata,metadataResponse} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {brotliCompressSync,deflateRawSync,deflateSync,gzipSync} from "node:zlib";
 import {messageDates,invalidMessageDates} from "./message-dates";
@@ -114,6 +114,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode.startsWith("reply:")){
     const [target,data]=JSON.parse(mode.slice(6));
     if(method===target)return ok(data);
+  }
+  if(mode==="large-receipt")return ok({extra:"a".repeat(32*1024*1024),channel:"C01",ts:"171.123"});
+  if(mode==="receipt-scope")return metadataResponse({ok:false,extra:"@extra@",error:"missing_scope",needed:"chat:write"});
+  if(mode==="receipt-meta"){
+    const base={ok:true,extra:"@extra@"};
+    if(method==="chat.postMessage")return metadataResponse({...base,channel:p.channel,ts:"171.123"});
+    if(method==="conversations.open")return metadataResponse({...base,channel:{id:"D01",extra:"@extra@"}});
+    if(method==="conversations.create")return metadataResponse({...base,channel:{id:"C09",name:p.name,extra:"@extra@",is_member:true,topic:{value:"welcome",extra:"@extra@"}}});
+    if(method==="conversations.setPurpose")return metadataResponse(base);
+    if(method==="canvases.create")return metadataResponse({...base,canvas_id:"F000002"});
   }
   if(mode==="deep-receipt")return ok({channel:"C01",ts:"171.123",extra:nestedMetadata});
   if(mode==="api-cross"){
@@ -340,6 +350,17 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
   catch(e){console.error(cmd,scenario,expected,actual);throw e}
   count++;
 }
+for(const mode of ["empty","empty-forbidden","empty-json"])await compare(["send","Hello","--channel","C01"],mode,false);
+for(const scenario of ["receipt-meta","receipt-scope","large-receipt"]){
+  await compare(["send","Hello","--channel","C01"],scenario,scenario!=="receipt-scope");
+  assert.deepEqual(calls.map(c=>c[0]),["chat.postMessage"]);
+}
+await compare(["send","Hello","--channel","U01"],"receipt-meta");
+assert.deepEqual(calls.map(c=>c[0]),["users.info","conversations.open","chat.postMessage"]);
+await compare(["channels","create","new","--purpose","team","--json"],"receipt-meta");
+assert.deepEqual(calls.map(c=>c[0]),["conversations.create","conversations.setPurpose"]);
+await compare(["canvases","create","Title","--json"],"receipt-meta");
+assert.deepEqual(calls.map(c=>c[0]),["canvases.create","files.info"]);
 // All pages must arrive before generating a manifest, including files
 // found only in the final batch of thread replies.
 for(const [method,args] of [

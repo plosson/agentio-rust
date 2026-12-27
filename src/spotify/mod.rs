@@ -7,7 +7,7 @@ mod decode;
 mod errors;
 mod output;
 mod player;
-mod response;
+use crate::services::response;
 use output::render;
 fn fold(s: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};

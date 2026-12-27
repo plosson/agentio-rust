@@ -1,6 +1,10 @@
 //! Keep normal replies intact for Bun-compatible parsing and diagnostics.
-//! A large metadata field must not discard an already rotated grant.
-use super::*;
+//! Large unrelated fields must not hide a rotated grant or a completed write.
+use super::fields::{Fields as Selection, Shape};
+use crate::{
+    cli::{Error, Result},
+    services,
+};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use std::io::{BufReader, Read};
@@ -8,7 +12,7 @@ use zeroize::Zeroizing;
 
 type Bytes = Zeroizing<Vec<u8>>;
 
-pub(super) fn read(
+pub(crate) fn read(
     body: &mut ureq::Body,
     limit: u64,
     source: &str,
@@ -45,6 +49,26 @@ pub(super) fn read(
     })
 }
 
+/// Select the fields the command consumes, even when the response fits
+/// in memory but unrelated metadata exceeds the ordinary decoder's limits.
+/// Read and validate to EOF before accepting an ID. Never repeat the write.
+pub(crate) fn receipt(
+    body: &mut ureq::Body,
+    limit: u64,
+    source: &str,
+    fields: Selection,
+) -> Option<serde_json::Value> {
+    let names: Vec<_> = fields.iter().map(|(key, _)| *key).collect();
+    let bytes = read(body, limit, source, &names).ok()?;
+    if bytes.is_empty() {
+        return Some(serde_json::Value::Null);
+    }
+    let text = services::fetch_text(&bytes);
+    Shape::Object(fields)
+        .read(text.trim_start_matches([' ', '\t', '\r', '\n']))
+        .ok()
+}
+
 struct Fields<'a> {
     names: &'a [&'a str],
     limit: usize,
@@ -54,7 +78,7 @@ impl<'de> Visitor<'de> for Fields<'_> {
     type Value = Bytes;
 
     fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
-        out.write_str("a Spotify response object")
+        out.write_str("a provider response object")
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<Bytes, M::Error> {

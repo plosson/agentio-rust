@@ -96,14 +96,13 @@ impl Webhook {
         if reply.status().is_success() {
             // Chat may accept the message without returning a message ID.
             return Ok(if !checking && self == Self::Chat {
-                reply
-                    .body_mut()
-                    .with_config()
-                    .limit(10 * 1024 * 1024)
-                    .read_to_vec()
-                    .ok()
-                    .and_then(|bytes| parse_bounded(services::fetch_text(&bytes).as_bytes()).ok())
-                    .unwrap_or_default()
+                services::response::receipt(
+                    reply.body_mut(),
+                    10 * 1024 * 1024,
+                    "Google Chat",
+                    &[("name", services::fields::Shape::Keep)],
+                )
+                .unwrap_or_default()
             } else {
                 Value::Null
             });

@@ -171,20 +171,7 @@ impl<'a> Api<'a> {
                     format!("Slack answered {method} with HTTP {status}, not JSON"),
                 )
             };
-            let bytes = r
-                .body_mut()
-                .with_config()
-                .limit(32 * 1024 * 1024)
-                .read_to_vec()
-                .map_err(|_| not_json())?;
-            // Bun fetch parses a zero-length HTTP body as null. No-content
-            // responses have no body reader, so JSON parsing fails instead.
-            let data: Value = if bytes.is_empty() && !matches!(status, 204 | 205 | 304) {
-                Value::Null
-            } else {
-                crate::cli::parse_bounded(crate::services::fetch_text(&bytes).as_bytes())
-                    .map_err(|_| not_json())?
-            };
+            let data = decode::response(r.body_mut(), method, status).ok_or_else(not_json)?;
             if data["ok"] == true {
                 return Ok(data);
             }

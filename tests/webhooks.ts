@@ -45,6 +45,12 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(Number(mode))return new Response("denied",{status:Number(mode)});
   if(mode==="null-body")return Response.json(null);
   if(mode==="deep")return Response.json({name:"spaces/demo/messages/m123",extra:nestedMetadata});
+  if(mode==="receipt-overflow")return new Response(`{"extra":${nestedJson},"name":"spaces/demo/messages/m123"}`);
+  if(mode==="receipt-depth")return new Response(`{"name":"spaces/demo/messages/m123","extra":${"[".repeat(800)}0${"]".repeat(800)}}`);
+  if(mode.startsWith("receipt-large")){
+    const raw='\ufeff{"name":"stale","extra":"'+"a".repeat(10*1024*1024)+'","\\u006eame":"spaces/demo/messages/m123"}';
+    return new Response(raw+(mode.endsWith("invalid")?"{}":""));
+  }
   if(mode==="numeric-name")return Response.json({name:42});
   if(mode==="plain")return new Response("ok");
   return Response.json({name:"spaces/demo/messages/m123"});
@@ -101,7 +107,12 @@ try{
       assert.equal(reply.requests.length,1);
       assert.equal(reply.code===0,status===200);
     }
-    if(service==="gchat")await compare([...send,"Hello"],"","deep");
+    if(service==="gchat")for(const scenario of ["deep","receipt-overflow","receipt-depth","receipt-large","receipt-large-invalid"]){
+      const reply=await compare([...send,"Hello"],"",scenario);
+      assert.equal(reply.code,0);
+      assert.equal(reply.requests.length,1);
+      assert(reply.out.includes("ID: "+(scenario.endsWith("invalid")?"unknown":"m123")),scenario);
+    }
     for(const status of [301,302,303,307,308]){
       const reply=await compare([...send,"Hello"],"","move:"+status);
       assert.equal(reply.requests.length,2);

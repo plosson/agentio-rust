@@ -3,6 +3,80 @@
 use super::*;
 use chrono::{DateTime, Utc};
 
+// Keep error details on every write. Slack often echoes the entire posted
+// message or channel, even when the caller only consumes a timestamp or ID.
+fn receipt(method: &str) -> Option<crate::services::fields::Fields> {
+    use crate::services::fields::Shape::{Keep, Object};
+    Some(match method {
+        "chat.postMessage" => &[
+            ("ok", Keep),
+            ("error", Keep),
+            ("needed", Keep),
+            ("channel", Keep),
+            ("ts", Keep),
+        ],
+        "conversations.open" => &[
+            ("ok", Keep),
+            ("error", Keep),
+            ("needed", Keep),
+            ("channel", Object(&[("id", Keep)])),
+        ],
+        "conversations.create" | "conversations.rename" => &[
+            ("ok", Keep),
+            ("error", Keep),
+            ("needed", Keep),
+            (
+                "channel",
+                Object(&[
+                    ("id", Keep),
+                    ("name", Keep),
+                    ("is_private", Keep),
+                    ("is_archived", Keep),
+                    ("is_member", Keep),
+                    ("topic", Object(&[("value", Keep)])),
+                    ("purpose", Object(&[("value", Keep)])),
+                    ("num_members", Keep),
+                    ("created", Keep),
+                ]),
+            ),
+        ],
+        "canvases.create" | "conversations.canvases.create" => &[
+            ("ok", Keep),
+            ("error", Keep),
+            ("needed", Keep),
+            ("canvas_id", Keep),
+        ],
+        "canvases.edit"
+        | "canvases.delete"
+        | "canvases.access.set"
+        | "canvases.access.delete"
+        | "conversations.setTopic"
+        | "conversations.setPurpose"
+        | "conversations.archive"
+        | "conversations.unarchive"
+        | "conversations.leave"
+        | "conversations.invite"
+        | "conversations.kick" => &[("ok", Keep), ("error", Keep), ("needed", Keep)],
+        _ => return None,
+    })
+}
+
+pub(super) fn response(body: &mut ureq::Body, method: &str, status: u16) -> Option<Value> {
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    if !matches!(status, 204 | 205 | 304)
+        && let Some(fields) = receipt(method)
+    {
+        return crate::services::response::receipt(body, LIMIT, "Slack", fields);
+    }
+    let bytes = body.with_config().limit(LIMIT).read_to_vec().ok()?;
+    // Bun fetch parses a zero-length HTTP body as null. No-content
+    // responses have no body reader, so JSON parsing fails instead.
+    if bytes.is_empty() && !matches!(status, 204 | 205 | 304) {
+        return Some(Value::Null);
+    }
+    crate::cli::parse_bounded(crate::services::fetch_text(&bytes).as_bytes()).ok()
+}
+
 // Only absent and null results prevent property access in the Slack
 // client. Check before dispatching any dependent operation.
 pub(super) fn required<'a>(value: Option<&'a Value>, expression: &str) -> Result<&'a Value> {
