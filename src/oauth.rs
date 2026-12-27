@@ -466,11 +466,20 @@ impl Incoming {
                 "<html><body><h1>Authorization Failed</h1><p>You can close this window.</p></body></html>",
             ),
         };
-        req.respond(
-            tiny_http::Response::from_string(html)
-                .with_status_code(status)
-                .with_header(tiny_http::Header::from_bytes("Content-Type", "text/html").unwrap()),
-        )?;
+        // A callback listener serves a single authorization. The next one
+        // may immediately reuse its port. tiny_http filters Connection out
+        // of Response headers, so write this fixed reply directly to keep
+        // browsers from sending the next callback to the retired listener.
+        use std::io::Write;
+        let mut writer = req.into_writer();
+        let reason = if status == 200 { "OK" } else { "Bad Request" };
+        // Closing the tab after sending the callback does not cancel it.
+        let _ = write!(
+            writer,
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        )
+        .and_then(|()| writer.flush());
         code
     }
 }

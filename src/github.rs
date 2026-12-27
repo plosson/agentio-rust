@@ -11,7 +11,7 @@ pub fn validate(_: &str, c: &Value) -> Result<Option<Value>> {
     let base = fixture.as_deref().unwrap_or(API);
     #[cfg(not(test))]
     let base = API;
-    let user = Client::with_token(&js_field(c, "accessToken")).user(base)?;
+    let user = Client::with_token(&js_field(c, "accessToken")).status_identity(base)?;
     if user.is_null() {
         return Err(Error(
             "UNKNOWN_ERROR",

@@ -81,14 +81,17 @@ fn compare_bun_github_signin() {
     let _callback = crate::oauth::CALLBACK_TEST
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    assert!(
-        std::process::Command::new("bun")
-            .arg("tests/github-signin.ts")
-            .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
-            .status()
-            .unwrap()
-            .success()
-    )
+    for suite in ["tests/github-signin.ts", "tests/github-bulk-renewal.ts"] {
+        assert!(
+            std::process::Command::new("bun")
+                .arg(suite)
+                .env("RUST_TEST_BIN", std::env::current_exe().unwrap())
+                .status()
+                .unwrap()
+                .success(),
+            "{suite}"
+        );
+    }
 }
 
 #[test]

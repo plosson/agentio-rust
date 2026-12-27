@@ -168,6 +168,11 @@ impl<'a> Client<'a> {
             token,
         }
     }
+    // A status check consumes only login. Unused profile fields must not
+    // cause bulk renewal to select a healthy account for sign-in.
+    pub(super) fn status_identity(&self, base: &str) -> Result<Value> {
+        self.request("GET", &format!("{base}/user"), Value::Null, &[("login", Keep)])
+    }
     pub fn user(&self, base: &str) -> Result<Value> {
         self.request(
             "GET",
