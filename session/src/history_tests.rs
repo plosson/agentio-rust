@@ -219,6 +219,8 @@ async fn compare_bun_history() -> Result<(), Failure> {
     }
     let db = session()?;
     let mut checks = 0;
+    let socket = FakeSocket::default();
+    let state = open_connection();
     for step in recording["steps"].as_array().unwrap() {
         let payload = &step["payload"];
         let event = s(step, "event");
@@ -381,14 +383,29 @@ async fn compare_bun_history() -> Result<(), Failure> {
         let params = &step["params"];
         let mut receipts = vec![];
         let actual = match s(step, "operation") {
+            "send" => {
+                let before = socket.sent.borrow().len();
+                let result =
+                    outgoing::send(&db, &state, params, step["readOnly"] == true, &socket).await;
+                assert_eq!(json!(&socket.sent.borrow()[before..]), step["sent"]);
+                match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let error = error.downcast::<RecipientError>()?;
+                        json!({"code":error.0,"error":error.1})
+                    }
+                }
+            }
             "contacts" => json!(identity::contacts(
                 db.lock().unwrap().contacts()?,
                 s(params, "query")
             )),
-            "resolve" => match target(s(params, "input"), &db.lock().unwrap().contacts()?) {
-                Ok(recipient) => json!({"jid":recipient.jid,"name":recipient.name}),
-                Err(RecipientError(code, error)) => json!({"code":code,"error":error}),
-            },
+            "resolve" => {
+                match identity::resolve_name(s(params, "input"), &db.lock().unwrap().contacts()?) {
+                    Ok(recipient) => json!({"jid":recipient.jid,"name":recipient.name}),
+                    Err(RecipientError(code, error)) => json!({"code":code,"error":error}),
+                }
+            }
             "conversations" => db.lock().unwrap().conversations(
                 params["unreadOnly"] == true,
                 params["limit"].as_u64().unwrap_or(20) as usize,
@@ -422,7 +439,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 74);
+    assert_eq!(checks, 85);
     Ok(())
 }
 
@@ -522,5 +539,76 @@ async fn recover_pending_logout() -> Result<(), Failure> {
     drop(db);
     drop(database);
     std::fs::remove_dir_all(path)?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct FakeSocket {
+    offline: std::cell::Cell<bool>,
+    disconnect_during_lookup: bool,
+    missing_ack: bool,
+    sent: std::cell::RefCell<Vec<Value>>,
+}
+
+impl outgoing::Socket for FakeSocket {
+    fn live(&self) -> bool {
+        !self.offline.get()
+    }
+
+    async fn lookup(&self, number: &Jid) -> Result<Option<(bool, Jid)>, Failure> {
+        self.offline.set(self.disconnect_during_lookup);
+        Ok(match number.user.as_str() {
+            "33670000999" => Some((true, "33670000008@s.whatsapp.net".parse()?)),
+            _ => Some((false, number.clone())),
+        })
+    }
+
+    async fn submit(&self, jid: Jid, text: &str) -> Result<outgoing::Sent, Failure> {
+        let mut sent = self.sent.borrow_mut();
+        sent.push(json!({"jid":jid.to_non_ad_string(),"text":text}));
+        let n = sent.len();
+        Ok(outgoing::Sent {
+            id: if self.missing_ack {
+                String::new()
+            } else {
+                format!("SENT{n}")
+            },
+            sender: "33600000000@s.whatsapp.net".into(),
+            at: 1_800_000_000 + n as i64,
+            message: Arc::new(wa::Message::text(text.to_owned())),
+        })
+    }
+}
+
+fn open_connection() -> State {
+    let mut connection = connection::Connection::default();
+    connection.connected(Some("+33600000000".into()));
+    Arc::new(Mutex::new(connection))
+}
+
+#[tokio::test]
+async fn send_disconnect_and_missing_ack() -> Result<(), Failure> {
+    let db = session()?;
+    let state = open_connection();
+    let params = json!({"to":"+33670000999","text":"Hello"});
+    let mut socket = FakeSocket {
+        disconnect_during_lookup: true,
+        ..Default::default()
+    };
+    let err = outgoing::send(&db, &state, &params, false, &socket)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not connected"));
+    assert!(socket.sent.borrow().is_empty());
+
+    socket.disconnect_during_lookup = false;
+    socket.offline.set(false);
+    socket.missing_ack = true;
+    let err = outgoing::send(&db, &state, &params, false, &socket)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "WhatsApp did not acknowledge the message");
+    assert_eq!(socket.sent.borrow().len(), 1);
+    assert_eq!(db.lock().unwrap().conversations(false, 10)?, json!([]));
     Ok(())
 }

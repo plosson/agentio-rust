@@ -242,6 +242,31 @@ await emit("messaging-history.set",{chats:[{id:bulk}],messages:[
 ]});
 await check("read",{chat:bulk,last:100,receipts:false});
 await check("conversations",{limit:1});
+// Compare the socket calls as well as the result and local archive. The
+// service can return a different address from the supplied phone number.
+socket.registered.set("33670000999",current);
+async function send(to:string,text:string,readOnly=false){
+  const before=socket.sent.length;
+  const params={to,text};
+  let expected;
+  try { expected=await session.handle({operation:"send",params,readOnly}); }
+  catch(e:any){
+    assert(e.code);
+    expected={code:e.code,error:e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")};
+  }
+  steps.push({operation:"send",params,readOnly,expected,sent:socket.sent.slice(before),receipts:[]});
+}
+await send("+33 6 70 00 09 99","  confirmed phone  ");
+await check("read",{chat:current,last:2});
+await send("current NAME","via name");
+await send(prior,"via linked address");
+await check("read",{chat:current,last:4});
+await send(group,"group reply");
+await check("read",{chat:group,last:1});
+await send("+33670000998","unregistered");
+await send(group,"blocked",true);
+await send(group,"   ");
+await check("conversations",{limit:3});
 await session.stop();
 const connections=[];
 for(const code of [0,401,403,440]){

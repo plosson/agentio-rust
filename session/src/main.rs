@@ -6,9 +6,10 @@ mod connection;
 mod history_tests;
 mod identity;
 mod media;
+mod outgoing;
 use archive::{Archive, Failure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use identity::{RecipientError, target};
+use identity::RecipientError;
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -207,7 +208,7 @@ async fn handle(
         return Ok(state.lock().unwrap().status(live));
     }
     if op == "send" {
-        state.lock().unwrap().require_open(live)?;
+        return outgoing::send(db, state, p, r["readOnly"] != false, client).await;
     }
     if op == "conversations" {
         return db
@@ -215,57 +216,16 @@ async fn handle(
             .unwrap()
             .conversations(p["unreadOnly"] == true, limit("limit"));
     }
-    let contacts = db.lock().unwrap().contacts()?;
     if op == "contacts" {
+        let contacts = db.lock().unwrap().contacts()?;
         return Ok(json!(identity::contacts(contacts, s(p, "query"))));
     }
-    let raw = s(p, if op == "send" { "to" } else { "chat" });
-    let recipient = target(raw, &contacts)?;
+    let raw = s(p, "chat");
+    let recipient = identity::resolve(db, raw)?;
     let id = db.lock().unwrap().canonical(&recipient.jid)?;
     let jid = id.parse::<Jid>().map_err(|_| "Invalid JID")?;
 
     match op {
-        "send" => {
-            let body = s(p, "text");
-            if body.encode_utf16().count() > 65536 {
-                return Err(RecipientError(
-                    "INVALID_PARAMS",
-                    "A message is at most 65536 characters".into(),
-                )
-                .into());
-            }
-            if r["readOnly"] != false || body.trim_matches(js_space).is_empty() {
-                return Err("Cannot send".into());
-            }
-            let (id, jid) = if recipient.number {
-                let found = client
-                    .contacts()
-                    .is_on_whatsapp(std::slice::from_ref(&jid))
-                    .await?;
-                identity::registered(&id, found.first().map(|r| (r.is_registered, &r.jid)))?
-            } else {
-                (id, jid)
-            };
-            let to_name = match recipient.name {
-                Some(name) => Some(name),
-                None => db.lock().unwrap().recipient_name(&id)?,
-            };
-            let msg = wa::Message::text(body.to_owned());
-            let sent = client.send_message(jid, msg.clone()).await?;
-            let at = whatsapp_rust::time::now_secs();
-            let key = sent.message_id.to_string();
-            let _ = db.lock().unwrap().add(
-                &id,
-                json!({"id":key,"at":at,"fromMe":true,"sender":client.pn().map(|j|j.to_non_ad_string()).unwrap_or_else(||"me".into())}),
-                &msg,
-                true,
-            );
-            let mut result = json!({"id":key,"to":id,"timestamp":at});
-            if let Some(name) = to_name {
-                result["toName"] = json!(name)
-            }
-            Ok(result)
-        }
         "read" => {
             let online = state.lock().unwrap().require_open(live).is_ok();
             read_chat(
@@ -634,9 +594,9 @@ fn encrypted_archive() {
         .name("22222222@s.whatsapp.net", "Fixture B", "chat")
         .unwrap();
     let names = archive.contacts().unwrap();
-    assert_eq!(target("Fixture", &names).unwrap().jid, id);
-    assert!(target("Fix", &names).is_err());
-    assert_eq!(target("+12 345 678", &names).unwrap().jid, id);
+    assert_eq!(identity::resolve_name("Fixture", &names).unwrap().jid, id);
+    assert!(identity::resolve_name("Fix", &names).is_err());
+
     for (key, at) in [("two", 2), ("one", 1), ("two", 2)] {
         archive
             .add(

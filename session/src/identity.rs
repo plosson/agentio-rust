@@ -61,19 +61,32 @@ fn describe(row: &Value) -> String {
         s(row, "source")
     )
 }
-pub fn target(input: &str, rows: &[Value]) -> Result<Recipient, RecipientError> {
-    let invalid = |msg| RecipientError("INVALID_PARAMS", msg);
+// Only a name needs the ordered contact list. Phone numbers and explicit
+// addresses must not scan and sort every stored label on each operation.
+pub fn resolve(db: &Db, input: &str) -> Result<Recipient, Failure> {
+    if let Some(recipient) = direct(input)? {
+        return Ok(recipient);
+    }
+    let contacts = db.lock().unwrap().contacts()?;
+    Ok(resolve_name(input, &contacts)?)
+}
+
+fn invalid(message: String) -> RecipientError {
+    RecipientError("INVALID_PARAMS", message)
+}
+
+fn direct(input: &str) -> Result<Option<Recipient>, RecipientError> {
     let text = input.trim_matches(js_space);
     if text.is_empty() {
         return Err(invalid("A recipient is required\nSuggestion: Use a phone number such as +33612345678, a JID, or a known name".into()));
     }
     if text.contains('@') {
         let jid=normalize(text).ok_or_else(||invalid(format!("\"{input}\" is not a WhatsApp JID\nSuggestion: A JID ends in @s.whatsapp.net, @g.us or @lid")))?;
-        return Ok(Recipient {
+        return Ok(Some(Recipient {
             jid,
             name: None,
             number: false,
-        });
+        }));
     }
     let rest = text.strip_prefix('+').unwrap_or(text);
     if !rest.is_empty()
@@ -90,12 +103,17 @@ pub fn target(input: &str, rows: &[Value]) -> Result<Recipient, RecipientError> 
                 "\"{input}\" is not a phone number in international format\nSuggestion: Include the country code, for example +33612345678"
             )));
         }
-        return Ok(Recipient {
+        return Ok(Some(Recipient {
             jid: format!("{digits}@s.whatsapp.net"),
             name: None,
             number: true,
-        });
+        }));
     }
+    Ok(None)
+}
+
+pub fn resolve_name(input: &str, rows: &[Value]) -> Result<Recipient, RecipientError> {
+    let text = input.trim_matches(js_space);
     let needle = fold(text);
     let exact: Vec<_> = rows
         .iter()
@@ -170,4 +188,17 @@ fn registered_phone_target() {
             matches!(registered(supplied,unavailable),Err(RecipientError("NOT_FOUND",message)) if message.starts_with("+33611111111 is not on WhatsApp"))
         );
     }
+}
+
+#[test]
+fn direct_recipients() {
+    let phone = direct("+12 345 678").unwrap().unwrap();
+    assert_eq!(phone.jid, "12345678@s.whatsapp.net");
+    assert!(phone.number);
+    let jid = direct("12345678:3@c.us").unwrap().unwrap();
+    assert_eq!(jid.jid, phone.jid);
+    assert!(!jid.number);
+    assert!(direct("012345678").is_err());
+    assert!(direct("no@invalid").is_err());
+    assert!(direct("Saved name").unwrap().is_none());
 }

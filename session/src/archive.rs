@@ -587,13 +587,13 @@ fn encrypted_identity_merge() -> Result<(), Failure> {
     assert_eq!(db.recipient_name(pn)?.as_deref(), Some("Saved"));
     let rows = db.contacts()?;
     assert_eq!(rows.len(), 3);
-    assert_eq!(target("EMILIE ROSE", &rows)?.jid, pn);
+    assert_eq!(identity::resolve_name("EMILIE ROSE", &rows)?.jid, pn);
     assert_eq!(
         identity::contacts(rows.clone(), "Émi")[0]["phone"],
         "+32400111222"
     );
     assert!(matches!(
-        target("Émi", &rows),
+        identity::resolve_name("Émi", &rows),
         Err(RecipientError("NOT_FOUND", _))
     ));
     assert!(db.messages(lid, 10)?.0.is_empty());
@@ -609,10 +609,10 @@ fn encrypted_identity_merge() -> Result<(), Failure> {
     assert_eq!(refs[0].participant.as_deref(), Some(lid));
     assert_eq!(refs[0].ids, ["c"]);
     db.name(lid, "Saved", "self")?;
-    assert_eq!(target("saved", &db.contacts()?)?.jid, pn);
+    assert_eq!(identity::resolve_name("saved", &db.contacts()?)?.jid, pn);
     db.name("999@lid", "Saved", "contact")?;
     assert!(matches!(
-        target("saved", &db.contacts()?),
+        identity::resolve_name("saved", &db.contacts()?),
         Err(RecipientError("INVALID_PARAMS", _))
     ));
     db.remove_contact(lid)?;
