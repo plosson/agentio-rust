@@ -1,3 +1,4 @@
+mod adf;
 mod client;
 mod confluence;
 mod jira;
@@ -69,20 +70,6 @@ fn required<'a>(value: Option<&'a Value>, expression: &str) -> Result<&'a Value>
     })
 }
 
-fn adf(v: &Value) -> String {
-    fn inner(n: &Value) -> String {
-        match text(n, "type") {
-            "text" => text(n, "text").into(),
-            "hardBreak" => "\n".into(),
-            _ => items(n, "content").iter().map(inner).collect(),
-        }
-    }
-    items(v, "content")
-        .iter()
-        .map(inner)
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
 // URLSearchParams encodes query values differently from path segments.
 fn query(path: &str, pairs: &[(&str, String)]) -> String {
     let encoded = url::form_urlencoded::Serializer::new(String::new())

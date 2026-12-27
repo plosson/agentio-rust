@@ -190,7 +190,13 @@ impl<'a> Client<'a> {
             if status == 204 {
                 return Ok(json!({}));
             }
-            return decode(res, 128 * 1024 * 1024, &[self.token]);
+            return decode_with(res, 128 * 1024 * 1024, &[self.token], |raw| {
+                if self.jira && method == "GET" {
+                    adf::jira_response(path, raw)
+                } else {
+                    parse_bounded(raw.as_bytes())
+                }
+            });
         }
     }
 }

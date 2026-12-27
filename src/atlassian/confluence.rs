@@ -124,16 +124,17 @@ fn page_details(page: &Value, fmt: &str) -> Result<()> {
     Ok(())
 }
 fn body(page: &Value, fmt: &str) -> String {
-    let raw = text(&page["body"][fmt], "value");
-    if raw.is_empty() {
-        plain(text(&page["body"]["storage"], "value"))
-    } else if fmt == "atlas_doc_format" {
-        parse_bounded(raw.as_bytes())
-            .map(|v| adf(&v))
-            .unwrap_or_else(|_| raw.into())
-    } else {
-        plain(raw)
+    let selected = &page["body"][fmt]["value"];
+    if !js_truthy(selected) {
+        return plain(text(&page["body"]["storage"], "value"));
     }
+    if fmt == "atlas_doc_format" {
+        // JSON.parse first coerces its argument to a string. Only a
+        // missing or falsy ADF value selects the storage representation.
+        let raw = js_label(selected);
+        return adf::parse(&raw).unwrap_or(raw);
+    }
+    plain(selected.as_str().unwrap_or_default())
 }
 fn preview(s: &str, n: usize) {
     // Bun slices snippets by UTF-16 code unit. A split surrogate becomes U+FFFD.

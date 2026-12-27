@@ -137,11 +137,10 @@ fn show(v: &Value, detail: bool) {
         for c in rows {
             println!(
                 "\n{} {}{}:\n{}",
-                text(c, "created"),
-                text(c, "author"),
-                c["authorAccountId"]
-                    .as_str()
-                    .map(|s| format!(" ({s})"))
+                js_field(c, "created"),
+                js_field(c, "author"),
+                c.get("authorAccountId")
+                    .map(|s| format!(" ({})", js_label(s)))
                     .unwrap_or_default(),
                 text(c, "body")
             )
@@ -154,18 +153,19 @@ fn show(v: &Value, detail: bool) {
                 let value = |k: &str| {
                     // Match Bun's text rendering for a missing (not null) toString.
                     if k == "to" && x.get("toString").is_none() {
-                        return "function toString() { [native code] }";
+                        return "function toString() { [native code] }".to_owned();
                     }
-                    x[format!("{k}String")]
-                        .as_str()
-                        .or(x[k].as_str())
-                        .unwrap_or("(none)")
+                    [&x[format!("{k}String")], &x[k]]
+                        .into_iter()
+                        .find(|v| !v.is_null())
+                        .map(js_label)
+                        .unwrap_or_else(|| "(none)".into())
                 };
                 println!(
                     "{} {}: {}: {} → {}",
-                    text(c, "created"),
+                    js_field(c, "created"),
                     who(&c["author"]),
-                    text(x, "field"),
+                    js_field(x, "field"),
                     value("from"),
                     value("to")
                 )

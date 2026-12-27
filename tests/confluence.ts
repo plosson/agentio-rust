@@ -1,5 +1,6 @@
 import {nestedMetadata} from "./nested-json";
 import {commands} from "./atlassian-commands";
+import {documents} from "./atlassian-documents";
 import {strict as assert} from "node:assert";
 const {registerConfluenceCommands}=await import("../../src/plugins/confluence/commands");
 
@@ -70,6 +71,10 @@ await check(["comments","77"],"empty");
 await check(["get","77"]);
 await check(["get","77","--format","invalid"]);
 await check(["get","77","--format","atlas_doc_format"],"nested");
+for(const value of [...Object.values(documents),documents.marks+"!",{content:[]},true,123]){
+  await check(["get","77","--format","atlas_doc_format"],"raw:"+JSON.stringify({...page,
+    body:{atlas_doc_format:{value},storage:{value:"<p>Wrong format</p>"}}}));
+}
 for(const fmt of ["storage","view","atlas_doc_format"]){
   for(const scenario of ["","fallback","blank","absent","invalid"])await check(["get","77","--format",fmt],scenario);
 }

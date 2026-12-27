@@ -1,4 +1,5 @@
 import {commands} from "./atlassian-commands";
+import {documents} from "./atlassian-documents";
 import {strict as assert} from "node:assert";
 const {registerJiraCommands}=await import("../../src/plugins/jira/commands");
 const user={accountId:"account:1",displayName:"Éloïse",emailAddress:"demo@example.org",active:false,accountType:"atlassian"};
@@ -17,6 +18,23 @@ const minimal={id:"101",key:"OPS-2",fields:{...fields,priority:null,assignee:nul
 const {check,finish,transport}=commands("jira",registerJiraCommands,(url,method,mode,i)=>{
   const path=url.pathname.replace("/ex/jira/team/rest/api/3","");
   const params=url.searchParams;
+  if(mode==="history-types"){
+    if(path.endsWith("/comment"))return Response.json({comments:[
+      {id:null,author:{accountId:7,displayName:42},body:description,created:null,updated:null},
+      {id:0,author:{accountId:0,displayName:false},created:123,updated:false},
+      {author:{accountId:["a","b"],displayName:["name"]},body:description}
+    ]});
+    if(path.endsWith("/changelog"))return Response.json({isLast:true,values:[
+      {id:null,created:null,items:[{field:null,fieldId:5,from:0,to:false,toString:null}]},
+      {items:[{fromString:false,toString:0},{field:"Priority",from:[1,2],toString:["changed"]}]}
+    ]});
+  }
+  if(Object.hasOwn(documents,mode)){
+    const data=path.endsWith("/comment")?{total:1,comments:[{id:"1",body:"@doc@",author:user}]}:
+      {...issue,fields:{...issue.fields,description:"@doc@"}};
+    return new Response(JSON.stringify(path==="/search/jql"?{issues:[data,minimal],isLast:true}:data)
+      .replace('"@doc@"',()=>documents[mode]));
+  }
   const status=Number(mode)||(mode==="transient"&&i<3?(i===1?429:503):0);
   if(status)return new Response('{"errorMessages":["denied"]}',{status,headers:{"Retry-After":"0"}});
   if(path==="/project/search")return Response.json({values:mode==="empty"?[]:[{key:"OPS",name:"Team",isPrivate:true,projectTypeKey:"software"}]});
@@ -68,6 +86,11 @@ await check(["projects"],"empty");
 for(const limit of ["1","0","01","all","-3","5abc","1.2","+2","bad"])await check(["projects","--limit",limit]);
 for(const flag of [[],["--json"]]){
   const extras=["--fields"," customfield_42, duedate,missing,summary customfield_42 "];
+  for(const mode of Object.keys(documents)){
+    await check(["get","OPS-1","--comments",...extras,...flag],mode);
+    await check(["search",...extras,...flag],mode);
+  }
+  await check(["get","OPS-1","--comments","--changelog",...flag],"history-types");
   await check(["search",...flag]);
   for(const mode of ["advancing","numeric"]){
     await check(["search","--limit","1",...flag],mode);

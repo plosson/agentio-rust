@@ -30,7 +30,7 @@ fn document(value: &Value) -> Result<String> {
     if js_truthy(content) && !content.is_array() {
         return Err(map_error("doc.content", "(block) => extractText(block)"));
     }
-    Ok(adf(value))
+    Ok(adf::render(value))
 }
 fn compact(mut v: Value) -> Value {
     if let Some(obj) = v.as_object_mut() {
@@ -121,13 +121,35 @@ fn history(api: &Client, path: &str, comments: bool) -> Result<Value> {
         for r in page {
             required(Some(r), if comments { "c.id" } else { "entry.id" })?;
             let who = &r["author"];
-            rows.push(if comments {
-                compact(json!({
-                    "id":r["id"],"author":text(who,"displayName"),
-                    "authorAccountId":who["accountId"].as_str().filter(|s| !s.is_empty()),
-                    "body":document(&r["body"])?,"created":r["created"],"updated":r["updated"]
-                }))
+            // JSON.stringify omits absent IDs and timestamps, but retains
+            // explicit nulls. Keep each field in the mapper's output order.
+            let mut row = json!({});
+            if let Some(id) = r.get("id") {
+                row["id"] = id.clone();
+            }
+            if comments {
+                row["author"] = if who["displayName"].is_null() {
+                    json!("")
+                } else {
+                    who["displayName"].clone()
+                };
+                if js_truthy(&who["accountId"]) {
+                    row["authorAccountId"] = who["accountId"].clone();
+                }
+                row["body"] = document(&r["body"])?.into();
+            }
+            if let Some(created) = r.get("created") {
+                row["created"] = created.clone();
+            }
+            if comments {
+                if let Some(updated) = r.get("updated") {
+                    row["updated"] = updated.clone();
+                }
             } else {
+                let author = user(who);
+                if !author.is_null() {
+                    row["author"] = author;
+                }
                 let changes = iterable(&r["items"])?
                     .iter()
                     .map(|x| {
@@ -136,7 +158,7 @@ fn history(api: &Client, path: &str, comments: bool) -> Result<Value> {
                         if let Some(field) = x.get("field") {
                             item["field"] = field.clone()
                         }
-                        if !text(x, "fieldId").is_empty() {
+                        if js_truthy(&x["fieldId"]) {
                             item["fieldId"] = x["fieldId"].clone()
                         }
                         for k in ["from", "fromString", "to"] {
@@ -150,10 +172,9 @@ fn history(api: &Client, path: &str, comments: bool) -> Result<Value> {
                         Ok(item)
                     })
                     .collect::<Result<Vec<_>>>()?;
-                compact(
-                    json!({"id":r["id"],"created":r["created"],"author":user(who),"items":changes}),
-                )
-            })
+                row["items"] = Value::Array(changes);
+            }
+            rows.push(row);
         }
         if page.is_empty()
             || (!comments && v["isLast"] == true)
