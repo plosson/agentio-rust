@@ -12,7 +12,8 @@ const scenarios=["normal","missing","blank","nil","false","number","array","obje
 const additional:Record<string,string[]>={
   github:["userMetadata","rejectedMetadata"],
   dropbox:["accountMetadata","denialMetadata"],
-  spotify:["expired","legacy","importedToken","numericYear","warning","badDate","emptyIdentity","missingIdentity"],
+  spotify:["expired","legacy","numericYear","warning","badDate","emptyIdentity","missingIdentity"],
+  slack:["missingScope","revoked","inactive"],
   jira:["fallback","siteOnly"],
   revolut:["none","mixed"],
   falco:["noOrg","otherOrg","nullOrg","noOrgs","badOrgs","nullOrgs","noEmail"],
@@ -20,7 +21,9 @@ const additional:Record<string,string[]>={
   jev:["bom","customModel","modelNumber","noAnswer","largeUsage","invalidAnswer"],
   higgsfield:["notFound","unavailable","bom"],
 };
-const cases=(service:string)=>scenarios.concat(additional[service]??[]);
+const cases=(service:string)=>scenarios.concat(additional[service]??[],
+  service==="picsi"?[]:["importedToken"],
+  ["slack","falco","higgsfield"].includes(service)?["nullToken","absentToken"]:[]);
 const profiles:any[]=[],credentials:any={},config:any={profiles:{}};
 for(const service of services){
   credentials[service]={};
@@ -30,13 +33,17 @@ for(const service of services){
     const profile={name,readOnly:true};
     profiles.push({service,...profile,hasCredentials:true});
     config.profiles[service].push(profile);
-    const common={accessToken:token,expiryDate:Date.now()+3600000};
-    credentials[service][name]=service==="slack"?{type:"token",token}:
+    // Imported vaults can contain a JSON value where setup writes a string.
+    // Compare the actual request headers, including the service-specific prefix.
+    const stored=(value:string)=>name==="importedToken"?[value]:
+      name==="nullToken"?null:name==="absentToken"?undefined:value;
+    const common={accessToken:stored(token),expiryDate:Date.now()+3600000};
+    credentials[service][name]=service==="slack"?{type:"token",token:stored(token)}:
       service==="falco"?{...common,organizationId:"org"}:
-      service==="jev"?{apiKey:token,model:name==="modelNumber"?123:name==="customModel"?"custom":undefined}:
+      service==="jev"?{apiKey:stored(token),model:name==="modelNumber"?123:name==="customModel"?"custom":undefined}:
       service==="picsi"?{token:name==="paddedSession"?"\ufeff"+token+"\ufeff":name==="invalidSession"?"\u0085"+token:token}:
-      service==="higgsfield"?{key:name==="bom"?token:"fixture-id:"+token}:
-      service==="spotify"?{...common,accessToken:name==="importedToken"?[token]:token,authorizedAt:name==="badDate"?"invalid":
+      service==="higgsfield"?{key:stored(name==="bom"?token:"fixture-id:"+token)}:
+      service==="spotify"?{...common,authorizedAt:name==="badDate"?"invalid":
         name==="legacy"?"Thu Jan 02 2020 10:00:00 GMT+0100 (Central European Standard Time)":
         name==="numericYear"?2020:
         new Date(Date.now()-({expired:190,warning:177}[name]??0)*86400000).toISOString()}:
@@ -59,10 +66,18 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     "/ex/jira/cloud/rest/api/3/myself":"jira","/ex/jira/cloud/rest/api/3/project/search":"jira",
     "/ex/confluence/cloud/wiki/api/v2/spaces":"confluence","/user":"github","/api/auth.test":"slack","/2/users/get_current_account":"dropbox"}[path];
   const auth=credential!;
+  if((service==="falco"&&auth==="Bearer")||
+    (service==="slack"&&["Bearer null","Bearer undefined"].includes(auth))||
+    (service==="higgsfield"&&["Key null","Key undefined"].includes(auth))){
+    return Response.json({message:"Rejected",ok:false,error:"not_authed"},{status:401});
+  }
   const name=auth.split("-").at(-1)!;
   const prefix=service==="picsi"?"":service==="higgsfield"?(name==="bom"?"Key ":"Key fixture-id:"):"Bearer ";
   assert.equal(auth,prefix+"synthetic-"+service+"-"+name);
   if(name==="expired")throw Error("Expired Spotify grant reached provider");
+  if(name==="missingScope")return Response.json({ok:false,error:"missing_scope",needed:"users:read"});
+  if(name==="revoked")return Response.json({ok:false,error:"token_revoked"});
+  if(name==="inactive")return Response.json({ok:false,error:"account_inactive"});
   if(name==="emptyIdentity")return Response.json({display_name:"",id:""});
   if(name==="missingIdentity"||name==="siteOnly")return Response.json({});
   if(name==="fallback"&&path.endsWith("/myself"))return new Response(null,{status:403});
@@ -132,7 +147,7 @@ function dashboard(cmd:string[]){
     for(const id of services){
       const rows=tested.value.services[id];
       assert.equal(rows.length,cases(id).length,id);
-      for(const name of ["normal","denied"]){
+      for(const name of ["normal","denied","importedToken","missingScope","revoked","inactive"].filter(n=>cases(id).includes(n))){
         const result=await report("profiles/"+id+"/"+name+"/status");
         assert.equal(result.value.profile,name);
         assert.equal(result.value.status,rows.find(row=>row.profile===name).status,id);

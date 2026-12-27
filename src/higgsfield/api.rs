@@ -2,7 +2,7 @@ use super::*;
 use crate::services::{FETCH_REDIRECT_LIMIT, fetch_text, redirect_chain};
 pub(super) struct Api<'a> {
     pub base: String,
-    pub key: &'a str,
+    pub key: std::borrow::Cow<'a, str>,
 }
 fn agent(timeout: Option<Duration>) -> ureq::Agent {
     crate::services::http_agent(timeout)
@@ -43,7 +43,7 @@ impl Api<'_> {
     pub fn new(c: &Value) -> Api<'_> {
         Api {
             base: base(),
-            key: text(c, "key"),
+            key: js_field_ref(c, "key"),
         }
     }
     pub fn estimate(&self, model: &str, body: &Value) -> Result<Value> {
@@ -135,7 +135,7 @@ impl Api<'_> {
                 what,
                 &raw,
                 header,
-                self.key,
+                &self.key,
             ));
         }
         if method == "POST" && data.is_null() {

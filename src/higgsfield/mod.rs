@@ -339,7 +339,7 @@ fn retry_and_history() {
     let history = History(tmp.path().join("requests.json"));
     let api = Api {
         base,
-        key: "fixture",
+        key: "fixture".into(),
     };
     for argv in [
         vec![

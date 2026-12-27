@@ -69,9 +69,19 @@ fn day(s: &str) -> Result<chrono::NaiveDate> {
         .filter(|d| d.to_string() == s)
         .ok_or_else(|| invalid("Invalid date, use YYYY-MM-DD"))
 }
+// Falco uses an empty bearer value for a missing or null access token.
+fn access_token(c: &Value) -> std::borrow::Cow<'_, str> {
+    if c["accessToken"].is_null() {
+        "".into()
+    } else {
+        js_field_ref(c, "accessToken")
+    }
+}
 impl<'a> Api<'a> {
     fn from(c: &'a Value) -> Result<Self> {
-        let token = text(c, "accessToken");
+        Self::checked(text(c, "accessToken"), c)
+    }
+    fn checked(token: &'a str, c: &'a Value) -> Result<Self> {
         let org = text(c, "organizationId");
         segment(org)?;
         if token.is_empty() {
@@ -373,7 +383,8 @@ fn membership<'a>(me: &'a Value, c: &Value, check: MembershipCheck) -> Result<Op
     Ok(None)
 }
 pub fn validate(_: &str, c: &Value) -> Result<String> {
-    let api = Api::client(text(c, "accessToken"), text(c, "organizationId"));
+    let token = access_token(c);
+    let api = Api::client(&token, text(c, "organizationId"));
     let me = api.me()?;
     let email = js_field(&me, "email");
     let org = membership(&me, c, MembershipCheck::Validate)?.ok_or_else(|| {
@@ -444,7 +455,8 @@ fn execute(ctx: &Context, api: &Api) -> Result<Value> {
     }
 }
 pub fn run(ctx: &Context) -> Result<()> {
-    let v = execute(ctx, &Api::from(ctx.credentials)?)?;
+    let token = access_token(ctx.credentials);
+    let v = execute(ctx, &Api::checked(&token, ctx.credentials)?)?;
     output::print(ctx.args, &ctx.op(), &v);
     Ok(())
 }

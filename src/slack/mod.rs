@@ -50,14 +50,14 @@ pub(crate) fn endpoint(url: &str) -> String {
 }
 const BASE: &str = "https://slack.com/api";
 enum Auth<'a> {
-    User(&'a str),
+    User(std::borrow::Cow<'a, str>),
     Webhook(&'a str),
     Unknown,
 }
 impl<'a> Auth<'a> {
     fn from_profile(c: &'a Value) -> Self {
         if c["type"] == "token" {
-            Self::User(text(c, "token"))
+            Self::User(js_field_ref(c, "token"))
         } else if c["type"] == "webhook" {
             Self::Webhook(text(c, "webhookUrl"))
         } else {
@@ -82,7 +82,7 @@ impl<'a> Api<'a> {
     // Resolve the credential at the boundary with Slack, after local input
     // validation. A webhook URL must never become a bearer credential.
     fn token(&self) -> Result<&str> {
-        match self.auth {
+        match &self.auth {
             Auth::User(token) => Ok(token),
             Auth::Webhook(_) | Auth::Unknown => Err(invalid(
                 "This Slack profile is a webhook, which can only send messages\nSuggestion: Add a profile with a user token: agentio slack profile add",
@@ -329,7 +329,7 @@ mod tests {
             credentials: &json!({"type":"token","token":"fixture"}),
             read_only: false,
         };
-        execute(&ctx, &Api::new(&base, Auth::User("fixture"))).unwrap();
+        execute(&ctx, &Api::new(&base, Auth::User("fixture".into()))).unwrap();
         worker.join().unwrap();
     }
     #[test]

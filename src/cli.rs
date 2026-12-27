@@ -82,9 +82,17 @@ pub(crate) fn js_label(v: &Value) -> String {
     }
 }
 pub(crate) fn js_field(data: &Value, key: &str) -> String {
-    data.get(key)
-        .map(js_label)
-        .unwrap_or_else(|| "undefined".into())
+    js_field_ref(data, key).into_owned()
+}
+
+// Interpolate an imported JSON field like a JS template literal. Keep the
+// usual string borrowed for clients that reuse it across requests.
+pub(crate) fn js_field_ref<'a>(data: &'a Value, key: &str) -> Cow<'a, str> {
+    match data.get(key) {
+        Some(Value::String(value)) => Cow::Borrowed(value),
+        Some(value) => Cow::Owned(js_label(value)),
+        None => Cow::Borrowed("undefined"),
+    }
 }
 
 pub(crate) fn js_not_iterable(value: &Value) -> Error {

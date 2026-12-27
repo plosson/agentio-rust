@@ -79,13 +79,7 @@ impl Api<'_> {
     fn new(c: &Value) -> Api<'_> {
         Api {
             base: BASE,
-            // The Bun client interpolates the stored field into the header.
-            // Keep normal grants borrowed and convert imported JSON only once.
-            token: match c.get("accessToken") {
-                Some(Value::String(token)) => Cow::Borrowed(token),
-                Some(value) => Cow::Owned(js_label(value)),
-                None => Cow::Borrowed("undefined"),
-            },
+            token: js_field_ref(c, "accessToken"),
         }
     }
     // Keep the provider's UTF-16 identity until we know whether a field will
