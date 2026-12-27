@@ -526,11 +526,21 @@ pub fn run(ctx: &Context) -> Result<()> {
     if ctx.credentials["type"] == "webhook" {
         return webhook(ctx);
     }
+    // Direct People lookups and media transfers also use these base URLs.
+    let chat = "https://chat.googleapis.com/v1";
+    let people = "https://people.googleapis.com/v1";
+    let drive = "https://www.googleapis.com/drive/v3";
+    #[cfg(test)]
+    let (chat, people, drive) = (
+        &oauth_endpoint(chat),
+        &oauth_endpoint(people),
+        &oauth_endpoint(drive),
+    );
     execute(
         ctx,
-        &Client::new(ctx, "https://chat.googleapis.com/v1"),
-        &Client::new(ctx, "https://people.googleapis.com/v1"),
-        &Client::new(ctx, "https://www.googleapis.com/drive/v3"),
+        &Client::new(ctx, chat),
+        &Client::new(ctx, people),
+        &Client::new(ctx, drive),
     )
 }
 pub(super) fn webhook(ctx: &Context) -> Result<()> {

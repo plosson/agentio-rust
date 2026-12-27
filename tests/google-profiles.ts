@@ -9,6 +9,7 @@ type Suite={
   home:string,services:string[],reads:string[][],writes:string[][],missing:string[][],
   previews?:string[][],limitedWrites?:string[][],partial?:string[][],
   calls:any[],origin:string,input?:(step:string[])=>Buffer|undefined,
+  snapshot?:(step:string[],out:string,profile:string)=>unknown,
   before?:(step:string[])=>void,verify?:(step:string[],requests:any[],input?:Buffer)=>void
 };
 export async function compareGoogleProfiles(suite:Suite){
@@ -19,6 +20,7 @@ export async function compareGoogleProfiles(suite:Suite){
   const profiles=Object.fromEntries(services.map(service=>[service,[{name:"reader",readOnly:true},{name:"writer",readOnly:false}]]));
   if(suite.limitedWrites)profiles.gdrive.push({name:"limited",readOnly:false});
   const credentials=Object.fromEntries(services.map(service=>[service,Object.fromEntries(profiles[service].map(({name})=>[name,{
+    ...(service==="gchat"?{type:"oauth",scope:"https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/chat.messages"}:{}),
     ...(service==="gdrive"?{accessLevel:name==="limited"?"readonly":"full"}:{}),
     email:name+"@example.org",...(["gtasks","gcal"].includes(service)?
       {access_token:"fixture-"+service+"-"+name,expiry_date:Date.now()+3600000}:
@@ -81,7 +83,16 @@ export async function compareGoogleProfiles(suite:Suite){
             }
             if(expect==="ok"||expect==="partial")suite.verify?.(step,requests,input);
           }
-          return {code,out,err,requests};
+          const snapshot=expect==="ok"?suite.snapshot?.(step,out,profile):undefined;
+          if(step[0]==="gchat"&&step[1]==="directory"){
+            return {code,out:out.replace(/Fetched at: .+Z/,"Fetched at: <time>"),err,requests,snapshot};
+          }
+          if(step[0]==="gchat"&&step[1]==="attachments"){
+            // Downloads can complete in either order. The manifest retains message order.
+            requests.sort((a,b)=>a.path.localeCompare(b.path));
+            return {code,out,err:err.split("\n").sort(),requests,snapshot};
+          }
+          return {code,out,err,requests,snapshot};
         }
         const reference=await invoke(false);
         assert.deepEqual(await invoke(true),reference);

@@ -1900,6 +1900,12 @@ mod comparison {
     }
     #[test]
     #[ignore = "Docker with the Bun reference"]
+    fn compare_bun_chat_profiles() {
+        compare("tests/chat-profiles.ts")
+    }
+
+    #[test]
+    #[ignore = "Docker with the Bun reference"]
     fn compare_bun_chat() {
         compare("tests/chat.ts")
     }

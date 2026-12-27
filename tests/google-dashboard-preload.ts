@@ -11,7 +11,13 @@ OAuth2Client.prototype.request=function(options,...args){
   return request.call(this,{...options,url:new URL(url.pathname+url.search,endpoint)},...args);
 };
 
-// Drive sends multipart batches directly through fetch outside the SDK.
+// Chat directory and media requests and Drive batches use fetch directly.
 const originalFetch=globalThis.fetch;
-globalThis.fetch=((input,...args)=>String(input)==="https://www.googleapis.com/batch/drive/v3"
-  ?originalFetch(endpoint.origin+"/batch/drive/v3",...args):originalFetch(input,...args)) as typeof fetch;
+globalThis.fetch=((input,...args)=>{
+  const raw=String(input);
+  if(/^https:\/\/(people|chat|www)\.googleapis\.com\//.test(raw)){
+    const url=new URL(raw);
+    return originalFetch(endpoint.origin+url.pathname+url.search,...args);
+  }
+  return originalFetch(input,...args);
+}) as typeof fetch;
