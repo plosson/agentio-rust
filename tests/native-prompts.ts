@@ -86,8 +86,46 @@ function terminalPipe(){
   }
 }
 
+// Interrupt after just the first bytes of a four-byte character. The menu,
+// password widget and readline handle cancellation differently.
+async function splitInterrupt(){
+  const before=vault();
+  for(const [args,label,expected] of [
+    ["sql profile add --interactive","Database type",1],
+    ["claude profile add --method paste","Token or API key",1],
+    ["revolut profile add","Environment",130],
+  ] as const){
+    for(const cmd of [reference,rust]){
+      const command=["before=$(stty -g)",cmd.join(" ")+" "+args,"code=$?",
+        '[ "$(stty -g)" = "$before" ] || exit 99','exit "$code"'].join("; ");
+      const child=Bun.spawn(["script","-qec",command,"/dev/null"],{
+        env,stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:7000});
+      let output="",sent=false;
+      try{
+        for await(const part of child.stdout.pipeThrough(new TextDecoderStream())){
+          output+=part;
+          if(!sent&&output.includes(label)){
+            sent=true;
+            await Bun.sleep(100);
+            child.stdin.write(Buffer.from([0xf0,0x9f]));
+            await child.stdin.flush();
+            await Bun.sleep(100);
+            child.stdin.write("\x03");
+            await child.stdin.flush();
+          }
+        }
+        assert(sent,output);
+        assert.equal(await child.exited,expected,output);
+        if(expected===1)assert.match(output,/User force closed the prompt with SIGINT/);
+        assert(before.equals(vault()),args+" changed the vault");
+      }finally{child.kill()}
+    }
+  }
+}
+
 try{
   assert.equal(Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env}).exitCode,0);
+  await splitInterrupt();
   terminalPipe();
   compareModel("claude",secret+"\n");
   compareModel("claude",secret+"\nsonnet\n");
@@ -95,5 +133,5 @@ try{
   compareModel("jev",secret+"\n");
   await interrupted("discourse","Forum URL","API key","Username");
   await interrupted("memory","Graphiti server URL","Bearer token","Default group");
-  console.log("12 Bun comparisons and 2 staged interruptions preserved the vault");
+  console.log("15 Bun comparisons and 2 staged interruptions preserved the vault");
 }finally{rmSync(home,{recursive:true,force:true})}

@@ -11,7 +11,7 @@ async function exercise(binary:string){
     assert.equal(child.exitCode,0,child.stderr.toString());
     return child.stdout.toString();
   }
-  async function enter(keys:string,code:number,prefix="",delay=0){
+  async function enter(keys:string|Uint8Array,code:number,prefix:string|Uint8Array="",delay=0){
     const previous=readFileSync(home+"/vault.enc");
     const command=[
       'before=$(stty -g)',binary+" secrets set SAMPLE",'code=$?',
@@ -74,6 +74,14 @@ async function exercise(binary:string){
     await enter("\r",1);
     await enter("\x04",1);
     await enter("fixture-cancel\x03",130);
+    // A terminal read can end halfway through a character. A subsequent
+    // interrupt still belongs to readline and must leave the vault untouched.
+    const partial=Buffer.concat([Buffer.from("fixture-"),Buffer.from([0xf0,0x9f])]);
+    await enter("\x03",130,partial,100);
+    await enter(Buffer.from([0x8c,0xbf,13]),0,partial,100);
+    assert.equal(run("secrets","get","SAMPLE"),"fixture-🌿");
+    await enter("\x7fok\r",0,partial,100);
+    assert.equal(run("secrets","get","SAMPLE"),"fixture-ok");
     return results;
   }finally{rmSync(home,{recursive:true,force:true})}
 }

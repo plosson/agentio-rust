@@ -2,7 +2,7 @@
 //! Keep visible, masked and completely hidden feedback separate.
 mod history;
 use super::*;
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 use unicode_width::UnicodeWidthStr;
@@ -64,7 +64,7 @@ impl Line {
 
     // Decode an entire key before interpreting a shortcut. Numeric CSI
     // parameters and UTF-8 continuation bytes are never separate choices.
-    pub(super) fn key(&mut self, byte: u8, input: &mut impl Read) -> Result<Option<Key>> {
+    pub(super) fn key(&mut self, byte: u8, input: &mut impl BufRead) -> Result<Option<Key>> {
         if byte == 27 {
             self.escape_started = Some(Instant::now());
             self.sequence.clear();
@@ -275,7 +275,7 @@ impl Line {
         }
         Key::Sequence
     }
-    fn edit(&mut self, byte: u8, input: &mut impl Read) -> Result<()> {
+    fn edit(&mut self, byte: u8, input: &mut impl BufRead) -> Result<()> {
         self.pasted = false;
         match byte {
             1 => self.cursor = 0,
@@ -298,17 +298,13 @@ impl Line {
             30 | 31 => self
                 .history
                 .restore(&mut self.value, &mut self.cursor, byte == 30),
-            b'\t' | 32..=126 | 194..=244 => {
-                let len = key_len(byte);
+            b'\t' | 32..=126 | 128..=255 => {
                 let mut bytes = Zeroizing::new([0u8; 4]);
-                bytes[0] = byte;
-                input.read_exact(&mut bytes[1..len])?;
-                let s = std::str::from_utf8(&bytes[..len])
-                    .map_err(|_| invalid("Invalid UTF-8 input"))?;
+                let s = input_character(byte, input, &mut bytes)?;
                 self.history
-                    .record(&self.value, self.cursor, self.cursor..self.cursor, len);
+                    .record(&self.value, self.cursor, self.cursor..self.cursor, s.len());
                 self.value.insert_str(self.cursor, s);
-                self.cursor += len;
+                self.cursor += s.len();
             }
             _ => (),
         }
@@ -387,7 +383,10 @@ impl PendingPrompt {
                 }
                 _ => {}
             }
-            if self.line.sequence.is_empty() && input.len() < key_len(byte) {
+            if self.line.sequence.is_empty()
+                && input.len() < key_len(byte)
+                && std::str::from_utf8(input).is_err_and(|e| e.error_len().is_none())
+            {
                 break;
             }
             append &= matches!(byte, 32..=126 | 194..=244);
@@ -440,6 +439,46 @@ fn key_len(byte: u8) -> usize {
         224..=239 => 3,
         240..=244 => 4,
         _ => 1,
+    }
+}
+
+// Readline decodes a malformed UTF-8 prefix as one replacement character.
+// Peek before consuming each continuation so the next key (especially
+// Ctrl+C, Backspace or Enter) still reaches the prompt's own handler.
+fn input_character<'a>(
+    first: u8,
+    input: &mut impl BufRead,
+    bytes: &'a mut [u8; 4],
+) -> io::Result<&'a str> {
+    bytes[0] = first;
+    let len = key_len(first);
+    for i in 1..len {
+        let Some(&next) = input.fill_buf()?.first() else {
+            return Ok("\u{fffd}");
+        };
+        bytes[i] = next;
+        if std::str::from_utf8(&bytes[..=i]).is_err_and(|e| e.error_len().is_some()) {
+            return Ok("\u{fffd}");
+        }
+        input.consume(1);
+    }
+    Ok(std::str::from_utf8(&bytes[..len]).unwrap_or("\u{fffd}"))
+}
+
+#[test]
+fn malformed_character_leaves_the_following_key_available() {
+    for (bytes, expected) in [
+        (&b"\xf0\x9f\x03"[..], "\u{fffd}"),
+        (&b"\xf0\x9f\x8c\r"[..], "\u{fffd}"),
+        (&b"\xe2\x7f"[..], "\u{fffd}"),
+        (&b"\xc3\xa9\r"[..], "é"),
+        (&b"\xf0\x9f\x8c\xbf\r"[..], "🌿"),
+    ] {
+        let mut input = io::BufReader::with_capacity(1, &bytes[1..]);
+        let mut line = Line::default();
+        line.key(bytes[0], &mut input).unwrap();
+        assert_eq!(line.text(), expected);
+        assert_eq!(input.fill_buf().unwrap(), &bytes[bytes.len() - 1..]);
     }
 }
 
@@ -910,8 +949,8 @@ fn edit_line<W: Write + IsTerminal>(
             continue;
         }
         // Long pasted tokens are generally ASCII. Keep that path linear.
-        let (width, cursor) = if !escaped && matches!(first,32..=126 | 194..=244) {
-            let added = if first >= 240 { 2 } else { 1 };
+        let (width, cursor) = if !escaped && matches!(first, 32..=126 | 128..=255) {
+            let added = if line.value.len() == before + 4 { 2 } else { 1 };
             (masked + added, position + added)
         } else {
             (

@@ -127,7 +127,14 @@ async function drive(binary:string,full:boolean){
           await child.stdin.flush();
           await Bun.sleep(750);
           child.stdin.write("ed\r");
-        }else child.stdin.write("http://localhost/?error=access_denid\x1b[De\r");
+        }else{
+          // Backspace immediately after a partial character corrects the
+          // paste without swallowing the key or ending the redirect prompt.
+          child.stdin.write(Buffer.from([0xf0,0x9f]));
+          await child.stdin.flush();
+          await Bun.sleep(100);
+          child.stdin.write("\x7fhttp://localhost/?error=access_denid\x1b[De\r");
+        }
         await child.stdin.flush();
       }
     }
