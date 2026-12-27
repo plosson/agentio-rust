@@ -109,6 +109,10 @@ enum Startup<'a> {
     Pair(Option<&'a str>),
 }
 impl Worker {
+    fn matches(&self, credentials: &Value) -> bool {
+        credentials["sessionId"] == self.storage && fingerprint(credentials) == self.key
+    }
+
     // Send EOF to all workers before waiting for any one of them. On
     // revocation, kill outstanding operations without waiting for a reply.
     // Drop rejects queued requests and terminates any worker that hangs.
@@ -292,7 +296,7 @@ impl Worker {
         }
     }
 
-    fn poll(&mut self, id: &str, data: &Value, token: &str) {
+    fn poll(&mut self, data: &Value, token: &str, pending: &HashMap<String, Pending>) {
         if let Some(deadline) = self.probe.take() {
             let result = match self.answers.try_recv() {
                 Ok(reply) => reply.map(|(v, _)| status(&v, false)),
@@ -327,7 +331,7 @@ impl Worker {
                 && let Some(value) = &snapshot
             {
                 let job = self.queue.remove(index).unwrap();
-                let result = if job.authorized(id, data, token) {
+                let result = if job.authorized(self, data, token, pending) {
                     Ok((value.clone(), None))
                 } else {
                     Err(denied())
@@ -349,7 +353,7 @@ impl Worker {
                     return;
                 }
             };
-            let result = if job.authorized(id, data, token) {
+            let result = if job.authorized(self, data, token, pending) {
                 result
             } else {
                 Err(denied())
@@ -367,7 +371,7 @@ impl Worker {
             }
         }
         while let Some(job) = self.queue.pop_front() {
-            if !job.authorized(id, data, token) {
+            if !job.authorized(self, data, token, pending) {
                 job.finish(Err(denied()));
                 continue;
             }
@@ -469,6 +473,7 @@ fn binary_worker_replies() {
 }
 
 struct Operation {
+    profile: String,
     audit: Option<Audit>,
     op: String,
     params: Value,
@@ -482,7 +487,17 @@ struct Job {
     permit: Arc<()>,
 }
 impl Job {
-    fn authorized(&self, id: &str, data: &Value, token: &str) -> bool {
+    fn authorized(
+        &self,
+        worker: &Worker,
+        data: &Value,
+        token: &str,
+        pending: &HashMap<String, Pending>,
+    ) -> bool {
+        let id = self.command.profile.as_str();
+        if pending.contains_key(id) || !worker.matches(&data["credentials"][SERVICE][id]) {
+            return false;
+        }
         let Ok(Some(entry)) = crate::profiles::named(data, SERVICE, id) else {
             return false;
         };
@@ -636,7 +651,7 @@ impl Sessions {
         self.failed.remove(id);
         self.outcomes.remove(id);
         let pairing = self.pending.remove(id);
-        let worker = self.active.remove(id);
+        let worker = self.detach(id, to, &store.data);
         // Never log out or unlink a store still referenced by another
         // profile, including old imports with duplicated credentials.
         let remove = old.filter(|old| {
@@ -650,10 +665,12 @@ impl Sessions {
         if worker.is_none() && pairing.is_none() && remove.is_none() {
             return Ok(());
         }
-        let storage = worker
-            .as_ref()
-            .map(|w| w.storage.clone())
-            .or_else(|| pairing.as_ref().and_then(Pending::closing_storage));
+        let storage = worker.as_ref().map(|w| w.storage.clone()).or_else(|| {
+            pairing
+                .as_ref()
+                .and_then(Pending::closing_storage)
+                .map(str::to_owned)
+        });
         let home = store.home.clone();
         let id = id.to_owned();
         let json = self.json;
@@ -739,8 +756,8 @@ impl Sessions {
     }
     pub fn poll(&mut self, data: Option<&Value>) {
         if let Some(data) = data {
-            for (id, w) in &mut self.active {
-                w.poll(id, data, &self.token)
+            for w in self.active.values_mut() {
+                w.poll(data, &self.token, &self.pending)
             }
         }
     }
@@ -761,12 +778,51 @@ impl Sessions {
             }
         }
     }
+    // Imported profiles can point at the same linked device. Keep one
+    // socket and queue, but never borrow access from the worker's owner.
+    fn owner(&self, id: &str, data: &Value) -> Option<String> {
+        if self.pending.contains_key(id) {
+            return None;
+        }
+        let c = &data["credentials"][SERVICE][id];
+        self.active
+            .iter()
+            .find_map(|(name, w)| w.matches(c).then(|| name.clone()))
+    }
+
+    // Leave a shared connection running for another profile when the
+    // current owner is removed or starts pairing a replacement.
+    fn detach(&mut self, id: &str, renamed: Option<&str>, data: &Value) -> Option<Worker> {
+        let worker = self.active.remove(id)?;
+        let next = items(&data["config"]["profiles"], SERVICE)
+            .iter()
+            .filter_map(vault::name)
+            .find(|&name| {
+                name != id
+                    && Some(name) != renamed
+                    && !self.pending.contains_key(name)
+                    && !self.active.contains_key(name)
+                    && worker.matches(&data["credentials"][SERVICE][name])
+            });
+        if let Some(name) = next {
+            self.active.insert(name.into(), worker);
+            return None;
+        }
+        Some(worker)
+    }
+
     fn inactive(&self, id: &str, data: &Value) -> (&'static str, &'static str) {
         let credentials = &data["credentials"][SERVICE][id];
         if self.pending.contains_key(id) {
             ("closed", "no session for this profile")
         } else if let Some(failure) = self.failed.get(id) {
             failure.reason.status()
+        } else if self
+            .active
+            .values()
+            .any(|w| credentials["sessionId"] == w.storage)
+        {
+            StartFailure::Mismatch.status()
         } else if credentials["storeKey"]
             .as_str()
             .is_some_and(|s| !s.is_empty())
@@ -778,7 +834,9 @@ impl Sessions {
         }
     }
     pub fn health(&mut self, id: &str, data: &Value) -> Result<Receiver<Result<Value>>> {
-        if let Some(worker) = self.active.get_mut(id) {
+        if let Some(owner) = self.owner(id, data)
+            && let Some(worker) = self.active.get_mut(&owner)
+        {
             return worker.probe();
         }
         let (state, detail) = self.inactive(id, data);
@@ -858,14 +916,14 @@ impl Sessions {
                     .take()
                     .map(|(job, _)| job)
                     .into_iter()
-                    .chain(w.queue.drain(..))
+                    .chain(std::mem::take(&mut w.queue))
                 {
-                    let result = if !job.authorized(id, d, &self.token) {
+                    let result = if !job.authorized(w, d, &self.token, &self.pending) {
                         Err(denied())
                     } else if job.command.op == "status" {
                         Ok((json!({"state":state,"detail":detail}), None))
                     } else {
-                        Err(inactive_error(id, state, detail))
+                        Err(inactive_error(&job.command.profile, state, detail))
                     };
                     job.finish(result);
                 }
@@ -897,6 +955,12 @@ impl Sessions {
                 && !self.active.contains_key(id)
                 && !self.failed.contains_key(id)
                 && !self.pending.contains_key(id)
+                && !self.active.values().any(|w| c["sessionId"] == w.storage)
+                && !self
+                    .pending
+                    .values()
+                    .filter_map(Pending::closing_storage)
+                    .any(|s| c["sessionId"] == s)
             {
                 match Worker::spawn(
                     home,
@@ -1000,7 +1064,7 @@ impl Sessions {
             };
             Audit::new(json, key, &format!("session.{label}"), SERVICE, &id)
         });
-        let Some(worker) = self.active.get_mut(&id) else {
+        let Some(owner) = self.owner(&id, data) else {
             let (state, detail) = self.inactive(id.as_str(), data);
             if action.is_none() {
                 return Ok((200, json!({"state":state,"detail":detail,"readOnly":ro})));
@@ -1011,6 +1075,7 @@ impl Sessions {
             }
             return Err(err);
         };
+        let worker = &self.active[&owner];
         let validation = if action.is_some() && !known {
             Err(Error(
                 "NOT_FOUND",
@@ -1037,8 +1102,9 @@ impl Sessions {
             return Err(Error("RATE_LIMITED", "Session busy".into()));
         }
         self.next = Some(Submission::Command(
-            id,
+            owner,
             Operation {
+                profile: id,
                 audit,
                 op: op.into(),
                 params: b,

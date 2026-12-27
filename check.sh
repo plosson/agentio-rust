@@ -117,6 +117,7 @@ run_dev bun tests/prompt-terminal.ts
 run_dev bun tests/session-status.ts
 run_dev bun tests/whatsapp-cli.ts
 run_dev bun tests/session-api.ts
+run_dev bun tests/session-shared.ts
 run_dev sh tests/sessions.sh
 run_dev bun tests/daemon.ts
 run_dev bun tests/admin-profiles.ts

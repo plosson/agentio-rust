@@ -68,10 +68,10 @@ enum Phase {
 }
 
 impl Pending {
-    pub(super) fn closing_storage(&self) -> Option<String> {
+    pub(super) fn closing_storage(&self) -> Option<&str> {
         self.retiring
             .as_ref()
-            .map(|(worker, _)| worker.storage.clone())
+            .map(|(worker, _)| worker.storage.as_str())
     }
     // A replacement uses a new store. Wait for the previous worker to
     // finish before publishing any pairing material or reusing its files.
@@ -415,7 +415,7 @@ impl Sessions {
             let replacing = items(&data["config"]["profiles"], SERVICE)
                 .iter()
                 .any(|e| vault::name(e) == Some(id));
-            let retiring = self.active.remove(id).and_then(|worker| {
+            let retiring = self.detach(id, None, data).and_then(|worker| {
                 audit::session(self.json, SERVICE, id, "stopped");
                 worker
                     .begin_stop(true)
