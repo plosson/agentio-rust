@@ -617,6 +617,12 @@ pub(super) fn playlist(ctx: &Context, api: &Api) -> Result<()> {
         } else {
             format!("Unfollow playlist \"{name}\"? (Spotify cannot truly delete playlists)")
         };
+        // Reading the URI list drained stdin. Bun prints the prompt, then
+        // exits without an answer. Never reuse playlist data as consent.
+        if op == "replace" && a.pos[1..] == ["-"] {
+            eprint!("{question} (y/n): ");
+            return Ok(());
+        }
         if !crate::cli::confirm(&question)? {
             eprintln!("Cancelled");
             return Ok(());

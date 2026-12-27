@@ -30,6 +30,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(u.pathname==="/me/player/devices"){
     return Response.json({devices:mode==="lost"&&attempt>0?devices.slice(2):devices});
   }
+  if(u.pathname==="/playlists/mix")return Response.json({id:"mix",name:"Road trip",uri:"spotify:playlist:mix"});
+  if(u.pathname==="/playlists/mix/items")return Response.json({snapshot_id:"changed"});
   attempt++;
   if(mode==="lost"&&attempt===2)return Response.json({error:{reason:"NO_ACTIVE_DEVICE"}},{status:404});
   if(mode==="premium")return Response.json({error:{reason:"PREMIUM_REQUIRED"}},{status:403});
@@ -53,7 +55,7 @@ try{
   let count=0;
   async function check(command:string[],writes:number,scenario="",input=""){
     mode=scenario;
-    const args=["spotify",...(command[0]==="account"?[]:["player"]),...command];
+    const args=["spotify",...(["account","playlist"].includes(command[0])?[]:["player"]),...command];
     async function run(native:boolean){
       writeFileSync(vault,seed);
       calls.length=attempt=0;
@@ -91,6 +93,20 @@ try{
     const playback=expected.calls.filter(c=>c.path!=="/token");
     const sent=playback.filter(c=>c.method!=="GET");
     assert.equal(sent.length,writes);
+    if(command[0]==="playlist"){
+      assert.equal(expected.status,0);
+      assert.equal(playback[0].path,"/playlists/mix");
+      assert.equal(playback.length,1+writes);
+      if(!command.includes("--yes"))assert.match(expected.err,/Road trip.*\(y\/n\): /);
+      if(writes){
+        if(command[1]==="replace"){
+          assert.equal(sent[0].method,"PUT");
+          assert.deepEqual(JSON.parse(sent[0].body).uris,command.includes("-")?[song,episode]:[song]);
+        }else assert.equal(sent[0].method,"DELETE");
+      }
+      count++;
+      return;
+    }
     if(command.includes("viewer")||command[0]==="volume"||(!writes&&command[0]==="queue")){
       assert.deepEqual(playback,[]);
     }
@@ -112,6 +128,15 @@ try{
     if(mode==="retry")assert.deepEqual(playback.at(-1),playback.at(-2));
     assert.equal(expected.status===0,writes>0&&!["lost","premium"].includes(mode),args.join(" ")+expected.err);
     count++;
+  }
+  const mix = "spotify:playlist:mix";
+  for(const action of [["replace",mix,song],["delete",mix]]){
+    for(const [input,writes] of [["",0],["no\nyes\n",0],["yes",0],["y\n",1],[" YES \r\n",1]] as const){
+      await check(["playlist",...action,"--profile","demo"],writes,"",input);
+    }
+  }
+  for(const yes of [false,true]){
+    await check(["playlist","replace",mix,"-","--profile","demo",...(yes?["--yes"]:[])],Number(yes),"",song+"\r\n"+episode+"\n");
   }
   for(const [name] of imported){
     for(const op of ["account","devices"])await check([op,"--profile",name,"--json"],0,"imported");
@@ -136,5 +161,5 @@ try{
     await check([command,arg,"--profile","demo"],0);
   }
   await check(["play",song,"--position","bad","--profile","demo"],0);
-  console.log(count+" Spotify playback, profile routing and device failure comparisons passed");
+  console.log(count+" Spotify playback, playlist confirmation, profile routing and device failure comparisons passed");
 }finally{server.stop(true);rmSync(home,{recursive:true,force:true})}
