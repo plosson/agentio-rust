@@ -387,14 +387,15 @@ impl RedirectInput {
         }
         let mut stdin = input.lock();
         let bytes = stdin.fill_buf()?;
-        // Leave subsequent answers in the buffer, accepting CR, LF and CRLF.
+        // Bun closes this readline question at the first line ending. Drop
+        // the rest of this read so a multiline paste cannot answer a later
+        // prompt. Do not flush stdin, which may already have a new answer.
+        let read = bytes.len();
         let end = bytes.iter().position(|b| matches!(b, b'\r' | b'\n'));
-        let n = end.map_or(bytes.len(), |i| {
-            i + 1 + usize::from(bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n'))
-        });
+        let n = end.map_or(read, |i| i + 1);
         if let Some(editor) = self.terminal.as_mut() {
             let event = editor.feed(&bytes[..n])?;
-            stdin.consume(n);
+            stdin.consume(read);
             match event {
                 PromptEvent::Pending => return Ok(None),
                 PromptEvent::Submitted(answer) => self.pasted.extend_from_slice(answer.as_bytes()),
@@ -406,7 +407,7 @@ impl RedirectInput {
             }
         } else {
             self.pasted.extend_from_slice(&bytes[..n]);
-            stdin.consume(n);
+            stdin.consume(read);
             if self.pasted.len() > 64 * 1024 {
                 return Err(invalid("Redirect URL too long"));
             }

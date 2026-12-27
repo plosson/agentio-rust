@@ -93,6 +93,29 @@ function authorization(url:string){
   u.searchParams.sort();
   return [u.origin+u.pathname,Object.fromEntries(u.searchParams)];
 }
+async function chooseSite(child:Bun.Subprocess<"pipe","pipe","pipe">,index:number){
+  let out="",step=0;
+  try{
+    for await(const part of child.stdout.pipeThrough(new TextDecoderStream())){
+      out+=part;
+      if(step===0&&out.includes("Redirect URL (or code):")){
+        step++;
+        await Bun.sleep(75);
+        // An extra pasted Enter must not select the default site.
+        child.stdin.write("fixture-code\r\r");
+        await child.stdin.flush();
+      }
+      if(step===1&&out.includes("Second (https://second.example.org)")){
+        step++;
+        await Bun.sleep(75);
+        child.stdin.write(index===1?"\x1b[B\r":"\r");
+        await child.stdin.flush();
+      }
+    }
+    assert.equal(step,2,out.slice(-350));
+    return out;
+  }finally{if(step!==2)child.kill()}
+}
 async function check(svc:string,op:string,scenario=""){
   mode=scenario;
   const tty=mode==="tty";
@@ -150,10 +173,10 @@ async function check(svc:string,op:string,scenario=""){
   const child=Bun.spawn(tty?["script","-qec",args.join(" "),"/dev/null"]:args,{
     env:{...process.env,AGENTIO_ATLASSIAN_CLIENT_ID:app.clientId,AGENTIO_ATLASSIAN_CLIENT_SECRET:app.clientSecret,
       ATL_INPUT:JSON.stringify(c),ATL_SERVICE:svc,ATL_OP:op,ATL_BASE:origin()},
-    stdin:op==="setup"||op==="renew"?Buffer.from("fixture-code\n"+(tty?"\x1b[B\n":"")):"ignore",
+    stdin:tty?"pipe":op==="setup"||op==="renew"?Buffer.from("fixture-code\n"):"ignore",
     stdout:"pipe",stderr:"pipe",timeout:10000
   });
-  const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+  const [code,out,err]=await Promise.all([child.exited,tty?chooseSite(child,1):new Response(child.stdout).text(),new Response(child.stderr).text()]);
   assert.equal(code,0,err+out);
   const result=out.match(/RESULT ([^\r\n]+)/);
   assert(result,err+out);
@@ -263,12 +286,29 @@ try{
     const switched=await run("switch",renew);
     const second=await stored(sites[1]);
     assert.deepEqual(second.profiles,first.profiles);
-    return {add,first,rejected,original,switched,second,current:await list("b")};
+    const current=await list("b");
+    // Run both real CLI prompts and read the chosen site back from disk.
+    writeFileSync(vault,empty);
+    const interactive=[];
+    for(const index of [1,0]){
+      mode="tty";
+      calls.length=0;
+      const args=index===1?[service,"profile","add","--profile","demo","--read-only"]:
+        ["profile","reauth",service,"demo","--no-browser"];
+      const cmd=native?[process.env.RUST_TEST_BIN!,"--exact","atlassian::comparison::signin_cli","--ignored","--nocapture"]:
+        ["bun","--preload","./tests/atlassian-signin-preload.ts","../src/index.ts",...args];
+      const child=Bun.spawn(["script","-qec",cmd.join(" "),"/dev/null"],{
+        env:{...env,ATL_ARGS:JSON.stringify(args),TERM:"xterm"},stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:10000});
+      const transcript=await chooseSite(child,index);
+      assert.equal(await child.exited,0,transcript.slice(-350));
+      interactive.push({saved:await stored(sites[index]),requests:calls.splice(0)});
+    }
+    return {add,first,rejected,original,switched,second,current,interactive};
   }
   for(const service of ["jira","confluence"]){
     const expected=await workflow(service,false);
     assert.deepEqual(await workflow(service,true),expected);
-    count+=5;
+    count+=7;
   }
 }finally{rmSync(home,{recursive:true,force:true})}
 broken.stop();

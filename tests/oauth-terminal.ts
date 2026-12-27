@@ -25,6 +25,9 @@ export default {apiVersion:1,id:"example",displayName:"Example",description:"Ter
 };
 `);
 const cases=[
+  // Only an answer sent after the account prompt may name the account.
+  ["pipe","code\r\nunintended\n","code"],
+  ["multiline","code\runintended\r","code"],
   ["undo","codeX\x1f\r","code"],
   ["redo","code\x1f\x1e\r","code"],
   ["mid","ac\x1b[Db\r","abc"],
@@ -48,10 +51,14 @@ function terminal(cli:string,extra:Record<string,string>={}){
 }
 async function run(binary:string,[name,keys,expected]:readonly [string,string,string]){
   const profile=(binary===rust?"native-":"reference-")+name;
-  const child=terminal(binary+" example profile add --no-browser --profile "+profile);
+  const command=binary+" example profile add --no-browser --profile "+profile;
+  const piped=name==="pipe";
+  const child=piped?Bun.spawn(command.split(" "),{
+    env,stdin:"pipe",stdout:"pipe",stderr:"pipe",timeout:9000
+  }):terminal(command);
   let transcript="",stage=0;
   try{
-    for await(const chunk of child.stdout.pipeThrough(new TextDecoderStream())){
+    for await(const chunk of (piped?child.stderr:child.stdout).pipeThrough(new TextDecoderStream())){
       transcript+=chunk;
       if(!stage&&transcript.includes("Redirect URL (or code):")){
         stage=1;
@@ -79,7 +86,7 @@ async function run(binary:string,[name,keys,expected]:readonly [string,string,st
       if(stage===1&&transcript.includes("Account label")){
         stage=2;
         await Bun.sleep(70);
-        child.stdin.write("account\r");
+        child.stdin.write(piped?"account\n":"account\r");
         await child.stdin.flush();
       }
     }
@@ -128,5 +135,5 @@ try{
   // Keep the Rust decoder scoped to the redirect being edited.
   await run(rust,["partial","","returned"]);
   for(const full of [false,true])assert.deepEqual(await drive(rust,full),await drive(reference,full));
-  console.log(cases.length+" OAuth terminal comparisons, 2 Drive scope comparisons and incomplete UTF-8 isolation passed");
+  console.log(cases.length+" OAuth input comparisons, 2 Drive scope comparisons and incomplete UTF-8 isolation passed");
 }finally{rmSync(home,{recursive:true,force:true})}
