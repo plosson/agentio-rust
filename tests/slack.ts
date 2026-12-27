@@ -109,6 +109,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   assert.equal(req.headers.get("authorization"),hook?null:"Bearer "+token);
   if(hook)return new Response(mode?"invalid_payload":"ok",{status:mode?400:200});
   const ok=(data={})=>{
+    if(mode==="large-nested:"+method){
+      const large="x".repeat(32*1024*1024);
+      const copy=structuredClone(data) as any;
+      if(method==="files.info")copy.file.shares={private:large};
+      if(method==="conversations.history")copy.messages[0].files[0].shares={private:large};
+      if(method==="users.list")copy.members[0].profile.fields={custom:large};
+      if(method==="conversations.create")copy.channel.properties={extra:large};
+      return Response.json({ok:true,...copy});
+    }
     if(mode==="large-file-info"&&method==="files.info")
       return Response.json({ok:true,extra:"x".repeat(32*1024*1024),...data});
     if(mode.startsWith("extra:")){
@@ -366,6 +375,12 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
 }
 const exportRange=["--since","2024-01-01","--until","2024-01-02","--channel","C01"];
 const fileArgs=["download","F000001","--json","--out",folder];
+await compare(fileArgs,"large-nested:files.info");
+assert.deepEqual(readFileSync(folder+"/report.bin"),Buffer.from([0,2,4,255,1]));
+await compare(["attachments",...exportRange,"--out",folder,"--json"],"large-nested:conversations.history");
+await compare(["users","list","--json"],"large-nested:users.list");
+await compare(["channels","create","new","--purpose","team","--json"],"large-nested:conversations.create");
+assert.deepEqual(calls.map(c=>c[0]),["conversations.create","conversations.setPurpose"]);
 for(const scenario of ["extra:deep","extra:split","extra:number"]){
   for(const args of [fileArgs,["canvases","list","--json"],["canvases","list","--channel","C01","--json"],
     ["users","list","--json"],["users","get","U01","--json"],["users","get","bob@example.org","--json"],

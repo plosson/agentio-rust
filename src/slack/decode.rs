@@ -200,12 +200,11 @@ pub(super) fn response(body: &mut ureq::Body, method: &str, status: u16) -> Opti
         return crate::services::response::receipt(body, LIMIT, "Slack", fields);
     }
     let fields = read_fields(method);
-    let names = fields
-        .unwrap_or_default()
-        .iter()
-        .map(|(key, _)| *key)
-        .collect::<Vec<_>>();
-    let bytes = crate::services::response::read(body, LIMIT, "Slack", &names).ok()?;
+    let bytes = match fields {
+        Some(fields) => crate::services::response::read_fields(body, LIMIT, "Slack", fields),
+        None => crate::services::response_bytes(body, LIMIT, "Slack"),
+    }
+    .ok()?;
     // Bun fetch parses a zero-length HTTP body as null. No-content
     // responses have no body reader, so JSON parsing fails instead.
     if bytes.is_empty() && !matches!(status, 204 | 205 | 304) {

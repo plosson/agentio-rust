@@ -66,6 +66,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   }
   if(mode==="message-number")return new Response('{"error":{"message":[1e400,-1e999,"refresh"]}}',{status:400});
   if(mode==="message-split")return new Response('{"error":{"message":"First\\udfff last"}}',{status:400});
+  if(mode==="large-nested"){
+    const metadata="x".repeat(32*1024*1024);
+    if(path==="/playlists/mix")return Response.json({...playlist,tracks:{total:42,items:[{metadata}]}});
+    return Response.json({items:[{...track,album:{...track.album,metadata}}],total:1});
+  }
   if(mode==="large-catalog"){
     const details=path==="/playlists/mix"?playlist:{items:[track],total:1};
     return Response.json({extra:"x".repeat(32*1024*1024),...details});
@@ -412,6 +417,8 @@ async function checkValidation(){
   }
 }
 try{
+  await check(["get",playlist.uri,"--json"],"large-nested");
+  await check(["top","tracks","--json"],"large-nested");
   await check(["get",playlist.uri,"--json"],"large-catalog");
   await check(["top","tracks","--json"],"large-catalog");
   await check(["playlist","dedupe",playlist.uri],"playlist-pages");

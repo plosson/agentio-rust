@@ -167,8 +167,7 @@ impl Api<'_> {
             const LIMIT: u64 = 32 * 1024 * 1024;
             let bytes = match &shape {
                 Some(services::fields::Shape::Object(fields)) => {
-                    let names: Vec<_> = fields.iter().map(|(key, _)| *key).collect();
-                    response::read_object(response.body_mut(), LIMIT, "Spotify", &names)?
+                    response::read_fields(response.body_mut(), LIMIT, "Spotify", fields)?
                 }
                 Some(services::fields::Shape::Acknowledgement) => {
                     response::read_object(response.body_mut(), LIMIT, "Spotify", &[])?

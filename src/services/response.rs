@@ -5,7 +5,7 @@ use crate::{
     cli::{Error, Result},
     services,
 };
-use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use std::io::{BufReader, Read};
 use zeroize::Zeroizing;
@@ -31,6 +31,27 @@ pub(crate) fn read_object(
     limit: u64,
     source: &str,
     fields: &[&str],
+) -> Result<Bytes> {
+    read_selected(body, limit, source, Pick::Named(fields))
+}
+
+/// Apply the same nested selection as Shape::read before enforcing the
+/// retained-data budget. A single selected page can contain huge unused
+/// fields on its rows, even if the outer envelope has no extra fields.
+pub(crate) fn read_fields(
+    body: &mut ureq::Body,
+    limit: u64,
+    source: &str,
+    fields: Selection,
+) -> Result<Bytes> {
+    read_selected(body, limit, source, Pick::Object(fields))
+}
+
+fn read_selected(
+    body: &mut ureq::Body,
+    limit: u64,
+    source: &str,
+    fields: Pick<'_>,
 ) -> Result<Bytes> {
     // Bound the decoded wire data as well as the projected object. A single
     // selected string or field name can allocate before its length is known.
@@ -69,8 +90,7 @@ pub(crate) fn receipt(
     source: &str,
     fields: Selection,
 ) -> Option<serde_json::Value> {
-    let names: Vec<_> = fields.iter().map(|(key, _)| *key).collect();
-    let bytes = read(body, limit, source, &names).ok()?;
+    let bytes = read_fields(body, limit, source, fields).ok()?;
     if bytes.is_empty() {
         return Some(serde_json::Value::Null);
     }
@@ -80,45 +100,137 @@ pub(crate) fn receipt(
         .ok()
 }
 
+#[derive(Clone, Copy)]
+enum Pick<'a> {
+    Named(&'a [&'a str]),
+    Object(Selection),
+    Rows(Selection),
+    Whole,
+}
+
+impl Pick<'_> {
+    fn field(self, key: &str) -> Option<Self> {
+        match self {
+            Self::Named(names) => names.contains(&key).then_some(Self::Whole),
+            Self::Object(fields) => {
+                fields
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, shape)| match shape {
+                        Shape::Object(inner) => Self::Object(inner),
+                        Shape::Rows(inner) => Self::Rows(inner),
+                        _ => Self::Whole,
+                    })
+            }
+            // Preserve a wrong-shaped collection for normal validation.
+            Self::Rows(_) | Self::Whole => Some(Self::Whole),
+        }
+    }
+}
+
 struct Fields<'a> {
-    names: &'a [&'a str],
+    pick: Pick<'a>,
     limit: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for Fields<'_> {
+    type Value = Bytes;
+
+    fn deserialize<D: Deserializer<'de>>(self, decoder: D) -> std::result::Result<Bytes, D::Error> {
+        if matches!(self.pick, Pick::Whole) {
+            // Preserve numeric spelling and UTF-16 escapes on selected leaves.
+            let value: Box<RawValue> = serde::Deserialize::deserialize(decoder)?;
+            let text: Box<str> = value.into();
+            return Ok(Bytes::new(text.into_string().into_bytes()));
+        }
+        decoder.deserialize_any(self)
+    }
+}
+
+fn append<E: serde::de::Error>(
+    out: &mut Bytes,
+    value: Bytes,
+    limit: usize,
+) -> std::result::Result<(), E> {
+    if value.len() >= limit.saturating_sub(out.len()) {
+        return Err(E::custom("selected data exceeds limit"));
+    }
+    out.extend_from_slice(&value);
+    Ok(())
 }
 
 impl<'de> Visitor<'de> for Fields<'_> {
     type Value = Bytes;
 
     fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
-        out.write_str("a provider response object")
+        out.write_str("a provider response object or collection")
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<Bytes, M::Error> {
         let mut out = Bytes::new(vec![b'{']);
         while let Some(key) = map.next_key::<String>()? {
-            if !self.names.contains(&key.as_str()) {
+            let Some(pick) = self.pick.field(&key) else {
                 map.next_value::<IgnoredAny>()?;
                 continue;
-            }
-            // Preserve explicit nulls, numeric spelling and duplicate-key order.
-            let value = map.next_value::<Box<RawValue>>()?;
+            };
             if out.len() > 1 {
                 out.push(b',');
             }
             serde_json::to_writer(&mut *out, &key).map_err(serde::de::Error::custom)?;
             out.push(b':');
-            if value.get().len() >= self.limit.saturating_sub(out.len()) {
-                return Err(serde::de::Error::custom("selected data exceeds limit"));
-            }
-            out.extend_from_slice(value.get().as_bytes());
+            let value = map.next_value_seed(Fields {
+                pick,
+                limit: self.limit.saturating_sub(out.len()),
+            })?;
+            append(&mut out, value, self.limit)?;
         }
         out.push(b'}');
         Ok(out)
     }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> std::result::Result<Bytes, S::Error> {
+        let mut out = Bytes::new(vec![b'[']);
+        let pick = match self.pick {
+            Pick::Rows(fields) => Pick::Object(fields),
+            _ => Pick::Whole,
+        };
+        while let Some(value) = seq.next_element_seed(Fields {
+            pick,
+            limit: self.limit.saturating_sub(out.len()),
+        })? {
+            if out.len() > 1 {
+                out.push(b',');
+            }
+            append(&mut out, value, self.limit)?;
+        }
+        out.push(b']');
+        Ok(out)
+    }
+
+    // Keep nulls and unexpected scalar types distinct from missing fields.
+    fn visit_unit<E>(self) -> std::result::Result<Bytes, E> {
+        Ok(Bytes::new(b"null".to_vec()))
+    }
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> std::result::Result<Bytes, E> {
+        serde_json::to_vec(value).map(Bytes::new).map_err(E::custom)
+    }
+    fn visit_bool<E>(self, value: bool) -> std::result::Result<Bytes, E> {
+        Ok(Bytes::new(value.to_string().into_bytes()))
+    }
+    fn visit_u64<E>(self, value: u64) -> std::result::Result<Bytes, E> {
+        Ok(Bytes::new(value.to_string().into_bytes()))
+    }
+    fn visit_i64<E>(self, value: i64) -> std::result::Result<Bytes, E> {
+        Ok(Bytes::new(value.to_string().into_bytes()))
+    }
+    fn visit_f64<E>(self, value: f64) -> std::result::Result<Bytes, E> {
+        Ok(Bytes::new(value.to_string().into_bytes()))
+    }
 }
 
-fn project(input: impl Read, names: &[&str], limit: usize) -> serde_json::Result<Bytes> {
+fn project(input: impl Read, pick: Pick<'_>, limit: usize) -> serde_json::Result<Bytes> {
     let mut decoder = serde_json::Deserializer::from_reader(input);
-    let data = (&mut decoder).deserialize_map(Fields { names, limit })?;
+    let data = (&mut decoder).deserialize_map(Fields { pick, limit })?;
     decoder.end()?;
     Ok(data)
 }
@@ -143,4 +255,37 @@ fn oversized_responses_require_a_complete_object_and_bounded_fields() {
         assert!(extract(&format!("{prefix}{tail}")).is_err());
     }
     assert!(extract(&format!(r#"{{"id":1,"extra":"{}"}}"#, "x".repeat(130))).is_err());
+}
+
+#[test]
+fn nested_projection_keeps_rows_and_checks_the_complete_envelope() {
+    use Shape::{Keep, Object, Rows};
+    const FIELDS: Selection = &[
+        (
+            "files",
+            Rows(&[("id", Keep), ("owner", Object(&[("name", Keep)]))]),
+        ),
+        ("cursor", Keep),
+    ];
+    let read = |s: &str| {
+        let mut body = ureq::Body::builder().data(s.as_bytes().to_vec());
+        read_fields(&mut body, 128, "Slack", FIELDS)
+    };
+    let padding = "x".repeat(145);
+    let response = format!(
+        r#"{{"files":[{{"owner":{{"extra":"{padding}","name":"Ada"}},"id":2,"id":1e2}},null,3,"x",false],"cursor":"more"}}"#
+    );
+    assert_eq!(
+        *read(&response).unwrap(),
+        br#"{"files":[{"owner":{"name":"Ada"},"id":2,"id":1e2},null,3,"x",false],"cursor":"more"}"#
+    );
+    assert!(read(&response.replace("extra", "name")).is_err());
+    assert!(read(&response.replace("Ada", "Ada\\x")).is_err());
+    assert!(read(&response.replace(&padding, &format!("{padding}\\x"))).is_err());
+    assert!(read(&format!("{response} null")).is_err());
+    assert!(read(&response[..response.len() - 1]).is_err());
+    let wrong = format!(r#"{{"extra":"{padding}","files":{{"unexpected":1}}}}"#);
+    assert_eq!(*read(&wrong).unwrap(), br#"{"files":{"unexpected":1}}"#);
+    let repeated = format!(r#"{{"files":[{}]}}"#, vec![r#"{"id":1}"#; 20].join(","));
+    assert!(read(&repeated).is_err());
 }
