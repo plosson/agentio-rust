@@ -1,3 +1,4 @@
+import {terminalGoogle} from "./google-terminal";
 import {nestedMetadata} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
@@ -23,6 +24,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     }
     assert.equal(form.get("code"),code);
     assert.equal(form.get("client_secret"),"test-secret");
+    if(scenario==="terminal-renew")return Response.json({access_token:"renewed-access",refresh_token:"renewed-refresh"});
     issued=Date.now();
     if(scenario==="chat-short-no-refresh")return Response.json({access_token:"new-access",expires_in:60});
     if(scenario==="chat-short"||scenario==="chat-denied")
@@ -44,6 +46,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     return Response.json({spaces:[]});
   }
   assert.equal(path,"/oauth2/v2/userinfo");
+  if(scenario==="terminal-renew"){
+    assert.equal(req.headers.get("authorization"),"Bearer renewed-access");
+    return Response.json({email:"renewed@example.org"});
+  }
   assert.equal(req.headers.get("authorization"),"Bearer new-access");
   lookup=Date.now();
   if(scenario==="slow")await Bun.sleep(400);
@@ -61,7 +67,7 @@ try{
   assert.equal(Bun.spawnSync(["./target/release/agentio","vault","init","--no-migrate"],{env}).exitCode,0);
   const vault=readFileSync(home+"/vault.path","utf8").trim();
   const entry={name:"demo",readOnly:true,description:"preserved"};
-  let count=0;
+  let count=0,terminal=0;
   for(const id of ["gmail","gdrive","gchat","gtasks","gcal","gdocs","gsheets","gslides","gscript"]){
     const snake=["gmail","gcal","gtasks"].includes(id);
     const original={custom:42,scope:"old",email:"old@example.org",...(snake
@@ -116,6 +122,10 @@ try{
       assert.equal(grant[snake?"refresh_token":"refreshToken"],scenario==="no-refresh"?undefined:"new-refresh");
       return {status,out,err,grant};
     }
+    terminal+=await terminalGoogle(id,env,vault,standard,code,renew=>{
+      scenario=renew?"terminal-renew":"success";
+      return calls=[];
+    });
     const cases=["gmail","gdrive","gchat"].includes(id)?[...errors,"success","no-refresh","slow","typed-email","deep-account","deep-grant"]:["success","no-refresh"];
     for(scenario of cases){
       const expected=await run(false);
@@ -143,5 +153,6 @@ try{
       assert.match(result.err,/Invalid userinfo response/);
     }
   }
+  console.log(terminal+" Google terminal callback and encrypted vault comparisons passed");
   console.log(count+" Google CLI setup, renewal and encrypted vault comparisons passed");
 }finally{server.stop(true);rmSync(home,{recursive:true,force:true})}

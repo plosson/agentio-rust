@@ -73,6 +73,8 @@ The suites below run with local test accounts, temporary vaults and simulated pr
 | Falco, Higgsfield, Jev, Picsi, Revolut and Slack | [Falco](../tests/falco-auth.ts), [Higgsfield](../tests/higgsfield.ts), [Jev](../tests/jev.ts), [Picsi](../tests/picsi.ts), [Revolut](../tests/revolut-cli.ts), [Slack](../tests/slack.ts) |
 | Secrets, SQL and WhatsApp | [Secrets profiles](../tests/profiles.ts), [SQL setup](../tests/sql-setup.ts), [Simulated WhatsApp pairing](../tests/sessions.sh) |
 
+[Google terminal sign-in](../tests/google-terminal.ts) runs both CLIs in a Docker pseudo-terminal. For each of the nine Google services it follows the printed callback address, compares requested scopes and the browser confirmation page, then decrypts the saved test vault. A second CLI process renews the profile with a different simulated email address and refresh token. The check verifies that the profile keeps its original name and access level. It covers both Drive access choices and the Chat OAuth menu. The token exchange and account lookup use local servers.
+
 [Atlassian sign-in](../tests/atlassian-auth.ts) runs Jira and Confluence profile setup with simulated OAuth responses and a disposable encrypted vault. Each CLI invocation starts a new process. The comparison checks that denied reauthentication leaves the vault unchanged, then switches sites under the same read-only profile. It verifies the site and authorization header used by `jira projects` and `confluence spaces` before and after the switch.
 
 ### Dashboard status
