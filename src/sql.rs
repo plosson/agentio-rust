@@ -375,6 +375,8 @@ fn adapter(scheme: &str) -> &str {
 }
 
 async fn execute(url: &str, query: &str, readonly: bool, limit: usize) -> Result<(Rows, usize)> {
+    let normalized = connection::driver_url(url);
+    let url = normalized.as_ref();
     let (scheme, address) = if url == ":memory:" {
         ("sqlite", url)
     } else {
@@ -482,7 +484,8 @@ fn interactive_url() -> Result<String> {
 // Setup may surface a driver diagnostic, but the connection URL is a
 // secret. Never interpolate parser errors or an unparsed authority.
 fn connection_detail(raw: &str, error: Error) -> String {
-    let Ok(url) = url::Url::parse(raw) else {
+    let normalized = connection::driver_url(raw);
+    let Ok(url) = url::Url::parse(&normalized) else {
         // Anonymous SQLite URLs like sqlite://:memory: have no parseable authority.
         if raw.split_once(':').is_some_and(|(scheme, _)| {
             scheme.eq_ignore_ascii_case("sqlite") || scheme.eq_ignore_ascii_case("file")
@@ -493,7 +496,7 @@ fn connection_detail(raw: &str, error: Error) -> String {
                 .unwrap_or(&error.1)
                 .replace(raw, "[connection url]");
         }
-        return if raw.contains("://") {
+        return if normalized.contains("://") {
             "Invalid URL".into()
         } else {
             "Failed to connect to [connection url]:5432".into()
@@ -557,8 +560,11 @@ pub fn setup(a: &Args) -> Result<crate::profiles::SetupResult> {
         setup::ask(&json!({"label":"Connection URL","kind":"secret"}))?
     };
     eprintln!("\nValidating connection...");
+    // A bare user:password@host looks like an opaque URL whose path
+    // starts with the password. Never use that path as a profile label.
     let display = url::Url::parse(&url)
         .ok()
+        .filter(|uri| !uri.cannot_be_a_base() || !uri.path().contains('@'))
         .and_then(|uri| {
             let user = connection::decode(uri.username())?;
             let host = uri.host_str().unwrap_or("localhost");

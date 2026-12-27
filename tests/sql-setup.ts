@@ -61,9 +61,16 @@ try{
   console.log("Matched SQL URI validation for setup, imported queries and status");
   const cases=["","   ",":memory:","sqlite::memory:","sqlite://:memory:",
     "sqlite://"+root+"/absent/fail.db","not-a-url",
+    "localhost:1/test","127.0.0.1:1/db","localhost:bad/db","/tmp/demo.db",
+    "localhost:1/db?connect_timeout=bad","127.0.0.1:1/db?port=0",
     "postgres://demo:fake%40secret@127.0.0.1:bad/db",
     ...["postgres","postgresql","mysql","mysql2","MYSQL2"].map(s=>s+"://demo:fake%40secret@127.0.0.1:1/db"),
     "sqlite://"+root+"/demo.db","file://"+root+"/demo.db"];
+  // A shorthand URI can look like a scheme followed by a password.
+  // Never expose it in the displayed name, even if connection fails.
+  const hidden=run(rust,["sql","profile","add"],"demo:fake%40secret@127.0.0.1:1/db");
+  assert.equal(hidden.status,2);
+  assert.match(hidden.err,/Failed to connect to database: Failed to connect to 127.0.0.1:1/);
   // Use a closed loopback port. Invalid settings must win over the
   // connection error, and valid settings must reach the driver.
   let checked=0;
@@ -144,7 +151,7 @@ try{
     rmSync(file,{force:true});
     const actual=run(rust,add,url);
     assert.deepEqual(actual,expected);
-    if(url.endsWith("/demo.db")){
+    if(url==="sqlite://"+file||url==="file://"+file){
       assert.equal(actual.status,0);
       assert(existsSync(file));
       const id=actual.out.match(/Profile "(.+)" configured/)![1];

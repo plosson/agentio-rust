@@ -3,6 +3,23 @@ use super::*;
 use std::borrow::Cow;
 use url::Url;
 
+// The Bun SQL constructor treats a scheme-less authority as PostgreSQL.
+// SQLite also accepts a single colon before a file path or :memory:.
+// Normalize only for the driver. Store the original string in the vault.
+pub(super) fn driver_url(raw: &str) -> Cow<'_, str> {
+    if raw.trim().is_empty()
+        || raw == ":memory:"
+        || raw.contains("://")
+        || raw.split_once(':').is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("sqlite") || scheme.eq_ignore_ascii_case("file")
+        })
+    {
+        Cow::Borrowed(raw)
+    } else {
+        Cow::Owned(format!("postgres://{raw}"))
+    }
+}
+
 pub(super) struct Settings {
     pub timeout_ms: u64,
     pub port: Option<u16>,

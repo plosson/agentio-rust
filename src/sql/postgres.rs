@@ -16,7 +16,17 @@ pub(super) fn connect_options(raw: &str) -> Result<(sqlx::postgres::PgConnectOpt
     let mut url = url::Url::parse(raw)
         .map_err(|_| Error("API_ERROR", "Database connection or decoding failed".into()))?;
     super::tls::normalize(&mut url)?;
-    let settings = super::settings(&url)?;
+    let mut settings = super::settings(&url)?;
+    // SQLx otherwise looks up the operating-system account even when
+    // Bun would use postgres (for example in a minimal container).
+    if url.username().is_empty() && !settings.overrides.iter().any(|(key, _)| key == "user") {
+        let user = ["PGUSER", "USER"]
+            .into_iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|value| !value.is_empty())
+            .unwrap_or_else(|| "postgres".into());
+        settings.overrides.push(("user".into(), user));
+    }
     if let Some(port) = settings.port {
         url.set_port(Some(port))
             .map_err(|_| invalid("Invalid PostgreSQL port"))?;
