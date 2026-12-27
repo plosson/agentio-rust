@@ -299,8 +299,11 @@ impl<C: std::borrow::BorrowMut<SqliteConnection>> Archive<C> {
         } else {
             vec![]
         };
+        // The phone can send zero for a missing timestamp. Treat it as
+        // arrival time before sorting, trimming history or updating previews.
         let at = info["at"]
             .as_i64()
+            .filter(|at| *at > 0)
             .unwrap_or_else(|| whatsapp_rust::time::now_secs() as i64);
         info["at"] = json!(at);
         let outgoing = live && info["fromMe"] == true;
@@ -735,6 +738,41 @@ fn interrupted_history_import() -> Result<(), Failure> {
     assert_eq!(archive.canonical(lid)?, *chat);
     assert_eq!(archive.read_summary(chat)?["unread"], 42);
     assert_eq!(archive.messages(chat, 100)?.0.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn arrival_time_survives_retention_and_restart() -> Result<(), Failure> {
+    let file = history_tests::FixtureDb::new("arrival-time");
+    let key = "ef".repeat(32);
+    let mut archive = Archive::open_file(file.path(), &key)?;
+    let batch = imported_chat(100);
+    let chat = &batch.conversations[0].id;
+    history(&mut archive, &batch, "me")?;
+    let before = whatsapp_rust::time::now_secs() as i64;
+    for (id, at) in [("zero", 0), ("negative", -1)] {
+        archive.add(
+            chat,
+            json!({"id":id,"at":at,"fromMe":false,"sender":chat}),
+            &wa::Message::text(id),
+            true,
+        )?;
+    }
+    let after = whatsapp_rust::time::now_secs() as i64;
+    drop(archive);
+    let mut archive = Archive::open_file(file.path(), &key)?;
+    let rows = archive.messages(chat, 500)?.0;
+    assert_eq!(rows.len(), 100);
+    assert_eq!(rows[0]["at"], 3);
+    assert_eq!(rows[98]["id"], "zero");
+    assert_eq!(rows[99]["id"], "negative");
+    for row in &rows[98..] {
+        assert!((before..=after).contains(&row["at"].as_i64().unwrap()));
+    }
+    let summary = archive.read_summary(chat)?;
+    assert_eq!(summary["unread"], 44);
+    assert_eq!(summary["lastMessage"], "negative");
+    assert_eq!(summary["lastMessageAt"], rows[99]["at"]);
     Ok(())
 }
 

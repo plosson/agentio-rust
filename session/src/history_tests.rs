@@ -258,6 +258,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
     let mut checks = 0;
     let socket = FakeSocket::default();
     let state = open_connection();
+    let started = whatsapp_rust::time::now_secs() as i64;
     for step in recording["steps"].as_array().unwrap() {
         let payload = &step["payload"];
         let event = s(step, "event");
@@ -419,7 +420,7 @@ async fn compare_bun_history() -> Result<(), Failure> {
         }
         let params = &step["params"];
         let mut receipts = vec![];
-        let actual = match s(step, "operation") {
+        let mut actual = match s(step, "operation") {
             "send" => {
                 let before = socket.sent.borrow().len();
                 let result =
@@ -472,11 +473,19 @@ async fn compare_bun_history() -> Result<(), Failure> {
             }
             _ => panic!("unexpected command"),
         };
+        if step["arrivalTime"] == true {
+            let at = actual["messages"][0]["at"].as_i64().unwrap();
+            assert!((started..=whatsapp_rust::time::now_secs() as i64).contains(&at));
+            assert_eq!(actual["chat"]["lastMessageAt"], at);
+            let recorded = &step["expected"]["messages"][0]["at"];
+            actual["messages"][0]["at"] = recorded.clone();
+            actual["chat"]["lastMessageAt"] = recorded.clone();
+        }
         checks += 1;
         assert_eq!(actual, step["expected"], "result {checks}");
         assert_eq!(json!(receipts), step["receipts"], "receipts {checks}");
     }
-    assert_eq!(checks, 85);
+    assert_eq!(checks, 88);
     Ok(())
 }
 
@@ -683,6 +692,14 @@ async fn worker_restart() -> Result<(), Failure> {
         &wa::Message::text("cached"),
         true,
     )?;
+    open()?.add(
+        chat,
+        json!({"id":"arrival","at":0,"fromMe":false,"sender":chat}),
+        &wa::Message::text("arrived without a timestamp"),
+        true,
+    )?;
+    let arrival = open()?.read_summary(chat)?["lastMessageAt"].clone();
+    assert!(arrival.as_i64().unwrap() > 10);
     {
         let config = SqliteDatabaseConfig::default()
             .with_connection_init(|c| archive::init(c, &"ef".repeat(32)));
@@ -730,7 +747,10 @@ async fn worker_restart() -> Result<(), Failure> {
         assert_eq!(frames[0]["result"], expected);
         let read = &frames[1]["result"];
         assert_eq!(read["messages"][0]["id"], "saved");
-        assert_eq!(read["chat"]["unread"], 1);
+        assert_eq!(read["messages"][1]["id"], "arrival");
+        assert_eq!(read["messages"][1]["at"], arrival);
+        assert_eq!(read["chat"]["lastMessageAt"], arrival);
+        assert_eq!(read["chat"]["unread"], 2);
         assert_eq!(read["receiptsSent"], 0);
         let code = if expected["state"] == "connecting" {
             "API_ERROR"

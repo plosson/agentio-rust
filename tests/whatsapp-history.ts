@@ -267,6 +267,21 @@ await send("+33670000998","unregistered");
 await send(group,"blocked",true);
 await send(group,"   ");
 await check("conversations",{limit:3});
+// A clockless message must survive the 100-message cap and become the
+// preview. Compare each runtime's arrival time against its own clock.
+for(const [i,event] of ["messaging-history.set","messages.upsert","messaging-history.set"].entries()){
+  const incoming={...msg(3000+i,"just arrived "+i,bulk),messageTimestamp:i===2?undefined:0};
+  const before=Math.floor(Date.now()/1000);
+  await emit(event,event==="messages.upsert"
+    ? {type:"notify",messages:[incoming]}
+    : {chats:[{id:bulk}],messages:[incoming]});
+  await check("read",{chat:bulk,last:1,receipts:false});
+  const step=steps.at(-1),latest=step.expected.messages[0];
+  assert.equal(latest.id,incoming.key.id);
+  assert(latest.at>=before && latest.at<=Math.floor(Date.now()/1000));
+  assert.equal(step.expected.chat.lastMessageAt,latest.at);
+  step.arrivalTime=true;
+}
 await session.stop();
 const connections=[];
 for(const code of [0,401,403,440]){
