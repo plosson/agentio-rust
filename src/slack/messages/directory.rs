@@ -2,8 +2,8 @@ use super::*;
 use crate::plugin_cache;
 
 fn referenced(m: &Value, ids: &mut HashSet<String>) -> Result<()> {
-    if let Some(id) = m["user"].as_str() {
-        ids.insert(id.into());
+    if js_truthy(&m["user"]) {
+        ids.insert(js_field(m, "user"));
     }
     let mut tail = match &m["text"] {
         Value::Null => "",
@@ -172,7 +172,7 @@ struct Names<'a> {
     raw: bool,
 }
 impl Names<'_> {
-    fn fix(&self, m: &mut Value, id: &str, parent: bool) {
+    fn fix(&self, m: &mut Value, id: &str, parent: bool) -> Result<()> {
         if let Some(user) = m["user"].as_str() {
             let entry = &self.users[user];
             m["userName"] = name(&self.users, user);
@@ -181,8 +181,11 @@ impl Names<'_> {
                     m[k] = v.clone()
                 }
             }
+        } else if js_truthy(&m["user"]) {
+            // A non-string ID cannot match a string key in the directory.
+            m["userName"] = m["user"].clone();
         } else if !parent {
-            m["userName"] = m["botName"].as_str().unwrap_or("unknown").into()
+            m["userName"] = m.get("botName").cloned().unwrap_or_else(|| "unknown".into());
         }
         if !self.raw
             && let Some(t) = m["text"].as_str()
@@ -190,7 +193,20 @@ impl Names<'_> {
             m["text"] = markup(t, &self.users, &self.channels).into()
         }
         if !self.team.is_empty() {
-            let ts = text(m, "ts");
+            // The Slack client builds links after directory resolution but
+            // before starting any downloads, including for raw output.
+            let ts = match m.get("ts") {
+                Some(Value::String(ts)) => ts.as_str(),
+                missing @ (None | Some(Value::Null)) => {
+                    return Err(js_missing_object(missing, "ts.replace"));
+                }
+                Some(_) => {
+                    return Err(Error(
+                        "UNKNOWN_ERROR",
+                        r#"ts.replace is not a function. (In 'ts.replace(".", "")', 'ts.replace' is undefined)"#.into(),
+                    ));
+                }
+            };
             let mut link = format!(
                 "{}/archives/{id}/p{}",
                 self.team.strip_suffix('/').unwrap_or(self.team),
@@ -203,9 +219,10 @@ impl Names<'_> {
         }
         if let Some(replies) = m.get_mut("replies").and_then(Value::as_array_mut) {
             for reply in replies {
-                self.fix(reply, id, false)
+                self.fix(reply, id, false)?;
             }
         }
+        Ok(())
     }
 }
 pub(super) fn enrich(api: &Api, rows: &mut [Value], raw: bool) -> Result<()> {
@@ -219,6 +236,12 @@ pub(super) fn enrich(api: &Api, rows: &mut [Value], raw: bool) -> Result<()> {
         if matches!(text(row, "type"), "channel" | "private") {
             channels[text(row, "id")] = row["name"].clone()
         }
+    }
+    if js_truthy(&auth["url"]) && !auth["url"].is_string() {
+        return Err(Error(
+            "UNKNOWN_ERROR",
+            r#"teamUrl.endsWith is not a function. (In 'teamUrl.endsWith("/")', 'teamUrl.endsWith' is undefined)"#.into(),
+        ));
     }
     let names = Names {
         users,
@@ -235,12 +258,12 @@ pub(super) fn enrich(api: &Api, rows: &mut [Value], raw: bool) -> Result<()> {
         let id = text(row, "id").to_owned();
         let messages = row["messages"].as_array_mut().unwrap();
         for m in messages.iter_mut() {
-            names.fix(m, &id, false)
+            names.fix(m, &id, false)?;
         }
         for thread in older_threads(messages) {
             let visits = thread.len();
             let parent = &mut thread[0]["parent"];
-            names.fix(parent, &id, true);
+            names.fix(parent, &id, true)?;
             // Bun visits the same parent object for every matching reply.
             // One pass can reveal an escaped mention for the next pass.
             if !raw && let Some(Value::String(text)) = parent.get_mut("text") {

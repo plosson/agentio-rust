@@ -9,15 +9,18 @@ fn thread_from_link(raw: &str) -> Option<String> {
         .then(|| ts.into_owned())
 }
 fn message(m: &Value, source: &str) -> Result<Value> {
-    let mut out = json!({"ts":m["ts"]});
-    if let Some(user) = m["user"].as_str().filter(|s| !s.is_empty()) {
-        out["user"] = user.into()
+    let mut out = json!({});
+    if let Some(ts) = m.get("ts") {
+        out["ts"] = ts.clone();
     }
-    if let Some(bot) = [text(m, "username"), text(&m["bot_profile"], "name")]
+    if js_truthy(&m["user"]) {
+        out["user"] = m["user"].clone();
+    }
+    if let Some(bot) = [&m["username"], &m["bot_profile"]["name"]]
         .into_iter()
-        .find(|s| !s.is_empty())
+        .find(|v| js_truthy(v))
     {
-        out["botName"] = bot.into()
+        out["botName"] = bot.clone();
     }
     out["text"] = match &m["text"] {
         Value::Null => "".into(),
@@ -58,7 +61,7 @@ struct ThreadSet {
 }
 impl ThreadSet {
     fn place(&mut self, mut m: Value) {
-        let ts = text(&m, "ts").to_owned();
+        let ts = js_field(&m, "ts");
         if !self.seen.insert(ts.clone()) {
             return;
         }

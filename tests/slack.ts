@@ -431,6 +431,35 @@ for(const text of [42,{},[],false,null]){
     }
   }
 }
+// Permalinks are built after the member directory is read. A malformed
+// timestamp or workspace URL must stop the run before any file is fetched.
+const attachmentExport=["attachments",...exportRange,"--out",folder,"--json"];
+const linkedFile={id:"F000001",name:"file.txt",url_private_download:"https://files.slack.com/path"};
+for(const scenario of [
+  ...[1704067201,null,{},false,[12]].map(ts=>"history:"+JSON.stringify({ts,reply_count:0})),
+  "reply:"+JSON.stringify(["conversations.history",{messages:[{user:"U01",files:[linkedFile]}]}]),
+  "reply:"+JSON.stringify(["conversations.replies",{messages:[{ts:1704067202,thread_ts:"1704067201.000001",files:[linkedFile]}]}]),
+  "reply:"+JSON.stringify(["auth.test",{url:42}]),
+]){
+  for(const args of [["messages",...exportRange,"--json"],["messages",...exportRange,"--raw"],attachmentExport]){
+    await compare(args,scenario,false);
+    assert.equal(calls.at(-1)[0],"users.list");
+    assert.deepEqual(readdirSync(folder),[]);
+  }
+}
+// Bot names and IDs remain provider values in JSON. Only attachment paths
+// require a string, and a resolved member name takes priority over a bot.
+for(const patch of [{user:null,username:42},{user:null,bot_profile:{name:42}},{user:42},
+    {user:"U01",username:42},{user:null,username:"Robot"}]){
+  const scenario="history:"+JSON.stringify({...patch,reply_count:0});
+  await compare(["messages",...exportRange,"--json"],scenario);
+  const valid=patch.user==="U01"||patch.username==="Robot";
+  await compare(attachmentExport,scenario,valid);
+  if(!valid){
+    assert.equal(calls.at(-1)[0],"users.list");
+    assert.deepEqual(readdirSync(folder),[]);
+  }
+}
 // Match directory fields in the rendered transcript and JSON. Only
 // attachment exports require a name that can be normalized as a filename.
 for(const row of [{name:""},{name:null},{name:32},{name:"user",real_name:42},
