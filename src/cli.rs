@@ -124,6 +124,17 @@ impl Error {
     pub fn required(field: &str) -> Self {
         Self(Self::LABELLED_UNKNOWN, format!("Missing required {field}"))
     }
+    pub fn event(code: &str, detail: &str) -> Value {
+        let (message, suggestion) = detail
+            .split_once("\nSuggestion: ")
+            .map_or((detail, None), |(m, s)| (m, Some(s)));
+        let mut out = serde_json::json!({"v":1,"event":"error","code":code,"message":message});
+        if let Some(s) = suggestion {
+            out["suggestion"] = s.into();
+        }
+        out
+    }
+
     pub fn public_code(&self) -> &'static str {
         match self.0 {
             Self::LABELLED_UNKNOWN => "UNKNOWN_ERROR",

@@ -6,8 +6,10 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 mod input;
+mod json;
 mod setup;
 pub use input::prepare;
+use json::Document;
 pub use setup::setup;
 
 #[derive(Clone, Copy)]
@@ -63,16 +65,23 @@ impl Endpoint {
             Self::Kibana => "/api/status",
             Self::Cloud => "/api/v1/deployments",
         };
-        self.send(c, "GET", path, None, false)?;
+        self.send(c, "GET", path, None, false, false)?;
         Ok(text(&c[self.name()], "url").into())
     }
-    fn error(self, status: u16, origin: &str, data: &Value, key: &str) -> Error {
+    fn error(
+        self,
+        status: u16,
+        origin: &str,
+        data: &mut Document,
+        key: &str,
+        structured: bool,
+    ) -> Error {
         let label = self.label();
-        let mut reason = crate::oauth::redact_with(reason(data), [key], "[api key]");
+        let mut reason = crate::oauth::redact_with(reason(&data.value), [key], "[api key]");
         // Mask a proxy's echoed key before truncation, even when the key
         // straddles the 300 UTF-16 code unit preview boundary.
-        if data.is_string() {
-            reason = String::from_utf16_lossy(&reason.encode_utf16().take(300).collect::<Vec<_>>());
+        if data.value.is_string() {
+            reason = data.preview(&reason, 300, structured);
         }
         let suffix = if reason.is_empty() {
             String::new()
@@ -111,7 +120,8 @@ impl Endpoint {
         path: &str,
         body: Option<&str>,
         raw: bool,
-    ) -> Result<Value> {
+        structured: bool,
+    ) -> Result<Document> {
         let endpoint = &c[self.name()];
         let label = self.label();
         if !js_truthy(endpoint) {
@@ -212,13 +222,20 @@ impl Endpoint {
         let bytes =
             crate::services::response_bytes_or_empty(res.body_mut(), 128 * 1024 * 1024, label)?;
         let content = crate::services::fetch_text(&bytes);
-        let data =
-            json_for_output(&content).unwrap_or_else(|_| Value::String(content.into_owned()));
+        // The CLI prints a top-level string and diagnostic reasons directly.
+        let as_text = if status.is_success() {
+            content.trim_start().starts_with('"')
+        } else {
+            !structured
+        };
+        let mut data = Document::parse(&content, as_text)
+            .unwrap_or_else(|_| Value::String(content.into_owned()).into());
         if !status.is_success() {
-            return Err(self.error(status.as_u16(), &origin, &data, &key));
+            let error = self.error(status.as_u16(), &origin, &mut data, &key, structured);
+            return Err(data.report(error));
         }
         if method == "HEAD" {
-            return Ok(json!({"status":status.as_u16()}));
+            return Ok(json!({"status":status.as_u16()}).into());
         }
         Ok(data)
     }
@@ -289,15 +306,22 @@ pub fn run(ctx: &crate::plugins::Context<'_>) -> Result<()> {
         }
         _ => return Err(invalid("Unknown Elastic operation")),
     };
-    let data = endpoint.send(ctx.credentials, method, &path, a.get("body"), raw)?;
-    if let Value::String(s) = data {
+    let data = endpoint.send(
+        ctx.credentials,
+        method,
+        &path,
+        a.get("body"),
+        raw,
+        a.has("json"),
+    )?;
+    if let Value::String(s) = &data.value {
         if s.is_empty() || s.ends_with('\n') {
             print!("{s}")
         } else {
             println!("{s}")
         }
     } else {
-        println!("{}", js_json(&data, !a.has("json")))
+        println!("{}", data.render(!a.has("json")))
     }
     Ok(())
 }

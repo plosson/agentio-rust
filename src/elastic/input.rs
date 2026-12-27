@@ -20,20 +20,21 @@ fn read(value: &str) -> Result<String> {
         .ok_or_else(|| invalid("--body - reads stdin, and nothing was piped"))
 }
 
-fn object(raw: &str, source: &str) -> Result<Value> {
-    let value: Value = json_for_output(raw).map_err(|e| {
+fn object(raw: &str, source: &str) -> Result<Document> {
+    let doc = Document::parse(raw, false).map_err(|e| {
         invalid(format!(
             "{source} is not valid JSON: JSON Parse error: {}",
             json_error(raw, &e)
         ))
     })?;
-    if !value.is_object() {
+    if !doc.value.is_object() {
         return Err(invalid(format!("{source} must be a JSON object")));
     }
-    Ok(value)
+    Ok(doc)
 }
-fn query(a: &Args) -> Result<Value> {
-    let mut q = object(&read(a.get("body").unwrap_or("{}"))?, "--body")?;
+fn query(a: &Args) -> Result<Document> {
+    let mut body = object(&read(a.get("body").unwrap_or("{}"))?, "--body")?;
+    let q = &mut body.value;
     if let Some(s) = a.get("query") {
         if s.trim_matches(js_space).is_empty() {
             return Err(invalid("--query cannot be empty"));
@@ -79,16 +80,16 @@ fn query(a: &Args) -> Result<Value> {
         }
         q["_source"] = json!(fields)
     }
-    Ok(q)
+    Ok(body)
 }
 
 pub fn prepare(a: &mut Args) -> Result<()> {
     let body = match a.path.get(1).map(String::as_str) {
-        Some("search") => Some(js_json(&query(a)?, false)),
+        Some("search") => Some(query(a)?.render(false)),
         Some("index") => {
             let arg = a.get("body").unwrap_or("-");
             let source = if arg == "-" { "stdin" } else { "--body" };
-            Some(js_json(&object(&read(arg)?, source)?, false))
+            Some(object(&read(arg)?, source)?.render(false))
         }
         Some("esql") => {
             let s = read(a.arg(0)?)?;

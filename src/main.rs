@@ -492,6 +492,10 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
         if code == "PROMPT_CLOSED" {
             return;
         }
+        if code == "REPORTED_ERROR" {
+            let status = cat["docs"]["errors"][&message].as_i64().unwrap_or(1) as i32;
+            std::process::exit(if status == 1 { failure } else { status });
+        }
         if code == "MAIL_PARTIAL_FAILURE" {
             std::process::exit(5)
         }
@@ -535,14 +539,7 @@ fn dispatch_cli(args: &[&str], daemon_password: Option<zeroize::Zeroizing<String
             (code, message)
         };
         if structured {
-            let (message, suggestion) = message
-                .split_once("\nSuggestion: ")
-                .map_or((message.as_str(), None), |(m, s)| (m, Some(s)));
-            let mut out = serde_json::json!({"v":1,"event":"error","code":code,"message":message});
-            if let Some(s) = suggestion {
-                out["suggestion"] = s.into();
-            }
-            println!("{out}");
+            println!("{}", Error::event(code, &message));
         } else if unlabelled {
             eprintln!("Error: {message}");
         } else {

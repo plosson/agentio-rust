@@ -15,6 +15,9 @@ const scores=[0.8455124082255701,0.30000000000000004,1000000000000000.25,1.23456
 const page=JSON.stringify({search_after:[scores[11],"last"],sort:["score","id"],from:0,size:3,
   query:{geo_distance:{distance:"1km",location:[4.351710300000001,50.850339599999995]}},ext:{scores}});
 const overflow='{"limit":1e309,"values":[-2E+500,1e-500,1.7976931348623157e308,'+"9".repeat(400)+'],"text":"1e309"}';
+// Indexers may split a UTF-16 pair at a field-length boundary. Include
+// real pairs, literal backslashes and NULs alongside those isolated units.
+const splitUnits=String.raw`{"\uD83D":"first","\ud83d":"last","text":"abc\uDC00","pair":"\ud83d\ude80","next":"\ud800\uD83D\uDE80\udfff","literal":"\\ud800","slashes":"\\\ud800","nul":"\u0000d800","literalNul":"\\u0000d800","size":9,"score":1e400}`;
 const calls:any[]=[];
 function record(req:Request,body:string){
   const u=new URL(req.url);
@@ -35,6 +38,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="encodedKey")return Response.json({message:"Refused "+encodeURIComponent(key+"-"+target)},{status:403});
   if(mode==="cutKey")return new Response("x".repeat(280)+" ApiKey "+key+"-"+target+" refused",{status:502});
   if(mode==="redirect")return new Response("",{status:302,headers:{location:server.url.origin+"/unwanted"}});
+  if(mode==="units")return new Response(splitUnits);
+  if(mode==="unitText")return new Response('"abc\\uD800"');
+  if(mode==="unitPreview")return new Response('"'+ "a".repeat(298)+'\\u0000\\uDE00tail"',{status:404});
+  if(mode==="emojiPreview")return new Response("a".repeat(299)+"🌱tail",{status:404});
+  if(mode==="unitError")return new Response('{"error":{"reason":"oops\\uDE00"}}',{status:400});
   if(mode==="deep")return new Response(nestedJson);
   if(mode==="overflow")return new Response(overflow);
   if(mode==="scores")return new Response(page);
@@ -86,6 +94,16 @@ const kb=["--kibana-url",base+"/kb","--kibana-api-key",key+"-kb"];
 const cloud=["--cloud-url",base+"/cloud","--cloud-api-key",key+"-cloud"];
 const all=[...setup,...es,...kb,...cloud];
 await compare(all);
+for(const flags of [[],["--json"]]){
+  await compare(["index","logs","doc","--body","-",...flags],"units",splitUnits);
+  await compare(["search","logs","--body","-","--size","3","--query","title:🌱",...flags],"units",splitUnits);
+  await compare(["es","POST","/logs/_search","--body","-",...flags],"units",splitUnits);
+  await compare(["kb","GET","/api/items",...flags],"unitText");
+  for(const name of ["unitError","unitPreview","emojiPreview"])
+    await compare(["cloud","GET","/api/items",...flags],name,"",false);
+}
+for(const invalid of ['{"a":"\\ud800",}', '{"a":"\\udfff","b":1} extra', '{"a":"\\uD800\\u00xx"}'])
+  await compare(["index","logs","--body","-","--json"],"",invalid,false);
 const partial=all.map(arg=>arg.replace(base,interrupted.origin));
 const disconnected=["--profile","interrupted"];
 await compare([...partial,...disconnected],"interrupted-200");
