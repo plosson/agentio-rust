@@ -40,6 +40,7 @@ async function reply(req:Request){
    return Response.json({code,errors:{root:["Refused"],"buyer.name":["missing","again",23]}},{status:Number(status),headers:code?{"retry-after":"4"}:{}});
  }
  if(path==="core/auth/verify")return ok();
+ if(mode.startsWith("team:")&&path==="playgrounds/current")return ok({playground:JSON.parse(mode.slice(5))});
  if(mode==="typed-team"&&path==="playgrounds/current")return ok({playground:{name:"Équipe Test",id:"p_1",useTestNetwork:1}});
  if(mode.startsWith("rows:")&&path==="companies")return ok({companies:JSON.parse(mode.slice(5))});
  if(path==="playgrounds/current")return mode==="live"?new Response(null,{status:404}):ok({playground:{name:"Équipe Test",id:"p_1",useTestNetwork:mode==="test"}});
@@ -141,6 +142,14 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
 }
 const setup=["profile","add","--url",base+"///?ignored#anchor","--api-key",key,"--api-secret",secret];
 await compare(setup);
+for(const [i,team] of [{name:"No id"},{id:null,name:"Explicit null"},{name:""},{},{name:null},
+    {name:42},{name:["A","B"]},{name:{toString:null}},true,false,[],null].entries()){
+  const scenario="team:"+JSON.stringify(team);
+  await compare(["whoami","--json"],scenario,team!==null);
+  await compare(["playground","show","--json"],scenario,!!team);
+  const accepted=team===false || (team!==null && typeof team==="object" && "name" in team && typeof team.name==="string");
+  await compare(setup,scenario,accepted,"team"+i);
+}
 // Cross the old 256 MiB response limit without allocating the archive in the fixture.
 const archive=home+"/package.zip";
 writeFileSync(archive,"PK");
@@ -205,6 +214,10 @@ function readProfiles(side:string){
 }
 const profiles=readProfiles("rust");
 assert.deepEqual(profiles,readProfiles("bun"));
+assert(!("teamId" in profiles.credentials.team0));
+assert.equal(profiles.credentials.team1.teamId,null);
+assert.equal(profiles.credentials.team2.teamName,"");
+for(const i of [3,4,5,6,7,8,10,11])assert.equal(profiles.credentials["team"+i],undefined);
 assert.equal(profiles.credentials["equipe-test"].environment,"test-network");
 assert.equal(profiles.credentials.demo.defaultCompanyId,"c_1");
 assert.equal(profiles.credentials.multi.defaultCompanyId,undefined);

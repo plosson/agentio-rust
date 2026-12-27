@@ -27,6 +27,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="cross"&&["discourse","kite","memory","notes"].includes(service)&&!u.search){
     return new Response(null,{status:307,headers:{location:server.url.origin.replace("127.0.0.1","localhost")+path+"?anonymous=1"}});
   }
+  if(service==="recommand" && path.endsWith("/playgrounds/current") && mode.startsWith("team:"))
+    return Response.json({success:true,playground:JSON.parse(mode.slice(5))});
   if(service==="kite" && mode.startsWith("email-"))
     return Response.json({email:JSON.parse(mode.slice(6))});
   if(mode==="nullVersion"&&service==="metube")return Response.json(null);
@@ -62,6 +64,24 @@ function dashboard(cmd:string[]){
       assert.equal(requests.length===0,mode==="skip");
       for(const id of services)assert.equal(value.services[id].length,id==="elastic"?12:7);
       reports.push({mode,value,requests:requests.slice()});
+    }
+    async function individual(id:string,name:string){
+      requests.length=0;
+      const res=await fetch(base+"profiles/"+id+"/"+encodeURIComponent(name)+"/status",
+        {headers:{cookie},signal:AbortSignal.timeout(10000)});
+      const value=await res.json();
+      assert.equal(res.status,200,JSON.stringify(value));
+      assert.equal(value.profile,name);
+      assert(!JSON.stringify(value).includes(secret));
+      reports.push({mode,id,value,requests:requests.slice()});
+    }
+    for(mode of ["ok","denied","limited","unavailable","empty","bom"]){
+      for(const id of services)await individual(id,id==="elastic"?"all":"configured");
+    }
+    for(const team of [{name:42},{name:false},{name:["North","South"]},{name:{toString:null}},
+        {name:"New",useTestNetwork:true},{},null,true,0,[]]){
+      mode="team:"+JSON.stringify(team);
+      await individual("recommand","configured");
     }
     return reports;
   });

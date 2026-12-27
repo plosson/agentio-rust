@@ -218,17 +218,14 @@ impl Api<'_> {
     }
     fn environment(&self) -> Result<(&'static str, Value)> {
         match self.get("playgrounds/current") {
-            Ok(v) if v["playground"].is_object() => Ok((
-                if js_truthy(&v["playground"]["useTestNetwork"]) {
+            Ok(v) => {
+                let team = required_field(&v, "playground", "playground.useTestNetwork")?;
+                let env = if js_truthy(&team["useTestNetwork"]) {
                     "test-network"
                 } else {
                     "playground"
-                },
-                v["playground"].clone(),
-            )),
-            Ok(v) => {
-                required_field(&v, "playground", "playground.useTestNetwork")?;
-                Err(config("Invalid playground response"))
+                };
+                Ok((env, team.clone()))
             }
             Err(Error("NOT_FOUND", _)) => Ok(("live", Value::Null)),
             Err(e) => Err(e),
@@ -327,13 +324,12 @@ pub fn validate(_: &str, c: &Value) -> Result<String> {
             js_field(c, "environment")
         )));
     }
-    Ok(
-        if let Some(name) = p["name"].as_str().filter(|s| !s.is_empty()) {
-            format!("{env} · {name}")
-        } else {
-            env.into()
-        },
-    )
+    if js_truthy(&p["name"]) {
+        check_interpolation(&p["name"])?;
+        Ok(format!("{env} · {}", js_label(&p["name"])))
+    } else {
+        Ok(env.into())
+    }
 }
 pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     let raw = server_answer(
@@ -354,9 +350,10 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
     if env == "live" {
         eprintln!("The key works: a live team")
     } else {
+        check_interpolation(&p["name"])?;
         eprintln!(
             "The key works: playground \"{}\"{}",
-            text(&p, "name"),
+            js_field(&p, "name"),
             if env == "test-network" {
                 " on the Peppol Test Network"
             } else {
@@ -400,15 +397,29 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         )
     }
     c["environment"] = env.into();
-    if !p.is_null() {
-        c["teamId"] = p["id"].clone();
-        c["teamName"] = p["name"].clone()
-    }
+    // Bun derives the suggested profile name even with --profile.
+    // Reject malformed names before persisting any credentials.
+    let team_name = if js_truthy(&p) {
+        let name = required_field(&p, "name", "text.toLowerCase")?;
+        let name = name.as_str().ok_or_else(|| {
+            Error(
+                "UNKNOWN_ERROR",
+                "text.toLowerCase is not a function. (In 'text.toLowerCase()', 'text.toLowerCase' is undefined)".into(),
+            )
+        })?;
+        if let Some(id) = p.get("id") {
+            c["teamId"] = id.clone();
+        }
+        c["teamName"] = name.into();
+        name
+    } else {
+        ""
+    };
     if let Some(id) = company.filter(js_truthy) {
         c["defaultCompanyId"] = id;
     }
     use unicode_normalization::UnicodeNormalization;
-    let slug = text(&p, "name")
+    let slug = team_name
         .to_lowercase()
         .nfd()
         .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
@@ -656,8 +667,14 @@ pub fn run(ctx: &Context) -> Result<()> {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let mut v = json!({"profile":ctx.profile,"environment":env});
-            if !p.is_null() {
-                v["team"] = json!({"id":p["id"],"name":p["name"]})
+            if js_truthy(&p) {
+                let mut team = json!({});
+                for key in ["id", "name"] {
+                    if let Some(value) = p.get(key) {
+                        team[key] = value.clone();
+                    }
+                }
+                v["team"] = team;
             }
             v["defaultCompanyId"] = ctx.credentials["defaultCompanyId"].clone();
             v["companies"] = companies.into();
@@ -665,7 +682,7 @@ pub fn run(ctx: &Context) -> Result<()> {
         }
         "playground" if op == "show" => {
             let (env, p) = api.environment()?;
-            if p.is_null() {
+            if !js_truthy(&p) {
                 return Err(Error(
                     "NOT_FOUND",
                     "This profile's team is a live team, not a playground".into(),
