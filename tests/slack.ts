@@ -143,6 +143,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     }
     return Response.json({ok:true,...data});
   };
+  if(mode.startsWith("denied:")){
+    const [,target,key]=mode.split(":");
+    if(method===target){
+      const body={ok:false,error:"missing_scope",needed:method==="files.info"?"files:read":"chat:write",[key]:"@extra@"};
+      return metadataResponse(body);
+    }
+  }
   if(mode==="scope-meta"&&method==="files.info")return metadataResponse({ok:false,extra:"@extra@",error:"missing_scope",needed:"files:read"});
   const fail=(error:string)=>Response.json({ok:false,error,needed:"users:read"});
   if(mode.startsWith("compressed:"))return encoded(req,Buffer.from(JSON.stringify({ok:true,members:users})),"application/json");
@@ -418,6 +425,20 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
   try{assert.deepEqual(actual,expected);assert.equal(expected.code===0,ok)}
   catch(e){console.error(cmd,scenario,expected,actual);throw e}
   count++;
+}
+// Only diagnostic fields matter on rejection. A missing scope must stop
+// the command even when Slack echoes data too deep for a normal receipt.
+for(const [method,args,field] of [
+  ["chat.postMessage",["send","hello","--channel","C01"],"ts"],
+  ["conversations.open",["send","hello","--channel","U01"],"channel"],
+  ["files.info",["download","F000001","--json","--out",folder],"file"],
+] as const){
+  for(const key of [field,"needed","error"]){
+    await compare([...args],"denied:"+method+":"+key,false);
+    assert.equal(calls.at(-1)[0],method);
+    assert.equal(calls.filter(c=>c[0]===method).length,1);
+    assert.deepEqual(readdirSync(folder),[]);
+  }
 }
 // Imported credentials may contain bytes that Fetch accepts but new setup rejects.
 await updateVault(v=>{

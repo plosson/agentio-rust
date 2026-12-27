@@ -225,11 +225,8 @@ pub(super) fn response(
     fields: Option<Fields>,
 ) -> Option<Value> {
     const LIMIT: u64 = 32 * 1024 * 1024;
-    if !matches!(status, 204 | 205 | 304)
-        && let Some(fields) = receipt(method)
-    {
-        return crate::services::response::receipt(body, LIMIT, "Slack", fields);
-    }
+    let write = receipt(method);
+    let fields = write.or(fields);
     let bytes = match fields {
         Some(fields) => crate::services::response::read_fields(body, LIMIT, "Slack", fields),
         None => crate::services::response_bytes(body, LIMIT, "Slack"),
@@ -241,17 +238,49 @@ pub(super) fn response(
         return Some(Value::Null);
     }
     let raw = crate::services::fetch_text(&bytes);
-    crate::cli::parse_bounded(raw.as_bytes()).ok().or_else(|| {
-        let raw = raw.trim_start_matches([' ', '\t', '\r', '\n']);
-        // A rejected request only needs the diagnostic fields. Never
-        // turn an undecodable success into an empty successful result.
-        Object(fields?).read(raw).ok().or_else(|| {
-            Object(&[("ok", Keep), ("error", Keep), ("needed", Keep)])
-                .read(raw)
-                .ok()
-                .filter(|value| value["ok"] != true)
-        })
-    })
+    if write.is_none()
+        && let Ok(value) = crate::cli::parse_bounded(raw.as_bytes())
+    {
+        return Some(value);
+    }
+    let raw = raw.trim_start_matches([' ', '\t', '\r', '\n']);
+    Object(fields?).read(raw).ok().or_else(|| rejection(raw))
+}
+
+// A rejection can echo an unusable channel, timestamp or file. Validate the
+// complete document but only decode the strings consumed by errorFor in Bun.
+// As in JSON.parse, the last occurrence of a duplicate field wins.
+fn rejection(raw: &str) -> Option<Value> {
+    use serde_json::value::RawValue;
+    let fields: std::collections::HashMap<String, &RawValue> = serde_json::from_str(raw).ok()?;
+    if fields.get("ok").is_some_and(|value| value.get() == "true") {
+        return None;
+    }
+    let mut result = json!({"ok":false});
+    for key in ["error", "needed"] {
+        if let Some(value) = fields.get(key)
+            && value.get().starts_with('"')
+        {
+            result[key] = crate::cli::JsonDocument::for_display(value.get()).ok()?;
+        }
+    }
+    Some(result)
+}
+
+#[test]
+fn rejected_writes_require_a_complete_unsuccessful_response() {
+    let decode = |raw: &str| {
+        let mut body = ureq::Body::builder().data(raw.as_bytes().to_vec());
+        response(&mut body, "chat.postMessage", 200, None)
+    };
+    let raw = r#"{"ok":true,"ok":false,"ts":1e400,"error":"missing_scope","needed":"chat:write"}"#;
+    assert_eq!(
+        decode(raw).unwrap(),
+        json!({"ok":false,"error":"missing_scope","needed":"chat:write"})
+    );
+    assert!(decode(&raw.replace("true,\"ok\":false", "false,\"ok\":true")).is_none());
+    assert!(decode(&format!("{raw} trailing")).is_none());
+    assert!(decode(&raw[..raw.len() - 1]).is_none());
 }
 
 #[test]
