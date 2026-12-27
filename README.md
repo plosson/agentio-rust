@@ -537,6 +537,7 @@ The dispatch tests invoke all 405 service commands with required arguments again
 
 The first script builds Docker development and Chromium test images, runs Rust tests offline, compares representative commands and vault operations with Bun, exercises local mock APIs, and checks all help pages. It also builds and smoke-tests both runtime images. Tests run with Docker networking disabled and disposable home directories. The build downloads toolchains and dependencies. Both scripts build under temporary project tags and remove those tags after use or on failure. They preserve Docker’s build cache and existing images. The second script builds the development image to exercise PostgreSQL 17 and MySQL 8.4 on a separate internal Docker network with no published ports. It compares typed query results against Bun in both writable and read-only profiles, then removes the database containers and their anonymous volumes on exit.
 
+The [vault handoff test](tests/vault-handoff.sh) starts the Bun hub, switches to standalone Rust and returns to Bun. Three isolated containers share one disposable Docker volume. The test verifies that the original read-only key follows a renamed profile, hidden profiles stay inaccessible, and SQLite data and usage history survive both switches.
 To refresh the metadata after an upstream change, regenerate it from the reference Docker stage and rerun the test suite.
 
 ```sh

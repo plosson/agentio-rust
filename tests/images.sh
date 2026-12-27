@@ -25,3 +25,15 @@ cleanup_test_images() {
     fi
   done
 }
+
+check_vault_handoff() (
+  volume=$(docker volume create)
+  trap 'docker volume rm "$volume" >/dev/null' EXIT
+  trap 'exit 1' HUP INT TERM
+  for stage in seed upgrade rollback; do
+    target=reference
+    if [ "$stage" = upgrade ]; then target=standalone; fi
+    docker run --rm --network none --volume "$volume:/tmp/handoff" --entrypoint sh \
+      "$image_prefix:$target" -ec "$(cat tests/vault-handoff.sh)" sh "$stage"
+  done
+)

@@ -162,6 +162,9 @@ for target in standalone compatibility; do
   hashes=$(docker run --rm --network none --entrypoint sha256sum "$image" /usr/local/bin/agentio /usr/local/bin/agentio-session)
   if [ "$target" = standalone ]; then
     native_hashes=$hashes
+    build_test_image reference
+    check_vault_handoff
+    drop_test_image reference
   elif [ "$hashes" != "$native_hashes" ]; then
     echo "Runtime binaries differ" >&2
     exit 1
