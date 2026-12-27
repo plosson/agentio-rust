@@ -1,4 +1,4 @@
-import {nestedMetadata} from "./nested-json";
+import {metadataResponse,nestedMetadata} from "./nested-json";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from "node:fs";
 import {createHash} from "node:crypto";
@@ -59,6 +59,7 @@ const provider=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(service==="claude")tokens.account={email_address:account.email};
     else tokens.id_token=jwt(account);
   }
+  if(mode==="extra-token-data")return metadataResponse({...tokens,metadata:"@extra@"});
   if(mode==="nested-claims"){
     tokens.access_token=jwt({metadata:nestedMetadata,exp:2100000001});
     tokens.id_token=jwt({metadata:nestedMetadata,...account});
@@ -140,12 +141,12 @@ try{
     assert(!failure.changed&&failure.status!==0);
     assert.match(failure.err,/invalid \[token\] \[token\]/);
     for(const renew of [true,false]){
-      for(mode of [...service==="chatgpt"?["nested-claims"]:[],...renew?["hub-ok","hub-reader","hub-deleted","hub-denied","hub-legacy"]:[],"ok","bom","omit","move301","move302","move307","move308","move303","invalid-byte","malformed","plain","400","401","429","503"]){
+      for(mode of [...service==="chatgpt"?["nested-claims"]:[],...renew?["hub-ok","hub-reader","hub-deleted","hub-denied","hub-legacy"]:[],"extra-token-data","ok","bom","omit","move301","move302","move307","move308","move303","invalid-byte","malformed","plain","400","401","429","503"]){
         const expected=await run(false,seed,renew),actual=await run(true,seed,renew);
         try{
           assert(expected.calls.length>0);
           assert.deepEqual(actual,expected);
-          assert.equal(actual.changed,["ok","bom","nested-claims"].includes(mode)||mode==="omit"&&!renew||mode.startsWith("move")&&service==="chatgpt");
+          assert.equal(actual.changed,["extra-token-data","ok","bom","nested-claims"].includes(mode)||mode==="omit"&&!renew||mode.startsWith("move")&&service==="chatgpt");
         }catch(e){console.error(service,mode,{renew});throw e}
         count++;
       }

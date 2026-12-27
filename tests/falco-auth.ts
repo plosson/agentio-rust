@@ -1,3 +1,4 @@
+import {metadataResponse} from "./nested-json";
 import {falcoProvider} from "./falco-network";
 import {strict as assert} from "node:assert";
 import {existsSync,mkdtempSync,rmSync} from "node:fs";
@@ -27,6 +28,7 @@ const server=await falcoProvider(()=>mode,async req=>{
  }
  const json=Response.json,fail=(error:string)=>json({error},{status:401});
  if(path==="/login"||path==="/oauth2/token"){
+   if(mode==="extra-token-data")return metadataResponse({...tokens,metadata:"@extra@"});
    if(mode==="deep-two"&&!body.twoFaCode)return json({metadata,error:"two_factor_required"},{status:401});
    if(mode==="deep-two"||mode==="deep-grant")return json({metadata,...tokens});
    if(mode==="deep-failure")return json({metadata,error:"invalid_credentials"},{status:401});
@@ -144,12 +146,13 @@ async function check(args:string[],scenario:string,ok:boolean){
  count++;
 }
 for(const args of [setup,renew]){
-  for(const s of ["deep-two","deep-grant","deep-user","deep-failure","null-error"])
+  for(const s of ["extra-token-data","deep-two","deep-grant","deep-user","deep-failure","null-error"])
     await check(args,s,!["deep-failure","null-error"].includes(s));
 }
 for(const s of ["absent-email","null-email","typed-email"])await check(renew,s,true);
 await check(setup,"null-choice",false);
 await check(refresh,"deep-grant",true);
+await check(refresh,"extra-token-data",true);
 for(const code of [200,401]){
   for(const args of [setup,renew]){
     for(const path of ["/login","/user/me"])await check(args,"cut:"+code+":"+path,false);

@@ -161,15 +161,18 @@ fn exchange(c: &Value, code: Option<&str>) -> Result<Value> {
         ));
     }
     let bad = || Error("AUTH_FAILED", "Incomplete Revolut token response".into());
-    let v: Value = crate::cli::parse_bounded(raw.as_bytes()).map_err(|_| {
-        Error(
-            "API_ERROR",
-            format!(
-                "Revolut returned an unexpected token response: {}",
-                diagnostic()
-            ),
-        )
-    })?;
+    let v: Value =
+        crate::oauth::parse_grant(&raw, &["access_token", "refresh_token", "expires_in"]).map_err(
+            |_| {
+                Error(
+                    "API_ERROR",
+                    format!(
+                        "Revolut returned an unexpected token response: {}",
+                        diagnostic()
+                    ),
+                )
+            },
+        )?;
     if code.is_some() && text(&v, "refresh_token").is_empty() {
         return Err(Error("AUTH_FAILED","Revolut did not return a refresh token\nSuggestion: Authorisation codes are single-use and expire within two minutes - request a fresh one".into()));
     }

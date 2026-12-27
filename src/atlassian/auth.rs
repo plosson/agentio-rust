@@ -7,9 +7,10 @@ fn response(
     mut res: ureq::http::Response<ureq::Body>,
     operation: &str,
     private: &[&str],
+    parse: impl FnOnce(&str) -> serde_json::Result<Value>,
 ) -> Result<Value> {
     if res.status().is_success() {
-        return client::decode(res, 4 * 1024 * 1024, private);
+        return client::decode_with(res, 4 * 1024 * 1024, private, parse);
     }
     let body = services::response_bytes(res.body_mut(), 4 * 1024 * 1024, "Atlassian")?;
     let body =
@@ -39,6 +40,7 @@ fn exchange(endpoint: &str, mut grant: Value) -> Result<Value> {
             &grant.get("refresh_token").map(js_label).unwrap_or_default(),
             text(&grant, "code"),
         ],
+        |raw| crate::oauth::parse_grant(raw, &["access_token", "refresh_token", "expires_in"]),
     )
     .map_err(|error| {
         // A provider can reflect an individual field from a structured
@@ -128,7 +130,9 @@ fn initial_at(
         Some(access),
         &Value::Null,
     )?;
-    let data = response(res, "get accessible resources", &[access])?;
+    let data = response(res, "get accessible resources", &[access], |raw| {
+        parse_bounded(raw.as_bytes())
+    })?;
     if data.is_null() {
         return Err(js_missing_object(Some(&data), "sites.length"));
     }

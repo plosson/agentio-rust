@@ -26,7 +26,10 @@ fn exchange(
     let status = response.status();
     let raw = crate::services::response_bytes(response.body_mut(), 1024 * 1024, "Dropbox token")?;
     let raw = fetch_text(&raw);
-    let parsed = parse_bounded(raw.as_bytes());
+    let parsed = crate::oauth::parse_grant(
+        &raw,
+        &["access_token", "refresh_token", "account_id", "expires_in"],
+    );
     if !status.is_success() || parsed.is_err() {
         let detail = crate::oauth::token_diagnostic(&raw, crate::oauth::private_fields(fields));
         if status.is_success() {

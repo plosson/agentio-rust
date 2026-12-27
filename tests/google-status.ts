@@ -1,3 +1,4 @@
+import {metadataResponse} from "./nested-json";
 import {mock} from "bun:test";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,rmSync} from "node:fs";
@@ -36,6 +37,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       form.set("redirect_uri","http://localhost");
     }
     calls.push([req.method,u.pathname,[...form].sort()]);
+    if(body?.access_token==="metadata")return metadataResponse({...body,metadata:"@extra@"},tokenStatus);
     if(body?.access_token==="foreign")return new Response(null,{status:307,headers:{location:foreign.url.href}});
     if(forward && u.pathname==="/token")return new Response(null,{status:307,headers:{location:"/grant"}});
     if(body?.access_token==="prefixed")return new Response("\ufeff"+JSON.stringify(body),{headers:{"content-type":"application/json"}});
@@ -185,6 +187,8 @@ async function compareTokens(plugin:any,snake:boolean){
   }
   tokenStatus=200;
   for(const [mode,seconds,tokens,accessLevel] of [
+    ["forced",1,{access_token:"metadata",expires_in:3600,scope:"new",token_type:"Bearer"}],
+    ["signin",1,{access_token:"metadata",refresh_token:"replacement",scope:"new",expires_in:900}],
     ["local",1,{access_token:"fresh",expires_in:3600,scope:"new",token_type:"Bearer"}],
     ["forced",1,{access_token:"typed",scope:["read","write"],token_type:42}],
     ["signin",1,{access_token:"typed",scope:["read"],token_type:["Bearer"]}],

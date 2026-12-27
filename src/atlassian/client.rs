@@ -66,9 +66,20 @@ pub(super) fn request(
 }
 
 pub(super) fn decode(
+    response: ureq::http::Response<ureq::Body>,
+    limit: u64,
+    private: &[&str],
+) -> Result<Value> {
+    decode_with(response, limit, private, |raw| {
+        crate::cli::parse_bounded(raw.as_bytes())
+    })
+}
+
+pub(super) fn decode_with(
     mut response: ureq::http::Response<ureq::Body>,
     limit: u64,
     private: &[&str],
+    parse: impl FnOnce(&str) -> serde_json::Result<Value>,
 ) -> Result<Value> {
     // Fetch's JSON reader distinguishes a null body from a stream
     // containing zero bytes. API methods handle 204 separately.
@@ -83,7 +94,7 @@ pub(super) fn decode(
     if raw.is_empty() {
         return Ok(Value::Null);
     }
-    crate::cli::parse_bounded(raw.as_bytes()).map_err(|e| {
+    parse(&raw).map_err(|e| {
         let detail = services::json_parse_error(&raw, &e);
         Error(
             "UNKNOWN_ERROR",

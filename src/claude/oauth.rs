@@ -115,7 +115,19 @@ pub(super) fn exchange(c: Value, body: Value) -> Result<Value> {
     if matches!(res.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
         return Err(offline());
     }
-    let v = crate::oauth::token_json(&mut res);
+    let v = crate::oauth::token_json(
+        &mut res,
+        10 * 1024 * 1024,
+        &[
+            "access_token",
+            "refresh_token",
+            "expires_in",
+            "account",
+            "error",
+            "error_description",
+        ],
+    )
+    .unwrap_or_default();
     if !res.status().is_success() {
         return Err(rejected(res.status().as_u16(), &v, &body));
     }

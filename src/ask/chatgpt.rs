@@ -83,7 +83,18 @@ fn exchange(endpoint: &str, grant: Grant<'_>) -> Result<Value> {
     )
     .map_err(|_| offline())?;
     let status = response.status();
-    let data = crate::oauth::token_json(&mut response);
+    let data = crate::oauth::token_json(
+        &mut response,
+        10 * 1024 * 1024,
+        &[
+            "access_token",
+            "refresh_token",
+            "id_token",
+            "error",
+            "error_description",
+        ],
+    )
+    .unwrap_or_default();
     if status.is_success() {
         return Ok(data);
     }

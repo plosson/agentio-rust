@@ -626,10 +626,66 @@ fn compare_browser() {
     }
 }
 
-/// Account sign-ins use fetch().text() followed by JSON.parse(). A provider
-/// can also return an HTML error page, in which case its status still applies.
-pub(crate) fn token_json(response: &mut ureq::http::Response<ureq::Body>) -> serde_json::Value {
-    crate::services::response_json(response.body_mut(), 10 * 1024 * 1024).unwrap_or_default()
+/// A provider may rotate its refresh token before the response reaches us.
+/// Validate the complete document, but only materialize the fields consumed
+/// by this provider if unrelated metadata exceeds the normal decoder limits.
+/// Never retry a token exchange to recover fields from the response.
+pub(crate) fn parse_grant(raw: &str, fields: &[&str]) -> serde_json::Result<serde_json::Value> {
+    use serde_json::{Value, value::RawValue};
+    type Object<'a> = std::collections::HashMap<String, &'a RawValue>;
+    fn select(raw: &str, fields: &[&str]) -> serde_json::Result<Value> {
+        let object: Object<'_> = serde_json::from_str(raw)?;
+        let mut result = serde_json::json!({});
+        for &key in fields {
+            if let Some(value) = object.get(key) {
+                let text = value.get();
+                result[key] = match key {
+                    "account" if text.starts_with('{') => select(text, &["email_address"])?,
+                    "error" if text.starts_with('{') => select(text, &["message"])?,
+                    _ => parse_bounded(text.as_bytes())?,
+                };
+            }
+        }
+        Ok(result)
+    }
+    parse_bounded(raw.as_bytes()).or_else(|error| {
+        if raw.trim_start().starts_with('{') {
+            select(raw, fields).map_err(|_| error)
+        } else {
+            Err(error)
+        }
+    })
+}
+
+pub(crate) fn token_json(
+    response: &mut ureq::http::Response<ureq::Body>,
+    limit: u64,
+    fields: &[&str],
+) -> Option<serde_json::Value> {
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .ok()?;
+    parse_grant(&crate::services::fetch_text(&bytes), fields).ok()
+}
+
+#[test]
+fn grant_recovery_requires_complete_json_and_decodable_fields() {
+    let fields = &["access_token", "expires_in", "account"];
+    let result = parse_grant(r#"{"meta":1e400,"access_token":"old","access_token":"new","account":{"email_address":"demo","extra":1e400}}"#, fields).unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!({"access_token":"new","account":{"email_address":"demo"}})
+    );
+    for raw in [
+        r#"{"access_token":"new","expires_in":1e400}"#,
+        r#"{"access_token":"new","extra":1e400"#,
+        r#"{"access_token":"new","extra":1e400} trailing"#,
+    ] {
+        assert!(parse_grant(raw, fields).is_err());
+    }
 }
 
 #[cfg(test)]

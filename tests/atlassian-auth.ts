@@ -1,3 +1,4 @@
+import {metadataResponse} from "./nested-json";
 import {interruptedProvider} from "./interrupted-provider";
 import {mock} from "bun:test";
 import {CliError} from "../../src/utils/errors";
@@ -33,6 +34,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(grant){
     if(mode==="reflected-token")return new Response(grant.refresh_token.value,{status:400});
     if(mode==="issued-error")return Response.json({error:"failed",nested:{access_token:"private-issued"}},{status:400});
+    if(mode==="extra-token-data")return metadataResponse({access_token:"new-access",refresh_token:"new-refresh",expires_in:3600,extra:"@extra@"});
     if(mode==="nested")return Response.json({access_token:"new-access",refresh_token:"new-refresh",expires_in:3600,extra:JSON.parse("[".repeat(200)+"0"+"]".repeat(200))});
     if(mode==="null-token")return Response.json(null);
     if(mode==="null-refresh"||mode==="empty-refresh")return Response.json({access_token:"new-access",refresh_token:mode==="null-refresh"?null:"",expires_in:3600});
@@ -184,7 +186,7 @@ for(const service of ["jira","confluence"])for(const op of ["setup","forced","va
 }
 for(const mode of ["fallback","move-fallback","email","site","numeric-user","null-user"])await check("jira","validate",mode);
 for(const svc of ["jira","confluence"])for(const op of ["setup","renew","forced"]){
-  const cases=["issued-error","nested","null-token","null-refresh","empty-refresh"];
+  const cases=["issued-error","extra-token-data","nested","null-token","null-refresh","empty-refresh"];
   if(op!=="forced")cases.push("international","slow","null-list","object-list","null-entry","null-choice","missing-url","null-url","bad-url");
   if(op==="renew")cases.push("tty");
   if(op==="forced")cases.push("reflected-token");

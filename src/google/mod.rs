@@ -680,7 +680,19 @@ fn exchange(fields: &[(&str, &str)]) -> Result<Value> {
             .map_err(|_| offline())
         },
     )?;
-    let data = services::response_json(res.body_mut(), 1024 * 1024);
+    let data = crate::oauth::token_json(
+        &mut res,
+        1024 * 1024,
+        &[
+            "access_token",
+            "refresh_token",
+            "scope",
+            "token_type",
+            "expires_in",
+            "expiry_date",
+            "error",
+        ],
+    );
     if !res.status().is_success() {
         // A failed authorization-code exchange bubbles up as an SDK error.
         // Refresh errors go through the shared credential lifecycle instead.

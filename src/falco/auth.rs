@@ -71,6 +71,18 @@ fn auth_detail(raw: &str, private: &[&str]) -> String {
         private.iter().copied(),
     ))
 }
+fn parse_grant(raw: &str) -> serde_json::Result<Value> {
+    crate::oauth::parse_grant(
+        raw,
+        &[
+            "access_token",
+            "refresh_token",
+            "expires_in",
+            "refresh_token_expires_in",
+            "error",
+        ],
+    )
+}
 fn credentials(mut c: Value, v: &Value) -> Result<Value> {
     let missing = [
         "access_token",
@@ -157,7 +169,7 @@ pub fn refresh(c: &Value, policy: crate::lifecycle::Refresh) -> Result<Option<Va
         }
         Value::Null
     } else {
-        parse_bounded(raw.as_bytes()).map_err(|e| {
+        parse_grant(&raw).map_err(|e| {
             // A parse diagnostic may quote an identifier from a malformed grant.
             let private = [text(c, "accessToken"), text(c, "refreshToken")];
             if private.iter().any(|s| !s.is_empty() && raw.contains(s)) {
@@ -189,7 +201,7 @@ fn login(existing: &Value, email: Option<&Value>) -> Result<Value> {
         let mut res = post("login", "application/json", body.to_string())?;
         let status = res.status();
         let raw = response_text(&mut res)?;
-        let parsed = parse_bounded(raw.as_bytes());
+        let parsed = parse_grant(&raw);
         if !status.is_success() && matches!(parsed, Ok(Value::Null)) {
             return Err(missing_field("null", "parsed.error"));
         }

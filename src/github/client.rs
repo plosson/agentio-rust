@@ -71,6 +71,7 @@ fn send(
 fn response(
     mut res: ureq::http::Response<ureq::Body>,
     private: &[&str],
+    decode: impl FnOnce(&str) -> serde_json::Result<Value>,
 ) -> std::result::Result<Value, String> {
     let raw = crate::services::response_bytes(res.body_mut(), 4 * 1024 * 1024, "GitHub")
         .map_err(|error| error.1)?;
@@ -83,7 +84,7 @@ fn response(
     if raw.is_empty() {
         return Err("Unexpected end of JSON input".into());
     }
-    crate::cli::parse_bounded(raw.as_bytes()).map_err(|err| {
+    decode(&raw).map_err(|err| {
         // A parse error may quote the first identifier of a malformed body.
         if private.iter().any(|v| !v.is_empty() && raw.contains(v)) {
             "Invalid JSON response".into()
@@ -109,7 +110,10 @@ pub(super) fn exchange(
     .map_err(|e| Error("UNKNOWN_ERROR", e.1))?;
     // The setup context uses fetch directly for the OAuth exchange. Only
     // GitHub API calls wrap transport and parsing errors as NETWORK_ERROR.
-    let v = response(res, &[secret, code]).map_err(|msg| Error("UNKNOWN_ERROR", msg))?;
+    let v = response(res, &[secret, code], |raw| {
+        crate::oauth::parse_grant(raw, &["access_token", "error", "error_description"])
+    })
+    .map_err(|msg| Error("UNKNOWN_ERROR", msg))?;
     if v.is_null() {
         return Err(Error(
             "UNKNOWN_ERROR",
@@ -166,7 +170,10 @@ impl<'a> Client<'a> {
         if status.as_u16() == 204 {
             return Ok(json!({}));
         }
-        let data = response(res, &[self.token]).map_err(network)?;
+        let data = response(res, &[self.token], |raw| {
+            crate::cli::parse_bounded(raw.as_bytes())
+        })
+        .map_err(network)?;
         if status.is_success() {
             return Ok(data);
         }

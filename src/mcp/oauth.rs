@@ -62,9 +62,9 @@ fn endpoint(raw: &str, server: &Url, what: &str) -> Result<Url> {
     Ok(u)
 }
 // OAuth endpoints use Fetch JSON decoding, including a leading UTF-8 BOM.
-fn response_json(body: &mut ureq::Body) -> Option<Value> {
+fn response_json(body: &mut ureq::Body, fields: &[&str]) -> Option<Value> {
     let bytes = body.read_to_vec().ok()?;
-    serde_json::from_str(&crate::services::fetch_text(&bytes)).ok()
+    crate::oauth::parse_grant(&crate::services::fetch_text(&bytes), fields).ok()
 }
 fn register(meta: &Value, redirect: &str, a: &Args) -> Result<Value> {
     if let Some(id) = a.get("client-id").filter(|s| !s.is_empty()) {
@@ -103,8 +103,8 @@ fn register(meta: &Value, redirect: &str, a: &Args) -> Result<Value> {
                 res.status().as_u16()
             )));
         }
-        let data =
-            response_json(res.body_mut()).ok_or_else(|| auth("Invalid OAuth registration"))?;
+        let data = response_json(res.body_mut(), &["client_id", "client_secret"])
+            .ok_or_else(|| auth("Invalid OAuth registration"))?;
         if text(&data, "client_id").is_empty() {
             return Err(auth("Client registration returned no client_id"));
         }
@@ -156,7 +156,19 @@ fn exchange(mut c: Value, fields: &[(&str, &str)], server: &Url) -> Result<Value
         )
     })?;
     let status = res.status();
-    let t = response_json(res.body_mut()).unwrap_or_default();
+    let t = response_json(
+        res.body_mut(),
+        &[
+            "access_token",
+            "refresh_token",
+            "token_type",
+            "scope",
+            "expires_in",
+            "error",
+            "error_description",
+        ],
+    )
+    .unwrap_or_default();
     let error = text(&t, "error");
     if !status.is_success() || !error.is_empty() {
         let code = if error == "invalid_grant" {

@@ -1,3 +1,4 @@
+import {metadataResponse} from "./nested-json";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from "node:fs";
 import {createHash} from "node:crypto";
@@ -9,7 +10,7 @@ let scenario="",challenge="",count=0;
 const calls:any[]=[];
 const lifetimes:Record<string,unknown>={
   "refresh-fraction":3600.1255,"refresh-text":" 7200.25 ","refresh-zero":0,"refresh-zero-text":"0",
-  "refresh-malformed":"invalid","refresh-bom":1200
+  "refresh-malformed":"invalid","refresh-bom":1200,"refresh-metadata":3600
 };
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  const {pathname:path,origin}=new URL(req.url);
@@ -55,6 +56,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
  }
  if(path==="/register"){
    call.data=await req.json();
+   if(scenario==="metadata")return metadataResponse({client_id:"sample",client_secret:"synthetic-secret",extra:"@extra@"});
    if(scenario==="unicode")return new Response("\ufeff"+JSON.stringify({client_id:"sample",client_secret:"synthetic-secret"}));
    if(scenario==="refused")return new Response(null,{status:403});
    return Response.json(scenario==="no-id"?{}:{client_id:"sample",client_secret:"synthetic-secret"});
@@ -67,12 +69,14 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
      if(scenario==="refresh-refused")return Response.json({error:"invalid_client"},{status:401});
      if(scenario in lifetimes){
        const data={access_token:"fresh",token_type:"bearer",expires_in:lifetimes[scenario],scope:"read\tcustom  write "};
+       if(scenario==="refresh-metadata")return metadataResponse({...data,extra:"@extra@"});
        return new Response((scenario==="refresh-bom"?"\ufeff":"")+JSON.stringify(data));
      }
      return Response.json({access_token:"fresh",token_type:"bearer",refresh_token:"rotated",scope:"new scopes"});
    }
    assert.equal(createHash("sha256").update(form.get("code_verifier")!).digest("base64url"),challenge);
    form.delete("code_verifier");call.form=[...form].sort();
+   if(scenario==="metadata")return metadataResponse({access_token:"test-access",token_type:"Bearer",refresh_token:"test-refresh",extra:"@extra@"});
    if(scenario==="grant")return Response.json({error:"invalid_grant",error_description:"Expired"},{status:400});
    if(scenario==="token")return Response.json({error:"invalid_client",error_description:"Rejected"},{status:401});
    if(scenario==="bad-json")return new Response("bad",{status:502});
@@ -146,13 +150,13 @@ async function run(cmd:string[],name:string,flags:string[]){
 }
 try{
  for(const cmd of [reference,rust])assert.equal(Bun.spawnSync([...rust,"vault","init","--no-migrate"],{env:env(cmd)}).exitCode,0);
- for(scenario of ["normal","static","confidential","cimd","fallback","oidc","root","default","empty","returned",
+ for(scenario of ["normal","metadata","static","confidential","cimd","fallback","oidc","root","default","empty","returned",
     "unicode","unicode-over","resource","no-resource","oversize","no-issuer","issuer","pkce","refused","no-id","grant","token","bad-json","no-token","kind"]){
    const flags=scenario==="static"?["--client-id","public","--scope","write read write"]:
      scenario==="confidential"?["--client-id","client !()","--client-secret","synthetic-secret!*:"]: [];
    const name="demo"+count;
    const expected=await run(reference,name,flags);
-   assert.equal(expected.status===0,count<11,scenario+" "+expected.err);
+   assert.equal(expected.status===0,count<12,scenario+" "+expected.err);
    const actual=await run(rust,name,flags);
    assert.deepEqual(actual,expected);
    count++;
