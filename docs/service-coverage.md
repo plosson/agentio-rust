@@ -94,6 +94,8 @@ The same suite runs 40 remote renewal attempts across both CLIs and both vault d
 
 [Spotify hub renewal](../tests/spotify-hub.ts) runs both clients against both daemons with a simulated provider. A rejected sign-in preserves the previous grant. After successful renewal, listing devices triggers a refresh on the daemon. The test checks the refresh value sent to the provider, the original sign-in time, scopes and profile metadata. Both clients can list devices, and only the writable profile can pause playback. The hub omits the refresh token from its response to the client.
 
+[Falco and Revolut hub renewal](../tests/falco-renewal.ts) covers all four Rust and Bun client and daemon combinations. A rejected Falco password leaves the profile unchanged. A successful two-factor sign-in updates the organization name and both tokens in the encrypted vault. Revolut directs the user to renew on the hub. Both services keep refresh tokens on the hub, and Revolut also withholds the private key.
+
 [Kite hub renewal](../tests/kite-hub.ts) runs both clients against both daemons with a simulated Kite server. It verifies that a refusal leaves the profile unchanged and approval replaces the account under the same name. The test moves a document by workspace ID, by name and back to the inbox. Each move is checked through a separate `kite organize` command. Read-only profiles can list workspaces and documents, and their move attempts stop before contacting Kite.
 
 ### Dashboard status

@@ -57,5 +57,6 @@ fn hub_fixture() {
 #[test]
 #[ignore = "uses the pinned Bun source in Docker"]
 fn compare_bun_falco_hub() {
-    compare("tests/falco-hub.ts")
+    compare("tests/falco-hub.ts");
+    compare("tests/falco-renewal.ts")
 }
