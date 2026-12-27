@@ -4,8 +4,8 @@ fn expand(file: &str) -> Result<PathBuf> {
         .strip_prefix("~/")
         .or_else(|| (file == "~").then_some(""))
     {
-        let home = std::env::var_os("HOME").ok_or_else(|| config("Missing HOME"))?;
-        paths::resolve(PathBuf::from(home).join(tail))
+        let home = paths::home().ok_or_else(|| config("Missing HOME"))?;
+        paths::resolve(home.join(tail))
     } else {
         paths::resolve(file)
     }

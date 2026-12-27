@@ -82,7 +82,7 @@ fn config_dir() -> Option<PathBuf> {
         return cli::paths::resolve(dir.trim_matches(js_space)).ok();
     }
     Some(cli::paths::normalized(
-        PathBuf::from(env::var_os("HOME")?).join(".config/agentio"),
+        cli::paths::home()?.join(".config/agentio"),
     ))
 }
 

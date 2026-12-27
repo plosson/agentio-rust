@@ -47,6 +47,7 @@ run_dev bun tests/migration.ts
 run_dev bun tests/vault.ts
 run_dev bun tests/test-writes.ts
 run_dev bun tests/vault-paths.ts
+run_dev sh tests/account-home.sh
 run_dev bun tests/vault-transfer.ts
 run_dev bun tests/vault-terminal.ts
 run_dev bun tests/vault-concurrency.ts

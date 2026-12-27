@@ -317,10 +317,9 @@ fn output_dir(a: &Args) -> Result<PathBuf> {
         }
         Ok(dir)
     } else {
-        Ok(
-            PathBuf::from(std::env::var_os("HOME").ok_or_else(|| config("Missing HOME"))?)
-                .join("Downloads"),
-        )
+        Ok(paths::home()
+            .ok_or_else(|| config("Missing HOME"))?
+            .join("Downloads"))
     }
 }
 pub fn run(ctx: &Context) -> Result<()> {

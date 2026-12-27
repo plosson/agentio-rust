@@ -354,7 +354,9 @@ pub fn setup(a: &Args) -> Result<profiles::SetupResult> {
         "Private key path",
     )?;
     let path = if f == "~" || f.starts_with("~/") {
-        let mut home = std::env::var_os("HOME").ok_or_else(|| config("Missing home directory"))?;
+        let mut home = paths::home()
+            .ok_or_else(|| config("Missing home directory"))?
+            .into_os_string();
         // Concatenate the suffix so a second slash cannot replace HOME.
         home.push(&f[1..]);
         std::path::PathBuf::from(home)

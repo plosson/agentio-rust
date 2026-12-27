@@ -6,6 +6,12 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// Match Bun's os.homedir() when a service manager omits HOME.
+/// Never interpret an unavailable account directory as the current directory.
+pub(crate) fn home() -> Option<PathBuf> {
+    std::env::home_dir().filter(|dir| !dir.as_os_str().is_empty())
+}
+
 /// Match mkdtemp: protect the directory from creation, including files
 /// written by child processes under the caller's ordinary umask.
 pub(crate) fn private_tempdir_in(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
