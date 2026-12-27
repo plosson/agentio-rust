@@ -45,3 +45,15 @@ For this audit a disposable Docker build recorded canonical command names on suc
 | **Total** | **405** | **155** | **250** | |
 
 This measures whether each command completed at least once with test data. It does not establish that every option, provider response, live grant or device works. The [dispatch tests](../tests/dispatch.ts) separately compare all commands with an empty vault and denied hub access. Profile management and global commands are outside the 405-command count.
+
+## Profile management
+
+The catalog lists five profile commands for each of 33 services. RSS runs without profiles.
+
+| Commands | Coverage |
+| --- | --- |
+| 33 lists | [Profile listings](../tests/profile-list.ts) compares output from both CLIs against a local vault and a simulated hub. |
+| 33 updates, 33 renames and 33 removals | [Profile edits](../tests/builtin-profile-edits.ts) starts both CLIs with identical encrypted fixtures. It checks the stored metadata, credentials and key scopes after each operation across all services. Each implementation uses its own daemon for WhatsApp edits. |
+| 33 additions | Setup varies by provider. Tests include [Google OAuth](../tests/google-setup.ts), [Slack](../tests/slack.ts) and [simulated WhatsApp pairing](../tests/sessions.sh). This audit does not count all additions as verified. |
+
+[Global profile tests](../tests/profiles.ts) cover shared commands and restricted remote access. [Status tests](../tests/builtin-status.ts) compare service capabilities, incomplete credentials and denied renewal requests.

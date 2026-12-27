@@ -104,6 +104,7 @@ run_dev bun tests/choices.ts
 run_dev bun tests/choice-pages.ts
 run_dev bun tests/choice-search.ts
 run_dev bun tests/profiles.ts
+run_dev bun tests/builtin-profile-edits.ts
 run_dev bun tests/profile-list.ts
 run_dev bun tests/secrets.ts
 run_dev bun tests/secrets-exec.ts
