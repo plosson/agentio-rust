@@ -13,6 +13,11 @@ function run(native:boolean,args:string[],input="",status=0){
   return {out:child.stdout.toString().replaceAll(/untrusted-data-[a-f0-9-]+/g,"untrusted-data-ID"),err};
 }
 const pg=[
+  String.raw`SELECT '{"s":"\ud800","low":"\uDFFF","face":"\ud83d\ude00"}'::json AS val`,
+  String.raw`SELECT '{"\udfff":"\u0000d800","foo":"\ud800","str":"\\ud800","2":1e400,"1":1.00}'::json AS val, '"\u0000d800"'::json AS literal`,
+  String.raw`SELECT ARRAY[['"\ud800"'::json,NULL],['[{"name":"\udfff"}]'::json,'true'::json]] AS items, decode('00ff','hex') AS data`,
+  String.raw`SELECT '{"dup":"old","dup":"\ud800","\udff0":"\ud800","\u0000dff0":"ok"}'::json AS obj`,
+  String.raw`SELECT (repeat('{"next":',140)||'"\udfff"'||repeat('}',140))::json AS nested`,
   "SELECT decode(repeat('00ff',8192),'hex') AS data, ''::bytea AS empty",
   "SELECT ARRAY[[decode('0022ff','hex'),NULL],[''::bytea,'abc'::bytea]] AS data",
   "SELECT 'abc'::bytea AS x, 1 AS y, decode('ff','hex') AS x, '123'::bytea AS \"1\"",
@@ -210,6 +215,7 @@ try{
       }
     }
     if(name==="mysql" || name==="postgres")for(const sql of [
+        ...(name==="postgres"?[String.raw`SELECT '{"k":"\udfff"}'::json AS a; SELECT ARRAY['["\ud800"]'::json] AS b`]:[]),
         name==="mysql"?"SELECT x'00ff' AS data; SELECT x'0141' AS data":"SELECT decode('00ff','hex') AS data; SELECT ARRAY['abc'::bytea,NULL] AS data",
         "CREATE TEMPORARY TABLE work(id int); INSERT INTO work VALUES (1),(2); SELECT * FROM work ORDER BY id",
         "SELECT 1 AS x UNION ALL SELECT 2;", "SELECT 1 AS one; SELECT 2 AS two", "SELECT 1 AS x; SELECT 2 AS y WHERE FALSE; SELECT 3 AS z",

@@ -13,29 +13,72 @@ pub(super) enum Rows {
 impl Rows {
     pub fn write(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
         Ok(match self {
-            Self::Single(rows) => serde_json::to_writer_pretty(out, rows),
-            Self::Multiple(sets) => serde_json::to_writer_pretty(out, sets),
+            Self::Single(rows) => serde_json::to_writer_pretty(out, &Table(rows, 2)),
+            Self::Multiple(sets) => {
+                let tables = sets.iter().map(|rows| Table(rows, 3)).collect::<Vec<_>>();
+                serde_json::to_writer_pretty(out, &tables)
+            }
         }?)
     }
 }
 
 pub(super) enum Cell {
     Json(Value),
+    Escaped(JsonDocument),
     Buffer(Vec<u8>),
     Array(Vec<Cell>),
 }
 
-impl Serialize for Cell {
+impl Cell {
+    // PostgreSQL json preserves escape sequences that are not representable
+    // as Rust strings. Keep the encoding local to that one column.
+    pub fn document(raw: &str) -> serde_json::Result<Self> {
+        match json_for_output(raw) {
+            Ok(value) => Ok(Self::Json(value)),
+            Err(_) if raw.contains(r"\u") => JsonDocument::parse(raw, false).map(Self::Escaped),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+// Raw JSON fragments need the indentation of the containing result set.
+// SQL arrays add one more level for each dimension.
+struct Table<'a>(&'a [Record], usize);
+struct RowView<'a>(&'a Record, usize);
+struct CellView<'a>(&'a Cell, usize);
+
+impl Serialize for Table<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        match self {
-            Self::Buffer(bytes) => {
+        serializer.collect_seq(self.0.iter().map(|row| RowView(row, self.1)))
+    }
+}
+
+impl Serialize for RowView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.0
+                .iter()
+                .map(|(key, cell)| (key, CellView(cell, self.1))),
+        )
+    }
+}
+
+impl Serialize for CellView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self.0 {
+            Cell::Escaped(doc) => serde_json::value::RawValue::from_string(doc.render_at(self.1))
+                .map_err(serde::ser::Error::custom)?
+                .serialize(serializer),
+            Cell::Buffer(bytes) => {
                 let mut object = serializer.serialize_struct("Buffer", 2)?;
                 object.serialize_field("type", "Buffer")?;
                 object.serialize_field("data", bytes)?;
                 object.end()
             }
-            Self::Array(items) => items.serialize(serializer),
-            Self::Json(value) => JsValue(value).serialize(serializer),
+            Cell::Array(items) => {
+                serializer.collect_seq(items.iter().map(|item| CellView(item, self.1 + 1)))
+            }
+            Cell::Json(value) => JsValue(value).serialize(serializer),
         }
     }
 }
@@ -95,4 +138,38 @@ fn binary_results_are_written_incrementally() {
         .write(&mut check)
         .unwrap();
     assert!(check.0.is_empty());
+}
+
+#[test]
+fn json_column_escapes_are_local_to_each_cell() {
+    let raw = r#"{"\udfff":"\ud800","1":"\u0000d800","s":"\\ud800","n":1e400}"#;
+    let mut row = Record::new();
+    row.insert(
+        "data".into(),
+        Cell::Array(vec![Cell::document(raw).unwrap()]),
+    );
+    row.insert("plain".into(), Cell::Json(json!("\0d800")));
+    let mut out = Vec::new();
+    Rows::Multiple(vec![vec![row]]).write(&mut out).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        r#"[
+  [
+    {
+      "data": [
+        {
+          "1": "\u0000d800",
+          "\udfff": "\ud800",
+          "s": "\\ud800",
+          "n": null
+        }
+      ],
+      "plain": "\u0000d800"
+    }
+  ]
+]"#
+    );
+    for invalid in [r#"{"s":"\ud800""#, r#"["\udfff",]"#, r#""\u123""#] {
+        assert!(Cell::document(invalid).is_err());
+    }
 }

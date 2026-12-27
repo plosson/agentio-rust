@@ -12,6 +12,10 @@ The CLI separates driver and pool options from PostgreSQL session parameters. Re
 
 The CLI opens one connection per SQL command. A positive `connect_timeout` bounds the connection handshake in seconds. A timeout reports the elapsed limit without Bun’s driver-specific phase description. It does not implement Bun’s connection pool or apply pool lifetime and size parameters.
 
+## JSON columns
+
+PostgreSQL `json` can store escaped UTF-16 code units that have no matching surrogate. The CLI preserves them as JSON escapes in keys and values, including inside PostgreSQL arrays and multiple result sets. Literal backslashes and escaped NUL characters remain distinct. The normal limit of 512 nested JSON containers applies to each column value.
+
 ## Source and verification
 
 The source is the crates.io `sqlx-postgres` 0.9.1 archive with SHA-256 `b0e9e02f764a1fe640eeefc8eb33eeddd274204654ec9f2db8ff851a1dee2364`. The copy includes both manifests, the Rust source and the MIT and Apache 2.0 licenses. The root Cargo lockfile controls dependency resolution.

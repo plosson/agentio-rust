@@ -203,7 +203,14 @@ impl Document {
 
     /// Restore escapes only in fields originating from this document.
     pub fn render_part(&self, value: &Value, pretty: bool) -> String {
-        let json = js_json(value, pretty);
+        self.restore(js_json(value, pretty))
+    }
+
+    pub(crate) fn render_at(&self, depth: usize) -> String {
+        self.restore(js_json_at(&self.value, depth))
+    }
+
+    fn restore(&self, json: String) -> String {
         if !self.encoded {
             return json;
         }
