@@ -33,8 +33,8 @@ for await(const line of createInterface({input:process.stdin})){
 child.stdin.end();
 await child.exited;
 `,{mode:0o700});
-async function save(sessionKey:string,profiles=["test"]){
-  const payload={version:1,config:{profiles:{whatsapp:profiles}},credentials:{whatsapp:{test:{sessionId,sessionKey}}}};
+async function save(sessionKey:string,profiles=["test"],storage=sessionId){
+  const payload={version:1,config:{profiles:{whatsapp:profiles}},credentials:{whatsapp:{test:{sessionId:storage,sessionKey}}}};
   writeFileSync(vault+".new",await encryptVault(JSON.stringify(payload),phrase));
   renameSync(vault+".new",vault);
 }
@@ -86,11 +86,14 @@ try {
   // The missing store must not be recreated by SQLCipher. Restoring it
   // should let the daemon retry without an unlock or a new vault write.
   renameSync(dir+"/device.db",dir+"/device.saved");
+  const original=readFileSync(dir+"/messages.db");
   await save(correct);
   for(let i=0;i<3;i++){
     assert.deepEqual(await (await api()).json(),{state:"needs_pairing",detail:"the store is missing",readOnly:false});
     assert(!existsSync(dir+"/device.db"));
   }
+  assert(original.equals(readFileSync(dir+"/messages.db")));
+  assert.deepEqual(trace("exits"),["78","0","78","0","79"]);
   // A package replacement may temporarily leave the supervisor without
   // its worker. No new phone pairing is required to recover.
   const binary=cli+"-session";
@@ -103,7 +106,7 @@ try {
   assert.deepEqual(await contacts.json(),{code:"API_ERROR",
     error:'No whatsapp session is running for "test": WhatsApp worker unavailable',
     suggestion:"Check the daemon log"});
-  assert.deepEqual(trace("starts"),["start","start","start","start"]);
+  assert.equal(trace("starts").length,5);
   renameSync(binary+".old",binary);
   let status;
   for(let i=0;i<50;i++){
@@ -113,6 +116,23 @@ try {
   }
   assert.deepEqual(status,{state:"needs_pairing",detail:"no linked account in the store",readOnly:false});
   assert.deepEqual(await (await api("/contacts","POST")).json(),[]);
+  // The encrypted reset marker is the only evidence that a missing
+  // device can be safely replaced. An incorrect key must not consume it.
+  const recovery="c".repeat(64),folder=home+"/sessions/whatsapp/"+recovery;
+  mkdirSync(folder);
+  copyFileSync("/tmp/pending.db",folder+"/messages.db");
+  await save(wrong,["test"],recovery);
+  await mismatch();
+  assert(!existsSync(folder+"/device.db"));
+  assert(readFileSync("/tmp/pending.db").equals(readFileSync(folder+"/messages.db")));
+  await save(correct,["test"],recovery);
+  assert.deepEqual(await (await api()).json(),status);
+  assert(existsSync(folder+"/device.db"));
+  const read=await (await api("/read","POST",{chat:"33611111111@s.whatsapp.net"})).json();
+  assert.equal(read.messages[0].id,"saved");
+  assert.equal(read.chat.unread,1);
+  assert.equal(read.receiptsSent,0);
+  assert.equal((await api("/send","POST",{to:"unlisted",text:"offline"})).status,409);
 } finally {
   child.kill("SIGTERM");
   await child.exited;
@@ -121,8 +141,8 @@ assert.equal(child.exitCode,0);
 const logs=await new Response(child.stderr).text();
 assert.equal(logs.match(/outcome=needs_pairing reason=missing/g)?.length,1);
 assert.match(logs,/ session service=whatsapp profile=test outcome=failed reason=WhatsApp worker unavailable/);
-assert.equal(logs.match(/outcome=needs_pairing reason=key_mismatch/g)?.length,2);
-assert.equal(logs.match(/profile=test outcome=started/g)?.length,3);
+assert.equal(logs.match(/outcome=needs_pairing reason=key_mismatch/g)?.length,3);
+assert.equal(logs.match(/profile=test outcome=started/g)?.length,4);
 assert(!logs.includes(correct)&&!logs.includes(wrong)&&!logs.includes(sessionId));
-assert.deepEqual(trace("exits"),["78","0","78","0","0"]);
-console.log("Encrypted worker restart suppression, key replacement, worker recovery, removal and shutdown passed");
+assert.deepEqual(trace("exits"),["78","0","78","0","79","0"]);
+console.log("Encrypted worker restart suppression, key replacement, interrupted logout recovery, removal and shutdown passed");

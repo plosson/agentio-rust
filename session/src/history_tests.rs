@@ -650,6 +650,21 @@ async fn send_disconnect_and_missing_ack() -> Result<(), Failure> {
     Ok(())
 }
 
+// Feed the daemon test a real SQLCipher archive from an interrupted logout.
+#[test]
+#[ignore = "fixture for Docker tests/session-store.ts"]
+fn pending_logout_fixture() -> Result<(), Failure> {
+    let mut db = Archive::open_file("/tmp/pending.db", &"1".repeat(64))?;
+    let chat = "33611111111@s.whatsapp.net";
+    db.add(
+        chat,
+        json!({"id":"saved","at":10,"fromMe":false,"sender":chat}),
+        &wa::Message::text("cached"),
+        true,
+    )?;
+    db.unlink()
+}
+
 // Exercise the actual worker protocol and separate process lifetimes. No
 // network connection is made, including when a saved phone number is present.
 #[tokio::test]
@@ -694,7 +709,7 @@ async fn worker_restart() -> Result<(), Failure> {
             .spawn()?;
         let mut input = child.stdin.take().unwrap();
         for frame in [
-            json!({"key":key,"offline":true}),
+            json!({"key":key,"offline":true,"resume":true}),
             json!({"op":"status"}),
             json!({"op":"read","params":{"chat":chat},"readOnly":false}),
             json!({"op":"send","params":{"to":chat,"text":"offline"},"readOnly":false}),

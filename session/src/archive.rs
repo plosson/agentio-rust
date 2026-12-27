@@ -55,6 +55,25 @@ pub fn verify_device(key: &str) -> Result<(), Failure> {
     }
     Ok(())
 }
+// A resume without a device may only recreate it to finish a recorded
+// logout. Inspect the encrypted archive without creating or migrating it.
+pub fn pending_logout(key: &str) -> Result<bool, Failure> {
+    if !std::path::Path::new("messages.db").try_exists()? {
+        return Ok(false);
+    }
+    let mut db = SqliteConnection::establish("file:messages.db?mode=ro")?;
+    init(&mut db, key)?;
+    if sql_query(
+        "SELECT name AS data FROM sqlite_master WHERE type='table' AND name='pending_reset'",
+    )
+    .get_result::<Row>(&mut db)
+    .optional()?
+    .is_none()
+    {
+        return Ok(false);
+    }
+    Archive { db }.unlinked()
+}
 // Keep the newest 100, with insertion order breaking ties as in Bun.
 fn trim_history(db: &mut SqliteConnection, chat: &str) -> Result<(), Failure> {
     sql_query(

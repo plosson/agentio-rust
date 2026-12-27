@@ -306,7 +306,7 @@ async fn main() -> Result<std::process::ExitCode, Failure> {
         return Ok(std::process::ExitCode::SUCCESS);
     }
     match run().await {
-        Ok(()) => Ok(std::process::ExitCode::SUCCESS),
+        Ok(code) => Ok(code),
         // SQLCipher returns SQLITE_NOTADB when the supplied key cannot
         // read the store. Diesel exposes this SQLite error as text.
         Err(err) if err.to_string().contains("file is not a database") => {
@@ -358,7 +358,7 @@ fn companion<B, T, H, R>(builder: BotBuilder<B, T, H, R>, pairing: bool) -> BotB
     )
 }
 
-async fn run() -> Result<(), Failure> {
+async fn run() -> Result<std::process::ExitCode, Failure> {
     let mut input = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let init_frame: Value = serde_json::from_str(
         &input
@@ -366,7 +366,16 @@ async fn run() -> Result<(), Failure> {
             .await?
             .ok_or("Missing initialization frame")?,
     )?;
-    let key = s(&init_frame, "key").to_owned();
+    // Older supervisors omit resume. A recovery-only frame deliberately
+    // omits key so an older worker cannot create a fresh device by mistake.
+    let recovery = init_frame["recoveryKey"].as_str();
+    let key = recovery.unwrap_or_else(|| s(&init_frame, "key")).to_owned();
+    if (recovery.is_some() || init_frame["resume"] == true)
+        && !std::path::Path::new("device.db").try_exists()?
+        && !archive::pending_logout(&key)?
+    {
+        return Ok(std::process::ExitCode::from(79));
+    }
     archive::verify_device(&key)?;
     let db = Arc::new(Mutex::new(Archive::open(&key)?));
     let config =
@@ -542,7 +551,7 @@ async fn run() -> Result<(), Failure> {
     } else {
         eprintln!("WhatsApp shutdown did not finish cleanly");
     }
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
 }
 // The daemon can answer status requests while an operation waits for the
 // phone. Only the request loop writes frames, never during a binary reply.

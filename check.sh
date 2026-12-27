@@ -24,6 +24,8 @@ drop_test_image source-install-test
 build_test_image dev
 run_dev bun tests/whatsapp-history.ts |
   docker run --rm -i --network none "$image_prefix:session" sh -ec 'cat >/tmp/history.json; cargo test --release --offline --locked compare_bun_history -- --ignored'
+docker run --rm --network none "$image_prefix:session" sh -ec 'cargo test --release --offline --locked pending_logout_fixture -- --ignored >&2; cat /tmp/pending.db' |
+  docker run --rm -i --network none "$image_prefix:dev" sh -ec 'cat >/tmp/pending.db; test -s /tmp/pending.db; bun tests/session-store.ts'
 drop_test_image session
 run_dev sh -ec 'cargo test --release --offline --locked; cargo test --release --offline --locked compare_bun -- --ignored; bun tests/kite-cli.ts; sh tests/browser.sh; sh tests/parity.sh'
 run_dev bun tests/spotify-cli.ts
@@ -116,7 +118,6 @@ run_dev bun tests/session-status.ts
 run_dev bun tests/whatsapp-cli.ts
 run_dev bun tests/session-api.ts
 run_dev sh tests/sessions.sh
-run_dev bun tests/session-store.ts
 run_dev bun tests/daemon.ts
 run_dev bun tests/admin-profiles.ts
 run_dev bun tests/profile-lists.ts

@@ -148,19 +148,23 @@ impl Worker {
         }
         let dir = home.join("sessions").join(SERVICE).join(storage);
         paths::test_writable(&dir, "plugin store").map_err(|_| StartFailure::Unavailable)?;
-        let phone = match startup {
+        let (phone, field) = match startup {
             Startup::Resume { .. } => {
                 // Opening SQLite creates a new database. Never do that for a lost device.
                 match fs::metadata(dir.join("device.db")) {
-                    Ok(m) if m.is_file() => (),
+                    Ok(m) if m.is_file() => (None, "key"),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(StartFailure::Missing);
+                        // Only the worker can verify an interrupted logout
+                        // in the encrypted archive. Never guess from its size.
+                        if !dir.join("messages.db").is_file() {
+                            return Err(StartFailure::Missing);
+                        }
+                        (None, "recoveryKey")
                     }
                     _ => return Err(StartFailure::Unavailable),
                 }
-                None
             }
-            Startup::Pair(phone) => phone,
+            Startup::Pair(phone) => (phone, "key"),
         };
         let exe = env::current_exe()
             .map_err(|_| StartFailure::Unavailable)?
@@ -174,7 +178,9 @@ impl Worker {
             .spawn()
             .map_err(|_| StartFailure::Unavailable)?;
         let output = child.stdout.take().unwrap();
-        let init = json!({"binaryMedia":true,"statusFrames":true,"key":secret,"phone":phone,"pairing":matches!(startup,Startup::Pair(_)),"offline":cfg!(test)});
+        let init = json!({"binaryMedia":true,"statusFrames":true,(field):secret,"phone":phone,
+            "resume":matches!(startup,Startup::Resume { .. }),
+            "pairing":matches!(startup,Startup::Pair(_)),"offline":cfg!(test)});
         let resumed = match startup {
             Startup::Resume { id, json } => Some((id.to_owned(), json)),
             Startup::Pair(_) => None,
@@ -835,10 +841,10 @@ impl Sessions {
                 let failure = FailedStore {
                     storage: w.storage.clone(),
                     key: w.key,
-                    reason: if exit.code() == Some(78) {
-                        StartFailure::Mismatch
-                    } else {
-                        StartFailure::Unavailable
+                    reason: match exit.code() {
+                        Some(78) => StartFailure::Mismatch,
+                        Some(79) => StartFailure::Missing,
+                        _ => StartFailure::Unavailable,
                     },
                     retry: Instant::now() + Duration::from_secs(30),
                 };
