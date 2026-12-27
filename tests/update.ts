@@ -10,14 +10,23 @@ const home=mkdtempSync("/tmp/update-"),exe=home+"/agentio",worker=exe+"-session"
 const current=getCurrentVersion(),[major,minor]=current.split(".").map(Number);
 const newer="v"+major+"."+(minor+1)+".0";
 const platform=getPlatform(),repo="plosson/agentio-rust";
-const payload='#!/bin/sh\necho "relaunch:$AGENTIO_AUTO_UPDATED:$1"\nexit 23\n';
 let mode="",tag=newer;
-const cliBytes=()=>mode==="unlaunchable"?"#!/no/such/interpreter\n":payload;
+function probe(bin:string){
+  const version=mode===bin+"-mismatch"?current:tag.replace(/^v/,"");
+  return '#!/bin/sh\nif [ "$1" = "--version" ]; then\n'+
+    '  [ -z "$GITHUB_TOKEN$GH_TOKEN$AGENTIO_TOKEN$AGENTIO_PASSPHRASE" ] || exit 7\n'+
+    '  [ "$AGENTIO_SAFE_MODE" = 1 ] && [ "$PWD" = "$HOME" ] || exit 8\n'+
+    '  echo "'+version+'"\n  exit 0\nfi\n';
+}
+const cliBytes=()=>mode==="unlaunchable"?"#!/no/such/interpreter\n":
+  probe("cli")+'echo "relaunch:$AGENTIO_AUTO_UPDATED:$1"\nexit 23\n';
+const workerBytes=()=>mode==="worker-failed"?"#!/bin/sh\nexit 1\n":
+  mode==="worker-timeout"?"#!/bin/sh\nexec /bin/sleep 30\n":probe("worker");
 const requests:{path:string,method:string,auth:string|null}[]=[];
 function releaseAssets(){
   return ["agentio","agentio-session"].map(bin=>{
     const name=bin+"-"+platform;
-    const data=bin==="agentio"?cliBytes():"new session";
+    const data=bin==="agentio"?cliBytes():workerBytes();
     const digest=createHash("sha256").update(data).digest("hex");
     return {name,digest:"sha256:"+digest,browser_download_url:"https://github.com/"+repo+"/releases/download/"+tag+"/"+name};
   });
@@ -28,7 +37,7 @@ const broken=await interruptedProvider(async req=>{
   requests.push({path,method:req.method,auth:req.headers.get("authorization")});
   if(req.method==="HEAD")return {status:204,data:new Response(null),complete:true};
   const part=path.startsWith("/api.github.com/")?"metadata":path.endsWith("/agentio-"+platform)?"cli":"worker";
-  const data=part==="metadata"?{tag_name:tag,assets:releaseAssets()}:new Response(part==="cli"?cliBytes():"new session");
+  const data=part==="metadata"?{tag_name:tag,assets:releaseAssets()}:new Response(part==="cli"?cliBytes():workerBytes());
   return {status:200,data,complete:part!==interrupt,chunked:chunked&&part===interrupt};
 });
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
@@ -81,7 +90,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/agentio-"+platform))return new Response(cliBytes());
   if(path.endsWith("/agentio-session-"+platform)){
     if(mode==="gone")return new Response("",{status:404});
-    return new Response(mode==="corrupt"?"corrupt":"new session");
+    return new Response(mode==="corrupt"?"corrupt":workerBytes());
   }
   return new Response("unexpected route",{status:500});
 }});
@@ -89,7 +98,7 @@ const cdn=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
   const path=new URL(req.url).pathname;
   requests.push({path:"/cdn"+path,method:req.method,auth:req.headers.get("authorization")});
   const cli=path.endsWith("/agentio-"+platform);
-  const raw=Buffer.from(cli?cliBytes():"new session");
+  const raw=Buffer.from(cli?cliBytes():workerBytes());
   return new Response(cli?deflateSync(raw):Bun.zstdCompressSync(raw),{headers:{"content-encoding":cli?"deflate":"zstd"}});
 }});
 const root=server.url.origin;
@@ -147,8 +156,8 @@ async function terminal(keys:string,code:number,install:boolean){
     }
     assert(sent,output);
     assert.equal(await child.exited,code,output);
-    assert.equal(read(exe),install?payload:"old cli",output);
-    assert.equal(read(worker),install?"new session":"old session",output);
+    assert.equal(read(exe),install?cliBytes():"old cli",output);
+    assert.equal(read(worker),install?workerBytes():"old session",output);
     assert.equal(requests.filter(r=>r.path.includes("/download/")).length,install?2:0);
   }finally{child.kill()}
 }
@@ -203,8 +212,8 @@ try{
     tag=mode==="encodedTag"?newer+"+build":newer;
     const updated=await run(["update","-y"]);
     assert.equal(updated.code,0,updated.err);
-    assert.equal(read(exe),payload);
-    assert.equal(read(worker),"new session");
+    assert.equal(read(exe),cliBytes());
+    assert.equal(read(worker),workerBytes());
     if(mode==="cdn")assert.equal(requests.filter(r=>r.path.startsWith("/cdn/")).length,2);
   }
   reset();
@@ -321,8 +330,8 @@ try{
   const result=await run(["update"],false,"\ufeff YES \n");
   assert.equal(result.code,0,result.err);
   assert.match(result.err,/Downloading update\.\.\.\nInstalling update/);
-  assert.equal(read(exe),payload);
-  assert.equal(read(worker),"new session");
+  assert.equal(read(exe),cliBytes());
+  assert.equal(read(worker),workerBytes());
   assert.equal(statSync(exe).mode&0o777,0o750);
   assert.equal(statSync(worker).mode&0o777,0o700);
   assert(requests[1].path.endsWith("/tags/"+tag));
@@ -352,13 +361,25 @@ try{
   assert.match(failed.err,/automatic update skipped: Release checksum mismatch/);
   assert.equal(read(exe),"old cli");
   assert.equal(read(worker),"old session");
+  for(mode of ["cli-mismatch","worker-mismatch","worker-failed","worker-timeout"]){
+    for(const automatic of [false,true]){
+      if(automatic && mode==="worker-timeout")continue;
+      reset();
+      const result=await run(automatic?[]:["update","-y"]);
+      assert.equal(result.code===0,automatic,mode);
+      assert.match(result.err,/does not report version|failed its version check|version check timed out/);
+      assert.equal(read(exe),"old cli");
+      assert.equal(read(worker),"old session");
+      assert(!readdirSync(home).some(name=>name.startsWith(".agentio-update-")));
+    }
+  }
   for(const withWorker of [true,false]){
     reset();
     if(!withWorker)rmSync(worker);
     mode="unlaunchable";
     const result=await run([]);
     assert.equal(result.code,0,result.err);
-    assert.match(result.err,/automatic update skipped: Could not launch .*Restored previous installation/);
+    assert.match(result.err,/automatic update skipped: Could not start downloaded agentio/);
     assert.equal(read(exe),"old cli");
     assert.equal(statSync(exe).mode&0o777,0o750);
     assert.equal(existsSync(worker),withWorker);
@@ -385,13 +406,13 @@ try{
   assert.equal(auto.code,23,auto.err);
   assert(!existsSync(lock));
   assert.match(auto.out,/relaunch:1:--exact/);
-  assert.equal(read(worker),"new session");
+  assert.equal(read(worker),workerBytes());
   reset();
   tag=major+"."+(minor+1);
   const short=await run([]);
   assert.equal(short.code,23,short.err);
   assert(requests[1].path.endsWith("/tags/"+tag));
-  assert.equal(read(worker),"new session");
+  assert.equal(read(worker),workerBytes());
   reset();
   mode="api";
   tag="v"+current;

@@ -14,7 +14,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 mod github;
@@ -96,7 +96,7 @@ fn progress(size: u64, total: u64) {
         );
     }
 }
-fn stage(dir: &Path, mut input: impl Read, digest: &str, total: u64) -> Result<NamedTempFile> {
+fn stage(dir: &Path, mut input: impl Read, digest: &str, total: u64) -> Result<TempPath> {
     let mut temp = NamedTempFile::new_in(dir)?;
     let mut hash = Sha256::new();
     let mut buf = [0; 65536];
@@ -138,9 +138,59 @@ fn stage(dir: &Path, mut input: impl Read, digest: &str, total: u64) -> Result<N
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o755))?;
     temp.as_file().sync_all()?;
-    Ok(temp)
+    // Close the writable descriptor before trying to execute the staged file.
+    Ok(temp.into_temp_path())
 }
-fn replace(exe: &Path, cli: NamedTempFile, worker: NamedTempFile) -> Result<()> {
+
+fn check_binary(dir: &Path, file: &Path, name: &str, expected: &str) -> Result<()> {
+    use std::io::Seek;
+    use std::process::{Command, Stdio};
+
+    // A valid digest does not guarantee a matching worker or a compatible
+    // runtime. Keep startup probes independent of the caller's vault and stdin.
+    let mut output = tempfile::tempfile_in(dir)?;
+    let mut child = Command::new(file)
+        .arg("--version")
+        .current_dir(dir)
+        .env_clear()
+        .env("HOME", dir)
+        .env("AGENTIO_HOME", dir.join("config"))
+        .env("AGENTIO_SAFE_MODE", "1")
+        .env("AGENTIO_NO_AUTO_UPDATE", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(output.try_clone()?)
+        .spawn()
+        .map_err(|e| api(format!("Could not start downloaded {name}: {e}")))?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err(api(format!("Downloaded {name} failed its version check")));
+            }
+            break;
+        }
+        if start.elapsed() >= Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(api(format!("Downloaded {name} version check timed out")));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    output.rewind()?;
+    let mut reported = Vec::new();
+    output
+        .take(expected.len() as u64 + 2)
+        .read_to_end(&mut reported)?;
+    if reported.strip_suffix(b"\n").unwrap_or(&reported) != expected.as_bytes() {
+        return Err(api(format!(
+            "Downloaded {name} does not report version {expected}"
+        )));
+    }
+    Ok(())
+}
+
+fn replace(exe: &Path, cli: TempPath, worker: TempPath) -> Result<()> {
     let path = exe.with_file_name("agentio-session");
     let backup = tempfile::tempdir_in(exe.parent().unwrap())?;
     let old = backup.path().join("worker");
@@ -151,9 +201,9 @@ fn replace(exe: &Path, cli: NamedTempFile, worker: NamedTempFile) -> Result<()> 
     };
     for (target, file) in [(exe, &cli), (path.as_path(), &worker)] {
         if let Ok(meta) = fs::metadata(target) {
-            file.as_file().set_permissions(fs::Permissions::from_mode(
-                meta.permissions().mode() & 0o777,
-            ))?;
+            let mode = meta.permissions().mode() & 0o777;
+            // A forced reinstall can repair an accidentally disabled worker.
+            fs::set_permissions(file, fs::Permissions::from_mode(mode | 0o100))?;
         }
     }
     worker.persist(&path).map_err(|e| e.error)?;
@@ -168,14 +218,20 @@ fn replace(exe: &Path, cli: NamedTempFile, worker: NamedTempFile) -> Result<()> 
     Ok(())
 }
 fn install(exe: &Path, release: &Value) -> Result<()> {
+    let staging = paths::private_tempdir_in(exe.parent().unwrap(), ".agentio-update-")?;
+    let dir = staging.path();
     let download = |bin: &str| {
         let (url, sha) = asset(release, bin)?;
         let (body, size) = github::download(url)?;
-        stage(exe.parent().unwrap(), body.into_reader(), sha, size)
+        stage(dir, body.into_reader(), sha, size)
     };
     eprintln!("Downloading update...");
     let cli = download("agentio")?;
     let worker = download("agentio-session")?;
+    let tag = text(release, "tag_name");
+    let expected = tag.strip_prefix('v').unwrap_or(tag);
+    check_binary(dir, &cli, "agentio", expected)?;
+    check_binary(dir, &worker, "agentio-session", expected)?;
     eprintln!("Installing update...");
     replace(exe, cli, worker)
 }
@@ -459,12 +515,41 @@ mod tests {
         );
     }
     #[test]
+    fn restore_after_failed_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let path = d.join("worker");
+        let missing = Previous::capture(&path).unwrap();
+        fs::write(&path, "new").unwrap();
+        missing.restore(&path).unwrap();
+        assert!(!path.exists());
+
+        std::os::unix::fs::symlink("previous", &path).unwrap();
+        let link = Previous::capture(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "new").unwrap();
+        link.restore(&path).unwrap();
+        assert_eq!(fs::read_link(&path).unwrap(), Path::new("previous"));
+        fs::remove_file(&path).unwrap();
+
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
+        let previous = Previous::capture(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "new").unwrap();
+        previous.restore(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o750);
+    }
+
+    #[test]
     fn verified_pair_and_rollback() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         let cli = d.join("agentio");
         let worker = d.join("agentio-session");
         fs::write(&worker, "original").unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o600)).unwrap();
         let make =
             |s: &str| stage(d, s.as_bytes(), &format!("{:x}", Sha256::digest(s)), 0).unwrap();
         assert!(stage(d, "corrupt".as_bytes(), "abc", 0).is_err());
@@ -478,6 +563,7 @@ mod tests {
         fs::remove_dir(&cli).unwrap();
         replace(&cli, make("cli"), make("worker")).unwrap();
         assert_eq!(fs::read_to_string(cli).unwrap(), "cli");
+        assert_eq!(fs::metadata(&worker).unwrap().mode() & 0o777, 0o700);
         assert_eq!(fs::read_to_string(worker).unwrap(), "worker");
     }
 }
@@ -519,6 +605,14 @@ mod comparison {
     #[test]
     #[ignore = "requires Docker with the pinned Bun reference"]
     fn compare_bun_update() {
+        let staging = tempfile::tempdir().unwrap();
+        for name in ["agentio", "agentio-session"] {
+            let path = env::current_dir()
+                .unwrap()
+                .join("target/release")
+                .join(name);
+            check_binary(staging.path(), &path, name, CURRENT).unwrap();
+        }
         let status = std::process::Command::new("bun")
             .arg("tests/update.ts")
             .env("RUST_TEST_BIN", env::current_exe().unwrap())
