@@ -1,5 +1,7 @@
 use super::*;
+use base64::write::EncoderWriter;
 use num_bigint::BigUint;
+use std::io::{self, Write};
 
 fn clean(s: &str) -> Result<&str> {
     if s.contains(['\n', '\r', '\0']) {
@@ -7,7 +9,32 @@ fn clean(s: &str) -> Result<&str> {
     }
     Ok(s)
 }
-fn mime_file(path: &str, inline: Option<&str>) -> Result<String> {
+// Gmail may return long References fields folded over multiple lines.
+// A continuation must begin with a space or tab, never a new header.
+fn threading_value(value: &str) -> Result<&str> {
+    for (i, line) in value.split("\r\n").enumerate() {
+        if i > 0 && !line.starts_with([' ', '\t']) {
+            return Err(invalid("Invalid mail header"));
+        }
+        clean(line)?;
+    }
+    Ok(value)
+}
+
+fn mime_file(out: &mut impl Write, path: &str, inline: Option<&str>) -> Result<()> {
+    let failure = |e: io::Error| match e.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::IsADirectory | io::ErrorKind::NotADirectory => {
+            Error("NOT_FOUND", format!("Attachment not found: {path}"))
+        }
+        _ => Error(
+            "API_ERROR",
+            format!("Failed to read attachment {path}: {e}"),
+        ),
+    };
+    let mut file = fs::File::open(path).map_err(failure)?;
+    if file.metadata().map_err(failure)?.is_dir() {
+        return Err(failure(io::ErrorKind::IsADirectory.into()));
+    }
     let name = clean(
         Path::new(path)
             .file_name()
@@ -58,21 +85,70 @@ fn mime_file(path: &str, inline: Option<&str>) -> Result<String> {
     } else {
         "Content-Disposition: attachment".into()
     };
-    let data = fs::read(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            Error("NOT_FOUND", format!("Attachment not found: {path}"))
-        } else {
-            Error(
-                "API_ERROR",
-                format!("Failed to read attachment {path}: {e}"),
-            )
-        }
-    })?;
-    let encoded = STANDARD.encode(data);
-    Ok(format!(
-        "Content-Type: {mime}; name=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n{disp}; filename=\"{name}\"\r\n\r\n{encoded}"
-    ))
+    write!(
+        out,
+        "Content-Type: {mime}; name=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n{disp}; filename=\"{name}\"\r\n\r\n"
+    )?;
+    // Buffer the inner encoder's blocks so partial writes by the outer
+    // encoder cannot surface as a zero-byte write during io::copy.
+    let mut encoded = EncoderWriter::new(io::BufWriter::new(out), &STANDARD);
+    io::copy(&mut file, &mut encoded).map_err(failure)?;
+    encoded.finish()?.flush()?;
+    Ok(())
 }
+
+// Encode each part directly into the Gmail API's base64url message.
+// File data needs standard base64 inside MIME, including final padding.
+fn encode_message(a: &Args, headers: &[String], body: &str) -> Result<String> {
+    let mut regular: Vec<_> = labels::flags(a, "attachment")
+        .iter()
+        .map(|path| (path.as_str(), None))
+        .collect();
+    let mut inline = Vec::new();
+    for spec in labels::flags(a, "inline") {
+        let (cid, path) = spec
+            .split_once(':')
+            .ok_or_else(|| invalid("Expected cid:path"))?;
+        if cid.is_empty() {
+            regular.push((path, None));
+        } else {
+            inline.push((path, Some(cid)));
+        }
+    }
+
+    let mut out = EncoderWriter::new(Vec::new(), &URL64);
+    for header in headers {
+        write!(out, "{header}\r\n")?;
+    }
+    if !regular.is_empty() || !inline.is_empty() {
+        out.write_all(b"MIME-Version: 1.0\r\n")?;
+    }
+    let mut layers = Vec::new();
+    for (subtype, files) in [("mixed", regular), ("related", inline)] {
+        if !files.is_empty() {
+            let boundary = crate::crypto::random_key();
+            write!(
+                out,
+                "Content-Type: multipart/{subtype}; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n"
+            )?;
+            layers.push((boundary, files));
+        }
+    }
+    let kind = if a.has("html") { "html" } else { "plain" };
+    write!(
+        out,
+        "Content-Type: text/{kind}; charset=utf-8\r\n\r\n{body}"
+    )?;
+    for (boundary, files) in layers.into_iter().rev() {
+        for (path, cid) in files {
+            write!(out, "\r\n--{boundary}\r\n")?;
+            mime_file(&mut out, path, cid)?;
+        }
+        write!(out, "\r\n--{boundary}--")?;
+    }
+    Ok(String::from_utf8(out.finish()?).expect("base64url is ASCII"))
+}
+
 fn web_id(s: &str) -> String {
     let alphabet = b"BCDFGHJKLMNPQRSTVWXZbcdfghjklmnpqrstvwxz";
     // Gmail converts unpadded base64 digits to base 40. Retain the zero
@@ -213,8 +289,9 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join(" ");
-                if !value.trim().is_empty() {
-                    extra.push(format!("{name}: {}", clean(value.trim())?));
+                let value = value.trim_matches(js_space);
+                if !value.is_empty() {
+                    extra.push(format!("{name}: {}", clean(value)?));
                 }
             }
         }
@@ -230,15 +307,8 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
         let t = View::Reply.get(client, &format!("/threads/{}", enc(&thread)))?;
         let last = reply_message(&t, &thread)?;
         if to.is_empty() {
-            let target = header(last, "reply-to");
-            to.push(
-                if target.is_empty() {
-                    header(last, "from")
-                } else {
-                    target
-                }
-                .into(),
-            );
+            let target = header_value(last, "reply-to").or_else(|| header_value(last, "from"));
+            to.push(target.map(js_label).unwrap_or_default());
         }
         if subject.is_empty() {
             let s = header(last, "subject");
@@ -250,21 +320,15 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
                 format!("Re: {s}")
             };
         }
-        let id = header(last, "message-id");
-        if !id.is_empty() {
-            extra.push(format!("In-Reply-To: {}", clean(id)?));
-            let references = clean(header(last, "references"))?;
-            extra.push(if references.is_empty() {
-                format!("References: {id}")
-            } else {
-                format!("References: {references} {id}")
-            });
+        if let Some(message_id) = header_value(last, "message-id") {
+            let id = js_label(message_id);
+            extra.push(format!("In-Reply-To: {}", threading_value(&id)?));
+            let references = match header_value(last, "references") {
+                Some(prior) => format!("{} {id}", js_label(prior)),
+                None => id,
+            };
+            extra.push(format!("References: {}", threading_value(&references)?));
         }
-    }
-    if to.is_empty() || to.iter().any(|v| v.trim().is_empty()) || subject.is_empty() {
-        return Err(invalid(
-            "Recipient and subject are required unless replying",
-        ));
     }
     let mut headers = vec![format!("From: {from}")];
     for (name, list) in [("To", to), ("Cc", cc), ("Bcc", bcc)] {
@@ -278,44 +342,8 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
     }
     headers.push(format!("Subject: {subject}"));
     headers.extend(extra);
-    let kind = if a.has("html") { "html" } else { "plain" };
-    let mut content = format!("Content-Type: text/{kind}; charset=utf-8\r\n\r\n{body}");
-    let mut regular: Vec<_> = labels::flags(a, "attachment")
-        .iter()
-        .map(|path| (path.as_str(), None))
-        .collect();
-    let mut inline = Vec::new();
-    for spec in labels::flags(a, "inline") {
-        let (cid, path) = spec
-            .split_once(':')
-            .ok_or_else(|| invalid("Expected cid:path"))?;
-        // Bun groups attachments by the presence of a nonempty content ID.
-        if cid.is_empty() {
-            regular.push((path, None));
-        } else {
-            inline.push((path, Some(cid)));
-        }
-    }
-    for (subtype, files) in [("related", inline), ("mixed", regular)] {
-        if files.is_empty() {
-            continue;
-        }
-        let boundary = crate::crypto::random_key();
-        let mut parts = vec![content];
-        for (path, cid) in files {
-            parts.push(mime_file(path, cid)?);
-        }
-        let sep = format!("\r\n--{boundary}\r\n");
-        content = format!(
-            "Content-Type: multipart/{subtype}; boundary=\"{boundary}\"\r\n{sep}{}\r\n--{boundary}--",
-            parts.join(&sep)
-        );
-    }
-    if content.starts_with("Content-Type: multipart/") {
-        headers.push("MIME-Version: 1.0".into());
-    }
-    headers.push(content);
-    let mut msg = json!({"raw":URL64.encode(headers.join("\r\n"))});
+    let mut msg = json!({});
+    msg["raw"] = encode_message(a, &headers, body)?.into();
     if !thread.is_empty() {
         msg["threadId"] = thread.as_str().into();
     }
@@ -343,13 +371,10 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
             Some(id) => draft_error(id, "update", e),
             None => mail_error(e, None, "Failed to create draft"),
         };
+        let mut payload = json!({});
+        payload["message"] = msg;
         let res = client
-            .request_decoded(
-                method,
-                &path,
-                json!({"message":msg}),
-                SdkFields::Gmail(View::DraftReceipt),
-            )
+            .request_decoded(method, &path, payload, SdkFields::Gmail(View::DraftReceipt))
             .map_err(|(_, _, e)| failed(e))?;
         require_id(&res).map_err(failed)?;
         let id = text(&res, "id");
@@ -396,4 +421,19 @@ pub(super) fn run(client: &Client, a: &Args, op: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn threading_headers_only_allow_folded_continuations() {
+    let value = "<first>\r\n <second>\r\n\t<third>";
+    assert_eq!(threading_value(value).unwrap(), value);
+    for invalid in [
+        "<first>\n next",
+        "<first>\r next",
+        "<first>\r\n",
+        "<first>\r\nBcc: other@example.org",
+        "<first>\r\n \0",
+    ] {
+        assert!(threading_value(invalid).is_err());
+    }
 }

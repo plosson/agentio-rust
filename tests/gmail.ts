@@ -74,6 +74,16 @@ const payloads:Record<string,unknown>={
 const replyThreads:Record<string,unknown>={
   "10000000000000000":{messages:[{payload:{headers:[{name:"From",value:"reply@example.org"}]}}]},
   a10:{messages:[{payload:{headers:[{name:"From",value:"from@example.org"},{name:"Message-ID",value:"<last>"},{name:"References",value:"  <first>  "}]}}]},
+  a11:{messages:[{payload:{headers:[
+    {name:"From",value:"original@example.org"},{name:"Reply-To",value:"support@example.org"},
+    {name:"Subject",value:"Re: Status"},{name:"Message-ID",value:"<last>"},
+    {name:"References",value:"<old>\r\n <older>\r\n\t<prior>"}
+  ]}},{labelIds:["DRAFT"]}]},
+  a12:{messages:[{payload:{headers:[{name:"Subject",value:"No sender"}]}}]},
+  a13:{messages:[{payload:{headers:[
+    {name:"From",value:"team@example.org"},{name:"Message-ID",value:123},
+    {name:"References",value:["one","two"]}
+  ]}}]},
   a01:null,a02:{messages:{}},a03:{messages:[null,{}]},a04:{messages:[{labelIds:{}}]},
   a05:{messages:[{labelIds:"DRAFT"}]},a06:{messages:[{payload:payloads.invalidHeaders}]},
   a07:{messages:[{payload:payloads.invalidHeaderName}]},
@@ -158,6 +168,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(req.method==="GET" && path.endsWith("/bad-ref"))return Response.json({message:{payload:{headers:[{name:"References",value:123}]}}});
     const key=path.split("/").pop()!;
     if(req.method==="GET" && Object.hasOwn(replyThreads,key))return Response.json({message:{threadId:key}});
+    if(req.method==="GET" && key==="folded")return Response.json({message:{threadId:"feed",payload:{headers:[
+      {name:"In-Reply-To",value:"\ufeff<last>\ufeff"},
+      {name:"References",value:"<old>\r\n <older>\r\n\t<prior>"}
+    ]}}});
     const current={id:"old",threadId:"feed",payload:{headers:[{name:"References",value:"<first>\r\n<second>"},{name:"In-Reply-To",value:"<second>"}]}};
     if(key==="metadata" && req.method==="GET")return withMetadata({message:{...current,payload:{
       headers:current.payload.headers.map(h=>({...h,extra:"@extra@"})),parts:"@extra@"}}});
@@ -511,7 +525,7 @@ try{
   assert.equal(statSync(normalized).mode,expectedMode);
   assert.deepEqual([...readFileSync(normalized)],[255]);
   const folder=mkdtempSync("/tmp/compose-");
-  function file(name:string,data:string){
+  function file(name:string,data:string|Uint8Array){
     const path=folder+"/"+name;
     writeFileSync(path,data);
     return path;
@@ -536,6 +550,11 @@ try{
     ["draft","r-demo","--reply-to","abcd",...fields],["send","--reply-to","dad","--body","no"],["send","--reply-to","eee","--body","no"],
     ["send",...fields,"--attachment",attachment],["send",...fields,"--attachment","absent"],
     ["draft","--reply-to","a10","--body","Reply"],
+    ["draft","folded",...fields],
+    ...["a11","a12","a13"].flatMap(id=>["send","draft"].map(op=>[op,"--reply-to",id,"--body","Response"])),
+    ["draft","--reply-to","a11","--body","Response","--attachment",attachment,"--inline","pic:"+image],
+    ["draft",...fields,"--attachment",folder],
+    ["send",...fields,"--attachment",file("zero.txt",""),"--attachment",file("large.bin",Uint8Array.from({length:327685},(_,i)=>i%256)),"--inline","pic:"+image],
     ["draft","--reply-to","10000000000000000","--body","Reply"],
     ["draft",...fields,"--inline","doc:"+attachment],
     ["send",...fields,"--inline","file:missing.txt"],
