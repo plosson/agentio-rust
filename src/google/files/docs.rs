@@ -196,7 +196,7 @@ struct Comments {
 
 fn inspect_comments(drive: &Client, file: &str) -> Result<Comments> {
     let mut comments = Comments::default();
-    let mut pages = HashSet::new();
+    let mut pages = services::PageProgress::default();
     let mut params = vec![
         ("pageSize", "100".into()),
         ("fields", "nextPageToken,comments(resolved)".into()),
@@ -245,7 +245,7 @@ fn inspect_comments(drive: &Client, file: &str) -> Result<Comments> {
             break;
         }
         let next = js_label(&v["nextPageToken"]);
-        if !pages.insert(next.clone()) {
+        if !pages.advances(&params, &next, &v["comments"]) {
             return Err(config("Repeated comment page token"));
         }
         params.truncate(2);

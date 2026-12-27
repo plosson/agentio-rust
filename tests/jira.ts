@@ -21,6 +21,10 @@ const {check,finish,transport}=commands("jira",registerJiraCommands,(url,method,
   if(status)return new Response('{"errorMessages":["denied"]}',{status,headers:{"Retry-After":"0"}});
   if(path==="/project/search")return Response.json({values:mode==="empty"?[]:[{key:"OPS",name:"Team",isPrivate:true,projectTypeKey:"software"}]});
   if(path==="/search/jql"){
+    if(mode==="advancing"){
+      return Response.json({issues:[{...minimal,key:"OPS-"+i,id:String(i)}],nextPageToken:i<4?"same +/=":null});
+    }
+    if(mode==="numeric")return Response.json({issues:[minimal],nextPageToken:i===1?42:0});
     if(mode==="bulk"){
       const start=Number(params.get("nextPageToken")||0);
       const size=Math.min(100,Number(params.get("maxResults")),1225-start);
@@ -65,6 +69,11 @@ for(const limit of ["1","0","01","all","-3","5abc","1.2","+2","bad"])await check
 for(const flag of [[],["--json"]]){
   const extras=["--fields"," customfield_42, duedate,missing,summary customfield_42 "];
   await check(["search",...flag]);
+  for(const mode of ["advancing","numeric"]){
+    await check(["search","--limit","1",...flag],mode);
+    await check(["search","--limit","all",...flag],mode);
+  }
+  await check(["search","--limit","3","--page-token","same +/=",...flag],"advancing");
   await check(["search","--limit","1",...flag,...extras]);
   await check(["search","--page-token","resume +/=",...flag]);
   await check(["search","--jql","updated >= -7d","--project","OPS","--status","In Progress","--assignee","demo","--limit","ALL",...flag]);

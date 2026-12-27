@@ -116,6 +116,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
       resultSizeEstimate:2,nextPageToken:"continue",messages:[{id:"metadata",threadId:"first",extra:"@extra@"}]});
     if(q && Object.hasOwn(payloads,q))return Response.json({messages:[{id:q,threadId:"first"},{id:"two",threadId:"next"}]});
     if(q && Object.hasOwn(invalidPages,q))return Response.json(invalidPages[q]);
+    if(q==="empty-pages"&&calls.length<=2)return Response.json({messages:[],nextPageToken:"stay"});
+    if(q==="empty-pages"||q==="advancing"||q==="advancing-error"){
+      if(calls.length===4 && q==="advancing-error")return Response.json({error:{message:"Last page denied"}},{status:403});
+      return Response.json({messages:[{id:"mail"+calls.length,threadId:"first"}],nextPageToken:calls.length<4?"same +/=":null});
+    }
     if(q==="samepage")return Response.json({messages:[{id:"one",threadId:"first"}],nextPageToken:u.searchParams.get("maxResults")==="1"?undefined:"same"});
     if(q==="paged"||q==="late"||q==="vanished"){
       if(!page)return Response.json({resultSizeEstimate:0,messages:[],nextPageToken:"empty /+?"});
@@ -408,6 +413,9 @@ try{
     await check(["filters","create","--size",size,"--size-comparison","larger","--apply","Urgent"],{invalid:size.length>309});
   }
   for(const args of [
+    ["search","--query","empty-pages","--limit","1000","--ids-only"],
+    ["search","--query","advancing","--limit","1000","--ids-only"],
+    ["search","--query","advancing-error","--limit","1000","--ids-only"],
     ["search","--query","samepage","--limit","3","--ids-only"],
     ["list","--query","paged"],["list","--query","late"],["list","--query","vanished"],
     ["search","--query","\ufeffpaged\ufeff","--limit","\ufeff1","--ids-only"],

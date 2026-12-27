@@ -202,6 +202,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/object-error"))return Response.json({error:{message:["not","found"]}},{status:404});
   if(path.includes("/media/"))return path.endsWith("/bad")?fail(404):new Response(Uint8Array.from([0,3,7,9]));
   if(path.endsWith("/people:listDirectoryPeople")){
+    if(directoryCase==="advancing"){
+      const i=calls.filter((r:any)=>r.path===path).length;
+      return Response.json({people:[person(String(i),"User "+i)],...(i<3?{nextPageToken:"same"}:{nextSyncToken:"final"})});
+    }
     if(directoryCase==="invalid")return new Response("broken json");
     if(["cut","chunked","denied"].includes(directoryCase))return interrupt(directoryCase);
     if(directoryCase==="outage")return fail(503);
@@ -265,6 +269,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/98")return fail(503);
   if(path.endsWith("/spaces:findDirectMessage") && q.get("name")==="users/97")return Response.json({error:{code:404,message:"Refused"}},{status:403});
   if(path.endsWith("/spaces:findDirectMessage"))return q.get("name")==="users/99"?fail(404):Response.json({name:"spaces/dm"});
+  if(path.endsWith("/advancing"))return Response.json(room);
+  if(path.includes("/advancing/")||path.endsWith("/spaces")&&spacesPage==="advancing"){
+    const i=calls.filter((r:any)=>r.path===path).length;
+    const nextPageToken=i<4?"same +/=":null;
+    if(path.endsWith("/spaces"))return Response.json({spaces:[{...room,name:"spaces/"+i}],nextPageToken});
+    if(path.endsWith("/members"))return Response.json({memberships:[{name:"members/"+i,role:"R"+i}],nextPageToken});
+    const row={...second,name:"spaces/advancing/messages/"+i,attachment:[{contentName:"photo"+i+".png",attachmentDataRef:{resourceName:"photo"}}]};
+    return Response.json({messages:[row],nextPageToken});
+  }
   if(path.endsWith("/spaces") && spacesPage!==undefined){
     if(q.has("pageToken"))return Response.json({spaces:[room]});
     return Response.json(spacesPage);
@@ -438,6 +451,16 @@ try{
       for(const format of [[],["--format","json"]])await check([...args,...format],{},seed);
     }
   }
+  spacesPage="advancing";
+  await check(["spaces"]);
+  spacesPage=undefined;
+  await check(["members","--space","advancing"]);
+  await check(["list","--space","advancing","--limit","1005"]);
+  await check(["attachments","--space","advancing","--dry-run","--out",mkdtempSync("/tmp/chat-pages-")]);
+  directoryCase="advancing";
+  await check(["directory","refresh"]);
+  assert.equal(readCache().syncToken,"final");
+  directoryCase="";
   for(spacesPage of [null,{spaces:{}},{spaces:[null]},{spaces:"ab"},{nextPageToken:42}]){
     await check(["spaces"]);
   }

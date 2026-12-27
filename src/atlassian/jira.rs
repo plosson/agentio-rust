@@ -195,20 +195,18 @@ fn search(api: &Client, a: &Args, limit: usize, fields: &str, extras: &[&str]) -
     let mut token = a
         .get("page-token")
         .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .map(Value::from);
     let mut rows = vec![];
-    let mut seen = std::collections::HashSet::new();
+    let mut pages = services::PageProgress::default();
     while rows.len() < limit {
+        let size = (limit - rows.len()).min(5000);
         let mut params = vec![
             ("jql", jql.clone()),
-            ("maxResults", (limit - rows.len()).min(5000).to_string()),
+            ("maxResults", size.to_string()),
             ("fields", fields.to_owned()),
         ];
         if let Some(t) = token.take() {
-            if !seen.insert(t.clone()) {
-                return Err(Error("API_ERROR", "Repeated Jira pagination token".into()));
-            }
-            params.push(("nextPageToken", t))
+            params.push(("nextPageToken", js_label(&t)))
         }
         let v = api.get(&query("/search/jql", &params))?;
         required(Some(&v), "response.issues")?;
@@ -225,12 +223,14 @@ fn search(api: &Client, a: &Args, limit: usize, fields: &str, extras: &[&str]) -
         if v["isLast"] == true {
             break;
         }
-        token = v["nextPageToken"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if token.is_none() || page.is_empty() {
+        // Preserve the wire type in JSON and stringify only for the next URL.
+        token = v.get("nextPageToken").filter(|v| js_truthy(v)).cloned();
+        let Some(next) = &token else { break };
+        if page.is_empty() || rows.len() >= limit {
             break;
+        }
+        if !pages.advances(&params, &js_label(next), &v["issues"]) {
+            return Err(Error("API_ERROR", "Repeated Jira pagination token".into()));
         }
     }
     Ok(json!({"count":rows.len(),"truncated":token.is_some(),"nextPageToken":token,"issues":rows}))
@@ -460,7 +460,8 @@ pub(super) fn execute(ctx: &Context, api: &Client) -> Result<()> {
     } else {
         output::print(&op, &result)
     }
-    if let Some(t) = result["nextPageToken"].as_str() {
+    if js_truthy(&result["nextPageToken"]) {
+        let t = js_label(&result["nextPageToken"]);
         eprintln!(
             "Note: more issues match than the {} shown. Raise --limit (--limit all for every match) or continue with --page-token {t}.",
             result["count"]

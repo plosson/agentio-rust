@@ -112,6 +112,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(path.endsWith("/rowmeta/comments"))return json('{"comments":[{"context":'+deep+',"resolved":true},{"resolved":false}]}');
     if(path.endsWith("/badflag/comments"))return json('{"comments":[{"resolved":'+deep+'}]}');
     if(path.endsWith("/cutpage/comments"))return json('{"comments":[');
+    if(path.endsWith("/advancing/comments")){
+      const index=calls.filter((r:any)=>r.path===path).length;
+      return Response.json({comments:index===2?[]:[{resolved:index<3}],nextPageToken:index<3?"same +/=":null});
+    }
     if(path.endsWith("/paged/comments"))return Response.json(u.searchParams.has("pageToken")?
       {comments:[{resolved:false}]}:{comments:[{resolved:true}],nextPageToken:42});
     if(path.endsWith("/lateerror/comments"))return Response.json(u.searchParams.has("pageToken")?
@@ -188,7 +192,7 @@ try{
     await check(["create","--title","New","--content",markdown]);
     await check(["update","work","--content",markdown,"--force"]);
   }
-  for(const id of ["paged","lateerror","textcomments"]){
+  for(const id of ["advancing","paged","lateerror","textcomments"]){
     barrier=true;
     await check(["update",id,"--content","New"]);
     barrier=false;

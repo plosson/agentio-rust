@@ -45,17 +45,13 @@ fn pages(
 ) -> Result<(Vec<Value>, bool)> {
     let mut rows = vec![];
     let mut token = String::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut progress = services::PageProgress::default();
     let len = params.len();
     loop {
         params.truncate(len);
         let size = (limit - rows.len() as f64).min(maximum as f64);
         params.push(("pageSize", decimal_string(size)));
         if !token.is_empty() {
-            // A smaller pageSize changes the request even if the cursor is reused.
-            if !seen.insert((token.clone(), size as usize)) {
-                return Err(config("Repeated page token"));
-            }
             params.push(("pageToken", token.clone()))
         }
         let (op, hint) = match key {
@@ -94,6 +90,9 @@ fn pages(
         token = field_or(&v, "nextPageToken", "");
         if token.is_empty() || rows.len() as f64 >= limit {
             break;
+        }
+        if !progress.advances(&params, &token, &v[key]) {
+            return Err(config("Repeated page token"));
         }
     }
     // Chat sends the first request even for negative limits. A provider
@@ -610,7 +609,7 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
         let files = attachments::Files::new(ctx, api, drive)?;
         return std::thread::scope(|scope| {
             let mut batch = files.start(scope)?;
-            let mut seen = std::collections::HashSet::new();
+            let mut progress = services::PageProgress::default();
             params.push(("pageSize", "1000".into()));
             let len = params.len();
             loop {
@@ -629,14 +628,14 @@ pub(super) fn execute(ctx: &Context, api: &Client, people: &Client, drive: &Clie
                         "null is not an object (evaluating 'm.attachment')",
                     ));
                 }
+                let token = field_or(&response, "nextPageToken", "");
+                if !token.is_empty() && !progress.advances(&params, &token, &response["messages"]) {
+                    return Err(config("Repeated page token"));
+                }
                 directory::resolve(ctx, people, rows, true, &mut users);
                 batch.page(rows, &users)?;
-                let token = field_or(&response, "nextPageToken", "");
                 if token.is_empty() {
                     break;
-                }
-                if !seen.insert(token.clone()) {
-                    return Err(config("Repeated page token"));
                 }
                 params.truncate(len);
                 params.push(("pageToken", token));

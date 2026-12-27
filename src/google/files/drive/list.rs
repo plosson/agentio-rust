@@ -229,8 +229,13 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                 }
             }
             let mut token = String::new();
-            let mut tokens = HashSet::new();
+            let mut pages = services::PageProgress::default();
             loop {
+                let size = if recursive {
+                    1000
+                } else {
+                    (limit - rows.len()).min(1000)
+                };
                 let mut params = vec![
                     (
                         "fields",
@@ -255,12 +260,10 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                     ),
                     (
                         "pageSize",
-                        if recursive {
-                            "1000".into()
-                        } else if limit == 0 {
+                        if !recursive && limit == 0 {
                             decimal_prefix(folder_limit.unwrap_or_default())
                         } else {
-                            (limit - rows.len()).min(1000).to_string()
+                            size.to_string()
                         },
                     ),
                 ];
@@ -372,7 +375,7 @@ pub(super) fn run(ctx: &Context, client: &Client) -> Result<()> {
                 if token.is_empty() {
                     break;
                 }
-                if !tokens.insert(token.clone()) {
+                if !pages.advances(&params, &token, &page["files"]) {
                     return Err(config("Repeated Drive page token"));
                 }
             }

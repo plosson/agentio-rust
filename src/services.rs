@@ -3,6 +3,44 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 use std::{fs, io::Read, time::Duration};
 
+/// A continuation token may be reused while a provider advances its results.
+/// Include the request parameters so a smaller page or the first use of a
+/// cursor can return the same batch without being mistaken for a loop.
+/// Keep only fingerprints so streaming exports can release previous pages.
+#[derive(Default)]
+pub(crate) struct PageProgress(std::collections::HashSet<u64>);
+
+impl PageProgress {
+    pub(crate) fn advances(
+        &mut self,
+        params: &[(&str, String)],
+        next: &str,
+        batch: &Value,
+    ) -> bool {
+        use std::hash::BuildHasher;
+        let key = self.0.hasher().hash_one((params, next, batch));
+        self.0.insert(key)
+    }
+}
+
+#[test]
+fn pagination_progress_tracks_data_and_requested_size() {
+    let mut pages = PageProgress::default();
+    let a = serde_json::json!([{"id":"a"}]);
+    let b = serde_json::json!([{"id":"b"}]);
+    let request = [("pageSize", "10".into()), ("pageToken", "cursor".into())];
+    assert!(pages.advances(&request[..1], "cursor", &a));
+    assert!(pages.advances(&request, "cursor", &a));
+    assert!(pages.advances(&request, "cursor", &b));
+    assert!(pages.advances(
+        &[("pageSize", "9".into()), ("pageToken", "cursor".into())],
+        "cursor",
+        &a
+    ));
+    assert!(pages.advances(&request, "other", &a));
+    assert!(!pages.advances(&request, "cursor", &a));
+}
+
 /// Bun's setTimeout accepts a signed 32-bit millisecond delay. It truncates
 /// fractional milliseconds and schedules out-of-range values after 1 ms.
 pub(crate) fn timer_delay(ms: f64) -> Duration {

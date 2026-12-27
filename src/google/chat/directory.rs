@@ -116,7 +116,7 @@ fn sync(people: &Client, previous: &Value) -> Result<Value> {
         json!({})
     };
     let mut page = None;
-    let mut seen = HashSet::new();
+    let mut progress = services::PageProgress::default();
     loop {
         let mut params = vec![
             ("readMask", "names,emailAddresses".into()),
@@ -158,10 +158,10 @@ fn sync(people: &Client, previous: &Value) -> Result<Value> {
             break;
         }
         let value = js_label(&response["nextPageToken"]);
-        page = Some(value.clone());
-        if !seen.insert(value) {
+        if !progress.advances(&params, &value, &response["people"]) {
             return Err(config("Repeated page token"));
         }
+        page = Some(value);
     }
     let mut data =
         json!({"fetchedAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});

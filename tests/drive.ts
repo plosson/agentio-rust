@@ -171,6 +171,10 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(q.includes("'brokenBranch' in parents"))return Response.json({files:[child,{...child,id:"later"}]});
     if(q.includes("'later' in parents"))return Response.json({error:{message:"Lost access"}},{status:403});
     if(q.includes("'decimal' in parents"))return Response.json({files:[{...entry,id:1e-6,parents:[1e-7,1e-6],size:"100000000000000000000"}]});
+    if(q.includes("ADVANCING")){
+      const index=calls.filter((r:any)=>r.query?.q===q).length;
+      return Response.json({files:[{...entry,id:"file"+index}],nextPageToken:index<4?"same +/=":null});
+    }
     if(q.includes("LARGE_FILES"))return Response.json({files:[{...entry,id:123,name:9,starred:1,size:"1099511627776",owners:[{emailAddress:42}],parents:[null,false,3],webViewLink:45}],nextPageToken:token?null:7});
     if(q.includes("FILE_SIZES"))return Response.json({files:[0,"0","  +123MB","1.5","bad",42].map((size,i)=>({id:String(i),size}))});
     if(q.includes("STRING_LIST"))return Response.json({files:"oops"});
@@ -237,6 +241,9 @@ async function check(args:string[],options={}){
   count++;
 }
 try{
+  for(const flags of [[],["--recursive","--max-depth","1"]]){
+    await check(["list","--query","ADVANCING","--limit","1005","--json",...flags]);
+  }
   // Reversed parts with folded Content-IDs must still map to the right file.
   const batchWrites=()=>calls.flatMap((call:any)=>call.parts).filter(p=>p.method!=="GET");
   await check(["move","folded","same","--to","dest"]);

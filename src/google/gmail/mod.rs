@@ -124,7 +124,7 @@ fn list(client: &Client, a: &Args) -> Result<()> {
     }
     let query_text = q.trim_matches(js_space);
     let mut page = String::new();
-    let mut seen = HashSet::new();
+    let mut progress = services::PageProgress::default();
     let mut rows = vec![];
     let mut total = Value::Null;
     while rows.len() < limit {
@@ -134,10 +134,6 @@ fn list(client: &Client, a: &Args) -> Result<()> {
             params.push(("q", query_text.into()));
         }
         if !page.is_empty() {
-            // A smaller maxResults changes the request even if the cursor is reused.
-            if !seen.insert((page.clone(), size)) {
-                break;
-            }
             params.push(("pageToken", page.clone()));
         }
         let data = View::Search
@@ -161,6 +157,9 @@ fn list(client: &Client, a: &Args) -> Result<()> {
             break;
         }
         page = js_field(&data, "nextPageToken");
+        if rows.len() < limit && !progress.advances(&params, &page, &data["messages"]) {
+            return Err(config("Repeated Gmail page token"));
+        }
     }
     if limit <= 100 {
         for m in &mut rows {
