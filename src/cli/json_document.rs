@@ -77,8 +77,15 @@ impl Document {
 
     /// Convert a field name used in a plain-text summary, including NUL.
     pub fn display(&self, text: &str) -> String {
+        self.display_with_loss(text).0
+    }
+
+    /// The flag distinguishes a substituted unit from a literal U+FFFD.
+    /// JavaScript's encodeURIComponent rejects the former.
+    pub fn display_with_loss(&self, text: &str) -> (String, bool) {
+        let mut lossy = false;
         if !self.encoded {
-            return text.to_owned();
+            return (text.to_owned(), false);
         }
         let mut parts = text.split('\0');
         let mut out = parts.next().unwrap_or_default().to_owned();
@@ -87,6 +94,7 @@ impl Document {
                 out.push('\0');
                 out.push_str(tail);
             } else if matches!(hex_unit(part), Some(0xd800..=0xdfff)) {
+                lossy = true;
                 out.push(char::REPLACEMENT_CHARACTER);
                 out.push_str(&part[4..]);
             } else {
@@ -94,7 +102,7 @@ impl Document {
                 out.push_str(part);
             }
         }
-        out
+        (out, lossy)
     }
 
     pub fn preview(&mut self, text: &str, limit: usize, structured: bool) -> String {
@@ -248,6 +256,12 @@ fn isolated_units_round_trip_without_colliding_with_nul_or_backslashes() {
     let raw = format!(r#"["{units}","\u0000d800","\u0000!","\\u0000d800","\\\ud800"]"#);
     let doc = Document::parse(&raw, false).unwrap();
     assert_eq!(doc.render(false), raw);
+    assert!(doc.display_with_loss(doc.value[0].as_str().unwrap()).1);
+    assert_eq!(
+        doc.display_with_loss(doc.value[1].as_str().unwrap()),
+        ("\0d800".into(), false)
+    );
+    assert_eq!(doc.display_with_loss("�"), ("�".into(), false));
     let text = Document::parse(&raw, true).unwrap();
     assert_eq!(text.value[0].as_str().unwrap().matches('�').count(), 2048);
 }

@@ -55,6 +55,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push({path,raw,rawQuery:u.search,query:Object.fromEntries(u.searchParams),method:req.method,body:raw?(req.headers.get("content-type")==="image/jpeg"?raw:JSON.parse(raw)):null,auth:req.headers.get("authorization")});
   if(path==="/art-raw")return new Response(coverBytes);
   const fail=(status:number,reason:string)=>Response.json({error:{message:"Simulated failure",reason}},{status,headers:{"retry-after":"0"}});
+  if(mode.startsWith("utf16:")){
+    const device={...devices[0],name:mode==="utf16:id"?"Blue":"Desk\udfff",type:"TV\0d800",id:mode==="utf16:id"?"blue\ud800":"desk"};
+    const song={...track,name:"Split\ud800",artists:[{...track.artists[0],name:"Ada\udfff"}],uri:"spotify:track:💬"};
+    if(path==="/me/player/devices")return Response.json({devices:[device,devices[1],{...devices[2],name:"Desk�"}]});
+    if(req.method!=="GET")return mode==="utf16:inactive"?fail(404,"NO_ACTIVE_DEVICE"):new Response(null,{status:204});
+    if(path==="/me/player")return Response.json({device,is_playing:true,item:song,context});
+    if(path==="/me/player/queue")return Response.json({currently_playing:song,queue:[song,{...episode,name:"Talk\udfff"}]});
+    if(path==="/me/player/recently-played")return Response.json({items:[{track:song,played_at:"2026-01-02T03:04:05Z"}]});
+  }
   if(mode.startsWith("extra:")){
     const extra=mode.endsWith("split")?'"\\ud800"':"[".repeat(620)+"1"+"]".repeat(620);
     const meta='"extra":'+extra;
@@ -307,7 +316,7 @@ async function check(argv:string[],scenario="",input="",ro=false){
   catch(e){
     const badJson=(malformedJson.includes(scenario)||scenario==="batch:malformed") && e instanceof SyntaxError;
     const badShape=(scenario.startsWith("art:") || scenario.startsWith("payload:") || scenario==="late-invalid") && e instanceof TypeError;
-    if(!e.code && !badJson && !badShape)throw e;
+    if(!e.code && !badJson && !badShape && !(scenario==="utf16:id" && e instanceof URIError))throw e;
     diagnostics+=(e instanceof errors.CliError?e.code:"UNKNOWN_ERROR")+": "+e.message+(e.suggestion?"\nSuggestion: "+e.suggestion:"")+"\n";
   }
   finally{console.log=log;console.error=error;process.stdout.write=write}
@@ -325,6 +334,12 @@ async function check(argv:string[],scenario="",input="",ro=false){
     assert.equal(code,0,err);
     const requests=calls.splice(0);
     assert.deepEqual(requests,reference);
+    if(scenario==="utf16:read" && argv.includes("Desk�"))assert.equal(requests.at(-1).query.device_id,"phone1");
+    if(scenario==="utf16:id"){
+      if(["pause","next","previous"].includes(argv[1]))assert.equal(requests.length,1);
+      else if(argv[1]==="transfer")assert.deepEqual(requests.at(-1).body.device_ids,["blue\ud800"]);
+      else if(argv[1]!=="devices")assert.equal(requests.at(-1).query.device_id,"blue�");
+    }
     if(scenario.startsWith("payload:") || scenario==="late-invalid")assert(requests.every(r=>r.method==="GET"), "Unexpected write after malformed response");
     if(scenario==="playlist-pages"){
       assert.deepEqual(requests.map(r=>r.query.offset),[undefined,"0","100",undefined]);
@@ -378,9 +393,9 @@ async function check(argv:string[],scenario="",input="",ro=false){
       assert(requests.filter(r=>!r.path.startsWith("/playlists/")).every(r=>r.auth===null));
       if(downloaded)rmSync(output);
     }
-    // A lone surrogate becomes U+FFFD when Bun writes the diagnostic to stderr.
-    assert.equal(err,scenario==="message-split"?Buffer.from(diagnostics).toString():diagnostics);
-    assert.equal(actual,expected);
+    // The test intercepts console output before Bun encodes both streams as UTF-8.
+    assert.equal(err,Buffer.from(diagnostics).toString());
+    assert.equal(actual,Buffer.from(expected).toString());
   }catch(e){
     failures++;
     console.error("FAILED",args.join(" ").slice(0,84),scenario.slice(0,100),e.message.slice(0,375));
@@ -417,6 +432,16 @@ async function checkValidation(){
   }
 }
 try{
+  for(const flags of [[],["--json"],["--uris-only"]]){
+    for(const cmd of [["player","devices"],["player","status"],["player","queue"],["history"]])
+      await check([...cmd,...flags],"utf16:read");
+    await check(["player","devices",...flags],"utf16:id");
+  }
+  for(const cmd of [["pause"],["transfer","desk"],["play","--device","office"],["play","--device","Desk�"]])
+    await check(["player",...cmd],"utf16:read");
+  await check(["player","pause"],"utf16:inactive");
+  for(const cmd of [["pause"],["next"],["previous"],["play"],["seek","500"],["queue","add","spotify:track:song"],["volume","25"],["shuffle","on"],["repeat","track"],["transfer","Blue","--play"]])
+    await check(["player",...cmd],"utf16:id");
   await check(["get",playlist.uri,"--json"],"large-nested");
   await check(["top","tracks","--json"],"large-nested");
   await check(["get",playlist.uri,"--json"],"large-catalog");
@@ -786,7 +811,7 @@ try{
     for(const op of ["add","remove","replace"])
       await check(["playlist",op,list,...batch,...batch,...(op==="replace"?["--yes"]:[])],scenario);
   }
-  for(const id of ["Café + A!~*()' & ?",42,0,false,null]){
+  for(const id of ["Café + A!~*()' & ?","blue�","blue\0d800",42,0,false,null]){
     for(const args of [["pause"],["next"],["previous"],["play"],["seek","123"],["queue","add",song],["transfer","Café"],["play","--device","Café"]])
       await check(["player",...args],"device-id:"+JSON.stringify(id));
   }

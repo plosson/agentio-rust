@@ -1,4 +1,20 @@
 use super::*;
+
+// Keep the provider's UTF-16 identity until we know whether a field will
+// be compared, printed, included in a query or sent back in JSON.
+pub(super) fn read(api: &Api, path: &str) -> Result<JsonDocument> {
+    let doc = api.send("GET", path, None, |shape, raw| {
+        JsonDocument::project(raw, |safe| decode::response(shape, safe))
+    })?;
+    if doc.value.is_null() && path != "/me/player" {
+        return Err(Error(
+            "API_ERROR",
+            format!("Spotify returned an empty response for GET {path}"),
+        ));
+    }
+    Ok(doc)
+}
+
 fn time(input: &str) -> Result<String> {
     let raw = input.trim_matches(js_space);
     let bad = || {
@@ -40,7 +56,8 @@ pub(super) fn history(api: &Api, a: &Args) -> Result<()> {
             params.push((k, time(s)?))
         }
     }
-    let v = api.get(&query("/me/player/recently-played", &params))?;
+    let doc = read(api, &query("/me/player/recently-played", &params))?;
+    let v = &doc.value;
     let rows = decode::Array::History
         .read(&v["items"])?
         .iter()
@@ -57,7 +74,7 @@ pub(super) fn history(api: &Api, a: &Args) -> Result<()> {
             Ok(row)
         })
         .collect::<Result<Vec<_>>>()?;
-    render(a, "history", &json!({"items":rows}))
+    output::player(a, &doc, "history", &json!({"items":rows}))
 }
 fn device(v: &Value) -> Value {
     let mut result = json!({"id":v["id"]});
@@ -133,8 +150,9 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
     let a = ctx.args;
     let op = ctx.op();
     if op == "player status" {
-        let v = api.call("GET", "/me/player", Value::Null)?;
-        if !js_truthy(&v) {
+        let doc = read(api, "/me/player")?;
+        let v = &doc.value;
+        if !js_truthy(v) {
             return render(a, "status", &json!({"playing":false}));
         }
         let repeat = if v["repeat_state"].is_null() {
@@ -163,10 +181,11 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         if let Some(t) = v.get("currently_playing_type") {
             out["currentlyPlayingType"] = t.clone()
         }
-        return render(a, "status", &out);
+        return output::player(a, &doc, "status", &out);
     }
     if op == "player queue" {
-        let v = api.get("/me/player/queue")?;
+        let doc = read(api, "/me/player/queue")?;
+        let v = &doc.value;
         let current = playable(&v["currently_playing"])?;
         let mut rows = vec![];
         for item in decode::Array::Queue.read(&v["queue"])? {
@@ -175,18 +194,20 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
                 rows.push(item);
             }
         }
-        return render(
+        return output::player(
             a,
+            &doc,
             "queue",
             &json!({"currentlyPlaying":current,"queue":rows}),
         );
     }
 
     if op == "player devices" {
-        let devices = api.get("/me/player/devices")?;
-        let rows = decode::devices(&devices)?;
-        return render(
+        let devices = read(api, "/me/player/devices")?;
+        let rows = decode::devices(&devices.value)?;
+        return output::player(
             a,
+            &devices,
             "devices",
             &json!({"devices":rows.iter().map(device).collect::<Vec<_>>() }),
         );
@@ -241,8 +262,8 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         "play" => (),
         _ => return Err(invalid("Invalid Spotify player command")),
     }
-    let devices = api.get("/me/player/devices")?;
-    let rows = decode::devices(&devices)?;
+    let devices = read(api, "/me/player/devices")?;
+    let rows = decode::devices(&devices.value)?;
     let transfer = op == "player transfer";
     let target = resolve(
         rows,
@@ -251,7 +272,8 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
         } else {
             a.get("device")
         },
-    )?;
+    )
+    .map_err(|Error(code, msg)| Error(code, devices.display(&msg)))?;
     let id = target.and_then(|d| d.get("id")).filter(|v| js_truthy(v));
     if action == "play" && a.get("device").is_some_and(|s| !s.is_empty()) && id.is_none() {
         return Err(Error(
@@ -259,8 +281,18 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
             "Resolved device has no ID".into(),
         ));
     }
-    if let Some(s) = id {
-        params.push(("device_id", js_label(s)))
+    let component = matches!(action, "pause" | "next" | "previous");
+    if let Some(id) = id
+        && !transfer
+    {
+        let (label, lossy) = devices.display_with_loss(&js_label(id));
+        if component && lossy {
+            return Err(Error(
+                "UNKNOWN_ERROR",
+                "String contained an illegal UTF-16 sequence.".into(),
+            ));
+        }
+        params.push(("device_id", label));
     }
     match action {
         "play" => {
@@ -289,14 +321,14 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
             if id.is_none() {
                 return Err(invalid("Device has no ID"));
             }
-            control(
-                "PUT",
-                "/me/player",
-                json!({"device_ids":[id],"play":a.has("play")}),
-            )?;
+            let body = devices.render_part(&json!({"device_ids":[id],"play":a.has("play")}), false);
+            api.send("PUT", "/me/player", Some(&body), decode::response)
+                .map_err(|err| errors::enrich(api, err))?;
             eprintln!(
                 "Transferred to {}",
-                target.map(|d| js_field(d, "name")).unwrap_or_default()
+                target
+                    .map(|d| devices.display(&js_field(d, "name")))
+                    .unwrap_or_default()
             );
             return Ok(());
         }
@@ -315,13 +347,8 @@ pub(super) fn execute(ctx: &Context, api: &Api) -> Result<()> {
     // These three controls use encodeURIComponent in the Bun client.
     // The other controls use URLSearchParams, which encodes spaces as +.
     let path = format!("/me/player/{action}");
-    let path = if matches!(action, "pause" | "next" | "previous")
-        && let Some(id) = id
-    {
-        format!(
-            "{path}?device_id={}",
-            services::encode_component(&js_label(id))
-        )
+    let path = if component && let Some(("device_id", id)) = params.first() {
+        format!("{path}?device_id={}", services::encode_component(id))
     } else {
         query(&path, &params)
     };

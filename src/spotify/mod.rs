@@ -96,15 +96,28 @@ impl Api<'_> {
         Ok(data)
     }
     fn call(&self, method: &str, path: &str, data: Value) -> Result<Value> {
+        // Serialize once and reuse the exact bytes for redirects and retries.
+        let json = (method != "COVER" && !data.is_null()).then(|| js_json(&data, false));
+        let body = if method == "COVER" {
+            data.as_str()
+        } else {
+            json.as_deref()
+        };
+        self.send(method, path, body, decode::response)
+    }
+    fn send<T: From<Value>>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        decode: impl FnOnce(Option<services::fields::Shape>, &str) -> serde_json::Result<T>,
+    ) -> Result<T> {
         let url = format!("{}{path}", self.base);
         #[cfg(test)]
         let url = auth::fixture_url(&url);
         let auth = format!("Bearer {}", self.token);
         let cover = method == "COVER";
         let original = if cover { "PUT" } else { method };
-        // Match JSON.stringify once, including number formatting, and reuse
-        // the same bytes across redirects and rate-limit retries.
-        let body = (!cover && !data.is_null()).then(|| js_json(&data, false));
         let mut attempts = 0;
         loop {
             let mut response = fetch(
@@ -136,13 +149,10 @@ impl Api<'_> {
                             }
                         }};
                     }
-                    match (verb, body.as_deref()) {
+                    match (verb, body) {
                         ("GET", _) => req!(client.get(url)).call(),
                         ("POST", None) => req!(client.post(url)).send_empty(),
                         ("POST", Some(json)) => req!(client.post(url)).send(json),
-                        ("PUT", _) if cover => {
-                            req!(client.put(url)).send(data.as_str().unwrap_or_default())
-                        }
                         ("PUT", None) => req!(client.put(url)).send_empty(),
                         ("PUT", Some(json)) => req!(client.put(url)).send(json),
                         ("DELETE", None) => req!(client.delete(url)).call(),
@@ -155,7 +165,7 @@ impl Api<'_> {
             )?;
             let status = response.status().as_u16();
             if matches!(status, 202 | 204) {
-                return Ok(Value::Null);
+                return Ok(Value::Null.into());
             }
             // The 429 body distinguishes an exhausted quota from a temporary
             // throttle. If it is incomplete, do not replay a possible write.
@@ -201,13 +211,13 @@ impl Api<'_> {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|s| s.contains("application/json"));
             if raw.is_empty() {
-                return Ok(Value::Null);
+                return Ok(Value::Null.into());
             }
             // A provider can include an overflowing number in metadata
             // alongside a usable result, even in a text/plain response.
-            return match decode::response(shape, &raw) {
+            return match decode(shape, &raw) {
                 Ok(value) => Ok(value),
-                Err(_) if !json_response => Ok(Value::String(raw.into_owned())),
+                Err(_) if !json_response => Ok(Value::String(raw.into_owned()).into()),
                 Err(err) => Err(errors::invalid_response(&raw, &err, self.token)),
             };
         }

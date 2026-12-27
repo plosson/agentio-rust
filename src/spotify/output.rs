@@ -433,6 +433,16 @@ fn lines(
     }
     Ok(())
 }
+pub(super) fn player(a: &Args, doc: &JsonDocument, kind: &str, value: &Value) -> Result<()> {
+    if a.has("json") {
+        println!("{}", doc.render_part(value, true));
+        return Ok(());
+    }
+    lines(kind, value, 0., a.has("uris-only"), |line| {
+        println!("{}", doc.display(&line))
+    })
+}
+
 pub(super) fn render(a: &Args, kind: &str, v: &Value) -> Result<()> {
     if a.has("json") {
         println!("{}", js_json(v, true));

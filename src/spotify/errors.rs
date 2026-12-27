@@ -106,10 +106,10 @@ pub(super) fn enrich(api: &Api, err: Error) -> Error {
     if err.0 != "NO_ACTIVE_DEVICE" {
         return err;
     }
-    let Ok(data) = api.get("/me/player/devices") else {
+    let Ok(data) = player::read(api, "/me/player/devices") else {
         return err;
     };
-    let Ok(devices) = decode::devices(&data) else {
+    let Ok(devices) = decode::devices(&data.value) else {
         return err;
     };
     let list = if devices.is_empty() {
@@ -120,7 +120,7 @@ pub(super) fn enrich(api: &Api, err: Error) -> Error {
             .map(|d| {
                 format!(
                     "  {}{}",
-                    output::device(d),
+                    data.display(&output::device(d)),
                     if js_truthy(&d["is_active"]) {
                         " [active]"
                     } else {
