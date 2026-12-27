@@ -61,6 +61,137 @@ fn receipt(method: &str) -> Option<crate::services::fields::Fields> {
     })
 }
 
+// Read responses can include message blocks, user custom fields and sharing
+// details. Select only on decoder failure, preserving the normal fast path.
+// Include every pagination field so recovery cannot silently end an export.
+fn read_fields(method: &str) -> Option<crate::services::fields::Fields> {
+    use crate::services::fields::{
+        Fields,
+        Shape::{Keep, Object, Rows},
+    };
+    const FILE: Fields = &[
+        ("id", Keep),
+        ("name", Keep),
+        ("title", Keep),
+        ("filetype", Keep),
+        ("mode", Keep),
+        ("size", Keep),
+        ("mimetype", Keep),
+        ("url_private_download", Keep),
+        ("permalink", Keep),
+        ("user", Keep),
+        ("created", Keep),
+        ("updated", Keep),
+        ("linked_channel_id", Keep),
+    ];
+    const MESSAGE: Fields = &[
+        ("ts", Keep),
+        ("text", Keep),
+        ("user", Keep),
+        ("username", Keep),
+        ("bot_profile", Object(&[("name", Keep)])),
+        ("thread_ts", Keep),
+        ("reply_count", Keep),
+        ("permalink", Keep),
+        ("files", Rows(FILE)),
+        ("channel", Object(&[("id", Keep)])),
+    ];
+    const USER: Fields = &[
+        ("id", Keep),
+        ("name", Keep),
+        ("real_name", Keep),
+        ("is_admin", Keep),
+        ("is_owner", Keep),
+        ("is_bot", Keep),
+        ("is_restricted", Keep),
+        ("deleted", Keep),
+        (
+            "profile",
+            Object(&[
+                ("real_name", Keep),
+                ("display_name", Keep),
+                ("email", Keep),
+                ("title", Keep),
+            ]),
+        ),
+    ];
+    const CHANNEL: Fields = &[
+        ("id", Keep),
+        ("name", Keep),
+        ("is_private", Keep),
+        ("is_archived", Keep),
+        ("is_member", Keep),
+        ("num_members", Keep),
+        ("created", Keep),
+        ("topic", Object(&[("value", Keep)])),
+        ("purpose", Object(&[("value", Keep)])),
+        (
+            "properties",
+            Object(&[
+                ("canvas", Object(&[("file_id", Keep)])),
+                (
+                    "tabs",
+                    Rows(&[("type", Keep), ("data", Object(&[("file_id", Keep)]))]),
+                ),
+            ]),
+        ),
+    ];
+    const CURSOR: Fields = &[("next_cursor", Keep)];
+    const PAGING: Fields = &[("pages", Keep)];
+    macro_rules! fields {
+        ($($entry:expr),+ $(,)?) => {
+            &[("ok", Keep), ("error", Keep), ("needed", Keep), $($entry),+]
+        };
+    }
+    Some(match method {
+        "auth.test" => fields!(
+            ("user", Keep),
+            ("team", Keep),
+            ("url", Keep),
+            ("user_id", Keep),
+            ("team_id", Keep)
+        ),
+        "files.info" => fields!(("file", Object(FILE))),
+        "files.list" => fields!(("files", Rows(FILE)), ("paging", Object(PAGING))),
+        "users.info" | "users.lookupByEmail" => fields!(("user", Object(USER))),
+        "users.list" => fields!(
+            ("members", Rows(USER)),
+            ("response_metadata", Object(CURSOR))
+        ),
+        "users.conversations" => fields!(
+            (
+                "channels",
+                Rows(&[
+                    ("id", Keep),
+                    ("name", Keep),
+                    ("user", Keep),
+                    ("is_im", Keep),
+                    ("is_mpim", Keep),
+                    ("is_private", Keep),
+                ])
+            ),
+            ("response_metadata", Object(CURSOR))
+        ),
+        "conversations.list" => fields!(
+            ("channels", Rows(CHANNEL)),
+            ("response_metadata", Object(CURSOR))
+        ),
+        "conversations.info" => fields!(("channel", Object(CHANNEL))),
+        "conversations.members" => {
+            fields!(("members", Keep), ("response_metadata", Object(CURSOR)))
+        }
+        "conversations.history" | "conversations.replies" => fields!(
+            ("messages", Rows(MESSAGE)),
+            ("response_metadata", Object(CURSOR))
+        ),
+        "search.messages" => fields!((
+            "messages",
+            Object(&[("matches", Rows(MESSAGE)), ("paging", Object(PAGING))])
+        )),
+        _ => return None,
+    })
+}
+
 pub(super) fn response(body: &mut ureq::Body, method: &str, status: u16) -> Option<Value> {
     const LIMIT: u64 = 32 * 1024 * 1024;
     if !matches!(status, 204 | 205 | 304)
@@ -68,13 +199,44 @@ pub(super) fn response(body: &mut ureq::Body, method: &str, status: u16) -> Opti
     {
         return crate::services::response::receipt(body, LIMIT, "Slack", fields);
     }
-    let bytes = body.with_config().limit(LIMIT).read_to_vec().ok()?;
+    let fields = read_fields(method);
+    let names = fields
+        .unwrap_or_default()
+        .iter()
+        .map(|(key, _)| *key)
+        .collect::<Vec<_>>();
+    let bytes = crate::services::response::read(body, LIMIT, "Slack", &names).ok()?;
     // Bun fetch parses a zero-length HTTP body as null. No-content
     // responses have no body reader, so JSON parsing fails instead.
     if bytes.is_empty() && !matches!(status, 204 | 205 | 304) {
         return Some(Value::Null);
     }
-    crate::cli::parse_bounded(crate::services::fetch_text(&bytes).as_bytes()).ok()
+    let raw = crate::services::fetch_text(&bytes);
+    crate::cli::parse_bounded(raw.as_bytes()).ok().or_else(|| {
+        crate::services::fields::Shape::Object(fields?)
+            .read(raw.trim_start_matches([' ', '\t', '\r', '\n']))
+            .ok()
+    })
+}
+
+#[test]
+fn history_recovery_validates_every_page_before_use() {
+    let decode = |raw: &str| {
+        let mut body = ureq::Body::builder().data(raw.as_bytes().to_vec());
+        response(&mut body, "conversations.history", 200)
+    };
+    let page = r#"{"ok":true,"messages":[{"ts":"7","blocks":[1e400],
+        "files":[{"id":"F000001","extra":"\udfff"}]}],
+        "response_metadata":{"next_cursor":"stale","next_cursor":"next","extra":1e400}}"#;
+    let data = decode(page).unwrap();
+    assert_eq!(data["messages"][0]["files"][0], json!({"id":"F000001"}));
+    assert_eq!(data["response_metadata"]["next_cursor"], "next");
+    assert!(decode(&format!("{page} trailing")).is_none());
+    assert!(decode(&page.replace("[1e400]", "[1e400,]")).is_none());
+    assert!(decode(&page[..page.len() - 1]).is_none());
+    // A bad collection must still fail validation instead of looking empty.
+    let bad = decode(&page.replace(r#""files":["#, r#""files":[null,"#)).unwrap();
+    assert!(List::Files.read(&bad["messages"][0]["files"]).is_err());
 }
 
 // Only absent and null results prevent property access in the Slack

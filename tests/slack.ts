@@ -108,7 +108,21 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   calls.push([method,req.method,req.headers.get("content-type"),p,...(method==="chat.postMessage"?[raw]:[])]);
   assert.equal(req.headers.get("authorization"),hook?null:"Bearer "+token);
   if(hook)return new Response(mode?"invalid_payload":"ok",{status:mode?400:200});
-  const ok=(data={})=>Response.json({ok:true,...data});
+  const ok=(data={})=>{
+    if(mode==="large-file-info"&&method==="files.info")
+      return Response.json({ok:true,extra:"x".repeat(32*1024*1024),...data});
+    if(mode.startsWith("extra:")){
+      // Include unused metadata on the envelope, individual entries and
+      // nested structures such as user profiles, file objects and cursors.
+      const body=JSON.stringify({ok:true,...data},(_,value)=>
+        value&&typeof value==="object"&&!Array.isArray(value)?{...value,extra:"@meta@"}:value);
+      const extra=mode==="extra:deep"?"[".repeat(620)+"0"+"]".repeat(620):
+        mode==="extra:split"?'"\\ud800"':"1e400";
+      return new Response(body.replaceAll('"@meta@"',extra),{headers:{"content-type":"application/json"}});
+    }
+    return Response.json({ok:true,...data});
+  };
+  if(mode==="scope-meta"&&method==="files.info")return metadataResponse({ok:false,extra:"@extra@",error:"missing_scope",needed:"files:read"});
   const fail=(error:string)=>Response.json({ok:false,error,needed:"users:read"});
   if(mode.startsWith("compressed:"))return encoded(req,Buffer.from(JSON.stringify({ok:true,members:users})),"application/json");
   if(mode.startsWith("reply:")){
@@ -350,6 +364,18 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
   catch(e){console.error(cmd,scenario,expected,actual);throw e}
   count++;
 }
+const exportRange=["--since","2024-01-01","--until","2024-01-02","--channel","C01"];
+const fileArgs=["download","F000001","--json","--out",folder];
+for(const scenario of ["extra:deep","extra:split","extra:number"]){
+  for(const args of [fileArgs,["canvases","list","--json"],["canvases","list","--channel","C01","--json"],
+    ["users","list","--json"],["users","get","U01","--json"],["users","get","bob@example.org","--json"],
+    ["channels","list","--json"],["channels","members","C01","--json"],["channels","get","C01","--json"],
+    ["messages",...exportRange,"--json"],["attachments",...exportRange,"--out",folder,"--json"]]){
+    await compare(args,scenario);
+  }
+}
+await compare(fileArgs,"large-file-info");
+await compare(fileArgs,"scope-meta",false);
 for(const mode of ["empty","empty-forbidden","empty-json"])await compare(["send","Hello","--channel","C01"],mode,false);
 for(const scenario of ["receipt-meta","receipt-scope","large-receipt"]){
   await compare(["send","Hello","--channel","C01"],scenario,scenario!=="receipt-scope");
