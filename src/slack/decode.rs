@@ -62,6 +62,7 @@ pub(super) enum List {
     Replies,
     Files,
     Canvases,
+    Tabs,
 }
 
 impl List {
@@ -83,6 +84,12 @@ impl List {
                 "m.ts",
             ),
             Self::Files => ("raw.files", "filter", "(f) => !!f.id", "f.id"),
+            Self::Tabs => (
+                "properties?.tabs",
+                "filter",
+                r#"(t) => t.type === "canvas""#,
+                "t.type",
+            ),
             Self::Canvases => (
                 "data.files",
                 "filter",

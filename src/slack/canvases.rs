@@ -29,18 +29,18 @@ fn channel_ids(api: &Api, key: &str) -> Result<(Value, Vec<String>)> {
     let c = api.channel(key)?;
     let v = api.call("conversations.info", json!({"channel":c["id"]}))?;
     let p = &v["channel"]["properties"];
-    let mut ids = vec![];
-    if let Some(id) = p["canvas"]["file_id"].as_str() {
-        ids.push(id.to_owned())
-    }
-    for t in items(p, "tabs") {
-        if t["type"] == "canvas"
-            && let Some(id) = t["data"]["file_id"].as_str()
-            && !ids.iter().any(|s| s == id)
-        {
-            ids.push(id.to_owned())
-        }
-    }
+    let tabs = decode::List::Tabs.read(&p["tabs"])?;
+    let candidates = std::iter::once(&p["canvas"]["file_id"]).chain(
+        tabs.iter()
+            .filter(|tab| tab["type"] == "canvas")
+            .map(|tab| &tab["data"]["file_id"]),
+    );
+    let mut seen = std::collections::HashSet::new();
+    let ids = candidates
+        .filter(|id| js_truthy(id))
+        .map(js_label)
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
     Ok((c, ids))
 }
 fn canvas_id(key: &str) -> Option<String> {
@@ -158,13 +158,17 @@ fn enrich(api: &Api, rows: &mut [Value]) -> Result<()> {
 }
 fn list(api: &Api, a: &Args) -> Result<()> {
     let owner = if a.has("mine") {
-        api.call("auth.test", json!({}))?["user_id"].clone()
+        api.call("auth.test", json!({}))?
+            .get("user_id")
+            .filter(|id| js_truthy(id))
+            .cloned()
+            .unwrap_or_default()
     } else {
         Value::Null
     };
     let mut rows = vec![];
     let mut truncated = false;
-    if let Some(key) = a.get("channel") {
+    if let Some(key) = a.get("channel").filter(|s| !s.is_empty()) {
         let (channel, ids) = channel_ids(api, key)?;
         for id in ids {
             let raw = info(api, &id)?;

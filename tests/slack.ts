@@ -137,6 +137,20 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(mode==="http")return new Response("bad",{status:403});
   if(mode==="partial"&&["conversations.leave","conversations.kick","conversations.setPurpose"].includes(method)
       &&(p.channel==="G02"||p.user==="U02"||method.endsWith("setPurpose")))return fail("restricted_action");
+  if(mode.startsWith("tabs:")&&method==="conversations.info"&&!p.include_num_members)
+    return ok({channel:{properties:JSON.parse(mode.slice(5))}});
+  if(mode==="stuck-members"&&method==="conversations.members")
+    return ok({members:["U01"],response_metadata:{next_cursor:"stuck"}});
+  if(mode.startsWith("paginate:")&&method===mode.slice(9)){
+    const index=calls.filter(c=>c[0]===method&&c[3].channel===p.channel).length-1;
+    const response_metadata={next_cursor:[42,"same +=","same +=",null][index]};
+    if(method==="users.list")return ok({members:[users[index]],response_metadata});
+    if(method==="conversations.list"||method==="users.conversations")return ok({channels:index<3?[channels[index]]:[],response_metadata});
+    if(method==="conversations.members")return ok({members:[users[index].id],response_metadata});
+    const message={ts:"170406720"+(index+2)+".000001",text:"Page "+index,user:"U01",
+      files:[{id:"F00000"+index,name:"report.bin",url_private_download:"https://files.slack.com/path"}]};
+    return ok({messages:[method==="conversations.replies"?{...message,thread_ts:p.ts}:message],response_metadata});
+  }
   const page=(name:string,rows:any[])=>ok({[name]:p.cursor?rows.slice(2):rows.slice(0,2),response_metadata:{next_cursor:p.cursor?"":mode==="cursor"?" p+2= ":"p2"}});
   const root={type:"message",ts:"1704067201.000001",text:"Hi <@U02> &amp; welcome",user:"U01",reply_count:1,
     files:[{id:"F000001",name:"report.bin",size:5,mimetype:"application/octet-stream"}]};
@@ -326,6 +340,40 @@ async function compare(args:string[],scenario="",ok=true,profile="demo",input=""
   catch(e){console.error(cmd,scenario,expected,actual);throw e}
   count++;
 }
+// All pages must arrive before generating a manifest, including files
+// found only in the final batch of thread replies.
+for(const [method,args] of [
+  ["users.conversations",["messages","--since","2024-01-01","--until","2024-01-02","--channel","C01"]],
+  ["users.list",["users","list"]],["conversations.list",["channels","list"]],
+  ["conversations.members",["channels","members","C01"]],
+  ...["conversations.history","conversations.replies"].map(method=>[method,["attachments","--out",folder,"--dry-run",
+    "--since","2024-01-01","--until","2024-01-02","--channel","C01"]])
+] as [string,string[]][]){
+  await compare([...args,"--json"],"paginate:"+method);
+  assert.deepEqual(calls.filter(c=>c[0]===method).map(c=>c[3].cursor),[undefined,"42","same +=","same +="]);
+  if(args[0]==="attachments")assert(JSON.parse(readFileSync(folder+"/manifest.json","utf8")).some((e:any)=>e.fileId==="F000003"));
+}
+await compare(["channels","invite","C01","W03","--json"],"paginate:conversations.members");
+assert(!calls.some(c=>c[0]==="conversations.invite"),"Member found on a later page was invited again");
+// Bun keeps following a nonterminating cursor. Rust must fail before
+// changing membership when the same cursor yields an identical page.
+mode="stuck-members";
+const stuck=await run(["slack","channels","invite","C01","W03","--profile","demo"],"",true);
+assert.notEqual(stuck.code,0);
+assert.match(stuck.err,/Repeated Slack cursor/);
+assert.equal(stuck.calls.filter(c=>c[0]==="conversations.members").length,2);
+assert(!stuck.calls.some(c=>c[0]==="conversations.invite"));
+const tab=(id:string)=>({type:"canvas",data:{file_id:id}});
+for(const properties of [{canvas:{file_id:""},tabs:[tab("F000002"),tab("F000002"),tab("")]},
+    {canvas:{file_id:"F000002"},tabs:[tab("")]}, {tabs:[tab("")]}, {tabs:[null]}, {tabs:{}}]){
+  const mode="tabs:"+JSON.stringify(properties);
+  const valid=Array.isArray(properties.tabs)&&properties.tabs.every(Boolean);
+  await compare(["canvases","list","--channel","news","--json"],mode,valid);
+  await compare(["canvases","rename","#news","New title","--json"],mode,valid&&mode.includes("F000002"));
+}
+await compare(["canvases","list","--channel","","--json"]);
+for(const args of [[],["--channel","news"]])
+  await compare(["canvases","list","--mine",...args,"--json"],'reply:["auth.test",{"user_id":""}]');
 // Readable timestamps must use the same local zone as the input filters.
 const originalTZ=process.env.TZ;
 try {

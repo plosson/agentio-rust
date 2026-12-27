@@ -237,19 +237,26 @@ impl<'a> Api<'a> {
         mut decode: impl FnMut(&Value, &mut Vec<Value>) -> Result<()>,
     ) -> Result<Vec<Value>> {
         let mut rows = vec![];
-        let mut cursors = std::collections::HashSet::new();
+        let mut pages = std::collections::HashMap::new();
         params["limit"] = 200.into();
         loop {
             let data = self.call(method, params.clone())?;
+            let start = rows.len();
             decode(&data, &mut rows)?;
-            let next = text(&data["response_metadata"], "next_cursor");
-            if next.is_empty() {
+            let next = &data["response_metadata"]["next_cursor"];
+            if !js_truthy(next) {
                 return Ok(rows);
             }
-            if !cursors.insert(next.to_owned()) {
+            // Slack can advance the result set without changing its cursor.
+            // Compare slices already kept for the caller so a stuck provider
+            // cannot loop indefinitely on an identical page.
+            let cursor = js_label(next);
+            if let Some(previous) = pages.insert(cursor.clone(), start..rows.len())
+                && rows[previous] == rows[start..]
+            {
                 return Err(config("Repeated Slack cursor"));
             }
-            params["cursor"] = next.into()
+            params["cursor"] = cursor.into()
         }
     }
 }
