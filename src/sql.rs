@@ -173,12 +173,13 @@ pub(crate) fn sqlite(r: &sqlx::sqlite::SqliteRow, i: usize) -> Result<Value> {
 }
 mod postgres;
 mod server;
+mod server_rows;
 mod sqlite_rows;
 mod tls;
 
 enum Rows {
     Sqlite(sqlite_rows::Rows),
-    Server(Vec<Value>),
+    Server(server_rows::Rows),
 }
 
 // Retain the whole writable script. For a read-only profile, also bound the
@@ -623,7 +624,7 @@ pub fn run(ctx: &Context) -> Result<()> {
     )?;
     match rows {
         Rows::Sqlite(rows) => rows.write(&mut out)?,
-        Rows::Server(rows) => out.write_all(js_json(&Value::Array(rows), true).as_bytes())?,
+        Rows::Server(rows) => rows.write(&mut out)?,
     }
     writeln!(
         out,

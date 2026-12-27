@@ -1,5 +1,6 @@
 //! SQLx returns typed values. The CLI exposes the JSON representation of
 //! Bun's server drivers, which differs from both SQLite and serde defaults.
+use super::server_rows::{Cell, Record, Rows};
 use super::*;
 use chrono::{NaiveDate, NaiveDateTime, SecondsFormat};
 use sqlx::{AssertSqlSafe, Either, Executor, SqlSafeStr};
@@ -8,11 +9,11 @@ use std::future::poll_fn;
 pub(super) async fn execute<DB: sqlx::Database>(
     db: &mut DB::Connection,
     begin: &'static str,
-    row: fn(&DB::Row) -> Result<Value>,
+    row: fn(&DB::Row) -> Result<Record>,
     query: &str,
     readonly: bool,
     limit: usize,
-) -> Result<(Vec<Value>, usize)>
+) -> Result<(Rows, usize)>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
 {
@@ -57,13 +58,16 @@ where
             match item.map_err(failure)? {
                 Either::Left(_) => {
                     if set_count < limit {
-                        sets.push(Value::Array(std::mem::take(&mut rows)));
+                        sets.push(std::mem::take(&mut rows));
                     }
                     set_count += 1;
                 }
                 Either::Right(raw) => {
-                    let value = row(&raw)?;
+                    let mut value = row(&raw)?;
                     if set_count < limit && (!single_set || row_count < limit) {
+                        if !value.keys().map(|name| js_index(name)).is_sorted() {
+                            value.sort_by_cached_key(|name, _| js_index(name));
+                        }
                         rows.push(value);
                     }
                     row_count += 1;
@@ -72,12 +76,12 @@ where
         }
         // Multiple statements count whole result sets towards the limit.
         if set_count == 1
-            && let Some(Value::Array(mut rows)) = sets.pop()
+            && let Some(mut rows) = sets.pop()
         {
             rows.truncate(limit);
-            Ok((rows, row_count))
+            Ok((Rows::Single(rows), row_count))
         } else {
-            Ok((sets, set_count))
+            Ok((Rows::Multiple(sets), set_count))
         }
     }
     .await;
@@ -88,10 +92,6 @@ where
             .map_err(failure)?;
     }
     result
-}
-
-pub(super) fn buffer(bytes: Vec<u8>) -> Value {
-    json!({"type":"Buffer","data":bytes})
 }
 
 pub(super) use crate::cli::json_for_output as json_column;
@@ -126,21 +126,21 @@ pub(super) fn number(v: f64) -> Value {
     }
 }
 
-pub(super) fn mysql(r: &sqlx::mysql::MySqlRow) -> Result<Value> {
-    let mut obj = json!({});
+pub(super) fn mysql(r: &sqlx::mysql::MySqlRow) -> Result<Record> {
+    let mut obj = Record::new();
     for (i, col) in r.columns().iter().enumerate() {
-        obj.as_object_mut().unwrap().shift_remove(col.name());
-        obj[col.name()] = mysql_value(r, i)?;
+        obj.shift_remove(col.name());
+        obj.insert(col.name().to_owned(), mysql_value(r, i)?);
     }
     Ok(obj)
 }
 
-fn mysql_value(r: &sqlx::mysql::MySqlRow, i: usize) -> Result<Value> {
+fn mysql_value(r: &sqlx::mysql::MySqlRow, i: usize) -> Result<Cell> {
     if r.try_get_raw(i).map_err(failure)?.is_null() {
-        return Ok(Value::Null);
+        return Ok(Cell::Json(Value::Null));
     }
     let kind = r.column(i).type_info().name();
-    Ok(match kind {
+    Ok(Cell::Json(match kind {
         "DATE" | "DATETIME" | "TIMESTAMP" => {
             mysql_date(r.try_get_unchecked::<&str, _>(i).map_err(failure)?)
         }
@@ -159,7 +159,7 @@ fn mysql_value(r: &sqlx::mysql::MySqlRow, i: usize) -> Result<Value> {
             {
                 Value::Bool(bytes.first() == Some(&1))
             } else {
-                buffer(bytes)
+                return Ok(Cell::Buffer(bytes));
             }
         }
         // Bun returns BIGINT as a number only within the corresponding 32-bit range.
@@ -183,10 +183,12 @@ fn mysql_value(r: &sqlx::mysql::MySqlRow, i: usize) -> Result<Value> {
         "JSON" => json_column(r.try_get_unchecked::<&str, _>(i).map_err(failure)?)
             .map_err(|_| Error("API_ERROR", "Database connection or decoding failed".into()))?,
         "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" | "VARBINARY" | "GEOMETRY" => {
-            buffer(r.try_get_unchecked::<Vec<u8>, _>(i).map_err(failure)?)
+            return Ok(Cell::Buffer(
+                r.try_get_unchecked::<Vec<u8>, _>(i).map_err(failure)?,
+            ));
         }
         _ => common!(r, i, i64, u64, i32, u32, i16, u16, i8, u8, String, Value),
-    })
+    }))
 }
 
 #[cfg(test)]

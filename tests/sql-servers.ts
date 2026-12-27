@@ -13,6 +13,9 @@ function run(native:boolean,args:string[],input="",status=0){
   return {out:child.stdout.toString().replaceAll(/untrusted-data-[a-f0-9-]+/g,"untrusted-data-ID"),err};
 }
 const pg=[
+  "SELECT decode(repeat('00ff',8192),'hex') AS data, ''::bytea AS empty",
+  "SELECT ARRAY[[decode('0022ff','hex'),NULL],[''::bytea,'abc'::bytea]] AS data",
+  "SELECT 'abc'::bytea AS x, 1 AS y, decode('ff','hex') AS x, '123'::bytea AS \"1\"",
   "SELECT ARRAY['1'::xid8,'9223372036854775808'::xid8] AS ids, '42'::xid8 AS x",
   "SELECT ARRAY['1:2:'::pg_snapshot] AS snap, ARRAY['$.a'::jsonpath,NULL] AS paths",
   "SELECT ARRAY['aa:bb:cc:dd:ee:ff:00:11'::macaddr8] AS macs, ARRAY['(1,2)'::point] AS pts, ARRAY['{1,2,3}'::line] AS lines",
@@ -64,6 +67,8 @@ const pg=[
   "SELECT '{\"a\":true}'::jsonb AS obj, ARRAY['{}'::jsonb,NULL,'[1,2]'::jsonb] AS data, 'hello'::varchar AS label",
 ];
 const my=[
+  "SELECT REPEAT(x'00ff',8192) AS data, UNHEX('') AS empty_bytes",
+  "SELECT x'01' AS x, 1 AS y, x'ff' AS x, x'0002' AS \"1\"",
   "SELECT 2147483647 AS i, 2147483648 AS j, -2147483649 AS k, 4294967296 AS n,18446744073709551615 AS u",
   "SELECT CAST(2147483648 AS SIGNED) AS s, CAST(2147483648 AS UNSIGNED) AS u, CAST(-1 AS UNSIGNED) AS big",
   "SELECT 1e-40 AS tiny, CAST(1.234567890123 AS FLOAT) AS f, CAST(1.234567890123 AS DOUBLE) AS d",
@@ -204,7 +209,9 @@ try{
         }
       }
     }
-    if(name==="mysql" || name==="postgres")for(const sql of ["CREATE TEMPORARY TABLE work(id int); INSERT INTO work VALUES (1),(2); SELECT * FROM work ORDER BY id",
+    if(name==="mysql" || name==="postgres")for(const sql of [
+        name==="mysql"?"SELECT x'00ff' AS data; SELECT x'0141' AS data":"SELECT decode('00ff','hex') AS data; SELECT ARRAY['abc'::bytea,NULL] AS data",
+        "CREATE TEMPORARY TABLE work(id int); INSERT INTO work VALUES (1),(2); SELECT * FROM work ORDER BY id",
         "SELECT 1 AS x UNION ALL SELECT 2;", "SELECT 1 AS one; SELECT 2 AS two", "SELECT 1 AS x; SELECT 2 AS y WHERE FALSE; SELECT 3 AS z",
         "SELECT 1 as x WHERE FALSE; SELECT 2 as y WHERE FALSE", "SELECT 1 AS x UNION ALL SELECT 2; SELECT 3 AS y"]){
       for(const limit of ["1","100"]){

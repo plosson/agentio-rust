@@ -2,10 +2,11 @@
 //! and the server's rendering of ranges, intervals, enums and extension types.
 use super::{
     Error, Result, failure, invalid,
-    server::{buffer, number},
+    server::number,
+    server_rows::{Cell, Record},
 };
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, SecondsFormat, TimeDelta};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sqlx::{Column, Row, TypeInfo, ValueRef, postgres::PgRow};
 
 // Bun consumes connection and pool options locally. Other URL fields are
@@ -100,14 +101,14 @@ pub(super) fn connect_options(raw: &str) -> Result<(sqlx::postgres::PgConnectOpt
     ))
 }
 
-pub(super) fn row(r: &PgRow) -> Result<Value> {
-    let mut obj = json!({});
+pub(super) fn row(r: &PgRow) -> Result<Record> {
+    let mut obj = Record::new();
     for (i, col) in r.columns().iter().enumerate() {
         // Bun's server drivers enumerate duplicate names at their last position.
-        obj.as_object_mut().unwrap().shift_remove(col.name());
+        obj.shift_remove(col.name());
         let raw = r.try_get_raw(i).map_err(failure)?;
         if raw.is_null() {
-            obj[col.name()] = Value::Null;
+            obj.insert(col.name().to_owned(), Cell::Json(Value::Null));
             continue;
         }
         // The simple PostgreSQL protocol can return built-in type OIDs
@@ -143,7 +144,7 @@ pub(super) fn row(r: &PgRow) -> Result<Value> {
             _ => col.type_info().name(),
         };
         let text = raw.as_str().map_err(|_| decode_error())?;
-        obj[col.name()] = if let Some(inner) = kind.strip_suffix("[]") {
+        let cell = if let Some(inner) = kind.strip_suffix("[]") {
             // Explicit lower bounds such as [2:3]= are absent in JSON.
             let (_, body) = text.split_once('{').ok_or_else(decode_error)?;
             let mut chars = body.chars().peekable();
@@ -155,6 +156,7 @@ pub(super) fn row(r: &PgRow) -> Result<Value> {
         } else {
             scalar(kind, text)?
         };
+        obj.insert(col.name().to_owned(), cell);
     }
     Ok(obj)
 }
@@ -163,8 +165,8 @@ fn decode_error() -> Error {
     Error("API_ERROR", "Query failed: Failed to read data".into())
 }
 
-fn scalar(kind: &str, s: &str) -> Result<Value> {
-    Ok(match kind {
+fn scalar(kind: &str, s: &str) -> Result<Cell> {
+    Ok(Cell::Json(match kind {
         "BOOL" => Value::Bool(s == "t"),
         "INT2" | "INT4" | "OID" => Value::from(s.parse::<i64>().map_err(|_| decode_error())?),
         "FLOAT4" | "FLOAT8" => number(s.parse().map_err(|_| decode_error())?),
@@ -182,10 +184,10 @@ fn scalar(kind: &str, s: &str) -> Result<Value> {
                 .step_by(2)
                 .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| decode_error()))
                 .collect::<Result<_>>()?;
-            buffer(bytes)
+            return Ok(Cell::Buffer(bytes));
         }
         _ => s.into(),
-    })
+    }))
 }
 
 // PostgreSQL has no year zero. ECMAScript uses astronomical years and
@@ -254,7 +256,7 @@ fn array(
     kind: &str,
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     depth: usize,
-) -> Result<Value> {
+) -> Result<Cell> {
     // PostgreSQL supports up to six dimensions.
     if depth > 6 {
         return Err(decode_error());
@@ -262,7 +264,7 @@ fn array(
     let mut out = Vec::new();
     let delimiter = if kind == "BOX" { ';' } else { ',' };
     if chars.next_if_eq(&'}').is_some() {
-        return Ok(Value::Array(out));
+        return Ok(Cell::Array(out));
     }
     loop {
         let item = if chars.next_if_eq(&'{').is_some() {
@@ -285,7 +287,7 @@ fn array(
                 });
             }
             if !quoted && text == "NULL" {
-                Value::Null
+                Cell::Json(Value::Null)
             } else {
                 scalar(kind, &text)?
             }
@@ -297,7 +299,7 @@ fn array(
             _ => return Err(decode_error()),
         }
     }
-    Ok(Value::Array(out))
+    Ok(Cell::Array(out))
 }
 
 #[test]
